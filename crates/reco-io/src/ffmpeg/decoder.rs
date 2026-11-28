@@ -705,7 +705,7 @@ impl VideoDecoder {
         feature = "gpu",
         any(target_os = "linux", target_os = "windows", target_os = "macos")
     ))]
-    pub(crate) fn supports_native_file_frames(&self) -> bool {
+    pub(crate) fn probe_native_file_frames(&mut self) -> bool {
         use ffi::AVHWDeviceType;
         let (device, format) = match self.backend {
             #[cfg(target_os = "linux")]
@@ -736,7 +736,18 @@ impl VideoDecoder {
                     break;
                 };
                 if config.device_type == device && config.pix_fmt == format.into() {
-                    return true;
+                    // FFmpeg may pick a software pixel format after trying
+                    // to initialize the hardware decoder for this stream.
+                    return self
+                        .receive_frame()
+                        .and_then(|available| {
+                            if available {
+                                self.require_native(self.backend, format)?;
+                            }
+                            Ok(available)
+                        })
+                        .inspect_err(|error| log::info!("Native file decode unavailable: {error}"))
+                        .unwrap_or(false);
                 }
             }
         }
@@ -747,7 +758,7 @@ impl VideoDecoder {
         feature = "gpu",
         not(any(target_os = "linux", target_os = "windows", target_os = "macos"))
     ))]
-    pub(crate) fn supports_native_file_frames(&self) -> bool {
+    pub(crate) fn probe_native_file_frames(&mut self) -> bool {
         false
     }
 

@@ -38,7 +38,12 @@ impl Backend {
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         use crate::ffmpeg::decoder::DecodeBackend;
 
-        if !probe.native_eligible || !gpu.supports_zero_copy() {
+        if !probe.native_eligible {
+            return None;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !supports_native_planes(gpu.device().features(), probe.pixel_format) {
+            log::info!("Native {:?} plane textures unavailable", probe.pixel_format);
             return None;
         }
         let sizes = &probe.info.camera_sizes;
@@ -78,7 +83,7 @@ impl Backend {
                 Some(Self::VideoToolbox)
             }
             _ => {
-                let _ = sizes;
+                let _ = (gpu, sizes);
                 None
             }
         }
@@ -144,6 +149,16 @@ impl Backend {
         Ok(true)
     }
 }
+
+#[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "macos")))]
+fn supports_native_planes(
+    features: reco_core::wgpu::Features,
+    format: reco_core::render::renderer::GpuPixelFormat,
+) -> bool {
+    features
+        .contains(format.y_format().required_features() | format.uv_format().required_features())
+}
+
 type Stage<T> = fn(&Backend, &mut VideoDecoder, usize, &Cancel) -> Result<Option<T>, DecodeError>;
 
 pub(super) fn camera_offset(count: usize, camera: usize, offset: i64) -> u64 {
@@ -374,5 +389,27 @@ impl DecodeInputs {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(all(test, feature = "gpu", any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::supports_native_planes;
+    use reco_core::{render::renderer::GpuPixelFormat, wgpu::Features};
+
+    #[test]
+    fn native_p010_planes_require_16bit_norm_on_the_device() {
+        assert!(supports_native_planes(
+            Features::empty(),
+            GpuPixelFormat::Nv12
+        ));
+        assert!(!supports_native_planes(
+            Features::TEXTURE_FORMAT_P010,
+            GpuPixelFormat::P010
+        ));
+        assert!(supports_native_planes(
+            Features::TEXTURE_FORMAT_16BIT_NORM,
+            GpuPixelFormat::P010
+        ));
     }
 }

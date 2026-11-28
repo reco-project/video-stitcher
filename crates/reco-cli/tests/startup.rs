@@ -108,3 +108,61 @@ fn export_collisions_leave_inputs_intact() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[ignore = "requires a display, a GPU, and RECO_PLAYBACK_TEST_VIDEO pointing to a short video"]
+fn preview_startup_reports_open_and_first_frame_failures() {
+    use reco_core::calibration::{Calibration, Framing, Lens};
+    use reco_core::projection::LShape;
+
+    let directory = std::env::temp_dir().join(format!("reco-cli-preview-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let calibration = directory.join("calibration.json");
+    Calibration::new(
+        vec![Lens::fisheye(128, 96, 64.0, 64.0, 64.0, 48.0, [0.0; 4]); 2],
+        LShape {
+            intersect: 0.5,
+            x_ty: 0.0,
+            x_rx: 0.0,
+            x_rz: 0.0,
+            z_rx: 0.0,
+            z_rz: 0.0,
+            blend_width: 0.05,
+        },
+        Framing {
+            axis_offset: 0.25,
+            tilt: 0.0,
+            roll: 0.0,
+        },
+    )
+    .to_file(&calibration)
+    .unwrap();
+    let input = std::env::var_os("RECO_PLAYBACK_TEST_VIDEO").unwrap();
+    let missing = directory.join("missing.mp4");
+    for (right, diagnostic) in [
+        (missing.into_os_string(), "Open preview inputs"),
+        (
+            input.clone(),
+            "No video frames available at the requested sync offset",
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .arg("preview")
+            .arg(&input)
+            .arg(right)
+            .arg("-c")
+            .arg(&calibration)
+            .args(["--width", "96", "--height", "64", "--sync-offset", "100000"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(diagnostic), "{error}");
+        assert!(!error.contains("panic"), "{error}");
+        assert!(
+            !error.contains("cuCtx") && !error.contains("cuMem"),
+            "{error}"
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}

@@ -26,6 +26,6 @@ A consumer can't distinguish "making progress" from "hung."
 
 **Impact**: Low, not reproduced by `camera_slider_keeps_pointer_while_dragging_inside_the_scroller` in `src/ui_tests.rs`, which dispatches continuous pointer input with small vertical deviations. Native pointer delivery still needs verification on the affected desktop. There is no confirmed upstream cause; do not duplicate slider controls or move them solely to hide the report.
 
-### N21. Interactive file input cannot use the batch zero-copy source
+### N21. Native file preview delivery (resolved)
 
-**Impact**: High for large inputs. `Playback` opens `FileSource` in host mode, which delivers owned CPU YUV planes even with hardware decoding. `PreviewBridge` uploads them before rendering. Native `FileSource` delivery supports polling and seeking. Preview still needs to retain the displayed native frame across pause and seek and hold each CUDA lease through GPU completion.
+`Playback` opens `FileSource` with the display `GpuContext`, selecting native delivery for eligible inputs and host YUV420P at open otherwise. `PreviewFrame` retains the prepared image across pause, seek, and redraw. The CUDA playback regression test in `src/playback/native_tests.rs` exercises seeking, redraw, and teardown.

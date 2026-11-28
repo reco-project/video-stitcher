@@ -52,8 +52,8 @@ mod windows_tests;
 /// exhaustion. An error, including an unexpected disconnect, stays visible
 /// to both read modes until a new seek. EOF from one camera cannot hide an
 /// error at that collection boundary. Pausing means stopping reads. Bounded
-/// queues apply backpressure and decoding starts on the first read or explicit
-/// start, allowing GPU consumers to initialize after probing.
+/// queues apply backpressure. Native probing may decode one frame per input
+/// at open. The delivery workers start on the first read.
 ///
 /// Dropping the source disconnects the output and cancels the workers. It
 /// then joins them unless cleanup was transferred to a live
@@ -142,7 +142,12 @@ struct Probe {
 }
 
 impl Probe {
-    fn open(inputs: &[InputPath], offset: i64, software: bool) -> Result<Self, SourceError> {
+    fn open(
+        inputs: &[InputPath],
+        offset: i64,
+        software: bool,
+        #[cfg(feature = "gpu")] probe_native: bool,
+    ) -> Result<Self, SourceError> {
         let Some(first) = inputs.first() else {
             return Err(SourceError::Init {
                 path: "(none)".into(),
@@ -184,7 +189,11 @@ impl Probe {
         #[cfg(feature = "gpu")]
         let pixel_format = decoder.pixel_format();
         #[cfg(feature = "gpu")]
-        let mut native_eligible = decoder.supports_native_file_frames();
+        let mut native_eligible = {
+            let mut decoder = decoder;
+            probe_native && decoder.probe_native_file_frames()
+        };
+        #[cfg(not(feature = "gpu"))]
         drop(decoder);
 
         for input in &inputs[1..] {
@@ -201,9 +210,11 @@ impl Probe {
             colors.push(decoder.color_metadata());
             #[cfg(feature = "gpu")]
             {
-                native_eligible &= decoder.supports_native_file_frames()
+                let mut decoder = decoder;
+                native_eligible = native_eligible
                     && decoder.backend() == backend
-                    && decoder.pixel_format() == pixel_format;
+                    && decoder.pixel_format() == pixel_format
+                    && decoder.probe_native_file_frames();
             }
         }
         let (color, matrix) =
@@ -237,7 +248,13 @@ impl FileSource {
         sync_offset: i64,
         software_decode: bool,
     ) -> Result<Self, SourceError> {
-        let probe = Probe::open(inputs, sync_offset, software_decode)?;
+        let probe = Probe::open(
+            inputs,
+            sync_offset,
+            software_decode,
+            #[cfg(feature = "gpu")]
+            false,
+        )?;
         Ok(Self::new(
             inputs,
             sync_offset,
@@ -248,15 +265,16 @@ impl FileSource {
 
     /// Probe and select native zero-copy delivery for the supplied GPU and inputs.
     ///
-    /// Falls back to host YUV420P at open when native delivery is unavailable.
-    /// Delivery mode stays fixed for the lifetime of the source.
+    /// Falls back to host YUV420P at open when interop is unavailable or a
+    /// camera's first recording cannot start native decode. Delivery mode stays
+    /// fixed for the lifetime of the source, including across later segments.
     #[cfg(feature = "gpu")]
     pub fn open(
         inputs: &[InputPath],
         gpu: &reco_core::gpu::GpuContext,
         sync_offset: i64,
     ) -> Result<Self, SourceError> {
-        let probe = Probe::open(inputs, sync_offset, false)?;
+        let probe = Probe::open(inputs, sync_offset, false, gpu.supports_zero_copy())?;
         let backend = Backend::native(gpu, &probe).unwrap_or(Backend::Host {
             software_decode: false,
         });

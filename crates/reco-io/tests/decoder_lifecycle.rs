@@ -395,6 +395,50 @@ fn mixed_native_inputs_preserve_pixels_detection_order_and_lookahead() {
     }
 }
 
+#[cfg(feature = "gpu")]
+#[test]
+fn file_source_falls_back_at_open_when_hwaccel_is_disabled() {
+    // Run with a process-local override so other decoder tests keep their backend.
+    const CHILD: &str = "RECO_TEST_FILE_SOURCE_SOFTWARE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "file_source_falls_back_at_open_when_hwaccel_is_disabled",
+            ])
+            .env(CHILD, "1")
+            .env("RECO_NO_HWACCEL", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    let gpu =
+        match reco_core::gpu::GpuContext::new_blocking() {
+            Ok(gpu) => gpu,
+            Err(
+                reco_core::gpu::GpuError::NoAdapter | reco_core::gpu::GpuError::AdapterRequest(_),
+            ) if std::env::var_os("RECO_REQUIRE_GPU").is_none() => return,
+            Err(error) => panic!("GPU init: {error}"),
+        };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.mp4");
+    fixture(&path);
+    let mut source = FileSource::open(&[InputPath::Single(path)], &gpu, 0).unwrap();
+    assert_eq!(source.decode_backend(), DecodeBackend::Software);
+    assert_eq!(source.decode_mode(), "Host YUV420P");
+    assert!(!source.is_gpu_resident());
+    let FrameSet::Yuv420p(cameras) = source.next_frame().unwrap().unwrap().images else {
+        panic!("expected host planes");
+    };
+    assert_pixels(&cameras[0].y, &cameras[0].u, &cameras[0].v, 0);
+}
+
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 #[test]
 #[ignore = "requires NVDEC and a non-matching Vulkan adapter"]
@@ -1929,6 +1973,21 @@ fn cuda_file_source_falls_back_at_open_and_preserves_decode_errors() {
             FrameSet::Yuv420p(_)
         ));
     }
+
+    // NVDEC requires at least 144x144 for HEVC. FFmpeg can attach CUDA
+    // during open and then select software when it sees the first picture.
+    let small_hevc = dir.path().join("small-hevc.mp4");
+    fixture_size(&small_hevc, "libx265", WIDTH, HEIGHT);
+    assert_eq!(
+        VideoDecoder::open(&small_hevc).unwrap().backend(),
+        DecodeBackend::Cuda
+    );
+    let mut source = FileSource::open(&[InputPath::Single(small_hevc)], &gpu, 0).unwrap();
+    assert!(!source.is_gpu_resident());
+    assert!(matches!(
+        source.next_frame().unwrap().unwrap().images,
+        FrameSet::Yuv420p(_)
+    ));
 
     let smaller = dir.path().join("smaller.mp4");
     fixture_size(&smaller, "libx264", 64, 64);
