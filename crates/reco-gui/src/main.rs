@@ -440,17 +440,21 @@ fn displayed_image_height(width: f32, height: f32, image: (u32, u32)) -> f32 {
 
 impl Drop for AppState {
     fn drop(&mut self) {
-        self.cancel_calibration();
-        self.network.cancel();
-        self.export_interrupted.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.export_thread.take() {
-            let _ = worker.join();
-        }
-        self.stop_recording();
+        self.shutdown();
     }
 }
 
 impl AppState {
+    fn shutdown(&mut self) {
+        self.export_interrupted.store(true, Ordering::Relaxed);
+        self.unload_pipeline();
+        // An active export owns the cleanup scope for its suspended preview.
+        if let Some(worker) = self.export_thread.take() {
+            let _ = worker.join();
+        }
+        drop(std::mem::take(&mut self.decoder_cleanup));
+    }
+
     fn new(user_settings: crate::settings::GuiSettings) -> Self {
         Self {
             left_path: None,
@@ -516,8 +520,8 @@ impl AppState {
         self.displayed_view = None;
         self.cancel_calibration();
         self.export_preview = None;
-        self.bridge = None;
         self.playback = Playback::new();
+        self.bridge = None;
         self.pose = preview_pose_control(None);
         self.last_render_at = None;
         self.preview_dirty = false;
@@ -596,17 +600,9 @@ impl AppState {
         let Some(cal) = self.calibration.clone() else {
             return Ok(());
         };
-        self.init_preview(&cal)?;
+        self.init_preview(&cal, same_context.then_some(saved.frame))?;
         if same_context {
             self.pose = saved.pose;
-            self.playback
-                .seek_frame(saved.frame)
-                .map_err(|e| e.to_string())?;
-            if self.playback.is_seeking() {
-                self.playback
-                    .advance_blocking()
-                    .map_err(|e| e.to_string())?;
-            }
         }
         self.preview_dirty = true;
         Ok(())
@@ -781,7 +777,7 @@ impl AppState {
         if self.selected_inputs(&cal).is_none() || self.shared_gpu.is_none() {
             return Ok(false);
         }
-        self.init_preview(&cal)?;
+        self.init_preview(&cal, None)?;
         Ok(true)
     }
 
@@ -804,14 +800,14 @@ impl AppState {
 
     /// Initialize preview from a calibration result (no file needed).
     fn init_with_calibration(&mut self, cal: Calibration) -> Result<(), String> {
-        self.init_preview(&cal)?;
+        self.init_preview(&cal, None)?;
         self.cal_baseline = Some(cal.clone());
         self.calibration = Some(cal);
         Ok(())
     }
 
     /// Replace playback and rendering together without changing the document or reset baseline.
-    fn init_preview(&mut self, cal: &Calibration) -> Result<(), String> {
+    fn init_preview(&mut self, cal: &Calibration, start_frame: Option<u64>) -> Result<(), String> {
         if self.playback.is_live() {
             let sizes = self.playback.source_sizes().unwrap().to_vec();
             if sizes.len() != cal.projection.camera_count() {
@@ -829,8 +825,22 @@ impl AppState {
         let sync_offset = cal.sync_offset;
         let mut playback = Playback::new();
         playback
-            .open(&inputs, sync_offset, &self.decoder_cleanup)
+            .open(
+                &inputs,
+                self.shared_gpu.as_ref(),
+                sync_offset,
+                &self.decoder_cleanup,
+            )
             .map_err(|e| format!("Video open error: {e}"))?;
+
+        if let Some(frame) = start_frame.filter(|&frame| frame > 0) {
+            playback
+                .seek_frame(frame)
+                .map_err(|error| error.to_string())?;
+            playback
+                .advance_blocking()
+                .map_err(|error| error.to_string())?;
+        }
 
         let source_sizes = playback
             .source_sizes()
@@ -1071,27 +1081,39 @@ impl AppState {
         }
         let offset = i64::from(frames);
         let mut playback = None;
-        if let (Some(left), Some(right)) = (&self.left_input, &self.right_input) {
+        if let Some(inputs) = self
+            .calibration
+            .as_ref()
+            .and_then(|cal| self.selected_inputs(cal))
+            .filter(|inputs| inputs.len() == 2)
+            && let Some(bridge) = self.bridge.as_mut()
+        {
             let mut candidate = Playback::new();
-            if let Err(error) = candidate.open(
-                &[left.clone(), right.clone()],
-                offset,
-                &self.decoder_cleanup,
-            ) {
+            let result = (|| -> Result<(), String> {
+                candidate
+                    .open(
+                        &inputs,
+                        self.shared_gpu.as_ref(),
+                        offset,
+                        &self.decoder_cleanup,
+                    )
+                    .map_err(|error| error.to_string())?;
+                let target = self.playback.frame_index().saturating_sub(1);
+                if target > 0 && candidate.total_frames().is_some_and(|total| target < total) {
+                    candidate
+                        .seek_frame(target)
+                        .map_err(|error| error.to_string())?;
+                    candidate
+                        .advance_blocking()
+                        .map_err(|error| error.to_string())?;
+                }
+                candidate
+                    .prepare_preview(bridge.engine_mut())
+                    .map_err(|error| error.to_string())
+            })();
+            if let Err(error) = result {
                 self.sync_calibration_controls(app);
-                self.toasts
-                    .push(Severity::Error, "Sync unchanged", error.to_string());
-                crate::toast::sync_to_ui(&self.toasts, app);
-                return false;
-            }
-            let target = self.playback.frame_index().saturating_sub(1);
-            if target > 0
-                && candidate.total_frames().is_some_and(|total| target < total)
-                && let Err(error) = candidate.seek_frame(target)
-            {
-                self.sync_calibration_controls(app);
-                self.toasts
-                    .push(Severity::Error, "Sync unchanged", error.to_string());
+                self.toasts.push(Severity::Error, "Sync unchanged", error);
                 crate::toast::sync_to_ui(&self.toasts, app);
                 return false;
             }
@@ -1102,51 +1124,82 @@ impl AppState {
         }
         if let Some(playback) = playback {
             self.playback = playback;
+            app.set_playing(false);
         }
         true
     }
 
-    /// Re-open the playback source from the current chained inputs without
-    /// rebuilding the GPU pipeline. Used after a segment reorder: the
-    /// calibration and bridge are unchanged, only the decode order differs,
-    /// so the next render picks up the new order from the start.
-    fn reopen_source(&mut self, app: &RecoApp) {
-        self.cancel_calibration();
-        // Nothing consumes the source until a preview pipeline exists (e.g.
-        // before calibration), so skip the costly decoder open. try_init opens
-        // it in the current order once calibration is loaded.
-        if self.bridge.is_none() {
+    /// Reopen reordered inputs with the existing renderer.
+    fn reopen_source(&mut self) -> Result<(), String> {
+        let Some(cal) = self.calibration.as_ref() else {
+            return Ok(());
+        };
+        let Some(inputs) = self.selected_inputs(cal) else {
+            return Ok(());
+        };
+        let Some(bridge) = self.bridge.as_mut() else {
+            return Ok(());
+        };
+        let mut candidate = Playback::new();
+        candidate
+            .open(
+                &inputs,
+                self.shared_gpu.as_ref(),
+                cal.sync_offset,
+                &self.decoder_cleanup,
+            )
+            .map_err(|error| error.to_string())?;
+        candidate
+            .prepare_preview(bridge.engine_mut())
+            .map_err(|error| error.to_string())?;
+        self.playback = candidate;
+        self.preview_dirty = true;
+        Ok(())
+    }
+
+    fn reorder_segment(&mut self, app: &RecoApp, left: bool, from: usize, to: usize) {
+        let input = if left {
+            &mut self.left_input
+        } else {
+            &mut self.right_input
+        };
+        let Some(reco_io::InputPath::Chained(paths)) = input else {
+            return;
+        };
+        if from >= paths.len() || to >= paths.len() || from == to {
             return;
         }
-        let offset = self
-            .calibration
-            .as_ref()
-            .map(|c| c.sync_offset)
-            .unwrap_or(0);
-        if let Some(inputs) = self
-            .calibration
-            .as_ref()
-            .and_then(|cal| self.selected_inputs(cal))
-        {
-            if let Err(e) = self.playback.open(&inputs, offset, &self.decoder_cleanup) {
-                log::error!("Failed to reopen playback after reorder: {e}");
-                // The list already contains the new order. Keeping the old
-                // preview would misrepresent what export will read.
-                self.unload_pipeline();
-                app.set_files_loaded(false);
-                app.set_playing(false);
-                app.set_preview_frame(slint::Image::default());
-                app.set_status_text("Could not reopen reordered inputs".into());
-                self.toasts.push(
-                    Severity::Error,
-                    "Could not reopen reordered inputs",
-                    e.to_string(),
-                );
-                crate::toast::sync_to_ui(&self.toasts, app);
-                return;
+
+        let segment = paths.remove(from);
+        paths.insert(to, segment);
+        let first = paths[0].clone();
+        let label = format!("{} ({} segments)", display_name(&first), paths.len());
+        if let Err(error) = self.reopen_source() {
+            let input = if left {
+                &mut self.left_input
+            } else {
+                &mut self.right_input
+            };
+            if let Some(reco_io::InputPath::Chained(paths)) = input {
+                let segment = paths.remove(to);
+                paths.insert(from, segment);
             }
-            self.preview_dirty = true;
+            self.toasts
+                .push(Severity::Error, "Could not reopen reordered inputs", error);
+            crate::toast::sync_to_ui(&self.toasts, app);
+            return;
         }
+
+        self.cancel_calibration();
+        if left {
+            self.left_path = Some(first);
+            app.set_left_path(label.into());
+        } else {
+            self.right_path = Some(first);
+            app.set_right_path(label.into());
+        }
+        app.set_playing(self.playback.state() == PlayState::Playing);
+        sync_segments(self, app);
     }
 
     /// Restore the calibrated world-space rest direction as render-space input.
@@ -2198,93 +2251,24 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    // Drag-to-reorder within a side. The segments are the same cameras in a
-    // new temporal order, so the calibration still applies: reorder the
-    // chained paths and rebuild the preview. The frame total is unchanged,
-    // so the export trim is deliberately left as-is.
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_reorder_left_segment(move |from, to| {
-        let mut s = state_ref.borrow_mut();
-        let (from, to) = (from as usize, to as usize);
-        let new_first = match s.left_input {
-            Some(reco_io::stitch_job::InputPath::Chained(ref mut paths)) => {
-                if from < paths.len() && to < paths.len() && from != to {
-                    let p = paths.remove(from);
-                    paths.insert(to, p);
-                    Some(paths[0].clone())
-                } else {
-                    None
+    // Let the drag handler return before probing the reordered recordings.
+    let reorder = |left| {
+        let state = Rc::clone(&state);
+        let app = app.as_weak();
+        move |from, to| {
+            let state = Rc::clone(&state);
+            let app = app.clone();
+            slint::Timer::single_shot(std::time::Duration::from_millis(40), move || {
+                if let Some(app) = app.upgrade() {
+                    state
+                        .borrow_mut()
+                        .reorder_segment(&app, left, from as usize, to as usize);
                 }
-            }
-            _ => None,
-        };
-        let Some(first) = new_first else {
-            return;
-        };
-        log::info!("Left: reordered segment {from} -> {to}");
-        s.left_path = Some(first);
-        if let Some(app) = app_weak.upgrade() {
-            if let Some(reco_io::stitch_job::InputPath::Chained(ps)) = s.left_input.as_ref() {
-                app.set_left_path(
-                    format!("{} ({} segments)", display_name(&ps[0]), ps.len()).into(),
-                );
-            }
-            sync_segments(&s, &app);
+            });
         }
-        drop(s);
-        // Re-open the preview source off the drop handler: the list reorders
-        // and repaints immediately, then the (slow) 4K concat re-probe runs on
-        // the next tick instead of freezing the UI on every drop.
-        let reopen = Rc::clone(&state_ref);
-        let app_weak = app_weak.clone();
-        slint::Timer::single_shot(std::time::Duration::from_millis(40), move || {
-            if let Some(app) = app_weak.upgrade() {
-                reopen.borrow_mut().reopen_source(&app);
-            }
-        });
-    });
-
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_reorder_right_segment(move |from, to| {
-        let mut s = state_ref.borrow_mut();
-        let (from, to) = (from as usize, to as usize);
-        let new_first = match s.right_input {
-            Some(reco_io::stitch_job::InputPath::Chained(ref mut paths)) => {
-                if from < paths.len() && to < paths.len() && from != to {
-                    let p = paths.remove(from);
-                    paths.insert(to, p);
-                    Some(paths[0].clone())
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        let Some(first) = new_first else {
-            return;
-        };
-        log::info!("Right: reordered segment {from} -> {to}");
-        s.right_path = Some(first);
-        if let Some(app) = app_weak.upgrade() {
-            if let Some(reco_io::stitch_job::InputPath::Chained(ps)) = s.right_input.as_ref() {
-                app.set_right_path(
-                    format!("{} ({} segments)", display_name(&ps[0]), ps.len()).into(),
-                );
-            }
-            sync_segments(&s, &app);
-        }
-        drop(s);
-        // Re-open the preview source off the drop handler (see left handler).
-        let reopen = Rc::clone(&state_ref);
-        let app_weak = app_weak.clone();
-        slint::Timer::single_shot(std::time::Duration::from_millis(40), move || {
-            if let Some(app) = app_weak.upgrade() {
-                reopen.borrow_mut().reopen_source(&app);
-            }
-        });
-    });
+    };
+    app.on_reorder_left_segment(reorder(true));
+    app.on_reorder_right_segment(reorder(false));
 
     // ── Preferences dialog callbacks ──
     //
@@ -3823,7 +3807,17 @@ fn main() -> anyhow::Result<()> {
         },
     );
 
-    app.run()?;
+    // Keep the window and Slint renderer alive while retired decoders drain.
+    app.window().on_close_requested(|| {
+        let _ = slint::quit_event_loop();
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    app.show()?;
+    let result = slint::run_event_loop();
+    state.borrow_mut().shutdown();
+    let hide = app.hide();
+    result?;
+    hide?;
     Ok(())
 }
 

@@ -336,7 +336,7 @@ fn relative_seek_uses_the_displayed_frame_without_fractional_rounding() {
         reco_io::InputPath::Single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap().into());
     state
         .playback
-        .open(&[input], 0, &state.decoder_cleanup)
+        .open(&[input], None, 0, &state.decoder_cleanup)
         .unwrap();
     state.playback.seek_frame(17).unwrap();
     state.playback.advance_blocking().unwrap();
@@ -568,19 +568,23 @@ fn export_preview_restores_exact_source_frame_pose_and_calibration_reset_baselin
     for _ in 0..12 {
         assert!(state.playback.advance_blocking().unwrap());
     }
-    let pixels = |state: &AppState| {
-        let reco_core::source::FrameSet::Yuv420p(cameras) =
-            state.playback.decoded_selection().unwrap()
-        else {
-            panic!("expected decoded camera images");
-        };
-        cameras
-            .iter()
-            .map(|camera| camera.y.clone())
-            .collect::<Vec<_>>()
+    state
+        .playback
+        .prepare_preview(state.bridge.as_mut().unwrap().engine_mut())
+        .unwrap();
+    let pixels = |state: &mut AppState| {
+        let engine = state.bridge.as_mut().unwrap().engine_mut();
+        let frame = state.playback.preview().unwrap();
+        assert!(
+            engine
+                .render_and_readback_nv12(frame, pose)
+                .unwrap()
+                .is_none()
+        );
+        engine.flush_nv12().unwrap().unwrap().to_vec()
     };
     let frame = state.playback.frame_index();
-    let before = pixels(&state);
+    let before = pixels(&mut state);
     let mut invalid = edited.clone();
     invalid.lenses[0].fx = 0.0;
     assert!(state.init_with_calibration(invalid).is_err());
@@ -589,7 +593,7 @@ fn export_preview_restores_exact_source_frame_pose_and_calibration_reset_baselin
         frame,
         "rejected calibration reset playback"
     );
-    assert_eq!(pixels(&state), before);
+    assert_eq!(pixels(&mut state), before);
     assert_eq!(
         state.cal_baseline, baseline,
         "rejected calibration replaced Reset baseline"
@@ -601,7 +605,7 @@ fn export_preview_restores_exact_source_frame_pose_and_calibration_reset_baselin
     assert!(state.export_preview.is_none());
     assert_eq!(state.playback.state(), PlayState::Paused);
     assert_eq!(state.playback.frame_index(), frame);
-    assert_eq!(pixels(&state), before);
+    assert_eq!(pixels(&mut state), before);
     assert_eq!(state.pose.current_pose(), pose);
     assert_eq!(state.calibration.as_ref(), Some(&edited));
     assert_eq!(state.cal_baseline, baseline);
@@ -981,19 +985,15 @@ fn editor_rolls_back_invalid_controls_and_keeps_preview_and_document_together() 
         exercise_pending_framing(&mut state, &app);
     }
 
-    // Once the segment list has changed, a failed reopen must not leave the
-    // old source presented as though it matched the new order.
-    state.left_input = Some(reco_io::InputPath::Single(PathBuf::new()));
+    // A failed reorder leaves the selected input order and renderer in place.
+    let paths = vec![PathBuf::from("first.mp4"), PathBuf::from("second.mp4")];
+    state.left_input = Some(reco_io::InputPath::Chained(paths.clone()));
     state.right_input = state.left_input.clone();
     app.set_files_loaded(true);
-    app.set_playing(true);
-    state.reopen_source(&app);
-    assert!(state.bridge.is_none());
-    assert_eq!(state.playback.state(), PlayState::Empty);
-    assert!(!app.get_files_loaded());
-    assert!(!app.get_playing());
+    state.reorder_segment(&app, true, 0, 1);
     assert!(
-        app.get_status_text()
-            .contains("Could not reopen reordered inputs")
+        matches!(&state.left_input, Some(reco_io::InputPath::Chained(current)) if current == &paths)
     );
+    assert!(state.bridge.is_some());
+    assert!(app.get_files_loaded());
 }

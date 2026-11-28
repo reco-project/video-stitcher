@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use reco_core::core::{PreviewFrame, StitchCore, types::StitchCoreError};
+use reco_core::gpu::GpuContext;
 use reco_core::source::{FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo};
 use reco_io::FileSource;
 use reco_io::stitch_job::InputPath;
@@ -56,14 +57,14 @@ impl Source {
 /// from snapping the anchor to actual advance times (which are always
 /// slightly late relative to the ideal frame boundary).
 pub struct Playback {
+    /// Release selected images and any pending lease before cancelling the source.
+    decoded: Option<FrameSet>,
+    preview: Option<(PreviewFrame, u64)>,
+    pending_seek: Option<PendingSeek>,
     source: Option<Source>,
     info: Option<SourceInfo>,
     state: PlayState,
-    /// Selected decode awaiting GPU preparation, or retained by software playback.
-    decoded: Option<FrameSet>,
-    preview: Option<(PreviewFrame, u64)>,
     frame_index: u64,
-    pending_seek: Option<PendingSeek>,
     total_frames: Option<u64>,
     frame_duration: Duration,
     /// Wall-clock time when playback started (or resumed) and the
@@ -102,13 +103,18 @@ impl Playback {
     /// Takes [`InputPath`] so multi-segment (concat) inputs span every file
     /// in the timeline - total frames, seeking, and the duration range cover
     /// the whole chain, not just the first segment.
+    /// Selects native delivery when the display device and inputs support it.
     pub fn open(
         &mut self,
         inputs: &[InputPath],
+        gpu: Option<&GpuContext>,
         sync_offset: i64,
         cleanup: &reco_io::DecoderCleanup,
     ) -> Result<(), SourceError> {
-        let mut source = FileSource::open_host(inputs, sync_offset, false)?;
+        let mut source = match gpu {
+            Some(gpu) => FileSource::open(inputs, gpu, sync_offset)?,
+            None => FileSource::open_host(inputs, sync_offset, false)?,
+        };
         source.defer_cleanup(cleanup);
         let info = source.info();
         let fps = info.fps;
@@ -401,6 +407,9 @@ impl Playback {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod native_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,7 +417,7 @@ mod tests {
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use std::{cell::RefCell, rc::Rc};
 
-    fn finish_seek(playback: &mut Playback) {
+    pub(super) fn finish_seek(playback: &mut Playback) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while playback.is_seeking() {
             assert!(Instant::now() < deadline, "seek did not complete");
@@ -425,7 +434,7 @@ mod tests {
         let cleanup = reco_io::DecoderCleanup::default();
         let mut playback = Playback::new();
         playback
-            .open(std::slice::from_ref(&input), 0, &cleanup)
+            .open(std::slice::from_ref(&input), None, 0, &cleanup)
             .unwrap();
         let FrameSet::Yuv420p(before) = playback.decoded_selection().unwrap() else {
             panic!("YUV420P")
@@ -550,7 +559,7 @@ mod tests {
             drop(oracle);
             let cleanup = reco_io::DecoderCleanup::default();
             let mut playback = Playback::new();
-            playback.open(&inputs, offset, &cleanup).unwrap();
+            playback.open(&inputs, None, offset, &cleanup).unwrap();
             let mut sequence = 0x54321u64;
             for cycle in 0..24 {
                 for _ in 0..5 {
@@ -617,7 +626,7 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
         state
             .playback
-            .open(&[InputPath::Single(path)], 0, &state.decoder_cleanup)
+            .open(&[InputPath::Single(path)], None, 0, &state.decoder_cleanup)
             .unwrap();
         assert_eq!(state.playback.toggle(), PlayState::Playing);
         app.set_playing(true);
@@ -645,12 +654,32 @@ mod tests {
         let app = crate::RecoApp::new().unwrap();
         let mut state = crate::AppState::new(crate::settings::GuiSettings::default());
         let path = std::path::PathBuf::from(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
-        let missing = path.with_file_name("missing-playback-error-segment.mkv");
-        assert!(!missing.exists());
+        let directory = tempfile::tempdir().unwrap();
+        let resized = directory.path().join("resized.mp4");
+        // Both segments can be probed. The decoder rejects the dimension
+        // change only when playback reaches the second segment.
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(&path)
+            .args([
+                "-frames:v",
+                "8",
+                "-vf",
+                "scale=iw+32:ih+32",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "2",
+            ])
+            .arg(&resized)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
         state
             .playback
             .open(
-                &[InputPath::Chained(vec![path, missing])],
+                &[InputPath::Chained(vec![path, resized])],
+                None,
                 0,
                 &state.decoder_cleanup,
             )
@@ -664,7 +693,7 @@ mod tests {
         while !app.get_status_text().starts_with("Error:") {
             assert!(
                 Instant::now() < deadline,
-                "missing segment did not report an error"
+                "dimension change did not report an error"
             );
             crate::vsync_render_tick(&state, &app.as_weak());
             std::thread::sleep(Duration::from_millis(1));
@@ -696,7 +725,7 @@ mod tests {
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "{stderr}");
+            assert!(output.status.success(), "{output:?}");
             assert!(
                 String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
                 "child did not run the playback test"
@@ -726,7 +755,7 @@ mod tests {
         let cleanup = reco_io::DecoderCleanup::default();
         let mut playback = Playback::new();
         playback
-            .open(&[input.clone(), input.clone()], 0, &cleanup)
+            .open(&[input.clone(), input.clone()], None, 0, &cleanup)
             .unwrap();
         if std::env::var_os("RECO_REQUIRE_CUDA").is_some() {
             let Some(Source::File(source)) = &playback.source else {
@@ -753,29 +782,27 @@ mod tests {
         let index = playback.frame_index();
         let total = playback.total_frames();
         let past_end = (total.unwrap() * 2 + 1) as i64;
-        // Both first segments probe successfully. Advancing the right input
-        // into a missing segment fails inside the decode worker.
+        // The probe rejects a missing segment before the candidate starts.
         let broken = InputPath::Chained(vec![path, missing]);
         let error = playback
-            .open(&[input.clone(), broken], past_end, &cleanup)
+            .open(&[input.clone(), broken], None, past_end, &cleanup)
             .unwrap_err();
-        assert!(matches!(error, SourceError::Read { .. }), "{error}");
+        assert!(matches!(error, SourceError::Init { .. }), "{error}");
         assert_eq!(playback.frame_index(), index);
         assert_eq!(playback.total_frames(), total);
         assert_eq!(first_y(&playback), before);
-        assert!(
-            playback
-                .open(&[input.clone(), input.clone()], past_end, &cleanup)
-                .is_err()
-        );
+        let error = playback
+            .open(&[input.clone(), input.clone()], None, past_end, &cleanup)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::Read { .. }), "{error}");
         assert_eq!(first_y(&playback), before);
         assert!(playback.advance_blocking().unwrap());
         playback
-            .open(&[input.clone(), input.clone()], 1, &cleanup)
+            .open(&[input.clone(), input.clone()], None, 1, &cleanup)
             .unwrap();
         assert_eq!(playback.frame_index(), 1);
         assert_eq!(playback.state(), PlayState::Paused);
-        playback.open(&[input], 0, &cleanup).unwrap();
+        playback.open(&[input], None, 0, &cleanup).unwrap();
         playback
             .seek_frame(playback.total_frames().unwrap() / 2)
             .unwrap();

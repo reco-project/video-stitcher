@@ -18,13 +18,15 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
 
 use reco_control::ControlIntent;
 use reco_core::core::{PreviewFrame, StitchCore};
 use reco_core::render::viewport::ViewportSize;
 use reco_core::sink::{OutputFrame, OutputSink, PixelFormat};
-use reco_core::source::{FrameSet, FrameSource};
+use reco_core::source::{FrameSource, SourceInfo};
 use reco_core::stitch::{Executor, GpuExecutor, GpuExecutorConfig};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -77,6 +79,11 @@ pub fn run_preview(
         blend_width,
         rig_tilt_degrees,
     } = *config;
+    anyhow::ensure!(
+        width > 0 && height > 0,
+        "Preview dimensions must be positive"
+    );
+
     // Load calibration first so we can use its sync_offset and rig_tilt
     let mut cal = reco_core::calibration::Calibration::from_file(Path::new(calibration_path))?;
     // Blend lives on the calibration document; --blend is an explicit
@@ -110,41 +117,24 @@ pub fn run_preview(
         (cal.framing.tilt as f32).to_degrees()
     };
 
-    let decoder_cleanup = reco_io::DecoderCleanup::default();
-    let inputs: Vec<_> = inputs
+    let inputs = inputs
         .iter()
         .map(|p| reco_io::InputPath::parse_segments(p))
         .collect();
-    let mut source = reco_io::FileSource::open_host(&inputs, effective_sync, false)?;
-    source.defer_cleanup(&decoder_cleanup);
-    let info = source.info();
-    let fps_rational = info.fps_rational.ok_or_else(|| {
-        anyhow::anyhow!("video frame rate is unknown; timed preview is unavailable")
-    })?;
-
-    println!(
-        "Preview: {}x{} input, {}x{} window",
-        info.camera_sizes[0].0, info.camera_sizes[0].1, width, height
-    );
-
     let event_loop = EventLoop::new()?;
-
-    let frame_duration = std::time::Duration::from_secs_f64(1.0 / info.fps);
-
-    let initial_fov = FOV_DEFAULT;
-
-    let total_frames = source.total_frames();
     let rig_roll = cal.framing.roll as f32;
 
     let mut app = App {
-        source: Some(source),
+        inputs,
+        effective_sync,
+        source: None,
+        decoder_cleanup: reco_io::DecoderCleanup::default(),
         window: None,
         surface: None,
         surface_format: reco_core::wgpu::TextureFormat::Bgra8UnormSrgb, // overwritten in resumed()
         alpha_mode: reco_core::wgpu::CompositeAlphaMode::Auto,          // overwritten in resumed()
         renderer: None,
         cal,
-        source_sizes: info.camera_sizes.clone(),
         width,
         height,
         preview: None,
@@ -162,14 +152,14 @@ pub fn run_preview(
                 rest_pose: RenderPose {
                     yaw: 0.0,
                     pitch: 0.0,
-                    fov_degrees: initial_fov,
+                    fov_degrees: FOV_DEFAULT,
                 },
             })?
         },
         frame_count: 0,
         playing: false,
         needs_redraw: false,
-        frame_duration,
+        frame_duration: Duration::ZERO,
         last_frame_time: Instant::now(),
         mouse_dragging: false,
         last_mouse_pos: None,
@@ -183,33 +173,31 @@ pub fn run_preview(
         recording_path: None,
         recording_frames: 0,
         record_frame: false,
-        fps: info.fps,
-        fps_rational,
-        total_frames,
+        fps: 0.0,
+        total_frames: None,
         pending_seek: None,
     };
 
     event_loop.run_app(&mut app)?;
-    if let Some(error) = app.failure {
-        anyhow::bail!(error);
-    }
-    Ok(())
+    app.failure.take().map_or(Ok(()), Err)
 }
 
 struct App {
-    // Drop order matters: source (NVDEC) must drop before renderer (wgpu/Vulkan)
-    // to avoid CUDA context teardown race. Option lets us drop explicitly.
+    // Release the selected frame and drain decoder workers while the display
+    // renderer and surface are still alive. Rust drops fields in declaration order.
+    preview: Option<PreviewFrame>,
     source: Option<reco_io::FileSource>,
+    decoder_cleanup: reco_io::DecoderCleanup,
+    renderer: Option<StitchCore>,
     surface: Option<reco_core::wgpu::Surface<'static>>,
     window: Option<Arc<Window>>,
     surface_format: reco_core::wgpu::TextureFormat,
     alpha_mode: reco_core::wgpu::CompositeAlphaMode,
-    renderer: Option<StitchCore>,
+    inputs: Vec<reco_io::InputPath>,
+    effective_sync: i64,
     cal: reco_core::calibration::Calibration,
-    source_sizes: Vec<(u32, u32)>,
     width: u32,
     height: u32,
-    preview: Option<PreviewFrame>,
     /// Requested and accepted render-space pose, with no temporal smoothing.
     pose: reco_control::pose_control::PoseControl,
     frame_count: u64,
@@ -224,7 +212,7 @@ struct App {
     rig_roll: f32,
     /// Whether coverage boundary clamping is active.
     clamp_enabled: bool,
-    failure: Option<String>,
+    failure: Option<anyhow::Error>,
     coverage_error_reported: bool,
     /// Ctrl-C signal from the main thread.
     interrupted: Arc<AtomicBool>,
@@ -234,7 +222,6 @@ struct App {
     recording_frames: u64,
     record_frame: bool,
     fps: f64,
-    fps_rational: (i32, i32),
     // -- Seek state --
     total_frames: Option<u64>,
     /// Coalesced seek target. Multiple rapid key presses accumulate here;
@@ -266,7 +253,10 @@ impl App {
             .as_secs();
         let path = format!("reco_recording_{epoch}.mp4");
         // NV12 requires width divisible by 4 and height divisible by 2.
-        let Some(renderer) = &self.renderer else {
+        let (Some(renderer), Some(source)) = (&self.renderer, &self.source) else {
+            return;
+        };
+        let Some(fps_rational) = source.info().fps_rational else {
             return;
         };
         let (width, height) = renderer.output_dims();
@@ -276,13 +266,9 @@ impl App {
             Path::new(&path),
             rec_w,
             rec_h,
-            self.fps_rational,
+            fps_rational,
             &reco_io::ffmpeg::encoder::EncoderConfig {
-                color_metadata: self
-                    .source
-                    .as_ref()
-                    .map(|source| source.color_metadata())
-                    .unwrap_or_default(),
+                color_metadata: source.color_metadata(),
                 ..Default::default()
             },
         ) {
@@ -363,66 +349,50 @@ impl App {
         self.needs_redraw = true;
     }
 
-    fn accept_frame(&mut self, images: FrameSet) -> bool {
-        let Some(renderer) = self.renderer.as_mut() else {
-            return false;
+    fn read_frame(&mut self, blocking: bool) -> anyhow::Result<bool> {
+        let (Some(source), Some(renderer)) = (&mut self.source, &mut self.renderer) else {
+            return Ok(false);
         };
-        let source = self.source.as_ref().expect("decoded frame has a source");
-        match renderer.prepare_preview_frame(
-            images,
-            source.yuv_color(),
-            [source.left_rotation(), source.right_rotation()],
-        ) {
-            Ok(frame) => {
-                self.preview = Some(frame);
-                self.frame_count += 1;
-                self.needs_redraw = true;
-                true
-            }
-            Err(e) => {
+        let frame = if blocking {
+            source.next_frame()?
+        } else {
+            source.try_next_frame()?
+        };
+        let Some(frame) = frame else {
+            if source.is_exhausted() {
                 self.playing = false;
-                eprintln!("Preview preparation failed: {e}");
-                false
+                println!("End of video");
             }
-        }
+            return Ok(false);
+        };
+        self.preview = Some(
+            renderer
+                .prepare_preview_frame(
+                    frame.images,
+                    source.yuv_color(),
+                    [source.left_rotation(), source.right_rotation()],
+                )
+                .context("Preview preparation failed")?,
+        );
+        self.frame_count += 1;
+        self.needs_redraw = true;
+        Ok(true)
     }
 
     fn advance_frame(&mut self) {
-        let Some(ref mut source) = self.source else {
-            return;
-        };
-        match source.try_next_frame() {
-            Ok(Some(frame)) => {
-                self.accept_frame(frame.images);
-            }
-            Ok(None) => {
-                if source.is_exhausted() {
-                    self.playing = false;
-                    println!("End of video");
-                }
-            }
-            Err(e) => {
-                self.playing = false;
-                eprintln!("Playback failed: {e}");
-            }
+        if let Err(error) = self.read_frame(false) {
+            self.playing = false;
+            eprintln!("Playback failed: {error:#}");
         }
     }
 
     /// Blocking advance for step mode (N key, P key).
     fn step_frame(&mut self) -> bool {
-        let Some(ref mut source) = self.source else {
-            return false;
-        };
-        match source.next_frame() {
-            Ok(Some(frame)) => self.accept_frame(frame.images),
-            Ok(None) => {
-                self.playing = false;
-                println!("End of video");
-                false
-            }
+        match self.read_frame(true) {
+            Ok(accepted) => accepted,
             Err(error) => {
                 self.playing = false;
-                eprintln!("Playback failed: {error}");
+                eprintln!("Playback failed: {error:#}");
                 false
             }
         }
@@ -444,29 +414,29 @@ impl App {
             }
         }
     }
-}
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
+    fn initialize(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
         let attrs = WindowAttributes::default()
             .with_title("Reco Preview")
             .with_inner_size(winit::dpi::PhysicalSize::new(self.width, self.height));
 
-        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .context("Create preview window")?,
+        );
 
-        // Create wgpu surface and GPU context via reco-core helper
-        // Arc<Window> gives Surface<'static> without transmute
-        let instance = reco_core::wgpu::Instance::default();
+        let instance = reco_core::wgpu::Instance::new(&reco_core::wgpu::InstanceDescriptor {
+            backends: reco_core::gpu::GpuContext::select_backends(),
+            ..Default::default()
+        });
         let surface = instance
             .create_surface(window.clone())
-            .expect("create surface");
+            .context("Create preview surface")?;
 
         let (gpu, surface_info) =
             pollster::block_on(reco_core::gpu::GpuContext::for_surface(&instance, &surface))
-                .expect("create GPU context for surface");
+                .context("Create preview GPU context")?;
 
         self.surface_format = surface_info.format;
         self.alpha_mode = surface_info.alpha_modes[0];
@@ -505,19 +475,31 @@ impl ApplicationHandler for App {
             height: self.height,
         };
 
+        self.surface = Some(surface);
+        self.window = Some(window);
+        let mut source = reco_io::FileSource::open(&self.inputs, &gpu, self.effective_sync)
+            .context("Open preview inputs")?;
+        source.defer_cleanup(&self.decoder_cleanup);
+        let info = source.info();
+        self.frame_duration = preview_frame_duration(&info)?;
+        self.fps = info.fps;
+        self.total_frames = source.total_frames();
+        let mode = source.decode_mode();
+
         let executor = GpuExecutor::new(
-            gpu,
+            gpu.clone(),
             GpuExecutorConfig {
                 calibration: self.cal.clone(),
                 viewport_size,
-                source_sizes: self.source_sizes.clone(),
+                source_sizes: info.camera_sizes.clone(),
                 input_format: reco_core::render::renderer::InputFormat::Yuv420p,
-                output_format: reco_core::render::strip_srgb(surface_format),
+                output_format: render_format,
                 full_range: false,
             },
         )
-        .expect("create executor");
-        let renderer = StitchCore::new(Executor::Gpu(Box::new(executor))).expect("create engine");
+        .context("Create preview executor")?;
+        let renderer =
+            StitchCore::new(Executor::Gpu(Box::new(executor))).context("Create preview engine")?;
         let initial_world = reco_core::geometry::WorldPose {
             fov_degrees: self.pose.target_pose().fov_degrees,
             ..Default::default()
@@ -525,10 +507,17 @@ impl ApplicationHandler for App {
         self.pose
             .set_target(renderer.calibration().world_to_render_pose(initial_world));
 
+        let gpu_name = renderer.gpu().gpu_name().to_owned();
+        self.renderer = Some(renderer);
+        self.source = Some(source);
+        anyhow::ensure!(
+            self.read_frame(true)
+                .context("Prepare the first video frame")?,
+            "No video frames available at the requested sync offset"
+        );
         println!(
-            "Preview ready: GPU = {}, format = {:?}",
-            renderer.gpu().gpu_name(),
-            surface_format
+            "Preview ready: {}x{} input, {}x{} window, {gpu_name}, {surface_format:?}, {mode}",
+            info.camera_sizes[0].0, info.camera_sizes[0].1, self.width, self.height,
         );
         println!("Controls: Space = play/pause, N = next, P = skip 30, Q = quit");
         println!("          R = toggle recording, [/] = seek -/+ 5s, Home = restart");
@@ -539,11 +528,24 @@ impl ApplicationHandler for App {
             println!("          7/8 = focal length, 9/0 = k1 distortion (barrel/pincushion)");
         }
 
-        self.surface = Some(surface);
-        self.renderer = Some(renderer);
-        self.window = Some(window);
-        if !self.step_frame() {
-            self.failure = Some("Could not prepare the first video frame".into());
+        Ok(())
+    }
+}
+
+fn preview_frame_duration(info: &SourceInfo) -> anyhow::Result<Duration> {
+    anyhow::ensure!(
+        info.fps_rational.is_some() && info.fps.is_finite() && info.fps > 0.0,
+        "Video frame rate is unknown; timed preview is unavailable"
+    );
+    Ok(Duration::from_secs_f64(1.0 / info.fps))
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none()
+            && let Err(error) = self.initialize(event_loop)
+        {
+            self.failure = Some(error);
             event_loop.exit();
         }
     }
@@ -559,9 +561,6 @@ impl ApplicationHandler for App {
                 if self.recording.is_some() {
                     self.stop_recording();
                 }
-                // Drop decoder (NVDEC) before GPU pipeline to avoid
-                // CUDA context teardown race on exit.
-                self.source.take();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
@@ -608,7 +607,6 @@ impl ApplicationHandler for App {
                                 if self.recording.is_some() {
                                     self.stop_recording();
                                 }
-                                self.source.take();
                                 event_loop.exit();
                             }
                             PhysicalKey::Code(KeyCode::Space) if !event.repeat => {
@@ -856,7 +854,6 @@ impl ApplicationHandler for App {
             if self.recording.is_some() {
                 self.stop_recording();
             }
-            self.source.take();
             event_loop.exit();
             return;
         }
@@ -882,8 +879,7 @@ impl ApplicationHandler for App {
                     }
                 }
                 Err(error) => {
-                    self.failure = Some(error.to_string());
-                    self.source.take();
+                    self.failure = Some(error.into());
                     event_loop.exit();
                     return;
                 }
@@ -952,7 +948,28 @@ fn advance_playback_clock(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn preview_timing_rejects_unknown_fps() {
+        let mut info = SourceInfo {
+            camera_sizes: vec![(64, 64)],
+            fps: 0.0,
+            fps_rational: None,
+            total_frames: None,
+        };
+        assert!(
+            preview_frame_duration(&info)
+                .unwrap_err()
+                .to_string()
+                .contains("frame rate is unknown")
+        );
+        info.fps = 30_000.0 / 1_001.0;
+        info.fps_rational = Some((30_000, 1_001));
+        assert_eq!(
+            preview_frame_duration(&info).unwrap(),
+            Duration::from_nanos(33_366_667)
+        );
+    }
 
     #[test]
     fn keyboard_pose_bindings_preserve_signs_and_zoom_steps() {
