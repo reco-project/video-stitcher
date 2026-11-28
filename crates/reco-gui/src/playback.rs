@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use reco_core::core::{PreviewFrame, StitchCore, types::StitchCoreError};
 use reco_core::source::{FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo};
-use reco_io::adapters::FfmpegFileSource;
+use reco_io::FileSource;
 use reco_io::stitch_job::InputPath;
 
 /// Playback state machine.
@@ -28,7 +28,7 @@ struct PendingSeek {
 }
 
 enum Source {
-    File(Box<FfmpegFileSource>),
+    File(Box<FileSource>),
     Live(Box<reco_io::rtsp::RtspSource>),
 }
 
@@ -108,7 +108,7 @@ impl Playback {
         sync_offset: i64,
         cleanup: &reco_io::DecoderCleanup,
     ) -> Result<(), SourceError> {
-        let mut source = FfmpegFileSource::open_inputs(inputs, sync_offset, false)?;
+        let mut source = FileSource::open_host(inputs, sync_offset, false)?;
         source.defer_cleanup(cleanup);
         let info = source.info();
         let fps = info.fps;
@@ -468,7 +468,7 @@ mod tests {
         playback.seek_frame(14).unwrap();
         finish_seek(&mut playback);
         assert_eq!(playback.frame_index(), 15);
-        let mut oracle = FfmpegFileSource::open_inputs(&[input], 0, false).unwrap();
+        let mut oracle = FileSource::open_host(&[input], 0, false).unwrap();
         oracle.seek(14).unwrap();
         let FrameSet::Yuv420p(expected) = oracle.next_frame().unwrap().unwrap().images else {
             panic!("YUV420P")
@@ -543,7 +543,7 @@ mod tests {
         let input = InputPath::Single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap().into());
         for (cameras, offset) in [(1, 0), (2, -3), (2, 3), (3, 0)] {
             let inputs = vec![input.clone(); cameras];
-            let mut oracle = FfmpegFileSource::open_inputs(&inputs, offset, false).unwrap();
+            let mut oracle = FileSource::open_host(&inputs, offset, false).unwrap();
             let expected: Vec<_> = (0..24)
                 .map(|_| fingerprint(&oracle.next_frame().unwrap().unwrap().images))
                 .collect();

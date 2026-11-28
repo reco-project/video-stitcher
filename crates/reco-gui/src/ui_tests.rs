@@ -369,8 +369,7 @@ fn real_footage_field_selection_drag_and_pan() {
         .split(';')
         .map(|p| reco_io::InputPath::Single(p.into()))
         .collect();
-    let mut source =
-        reco_io::adapters::FfmpegFileSource::open_inputs(&inputs, cal.sync_offset, true).unwrap();
+    let mut source = reco_io::FileSource::open_host(&inputs, cal.sync_offset, true).unwrap();
     let FrameSet::Yuv420p(cameras) = source.next_frame().unwrap().unwrap().images else {
         panic!("host fixture")
     };

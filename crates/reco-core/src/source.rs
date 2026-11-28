@@ -653,19 +653,6 @@ pub trait FrameSource: Send {
         0
     }
 
-    /// Skip N frames without processing them.
-    ///
-    /// The default implementation reads and drops each frame, which
-    /// releases any native image leases it holds.
-    fn skip_frames(&mut self, count: u64) -> Result<u64, SourceError> {
-        for i in 0..count {
-            if self.next_frame()?.is_none() {
-                return Ok(i);
-            }
-        }
-        Ok(count)
-    }
-
     /// Seek to a specific frame number.
     ///
     /// File-based sources should implement this for interactive scrubbing.

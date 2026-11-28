@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 
 /// Defers decoder cleanup until this scope is dropped.
 ///
-/// Pass to [`crate::adapters::FfmpegFileSource::defer_cleanup`] or [`crate::rtsp::RtspSource::defer_cleanup`] to keep source
+/// Pass to [`crate::FileSource::defer_cleanup`] or [`crate::rtsp::RtspSource::defer_cleanup`] to keep source
 /// replacement and cancellation from waiting on native decoder teardown.
 /// Drop sources before this scope: its destructor waits for their retired
 /// workers. Sources that outlive the scope instead wait in their own destructor.
@@ -61,6 +61,11 @@ impl DecoderTask {
         }
     }
 
+    pub(crate) fn set_worker(&mut self, worker: JoinHandle<()>) {
+        debug_assert!(self.worker.is_none());
+        self.worker = Some(worker);
+    }
+
     pub(crate) fn defer_to(&mut self, cleanup: &DecoderCleanup) {
         self.retired = Arc::downgrade(&cleanup.retired);
     }
@@ -87,7 +92,7 @@ fn join(worker: JoinHandle<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode_stream::Restartable;
+    use crate::decode_stream::{Cancel, Restartable};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{TryRecvError, channel};
     use std::time::{Duration, Instant};
@@ -100,7 +105,7 @@ mod tests {
     fn source(
         run: impl FnOnce(
             &std::sync::mpsc::SyncSender<crate::decode_stream::Message<u8>>,
-            &Arc<AtomicBool>,
+            &Cancel,
         ) -> Result<(), reco_core::source::SourceError>
         + Send
         + 'static,
@@ -144,7 +149,7 @@ mod tests {
             source.task.defer_to(&cleanup);
             let stop = ready.recv_timeout(Duration::from_secs(5)).unwrap();
             drop(source);
-            assert!(stop.load(Ordering::Relaxed));
+            assert!(stop.is_cancelled());
             releases.push(release);
         }
         assert_eq!(cleanup.retired.0.lock().unwrap().len(), 2);

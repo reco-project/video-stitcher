@@ -115,8 +115,7 @@ pub fn run_preview(
         .iter()
         .map(|p| reco_io::InputPath::parse_segments(p))
         .collect();
-    let mut source =
-        reco_io::adapters::FfmpegFileSource::open_inputs(&inputs, effective_sync, false)?;
+    let mut source = reco_io::FileSource::open_host(&inputs, effective_sync, false)?;
     source.defer_cleanup(&decoder_cleanup);
     let info = source.info();
     let fps_rational = info.fps_rational.ok_or_else(|| {
@@ -200,7 +199,7 @@ pub fn run_preview(
 struct App {
     // Drop order matters: source (NVDEC) must drop before renderer (wgpu/Vulkan)
     // to avoid CUDA context teardown race. Option lets us drop explicitly.
-    source: Option<reco_io::adapters::FfmpegFileSource>,
+    source: Option<reco_io::FileSource>,
     surface: Option<reco_core::wgpu::Surface<'static>>,
     window: Option<Arc<Window>>,
     surface_format: reco_core::wgpu::TextureFormat,

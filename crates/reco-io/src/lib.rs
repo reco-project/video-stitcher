@@ -45,7 +45,7 @@ pub mod lookahead;
 pub mod output;
 
 #[cfg(feature = "ffmpeg")]
-pub mod smart_source;
+mod file_source;
 
 #[cfg(feature = "ffmpeg")]
 pub mod rtsp;
@@ -54,7 +54,7 @@ pub mod rtsp;
 pub mod stitch_job;
 
 #[cfg(all(feature = "ffmpeg", feature = "gpu"))]
-pub mod zero_copy;
+mod zero_copy;
 
 pub mod settings;
 
@@ -62,7 +62,7 @@ pub mod settings;
 pub mod stacked_video;
 
 #[cfg(feature = "ffmpeg")]
-pub use smart_source::SmartFileSource;
+pub use file_source::FileSource;
 
 #[cfg(feature = "ffmpeg")]
 pub use stitch_job::{InputPath, StitchJob, StitchResult};

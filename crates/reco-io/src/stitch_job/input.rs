@@ -77,17 +77,17 @@ impl Inputs {
             Self::Files(inputs) => {
                 #[cfg(feature = "gpu")]
                 if let Some(gpu) = gpu.filter(|_| !force_cpu_decode) {
-                    return Ok(OpenedSource::Files(crate::SmartFileSource::open(
+                    return Ok(OpenedSource::Files(Box::new(crate::FileSource::open(
                         &inputs,
                         gpu,
                         sync_offset,
-                    )?));
+                    )?)));
                 }
-                Ok(OpenedSource::Files(crate::SmartFileSource::open_cpu_only(
+                Ok(OpenedSource::Files(Box::new(crate::FileSource::open_host(
                     &inputs,
                     sync_offset,
                     software_only,
-                )?))
+                )?)))
             }
             Self::Rtsp { inputs, config } => {
                 let mut config = config;
@@ -117,7 +117,7 @@ impl Inputs {
 }
 
 pub(super) enum OpenedSource {
-    Files(crate::SmartFileSource),
+    Files(Box<crate::FileSource>),
     Rtsp(Box<RtspSource>),
     Supplied(Box<dyn FrameSource>),
 }
@@ -132,7 +132,7 @@ impl OpenedSource {
 
     pub(super) fn frames(&self) -> &dyn FrameSource {
         match self {
-            Self::Files(source) => source,
+            Self::Files(source) => source.as_ref(),
             Self::Rtsp(source) => source.as_ref(),
             Self::Supplied(source) => source.as_ref(),
         }
@@ -140,7 +140,7 @@ impl OpenedSource {
 
     pub(super) fn into_frames(self) -> Box<dyn FrameSource> {
         match self {
-            Self::Files(source) => Box::new(source),
+            Self::Files(source) => source,
             Self::Rtsp(source) => source,
             Self::Supplied(source) => source,
         }

@@ -905,10 +905,11 @@ impl StitchJob {
         session.telemetry_mut().set_decode_mode(decode_mode.clone());
 
         let live_audio = opened.audio();
+        let file_source = matches!(&opened, input::OpenedSource::Files(_));
         source = opened.into_frames();
         let output_color = reco_core::render::color::YuvColor::delivery(source.yuv_color().matrix);
 
-        let skip_frames = (start_secs * fps).round() as u64;
+        let start_frame = (start_secs * fps).round() as u64;
         let setup_result = (|| -> Result<_, StitchError> {
             for hook in self.session_hooks.drain(..) {
                 hook(&mut session, source.as_ref())?;
@@ -921,6 +922,10 @@ impl StitchJob {
                     .map_err(|error| StitchError::Other(error.to_string()))?;
             }
 
+            // Set the file timeline before starting workers after GPU setup.
+            if file_source && start_frame > 0 {
+                source.seek(start_frame)?;
+            }
             // Start decode threads now that hooks (ORT/DML init) have completed.
             source.start_decoding();
 
@@ -1023,12 +1028,12 @@ impl StitchJob {
                 }
             }
 
-            // Skip frames to reach start position.
-            if skip_frames > 0 {
-                log::info!("skipping {skip_frames} frames (start_time={start_secs:.2}s)");
-                let skipped = source.skip_frames(skip_frames)?;
-                if skipped < skip_frames {
-                    log::warn!("source ended during skip at frame {skipped}/{skip_frames}");
+            if !file_source {
+                for skipped in 0..start_frame {
+                    if source.next_frame()?.is_none() {
+                        log::warn!("source ended during skip at frame {skipped}/{start_frame}");
+                        break;
+                    }
                 }
             }
 
@@ -1222,7 +1227,7 @@ impl StitchJob {
         let frame_count = run_result.frames_processed;
 
         if frame_count == 0
-            && skip_frames > 0
+            && start_frame > 0
             && frame_limit > 0
             && completion == reco_core::session::types::RunCompletion::Completed
         {
