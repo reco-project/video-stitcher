@@ -145,7 +145,7 @@ impl Detector for LumaProbe {
 #[ignore = "requires native Windows/Metal decode and RECO_DECODE_TEST_VIDEO/RECO_DECODE_TEST_VIDEO_OTHER, different-sized same-format fixtures with distinct luma per frame"]
 fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead() {
     use reco_core::calibration::{Calibration, Framing, Lens};
-    use reco_core::projection::{Cylinder, LShape};
+    use reco_core::projection::LShape;
     use reco_core::render::{renderer::InputFormat, viewport::ViewportSize};
     use reco_core::stitch::{Executor, GpuExecutor, GpuExecutorConfig};
 
@@ -177,7 +177,25 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
     }
     assert_ne!(sizes[0], sizes[1]);
 
-    for order in [vec![0], vec![1], vec![0, 0], vec![0, 1], vec![1, 0]] {
+    for input in &inputs {
+        assert!(
+            !FileSource::open(std::slice::from_ref(input), &gpu, 0)
+                .unwrap()
+                .is_gpu_resident()
+        );
+    }
+    #[cfg(target_os = "macos")]
+    for pair in [inputs.clone(), vec![inputs[1].clone(), inputs[0].clone()]] {
+        assert!(!FileSource::open(&pair, &gpu, 0).unwrap().is_gpu_resident());
+    }
+    let orders = [
+        [0, 0],
+        #[cfg(target_os = "windows")]
+        [0, 1],
+        #[cfg(target_os = "windows")]
+        [1, 0],
+    ];
+    for order in orders {
         let selected: Vec<_> = order.iter().map(|&i| inputs[i].clone()).collect();
         let source_sizes: Vec<_> = order.iter().map(|&i| sizes[i]).collect();
         for offset in [-3_i64, 0, 3] {
@@ -203,31 +221,19 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
                         tilt: 0.0,
                         roll: 0.0,
                     };
-                    let calibration = if order.len() == 1 {
-                        Calibration::new(
-                            lenses,
-                            Cylinder {
-                                radius: 20.0,
-                                arc_deg: 180.0,
-                                surface_height: None,
-                            },
-                            framing,
-                        )
-                    } else {
-                        Calibration::new(
-                            lenses,
-                            LShape {
-                                intersect: 0.5,
-                                x_ty: 0.0,
-                                x_rz: 0.0,
-                                z_rx: 0.0,
-                                x_rx: 0.0,
-                                z_rz: 0.0,
-                                blend_width: 0.05,
-                            },
-                            framing,
-                        )
-                    };
+                    let calibration = Calibration::new(
+                        lenses,
+                        LShape {
+                            intersect: 0.5,
+                            x_ty: 0.0,
+                            x_rx: 0.0,
+                            x_rz: 0.0,
+                            z_rx: 0.0,
+                            z_rz: 0.0,
+                            blend_width: 0.05,
+                        },
+                        framing,
+                    );
                     let mut config = GpuExecutorConfig::new(
                         calibration,
                         source_sizes.clone(),
@@ -260,27 +266,12 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
                         cache: reco_core::interop::metal::MetalTextureCache::new(&gpu).unwrap(),
                     }));
 
-                    let automatic = SmartFileSource::open(&selected, &gpu, offset).unwrap();
-                    assert_eq!(automatic.is_gpu_resident(), order == [0, 0]);
-                    let info = automatic.info();
-                    let format = automatic.pixel_format;
-                    let full_range = automatic.full_range;
-                    let color_metadata = (automatic.color_metadata, automatic.matrix);
-                    let rotations = [automatic.left_rotation, automatic.right_rotation];
-                    drop(automatic);
-                    // Exercise the native adapter without weakening automatic source admission.
-                    let mut source = SmartFileSource::open_zero_copy(
-                        &selected,
-                        &gpu,
-                        offset,
-                        info,
-                        format,
-                        full_range,
-                        color_metadata,
-                        rotations[0],
-                        rotations[1],
-                    )
-                    .unwrap();
+                    let mut source = FileSource::open(&selected, &gpu, offset).unwrap();
+                    assert!(source.is_gpu_resident());
+                    let start = 3;
+                    source.seek(start + 1).unwrap();
+                    let retained = source.next_frame().unwrap().unwrap();
+                    source.seek(start).unwrap();
                     let result = session
                         .run(
                             &mut source,
@@ -290,6 +281,8 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
                         )
                         .unwrap();
                     session.finish().unwrap();
+                    drop(source);
+                    drop(retained);
                     let skips: Vec<_> = (0..order.len())
                         .map(|camera| {
                             if order.len() == 2 && camera == usize::from(offset > 0) {
@@ -302,13 +295,16 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
                     let count = order
                         .iter()
                         .enumerate()
-                        .map(|(camera, &i)| reference[i].len() - skips[camera])
+                        .map(|(camera, &i)| reference[i].len() - skips[camera] - start as usize)
                         .min()
                         .unwrap();
                     let mut wanted = Vec::new();
                     for frame in (0..count).step_by(interval as usize) {
                         for (camera, &i) in order.iter().enumerate() {
-                            wanted.push((camera, reference[i][frame + skips[camera]]));
+                            wanted.push((
+                                camera,
+                                reference[i][frame + skips[camera] + start as usize],
+                            ));
                         }
                     }
                     assert_eq!(

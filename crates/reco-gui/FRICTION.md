@@ -28,4 +28,4 @@ A consumer can't distinguish "making progress" from "hung."
 
 ### N21. Interactive file input cannot use the batch zero-copy source
 
-**Impact**: High for large inputs. `Playback` uses `FfmpegFileSource`, which delivers owned CPU YUV planes even with hardware decoding; `PreviewBridge` uploads them before rendering. Sharing the output texture with Slint does not remove these input transfers or final buffer destruction on the UI thread. `SmartFileSource` provides the batch GPU-resident path but does not implement interactive polling or seeking. Reusing it needs a shared lifetime contract for a displayed frame retained while paused, cancelled or seeking, including safe GPU-slot release. A GUI-only disposal queue would not resolve the input ownership and transfer boundary.
+**Impact**: High for large inputs. `Playback` opens `FileSource` in host mode, which delivers owned CPU YUV planes even with hardware decoding. `PreviewBridge` uploads them before rendering. Native `FileSource` delivery supports polling and seeking. Preview still needs to retain the displayed native frame across pause and seek and hold each CUDA lease through GPU completion.

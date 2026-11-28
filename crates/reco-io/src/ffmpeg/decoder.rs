@@ -663,6 +663,94 @@ impl VideoDecoder {
         Ok(())
     }
 
+    pub(crate) fn zero_origin_frame_rate(&self) -> Option<ffmpeg::Rational> {
+        let stream = self.input.stream(self.video_stream_index)?;
+        let rate = self.frame_rate()?;
+        // Distinct ordinals must have distinct stream timestamps.
+        let ticks_per_frame = f64::from(rate.invert()) / f64::from(self.time_base);
+        (stream.start_time() == 0 && ticks_per_frame >= 1.0).then_some(rate)
+    }
+
+    pub(crate) fn frame_grid_pts(&self, frame: u64, rate: ffmpeg::Rational) -> Option<i64> {
+        let pts = i64::try_from(frame)
+            .ok()?
+            .rescale(rate.invert(), self.time_base);
+        (pts >= 0).then_some(pts)
+    }
+
+    pub(crate) fn decoded_pts(&self) -> Option<i64> {
+        self.decoded_frame.pts()
+    }
+
+    pub(crate) fn seek_stream_pts(&mut self, pts: i64) -> Result<(), DecodeError> {
+        // SAFETY: the stream index and timestamp belong to this live input context.
+        let result = unsafe {
+            ffi::av_seek_frame(
+                self.input.as_mut_ptr(),
+                self.video_stream_index as i32,
+                pts,
+                ffi::AVSEEK_FLAG_BACKWARD,
+            )
+        };
+        if result < 0 {
+            return Err(ffmpeg::Error::from(result).into());
+        }
+        self.decoder.flush();
+        self.eof_sent = false;
+        self.last_frame_color = None;
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "gpu",
+        any(target_os = "linux", target_os = "windows", target_os = "macos")
+    ))]
+    pub(crate) fn supports_native_file_frames(&self) -> bool {
+        use ffi::AVHWDeviceType;
+        let (device, format) = match self.backend {
+            #[cfg(target_os = "linux")]
+            DecodeBackend::Cuda => (AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA, Pixel::CUDA),
+            #[cfg(target_os = "windows")]
+            DecodeBackend::D3d11va => (AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA, Pixel::D3D11),
+            #[cfg(target_os = "macos")]
+            DecodeBackend::VideoToolbox => (
+                AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+                Pixel::VIDEOTOOLBOX,
+            ),
+            _ => return false,
+        };
+        if !matches!(
+            self.decoder.format(),
+            Pixel::YUV420P | Pixel::YUVJ420P | Pixel::NV12 | Pixel::YUV420P10LE | Pixel::P010LE
+        ) {
+            return false;
+        }
+        let Some(codec) = self.decoder.codec() else {
+            return false;
+        };
+        // SAFETY: FFmpeg owns the static hardware configurations of this codec.
+        unsafe {
+            for index in 0.. {
+                let Some(config) = ffi::avcodec_get_hw_config(codec.as_ptr(), index).as_ref()
+                else {
+                    break;
+                };
+                if config.device_type == device && config.pix_fmt == format.into() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(all(
+        feature = "gpu",
+        not(any(target_os = "linux", target_os = "windows", target_os = "macos"))
+    ))]
+    pub(crate) fn supports_native_file_frames(&self) -> bool {
+        false
+    }
+
     /// Round a seek target to the stream's timestamp grid, then convert it exactly as decoded PTS.
     pub(crate) fn seek_timestamp_us(&self, secs: f64) -> Result<i64, DecodeError> {
         if self.time_base.0 <= 0 || self.time_base.1 <= 0 {
@@ -714,7 +802,7 @@ impl VideoDecoder {
 
     /// Receive one frame, supplying input only when the decoder requests it.
     /// A demuxer EOF starts draining; only the decoder's EOF ends the stream.
-    fn receive_frame(&mut self) -> Result<bool, DecodeError> {
+    pub(crate) fn receive_frame(&mut self) -> Result<bool, DecodeError> {
         // D3D11 decoder profile enumeration can race on a shared device.
         // FFmpeg initializes lazily, so serialize through the first frame,
         // not just codec open. Subsequent decoding remains independent.
@@ -843,6 +931,19 @@ impl VideoDecoder {
         Ok(())
     }
 
+    #[cfg(all(
+        feature = "gpu",
+        any(target_os = "linux", target_os = "windows", target_os = "macos")
+    ))]
+    pub(crate) fn require_native(
+        &self,
+        backend: DecodeBackend,
+        format: Pixel,
+    ) -> Result<(), DecodeError> {
+        self.require_backend(backend)?;
+        self.require_format(format)
+    }
+
     /// Decode the next YUV420P frame, or `None` once the decoder is drained.
     /// Pixel-layout conversion preserves the source range reported by [`Self::is_full_range`].
     #[cfg_attr(
@@ -949,7 +1050,7 @@ impl VideoDecoder {
     /// pointer (CVPixelBufferRef for VideoToolbox).
     #[cfg(target_os = "macos")]
     #[cfg(feature = "gpu")]
-    fn extract_vt_frame(&self) -> Result<VtFrame, DecodeError> {
+    pub(crate) fn extract_vt_frame(&self) -> Result<VtFrame, DecodeError> {
         let raw = unsafe { &*self.decoded_frame.as_ptr() };
         let timestamp_us = self.pts_to_us(raw.pts)?;
 
@@ -967,7 +1068,7 @@ impl VideoDecoder {
     /// pool until the `D3d11Frame` is dropped (after staging).
     #[cfg(target_os = "windows")]
     #[cfg(feature = "gpu")]
-    fn extract_d3d11_frame(&self) -> Result<D3d11Frame, DecodeError> {
+    pub(crate) fn extract_d3d11_frame(&self) -> Result<D3d11Frame, DecodeError> {
         let raw = unsafe { &*self.decoded_frame.as_ptr() };
         let timestamp_us = self.pts_to_us(raw.pts)?;
         let frame_ref = unsafe { ffi::av_frame_clone(self.decoded_frame.as_ptr()) };
@@ -993,7 +1094,7 @@ impl VideoDecoder {
     /// the UV plane device pointer. `linesize[0]` and `linesize[1]` are
     /// the respective pitches.
     #[cfg(feature = "gpu")]
-    fn extract_gpu_frame(&self) -> Result<GpuFrame, DecodeError> {
+    pub(crate) fn extract_gpu_frame(&self) -> Result<GpuFrame, DecodeError> {
         let raw = unsafe { &*self.decoded_frame.as_ptr() };
         let timestamp_us = self.pts_to_us(raw.pts)?;
 
@@ -1090,7 +1191,7 @@ impl VideoDecoder {
     /// For hardware-decoded frames, transfers from GPU to CPU first.
     /// Ten-bit 4:2:0 is quantized to 8-bit in the source range. Other layouts
     /// use swscale (e.g. deinterleave UV for NV12).
-    fn extract_yuv(&mut self) -> Result<Yuv420pFrame, DecodeError> {
+    pub(crate) fn extract_yuv(&mut self) -> Result<Yuv420pFrame, DecodeError> {
         // If hardware-decoded, transfer GPU frame to CPU
         let cpu_frame = if is_hw_frame(&self.decoded_frame) {
             profile_scope!("hw_transfer");
@@ -1669,12 +1770,8 @@ mod tests {
             frame.y[0]
         );
         use reco_core::source::FrameSource;
-        let mut source = crate::adapters::FfmpegFileSource::open_inputs(
-            &[crate::InputPath::Single(path)],
-            0,
-            true,
-        )
-        .unwrap();
+        let mut source =
+            crate::FileSource::open_host(&[crate::InputPath::Single(path)], 0, true).unwrap();
         assert!(source.is_full_range());
         let reco_core::source::FrameSet::Yuv420p(planes) =
             source.next_frame().unwrap().unwrap().images
@@ -1706,7 +1803,7 @@ mod tests {
         encoder.finish().unwrap();
         for paths in [[full.clone(), limited.clone()], [limited, full]] {
             let inputs = paths.map(crate::InputPath::Single);
-            let error = crate::adapters::FfmpegFileSource::open_inputs(&inputs, 0, true)
+            let error = crate::FileSource::open_host(&inputs, 0, true)
                 .err()
                 .expect("mixed range must fail");
             assert!(error.to_string().contains("color ranges differ"));

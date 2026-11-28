@@ -1,17 +1,16 @@
 //! One coordinator and one pending replacement per file source.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::*;
 
-type Run<T> =
-    Box<dyn FnOnce(&SyncSender<Message<T>>, &Arc<AtomicBool>) -> Result<(), SourceError> + Send>;
+type Run<T> = Box<dyn FnOnce(&SyncSender<Message<T>>, &Cancel) -> Result<(), SourceError> + Send>;
 
 struct Request<T> {
     run: Run<T>,
     tx: SyncSender<Message<T>>,
-    stop: Arc<AtomicBool>,
+    stop: Cancel,
 }
 
 struct Pending<T> {
@@ -23,15 +22,13 @@ struct Pending<T> {
 /// The coordinator completes its cleanup before starting another generation.
 pub(crate) struct Restartable<T> {
     rx: Receiver<Message<T>>,
-    stop: Arc<AtomicBool>,
+    stop: Cancel,
     pending: Arc<(Mutex<Pending<T>>, Condvar)>,
 }
 
 impl<T: Send + 'static> Restartable<T> {
     pub(crate) fn new(
-        run: impl FnOnce(&SyncSender<Message<T>>, &Arc<AtomicBool>) -> Result<(), SourceError>
-        + Send
-        + 'static,
+        run: impl FnOnce(&SyncSender<Message<T>>, &Cancel) -> Result<(), SourceError> + Send + 'static,
     ) -> Result<(Self, JoinHandle<()>), SourceError> {
         let (request, rx) = Self::request(run);
         let stop = request.stop.clone();
@@ -58,7 +55,7 @@ impl<T: Send + 'static> Restartable<T> {
                         }
                         pending.request.take().unwrap()
                     };
-                    if request.stop.load(Ordering::Relaxed) {
+                    if request.stop.is_cancelled() {
                         continue;
                     }
                     // A failed generation must not strand a pending receiver.
@@ -85,10 +82,10 @@ impl<T: Send + 'static> Restartable<T> {
     }
 
     pub(crate) fn receive(&self) -> Message<T> {
-        receive(&self.rx)
+        self.rx.recv().map_err(|_| disconnected())?
     }
 
-    pub(crate) fn try_receive(&self) -> Result<Message<T>, std::sync::mpsc::TryRecvError> {
+    pub(crate) fn try_receive(&self) -> Result<Message<T>, TryRecvError> {
         self.rx.try_recv()
     }
 
@@ -96,7 +93,7 @@ impl<T: Send + 'static> Restartable<T> {
     pub(crate) fn from_receiver(rx: Receiver<Message<T>>) -> Self {
         Self {
             rx,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: Cancel::new(),
             pending: Arc::new((
                 Mutex::new(Pending {
                     request: None,
@@ -108,16 +105,14 @@ impl<T: Send + 'static> Restartable<T> {
     }
 
     fn request(
-        run: impl FnOnce(&SyncSender<Message<T>>, &Arc<AtomicBool>) -> Result<(), SourceError>
-        + Send
-        + 'static,
+        run: impl FnOnce(&SyncSender<Message<T>>, &Cancel) -> Result<(), SourceError> + Send + 'static,
     ) -> (Request<T>, Receiver<Message<T>>) {
         let (tx, rx) = sync_channel(4);
         (
             Request {
                 run: Box::new(run),
                 tx,
-                stop: Arc::new(AtomicBool::new(false)),
+                stop: Cancel::new(),
             },
             rx,
         )
@@ -125,23 +120,22 @@ impl<T: Send + 'static> Restartable<T> {
 
     pub(crate) fn replace(
         &mut self,
-        run: impl FnOnce(&SyncSender<Message<T>>, &Arc<AtomicBool>) -> Result<(), SourceError>
-        + Send
-        + 'static,
+        run: impl FnOnce(&SyncSender<Message<T>>, &Cancel) -> Result<(), SourceError> + Send + 'static,
     ) {
-        self.stop.store(true, Ordering::Relaxed);
         let (request, rx) = Self::request(run);
-        self.rx = rx;
-        self.stop = request.stop.clone();
         let (lock, wake) = &*self.pending;
-        lock.lock().unwrap().request = Some(request);
+        let mut pending = lock.lock().unwrap();
+        self.rx = rx;
+        self.stop.cancel();
+        self.stop = request.stop.clone();
+        pending.request = Some(request);
         wake.notify_one();
     }
 }
 
 impl<T> Drop for Restartable<T> {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.cancel();
         let (lock, wake) = &*self.pending;
         let mut pending = lock.lock().unwrap();
         pending.closed = true;
@@ -155,6 +149,7 @@ impl<T> Drop for Restartable<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
@@ -186,14 +181,11 @@ mod tests {
             tx.send(Ok(Some(42u8))).unwrap();
             Ok(())
         });
-        assert!(stop.load(Ordering::Relaxed));
-        assert!(matches!(
-            stream.rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ));
+        assert!(stop.is_cancelled());
+        assert!(matches!(stream.rx.try_recv(), Err(TryRecvError::Empty)));
         release_tx.send(()).unwrap();
-        assert_eq!(receive(&stream.rx).unwrap(), Some(42));
-        assert_eq!(receive(&stream.rx).unwrap(), None);
+        assert_eq!(stream.receive().unwrap(), Some(42));
+        assert_eq!(stream.receive().unwrap(), None);
         drop(stream);
         worker.join().unwrap();
         assert_eq!(obsolete_runs.load(Ordering::Relaxed), 0);
@@ -217,7 +209,7 @@ mod tests {
             Ok(())
         });
         drop(stream);
-        assert!(stop.load(Ordering::Relaxed));
+        assert!(stop.is_cancelled());
         release_tx.send(()).unwrap();
         worker.join().unwrap();
         assert_eq!(pending_runs.load(Ordering::Relaxed), 0);
@@ -227,15 +219,16 @@ mod tests {
     fn panic_and_error_are_terminal_but_allow_restart() {
         let (mut stream, worker) = Restartable::<u8>::new(|_, _| panic!("decoder panic")).unwrap();
         assert!(
-            receive(&stream.rx)
+            stream
+                .receive()
                 .unwrap_err()
                 .to_string()
                 .contains("decoder panic")
         );
         stream.replace(|_, _| Err(disconnected()));
-        assert!(receive(&stream.rx).is_err());
+        assert!(stream.receive().is_err());
         stream.replace(|_, _| Ok(()));
-        assert!(receive(&stream.rx).unwrap().is_none());
+        assert!(stream.receive().unwrap().is_none());
         drop(stream);
         worker.join().unwrap();
     }

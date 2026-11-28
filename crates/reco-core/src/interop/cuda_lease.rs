@@ -7,18 +7,17 @@
 //!
 //! Dropping a lease returns its image exactly once, without waiting for a
 //! receiver. Partial sets, failed sends and queued frames follow the same rule.
-//! Cancel a waiting acquire with the worker's stop flag, then join that worker.
-//! Restarted workers can use the same pool with a fresh stop flag. They can
+//! Cancel a waiting acquire with the worker's cancellation signal, then join that worker.
+//! Restarted workers can use the same pool with a fresh cancellation signal. They can
 //! only acquire images whose leases have already dropped.
 //!
 //! Consumers must keep leases until all CUDA and Vulkan reads have completed,
 //! including reads scheduled by detection, stitching, replay or lookahead.
 //! Cloning a texture handle or copying a CUDA pointer does not retain the lease.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
+
+use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
 
 use super::cuda::CudaInteropError;
 use super::vulkan::{Nv12Plane, SharedTexture, create_nv12_shared_texture};
@@ -68,9 +67,9 @@ impl CudaSlotPool {
         Ok(Self(SlotPool::new([allocate()?, allocate()?])))
     }
 
-    /// Wait for an image, checking the worker's cancellation flag even when
-    /// all images remain leased. Cancellation does not change pool capacity.
-    pub fn acquire(&self, stop: &AtomicBool) -> Option<CudaLease> {
+    /// Wait for an image until the cancellation channel disconnects or receives.
+    /// Cancellation wakes the waiter even when all slots remain leased.
+    pub fn acquire(&self, stop: &Receiver<()>) -> Option<CudaLease> {
         self.0.acquire(stop).map(CudaLease)
     }
 
@@ -144,47 +143,31 @@ struct CudaImage {
 }
 
 struct SlotPool<T> {
-    free: Mutex<Receiver<T>>,
-    recycle: SyncSender<T>,
+    free: Receiver<T>,
+    recycle: Sender<T>,
 }
 
 impl<T> SlotPool<T> {
     fn new(images: [T; 2]) -> Arc<Self> {
-        let (recycle, free) = sync_channel(images.len());
+        let (recycle, free) = bounded(images.len());
         for image in images {
             assert!(
                 recycle.try_send(image).is_ok(),
                 "new pool has room for every image"
             );
         }
-        Arc::new(Self {
-            free: Mutex::new(free),
-            recycle,
-        })
+        Arc::new(Self { free, recycle })
     }
 
-    fn acquire(self: &Arc<Self>, stop: &AtomicBool) -> Option<SlotLease<T>> {
-        while !stop.load(Ordering::Acquire) {
-            let image = self
-                .free
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_millis(10));
-            if let Ok(image) = image {
-                let lease = self.lease(image);
-                return (!stop.load(Ordering::Acquire)).then_some(lease);
-            }
+    fn acquire(self: &Arc<Self>, stop: &Receiver<()>) -> Option<SlotLease<T>> {
+        select_biased! {
+            recv(stop) -> _ => None,
+            recv(self.free) -> image => image.ok().map(|image| self.lease(image)),
         }
-        None
     }
 
     fn try_acquire(self: &Arc<Self>) -> Option<SlotLease<T>> {
-        self.free
-            .try_lock()
-            .ok()?
-            .try_recv()
-            .ok()
-            .map(|image| self.lease(image))
+        self.free.try_recv().ok().map(|image| self.lease(image))
     }
 
     fn lease(self: &Arc<Self>, image: T) -> SlotLease<T> {
@@ -220,9 +203,9 @@ impl<T> Drop for SlotLease<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::{TrySendError, channel};
+    use std::sync::mpsc::{TrySendError, channel, sync_channel};
     use std::thread;
-    use std::time::Instant;
+    use std::time::Duration;
 
     fn assert_available(pool: &Arc<SlotPool<u8>>, expected: [u8; 2]) {
         let first = pool.try_acquire().unwrap();
@@ -274,29 +257,25 @@ mod tests {
     fn cancelled_acquire_joins_while_leases_survive_into_the_next_generation() {
         let pool = SlotPool::new([0, 1]);
         let old_leases = [pool.try_acquire().unwrap(), pool.try_acquire().unwrap()];
-        let stop = Arc::new(AtomicBool::new(false));
+        let (cancel, stop) = bounded(0);
         let (done, completed) = channel();
+        let (started, ready) = channel();
         let worker = {
             let pool = pool.clone();
-            let stop = stop.clone();
-            thread::spawn(move || done.send(pool.acquire(&stop).is_none()).unwrap())
+            thread::spawn(move || {
+                started.send(()).unwrap();
+                done.send(pool.acquire(&stop).is_none()).unwrap();
+            })
         };
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while pool.free.try_lock().is_ok() {
-            assert!(
-                Instant::now() < deadline,
-                "worker did not wait for an image"
-            );
-            thread::yield_now();
-        }
-        stop.store(true, Ordering::Release);
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(cancel);
         assert!(completed.recv_timeout(Duration::from_secs(2)).unwrap());
         worker.join().unwrap();
 
         let [first, second] = old_leases;
         drop(second);
-        let next = pool.acquire(&AtomicBool::new(false)).unwrap();
+        let next = pool.acquire(&crossbeam_channel::never()).unwrap();
         assert_eq!(*next.image(), 1);
         assert!(pool.try_acquire().is_none());
         drop(first);

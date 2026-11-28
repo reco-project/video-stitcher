@@ -638,7 +638,7 @@ const UNSPECIFIED_H264_COLOR: &str = "h264_metadata=video_format=0:colour_primar
 
 #[test]
 fn concat_rejects_incompatible_segment_color_before_decoding() {
-    use reco_io::{InputPath, SmartFileSource};
+    use reco_io::{FileSource, InputPath};
 
     let dir = tempfile::tempdir().unwrap();
     let hdr = dir.path().join("hdr.mp4");
@@ -672,7 +672,7 @@ fn concat_rejects_incompatible_segment_color_before_decoding() {
         );
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &gpu {
-            let source_error = SmartFileSource::open(std::slice::from_ref(&input), gpu, 0)
+            let source_error = FileSource::open(std::slice::from_ref(&input), gpu, 0)
                 .err()
                 .expect("smart source open");
             assert!(
@@ -680,7 +680,7 @@ fn concat_rejects_incompatible_segment_color_before_decoding() {
                 "{source_error}"
             );
         }
-        let source_error = SmartFileSource::open_cpu_only(&[input], 0, true)
+        let source_error = FileSource::open_host(&[input], 0, true)
             .err()
             .expect("source open");
         assert!(

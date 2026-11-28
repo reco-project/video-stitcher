@@ -4,8 +4,8 @@
 
 use ffmpeg_next as ffmpeg;
 use reco_core::source::{FrameSet, FrameSource};
+use reco_io::FileSource;
 use reco_io::InputPath;
-use reco_io::adapters::FfmpegFileSource;
 use reco_io::ffmpeg::decoder::{DecodeBackend, DecodeError, VideoDecoder};
 
 const FRAMES: usize = 48;
@@ -178,7 +178,7 @@ fn independent_input_dimensions_survive_decode_and_cpu_render() {
     for order in [[0, 1], [1, 0], [0, 2], [2, 0]] {
         let inputs = order.map(|i| InputPath::Single(paths[i].clone()));
         let expected = order.map(|i| sizes[i]);
-        let mut source = FfmpegFileSource::open_inputs(&inputs, 0, true).unwrap();
+        let mut source = FileSource::open_host(&inputs, 0, true).unwrap();
         assert_eq!(source.info().camera_sizes, expected);
         let cal = Calibration::new(
             vec![Lens::flat(128, 96); 2],
@@ -308,9 +308,9 @@ fn mixed_native_inputs_preserve_pixels_detection_order_and_lookahead() {
         let source_sizes: Vec<_> = order.iter().map(|&i| sizes[i]).collect();
         let run = |native: bool, depth: usize| {
             let mut source = if native {
-                reco_io::SmartFileSource::open(&inputs, &gpu, 0).unwrap()
+                reco_io::FileSource::open(&inputs, &gpu, 0).unwrap()
             } else {
-                reco_io::SmartFileSource::open_cpu_only(&inputs, 0, true).unwrap()
+                reco_io::FileSource::open_host(&inputs, 0, true).unwrap()
             };
             assert_eq!(source.is_gpu_resident(), native);
             assert_eq!(source.info().camera_sizes, source_sizes);
@@ -410,8 +410,7 @@ fn cuda_decode_uses_host_transfer_for_an_incompatible_renderer() {
     assert!(!gpu.supports_zero_copy());
     let input = InputPath::Single(path);
     for count in [1, 2] {
-        let mut source =
-            reco_io::SmartFileSource::open(&vec![input.clone(); count], &gpu, 0).unwrap();
+        let mut source = reco_io::FileSource::open(&vec![input.clone(); count], &gpu, 0).unwrap();
         assert!(!source.is_gpu_resident());
         for index in 0..FRAMES {
             let FrameSet::Yuv420p(cameras) = source.next_frame().unwrap().unwrap().images else {
@@ -463,10 +462,9 @@ fn cuda_mono_session_preserves_pixels_order_and_buffered_tail() {
         let input = InputPath::Single(path);
         let run = |native: bool, depth: usize, limit: u64, budget: usize| {
             let mut source = if native {
-                reco_io::SmartFileSource::open(std::slice::from_ref(&input), &gpu, 0).unwrap()
+                reco_io::FileSource::open(std::slice::from_ref(&input), &gpu, 0).unwrap()
             } else {
-                reco_io::SmartFileSource::open_cpu_only(std::slice::from_ref(&input), 0, true)
-                    .unwrap()
+                reco_io::FileSource::open_host(std::slice::from_ref(&input), 0, true).unwrap()
             };
             assert_eq!(
                 source.is_gpu_resident(),
@@ -646,9 +644,9 @@ fn assert_source_rates(native: bool) {
     let open = |inputs: &[InputPath]| {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &gpu {
-            return reco_io::SmartFileSource::open(inputs, gpu, 0);
+            return reco_io::FileSource::open(inputs, gpu, 0);
         }
-        reco_io::SmartFileSource::open_cpu_only(inputs, 0, true)
+        reco_io::FileSource::open_host(inputs, 0, true)
     };
     for paths in [
         vec![path.clone()],
@@ -660,13 +658,7 @@ fn assert_source_rates(native: bool) {
         assert_eq!(source.is_gpu_resident(), native);
         assert_eq!(source.info().fps_rational, None);
         assert_eq!(source.info().fps, 0.0);
-        if !native {
-            let error = source.skip_frames(1).unwrap_err();
-            assert!(
-                error.to_string().contains("frame rate is unknown"),
-                "{error}"
-            );
-        }
+        source.seek(1).unwrap();
         source.start_decoding();
         assert!(
             source.next_frame().unwrap().is_some(),
@@ -773,9 +765,9 @@ fn assert_file_counts(native: bool) {
     let open = |inputs: &[InputPath], offset| {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &gpu {
-            return reco_io::SmartFileSource::open(inputs, gpu, offset);
+            return reco_io::FileSource::open(inputs, gpu, offset);
         }
-        reco_io::SmartFileSource::open_cpu_only(inputs, offset, true)
+        reco_io::FileSource::open_host(inputs, offset, true)
     };
     for (inputs, offset, expected) in [
         (vec![single.clone()], 7, FRAMES),
@@ -798,7 +790,7 @@ fn assert_file_counts(native: bool) {
         assert_eq!(decoded, expected);
     }
 
-    let source = reco_io::SmartFileSource::open_cpu_only(&vec![single; 3], 7, true).unwrap();
+    let source = reco_io::FileSource::open_host(&vec![single; 3], 7, true).unwrap();
     assert_eq!(source.total_frames(), Some(FRAMES as u64));
 }
 
@@ -1373,6 +1365,18 @@ fn fixture_color(
     rate: (i32, i32),
     range: ffmpeg::color::Range,
 ) {
+    fixture_with_timestamps(path, codec_name, (width, height), rate, range, 48, |i| i);
+}
+
+fn fixture_with_timestamps(
+    path: &std::path::Path,
+    codec_name: &str,
+    (width, height): (u32, u32),
+    rate: (i32, i32),
+    range: ffmpeg::color::Range,
+    gop: u32,
+    timestamp: impl Fn(i64) -> i64,
+) {
     ffmpeg::init().unwrap();
     let codec = ffmpeg::encoder::find_by_name(codec_name).expect("test encoder");
     let mut output = ffmpeg::format::output(path).unwrap();
@@ -1391,7 +1395,7 @@ fn fixture_color(
     }
     encoder.set_time_base((rate.1, rate.0));
     encoder.set_frame_rate(Some(rate));
-    encoder.set_gop(48);
+    encoder.set_gop(gop);
     encoder.set_max_b_frames(if codec_name == "libx264" { 3 } else { 0 });
     encoder.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
     stream.set_parameters(&encoder);
@@ -1427,7 +1431,7 @@ fn fixture_color(
         frame.data_mut(0).fill(32 + i as u8 * 4);
         frame.data_mut(1).fill(96);
         frame.data_mut(2).fill(160);
-        frame.set_pts(Some(i as i64));
+        frame.set_pts(Some(timestamp(i as i64)));
         encoder.send_frame(&frame).unwrap();
         drain(&mut encoder, &mut output);
     }
@@ -1503,7 +1507,7 @@ fn missing_segment_fails_color_preflight() {
         .expect("missing segment must fail preflight");
     assert!(matches!(error, DecodeError::Ffmpeg(_)));
     assert!(error.to_string().contains("missing.mp4"), "{error}");
-    let error = FfmpegFileSource::open_inputs(std::slice::from_ref(&input), 0, true)
+    let error = FileSource::open_host(std::slice::from_ref(&input), 0, true)
         .err()
         .expect("missing segment must fail source initialization");
     assert!(error.to_string().contains("missing.mp4"), "{error}");
@@ -1572,7 +1576,7 @@ fn file_source_delivers_every_frame_and_persists_eof() {
     fixture(&path);
     let input = InputPath::Single(path);
     for inputs in [vec![input.clone()], vec![input.clone(); 2], vec![input; 3]] {
-        let mut source = FfmpegFileSource::open_inputs(&inputs, 0, true).unwrap();
+        let mut source = FileSource::open_host(&inputs, 0, true).unwrap();
         assert_eq!(source.decode_backend(), DecodeBackend::Software);
         for index in 0..FRAMES {
             let FrameSet::Yuv420p(cameras) = source.next_frame().unwrap().unwrap().images else {
@@ -1610,8 +1614,7 @@ fn seek_frame_respects_container_timestamp_precision() {
             let input = InputPath::Single(path);
             for offset in [-3_i64, 0, 3] {
                 let mut source =
-                    FfmpegFileSource::open_inputs(&[input.clone(), input.clone()], offset, true)
-                        .unwrap();
+                    FileSource::open_host(&[input.clone(), input.clone()], offset, true).unwrap();
                 // Cross the backward-seek worker replacement and forward-discard paths.
                 for target in [24, 1, 2, 4, 31, 7, 0, 13, 11] {
                     source.seek(target).unwrap();
@@ -1647,8 +1650,7 @@ fn assert_seek_replacements(software_decode: bool) {
     let input = InputPath::Single(path);
     for (count, offset) in [(1, 0_i64), (2, 0), (2, -3), (2, 3), (3, 0)] {
         let mut source =
-            FfmpegFileSource::open_inputs(&vec![input.clone(); count], offset, software_decode)
-                .unwrap();
+            FileSource::open_host(&vec![input.clone(); count], offset, software_decode).unwrap();
         assert_eq!(
             source.decode_backend(),
             if software_decode {
@@ -1766,7 +1768,7 @@ fn incompatible_detector_releases_native_decode_workers() {
     for depth in [0, 3] {
         for cuda in [false, true] {
             let mut source =
-                reco_io::SmartFileSource::open(std::slice::from_ref(&input), &gpu, 0).unwrap();
+                reco_io::FileSource::open(std::slice::from_ref(&input), &gpu, 0).unwrap();
             assert!(source.is_gpu_resident());
             let calibration = Calibration::new(
                 vec![Lens::flat(WIDTH, HEIGHT)],
@@ -1813,7 +1815,101 @@ fn incompatible_detector_releases_native_decode_workers() {
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 #[test]
 #[ignore = "requires NVIDIA CUDA/NVDEC and Vulkan external-memory interop"]
-fn cuda_workers_preserve_completion_failure_and_cancellation() {
+fn cuda_file_source_seeks_like_host_decode_and_reuses_leases() {
+    use reco_core::interop::cuda::{cuda_ensure_context, cuda_memcpy_dtoh};
+    use reco_core::source::SourceFrame;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fractional.mp4");
+    fixture_rate(&path, "libx264", WIDTH, HEIGHT, (30000, 1001));
+    let input = InputPath::Single(path.clone());
+    let chain = InputPath::Chained(vec![path.clone(), path]);
+    let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
+    let native_samples = |frame: &SourceFrame| {
+        let FrameSet::GpuResident(cameras) = &frame.images else {
+            panic!("expected CUDA leases");
+        };
+        cuda_ensure_context().unwrap();
+        cameras
+            .iter()
+            .map(|lease| {
+                let address = lease.cuda_frame().y_ptr;
+                let mut sample = 0u8;
+                // SAFETY: The live lease owns the completed CUDA staging write.
+                unsafe { cuda_memcpy_dtoh((&mut sample as *mut u8).cast(), address, 1) }.unwrap();
+                (address, sample)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for inputs in [
+        vec![input.clone()],
+        vec![chain.clone(), input.clone()],
+        vec![input.clone(), chain.clone()],
+        vec![chain.clone(), chain.clone()],
+    ] {
+        for offset in [-3, 3] {
+            let mut host = FileSource::open_host(&inputs, offset, true).unwrap();
+            let expected: Vec<Vec<u8>> = std::iter::from_fn(|| host.next_frame().unwrap())
+                .map(|frame| {
+                    let FrameSet::Yuv420p(cameras) = frame.images else {
+                        panic!("expected host frames");
+                    };
+                    cameras.iter().map(|frame| frame.y[0]).collect()
+                })
+                .collect();
+            let mut source = FileSource::open(&inputs, &gpu, offset).unwrap();
+            assert!(source.is_gpu_resident(), "{}", source.decode_mode());
+            for target in [22, 3, 18, 46, 49, 1, expected.len(), 6] {
+                source.seek(target as u64).unwrap();
+                match (source.next_frame().unwrap(), expected.get(target)) {
+                    (Some(frame), Some(host)) => {
+                        for ((_, native), &host) in native_samples(&frame).iter().zip(host) {
+                            assert!(
+                                native.abs_diff(host) <= 2,
+                                "frame {target}: {native} vs {host}"
+                            );
+                        }
+                    }
+                    (None, None) => assert!(source.is_exhausted()),
+                    _ => panic!("host and CUDA EOF disagree at {target}"),
+                }
+            }
+        }
+    }
+
+    // Exhaust both slots, then seek with one still held by the simulated GPU read.
+    let mut source = FileSource::open(&[input.clone(), input], &gpu, 0).unwrap();
+    assert!(source.is_gpu_resident());
+    let held = source.next_frame().unwrap().unwrap();
+    let released = source.next_frame().unwrap().unwrap();
+    let old_slots = native_samples(&held);
+    let released_slots = native_samples(&released);
+    source.seek(14).unwrap();
+    drop(released);
+    let (done, complete) = channel();
+    let join = std::thread::spawn(move || {
+        let new = source.next_frame().unwrap().unwrap();
+        drop(source); // Both generations still own leases.
+        done.send(new).unwrap();
+    });
+    let new = complete.recv_timeout(Duration::from_secs(10)).unwrap();
+    join.join().unwrap();
+    for ((address, sample), (released_address, _)) in
+        native_samples(&new).iter().zip(released_slots)
+    {
+        assert_eq!(*address, released_address);
+        assert!(sample.abs_diff(32 + 14 * 4) <= 2);
+    }
+    assert_eq!(native_samples(&held), old_slots);
+}
+
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+#[test]
+#[ignore = "requires NVIDIA CUDA/NVDEC and Vulkan external-memory interop"]
+fn cuda_file_source_falls_back_at_open_and_preserves_decode_errors() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reordered.mp4");
     fixture(&path);
@@ -1821,110 +1917,36 @@ fn cuda_workers_preserve_completion_failure_and_cancellation() {
     fixture_encoding(&software_path, "ffv1");
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
     let input = InputPath::Single(path.clone());
-
-    for offset in [-3_i64, 0, 3] {
-        let mut source =
-            reco_io::SmartFileSource::open(&[input.clone(), input.clone()], &gpu, offset).unwrap();
-        assert!(source.is_gpu_resident(), "requires the CUDA zero-copy path");
-        assert_eq!(
-            source.skip_frames((FRAMES + 1) as u64).unwrap(),
-            FRAMES as u64 - offset.unsigned_abs()
-        );
-        assert!(source.is_exhausted());
-        assert!(source.next_frame().unwrap().is_none());
-        assert_eq!(source.skip_frames(1).unwrap(), 0);
-    }
-
-    // A shorter input terminates the pair, and dropping the source releases
-    // the longer producer even when it is waiting for a reusable slot.
-    let chain = InputPath::Chained(vec![path.clone(), path]);
-    for (left, right) in [(&chain, &input), (&input, &chain)] {
-        let mut source =
-            reco_io::SmartFileSource::open(&[left.clone(), right.clone()], &gpu, 0).unwrap();
-        assert!(source.is_gpu_resident());
-        assert_eq!(
-            source.skip_frames((FRAMES * 2) as u64).unwrap(),
-            FRAMES as u64
-        );
-    }
-
     let software_input = InputPath::Single(software_path);
-    for (left, right) in [(&input, &software_input), (&software_input, &input)] {
-        let mut source =
-            reco_io::SmartFileSource::open(&[left.clone(), right.clone()], &gpu, 0).unwrap();
-        assert!(source.is_gpu_resident());
-        let error = source
-            .next_frame()
-            .err()
-            .expect("software frame must not become EOF");
-        assert!(
-            error
-                .to_string()
-                .contains("unexpected decoded frame format"),
-            "{error}"
-        );
-        assert!(!source.is_exhausted());
-        assert_eq!(
-            source.next_frame().err().unwrap().to_string(),
-            error.to_string()
-        );
-        assert_eq!(
-            source.skip_frames(1).unwrap_err().to_string(),
-            error.to_string()
-        );
-    }
-
-    for offset in [0, 3] {
-        let mut source =
-            reco_io::SmartFileSource::open(std::slice::from_ref(&input), &gpu, offset).unwrap();
-        assert!(source.is_gpu_resident());
-        assert_eq!(
-            source.skip_frames((FRAMES + 1) as u64).unwrap(),
-            FRAMES as u64
-        );
-        assert!(source.is_exhausted());
+    for inputs in [
+        [input.clone(), software_input.clone()],
+        [software_input, input],
+    ] {
+        let mut source = FileSource::open(&inputs, &gpu, 0).unwrap();
+        assert!(!source.is_gpu_resident());
+        assert!(matches!(
+            source.next_frame().unwrap().unwrap().images,
+            FrameSet::Yuv420p(_)
+        ));
     }
 
     let smaller = dir.path().join("smaller.mp4");
     fixture_size(&smaller, "libx264", 64, 64);
-    let resized = InputPath::Chained(vec![input.first_path().to_path_buf(), smaller]);
-    let mut source =
-        reco_io::SmartFileSource::open(&[resized.clone(), resized.clone()], &gpu, 0).unwrap();
+    let resized = InputPath::Chained(vec![path, smaller]);
+    let mut source = FileSource::open(&[resized.clone(), resized], &gpu, 0).unwrap();
     assert!(source.is_gpu_resident());
-    assert!(source.skip_frames((FRAMES * 2) as u64).is_err());
+    source.seek((FRAMES * 2) as u64).unwrap();
+    let error = source
+        .next_frame()
+        .err()
+        .expect("dimension change must fail");
     assert!(!source.is_exhausted());
-    drop(source);
-
-    let mut source =
-        reco_io::SmartFileSource::open(&[input.clone(), input.clone()], &gpu, 0).unwrap();
-    assert!(source.is_gpu_resident());
-    assert_eq!(source.skip_frames(1).unwrap(), 1);
-    // Hold both slots while joining the decode workers. The frames must stay
-    // readable after their source is gone.
-    let held: Vec<_> = (0..2)
-        .map(|_| source.next_frame().unwrap().unwrap())
-        .collect();
-    drop(source);
-    for (index, frame) in held.iter().enumerate() {
-        let FrameSet::GpuResident(cameras) = &frame.images else {
-            panic!("CUDA leases required");
-        };
-        for lease in cameras {
-            let frame = lease.cuda_frame();
-            let mut sample = [0u8; 1];
-            reco_core::interop::cuda::cuda_ensure_context().unwrap();
-            // SAFETY: the lease still owns this Y allocation after source teardown.
-            unsafe {
-                reco_core::interop::cuda::cuda_memcpy_dtoh(
-                    sample.as_mut_ptr().cast(),
-                    frame.y_ptr,
-                    1,
-                )
-            }
-            .unwrap();
-            assert!(sample[0].abs_diff(32 + (index as u8 + 1) * 4) <= 2);
-        }
-    }
+    assert_eq!(
+        source.try_next_frame().err().unwrap().to_string(),
+        error.to_string()
+    );
+    source.seek(0).unwrap();
+    assert!(source.next_frame().unwrap().is_some());
 }
 
 #[test]
@@ -2012,5 +2034,80 @@ fn check_segment_color_ranges(hardware: bool) {
             count += 1;
         }
         assert_eq!(count, FRAMES * 2);
+    }
+}
+
+#[test]
+fn aligned_seek_crosses_concat_boundaries_and_recovers_from_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fractional.mp4");
+    fixture_rate(&path, "libx264", WIDTH, HEIGHT, (30000, 1001));
+    let inputs = [
+        InputPath::Chained(vec![path.clone(); 9]),
+        InputPath::Chained(vec![path; 8]),
+    ];
+    let read = |source: &mut reco_io::FileSource| {
+        source.next_frame().unwrap().map(|frame| {
+            let FrameSet::Yuv420p(cameras) = frame.images else {
+                panic!("expected host frames");
+            };
+            cameras.iter().map(|f| f.y[0]).collect::<Vec<_>>()
+        })
+    };
+    for offset in [-5, 5] {
+        let mut sequential = reco_io::FileSource::open_host(&inputs, offset, true).unwrap();
+        let expected: Vec<_> = std::iter::from_fn(|| read(&mut sequential)).collect();
+        let mut seekable = reco_io::FileSource::open_host(&inputs, offset, true).unwrap();
+        for target in [0, 46, 49, 3, 359, 48, expected.len(), 47, 61] {
+            seekable.seek(target as u64).unwrap();
+            assert_eq!(read(&mut seekable), expected.get(target).cloned());
+            assert_eq!(seekable.is_exhausted(), target >= expected.len());
+        }
+    }
+}
+
+#[test]
+fn file_source_seek_clears_a_sticky_decoder_open_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.mp4");
+    let saved = dir.path().join("saved.mp4");
+    fixture(&path);
+    let mut source =
+        reco_io::FileSource::open_host(&[InputPath::Single(path.clone())], 0, true).unwrap();
+    std::fs::rename(&path, &saved).unwrap();
+    let error = source.next_frame().err().unwrap().to_string();
+    assert!(!source.is_exhausted());
+    assert_eq!(source.try_next_frame().err().unwrap().to_string(), error);
+    std::fs::rename(saved, path).unwrap();
+    source.seek(1).unwrap();
+    let FrameSet::Yuv420p(cameras) = source.next_frame().unwrap().unwrap().images else {
+        panic!("expected host frames");
+    };
+    assert_pixels(&cameras[0].y, &cameras[0].u, &cameras[0].v, 1);
+}
+
+#[test]
+fn seeking_matches_ordinals_across_keyframes_and_timestamp_discontinuities() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, origin, gap) in [("cfr", 0, 0), ("vfr", 0, 19), ("nonzero-origin", 12, 0)] {
+        let path = dir.path().join(format!("{name}.mp4"));
+        fixture_with_timestamps(
+            &path,
+            "libx264",
+            (WIDTH, HEIGHT),
+            (30000, 1001),
+            ffmpeg::color::Range::Unspecified,
+            12,
+            |i| origin + i + if i >= 10 { gap } else { 0 },
+        );
+        let input = InputPath::Single(path);
+        let mut source = FileSource::open_host(&[input], 0, true).unwrap();
+        for target in [34, 11, 2, 20, 10, 31, 0] {
+            source.seek(target).unwrap();
+            let FrameSet::Yuv420p(cameras) = source.next_frame().unwrap().unwrap().images else {
+                panic!("expected host frames");
+            };
+            assert_pixels(&cameras[0].y, &cameras[0].u, &cameras[0].v, target as usize);
+        }
     }
 }

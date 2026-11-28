@@ -5490,6 +5490,7 @@ dependencies = [
  "ash",
  "block2 0.6.2",
  "bytemuck",
+ "crossbeam-channel",
  "env_logger",
  "foreign-types 0.5.0",
  "libc",
@@ -5568,6 +5569,7 @@ dependencies = [
 name = "reco-io"
 version = "0.5.4"
 dependencies = [
+ "crossbeam-channel",
  "directories",
  "ffmpeg-next",
  "gstreamer",

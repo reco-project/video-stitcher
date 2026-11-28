@@ -2,7 +2,7 @@
 
 ## Native mono and per-camera dimensions
 
-`SmartFileSource` retains host-backed delivery for mono or unequal-size inputs on Windows and Metal. Core's imported-plane rendering, native frame delivery, D3D11 staging and wgpu/Metal preprocessing accept per-camera dimensions; automatic selection remains restricted pending native acceptance. The ignored `smart_source::native_tests::native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead` test exercises native mono and both mixed-size camera orders without bypassing guards in production. The shared boundaries are exercised by core's `imported_planes` integration tests and the `wgpu_preprocess`/`wgpu_detector` tests. Metal's ignored `native_preprocessing_reuses_tensor_and_matches_integer_padding_for_each_camera` test checks native NV12/P010 tensor contents, padding and buffer reuse. These tests require native execution before lifting the source and detector setup guards; compilation alone is not platform acceptance.
+`FileSource` uses host delivery for mono on Windows and Metal, and for unequal camera sizes on Metal. Windows D3D11VA supports mixed-size stereo. The ignored `file_source::native_tests::native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead` test exercises native stereo and both mixed-size camera orders on Windows. The shared boundaries are exercised by core's `imported_planes` integration tests and the `wgpu_preprocess` and `wgpu_detector` tests. Metal's ignored `native_preprocessing_reuses_tensor_and_matches_integer_padding_for_each_camera` test checks native NV12/P010 tensor contents, padding and buffer reuse.
 
 ## Mixed source colour ranges
 
