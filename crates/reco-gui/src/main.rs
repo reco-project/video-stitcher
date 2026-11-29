@@ -3300,6 +3300,31 @@ fn main() -> anyhow::Result<()> {
             if app.get_export_end_secs() == 0.0 {
                 app.set_export_end_secs(clip_secs);
             }
+            match s.calibration.as_ref().map(|cal| cal.native_panorama(None)) {
+                Some(Ok(native)) => {
+                    app.set_export_native_available(true);
+                    app.set_export_native_width(native.width as i32);
+                    app.set_export_native_height(native.height as i32);
+                    app.set_export_native_error("".into());
+                    if app.get_export_native_panorama() {
+                        app.set_export_width(native.width as i32);
+                        app.set_export_height(native.height as i32);
+                        app.set_export_autocam_enabled(false);
+                    }
+                }
+                Some(Err(err)) => {
+                    app.set_export_native_available(false);
+                    app.set_export_native_width(0);
+                    app.set_export_native_height(0);
+                    app.set_export_native_error(err.to_string().into());
+                }
+                None => {
+                    app.set_export_native_available(false);
+                    app.set_export_native_width(0);
+                    app.set_export_native_height(0);
+                    app.set_export_native_error("Load a calibration first.".into());
+                }
+            }
             app.set_export_dialog_open(true);
         }
     });
@@ -3452,8 +3477,30 @@ fn main() -> anyhow::Result<()> {
         // Snapshot all export settings. Slint properties must not be
         // read from the worker thread — only the UI thread owns them.
         let output = PathBuf::from(output_str);
-        let width = app.get_export_width() as u32;
-        let height = app.get_export_height() as u32;
+        let native_panorama = app.get_export_native_panorama();
+        let (width, height, fixed_pose) = if native_panorama {
+            match cal.native_panorama(None) {
+                Ok(native) => {
+                    app.set_export_width(native.width as i32);
+                    app.set_export_height(native.height as i32);
+                    log::info!(
+                        "GUI native panorama export: {}x{} (yaw={:.2} deg, pitch={:.2} deg, vfov={:.2} deg)",
+                        native.width,
+                        native.height,
+                        native.pose.yaw.to_degrees(),
+                        native.pose.pitch.to_degrees(),
+                        native.pose.fov_degrees,
+                    );
+                    (native.width, native.height, Some(native.pose))
+                }
+                Err(error) => {
+                    app.set_export_error_text(error.to_string().into());
+                    return;
+                }
+            }
+        } else {
+            (app.get_export_width() as u32, app.get_export_height() as u32, None)
+        };
         let codec_str = app.get_export_codec().to_string();
         let quality_str = app.get_export_quality().to_string();
         let stream_url = app.get_export_stream_enabled().then(|| app.get_export_stream_url().trim().to_string());
@@ -3481,7 +3528,7 @@ fn main() -> anyhow::Result<()> {
         };
         log::info!("Export window: {window}");
         let autocam = crate::export::AutocamUiConfig {
-            enabled: app.get_export_autocam_enabled(),
+            enabled: !native_panorama && app.get_export_autocam_enabled(),
             model_path: app.get_export_model_path().to_string(),
             tracking_mode: app.get_export_tracking_mode().to_string(),
             detection_interval: app.get_export_detection_interval() as u32,
@@ -3558,7 +3605,7 @@ fn main() -> anyhow::Result<()> {
             let outcome = crate::export::run_export(
                 crate::export::ExportRequest {
                     inputs, calibration: cal, calibration_path, output: output_for_thread, stream_url, audio,
-                    replay_enabled, events_path, width, height, codec: codec_str, quality: quality_str,
+                    replay_enabled, events_path, width, height, fixed_pose, codec: codec_str, quality: quality_str,
                     window, autocam,
                 },
                 stream_monitor,

@@ -16,6 +16,7 @@ pub fn parse_audio_source(value: &str) -> Result<reco_io::output::AudioMode, Str
 
 /// RTSP controls for the existing stitch command.
 #[derive(clap::Args)]
+#[cfg_attr(test, derive(Default))]
 #[group(skip)]
 pub struct LiveInputArgs {
     /// RTSP output cadence, e.g. 30 or 30000/1001. Required for RTSP input.

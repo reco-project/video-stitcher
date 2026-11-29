@@ -64,6 +64,8 @@ pub struct StitchJob {
     container: Option<Container>,
     audio: AudioMode,
     resolution: Option<(u32, u32)>,
+    native_panorama: Option<Option<u32>>,
+    fixed_pose: Option<reco_core::geometry::RenderPose>,
     encoder_name: Option<String>,
     encoder_device: Option<String>,
     preset: Option<String>,
@@ -314,6 +316,8 @@ impl StitchJob {
             container: None,
             audio: AudioMode::default(),
             resolution: None,
+            native_panorama: None,
+            fixed_pose: None,
             encoder_name: None,
             encoder_device: None,
             preset: None,
@@ -403,6 +407,24 @@ impl StitchJob {
     /// Set the output resolution. Default: 1920x1080.
     pub fn resolution(mut self, width: u32, height: u32) -> Self {
         self.resolution = Some((width, height));
+        self.native_panorama = None;
+        self
+    }
+
+    /// Derive the output dimensions and fixed pose from the calibration's
+    /// native panorama geometry. Optional `max_width` scales the output down
+    /// proportionally while preserving the native aspect ratio.
+    pub fn native_panorama(mut self, max_width: Option<u32>) -> Self {
+        self.native_panorama = Some(max_width);
+        self.resolution = None;
+        self.fixed_pose = None;
+        self
+    }
+
+    /// Lock rendering to a fixed virtual-camera pose (for example, a precomputed
+    /// [`reco_core::projection::NativePanorama::pose`]).
+    pub fn fixed_pose(mut self, pose: reco_core::geometry::RenderPose) -> Self {
+        self.fixed_pose = Some(pose);
         self
     }
 
@@ -759,12 +781,69 @@ impl StitchJob {
                 self.inputs.len()
             )));
         }
+        let (out_w, out_h, resolved_fixed_pose) = if let Some(max_width) = self.native_panorama {
+            let native = cal
+                .native_panorama(max_width)
+                .map_err(|e| StitchError::Calibration(e.to_string()))?;
+            log::info!(
+                "Native panorama: {}x{} (yaw={:.2} deg, pitch={:.2} deg, vfov={:.2} deg)",
+                native.width,
+                native.height,
+                native.pose.yaw.to_degrees(),
+                native.pose.pitch.to_degrees(),
+                native.pose.fov_degrees,
+            );
+            (native.width, native.height, Some(native.pose))
+        } else {
+            let (w, h) = self.resolution.unwrap_or((1920, 1080));
+            if self.resolution.is_none() {
+                log::info!("Output resolution not specified, defaulting to {w}x{h}");
+            }
+            (w, h, self.fixed_pose)
+        };
+        let preflight_encoder = |bit_depth: BitDepth| -> Result<(), StitchError> {
+            let preflight_config = crate::ffmpeg::encoder::EncoderConfig {
+                encoder_name: self.encoder_name.clone(),
+                device: self.encoder_device.clone(),
+                software_only: self.cpu_stitch,
+                codec: self.codec,
+                bit_depth,
+                quality: self.quality,
+                preset: self.preset.clone(),
+                container,
+                stream_url: self.stream_url.clone(),
+                ..Default::default()
+            };
+            crate::ffmpeg::encoder::VideoEncoder::preflight_dimensions(
+                out_w,
+                out_h,
+                &preflight_config,
+            )
+            .map_err(|e| {
+                StitchError::Encoder(reco_core::sink::SinkError::Init {
+                    reason: e.to_string(),
+                })
+            })
+        };
+        // When the codec or encoder is already fixed (or CPU stitching rules out
+        // 10-bit HDR auto-HEVC), fail on unsupported output dimensions before
+        // initializing the GPU or opening input videos.
+        if self.codec.is_some() || self.encoder_name.is_some() || self.cpu_stitch {
+            preflight_encoder(BitDepth::Eight)?;
+        }
         #[cfg(feature = "gpu")]
         let gpu = if self.cpu_stitch {
             log::info!("CPU stitch: software render + software decode");
             None
         } else {
-            Some(reco_core::gpu::GpuContext::new_blocking()?)
+            let gpu = reco_core::gpu::GpuContext::new_blocking()?;
+            let max_dim = gpu.max_texture_dimension_2d();
+            if out_w > max_dim || out_h > max_dim {
+                return Err(StitchError::Other(format!(
+                    "output dimensions {out_w}x{out_h} exceed GPU max_texture_dimension_2d ({max_dim}); use --max-width {max_dim} or render with --cpu"
+                )));
+            }
+            Some(gpu)
         };
         let audio_source = self.inputs.audio_paths(&self.audio);
         let opened = self.inputs.open(
@@ -802,6 +881,10 @@ impl StitchJob {
             }
             log::info!("Selected 10-bit HDR delivery (P010LE, HEVC Main 10)");
         }
+        // Re-check encoder dimension limits with the resolved bit depth before
+        // creating any session or output files (auto-codec picks H.264 for SDR
+        // and HEVC Main 10 for HDR).
+        preflight_encoder(bit_depth)?;
         let frames = opened.frames();
         let info = frames.info();
         let fps_rational = info.fps_rational.ok_or_else(|| StitchError::Other(
@@ -816,10 +899,6 @@ impl StitchJob {
             return Err(StitchError::Other(
                 "stacked replay requires equal camera dimensions".into(),
             ));
-        }
-        let (out_w, out_h) = self.resolution.unwrap_or((1920, 1080));
-        if self.resolution.is_none() {
-            log::info!("Output resolution not specified, defaulting to {out_w}x{out_h}");
         }
         let decode_mode = opened.decode_mode().to_string();
 
@@ -927,6 +1006,9 @@ impl StitchJob {
         };
 
         session.set_show_seam_line(self.show_seam_line);
+        if let Some(pose) = resolved_fixed_pose {
+            session.set_fixed_pose(Some(pose));
+        }
 
         session.telemetry_mut().set_gpu_name(gpu_name.clone());
         session.telemetry_mut().set_decode_mode(decode_mode.clone());
@@ -1546,5 +1628,271 @@ mod tests {
         );
         // first_path stays the first segment; all_paths must not drop the rest.
         assert_eq!(chained.first_path(), std::path::Path::new("a.mp4"));
+    }
+
+    fn stereo_4k_calibration() -> reco_core::calibration::Calibration {
+        let lens = reco_core::calibration::Lens::fisheye(
+            3840,
+            2160,
+            1950.0,
+            1950.0,
+            1920.0,
+            1080.0,
+            [-0.02, 0.004, 0.0, 0.0],
+        );
+        reco_core::calibration::Calibration::new(
+            vec![lens.clone(), lens],
+            reco_core::projection::LShape {
+                intersect: 0.5,
+                x_ty: 0.0,
+                x_rz: 0.0,
+                z_rx: 0.0,
+                x_rx: 0.0,
+                z_rz: 0.0,
+                blend_width: 0.05,
+                seam_offset: 0.0,
+            },
+            reco_core::calibration::Framing {
+                axis_offset: 0.25,
+                tilt: 0.0,
+                roll: 0.0,
+            },
+        )
+    }
+
+    #[test]
+    fn encoder_preflight_rejects_oversized_h264_without_creating_output() {
+        use crate::ffmpeg::encoder::{EncodeError, EncoderConfig, VideoEncoder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("too-wide-h264.mp4");
+        let h264_cfg = EncoderConfig {
+            codec: Some(Codec::H264),
+            software_only: true,
+            ..Default::default()
+        };
+        let err = VideoEncoder::preflight_dimensions(5980, 2348, &h264_cfg).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EncodeError::UnsupportedDimensions {
+                    width: 5980,
+                    height: 2348,
+                    max_width: 4096,
+                    ..
+                }
+            ),
+            "expected UnsupportedDimensions, got: {err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("5980x2348"), "{msg}");
+        assert!(msg.contains("4096"), "{msg}");
+        assert!(msg.contains("--codec hevc"), "{msg}");
+        assert!(msg.contains("--max-width 4096"), "{msg}");
+
+        let open_err =
+            VideoEncoder::new(&output, 5980, 2348, ffmpeg_next::Rational(30, 1), &h264_cfg)
+                .err()
+                .expect("oversized H.264 encoder open must fail");
+        assert!(
+            matches!(open_err, EncodeError::UnsupportedDimensions { .. }),
+            "expected UnsupportedDimensions, got: {open_err}"
+        );
+        assert!(
+            !output.exists(),
+            "failed dimension preflight must not create output file"
+        );
+
+        let hevc_cfg = EncoderConfig {
+            codec: Some(Codec::HEVC),
+            software_only: true,
+            ..Default::default()
+        };
+        if ffmpeg_next::encoder::find_by_name("libx265").is_some() {
+            VideoEncoder::preflight_dimensions(5980, 2348, &hevc_cfg)
+                .expect("HEVC preflight must accept 5980x2348");
+        }
+    }
+
+    #[test]
+    fn native_panorama_h264_preflight_fails_before_creating_output() {
+        use reco_core::source::{FrameSet, SourceError, SourceFrame, SourceInfo, Yuv420pData};
+
+        struct BrightSource {
+            size: (u32, u32),
+            frames: usize,
+            emitted: usize,
+        }
+        impl FrameSource for BrightSource {
+            fn info(&self) -> SourceInfo {
+                SourceInfo {
+                    camera_sizes: vec![self.size, self.size],
+                    fps: 30.0,
+                    fps_rational: Some((30, 1)),
+                    total_frames: Some(self.frames as u64),
+                }
+            }
+            fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+                if self.emitted >= self.frames {
+                    return Ok(None);
+                }
+                self.emitted += 1;
+                let (w, h) = self.size;
+                let img = Arc::new(Yuv420pData {
+                    size: (w, h),
+                    y: vec![200; (w * h) as usize],
+                    u: vec![128; (w * h / 4) as usize],
+                    v: vec![128; (w * h / 4) as usize],
+                });
+                Ok(Some(SourceFrame {
+                    images: FrameSet::Yuv420p(vec![img.clone(), img]),
+                    pts_us: Some(self.emitted as i64 * 33_333),
+                    capture: None,
+                }))
+            }
+        }
+
+        let cal = stereo_4k_calibration();
+        let native = cal.native_panorama(None).unwrap();
+        assert!(native.width > 4096, "expected native width > 4096");
+
+        let dir = tempfile::tempdir().unwrap();
+        // Case A: explicit H.264 fails before opening input files or creating output.
+        let out_a = dir.path().join("explicit-h264.mp4");
+        let err_a = StitchJob::with_calibration(
+            ["does-not-exist-left.mp4", "does-not-exist-right.mp4"],
+            cal.clone(),
+            &out_a,
+        )
+        .codec(Codec::H264)
+        .native_panorama(None)
+        .run(&Arc::new(AtomicBool::new(false)))
+        .unwrap_err();
+        let msg_a = err_a.to_string();
+        assert!(msg_a.contains("--codec hevc"), "{msg_a}");
+        assert!(msg_a.contains("4096"), "{msg_a}");
+        assert!(!out_a.exists());
+
+        // Case B: default SDR auto-codec (H.264) fails before creating output.
+        let out_b = dir.path().join("auto-h264.mp4");
+        let err_b = StitchJob::from_source(
+            BrightSource {
+                size: (64, 36),
+                frames: 1,
+                emitted: 0,
+            },
+            cal,
+            &out_b,
+        )
+        .cpu()
+        .native_panorama(None)
+        .run(&Arc::new(AtomicBool::new(false)))
+        .unwrap_err();
+        let msg_b = err_b.to_string();
+        assert!(msg_b.contains("--codec hevc"), "{msg_b}");
+        assert!(!out_b.exists());
+    }
+
+    #[test]
+    fn native_panorama_hevc_encodes_valid_wider_than_4k_mp4_with_hvc1_tag() {
+        use reco_core::source::{FrameSet, SourceError, SourceFrame, SourceInfo, Yuv420pData};
+
+        crate::init();
+        if ffmpeg_next::encoder::find_by_name("libx265").is_none() {
+            return;
+        }
+
+        struct BrightSource {
+            size: (u32, u32),
+            frames: usize,
+            emitted: usize,
+        }
+        impl FrameSource for BrightSource {
+            fn info(&self) -> SourceInfo {
+                SourceInfo {
+                    camera_sizes: vec![self.size, self.size],
+                    fps: 30.0,
+                    fps_rational: Some((30, 1)),
+                    total_frames: Some(self.frames as u64),
+                }
+            }
+            fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+                if self.emitted >= self.frames {
+                    return Ok(None);
+                }
+                self.emitted += 1;
+                let (w, h) = self.size;
+                let img = Arc::new(Yuv420pData {
+                    size: (w, h),
+                    y: vec![200; (w * h) as usize],
+                    u: vec![128; (w * h / 4) as usize],
+                    v: vec![128; (w * h / 4) as usize],
+                });
+                Ok(Some(SourceFrame {
+                    images: FrameSet::Yuv420p(vec![img.clone(), img]),
+                    pts_us: Some((self.emitted as i64 - 1) * 33_333),
+                    capture: None,
+                }))
+            }
+        }
+
+        let cal = stereo_4k_calibration();
+        // Use max_width=4200 (> 4096 H.264 limit) to verify >4K HEVC native
+        // panorama encoding end-to-end quickly on software x265.
+        let expected = cal.native_panorama(Some(4200)).unwrap();
+        assert!(expected.width > 4096);
+        assert_eq!(expected.width % 2, 0);
+        assert_eq!(expected.height % 2, 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("native-hevc.mp4");
+        let result = StitchJob::from_source(
+            BrightSource {
+                size: (128, 72),
+                frames: 3,
+                emitted: 0,
+            },
+            cal,
+            &output,
+        )
+        .cpu()
+        .codec(Codec::HEVC)
+        .preset("ultrafast")
+        .native_panorama(Some(4200))
+        .run(&Arc::new(AtomicBool::new(false)))
+        .expect("HEVC native panorama encode must succeed");
+        assert_eq!(result.frames_processed, 3);
+        assert!(output.exists());
+
+        // Inspect container metadata and verify QuickTime-compatible `hvc1` tag.
+        let ictx = ffmpeg_next::format::input(&output).expect("open encoded MP4");
+        let stream = ictx
+            .streams()
+            .best(ffmpeg_next::media::Type::Video)
+            .expect("video stream present");
+        let params = stream.parameters();
+        assert_eq!(params.id(), ffmpeg_next::codec::Id::HEVC);
+        // SAFETY: `params.as_ptr()` is valid for the lifetime of `params`.
+        let codec_tag = unsafe { (*params.as_ptr()).codec_tag };
+        assert_eq!(
+            codec_tag,
+            u32::from_le_bytes(*b"hvc1"),
+            "HEVC in MP4 must carry QuickTime-compatible hvc1 tag"
+        );
+
+        let mut decoder = crate::ffmpeg::decoder::VideoDecoder::open_software(&output)
+            .expect("decode encoded MP4");
+        assert_eq!(decoder.width(), expected.width);
+        assert_eq!(decoder.height(), expected.height);
+        let frame = decoder
+            .next_frame()
+            .expect("decode first frame")
+            .expect("at least one frame");
+        // Every pixel inside the certified native panorama must be bright (no black borders).
+        let min_y = *frame.y.iter().min().unwrap();
+        assert!(
+            min_y > 100,
+            "native panorama HEVC frame has dark border pixel min_y={min_y}"
+        );
     }
 }

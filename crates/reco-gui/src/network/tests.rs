@@ -215,6 +215,7 @@ fn actual_live_preview_then_recording_stops_and_finalizes_audio() {
             events_path: None,
             width: 64,
             height: 36,
+            fixed_pose: None,
             codec: "h264".into(),
             quality: "fast".into(),
             window: reco_io::ProcessingWindow::full(),

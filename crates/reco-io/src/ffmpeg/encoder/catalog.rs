@@ -294,11 +294,19 @@ pub(super) struct EncoderSpec {
     pub(super) family: EncoderFamily,
     pub(super) staging: StagingMode,
     pub(super) quality_model: QualityModel,
+    /// Maximum supported output width in pixels.
+    pub(super) max_width: u32,
+    /// Maximum supported output height in pixels.
+    pub(super) max_height: u32,
 }
 
 impl EncoderSpec {
     pub(super) const fn is_hardware(&self) -> bool {
         self.family.is_hardware()
+    }
+
+    pub(super) const fn max_dimensions(&self) -> (u32, u32) {
+        (self.max_width, self.max_height)
     }
 
     pub(super) fn auto_candidate_allowed(&self, bit_depth: BitDepth) -> bool {
@@ -361,6 +369,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
             profile: Some("high"),
             adaptive_quantization: true,
         },
+        max_width: 4096,
+        max_height: 4096,
     },
     EncoderSpec {
         name: "h264_qsv",
@@ -370,6 +380,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         quality_model: QualityModel::Qsv {
             profile: Some("high"),
         },
+        max_width: 4096,
+        max_height: 4096,
     },
     EncoderSpec {
         name: "h264_videotoolbox",
@@ -383,6 +395,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
             profile: "high",
             is_hevc: false,
         },
+        max_width: 4096,
+        max_height: 4096,
     },
     EncoderSpec {
         name: "h264_amf",
@@ -390,6 +404,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         family: EncoderFamily::Amf,
         staging: StagingMode::Nv12,
         quality_model: QualityModel::AmfCqp,
+        max_width: 4096,
+        max_height: 4096,
     },
     EncoderSpec {
         name: "h264_vaapi",
@@ -399,6 +415,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         quality_model: QualityModel::VaapiQp {
             profile: Some("high"),
         },
+        max_width: 4096,
+        max_height: 4096,
     },
     EncoderSpec {
         name: "h264_v4l2m2m",
@@ -406,6 +424,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         family: EncoderFamily::V4l2M2m,
         staging: StagingMode::Nv12,
         quality_model: QualityModel::DriverDefault,
+        max_width: 4096,
+        max_height: 2304,
     },
     EncoderSpec {
         name: "h264_mediacodec",
@@ -413,6 +433,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         family: EncoderFamily::MediaCodec,
         staging: StagingMode::Nv12,
         quality_model: QualityModel::DriverDefault,
+        max_width: 4096,
+        max_height: 2304,
     },
     EncoderSpec {
         name: "h264_mf",
@@ -433,6 +455,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
                 bitrate_mbps: 20,
             },
         },
+        max_width: 4096,
+        max_height: 2304,
     },
     EncoderSpec {
         name: "libx264",
@@ -456,6 +480,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
             integer_crf: false,
             tegra_thread_cap: true,
         },
+        max_width: 4096,
+        max_height: 4096,
     },
     // ── HEVC ─────────────────────────────────────────────────────────────
     EncoderSpec {
@@ -485,6 +511,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
             profile: Some("main"),
             adaptive_quantization: true,
         },
+        max_width: 8192,
+        max_height: 8192,
     },
     EncoderSpec {
         name: "hevc_qsv",
@@ -492,6 +520,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         family: EncoderFamily::Qsv,
         staging: StagingMode::Nv12,
         quality_model: QualityModel::Qsv { profile: None },
+        max_width: 8192,
+        max_height: 8192,
     },
     EncoderSpec {
         name: "hevc_videotoolbox",
@@ -505,6 +535,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
             profile: "main",
             is_hevc: true,
         },
+        max_width: 8192,
+        max_height: 4320,
     },
     EncoderSpec {
         name: "hevc_amf",
@@ -512,6 +544,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         family: EncoderFamily::Amf,
         staging: StagingMode::Nv12,
         quality_model: QualityModel::AmfCqp,
+        max_width: 8192,
+        max_height: 4320,
     },
     EncoderSpec {
         name: "hevc_vaapi",
@@ -519,6 +553,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         family: EncoderFamily::Vaapi,
         staging: StagingMode::VaapiSurface(BitDepth::Eight),
         quality_model: QualityModel::VaapiQp { profile: None },
+        max_width: 8192,
+        max_height: 8192,
     },
     EncoderSpec {
         name: "hevc_v4l2m2m",
@@ -526,6 +562,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         family: EncoderFamily::V4l2M2m,
         staging: StagingMode::Nv12,
         quality_model: QualityModel::DriverDefault,
+        max_width: 4096,
+        max_height: 2160,
     },
     EncoderSpec {
         name: "hevc_mediacodec",
@@ -533,6 +571,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         family: EncoderFamily::MediaCodec,
         staging: StagingMode::Nv12,
         quality_model: QualityModel::DriverDefault,
+        max_width: 4096,
+        max_height: 2160,
     },
     EncoderSpec {
         name: "hevc_mf",
@@ -553,6 +593,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
                 bitrate_mbps: 15,
             },
         },
+        max_width: 8192,
+        max_height: 4320,
     },
     EncoderSpec {
         name: "libx265",
@@ -576,6 +618,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
             integer_crf: false,
             tegra_thread_cap: false,
         },
+        max_width: 8192,
+        max_height: 8192,
     },
     // ── AV1 ──────────────────────────────────────────────────────────────
     EncoderSpec {
@@ -605,6 +649,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
             profile: None,
             adaptive_quantization: false,
         },
+        max_width: 8192,
+        max_height: 8192,
     },
     EncoderSpec {
         name: "av1_qsv",
@@ -612,6 +658,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         family: EncoderFamily::Qsv,
         staging: StagingMode::Nv12,
         quality_model: QualityModel::Qsv { profile: None },
+        max_width: 8192,
+        max_height: 8192,
     },
     EncoderSpec {
         name: "av1_amf",
@@ -619,6 +667,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         family: EncoderFamily::Amf,
         staging: StagingMode::Nv12,
         quality_model: QualityModel::AmfCqp,
+        max_width: 8192,
+        max_height: 4320,
     },
     EncoderSpec {
         name: "av1_vaapi",
@@ -626,6 +676,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         family: EncoderFamily::Vaapi,
         staging: StagingMode::VaapiSurface(BitDepth::Eight),
         quality_model: QualityModel::VaapiQp { profile: None },
+        max_width: 8192,
+        max_height: 8192,
     },
     EncoderSpec {
         name: "libsvtav1",
@@ -649,6 +701,8 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
             integer_crf: true,
             tegra_thread_cap: false,
         },
+        max_width: 8192,
+        max_height: 4320,
     },
     EncoderSpec {
         name: "libaom-av1",
@@ -669,12 +723,26 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
                 cpu_used: "4",
             },
         },
+        max_width: 8192,
+        max_height: 8192,
     },
 ];
 
 /// Look up a catalog specification by FFmpeg encoder name.
 pub(super) fn find_encoder_spec(name: &str) -> Option<&'static EncoderSpec> {
     ALL_ENCODERS.iter().find(|spec| spec.name == name)
+}
+
+/// Maximum supported `(width, height)` for an encoder name, falling back to
+/// conservative codec limits for custom user-supplied encoder names.
+pub(super) fn max_dimensions(name: &str, codec: Codec) -> (u32, u32) {
+    if let Some(spec) = find_encoder_spec(name) {
+        return spec.max_dimensions();
+    }
+    match codec {
+        Codec::H264 => (4096, 4096),
+        Codec::HEVC | Codec::AV1 => (8192, 8192),
+    }
 }
 
 /// Iterate over known encoder specs for `codec` in preference order.

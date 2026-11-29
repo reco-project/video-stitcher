@@ -52,9 +52,7 @@ use crate::detect::detector::Detector;
 use crate::detect::mapped_detection::MappedDetection;
 use crate::detect::panner::Panner;
 use crate::detect::tracker::Tracker;
-#[cfg(test)]
-use crate::geometry::RenderPose;
-use crate::geometry::WorldPose;
+use crate::geometry::{RenderPose, WorldPose};
 #[cfg(feature = "gpu")]
 use crate::gpu::rgba_readback::RgbaReadback;
 #[cfg(feature = "gpu")]
@@ -155,6 +153,10 @@ pub struct StitchCore {
     /// Apply coverage constraints to automatic presentation and direct interaction. Explicit render-at-pose methods bypass this policy.
     pub(crate) constrained_look: bool,
 
+    /// Optional fixed render-space pose (e.g. native panorama export). When set,
+    /// pose resolution emits this exact pose for every frame without coverage clamping.
+    pub(crate) fixed_render_pose: Option<RenderPose>,
+
     pub(crate) frame_count: u64,
     pub(crate) session_start: Option<Instant>,
 }
@@ -210,6 +212,7 @@ impl StitchCore {
             #[cfg(feature = "gpu")]
             stacked_packer: None,
             constrained_look,
+            fixed_render_pose: None,
             frame_count: 0,
             session_start: None,
         })
@@ -496,6 +499,24 @@ impl StitchCore {
     pub fn toggle_constrained_look(&mut self) -> bool {
         self.set_constrained_look(!self.constrained_look);
         self.constrained_look
+    }
+
+    /// Active fixed render-space pose, if any.
+    pub fn fixed_pose(&self) -> Option<RenderPose> {
+        self.fixed_render_pose
+    }
+
+    /// Lock presentation pose resolution to a fixed render-space pose (or clear it with `None`).
+    ///
+    /// When set, [`Self::advance_pose`] returns this exact pose on every frame without
+    /// running coverage clamping or world-to-render conversion, and disables
+    /// `constrained_look` so static exports (such as native panorama) do not build
+    /// a panning coverage roof.
+    pub fn set_fixed_pose(&mut self, pose: Option<RenderPose>) {
+        if pose.is_some() {
+            self.set_constrained_look(false);
+        }
+        self.fixed_render_pose = pose;
     }
 
     /// Short name of the active projection (for logs + UI labels).

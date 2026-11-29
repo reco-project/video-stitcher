@@ -117,6 +117,12 @@ impl StitchSession {
         self.core.set_show_seam_line(show);
     }
 
+    /// Lock presentation pose resolution to a fixed render-space pose (see
+    /// [`StitchCore::set_fixed_pose`](crate::core::StitchCore::set_fixed_pose)).
+    pub fn set_fixed_pose(&mut self, pose: Option<crate::geometry::RenderPose>) {
+        self.core.set_fixed_pose(pose);
+    }
+
     /// Attach a stacked-video replay recorder.
     ///
     /// Forwards to `StitchCore::set_stacked_recorder` on the

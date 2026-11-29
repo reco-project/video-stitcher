@@ -99,6 +99,12 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum OutputSize {
+    /// Derive output dimensions and fixed pose from the calibration geometry.
+    Native,
+}
+
 #[derive(Subcommand)]
 // CLI subcommand variants are inherently size-imbalanced (Stitch carries
 // many optional args); boxing individual fields would only obscure the
@@ -134,13 +140,34 @@ enum Commands {
         #[arg(long)]
         stream_url: Option<String>,
 
-        /// Output width in pixels.
-        #[arg(long, default_value_t = 1920)]
-        width: u32,
+        /// Output sizing mode. Use `native` to derive output dimensions and
+        /// fixed pose from the calibration at 1:1 center scale with zero borders.
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = [
+                "width",
+                "height",
+                "panorama_arc",
+                "panorama_vertical_fov",
+                "model",
+                "trajectory",
+            ]
+        )]
+        size: Option<OutputSize>,
 
-        /// Output height in pixels.
-        #[arg(long, default_value_t = 1080)]
-        height: u32,
+        /// Maximum output width in pixels when using `--size native`.
+        /// Scales down proportionally while preserving the native aspect ratio.
+        #[arg(long, requires = "size", value_parser = parse_max_width)]
+        max_width: Option<u32>,
+
+        /// Output width in pixels (default: 1920). Conflicts with `--size native`.
+        #[arg(long)]
+        width: Option<u32>,
+
+        /// Output height in pixels (default: 1080). Conflicts with `--size native`.
+        #[arg(long)]
+        height: Option<u32>,
 
         /// Start processing at this time offset (seconds).
         #[arg(long)]
@@ -651,6 +678,15 @@ fn parse_seam_offset(s: &str) -> Result<f32, String> {
     }
 }
 
+/// Parse and validate `--max-width` (>= 2 pixels).
+fn parse_max_width(s: &str) -> Result<u32, String> {
+    let v: u32 = s.parse().map_err(|e| format!("{e}"))?;
+    if v < 2 {
+        return Err(format!("--max-width must be at least 2, got {v}"));
+    }
+    Ok(v)
+}
+
 /// Parse a `WIDTHxHEIGHT` string (e.g. `1280x720`, `854x480`) into
 /// `(u32, u32)`. Used by `--replay-scale`. Validates YUV420P
 /// alignment: width divisible by 4, height even.
@@ -716,6 +752,8 @@ fn main() -> anyhow::Result<()> {
             calibration,
             output,
             stream_url,
+            size,
+            max_width,
             width,
             height,
             start_time,
@@ -757,6 +795,8 @@ fn main() -> anyhow::Result<()> {
                     calibration: &calibration,
                     output: &output,
                     stream_url,
+                    native_size: matches!(size, Some(OutputSize::Native)),
+                    max_width,
                     width,
                     height,
                     blend,
@@ -1300,5 +1340,76 @@ mod tests {
         };
         assert_eq!(seam_offset, Some(-0.15));
         assert!(show_seam_line);
+    }
+
+    #[test]
+    fn stitch_cli_native_size_and_max_width_validation() {
+        let base = [
+            "reco",
+            "stitch",
+            "left.mp4",
+            "right.mp4",
+            "-c",
+            "match.json",
+        ];
+
+        // Valid: --size native alone.
+        let parsed = Cli::try_parse_from(base.into_iter().chain(["--size", "native"])).unwrap();
+        let Commands::Stitch {
+            size,
+            max_width,
+            width,
+            height,
+            ..
+        } = parsed.command
+        else {
+            panic!("wrong command");
+        };
+        assert_eq!(size, Some(OutputSize::Native));
+        assert_eq!(max_width, None);
+        assert_eq!(width, None);
+        assert_eq!(height, None);
+
+        // Valid: --size native --max-width 5760.
+        let parsed = Cli::try_parse_from(base.into_iter().chain([
+            "--size",
+            "native",
+            "--max-width",
+            "5760",
+        ]))
+        .unwrap();
+        let Commands::Stitch {
+            size, max_width, ..
+        } = parsed.command
+        else {
+            panic!("wrong command");
+        };
+        assert_eq!(size, Some(OutputSize::Native));
+        assert_eq!(max_width, Some(5760));
+
+        // Reject invalid/conflicting combinations before startup.
+        for bad_args in [
+            vec!["--size", "native", "--width", "1920"],
+            vec!["--size", "native", "--height", "1080"],
+            vec!["--max-width", "4096"],
+            vec!["--size", "native", "--max-width", "0"],
+            vec!["--size", "native", "--max-width", "1"],
+            vec!["--size", "native", "--model", "ball.onnx"],
+            vec!["--size", "native", "--trajectory", "track.csv"],
+            vec![
+                "--size",
+                "native",
+                "--panorama-arc",
+                "180",
+                "--panorama-vertical-fov",
+                "90",
+            ],
+            vec!["--size", "custom"],
+        ] {
+            assert!(
+                Cli::try_parse_from(base.into_iter().chain(bad_args.iter().copied())).is_err(),
+                "expected CLI args {bad_args:?} to be rejected"
+            );
+        }
     }
 }

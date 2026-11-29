@@ -14,7 +14,8 @@ mod silent_audio;
 
 use audio::AudioPassthrough;
 use catalog::{
-    EncoderFamily, EncoderSpec, StagingMode, find_encoder_spec, specs_for_codec, validate_selection,
+    EncoderFamily, EncoderSpec, StagingMode, find_encoder_spec, max_dimensions, specs_for_codec,
+    validate_selection,
 };
 use container::{
     ContainerPolicy, HevcHeaderCheck, OutputColor, apply_video_codec_tag,
@@ -71,6 +72,27 @@ pub enum EncodeError {
         expected: (u32, u32),
         /// Visible width and height advertised in the bitstream.
         actual: (i32, i32),
+    },
+
+    /// Requested output dimensions exceed the selected encoder's maximum supported size.
+    #[error(
+        "output dimensions {width}x{height} exceed the maximum {max_width}x{max_height} supported by {codec} encoder '{encoder}'; {hint}"
+    )]
+    UnsupportedDimensions {
+        /// Requested output width in pixels.
+        width: u32,
+        /// Requested output height in pixels.
+        height: u32,
+        /// Maximum width supported by the encoder.
+        max_width: u32,
+        /// Maximum height supported by the encoder.
+        max_height: u32,
+        /// Selected encoder name.
+        encoder: String,
+        /// Codec label (e.g. `"H.264"`, `"HEVC"`, `"AV1"`).
+        codec: &'static str,
+        /// Actionable suggestion for the caller.
+        hint: String,
     },
 }
 
@@ -341,6 +363,7 @@ impl VideoEncoder {
 
         let forced_encoder = config.encoder_name.is_some();
         let candidates = Self::resolve_candidates(config)?;
+        let candidates = Self::filter_candidates_by_dimensions(candidates, width, height, config)?;
         let policy = ContainerPolicy::for_container(config.container);
 
         // Try each candidate — create a fresh output context per attempt
@@ -418,12 +441,31 @@ impl VideoEncoder {
         )))
     }
 
-    fn validate_layout_and_config(
+    /// Check output dimensions against the selected encoder's maximum supported
+    /// dimensions before opening any input or creating the output file.
+    pub fn preflight_dimensions(
         width: u32,
         height: u32,
-        fps: Rational,
         config: &EncoderConfig,
     ) -> Result<(), EncodeError> {
+        Self::validate_dimensions(width, height)?;
+        if matches!(config.quality, Quality::Value(101..)) {
+            return Err(EncodeError::InvalidConfig(
+                "quality must be between 0 and 100".into(),
+            ));
+        }
+        if config.device.is_some() && config.encoder_name.is_none() {
+            return Err(EncodeError::InvalidConfig(
+                "device selection requires a named encoder".into(),
+            ));
+        }
+        crate::init();
+        let candidates = Self::resolve_candidates(config)?;
+        Self::filter_candidates_by_dimensions(candidates, width, height, config)?;
+        Ok(())
+    }
+
+    fn validate_dimensions(width: u32, height: u32) -> Result<(), EncodeError> {
         if width == 0
             || height == 0
             || !width.is_multiple_of(2)
@@ -435,6 +477,75 @@ impl VideoEncoder {
                 "4:2:0 dimensions must be positive even values representable as signed 32-bit integers".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn filter_candidates_by_dimensions<'a>(
+        candidates: Vec<ResolvedCandidate<'a>>,
+        width: u32,
+        height: u32,
+        config: &EncoderConfig,
+    ) -> Result<Vec<ResolvedCandidate<'a>>, EncodeError> {
+        let mut rejected: Option<(&str, Codec, (u32, u32))> = None;
+        let mut supported = Vec::with_capacity(candidates.len());
+
+        for candidate in candidates {
+            let codec = find_encoder_spec(candidate.name)
+                .map(|spec| spec.codec)
+                .or_else(|| {
+                    encoder::find_by_name(candidate.name).and_then(|found| match found.id() {
+                        codec::Id::H264 => Some(Codec::H264),
+                        codec::Id::HEVC => Some(Codec::HEVC),
+                        codec::Id::AV1 => Some(Codec::AV1),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_else(|| config.auto_codec());
+            let limit = max_dimensions(candidate.name, codec);
+            if width <= limit.0 && height <= limit.1 {
+                supported.push(candidate);
+            } else if rejected.is_none() {
+                rejected = Some((candidate.name, codec, limit));
+            }
+        }
+
+        if !supported.is_empty() {
+            return Ok(supported);
+        }
+
+        let Some((encoder_name, codec, (max_width, max_height))) = rejected else {
+            return Err(EncodeError::CodecNotFound(
+                config.auto_codec().label().to_string(),
+            ));
+        };
+        let hint = match codec {
+            Codec::H264 => format!("use --codec hevc or --max-width {max_width}"),
+            Codec::HEVC | Codec::AV1 => {
+                if width > max_width {
+                    format!("use --max-width {max_width}")
+                } else {
+                    format!("reduce output dimensions to at most {max_width}x{max_height}")
+                }
+            }
+        };
+        Err(EncodeError::UnsupportedDimensions {
+            width,
+            height,
+            max_width,
+            max_height,
+            encoder: encoder_name.to_string(),
+            codec: codec.label(),
+            hint,
+        })
+    }
+
+    fn validate_layout_and_config(
+        width: u32,
+        height: u32,
+        fps: Rational,
+        config: &EncoderConfig,
+    ) -> Result<(), EncodeError> {
+        Self::validate_dimensions(width, height)?;
         if fps.0 <= 0 || fps.1 <= 0 {
             return Err(EncodeError::InvalidConfig(
                 "frame-rate numerator and denominator must be positive".into(),

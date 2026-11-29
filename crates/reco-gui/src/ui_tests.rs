@@ -1032,3 +1032,33 @@ fn adjust_seam_controls_fit_small_and_normal_windows() {
         }
     }
 }
+
+#[test]
+fn native_panorama_export_dialog_updates_live_size_and_disables_ai_tracking() {
+    let (app, window) = workspace();
+    app.set_files_loaded(true);
+    app.set_ai_available(true);
+    app.set_export_autocam_enabled(true);
+    app.set_export_native_available(true);
+    app.set_export_native_width(5980);
+    app.set_export_native_height(2348);
+    app.set_export_output_path("out.mp4".into());
+    app.set_export_dialog_open(true);
+    draw(&window, 1280, 820);
+
+    // Switching to Native panorama updates live output dimensions and clears AI tracking.
+    app.set_export_native_panorama(true);
+    draw(&window, 1280, 820);
+    assert_eq!(app.get_export_width(), 5980);
+    assert_eq!(app.get_export_height(), 2348);
+    assert!(
+        !app.get_export_autocam_enabled(),
+        "Native panorama must disable AI tracking"
+    );
+
+    // Switching to an unavailable calibration shows the error cleanly without panicking.
+    app.set_export_native_available(false);
+    app.set_export_native_error("native panorama is unsupported for this projection".into());
+    draw(&window, 1280, 820);
+    assert!(app.get_export_native_panorama());
+}

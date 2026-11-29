@@ -3,6 +3,7 @@
 mod boundary;
 pub(crate) mod controller;
 mod motion;
+pub(crate) mod native;
 #[cfg(test)]
 mod rendering;
 mod roof;
@@ -87,7 +88,6 @@ fn certify(surfaces: &[(Box<dyn SurfaceMap>, BlendRule)], rotation: f64) -> Cert
     certify_rect(surfaces, [-1.0; 2], [1.0; 2], rotation, 2048)
 }
 
-#[cfg(test)]
 fn certify_rect(
     surfaces: &[(Box<dyn SurfaceMap>, BlendRule)],
     min: [f64; 2],
