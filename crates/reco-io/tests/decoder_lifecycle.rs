@@ -190,6 +190,7 @@ fn independent_input_dimensions_survive_decode_and_cpu_render() {
                 x_rx: 0.0,
                 z_rz: 0.0,
                 blend_width: 0.05,
+                seam_offset: 0.0,
             },
             Framing {
                 axis_offset: 0.25,
@@ -324,6 +325,7 @@ fn mixed_native_inputs_preserve_pixels_detection_order_and_lookahead() {
                     x_rx: 0.0,
                     z_rz: 0.0,
                     blend_width: 0.05,
+                    seam_offset: 0.0,
                 },
                 Framing {
                     axis_offset: 0.25,
@@ -729,6 +731,7 @@ fn assert_source_rates(native: bool) {
                     x_rx: 0.0,
                     z_rz: 0.0,
                     blend_width: 0.05,
+                    seam_offset: 0.0,
                 },
                 framing,
             )
@@ -864,6 +867,7 @@ fn job_setup_and_completion_are_explicit() {
                 x_rx: 0.0,
                 z_rz: 0.0,
                 blend_width: 0.05,
+                seam_offset: 0.0,
             },
             reco_core::calibration::Framing {
                 axis_offset: 0.25,
@@ -1570,6 +1574,7 @@ fn missing_segment_fails_color_preflight() {
             x_rx: 0.0,
             z_rz: 0.0,
             blend_width: 0.05,
+            seam_offset: 0.0,
         },
         reco_core::calibration::Framing {
             axis_offset: 0.25,
@@ -2523,6 +2528,7 @@ fn cuda_chained_zero_copy_survives_dpb_growth_parameter_changes_and_seeks() {
             x_rx: 0.0,
             z_rz: 0.0,
             blend_width: 0.05,
+            seam_offset: 0.0,
         },
         Framing {
             axis_offset: 0.25,

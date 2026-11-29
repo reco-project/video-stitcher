@@ -257,6 +257,7 @@ mod tests {
                 z_rz: 0.,
                 z_rx: PI,
                 blend_width: 0.05,
+                seam_offset: 0.0,
             },
             Framing {
                 axis_offset: 0.3,

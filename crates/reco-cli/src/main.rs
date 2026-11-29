@@ -177,6 +177,18 @@ enum Commands {
         #[arg(long, value_parser = parse_blend)]
         blend: Option<f32>,
 
+        /// Manual nudge of the seam position in extended plane UV units (same
+        /// space as `--blend`). `0.0` = calibration's geometric edge. Overrides
+        /// the calibration's saved value; when omitted, the calibration decides.
+        #[arg(long, allow_hyphen_values = true, value_parser = parse_seam_offset)]
+        seam_offset: Option<f32>,
+
+        /// Draw a thin debug line at the exact seam position (offset included).
+        /// Pure visualization aid for tuning calibration; has no effect on the
+        /// blend math itself.
+        #[arg(long, default_value_t = false)]
+        show_seam_line: bool,
+
         /// Export a fixed cylindrical panorama from an L-shape calibration (horizontal degrees).
         #[arg(long, requires = "panorama_vertical_fov")]
         panorama_arc: Option<f64>,
@@ -628,6 +640,17 @@ fn parse_blend(s: &str) -> Result<f32, String> {
     }
 }
 
+/// Parse and validate seam offset to [-SEAM_OFFSET_RANGE, SEAM_OFFSET_RANGE].
+fn parse_seam_offset(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|e| format!("{e}"))?;
+    let limit = reco_core::projection::SEAM_OFFSET_RANGE;
+    if v.is_finite() && (-limit..=limit).contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("{v} is not in -{limit}..={limit}"))
+    }
+}
+
 /// Parse a `WIDTHxHEIGHT` string (e.g. `1280x720`, `854x480`) into
 /// `(u32, u32)`. Used by `--replay-scale`. Validates YUV420P
 /// alignment: width divisible by 4, height even.
@@ -703,6 +726,8 @@ fn main() -> anyhow::Result<()> {
             codec,
             quality,
             blend,
+            seam_offset,
+            show_seam_line,
             panorama_arc,
             panorama_vertical_fov,
             sync_offset,
@@ -735,6 +760,8 @@ fn main() -> anyhow::Result<()> {
                     width,
                     height,
                     blend,
+                    seam_offset,
+                    show_seam_line,
                     panorama_arc,
                     panorama_vertical_fov,
                     window,
@@ -1239,5 +1266,39 @@ mod tests {
         ];
         assert!(Cli::try_parse_from(args.into_iter().chain(["0"])).is_err());
         assert!(Cli::try_parse_from(args.into_iter().chain(["1"])).is_ok());
+    }
+
+    #[test]
+    fn stitch_cli_parses_seam_offset_and_debug_line() {
+        let base = [
+            "reco",
+            "stitch",
+            "left.mp4",
+            "right.mp4",
+            "-c",
+            "match.json",
+        ];
+        for bad in ["-0.31", "0.31", "NaN", "inf"] {
+            assert!(
+                Cli::try_parse_from(base.into_iter().chain(["--seam-offset", bad])).is_err(),
+                "expected --seam-offset {bad} to fail"
+            );
+        }
+        let parsed = Cli::try_parse_from(base.into_iter().chain([
+            "--seam-offset",
+            "-0.15",
+            "--show-seam-line",
+        ]))
+        .unwrap();
+        let Commands::Stitch {
+            seam_offset,
+            show_seam_line,
+            ..
+        } = parsed.command
+        else {
+            panic!("wrong command");
+        };
+        assert_eq!(seam_offset, Some(-0.15));
+        assert!(show_seam_line);
     }
 }

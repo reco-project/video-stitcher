@@ -230,6 +230,18 @@ impl Executor {
         }
     }
 
+    /// Toggle the seam debug overlay line. GPU-only visualization aid; no-op on
+    /// the CPU executor.
+    pub fn set_show_seam_line(&mut self, show: bool) {
+        match self {
+            Executor::Cpu(_) => {
+                let _ = show;
+            }
+            #[cfg(feature = "gpu")]
+            Executor::Gpu(g) => g.pipeline.set_show_seam_line(show),
+        }
+    }
+
     /// Install a calibration already validated against the active engine's input layout.
     pub(crate) fn apply_calibration(&mut self, calibration: Calibration) {
         match self {
@@ -456,6 +468,111 @@ mod tests {
         assert_eq!(cpu_rgba.len(), (out_w * out_h * 4) as usize);
         Agreement::compare(gpu_rgba, cpu_rgba)
             .assert_within(AgreementBounds::DEFAULT, "backend cpu-vs-gpu");
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn cpu_and_gpu_backends_agree_with_seam_offset() {
+        let Some(gpu) = gpu_or_skip() else {
+            return;
+        };
+
+        let (cam_w, cam_h) = (192u32, 108u32);
+        let (out_w, out_h) = (160u32, 90u32);
+        let base_calib = calib(cam_w, cam_h);
+        let config = ViewportSize {
+            width: out_w,
+            height: out_h,
+        };
+        let (ly, luv) = nv12(cam_w, cam_h, 0);
+        let (ry, ruv) = nv12(cam_w, cam_h, 80);
+        let left = Nv12Planes { y: &ly, uv: &luv };
+        let right = Nv12Planes { y: &ry, uv: &ruv };
+        let pose = RenderPose {
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_degrees: 65.0,
+        };
+
+        let source_sizes = vec![(cam_w, cam_h); base_calib.projection.camera_count()];
+        let mut cpu = Executor::Cpu(Box::new(
+            CpuExecutor::new(
+                base_calib.clone(),
+                config.clone(),
+                source_sizes.clone(),
+                false,
+            )
+            .expect("cpu backend"),
+        ));
+        let mut gpu = Executor::Gpu(Box::new(
+            GpuExecutor::new(
+                gpu,
+                GpuExecutorConfig {
+                    viewport_size: config,
+                    ..GpuExecutorConfig::new(base_calib.clone(), source_sizes, InputFormat::Nv12)
+                },
+            )
+            .expect("gpu backend"),
+        ));
+
+        let zero_cpu = cpu.stitch(&[left, right], pose).expect("cpu zero");
+        let zero_gpu = gpu.stitch(&[left, right], pose).expect("gpu zero");
+        Agreement::compare(&zero_gpu, &zero_cpu)
+            .assert_within(AgreementBounds::DEFAULT, "seam_offset 0.0");
+
+        for (blend_width, offset) in [
+            (0.08_f32, -0.18_f32),
+            (0.08, -0.08),
+            (0.08, 0.08),
+            (0.08, 0.18),
+            (0.0, -0.15),
+            (0.0, 0.15),
+        ] {
+            let mut shifted = base_calib.clone();
+            let shape = shifted.projection.l_shape_mut().unwrap();
+            shape.blend_width = blend_width;
+            shape.seam_offset = offset;
+            shifted.validate().unwrap();
+
+            cpu.apply_calibration(shifted.clone());
+            gpu.apply_calibration(shifted);
+
+            let cpu_rgba = cpu.stitch(&[left, right], pose).expect("cpu stitch");
+            let gpu_rgba = gpu.stitch(&[left, right], pose).expect("gpu stitch");
+
+            Agreement::compare(&gpu_rgba, &cpu_rgba).assert_within(
+                AgreementBounds::DEFAULT,
+                &format!("blend={blend_width:.2} seam_offset={offset:+.2} cpu-vs-gpu"),
+            );
+            assert_ne!(
+                gpu_rgba, zero_gpu,
+                "expected blend={blend_width:.2} seam_offset={offset:+.2} to shift the seam"
+            );
+        }
+
+        // Enabling the GPU-only seam debug line paints red highlight pixels
+        // without corrupting normal rendering once toggled back off.
+        let mut cal = base_calib;
+        cal.projection.l_shape_mut().unwrap().seam_offset = 0.05;
+        cpu.apply_calibration(cal.clone());
+        gpu.apply_calibration(cal);
+        let cpu_rgba = cpu.stitch(&[left, right], pose).expect("cpu stitch");
+
+        gpu.set_show_seam_line(true);
+        let debug_gpu = gpu.stitch(&[left, right], pose).expect("gpu debug line");
+        let red_pixels = debug_gpu
+            .chunks_exact(4)
+            .filter(|px| px[0] >= 240 && px[1] <= 55 && px[2] <= 55)
+            .count();
+        assert!(
+            red_pixels > 0,
+            "expected show_seam_line overlay to draw red seam pixels"
+        );
+
+        gpu.set_show_seam_line(false);
+        let restored_gpu = gpu.stitch(&[left, right], pose).expect("gpu restored");
+        Agreement::compare(&restored_gpu, &cpu_rgba)
+            .assert_within(AgreementBounds::DEFAULT, "show_seam_line disabled");
     }
 
     #[test]

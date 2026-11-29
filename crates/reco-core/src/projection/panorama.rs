@@ -74,6 +74,7 @@ impl Panorama {
         lenses: &[Lens],
         framing: &Framing,
         flags: [[u32; 4]; 2],
+        show_seam_line: bool,
     ) -> [PanoramaUniforms; 2] {
         let maps = self.maps(lenses, framing);
         std::array::from_fn(|i| {
@@ -105,6 +106,12 @@ impl Panorama {
                 base_distortion: lenses[0]
                     .distortion
                     .map(|v| (v * lenses[0].correction as f64) as f32),
+                seam: [
+                    self.rig.seam_offset,
+                    if show_seam_line { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                ],
             }
         })
     }
@@ -122,6 +129,7 @@ pub(crate) struct PanoramaUniforms {
     base_to_plane: [[f32; 4]; 4],
     base_intrinsics: [f32; 4],
     base_distortion: [f32; 4],
+    seam: [f32; 4],
 }
 
 #[derive(Clone)]
@@ -160,13 +168,13 @@ impl SurfaceMap for PanoramaMap {
 struct PanoramaOverlay {
     right: PanoramaMap,
     base: PanoramaMap,
-    blend_width: f64,
+    blend_end: f64,
 }
 impl SurfaceMap for PanoramaOverlay {
     fn sample_uv(&self, ndc: [f64; 2]) -> Option<SurfaceUv> {
         let mut sample = self.right.sample_uv(ndc)?;
-        if sample.edge < self.blend_width && self.base.sample_uv(ndc).is_none() {
-            sample.edge = self.blend_width;
+        if sample.edge < self.blend_end && self.base.sample_uv(ndc).is_none() {
+            sample.edge = self.blend_end;
         }
         Some(sample)
     }
@@ -213,17 +221,16 @@ impl ProjectionGeometry for Panorama {
     }
     fn surface_maps(&self, ctx: &ProjectionContext) -> Vec<(Box<dyn SurfaceMap>, BlendRule)> {
         let [left, right] = self.maps(ctx.lenses, ctx.framing);
+        let width = self.rig.blend_width as f64;
+        let offset = self.rig.seam_offset as f64;
         let right = PanoramaOverlay {
             right,
             base: left.clone(),
-            blend_width: self.rig.blend_width as f64,
+            blend_end: offset + width,
         };
         vec![
             (Box::new(left), BlendRule::Opaque),
-            (
-                Box::new(right),
-                BlendRule::Smoothstep(self.rig.blend_width as f64),
-            ),
+            (Box::new(right), BlendRule::Smoothstep { width, offset }),
         ]
     }
     #[cfg(feature = "gpu")]
@@ -455,10 +462,11 @@ mod tests {
             Nv12Planes { y: &y0, uv: &uv0 },
             Nv12Planes { y: &y1, uv: &uv1 },
         ];
-        for (arc, vertical, blend, correction) in [
-            (180.0, 70.0, 0.0, 1.0),
-            (240.0, 110.0, 0.15, 0.4),
-            (300.0, 150.0, 0.05, 0.0),
+        for (arc, vertical, blend, seam_offset, correction) in [
+            (180.0, 70.0, 0.0, 0.0, 1.0),
+            (180.0, 70.0, 0.0, -0.15, 1.0),
+            (240.0, 110.0, 0.15, 0.12, 0.4),
+            (300.0, 150.0, 0.05, -0.10, 0.0),
         ] {
             for full_range in [false, true] {
                 let mut cal = calibration();
@@ -468,6 +476,7 @@ mod tests {
                 p.arc_deg = arc;
                 p.vertical_fov_deg = vertical;
                 p.rig.blend_width = blend;
+                p.rig.seam_offset = seam_offset;
                 cal.lenses[1].fx *= 1.04;
                 cal.lenses[1].cx += 2.0;
                 for l in &mut cal.lenses {
@@ -495,7 +504,7 @@ mod tests {
                     .unwrap();
                 assert!(
                     max_error <= 2,
-                    "arc={arc} vertical={vertical} max error={max_error}"
+                    "arc={arc} vertical={vertical} blend={blend} seam_offset={seam_offset} max error={max_error}"
                 );
                 assert!(render.stitch(&frames[..1], RenderPose::default()).is_err());
             }

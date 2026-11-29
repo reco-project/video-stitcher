@@ -119,6 +119,7 @@ fn calibration() -> Calibration {
             x_rx: 0.0,
             z_rz: 0.0,
             blend_width: 0.05,
+            seam_offset: 0.0,
         },
         Framing {
             axis_offset: 0.25,
@@ -1071,4 +1072,82 @@ fn editor_rolls_back_invalid_controls_and_keeps_preview_and_document_together() 
     );
     assert!(state.bridge.is_some());
     assert!(app.get_files_loaded());
+}
+
+#[test]
+fn seam_offset_edits_persist_and_reset_while_show_seam_line_stays_transient() {
+    slint::platform::set_platform(Box::new(HeadlessPlatform)).unwrap();
+    let app = RecoApp::new().unwrap();
+    let mut state = AppState::new(Default::default());
+    let base = calibration();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seam_gui.json");
+    base.to_file(&path).unwrap();
+
+    state.calibration = Some(base.clone());
+    state.cal_baseline = Some(base.clone());
+    state.calibration_path = Some(path.clone());
+    state.sync_calibration_controls(&app);
+    assert_eq!(app.get_seam_offset(), 0.0);
+    assert!(!app.get_show_seam_line());
+    assert!(!app.get_cal_dirty());
+
+    // Toggling the debug seam line is transient and never dirties calibration.
+    state.set_show_seam_line(true);
+    app.set_show_seam_line(true);
+    assert!(state.show_seam_line);
+    assert!(!app.get_cal_dirty());
+
+    // Valid seam_offset edit updates state, UI, and dirty flag.
+    assert!(state.edit_calibration(&app, |cal| {
+        cal.projection.l_shape_mut().unwrap().seam_offset = -0.125;
+    }));
+    assert_eq!(
+        state.calibration.as_ref().unwrap().projection.seam_offset(),
+        -0.125
+    );
+    assert_eq!(app.get_seam_offset(), -0.125);
+    assert!(app.get_cal_dirty());
+
+    // Out-of-range seam_offset edit is rejected and rolled back cleanly.
+    assert!(!state.edit_calibration(&app, |cal| {
+        cal.projection.l_shape_mut().unwrap().seam_offset = 0.9;
+    }));
+    assert_eq!(
+        state.calibration.as_ref().unwrap().projection.seam_offset(),
+        -0.125
+    );
+    assert_eq!(app.get_seam_offset(), -0.125);
+
+    // Saving persists seam_offset (and never persists show_seam_line).
+    state.save_calibration().unwrap();
+    let reloaded = Calibration::from_file(&path).unwrap();
+    assert_eq!(reloaded.projection.seam_offset(), -0.125);
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("show_seam_line")
+    );
+
+    // Resetting projection to baseline restores seam_offset in UI and state.
+    let reset_proj = base.projection.clone();
+    assert!(state.edit_calibration(&app, |cal| {
+        cal.projection = reset_proj;
+    }));
+    assert_eq!(app.get_seam_offset(), 0.0);
+
+    // Switching to mono Cylinder clears L-shape seam controls and debug overlay.
+    state.calibration = Some(Calibration::new(
+        vec![Lens::flat(64, 36)],
+        reco_core::projection::Cylinder::default(),
+        Framing {
+            axis_offset: 0.0,
+            tilt: 0.0,
+            roll: 0.0,
+        },
+    ));
+    state.sync_calibration_controls(&app);
+    assert!(!app.get_is_l_shape());
+    assert_eq!(app.get_seam_offset(), 0.0);
+    assert!(!app.get_show_seam_line());
 }

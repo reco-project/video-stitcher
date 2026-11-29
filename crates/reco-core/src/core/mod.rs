@@ -451,6 +451,11 @@ impl StitchCore {
         self.executor.set_flip_180(left, right);
     }
 
+    /// Toggle the seam debug overlay line (GPU executor only; no-op on CPU).
+    pub fn set_show_seam_line(&mut self, show: bool) {
+        self.executor.set_show_seam_line(show);
+    }
+
     /// Connected coverage FOV cap, or `None` before the map has been prepared.
     pub fn coverage_max_fov_degrees(&self) -> Option<f32> {
         self.coverage_motion.as_ref().map(|c| c.cap())

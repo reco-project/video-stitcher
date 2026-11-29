@@ -275,6 +275,8 @@ struct AppState {
     lens_preview_active: bool,
     /// Which camera to show in lens preview mode ("left" or "right").
     lens_preview_side: String,
+    /// Debug seam overlay toggle (preview visualization only; not saved in calibration).
+    show_seam_line: bool,
     toasts: ToastManager,
     telemetry: Option<telemetry_client::TelemetryClient>,
 }
@@ -542,6 +544,7 @@ impl AppState {
             use_constrained_look: true,
             lens_preview_active: false,
             lens_preview_side: "left".into(),
+            show_seam_line: false,
             toasts: ToastManager::default(),
             telemetry: None,
         }
@@ -656,14 +659,28 @@ impl AppState {
             .as_ref()
             .ok_or("GPU preview unavailable")?
             .clone();
-        PreviewBridge::new(
+        let mut bridge = PreviewBridge::new(
             gpu,
             cal.clone(),
             source_sizes,
             PREVIEW_WIDTH_DEFAULT,
             PREVIEW_HEIGHT_DEFAULT,
         )
-        .map_err(|e| format!("GPU init error: {e}"))
+        .map_err(|e| format!("GPU init error: {e}"))?;
+        bridge
+            .engine_mut()
+            .set_show_seam_line(self.show_seam_line && cal.projection.camera_count() > 1);
+        Ok(bridge)
+    }
+
+    /// Toggle the seam debug overlay line. Pure visualization state; not
+    /// persisted in the calibration document.
+    fn set_show_seam_line(&mut self, show: bool) {
+        self.show_seam_line = show;
+        if let Some(bridge) = self.bridge.as_mut() {
+            bridge.engine_mut().set_show_seam_line(show);
+            self.preview_dirty = true;
+        }
     }
 
     /// Apply validated editor geometry without waiting for derived coverage.
@@ -775,12 +792,14 @@ impl AppState {
         app.set_rig_tilt((cal.framing.tilt as f32).to_degrees());
         app.set_rig_roll((cal.framing.roll as f32).to_degrees());
         app.set_blend_width(cal.projection.blend_width());
+        app.set_seam_offset(cal.projection.seam_offset());
         app.set_lens_correction_amount(cal.lenses[0].correction);
         app.set_sync_offset(cal.sync_offset as i32);
         app.set_is_l_shape(cal.projection.l_shape().is_some());
         if cal.projection.camera_count() == 1 {
             app.set_lens_selected_camera("left".into());
             app.set_lens_preview_active(false);
+            app.set_show_seam_line(false);
             app.set_export_replay_enabled(false);
         }
         set_lens_sliders(app, &cal.lenses);
@@ -878,6 +897,11 @@ impl AppState {
             self.init_with_calibration(cal)?;
         } else {
             self.unload_pipeline();
+            if cal.projection.camera_count() == 1 {
+                self.lens_preview_active = false;
+                self.lens_preview_side = "left".into();
+                self.show_seam_line = false;
+            }
             self.cal_baseline = Some(cal.clone());
             self.calibration = Some(cal);
         }
@@ -902,6 +926,11 @@ impl AppState {
                 return Err("Disconnect live inputs before changing the camera count.".into());
             }
             let bridge = self.build_bridge(cal, sizes)?;
+            if cal.projection.camera_count() == 1 {
+                self.lens_preview_active = false;
+                self.lens_preview_side = "left".into();
+                self.show_seam_line = false;
+            }
             self.bridge = Some(bridge);
             self.reset_view();
             return Ok(());
@@ -945,6 +974,7 @@ impl AppState {
         if cal.projection.camera_count() == 1 {
             self.lens_preview_active = false;
             self.lens_preview_side = "left".into();
+            self.show_seam_line = false;
         }
         self.playback = playback;
         self.bridge = Some(bridge);
@@ -2783,6 +2813,28 @@ fn main() -> anyhow::Result<()> {
                 layout.blend_width = v;
             }
         });
+    });
+
+    let state_ref = Rc::clone(&state);
+    let app_weak = app.as_weak();
+    app.on_changed_seam_offset(move |v| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let v = v.clamp(
+            -reco_core::projection::SEAM_OFFSET_RANGE,
+            reco_core::projection::SEAM_OFFSET_RANGE,
+        );
+        state_ref.borrow_mut().edit_calibration(&app, |cal| {
+            if let Some(layout) = cal.projection.l_shape_mut() {
+                layout.seam_offset = v;
+            }
+        });
+    });
+
+    let state_ref = Rc::clone(&state);
+    app.on_toggled_show_seam_line(move |show| {
+        state_ref.borrow_mut().set_show_seam_line(show);
     });
 
     let state_ref = Rc::clone(&state);

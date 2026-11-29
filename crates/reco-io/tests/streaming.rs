@@ -342,6 +342,7 @@ fn rtsp_audio_recording_and_broadcast_share_packets_and_survive_receiver_failure
             LShape {
                 intersect: 0.5,
                 blend_width: 0.0,
+                seam_offset: 0.0,
                 x_ty: 0.0,
                 x_rz: 0.0,
                 z_rx: 0.0,
@@ -458,6 +459,7 @@ fn run_workflow(disconnect: bool) {
         LShape {
             intersect: 0.5,
             blend_width: 0.0,
+            seam_offset: 0.0,
             x_ty: 0.0,
             x_rz: 0.0,
             z_rx: 0.0,

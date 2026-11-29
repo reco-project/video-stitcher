@@ -516,6 +516,7 @@ fn stitch_job_exports_bt2020_pixels_and_rejects_mixed_hdr_sdr() {
                 x_rx: 0.0,
                 z_rz: 0.0,
                 blend_width: 0.05,
+                seam_offset: 0.0,
             },
             Framing {
                 axis_offset: 0.25,

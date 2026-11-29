@@ -238,6 +238,9 @@ pub(crate) struct Renderer {
     /// Set by the zero-copy path when the source video has rotation metadata.
     /// The CPU decode path handles rotation by reversing buffers instead.
     flip_180: [bool; 2],
+    /// Draw a thin debug line at the exact rendered seam position. Pure
+    /// visualization toggle, not persisted in Calibration.
+    show_seam_line: bool,
 }
 
 impl Renderer {
@@ -414,6 +417,7 @@ impl Renderer {
             sampler,
             device: device.clone(),
             flip_180: [false, false],
+            show_seam_line: false,
         }
     }
 
@@ -666,6 +670,11 @@ impl Renderer {
         self.flip_180 = [left, right];
     }
 
+    /// Toggle the seam debug overlay line drawn by the fragment shader.
+    pub fn set_show_seam_line(&mut self, show: bool) {
+        self.show_seam_line = show;
+    }
+
     /// Set full-range YUV mode for the shader.
     pub fn set_full_range(&mut self, full_range: bool) {
         self.color.full_range = full_range;
@@ -777,6 +786,8 @@ impl Renderer {
                 camera(1).1,
             );
             right_uniforms.lens_preview[0] = calibration.lenses[1].correction;
+            right_uniforms.lens_preview[2] = calibration.projection.seam_offset();
+            right_uniforms.lens_preview[3] = if self.show_seam_line { 1.0 } else { 0.0 };
 
             gpu.queue.write_buffer(
                 &self.cameras[0].uniform_buffer,
@@ -793,6 +804,7 @@ impl Renderer {
                 &calibration.lenses,
                 &calibration.framing,
                 std::array::from_fn(|i| camera(i).1.flags(i as u32)),
+                self.show_seam_line,
             );
             for (camera, uniform) in self.cameras.iter().zip(&uniforms) {
                 gpu.queue
@@ -820,7 +832,9 @@ impl Renderer {
 
         let pipelines =
             self.video_pipelines((0..self.cameras.len()).any(|i| camera(i).1.extended()));
-        let planes_blend_pipelines = if scene.is_some() && blend_width > 0.0 {
+        let planes_blend_pipelines = if scene.is_some()
+            && (blend_width > 0.0 || calibration.projection.seam_offset() != 0.0)
+        {
             pipelines
                 .right_uncovered
                 .as_ref()
@@ -1394,7 +1408,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuUniforms>(), 160);
         assert_eq!(
             std::mem::size_of::<crate::projection::panorama::PanoramaUniforms>(),
-            224
+            240
         );
         assert_eq!(
             std::mem::size_of::<crate::projection::cylinder::CylinderUniforms>(),

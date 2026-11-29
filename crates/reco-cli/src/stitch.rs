@@ -31,6 +31,8 @@ pub struct StitchArgs<'a> {
     pub width: u32,
     pub height: u32,
     pub blend: Option<f32>,
+    pub seam_offset: Option<f32>,
+    pub show_seam_line: bool,
     pub panorama_arc: Option<f64>,
     pub panorama_vertical_fov: Option<f64>,
     pub window: reco_io::ProcessingWindow,
@@ -168,6 +170,12 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
 
     if let Some(b) = args.blend {
         job = job.blend_width(b);
+    }
+    if let Some(o) = args.seam_offset {
+        job = job.seam_offset(o);
+    }
+    if args.show_seam_line {
+        job = job.show_seam_line(true);
     }
     job = job.window(args.window);
     if let Some(n) = args.max_frames {
