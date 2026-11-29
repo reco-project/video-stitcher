@@ -176,7 +176,12 @@ impl EncoderFamily {
     pub(super) const fn supports_numeric_quality_fallback(self) -> bool {
         matches!(
             self,
-            Self::Nvenc | Self::Qsv | Self::Vaapi | Self::Amf | Self::VideoToolbox
+            Self::Nvenc
+                | Self::Qsv
+                | Self::Vaapi
+                | Self::Amf
+                | Self::VideoToolbox
+                | Self::MediaFoundation
         )
     }
 }
@@ -198,6 +203,14 @@ pub(super) struct NvencTier {
     pub(super) cq: &'static str,
     pub(super) bitrate_mbps: u32,
     pub(super) maxrate_mbps: u32,
+}
+
+/// Per-tier Windows MediaFoundation parameters (`AVEncCommonQuality` +
+/// 1080p average-bitrate baseline in Mbps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MediaFoundationTier {
+    pub(super) quality: &'static str,
+    pub(super) bitrate_mbps: u32,
 }
 
 /// Per-tier preset + CRF parameters for software CRF encoders.
@@ -239,6 +252,14 @@ pub(super) enum QualityModel {
     VaapiQp { profile: Option<&'static str> },
     /// AMD AMF constant-QP (`rc=cqp`, `qp_i`, `qp_p`).
     AmfCqp,
+    /// Windows MediaFoundation (`rate_control=quality`, `quality`, and
+    /// resolution-scaled `b` for MFTs that require a positive average bitrate
+    /// or fall back to VBR/CBR).
+    MediaFoundation {
+        fast: MediaFoundationTier,
+        balanced: MediaFoundationTier,
+        high: MediaFoundationTier,
+    },
     /// Software CRF + `preset` encoder (`libx264`, `libx265`, `libsvtav1`).
     SoftwareCrf {
         fast: SoftwareCrfTier,
@@ -398,7 +419,20 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         codec: Codec::H264,
         family: EncoderFamily::MediaFoundation,
         staging: StagingMode::Nv12,
-        quality_model: QualityModel::DriverDefault,
+        quality_model: QualityModel::MediaFoundation {
+            fast: MediaFoundationTier {
+                quality: "60",
+                bitrate_mbps: 8,
+            },
+            balanced: MediaFoundationTier {
+                quality: "75",
+                bitrate_mbps: 12,
+            },
+            high: MediaFoundationTier {
+                quality: "85",
+                bitrate_mbps: 20,
+            },
+        },
     },
     EncoderSpec {
         name: "libx264",
@@ -407,16 +441,16 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         staging: StagingMode::Yuv420p,
         quality_model: QualityModel::SoftwareCrf {
             fast: SoftwareCrfTier {
-                preset: "ultrafast",
-                crf: "32",
+                preset: "veryfast",
+                crf: "26",
             },
             balanced: SoftwareCrfTier {
                 preset: "veryfast",
-                crf: "28",
+                crf: "23",
             },
             high: SoftwareCrfTier {
                 preset: "fast",
-                crf: "23",
+                crf: "19",
             },
             profile: Some("high"),
             integer_crf: false,
@@ -505,7 +539,20 @@ pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
         codec: Codec::HEVC,
         family: EncoderFamily::MediaFoundation,
         staging: StagingMode::Nv12,
-        quality_model: QualityModel::DriverDefault,
+        quality_model: QualityModel::MediaFoundation {
+            fast: MediaFoundationTier {
+                quality: "60",
+                bitrate_mbps: 6,
+            },
+            balanced: MediaFoundationTier {
+                quality: "75",
+                bitrate_mbps: 9,
+            },
+            high: MediaFoundationTier {
+                quality: "85",
+                bitrate_mbps: 15,
+            },
+        },
     },
     EncoderSpec {
         name: "libx265",

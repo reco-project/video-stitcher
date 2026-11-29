@@ -52,6 +52,18 @@ pub(super) fn videotoolbox_quality_params(q: u8, is_hevc: bool) -> (u32, u32) {
     (global_quality, maxrate_mbps.round() as u32)
 }
 
+/// Map normalized numeric quality (`0..=100`, higher = better) to Windows
+/// MediaFoundation `AVEncCommonQuality` (`35..=95`).
+///
+/// Microsoft's inbox H.264 MFT accepts `1..=100` (default `70`, roughly QP 24)
+/// and climbs steeply toward lossless at `100`. Mapping `0..=100` linearly
+/// onto `35..=95` stays safely inside the valid MFT range at `q = 0` and
+/// progresses smoothly without hitting the lossless cliff.
+pub(super) fn mediafoundation_quality(q: u8) -> u32 {
+    let q = f64::from(q.min(100));
+    (35.0 + (q / 100.0) * 60.0).round() as u32
+}
+
 fn numeric_quality_crf(q: u8) -> f64 {
     40.0 - (f64::from(q) / 100.0) * 28.0
 }
@@ -200,6 +212,33 @@ fn apply_quality_model(
                 opts.set("qp_p", &integer);
             }
         }
+        QualityModel::MediaFoundation {
+            fast,
+            balanced,
+            high,
+        } => {
+            // FFmpeg's `mfenc.c` forwards `rate_control` (`AVEncCommonRateControlMode`),
+            // `quality` (`AVEncCommonQuality`), and `b` (`MF_MT_AVG_BITRATE` and
+            // `AVEncCommonMeanBitRate`). Setting `rate_control=quality` enables
+            // quality-based VBR on compliant MFTs, while a positive resolution-scaled
+            // `b` satisfies MFTs that require `MF_MT_AVG_BITRATE > 0` and avoids
+            // FFmpeg's 200 kbps default on MFTs that ignore quality mode and fall back
+            // to VBR/CBR. `maxrate` (`AVEncCommonMaxBitRate`, mapped on FFmpeg 7.1+)
+            // is intentionally omitted under `rate_control=quality` (relevant to
+            // peak-constrained VBR and ignored on FFmpeg <= 7.0), and `mfenc.c`
+            // defines no string profile constants in `venc_opts`, so neither is set.
+            let tier = match effective_preset {
+                QualityPreset::Fast => fast,
+                QualityPreset::Balanced => balanced,
+                QualityPreset::High => high,
+            };
+            opts.set("rate_control", "quality");
+            opts.set("quality", tier.quality);
+            opts.set("b", &mbps(tier.bitrate_mbps));
+            if let Some(q) = quality_override {
+                opts.set("quality", &mediafoundation_quality(q).to_string());
+            }
+        }
         QualityModel::SoftwareCrf {
             fast,
             balanced,
@@ -285,6 +324,10 @@ fn apply_fallback_numeric_quality(
             let integer = format_crf_integer(q);
             opts.set("qp_i", &integer);
             opts.set("qp_p", &integer);
+        }
+        Some(EncoderFamily::MediaFoundation) => {
+            opts.set("rate_control", "quality");
+            opts.set("quality", &mediafoundation_quality(q).to_string());
         }
         _ => {}
     }

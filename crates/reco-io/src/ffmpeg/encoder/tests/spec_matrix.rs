@@ -306,6 +306,7 @@ fn custom_non_catalog_encoder_suffix_fallbacks_preserve_behavior() {
         ("vp9_vaapi", "qp", "26"),
         ("vp9_amf", "qp_i", "26"),
         ("custom_videotoolbox", "global_quality", "60"),
+        ("av1_mf", "quality", "65"),
     ] {
         assert!(find_encoder_spec(name).is_none());
         let cfg = EncoderConfig {
@@ -331,6 +332,11 @@ fn custom_non_catalog_encoder_suffix_fallbacks_preserve_behavior() {
     let amf = build_encoder_opts("vp9_amf", Quality::Value(50), None, 1920, 1080);
     assert_eq!(amf.get("qp_i"), Some("26"));
     assert_eq!(amf.get("qp_p"), Some("26"));
+
+    // Custom MediaFoundation sets rate_control=quality alongside quality.
+    let mf = build_encoder_opts("av1_mf", Quality::Value(50), None, 1920, 1080);
+    assert_eq!(mf.get("rate_control"), Some("quality"));
+    assert_eq!(mf.get("quality"), Some("65"));
 
     // Custom VideoToolbox uses HEVC curve when name starts with `hevc_`.
     let (vt_q, vt_maxrate) = videotoolbox_quality_params(75, true);
@@ -612,34 +618,120 @@ fn representative_encoder_options_exact_parity() {
         .is_empty()
     );
 
-    // 9. libx264: decimal crf formatting + profile=high (ignoring optional Tegra `threads`)
-    let mut x264_balanced = opts_map(&build_encoder_opts(
-        "libx264",
-        Quality::Preset(QualityPreset::Balanced),
-        None,
-        1920,
-        1080,
-    ));
-    x264_balanced.remove("threads");
+    // 9. libx264: retuned CRF/preset ladder + decimal crf formatting + profile=high
+    // (ignoring optional Tegra `threads`)
+    for (quality, expected_preset, expected_crf) in [
+        (Quality::Preset(QualityPreset::Fast), "veryfast", "26"),
+        (Quality::Preset(QualityPreset::Balanced), "veryfast", "23"),
+        (Quality::Preset(QualityPreset::High), "fast", "19"),
+        (Quality::Value(25), "veryfast", "33.00"),
+        (Quality::Value(50), "veryfast", "26.00"),
+        (Quality::Value(75), "fast", "19.00"),
+    ] {
+        let mut x264 = opts_map(&build_encoder_opts("libx264", quality, None, 1920, 1080));
+        x264.remove("threads");
+        assert_eq!(
+            x264,
+            expected_map(&[
+                ("preset", expected_preset),
+                ("crf", expected_crf),
+                ("profile", "high"),
+            ]),
+            "libx264 {quality:?}"
+        );
+    }
+
+    // 9b. h264_mf & hevc_mf: rate_control=quality + AVEncCommonQuality + resolution-scaled b
+    // (must not emit maxrate, profile, or b:v).
     assert_eq!(
-        x264_balanced,
-        expected_map(&[("preset", "veryfast"), ("crf", "28"), ("profile", "high")])
+        opts_map(&build_encoder_opts(
+            "h264_mf",
+            Quality::Preset(QualityPreset::Fast),
+            None,
+            1920,
+            1080
+        )),
+        expected_map(&[("rate_control", "quality"), ("quality", "60"), ("b", "8M"),])
     );
-    let mut x264_num = opts_map(&build_encoder_opts(
-        "libx264",
-        Quality::Value(50),
-        None,
-        1920,
-        1080,
-    ));
-    x264_num.remove("threads");
     assert_eq!(
-        x264_num,
-        expected_map(&[
-            ("preset", "veryfast"),
-            ("crf", "26.00"),
-            ("profile", "high"),
-        ])
+        opts_map(&build_encoder_opts(
+            "h264_mf",
+            Quality::Preset(QualityPreset::Balanced),
+            None,
+            1920,
+            1080
+        )),
+        expected_map(&[("rate_control", "quality"), ("quality", "75"), ("b", "12M"),])
+    );
+    assert_eq!(
+        opts_map(&build_encoder_opts(
+            "h264_mf",
+            Quality::Preset(QualityPreset::High),
+            None,
+            3840,
+            2160
+        )),
+        expected_map(&[("rate_control", "quality"), ("quality", "85"), ("b", "80M"),])
+    );
+    assert_eq!(
+        opts_map(&build_encoder_opts(
+            "hevc_mf",
+            Quality::Preset(QualityPreset::Fast),
+            None,
+            1920,
+            1080
+        )),
+        expected_map(&[("rate_control", "quality"), ("quality", "60"), ("b", "6M"),])
+    );
+    assert_eq!(
+        opts_map(&build_encoder_opts(
+            "hevc_mf",
+            Quality::Preset(QualityPreset::Balanced),
+            None,
+            3840,
+            2160
+        )),
+        expected_map(&[("rate_control", "quality"), ("quality", "75"), ("b", "36M"),])
+    );
+    assert_eq!(
+        opts_map(&build_encoder_opts(
+            "hevc_mf",
+            Quality::Preset(QualityPreset::High),
+            None,
+            1920,
+            1080
+        )),
+        expected_map(&[("rate_control", "quality"), ("quality", "85"), ("b", "15M"),])
+    );
+    assert_eq!(
+        opts_map(&build_encoder_opts(
+            "h264_mf",
+            Quality::Value(0),
+            None,
+            1920,
+            1080
+        )),
+        expected_map(&[("rate_control", "quality"), ("quality", "35"), ("b", "8M"),])
+    );
+    assert_eq!(
+        opts_map(&build_encoder_opts(
+            "h264_mf",
+            Quality::Value(50),
+            None,
+            1920,
+            1080
+        )),
+        expected_map(&[("rate_control", "quality"), ("quality", "65"), ("b", "12M"),])
+    );
+    assert_eq!(
+        opts_map(&build_encoder_opts(
+            "hevc_mf",
+            Quality::Value(100),
+            None,
+            3840,
+            2160
+        )),
+        expected_map(&[("rate_control", "quality"), ("quality", "95"), ("b", "60M"),])
     );
 
     // 10. libx265: decimal crf formatting + profile=main
@@ -911,4 +1003,74 @@ fn main10_requires_hevc_and_rejects_unsupported_encoders_and_streaming() {
     );
     invalid(Path::new(url), &config, "FLV or RTMP");
     assert_eq!(std::fs::read(path).unwrap(), b"existing file");
+}
+
+#[test]
+fn mediafoundation_numeric_quality_is_monotonic_and_scales_bitrate_with_resolution() {
+    let parse_mbps = |value: &str| -> u32 {
+        value
+            .strip_suffix('M')
+            .expect("bitrate should use 'M' suffix")
+            .parse()
+            .expect("bitrate should be integer Mbps")
+    };
+
+    for encoder in ["h264_mf", "hevc_mf"] {
+        let mut prev_q = 0u32;
+        let mut prev_1080p = 0u32;
+        for q in 0..=100u8 {
+            let opts_1080p = build_encoder_opts(encoder, Quality::Value(q), None, 1920, 1080);
+            let opts_4k = build_encoder_opts(encoder, Quality::Value(q), None, 3840, 2160);
+
+            assert_eq!(opts_1080p.get("rate_control"), Some("quality"));
+            assert_eq!(opts_4k.get("rate_control"), Some("quality"));
+            assert_eq!(opts_1080p.get("maxrate"), None);
+            assert_eq!(opts_1080p.get("profile"), None);
+            assert_eq!(opts_1080p.get("b:v"), None);
+
+            let mf_q_1080p: u32 = opts_1080p.get("quality").unwrap().parse().unwrap();
+            let mf_q_4k: u32 = opts_4k.get("quality").unwrap().parse().unwrap();
+            assert_eq!(mf_q_1080p, mf_q_4k);
+            assert!(
+                (1..=100).contains(&mf_q_1080p),
+                "{encoder} q={q}: quality {mf_q_1080p} out of valid MFT range 1..=100"
+            );
+            assert!(
+                mf_q_1080p >= prev_q,
+                "{encoder} q={q}: non-monotonic quality"
+            );
+
+            let b_1080p = parse_mbps(opts_1080p.get("b").unwrap());
+            let b_4k = parse_mbps(opts_4k.get("b").unwrap());
+            assert_eq!(
+                b_4k,
+                b_1080p * 4,
+                "{encoder} q={q}: 4K bitrate should scale 4x"
+            );
+            assert!(
+                b_1080p >= prev_1080p,
+                "{encoder} q={q}: non-monotonic bitrate"
+            );
+
+            prev_q = mf_q_1080p;
+            prev_1080p = b_1080p;
+        }
+    }
+
+    // HEVC keeps lower fallback target bitrates than H.264 across presets and numeric quality.
+    for quality in [
+        Quality::Preset(QualityPreset::Fast),
+        Quality::Preset(QualityPreset::Balanced),
+        Quality::Preset(QualityPreset::High),
+        Quality::Value(25),
+        Quality::Value(50),
+        Quality::Value(85),
+    ] {
+        let h264 = build_encoder_opts("h264_mf", quality, None, 3840, 2160);
+        let hevc = build_encoder_opts("hevc_mf", quality, None, 3840, 2160);
+        assert!(
+            parse_mbps(hevc.get("b").unwrap()) < parse_mbps(h264.get("b").unwrap()),
+            "{quality:?}: HEVC 4K bitrate should stay below H.264"
+        );
+    }
 }
