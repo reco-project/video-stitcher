@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::SyncSender,
 };
 
@@ -193,10 +193,21 @@ pub(super) fn camera_offset(count: usize, camera: usize, offset: i64) -> u64 {
 struct Input {
     path: InputPath,
     offset: u64,
+    seekable: AtomicBool,
     verified: AtomicU64,
     /// Exact frame counts of completed verified segments `0..k`, published
     /// before advancing `verified` with `Ordering::Release`.
     verified_segments: Mutex<Vec<u64>>,
+}
+
+impl Input {
+    fn mark_non_seekable(&self, camera: usize, reason: &str) {
+        if self.seekable.swap(false, Ordering::AcqRel) {
+            log::warn!(
+                "Camera {camera} input is not seekable ({reason}); using sequential decode for seeks"
+            );
+        }
+    }
 }
 
 fn locate_verified_segment(segments: &[u64], mut frame: u64) -> (usize, u64) {
@@ -215,20 +226,46 @@ pub(super) struct DecodeInputs {
 }
 
 impl DecodeInputs {
-    pub(super) fn new(inputs: &[InputPath], offset: i64, backend: Backend) -> Self {
+    pub(super) fn new(
+        inputs: &[InputPath],
+        offset: i64,
+        backend: Backend,
+        probe_seekable: &[bool],
+    ) -> Self {
         Self {
             backend,
             cameras: inputs
                 .iter()
                 .enumerate()
-                .map(|(camera, path)| Input {
-                    path: path.clone(),
-                    offset: camera_offset(inputs.len(), camera, offset),
-                    verified: AtomicU64::new(0),
-                    verified_segments: Mutex::new(Vec::new()),
+                .map(|(camera, path)| {
+                    let seekable = probe_seekable.get(camera).copied().unwrap_or(true);
+                    if !seekable {
+                        log::warn!(
+                            "Camera {camera} input is not seekable (I/O context reports non-seekable); using sequential decode for seeks"
+                        );
+                    }
+                    Input {
+                        path: path.clone(),
+                        offset: camera_offset(inputs.len(), camera, offset),
+                        seekable: AtomicBool::new(seekable),
+                        verified: AtomicU64::new(0),
+                        verified_segments: Mutex::new(Vec::new()),
+                    }
                 })
                 .collect(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_seekable(&self, camera: usize) -> bool {
+        self.cameras[camera].seekable.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_seekable(&self, camera: usize, seekable: bool) {
+        self.cameras[camera]
+            .seekable
+            .store(seekable, Ordering::Release);
     }
 
     pub(super) fn run(
@@ -309,14 +346,16 @@ impl DecodeInputs {
         stage: Stage<T>,
         assemble: fn(Vec<T>) -> FrameSet,
     ) -> Result<(), SourceError> {
-        // Take the fast path only when every camera can reach the aligned target.
-        // Otherwise walk collection boundaries so a short camera's EOF never
-        // hides an error or exposes a later error from the longer camera.
+        // Take the fast path only when every camera is seekable and can reach
+        // the aligned target. Otherwise walk collection boundaries sequentially
+        // so non-seekable inputs (e.g. GVFS mounts) skip failing seeks and
+        // redundant reopens, and a short camera's EOF never hides an error.
         let fast = target != 0
             && self.cameras.iter().all(|camera| {
-                target
-                    .checked_add(camera.offset)
-                    .is_some_and(|frame| frame < camera.verified.load(Ordering::Acquire))
+                camera.seekable.load(Ordering::Acquire)
+                    && target
+                        .checked_add(camera.offset)
+                        .is_some_and(|frame| frame < camera.verified.load(Ordering::Acquire))
             });
         let mut cameras = Cameras::new(stop);
         for index in 0..self.cameras.len() {
@@ -358,6 +397,9 @@ impl DecodeInputs {
             decoder.width(),
             decoder.height()
         );
+        if !decoder.is_seekable() {
+            input.mark_non_seekable(index, "I/O context reports non-seekable");
+        }
         let mut rate = decoder.zero_origin_frame_rate();
         let mut current_segment = start_segment;
         let mut segment_frame = 0u64;
@@ -366,21 +408,37 @@ impl DecodeInputs {
         let mut discard = target;
         let mut ready = false;
         if fast {
-            ready = rate
-                .and_then(|rate| decoder.frame_grid_pts(local_frame, rate))
-                .is_some_and(|pts| {
-                    self.seek_grid(&mut decoder, start_segment, pts, stop)
-                        .unwrap_or(false)
-                });
+            let can_seek = input.seekable.load(Ordering::Acquire) && decoder.is_seekable();
+            let mut attempted_seek = false;
+            if can_seek {
+                ready = rate
+                    .and_then(|rate| decoder.frame_grid_pts(local_frame, rate))
+                    .is_some_and(|pts| {
+                        attempted_seek = true;
+                        match self.seek_grid(&mut decoder, start_segment, pts, stop) {
+                            Ok(hit) => hit,
+                            Err(error) => {
+                                if error.is_non_seekable() {
+                                    input.mark_non_seekable(index, &error.to_string());
+                                }
+                                false
+                            }
+                        }
+                    });
+            }
             if ready {
                 offset = 0;
             } else {
                 if stop.is_cancelled() {
                     return Ok(());
                 }
-                // Release hardware decode resources before opening segment 0.
-                drop(decoder);
-                decoder = open(0)?;
+                // Reuse the already-open segment 0 decoder if we never called
+                // seek_grid on it (non-seekable detected before seeking).
+                if start_segment != 0 || attempted_seek {
+                    // Release hardware decode resources before opening segment 0.
+                    drop(decoder);
+                    decoder = open(0)?;
+                }
                 // The other cameras already start at the target in this generation.
                 offset += target;
             }

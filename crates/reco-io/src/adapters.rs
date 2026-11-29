@@ -42,19 +42,40 @@ pub fn inspect_recordings(inputs: &[crate::stitch_job::InputPath]) -> Vec<Record
 pub(crate) fn probe_recordings(
     inputs: &[crate::stitch_job::InputPath],
 ) -> (Vec<Option<Vec<u64>>>, Vec<RecordingInspection>) {
+    probe_recordings_with_first(inputs, &[])
+}
+
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn probe_recordings_with_first(
+    inputs: &[crate::stitch_job::InputPath],
+    first_segments: &[Option<ffmpeg::decoder::RecordingMetadata>],
+) -> (Vec<Option<Vec<u64>>>, Vec<RecordingInspection>) {
     let mut warnings = Vec::new();
     let mut cameras = Vec::new();
     let counts = inputs
         .iter()
-        .map(|input| {
+        .enumerate()
+        .map(|(camera, input)| {
             let mut issues = RecordingInspection::default();
             let mut baseline = None;
             let counts = input
                 .all_paths()
                 .iter()
                 .enumerate()
-                .map(
-                    |(index, path)| match ffmpeg::decoder::probe_recording(path) {
+                .map(|(index, path)| {
+                    let metadata = if index == 0
+                        && let Some(Some(preprobed)) = first_segments.get(camera)
+                    {
+                        Ok(ffmpeg::decoder::RecordingMetadata {
+                            frames: preprobed.frames,
+                            size: preprobed.size,
+                            rate: preprobed.rate,
+                            rotation: preprobed.rotation,
+                        })
+                    } else {
+                        ffmpeg::decoder::probe_recording(path)
+                    };
+                    match metadata {
                         Ok(metadata) => {
                             if index == 0 {
                                 issues.first_size = Some(metadata.size);
@@ -107,8 +128,8 @@ pub(crate) fn probe_recordings(
                             issues.recording_warnings.push(warning);
                             None
                         }
-                    },
-                )
+                    }
+                })
                 // Visit every file even after an unknown count.
                 .collect::<Vec<_>>()
                 .into_iter()

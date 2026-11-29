@@ -81,7 +81,13 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe, CalibrationIoError> {
 /// Extract YUV420P frames from a video at specific frame indices.
 ///
 /// Seeks to each frame index (converted to seconds via the video's
-/// frame rate) and decodes a single frame. Returns one frame per requested index in the same order, including duplicates. An index with no image within half a frame interval of its expected time returns [`CalibrationIoError::FrameUnavailable`], rather than substituting the last image or shifting subsequent pairs.
+/// frame rate) and decodes a single frame. When the underlying stream is not
+/// seekable (for example a pipe, FIFO, or GVFS/FUSE mount), steps through the
+/// stream sequentially in a single pass instead of failing on seek. Returns one
+/// frame per requested index in the same order, including duplicates. An index
+/// with no image within half a frame interval of its expected time returns
+/// [`CalibrationIoError::FrameUnavailable`], rather than substituting the last
+/// image or shifting subsequent pairs.
 ///
 /// This is the I/O complement to
 /// [`CalibrationPipeline::frame_indices()`](https://docs.rs/reco-calibrate).
@@ -91,23 +97,120 @@ pub fn extract_frames(
 ) -> Result<Vec<Yuv420pFrame>, CalibrationIoError> {
     let mut decoder = VideoDecoder::open(video_path)?;
     let fps = decoder.fps().ok_or(CalibrationIoError::UnknownFrameRate)?;
-    let mut frames = Vec::with_capacity(frame_indices.len());
+    if frame_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !decoder.is_seekable() {
+        log::info!(
+            "Calibration frame extraction: {} is not seekable; stepping sequentially",
+            video_path.display()
+        );
+        return extract_frames_sequential(&mut decoder, fps, frame_indices);
+    }
 
-    for &target_idx in frame_indices {
+    let mut frames = Vec::with_capacity(frame_indices.len());
+    let half_frame = 0.5 / fps;
+
+    for (pos, &target_idx) in frame_indices.iter().enumerate() {
         let target_secs = target_idx as f64 / fps;
         decoder.seek_to_secs(target_secs)?;
 
         let mut selected = None;
         while let Some(yuv) = decoder.next_frame()? {
             let frame_time = yuv.timestamp_us as f64 / 1_000_000.0;
-            if frame_time >= target_secs - 0.5 / fps {
-                if frame_time <= target_secs + 0.5 / fps {
+            if frame_time >= target_secs - half_frame {
+                if frame_time <= target_secs + half_frame {
                     selected = Some(yuv);
                 }
                 break;
             }
         }
         frames.push(selected.ok_or(CalibrationIoError::FrameUnavailable(target_idx))?);
+
+        // If seek_to_secs discovered at runtime that the stream is non-seekable
+        // (e.g. a GVFS mount returning ESPIPE), collect the rest in one sequential pass.
+        if !decoder.is_seekable() && pos + 1 < frame_indices.len() {
+            let remaining = &frame_indices[pos + 1..];
+            let tail = if remaining.iter().all(|&idx| idx > target_idx) {
+                extract_frames_sequential(&mut decoder, fps, remaining)?
+            } else {
+                drop(decoder);
+                let mut fresh = VideoDecoder::open(video_path)?;
+                extract_frames_sequential(&mut fresh, fps, remaining)?
+            };
+            frames.extend(tail);
+            break;
+        }
+    }
+
+    Ok(frames)
+}
+
+/// Collect every requested index in a single sequential pass over `decoder`,
+/// preserving requested order, duplicate indices, and exact half-frame-interval
+/// matching semantics.
+fn extract_frames_sequential(
+    decoder: &mut VideoDecoder,
+    fps: f64,
+    frame_indices: &[u64],
+) -> Result<Vec<Yuv420pFrame>, CalibrationIoError> {
+    let mut targets = frame_indices.to_vec();
+    targets.sort_unstable();
+    targets.dedup();
+
+    let half_frame = 0.5 / fps;
+    let mut found: Vec<Option<Yuv420pFrame>> = vec![None; targets.len()];
+    let mut next_target = 0usize;
+
+    while next_target < targets.len() {
+        let Some(yuv) = decoder.next_frame()? else {
+            break;
+        };
+        let frame_time = yuv.timestamp_us as f64 / 1_000_000.0;
+
+        while next_target < targets.len() {
+            let target_secs = targets[next_target] as f64 / fps;
+            if frame_time > target_secs + half_frame {
+                next_target += 1;
+            } else {
+                break;
+            }
+        }
+
+        while next_target < targets.len() {
+            let target_secs = targets[next_target] as f64 / fps;
+            if frame_time < target_secs - half_frame {
+                break;
+            }
+            if frame_time <= target_secs + half_frame {
+                found[next_target] = Some(yuv.clone());
+            }
+            next_target += 1;
+        }
+    }
+
+    let mut by_index: std::collections::HashMap<u64, Yuv420pFrame> = targets
+        .into_iter()
+        .zip(found)
+        .filter_map(|(idx, frame)| frame.map(|f| (idx, f)))
+        .collect();
+    let mut remaining_uses: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::with_capacity(frame_indices.len());
+    for &idx in frame_indices {
+        *remaining_uses.entry(idx).or_insert(0) += 1;
+    }
+
+    let mut frames = Vec::with_capacity(frame_indices.len());
+    for &target_idx in frame_indices {
+        let uses = remaining_uses.get_mut(&target_idx).expect("counted above");
+        *uses -= 1;
+        let frame = if *uses == 0 {
+            by_index.remove(&target_idx)
+        } else {
+            by_index.get(&target_idx).cloned()
+        }
+        .ok_or(CalibrationIoError::FrameUnavailable(target_idx))?;
+        frames.push(frame);
     }
 
     Ok(frames)

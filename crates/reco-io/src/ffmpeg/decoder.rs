@@ -25,8 +25,11 @@ pub use hw_frame::VtFrame;
 pub use hw_frame::{SharedHwDevice, create_shared_hw_device};
 use hw_frame::{attach_shared_hw_device, is_hw_frame, raw_i32_to_pix_fmt, try_hwaccel};
 
-pub(crate) use probe::probe_recording;
-use probe::{is_plausible_rate, pick_frame_rate, probe_chain, stream_color, stream_rotation};
+pub(crate) use probe::{RecordingMetadata, probe_recording};
+use probe::{
+    is_plausible_rate, pick_frame_rate, probe_chain, recording_metadata_from_context, stream_color,
+    stream_rotation,
+};
 
 use ffmpeg::Rescale;
 use ffmpeg::format::{Pixel, input};
@@ -58,6 +61,11 @@ pub enum DecodeError {
     /// stringified at the `From` boundary because it is not `Clone`).
     #[error("FFmpeg: {0}")]
     Ffmpeg(String),
+
+    /// The underlying input stream does not support random seeking
+    /// (for example a pipe, FIFO, or non-seekable GVFS/FUSE mount).
+    #[error("stream is not seekable: {0}")]
+    NonSeekable(String),
 
     /// No video stream found in the file.
     #[error("no video stream found")]
@@ -99,9 +107,37 @@ pub enum DecodeError {
     },
 }
 
+impl DecodeError {
+    /// Whether this error indicates that random seeking is unsupported by the
+    /// underlying stream or filesystem (e.g. `ESPIPE`, `EOPNOTSUPP`, `ENOSYS`).
+    pub fn is_non_seekable(&self) -> bool {
+        matches!(self, Self::NonSeekable(_))
+    }
+}
+
 impl From<ffmpeg::Error> for DecodeError {
     fn from(e: ffmpeg::Error) -> Self {
         Self::Ffmpeg(e.to_string())
+    }
+}
+
+/// Whether an FFmpeg error from a seek call indicates that seeking is not
+/// supported by the underlying I/O or container (such as Unix pipes/FIFOs or
+/// GVFS/FUSE mounts returning `ESPIPE`, `EOPNOTSUPP`, `ENOTSUP`, or `ENOSYS`).
+///
+/// `AVERROR_EOF` is treated as non-seekable only when the I/O context already
+/// reports `seekable == 0`, so seeking past the end of a normal seekable file
+/// is not misclassified.
+fn is_non_seekable_seek_error(error: ffmpeg::Error, pb_seekable: bool) -> bool {
+    match error {
+        ffmpeg::Error::Other { errno } => {
+            errno == ffmpeg::error::ESPIPE
+                || errno == ffmpeg::error::EOPNOTSUPP
+                || errno == ffmpeg::error::ENOTSUP
+                || errno == ffmpeg::error::ENOSYS
+        }
+        ffmpeg::Error::Eof => !pb_seekable,
+        _ => false,
     }
 }
 
@@ -186,6 +222,7 @@ struct ActiveSegment {
     time_base: ffmpeg::Rational,
     start_time_us: i64,
     eof_sent: bool,
+    seek_verified: bool,
     backend: DecodeBackend,
     #[cfg(target_os = "windows")]
     pending_hw_init: Option<Arc<Mutex<()>>>,
@@ -235,8 +272,29 @@ impl ActiveSegment {
         self.pts_to_us(ticks as i64, false)
     }
 
+    fn is_seekable(&self) -> bool {
+        // SAFETY: `self.input` is a live AVFormatContext owned by `self`.
+        unsafe {
+            let pb = (*self.input.as_ptr()).pb;
+            !pb.is_null()
+                && ((*pb).seekable & (ffi::AVIO_SEEKABLE_NORMAL | ffi::AVIO_SEEKABLE_TIME)) != 0
+        }
+    }
+
     fn seek_us(&mut self, ts: i64) -> Result<(), DecodeError> {
-        self.input.seek(ts, ..ts)?;
+        let pb_seekable = self.is_seekable();
+        if !pb_seekable {
+            return Err(DecodeError::NonSeekable(
+                "underlying I/O context is not seekable".into(),
+            ));
+        }
+        self.input.seek(ts, ..ts).map_err(|err| {
+            if is_non_seekable_seek_error(err, pb_seekable) {
+                DecodeError::NonSeekable(err.to_string())
+            } else {
+                err.into()
+            }
+        })?;
         self.decoder.flush();
         self.eof_sent = false;
         Ok(())
@@ -270,6 +328,18 @@ struct OpenedSegment {
     is_10bit: bool,
     is_full_range: bool,
     color_metadata: super::ColorMetadata,
+}
+
+enum SequentialSeekPlan {
+    AlreadyPositioned,
+    AdvanceInPlace,
+    ReopenAndAdvance,
+}
+
+struct SingleSource {
+    path: PathBuf,
+    shared_device: Option<SharedHwDevice>,
+    force_software: bool,
 }
 
 struct SegmentChain {
@@ -320,6 +390,7 @@ pub struct VideoDecoder {
     sw_frame: VideoFrame,
     converted_frame: VideoFrame,
     active: Option<ActiveSegment>,
+    single_source: Option<SingleSource>,
     chain: Option<SegmentChain>,
     width: u32,
     height: u32,
@@ -332,6 +403,11 @@ pub struct VideoDecoder {
     color_metadata_frozen: bool,
     last_frame_color: Option<super::ColorMetadata>,
     require_timestamps: bool,
+    seekable: bool,
+    non_seekable_logged: bool,
+    pending_frame: bool,
+    last_delivered_ts_us: Option<i64>,
+    reached_eof: bool,
     live_audio: Option<super::live_audio::LiveAudio>,
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
@@ -353,7 +429,9 @@ impl VideoDecoder {
     pub fn open(path: &Path) -> Result<Self, DecodeError> {
         crate::init();
         let ictx = input(path)?;
-        Self::from_input_context(ictx)
+        let mut decoder = Self::from_input_context(ictx)?;
+        decoder.set_single_source(path, None, false);
+        Ok(decoder)
     }
 
     /// Open with software decode, skipping the hardware-acceleration
@@ -362,7 +440,9 @@ impl VideoDecoder {
     pub fn open_software(path: &Path) -> Result<Self, DecodeError> {
         crate::init();
         let ictx = input(path)?;
-        Self::from_input_context_inner(ictx, None, true, false)
+        let mut decoder = Self::from_input_context_inner(ictx, None, true, false)?;
+        decoder.set_single_source(path, None, true);
+        Ok(decoder)
     }
 
     /// [`Self::open_input`] with software decode forced (see
@@ -404,6 +484,8 @@ impl VideoDecoder {
         if let Some(probe) = probe {
             decoder.is_full_range = probe.full_range;
             decoder.color_metadata = probe.color;
+        } else {
+            decoder.set_single_source(path, None, force_software);
         }
         Ok(decoder)
     }
@@ -420,7 +502,9 @@ impl VideoDecoder {
         match input_path {
             crate::stitch_job::InputPath::Single(p) => {
                 let ictx = input(p)?;
-                Self::from_input_context_with_shared(ictx, shared)
+                let mut decoder = Self::from_input_context_with_shared(ictx, shared)?;
+                decoder.set_single_source(p, Some(shared), false);
+                Ok(decoder)
             }
             // Chained segments must also attach the shared device so every segment
             // stays on the same D3D11 device as the staging pool.
@@ -428,6 +512,27 @@ impl VideoDecoder {
                 Self::open_chained_at(paths, 0, Some(shared), false)
             }
         }
+    }
+
+    fn set_single_source(
+        &mut self,
+        path: &Path,
+        shared: Option<&SharedHwDevice>,
+        force_software: bool,
+    ) {
+        let shared_device = if let Some(shared) = shared {
+            Some(shared.new_ref())
+        } else {
+            self.active.as_ref().and_then(|active| {
+                SharedHwDevice::from_device_ref(active.hw_device_ref.as_ptr(), active.backend)
+            })
+        };
+        let force_software = force_software || self.backend == DecodeBackend::Software;
+        self.single_source = Some(SingleSource {
+            path: path.to_path_buf(),
+            shared_device,
+            force_software,
+        });
     }
 
     fn from_input_context(ictx: ffmpeg::format::context::Input) -> Result<Self, DecodeError> {
@@ -564,6 +669,7 @@ impl VideoDecoder {
             time_base,
             start_time_us,
             eof_sent: false,
+            seek_verified: false,
             backend,
             #[cfg(target_os = "windows")]
             pending_hw_init: if backend == DecodeBackend::D3d11va {
@@ -596,12 +702,14 @@ impl VideoDecoder {
         let y_size = opened.width as usize * opened.height as usize;
         let uv_size = (opened.width as usize / 2) * (opened.height as usize / 2);
         let backend = opened.active.backend;
+        let seekable = opened.active.is_seekable();
 
         Ok(Self {
             decoded_frame: VideoFrame::empty(),
             sw_frame: VideoFrame::empty(),
             converted_frame: VideoFrame::empty(),
             active: Some(opened.active),
+            single_source: None,
             chain: None,
             width: opened.width,
             height: opened.height,
@@ -614,6 +722,11 @@ impl VideoDecoder {
             color_metadata_frozen: !live,
             last_frame_color: None,
             require_timestamps: live,
+            seekable,
+            non_seekable_logged: false,
+            pending_frame: false,
+            last_delivered_ts_us: None,
+            reached_eof: false,
             live_audio: None,
             y_buf: Vec::with_capacity(y_size),
             u_buf: Vec::with_capacity(uv_size),
@@ -647,7 +760,11 @@ impl VideoDecoder {
         if paths.len() <= 1 {
             let p = paths.first().map(|p| p.as_path()).unwrap_or(Path::new(""));
             return match shared {
-                Some(s) => Self::from_input_context_with_shared(input(p)?, s),
+                Some(s) => {
+                    let mut decoder = Self::from_input_context_with_shared(input(p)?, s)?;
+                    decoder.set_single_source(p, Some(s), false);
+                    Ok(decoder)
+                }
                 None if force_software => Self::open_software(p),
                 None => Self::open(p),
             };
@@ -708,34 +825,7 @@ impl VideoDecoder {
             .ok_or_else(|| DecodeError::Ffmpeg("no active decoder segment".into()))
     }
 
-    /// Release the active segment before opening `index` so hardware decode
-    /// surfaces are freed prior to allocating the next segment's pool.
-    fn open_segment_index(&mut self, index: usize, offset_us: i64) -> Result<(), DecodeError> {
-        self.active = None;
-        self.decoded_frame = VideoFrame::empty();
-        self.sw_frame = VideoFrame::empty();
-        self.converted_frame = VideoFrame::empty();
-        self.last_frame_color = None;
-
-        let (path, force_software) = {
-            let chain = self
-                .chain
-                .as_mut()
-                .ok_or_else(|| DecodeError::Ffmpeg("no chained segments configured".into()))?;
-            chain.current = index;
-            chain.current_offset_us = offset_us;
-            chain.last_local_pts_us = None;
-            chain.last_frame_step_us = None;
-            (chain.paths[index].clone(), chain.force_software)
-        };
-
-        let ictx = input(&path)?;
-        let shared = self
-            .chain
-            .as_ref()
-            .and_then(|chain| chain.shared_device.as_ref());
-        let opened = Self::open_segment_context(ictx, shared, force_software, false)?;
-
+    fn validate_reopened_segment(&self, opened: &OpenedSegment) -> Result<(), DecodeError> {
         if opened.width != self.width || opened.height != self.height {
             return Err(DecodeError::ConversionError(format!(
                 "decoded dimensions changed from {}x{} to {}x{}",
@@ -763,26 +853,90 @@ impl VideoDecoder {
             .color_metadata
             .matches_description(opened.color_metadata)
         {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(DecodeError::ConversionError(format!(
-                    "decoded color metadata changed under a fixed source description (opening: {}; segment: {})",
-                    self.color_metadata, opened.color_metadata
-                )));
-            }
-            Err(reason) => {
-                return Err(DecodeError::ConversionError(format!(
-                    "decoded color metadata changed under a fixed source description (opening: {}; segment: {}): {reason}",
-                    self.color_metadata, opened.color_metadata
-                )));
-            }
+            Ok(true) => Ok(()),
+            Ok(false) => Err(DecodeError::ConversionError(format!(
+                "decoded color metadata changed under a fixed source description (opening: {}; segment: {})",
+                self.color_metadata, opened.color_metadata
+            ))),
+            Err(reason) => Err(DecodeError::ConversionError(format!(
+                "decoded color metadata changed under a fixed source description (opening: {}; segment: {}): {reason}",
+                self.color_metadata, opened.color_metadata
+            ))),
         }
+    }
+
+    /// Reopen a single-file decoder from the beginning of the stream so a
+    /// non-seekable input can recover from backward or failed seeks.
+    fn reopen_single_file(&mut self) -> Result<(), DecodeError> {
+        let (path, force_software) = {
+            let source = self.single_source.as_ref().ok_or_else(|| {
+                DecodeError::NonSeekable(
+                    "cannot reopen non-seekable stream without a file path".into(),
+                )
+            })?;
+            (source.path.clone(), source.force_software)
+        };
+
+        // Release hardware decode surfaces before opening the replacement context.
+        self.active = None;
+        self.decoded_frame = VideoFrame::empty();
+        self.sw_frame = VideoFrame::empty();
+        self.converted_frame = VideoFrame::empty();
+        self.last_frame_color = None;
+        self.pending_frame = false;
+        self.last_delivered_ts_us = None;
+        self.reached_eof = false;
+
+        let ictx = input(&path)?;
+        let shared = self
+            .single_source
+            .as_ref()
+            .and_then(|source| source.shared_device.as_ref());
+        let opened = Self::open_segment_context(ictx, shared, force_software, false)?;
+        self.validate_reopened_segment(&opened)?;
+        self.seekable = self.seekable && opened.active.is_seekable();
+        self.active = Some(opened.active);
+        Ok(())
+    }
+
+    /// Release the active segment before opening `index` so hardware decode
+    /// surfaces are freed prior to allocating the next segment's pool.
+    fn open_segment_index(&mut self, index: usize, offset_us: i64) -> Result<(), DecodeError> {
+        self.active = None;
+        self.decoded_frame = VideoFrame::empty();
+        self.sw_frame = VideoFrame::empty();
+        self.converted_frame = VideoFrame::empty();
+        self.last_frame_color = None;
+        self.pending_frame = false;
+        self.last_delivered_ts_us = None;
+        self.reached_eof = false;
+
+        let (path, force_software) = {
+            let chain = self
+                .chain
+                .as_mut()
+                .ok_or_else(|| DecodeError::Ffmpeg("no chained segments configured".into()))?;
+            chain.current = index;
+            chain.current_offset_us = offset_us;
+            chain.last_local_pts_us = None;
+            chain.last_frame_step_us = None;
+            (chain.paths[index].clone(), chain.force_software)
+        };
+
+        let ictx = input(&path)?;
+        let shared = self
+            .chain
+            .as_ref()
+            .and_then(|chain| chain.shared_device.as_ref());
+        let opened = Self::open_segment_context(ictx, shared, force_software, false)?;
+        self.validate_reopened_segment(&opened)?;
 
         if index == 0
             && let Some(chain) = &mut self.chain
         {
             chain.current_offset_us = opened.active.start_time_us;
         }
+        self.seekable = self.seekable && opened.active.is_seekable();
         self.active = Some(opened.active);
         Ok(())
     }
@@ -913,11 +1067,172 @@ impl VideoDecoder {
         }
     }
 
+    /// Whether the active input stream supports random seeking.
+    ///
+    /// Returns `false` when FFmpeg reports a non-seekable `AVIOContext` (such
+    /// as a pipe, FIFO, or GVFS/FUSE mount without random-access seek) or
+    /// after a seek has failed with a non-seekable error (`ESPIPE`,
+    /// `EOPNOTSUPP`, `ENOSYS`).
+    pub fn is_seekable(&self) -> bool {
+        self.seekable && self.active.as_ref().is_some_and(ActiveSegment::is_seekable)
+    }
+
+    /// Extract container metadata from the currently open input without reopening it.
+    pub(crate) fn recording_metadata(&self) -> Result<RecordingMetadata, DecodeError> {
+        let active = self.active_ref()?;
+        recording_metadata_from_context(&active.input)
+    }
+
+    fn mark_non_seekable(&mut self, reason: &str) {
+        self.seekable = false;
+        if !self.non_seekable_logged {
+            self.non_seekable_logged = true;
+            log::warn!(
+                "Input stream is not seekable ({reason}); falling back to sequential decode for seeks"
+            );
+        }
+    }
+
+    fn reset_seek_position_state(&mut self) {
+        self.pending_frame = false;
+        self.last_delivered_ts_us = None;
+        self.reached_eof = false;
+        self.last_frame_color = None;
+        if let Some(chain) = &mut self.chain {
+            chain.last_local_pts_us = None;
+            chain.last_frame_step_us = None;
+        }
+    }
+
+    /// Advance sequentially until the next decoded frame has timestamp `>= target_us`
+    /// and retain it as `pending_frame`, or stop at EOF.
+    fn advance_to_timestamp_us(&mut self, target_us: i64) -> Result<(), DecodeError> {
+        while self.receive_frame_inner()? {
+            let ts = self.frame_timestamp_us()?;
+            if ts >= target_us {
+                self.pending_frame = true;
+                return Ok(());
+            }
+            self.last_delivered_ts_us = Some(ts);
+        }
+        self.reached_eof = true;
+        Ok(())
+    }
+
+    /// Decide whether the current sequential decoder position is already at
+    /// `target_us`, can advance forward in place without reopening, or must
+    /// reopen from the start because it has already passed `target_us` or hit EOF.
+    fn prepare_forward_sequential_seek(
+        &mut self,
+        secs: f64,
+        target_us: i64,
+    ) -> Result<SequentialSeekPlan, DecodeError> {
+        if self.reached_eof {
+            return Ok(SequentialSeekPlan::ReopenAndAdvance);
+        }
+        if self.pending_frame {
+            let pending_ts = self.frame_timestamp_us()?;
+            if pending_ts == target_us {
+                self.last_frame_color = None;
+                return Ok(SequentialSeekPlan::AlreadyPositioned);
+            }
+            if pending_ts < target_us {
+                self.pending_frame = false;
+                self.last_delivered_ts_us = Some(pending_ts);
+                self.last_frame_color = None;
+                return Ok(SequentialSeekPlan::AdvanceInPlace);
+            }
+            return Ok(SequentialSeekPlan::ReopenAndAdvance);
+        }
+        match self.last_delivered_ts_us {
+            None => {
+                self.last_frame_color = None;
+                if secs <= 0.0 {
+                    Ok(SequentialSeekPlan::AlreadyPositioned)
+                } else {
+                    Ok(SequentialSeekPlan::AdvanceInPlace)
+                }
+            }
+            Some(last_ts) if secs > 0.0 && last_ts < target_us => {
+                self.last_frame_color = None;
+                Ok(SequentialSeekPlan::AdvanceInPlace)
+            }
+            Some(_) => Ok(SequentialSeekPlan::ReopenAndAdvance),
+        }
+    }
+
+    fn seek_sequential_single(&mut self, secs: f64, target_us: i64) -> Result<(), DecodeError> {
+        match self.prepare_forward_sequential_seek(secs, target_us)? {
+            SequentialSeekPlan::AlreadyPositioned => Ok(()),
+            SequentialSeekPlan::AdvanceInPlace => self.advance_to_timestamp_us(target_us),
+            SequentialSeekPlan::ReopenAndAdvance => {
+                self.reopen_single_file()?;
+                if secs > 0.0 {
+                    self.advance_to_timestamp_us(target_us)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Verify the first FFmpeg seek on an active segment actually repositioned
+    /// the stream.
+    ///
+    /// Demuxers like `mov` defer `avio_seek` until the next `av_read_frame`,
+    /// while demuxers like `matroska` ignore a failed `avio_seek` and return
+    /// success without moving the stream. Decoding one frame into
+    /// `pending_frame` catches both without extra decode work on the caller's
+    /// next `next_frame()`.
+    fn verify_seek_landed(
+        &mut self,
+        prev_ts_us: Option<i64>,
+        target_us: i64,
+        base_offset_us: i64,
+    ) -> Result<bool, DecodeError> {
+        if self.active_ref()?.seek_verified || (prev_ts_us.is_none() && target_us <= base_offset_us)
+        {
+            return Ok(true);
+        }
+        match self.receive_active_frame() {
+            Ok(true) => {
+                self.record_chain_frame_pts()?;
+                let landed_ts = self.frame_timestamp_us()?;
+                let backward = prev_ts_us.is_some_and(|prev| target_us <= prev);
+                if backward && prev_ts_us.is_some_and(|prev| landed_ts > prev) {
+                    self.mark_non_seekable("seek did not reposition stream");
+                    return Ok(false);
+                }
+                self.pending_frame = true;
+                if backward || landed_ts > base_offset_us {
+                    self.active_mut()?.seek_verified = true;
+                }
+                Ok(true)
+            }
+            Ok(false) => {
+                if prev_ts_us.is_some_and(|prev| target_us <= prev) {
+                    self.mark_non_seekable("backward seek landed at EOF");
+                    return Ok(false);
+                }
+                if self.chain.is_none() {
+                    self.reached_eof = true;
+                }
+                Ok(true)
+            }
+            Err(DecodeError::NonSeekable(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Seek to approximately the given timestamp in seconds.
     ///
     /// Seeks to the nearest keyframe before the target time, then the
     /// caller should call `next_frame()` to advance to the exact frame.
     /// Flushes the decoder so that subsequent frames are decoded fresh.
+    ///
+    /// On non-seekable streams (for example pipes, FIFOs, or GVFS mounts
+    /// returning `ESPIPE`), falls back to sequential decoding: forward seeks
+    /// stay on the active stream, while backward or failed seeks reopen the
+    /// source from the beginning and advance to the target timestamp.
     pub fn seek_to_secs(&mut self, secs: f64) -> Result<(), DecodeError> {
         if !secs.is_finite() {
             return Err(DecodeError::ConversionError(
@@ -925,11 +1240,39 @@ impl VideoDecoder {
             ));
         }
         if self.chain.is_none() {
-            let active = self.active_mut()?;
-            let ts = active.seek_timestamp_us(secs)?;
-            active.seek_us(ts)?;
-            self.last_frame_color = None;
-            return Ok(());
+            let (ts, base_offset_us) = {
+                let active = self.active_ref()?;
+                (active.seek_timestamp_us(secs)?, active.start_time_us)
+            };
+            if !self.is_seekable() {
+                self.mark_non_seekable("I/O context is not seekable");
+                return self.seek_sequential_single(secs, ts);
+            }
+            let prev_ts_us = self.last_delivered_ts_us;
+            match self.active_mut()?.seek_us(ts) {
+                Ok(()) => {
+                    self.reset_seek_position_state();
+                    if self.verify_seek_landed(prev_ts_us, ts, base_offset_us)? {
+                        return Ok(());
+                    }
+                    self.reopen_single_file()?;
+                    if secs > 0.0 {
+                        self.advance_to_timestamp_us(ts)?;
+                    }
+                    return Ok(());
+                }
+                Err(DecodeError::NonSeekable(reason)) => {
+                    self.mark_non_seekable(&reason);
+                    // A failed FFmpeg seek may have flushed or corrupted demuxer
+                    // state, so reopen cleanly before advancing sequentially.
+                    self.reopen_single_file()?;
+                    if secs > 0.0 {
+                        self.advance_to_timestamp_us(ts)?;
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
         }
 
         let target_us_f64 = (secs * f64::from(ffi::AV_TIME_BASE)).round();
@@ -943,38 +1286,61 @@ impl VideoDecoder {
         }
         let target_us = target_us_f64 as i64;
 
-        let (target_index, seg_offset_us, same_segment) = {
+        let target_segment = {
             let chain = self.chain.as_ref().expect("checked above");
-            let (target_index, seg_offset_us) = if target_us <= 0 {
-                (0usize, 0_i64)
+            if target_us <= 0 {
+                Ok((0usize, 0_i64))
             } else {
                 let mut offset_us = 0_i64;
-                let mut chosen = (chain.paths.len() - 1, 0_i64);
+                let mut chosen = Ok((chain.paths.len() - 1, 0_i64));
                 for (index, &duration) in chain.durations_us.iter().enumerate() {
                     if index + 1 == chain.paths.len() {
-                        chosen = (index, offset_us);
+                        chosen = Ok((index, offset_us));
                         break;
                     }
                     let Some(dur) = duration.filter(|&d| d > 0) else {
-                        return Err(DecodeError::ConversionError(
+                        chosen = Err(DecodeError::ConversionError(
                             "cannot seek across chained segments with unknown duration".into(),
                         ));
+                        break;
                     };
                     let next_offset = offset_us.saturating_add(dur);
                     if target_us < next_offset {
-                        chosen = (index, offset_us);
+                        chosen = Ok((index, offset_us));
                         break;
                     }
                     offset_us = next_offset;
                 }
                 chosen
-            };
-            (
-                target_index,
-                seg_offset_us,
-                self.active.is_some() && chain.current == target_index,
-            )
+            }
         };
+
+        let (target_index, seg_offset_us) = match target_segment {
+            Ok(target) => target,
+            Err(_) if !self.is_seekable() => {
+                self.mark_non_seekable("I/O context is not seekable");
+                match self.prepare_forward_sequential_seek(secs, target_us)? {
+                    SequentialSeekPlan::AlreadyPositioned => return Ok(()),
+                    SequentialSeekPlan::AdvanceInPlace => {
+                        return self.advance_to_timestamp_us(target_us);
+                    }
+                    SequentialSeekPlan::ReopenAndAdvance => {
+                        self.open_segment_index(0, 0)?;
+                        if secs > 0.0 {
+                            self.advance_to_timestamp_us(target_us)?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        };
+
+        let same_segment = self.active.is_some()
+            && self
+                .chain
+                .as_ref()
+                .is_some_and(|chain| chain.current == target_index);
 
         let local_secs = if target_index == 0 {
             secs
@@ -983,28 +1349,108 @@ impl VideoDecoder {
         };
 
         if same_segment {
-            let active = self.active_mut()?;
-            let mut ts = active.seek_timestamp_us(local_secs)?;
-            if target_index > 0 {
-                ts = ts.saturating_add(active.start_time_us);
+            let (ts, target_global_us, base_offset_us) = {
+                let active = self.active_ref()?;
+                let local_ts = active.seek_timestamp_us(local_secs)?;
+                let seek_ts = if target_index > 0 {
+                    local_ts.saturating_add(active.start_time_us)
+                } else {
+                    local_ts
+                };
+                let global_ts = if target_index > 0 {
+                    seg_offset_us.saturating_add(local_ts)
+                } else {
+                    local_ts
+                };
+                let base_offset = if target_index > 0 {
+                    seg_offset_us
+                } else {
+                    active.start_time_us
+                };
+                (seek_ts, global_ts, base_offset)
+            };
+            if !self.is_seekable() {
+                self.mark_non_seekable("I/O context is not seekable");
+                return match self.prepare_forward_sequential_seek(local_secs, target_global_us)? {
+                    SequentialSeekPlan::AlreadyPositioned => Ok(()),
+                    SequentialSeekPlan::AdvanceInPlace => {
+                        self.advance_to_timestamp_us(target_global_us)
+                    }
+                    SequentialSeekPlan::ReopenAndAdvance => {
+                        self.open_segment_index(target_index, seg_offset_us)?;
+                        if local_secs > 0.0 {
+                            self.advance_to_timestamp_us(target_global_us)?;
+                        }
+                        Ok(())
+                    }
+                };
             }
-            active.seek_us(ts)?;
-            self.last_frame_color = None;
-            if let Some(chain) = &mut self.chain {
-                chain.last_local_pts_us = None;
-                chain.last_frame_step_us = None;
+            let prev_ts_us = self.last_delivered_ts_us;
+            match self.active_mut()?.seek_us(ts) {
+                Ok(()) => {
+                    self.reset_seek_position_state();
+                    if self.verify_seek_landed(prev_ts_us, target_global_us, base_offset_us)? {
+                        return Ok(());
+                    }
+                    self.open_segment_index(target_index, seg_offset_us)?;
+                    if local_secs > 0.0 {
+                        self.advance_to_timestamp_us(target_global_us)?;
+                    }
+                    return Ok(());
+                }
+                Err(DecodeError::NonSeekable(reason)) => {
+                    self.mark_non_seekable(&reason);
+                    self.open_segment_index(target_index, seg_offset_us)?;
+                    if local_secs > 0.0 {
+                        self.advance_to_timestamp_us(target_global_us)?;
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
             }
-            return Ok(());
         }
 
         self.open_segment_index(target_index, seg_offset_us)?;
         if local_secs > 0.0 {
-            let active = self.active_mut()?;
-            let mut ts = active.seek_timestamp_us(local_secs)?;
-            if target_index > 0 {
-                ts = ts.saturating_add(active.start_time_us);
+            let (seek_ts, target_global_us, base_offset_us) = {
+                let active = self.active_ref()?;
+                let local_ts = active.seek_timestamp_us(local_secs)?;
+                let seek_ts = if target_index > 0 {
+                    local_ts.saturating_add(active.start_time_us)
+                } else {
+                    local_ts
+                };
+                let global_ts = if target_index > 0 {
+                    seg_offset_us.saturating_add(local_ts)
+                } else {
+                    local_ts
+                };
+                let base_offset = if target_index > 0 {
+                    seg_offset_us
+                } else {
+                    active.start_time_us
+                };
+                (seek_ts, global_ts, base_offset)
+            };
+            if !self.is_seekable() {
+                self.mark_non_seekable("I/O context is not seekable");
+                self.advance_to_timestamp_us(target_global_us)?;
+                return Ok(());
             }
-            active.seek_us(ts)?;
+            match self.active_mut()?.seek_us(seek_ts) {
+                Ok(()) => {
+                    if !self.verify_seek_landed(None, target_global_us, base_offset_us)? {
+                        self.open_segment_index(target_index, seg_offset_us)?;
+                        self.advance_to_timestamp_us(target_global_us)?;
+                    }
+                }
+                Err(DecodeError::NonSeekable(reason)) => {
+                    self.mark_non_seekable(&reason);
+                    self.open_segment_index(target_index, seg_offset_us)?;
+                    self.advance_to_timestamp_us(target_global_us)?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -1031,26 +1477,38 @@ impl VideoDecoder {
     }
 
     pub(crate) fn seek_stream_pts(&mut self, pts: i64) -> Result<(), DecodeError> {
-        let active = self.active_mut()?;
-        // SAFETY: the stream index and timestamp belong to this live input context.
-        let result = unsafe {
-            ffi::av_seek_frame(
-                active.input.as_mut_ptr(),
-                active.video_stream_index as i32,
-                pts,
-                ffi::AVSEEK_FLAG_BACKWARD,
-            )
+        if !self.is_seekable() {
+            self.mark_non_seekable("I/O context is not seekable");
+            return Err(DecodeError::NonSeekable(
+                "underlying I/O context is not seekable".into(),
+            ));
+        }
+        let pb_seekable = self.active_ref()?.is_seekable();
+        let result = {
+            let active = self.active_mut()?;
+            // SAFETY: the stream index and timestamp belong to this live input context.
+            unsafe {
+                ffi::av_seek_frame(
+                    active.input.as_mut_ptr(),
+                    active.video_stream_index as i32,
+                    pts,
+                    ffi::AVSEEK_FLAG_BACKWARD,
+                )
+            }
         };
         if result < 0 {
-            return Err(ffmpeg::Error::from(result).into());
+            let err = ffmpeg::Error::from(result);
+            if is_non_seekable_seek_error(err, pb_seekable) {
+                let msg = err.to_string();
+                self.mark_non_seekable(&msg);
+                return Err(DecodeError::NonSeekable(msg));
+            }
+            return Err(err.into());
         }
+        let active = self.active_mut()?;
         active.decoder.flush();
         active.eof_sent = false;
-        self.last_frame_color = None;
-        if let Some(chain) = &mut self.chain {
-            chain.last_local_pts_us = None;
-            chain.last_frame_step_us = None;
-        }
+        self.reset_seek_position_state();
         Ok(())
     }
 
@@ -1161,6 +1619,20 @@ impl VideoDecoder {
     /// A demuxer EOF starts draining; only the decoder's EOF ends a segment,
     /// and a chained decoder advances seamlessly to the next segment.
     pub(crate) fn receive_frame(&mut self) -> Result<bool, DecodeError> {
+        if self.pending_frame {
+            self.pending_frame = false;
+            self.last_delivered_ts_us = self.frame_timestamp_us().ok();
+            return Ok(true);
+        }
+        if self.receive_frame_inner()? {
+            self.last_delivered_ts_us = self.frame_timestamp_us().ok();
+            return Ok(true);
+        }
+        self.reached_eof = true;
+        Ok(false)
+    }
+
+    fn receive_frame_inner(&mut self) -> Result<bool, DecodeError> {
         loop {
             if self.active.is_none() {
                 let Some((index, offset_us)) = self
@@ -1293,7 +1765,17 @@ impl VideoDecoder {
                         active.eof_sent = true;
                         break;
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => {
+                        // Demuxers like `mov` (MP4/MOV) defer `avio_seek` until
+                        // the next `av_read_frame`, so illegal-seek errors can
+                        // surface here right after a seek.
+                        if is_non_seekable_seek_error(error, true) {
+                            let msg = error.to_string();
+                            self.mark_non_seekable(&msg);
+                            return Err(DecodeError::NonSeekable(msg));
+                        }
+                        return Err(error.into());
+                    }
                 }
             }
         }
@@ -2289,5 +2771,351 @@ mod tests {
             packet.rescale_ts(encoder_time_base, stream_time_base);
             packet.write_interleaved(octx).unwrap();
         }
+    }
+
+    #[test]
+    fn non_seekable_seek_error_classification() {
+        use super::is_non_seekable_seek_error;
+
+        for errno in [
+            ffmpeg::error::ESPIPE,
+            ffmpeg::error::EOPNOTSUPP,
+            ffmpeg::error::ENOTSUP,
+            ffmpeg::error::ENOSYS,
+        ] {
+            let err = ffmpeg::Error::Other { errno };
+            assert!(is_non_seekable_seek_error(err, true), "errno {errno}");
+            assert!(is_non_seekable_seek_error(err, false), "errno {errno}");
+        }
+
+        assert!(is_non_seekable_seek_error(ffmpeg::Error::Eof, false));
+        assert!(!is_non_seekable_seek_error(ffmpeg::Error::Eof, true));
+
+        for errno in [
+            ffmpeg::error::ENOENT,
+            ffmpeg::error::EIO,
+            ffmpeg::error::EPERM,
+        ] {
+            let err = ffmpeg::Error::Other { errno };
+            assert!(!is_non_seekable_seek_error(err, true), "errno {errno}");
+            assert!(!is_non_seekable_seek_error(err, false), "errno {errno}");
+        }
+    }
+
+    /// Simulates a GVFS FUSE mount where `lseek(0, SEEK_CUR)` and `fstat`
+    /// succeed at open (so FFmpeg sets `pb->seekable == AVIO_SEEKABLE_NORMAL`),
+    /// but any actual random seek fails with `AVERROR(errno)`.
+    struct FakeGvfsAvio {
+        data: Vec<u8>,
+        pos: usize,
+        fail_errno: i32,
+        seek_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct CustomAvioGuard {
+        pb: *mut ffmpeg::ffi::AVIOContext,
+        opaque: *mut FakeGvfsAvio,
+    }
+
+    impl Drop for CustomAvioGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.pb.is_null() {
+                    if !(*self.pb).buffer.is_null() {
+                        ffmpeg::ffi::av_freep((&mut (*self.pb).buffer as *mut *mut u8).cast());
+                    }
+                    ffmpeg::ffi::avio_context_free(&mut self.pb);
+                }
+                if !self.opaque.is_null() {
+                    drop(Box::from_raw(self.opaque));
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn fake_gvfs_read(
+        opaque: *mut std::ffi::c_void,
+        buf: *mut u8,
+        buf_size: std::ffi::c_int,
+    ) -> std::ffi::c_int {
+        let state = unsafe { &mut *(opaque as *mut FakeGvfsAvio) };
+        if state.pos >= state.data.len() {
+            return ffmpeg::ffi::AVERROR_EOF;
+        }
+        let avail = state.data.len() - state.pos;
+        let to_copy = avail.min(buf_size.max(0) as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(state.data.as_ptr().add(state.pos), buf, to_copy);
+        }
+        state.pos += to_copy;
+        to_copy as std::ffi::c_int
+    }
+
+    unsafe extern "C" fn fake_gvfs_seek(
+        opaque: *mut std::ffi::c_void,
+        offset: i64,
+        whence: std::ffi::c_int,
+    ) -> i64 {
+        let state = unsafe { &mut *(opaque as *mut FakeGvfsAvio) };
+        if whence == ffmpeg::ffi::AVSEEK_SIZE {
+            return state.data.len() as i64;
+        }
+        // SEEK_CUR == 1 with offset 0 reports current position during open.
+        if whence == 1 && offset == 0 {
+            return state.pos as i64;
+        }
+        state
+            .seek_failures
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        i64::from(ffmpeg::ffi::AVERROR(state.fail_errno))
+    }
+
+    fn open_fake_gvfs_decoder(
+        backing_path: &std::path::Path,
+        fail_errno: i32,
+    ) -> (
+        CustomAvioGuard,
+        super::VideoDecoder,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        crate::init();
+        let data = std::fs::read(backing_path).unwrap();
+        let seek_failures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opaque = Box::into_raw(Box::new(FakeGvfsAvio {
+            data,
+            pos: 0,
+            fail_errno,
+            seek_failures: std::sync::Arc::clone(&seek_failures),
+        }));
+        const BUF_SIZE: usize = 4096;
+        let ictx = unsafe {
+            let avio_buf = ffmpeg::ffi::av_malloc(BUF_SIZE) as *mut u8;
+            assert!(!avio_buf.is_null());
+            let pb = ffmpeg::ffi::avio_alloc_context(
+                avio_buf,
+                BUF_SIZE as std::ffi::c_int,
+                0,
+                opaque.cast(),
+                Some(fake_gvfs_read),
+                None,
+                Some(fake_gvfs_seek),
+            );
+            assert!(!pb.is_null());
+            let mut fmt_ctx = ffmpeg::ffi::avformat_alloc_context();
+            assert!(!fmt_ctx.is_null());
+            (*fmt_ctx).pb = pb;
+            (*fmt_ctx).flags |= ffmpeg::ffi::AVFMT_FLAG_CUSTOM_IO;
+            let ret = ffmpeg::ffi::avformat_open_input(
+                &mut fmt_ctx,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            );
+            assert!(ret >= 0, "avformat_open_input failed: {ret}");
+            let ret = ffmpeg::ffi::avformat_find_stream_info(fmt_ctx, std::ptr::null_mut());
+            assert!(ret >= 0, "avformat_find_stream_info failed: {ret}");
+            let guard = CustomAvioGuard { pb, opaque };
+            (guard, ffmpeg::format::context::Input::wrap(fmt_ctx))
+        };
+        let (guard, input_ctx) = ictx;
+        let mut decoder =
+            super::VideoDecoder::from_input_context_inner(input_ctx, None, true, false).unwrap();
+        decoder.set_single_source(backing_path, None, true);
+        (guard, decoder, seek_failures)
+    }
+
+    fn write_numbered_clip(
+        path: &std::path::Path,
+        encoder_name: &str,
+        container: crate::output::Container,
+        gop_size: u32,
+        frames: usize,
+    ) {
+        let config = crate::ffmpeg::encoder::EncoderConfig {
+            encoder_name: Some(encoder_name.into()),
+            container,
+            gop_size: Some(gop_size),
+            ..Default::default()
+        };
+        let mut encoder = crate::ffmpeg::encoder::VideoEncoder::new(
+            path,
+            256,
+            256,
+            ffmpeg::Rational(30, 1),
+            &config,
+        )
+        .unwrap();
+        let y_len = 256 * 256;
+        let mut pixels = vec![128u8; y_len * 3 / 2];
+        for index in 0..frames {
+            let base = 24u8 + (index as u8) * 10;
+            let mut rng = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for byte in &mut pixels[..y_len] {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *byte = ((rng >> 56) as u8).clamp(16, 235);
+            }
+            for row in 112..144 {
+                let start = row * 256 + 112;
+                pixels[start..start + 32].fill(base);
+            }
+            encoder.write_nv12_frame(&pixels, None).unwrap();
+        }
+        encoder.finish().unwrap();
+    }
+
+    fn write_mjpeg_avi(path: &std::path::Path, frames: usize) {
+        use ffmpeg::codec;
+
+        let mut octx = ffmpeg::format::output(path).unwrap();
+        let mjpeg = ffmpeg::encoder::find(codec::Id::MJPEG).unwrap();
+        let mut ost = octx.add_stream(mjpeg).unwrap();
+        let mut enc = codec::context::Context::new_with_codec(mjpeg)
+            .encoder()
+            .video()
+            .unwrap();
+        enc.set_width(256);
+        enc.set_height(256);
+        enc.set_format(ffmpeg::format::Pixel::YUVJ420P);
+        let rate = ffmpeg::Rational(30, 1);
+        enc.set_frame_rate(Some(rate));
+        let time_base = ffmpeg::Rational(rate.1, rate.0);
+        enc.set_time_base(time_base);
+        ost.set_parameters(&enc);
+        let mut enc = enc.open().unwrap();
+        ost.set_parameters(&enc);
+        octx.write_header().unwrap();
+        let stream_time_base = octx.stream(0).unwrap().time_base();
+
+        let mut frame = ffmpeg::util::frame::Video::new(ffmpeg::format::Pixel::YUVJ420P, 256, 256);
+        for index in 0..frames {
+            let base = 24u8 + (index as u8) * 10;
+            let stride = frame.stride(0);
+            let mut rng = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for row in 0..256 {
+                let line = &mut frame.data_mut(0)[row * stride..row * stride + 256];
+                for byte in line.iter_mut() {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *byte = ((rng >> 56) as u8).clamp(16, 235);
+                }
+                if (112..144).contains(&row) {
+                    line[112..144].fill(base);
+                }
+            }
+            frame.data_mut(1).fill(128);
+            frame.data_mut(2).fill(128);
+            frame.set_pts(Some(index as i64));
+            enc.send_frame(&frame).unwrap();
+            drain(&mut enc, &mut octx, time_base, stream_time_base);
+        }
+        enc.send_eof().unwrap();
+        drain(&mut enc, &mut octx, time_base, stream_time_base);
+        octx.write_trailer().unwrap();
+    }
+
+    #[test]
+    fn runtime_espipe_seek_to_secs_falls_back_and_preserves_pts_and_color() {
+        let dir = tempfile::tempdir().unwrap();
+        let mkv = dir.path().join("gvfs_clip.mkv");
+        let avi = dir.path().join("gvfs_clip.avi");
+        write_numbered_clip(&mkv, "ffv1", crate::output::Container::Mkv, 1, 12);
+        write_mjpeg_avi(&avi, 12);
+
+        for backing in [&mkv, &avi] {
+            for errno in [
+                ffmpeg::error::ESPIPE,
+                ffmpeg::error::EOPNOTSUPP,
+                ffmpeg::error::ENOSYS,
+            ] {
+                let (_guard, mut decoder, seek_failures) = open_fake_gvfs_decoder(backing, errno);
+                assert!(
+                    decoder.is_seekable(),
+                    "custom AVIO with seek callback starts seekable"
+                );
+                let initial_color = decoder.color_metadata();
+
+                // Decode past the 4 KiB AVIO buffer so seeking cannot be served from cache.
+                for _ in 0..6 {
+                    assert!(decoder.next_frame().unwrap().is_some());
+                }
+
+                // Backward seek triggers AVERROR(errno) in FFmpeg (silently ignored
+                // by matroska or propagated by avi), flips seekable to false,
+                // reopens backing cleanly, and advances sequentially to frame 2.
+                decoder.seek_to_secs(2.0 / 30.0).unwrap();
+                assert!(
+                    !decoder.is_seekable(),
+                    "decoder must remember non-seekable state after errno {errno} on {}",
+                    backing.display()
+                );
+                assert!(
+                    seek_failures.load(std::sync::atomic::Ordering::Acquire) >= 1,
+                    "expected FFmpeg to invoke failing seek callback for errno {errno}"
+                );
+                let frame = decoder.next_frame().unwrap().expect("missing frame 2");
+                assert!(
+                    frame.y[128 * 256 + 128].abs_diff(24 + 2 * 10) <= 3,
+                    "got {}, expected {}",
+                    frame.y[128 * 256 + 128],
+                    24 + 2 * 10
+                );
+                assert!(
+                    (frame.timestamp_us - 66_667).abs() <= 1_500,
+                    "expected ~66667us PTS for frame 2, got {}",
+                    frame.timestamp_us
+                );
+                assert_eq!(decoder.color_metadata(), initial_color);
+
+                // Subsequent forward seek uses sequential advance without hitting seek again.
+                decoder.seek_to_secs(8.0 / 30.0).unwrap();
+                let frame = decoder.next_frame().unwrap().expect("missing frame 8");
+                assert!(
+                    frame.y[128 * 256 + 128].abs_diff(24 + 8 * 10) <= 3,
+                    "got {}, expected {}",
+                    frame.y[128 * 256 + 128],
+                    24 + 8 * 10
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_espipe_seek_stream_pts_returns_non_seekable_and_marks_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("gvfs_pts.avi");
+        write_mjpeg_avi(&backing, 12);
+
+        let (_guard, mut decoder, seek_failures) =
+            open_fake_gvfs_decoder(&backing, ffmpeg::error::ESPIPE);
+        assert!(decoder.is_seekable());
+
+        for _ in 0..6 {
+            assert!(decoder.next_frame().unwrap().is_some());
+        }
+
+        let rate = decoder.zero_origin_frame_rate().expect("zero-origin rate");
+        let target_pts = decoder.frame_grid_pts(2, rate).expect("pts for frame 2");
+        // Matches FileSource::seek_grid: seek_stream_pts followed by receive_frame.
+        let outcome = decoder
+            .seek_stream_pts(target_pts)
+            .and_then(|()| decoder.receive_frame().map(|_| ()));
+        let err = outcome.unwrap_err();
+        assert!(
+            err.is_non_seekable(),
+            "expected NonSeekable error, got {err:?}"
+        );
+        assert!(
+            !decoder.is_seekable(),
+            "decoder must flip is_seekable() to false after ESPIPE"
+        );
+        assert!(seek_failures.load(std::sync::atomic::Ordering::Acquire) >= 1);
+
+        // Subsequent seek_stream_pts immediately short-circuits without invoking FFmpeg seek again.
+        let before = seek_failures.load(std::sync::atomic::Ordering::Acquire);
+        let err2 = decoder.seek_stream_pts(target_pts).unwrap_err();
+        assert!(err2.is_non_seekable());
+        assert_eq!(
+            seek_failures.load(std::sync::atomic::Ordering::Acquire),
+            before
+        );
     }
 }

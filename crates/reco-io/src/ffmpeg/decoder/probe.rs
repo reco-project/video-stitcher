@@ -48,10 +48,10 @@ pub(super) fn stream_rotation(stream: &ffmpeg::Stream<'_>) -> i32 {
     ((-angle).round() as i32).rem_euclid(360)
 }
 
-/// Read each recording independently for chain compatibility checks.
-pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeError> {
-    ffmpeg::init()?;
-    let context = input(path)?;
+/// Extract container metadata from an already-open FFmpeg input context.
+pub(super) fn recording_metadata_from_context(
+    context: &ffmpeg::format::context::Input,
+) -> Result<RecordingMetadata, DecodeError> {
     let stream = context
         .streams()
         .best(Type::Video)
@@ -71,6 +71,13 @@ pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeEr
         rate: pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None),
         rotation: stream_rotation(&stream),
     })
+}
+
+/// Read each recording independently for chain compatibility checks.
+pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeError> {
+    ffmpeg::init()?;
+    let context = input(path)?;
+    recording_metadata_from_context(&context)
 }
 
 fn video_frame_count(stream: &ffmpeg::Stream<'_>, container_duration: i64) -> Option<u64> {
