@@ -169,13 +169,41 @@ pub(crate) mod test_support {
         (y, uv)
     }
 
-    /// Acquire a GPU context, or `None` to skip the test - unless
+    /// Acquire a shared GPU context, or `None` to skip the test - unless
     /// `RECO_REQUIRE_GPU` is set, in which case a missing adapter is a hard
     /// failure (so CI with a software adapter cannot silently skip the
     /// agreement tests).
+    ///
+    /// One context is initialized per test binary and cloned across tests so
+    /// parallel test threads share a single `wgpu::Instance`/`wgpu::Device`
+    /// instead of racing driver teardown across concurrent contexts.
     #[cfg(feature = "gpu")]
     pub fn gpu_or_skip() -> Option<GpuContext> {
-        gpu_result_or_skip(GpuContext::new_blocking())
+        static SHARED_GPU: std::sync::OnceLock<Result<GpuContext, GpuError>> =
+            std::sync::OnceLock::new();
+        let result = SHARED_GPU.get_or_init(GpuContext::new_blocking).clone();
+        gpu_result_or_skip(result)
+    }
+
+    /// Acquire a GPU context with custom device limits, reusing the shared
+    /// `wgpu::Instance` and `wgpu::Adapter` to avoid concurrent instance
+    /// teardown across parallel tests.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_with_test_limits(limits: wgpu::Limits) -> Option<GpuContext> {
+        let shared = gpu_or_skip()?;
+        gpu_result_or_skip(pollster::block_on(shared.with_test_limits(limits)))
+    }
+
+    /// Acquire a dedicated `wgpu::Device` on the shared `wgpu::Instance` and
+    /// `wgpu::Adapter`, for tests that assert independent background polling
+    /// or `on_submitted_work_done` callback ordering without interference from
+    /// parallel tests sharing the default device.
+    #[cfg(feature = "gpu")]
+    #[allow(dead_code)]
+    pub fn gpu_dedicated_device() -> Option<GpuContext> {
+        let shared = gpu_or_skip()?;
+        let limits = shared.device.limits();
+        gpu_result_or_skip(pollster::block_on(shared.with_test_limits(limits)))
     }
 
     /// Apply the same adapter availability rule to custom test contexts.

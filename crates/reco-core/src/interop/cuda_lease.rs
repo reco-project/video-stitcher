@@ -288,7 +288,9 @@ mod tests {
     fn cuda_leases_describe_nv12_and_p010_planes() {
         use crate::render::color::YuvMatrix;
 
-        let gpu = GpuContext::new_blocking().unwrap();
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
         assert!(gpu.supports_zero_copy());
         for (format, samples, full_range, rotation) in [
             (GpuPixelFormat::Nv12, YuvSampleFormat::Unorm8, false, 0),

@@ -589,7 +589,9 @@ mod tests {
     #[test]
     #[ignore = "requires a DX12 adapter"]
     fn frame_slot_layout_and_invalid_batches_do_not_allocate_native_resources() {
-        let gpu = GpuContext::new_blocking().unwrap();
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
         for sizes in [
             vec![(1920, 1080)],
             vec![(1920, 1080), (1280, 720)],

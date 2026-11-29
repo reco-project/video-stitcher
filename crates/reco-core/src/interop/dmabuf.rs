@@ -569,7 +569,9 @@ mod identity_tests {
     #[test]
     #[ignore = "requires a GPU backend"]
     fn nvmm_rejected_import_releases_duplicated_descriptor() {
-        let gpu = GpuContext::new_blocking().unwrap();
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
         let file = tempfile::NamedTempFile::new().unwrap();
         for _ in 0..8 {
             // An unsupported format fails before any Vulkan memory import.

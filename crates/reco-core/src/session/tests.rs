@@ -408,6 +408,9 @@ fn build_test_session(
         })
         .detection_interval(detection_interval);
 
+    if let Some(gpu) = crate::stitch::test_support::gpu_or_skip() {
+        builder = builder.gpu(gpu);
+    }
     if let Some(enc) = encoder {
         builder = builder.sink(enc, crate::session::SinkOptions::threaded(2));
     }

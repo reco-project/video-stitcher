@@ -443,16 +443,27 @@ fn views(
 }
 
 fn gpu() -> Option<GpuContext> {
-    match GpuContext::new_blocking() {
-        Ok(gpu) => {
-            eprintln!("imported planes adapter: {}", gpu.gpu_name());
-            Some(gpu)
-        }
-        Err(error) if std::env::var_os("RECO_REQUIRE_GPU").is_none() => {
-            eprintln!("GPU unavailable: {error}");
+    static SHARED_GPU: std::sync::OnceLock<Result<GpuContext, reco_core::gpu::GpuError>> =
+        std::sync::OnceLock::new();
+    let result = SHARED_GPU
+        .get_or_init(|| {
+            let res = GpuContext::new_blocking();
+            if let Ok(ref gpu) = res {
+                eprintln!("imported planes adapter: {}", gpu.gpu_name());
+            }
+            res
+        })
+        .clone();
+    match result {
+        Ok(gpu) => Some(gpu),
+        Err(reco_core::gpu::GpuError::NoAdapter | reco_core::gpu::GpuError::AdapterRequest(_)) => {
+            assert!(
+                std::env::var_os("RECO_REQUIRE_GPU").is_none(),
+                "RECO_REQUIRE_GPU is set but no GPU adapter was found"
+            );
             None
         }
-        Err(error) => panic!("GPU required: {error}"),
+        Err(error) => panic!("gpu init: {error}"),
     }
 }
 

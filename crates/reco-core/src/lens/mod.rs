@@ -344,13 +344,8 @@ mod tests {
     fn wgsl_kb4_matches_rust_kb4_on_theta_grid() {
         use wgpu::util::DeviceExt;
 
-        let gpu = match pollster::block_on(crate::gpu::GpuContext::new()) {
-            Ok(ctx) => ctx,
-            Err(crate::gpu::GpuError::NoAdapter | crate::gpu::GpuError::AdapterRequest(_)) => {
-                eprintln!("Skipping 1f: no GPU adapter available");
-                return;
-            }
-            Err(e) => panic!("Unexpected GPU error: {e}"),
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
         };
         let device = gpu.device();
         let queue = gpu.queue();

@@ -746,10 +746,11 @@ impl Panner for FutureProbe {
 #[ignore] // requires a hardware GPU
 #[cfg(feature = "gpu")]
 fn cylinder_gpu_session_receives_future_states_and_drains_both_formats() {
-    use crate::gpu::GpuContext;
     use crate::render::renderer::InputFormat;
     use crate::stitch::{GpuExecutor, GpuExecutorConfig};
-    let gpu = GpuContext::new_blocking().unwrap();
+    let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+        return;
+    };
     for nv12 in [false, true] {
         for depth in [0, 2, 10] {
             let cal = Calibration::new(

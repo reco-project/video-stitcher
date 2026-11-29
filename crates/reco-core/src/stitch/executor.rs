@@ -769,15 +769,13 @@ mod tests {
     #[test]
     #[cfg(feature = "gpu")]
     fn camera_dimensions_respect_the_consumers_device_limits() {
-        use crate::gpu::GpuContext;
         use crate::render::renderer::InputFormat;
 
         let limits = wgpu::Limits {
             max_texture_dimension_2d: 128,
             ..wgpu::Limits::downlevel_defaults()
         };
-        let result = pollster::block_on(GpuContext::with_test_limits(limits));
-        let Some(gpu) = crate::stitch::test_support::gpu_result_or_skip(result) else {
+        let Some(gpu) = crate::stitch::test_support::gpu_with_test_limits(limits) else {
             return;
         };
         let config = |sizes, format| GpuExecutorConfig {
