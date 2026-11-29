@@ -28,6 +28,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
     return out;
 }
 // w is source support; z is the calibrated seam coordinate.
+// Keeps UV smooth across support boundaries so screen-space derivatives stay valid.
 fn source_sample(chart_ray: vec4<f32>, to_plane: mat4x4<f32>, intrinsics: vec4<f32>, distortion: vec4<f32>, correction: f32) -> vec4<f32> {
     let ray = to_plane * chart_ray;
     let eye = to_plane[3];
@@ -35,22 +36,23 @@ fn source_sample(chart_ray: vec4<f32>, to_plane: mat4x4<f32>, intrinsics: vec4<f
     let distance = -eye.z / ray.z;
     if distance <= 0.0 { return vec4(0.0); }
     let local = eye.xy + distance * ray.xy;
-    if any(abs(local) > vec2(0.5)) { return vec4(0.0); }
     let extended = vec2(2.0 * local.x + 0.5, 0.5 - 2.0 * local.y);
     let uv = lens_uv(extended, intrinsics, distortion, correction);
-    if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) { return vec4(0.0); }
-    return vec4(uv, extended.x, 1.0);
+    let valid = all(abs(local) <= vec2(0.5)) && all(uv >= vec2(0.0)) && all(uv <= vec2(1.0));
+    return vec4(uv, extended.x, select(0.0, 1.0, valid));
 }
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let angle = in.ndc.x * u.shape.x;
     let ray = vec4(sin(angle), in.ndc.y * u.shape.y, -cos(angle), 0.0);
     let sample = source_sample(ray, u.to_plane, u.intrinsics, u.distortion, u.shape.w);
+    let ddx = dpdx(sample.xy);
+    let ddy = dpdy(sample.xy);
     if sample.w == 0.0 { discard; }
     var alpha = 1.0;
     if u.flags.x == 1u && u.shape.z > 0.0 && sample.z < u.shape.z {
         let base = source_sample(ray, u.base_to_plane, u.base_intrinsics, u.base_distortion, 1.0);
         if base.w > 0.0 { alpha = smoothstep(0.0, u.shape.z, sample.z); }
     }
-    return vec4(sample_video(sample.xy, u.flags).rgb, alpha);
+    return vec4(sample_video_aa(sample.xy, ddx, ddy, u.flags).rgb, alpha);
 }

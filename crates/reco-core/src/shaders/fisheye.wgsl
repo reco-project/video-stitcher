@@ -70,10 +70,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Raw mode: negative correction bypasses all projection math
     // and samples the input texture directly at the fragment UV.
     if u.lens_preview.x < 0.0 {
+        let ddx = dpdx(uv);
+        let ddy = dpdy(uv);
         if !(uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
             return vec4<f32>(0.0, 0.0, 0.0, 0.0);
         }
-        let raw = sample_video(uv, u.flags);
+        let raw = sample_video_aa(uv, ddx, ddy, u.flags);
         return vec4<f32>(raw.rgb, 1.0);
     }
 
@@ -82,6 +84,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         correction = select(0.0, 1.0, uv.x > 0.5);
     }
     let distorted_uv = lens_uv(uv, u.intrinsics, u.dist, correction);
+    // Compute derivatives in uniform control flow before any bounds rejection.
+    let ddx = dpdx(distorted_uv);
+    let ddy = dpdy(distorted_uv);
 
     // Bounds check — v2 uses separate textures (no stacking)
     if !(distorted_uv.x >= 0.0 && distorted_uv.x <= 1.0 &&
@@ -89,7 +94,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
-    let tex_color = sample_video(distorted_uv, u.flags);
+    let tex_color = sample_video_aa(distorted_uv, ddx, ddy, u.flags);
     var color = tex_color.rgb;
 
     // Apply YUV-space color transfer
@@ -117,16 +122,19 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fs_right_uncovered(in: VertexOutput) -> @location(0) vec4<f32> {
     let uv = in.uv * 2.0 - vec2<f32>(0.5);
+    let distorted_uv = lens_uv(uv, u.intrinsics, u.dist, u.lens_preview.x);
+    // Compute derivatives in uniform control flow before any discard.
+    let ddx = dpdx(distorted_uv);
+    let ddy = dpdy(distorted_uv);
     let blend_width = u.color_offset_blend.w;
     if !(uv.x < blend_width) {
         discard;
     }
-    let distorted_uv = lens_uv(uv, u.intrinsics, u.dist, u.lens_preview.x);
     if !(distorted_uv.x >= 0.0 && distorted_uv.x <= 1.0 &&
          distorted_uv.y >= 0.0 && distorted_uv.y <= 1.0) {
         discard;
     }
-    let tex_color = sample_video(distorted_uv, u.flags);
+    let tex_color = sample_video_aa(distorted_uv, ddx, ddy, u.flags);
     let color = apply_color_transfer(
         tex_color.rgb,
         u.color_scale.xyz,

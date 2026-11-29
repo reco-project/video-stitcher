@@ -62,7 +62,7 @@ pub(crate) fn stitch_rgba(
         .zip(sizes)
         .map(|(p, &(cw, ch))| move |u, v| sample_nv12(p, cw, ch, u, v, conversion))
         .collect();
-    Ok(stitch_with(calib, viewport_size, pose, &samplers))
+    Ok(stitch_with(calib, viewport_size, pose, sizes, &samplers))
 }
 
 /// Render one tightly packed YUV420P frame per calibrated camera into opaque RGBA on the CPU.
@@ -95,7 +95,7 @@ pub(crate) fn stitch_rgba_yuv420p(
         .zip(sizes)
         .map(|(p, &(cw, ch))| move |u, v| sample_yuv420p(p, cw, ch, u, v, conversion))
         .collect();
-    Ok(stitch_with(calib, viewport_size, pose, &samplers))
+    Ok(stitch_with(calib, viewport_size, pose, sizes, &samplers))
 }
 
 /// The supplied frame count must match the camera count the
@@ -122,6 +122,7 @@ fn stitch_with(
     calib: &Calibration,
     viewport_size: &ViewportSize,
     pose: RenderPose,
+    sizes: &[(u32, u32)],
     samplers: &[impl Fn(f64, f64) -> [f64; 3]],
 ) -> Vec<u8> {
     let surfaces = calib.surface_maps(viewport_size, pose);
@@ -131,10 +132,85 @@ fn stitch_with(
         .collect();
     composite_rgba(
         &surfaces,
+        sizes,
         &sampler_refs,
         viewport_size.width,
         viewport_size.height,
     )
+}
+
+/// Squared minification range in source texels per output pixel.
+/// SYNC_WITH: `shaders/video_sampling.wgsl` `RGSS_MIN_SQ` / `RGSS_FULL_SQ`.
+const RGSS_MIN_SQ: f64 = 1.1025;
+const RGSS_FULL_SQ: f64 = 1.5625;
+
+/// Canonical 4-tap rotated-grid supersampling sub-pixel offsets.
+/// SYNC_WITH: `shaders/video_sampling.wgsl` `sample_video_aa`.
+const RGSS_OFFSETS: [(f64, f64); 4] = [
+    (-0.375, -0.125),
+    (0.125, -0.375),
+    (-0.125, 0.375),
+    (0.375, 0.125),
+];
+
+/// Adaptive 4-tap RGSS matching `video_sampling.wgsl`'s `sample_video_aa`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sample_surface_aa(
+    map: &dyn SurfaceMap,
+    sample: &dyn Fn(f64, f64) -> [f64; 3],
+    center: crate::stitch::SurfaceUv,
+    ndc: [f64; 2],
+    dx_ndc: f64,
+    dy_ndc: f64,
+    (cam_w, cam_h): (u32, u32),
+) -> [f64; 3] {
+    // Quarter-pixel probes stay strictly inside the pixel cell [px, px+1] x [py, py+1].
+    let deriv = |step: [f64; 2]| -> (f64, f64) {
+        let (du, dv) = if let Some(p) = map.sample_uv([ndc[0] + step[0], ndc[1] + step[1]]) {
+            (p.u - center.u, p.v - center.v)
+        } else if let Some(m) = map.sample_uv([ndc[0] - step[0], ndc[1] - step[1]]) {
+            (center.u - m.u, center.v - m.v)
+        } else {
+            return (0.0, 0.0);
+        };
+        // Unwrap 360-degree cylinder seam jumps across 0/1.
+        let du = if du.abs() > 0.5 { du - du.round() } else { du };
+        (du * 4.0, dv * 4.0)
+    };
+    let (du_dx, dv_dx) = deriv([0.25 * dx_ndc, 0.0]);
+    let (du_dy, dv_dy) = deriv([0.0, 0.25 * dy_ndc]);
+    let (w, h) = (f64::from(cam_w), f64::from(cam_h));
+    let dx_sq = (du_dx * w).powi(2) + (dv_dx * h).powi(2);
+    let dy_sq = (du_dy * w).powi(2) + (dv_dy * h).powi(2);
+    let footprint_sq = dx_sq.max(dy_sq);
+    if !footprint_sq.is_finite() || footprint_sq <= RGSS_MIN_SQ {
+        return sample(center.u, center.v);
+    }
+
+    let spread = ((footprint_sq - RGSS_MIN_SQ) / (RGSS_FULL_SQ - RGSS_MIN_SQ)).min(1.0);
+    let (sdu_dx, sdv_dx) = (du_dx * spread, dv_dx * spread);
+    let (sdu_dy, sdv_dy) = (du_dy * spread, dv_dy * spread);
+
+    let mut accum = [0.0f64; 3];
+    let mut weight = 0.0f64;
+    for (ox, oy) in RGSS_OFFSETS {
+        let tu = center.u + ox * sdu_dx + oy * sdu_dy;
+        let tv = center.v + ox * sdv_dx + oy * sdv_dy;
+        if (0.0..=1.0).contains(&tu) && (0.0..=1.0).contains(&tv) {
+            let c = sample(tu, tv);
+            accum[0] += c[0];
+            accum[1] += c[1];
+            accum[2] += c[2];
+            weight += 1.0;
+        }
+    }
+    if weight > 0.0 {
+        let inv = 1.0 / weight;
+        [accum[0] * inv, accum[1] * inv, accum[2] * inv]
+    } else {
+        sample(center.u, center.v)
+    }
 }
 
 /// Composite an ordered surface list into an opaque RGBA buffer.
@@ -145,6 +221,7 @@ fn stitch_with(
 /// N-surface projections (mono cylinder next) drive.
 fn composite_rgba(
     surfaces: &[(Box<dyn SurfaceMap>, BlendRule)],
+    sizes: &[(u32, u32)],
     samplers: &[&dyn Fn(f64, f64) -> [f64; 3]],
     out_w: u32,
     out_h: u32,
@@ -160,25 +237,42 @@ fn composite_rgba(
         surfaces.len(),
         samplers.len()
     );
+    assert_eq!(
+        surfaces.len(),
+        sizes.len(),
+        "projection emitted {} surfaces but the kernel supplied {} sizes",
+        surfaces.len(),
+        sizes.len()
+    );
     let mut out = vec![0u8; (out_w * out_h * 4) as usize];
     let viewport_size = ViewportSize {
         width: out_w,
         height: out_h,
     };
+    let dx_ndc = 2.0 / f64::from(out_w);
+    let dy_ndc = -2.0 / f64::from(out_h);
     for py in 0..out_h {
         for px in 0..out_w {
             let mut rgb = [0.0f64; 3];
             let mut covered = false;
             let ndc = viewport_size.pixel_ndc(px, py);
-            for ((map, rule), sample) in surfaces.iter().zip(samplers) {
+            for (((map, rule), &size), &sample) in surfaces.iter().zip(sizes).zip(samplers) {
                 if let Some(s) = map.sample_uv(ndc) {
                     if !covered {
-                        rgb = sample(s.u, s.v);
+                        rgb = sample_surface_aa(map.as_ref(), sample, s, ndc, dx_ndc, dy_ndc, size);
                         covered = true;
                     } else {
                         let alpha = rule.alpha(s.edge);
                         if alpha > 0.0 {
-                            let src = sample(s.u, s.v);
+                            let src = sample_surface_aa(
+                                map.as_ref(),
+                                sample,
+                                s,
+                                ndc,
+                                dx_ndc,
+                                dy_ndc,
+                                size,
+                            );
                             rgb = [
                                 rgb[0] + (src[0] - rgb[0]) * alpha,
                                 rgb[1] + (src[1] - rgb[1]) * alpha,
@@ -412,7 +506,7 @@ mod tests {
         let right_sampler = |_: f64, _: f64| [1.0, 0.6, 0.0];
         let samplers: Vec<&dyn Fn(f64, f64) -> [f64; 3]> = vec![&left_sampler, &right_sampler];
 
-        let out = composite_rgba(&surfaces, &samplers, 8, 1);
+        let out = composite_rgba(&surfaces, &[(8, 8); 2], &samplers, 8, 1);
         let px = |i: usize| [out[i * 4], out[i * 4 + 1], out[i * 4 + 2], out[i * 4 + 3]];
 
         let left_rgb = [to_u8(0.2), to_u8(0.4), to_u8(0.8), 255];

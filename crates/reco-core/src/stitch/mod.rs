@@ -2023,4 +2023,435 @@ mod tests {
             }
         }
     }
+
+    /// High-frequency grid/line NV12 pattern with crisp 2-texel lines that
+    /// strongly aliases under single-tap minification.
+    fn line_grid_nv12(w: u32, h: u32, floor: u8) -> (Vec<u8>, Vec<u8>) {
+        let mut y = vec![floor; (w * h) as usize];
+        for py in 0..h {
+            for px in 0..w {
+                let v_line = (px % 11) < 2;
+                let h_line = (py % 13) < 2;
+                let diag = ((px + py) % 17) < 2;
+                y[(py * w + px) as usize] = if v_line || h_line {
+                    245
+                } else if diag {
+                    205
+                } else {
+                    floor
+                };
+            }
+        }
+        let uv = vec![128u8; (w * (h / 2)) as usize];
+        (y, uv)
+    }
+
+    /// Analytic full-range single-tap bilinear luma lookup for a neutral-chroma
+    /// (`U = V = 128`) NV12 plane, matching GPU half-texel-center convention.
+    fn sample_full_range_luma(y: &[u8], w: u32, h: u32, u: f64, v: f64) -> f64 {
+        let fx = (u * f64::from(w) - 0.5).clamp(0.0, f64::from(w - 1));
+        let fy = (v * f64::from(h) - 0.5).clamp(0.0, f64::from(h - 1));
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(w as usize - 1);
+        let y1 = (y0 + 1).min(h as usize - 1);
+        let dx = fx - x0 as f64;
+        let dy = fy - y0 as f64;
+        let at = |x: usize, row: usize| f64::from(y[row * w as usize + x]);
+        let top = at(x0, y0) * (1.0 - dx) + at(x1, y0) * dx;
+        let bot = at(x0, y1) * (1.0 - dx) + at(x1, y1) * dx;
+        top * (1.0 - dy) + bot * dy
+    }
+
+    /// Evaluate both the 4x4 area-averaged ground-truth luma and the single-tap
+    /// bilinear luma at every fully covered pixel of `viewport`.
+    fn eval_area_ref_and_single_tap(
+        cal: &Calibration,
+        viewport: &ViewportSize,
+        pose: RenderPose,
+        y_planes: &[&[u8]],
+        sizes: &[(u32, u32)],
+    ) -> Vec<Option<(f64, f64)>> {
+        let maps = cal.surface_maps(viewport, pose);
+        let dx_ndc = 2.0 / f64::from(viewport.width);
+        let dy_ndc = -2.0 / f64::from(viewport.height);
+        let eval_point = |ndc: [f64; 2]| -> Option<f64> {
+            let mut val = 0.0;
+            let mut cov = false;
+            for (idx, (map, rule)) in maps.iter().enumerate() {
+                if let Some(s) = map.sample_uv(ndc) {
+                    let (sw, sh) = sizes[idx];
+                    let c = sample_full_range_luma(y_planes[idx], sw, sh, s.u, s.v);
+                    if !cov {
+                        val = c;
+                        cov = true;
+                    } else {
+                        val += (c - val) * rule.alpha(s.edge);
+                    }
+                }
+            }
+            cov.then_some(val)
+        };
+
+        let mut out = Vec::with_capacity((viewport.width * viewport.height) as usize);
+        for py in 0..viewport.height {
+            for px in 0..viewport.width {
+                let ndc = viewport.pixel_ndc(px, py);
+                let Some(single) = eval_point(ndc) else {
+                    out.push(None);
+                    continue;
+                };
+                let mut sum = 0.0;
+                let mut n = 0u32;
+                for sj in 0..4 {
+                    for si in 0..4 {
+                        let ox = (f64::from(si) + 0.5) / 4.0 - 0.5;
+                        let oy = (f64::from(sj) + 0.5) / 4.0 - 0.5;
+                        if let Some(v) = eval_point([ndc[0] + ox * dx_ndc, ndc[1] + oy * dy_ndc]) {
+                            sum += v;
+                            n += 1;
+                        }
+                    }
+                }
+                if n == 16 {
+                    out.push(Some((sum / 16.0, single)));
+                } else {
+                    out.push(None);
+                }
+            }
+        }
+        out
+    }
+
+    /// Issue #453: under minification, adaptive 4-tap RGSS substantially lowers
+    /// both area-averaged reference error and quarter-pixel phase-shift aliasing
+    /// shimmer relative to single-tap bilinear on both stereo L-shape and mono
+    /// cylinder projections (CPU and GPU).
+    #[test]
+    fn rgss_reduces_minification_aliasing_and_quarter_pixel_shimmer() {
+        use crate::calibration::{Framing, Lens};
+        use crate::projection::Cylinder;
+        use crate::render::color::YuvColor;
+
+        let (cam_w, cam_h) = (768u32, 432u32);
+        let viewport = ViewportSize {
+            width: 240,
+            height: 135,
+        };
+        let (grid_y, grid_uv) = line_grid_nv12(cam_w, cam_h, 45);
+        let plane = Nv12Planes {
+            y: &grid_y,
+            uv: &grid_uv,
+        };
+        let color = YuvColor {
+            full_range: true,
+            ..Default::default()
+        };
+
+        let mono_cal = Calibration::new(
+            vec![Lens::flat(cam_w, cam_h)],
+            Cylinder {
+                radius: 90.0,
+                arc_deg: 180.0,
+                surface_height: None,
+            },
+            Framing {
+                axis_offset: 0.0,
+                tilt: 0.0,
+                roll: 0.0,
+            },
+        );
+        let cases: [(&str, Calibration, usize); 2] = [
+            ("l-shape-minified", calib(cam_w, cam_h), 2),
+            ("cylinder-minified", mono_cal, 1),
+        ];
+
+        for (label, cal, cam_count) in cases {
+            let base_pose = RenderPose {
+                yaw: 0.0,
+                pitch: 0.0,
+                fov_degrees: 110.0,
+            };
+            let rad_per_px = (110.0_f64.to_radians() / f64::from(viewport.height)) as f32;
+            let shifted_pose = RenderPose {
+                yaw: base_pose.yaw + 0.25 * rad_per_px,
+                ..base_pose
+            };
+
+            let y_slices = vec![grid_y.as_slice(); cam_count];
+            let planes = vec![plane; cam_count];
+            let sizes = vec![(cam_w, cam_h); cam_count];
+
+            let ref0 = eval_area_ref_and_single_tap(&cal, &viewport, base_pose, &y_slices, &sizes);
+            let refq =
+                eval_area_ref_and_single_tap(&cal, &viewport, shifted_pose, &y_slices, &sizes);
+
+            let cpu0 = stitch_rgba(&planes, &sizes, &cal, &viewport, base_pose, color).unwrap();
+            let cpuq = stitch_rgba(&planes, &sizes, &cal, &viewport, shifted_pose, color).unwrap();
+
+            let metrics = |out0: &[u8], outq: &[u8]| -> (f64, f64, f64, f64, usize) {
+                let (mut s_err, mut r_err, mut s_shim, mut r_shim, mut n) =
+                    (0.0, 0.0, 0.0, 0.0, 0usize);
+                for (i, (p0, pq)) in ref0.iter().zip(refq.iter()).enumerate() {
+                    let (Some((gt0, bil0)), Some((gtq, bilq))) = (p0, pq) else {
+                        continue;
+                    };
+                    let got0 = f64::from(out0[i * 4]);
+                    let gotq = f64::from(outq[i * 4]);
+                    s_err += (bil0 - gt0).powi(2);
+                    r_err += (got0 - gt0).powi(2);
+                    // Phase-shift aliasing shimmer: change in error from the
+                    // true area-averaged image across a 0.25px camera shift.
+                    s_shim += ((bilq - gtq) - (bil0 - gt0)).powi(2);
+                    r_shim += ((gotq - gtq) - (got0 - gt0)).powi(2);
+                    n += 1;
+                }
+                let nf = n as f64;
+                (
+                    (s_err / nf).sqrt(),
+                    (r_err / nf).sqrt(),
+                    (s_shim / nf).sqrt(),
+                    (r_shim / nf).sqrt(),
+                    n,
+                )
+            };
+
+            let (bil_rms, cpu_rms, bil_shim, cpu_shim, n) = metrics(&cpu0, &cpuq);
+            eprintln!(
+                "[{label} cpu] n={n} ref_rms: single={bil_rms:.2} rgss={cpu_rms:.2}; shimmer_rms: single={bil_shim:.2} rgss={cpu_shim:.2}"
+            );
+            assert!(n > 10_000, "{label}: expected >10k covered pixels, got {n}");
+            assert!(
+                bil_rms > 20.0 && bil_shim > 25.0,
+                "{label}: test scene did not alias strongly under single-tap (rms={bil_rms:.2}, shimmer={bil_shim:.2})"
+            );
+            assert!(
+                cpu_rms < bil_rms * 0.4,
+                "{label} CPU RGSS ref RMS {cpu_rms:.2} should be <40% of single-tap {bil_rms:.2}"
+            );
+            assert!(
+                cpu_shim < bil_shim * 0.4,
+                "{label} CPU RGSS shimmer RMS {cpu_shim:.2} should be <40% of single-tap {bil_shim:.2}"
+            );
+
+            #[cfg(feature = "gpu")]
+            if let Some(gpu) = gpu_or_skip() {
+                use crate::render::renderer::InputFormat;
+                use crate::stitch::{GpuExecutor, GpuExecutorConfig, StitchExecutor};
+
+                let mut config =
+                    GpuExecutorConfig::new(cal.clone(), sizes.clone(), InputFormat::Nv12);
+                config.viewport_size = viewport.clone();
+                config.full_range = true;
+                let mut exec = GpuExecutor::new(gpu, config).unwrap();
+                let gpu0 = exec.stitch(&planes, base_pose).unwrap();
+                let gpuq = exec.stitch(&planes, shifted_pose).unwrap();
+                let (_, gpu_rms, _, gpu_shim, _) = metrics(&gpu0, &gpuq);
+                eprintln!(
+                    "[{label} gpu] n={n} ref_rms: single={bil_rms:.2} rgss={gpu_rms:.2}; shimmer_rms: single={bil_shim:.2} rgss={gpu_shim:.2}"
+                );
+                assert!(
+                    gpu_rms < bil_rms * 0.4,
+                    "{label} GPU RGSS ref RMS {gpu_rms:.2} should be <40% of single-tap {bil_rms:.2}"
+                );
+                assert!(
+                    gpu_shim < bil_shim * 0.4,
+                    "{label} GPU RGSS shimmer RMS {gpu_shim:.2} should be <40% of single-tap {bil_shim:.2}"
+                );
+            }
+        }
+    }
+
+    /// Issue #453: at 1:1 or magnified sampling (footprint <= 1.05 texels/px),
+    /// adaptive RGSS takes the single-tap bilinear path with no blurring.
+    #[test]
+    fn rgss_preserves_single_tap_sharpness_when_unminified() {
+        use crate::render::color::YuvColor;
+
+        let (cam_w, cam_h) = (256u32, 144u32);
+        let cal = calib(cam_w, cam_h);
+        let viewport = ViewportSize {
+            width: 256,
+            height: 144,
+        };
+        let pose = RenderPose {
+            yaw: 0.05,
+            pitch: -0.02,
+            fov_degrees: 25.0,
+        };
+        let mut cy = vec![0u8; (cam_w * cam_h) as usize];
+        for py in 0..cam_h {
+            for px in 0..cam_w {
+                let on = ((px / 2) + (py / 2)) % 2 == 0;
+                cy[(py * cam_w + px) as usize] = if on { 235 } else { 20 };
+            }
+        }
+        let cuv = vec![128u8; (cam_w * (cam_h / 2)) as usize];
+        let planes = [
+            Nv12Planes { y: &cy, uv: &cuv },
+            Nv12Planes { y: &cy, uv: &cuv },
+        ];
+        let color = YuvColor {
+            full_range: true,
+            ..Default::default()
+        };
+
+        let cpu = stitch_rgba(&planes, &[(cam_w, cam_h); 2], &cal, &viewport, pose, color).unwrap();
+        let maps = cal.surface_maps(&viewport, pose);
+        let mut expected_single = vec![0u8; cpu.len()];
+        let mut covered = 0usize;
+        let mut max_cpu_diff = 0u8;
+        for py in 0..viewport.height {
+            for px in 0..viewport.width {
+                let ndc = viewport.pixel_ndc(px, py);
+                let off = ((py * viewport.width + px) * 4) as usize;
+                let mut val = 0.0;
+                let mut cov = false;
+                for (map, rule) in &maps {
+                    if let Some(s) = map.sample_uv(ndc) {
+                        let c = sample_full_range_luma(&cy, cam_w, cam_h, s.u, s.v);
+                        if !cov {
+                            val = c;
+                            cov = true;
+                        } else {
+                            val += (c - val) * rule.alpha(s.edge);
+                        }
+                    }
+                }
+                if cov {
+                    let b = val.round().clamp(0.0, 255.0) as u8;
+                    expected_single[off..off + 4].copy_from_slice(&[b, b, b, 255]);
+                    max_cpu_diff = max_cpu_diff.max(cpu[off].abs_diff(b));
+                    covered += 1;
+                } else {
+                    expected_single[off + 3] = 255;
+                }
+            }
+        }
+        assert!(covered > 30_000, "expected mostly covered zoomed viewport");
+        assert!(
+            max_cpu_diff <= 1,
+            "CPU unminified output diverged from single-tap bilinear by {max_cpu_diff} LSB"
+        );
+
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) =
+            render_gpu_nv12(&cal, &viewport, [(cam_w, cam_h); 2], &planes, pose, true)
+        {
+            Agreement::compare(&gpu, &expected_single)
+                .assert_within(AgreementBounds::DEFAULT, "unminified-single-tap");
+        }
+    }
+
+    /// Issue #453 + PR #532: under heavy minification with high-frequency
+    /// textured sources, valid-tap RGSS preserves exact DstAlpha blend-boundary
+    /// ownership (0 darkened right-only pixels, 0 isolated-draw mismatches) and
+    /// never bleeds black border samples into covered lens/plane edges.
+    #[test]
+    fn rgss_preserves_blend_boundaries_and_coverage_under_minification() {
+        use crate::render::color::YuvColor;
+
+        let viewport = ViewportSize {
+            width: 240,
+            height: 135,
+        };
+        let scale_calib =
+            |mut cal: Calibration, sizes: [(u32, u32); 2]| -> (Calibration, [(u32, u32); 2]) {
+                let mut scaled_sizes = sizes;
+                for (lens, sz) in cal.lenses.iter_mut().zip(scaled_sizes.iter_mut()) {
+                    lens.width *= 4;
+                    lens.height *= 4;
+                    lens.fx *= 4.0;
+                    lens.fy *= 4.0;
+                    lens.cx *= 4.0;
+                    lens.cy *= 4.0;
+                    *sz = (sz.0 * 4, sz.1 * 4);
+                }
+                (cal, scaled_sizes)
+            };
+
+        let (cal_m, sizes_m, pose_m) = mixed_aspect_tilted_blend_calib();
+        let (cal_m, sizes_m) = scale_calib(cal_m, sizes_m);
+        let (cal_l, sizes_l, pose_l) = lens_boundary_blend_calib();
+        let (cal_l, sizes_l) = scale_calib(cal_l, sizes_l);
+
+        for (label, cal, sizes, pose) in [
+            ("minified-mixed-aspect", cal_m, sizes_m, pose_m),
+            ("minified-lens-boundary", cal_l, sizes_l, pose_l),
+        ] {
+            // Bright high-frequency pattern (Y in [170, 245]): any black/border
+            // bleed from out-of-bounds RGSS taps would darken edge pixels below 165.
+            let (ly, luv) = line_grid_nv12(sizes[0].0, sizes[0].1, 170);
+            let (ry, ruv) = line_grid_nv12(sizes[1].0, sizes[1].1, 195);
+            let planes = [
+                Nv12Planes { y: &ly, uv: &luv },
+                Nv12Planes { y: &ry, uv: &ruv },
+            ];
+            let cpu = stitch_rgba(
+                &planes,
+                &sizes,
+                &cal,
+                &viewport,
+                pose,
+                YuvColor {
+                    full_range: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let maps = cal.surface_maps(&viewport, pose);
+            for py in 0..viewport.height {
+                for px in 0..viewport.width {
+                    let ndc = viewport.pixel_ndc(px, py);
+                    let off = ((py * viewport.width + px) * 4) as usize;
+                    let covered =
+                        maps[0].0.sample_uv(ndc).is_some() || maps[1].0.sample_uv(ndc).is_some();
+                    if covered {
+                        assert!(
+                            cpu[off] >= 165,
+                            "{label} ({px},{py}) CPU edge pixel darkened to {} (border bleed?)",
+                            cpu[off]
+                        );
+                    }
+                }
+            }
+
+            #[cfg(feature = "gpu")]
+            if let Some((combined, left_only, right_only)) =
+                render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true)
+            {
+                let counts = assert_gpu_matches_isolated_draws(
+                    label,
+                    &cal,
+                    &viewport,
+                    pose,
+                    &combined,
+                    &left_only,
+                    &right_only,
+                );
+                assert!(
+                    counts.right_only_fade > 0,
+                    "{label}: expected right-only fade pixels"
+                );
+                assert!(
+                    counts.overlap_fade > 0,
+                    "{label}: expected overlap fade pixels"
+                );
+                for py in 0..viewport.height {
+                    for px in 0..viewport.width {
+                        let off = ((py * viewport.width + px) * 4) as usize;
+                        let covered = left_only[off + 3] == 255 || right_only[off + 3] == 255;
+                        if covered {
+                            assert!(
+                                combined[off] >= 165,
+                                "{label} ({px},{py}) GPU edge pixel darkened to {} (border bleed?)",
+                                combined[off]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -58,24 +58,24 @@ fn sample_video(uv: vec2<f32>, flags: vec4<u32>) -> vec4<f32> {
     // for delivering the triple in (R, G, B) order - swizzling BGRA is
     // handled at upload time so the shader only sees R-in-red.
     if flags.y == 2u {
-        let rgba = textureSample(t_y, s_video, sample_uv);
+        let rgba = textureSampleLevel(t_y, s_video, sample_uv, 0.0);
         return vec4<f32>(rgba.rgb, 1.0);
     }
 
-    let y_raw = textureSample(t_y, s_video, sample_uv).r;
+    let y_raw = textureSampleLevel(t_y, s_video, sample_uv, 0.0).r;
 
     var u_raw: f32;
     var v_raw: f32;
 
     if flags.y == 1u {
         // NV12: t_u is Rg8Unorm (or Rg16Unorm for 10-bit) with interleaved (U, V)
-        let uv_sample = textureSample(t_u, s_video, sample_uv);
+        let uv_sample = textureSampleLevel(t_u, s_video, sample_uv, 0.0);
         u_raw = uv_sample.r;
         v_raw = uv_sample.g;
     } else {
         // YUV420P: separate R8 textures
-        u_raw = textureSample(t_u, s_video, sample_uv).r;
-        v_raw = textureSample(t_v, s_video, sample_uv).r;
+        u_raw = textureSampleLevel(t_u, s_video, sample_uv, 0.0).r;
+        v_raw = textureSampleLevel(t_v, s_video, sample_uv, 0.0).r;
     }
 
     if extended_video_color {
@@ -91,6 +91,71 @@ fn sample_video(uv: vec2<f32>, flags: vec4<u32>) -> vec4<f32> {
     let b = y + 1.8556 * cb;
     let rgb = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(rgb, 1.0);
+}
+
+// Squared minification range in source texels per output pixel.
+// Below RGSS_MIN_SQ (1.05^2): exact single-tap bilinear (zero overhead, no blur).
+// Across [1.05, 1.25]: tap spread ramps continuously from 0 to 1 (no seam pop).
+// Above RGSS_FULL_SQ (1.25^2): full canonical 4-tap RGSS.
+// SYNC_WITH: stitch/cpu.rs `RGSS_MIN_SQ` / `RGSS_FULL_SQ`.
+const RGSS_MIN_SQ: f32 = 1.1025;
+const RGSS_FULL_SQ: f32 = 1.5625;
+
+/// Sample the input planes with adaptive 4-tap rotated-grid supersampling
+/// (RGSS) when the warp minifies the source. At 1:1 or magnified sampling
+/// (`<= 1.05` texels/px) this takes a single bilinear fetch with zero extra
+/// overhead or blurring.
+///
+/// `ddx` and `ddy` must be computed by the caller in uniform control flow.
+/// Only taps inside the valid `[0, 1]^2` source domain are averaged so lens
+/// and plane edges never bleed invalid border samples.
+fn sample_video_aa(
+    uv: vec2<f32>,
+    ddx: vec2<f32>,
+    ddy: vec2<f32>,
+    flags: vec4<u32>,
+) -> vec4<f32> {
+    let raw_dims = vec2<f32>(textureDimensions(t_y));
+    let tex_size = select(raw_dims, raw_dims.yx, flags.z == 2u || flags.z == 3u);
+    let dx_tex = ddx * tex_size;
+    let dy_tex = ddy * tex_size;
+    let footprint_sq = max(dot(dx_tex, dx_tex), dot(dy_tex, dy_tex));
+    if !(footprint_sq > RGSS_MIN_SQ) {
+        return sample_video(uv, flags);
+    }
+
+    let spread = min((footprint_sq - RGSS_MIN_SQ) * (1.0 / (RGSS_FULL_SQ - RGSS_MIN_SQ)), 1.0);
+    let sddx = ddx * spread;
+    let sddy = ddy * spread;
+
+    var accum = vec3<f32>(0.0);
+    var weight = 0.0;
+
+    let t0 = uv + (-0.375) * sddx + (-0.125) * sddy;
+    if all(t0 >= vec2<f32>(0.0)) && all(t0 <= vec2<f32>(1.0)) {
+        accum += sample_video(t0, flags).rgb;
+        weight += 1.0;
+    }
+    let t1 = uv + 0.125 * sddx + (-0.375) * sddy;
+    if all(t1 >= vec2<f32>(0.0)) && all(t1 <= vec2<f32>(1.0)) {
+        accum += sample_video(t1, flags).rgb;
+        weight += 1.0;
+    }
+    let t2 = uv + (-0.125) * sddx + 0.375 * sddy;
+    if all(t2 >= vec2<f32>(0.0)) && all(t2 <= vec2<f32>(1.0)) {
+        accum += sample_video(t2, flags).rgb;
+        weight += 1.0;
+    }
+    let t3 = uv + 0.375 * sddx + 0.125 * sddy;
+    if all(t3 >= vec2<f32>(0.0)) && all(t3 <= vec2<f32>(1.0)) {
+        accum += sample_video(t3, flags).rgb;
+        weight += 1.0;
+    }
+
+    if weight > 0.0 {
+        return vec4<f32>(accum / weight, 1.0);
+    }
+    return sample_video(uv, flags);
 }
 
 // flags.w: full range in bit 0, matrix in bits 1-2, P010 in bit 3.
