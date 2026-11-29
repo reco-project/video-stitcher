@@ -913,7 +913,9 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU (wgpu adapter init)"]
     fn vstack_constants_round_trip() {
-        let gpu = GpuContext::new_blocking().expect("GPU init");
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
         let layout = StackGridLayout::vstack(8, 8, 2).expect("layout");
         let out = OutputTileSize::unscaled(8, 8);
         let mut packer =
@@ -965,7 +967,9 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU (wgpu adapter init)"]
     fn vstack_downscale_constants() {
-        let gpu = GpuContext::new_blocking().expect("GPU init");
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
         // Layout describes OUTPUT tile dims, since atlas dims follow
         // output × grid. Source textures can be arbitrary larger dims.
         let layout = StackGridLayout::vstack(8, 8, 2).expect("layout");
@@ -1045,7 +1049,9 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU (wgpu adapter init)"]
     fn nv12_vstack_constants_round_trip() {
-        let gpu = GpuContext::new_blocking().expect("GPU init");
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
         let layout = StackGridLayout::vstack(8, 8, 2).expect("layout");
         let out = OutputTileSize::unscaled(8, 8);
         let mut packer =
@@ -1075,7 +1081,9 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU (wgpu adapter init)"]
     fn p010_vstack_packs_range_aware_codes() {
-        let gpu = GpuContext::new_blocking().expect("GPU init");
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
         let layout = StackGridLayout::vstack(8, 8, 2).expect("layout");
         let out = OutputTileSize::unscaled(8, 8);
         let mut packer =

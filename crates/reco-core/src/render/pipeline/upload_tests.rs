@@ -89,13 +89,8 @@ fn render(pipeline: &mut StitchPipeline, frames: &FrameSet) -> Vec<u8> {
 
 #[test]
 fn repeated_host_frames_remain_correct_after_mutation_and_borrowed_uploads() {
-    let gpu = match GpuContext::new_blocking() {
-        Ok(gpu) => gpu,
-        Err(error) if std::env::var_os("RECO_REQUIRE_GPU").is_none() => {
-            eprintln!("GPU unavailable: {error}");
-            return;
-        }
-        Err(error) => panic!("GPU required: {error}"),
+    let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+        return;
     };
     eprintln!("host-upload test: {}", gpu.gpu_name());
     for format in [InputFormat::Yuv420p, InputFormat::Nv12] {

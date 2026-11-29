@@ -129,7 +129,9 @@ fn reused_camera_images_are_inferred_once_in_immediate_and_lookahead_sessions() 
 fn gpu_reused_camera_images_are_inferred_once() {
     use crate::render::renderer::InputFormat;
     use crate::stitch::{Executor, GpuExecutor, GpuExecutorConfig};
-    let gpu = crate::gpu::GpuContext::new_blocking().unwrap();
+    let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+        return;
+    };
     check_reused_images(|nv12| {
         let executor = GpuExecutor::new(
             gpu.clone(),

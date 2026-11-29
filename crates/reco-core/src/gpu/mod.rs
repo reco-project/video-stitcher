@@ -227,12 +227,11 @@ impl GpuContext {
         })
     }
 
-    /// Create a context with reduced limits to exercise consumer validation.
+    /// Create a context with reduced limits on the same instance and adapter
+    /// to exercise consumer validation without racing instance teardown.
     #[cfg(test)]
-    pub(crate) async fn with_test_limits(limits: wgpu::Limits) -> Result<Self, GpuError> {
-        let instance = Self::create_instance();
-        let adapter = Self::request_adapter(&instance, None).await?;
-        Self::from_adapter(instance, adapter, limits).await
+    pub(crate) async fn with_test_limits(&self, limits: wgpu::Limits) -> Result<Self, GpuError> {
+        Self::from_adapter(self.instance.clone(), self.adapter.clone(), limits).await
     }
 
     /// Select wgpu backends based on environment and platform.
@@ -793,6 +792,19 @@ mod tests {
         assert_eq!(shared.adapter(), ctx.adapter());
         assert_eq!(shared.device(), ctx.device());
         assert_eq!(shared.queue(), ctx.queue());
+    }
+
+    #[test]
+    fn gpu_or_skip_shares_one_context_across_calls() {
+        let Some(first) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
+        let second = crate::stitch::test_support::gpu_or_skip()
+            .expect("cached GPU context should remain available");
+        assert_eq!(first.instance(), second.instance());
+        assert_eq!(first.adapter(), second.adapter());
+        assert_eq!(first.device(), second.device());
+        assert_eq!(first.queue(), second.queue());
     }
 
     #[test]

@@ -278,7 +278,7 @@ fn cuda_preview_recycles_leases_while_paused_and_preserves_nv12_p010_pixels() {
     use crate::interop::cuda_lease::CudaSlotPool;
     use std::time::{Duration, Instant};
 
-    let gpu = GpuContext::new_blocking().unwrap();
+    let Some(gpu) = gpu_or_skip() else { return };
     assert!(
         gpu.supports_zero_copy(),
         "select the CUDA device's Vulkan adapter"

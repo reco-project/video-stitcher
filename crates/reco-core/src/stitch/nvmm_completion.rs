@@ -120,7 +120,9 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU; lifetime-only inputs, no NVMM import"]
     fn nvmm_completion_progresses_with_one_capture_buffer() {
-        let gpu = GpuContext::new_blocking().unwrap();
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
         let mut completion = NvmmCompletion::new(&gpu).unwrap();
         let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("completion regression"),
@@ -153,7 +155,9 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU; lifetime-only inputs, no NVMM import"]
     fn nvmm_completion_drains_after_failed_frame_and_drop() {
-        let gpu = GpuContext::new_blocking().unwrap();
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
         for explicit_finish in [false, true] {
             let mut completion = NvmmCompletion::new(&gpu).unwrap();
             let owner = Arc::new(());

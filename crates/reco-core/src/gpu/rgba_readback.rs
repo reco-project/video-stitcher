@@ -365,10 +365,7 @@ mod tests {
     #[test]
     fn readback_dimensions_respect_device_limits() {
         use super::{RgbaReadback, RgbaReadbackError};
-        use crate::gpu::{
-            GpuContext,
-            yuv_converter::{YuvConvertError, YuvConverter},
-        };
+        use crate::gpu::yuv_converter::{YuvConvertError, YuvConverter};
 
         let limits = wgpu::Limits {
             max_texture_dimension_2d: 128,
@@ -376,8 +373,7 @@ mod tests {
             max_storage_buffer_binding_size: 4096,
             ..wgpu::Limits::downlevel_defaults()
         };
-        let result = pollster::block_on(GpuContext::with_test_limits(limits));
-        let Some(gpu) = crate::stitch::test_support::gpu_result_or_skip(result) else {
+        let Some(gpu) = crate::stitch::test_support::gpu_with_test_limits(limits) else {
             return;
         };
         for (width, height) in [(0, 2), (2, 0), (u32::MAX, 2), (2, u32::MAX), (64, 64)] {

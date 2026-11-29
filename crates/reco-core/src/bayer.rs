@@ -678,7 +678,9 @@ mod tests {
     #[ignore = "requires NVIDIA Vulkan and CUDA interop"]
     fn completed_detection_copies_match_both_current_bayer_images() {
         cuda::cuda_ensure_context().unwrap();
-        let gpu = GpuContext::new_blocking().unwrap();
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
         let mut images = [(64, 32), (128, 16)].map(|(width, height)| {
             BayerDemosaic::new(
                 &gpu,

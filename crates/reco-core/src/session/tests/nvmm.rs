@@ -116,6 +116,9 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
             Ok(())
         }
     }
+    let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+        return;
+    };
     let pixels = Arc::new(Mutex::new(Vec::new()));
     let mut session = StitchSession::builder()
         .calibration(test_calibration())
@@ -125,6 +128,7 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
             width: W,
             height: H,
         })
+        .gpu(gpu)
         .build()
         .unwrap();
     session.core_mut().set_constrained_look(false);
