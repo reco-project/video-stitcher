@@ -120,7 +120,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU; lifetime-only inputs, no NVMM import"]
     fn nvmm_completion_progresses_with_one_capture_buffer() {
-        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+        let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
             return;
         };
         let mut completion = NvmmCompletion::new(&gpu).unwrap();
@@ -155,7 +155,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU; lifetime-only inputs, no NVMM import"]
     fn nvmm_completion_drains_after_failed_frame_and_drop() {
-        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+        let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
             return;
         };
         for explicit_finish in [false, true] {

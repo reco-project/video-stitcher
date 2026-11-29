@@ -194,6 +194,18 @@ pub(crate) mod test_support {
         gpu_result_or_skip(pollster::block_on(shared.with_test_limits(limits)))
     }
 
+    /// Acquire a dedicated `wgpu::Device` on the shared `wgpu::Instance` and
+    /// `wgpu::Adapter`, for tests that assert independent background polling
+    /// or `on_submitted_work_done` callback ordering without interference from
+    /// parallel tests sharing the default device.
+    #[cfg(feature = "gpu")]
+    #[allow(dead_code)]
+    pub fn gpu_dedicated_device() -> Option<GpuContext> {
+        let shared = gpu_or_skip()?;
+        let limits = shared.device.limits();
+        gpu_result_or_skip(pollster::block_on(shared.with_test_limits(limits)))
+    }
+
     /// Apply the same adapter availability rule to custom test contexts.
     #[cfg(feature = "gpu")]
     pub fn gpu_result_or_skip(result: Result<GpuContext, GpuError>) -> Option<GpuContext> {
