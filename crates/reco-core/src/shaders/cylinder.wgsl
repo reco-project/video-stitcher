@@ -29,6 +29,8 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let dndc_dx = dpdx(in.ndc);
+    let dndc_dy = dpdy(in.ndc);
     let ray = u.forward.xyz + in.ndc.x * u.right.xyz + in.ndc.y * u.up.xyz;
     let horizontal = length(ray.xz);
     if horizontal < 1e-9 {
@@ -39,5 +41,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
-    return sample_video(uv, u.flags);
+    // Analytic Jacobian avoids atan2 wrap spikes on 360-degree seams.
+    let inv_h = 1.0 / horizontal;
+    let inv_h2 = inv_h * inv_h;
+    let dray_dx = dndc_dx.x * u.right.xyz + dndc_dx.y * u.up.xyz;
+    let dray_dy = dndc_dy.x * u.right.xyz + dndc_dy.y * u.up.xyz;
+    let ddx = vec2(
+        (ray.x * dray_dx.z - ray.z * dray_dx.x) * inv_h2 / u.shape.y,
+        -(dray_dx.y - ray.y * dot(ray.xz, dray_dx.xz) * inv_h2) * inv_h * u.shape.x,
+    );
+    let ddy = vec2(
+        (ray.x * dray_dy.z - ray.z * dray_dy.x) * inv_h2 / u.shape.y,
+        -(dray_dy.y - ray.y * dot(ray.xz, dray_dy.xz) * inv_h2) * inv_h * u.shape.x,
+    );
+    return sample_video_aa(uv, ddx, ddy, u.flags);
 }
