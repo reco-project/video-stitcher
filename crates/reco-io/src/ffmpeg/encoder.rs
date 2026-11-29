@@ -166,6 +166,10 @@ pub struct EncoderConfig {
     /// When populated (for example from an HLG or PQ BT.2020 source), the encoder propagates the
     /// metadata to the codec context, container headers, and HEVC VUI headers.
     pub color_metadata: super::ColorMetadata,
+    /// Free-form text written to the output container's `comment` metadata tag
+    /// (readable via `ffprobe -show_entries format_tags`). Intended for a JSON
+    /// snapshot of the export settings used. `None` writes no tag.
+    pub metadata_comment: Option<String>,
 }
 
 impl EncoderConfig {
@@ -826,6 +830,17 @@ impl VideoEncoder {
 
         // Set up audio passthrough before writing the header.
         let audio = AudioPassthrough::open(&mut octx, config, live_audio)?;
+
+        // Container metadata must be set before write_header so the muxer bakes
+        // it into the header (moov udta atom for MP4, Tags element for Matroska).
+        // Skip network and FLV streaming outputs so local export details are not
+        // injected into live RTMP/SRT headers.
+        if let Some(ref comment) = config.metadata_comment
+            && !crate::output::is_network_destination(path)
+            && config.container != Container::Flv
+        {
+            set_container_metadata_tag(&mut octx, "comment", comment)?;
+        }
 
         octx.write_header(policy.muxer_options(color))?;
 
@@ -1559,6 +1574,32 @@ impl VideoEncoder {
     }
 }
 
+fn set_container_metadata_tag(
+    octx: &mut format::context::Output,
+    key: &str,
+    value: &str,
+) -> Result<(), EncodeError> {
+    let key = std::ffi::CString::new(key)
+        .map_err(|_| EncodeError::InvalidConfig("metadata key contains NUL".into()))?;
+    let value = std::ffi::CString::new(value)
+        .map_err(|_| EncodeError::InvalidConfig("metadata value contains NUL".into()))?;
+    // SAFETY: `octx` is an open, uniquely borrowed output context whose
+    // `metadata` dictionary is owned by FFmpeg; `av_dict_set` creates or
+    // updates the dictionary in place while preserving existing entries.
+    let status = unsafe {
+        ffmpeg::sys::av_dict_set(
+            &mut (*octx.as_mut_ptr()).metadata,
+            key.as_ptr(),
+            value.as_ptr(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(ffmpeg::Error::from(status).into());
+    }
+    Ok(())
+}
+
 fn receive_encoded_packet(
     encoder: &mut ffmpeg::encoder::Encoder,
     packet: &mut ffmpeg::Packet,
@@ -2234,5 +2275,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn set_container_metadata_tag_preserves_existing_tags_and_rejects_nul() {
+        crate::init();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.mp4");
+        let mut octx = format::output_as(&path, "mp4").unwrap();
+
+        let mut initial = ffmpeg::Dictionary::new();
+        initial.set("title", "Match Recording");
+        octx.set_metadata(initial);
+
+        set_container_metadata_tag(&mut octx, "comment", r#"{"reco_export":{"codec":"h264"}}"#)
+            .unwrap();
+
+        // SAFETY: `octx` is open and uniquely borrowed; inspect its metadata dictionary.
+        let (title, comment) = unsafe {
+            let meta = (*octx.as_ptr()).metadata;
+            let read_tag = |key: &std::ffi::CStr| {
+                let entry = ffmpeg::sys::av_dict_get(meta, key.as_ptr(), std::ptr::null(), 0);
+                (!entry.is_null()).then(|| {
+                    std::ffi::CStr::from_ptr((*entry).value)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            };
+            (read_tag(c"title"), read_tag(c"comment"))
+        };
+        assert_eq!(title.as_deref(), Some("Match Recording"));
+        assert_eq!(
+            comment.as_deref(),
+            Some(r#"{"reco_export":{"codec":"h264"}}"#)
+        );
+
+        let err = set_container_metadata_tag(&mut octx, "comment", "bad\0value").unwrap_err();
+        assert!(matches!(err, EncodeError::InvalidConfig(_)));
     }
 }

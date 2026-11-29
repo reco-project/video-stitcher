@@ -193,6 +193,8 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         Some(native) => (native.width, native.height),
         None => (args.width.unwrap_or(1920), args.height.unwrap_or(1080)),
     };
+    let metadata_comment =
+        build_export_metadata_comment(&args, &cal, resolved_native, out_width, out_height);
     let mut job = args.live_input.job(args.inputs, cal, args.output)?;
     for path in [
         Some(args.calibration),
@@ -209,6 +211,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         .audio(args.audio_source)
         .quality(args.quality.parse().map_err(anyhow::Error::msg)?)
         .resolution(out_width, out_height)
+        .metadata_comment(metadata_comment)
         .on_stream_ready(move |monitor| {
             let _ = stream_ready.set(monitor);
         })
@@ -455,6 +458,69 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     report_result(&result, args.output)
 }
 
+fn build_export_metadata_comment(
+    args: &StitchArgs<'_>,
+    cal: &reco_core::calibration::Calibration,
+    resolved_native: Option<reco_core::projection::NativePanorama>,
+    out_width: u32,
+    out_height: u32,
+) -> String {
+    let size_mode = if resolved_native.is_some() {
+        "native"
+    } else {
+        "fixed"
+    };
+    let fixed_pose = resolved_native.map(|native| native.pose);
+    let blend_width = match &cal.projection {
+        reco_core::calibration::Projection::Cylinder(_) => 0.0,
+        projection => args.blend.unwrap_or_else(|| projection.blend_width()),
+    };
+    let seam_offset = match &cal.projection {
+        reco_core::calibration::Projection::Cylinder(_) => 0.0,
+        projection => args.seam_offset.unwrap_or_else(|| projection.seam_offset()),
+    };
+    let is_fixed_panorama = resolved_native.is_some()
+        || matches!(
+            cal.projection,
+            reco_core::calibration::Projection::Panorama(_)
+        );
+    let autocam_enabled = !is_fixed_panorama
+        && args.trajectory_path.is_none()
+        && (args.model_path.is_some() || args.tracking_mode == "sweep");
+    let tracking_active = !is_fixed_panorama
+        && args.trajectory_path.is_none()
+        && args.model_path.is_some()
+        && args.tracking_mode != "sweep";
+    let effective_lookahead = if tracking_active {
+        args.lookahead.max(0.0)
+    } else {
+        0.0
+    };
+
+    serde_json::json!({
+        "reco_export": {
+            "codec": args.codec,
+            "quality": args.quality,
+            "quality_value": args.quality_value,
+            "resolution": format!("{out_width}x{out_height}"),
+            "size_mode": size_mode,
+            "fixed_pose": fixed_pose,
+            "blend_width": blend_width,
+            "seam_offset": seam_offset,
+            "autocam": {
+                "enabled": autocam_enabled,
+                "model_path": autocam_enabled.then_some(args.model_path).flatten(),
+                "tracking_mode": autocam_enabled.then_some(args.tracking_mode),
+                "detection_interval": args.detection_interval,
+                "lookahead_secs": effective_lookahead,
+                "panner_preset": autocam_enabled.then_some(args.panner_preset).flatten(),
+                "panner_config_path": autocam_enabled.then_some(args.panner_config_path).flatten(),
+            },
+        }
+    })
+    .to_string()
+}
+
 fn report_result(result: &reco_io::StitchResult, output: &str) -> anyhow::Result<()> {
     let output = if output.contains("://") {
         "network output"
@@ -553,6 +619,152 @@ mod tests {
             panner_config_path: None,
             panner_preset: None,
         }
+    }
+
+    fn stereo_lshape_calibration(
+        blend_width: f32,
+        seam_offset: f32,
+    ) -> reco_core::calibration::Calibration {
+        use reco_core::calibration::{Calibration, Framing, Lens};
+        use reco_core::projection::LShape;
+
+        let lens = Lens::fisheye(
+            3840,
+            2160,
+            1950.0,
+            1950.0,
+            1920.0,
+            1080.0,
+            [-0.02, 0.004, 0.0, 0.0],
+        );
+        Calibration::new(
+            vec![lens.clone(), lens],
+            LShape {
+                intersect: 0.5,
+                x_ty: 0.0,
+                x_rz: 0.0,
+                z_rx: 0.0,
+                x_rx: 0.0,
+                z_rz: 0.0,
+                blend_width,
+                seam_offset,
+            },
+            Framing {
+                axis_offset: 0.25,
+                tilt: 0.0,
+                roll: 0.0,
+            },
+        )
+    }
+
+    #[test]
+    fn export_metadata_snapshot_captures_native_panorama_and_resolved_seam_values() {
+        let inputs = vec!["left.mp4".to_string(), "right.mp4".to_string()];
+        let cal = stereo_lshape_calibration(0.08, -0.125);
+        let native = cal.native_panorama(Some(4200)).unwrap();
+
+        let mut args = base_stitch_args(&inputs);
+        args.native_size = true;
+        args.max_width = Some(4200);
+        args.codec = Some("hevc");
+        args.quality = "high";
+        args.quality_value = Some(82);
+        // Default CLI lookahead must still resolve to 0.0 when autocam is disabled.
+        args.lookahead = 0.75;
+
+        let raw =
+            build_export_metadata_comment(&args, &cal, Some(native), native.width, native.height);
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        let export = &json["reco_export"];
+
+        assert_eq!(export["codec"], "hevc");
+        assert_eq!(export["quality"], "high");
+        assert_eq!(export["quality_value"], 82);
+        assert_eq!(
+            export["resolution"],
+            format!("{}x{}", native.width, native.height)
+        );
+        assert_eq!(export["size_mode"], "native");
+        assert!(
+            (export["fixed_pose"]["yaw"].as_f64().unwrap() - f64::from(native.pose.yaw)).abs()
+                < 1e-6
+        );
+        assert!(
+            (export["fixed_pose"]["pitch"].as_f64().unwrap() - f64::from(native.pose.pitch)).abs()
+                < 1e-6
+        );
+        assert!(
+            (export["fixed_pose"]["fov_degrees"].as_f64().unwrap()
+                - f64::from(native.pose.fov_degrees))
+            .abs()
+                < 1e-6
+        );
+        assert!((export["blend_width"].as_f64().unwrap() - 0.08).abs() < 1e-6);
+        assert!((export["seam_offset"].as_f64().unwrap() - (-0.125)).abs() < 1e-6);
+        assert_eq!(export["autocam"]["enabled"], false);
+        assert!(export["autocam"]["model_path"].is_null());
+        assert!(export["autocam"]["tracking_mode"].is_null());
+        assert_eq!(export["autocam"]["lookahead_secs"], 0.0);
+
+        // Explicit CLI overrides for blend and seam_offset take precedence over calibration values.
+        args.blend = Some(0.15);
+        args.seam_offset = Some(0.2);
+        let overridden_raw =
+            build_export_metadata_comment(&args, &cal, Some(native), native.width, native.height);
+        let overridden: serde_json::Value = serde_json::from_str(&overridden_raw).unwrap();
+        assert!((overridden["reco_export"]["blend_width"].as_f64().unwrap() - 0.15).abs() < 1e-6);
+        assert!((overridden["reco_export"]["seam_offset"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn export_metadata_snapshot_captures_fixed_mode_autocam_and_cylinder_seams() {
+        use reco_core::calibration::{Calibration, Framing, Lens};
+        use reco_core::projection::Cylinder;
+
+        let inputs = vec!["left.mp4".to_string(), "right.mp4".to_string()];
+        let cal = stereo_lshape_calibration(0.05, 0.02);
+
+        let mut args = base_stitch_args(&inputs);
+        args.codec = Some("h264");
+        args.quality = "balanced";
+        args.model_path = Some("models/yolo.onnx");
+        args.tracking_mode = "ball";
+        args.detection_interval = 3;
+        args.lookahead = 1.25;
+        args.panner_preset = Some("soccer");
+        args.panner_config_path = Some("panner.json");
+
+        let raw = build_export_metadata_comment(&args, &cal, None, 1920, 1080);
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        let export = &json["reco_export"];
+
+        assert_eq!(export["resolution"], "1920x1080");
+        assert_eq!(export["size_mode"], "fixed");
+        assert!(export["fixed_pose"].is_null());
+        assert_eq!(export["autocam"]["enabled"], true);
+        assert_eq!(export["autocam"]["model_path"], "models/yolo.onnx");
+        assert_eq!(export["autocam"]["tracking_mode"], "ball");
+        assert_eq!(export["autocam"]["detection_interval"], 3);
+        assert_eq!(export["autocam"]["lookahead_secs"], 1.25);
+        assert_eq!(export["autocam"]["panner_preset"], "soccer");
+        assert_eq!(export["autocam"]["panner_config_path"], "panner.json");
+
+        // Cylinder projections have no seam; CLI blend/seam overrides are ignored.
+        let cylinder = Calibration::new(
+            vec![Lens::flat(1920, 1080)],
+            Cylinder::default(),
+            Framing {
+                axis_offset: 0.0,
+                tilt: 0.0,
+                roll: 0.0,
+            },
+        );
+        args.blend = Some(0.2);
+        args.seam_offset = Some(0.1);
+        let cyl_raw = build_export_metadata_comment(&args, &cylinder, None, 1920, 1080);
+        let cyl_json: serde_json::Value = serde_json::from_str(&cyl_raw).unwrap();
+        assert_eq!(cyl_json["reco_export"]["blend_width"], 0.0);
+        assert_eq!(cyl_json["reco_export"]["seam_offset"], 0.0);
     }
 
     #[test]
