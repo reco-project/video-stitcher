@@ -832,9 +832,7 @@ impl Renderer {
 
         let pipelines =
             self.video_pipelines((0..self.cameras.len()).any(|i| camera(i).1.extended()));
-        let planes_blend_pipelines = if scene.is_some()
-            && (blend_width > 0.0 || calibration.projection.seam_offset() != 0.0)
-        {
+        let planes_blend_pipelines = if scene.is_some() {
             pipelines
                 .right_uncovered
                 .as_ref()
@@ -1046,7 +1044,7 @@ impl Renderer {
         let mut uniforms = build_gpu_uniforms(
             &mvp,
             &calibration.lenses[camera],
-            camera == 1,
+            false,
             0.0,
             VideoSampling {
                 format: self.input_format,

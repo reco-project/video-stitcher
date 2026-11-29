@@ -488,13 +488,13 @@ pub fn run_export(
     // but if that guard is ever bypassed, say so rather than silently
     // producing a tracking-free export.
     #[cfg(feature = "autocam")]
-    if autocam.enabled && autocam.model_path.is_empty() {
+    if autocam_active && autocam.model_path.is_empty() {
         return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(
             "AI tracking enabled but no model selected".into(),
         ));
     }
     #[cfg(not(feature = "autocam"))]
-    if autocam.enabled {
+    if autocam_active {
         return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(
             "AI tracking is unavailable in this build".into(),
         ));
@@ -955,15 +955,11 @@ mod tests {
                 codec: "h264".into(),
                 quality: "fast".into(),
                 window: reco_io::ProcessingWindow::full(),
-                // Even if stale autocam fields were populated with a missing model,
+                // Even if stale autocam fields were populated with an empty model path,
                 // fixed_pose bypasses autocam and hits H.264 dimension preflight cleanly.
                 autocam: AutocamUiConfig {
                     enabled: true,
-                    model_path: dir
-                        .path()
-                        .join("missing-model.onnx")
-                        .to_string_lossy()
-                        .into_owned(),
+                    model_path: String::new(),
                     tracking_mode: "field".into(),
                     ..Default::default()
                 },

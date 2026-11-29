@@ -10,7 +10,7 @@ Stitch two camera feeds into a seamless panoramic sports view with AI-powered au
 ## Features
 
 - **GPU-first pipeline** - Real-time stitching via wgpu 28 (Vulkan / Metal / DX12)
-- **Zero-copy decode** - Supported batch paths share native decode surfaces with the GPU. Interactive file preview uploads host frames.
+- **Zero-copy decode** - Supported batch and interactive file preview paths share native decode surfaces with the GPU.
 - **AI ball + player tracking** - YOLO detection on ONNX (CPU / CUDA / CoreML / NCNN) or native TensorRT `.engine`, with lookahead and density-peak player clustering
 - **Automatic calibration** - Direct image alignment with optional lens profiles, estimated optics, independent overlap checks and IMU / audio temporal sync
 - **Live production** - GStreamer camera ingest (Linux / Jetson CSI), push-based `StitchCore::submit_frame_*` for live streams, replay ring buffer, stacked-video pack/unpack
@@ -106,7 +106,7 @@ reco-detect      Inference backends: ORT (CPU/CUDA/CoreML), NCNN, native TensorR
 reco-autocam     Panners (field, ball, sweep), ROI filters.
 reco-calibrate   Direct pixel alignment, stereo optimization, lens database, live-calibration source trait.
 reco-control     Operator intent vocabulary (keyboard today; gopro/mobile/websocket scaffolds).
-reco-cli         Terminal consumer: stitch / calibrate / preview / camera / analyze / info.
+reco-cli         Terminal consumer: stitch / calibrate / preview / camera / info.
 reco-gui         Slint desktop consumer with wgpu preview + export UI.
 ```
 

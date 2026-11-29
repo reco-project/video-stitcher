@@ -1136,6 +1136,24 @@ fn seam_offset_edits_persist_and_reset_while_show_seam_line_stays_transient() {
     }));
     assert_eq!(app.get_seam_offset(), 0.0);
 
+    // Switching to stereo Panorama (no L-shape seam controls) clears show_seam_line.
+    let mut pano_cal = base.clone();
+    pano_cal.projection =
+        reco_core::calibration::Projection::Panorama(reco_core::projection::Panorama {
+            rig: base.projection.l_shape().unwrap().clone(),
+            arc_deg: 120.0,
+            vertical_fov_deg: 60.0,
+        });
+    let pano_path = dir.path().join("panorama.json");
+    pano_cal.to_file(&pano_path).unwrap();
+    state.set_show_seam_line(true);
+    app.set_show_seam_line(true);
+    state.load_calibration(pano_path).unwrap();
+    state.sync_calibration_controls(&app);
+    assert!(!app.get_is_l_shape());
+    assert!(!state.show_seam_line);
+    assert!(!app.get_show_seam_line());
+
     // Switching to mono Cylinder clears L-shape seam controls and debug overlay.
     state.calibration = Some(Calibration::new(
         vec![Lens::flat(64, 36)],

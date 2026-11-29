@@ -526,6 +526,7 @@ mod tests {
             (0.08, 0.08),
             (0.08, 0.18),
             (0.0, -0.15),
+            (0.0, 0.0),
             (0.0, 0.15),
         ] {
             let mut shifted = base_calib.clone();
@@ -549,6 +550,26 @@ mod tests {
                 "expected blend={blend_width:.2} seam_offset={offset:+.2} to shift the seam"
             );
         }
+
+        // Hard seam (blend_width == 0.0) must be continuous at seam_offset == 0.0
+        // (no jump between 0.0 and +1e-4).
+        let mut hard_zero = base_calib.clone();
+        hard_zero.projection.l_shape_mut().unwrap().blend_width = 0.0;
+        hard_zero.projection.l_shape_mut().unwrap().seam_offset = 0.0;
+        let mut hard_eps = hard_zero.clone();
+        hard_eps.projection.l_shape_mut().unwrap().seam_offset = 1e-4;
+        cpu.apply_calibration(hard_zero.clone());
+        gpu.apply_calibration(hard_zero);
+        let hard_zero_cpu = cpu.stitch(&[left, right], pose).expect("cpu hard 0");
+        let hard_zero_gpu = gpu.stitch(&[left, right], pose).expect("gpu hard 0");
+        cpu.apply_calibration(hard_eps.clone());
+        gpu.apply_calibration(hard_eps);
+        let hard_eps_cpu = cpu.stitch(&[left, right], pose).expect("cpu hard eps");
+        let hard_eps_gpu = gpu.stitch(&[left, right], pose).expect("gpu hard eps");
+        Agreement::compare(&hard_zero_cpu, &hard_eps_cpu)
+            .assert_within(AgreementBounds::DEFAULT, "cpu hard-seam continuity at 0");
+        Agreement::compare(&hard_zero_gpu, &hard_eps_gpu)
+            .assert_within(AgreementBounds::DEFAULT, "gpu hard-seam continuity at 0");
 
         // Enabling the GPU-only seam debug line paints red highlight pixels
         // without corrupting normal rendering once toggled back off.

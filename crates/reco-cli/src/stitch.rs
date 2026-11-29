@@ -509,12 +509,12 @@ fn build_export_metadata_comment(
             "seam_offset": seam_offset,
             "autocam": {
                 "enabled": autocam_enabled,
-                "model_path": autocam_enabled.then_some(args.model_path).flatten(),
+                "model_path": tracking_active.then_some(args.model_path).flatten(),
                 "tracking_mode": autocam_enabled.then_some(args.tracking_mode),
                 "detection_interval": args.detection_interval,
                 "lookahead_secs": effective_lookahead,
-                "panner_preset": autocam_enabled.then_some(args.panner_preset).flatten(),
-                "panner_config_path": autocam_enabled.then_some(args.panner_config_path).flatten(),
+                "panner_preset": tracking_active.then_some(args.panner_preset).flatten(),
+                "panner_config_path": tracking_active.then_some(args.panner_config_path).flatten(),
             },
         }
     })

@@ -243,14 +243,13 @@ fn external_compositor_preserves_right_only_boundary_pixels() {
 #[test]
 fn public_blend_weights_cover_seam_endpoints() {
     assert_eq!(BlendRule::Opaque.alpha(-1.0), 1.0);
-    assert_eq!(
-        BlendRule::Smoothstep {
-            width: 0.0,
-            offset: 0.0
-        }
-        .alpha(-1.0),
-        1.0
-    );
+    let hard_zero = BlendRule::Smoothstep {
+        width: 0.0,
+        offset: 0.0,
+    };
+    assert_eq!(hard_zero.alpha(-1.0), 0.0);
+    assert_eq!(hard_zero.alpha(0.0), 1.0);
+    assert_eq!(hard_zero.alpha(1.0), 1.0);
     let blend = BlendRule::Smoothstep {
         width: 0.2,
         offset: 0.0,

@@ -26,7 +26,7 @@ If the image looks warped (curved lines that should be straight):
 - Open the right panel (button in the top bar)
 - Go to **Lens** > **Browse Profiles** and pick your camera model
 - Use **Lens Preview** to check that lines look straight
-- Click **Save Calibration** (re-calibration runs automatically)
+- Click **Save Calibration** to write the updated calibration to disk (re-run **Auto Calibrate** if you also want to re-optimize alignment)
 
 ## 4. Set the Field Area
 

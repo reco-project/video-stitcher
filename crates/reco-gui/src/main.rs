@@ -669,7 +669,7 @@ impl AppState {
         .map_err(|e| format!("GPU init error: {e}"))?;
         bridge
             .engine_mut()
-            .set_show_seam_line(self.show_seam_line && cal.projection.camera_count() > 1);
+            .set_show_seam_line(self.show_seam_line && cal.projection.l_shape().is_some());
         Ok(bridge)
     }
 
@@ -795,11 +795,14 @@ impl AppState {
         app.set_seam_offset(cal.projection.seam_offset());
         app.set_lens_correction_amount(cal.lenses[0].correction);
         app.set_sync_offset(cal.sync_offset as i32);
-        app.set_is_l_shape(cal.projection.l_shape().is_some());
+        let is_l_shape = cal.projection.l_shape().is_some();
+        app.set_is_l_shape(is_l_shape);
+        if !is_l_shape {
+            app.set_show_seam_line(false);
+        }
         if cal.projection.camera_count() == 1 {
             app.set_lens_selected_camera("left".into());
             app.set_lens_preview_active(false);
-            app.set_show_seam_line(false);
             app.set_export_replay_enabled(false);
         }
         set_lens_sliders(app, &cal.lenses);
@@ -900,6 +903,8 @@ impl AppState {
             if cal.projection.camera_count() == 1 {
                 self.lens_preview_active = false;
                 self.lens_preview_side = "left".into();
+            }
+            if cal.projection.l_shape().is_none() {
                 self.show_seam_line = false;
             }
             self.cal_baseline = Some(cal.clone());
@@ -929,6 +934,8 @@ impl AppState {
             if cal.projection.camera_count() == 1 {
                 self.lens_preview_active = false;
                 self.lens_preview_side = "left".into();
+            }
+            if cal.projection.l_shape().is_none() {
                 self.show_seam_line = false;
             }
             self.bridge = Some(bridge);
@@ -974,6 +981,8 @@ impl AppState {
         if cal.projection.camera_count() == 1 {
             self.lens_preview_active = false;
             self.lens_preview_side = "left".into();
+        }
+        if cal.projection.l_shape().is_none() {
             self.show_seam_line = false;
         }
         self.playback = playback;
