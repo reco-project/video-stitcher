@@ -33,8 +33,7 @@ pub struct StitchArgs<'a> {
     pub blend: Option<f32>,
     pub panorama_arc: Option<f64>,
     pub panorama_vertical_fov: Option<f64>,
-    pub start_time: Option<f64>,
-    pub end_time: Option<f64>,
+    pub window: reco_io::ProcessingWindow,
     pub max_frames: Option<u64>,
     pub encoder_name: Option<String>,
     /// Device identifier for the named encoder.
@@ -170,12 +169,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     if let Some(b) = args.blend {
         job = job.blend_width(b);
     }
-    if let Some(t) = args.start_time {
-        job = job.start_time(t);
-    }
-    if let Some(t) = args.end_time {
-        job = job.end_time(t);
-    }
+    job = job.window(args.window);
     if let Some(n) = args.max_frames {
         job = job.max_frames(n);
     }

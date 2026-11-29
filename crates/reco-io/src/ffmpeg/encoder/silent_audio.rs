@@ -7,17 +7,8 @@ use ffmpeg::{Rational, Rescale, codec, format};
 use super::super::output_io::OutputIo;
 use super::{EncodeError, receive_encoded_packet};
 
-pub(super) fn sanitize_audio_start_time(secs: f64) -> f64 {
-    if secs.is_finite() && secs > 0.0 {
-        secs
-    } else {
-        0.0
-    }
-}
-
 pub(super) fn seconds_to_pts(secs: f64, time_base: Rational) -> i64 {
-    let secs = sanitize_audio_start_time(secs);
-    if secs == 0.0 {
+    if !secs.is_finite() || secs <= 0.0 {
         return 0;
     }
 

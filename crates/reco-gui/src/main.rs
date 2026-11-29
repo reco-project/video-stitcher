@@ -3412,9 +3412,22 @@ fn main() -> anyhow::Result<()> {
         let audio = if app.get_export_audio_choice() == 0 { reco_io::output::AudioMode::Disabled }
             else { reco_io::output::AudioMode::CopyFrom(app.get_export_audio_choice().saturating_sub(1) as usize) };
         let blend = app.get_blend_width();
-        let start_secs = if s.network.active.is_some() { 0.0 } else { app.get_export_start_secs() };
-        let end_secs = if s.network.active.is_some() { 0.0 } else { app.get_export_end_secs() };
-        log::info!("Export range: start={start_secs:.1}s, end={end_secs:.1}s");
+        let window = if s.network.active.is_some() {
+            reco_io::ProcessingWindow::full()
+        } else {
+            let start_secs = app.get_export_start_secs() as f64;
+            let end_secs = app.get_export_end_secs() as f64;
+            let start = if start_secs == 0.0 { None } else { Some(start_secs) };
+            let end = if end_secs == 0.0 { None } else { Some(end_secs) };
+            match reco_io::ProcessingWindow::from_bounds(start, end) {
+                Ok(window) => window,
+                Err(error) => {
+                    app.set_export_error_text(error.to_string().into());
+                    return;
+                }
+            }
+        };
+        log::info!("Export window: {window}");
         let autocam = crate::export::AutocamUiConfig {
             enabled: app.get_export_autocam_enabled(),
             model_path: app.get_export_model_path().to_string(),
@@ -3494,7 +3507,7 @@ fn main() -> anyhow::Result<()> {
                 crate::export::ExportRequest {
                     inputs, calibration: cal, calibration_path, output: output_for_thread, stream_url, audio,
                     replay_enabled, events_path, width, height, codec: codec_str, quality: quality_str,
-                    start_secs, end_secs, autocam,
+                    window, autocam,
                 },
                 stream_monitor,
                 app_weak_bg,

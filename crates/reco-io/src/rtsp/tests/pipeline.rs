@@ -275,8 +275,8 @@ fn job_rejects_file_only_controls_before_open_and_preserves_destination() {
         .cpu()
     };
     for job in [
-        make().start_time(0.0),
-        make().end_time(1.0),
+        make().window(crate::ProcessingWindow::from_start(1.0).unwrap()),
+        make().window(crate::ProcessingWindow::until(1.0).unwrap()),
         make().sync_offset(0),
         make().audio(crate::output::AudioMode::CopyFrom(2)),
     ] {

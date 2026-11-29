@@ -23,8 +23,7 @@ impl Inputs {
 
     pub(super) fn validate_options(
         &self,
-        start: Option<f64>,
-        end: Option<f64>,
+        window: crate::ProcessingWindow,
         offset: Option<i64>,
         audio: &AudioMode,
     ) -> Result<(), StitchError> {
@@ -35,9 +34,7 @@ impl Inputs {
                 "audio camera index exceeds the input count".into(),
             ));
         }
-        if matches!(self, Self::Rtsp { .. })
-            && (start.is_some() || end.is_some() || offset.is_some())
-        {
+        if matches!(self, Self::Rtsp { .. }) && (!window.is_full() || offset.is_some()) {
             return Err(StitchError::Other(
                     "RTSP jobs do not support file time windows or frame sync offsets; configure RTSP media timestamp offsets instead".into(),
             ));
@@ -48,7 +45,7 @@ impl Inputs {
                     "supplied native GPU sources require device-aware StitchSession setup".into(),
                 ));
             }
-            if start.is_some() || offset.is_some() {
+            if window.start() > 0.0 || offset.is_some() {
                 return Err(StitchError::Other(
                     "supplied sources own seeking and synchronization; job start time and frame sync offsets are unavailable".into(),
                 ));

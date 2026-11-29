@@ -483,7 +483,7 @@ fn run_workflow(disconnect: bool) {
         .resolution(64, 32)
         .encoder_name("libx264")
         .preset("ultrafast")
-        .start_time(0.25)
+        .window(reco_io::ProcessingWindow::from_start(0.25).unwrap())
         .max_frames(45)
         .lookahead(0.1)
         .stream_to(&receiver.url)
