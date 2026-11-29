@@ -26,7 +26,7 @@ pub use hw_frame::{SharedHwDevice, create_shared_hw_device};
 use hw_frame::{attach_shared_hw_device, is_hw_frame, raw_i32_to_pix_fmt, try_hwaccel};
 
 pub(crate) use probe::probe_recording;
-use probe::{is_plausible_rate, pick_frame_rate, probe_concat, stream_color, stream_rotation};
+use probe::{is_plausible_rate, pick_frame_rate, probe_chain, stream_color, stream_rotation};
 
 use ffmpeg::Rescale;
 use ffmpeg::format::{Pixel, input};
@@ -41,7 +41,7 @@ use ffmpeg::ffi;
 // avoids maintaining a local copy.
 use reco_core::profile_scope;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, Mutex};
@@ -159,6 +159,144 @@ fn decoder_threading(
     config
 }
 
+struct OwnedHwDeviceRef(*mut ffi::AVBufferRef);
+
+impl OwnedHwDeviceRef {
+    fn as_ptr(&self) -> *mut ffi::AVBufferRef {
+        self.0
+    }
+}
+
+impl Drop for OwnedHwDeviceRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned refcounted `AVBufferRef` released once on drop.
+            unsafe {
+                ffi::av_buffer_unref(&mut self.0);
+            }
+        }
+    }
+}
+
+struct ActiveSegment {
+    decoder: ffmpeg::decoder::Video,
+    scaler: Option<ScalingContext>,
+    input: ffmpeg::format::context::Input,
+    video_stream_index: usize,
+    time_base: ffmpeg::Rational,
+    start_time_us: i64,
+    eof_sent: bool,
+    backend: DecodeBackend,
+    #[cfg(target_os = "windows")]
+    pending_hw_init: Option<Arc<Mutex<()>>>,
+    // Dropped last so `decoder` releases its reference to the hardware device first.
+    hw_device_ref: OwnedHwDeviceRef,
+}
+
+impl ActiveSegment {
+    fn pts_to_us(&self, raw_pts: i64, require_timestamps: bool) -> Result<i64, DecodeError> {
+        if self.time_base.0 <= 0 || self.time_base.1 <= 0 {
+            return Err(DecodeError::ConversionError(
+                "invalid stream time base".into(),
+            ));
+        }
+        if raw_pts == ffi::AV_NOPTS_VALUE {
+            if require_timestamps {
+                return Err(DecodeError::MissingTimestamp);
+            }
+            return Ok(0);
+        }
+        let timestamp = raw_pts.rescale_with(
+            self.time_base,
+            ffmpeg::util::mathematics::rescale::TIME_BASE,
+            ffmpeg::Rounding::Zero,
+        );
+        // FFmpeg returns INT64_MIN when the rescaled value cannot be represented.
+        if timestamp == i64::MIN {
+            return Err(DecodeError::ConversionError(
+                "decoded timestamp is outside the microsecond range".into(),
+            ));
+        }
+        Ok(timestamp)
+    }
+
+    fn seek_timestamp_us(&self, secs: f64) -> Result<i64, DecodeError> {
+        if self.time_base.0 <= 0 || self.time_base.1 <= 0 {
+            return Err(DecodeError::ConversionError(
+                "invalid stream time base".into(),
+            ));
+        }
+        let ticks = (secs * f64::from(self.time_base.1) / f64::from(self.time_base.0)).round();
+        if !ticks.is_finite() || ticks <= i64::MIN as f64 || ticks >= i64::MAX as f64 {
+            return Err(DecodeError::ConversionError(
+                "seek timestamp is outside the stream range".into(),
+            ));
+        }
+        self.pts_to_us(ticks as i64, false)
+    }
+
+    fn seek_us(&mut self, ts: i64) -> Result<(), DecodeError> {
+        self.input.seek(ts, ..ts)?;
+        self.decoder.flush();
+        self.eof_sent = false;
+        Ok(())
+    }
+
+    fn frame_rate(&self) -> Option<ffmpeg::Rational> {
+        let stream = self.input.stream(self.video_stream_index);
+        let codec_rate = self.decoder.frame_rate();
+        let rate = pick_frame_rate(
+            stream.as_ref().map(|s| s.rate()),
+            stream.as_ref().map(|s| s.avg_frame_rate()),
+            codec_rate,
+        )?;
+        if !codec_rate.as_ref().is_some_and(is_plausible_rate) {
+            log::debug!(
+                "Bitstream carries no timing info (no VUI); using container frame rate {}/{}",
+                rate.0,
+                rate.1
+            );
+        }
+        Some(rate)
+    }
+}
+
+struct OpenedSegment {
+    active: ActiveSegment,
+    width: u32,
+    height: u32,
+    rotation: i32,
+    #[cfg(feature = "gpu")]
+    is_10bit: bool,
+    is_full_range: bool,
+    color_metadata: super::ColorMetadata,
+}
+
+struct SegmentChain {
+    paths: Vec<PathBuf>,
+    current: usize,
+    durations_us: Vec<Option<i64>>,
+    current_offset_us: i64,
+    last_local_pts_us: Option<i64>,
+    last_frame_step_us: Option<i64>,
+    shared_device: Option<SharedHwDevice>,
+    force_software: bool,
+}
+
+fn stream_start_time_us(stream: &ffmpeg::Stream<'_>) -> i64 {
+    let start = stream.start_time();
+    let time_base = stream.time_base();
+    if start == ffi::AV_NOPTS_VALUE || time_base.0 <= 0 || time_base.1 <= 0 {
+        return 0;
+    }
+    let us = start.rescale_with(
+        time_base,
+        ffmpeg::util::mathematics::rescale::TIME_BASE,
+        ffmpeg::Rounding::Zero,
+    );
+    if us == i64::MIN { 0 } else { us }
+}
+
 /// Video decoder that produces YUV420P frames from a video file.
 ///
 /// Automatically attempts hardware-accelerated decoding (NVDEC, VA-API)
@@ -178,14 +316,13 @@ fn decoder_threading(
 /// }
 /// ```
 pub struct VideoDecoder {
-    input: ffmpeg::format::context::Input,
-    decoder: ffmpeg::decoder::Video,
-    scaler: Option<ScalingContext>,
-    video_stream_index: usize,
-    time_base: ffmpeg::Rational,
+    decoded_frame: VideoFrame,
+    sw_frame: VideoFrame,
+    converted_frame: VideoFrame,
+    active: Option<ActiveSegment>,
+    chain: Option<SegmentChain>,
     width: u32,
     height: u32,
-    eof_sent: bool,
     backend: DecodeBackend,
     rotation: i32,
     #[cfg(feature = "gpu")]
@@ -196,15 +333,6 @@ pub struct VideoDecoder {
     last_frame_color: Option<super::ColorMetadata>,
     require_timestamps: bool,
     live_audio: Option<super::live_audio::LiveAudio>,
-    decoded_frame: VideoFrame,
-    sw_frame: VideoFrame,
-    converted_frame: VideoFrame,
-    _hw_device_ref: *mut ffi::AVBufferRef,
-    #[cfg(target_os = "windows")]
-    pending_hw_init: Option<Arc<Mutex<()>>>,
-    /// Concat manifest kept alive so the temp file isn't deleted while
-    /// the demuxer reads it. None for single-file inputs.
-    _manifest: Option<tempfile::NamedTempFile>,
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
@@ -213,16 +341,6 @@ pub struct VideoDecoder {
 // SAFETY: The FFmpeg contexts are only accessed from a single thread
 // (the decode thread). The raw pointers are owned exclusively.
 unsafe impl Send for VideoDecoder {}
-
-impl Drop for VideoDecoder {
-    fn drop(&mut self) {
-        if !self._hw_device_ref.is_null() {
-            unsafe {
-                ffi::av_buffer_unref(&mut self._hw_device_ref);
-            }
-        }
-    }
-}
 
 impl VideoDecoder {
     /// Open a video file for decoding.
@@ -255,7 +373,7 @@ impl VideoDecoder {
         match input_path {
             crate::stitch_job::InputPath::Single(p) => Self::open_software(p),
             crate::stitch_job::InputPath::Chained(paths) => {
-                Self::open_chained_impl(paths, None, true)
+                Self::open_chained_at(paths, 0, None, true)
             }
         }
     }
@@ -278,7 +396,7 @@ impl VideoDecoder {
         let context = input(path)?;
         let probe = match source {
             crate::stitch_job::InputPath::Chained(paths) if paths.len() > 1 => {
-                Some(probe_concat(path, &context, &paths[1..])?)
+                Some(probe_chain(paths, 0, &context)?)
             }
             _ => None,
         };
@@ -304,13 +422,10 @@ impl VideoDecoder {
                 let ictx = input(p)?;
                 Self::from_input_context_with_shared(ictx, shared)
             }
-            // Chained must also attach the shared device. Otherwise each
-            // concat decoder creates its own D3D11 device, and the staging
-            // pool's CopySubresourceRegion copies one side's frame into the
-            // other device's texture -> cross-device fault (DEVICE_REMOVED on
-            // desktop NVIDIA, driver hang on laptops). See open_chained_impl.
+            // Chained segments must also attach the shared device so every segment
+            // stays on the same D3D11 device as the staging pool.
             crate::stitch_job::InputPath::Chained(paths) => {
-                Self::open_chained_impl(paths, Some(shared), false)
+                Self::open_chained_at(paths, 0, Some(shared), false)
             }
         }
     }
@@ -336,21 +451,22 @@ impl VideoDecoder {
         Ok(decoder)
     }
 
-    fn from_input_context_inner(
+    fn open_segment_context(
         ictx: ffmpeg::format::context::Input,
         shared_device: Option<&SharedHwDevice>,
         force_software: bool,
         live: bool,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<OpenedSegment, DecodeError> {
         let stream = ictx
             .streams()
             .best(Type::Video)
             .ok_or(DecodeError::NoVideoStream)?;
         let video_stream_index = stream.index();
         let time_base = stream.time_base();
+        let start_time_us = stream_start_time_us(&stream);
 
         let mut context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
-        let (backend, hw_device_ref) = if force_software {
+        let (backend, raw_device_ref) = if force_software {
             log::info!("Software decode: forced by the caller");
             (DecodeBackend::Software, ptr::null_mut())
         } else if std::env::var("RECO_NO_HWACCEL").is_ok() {
@@ -361,6 +477,7 @@ impl VideoDecoder {
         } else {
             try_hwaccel(&mut context)
         };
+        let hw_device_ref = OwnedHwDeviceRef(raw_device_ref);
 
         context.set_threading(decoder_threading(backend, context.id(), live));
         let decoder = context.decoder().video()?;
@@ -439,39 +556,65 @@ impl VideoDecoder {
             backend,
         );
 
-        let y_size = width as usize * height as usize;
-        let uv_size = (width as usize / 2) * (height as usize / 2);
-
-        Ok(Self {
-            input: ictx,
+        let active = ActiveSegment {
             decoder,
             scaler: None,
+            input: ictx,
             video_stream_index,
             time_base,
-            width,
-            height,
+            start_time_us,
             eof_sent: false,
             backend,
-            rotation,
-            #[cfg(feature = "gpu")]
-            is_10bit,
-            is_full_range,
-            color_metadata,
-            color_metadata_frozen: !live,
-            last_frame_color: None,
-            require_timestamps: live,
-            live_audio: None,
-            decoded_frame: VideoFrame::empty(),
-            sw_frame: VideoFrame::empty(),
-            converted_frame: VideoFrame::empty(),
-            _hw_device_ref: hw_device_ref,
             #[cfg(target_os = "windows")]
             pending_hw_init: if backend == DecodeBackend::D3d11va {
                 shared_device.map(|shared| Arc::clone(&shared.decoder_init))
             } else {
                 None
             },
-            _manifest: None,
+            hw_device_ref,
+        };
+
+        Ok(OpenedSegment {
+            active,
+            width,
+            height,
+            rotation,
+            #[cfg(feature = "gpu")]
+            is_10bit,
+            is_full_range,
+            color_metadata,
+        })
+    }
+
+    fn from_input_context_inner(
+        ictx: ffmpeg::format::context::Input,
+        shared_device: Option<&SharedHwDevice>,
+        force_software: bool,
+        live: bool,
+    ) -> Result<Self, DecodeError> {
+        let opened = Self::open_segment_context(ictx, shared_device, force_software, live)?;
+        let y_size = opened.width as usize * opened.height as usize;
+        let uv_size = (opened.width as usize / 2) * (opened.height as usize / 2);
+        let backend = opened.active.backend;
+
+        Ok(Self {
+            decoded_frame: VideoFrame::empty(),
+            sw_frame: VideoFrame::empty(),
+            converted_frame: VideoFrame::empty(),
+            active: Some(opened.active),
+            chain: None,
+            width: opened.width,
+            height: opened.height,
+            backend,
+            rotation: opened.rotation,
+            #[cfg(feature = "gpu")]
+            is_10bit: opened.is_10bit,
+            is_full_range: opened.is_full_range,
+            color_metadata: opened.color_metadata,
+            color_metadata_frozen: !live,
+            last_frame_color: None,
+            require_timestamps: live,
+            live_audio: None,
             y_buf: Vec::with_capacity(y_size),
             u_buf: Vec::with_capacity(uv_size),
             v_buf: Vec::with_capacity(uv_size),
@@ -480,27 +623,25 @@ impl VideoDecoder {
 
     /// Open multiple video segments as a single continuous stream.
     ///
-    /// Uses FFmpeg's concat demuxer to chain segments transparently.
-    /// Timestamps are rebased, hardware acceleration works across
-    /// segment boundaries, and seeking spans the full duration.
-    pub fn open_chained(paths: &[std::path::PathBuf]) -> Result<Self, DecodeError> {
-        Self::open_chained_impl(paths, None, false)
+    /// Decodes each segment sequentially with a fresh per-segment decoder while
+    /// reusing the hardware device context, rebasing timestamps across segment
+    /// boundaries, and seeking directly into the target segment.
+    pub fn open_chained(paths: &[PathBuf]) -> Result<Self, DecodeError> {
+        Self::open_chained_at(paths, 0, None, false)
     }
 
-    /// Chained open that optionally attaches a pre-created shared hw device.
+    /// Open a chain of segments starting directly at `start_segment`.
     ///
-    /// A stereo pair's two concat decoders must land on the SAME D3D11
-    /// device: the zero-copy staging pool copies both sides into textures on
-    /// a single device via `CopySubresourceRegion`, which faults across
-    /// devices. Single-file open already threads the shared device through;
-    /// concat must do the same or it regresses to per-decoder devices.
-    fn open_chained_impl(
-        paths: &[std::path::PathBuf],
+    /// A stereo pair's chained decoders must share the same D3D11 device when
+    /// `shared` is provided so every segment decodes onto the staging pool's
+    /// device. When `shared` is `None`, the hardware device created for the
+    /// initial segment is retained and reused across subsequent segments.
+    pub(crate) fn open_chained_at(
+        paths: &[PathBuf],
+        start_segment: usize,
         shared: Option<&SharedHwDevice>,
         force_software: bool,
     ) -> Result<Self, DecodeError> {
-        use std::io::Write;
-
         crate::init();
 
         if paths.len() <= 1 {
@@ -512,58 +653,188 @@ impl VideoDecoder {
             };
         }
 
-        let probe = {
-            let first = input(&paths[0])?;
-            probe_concat(&paths[0], &first, &paths[1..])?
-        };
-        let mut manifest = tempfile::Builder::new()
-            .prefix("reco_concat_")
-            .suffix(".txt")
-            .tempfile()
-            .map_err(|e| DecodeError::Ffmpeg(format!("concat manifest: {e}")))?;
-
-        writeln!(manifest, "ffconcat version 1.0")
-            .map_err(|e| DecodeError::Ffmpeg(format!("write manifest: {e}")))?;
-        for (idx, p) in paths.iter().enumerate() {
-            writeln!(manifest, "file '{}'", p.display())
-                .map_err(|e| DecodeError::Ffmpeg(format!("write manifest: {e}")))?;
-            if let Some(durations) = probe.durations.as_ref() {
-                writeln!(manifest, "duration {:.6}", durations[idx])
-                    .map_err(|e| DecodeError::Ffmpeg(format!("write manifest: {e}")))?;
-            }
-        }
-        manifest
-            .flush()
-            .map_err(|e| DecodeError::Ffmpeg(format!("flush manifest: {e}")))?;
-
-        log::info!(
-            "Concat demuxer: chaining {} segments via {}",
-            paths.len(),
-            manifest.path().display()
-        );
-
-        let concat_fmt_ptr = unsafe { ffi::av_find_input_format(c"concat".as_ptr()) };
-        if concat_fmt_ptr.is_null() {
-            return Err(DecodeError::Ffmpeg(
-                "FFmpeg concat demuxer not available".into(),
-            ));
-        }
-        let concat_fmt = unsafe { ffmpeg::format::format::Input::wrap(concat_fmt_ptr as *mut _) };
-
-        let mut opts = ffmpeg::Dictionary::new();
-        opts.set("safe", "0");
-
-        let fmt = ffmpeg::format::format::Format::Input(concat_fmt);
-        let ictx = match ffmpeg::format::open_with(manifest.path(), &fmt, opts)? {
-            ffmpeg::format::Context::Input(ctx) => ctx,
-            _ => return Err(DecodeError::Ffmpeg("expected input context".into())),
-        };
-
+        let start = start_segment.min(paths.len() - 1);
+        let ictx = input(&paths[start])?;
+        let probe = probe_chain(paths, start, &ictx)?;
         let mut dec = Self::from_input_context_inner(ictx, shared, force_software, false)?;
         dec.is_full_range = probe.full_range;
         dec.color_metadata = probe.color;
-        dec._manifest = Some(manifest);
+
+        let active = dec.active_ref()?;
+        let shared_device = if let Some(shared) = shared {
+            Some(shared.new_ref())
+        } else {
+            SharedHwDevice::from_device_ref(active.hw_device_ref.as_ptr(), active.backend)
+        };
+        let start_offset_us = if start == 0 {
+            active.start_time_us
+        } else {
+            probe.durations_us[..start]
+                .iter()
+                .try_fold(0_i64, |acc, d| {
+                    d.filter(|&v| v > 0).and_then(|v| acc.checked_add(v))
+                })
+                .unwrap_or(0)
+        };
+        let chain_force_software = force_software || active.backend == DecodeBackend::Software;
+        log::info!(
+            "Chained decode: {} segments (starting at segment {}, backend={})",
+            paths.len(),
+            start,
+            active.backend,
+        );
+        dec.chain = Some(SegmentChain {
+            paths: paths.to_vec(),
+            current: start,
+            durations_us: probe.durations_us,
+            current_offset_us: start_offset_us,
+            last_local_pts_us: None,
+            last_frame_step_us: None,
+            shared_device,
+            force_software: chain_force_software,
+        });
         Ok(dec)
+    }
+
+    fn active_ref(&self) -> Result<&ActiveSegment, DecodeError> {
+        self.active
+            .as_ref()
+            .ok_or_else(|| DecodeError::Ffmpeg("no active decoder segment".into()))
+    }
+
+    fn active_mut(&mut self) -> Result<&mut ActiveSegment, DecodeError> {
+        self.active
+            .as_mut()
+            .ok_or_else(|| DecodeError::Ffmpeg("no active decoder segment".into()))
+    }
+
+    /// Release the active segment before opening `index` so hardware decode
+    /// surfaces are freed prior to allocating the next segment's pool.
+    fn open_segment_index(&mut self, index: usize, offset_us: i64) -> Result<(), DecodeError> {
+        self.active = None;
+        self.decoded_frame = VideoFrame::empty();
+        self.sw_frame = VideoFrame::empty();
+        self.converted_frame = VideoFrame::empty();
+        self.last_frame_color = None;
+
+        let (path, force_software) = {
+            let chain = self
+                .chain
+                .as_mut()
+                .ok_or_else(|| DecodeError::Ffmpeg("no chained segments configured".into()))?;
+            chain.current = index;
+            chain.current_offset_us = offset_us;
+            chain.last_local_pts_us = None;
+            chain.last_frame_step_us = None;
+            (chain.paths[index].clone(), chain.force_software)
+        };
+
+        let ictx = input(&path)?;
+        let shared = self
+            .chain
+            .as_ref()
+            .and_then(|chain| chain.shared_device.as_ref());
+        let opened = Self::open_segment_context(ictx, shared, force_software, false)?;
+
+        if opened.width != self.width || opened.height != self.height {
+            return Err(DecodeError::ConversionError(format!(
+                "decoded dimensions changed from {}x{} to {}x{}",
+                self.width, self.height, opened.width, opened.height
+            )));
+        }
+        if opened.rotation != self.rotation {
+            return Err(DecodeError::ConversionError(format!(
+                "decoded rotation changed from {} to {}",
+                self.rotation, opened.rotation
+            )));
+        }
+        #[cfg(feature = "gpu")]
+        if opened.is_10bit != self.is_10bit {
+            return Err(DecodeError::ConversionError(
+                "decoded bit depth changed; the source requires a fixed pixel format".into(),
+            ));
+        }
+        if opened.is_full_range != self.is_full_range {
+            return Err(DecodeError::ConversionError(
+                "decoded color range changed; the source requires a fixed range".into(),
+            ));
+        }
+        match self
+            .color_metadata
+            .matches_description(opened.color_metadata)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(DecodeError::ConversionError(format!(
+                    "decoded color metadata changed under a fixed source description (opening: {}; segment: {})",
+                    self.color_metadata, opened.color_metadata
+                )));
+            }
+            Err(reason) => {
+                return Err(DecodeError::ConversionError(format!(
+                    "decoded color metadata changed under a fixed source description (opening: {}; segment: {}): {reason}",
+                    self.color_metadata, opened.color_metadata
+                )));
+            }
+        }
+
+        if index == 0
+            && let Some(chain) = &mut self.chain
+        {
+            chain.current_offset_us = opened.active.start_time_us;
+        }
+        self.active = Some(opened.active);
+        Ok(())
+    }
+
+    fn advance_segment(&mut self) -> Result<bool, DecodeError> {
+        let Some((next_index, next_offset_us)) = self.next_segment_offset() else {
+            return Ok(false);
+        };
+        log::debug!(
+            "Chained decode: advancing to segment {next_index} at offset {next_offset_us}us"
+        );
+        self.open_segment_index(next_index, next_offset_us)?;
+        Ok(true)
+    }
+
+    fn next_segment_offset(&self) -> Option<(usize, i64)> {
+        let chain = self.chain.as_ref()?;
+        let next_index = chain.current + 1;
+        if next_index >= chain.paths.len() {
+            return None;
+        }
+        let observed_min_us = chain.last_local_pts_us.map(|last| {
+            let step = chain
+                .last_frame_step_us
+                .or_else(|| {
+                    self.frame_rate().map(|r| {
+                        1_i64.rescale_with(
+                            r.invert(),
+                            ffmpeg::util::mathematics::rescale::TIME_BASE,
+                            ffmpeg::Rounding::Zero,
+                        )
+                    })
+                })
+                .unwrap_or(1)
+                .max(1);
+            last.saturating_add(step)
+        });
+        let seg_duration_us = match (chain.durations_us[chain.current], observed_min_us) {
+            (Some(d), Some(min_d)) if d > 0 => d.max(min_d),
+            (Some(d), None) if d > 0 => d,
+            (_, Some(min_d)) => min_d.max(0),
+            _ => 0,
+        };
+        Some((
+            next_index,
+            chain.current_offset_us.saturating_add(seg_duration_us),
+        ))
+    }
+
+    /// Index of the currently active segment (`0` for single-file inputs).
+    pub(crate) fn segment_index(&self) -> usize {
+        self.chain.as_ref().map_or(0, |chain| chain.current)
     }
 
     /// Which decode backend is active.
@@ -616,21 +887,7 @@ impl VideoDecoder {
     ///
     /// Probes the container stream first (`r_frame_rate`, then `avg_frame_rate`), then codec timing. Missing or unusable timing is not replaced by an assumed rate.
     pub fn frame_rate(&self) -> Option<ffmpeg::Rational> {
-        let stream = self.input.stream(self.video_stream_index);
-        let codec_rate = self.decoder.frame_rate();
-        let rate = pick_frame_rate(
-            stream.as_ref().map(|s| s.rate()),
-            stream.as_ref().map(|s| s.avg_frame_rate()),
-            codec_rate,
-        )?;
-        if !codec_rate.as_ref().is_some_and(is_plausible_rate) {
-            log::debug!(
-                "Bitstream carries no timing info (no VUI); using container frame rate {}/{}",
-                rate.0,
-                rate.1
-            );
-        }
-        Some(rate)
+        self.active.as_ref()?.frame_rate()
     }
 
     /// Frame rate as frames per second, or `None` if unavailable.
@@ -640,7 +897,14 @@ impl VideoDecoder {
 
     /// Video duration in seconds, or `None` if unknown.
     pub fn duration_secs(&self) -> Option<f64> {
-        let dur = self.input.duration();
+        if let Some(chain) = &self.chain {
+            let total_us = chain.durations_us.iter().try_fold(0_i64, |acc, d| {
+                d.filter(|&v| v > 0).and_then(|v| acc.checked_add(v))
+            })?;
+            return (total_us > 0)
+                .then_some(total_us as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE));
+        }
+        let dur = self.active.as_ref()?.input.duration();
         if dur > 0 {
             // FFmpeg reports duration in AV_TIME_BASE units (microseconds).
             Some(dur as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE))
@@ -655,26 +919,110 @@ impl VideoDecoder {
     /// caller should call `next_frame()` to advance to the exact frame.
     /// Flushes the decoder so that subsequent frames are decoded fresh.
     pub fn seek_to_secs(&mut self, secs: f64) -> Result<(), DecodeError> {
-        let ts = self.seek_timestamp_us(secs)?;
-        self.input.seek(ts, ..ts)?;
-        self.decoder.flush();
-        self.eof_sent = false;
-        self.last_frame_color = None;
+        if !secs.is_finite() {
+            return Err(DecodeError::ConversionError(
+                "seek timestamp is outside the stream range".into(),
+            ));
+        }
+        if self.chain.is_none() {
+            let active = self.active_mut()?;
+            let ts = active.seek_timestamp_us(secs)?;
+            active.seek_us(ts)?;
+            self.last_frame_color = None;
+            return Ok(());
+        }
+
+        let target_us_f64 = (secs * f64::from(ffi::AV_TIME_BASE)).round();
+        if !target_us_f64.is_finite()
+            || target_us_f64 <= i64::MIN as f64
+            || target_us_f64 >= i64::MAX as f64
+        {
+            return Err(DecodeError::ConversionError(
+                "seek timestamp is outside the stream range".into(),
+            ));
+        }
+        let target_us = target_us_f64 as i64;
+
+        let (target_index, seg_offset_us, same_segment) = {
+            let chain = self.chain.as_ref().expect("checked above");
+            let (target_index, seg_offset_us) = if target_us <= 0 {
+                (0usize, 0_i64)
+            } else {
+                let mut offset_us = 0_i64;
+                let mut chosen = (chain.paths.len() - 1, 0_i64);
+                for (index, &duration) in chain.durations_us.iter().enumerate() {
+                    if index + 1 == chain.paths.len() {
+                        chosen = (index, offset_us);
+                        break;
+                    }
+                    let Some(dur) = duration.filter(|&d| d > 0) else {
+                        return Err(DecodeError::ConversionError(
+                            "cannot seek across chained segments with unknown duration".into(),
+                        ));
+                    };
+                    let next_offset = offset_us.saturating_add(dur);
+                    if target_us < next_offset {
+                        chosen = (index, offset_us);
+                        break;
+                    }
+                    offset_us = next_offset;
+                }
+                chosen
+            };
+            (
+                target_index,
+                seg_offset_us,
+                self.active.is_some() && chain.current == target_index,
+            )
+        };
+
+        let local_secs = if target_index == 0 {
+            secs
+        } else {
+            (secs - seg_offset_us as f64 / f64::from(ffi::AV_TIME_BASE)).max(0.0)
+        };
+
+        if same_segment {
+            let active = self.active_mut()?;
+            let mut ts = active.seek_timestamp_us(local_secs)?;
+            if target_index > 0 {
+                ts = ts.saturating_add(active.start_time_us);
+            }
+            active.seek_us(ts)?;
+            self.last_frame_color = None;
+            if let Some(chain) = &mut self.chain {
+                chain.last_local_pts_us = None;
+                chain.last_frame_step_us = None;
+            }
+            return Ok(());
+        }
+
+        self.open_segment_index(target_index, seg_offset_us)?;
+        if local_secs > 0.0 {
+            let active = self.active_mut()?;
+            let mut ts = active.seek_timestamp_us(local_secs)?;
+            if target_index > 0 {
+                ts = ts.saturating_add(active.start_time_us);
+            }
+            active.seek_us(ts)?;
+        }
         Ok(())
     }
 
     pub(crate) fn zero_origin_frame_rate(&self) -> Option<ffmpeg::Rational> {
-        let stream = self.input.stream(self.video_stream_index)?;
-        let rate = self.frame_rate()?;
+        let active = self.active.as_ref()?;
+        let stream = active.input.stream(active.video_stream_index)?;
+        let rate = active.frame_rate()?;
         // Distinct ordinals must have distinct stream timestamps.
-        let ticks_per_frame = f64::from(rate.invert()) / f64::from(self.time_base);
+        let ticks_per_frame = f64::from(rate.invert()) / f64::from(active.time_base);
         (stream.start_time() == 0 && ticks_per_frame >= 1.0).then_some(rate)
     }
 
     pub(crate) fn frame_grid_pts(&self, frame: u64, rate: ffmpeg::Rational) -> Option<i64> {
+        let active = self.active.as_ref()?;
         let pts = i64::try_from(frame)
             .ok()?
-            .rescale(rate.invert(), self.time_base);
+            .rescale(rate.invert(), active.time_base);
         (pts >= 0).then_some(pts)
     }
 
@@ -683,11 +1031,12 @@ impl VideoDecoder {
     }
 
     pub(crate) fn seek_stream_pts(&mut self, pts: i64) -> Result<(), DecodeError> {
+        let active = self.active_mut()?;
         // SAFETY: the stream index and timestamp belong to this live input context.
         let result = unsafe {
             ffi::av_seek_frame(
-                self.input.as_mut_ptr(),
-                self.video_stream_index as i32,
+                active.input.as_mut_ptr(),
+                active.video_stream_index as i32,
                 pts,
                 ffi::AVSEEK_FLAG_BACKWARD,
             )
@@ -695,9 +1044,13 @@ impl VideoDecoder {
         if result < 0 {
             return Err(ffmpeg::Error::from(result).into());
         }
-        self.decoder.flush();
-        self.eof_sent = false;
+        active.decoder.flush();
+        active.eof_sent = false;
         self.last_frame_color = None;
+        if let Some(chain) = &mut self.chain {
+            chain.last_local_pts_us = None;
+            chain.last_frame_step_us = None;
+        }
         Ok(())
     }
 
@@ -719,13 +1072,16 @@ impl VideoDecoder {
             ),
             _ => return false,
         };
+        let Some(active) = self.active.as_ref() else {
+            return false;
+        };
         if !matches!(
-            self.decoder.format(),
+            active.decoder.format(),
             Pixel::YUV420P | Pixel::YUVJ420P | Pixel::NV12 | Pixel::YUV420P10LE | Pixel::P010LE
         ) {
             return false;
         }
-        let Some(codec) = self.decoder.codec() else {
+        let Some(codec) = active.decoder.codec() else {
             return false;
         };
         // SAFETY: FFmpeg owns the static hardware configurations of this codec.
@@ -763,19 +1119,9 @@ impl VideoDecoder {
     }
 
     /// Round a seek target to the stream's timestamp grid, then convert it exactly as decoded PTS.
+    #[cfg(test)]
     pub(crate) fn seek_timestamp_us(&self, secs: f64) -> Result<i64, DecodeError> {
-        if self.time_base.0 <= 0 || self.time_base.1 <= 0 {
-            return Err(DecodeError::ConversionError(
-                "invalid stream time base".into(),
-            ));
-        }
-        let ticks = (secs * f64::from(self.time_base.1) / f64::from(self.time_base.0)).round();
-        if !ticks.is_finite() || ticks <= i64::MIN as f64 || ticks >= i64::MAX as f64 {
-            return Err(DecodeError::ConversionError(
-                "seek timestamp is outside the stream range".into(),
-            ));
-        }
-        self.pts_to_us(ticks as i64)
+        self.active_ref()?.seek_timestamp_us(secs)
     }
 
     fn validate_frame_color(
@@ -812,13 +1158,36 @@ impl VideoDecoder {
     }
 
     /// Receive one frame, supplying input only when the decoder requests it.
-    /// A demuxer EOF starts draining; only the decoder's EOF ends the stream.
+    /// A demuxer EOF starts draining; only the decoder's EOF ends a segment,
+    /// and a chained decoder advances seamlessly to the next segment.
     pub(crate) fn receive_frame(&mut self) -> Result<bool, DecodeError> {
+        loop {
+            if self.active.is_none() {
+                let Some((index, offset_us)) = self
+                    .chain
+                    .as_ref()
+                    .map(|chain| (chain.current, chain.current_offset_us))
+                else {
+                    return Ok(false);
+                };
+                self.open_segment_index(index, offset_us)?;
+            }
+            if self.receive_active_frame()? {
+                self.record_chain_frame_pts()?;
+                return Ok(true);
+            }
+            if !self.advance_segment()? {
+                return Ok(false);
+            }
+        }
+    }
+
+    fn receive_active_frame(&mut self) -> Result<bool, DecodeError> {
         // D3D11 decoder profile enumeration can race on a shared device.
         // FFmpeg initializes lazily, so serialize through the first frame,
         // not just codec open. Subsequent decoding remains independent.
         #[cfg(target_os = "windows")]
-        let initialization = self.pending_hw_init.clone();
+        let initialization = self.active_ref()?.pending_hw_init.clone();
         #[cfg(target_os = "windows")]
         let _guard = initialization.as_ref().map(|gate| {
             // The mutex protects execution, not mutable state.
@@ -827,7 +1196,11 @@ impl VideoDecoder {
         loop {
             let received = {
                 profile_scope!("h264_decode");
-                self.decoder.receive_frame(&mut self.decoded_frame)
+                let active = self
+                    .active
+                    .as_mut()
+                    .ok_or_else(|| DecodeError::Ffmpeg("no active decoder segment".into()))?;
+                active.decoder.receive_frame(&mut self.decoded_frame)
             };
             match received {
                 Ok(()) => {
@@ -876,31 +1249,35 @@ impl VideoDecoder {
                     }
                     self.validate_frame_color(frame_color)?;
                     #[cfg(target_os = "windows")]
-                    {
-                        self.pending_hw_init = None;
+                    if let Some(active) = self.active.as_mut() {
+                        active.pending_hw_init = None;
                     }
                     return Ok(true);
                 }
                 Err(ffmpeg::Error::Eof) => {
                     #[cfg(target_os = "windows")]
-                    {
-                        self.pending_hw_init = None;
+                    if let Some(active) = self.active.as_mut() {
+                        active.pending_hw_init = None;
                     }
                     return Ok(false);
                 }
                 Err(ffmpeg::Error::Other { errno })
-                    if errno == ffmpeg::error::EAGAIN && !self.eof_sent => {}
+                    if errno == ffmpeg::error::EAGAIN && !self.active_ref()?.eof_sent => {}
                 Err(error) => return Err(error.into()),
             }
 
             // PacketIter retries all non-EOF demux errors indefinitely.
             // Read directly so failures reach the caller instead.
+            let active = self
+                .active
+                .as_mut()
+                .ok_or_else(|| DecodeError::Ffmpeg("no active decoder segment".into()))?;
             loop {
                 let mut packet = ffmpeg::Packet::empty();
-                match packet.read(&mut self.input) {
-                    Ok(()) if packet.stream() == self.video_stream_index => {
+                match packet.read(&mut active.input) {
+                    Ok(()) if packet.stream() == active.video_stream_index => {
                         profile_scope!("send_packet");
-                        self.decoder.send_packet(&packet)?;
+                        active.decoder.send_packet(&packet)?;
                         break;
                     }
                     Ok(()) => {
@@ -912,14 +1289,39 @@ impl VideoDecoder {
                         continue;
                     }
                     Err(ffmpeg::Error::Eof) => {
-                        self.decoder.send_eof()?;
-                        self.eof_sent = true;
+                        active.decoder.send_eof()?;
+                        active.eof_sent = true;
                         break;
                     }
                     Err(error) => return Err(error.into()),
                 }
             }
         }
+    }
+
+    fn record_chain_frame_pts(&mut self) -> Result<(), DecodeError> {
+        if self.chain.is_none() {
+            return Ok(());
+        }
+        // SAFETY: `self.decoded_frame` is a live AVFrame owned by `self`.
+        let raw_pts = unsafe { (*self.decoded_frame.as_ptr()).pts };
+        if raw_pts == ffi::AV_NOPTS_VALUE {
+            return Ok(());
+        }
+        let active = self.active_ref()?;
+        if let Ok(pts_us) = active.pts_to_us(raw_pts, false) {
+            let local_us = pts_us.saturating_sub(active.start_time_us);
+            if let Some(chain) = &mut self.chain {
+                if let Some(prev) = chain.last_local_pts_us {
+                    let delta = local_us.saturating_sub(prev);
+                    if delta > 0 {
+                        chain.last_frame_step_us = Some(delta);
+                    }
+                }
+                chain.last_local_pts_us = Some(local_us);
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "gpu")]
@@ -1026,33 +1428,41 @@ impl VideoDecoder {
         self.extract_vt_frame().map(Some)
     }
 
-    /// Convert a raw PTS value to microseconds using the stream time base.
+    /// Convert a raw PTS value to microseconds using the active stream time base.
     ///
     /// Missing PTS retains the frame API's zero placeholder. Invalid time bases and unrepresentable timestamps fail; valid timestamps truncate toward zero without intermediate overflow.
+    #[cfg(test)]
     fn pts_to_us(&self, raw_pts: i64) -> Result<i64, DecodeError> {
-        if self.time_base.0 <= 0 || self.time_base.1 <= 0 {
-            return Err(DecodeError::ConversionError(
-                "invalid stream time base".into(),
-            ));
-        }
+        self.active_ref()?
+            .pts_to_us(raw_pts, self.require_timestamps)
+    }
+
+    /// Presentation timestamp of the current decoded frame in microseconds,
+    /// rebased onto the cumulative chain timeline for multi-segment inputs.
+    fn frame_timestamp_us(&self) -> Result<i64, DecodeError> {
+        let active = self.active_ref()?;
+        // SAFETY: `self.decoded_frame` is a live AVFrame owned by `self`.
+        let raw_pts = unsafe { (*self.decoded_frame.as_ptr()).pts };
+        let pts_us = active.pts_to_us(raw_pts, self.require_timestamps)?;
+        let Some(chain) = &self.chain else {
+            return Ok(pts_us);
+        };
         if raw_pts == ffi::AV_NOPTS_VALUE {
-            if self.require_timestamps {
-                return Err(DecodeError::MissingTimestamp);
-            }
-            return Ok(0);
+            return Ok(chain.current_offset_us);
         }
-        let timestamp = raw_pts.rescale_with(
-            self.time_base,
-            ffmpeg::util::mathematics::rescale::TIME_BASE,
-            ffmpeg::Rounding::Zero,
-        );
-        // FFmpeg returns INT64_MIN when the rescaled value cannot be represented.
-        if timestamp == i64::MIN {
-            return Err(DecodeError::ConversionError(
+        let local_us = pts_us.checked_sub(active.start_time_us).ok_or_else(|| {
+            DecodeError::ConversionError(
                 "decoded timestamp is outside the microsecond range".into(),
-            ));
-        }
-        Ok(timestamp)
+            )
+        })?;
+        chain
+            .current_offset_us
+            .checked_add(local_us)
+            .ok_or_else(|| {
+                DecodeError::ConversionError(
+                    "decoded timestamp is outside the microsecond range".into(),
+                )
+            })
     }
 
     /// Extract the `CVPixelBufferRef` from a VideoToolbox-decoded frame.
@@ -1062,8 +1472,8 @@ impl VideoDecoder {
     #[cfg(target_os = "macos")]
     #[cfg(feature = "gpu")]
     pub(crate) fn extract_vt_frame(&self) -> Result<VtFrame, DecodeError> {
+        let timestamp_us = self.frame_timestamp_us()?;
         let raw = unsafe { &*self.decoded_frame.as_ptr() };
-        let timestamp_us = self.pts_to_us(raw.pts)?;
 
         Ok(VtFrame {
             cv_pixel_buffer: raw.data[3] as *mut std::ffi::c_void,
@@ -1080,8 +1490,8 @@ impl VideoDecoder {
     #[cfg(target_os = "windows")]
     #[cfg(feature = "gpu")]
     pub(crate) fn extract_d3d11_frame(&self) -> Result<D3d11Frame, DecodeError> {
+        let timestamp_us = self.frame_timestamp_us()?;
         let raw = unsafe { &*self.decoded_frame.as_ptr() };
-        let timestamp_us = self.pts_to_us(raw.pts)?;
         let frame_ref = unsafe { ffi::av_frame_clone(self.decoded_frame.as_ptr()) };
         if frame_ref.is_null() {
             return Err(DecodeError::Ffmpeg(
@@ -1106,8 +1516,8 @@ impl VideoDecoder {
     /// the respective pitches.
     #[cfg(feature = "gpu")]
     pub(crate) fn extract_gpu_frame(&self) -> Result<GpuFrame, DecodeError> {
+        let timestamp_us = self.frame_timestamp_us()?;
         let raw = unsafe { &*self.decoded_frame.as_ptr() };
-        let timestamp_us = self.pts_to_us(raw.pts)?;
 
         // FFmpeg linesize can be negative for some pixel formats (bottom-to-top).
         // Negative values would wrap to huge usize, causing GPU memory corruption.
@@ -1203,6 +1613,8 @@ impl VideoDecoder {
     /// Ten-bit 4:2:0 is quantized to 8-bit in the source range. Other layouts
     /// use swscale (e.g. deinterleave UV for NV12).
     pub(crate) fn extract_yuv(&mut self) -> Result<Yuv420pFrame, DecodeError> {
+        let timestamp_us = self.frame_timestamp_us()?;
+
         // If hardware-decoded, transfer GPU frame to CPU
         let cpu_frame = if is_hw_frame(&self.decoded_frame) {
             profile_scope!("hw_transfer");
@@ -1228,8 +1640,6 @@ impl VideoDecoder {
         };
 
         let frame_format = cpu_frame.format();
-
-        let timestamp_us = self.pts_to_us(unsafe { (*self.decoded_frame.as_ptr()).pts })?;
         let w = self.width as usize;
         let h = self.height as usize;
         if matches!(
@@ -1244,7 +1654,11 @@ impl VideoDecoder {
         } else {
             // Get or create scaler if needed
             let source = if frame_format != Pixel::YUV420P {
-                let needs_new_scaler = self
+                let active = self
+                    .active
+                    .as_mut()
+                    .ok_or_else(|| DecodeError::Ffmpeg("no active decoder segment".into()))?;
+                let needs_new_scaler = active
                     .scaler
                     .as_ref()
                     .is_none_or(|scaler| scaler.input().format != frame_format);
@@ -1293,10 +1707,10 @@ impl VideoDecoder {
                             ffmpeg::Error::from(result)
                         )));
                     }
-                    self.scaler = Some(scaler);
+                    active.scaler = Some(scaler);
                 }
 
-                if let Some(scaler) = &mut self.scaler {
+                if let Some(scaler) = &mut active.scaler {
                     profile_scope!("swscale");
                     scaler
                         .run(cpu_frame, &mut self.converted_frame)
@@ -1568,7 +1982,7 @@ mod tests {
             ((1, 90000), 1.001 / 30.0, 33_366),
             ((1, 1000), -1.0 / 30.0, -33_000),
         ] {
-            decoder.time_base = base.into();
+            decoder.active.as_mut().unwrap().time_base = base.into();
             assert_eq!(decoder.seek_timestamp_us(seconds).unwrap(), expected);
         }
         for invalid in [
@@ -1581,7 +1995,7 @@ mod tests {
             assert!(decoder.seek_timestamp_us(invalid).is_err());
         }
         for base in [(0, 1), (1, 0), (-1, 1), (1, -1)] {
-            decoder.time_base = base.into();
+            decoder.active.as_mut().unwrap().time_base = base.into();
             assert!(decoder.seek_timestamp_us(0.0).is_err());
         }
     }
@@ -1593,7 +2007,7 @@ mod tests {
         write_mjpeg_60fps(&path);
         let mut decoder = super::VideoDecoder::open_software(&path).unwrap();
         assert!(decoder.receive_frame().unwrap());
-        decoder.time_base = (1, 90_000).into();
+        decoder.active.as_mut().unwrap().time_base = (1, 90_000).into();
         let seconds = 1_753_000_000_i64;
         // SAFETY: the decoder uniquely owns this decoded frame. Change only its timestamp.
         unsafe { (*decoder.decoded_frame.as_mut_ptr()).pts = seconds * 90_000 };
@@ -1609,7 +2023,7 @@ mod tests {
             ((1, 1_000_000), i64::MIN + 1, i64::MIN + 1),
             ((1, 90_000), ffmpeg::ffi::AV_NOPTS_VALUE, 0),
         ] {
-            decoder.time_base = time_base.into();
+            decoder.active.as_mut().unwrap().time_base = time_base.into();
             assert_eq!(decoder.pts_to_us(pts).unwrap(), expected);
         }
         decoder.require_timestamps = true;
@@ -1618,7 +2032,7 @@ mod tests {
             Err(super::DecodeError::MissingTimestamp)
         ));
         decoder.require_timestamps = false;
-        decoder.time_base = (1, 1).into();
+        decoder.active.as_mut().unwrap().time_base = (1, 1).into();
         assert!(decoder.pts_to_us(i64::MAX).is_err());
         assert!(decoder.pts_to_us(i64::MIN + 1).is_err());
         // SAFETY: the uniquely owned frame remains decoded and only its PTS changes.
@@ -1628,14 +2042,16 @@ mod tests {
         for _ in 0..1000 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             let pts = seed as i64;
-            decoder.time_base = ((seed % 1001 + 1) as i32, (seed % 100_000 + 1) as i32).into();
-            let exact = i128::from(pts) * i128::from(decoder.time_base.0) * 1_000_000
-                / i128::from(decoder.time_base.1);
+            let time_base: ffmpeg::Rational =
+                ((seed % 1001 + 1) as i32, (seed % 100_000 + 1) as i32).into();
+            decoder.active.as_mut().unwrap().time_base = time_base;
+            let exact =
+                i128::from(pts) * i128::from(time_base.0) * 1_000_000 / i128::from(time_base.1);
             let expected = i64::try_from(exact).ok().filter(|&value| value != i64::MIN);
             assert_eq!(decoder.pts_to_us(pts).ok(), expected);
         }
         for time_base in [(0, 1), (1, 0), (-1, 1), (1, -1)] {
-            decoder.time_base = time_base.into();
+            decoder.active.as_mut().unwrap().time_base = time_base.into();
             assert!(decoder.pts_to_us(1).is_err());
         }
     }
@@ -1651,20 +2067,20 @@ mod tests {
         write_mjpeg_60fps(&path);
         let mut decoder = VideoDecoder::open_software(&path).unwrap();
         let gate = Arc::new(Mutex::new(()));
-        decoder.pending_hw_init = Some(Arc::clone(&gate));
+        decoder.active.as_mut().unwrap().pending_hw_init = Some(Arc::clone(&gate));
 
         decoder.width += 2;
         assert!(decoder.next_frame().is_err());
-        assert!(decoder.pending_hw_init.is_some());
+        assert!(decoder.active.as_ref().unwrap().pending_hw_init.is_some());
         decoder.width -= 2;
         assert!(decoder.next_frame().unwrap().is_some());
-        assert!(decoder.pending_hw_init.is_none());
+        assert!(decoder.active.as_ref().unwrap().pending_hw_init.is_none());
         assert_eq!(Arc::strong_count(&gate), 1);
         while decoder.next_frame().unwrap().is_some() {}
 
-        decoder.pending_hw_init = Some(Arc::clone(&gate));
+        decoder.active.as_mut().unwrap().pending_hw_init = Some(Arc::clone(&gate));
         assert!(decoder.next_frame().unwrap().is_none());
-        assert!(decoder.pending_hw_init.is_none());
+        assert!(decoder.active.as_ref().unwrap().pending_hw_init.is_none());
         assert_eq!(Arc::strong_count(&gate), 1);
     }
 
@@ -1707,13 +2123,13 @@ mod tests {
         let path = dir.path().join("mjpeg60.mov");
         write_mjpeg_60fps(&path);
         let mut decoder = super::VideoDecoder::open_software(&path).unwrap();
-        let mut stream = decoder
-            .input
-            .stream_mut(decoder.video_stream_index)
-            .unwrap();
-        stream.set_rate(UNSET);
-        stream.set_avg_frame_rate(UNSET);
-        decoder.decoder.set_frame_rate(None::<ffmpeg::Rational>);
+        {
+            let active = decoder.active.as_mut().unwrap();
+            let mut stream = active.input.stream_mut(active.video_stream_index).unwrap();
+            stream.set_rate(UNSET);
+            stream.set_avg_frame_rate(UNSET);
+            active.decoder.set_frame_rate(None::<ffmpeg::Rational>);
+        }
         assert_eq!(decoder.frame_rate(), None);
         assert_eq!(decoder.fps(), None);
         assert!(decoder.next_frame().unwrap().is_some());

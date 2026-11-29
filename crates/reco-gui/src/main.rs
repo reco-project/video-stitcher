@@ -1867,7 +1867,7 @@ fn main() -> anyhow::Result<()> {
                         None => {
                             if paths.len() > 1 {
                                 log::info!(
-                                    "Left: {} segments selected, chaining via concat demuxer",
+                                    "Left: {} segments selected, chaining sequentially",
                                     paths.len()
                                 );
                             }
@@ -1949,7 +1949,7 @@ fn main() -> anyhow::Result<()> {
                         None => {
                             if paths.len() > 1 {
                                 log::info!(
-                                    "Right: {} segments selected, chaining via concat demuxer",
+                                    "Right: {} segments selected, chaining sequentially",
                                     paths.len()
                                 );
                             }

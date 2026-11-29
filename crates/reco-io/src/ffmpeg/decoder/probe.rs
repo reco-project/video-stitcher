@@ -1,7 +1,8 @@
-//! Container and stream metadata inspection and concat-seek helpers.
+//! Container and stream metadata inspection and chained-segment helpers.
 
 use super::{DecodeError, ffmpeg, is_full_range, raw_i32_to_pix_fmt};
 use crate::ffmpeg::ColorMetadata;
+use ffmpeg::Rescale;
 use ffmpeg::ffi;
 use ffmpeg::format::Pixel;
 use ffmpeg::format::input;
@@ -47,7 +48,7 @@ pub(super) fn stream_rotation(stream: &ffmpeg::Stream<'_>) -> i32 {
     ((-angle).round() as i32).rem_euclid(360)
 }
 
-/// Read each recording independently, rather than trusting concat's first stream.
+/// Read each recording independently for chain compatibility checks.
 pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeError> {
     ffmpeg::init()?;
     let context = input(path)?;
@@ -89,46 +90,88 @@ fn video_frame_count(stream: &ffmpeg::Stream<'_>, container_duration: i64) -> Op
     (frames.is_finite() && frames > 0.0 && frames < u64::MAX as f64).then_some(frames as u64)
 }
 
-pub(super) struct ConcatProbe {
-    pub durations: Option<Vec<f64>>,
+/// Exact video segment duration in microseconds, preferring the video stream's
+/// own timeline so a longer audio track does not shift chained video PTS.
+pub(super) fn segment_duration_us(
+    stream: &ffmpeg::Stream<'_>,
+    container_duration: i64,
+) -> Option<i64> {
+    let time_base = stream.time_base();
+    if stream.duration() > 0 && time_base.0 > 0 && time_base.1 > 0 {
+        let us = stream.duration().rescale_with(
+            time_base,
+            ffmpeg::util::mathematics::rescale::TIME_BASE,
+            ffmpeg::Rounding::Zero,
+        );
+        if us > 0 && us != i64::MIN {
+            return Some(us);
+        }
+    }
+    if stream.frames() > 0
+        && let Some(rate) =
+            pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None)
+    {
+        let us = stream.frames().rescale_with(
+            rate.invert(),
+            ffmpeg::util::mathematics::rescale::TIME_BASE,
+            ffmpeg::Rounding::Zero,
+        );
+        if us > 0 && us != i64::MIN {
+            return Some(us);
+        }
+    }
+    (container_duration > 0).then_some(container_duration)
+}
+
+pub(super) struct ChainProbe {
+    pub durations_us: Vec<Option<i64>>,
     pub full_range: bool,
     pub color: ColorMetadata,
 }
 
-pub(super) fn probe_concat(
-    first: &Path,
-    first_context: &ffmpeg::format::context::Input,
-    rest: &[PathBuf],
-) -> Result<ConcatProbe, DecodeError> {
-    let mut durations = Vec::with_capacity(1 + rest.len());
+/// Validate all segments in a chain for compatible colour metadata and gather
+/// per-segment video durations. Reuses `open_context` at `open_index` to avoid
+/// opening that segment twice.
+pub(super) fn probe_chain(
+    paths: &[PathBuf],
+    open_index: usize,
+    open_context: &ffmpeg::format::context::Input,
+) -> Result<ChainProbe, DecodeError> {
+    let mut durations_us = Vec::with_capacity(paths.len());
     let probe_segment = |path: &Path, context: &ffmpeg::format::context::Input| {
         let stream = context
             .streams()
             .best(Type::Video)
             .ok_or(DecodeError::NoVideoStream)?;
-        let duration = context.duration();
-        let duration = (duration > 0).then(|| duration as f64 / f64::from(ffi::AV_TIME_BASE));
+        let duration = segment_duration_us(&stream, context.duration());
         if duration.is_none() {
             log::warn!(
-                "Concat demuxer: duration unknown for {}; cross-segment seek may be unavailable",
+                "Chained decode: duration unknown for {}; cross-segment seek may be unavailable",
                 path.display()
             );
         }
         Ok::<_, DecodeError>((stream_color(&stream), duration))
     };
-    let ((full_range, mut color), duration) =
-        probe_segment(first, first_context).map_err(|error| {
-            DecodeError::Ffmpeg(format!("concat segment {}: {error}", first.display()))
-        })?;
-    durations.push(duration);
-    for path in rest {
-        let ((segment_range, segment_color), duration) = input(path)
-            .map_err(DecodeError::from)
-            .and_then(|context| probe_segment(path, &context))
-            .map_err(|error| {
-                DecodeError::Ffmpeg(format!("concat segment {}: {error}", path.display()))
-            })?;
-        durations.push(duration);
+    let probe_at = |index: usize| {
+        let path = &paths[index];
+        let result = if index == open_index {
+            probe_segment(path, open_context)
+        } else {
+            input(path)
+                .map_err(DecodeError::from)
+                .and_then(|context| probe_segment(path, &context))
+        };
+        result.map_err(|error| {
+            DecodeError::Ffmpeg(format!("chained segment {}: {error}", path.display()))
+        })
+    };
+
+    let first = &paths[0];
+    let ((full_range, mut color), duration) = probe_at(0)?;
+    durations_us.push(duration);
+    for (index, path) in paths.iter().enumerate().skip(1) {
+        let ((segment_range, segment_color), duration) = probe_at(index)?;
+        durations_us.push(duration);
         if segment_range != full_range {
             return Err(DecodeError::ConversionError(format!(
                 "segment color ranges differ ({} and {})",
@@ -148,8 +191,8 @@ pub(super) fn probe_concat(
         }
         color = color.or(segment_color);
     }
-    Ok(ConcatProbe {
-        durations: durations.into_iter().collect(),
+    Ok(ChainProbe {
+        durations_us,
         full_range,
         color,
     })

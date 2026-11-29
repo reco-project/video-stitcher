@@ -1,7 +1,7 @@
 //! Per-generation camera decoding and backend-specific frame ownership.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
     mpsc::SyncSender,
 };
@@ -29,7 +29,7 @@ pub(super) enum Backend {
     #[cfg(all(feature = "gpu", target_os = "macos"))]
     VideoToolbox,
     #[cfg(all(feature = "gpu", target_os = "windows"))]
-    D3d11(std::sync::Mutex<crate::ffmpeg::decoder::SharedHwDevice>),
+    D3d11(Mutex<crate::ffmpeg::decoder::SharedHwDevice>),
 }
 
 impl Backend {
@@ -76,7 +76,7 @@ impl Backend {
                     .ok()?;
                 crate::ffmpeg::decoder::create_shared_hw_device()
                     .filter(|device| device.backend() == DecodeBackend::D3d11va)
-                    .map(|device| Self::D3d11(std::sync::Mutex::new(device)))
+                    .map(|device| Self::D3d11(Mutex::new(device)))
             }
             #[cfg(target_os = "macos")]
             DecodeBackend::VideoToolbox if matches!(sizes.as_slice(), [left, right] if left == right) => {
@@ -105,17 +105,38 @@ impl Backend {
         }
     }
 
-    fn open_decoder(&self, input: &InputPath) -> Result<VideoDecoder, DecodeError> {
-        match self {
-            Self::Host {
-                software_decode: true,
-            } => VideoDecoder::open_input_software(input),
+    fn open_decoder_at(
+        &self,
+        input: &InputPath,
+        start_segment: usize,
+    ) -> Result<VideoDecoder, DecodeError> {
+        match (self, input) {
+            (
+                Self::Host {
+                    software_decode: true,
+                },
+                InputPath::Chained(paths),
+            ) => VideoDecoder::open_chained_at(paths, start_segment, None, true),
+            (
+                Self::Host {
+                    software_decode: true,
+                },
+                InputPath::Single(path),
+            ) => VideoDecoder::open_software(path),
             #[cfg(all(feature = "gpu", target_os = "windows"))]
-            Self::D3d11(device) => {
+            (Self::D3d11(device), InputPath::Chained(paths)) => {
+                let shared = device.lock().unwrap().new_ref();
+                VideoDecoder::open_chained_at(paths, start_segment, Some(&shared), false)
+            }
+            #[cfg(all(feature = "gpu", target_os = "windows"))]
+            (Self::D3d11(device), InputPath::Single(_)) => {
                 let shared = device.lock().unwrap().new_ref();
                 VideoDecoder::open_input_with_shared_device(input, &shared)
             }
-            _ => VideoDecoder::open_input(input),
+            (_, InputPath::Chained(paths)) => {
+                VideoDecoder::open_chained_at(paths, start_segment, None, false)
+            }
+            (_, InputPath::Single(path)) => VideoDecoder::open(path),
         }
     }
 
@@ -173,6 +194,19 @@ struct Input {
     path: InputPath,
     offset: u64,
     verified: AtomicU64,
+    /// Exact frame counts of completed verified segments `0..k`, published
+    /// before advancing `verified` with `Ordering::Release`.
+    verified_segments: Mutex<Vec<u64>>,
+}
+
+fn locate_verified_segment(segments: &[u64], mut frame: u64) -> (usize, u64) {
+    for (index, &count) in segments.iter().enumerate() {
+        if frame < count {
+            return (index, frame);
+        }
+        frame -= count;
+    }
+    (segments.len(), frame)
 }
 
 pub(super) struct DecodeInputs {
@@ -191,6 +225,7 @@ impl DecodeInputs {
                     path: path.clone(),
                     offset: camera_offset(inputs.len(), camera, offset),
                     verified: AtomicU64::new(0),
+                    verified_segments: Mutex::new(Vec::new()),
                 })
                 .collect(),
         }
@@ -281,7 +316,7 @@ impl DecodeInputs {
             && self.cameras.iter().all(|camera| {
                 target
                     .checked_add(camera.offset)
-                    .is_some_and(|frame| frame < camera.verified.load(Ordering::Relaxed))
+                    .is_some_and(|frame| frame < camera.verified.load(Ordering::Acquire))
             });
         let mut cameras = Cameras::new(stop);
         for index in 0..self.cameras.len() {
@@ -308,34 +343,44 @@ impl DecodeInputs {
         stage: Stage<T>,
     ) -> Result<(), DecodeError> {
         let input = &self.cameras[index];
-        let open = || self.backend.open_decoder(&input.path);
-        let mut decoder = open()?;
+        let open = |start_segment| self.backend.open_decoder_at(&input.path, start_segment);
+        let (start_segment, local_frame) = if fast {
+            let frame = target + input.offset;
+            let segments = input.verified_segments.lock().unwrap();
+            locate_verified_segment(&segments, frame)
+        } else {
+            (0, 0)
+        };
+        let mut decoder = open(start_segment)?;
         log::info!(
             "Camera {index} decoder: {} ({}x{})",
             decoder.backend(),
             decoder.width(),
             decoder.height()
         );
-        let rate = match input.path {
-            InputPath::Single(_) => decoder.zero_origin_frame_rate(),
-            InputPath::Chained(_) => None,
-        };
+        let mut rate = decoder.zero_origin_frame_rate();
+        let mut current_segment = start_segment;
+        let mut segment_frame = 0u64;
         let mut position = 0u64;
         let mut offset = input.offset;
         let mut discard = target;
         let mut ready = false;
         if fast {
-            let frame = target + offset;
             ready = rate
-                .and_then(|rate| decoder.frame_grid_pts(frame, rate))
-                .is_some_and(|pts| self.seek_grid(&mut decoder, pts, stop).unwrap_or(false));
+                .and_then(|rate| decoder.frame_grid_pts(local_frame, rate))
+                .is_some_and(|pts| {
+                    self.seek_grid(&mut decoder, start_segment, pts, stop)
+                        .unwrap_or(false)
+                });
             if ready {
                 offset = 0;
             } else {
                 if stop.is_cancelled() {
                     return Ok(());
                 }
-                decoder = open()?;
+                // Release hardware decode resources before opening segment 0.
+                drop(decoder);
+                decoder = open(0)?;
                 // The other cameras already start at the target in this generation.
                 offset += target;
             }
@@ -346,6 +391,23 @@ impl DecodeInputs {
                 break;
             }
             ready = false;
+            if !fast {
+                let seg = decoder.segment_index();
+                if seg != current_segment {
+                    if seg > current_segment && input.verified.load(Ordering::Relaxed) == position {
+                        let mut segments = input.verified_segments.lock().unwrap();
+                        if segments.len() == current_segment {
+                            segments.push(segment_frame);
+                            for _ in (current_segment + 1)..seg {
+                                segments.push(0);
+                            }
+                        }
+                    }
+                    current_segment = seg;
+                    segment_frame = 0;
+                    rate = decoder.zero_origin_frame_rate();
+                }
+            }
             let frame = if offset > 0 || discard > 0 {
                 None
             } else {
@@ -357,12 +419,13 @@ impl DecodeInputs {
             if !fast
                 && input.verified.load(Ordering::Relaxed) == position
                 && rate
-                    .and_then(|rate| decoder.frame_grid_pts(position, rate))
+                    .and_then(|rate| decoder.frame_grid_pts(segment_frame, rate))
                     .is_some_and(|pts| decoder.decoded_pts() == Some(pts))
             {
-                input.verified.store(position + 1, Ordering::Relaxed);
+                input.verified.store(position + 1, Ordering::Release);
             }
             position = position.saturating_add(1);
+            segment_frame = segment_frame.saturating_add(1);
             if offset > 0 {
                 offset -= 1;
                 continue;
@@ -378,17 +441,40 @@ impl DecodeInputs {
     fn seek_grid(
         &self,
         decoder: &mut VideoDecoder,
+        segment: usize,
         target: i64,
         stop: &Cancel,
     ) -> Result<bool, DecodeError> {
         decoder.seek_stream_pts(target)?;
         while !stop.is_cancelled() && self.backend.next(decoder)? {
+            if decoder.segment_index() != segment {
+                return Ok(false);
+            }
             match decoder.decoded_pts() {
                 Some(pts) if pts < target => continue,
                 pts => return Ok(pts == Some(target)),
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod locate_tests {
+    use super::locate_verified_segment;
+
+    #[test]
+    fn locates_frames_across_segments_and_empty_chapters() {
+        assert_eq!(locate_verified_segment(&[], 0), (0, 0));
+        assert_eq!(locate_verified_segment(&[], 17), (0, 17));
+        assert_eq!(locate_verified_segment(&[30, 24], 0), (0, 0));
+        assert_eq!(locate_verified_segment(&[30, 24], 29), (0, 29));
+        assert_eq!(locate_verified_segment(&[30, 24], 30), (1, 0));
+        assert_eq!(locate_verified_segment(&[30, 24], 53), (1, 23));
+        assert_eq!(locate_verified_segment(&[30, 24], 54), (2, 0));
+        assert_eq!(locate_verified_segment(&[30, 24], 61), (2, 7));
+        assert_eq!(locate_verified_segment(&[10, 0, 5], 10), (2, 0));
+        assert_eq!(locate_verified_segment(&[10, 0, 5], 15), (3, 0));
     }
 }
 

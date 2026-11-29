@@ -166,7 +166,7 @@ impl InputPath {
     }
 
     /// Build from an ordered, non-empty segment list: one path stays
-    /// [`Single`](Self::Single), several chain via the concat demuxer.
+    /// [`Single`](Self::Single), several chain sequentially across segments.
     /// The vec-shaped twin of [`Self::parse_segments`] for consumers
     /// that collect paths themselves (file pickers, env specs).
     pub fn from_segments(mut paths: Vec<PathBuf>) -> Self {
@@ -195,10 +195,7 @@ impl InputPath {
             return Self::Single(PathBuf::from(s.trim()));
         }
         if parts.len() > 1 {
-            log::info!(
-                "input: {} segments, chaining via concat demuxer",
-                parts.len()
-            );
+            log::info!("input: {} chained segments", parts.len());
         }
         Self::from_segments(parts)
     }
