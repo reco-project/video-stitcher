@@ -258,7 +258,8 @@ enum Commands {
         /// Encoder quality on a 0-100 scale (higher = better). Overrides the
         /// quality preset with a precise value. Converted per encoder:
         /// CRF-style encoders map to `crf = 40 - (quality/100)*28`,
-        /// VideoToolbox passes through as `global_quality`. Examples:
+        /// VideoToolbox maps linearly to `global_quality` 30..=90, and
+        /// MediaFoundation maps linearly to `quality` 35..=95. Examples:
         /// 80 = high quality, 65 = balanced, 50 = smaller files.
         #[arg(long = "quality-value")]
         quality_value: Option<u8>,
@@ -267,12 +268,12 @@ enum Commands {
         #[arg(long)]
         preset: Option<String>,
 
-        /// Output container format. One of: `mp4` (default,
-        /// finalized at close), `fmp4` (fragmented MP4, readable
-        /// mid-write), `mkv` (Matroska, crash-safe + streamable).
-        /// Pick `mkv` or `fmp4` if you plan to tee the output to
-        /// RTMP via a second ffmpeg with `-c copy` while the
-        /// stitch is still running.
+        /// Output container format. One of: `mp4` (default, finalized at
+        /// close), `fmp4` (fragmented MP4, readable mid-write), `mkv`
+        /// (Matroska, crash-safe + streamable), `mov` (QuickTime), or `flv`
+        /// (Flash Video, SDR H.264/RTMP). Pick `mkv` or `fmp4` if you plan
+        /// to tee the output to RTMP via a second ffmpeg with `-c copy`
+        /// while the stitch is still running.
         #[arg(long)]
         container: Option<String>,
 
@@ -291,9 +292,10 @@ enum Commands {
         #[arg(long, value_parser = parse_wxh)]
         replay_scale: Option<(u32, u32)>,
 
-        /// Force CPU video decode instead of GPU zero-copy (NVDEC).
-        /// Needed when AI tracking uses ORT CPU detection without
-        /// TensorRT. Slower but lets the detector see the frames.
+        /// Request host-memory frame delivery instead of GPU zero-copy
+        /// (hardware decoding is still used when available; pass `--cpu`
+        /// to force software decoding). Needed when AI tracking uses CPU
+        /// detection without TensorRT.
         #[arg(long, default_value_t = false)]
         no_zero_copy: bool,
 

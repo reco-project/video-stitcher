@@ -54,7 +54,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if sample.w == 0.0 { discard; }
     var alpha = 1.0;
     let edge_dist = sample.z - u.seam.x;
-    if u.flags.x == 1u && edge_dist < u.shape.z && (u.shape.z > 0.0 || u.seam.x != 0.0) {
+    if u.flags.x == 1u && edge_dist < u.shape.z {
         let base = source_sample(ray, u.base_to_plane, u.base_intrinsics, u.base_distortion, 1.0);
         if base.w > 0.0 {
             if u.shape.z > 0.0 {

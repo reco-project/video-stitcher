@@ -114,7 +114,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if u.flags.x == 1u && edge_dist < blend_width {
         if blend_width > 0.0 {
             alpha = smoothstep(0.0, blend_width, edge_dist);
-        } else if seam_offset != 0.0 {
+        } else {
             alpha = 0.0;
         }
     }

@@ -10,7 +10,6 @@ Command-line tools for calibration, stitching and preview.
 | `reco calibrate` | Compute L-shape placement from two videos, write `match.json` |
 | `reco preview` | Interactive GPU preview (winit window) with keyboard pan/zoom |
 | `reco camera` | Live stitching from two GStreamer sources (Jetson CSI, V4L2) |
-| `reco analyze` | Run detection on a video, emit JSON ball track (no stitching) |
 | `reco info` | Report GPU backend + capabilities, supported formats |
 
 ## Build

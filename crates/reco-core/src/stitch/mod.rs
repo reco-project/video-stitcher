@@ -43,8 +43,7 @@ pub enum BlendRule {
     /// [`SurfaceUv::edge`] coordinate (the GPU's seam smoothstep, shifted by
     /// [`LShape::seam_offset`](crate::projection::LShape::seam_offset)) when an
     /// earlier surface already covers the pixel. A non-positive width produces
-    /// a hard cut at `offset` when `offset != 0.0`, or renders fully opaque
-    /// wherever the surface covers when `offset == 0.0`.
+    /// a hard cut at `offset` (`0.0` for `edge < offset`, `1.0` otherwise).
     Smoothstep {
         /// Width of the smoothstep transition in extended plane UV units.
         width: f64,
@@ -68,7 +67,7 @@ impl BlendRule {
             BlendRule::Smoothstep { width, offset } if width > 0.0 => {
                 smoothstep(0.0, width, edge - offset)
             }
-            BlendRule::Smoothstep { offset, .. } if offset != 0.0 && edge < offset => 0.0,
+            BlendRule::Smoothstep { offset, .. } if edge < offset => 0.0,
             BlendRule::Smoothstep { .. } => 1.0,
         }
     }
@@ -1405,7 +1404,7 @@ mod tests {
                             let on_hard_cut = matches!(
                                 maps[1].1,
                                 super::BlendRule::Smoothstep { width, offset }
-                                    if width <= 0.0 && offset != 0.0 && (rs.edge - offset).abs() < 1e-4
+                                    if width <= 0.0 && (rs.edge - offset).abs() < 1e-4
                             );
                             if on_hard_cut {
                                 let matches_left = (0..3).all(|ch| c[ch].abs_diff(l[ch]) <= 1);
@@ -1892,9 +1891,10 @@ mod tests {
         assert!(counts.overlap_fade > 0);
     }
 
-    /// Hard-seam (`blend_width == 0.0`) fast path must skip the DstAlpha helper
-    /// draws, still match isolated draws with 0 mismatches, and output opaque
-    /// alpha across the entire frame.
+    /// Hard-seam (`blend_width == 0.0`, `seam_offset == 0.0`) must cut at
+    /// `uv.x == 0.0`, preserve uncovered right-only pixels via DstAlpha, match
+    /// isolated draws with 0 mismatches, and output opaque alpha across the
+    /// entire frame.
     #[test]
     #[cfg(feature = "gpu")]
     fn gpu_hard_seam_zero_blend_matches_isolated_draws() {
@@ -1980,7 +1980,7 @@ mod tests {
             width: 0.0,
             offset: 0.0,
         };
-        assert_eq!(zero.alpha(-0.2), 1.0);
+        assert_eq!(zero.alpha(-0.2), 0.0);
         assert_eq!(zero.alpha(0.0), 1.0);
         assert_eq!(zero.alpha(0.2), 1.0);
 
