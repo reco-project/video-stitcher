@@ -320,10 +320,17 @@ pub fn run_camera(
         ..Default::default()
     };
 
+    let (enc_w, enc_h) = session.delivery_dims();
+    if (enc_w, enc_h) != (width, height) {
+        log::info!(
+            "Encoder delivery dimensions adjusted from {width}x{height} to {enc_w}x{enc_h} for {:?} alignment",
+            session.delivery_format()
+        );
+    }
     let encoder = reco_io::adapters::FfmpegFileEncoder::new(
         Path::new(output),
-        width,
-        height,
+        enc_w,
+        enc_h,
         (capture_fps as i32, 1),
         &enc_config,
     )?;

@@ -244,6 +244,11 @@ impl FfmpegFileEncoder {
         self.inner.encoder_name()
     }
 
+    /// Configured `(width, height)` frame dimensions in pixels.
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.inner.dimensions()
+    }
+
     /// Observe optional streaming while this sink is owned by a session worker, or after finalization.
     pub fn stream_monitor(&self) -> Option<ffmpeg::encoder::StreamMonitor> {
         self.inner.stream_monitor()
@@ -258,6 +263,10 @@ impl OutputSink for FfmpegFileEncoder {
 
     fn wants(&self) -> SinkInput {
         SinkInput::CpuBytes(self.inner.input_pixel_format())
+    }
+
+    fn expected_dims(&self) -> Option<(u32, u32)> {
+        Some(self.inner.dimensions())
     }
 
     fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {

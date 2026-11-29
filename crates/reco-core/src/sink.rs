@@ -58,7 +58,11 @@ impl DeliveryFormat {
         }
     }
 
-    pub(crate) fn viewport_dims(self, width: u32, height: u32) -> (u32, u32) {
+    /// Packed frame dimensions delivered for a rendered `(width, height)` viewport.
+    ///
+    /// NV12 rounds width down to a multiple of 4 and height down to a multiple of 2
+    /// to match the GPU and CPU NV12 converters; P010 preserves the viewport dimensions.
+    pub const fn viewport_dims(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::Nv12 => crate::render::nv12_cpu::nv12_dims(width, height),
             Self::P010 => (width, height),
@@ -140,6 +144,18 @@ pub trait OutputSink: Send {
     /// declared format, or rejects the sink at attach time if it
     /// cannot provide it.
     fn wants(&self) -> SinkInput;
+
+    /// Fixed frame dimensions `(width, height)` this sink expects, if any.
+    ///
+    /// Size-agnostic sinks (such as JPEG snapshot writers or test stubs) return
+    /// `None`. Fixed-geometry sinks (such as video encoders) return their
+    /// configured dimensions so
+    /// [`StitchSession::add_sink`](crate::session::StitchSession::add_sink)
+    /// rejects dimension mismatches immediately at attach time rather than
+    /// failing on the first rendered frame.
+    fn expected_dims(&self) -> Option<(u32, u32)> {
+        None
+    }
 
     /// Consume a rendered frame.
     ///
