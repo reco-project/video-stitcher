@@ -1657,8 +1657,8 @@ mod tests {
         for name in [
             "h264_v4l2m2m",
             "hevc_v4l2m2m",
-            "h264_mf",
             "h264_mediacodec",
+            "hevc_mediacodec",
             "libopenh264",
         ] {
             validate_selection(name, &EncoderConfig::default()).unwrap();
