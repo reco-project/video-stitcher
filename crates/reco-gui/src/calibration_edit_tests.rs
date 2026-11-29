@@ -338,12 +338,21 @@ fn save_calibration_writes_metadata_and_archives_prior_runs() {
     cal.framing.roll = 0.01;
     state.calibration = Some(cal.clone());
     state.calibration_path = Some(path.clone());
-    state.left_input = Some(reco_io::InputPath::Single(PathBuf::from("left.mp4")));
-    state.right_input = Some(reco_io::InputPath::Single(PathBuf::from("right.mp4")));
-    state.lens_profile_id = Some("GoPro HERO10 - Wide - 3840x2160".into());
+    state.left_input = Some(reco_io::InputPath::Single(PathBuf::from(
+        "/home/alice/videos/left.mp4",
+    )));
+    state.right_input = Some(reco_io::InputPath::Single(PathBuf::from(
+        "/home/alice/videos/right.mp4",
+    )));
+    state.set_lens_profile_for_side("both", "GoPro HERO10 - Wide - 3840x2160".into());
 
-    // First save writes metadata and omits empty archive.
+    let bookmark = PreviewBookmark::capture(&state).expect("bookmark captured");
+    let snapshot = calibration_job::CalibrationSnapshot::new(&state);
+
+    // First save writes portable basename metadata, omits empty archive, and keeps identity checks matching.
     state.save_calibration().unwrap();
+    assert!(bookmark.matches(&state));
+    assert!(snapshot.matches(&state));
     let first = Calibration::from_file(&path).unwrap();
     assert_eq!(state.calibration.as_ref(), Some(&first));
     assert!(first.same_parameters(&cal));
@@ -355,6 +364,13 @@ fn save_calibration_writes_metadata_and_archives_prior_runs() {
         Some("GoPro HERO10 - Wide - 3840x2160")
     );
     assert_eq!(meta.source_footage, vec!["left.mp4", "right.mp4"]);
+
+    // Picking a profile on only one side preserves the other side.
+    state.set_lens_profile_for_side("right", "DJI Action 4 - Wide - 3840x2160".into());
+    assert_eq!(
+        state.calibration_save_metadata().lens_profile_id.as_deref(),
+        Some("left:GoPro HERO10 - Wide - 3840x2160, right:DJI Action 4 - Wide - 3840x2160")
+    );
 
     // Second save with edited parameters archives the first calibration.
     state.calibration.as_mut().unwrap().framing.roll = 0.05;

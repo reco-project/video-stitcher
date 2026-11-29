@@ -84,7 +84,7 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
     })?;
     let metadata = reco_core::calibration::CalibrationMetadata::now(
         lens_profile_id(args.left_profile.as_deref(), args.right_profile.as_deref()),
-        vec![args.left.clone(), args.right.clone()],
+        vec![path_basename(&args.left), path_basename(&args.right)],
     );
     publish_result(
         &result,
@@ -96,13 +96,23 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
     Ok(())
 }
 
+/// Normalize a path string to its portable file basename (falling back to the raw string).
+pub(crate) fn path_basename(raw: &str) -> String {
+    Path::new(raw)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| raw.to_owned())
+}
+
 /// Derive a single metadata lens profile identifier from optional left/right CLI profile paths.
 pub(crate) fn lens_profile_id(left: Option<&str>, right: Option<&str>) -> Option<String> {
+    let left = left.map(path_basename);
+    let right = right.map(path_basename);
     match (left, right) {
-        (Some(l), Some(r)) if l == r => Some(l.to_owned()),
+        (Some(l), Some(r)) if l == r => Some(l),
         (Some(l), Some(r)) => Some(format!("left:{l}, right:{r}")),
-        (Some(l), None) => Some(l.to_owned()),
-        (None, Some(r)) => Some(r.to_owned()),
+        (Some(l), None) => Some(format!("left:{l}")),
+        (None, Some(r)) => Some(format!("right:{r}")),
         (None, None) => None,
     }
 }
@@ -286,5 +296,31 @@ mod tests {
         std::fs::remove_file(output).unwrap();
         std::fs::remove_file(report).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn metadata_helpers_normalize_file_paths_to_basenames() {
+        assert_eq!(path_basename("/home/alice/footage/left.mp4"), "left.mp4");
+        assert_eq!(path_basename("right.mp4"), "right.mp4");
+        assert_eq!(
+            lens_profile_id(
+                Some("/home/alice/profiles/gopro.json"),
+                Some("/tmp/other/gopro.json"),
+            ),
+            Some("gopro.json".into())
+        );
+        assert_eq!(
+            lens_profile_id(Some("/a/left.json"), Some("/b/right.json")),
+            Some("left:left.json, right:right.json".into())
+        );
+        assert_eq!(
+            lens_profile_id(Some("/a/left.json"), None),
+            Some("left:left.json".into())
+        );
+        assert_eq!(
+            lens_profile_id(None, Some("/b/right.json")),
+            Some("right:right.json".into())
+        );
+        assert_eq!(lens_profile_id(None, None), None);
     }
 }

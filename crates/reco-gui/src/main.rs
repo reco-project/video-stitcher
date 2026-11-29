@@ -190,8 +190,8 @@ struct AppState {
     right_input: Option<reco_io::stitch_job::InputPath>,
     calibration_path: Option<PathBuf>,
     calibration: Option<Calibration>,
-    /// Lens profile identifier selected via picker, file, or loaded metadata.
-    lens_profile_id: Option<String>,
+    /// Per-camera lens profile identifiers selected via picker, file, or loaded metadata.
+    lens_profile_ids: [Option<String>; 2],
     playback: Playback,
     network: network::State,
     // Playback cancels before this scope waits for all retired decoders.
@@ -409,7 +409,10 @@ impl PreviewBookmark {
     }
 
     fn matches(&self, state: &AppState) -> bool {
-        state.calibration.as_ref() == Some(&self.calibration)
+        state
+            .calibration
+            .as_ref()
+            .is_some_and(|cal| cal.same_parameters(&self.calibration))
             && state
                 .selected_inputs(&self.calibration)
                 .is_some_and(|inputs| {
@@ -434,6 +437,37 @@ fn preview_pose_control(engine: Option<&reco_core::core::StitchCore>) -> PoseCon
             .world_to_render_pose(reco_core::geometry::WorldPose::default());
     }
     PoseControl::new(config).expect("valid calibrated preview controls")
+}
+
+fn parse_lens_profile_ids(id: Option<&str>) -> [Option<String>; 2] {
+    let Some(s) = id else {
+        return [None, None];
+    };
+    if let Some((left, right)) = s
+        .strip_prefix("left:")
+        .and_then(|rest| rest.split_once(", right:"))
+    {
+        [Some(left.to_owned()), Some(right.to_owned())]
+    } else if let Some(left) = s.strip_prefix("left:") {
+        [Some(left.to_owned()), None]
+    } else if let Some(right) = s.strip_prefix("right:") {
+        [None, Some(right.to_owned())]
+    } else {
+        [Some(s.to_owned()), Some(s.to_owned())]
+    }
+}
+
+fn format_lens_profile_ids(ids: &[Option<String>; 2], mono: bool) -> Option<String> {
+    if mono {
+        return ids[0].clone();
+    }
+    match (&ids[0], &ids[1]) {
+        (Some(l), Some(r)) if l == r => Some(l.clone()),
+        (Some(l), Some(r)) => Some(format!("left:{l}, right:{r}")),
+        (Some(l), None) => Some(format!("left:{l}")),
+        (None, Some(r)) => Some(format!("right:{r}")),
+        (None, None) => None,
+    }
 }
 
 fn displayed_image_height(width: f32, height: f32, image: (u32, u32)) -> f32 {
@@ -465,7 +499,7 @@ impl AppState {
             right_input: None,
             calibration_path: None,
             calibration: None,
-            lens_profile_id: None,
+            lens_profile_ids: [None, None],
             playback: Playback::new(),
             network: network::State::default(),
             decoder_cleanup: reco_io::DecoderCleanup::default(),
@@ -752,6 +786,14 @@ impl AppState {
         set_lens_sliders(app, &cal.lenses);
     }
 
+    fn set_lens_profile_for_side(&mut self, side: &str, id: String) {
+        match side {
+            "left" => self.lens_profile_ids[0] = Some(id),
+            "right" => self.lens_profile_ids[1] = Some(id),
+            _ => self.lens_profile_ids = [Some(id.clone()), Some(id)],
+        }
+    }
+
     fn calibration_save_metadata(&self) -> reco_core::calibration::CalibrationMetadata {
         let mut source_footage = Vec::new();
         let push_input = |input: &Option<reco_io::InputPath>,
@@ -759,10 +801,10 @@ impl AppState {
                           out: &mut Vec<String>| {
             if let Some(input) = input {
                 for path in input.all_paths() {
-                    out.push(path.display().to_string());
+                    out.push(display_name(&path));
                 }
             } else if let Some(path) = fallback {
-                out.push(path.display().to_string());
+                out.push(display_name(path));
             }
         };
         push_input(&self.left_input, &self.left_path, &mut source_footage);
@@ -772,12 +814,11 @@ impl AppState {
         {
             source_footage = existing.source_footage.clone();
         }
-        let lens_profile_id = self.lens_profile_id.clone().or_else(|| {
-            self.calibration
-                .as_ref()
-                .and_then(|c| c.metadata.as_ref())
-                .and_then(|m| m.lens_profile_id.clone())
-        });
+        let mono = self
+            .calibration
+            .as_ref()
+            .is_some_and(|c| c.projection.camera_count() == 1);
+        let lens_profile_id = format_lens_profile_ids(&self.lens_profile_ids, mono);
         reco_core::calibration::CalibrationMetadata::now(lens_profile_id, source_footage)
     }
 
@@ -826,10 +867,11 @@ impl AppState {
     fn load_calibration(&mut self, path: PathBuf) -> Result<bool, String> {
         let cal =
             Calibration::from_file(&path).map_err(|e| format!("Calibration load error: {e}"))?;
-        let loaded_profile_id = cal
-            .metadata
-            .as_ref()
-            .and_then(|m| m.lens_profile_id.clone());
+        let loaded_profile_ids = parse_lens_profile_ids(
+            cal.metadata
+                .as_ref()
+                .and_then(|m| m.lens_profile_id.as_deref()),
+        );
         let ready = (self.selected_inputs(&cal).is_some() || self.playback.is_live())
             && self.shared_gpu.is_some();
         if ready {
@@ -839,7 +881,7 @@ impl AppState {
             self.cal_baseline = Some(cal.clone());
             self.calibration = Some(cal);
         }
-        self.lens_profile_id = loaded_profile_id;
+        self.lens_profile_ids = loaded_profile_ids;
         self.calibration_path = Some(path);
         Ok(ready)
     }
@@ -2180,6 +2222,7 @@ fn main() -> anyhow::Result<()> {
         s.calibration_path = None;
         s.calibration = None;
         s.cal_baseline = None;
+        s.lens_profile_ids = [None, None];
         if let Some(app) = app_weak.upgrade() {
             app.set_cal_dirty(false);
             app.set_lens_dirty(false);
@@ -2938,9 +2981,16 @@ fn main() -> anyhow::Result<()> {
             return;
         };
         let mut s = state_ref.borrow_mut();
+        let baseline_profile_ids = parse_lens_profile_ids(
+            s.cal_baseline
+                .as_ref()
+                .and_then(|cal| cal.metadata.as_ref())
+                .and_then(|m| m.lens_profile_id.as_deref()),
+        );
         if let Some(lenses) = s.cal_baseline.as_ref().map(|cal| cal.lenses.clone())
             && s.edit_calibration(&app, |cal| cal.lenses = lenses)
         {
+            s.lens_profile_ids = baseline_profile_ids;
             s.sync_calibration_controls(&app);
             app.set_lens_dirty(false);
         }
@@ -2999,10 +3049,13 @@ fn main() -> anyhow::Result<()> {
                 if !s.apply_lens_profile(app, &params, side_str) {
                     return;
                 }
-                s.lens_profile_id = Some(format!(
-                    "{} - {} - {}x{}",
-                    summary.camera, summary.lens, summary.width, summary.height
-                ));
+                s.set_lens_profile_for_side(
+                    side_str,
+                    format!(
+                        "{} - {} - {}x{}",
+                        summary.camera, summary.lens, summary.width, summary.height
+                    ),
+                );
                 if let Some(app) = app_ref.as_ref() {
                     if side_str != "right" {
                         app.set_fix_left_optics(true);
@@ -3045,7 +3098,7 @@ fn main() -> anyhow::Result<()> {
                         return;
                     }
                     let name = display_name(&path);
-                    s.lens_profile_id = Some(name.clone());
+                    s.set_lens_profile_for_side("both", name.clone());
                     app.set_fix_left_optics(true);
                     app.set_fix_right_optics(true);
                     if let Some(app) = app_weak.upgrade() {
@@ -4309,14 +4362,19 @@ fn handle_calibration_result(
                     let fps = state.playback.fps();
                     let total = state.playback.total_frames().unwrap_or(0);
 
-                    let used_supplied_profile = [&left_profile, &right_profile].iter().any(|p| {
-                        matches!(
-                            p.as_ref().map(|info| &info.source),
-                            Some(reco_calibrate::ProfileSource::Supplied)
-                        )
-                    });
-                    if !used_supplied_profile {
-                        state.lens_profile_id = None;
+                    let left_supplied = matches!(
+                        left_profile.as_ref().map(|info| &info.source),
+                        Some(reco_calibrate::ProfileSource::Supplied)
+                    );
+                    let right_supplied = matches!(
+                        right_profile.as_ref().map(|info| &info.source),
+                        Some(reco_calibrate::ProfileSource::Supplied)
+                    );
+                    if !left_supplied {
+                        state.lens_profile_ids[0] = None;
+                    }
+                    if !right_supplied {
+                        state.lens_profile_ids[1] = None;
                     }
                     // Keep the intended destination on failure so Save cannot overwrite an older document.
                     state.calibration_path = state.left_path.as_ref().map(|left| {

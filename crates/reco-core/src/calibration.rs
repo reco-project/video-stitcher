@@ -549,15 +549,25 @@ pub struct ArchivedCalibration {
 
 impl ArchivedCalibration {
     fn from_calibration(cal: &Calibration, archived_at: String) -> Self {
+        let Calibration {
+            schema_version,
+            lenses,
+            projection,
+            framing,
+            sync_offset,
+            field_roi,
+            metadata,
+            archive: _,
+        } = cal;
         Self {
             archived_at,
-            metadata: cal.metadata.clone(),
-            schema_version: cal.schema_version,
-            lenses: cal.lenses.clone(),
-            projection: cal.projection.clone(),
-            framing: cal.framing.clone(),
-            sync_offset: cal.sync_offset,
-            field_roi: cal.field_roi.clone(),
+            metadata: metadata.clone(),
+            schema_version: *schema_version,
+            lenses: lenses.clone(),
+            projection: projection.clone(),
+            framing: framing.clone(),
+            sync_offset: *sync_offset,
+            field_roi: field_roi.clone(),
         }
     }
 }
@@ -619,12 +629,22 @@ impl Calibration {
     /// parameters (schema version, lenses, projection, framing, sync offset,
     /// and field ROI), ignoring `metadata` and `archive`.
     pub fn same_parameters(&self, other: &Self) -> bool {
-        self.schema_version == other.schema_version
-            && self.lenses == other.lenses
-            && self.projection == other.projection
-            && self.framing == other.framing
-            && self.sync_offset == other.sync_offset
-            && self.field_roi == other.field_roi
+        let Self {
+            schema_version,
+            lenses,
+            projection,
+            framing,
+            sync_offset,
+            field_roi,
+            metadata: _,
+            archive: _,
+        } = self;
+        *schema_version == other.schema_version
+            && *lenses == other.lenses
+            && *projection == other.projection
+            && *framing == other.framing
+            && *sync_offset == other.sync_offset
+            && *field_roi == other.field_roi
     }
 
     /// Load and validate a calibration from a JSON file.
