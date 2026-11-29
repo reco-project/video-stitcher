@@ -11,7 +11,7 @@ repository = "https://github.com/reco-project/video-stitcher"
 [features]
 default = ["ffmpeg", "gpu"]
 gpu = ["reco-core/gpu"]
-ffmpeg = ["dep:crossbeam-channel", "dep:same-file", "dep:ffmpeg-next", "dep:tempfile"]
+ffmpeg = ["dep:crossbeam-channel", "dep:same-file", "dep:ffmpeg-next"]
 rpi = ["ffmpeg", "ffmpeg-next/rpi"]
 gstreamer = ["dep:gstreamer", "dep:gstreamer-app"]
 libcamera = ["dep:libc"]
@@ -40,7 +40,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 directories = "6"
 libc = { version = "0.2", optional = true }
-tempfile = { version = "3", optional = true }
 sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 
 [dev-dependencies]

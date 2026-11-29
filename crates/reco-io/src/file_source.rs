@@ -42,8 +42,9 @@ mod windows_tests;
 ///
 /// Workers can seek to a keyframe and compare timestamps on the stream's
 /// native grid where sequential decoding has verified that mapping for all
-/// cameras. With an unverified timestamp origin, cadence or concat timeline,
-/// workers count frames in decode order and discard before staging.
+/// cameras (including across chained segments). With an unverified timestamp
+/// origin or cadence, workers count frames in decode order and discard before
+/// staging.
 ///
 /// # Reads and cancellation
 ///

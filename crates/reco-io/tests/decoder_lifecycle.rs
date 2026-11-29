@@ -2170,3 +2170,377 @@ fn seeking_matches_ordinals_across_keyframes_and_timestamp_discontinuities() {
         }
     }
 }
+
+fn fixture_segment(
+    path: &std::path::Path,
+    codec_name: &str,
+    (width, height): (u32, u32),
+    frames: usize,
+    max_b_frames: usize,
+    extra_opts: &[(&str, &str)],
+    luma: impl Fn(usize) -> u8,
+) {
+    ffmpeg::init().unwrap();
+    let codec = ffmpeg::encoder::find_by_name(codec_name).expect("test encoder");
+    let mut output = ffmpeg::format::output(path).unwrap();
+    let mut stream = output.add_stream(codec).unwrap();
+    let mut encoder = ffmpeg::codec::context::Context::new_with_codec(codec)
+        .encoder()
+        .video()
+        .unwrap();
+    let rate = (30, 1);
+    encoder.set_width(width);
+    encoder.set_height(height);
+    encoder.set_format(ffmpeg::format::Pixel::YUV420P);
+    encoder.set_time_base((rate.1, rate.0));
+    encoder.set_frame_rate(Some(rate));
+    encoder.set_gop(12);
+    encoder.set_max_b_frames(max_b_frames);
+    encoder.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+    stream.set_parameters(&encoder);
+    let mut options = ffmpeg::Dictionary::new();
+    for &(key, value) in extra_opts {
+        options.set(key, value);
+    }
+    let mut encoder = encoder.open_with(options).unwrap();
+    stream.set_parameters(&encoder);
+    output.write_header().unwrap();
+    let time_base = output.stream(0).unwrap().time_base();
+
+    let drain = |encoder: &mut ffmpeg::encoder::video::Encoder,
+                 output: &mut ffmpeg::format::context::Output| {
+        loop {
+            let mut packet = ffmpeg::Packet::empty();
+            match encoder.receive_packet(&mut packet) {
+                Ok(()) => {
+                    packet.set_stream(0);
+                    packet.set_duration(1);
+                    packet.rescale_ts((rate.1, rate.0), time_base);
+                    packet.write_interleaved(output).unwrap();
+                }
+                Err(ffmpeg::Error::Eof) => break,
+                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
+                Err(error) => panic!("encode: {error}"),
+            }
+        }
+    };
+    for i in 0..frames {
+        let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, width, height);
+        frame.data_mut(0).fill(luma(i));
+        frame.data_mut(1).fill(96);
+        frame.data_mut(2).fill(160);
+        frame.set_pts(Some(i as i64));
+        encoder.send_frame(&frame).unwrap();
+        drain(&mut encoder, &mut output);
+    }
+    encoder.send_eof().unwrap();
+    drain(&mut encoder, &mut output);
+    output.write_trailer().unwrap();
+}
+
+#[test]
+fn chained_segments_survive_parameter_changes_apostrophes_and_direct_seeks() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg0 = dir.path().join("part0.mp4");
+    // Apostrophe in filename broke FFmpeg's ffconcat manifest parser.
+    let seg1 = dir.path().join("match's_part1.mp4");
+    let seg2 = dir.path().join("part2_hevc.mp4");
+    let (w, h) = (256, 192);
+    let (n0, n1, n2) = (30usize, 24usize, 18usize);
+    let total = n0 + n1 + n2;
+
+    fixture_segment(
+        &seg0,
+        "libx264",
+        (w, h),
+        n0,
+        0,
+        &[("crf", "10"), ("x264-params", "ref=1:bframes=0:scenecut=0")],
+        |i| 24 + i as u8 * 2,
+    );
+    fixture_segment(
+        &seg1,
+        "libx264",
+        (w, h),
+        n1,
+        3,
+        &[
+            ("crf", "10"),
+            ("x264-params", "ref=12:bframes=3:b-adapt=0:scenecut=0"),
+        ],
+        |i| 96 + i as u8 * 2,
+    );
+    fixture_segment(
+        &seg2,
+        "libx265",
+        (w, h),
+        n2,
+        0,
+        &[("crf", "14"), ("x265-params", "log-level=error")],
+        |i| 160 + i as u8 * 2,
+    );
+
+    let expected_luma = |index: usize| -> u8 {
+        if index < n0 {
+            24 + index as u8 * 2
+        } else if index < n0 + n1 {
+            96 + (index - n0) as u8 * 2
+        } else {
+            160 + (index - n0 - n1) as u8 * 2
+        }
+    };
+
+    let chain = InputPath::Chained(vec![seg0.clone(), seg1.clone(), seg2.clone()]);
+    let mut decoder = VideoDecoder::open_input_software(&chain).unwrap();
+    let duration = decoder.duration_secs().expect("known chain duration");
+    assert!((duration - total as f64 / 30.0).abs() < 0.002, "{duration}");
+
+    // Sequential drain across all 3 heterogeneous segments.
+    let mut last_ts = None;
+    for index in 0..total {
+        let frame = decoder
+            .next_frame()
+            .unwrap()
+            .expect("missing chained frame");
+        assert_eq!((frame.width, frame.height), (w, h));
+        assert_eq!(frame.timestamp_us, index as i64 * 1_000_000 / 30);
+        if let Some(prev) = last_ts {
+            assert!(frame.timestamp_us > prev);
+        }
+        last_ts = Some(frame.timestamp_us);
+        assert!(
+            frame.y[0].abs_diff(expected_luma(index)) <= 2,
+            "frame {index}: got {}, expected {}",
+            frame.y[0],
+            expected_luma(index)
+        );
+    }
+    assert!(decoder.next_frame().unwrap().is_none());
+
+    // Direct seek into segment 2, then back to segment 1, then segment 0.
+    for (start_index, expected_tail) in [(n0 + n1, n2), (n0, n1 + n2), (0, total)] {
+        decoder.seek_to_secs(start_index as f64 / 30.0).unwrap();
+        let mut count = 0usize;
+        while let Some(frame) = decoder.next_frame().unwrap() {
+            let global = start_index + count;
+            assert_eq!(frame.timestamp_us, global as i64 * 1_000_000 / 30);
+            assert!(
+                frame.y[0].abs_diff(expected_luma(global)) <= 2,
+                "seek start={start_index} frame {global}: got {}, expected {}",
+                frame.y[0],
+                expected_luma(global)
+            );
+            count += 1;
+        }
+        assert_eq!(count, expected_tail);
+    }
+
+    // FileSource verified cross-segment seek (jumping directly into segment 2).
+    let mut source = FileSource::open_host(&[chain.clone(), chain], 3, true).unwrap();
+    let aligned_total = total - 3;
+    let mut drained = 0usize;
+    while let Some(frame) = source.next_frame().unwrap() {
+        let FrameSet::Yuv420p(cameras) = frame.images else {
+            panic!("expected host frames");
+        };
+        assert!(cameras[0].y[0].abs_diff(expected_luma(drained)) <= 2);
+        assert!(cameras[1].y[0].abs_diff(expected_luma(drained + 3)) <= 2);
+        drained += 1;
+    }
+    assert_eq!(drained, aligned_total);
+
+    for target in [n0 + n1 + 5, n0 + 7, 2, n0 + n1, n0, aligned_total - 1] {
+        source.seek(target as u64).unwrap();
+        let FrameSet::Yuv420p(cameras) = source.next_frame().unwrap().unwrap().images else {
+            panic!("expected host frames");
+        };
+        assert!(
+            cameras[0].y[0].abs_diff(expected_luma(target)) <= 2,
+            "target {target} cam0: got {}, expected {}",
+            cameras[0].y[0],
+            expected_luma(target)
+        );
+        assert!(
+            cameras[1].y[0].abs_diff(expected_luma(target + 3)) <= 2,
+            "target {target} cam1: got {}, expected {}",
+            cameras[1].y[0],
+            expected_luma(target + 3)
+        );
+    }
+}
+
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+#[test]
+#[ignore = "requires NVIDIA CUDA/NVDEC and Vulkan external-memory interop"]
+fn cuda_chained_zero_copy_survives_dpb_growth_parameter_changes_and_seeks() {
+    use reco_core::calibration::{Calibration, Framing, Lens};
+    use reco_core::interop::cuda::{cuda_ensure_context, cuda_memcpy_dtoh};
+    use reco_core::projection::LShape;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
+    assert!(
+        gpu.supports_zero_copy(),
+        "NVIDIA zero-copy renderer required: {}",
+        gpu.gpu_name()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let seg0 = dir.path().join("dpb_small.mp4");
+    let seg1 = dir.path().join("match's_dpb_large.mp4");
+    let seg2 = dir.path().join("hevc_tail.mp4");
+    let (w, h) = (256, 192);
+    let (n0, n1, n2) = (30usize, 30usize, 24usize);
+    let total = n0 + n1 + n2;
+
+    // Issue #379 reproduction: DPB / ref count growth (refs=1 -> refs=12, bf=0 -> bf=3)
+    // followed by a codec transition (H.264 -> HEVC) and an apostrophe in the path.
+    fixture_segment(
+        &seg0,
+        "libx264",
+        (w, h),
+        n0,
+        0,
+        &[("crf", "10"), ("x264-params", "ref=1:bframes=0:scenecut=0")],
+        |i| 24 + i as u8 * 2,
+    );
+    fixture_segment(
+        &seg1,
+        "libx264",
+        (w, h),
+        n1,
+        3,
+        &[
+            ("crf", "10"),
+            ("x264-params", "ref=12:bframes=3:b-adapt=0:scenecut=0"),
+        ],
+        |i| 96 + i as u8 * 2,
+    );
+    fixture_segment(
+        &seg2,
+        "libx265",
+        (w, h),
+        n2,
+        0,
+        &[("crf", "14"), ("x265-params", "log-level=error")],
+        |i| 164 + i as u8 * 2,
+    );
+
+    let expected_luma = |index: usize| -> u8 {
+        if index < n0 {
+            24 + index as u8 * 2
+        } else if index < n0 + n1 {
+            96 + (index - n0) as u8 * 2
+        } else {
+            164 + (index - n0 - n1) as u8 * 2
+        }
+    };
+
+    let sample_cuda_y = |y_ptr: u64| -> u8 {
+        cuda_ensure_context().unwrap();
+        let mut byte = 0u8;
+        // SAFETY: `y_ptr` points to the live decoded CUDA Y plane.
+        unsafe { cuda_memcpy_dtoh((&mut byte as *mut u8).cast(), y_ptr, 1) }.unwrap();
+        byte
+    };
+
+    let chain = InputPath::Chained(vec![seg0, seg1, seg2]);
+
+    // 1. Direct VideoDecoder CUDA zero-copy path across all 3 segments + direct seeks.
+    let mut decoder = VideoDecoder::open_input(&chain).unwrap();
+    assert_eq!(decoder.backend(), DecodeBackend::Cuda);
+    for index in 0..total {
+        let frame = decoder
+            .next_frame_gpu()
+            .unwrap()
+            .expect("missing CUDA chained frame");
+        assert_eq!((frame.width, frame.height), (w, h));
+        assert_eq!(frame.timestamp_us, index as i64 * 1_000_000 / 30);
+        let y = sample_cuda_y(frame.y_ptr);
+        assert!(
+            y.abs_diff(expected_luma(index)) <= 2,
+            "CUDA frame {index}: got {y}, expected {}",
+            expected_luma(index)
+        );
+    }
+    assert!(decoder.next_frame_gpu().unwrap().is_none());
+
+    for start_index in [n0 + n1, n0, 0] {
+        decoder.seek_to_secs(start_index as f64 / 30.0).unwrap();
+        let frame = decoder
+            .next_frame_gpu()
+            .unwrap()
+            .expect("missing CUDA frame after seek");
+        assert_eq!(frame.timestamp_us, start_index as i64 * 1_000_000 / 30);
+        let y = sample_cuda_y(frame.y_ptr);
+        assert!(
+            y.abs_diff(expected_luma(start_index)) <= 2,
+            "CUDA seek {start_index}: got {y}, expected {}",
+            expected_luma(start_index)
+        );
+    }
+    drop(decoder);
+
+    // 2. Stereo FileSource CUDA/Vulkan zero-copy path + verified cross-segment seeks.
+    let mut source = FileSource::open(&[chain.clone(), chain.clone()], &gpu, 3).unwrap();
+    assert!(source.is_gpu_resident(), "{}", source.decode_mode());
+    let aligned_total = total - 3;
+    let mut drained = 0usize;
+    while let Some(frame) = source.next_frame().unwrap() {
+        let FrameSet::GpuResident(leases) = frame.images else {
+            panic!("expected CUDA leases");
+        };
+        let y0 = sample_cuda_y(leases[0].cuda_frame().y_ptr);
+        let y1 = sample_cuda_y(leases[1].cuda_frame().y_ptr);
+        assert!(y0.abs_diff(expected_luma(drained)) <= 2);
+        assert!(y1.abs_diff(expected_luma(drained + 3)) <= 2);
+        drained += 1;
+    }
+    assert_eq!(drained, aligned_total);
+
+    for target in [n0 + n1 + 4, n0 + 5, 1, n0 + n1, aligned_total - 1] {
+        source.seek(target as u64).unwrap();
+        let FrameSet::GpuResident(leases) = source.next_frame().unwrap().unwrap().images else {
+            panic!("expected CUDA leases");
+        };
+        let y0 = sample_cuda_y(leases[0].cuda_frame().y_ptr);
+        let y1 = sample_cuda_y(leases[1].cuda_frame().y_ptr);
+        assert!(y0.abs_diff(expected_luma(target)) <= 2);
+        assert!(y1.abs_diff(expected_luma(target + 3)) <= 2);
+    }
+    drop(source);
+
+    // 3. Full StitchJob GPU zero-copy chained export produces every frame across all segments.
+    let calibration = Calibration::new(
+        vec![Lens::flat(w, h); 2],
+        LShape {
+            intersect: 0.5,
+            x_ty: 0.0,
+            x_rz: 0.0,
+            z_rx: 0.0,
+            x_rx: 0.0,
+            z_rz: 0.0,
+            blend_width: 0.05,
+        },
+        Framing {
+            axis_offset: 0.25,
+            tilt: 0.0,
+            roll: 0.0,
+        },
+    );
+    let output = dir.path().join("chained_gpu_export.mp4");
+    let result = reco_io::StitchJob::with_calibration([chain.clone(), chain], calibration, &output)
+        .resolution(128, 64)
+        .audio(reco_io::output::AudioMode::Disabled)
+        .encoder_name("libx264")
+        .run(&Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    assert_eq!(result.frames_processed, total as u64);
+
+    let mut exported = VideoDecoder::open_software(&output).unwrap();
+    let mut exported_frames = 0usize;
+    while exported.next_frame().unwrap().is_some() {
+        exported_frames += 1;
+    }
+    assert_eq!(exported_frames, total);
+}

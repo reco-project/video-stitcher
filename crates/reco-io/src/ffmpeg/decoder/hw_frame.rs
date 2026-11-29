@@ -137,6 +137,28 @@ impl SharedHwDevice {
         }
     }
 
+    /// Wrap an existing refcounted hardware device context so subsequent
+    /// segments in a chained decoder reuse the same device.
+    pub(super) fn from_device_ref(
+        device_ref: *mut ffi::AVBufferRef,
+        backend: DecodeBackend,
+    ) -> Option<Self> {
+        if device_ref.is_null() {
+            return None;
+        }
+        // SAFETY: `device_ref` is a valid refcounted `AVBufferRef`.
+        let owned = unsafe { ffi::av_buffer_ref(device_ref) };
+        if owned.is_null() {
+            return None;
+        }
+        Some(Self {
+            device_ref: owned,
+            backend,
+            #[cfg(target_os = "windows")]
+            decoder_init: Arc::new(Mutex::new(())),
+        })
+    }
+
     /// The decode backend this device supports.
     pub fn backend(&self) -> DecodeBackend {
         self.backend
