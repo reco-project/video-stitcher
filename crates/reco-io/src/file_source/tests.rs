@@ -265,15 +265,15 @@ fn decode_inputs_discovers_non_seekable_stream_and_remembers_across_seeks() {
             handlers.push(std::thread::spawn(move || {
                 let mut req = [0u8; 4096];
                 let _ = stream.read(&mut req);
-                let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n";
-                if stream.write_all(header).is_ok() {
-                    let chunk = format!("{:x}\r\n", data.len());
-                    if stream.write_all(chunk.as_bytes()).is_ok() && stream.write_all(&data).is_ok()
-                    {
-                        let _ = stream.write_all(b"\r\n0\r\n\r\n");
-                    }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                if stream.write_all(header.as_bytes()).is_ok() {
+                    let _ = stream.write_all(&data);
                 }
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }));
         }
         for handle in handlers {

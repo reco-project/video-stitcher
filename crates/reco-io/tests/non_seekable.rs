@@ -104,9 +104,10 @@ fn write_numbered_fmp4(path: &Path, frames: usize) {
     encoder.finish().unwrap();
 }
 
-/// Local non-seekable HTTP stream server (no `Content-Length`, no byte-range
-/// support) so FFmpeg opens the stream with `AVIOContext.seekable == 0` while
-/// each reopen receives a clean, isolated stream starting at byte 0.
+/// Local non-seekable HTTP stream server (`200 OK` with `Accept-Ranges: none`,
+/// ignoring byte-range requests) so FFmpeg opens the stream with
+/// `AVIOContext.seekable == 0` while each reopen receives a clean, isolated
+/// stream starting at byte 0.
 struct NonSeekableHttpStream {
     addr: SocketAddr,
     url: PathBuf,
@@ -137,16 +138,15 @@ impl NonSeekableHttpStream {
                 handlers.push(std::thread::spawn(move || {
                     let mut req_buf = [0u8; 4096];
                     let _ = stream.read(&mut req_buf);
-                    let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n";
-                    if stream.write_all(header).is_ok() {
-                        let chunk_header = format!("{:x}\r\n", data.len());
-                        if stream.write_all(chunk_header.as_bytes()).is_ok()
-                            && stream.write_all(&data).is_ok()
-                        {
-                            let _ = stream.write_all(b"\r\n0\r\n\r\n");
-                        }
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    if stream.write_all(header.as_bytes()).is_ok() {
+                        let _ = stream.write_all(&data);
                     }
                     let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }));
             }
             for handle in handlers {
