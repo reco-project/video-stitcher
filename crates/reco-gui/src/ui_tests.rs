@@ -1003,3 +1003,32 @@ fn update_toolbar_button_replaces_auto_open_and_opens_release_on_click() {
     app.invoke_open_update_page();
     assert_eq!(opened.borrow().len(), before);
 }
+
+#[test]
+fn adjust_seam_controls_fit_small_and_normal_windows() {
+    let (app, window) = workspace();
+    app.set_files_loaded(true);
+    app.set_is_l_shape(true);
+    app.set_inspector_open(true);
+    app.set_inspector_tab(1);
+    app.set_blend_width(0.08);
+    app.set_seam_offset(0.125);
+    app.set_show_seam_line(true);
+
+    for dark in [true, false] {
+        app.set_dark_mode(dark);
+        for (width, height) in [(720, 600), (800, 600), (1280, 820)] {
+            draw(&window, width, height);
+            assert!(
+                app.get_preview_area_width() >= 300.0,
+                "preview width collapsed at {width}x{height} (dark={dark})"
+            );
+            assert!(
+                app.get_preview_area_height() >= 400.0,
+                "preview height collapsed at {width}x{height} (dark={dark})"
+            );
+            assert!((app.get_seam_offset() - 0.125).abs() < 1e-6);
+            assert!(app.get_show_seam_line());
+        }
+    }
+}

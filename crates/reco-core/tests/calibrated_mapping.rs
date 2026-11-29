@@ -43,6 +43,7 @@ fn calibrations() -> [Calibration; 2] {
                 x_rx: 0.0,
                 z_rz: 0.0,
                 blend_width: 0.2,
+                seam_offset: 0.0,
             },
             framing,
         ),
@@ -156,6 +157,7 @@ fn external_compositor_preserves_right_only_boundary_pixels() {
             x_rx: 0.07,
             z_rz: 0.05,
             blend_width: 0.15,
+            seam_offset: 0.0,
         },
         Framing {
             axis_offset: 0.25,
@@ -241,13 +243,37 @@ fn external_compositor_preserves_right_only_boundary_pixels() {
 #[test]
 fn public_blend_weights_cover_seam_endpoints() {
     assert_eq!(BlendRule::Opaque.alpha(-1.0), 1.0);
-    assert_eq!(BlendRule::Smoothstep(0.0).alpha(-1.0), 1.0);
-    let blend = BlendRule::Smoothstep(0.2);
+    assert_eq!(
+        BlendRule::Smoothstep {
+            width: 0.0,
+            offset: 0.0
+        }
+        .alpha(-1.0),
+        1.0
+    );
+    let blend = BlendRule::Smoothstep {
+        width: 0.2,
+        offset: 0.0,
+    };
     assert_eq!(blend.alpha(-0.1), 0.0);
     assert_eq!(blend.alpha(0.0), 0.0);
     assert_eq!(blend.alpha(0.1), 0.5);
     assert_eq!(blend.alpha(0.2), 1.0);
     assert_eq!(blend.alpha(0.3), 1.0);
+    let shifted_pos = BlendRule::Smoothstep {
+        width: 0.2,
+        offset: 0.1,
+    };
+    assert_eq!(shifted_pos.alpha(0.1), 0.0);
+    assert!((shifted_pos.alpha(0.2) - 0.5).abs() < 1e-12);
+    assert_eq!(shifted_pos.alpha(0.3), 1.0);
+    let shifted_neg = BlendRule::Smoothstep {
+        width: 0.2,
+        offset: -0.1,
+    };
+    assert_eq!(shifted_neg.alpha(-0.1), 0.0);
+    assert!((shifted_neg.alpha(0.0) - 0.5).abs() < 1e-12);
+    assert_eq!(shifted_neg.alpha(0.1), 1.0);
     for edge in [-0.1, 0.0, 0.1, 0.2, 0.3] {
         assert_eq!(blend.composite_alpha(edge, false), 1.0);
         assert_eq!(blend.composite_alpha(edge, true), blend.alpha(edge));

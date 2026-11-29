@@ -434,6 +434,16 @@ impl Projection {
             Projection::Panorama(t) => t.rig.blend_width,
         }
     }
+
+    /// Manual seam-position offset in extended plane UV units. The cylinder
+    /// has a single surface and no seam, so it reports `0.0`.
+    pub fn seam_offset(&self) -> f32 {
+        match self {
+            Projection::LShape(t) => t.seam_offset,
+            Projection::Cylinder(_) => 0.0,
+            Projection::Panorama(t) => t.rig.seam_offset,
+        }
+    }
 }
 
 impl From<projection::LShape> for Projection {
@@ -1004,6 +1014,7 @@ mod tests {
         for (object, field, misspelled) in [
             ("/lenses/0", "correction", "corection"),
             ("/projection", "blend_width", "blend_wdith"),
+            ("/projection", "seam_offset", "seam_ofset"),
             ("/framing", "roll", "rol"),
             ("/field_roi", "corners", "coners"),
         ] {
@@ -1240,6 +1251,7 @@ mod tests {
                 x_rx: 0.0,
                 z_rz: 0.0,
                 blend_width: 0.05,
+                seam_offset: 0.0,
             }),
             framing: Framing {
                 axis_offset: 0.25,
@@ -1866,5 +1878,74 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn seam_offset_defaults_to_zero_when_omitted_from_json() {
+        let mut value = serde_json::to_value(valid_cal()).unwrap();
+        let proj = value["projection"].as_object_mut().unwrap();
+        assert!(proj.remove("seam_offset").is_some());
+        let loaded: Calibration = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.projection.seam_offset(), 0.0);
+        loaded.validate().unwrap();
+    }
+
+    #[test]
+    fn seam_offset_validation_enforces_range_and_finiteness() {
+        use crate::projection::SEAM_OFFSET_RANGE;
+
+        for valid in [-SEAM_OFFSET_RANGE, -0.12, 0.0, 0.15, SEAM_OFFSET_RANGE] {
+            let mut cal = valid_cal();
+            cal.projection.l_shape_mut().unwrap().seam_offset = valid;
+            cal.validate()
+                .unwrap_or_else(|e| panic!("expected seam_offset {valid} valid: {e}"));
+            let roundtrip: Calibration =
+                serde_json::from_str(&serde_json::to_string(&cal).unwrap()).unwrap();
+            assert_eq!(roundtrip.projection.seam_offset(), valid);
+        }
+
+        for invalid in [
+            -SEAM_OFFSET_RANGE - 0.001,
+            SEAM_OFFSET_RANGE + 0.001,
+            -1.0,
+            1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let mut cal = valid_cal();
+            cal.projection.l_shape_mut().unwrap().seam_offset = invalid;
+            let err = cal.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("seam_offset"),
+                "expected seam_offset error for {invalid}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn seam_offset_participates_in_same_parameters_and_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seam_archive.json");
+
+        let mut first = valid_cal();
+        first.projection.l_shape_mut().unwrap().seam_offset = -0.1;
+        let saved_first = first
+            .save_with_archive(&path, CalibrationMetadata::now(None, Vec::new()))
+            .unwrap();
+
+        let mut second = first.clone();
+        second.projection.l_shape_mut().unwrap().seam_offset = 0.15;
+        assert!(!first.same_parameters(&second));
+
+        let saved_second = second
+            .save_with_archive(&path, CalibrationMetadata::now(None, Vec::new()))
+            .unwrap();
+        assert_eq!(saved_second.projection.seam_offset(), 0.15);
+        assert_eq!(saved_second.archive.len(), 1);
+        assert_eq!(
+            saved_second.archive[0].projection.seam_offset(),
+            saved_first.projection.seam_offset()
+        );
     }
 }

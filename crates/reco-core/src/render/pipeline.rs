@@ -572,6 +572,11 @@ impl StitchPipeline {
         self.renderer.set_flip_180(left, right);
     }
 
+    /// Toggle the seam debug overlay line (GPU-only visualization aid).
+    pub fn set_show_seam_line(&mut self, show: bool) {
+        self.renderer.set_show_seam_line(show);
+    }
+
     pub fn set_full_range(&mut self, full_range: bool) {
         self.renderer.set_full_range(full_range);
     }

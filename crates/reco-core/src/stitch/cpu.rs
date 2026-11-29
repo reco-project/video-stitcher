@@ -500,7 +500,13 @@ mod tests {
         };
         let surfaces: Vec<(Box<dyn SurfaceMap>, BlendRule)> = vec![
             (Box::new(left), BlendRule::Opaque),
-            (Box::new(right), BlendRule::Smoothstep(0.2)),
+            (
+                Box::new(right),
+                BlendRule::Smoothstep {
+                    width: 0.2,
+                    offset: 0.0,
+                },
+            ),
         ];
         let left_sampler = |_: f64, _: f64| [0.2, 0.4, 0.8];
         let right_sampler = |_: f64, _: f64| [1.0, 0.6, 0.0];

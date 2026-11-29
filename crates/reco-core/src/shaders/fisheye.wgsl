@@ -27,6 +27,9 @@ struct Uniforms {
     flags: vec4<u32>,
     // lens_preview.x: 0.0 = equidistant, 1.0 = full KB4, negative = raw bypass
     // lens_preview.y: split_view (> 0.5 = left half uncorrected, right half corrected)
+    // lens_preview.z: seam_offset (LShape::seam_offset) - shifts only the alpha
+    //   crossfade threshold in extended plane UV units, never plane geometry.
+    // lens_preview.w: show_seam_line (> 0.5 = draw debug line at edge_dist == 0)
     lens_preview: vec4<f32>,
 };
 
@@ -87,6 +90,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Compute derivatives in uniform control flow before any bounds rejection.
     let ddx = dpdx(distorted_uv);
     let ddy = dpdy(distorted_uv);
+    let seam_half_width = max(0.0015, fwidth(uv.x) * 0.75);
 
     // Bounds check — v2 uses separate textures (no stacking)
     if !(distorted_uv.x >= 0.0 && distorted_uv.x <= 1.0 &&
@@ -100,11 +104,26 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Apply YUV-space color transfer
     color = apply_color_transfer(color, u.color_scale.xyz, u.color_offset_blend.xyz);
 
-    // Compute alpha for seam blending (right plane fades in at left edge)
+    // Compute alpha for seam blending (right plane fades in at left edge).
+    // seam_offset (lens_preview.z) shifts only this crossfade threshold within
+    // guaranteed coverage, never the plane geometry itself.
     var alpha = 1.0;
     let blend_width = u.color_offset_blend.w;
-    if u.flags.x == 1u && blend_width > 0.0 && uv.x < blend_width {
-        alpha = smoothstep(0.0, blend_width, uv.x);
+    let seam_offset = u.lens_preview.z;
+    let edge_dist = uv.x - seam_offset;
+    if u.flags.x == 1u && edge_dist < blend_width {
+        if blend_width > 0.0 {
+            alpha = smoothstep(0.0, blend_width, edge_dist);
+        } else if seam_offset != 0.0 {
+            alpha = 0.0;
+        }
+    }
+
+    // Seam debug line: thin highlight at the exact seam position (offset
+    // included), reusing `edge_dist` from the alpha computation above so the
+    // line can never disagree with where the blend sits.
+    if u.flags.x == 1u && u.lens_preview.w > 0.5 && abs(edge_dist) < seam_half_width {
+        return vec4<f32>(1.0, 0.15, 0.15, 1.0);
     }
 
     // Split-view separator line (1px white at the midpoint)
@@ -127,7 +146,9 @@ fn fs_right_uncovered(in: VertexOutput) -> @location(0) vec4<f32> {
     let ddx = dpdx(distorted_uv);
     let ddy = dpdy(distorted_uv);
     let blend_width = u.color_offset_blend.w;
-    if !(uv.x < blend_width) {
+    let seam_offset = u.lens_preview.z;
+    let edge_dist = uv.x - seam_offset;
+    if !(edge_dist < blend_width) {
         discard;
     }
     if !(distorted_uv.x >= 0.0 && distorted_uv.x <= 1.0 &&

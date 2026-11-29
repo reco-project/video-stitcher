@@ -9,6 +9,8 @@ struct Uniforms {
     base_to_plane: mat4x4<f32>,
     base_intrinsics: vec4<f32>,
     base_distortion: vec4<f32>,
+    // seam.x: seam_offset, seam.y: show_seam_line (> 0.5)
+    seam: vec4<f32>,
 };
 @group(0) @binding(0) var t_y: texture_2d<f32>;
 @group(0) @binding(1) var t_u: texture_2d<f32>;
@@ -48,11 +50,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sample = source_sample(ray, u.to_plane, u.intrinsics, u.distortion, u.shape.w);
     let ddx = dpdx(sample.xy);
     let ddy = dpdy(sample.xy);
+    let seam_half_width = max(0.0015, fwidth(sample.z) * 0.75);
     if sample.w == 0.0 { discard; }
     var alpha = 1.0;
-    if u.flags.x == 1u && u.shape.z > 0.0 && sample.z < u.shape.z {
+    let edge_dist = sample.z - u.seam.x;
+    if u.flags.x == 1u && edge_dist < u.shape.z && (u.shape.z > 0.0 || u.seam.x != 0.0) {
         let base = source_sample(ray, u.base_to_plane, u.base_intrinsics, u.base_distortion, 1.0);
-        if base.w > 0.0 { alpha = smoothstep(0.0, u.shape.z, sample.z); }
+        if base.w > 0.0 {
+            if u.shape.z > 0.0 {
+                alpha = smoothstep(0.0, u.shape.z, edge_dist);
+            } else {
+                alpha = 0.0;
+            }
+        }
+    }
+    if u.flags.x == 1u && u.seam.y > 0.5 && abs(edge_dist) < seam_half_width {
+        return vec4(1.0, 0.15, 0.15, 1.0);
     }
     return vec4(sample_video_aa(sample.xy, ddx, ddy, u.flags).rgb, alpha);
 }

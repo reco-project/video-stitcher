@@ -43,6 +43,7 @@ fn fixture_with_frames(patches: usize, frames: usize) -> (Value, Stage) {
             z_rx: 0.0,
             z_rz: 0.0,
             blend_width: 0.05,
+            seam_offset: 0.0,
         },
         Framing {
             axis_offset: 0.27,
@@ -674,6 +675,7 @@ fn typed_parameters_preserve_unfitted_document_fields_and_lens_bits() {
     seed.lenses[1].fx = 394.0123456789012;
     seed.lenses[1].distortion[3] = -0.0009822150067739363;
     seed.projection.l_shape_mut().unwrap().blend_width = 0.17;
+    seed.projection.l_shape_mut().unwrap().seam_offset = -0.11;
     let before = seed.clone();
     for count in [7, N] {
         assert_eq!(decode_parameters(&seed, &vec![0.0; count]).unwrap(), seed);
@@ -685,6 +687,7 @@ fn typed_parameters_preserve_unfitted_document_fields_and_lens_bits() {
     assert_eq!(fitted.framing.tilt, seed.framing.tilt);
     assert_eq!(fitted.framing.roll, seed.framing.roll);
     assert_eq!(fitted.projection.l_shape().unwrap().blend_width, 0.17);
+    assert_eq!(fitted.projection.l_shape().unwrap().seam_offset, -0.11);
     assert_eq!(
         fitted.lenses[1].distortion[3].to_bits(),
         seed.lenses[1].distortion[3].to_bits()

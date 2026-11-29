@@ -17,6 +17,7 @@ pub(super) fn same_geometry(current: &Calibration, updated: &Calibration) -> boo
         geometry.projection.l_shape_mut(),
     ) {
         new.blend_width = old.blend_width;
+        new.seam_offset = old.seam_offset;
     }
     current.same_parameters(&geometry)
 }
@@ -36,7 +37,7 @@ impl StitchCore {
 
     /// Apply an edited calibration without changing input layout or projection kind.
     ///
-    /// Invalid documents and changed image dimensions or projection kind are rejected without changing the accepted state. With a tracker or panner attached, only no-op edits and, without a detection filter, L-shape blend-width edits are accepted. Filters can use blending to select camera ownership. These preserve coverage and cached detections; other accepted edits refresh coverage and clear detections. Backend geometry is refreshed on every changed document. See this module's CPU/GPU regression tests.
+    /// Invalid documents and changed image dimensions or projection kind are rejected without changing the accepted state. With a tracker or panner attached, only no-op edits and, without a detection filter, L-shape blend-width and seam-offset edits are accepted. Filters can use blending to select camera ownership. These preserve coverage and cached detections; other accepted edits refresh coverage and clear detections. Backend geometry is refreshed on every changed document. See this module's CPU/GPU regression tests.
     pub fn update_calibration(&mut self, calibration: Calibration) -> Result<(), StitchCoreError> {
         let tracking_unchanged = self.validate_calibration_update(&calibration)?;
         if self.calibration() == &calibration {
@@ -663,5 +664,25 @@ mod tests {
         assert_eq!(core.calibration(), &updated);
         assert_eq!(core.coverage_max_fov_degrees(), max_fov);
         assert_eq!(core.last_detections.len(), 1);
+    }
+
+    #[test]
+    fn seam_offset_edits_preserve_coverage_and_tracking() {
+        let mut core = cpu(calib(WIDTH, HEIGHT));
+        core.prepare_coverage().unwrap();
+        let max_fov = core.coverage_max_fov_degrees();
+        core.set_panner(Box::new(NoopControl));
+        core.last_detections.push(detection());
+
+        let before = render(&mut core);
+        core.edit_calibration(|cal| {
+            cal.projection.l_shape_mut().unwrap().seam_offset = 0.15;
+        })
+        .unwrap();
+
+        assert_eq!(core.calibration().projection.seam_offset(), 0.15);
+        assert_eq!(core.coverage_max_fov_degrees(), max_fov);
+        assert_eq!(core.last_detections.len(), 1);
+        assert_ne!(render(&mut core), before);
     }
 }

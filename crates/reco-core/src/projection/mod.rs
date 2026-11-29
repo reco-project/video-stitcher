@@ -22,7 +22,7 @@ pub(crate) mod panorama;
 pub use panorama::Panorama;
 
 pub use cylinder::Cylinder;
-pub use l_shape::{DEFAULT_BLEND_WIDTH, LShape};
+pub use l_shape::{DEFAULT_BLEND_WIDTH, LShape, SEAM_OFFSET_RANGE};
 
 use crate::calibration::{Calibration, Framing, Lens};
 use crate::geometry::VirtualCamera;
@@ -309,6 +309,7 @@ mod tests {
                 x_rx: 0.0,
                 z_rz: 0.0,
                 blend_width: 0.05,
+                seam_offset: 0.0,
             },
             Framing {
                 axis_offset: 0.2398,
@@ -534,10 +535,13 @@ mod tests {
         let surfaces = cal.surface_maps(&config, RenderPose::default());
         assert_eq!(surfaces.len(), 2);
         assert_eq!(surfaces[0].1, crate::stitch::BlendRule::Opaque);
-        let seam = cal.projection.l_shape().unwrap().blend_width;
+        let shape = cal.projection.l_shape().unwrap();
         assert_eq!(
             surfaces[1].1,
-            crate::stitch::BlendRule::Smoothstep(seam as f64)
+            crate::stitch::BlendRule::Smoothstep {
+                width: shape.blend_width as f64,
+                offset: shape.seam_offset as f64,
+            }
         );
     }
 

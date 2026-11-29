@@ -24,6 +24,9 @@ use crate::stitch::{BlendRule, SurfaceMap, SurfaceUv};
 /// The single source for every constructor and serde default.
 pub const DEFAULT_BLEND_WIDTH: f32 = 0.05;
 
+/// Maximum absolute value of [`LShape::seam_offset`] in extended plane UV units.
+pub const SEAM_OFFSET_RANGE: f32 = 0.3;
+
 // Functions, not constants: serde's `default = "..."` attribute takes
 // a function path, never a value expression.
 fn default_blend_width() -> f32 {
@@ -54,6 +57,13 @@ pub struct LShape {
     /// Seam blend width as a fraction of the plane overlap. `0.0` = hard seam.
     #[serde(default = "default_blend_width")]
     pub blend_width: f32,
+    /// Manual nudge of the seam position in extended plane UV units (same space
+    /// as `blend_width`), bounded to `[-SEAM_OFFSET_RANGE, SEAM_OFFSET_RANGE]`.
+    /// `0.0` (default) keeps the seam at the plane geometry's natural edge.
+    /// Shifts only the alpha-crossfade threshold, never the plane geometry
+    /// itself, so it cannot open a coverage gap.
+    #[serde(default)]
+    pub seam_offset: f32,
 }
 
 impl LShape {
@@ -81,6 +91,14 @@ impl LShape {
             f64::from(self.blend_width),
             0.0,
             1.0,
+        )?;
+
+        expect_finite("projection.seam_offset", f64::from(self.seam_offset))?;
+        expect_in_range(
+            "projection.seam_offset",
+            f64::from(self.seam_offset),
+            f64::from(-SEAM_OFFSET_RANGE),
+            f64::from(SEAM_OFFSET_RANGE),
         )?;
 
         // The off-axis camera placement is an L-shape concept: the two
@@ -795,7 +813,10 @@ impl ProjectionGeometry for LShape {
             (Box::new(left), BlendRule::Opaque),
             (
                 Box::new(right),
-                BlendRule::Smoothstep(self.blend_width as f64),
+                BlendRule::Smoothstep {
+                    width: self.blend_width as f64,
+                    offset: self.seam_offset as f64,
+                },
             ),
         ]
     }
@@ -838,6 +859,7 @@ mod tests {
             x_rx: 0.0,
             z_rz: 0.0,
             blend_width: 0.05,
+            seam_offset: 0.0,
         }
     }
 
@@ -1041,6 +1063,7 @@ mod tests {
             x_rx: 0.0,
             z_rz: 0.0,
             blend_width: 0.05,
+            seam_offset: 0.0,
         };
 
         let geom = projection.scene(&framing(0.24), [16.0 / 9.0; 2]);
@@ -1285,6 +1308,7 @@ mod tests {
             x_rx: 0.3,
             z_rz: 0.0,
             blend_width: DEFAULT_BLEND_WIDTH,
+            seam_offset: 0.0,
         };
         let pose = RenderPose {
             yaw: 0.0,
@@ -1345,6 +1369,7 @@ mod tests {
             x_rx: 0.0,
             z_rz: 0.0,
             blend_width: DEFAULT_BLEND_WIDTH,
+            seam_offset: 0.0,
         };
         let pose = RenderPose {
             yaw: 0.0,

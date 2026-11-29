@@ -45,6 +45,7 @@ fn source_mapping_recovers_rendered_rays_on_the_central_fisheye_branch() {
             x_rx: 0.014,
             z_rz: -0.019,
             blend_width: 0.0,
+            seam_offset: 0.0,
         },
         Framing {
             axis_offset: 0.23,

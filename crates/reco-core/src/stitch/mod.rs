@@ -39,11 +39,18 @@ pub use executor::{GpuExecutor, GpuExecutorConfig};
 pub enum BlendRule {
     /// Fully replaces whatever is underneath wherever this surface covers.
     Opaque,
-    /// Fades in over `[0, width]` of the surface's [`SurfaceUv::edge`]
-    /// coordinate (the GPU's seam smoothstep) when an earlier surface already
-    /// covers the pixel. A non-positive width renders fully opaque wherever
-    /// the surface covers.
-    Smoothstep(f64),
+    /// Fades in over `[offset, offset + width]` of the surface's
+    /// [`SurfaceUv::edge`] coordinate (the GPU's seam smoothstep, shifted by
+    /// [`LShape::seam_offset`](crate::projection::LShape::seam_offset)) when an
+    /// earlier surface already covers the pixel. A non-positive width produces
+    /// a hard cut at `offset` when `offset != 0.0`, or renders fully opaque
+    /// wherever the surface covers when `offset == 0.0`.
+    Smoothstep {
+        /// Width of the smoothstep transition in extended plane UV units.
+        width: f64,
+        /// Manual shift of the transition start in extended plane UV units.
+        offset: f64,
+    },
 }
 
 impl BlendRule {
@@ -58,8 +65,11 @@ impl BlendRule {
     pub fn alpha(&self, edge: f64) -> f64 {
         match *self {
             BlendRule::Opaque => 1.0,
-            BlendRule::Smoothstep(width) if width > 0.0 => smoothstep(0.0, width, edge),
-            BlendRule::Smoothstep(_) => 1.0,
+            BlendRule::Smoothstep { width, offset } if width > 0.0 => {
+                smoothstep(0.0, width, edge - offset)
+            }
+            BlendRule::Smoothstep { offset, .. } if offset != 0.0 && edge < offset => 0.0,
+            BlendRule::Smoothstep { .. } => 1.0,
         }
     }
 
@@ -139,6 +149,7 @@ pub(crate) mod test_support {
                 x_rx: 0.0,
                 z_rz: 0.0,
                 blend_width: 0.05,
+                seam_offset: 0.0,
             },
             Framing {
                 axis_offset: 0.25,
@@ -1078,6 +1089,7 @@ mod tests {
                 x_rx: 0.07,
                 z_rz: 0.05,
                 blend_width: 0.15,
+                seam_offset: 0.0,
             },
             Framing {
                 axis_offset: 0.25,
@@ -1122,6 +1134,7 @@ mod tests {
                 x_rx: 0.0,
                 z_rz: 0.0,
                 blend_width: 0.15,
+                seam_offset: 0.0,
             },
             Framing {
                 axis_offset: 0.25,
@@ -1165,6 +1178,7 @@ mod tests {
                 x_rx: 0.0,
                 z_rz: 0.12,
                 blend_width: 0.2,
+                seam_offset: 0.0,
             },
             Framing {
                 axis_offset: 0.008,
@@ -1360,13 +1374,27 @@ mod tests {
                             if alpha < 1.0 {
                                 overlap_fade += 1;
                             }
-                            for ch in 0..3 {
-                                let expected = (f64::from(l[ch])
-                                    + (f64::from(r[ch]) - f64::from(l[ch])) * alpha)
-                                    .round() as u8;
-                                if c[ch].abs_diff(expected) > 2 {
+                            let on_hard_cut = matches!(
+                                maps[1].1,
+                                super::BlendRule::Smoothstep { width, offset }
+                                    if width <= 0.0 && offset != 0.0 && (rs.edge - offset).abs() < 1e-4
+                            );
+                            if on_hard_cut {
+                                let matches_left = (0..3).all(|ch| c[ch].abs_diff(l[ch]) <= 1);
+                                let matches_right = (0..3).all(|ch| c[ch].abs_diff(r[ch]) <= 1);
+                                if !matches_left && !matches_right {
                                     overlap_mismatch += 1;
-                                    break;
+                                }
+                            } else {
+                                for ch in 0..3 {
+                                    let expected = (f64::from(l[ch])
+                                        + (f64::from(r[ch]) - f64::from(l[ch])) * alpha)
+                                        .round()
+                                        as u8;
+                                    if c[ch].abs_diff(expected) > 2 {
+                                        overlap_mismatch += 1;
+                                        break;
+                                    }
                                 }
                             }
                         } else {
@@ -1767,6 +1795,7 @@ mod tests {
                 x_rx: 0.0,
                 z_rz: 0.0,
                 blend_width: 0.25,
+                seam_offset: 0.0,
             },
             Framing {
                 axis_offset: 0.8,
@@ -1867,6 +1896,131 @@ mod tests {
             &left_only,
             &right_only,
         );
+    }
+
+    /// Shifting `seam_offset` in either direction moves only the crossfade
+    /// threshold, never the plane geometry, so `fs_right_uncovered` and
+    /// `DstAlpha` compositing must preserve right-only coverage with zero
+    /// black gaps and zero mismatches against isolated draws.
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn gpu_dstalpha_oracle_shifted_seam_offset_has_no_gaps() {
+        let viewport = ViewportSize {
+            width: 240,
+            height: 135,
+        };
+        let (base_cal, sizes, pose) = mixed_aspect_tilted_blend_calib();
+        let (ly, luv) = solid_nv12(sizes[0].0, sizes[0].1, 40);
+        let (ry, ruv) = solid_nv12(sizes[1].0, sizes[1].1, 255);
+        let planes = [
+            Nv12Planes { y: &ly, uv: &luv },
+            Nv12Planes { y: &ry, uv: &ruv },
+        ];
+
+        for seam_offset in [
+            -crate::projection::SEAM_OFFSET_RANGE,
+            -0.15_f32,
+            0.15,
+            crate::projection::SEAM_OFFSET_RANGE,
+        ] {
+            let mut cal = base_cal.clone();
+            cal.projection.l_shape_mut().unwrap().seam_offset = seam_offset;
+            cal.validate().unwrap();
+            let Some((combined, left_only, right_only)) =
+                render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true)
+            else {
+                return;
+            };
+            let counts = assert_gpu_matches_isolated_draws(
+                &format!("shifted-seam-{seam_offset:+.2}"),
+                &cal,
+                &viewport,
+                pose,
+                &combined,
+                &left_only,
+                &right_only,
+            );
+            assert!(counts.right_only_total > 0);
+            assert!(counts.overlap_fade > 0);
+        }
+    }
+
+    #[test]
+    fn blend_rule_alpha_handles_hard_seam_with_offset() {
+        use super::BlendRule;
+        let zero = BlendRule::Smoothstep {
+            width: 0.0,
+            offset: 0.0,
+        };
+        assert_eq!(zero.alpha(-0.2), 1.0);
+        assert_eq!(zero.alpha(0.0), 1.0);
+        assert_eq!(zero.alpha(0.2), 1.0);
+
+        let pos = BlendRule::Smoothstep {
+            width: 0.0,
+            offset: 0.15,
+        };
+        assert_eq!(pos.alpha(0.14), 0.0);
+        assert_eq!(pos.alpha(0.15), 1.0);
+        assert_eq!(pos.alpha(0.25), 1.0);
+
+        let neg = BlendRule::Smoothstep {
+            width: 0.0,
+            offset: -0.15,
+        };
+        assert_eq!(neg.alpha(-0.16), 0.0);
+        assert_eq!(neg.alpha(-0.15), 1.0);
+        assert_eq!(neg.alpha(0.0), 1.0);
+    }
+
+    /// Hard-seam (`blend_width == 0.0`) with non-zero `seam_offset` must shift
+    /// the cut line and still use `DstAlpha` compositing to avoid gaps in
+    /// right-only regions.
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn gpu_hard_seam_shifted_seam_offset_has_no_gaps() {
+        let viewport = ViewportSize {
+            width: 240,
+            height: 135,
+        };
+        let (mut base_cal, sizes, pose) = mixed_aspect_tilted_blend_calib();
+        base_cal.projection.l_shape_mut().unwrap().blend_width = 0.0;
+        let (ly, luv) = solid_nv12(sizes[0].0, sizes[0].1, 40);
+        let (ry, ruv) = solid_nv12(sizes[1].0, sizes[1].1, 255);
+        let planes = [
+            Nv12Planes { y: &ly, uv: &luv },
+            Nv12Planes { y: &ry, uv: &ruv },
+        ];
+        let Some((zero_combined, _, _)) =
+            render_gpu_nv12_with_isolated_oracles(&base_cal, &viewport, sizes, &planes, pose, true)
+        else {
+            return;
+        };
+
+        for seam_offset in [-0.15_f32, 0.15] {
+            let mut cal = base_cal.clone();
+            cal.projection.l_shape_mut().unwrap().seam_offset = seam_offset;
+            cal.validate().unwrap();
+            let Some((combined, left_only, right_only)) =
+                render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true)
+            else {
+                return;
+            };
+            let counts = assert_gpu_matches_isolated_draws(
+                &format!("hard-shifted-seam-{seam_offset:+.2}"),
+                &cal,
+                &viewport,
+                pose,
+                &combined,
+                &left_only,
+                &right_only,
+            );
+            assert!(counts.right_only_total > 0);
+            assert_ne!(
+                combined, zero_combined,
+                "expected hard seam with seam_offset {seam_offset:+.2} to move cut line"
+            );
+        }
     }
 
     /// Planar (L-shape) GPU compositing relies on destination alpha for

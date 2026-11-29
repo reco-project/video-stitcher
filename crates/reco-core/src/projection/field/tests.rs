@@ -23,6 +23,7 @@ fn calibrations() -> [Calibration; 2] {
                 x_rx: 0.0,
                 z_rz: 0.0,
                 blend_width: 0.05,
+                seam_offset: 0.0,
             },
             Framing {
                 axis_offset: 0.2398,
@@ -499,6 +500,7 @@ fn right_only_zero_weight_blend_point_is_picked_and_owned() {
             x_rx: 0.07,
             z_rz: 0.05,
             blend_width: 0.15,
+            seam_offset: 0.0,
         },
         Framing {
             axis_offset: 0.25,

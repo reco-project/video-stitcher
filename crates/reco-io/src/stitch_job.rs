@@ -76,6 +76,12 @@ pub struct StitchJob {
     /// Seam blend override. `None` (default) respects the calibration
     /// document's saved value - the single home for render params.
     blend_width: Option<f32>,
+    /// Manual seam-position nudge override, same override semantics as
+    /// `blend_width`.
+    seam_offset: Option<f32>,
+    /// Draw a debug line at the exact seam position. Pure visualization,
+    /// not calibration state - always defaults off.
+    show_seam_line: bool,
 
     // Callbacks
     on_progress: Option<ProgressCallback>,
@@ -316,6 +322,8 @@ impl StitchJob {
             max_frames: None,
             sync_offset: None,
             blend_width: None,
+            seam_offset: None,
+            show_seam_line: false,
             on_progress: None,
             on_finalizing: None,
             on_stream_ready: None,
@@ -465,6 +473,22 @@ impl StitchJob {
     /// When not called, the calibration document's value is used.
     pub fn blend_width(mut self, blend: f32) -> Self {
         self.blend_width = Some(blend);
+        self
+    }
+
+    /// Override the calibration's saved manual seam-position nudge in extended
+    /// plane UV units (same space as `blend_width`). When not called, the
+    /// calibration document's value is used.
+    pub fn seam_offset(mut self, offset: f32) -> Self {
+        self.seam_offset = Some(offset);
+        self
+    }
+
+    /// Draw a debug line at the exact seam position (offset included).
+    /// Pure visualization aid for tuning calibration; has no effect on the
+    /// blend math itself. Off by default.
+    pub fn show_seam_line(mut self, show: bool) -> Self {
+        self.show_seam_line = show;
         self
     }
 
@@ -799,29 +823,56 @@ impl StitchJob {
         }
         let decode_mode = opened.decode_mode().to_string();
 
-        // Build session. Blend lives on the calibration; an explicit job
-        // override replaces it, otherwise the saved value renders as-is.
-        // Seamless topologies (the mono cylinder) have no blend to set.
-        let seam = match &mut cal.projection {
-            reco_core::calibration::Projection::LShape(rig) => Some(rig),
-            reco_core::calibration::Projection::Panorama(panorama) => Some(&mut panorama.rig),
-            reco_core::calibration::Projection::Cylinder(_) => None,
-        };
-        match (self.blend_width, seam) {
-            (Some(blend), Some(projection)) => {
+        // Build session. Seam settings live on the calibration; explicit job
+        // overrides replace them, otherwise the saved values render as-is.
+        // Seamless topologies (the mono cylinder) have no seam to configure.
+        match (self.blend_width, &mut cal.projection) {
+            (
+                Some(blend),
+                reco_core::calibration::Projection::LShape(projection)
+                | reco_core::calibration::Projection::Panorama(reco_core::projection::Panorama {
+                    rig: projection,
+                    ..
+                }),
+            ) => {
                 log::info!(
                     "seam blend: overriding calibration value {} with {blend}",
                     projection.blend_width
                 );
                 projection.blend_width = blend;
             }
-            (Some(blend), None) => {
+            (Some(blend), reco_core::calibration::Projection::Cylinder(_)) => {
                 log::warn!("seam blend override {blend} ignored: this projection has no seam");
             }
             (None, _) => {
                 log::info!(
                     "seam blend: using calibration value {}",
                     cal.projection.blend_width()
+                );
+            }
+        }
+        match (self.seam_offset, &mut cal.projection) {
+            (
+                Some(offset),
+                reco_core::calibration::Projection::LShape(projection)
+                | reco_core::calibration::Projection::Panorama(reco_core::projection::Panorama {
+                    rig: projection,
+                    ..
+                }),
+            ) => {
+                log::info!(
+                    "seam offset: overriding calibration value {} with {offset}",
+                    projection.seam_offset
+                );
+                projection.seam_offset = offset;
+            }
+            (Some(offset), reco_core::calibration::Projection::Cylinder(_)) => {
+                log::warn!("seam offset override {offset} ignored: this projection has no seam");
+            }
+            (None, _) => {
+                log::info!(
+                    "seam offset: using calibration value {}",
+                    cal.projection.seam_offset()
                 );
             }
         }
@@ -874,6 +925,8 @@ impl StitchJob {
             gpu_name = "software (CPU)".to_string();
             cpu_session(cal)?
         };
+
+        session.set_show_seam_line(self.show_seam_line);
 
         session.telemetry_mut().set_gpu_name(gpu_name.clone());
         session.telemetry_mut().set_decode_mode(decode_mode.clone());
@@ -1426,6 +1479,7 @@ mod tests {
                 x_rx: 0.0,
                 z_rz: 0.0,
                 blend_width: 0.05,
+                seam_offset: 0.0,
             },
             reco_core::calibration::Framing {
                 axis_offset: 0.25,
