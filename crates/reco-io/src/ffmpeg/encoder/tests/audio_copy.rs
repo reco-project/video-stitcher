@@ -71,7 +71,7 @@ fn compare_outputs(preset: &str, start: f64, chained: bool, gaps: bool) {
         } else {
             vec![input]
         }),
-        audio_start_time: start,
+        audio_window: crate::ProcessingWindow::from_start(start).unwrap(),
         ..Default::default()
     };
     let mut encoder = VideoEncoder::new(&primary, 64, 64, Rational(30, 1), &config).unwrap();
@@ -180,7 +180,7 @@ fn silent_chapters_preserve_video_time_in_audio_copy() {
             encoder_name: Some("libx264".into()),
             preset: Some("ultrafast".into()),
             audio_source: Some(chapters.into_iter().cloned().collect()),
-            audio_start_time: start,
+            audio_window: crate::ProcessingWindow::from_start(start).unwrap(),
             ..Default::default()
         };
         let mut encoder = VideoEncoder::new(&out, 64, 64, Rational(25, 1), &cfg).unwrap();
@@ -212,4 +212,47 @@ fn silent_chapters_preserve_video_time_in_audio_copy() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn bounded_audio_window_stops_copied_audio_at_window_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("tone.m4a");
+    tone(&input);
+    let out = dir.path().join("bounded.mp4");
+    let window = crate::ProcessingWindow::new(0.25, Some(0.75)).unwrap();
+    let cfg = EncoderConfig {
+        software_only: true,
+        encoder_name: Some("libx264".into()),
+        preset: Some("ultrafast".into()),
+        audio_source: Some(vec![input]),
+        audio_window: window,
+        ..Default::default()
+    };
+    let mut encoder = VideoEncoder::new(&out, 64, 64, Rational(30, 1), &cfg).unwrap();
+    // Write 45 frames (1.5s of video) while the audio window is only 0.5s long.
+    for _ in 0..45 {
+        encoder
+            .write_nv12_frame(&[128; 64 * 64 * 3 / 2], None)
+            .unwrap();
+    }
+    encoder.finish().unwrap();
+    drop(encoder);
+
+    let audio = packets(&out, ffmpeg::media::Type::Audio);
+    assert!(!audio.is_empty());
+    let first_secs = audio.first().unwrap().0 as f64 / 1e6;
+    let last_secs = audio.last().unwrap().0 as f64 / 1e6;
+    assert!(
+        first_secs.abs() < 0.03,
+        "rebased audio should start near 0s, got {first_secs:.4}s"
+    );
+    assert!(
+        last_secs < 0.5,
+        "bounded audio window [0.25, 0.75) must not emit packets at or past 0.5s, got {last_secs:.4}s"
+    );
+    assert!(
+        last_secs > 0.45,
+        "bounded audio window [0.25, 0.75) should fill up to ~0.5s, got {last_secs:.4}s"
+    );
 }

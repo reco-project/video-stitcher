@@ -28,7 +28,7 @@ pub struct LibcameraRunConfig<'a> {
     pub encoder_device: Option<String>,
     pub codec: Option<&'a str>,
     pub quality: &'a str,
-    pub end_time: Option<f64>,
+    pub window: reco_io::ProcessingWindow,
     pub max_frames: Option<u64>,
     pub model_path: Option<&'a str>,
     pub detection_interval: u64,
@@ -51,7 +51,7 @@ pub fn run_libcamera(
         encoder_device,
         codec,
         quality,
-        end_time,
+        window,
         max_frames,
         model_path,
         detection_interval,
@@ -94,9 +94,7 @@ pub fn run_libcamera(
     if let Some(preset) = preset {
         job = job.preset(preset);
     }
-    if let Some(end) = end_time {
-        job = job.end_time(end);
-    }
+    job = job.window(window);
     if let Some(limit) = max_frames {
         job = job.max_frames(limit);
     }

@@ -37,7 +37,7 @@ impl AudioPassthrough {
             }));
         }
         match &config.audio_source {
-            Some(paths) => Ok(FileAudio::open(octx, paths, config.audio_start_time)?
+            Some(paths) => Ok(FileAudio::open(octx, paths, config.audio_window)?
                 .map(|file| Self::File(Box::new(file)))),
             None => Ok(None),
         }
@@ -102,7 +102,8 @@ pub(super) struct FileAudio {
     input_time_base: Rational,
     /// Output audio stream time base.
     output_time_base: Rational,
-    start_time_secs: f64,
+    /// Source time window `[start, end)` for copied audio.
+    window: crate::ProcessingWindow,
     exhausted: bool,
     remaining_segments: std::collections::VecDeque<PathBuf>,
     /// Offset of the current file's presentation origin on the combined timeline.
@@ -148,18 +149,21 @@ fn chapter_timing(ictx: &format::context::Input) -> Result<(f64, f64), EncodeErr
 impl FileAudio {
     /// Set up audio passthrough by adding an audio stream to the output context.
     ///
-    /// Called before `write_header`. Returns `None` if no audio stream found.
+    /// Called before `write_header`. Returns `None` if no audio stream falls within `window`.
     fn open(
         octx: &mut format::context::Output,
         sources: &[PathBuf],
-        start_time_secs: f64,
+        window: crate::ProcessingWindow,
     ) -> Result<Option<FileAudio>, EncodeError> {
         let chained = sources.len() > 1;
         let mut remaining_segments: std::collections::VecDeque<_> =
             sources.iter().cloned().collect();
         let mut next_start_secs = 0.0;
-        let start_time_secs = sanitize_audio_start_time(start_time_secs);
+        let start_time_secs = window.start();
         let (source_path, mut ictx, shift_secs, chapter_start_secs) = loop {
+            if window.end().is_some_and(|end| next_start_secs >= end) {
+                return Ok(None);
+            }
             let Some(path) = remaining_segments.pop_front() else {
                 return Ok(None);
             };
@@ -233,7 +237,7 @@ impl FileAudio {
             output_stream_index,
             input_time_base,
             output_time_base,
-            start_time_secs,
+            window,
             exhausted: false,
             remaining_segments,
             shift_secs,
@@ -246,9 +250,17 @@ impl FileAudio {
 
     /// Open the next chained segment for audio copy, continuing the timeline.
     ///
-    /// Skips segments with no audio stream. Returns `false` when none remain.
+    /// Skips segments with no audio stream and stops once chapters pass `window.end()`.
+    /// Returns `false` when none remain.
     fn advance_segment(audio: &mut FileAudio) -> Result<bool, EncodeError> {
         loop {
+            if audio
+                .window
+                .end()
+                .is_some_and(|end| audio.next_start_secs >= end)
+            {
+                return Ok(false);
+            }
             let Some(next) = audio.remaining_segments.pop_front() else {
                 return Ok(false);
             };
@@ -276,8 +288,12 @@ impl FileAudio {
         if audio.exhausted {
             return Ok(None);
         }
-        // Start-time trim is expressed in the (fixed) output time base.
-        let start_pts = seconds_to_pts(audio.start_time_secs, audio.output_time_base);
+        // Window bounds are expressed in the (fixed) output time base.
+        let start_pts = seconds_to_pts(audio.window.start(), audio.output_time_base);
+        let window_end_pts = audio
+            .window
+            .end()
+            .map(|end| seconds_to_pts(end, audio.output_time_base) - start_pts);
 
         loop {
             let packet = if let Some(packet) = audio.pending.take() {
@@ -333,6 +349,15 @@ impl FileAudio {
                 }
                 packet
             };
+            if let Some(end_pts) = window_end_pts
+                && packet
+                    .pts()
+                    .or_else(|| packet.dts())
+                    .is_some_and(|pts| pts >= end_pts)
+            {
+                audio.exhausted = true;
+                return Ok(None);
+            }
             if packet
                 .pts()
                 .or_else(|| packet.dts())

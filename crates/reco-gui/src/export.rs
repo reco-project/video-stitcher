@@ -44,8 +44,7 @@ pub struct ExportRequest {
     pub height: u32,
     pub codec: String,
     pub quality: String,
-    pub start_secs: f32,
-    pub end_secs: f32,
+    pub window: reco_io::ProcessingWindow,
     pub autocam: AutocamUiConfig,
 }
 
@@ -238,8 +237,7 @@ pub fn run_export(
         height,
         codec: codec_str,
         quality: quality_str,
-        start_secs,
-        end_secs,
+        window,
         autocam,
     } = request;
     if let Err(error) = validate_stream(stream_url.as_deref(), &codec_str) {
@@ -333,13 +331,10 @@ pub fn run_export(
         job = job.stream_to(url);
     }
 
-    if start_secs > 0.0 {
-        post_status(format!("Seeking to {start_secs:.0}s..."));
-        job = job.start_time(start_secs as f64);
+    if window.start() > 0.0 {
+        post_status(format!("Seeking to {:.0}s...", window.start()));
     }
-    if end_secs > 0.0 {
-        job = job.end_time(end_secs as f64);
-    }
+    job = job.window(window);
 
     if replay_enabled {
         let replay_path = output.with_extension("replay.mkv");
@@ -364,7 +359,7 @@ pub fn run_export(
 
     let telem_weak = app_weak.clone();
     job = job.on_session(move |session, source| {
-        let total = estimated_export_frames(&source.info(), start_secs.into(), end_secs.into());
+        let total = estimated_export_frames(&source.info(), window);
         let weak = telem_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak.upgrade() {
@@ -506,28 +501,15 @@ pub fn run_export(
     }
 }
 
-// Follow StitchJob's nearest-frame rounding for seek and duration independently.
+// Delegate frame estimation directly to ProcessingWindow so GUI progress
+// matches StitchJob's exact frame resolution.
 fn estimated_export_frames(
     info: &reco_core::source::SourceInfo,
-    start: f64,
-    end: f64,
+    window: reco_io::ProcessingWindow,
 ) -> Option<u64> {
-    if !info.fps.is_finite() || info.fps <= 0.0 {
-        return None;
-    }
-    let start = if start.is_finite() && start > 0.0 {
-        start
-    } else {
-        0.0
-    };
-    let remaining = info
-        .total_frames?
-        .saturating_sub((start * info.fps).round() as u64);
-    Some(if end.is_finite() && end > 0.0 {
-        remaining.min(((end - start) * info.fps).round() as u64)
-    } else {
-        remaining
-    })
+    let total = info.total_frames?;
+    let resolved = window.resolve(info.fps).ok()?;
+    Some(resolved.estimated_frames(total))
 }
 
 /// Poll a worker without confusing a missing result with ongoing work.
@@ -595,8 +577,7 @@ mod tests {
                     height: 36,
                     codec: "h264".into(),
                     quality: "fast".into(),
-                    start_secs: 0.0,
-                    end_secs: 0.0,
+                    window: reco_io::ProcessingWindow::full(),
                     autocam: AutocamUiConfig {
                         enabled: true,
                         model_path: model.to_string_lossy().into_owned(),
@@ -648,27 +629,35 @@ mod tests {
 
     #[test]
     fn export_estimate_uses_aligned_source_count_and_rounded_trim() {
+        use reco_io::ProcessingWindow;
+
         let mut info = reco_core::source::SourceInfo {
             camera_sizes: vec![(128, 96); 2],
             fps: 30000.0 / 1001.0,
             fps_rational: Some((30000, 1001)),
             total_frames: Some(48),
         };
-        for (start, end, expected) in [
-            (0.0, 0.0, 48),
-            (0.051, 0.149, 3),
-            (0.051, 99.0, 46),
-            (0.051, 0.0, 46),
-            (99.0, 0.0, 0),
-            (0.2, 0.1, 0),
+        for (window, expected) in [
+            (ProcessingWindow::full(), 48),
+            (ProcessingWindow::new(0.051, Some(0.149)).unwrap(), 3),
+            (ProcessingWindow::new(0.051, Some(99.0)).unwrap(), 46),
+            (ProcessingWindow::from_start(0.051).unwrap(), 46),
+            (ProcessingWindow::from_start(99.0).unwrap(), 0),
         ] {
-            assert_eq!(estimated_export_frames(&info, start, end), Some(expected));
+            assert_eq!(estimated_export_frames(&info, window), Some(expected));
         }
+        assert!(ProcessingWindow::new(0.2, Some(0.1)).is_err());
         info.total_frames = None;
-        assert_eq!(estimated_export_frames(&info, 0.0, 1.0), None);
+        assert_eq!(
+            estimated_export_frames(&info, ProcessingWindow::until(1.0).unwrap()),
+            None
+        );
         info.total_frames = Some(48);
         info.fps = f64::NAN;
-        assert_eq!(estimated_export_frames(&info, 0.0, 1.0), None);
+        assert_eq!(
+            estimated_export_frames(&info, ProcessingWindow::until(1.0).unwrap()),
+            None
+        );
     }
 
     #[test]
@@ -761,8 +750,7 @@ mod tests {
                 height: 36,
                 codec: "h264".into(),
                 quality: "fast".into(),
-                start_secs: 0.0,
-                end_secs: 2.0,
+                window: reco_io::ProcessingWindow::until(2.0).unwrap(),
                 autocam: AutocamUiConfig {
                     enabled: false,
                     model_path: String::new(),

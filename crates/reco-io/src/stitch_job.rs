@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use crate::output::{AudioMode, BitDepth, Codec, Container, Quality};
 use crate::stacked_video::replay::ReplayRecordingSource;
+use crate::window::{ProcessingWindow, ProcessingWindowError};
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::StitchSession;
 use reco_core::session::types::FrameProgress;
@@ -69,8 +70,7 @@ pub struct StitchJob {
     stream_url: Option<String>,
 
     // Processing window
-    start_time: Option<f64>,
-    end_time: Option<f64>,
+    window: ProcessingWindow,
     max_frames: Option<u64>,
     sync_offset: Option<i64>,
     /// Seam blend override. `None` (default) respects the calibration
@@ -274,6 +274,9 @@ pub enum StitchError {
         /// video.
         path: String,
     },
+    /// Processing window could not be resolved for the source timeline.
+    #[error("{0}")]
+    Window(#[from] ProcessingWindowError),
     /// I/O or other error.
     #[error("{0}")]
     Other(String),
@@ -309,8 +312,7 @@ impl StitchJob {
             encoder_device: None,
             preset: None,
             stream_url: None,
-            start_time: None,
-            end_time: None,
+            window: ProcessingWindow::full(),
             max_frames: None,
             sync_offset: None,
             blend_width: None,
@@ -356,7 +358,7 @@ impl StitchJob {
     ///
     /// The job takes ownership of the source. On success or error, the job attempts to finalize attached outputs before dropping the session and its sinks. The source is dropped last, including during unwinding. The source owns acquisition, timestamp mapping and cancellation; pass the same interruption flag to its opener and [`Self::run`]. Metadata and image layout must remain fixed. Native GPU sources require device-aware [`StitchSession`] setup and are rejected here.
     ///
-    /// Audio is disabled because [`FrameSource`] delivers images only. File start-time and frame-offset settings are unavailable; [`Self::end_time`] converts duration to a frame limit using the source rate, and [`Self::max_frames`] limits the number of images processed.
+    /// Audio is disabled because [`FrameSource`] delivers images only. File start-time and frame-offset settings are unavailable; [`Self::window`] with `start == 0.0` (e.g. [`ProcessingWindow::until`]) converts duration to a frame limit using the source rate, and [`Self::max_frames`] limits the number of images processed.
     pub fn from_source(
         source: impl FrameSource + 'static,
         calibration: reco_core::calibration::Calibration,
@@ -431,26 +433,20 @@ impl StitchJob {
 
     // ── Processing window ──
 
-    /// Start processing at a time offset (seconds). Default: beginning.
+    /// Set the source processing window `[start, end)` in seconds.
     ///
-    /// Converted to a frame index internally using the source's frame
-    /// rate (rounded to the nearest frame).
-    pub fn start_time(mut self, secs: f64) -> Self {
-        self.start_time = Some(secs);
-        self
-    }
-
-    /// Stop processing at a time offset (seconds). Default: end of source.
-    ///
-    /// Must be greater than `start_time` when both are set.
-    pub fn end_time(mut self, secs: f64) -> Self {
-        self.end_time = Some(secs);
+    /// Default: [`ProcessingWindow::full()`] (the entire source timeline).
+    /// Both video frame selection and audio passthrough resolve their trim from
+    /// this window at the source frame rate, so audio and video origins stay
+    /// locked to the same frame boundary.
+    pub fn window(mut self, window: ProcessingWindow) -> Self {
+        self.window = window;
         self
     }
 
     /// Hard cap on the number of output frames. Default: no limit.
     ///
-    /// Applied after the time window: if `end_time` implies 900 frames
+    /// Applied after the processing window: if the window implies 900 frames
     /// but `max_frames` is 300, only 300 are produced.
     pub fn max_frames(mut self, n: u64) -> Self {
         self.max_frames = Some(n);
@@ -667,13 +663,6 @@ impl StitchJob {
     /// This is a blocking call that processes all frames (or until the
     /// interrupt flag is set). Returns a [`StitchResult`] with statistics.
     pub fn run(mut self, interrupted: &Arc<AtomicBool>) -> Result<StitchResult, StitchError> {
-        if self.start_time.is_some_and(|t| !t.is_finite() || t < 0.0)
-            || self
-                .end_time
-                .is_some_and(|t| !t.is_finite() || t <= self.start_time.unwrap_or(0.0))
-        {
-            return Err(StitchError::Other("invalid export time window".into()));
-        }
         let mut destinations = vec![ffmpeg_file_path(&self.output)];
         destinations.extend(self.events_path.as_deref());
         destinations.extend(
@@ -725,12 +714,8 @@ impl StitchJob {
             }
             CalibrationSource::Memory(cal) => *cal,
         };
-        self.inputs.validate_options(
-            self.start_time,
-            self.end_time,
-            self.sync_offset,
-            &self.audio,
-        )?;
+        self.inputs
+            .validate_options(self.window, self.sync_offset, &self.audio)?;
         let effective_sync = self.sync_offset.unwrap_or(cal.sync_offset);
         if matches!(self.inputs, Inputs::Files(_))
             && self.sync_offset.is_none()
@@ -799,15 +784,7 @@ impl StitchJob {
             "video frame rate is unknown for one or more inputs; cannot export with reliable timing".into()
         ))?;
         let fps = info.fps;
-        let start_secs = self.start_time.unwrap_or(0.0);
-        if let Some(end) = self.end_time {
-            let end_frames = ((end - start_secs) * fps).round() as i64;
-            if end_frames <= 0 {
-                return Err(StitchError::Other(format!(
-                    "end_time ({end:.2}s) must be greater than start_time ({start_secs:.2}s)"
-                )));
-            }
-        }
+        let resolved_window = self.window.resolve(fps)?;
 
         if self.replay_recording.is_some()
             && info.camera_sizes.windows(2).any(|pair| pair[0] != pair[1])
@@ -906,7 +883,7 @@ impl StitchJob {
         source = opened.into_frames();
         let output_color = reco_core::render::color::YuvColor::delivery(source.yuv_color().matrix);
 
-        let start_frame = (start_secs * fps).round() as u64;
+        let start_frame = resolved_window.start_frame();
         let setup_result = (|| -> Result<_, StitchError> {
             for hook in self.session_hooks.drain(..) {
                 hook(&mut session, source.as_ref())?;
@@ -936,13 +913,13 @@ impl StitchJob {
 
             // Create encoder with optional audio passthrough.
             // File video synchronization skips the leading frames of one camera.
-            // Its passthrough audio must start at that same source moment.
+            // Its passthrough audio resolves from the exact same frame-aligned window.
             let audio_sync_skip = match self.audio {
                 AudioMode::CopyFrom(0) if effective_sync < 0 => effective_sync.unsigned_abs(),
                 AudioMode::CopyFrom(1) if effective_sync > 0 => effective_sync as u64,
                 _ => 0,
             };
-            let audio_start_time = start_secs + audio_sync_skip as f64 / fps;
+            let audio_window = resolved_window.audio_window(audio_sync_skip)?;
 
             let enc_config = crate::ffmpeg::encoder::EncoderConfig {
                 encoder_name: self.encoder_name.clone(),
@@ -953,7 +930,7 @@ impl StitchJob {
                 quality: self.quality,
                 preset: self.preset.clone(),
                 audio_source,
-                audio_start_time,
+                audio_window,
                 container,
                 gop_size: self
                     .stream_url
@@ -1034,29 +1011,26 @@ impl StitchJob {
                 }
             }
 
-            // Compute frame limit from end_time and max_frames.
-            let end_limit = self
-                .end_time
-                .map(|end| ((end - start_secs) * fps).round() as u64);
-            let frame_limit = match (end_limit, self.max_frames) {
-                (Some(el), Some(mf)) => {
-                    let limit = el.min(mf);
+            // Compute frame limit from the resolved window and max_frames.
+            let frame_limit = match (resolved_window.frame_count(), self.max_frames) {
+                (Some(window_frames), Some(mf)) => {
+                    let limit = window_frames.min(mf);
                     if limit == mf {
                         log::info!("frame limit: {limit} (from max_frames)");
                     } else {
                         log::info!(
-                            "frame limit: {limit} (from end_time {:.2}s)",
-                            self.end_time.unwrap()
+                            "frame limit: {limit} (from processing window end {:.2}s)",
+                            self.window.end().unwrap()
                         );
                     }
                     limit
                 }
-                (Some(el), None) => {
+                (Some(window_frames), None) => {
                     log::info!(
-                        "frame limit: {el} (from end_time {:.2}s)",
-                        self.end_time.unwrap()
+                        "frame limit: {window_frames} (from processing window end {:.2}s)",
+                        self.window.end().unwrap()
                     );
-                    el
+                    window_frames
                 }
                 (None, Some(mf)) => {
                     log::info!("frame limit: {mf} (from max_frames)");
@@ -1229,7 +1203,8 @@ impl StitchJob {
             && completion == reco_core::session::types::RunCompletion::Completed
         {
             return Err(StitchError::Other(format!(
-                "no video frames remain at start_time ({start_secs:.2}s)"
+                "no video frames remain at start time ({:.2}s)",
+                self.window.start()
             )));
         }
 
@@ -1306,17 +1281,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn invalid_window_leaves_output_intact() {
+    fn empty_frame_window_leaves_output_intact() {
+        use reco_core::calibration::{Calibration, Framing, Lens};
+        use reco_core::projection::Cylinder;
+        use reco_core::source::{SourceError, SourceFrame, SourceInfo};
+
+        struct FixedRateSource;
+        impl FrameSource for FixedRateSource {
+            fn info(&self) -> SourceInfo {
+                SourceInfo {
+                    camera_sizes: vec![(64, 32)],
+                    fps: 30.0,
+                    fps_rational: Some((30, 1)),
+                    total_frames: Some(30),
+                }
+            }
+            fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+                Ok(None)
+            }
+        }
+
+        for (start, end) in [(1.0, 0.5), (0.0, f64::INFINITY), (f64::NAN, 2.0)] {
+            let error = ProcessingWindow::new(start, Some(end)).unwrap_err();
+            assert!(error.to_string().contains("window"), "{error}");
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("export.mp4");
         std::fs::write(&output, b"original").unwrap();
-        for (start, end) in [(1.0, 0.5), (0.0, f64::INFINITY), (f64::NAN, 2.0)] {
-            let job = StitchJob::new(["missing.mp4"], "missing.json", &output)
-                .start_time(start)
-                .end_time(end);
-            let error = job.run(&Arc::new(AtomicBool::new(false))).unwrap_err();
-            assert!(error.to_string().contains("window"));
-        }
+        let cal = Calibration::new(
+            vec![Lens::flat(64, 32)],
+            Cylinder::default(),
+            Framing {
+                axis_offset: 0.0,
+                tilt: 0.0,
+                roll: 0.0,
+            },
+        );
+        // Sub-half-frame window at 30 fps resolves to zero frames.
+        let tiny = ProcessingWindow::until(0.005).unwrap();
+        let error = StitchJob::from_source(FixedRateSource, cal, &output)
+            .cpu()
+            .window(tiny)
+            .run(&Arc::new(AtomicBool::new(false)))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StitchError::Window(ProcessingWindowError::EmptyFrameRange { .. })
+            ),
+            "{error}"
+        );
         assert_eq!(std::fs::read(&output).unwrap(), b"original");
     }
 

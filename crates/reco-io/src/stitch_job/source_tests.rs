@@ -131,7 +131,7 @@ fn supplied_source_rejects_inapplicable_options_before_creating_output() {
         }
         let job = StitchJob::from_source(source, cal, &output).cpu();
         let job = match option {
-            0 => job.start_time(1.0),
+            0 => job.window(crate::ProcessingWindow::from_start(1.0).unwrap()),
             1 => job.sync_offset(0),
             2 => job.audio(AudioMode::CopyFrom(0)),
             _ => job,

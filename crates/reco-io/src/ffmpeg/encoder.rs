@@ -23,7 +23,7 @@ use container::{
 use options::validate_encoder_options;
 use silent_audio::SilentAudio;
 // Re-imported for `audio.rs` (`use super::*`) and unit tests.
-use silent_audio::{sanitize_audio_start_time, seconds_to_pts};
+use silent_audio::seconds_to_pts;
 
 use super::hevc_color::HevcColor;
 use super::hw_upload::HardwareUpload;
@@ -109,12 +109,12 @@ pub struct EncoderConfig {
     /// output; passing a single file copies just that one. The first audio
     /// stream of each file is used.
     pub audio_source: Option<Vec<PathBuf>>,
-    /// Start copying audio at this source timestamp, in seconds.
+    /// Source time window `[start, end)` for copied file audio.
     ///
-    /// Used when the video export starts from a later processing window
-    /// (`--start-time`, GUI export start). Copied audio packets are
-    /// rebased so the selected timestamp lands at output time zero.
-    pub audio_start_time: f64,
+    /// Defaults to [`crate::ProcessingWindow::full()`]. Copied audio packets
+    /// are rebased so `window.start()` lands at output time zero, and packets
+    /// at or past `window.end()` (when bounded) are omitted.
+    pub audio_window: crate::ProcessingWindow,
     /// Output container format. Defaults to plain MP4 to match the
     /// existing stitch-output behavior; opt in to fragmented MP4 or
     /// Matroska for streamable / write-while-read workflows (e.g.,
@@ -1808,17 +1808,6 @@ mod tests {
         encoder.send_eof().unwrap();
         assert_eq!(receive_encoded_packet(&mut encoder, &mut packet), Ok(false));
         assert_eq!(receive_encoded_packet(&mut encoder, &mut packet), Ok(false));
-    }
-
-    /// Only a positive, finite start time should shift audio; anything else
-    /// (default exports, garbage values) must leave the soundtrack untouched.
-    #[test]
-    fn sanitize_audio_start_time_keeps_only_valid_offsets() {
-        assert_eq!(sanitize_audio_start_time(12.5), 12.5);
-        assert_eq!(sanitize_audio_start_time(0.0), 0.0);
-        assert_eq!(sanitize_audio_start_time(-4.0), 0.0);
-        assert_eq!(sanitize_audio_start_time(f64::NAN), 0.0);
-        assert_eq!(sanitize_audio_start_time(f64::INFINITY), 0.0);
     }
 
     /// The audio rebase offset must equal the requested start time expressed

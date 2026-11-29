@@ -43,6 +43,7 @@ pub mod jsonl_sink;
 /// Application policy for retained lookahead images.
 pub mod lookahead;
 pub mod output;
+pub mod window;
 
 #[cfg(feature = "ffmpeg")]
 mod file_source;
@@ -66,6 +67,8 @@ pub use file_source::FileSource;
 
 #[cfg(feature = "ffmpeg")]
 pub use stitch_job::{InputPath, StitchJob, StitchResult};
+
+pub use window::{ProcessingWindow, ProcessingWindowError, ResolvedWindow};
 
 /// Initialize enabled backends. Call once at program start.
 ///

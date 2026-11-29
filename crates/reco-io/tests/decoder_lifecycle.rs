@@ -891,8 +891,7 @@ fn job_setup_and_completion_are_explicit() {
 
     let flag = Arc::new(AtomicBool::new(false));
     let result = job()
-        .start_time(0.051)
-        .end_time(0.149)
+        .window(reco_io::ProcessingWindow::new(0.051, Some(0.149)).unwrap())
         .on_session(|_, source| {
             assert_eq!(source.info().total_frames, Some(FRAMES as u64));
             Ok(())
@@ -901,7 +900,10 @@ fn job_setup_and_completion_are_explicit() {
         .unwrap();
     assert_eq!(result.frames_processed, 3);
     for start in [2.0, 20.0] {
-        let error = job().start_time(start).run(&flag).unwrap_err();
+        let error = job()
+            .window(reco_io::ProcessingWindow::from_start(start).unwrap())
+            .run(&flag)
+            .unwrap_err();
         assert!(
             error.to_string().contains("no video frames remain"),
             "{error}"

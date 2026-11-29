@@ -9,17 +9,18 @@ use std::sync::atomic::AtomicBool;
 
 use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::projection::LShape;
-use reco_io::StitchJob;
 use reco_io::ffmpeg::decoder::VideoDecoder;
 use reco_io::output::AudioMode;
+use reco_io::{ProcessingWindow, StitchJob};
 
-fn fixture(path: &Path) {
-    // Each second has a different tone, exposing a one-second audio/video slip.
+fn fixture_with_rate(path: &Path, fps_arg: &str, duration_secs: u32, audio_expr: &str) {
     let output = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg("color=c=gray:s=64x64:r=30:d=4")
+        .arg(format!(
+            "color=c=gray:s=64x64:r={fps_arg}:d={duration_secs}"
+        ))
         .args(["-f", "lavfi", "-i"])
-        .arg("aevalsrc=0.5*sin(2*PI*(400+200*floor(t))*t):s=48000:d=4")
+        .arg(format!("aevalsrc={audio_expr}:s=48000:d={duration_secs}"))
         .args([
             "-c:v",
             "libx264",
@@ -37,6 +38,11 @@ fn fixture(path: &Path) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn fixture(path: &Path) {
+    // Each second has a different tone, exposing a one-second audio/video slip.
+    fixture_with_rate(path, "30", 4, "0.5*sin(2*PI*(400+200*floor(t))*t)");
 }
 
 fn calibration(offset: i64) -> Calibration {
@@ -62,12 +68,12 @@ fn calibration(offset: i64) -> Calibration {
     cal
 }
 
-fn tone_hz(path: &Path) -> f64 {
+fn tone_hz_in(path: &Path, ss: &str, duration: &str) -> f64 {
     let output = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
         .args([
-            "-ss", "0.1", "-t", "0.2", "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1",
+            "-ss", ss, "-t", duration, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1",
         ])
         .output()
         .expect("ffmpeg audio decoder");
@@ -81,12 +87,35 @@ fn tone_hz(path: &Path) -> f64 {
         .chunks_exact(4)
         .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
         .collect();
-    assert!(samples.len() >= 9000, "missing output audio");
+    assert!(!samples.is_empty(), "missing output audio");
     let crossings = samples
         .windows(2)
         .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
         .count();
     crossings as f64 * 48_000.0 / samples.len() as f64
+}
+
+fn tone_hz(path: &Path) -> f64 {
+    tone_hz_in(path, "0.1", "0.2")
+}
+
+fn audio_end_secs(path: &Path) -> f64 {
+    let mut input = ffmpeg_next::format::input(path).unwrap();
+    let stream = input
+        .streams()
+        .best(ffmpeg_next::media::Type::Audio)
+        .expect("output audio stream");
+    let index = stream.index();
+    let tb = stream.time_base();
+    let mut end: f64 = 0.0;
+    for (stream, packet) in input.packets() {
+        if stream.index() == index
+            && let Some(pts) = packet.pts()
+        {
+            end = end.max((pts + packet.duration()) as f64 * tb.0 as f64 / tb.1 as f64);
+        }
+    }
+    end
 }
 
 fn check_offsets(cases: &[(i64, usize, f64, bool)]) {
@@ -107,7 +136,7 @@ fn check_offsets(cases: &[(i64, usize, f64, bool)]) {
         .resolution(64, 64)
         .audio(AudioMode::CopyFrom(camera))
         .encoder_name("libx264")
-        .start_time(start)
+        .window(ProcessingWindow::from_start(start).unwrap())
         .max_frames(15)
         .on_session(|session, _| {
             session.core_mut().set_constrained_look(false);
@@ -156,4 +185,123 @@ fn unshifted_camera_and_zero_offset_keep_their_audio_origin() {
         (0, 0, 0.0, false),
         (0, 1, 1.0, true),
     ]);
+}
+
+#[test]
+fn processing_window_shapes_align_video_and_audio_on_fractional_fps() {
+    let dir = tempfile::tempdir().unwrap();
+    for (label, fps_arg, fps_value) in [
+        ("29.97", "30000/1001", 30_000.0 / 1001.0),
+        ("59.94", "60000/1001", 60_000.0 / 1001.0),
+    ] {
+        let input = dir.path().join(format!("input-{label}.mp4"));
+        fixture_with_rate(&input, fps_arg, 3, "0.5*sin(2*PI*(400+200*floor(t))*t)");
+        let mut probe = VideoDecoder::open_software(&input).unwrap();
+        let mut total_source_frames = 0u64;
+        while probe.next_frame().unwrap().is_some() {
+            total_source_frames += 1;
+        }
+
+        let cases = [
+            ("full", ProcessingWindow::full(), 400.0),
+            (
+                "start_only",
+                ProcessingWindow::from_start(1.05).unwrap(),
+                600.0,
+            ),
+            ("end_only", ProcessingWindow::until(1.45).unwrap(), 400.0),
+            (
+                "bounded",
+                ProcessingWindow::new(1.05, Some(2.45)).unwrap(),
+                600.0,
+            ),
+        ];
+
+        for (name, window, expected_start_hz) in cases {
+            let output = dir.path().join(format!("out-{label}-{name}.mp4"));
+            let resolved = window.resolve(fps_value).unwrap();
+            let expected_frames = resolved.estimated_frames(total_source_frames);
+
+            let result = StitchJob::with_calibration(
+                [input.clone(), input.clone()],
+                calibration(0),
+                &output,
+            )
+            .cpu()
+            .resolution(64, 64)
+            .audio(AudioMode::CopyFrom(0))
+            .encoder_name("libx264")
+            .preset("ultrafast")
+            .window(window)
+            .on_session(|session, _| {
+                session.core_mut().set_constrained_look(false);
+                Ok(())
+            })
+            .run(&Arc::new(AtomicBool::new(false)))
+            .unwrap();
+
+            assert_eq!(
+                result.frames_processed, expected_frames,
+                "{label}/{name}: video frame count"
+            );
+
+            let measured_hz = tone_hz(&output);
+            assert!(
+                (measured_hz - expected_start_hz).abs() < 20.0,
+                "{label}/{name}: tone {measured_hz} Hz, expected {expected_start_hz} Hz"
+            );
+
+            let expected_duration = expected_frames as f64 / fps_value;
+            let actual_audio_end = audio_end_secs(&output);
+            assert!(
+                (actual_audio_end - expected_duration).abs() < 0.04,
+                "{label}/{name}: audio end {actual_audio_end:.4}s vs expected {expected_duration:.4}s"
+            );
+        }
+    }
+}
+
+#[test]
+fn audio_origin_follows_rounded_start_frame_not_raw_start_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("step-10fps.mp4");
+    // At 10 fps (100ms/frame), start=0.96s rounds to frame 10 (1.000s).
+    // Audio switches cleanly from 400 Hz to 1400 Hz at t=1.000s.
+    fixture_with_rate(
+        &input,
+        "10",
+        3,
+        "0.5*sin(2*PI*if(lt(t\\,1.0)\\,400\\,1400)*t)",
+    );
+
+    let output = dir.path().join("aligned.mp4");
+    let window = ProcessingWindow::new(0.96, Some(1.96)).unwrap();
+    let resolved = window.resolve(10.0).unwrap();
+    assert_eq!(resolved.start_frame(), 10);
+    assert_eq!(resolved.audio_start_secs(), 1.0);
+
+    let result =
+        StitchJob::with_calibration([input.clone(), input.clone()], calibration(0), &output)
+            .cpu()
+            .resolution(64, 64)
+            .audio(AudioMode::CopyFrom(0))
+            .encoder_name("libx264")
+            .preset("ultrafast")
+            .window(window)
+            .on_session(|session, _| {
+                session.core_mut().set_constrained_look(false);
+                Ok(())
+            })
+            .run(&Arc::new(AtomicBool::new(false)))
+            .unwrap();
+
+    assert_eq!(result.frames_processed, 10);
+
+    // Inspecting output [0.02s, 0.08s]: frame-aligned audio starts at source 1.000s,
+    // so this slice is purely 1400 Hz (unaligned 0.96s would contain 400 Hz bleed-in).
+    let measured_hz = tone_hz_in(&output, "0.02", "0.06");
+    assert!(
+        (measured_hz - 1400.0).abs() < 40.0,
+        "expected frame-aligned 1400 Hz at output origin, measured {measured_hz:.1} Hz"
+    );
 }
