@@ -751,9 +751,11 @@ pub fn run_live_calibrate(
             ),
         }
     }
-    cal.validate()?;
-    let json = serde_json::to_string_pretty(&cal)?;
-    std::fs::write(output_path, &json)?;
+    let metadata = reco_core::calibration::CalibrationMetadata::now(
+        crate::calibrate::lens_profile_id(left_profile, right_profile),
+        Vec::new(),
+    );
+    cal.save_with_archive(std::path::Path::new(output_path), metadata)?;
     eprintln!("Written to {output_path}");
 
     let summary = serde_json::json!({

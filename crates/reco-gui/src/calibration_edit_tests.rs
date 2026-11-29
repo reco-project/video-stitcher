@@ -329,6 +329,58 @@ fn region_changes_persist_only_when_explicitly_saved() {
 }
 
 #[test]
+fn save_calibration_writes_metadata_and_archives_prior_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("match.json");
+
+    let mut state = AppState::new(Default::default());
+    let mut cal = calibration();
+    cal.framing.roll = 0.01;
+    state.calibration = Some(cal.clone());
+    state.calibration_path = Some(path.clone());
+    state.left_input = Some(reco_io::InputPath::Single(PathBuf::from("left.mp4")));
+    state.right_input = Some(reco_io::InputPath::Single(PathBuf::from("right.mp4")));
+    state.lens_profile_id = Some("GoPro HERO10 - Wide - 3840x2160".into());
+
+    // First save writes metadata and omits empty archive.
+    state.save_calibration().unwrap();
+    let first = Calibration::from_file(&path).unwrap();
+    assert_eq!(state.calibration.as_ref(), Some(&first));
+    assert!(first.same_parameters(&cal));
+    assert!(first.archive.is_empty());
+    let meta = first.metadata.as_ref().expect("metadata written on save");
+    assert_eq!(meta.software_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        meta.lens_profile_id.as_deref(),
+        Some("GoPro HERO10 - Wide - 3840x2160")
+    );
+    assert_eq!(meta.source_footage, vec!["left.mp4", "right.mp4"]);
+
+    // Second save with edited parameters archives the first calibration.
+    state.calibration.as_mut().unwrap().framing.roll = 0.05;
+    state.save_calibration().unwrap();
+    let second = Calibration::from_file(&path).unwrap();
+    assert_eq!(state.calibration.as_ref(), Some(&second));
+    assert_eq!(second.archive.len(), 1);
+    assert_eq!(second.archive[0].framing.roll, 0.01);
+    assert_eq!(second.archive[0].metadata, first.metadata);
+
+    // Third save with edited parameters appends flatly without nesting archive.
+    state.calibration.as_mut().unwrap().framing.roll = 0.09;
+    state.save_calibration().unwrap();
+    let third = Calibration::from_file(&path).unwrap();
+    assert_eq!(state.calibration.as_ref(), Some(&third));
+    assert_eq!(third.archive.len(), 2);
+    assert_eq!(third.archive[0].framing.roll, 0.01);
+    assert_eq!(third.archive[1].framing.roll, 0.05);
+
+    // Re-saving unchanged parameters does not push a duplicate entry.
+    state.save_calibration().unwrap();
+    let fourth = Calibration::from_file(&path).unwrap();
+    assert_eq!(fourth.archive.len(), 2);
+}
+
+#[test]
 #[ignore = "requires RECO_PLAYBACK_TEST_VIDEO pointing to a video with at least 30 frames"]
 fn relative_seek_uses_the_displayed_frame_without_fractional_rounding() {
     let mut state = AppState::new(Default::default());
@@ -712,7 +764,10 @@ fn failed_automatic_save_keeps_the_new_document_dirty_and_does_not_target_the_ol
     );
     std::fs::remove_dir(&destination).unwrap();
     state.save_calibration().unwrap();
-    assert_eq!(Calibration::from_file(&destination).unwrap(), replacement);
+    let saved_dest = Calibration::from_file(&destination).unwrap();
+    assert!(saved_dest.same_parameters(&replacement));
+    assert!(saved_dest.metadata.is_some());
+    assert!(saved_dest.archive.is_empty());
     assert_eq!(Calibration::from_file(&previous_path).unwrap(), baseline);
     std::fs::remove_file(destination).unwrap();
     std::fs::remove_file(previous_path).unwrap();
@@ -754,7 +809,11 @@ fn explicit_candidate_preview_does_not_save_until_requested() {
     assert_eq!(state.calibration_path.as_ref(), Some(&destination));
     assert_eq!(Calibration::from_file(&destination).unwrap(), previous);
     state.save_calibration().unwrap();
-    assert_eq!(Calibration::from_file(&destination).unwrap(), candidate);
+    let saved_dest = Calibration::from_file(&destination).unwrap();
+    assert!(saved_dest.same_parameters(&candidate));
+    assert!(saved_dest.metadata.is_some());
+    assert_eq!(saved_dest.archive.len(), 1);
+    assert_eq!(saved_dest.archive[0].framing, previous.framing);
     std::fs::remove_file(destination).unwrap();
     std::fs::remove_dir(directory).unwrap();
 }

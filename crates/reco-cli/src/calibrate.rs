@@ -82,15 +82,36 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
         ),
         other => other.into(),
     })?;
-    publish_result(&result, Path::new(&args.output), args.accept_unconfirmed)?;
+    let metadata = reco_core::calibration::CalibrationMetadata::now(
+        lens_profile_id(args.left_profile.as_deref(), args.right_profile.as_deref()),
+        vec![args.left.clone(), args.right.clone()],
+    );
+    publish_result(
+        &result,
+        Path::new(&args.output),
+        args.accept_unconfirmed,
+        metadata,
+    )?;
     print_results(&result, &args.output, args.frames);
     Ok(())
+}
+
+/// Derive a single metadata lens profile identifier from optional left/right CLI profile paths.
+pub(crate) fn lens_profile_id(left: Option<&str>, right: Option<&str>) -> Option<String> {
+    match (left, right) {
+        (Some(l), Some(r)) if l == r => Some(l.to_owned()),
+        (Some(l), Some(r)) => Some(format!("left:{l}, right:{r}")),
+        (Some(l), None) => Some(l.to_owned()),
+        (None, Some(r)) => Some(r.to_owned()),
+        (None, None) => None,
+    }
 }
 
 fn publish_result(
     result: &reco_calibrate::CalibrationResult,
     output: &Path,
     accept_unconfirmed: bool,
+    metadata: reco_core::calibration::CalibrationMetadata,
 ) -> anyhow::Result<()> {
     if let reco_calibrate::CalibrationAssessment::NeedsReview { reason } = &result.assessment
         && !accept_unconfirmed
@@ -106,10 +127,7 @@ fn publish_result(
         );
     }
 
-    // Write output
-    let json = serde_json::to_string_pretty(&result.calibration)?;
-    std::fs::write(output, &json)?;
-
+    result.calibration.save_with_archive(output, metadata)?;
     Ok(())
 }
 
@@ -150,7 +168,7 @@ fn print_results(result: &reco_calibrate::CalibrationResult, output: &str, total
 mod tests {
     use super::*;
     use reco_calibrate::{CalibrationAssessment, CalibrationResult};
-    use reco_core::calibration::{Calibration, Framing, Lens};
+    use reco_core::calibration::{Calibration, CalibrationMetadata, Framing, Lens};
     use reco_core::projection::LShape;
 
     #[test]
@@ -217,7 +235,13 @@ mod tests {
             left_lens_profile: None,
             right_lens_profile: None,
         };
-        let error = publish_result(&result, &output, false).unwrap_err();
+        let meta1 = CalibrationMetadata {
+            saved_at: "2026-05-01T10:00:00Z".into(),
+            software_version: "0.5.4".into(),
+            lens_profile_id: lens_profile_id(Some("lens.json"), Some("lens.json")),
+            source_footage: vec!["left.mp4".into(), "right.mp4".into()],
+        };
+        let error = publish_result(&result, &output, false, meta1.clone()).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -232,12 +256,33 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
         assert_eq!(candidate.calibration, result.calibration);
         assert_eq!(candidate.assessment, result.assessment);
-        publish_result(&result, &output, true).unwrap();
-        assert_eq!(Calibration::from_file(&output).unwrap(), result.calibration);
+
+        // First accepted publication writes metadata and omits empty archive.
+        publish_result(&result, &output, true, meta1.clone()).unwrap();
+        let first_saved = Calibration::from_file(&output).unwrap();
+        assert!(first_saved.same_parameters(&result.calibration));
+        assert_eq!(first_saved.metadata, Some(meta1.clone()));
+        assert!(first_saved.archive.is_empty());
+
+        // Second publication replaces the file and archives the first run.
+        let prior_roll = result.calibration.framing.roll;
         result.assessment = CalibrationAssessment::Confirmed;
         result.calibration.framing.roll = 0.1;
-        publish_result(&result, &output, false).unwrap();
-        assert_eq!(Calibration::from_file(&output).unwrap(), result.calibration);
+        let meta2 = CalibrationMetadata {
+            saved_at: "2026-05-02T12:00:00Z".into(),
+            software_version: "0.5.4".into(),
+            lens_profile_id: lens_profile_id(Some("left.json"), Some("right.json")),
+            source_footage: vec!["left2.mp4".into(), "right2.mp4".into()],
+        };
+        publish_result(&result, &output, false, meta2.clone()).unwrap();
+        let second_saved = Calibration::from_file(&output).unwrap();
+        assert!(second_saved.same_parameters(&result.calibration));
+        assert_eq!(second_saved.metadata, Some(meta2));
+        assert_eq!(second_saved.archive.len(), 1);
+        assert_eq!(second_saved.archive[0].archived_at, "2026-05-02T12:00:00Z");
+        assert_eq!(second_saved.archive[0].metadata, Some(meta1));
+        assert_eq!(second_saved.archive[0].framing.roll, prior_roll);
+
         std::fs::remove_file(output).unwrap();
         std::fs::remove_file(report).unwrap();
         std::fs::remove_dir(directory).unwrap();

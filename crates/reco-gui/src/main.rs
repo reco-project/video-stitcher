@@ -190,6 +190,8 @@ struct AppState {
     right_input: Option<reco_io::stitch_job::InputPath>,
     calibration_path: Option<PathBuf>,
     calibration: Option<Calibration>,
+    /// Lens profile identifier selected via picker, file, or loaded metadata.
+    lens_profile_id: Option<String>,
     playback: Playback,
     network: network::State,
     // Playback cancels before this scope waits for all retired decoders.
@@ -463,6 +465,7 @@ impl AppState {
             right_input: None,
             calibration_path: None,
             calibration: None,
+            lens_profile_id: None,
             playback: Playback::new(),
             network: network::State::default(),
             decoder_cleanup: reco_io::DecoderCleanup::default(),
@@ -749,14 +752,52 @@ impl AppState {
         set_lens_sliders(app, &cal.lenses);
     }
 
-    /// Write the current (edited) calibration back to disk.
-    fn save_calibration(&self) -> Result<(), String> {
+    fn calibration_save_metadata(&self) -> reco_core::calibration::CalibrationMetadata {
+        let mut source_footage = Vec::new();
+        let push_input = |input: &Option<reco_io::InputPath>,
+                          fallback: &Option<PathBuf>,
+                          out: &mut Vec<String>| {
+            if let Some(input) = input {
+                for path in input.all_paths() {
+                    out.push(path.display().to_string());
+                }
+            } else if let Some(path) = fallback {
+                out.push(path.display().to_string());
+            }
+        };
+        push_input(&self.left_input, &self.left_path, &mut source_footage);
+        push_input(&self.right_input, &self.right_path, &mut source_footage);
+        if source_footage.is_empty()
+            && let Some(existing) = self.calibration.as_ref().and_then(|c| c.metadata.as_ref())
+        {
+            source_footage = existing.source_footage.clone();
+        }
+        let lens_profile_id = self.lens_profile_id.clone().or_else(|| {
+            self.calibration
+                .as_ref()
+                .and_then(|c| c.metadata.as_ref())
+                .and_then(|m| m.lens_profile_id.clone())
+        });
+        reco_core::calibration::CalibrationMetadata::now(lens_profile_id, source_footage)
+    }
+
+    /// Write the current (edited) calibration back to disk with metadata and archive history.
+    fn save_calibration(&mut self) -> Result<(), String> {
         let (Some(cal), Some(path)) = (&self.calibration, &self.calibration_path) else {
             return Err("No calibration or path to save".into());
         };
-        let json = serde_json::to_string_pretty(cal).map_err(|e| format!("serialize: {e}"))?;
-        std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
-        log::info!("Saved calibration to {}", path.display());
+        let metadata = self.calibration_save_metadata();
+        let saved = cal
+            .save_with_archive(path, metadata)
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        let path_display = path.display().to_string();
+        if let Some(bridge) = self.bridge.as_mut() {
+            let _ = bridge
+                .engine_mut()
+                .update_calibration_preview(saved.clone());
+        }
+        self.calibration = Some(saved);
+        log::info!("Saved calibration to {path_display}");
         Ok(())
     }
 
@@ -785,6 +826,10 @@ impl AppState {
     fn load_calibration(&mut self, path: PathBuf) -> Result<bool, String> {
         let cal =
             Calibration::from_file(&path).map_err(|e| format!("Calibration load error: {e}"))?;
+        let loaded_profile_id = cal
+            .metadata
+            .as_ref()
+            .and_then(|m| m.lens_profile_id.clone());
         let ready = (self.selected_inputs(&cal).is_some() || self.playback.is_live())
             && self.shared_gpu.is_some();
         if ready {
@@ -794,6 +839,7 @@ impl AppState {
             self.cal_baseline = Some(cal.clone());
             self.calibration = Some(cal);
         }
+        self.lens_profile_id = loaded_profile_id;
         self.calibration_path = Some(path);
         Ok(ready)
     }
@@ -2784,7 +2830,7 @@ fn main() -> anyhow::Result<()> {
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
     app.on_save_calibration(move || {
-        let save_result = state_ref.borrow().save_calibration();
+        let save_result = state_ref.borrow_mut().save_calibration();
         match save_result {
             Err(e) => {
                 log::error!("Save calibration: {e}");
@@ -2953,6 +2999,10 @@ fn main() -> anyhow::Result<()> {
                 if !s.apply_lens_profile(app, &params, side_str) {
                     return;
                 }
+                s.lens_profile_id = Some(format!(
+                    "{} - {} - {}x{}",
+                    summary.camera, summary.lens, summary.width, summary.height
+                ));
                 if let Some(app) = app_ref.as_ref() {
                     if side_str != "right" {
                         app.set_fix_left_optics(true);
@@ -2994,13 +3044,14 @@ fn main() -> anyhow::Result<()> {
                     if !s.apply_lens_profile(&app, &params, "both") {
                         return;
                     }
+                    let name = display_name(&path);
+                    s.lens_profile_id = Some(name.clone());
                     app.set_fix_left_optics(true);
                     app.set_fix_right_optics(true);
                     if let Some(app) = app_weak.upgrade() {
                         s.sync_calibration_controls(&app);
                         app.set_lens_dirty(true);
                         app.set_lens_picker_open(false);
-                        let name = display_name(&path);
                         app.set_lens_left_camera(name.clone().into());
                         app.set_lens_left_source("File".into());
                         app.set_lens_right_camera(name.into());
@@ -4258,6 +4309,15 @@ fn handle_calibration_result(
                     let fps = state.playback.fps();
                     let total = state.playback.total_frames().unwrap_or(0);
 
+                    let used_supplied_profile = [&left_profile, &right_profile].iter().any(|p| {
+                        matches!(
+                            p.as_ref().map(|info| &info.source),
+                            Some(reco_calibrate::ProfileSource::Supplied)
+                        )
+                    });
+                    if !used_supplied_profile {
+                        state.lens_profile_id = None;
+                    }
                     // Keep the intended destination on failure so Save cannot overwrite an older document.
                     state.calibration_path = state.left_path.as_ref().map(|left| {
                         left.with_file_name(format!(

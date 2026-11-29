@@ -704,8 +704,22 @@ impl ApplicationHandler for App {
                             PhysicalKey::Code(KeyCode::KeyS) => {
                                 // Save calibration
                                 let path = std::path::Path::new("calibration_adjusted.json");
-                                match self.cal.to_file(path) {
-                                    Ok(()) => println!("Calibration saved to {}", path.display()),
+                                let metadata = reco_core::calibration::CalibrationMetadata::now(
+                                    self.cal
+                                        .metadata
+                                        .as_ref()
+                                        .and_then(|m| m.lens_profile_id.clone()),
+                                    self.cal
+                                        .metadata
+                                        .as_ref()
+                                        .map(|m| m.source_footage.clone())
+                                        .unwrap_or_default(),
+                                );
+                                match self.cal.save_with_archive(path, metadata) {
+                                    Ok(saved) => {
+                                        self.cal = saved;
+                                        println!("Calibration saved to {}", path.display());
+                                    }
                                     Err(e) => eprintln!("Failed to save calibration: {e}"),
                                 }
                             }
