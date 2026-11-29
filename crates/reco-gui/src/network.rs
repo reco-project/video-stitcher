@@ -253,7 +253,10 @@ pub fn poll(state: &mut AppState, weak: &slint::Weak<RecoApp>) {
     if let Some(worker) = opening.worker.take() {
         let _ = worker.join();
     }
-    let current = state.calibration.as_ref() == Some(&opening.calibration);
+    let current = state
+        .calibration
+        .as_ref()
+        .is_some_and(|cal| cal.same_parameters(&opening.calibration));
     let cancelled = opening.interrupted.load(Ordering::Relaxed);
     let result = result.and_then(|mut ready| {
         ready.source.defer_cleanup(&state.decoder_cleanup);

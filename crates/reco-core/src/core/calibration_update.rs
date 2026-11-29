@@ -4,9 +4,10 @@ use super::{StitchCore, StitchCoreError};
 use crate::calibration::Calibration;
 use crate::projection::coverage::controller::Controller;
 
-/// Compare geometry while ignoring blending. Detection policies may depend on blending independently.
+/// Compare geometry while ignoring blending and save provenance (`metadata`/`archive`).
+/// Detection policies may depend on blending independently.
 pub(super) fn same_geometry(current: &Calibration, updated: &Calibration) -> bool {
-    if current == updated {
+    if current.same_parameters(updated) {
         return true;
     }
     // Newly added fields conservatively require invalidation too.
@@ -17,7 +18,7 @@ pub(super) fn same_geometry(current: &Calibration, updated: &Calibration) -> boo
     ) {
         new.blend_width = old.blend_width;
     }
-    current == &geometry
+    current.same_parameters(&geometry)
 }
 
 impl StitchCore {
@@ -95,7 +96,7 @@ impl StitchCore {
             ));
         }
         let tracking_unchanged = same_geometry(current, calibration)
-            && (self.detection_filter.is_none() || current == calibration);
+            && (self.detection_filter.is_none() || current.same_parameters(calibration));
         if !tracking_unchanged
             && (self.ball_tracker.is_some()
                 || self.player_tracker.is_some()
@@ -642,5 +643,25 @@ mod tests {
             Err(StitchCoreError::CalibrationRequiresRebuild(_))
         ));
         assert_eq!(core.calibration(), &accepted);
+    }
+
+    #[test]
+    fn metadata_and_archive_updates_preserve_coverage_and_tracking() {
+        let mut core = cpu(calib(WIDTH, HEIGHT));
+        core.prepare_coverage().unwrap();
+        let max_fov = core.coverage_max_fov_degrees();
+        core.set_panner(Box::new(NoopControl));
+        core.last_detections.push(detection());
+
+        let mut updated = core.calibration().clone();
+        updated.metadata = Some(crate::calibration::CalibrationMetadata::now(
+            Some("profile-1".into()),
+            vec!["left.mp4".into(), "right.mp4".into()],
+        ));
+        core.update_calibration(updated.clone()).unwrap();
+
+        assert_eq!(core.calibration(), &updated);
+        assert_eq!(core.coverage_max_fov_degrees(), max_fov);
+        assert_eq!(core.last_detections.len(), 1);
     }
 }

@@ -60,9 +60,12 @@ impl CalibrationSnapshot {
     }
 
     pub fn matches(&self, state: &AppState) -> bool {
-        self.inputs == Self::inputs(state)
-            && self.calibration == state.calibration
-            && self.path == state.calibration_path
+        let cal_matches = match (&self.calibration, &state.calibration) {
+            (Some(a), Some(b)) => a.same_parameters(b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.inputs == Self::inputs(state) && cal_matches && self.path == state.calibration_path
     }
 }
 

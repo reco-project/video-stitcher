@@ -704,8 +704,37 @@ impl ApplicationHandler for App {
                             PhysicalKey::Code(KeyCode::KeyS) => {
                                 // Save calibration
                                 let path = std::path::Path::new("calibration_adjusted.json");
-                                match self.cal.to_file(path) {
-                                    Ok(()) => println!("Calibration saved to {}", path.display()),
+                                let mut source_footage: Vec<String> = self
+                                    .inputs
+                                    .iter()
+                                    .flat_map(reco_io::InputPath::all_paths)
+                                    .map(|p| {
+                                        p.file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| p.display().to_string())
+                                    })
+                                    .collect();
+                                if source_footage.is_empty()
+                                    && let Some(existing) = self.cal.metadata.as_ref()
+                                {
+                                    source_footage = existing.source_footage.clone();
+                                }
+                                let metadata = reco_core::calibration::CalibrationMetadata::now(
+                                    self.cal
+                                        .metadata
+                                        .as_ref()
+                                        .and_then(|m| m.lens_profile_id.clone()),
+                                    source_footage,
+                                );
+                                match self.cal.save_with_archive(path, metadata) {
+                                    Ok(saved) => {
+                                        if let Some(renderer) = self.renderer.as_mut() {
+                                            let _ =
+                                                renderer.update_calibration_preview(saved.clone());
+                                        }
+                                        self.cal = saved;
+                                        println!("Calibration saved to {}", path.display());
+                                    }
                                     Err(e) => eprintln!("Failed to save calibration: {e}"),
                                 }
                             }
