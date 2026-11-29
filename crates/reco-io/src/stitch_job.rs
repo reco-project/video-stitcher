@@ -70,6 +70,9 @@ pub struct StitchJob {
     encoder_device: Option<String>,
     preset: Option<String>,
     stream_url: Option<String>,
+    /// Free-form text embedded in the output container's `comment` metadata tag.
+    /// See [`Self::metadata_comment`].
+    metadata_comment: Option<String>,
 
     // Processing window
     window: ProcessingWindow,
@@ -322,6 +325,7 @@ impl StitchJob {
             encoder_device: None,
             preset: None,
             stream_url: None,
+            metadata_comment: None,
             window: ProcessingWindow::full(),
             max_frames: None,
             sync_offset: None,
@@ -458,6 +462,14 @@ impl StitchJob {
     /// Observe failures with [`Self::on_stream_ready`] and [`StitchResult::stream_status`].
     pub fn stream_to(mut self, url: impl Into<String>) -> Self {
         self.stream_url = Some(url.into());
+        self
+    }
+
+    /// Embed free-form text (such as a JSON snapshot of export settings) in the
+    /// output container's `comment` metadata tag, readable via
+    /// `ffprobe -show_entries format_tags`. `None` (default) writes no tag.
+    pub fn metadata_comment(mut self, comment: impl Into<String>) -> Self {
+        self.metadata_comment = Some(comment.into());
         self
     }
 
@@ -1075,6 +1087,7 @@ impl StitchJob {
                 interrupted: Some(interrupted.clone()),
                 network_timeout: None,
                 color_metadata: source_color,
+                metadata_comment: self.metadata_comment.clone(),
             };
             let encoder = crate::adapters::FfmpegFileEncoder::with_live_audio(
                 &self.output,

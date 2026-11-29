@@ -277,7 +277,21 @@ pub fn run_export(
 
     let progress_weak = app_weak.clone();
     let progress_start = Instant::now();
-    let format = reco_io::output::Container::for_output(&output.to_string_lossy());
+    let output_str = output.to_string_lossy();
+    let format = reco_io::output::Container::for_output(&output_str);
+    let autocam_active = autocam.enabled && fixed_pose.is_none();
+    let metadata_comment = should_embed_export_metadata(&output_str, format).then(|| {
+        build_export_metadata_comment(
+            &codec_str,
+            &quality_str,
+            width,
+            height,
+            fixed_pose,
+            &cal,
+            &autocam,
+            autocam_active,
+        )
+    });
 
     let live = matches!(inputs, Inputs::Network(_));
     let mut job = match inputs {
@@ -324,13 +338,15 @@ pub fn run_export(
         });
     });
 
+    if let Some(comment) = metadata_comment {
+        job = job.metadata_comment(comment);
+    }
     if let Some(pose) = fixed_pose {
         job = job.fixed_pose(pose);
     }
     if let Some(path) = calibration_path {
         job = job.protect_input(path);
     }
-    let autocam_active = autocam.enabled && fixed_pose.is_none();
     if autocam_active && !autocam.model_path.is_empty() {
         job = job.protect_input(&autocam.model_path);
     }
@@ -506,6 +522,67 @@ pub fn run_export(
         ) => ExportOutcome::Cancelled,
         Err(e) => ExportOutcome::Failed(e),
     }
+}
+
+fn should_embed_export_metadata(output: &str, container: reco_io::output::Container) -> bool {
+    !container.is_streaming() && (!output.contains("://") || output.starts_with("file://"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_export_metadata_comment(
+    codec_str: &str,
+    quality_str: &str,
+    width: u32,
+    height: u32,
+    fixed_pose: Option<reco_core::geometry::RenderPose>,
+    cal: &Calibration,
+    autocam: &AutocamUiConfig,
+    autocam_active: bool,
+) -> String {
+    let size_mode = if fixed_pose.is_some() {
+        "native"
+    } else {
+        "fixed"
+    };
+    let effective_lookahead = if autocam_active {
+        autocam.lookahead_secs.max(0.0)
+    } else {
+        0.0
+    };
+
+    serde_json::json!({
+        "reco_export": {
+            "codec": codec_str,
+            "quality": quality_str,
+            "quality_value": serde_json::Value::Null,
+            "resolution": format!("{width}x{height}"),
+            "size_mode": size_mode,
+            "fixed_pose": fixed_pose,
+            "blend_width": cal.projection.blend_width(),
+            "seam_offset": cal.projection.seam_offset(),
+            "autocam": {
+                "enabled": autocam_active,
+                "model_path": (autocam_active && !autocam.model_path.is_empty())
+                    .then_some(autocam.model_path.as_str()),
+                "tracking_mode": autocam_active.then_some(autocam.tracking_mode.as_str()),
+                "detection_interval": autocam.detection_interval,
+                "lookahead_secs": effective_lookahead,
+                "panner_preset": (autocam_active && !autocam.preset.is_empty())
+                    .then_some(autocam.preset.as_str()),
+                "framing": &autocam.framing,
+                "lock_pitch": autocam.lock_pitch,
+                "cluster_mode": &autocam.cluster_mode,
+                "cluster_bandwidth_rad": autocam.cluster_bandwidth_rad,
+                "dead_zone_rad": autocam.dead_zone_rad,
+                "ball_weight": autocam.ball_weight,
+                "fov_tight": autocam.fov_tight,
+                "fov_wide": autocam.fov_wide,
+                "fov_default": autocam.fov_default,
+                "frame_all_margin_deg": autocam.frame_all_margin_deg,
+            },
+        }
+    })
+    .to_string()
 }
 
 // Delegate frame estimation directly to ProcessingWindow so GUI progress
@@ -902,5 +979,144 @@ mod tests {
         assert!(msg.contains("4096"), "{msg}");
         assert!(msg.contains("--codec hevc"), "{msg}");
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn export_metadata_snapshot_captures_native_panorama_seam_and_autocam_state() {
+        use reco_core::calibration::{Calibration, Framing, Lens};
+        use reco_core::projection::LShape;
+
+        let lens = Lens::fisheye(
+            3840,
+            2160,
+            1950.0,
+            1950.0,
+            1920.0,
+            1080.0,
+            [-0.02, 0.004, 0.0, 0.0],
+        );
+        let cal = Calibration::new(
+            vec![lens.clone(), lens],
+            LShape {
+                intersect: 0.5,
+                x_ty: 0.0,
+                x_rz: 0.0,
+                z_rx: 0.0,
+                x_rx: 0.0,
+                z_rz: 0.0,
+                blend_width: 0.075,
+                seam_offset: -0.05,
+            },
+            Framing {
+                axis_offset: 0.25,
+                tilt: 0.0,
+                roll: 0.0,
+            },
+        );
+        let native = cal.native_panorama(None).unwrap();
+        let autocam = AutocamUiConfig {
+            enabled: true,
+            model_path: "models/player.onnx".into(),
+            tracking_mode: "field".into(),
+            detection_interval: 2,
+            lookahead_secs: 1.5,
+            preset: "soccer".into(),
+            framing: "frame_all".into(),
+            lock_pitch: true,
+            cluster_mode: "density".into(),
+            cluster_bandwidth_rad: 0.2,
+            dead_zone_rad: 0.05,
+            ball_weight: 0.4,
+            fov_tight: 35.0,
+            fov_wide: 85.0,
+            fov_default: 60.0,
+            frame_all_margin_deg: 6.0,
+        };
+
+        // Native panorama export disables autocam even if stale UI fields are populated.
+        let native_raw = build_export_metadata_comment(
+            "hevc",
+            "high",
+            native.width,
+            native.height,
+            Some(native.pose),
+            &cal,
+            &autocam,
+            false,
+        );
+        let native_json: serde_json::Value = serde_json::from_str(&native_raw).expect("valid JSON");
+        let export = &native_json["reco_export"];
+        assert_eq!(export["codec"], "hevc");
+        assert_eq!(export["quality"], "high");
+        assert!(export["quality_value"].is_null());
+        assert_eq!(
+            export["resolution"],
+            format!("{}x{}", native.width, native.height)
+        );
+        assert_eq!(export["size_mode"], "native");
+        assert!(
+            (export["fixed_pose"]["yaw"].as_f64().unwrap() - f64::from(native.pose.yaw)).abs()
+                < 1e-6
+        );
+        assert!(
+            (export["fixed_pose"]["pitch"].as_f64().unwrap() - f64::from(native.pose.pitch)).abs()
+                < 1e-6
+        );
+        assert!(
+            (export["fixed_pose"]["fov_degrees"].as_f64().unwrap()
+                - f64::from(native.pose.fov_degrees))
+            .abs()
+                < 1e-6
+        );
+        assert!((export["blend_width"].as_f64().unwrap() - 0.075).abs() < 1e-6);
+        assert!((export["seam_offset"].as_f64().unwrap() - (-0.05)).abs() < 1e-6);
+        assert_eq!(export["autocam"]["enabled"], false);
+        assert!(export["autocam"]["model_path"].is_null());
+        assert!(export["autocam"]["tracking_mode"].is_null());
+        assert_eq!(export["autocam"]["lookahead_secs"], 0.0);
+
+        // Fixed resolution export with autocam active records model and panner state.
+        let fixed_raw = build_export_metadata_comment(
+            "h264", "balanced", 1920, 1080, None, &cal, &autocam, true,
+        );
+        let fixed_json: serde_json::Value = serde_json::from_str(&fixed_raw).expect("valid JSON");
+        let fixed = &fixed_json["reco_export"];
+        assert_eq!(fixed["resolution"], "1920x1080");
+        assert_eq!(fixed["size_mode"], "fixed");
+        assert!(fixed["fixed_pose"].is_null());
+        assert_eq!(fixed["autocam"]["enabled"], true);
+        assert_eq!(fixed["autocam"]["model_path"], "models/player.onnx");
+        assert_eq!(fixed["autocam"]["tracking_mode"], "field");
+        assert_eq!(fixed["autocam"]["detection_interval"], 2);
+        assert_eq!(fixed["autocam"]["lookahead_secs"], 1.5);
+        assert_eq!(fixed["autocam"]["panner_preset"], "soccer");
+        assert_eq!(fixed["autocam"]["framing"], "frame_all");
+        assert_eq!(fixed["autocam"]["lock_pitch"], true);
+        assert_eq!(fixed["autocam"]["frame_all_margin_deg"], 6.0);
+    }
+
+    #[test]
+    fn export_metadata_embedding_skips_streaming_destinations() {
+        use reco_io::output::Container;
+
+        assert!(should_embed_export_metadata("match.mp4", Container::Mp4));
+        assert!(should_embed_export_metadata("match.mkv", Container::Mkv));
+        assert!(should_embed_export_metadata("match.mov", Container::Mov));
+        assert!(should_embed_export_metadata(
+            "file:///tmp/match.mp4",
+            Container::Mp4
+        ));
+        assert!(!should_embed_export_metadata(
+            "rtmp://127.0.0.1/live/key",
+            Container::Flv
+        ));
+        assert!(!should_embed_export_metadata(
+            "rtmps://127.0.0.1/live/key",
+            Container::Flv
+        ));
+        assert!(!should_embed_export_metadata(
+            "srt://127.0.0.1:9000",
+            Container::Mkv
+        ));
     }
 }
