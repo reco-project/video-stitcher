@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc::TryRecvError};
 use reco_core::render::color::YuvMatrix;
 use reco_core::source::{FrameSource, SourceError, SourceFrame, SourceInfo};
 
-use crate::adapters::probe_recordings;
+use crate::adapters::probe_recordings_with_first;
 use crate::decode_stream::{self, Message, Restartable};
 use crate::decoder_cleanup::DecoderTask;
 use crate::ffmpeg::{
@@ -136,6 +136,7 @@ struct Probe {
     matrix: YuvMatrix,
     rotations: Vec<i32>,
     counts: Vec<Option<Vec<u64>>>,
+    seekable: Vec<bool>,
     #[cfg(feature = "gpu")]
     pixel_format: reco_core::render::renderer::GpuPixelFormat,
     #[cfg(feature = "gpu")]
@@ -172,16 +173,16 @@ impl Probe {
             })
         };
         let decoder = open(first)?;
-        let (counts, reports) = probe_recordings(inputs);
-        for warning in reports.iter().flat_map(|report| &report.warnings) {
-            log::warn!("{warning}");
-        }
+        let mut first_segments = Vec::with_capacity(inputs.len());
+        first_segments.push(decoder.recording_metadata().ok());
+        let mut seekable = Vec::with_capacity(inputs.len());
+        seekable.push(decoder.is_seekable());
         let fps_rational = decoder.frame_rate().map(|rate| (rate.0, rate.1));
         let mut info = SourceInfo {
             camera_sizes: vec![(decoder.width(), decoder.height())],
             fps: fps_rational.map_or(0.0, |(num, den)| f64::from(num) / f64::from(den)),
             fps_rational,
-            total_frames: frame_set_count(&counts, offset),
+            total_frames: None,
         };
         let backend = decoder.backend();
         let full_range = decoder.is_full_range();
@@ -206,6 +207,8 @@ impl Probe {
                 });
             }
             merge_frame_rate(&mut info, decoder.frame_rate(), input.first_path())?;
+            first_segments.push(decoder.recording_metadata().ok());
+            seekable.push(decoder.is_seekable());
             info.camera_sizes.push((decoder.width(), decoder.height()));
             rotations.push(decoder.rotation());
             colors.push(decoder.color_metadata());
@@ -218,6 +221,11 @@ impl Probe {
                     && decoder.probe_native_file_frames();
             }
         }
+        let (counts, reports) = probe_recordings_with_first(inputs, &first_segments);
+        for warning in reports.iter().flat_map(|report| &report.warnings) {
+            log::warn!("{warning}");
+        }
+        info.total_frames = frame_set_count(&counts, offset);
         let (color, matrix) =
             ColorMetadata::reconcile(&colors).map_err(|reason| SourceError::Init {
                 path: first.first_path().display().to_string(),
@@ -231,6 +239,7 @@ impl Probe {
             matrix,
             rotations,
             counts,
+            seekable,
             #[cfg(feature = "gpu")]
             pixel_format,
             #[cfg(feature = "gpu")]
@@ -291,7 +300,7 @@ impl FileSource {
         Self {
             stream: None,
             cleanup: DecoderTask::default(),
-            inputs: Arc::new(DecodeInputs::new(inputs, offset, backend)),
+            inputs: Arc::new(DecodeInputs::new(inputs, offset, backend, &probe.seekable)),
             probe,
             current_frame: 0,
             target: 0,

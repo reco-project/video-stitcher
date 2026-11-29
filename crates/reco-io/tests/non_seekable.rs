@@ -1,0 +1,475 @@
+//! Deterministic reproduction and regression tests for non-seekable / GVFS
+//! (`ESPIPE` / "Illegal seek") inputs across `VideoDecoder` and `calibration_io`.
+
+#![cfg(feature = "ffmpeg")]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::thread::JoinHandle;
+
+use reco_core::sink::{OutputFrame, OutputSink, PixelFormat};
+use reco_io::adapters::FfmpegFileEncoder;
+use reco_io::ffmpeg::calibration_io::{self, CalibrationIoError};
+use reco_io::ffmpeg::decoder::VideoDecoder;
+use reco_io::ffmpeg::encoder::EncoderConfig;
+use reco_io::output::Container;
+
+const WIDTH: u32 = 256;
+const HEIGHT: u32 = 256;
+const FPS: (i32, i32) = (30, 1);
+
+fn expected_luma(index: usize) -> u8 {
+    24 + (index as u8) * 10
+}
+
+fn center_luma(y: &[u8]) -> u8 {
+    y[128 * WIDTH as usize + 128]
+}
+
+/// Write a Matroska clip larger than FFmpeg's 32 KiB `AVIOContext` read buffer
+/// and with multiple keyframes, so seeking across the stream cannot be served
+/// from FFmpeg's internal buffer and must invoke underlying I/O seek.
+fn write_numbered_mkv(path: &Path, frames: usize, offset: usize) {
+    let config = EncoderConfig {
+        encoder_name: Some("ffv1".into()),
+        container: Container::Mkv,
+        gop_size: Some(1),
+        ..Default::default()
+    };
+    let mut encoder = FfmpegFileEncoder::new(path, WIDTH, HEIGHT, FPS, &config).unwrap();
+    let y_len = (WIDTH * HEIGHT) as usize;
+    let mut pixels = vec![128u8; y_len * 3 / 2];
+    for index in 0..frames {
+        // High-entropy noise keeps FFV1 frames well above 16 KiB each, while
+        // the center 32x32 patch encodes the exact frame index.
+        let base = expected_luma(offset + index);
+        let mut rng = ((offset + index) as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for byte in &mut pixels[..y_len] {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *byte = ((rng >> 56) as u8).clamp(16, 235);
+        }
+        for row in 112..144 {
+            let start = row * WIDTH as usize + 112;
+            pixels[start..start + 32].fill(base);
+        }
+        encoder
+            .consume(OutputFrame {
+                data: &pixels,
+                width: WIDTH,
+                height: HEIGHT,
+                format: PixelFormat::Nv12,
+                pts_us: None,
+            })
+            .unwrap();
+    }
+    encoder.finish().unwrap();
+}
+
+fn write_numbered_fmp4(path: &Path, frames: usize) {
+    let config = EncoderConfig {
+        encoder_name: Some("libx264".into()),
+        container: Container::Mp4Fragmented,
+        gop_size: Some(2),
+        ..Default::default()
+    };
+    let mut encoder = FfmpegFileEncoder::new(path, WIDTH, HEIGHT, FPS, &config).unwrap();
+    let y_len = (WIDTH * HEIGHT) as usize;
+    let mut pixels = vec![128u8; y_len * 3 / 2];
+    for index in 0..frames {
+        let base = expected_luma(index);
+        let mut rng = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for byte in &mut pixels[..y_len] {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *byte = ((rng >> 56) as u8).clamp(16, 235);
+        }
+        for row in 112..144 {
+            let start = row * WIDTH as usize + 112;
+            pixels[start..start + 32].fill(base);
+        }
+        encoder
+            .consume(OutputFrame {
+                data: &pixels,
+                width: WIDTH,
+                height: HEIGHT,
+                format: PixelFormat::Nv12,
+                pts_us: None,
+            })
+            .unwrap();
+    }
+    encoder.finish().unwrap();
+}
+
+/// Local non-seekable HTTP stream server (no `Content-Length`, no byte-range
+/// support) so FFmpeg opens the stream with `AVIOContext.seekable == 0` while
+/// each reopen receives a clean, isolated stream starting at byte 0.
+struct NonSeekableHttpStream {
+    addr: SocketAddr,
+    url: PathBuf,
+    opens: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    server: Option<JoinHandle<()>>,
+}
+
+impl NonSeekableHttpStream {
+    fn new(name: &str, payload: Vec<u8>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap();
+        let url = PathBuf::from(format!("http://{addr}/{name}"));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_opens = Arc::clone(&opens);
+        let thread_stop = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            let payload = Arc::new(payload);
+            while let Ok((mut stream, _)) = listener.accept() {
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                thread_opens.fetch_add(1, Ordering::AcqRel);
+                let data = Arc::clone(&payload);
+                handlers.push(std::thread::spawn(move || {
+                    let mut req_buf = [0u8; 4096];
+                    let _ = stream.read(&mut req_buf);
+                    let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(header).is_ok() {
+                        let chunk_header = format!("{:x}\r\n", data.len());
+                        if stream.write_all(chunk_header.as_bytes()).is_ok()
+                            && stream.write_all(&data).is_ok()
+                        {
+                            let _ = stream.write_all(b"\r\n0\r\n\r\n");
+                        }
+                    }
+                    let _ = stream.flush();
+                }));
+            }
+            for handle in handlers {
+                let _ = handle.join();
+            }
+        });
+
+        Self {
+            addr,
+            url,
+            opens,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.url
+    }
+
+    fn open_count(&self) -> usize {
+        self.opens.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for NonSeekableHttpStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+#[test]
+fn non_seekable_http_video_decoder_seek_forward_and_backward() {
+    let dir = tempfile::tempdir().unwrap();
+    let backing = dir.path().join("source.mkv");
+    write_numbered_mkv(&backing, 12, 0);
+    let payload = std::fs::read(&backing).unwrap();
+    assert!(
+        payload.len() > 256 * 1024,
+        "fixture must exceed AVIO buffer size, got {} bytes",
+        payload.len()
+    );
+    let stream = NonSeekableHttpStream::new("stream.mkv", payload);
+
+    let mut decoder = VideoDecoder::open_software(stream.path()).unwrap();
+    assert!(!decoder.is_seekable(), "stream should report non-seekable");
+    assert_eq!(stream.open_count(), 1);
+
+    // Decode past the AVIO buffer, then seek backward to 0.
+    for _ in 0..6 {
+        assert!(decoder.next_frame().unwrap().is_some());
+    }
+    decoder.seek_to_secs(0.0).unwrap();
+    let frame = decoder.next_frame().unwrap().expect("missing frame 0");
+    assert!(
+        center_luma(&frame.y).abs_diff(expected_luma(0)) <= 2,
+        "got {}, expected {}",
+        center_luma(&frame.y),
+        expected_luma(0)
+    );
+    assert_eq!(stream.open_count(), 2, "backward seek should reopen once");
+
+    // Forward seek from frame 0 stays on the active stream without reopening.
+    decoder.seek_to_secs(5.0 / 30.0).unwrap();
+    let frame = decoder.next_frame().unwrap().expect("missing frame 5");
+    assert!(
+        center_luma(&frame.y).abs_diff(expected_luma(5)) <= 2,
+        "got {}, expected {}",
+        center_luma(&frame.y),
+        expected_luma(5)
+    );
+    assert_eq!(stream.open_count(), 2, "forward seek should not reopen");
+
+    // Further forward seek still stays on the active stream.
+    decoder.seek_to_secs(9.0 / 30.0).unwrap();
+    let frame = decoder.next_frame().unwrap().expect("missing frame 9");
+    assert!(
+        center_luma(&frame.y).abs_diff(expected_luma(9)) <= 2,
+        "got {}, expected {}",
+        center_luma(&frame.y),
+        expected_luma(9)
+    );
+    assert_eq!(
+        stream.open_count(),
+        2,
+        "second forward seek should not reopen"
+    );
+
+    // Backward seek reopens from start and advances sequentially to target.
+    decoder.seek_to_secs(2.0 / 30.0).unwrap();
+    let frame = decoder.next_frame().unwrap().expect("missing frame 2");
+    assert!(
+        center_luma(&frame.y).abs_diff(expected_luma(2)) <= 2,
+        "got {}, expected {}",
+        center_luma(&frame.y),
+        expected_luma(2)
+    );
+    assert_eq!(stream.open_count(), 3, "backward seek should reopen once");
+}
+
+#[test]
+fn non_seekable_http_fmp4_recovers_from_illegal_seek() {
+    let dir = tempfile::tempdir().unwrap();
+    let backing = dir.path().join("source.mp4");
+    write_numbered_fmp4(&backing, 12);
+    let payload = std::fs::read(&backing).unwrap();
+    let stream = NonSeekableHttpStream::new("stream.mp4", payload);
+
+    let mut decoder = VideoDecoder::open_software(stream.path()).unwrap();
+    assert!(!decoder.is_seekable());
+    for _ in 0..6 {
+        assert!(decoder.next_frame().unwrap().is_some());
+    }
+    decoder.seek_to_secs(2.0 / 30.0).unwrap();
+    let frame = decoder.next_frame().unwrap().expect("missing frame 2");
+    assert!(
+        center_luma(&frame.y).abs_diff(expected_luma(2)) <= 2,
+        "got {}, expected {}",
+        center_luma(&frame.y),
+        expected_luma(2)
+    );
+    assert_eq!(stream.open_count(), 2);
+}
+
+#[test]
+fn non_seekable_http_chained_decoder_seeks_across_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg0_path = dir.path().join("seg0.mkv");
+    let seg1_path = dir.path().join("seg1.mkv");
+    write_numbered_mkv(&seg0_path, 6, 0);
+    write_numbered_mkv(&seg1_path, 6, 6);
+    let seg0 = NonSeekableHttpStream::new("seg0.mkv", std::fs::read(&seg0_path).unwrap());
+    let seg1 = NonSeekableHttpStream::new("seg1.mkv", std::fs::read(&seg1_path).unwrap());
+
+    let paths = vec![seg0.path().to_path_buf(), seg1.path().to_path_buf()];
+    let mut decoder = VideoDecoder::open_chained(&paths).unwrap();
+    assert!(!decoder.is_seekable());
+
+    // Forward seek into segment 1.
+    decoder.seek_to_secs(8.0 / 30.0).unwrap();
+    let frame = decoder.next_frame().unwrap().expect("missing frame 8");
+    assert!(
+        center_luma(&frame.y).abs_diff(expected_luma(8)) <= 2,
+        "got {}, expected {}",
+        center_luma(&frame.y),
+        expected_luma(8)
+    );
+
+    // Backward seek into segment 0.
+    decoder.seek_to_secs(2.0 / 30.0).unwrap();
+    let frame = decoder.next_frame().unwrap().expect("missing frame 2");
+    assert!(
+        center_luma(&frame.y).abs_diff(expected_luma(2)) <= 2,
+        "got {}, expected {}",
+        center_luma(&frame.y),
+        expected_luma(2)
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fifo_tests {
+    use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
+
+    /// Single-session Unix FIFO feeding a real container payload over FFmpeg's
+    /// `file` protocol so the kernel returns `ESPIPE` on `lseek` and FFmpeg
+    /// sets `AVIOContext.seekable == 0`.
+    struct OneShotFifo {
+        path: PathBuf,
+        opens: Arc<AtomicUsize>,
+        done: Arc<AtomicBool>,
+        feeder: Option<JoinHandle<()>>,
+    }
+
+    impl OneShotFifo {
+        fn new(path: PathBuf, payload: Vec<u8>) -> Self {
+            let status = Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .expect("mkfifo should be available on Unix");
+            assert!(status.success(), "mkfifo failed with {status}");
+
+            let opens = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(AtomicBool::new(false));
+            let thread_path = path.clone();
+            let thread_opens = Arc::clone(&opens);
+            let thread_done = Arc::clone(&done);
+
+            let feeder = std::thread::spawn(move || {
+                if let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&thread_path) {
+                    thread_opens.fetch_add(1, Ordering::AcqRel);
+                    let _ = writer.write_all(&payload);
+                }
+                thread_done.store(true, Ordering::Release);
+            });
+
+            Self {
+                path,
+                opens,
+                done,
+                feeder: Some(feeder),
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn open_count(&self) -> usize {
+            self.opens.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for OneShotFifo {
+        fn drop(&mut self) {
+            while !self.done.load(Ordering::Acquire) {
+                let _ = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_NONBLOCK)
+                    .open(&self.path);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if let Some(feeder) = self.feeder.take() {
+                let _ = feeder.join();
+            }
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn non_seekable_fifo_video_decoder_forward_seeks_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("source.mkv");
+        write_numbered_mkv(&backing, 12, 0);
+        let payload = std::fs::read(&backing).unwrap();
+        let fifo = OneShotFifo::new(dir.path().join("stream.mkv"), payload);
+
+        let mut decoder = VideoDecoder::open_software(fifo.path()).unwrap();
+        assert!(!decoder.is_seekable(), "FIFO must be detected non-seekable");
+
+        decoder.seek_to_secs(4.0 / 30.0).unwrap();
+        let frame = decoder.next_frame().unwrap().expect("missing frame 4");
+        assert!(center_luma(&frame.y).abs_diff(expected_luma(4)) <= 2);
+
+        decoder.seek_to_secs(9.0 / 30.0).unwrap();
+        let frame = decoder.next_frame().unwrap().expect("missing frame 9");
+        assert!(center_luma(&frame.y).abs_diff(expected_luma(9)) <= 2);
+        assert_eq!(fifo.open_count(), 1);
+    }
+
+    #[test]
+    fn non_seekable_fifo_calibration_extract_frames_succeeds_in_single_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("source.mkv");
+        write_numbered_mkv(&backing, 12, 0);
+        let payload = std::fs::read(&backing).unwrap();
+        let fifo = OneShotFifo::new(dir.path().join("cal.mkv"), payload);
+
+        // Unsorted with duplicates, matching the calibration contract.
+        let indices = [7, 0, 3, 7, 2];
+        let frames = calibration_io::extract_frames(fifo.path(), &indices).unwrap();
+        assert_eq!(frames.len(), indices.len());
+        for (frame, &index) in frames.iter().zip(&indices) {
+            assert!(
+                center_luma(&frame.y).abs_diff(expected_luma(index as usize)) <= 2,
+                "index {index}: got {}, expected {}",
+                center_luma(&frame.y),
+                expected_luma(index as usize)
+            );
+        }
+        assert_eq!(
+            fifo.open_count(),
+            1,
+            "non-seekable calibration extraction should complete in one pass"
+        );
+    }
+
+    #[test]
+    fn non_seekable_fifo_calibration_extract_frames_reports_missing_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("source.mkv");
+        write_numbered_mkv(&backing, 6, 0);
+        let payload = std::fs::read(&backing).unwrap();
+        let fifo = OneShotFifo::new(dir.path().join("cal_missing.mkv"), payload);
+
+        let err = calibration_io::extract_frames(fifo.path(), &[1, 99]).unwrap_err();
+        assert!(
+            matches!(err, CalibrationIoError::FrameUnavailable(99)),
+            "expected FrameUnavailable(99), got {err:?}"
+        );
+        assert_eq!(fifo.open_count(), 1);
+    }
+
+    #[test]
+    fn non_seekable_fifo_fmp4_calibration_extract_frames_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("source.mp4");
+        write_numbered_fmp4(&backing, 12);
+        let payload = std::fs::read(&backing).unwrap();
+        let fifo = OneShotFifo::new(dir.path().join("cal.mp4"), payload);
+
+        let indices = [8, 1, 5];
+        let frames = calibration_io::extract_frames(fifo.path(), &indices).unwrap();
+        assert_eq!(frames.len(), indices.len());
+        for (frame, &index) in frames.iter().zip(&indices) {
+            assert!(
+                center_luma(&frame.y).abs_diff(expected_luma(index as usize)) <= 2,
+                "index {index}: got {}, expected {}",
+                center_luma(&frame.y),
+                expected_luma(index as usize)
+            );
+        }
+        assert_eq!(fifo.open_count(), 1);
+    }
+}
