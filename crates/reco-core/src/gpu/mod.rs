@@ -311,6 +311,11 @@ impl GpuContext {
         &self.adapter_info.name
     }
 
+    /// Maximum 2D texture width and height supported by the active GPU device.
+    pub fn max_texture_dimension_2d(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
     /// Best-effort query of (free, total) VRAM in bytes for the selected
     /// adapter, or `None` if this backend exposes no budget API.
     ///

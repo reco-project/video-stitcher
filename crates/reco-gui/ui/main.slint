@@ -124,6 +124,20 @@ export component RecoApp inherits Window {
     in-out property <int> export-audio-choice: 1;
     in-out property <int> export-width: 1920;
     in-out property <int> export-height: 1080;
+    in-out property <bool> export-native-panorama: false;
+    in-out property <bool> export-native-available: false;
+    in-out property <int> export-native-width: 0;
+    in-out property <int> export-native-height: 0;
+    in-out property <string> export-native-error: "";
+    changed export-native-panorama => {
+        if (self.export-native-panorama) {
+            self.export-autocam-enabled = false;
+            if (self.export-native-available) {
+                self.export-width = self.export-native-width;
+                self.export-height = self.export-native-height;
+            }
+        }
+    }
     in-out property <string> export-codec: "h264";
     in-out property <[string]> available-codecs: ["h264", "hevc", "av1"];
     in-out property <string> export-quality: "balanced";
@@ -2781,21 +2795,35 @@ export component RecoApp inherits Window {
                                         }
 
                                         ComboBox {
-                                            model: ["1080p (1920x1080)", "720p (1280x720)", "2K (2560x1440)", "4K (3840x2160)"];
-                                            current-index: root.export-width == 1280 ? 1 : root.export-width == 2560 ? 2 : root.export-width == 3840 ? 3 : 0;
+                                            model: ["1080p (1920x1080)", "720p (1280x720)", "2K (2560x1440)", "4K (3840x2160)", "Native panorama"];
+                                            current-index: root.export-native-panorama ? 4
+                                                : root.export-width == 1280 ? 1
+                                                : root.export-width == 2560 ? 2
+                                                : root.export-width == 3840 ? 3
+                                                : 0;
                                             selected(v) => {
-                                                if (v == "720p (1280x720)") {
-                                                    root.export-width = 1280;
-                                                    root.export-height = 720;
-                                                } else if (v == "2K (2560x1440)") {
-                                                    root.export-width = 2560;
-                                                    root.export-height = 1440;
-                                                } else if (v == "4K (3840x2160)") {
-                                                    root.export-width = 3840;
-                                                    root.export-height = 2160;
+                                                if (v == "Native panorama") {
+                                                    root.export-native-panorama = true;
+                                                    root.export-autocam-enabled = false;
+                                                    if (root.export-native-available) {
+                                                        root.export-width = root.export-native-width;
+                                                        root.export-height = root.export-native-height;
+                                                    }
                                                 } else {
-                                                    root.export-width = 1920;
-                                                    root.export-height = 1080;
+                                                    root.export-native-panorama = false;
+                                                    if (v == "720p (1280x720)") {
+                                                        root.export-width = 1280;
+                                                        root.export-height = 720;
+                                                    } else if (v == "2K (2560x1440)") {
+                                                        root.export-width = 2560;
+                                                        root.export-height = 1440;
+                                                    } else if (v == "4K (3840x2160)") {
+                                                        root.export-width = 3840;
+                                                        root.export-height = 2160;
+                                                    } else {
+                                                        root.export-width = 1920;
+                                                        root.export-height = 1080;
+                                                    }
                                                 }
                                             }
                                         }
@@ -2804,11 +2832,29 @@ export component RecoApp inherits Window {
                                     VerticalLayout {
                                         spacing: 4px;
                                         Text {
-                                            text: root.export-width + " x " + root.export-height;
-                                            color: Theme.text-muted;
+                                            text: root.export-native-panorama && !root.export-native-available
+                                                ? "Unavailable"
+                                                : root.export-width + " x " + root.export-height;
+                                            color: root.export-native-panorama && !root.export-native-available
+                                                ? Theme.accent-error
+                                                : Theme.text-muted;
                                             font-size: 12px;
                                         }
                                     }
+                                }
+
+                                if root.export-native-panorama && !root.export-native-available: Text {
+                                    text: root.export-native-error != "" ? root.export-native-error : "Native panorama is unavailable for this calibration.";
+                                    color: Theme.accent-error;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.export-native-panorama && root.export-native-available && root.export-width > 4096 && root.export-codec == "h264": Text {
+                                    text: "Native width exceeds H.264 4096px limit: select HEVC or AV1.";
+                                    color: Theme.accent-warn;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
                                 }
 
                                 HorizontalBox {
@@ -2959,13 +3005,20 @@ export component RecoApp inherits Window {
                                     CheckBox {
                                         text: "Enable";
                                         checked <=> root.export-autocam-enabled;
-                                        enabled: root.ai-available;
+                                        enabled: root.ai-available && !root.export-native-panorama;
                                     }
                                 }
 
                                 Text {
                                     text: root.ai-status;
                                     color: root.ai-available ? Theme.accent : Theme.accent-error;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.export-native-panorama: Text {
+                                    text: "AI tracking is disabled in Native panorama mode (fixed full-court pose).";
+                                    color: Theme.text-muted;
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }
@@ -3246,7 +3299,7 @@ export component RecoApp inherits Window {
                             // Block when AI tracking is on but no model is
                             // picked - otherwise the export runs with no
                             // tracking and no warning.
-                            enabled: root.export-output-path != "" && !(root.export-stream-enabled && root.export-stream-url == "") && !(root.export-autocam-enabled && root.export-model-path == "");
+                            enabled: root.export-output-path != "" && (!root.export-native-panorama || root.export-native-available) && !(root.export-stream-enabled && root.export-stream-url == "") && !(root.export-autocam-enabled && root.export-model-path == "");
                                 clicked => {
                                     root.start-export();
                                 }

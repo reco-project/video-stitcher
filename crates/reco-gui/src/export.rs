@@ -42,6 +42,7 @@ pub struct ExportRequest {
     pub events_path: Option<PathBuf>,
     pub width: u32,
     pub height: u32,
+    pub fixed_pose: Option<reco_core::geometry::RenderPose>,
     pub codec: String,
     pub quality: String,
     pub window: reco_io::ProcessingWindow,
@@ -235,6 +236,7 @@ pub fn run_export(
         events_path,
         width,
         height,
+        fixed_pose,
         codec: codec_str,
         quality: quality_str,
         window,
@@ -262,6 +264,7 @@ pub fn run_export(
 
     #[cfg(feature = "autocam")]
     if autocam.enabled
+        && fixed_pose.is_none()
         && autocam.tracking_mode != "sweep"
         && !autocam.model_path.is_empty()
         && let Err(error) =
@@ -321,10 +324,14 @@ pub fn run_export(
         });
     });
 
+    if let Some(pose) = fixed_pose {
+        job = job.fixed_pose(pose);
+    }
     if let Some(path) = calibration_path {
         job = job.protect_input(path);
     }
-    if autocam.enabled && !autocam.model_path.is_empty() {
+    let autocam_active = autocam.enabled && fixed_pose.is_none();
+    if autocam_active && !autocam.model_path.is_empty() {
         job = job.protect_input(&autocam.model_path);
     }
     if let Some(url) = stream_url {
@@ -372,12 +379,12 @@ pub fn run_export(
     });
 
     #[cfg(feature = "autocam")]
-    if autocam.enabled && autocam.lookahead_secs > 0.0 {
+    if autocam_active && autocam.lookahead_secs > 0.0 {
         job = job.lookahead(autocam.lookahead_secs);
     }
 
     #[cfg(feature = "autocam")]
-    if autocam.enabled && !autocam.model_path.is_empty() {
+    if autocam_active && !autocam.model_path.is_empty() {
         let ac = autocam.clone();
         let status_weak = app_weak.clone();
         job = job.on_session(move |session, source| {
@@ -575,6 +582,7 @@ mod tests {
                     events_path: None,
                     width: 64,
                     height: 36,
+                    fixed_pose: None,
                     codec: "h264".into(),
                     quality: "fast".into(),
                     window: reco_io::ProcessingWindow::full(),
@@ -748,6 +756,7 @@ mod tests {
                 events_path: None,
                 width: 64,
                 height: 36,
+                fixed_pose: None,
                 codec: "h264".into(),
                 quality: "fast".into(),
                 window: reco_io::ProcessingWindow::until(2.0).unwrap(),
@@ -811,5 +820,87 @@ mod tests {
         drop(tx);
         assert!(matches!(poll_export(&rx), Some(ExportOutcome::Cancelled)));
         assert!(matches!(poll_export(&rx), Some(ExportOutcome::Failed(_))));
+    }
+
+    #[test]
+    fn native_panorama_export_request_skips_autocam_and_preflights_h264_dimensions() {
+        use reco_core::calibration::{Calibration, Framing, Lens};
+        use reco_core::projection::LShape;
+
+        let lens = Lens::fisheye(
+            3840,
+            2160,
+            1950.0,
+            1950.0,
+            1920.0,
+            1080.0,
+            [-0.02, 0.004, 0.0, 0.0],
+        );
+        let cal = Calibration::new(
+            vec![lens.clone(), lens],
+            LShape {
+                intersect: 0.5,
+                x_ty: 0.0,
+                x_rz: 0.0,
+                z_rx: 0.0,
+                x_rx: 0.0,
+                z_rz: 0.0,
+                blend_width: 0.05,
+                seam_offset: 0.0,
+            },
+            Framing {
+                axis_offset: 0.25,
+                tilt: 0.0,
+                roll: 0.0,
+            },
+        );
+        let native = cal.native_panorama(None).unwrap();
+        assert!(native.width > 4096);
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("native-h264.mp4");
+        let outcome = run_export(
+            ExportRequest {
+                inputs: Inputs::Files(vec![
+                    reco_io::InputPath::Single(dir.path().join("missing-left.mp4")),
+                    reco_io::InputPath::Single(dir.path().join("missing-right.mp4")),
+                ]),
+                calibration: cal,
+                calibration_path: None,
+                output: output.clone(),
+                stream_url: None,
+                audio: reco_io::output::AudioMode::Disabled,
+                replay_enabled: false,
+                events_path: None,
+                width: native.width,
+                height: native.height,
+                fixed_pose: Some(native.pose),
+                codec: "h264".into(),
+                quality: "fast".into(),
+                window: reco_io::ProcessingWindow::full(),
+                // Even if stale autocam fields were populated with a missing model,
+                // fixed_pose bypasses autocam and hits H.264 dimension preflight cleanly.
+                autocam: AutocamUiConfig {
+                    enabled: true,
+                    model_path: dir
+                        .path()
+                        .join("missing-model.onnx")
+                        .to_string_lossy()
+                        .into_owned(),
+                    tracking_mode: "field".into(),
+                    ..Default::default()
+                },
+            },
+            Arc::new(OnceLock::new()),
+            slint::Weak::default(),
+            &Arc::new(AtomicBool::new(false)),
+        );
+        let ExportOutcome::Failed(error) = outcome else {
+            panic!("expected early H.264 dimension preflight failure, got {outcome:?}");
+        };
+        let msg = error.to_string();
+        assert!(msg.contains("4096"), "{msg}");
+        assert!(msg.contains("--codec hevc"), "{msg}");
+        assert!(!output.exists());
     }
 }

@@ -21,6 +21,7 @@ pub(crate) mod l_shape;
 pub(crate) mod panorama;
 pub use panorama::Panorama;
 
+pub use coverage::native::{NativePanorama, NativePanoramaError};
 pub use cylinder::Cylinder;
 pub use l_shape::{DEFAULT_BLEND_WIDTH, LShape, SEAM_OFFSET_RANGE};
 

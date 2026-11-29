@@ -28,8 +28,12 @@ pub struct StitchArgs<'a> {
     pub calibration: &'a str,
     pub output: &'a str,
     pub stream_url: Option<String>,
-    pub width: u32,
-    pub height: u32,
+    /// Derive output dimensions and fixed pose from calibration geometry (`--size native`).
+    pub native_size: bool,
+    /// Optional width cap for `--size native`.
+    pub max_width: Option<u32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
     pub blend: Option<f32>,
     pub seam_offset: Option<f32>,
     pub show_seam_line: bool,
@@ -77,17 +81,49 @@ pub struct StitchArgs<'a> {
     pub panner_preset: Option<&'a str>,
 }
 
+/// Validate size/tracking option combinations before touching calibration or media files.
+fn validate_size_args(args: &StitchArgs<'_>) -> anyhow::Result<()> {
+    if args.max_width.is_some() && !args.native_size {
+        anyhow::bail!("--max-width requires --size native");
+    }
+    if let Some(max_w) = args.max_width {
+        anyhow::ensure!(
+            max_w >= 2,
+            "--max-width must be at least 2 pixels, got {max_w}"
+        );
+    }
+    if args.native_size {
+        anyhow::ensure!(
+            args.width.is_none() && args.height.is_none(),
+            "--size native cannot be combined with --width or --height"
+        );
+        anyhow::ensure!(
+            args.panorama_arc.is_none() && args.panorama_vertical_fov.is_none(),
+            "--size native cannot be combined with --panorama-arc"
+        );
+        anyhow::ensure!(
+            args.model_path.is_none()
+                && args.trajectory_path.is_none()
+                && args.tracking_mode != "sweep",
+            "--size native uses a fixed panorama pose and cannot be combined with --model, --trajectory, or --tracking sweep"
+        );
+    } else {
+        const MAX_DIM: u32 = 8192;
+        let width = args.width.unwrap_or(1920);
+        let height = args.height.unwrap_or(1080);
+        anyhow::ensure!(
+            width > 0 && width <= MAX_DIM && height > 0 && height <= MAX_DIM,
+            "Output dimensions {width}x{height} out of range: width and height must be 1..={MAX_DIM}",
+        );
+    }
+    Ok(())
+}
+
 /// Run the stitch subcommand.
 pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow::Result<()> {
     #[cfg(feature = "autocam")]
     let tracking_mode = crate::helpers::parse_tracking_mode(args.tracking_mode)?;
-    const MAX_DIM: u32 = 8192;
-    anyhow::ensure!(
-        args.width > 0 && args.width <= MAX_DIM && args.height > 0 && args.height <= MAX_DIM,
-        "Output dimensions {}x{} out of range: width and height must be 1..={MAX_DIM}",
-        args.width,
-        args.height,
-    );
+    validate_size_args(&args)?;
 
     #[cfg(feature = "autocam")]
     if args.trajectory_path.is_none()
@@ -131,6 +167,32 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             "fixed panorama output does not support autocam or trajectory pan/zoom"
         );
     }
+    let resolved_native = if args.native_size {
+        let native = cal.native_panorama(args.max_width)?;
+        println!(
+            "Native panorama: {}x{} (yaw={:.2} deg, pitch={:.2} deg, vfov={:.2} deg)",
+            native.width,
+            native.height,
+            native.pose.yaw.to_degrees(),
+            native.pose.pitch.to_degrees(),
+            native.pose.fov_degrees,
+        );
+        log::info!(
+            "Native panorama: {}x{} (yaw={:.2} deg, pitch={:.2} deg, vfov={:.2} deg)",
+            native.width,
+            native.height,
+            native.pose.yaw.to_degrees(),
+            native.pose.pitch.to_degrees(),
+            native.pose.fov_degrees,
+        );
+        Some(native)
+    } else {
+        None
+    };
+    let (out_width, out_height) = match resolved_native {
+        Some(native) => (native.width, native.height),
+        None => (args.width.unwrap_or(1920), args.height.unwrap_or(1080)),
+    };
     let mut job = args.live_input.job(args.inputs, cal, args.output)?;
     for path in [
         Some(args.calibration),
@@ -146,7 +208,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     job = job
         .audio(args.audio_source)
         .quality(args.quality.parse().map_err(anyhow::Error::msg)?)
-        .resolution(args.width, args.height)
+        .resolution(out_width, out_height)
         .on_stream_ready(move |monitor| {
             let _ = stream_ready.set(monitor);
         })
@@ -163,6 +225,10 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             // reflects only the decode → stitch → encode loop.
             progress.report_with_elapsed(p.frames_completed, p.elapsed);
         });
+
+    if let Some(native) = resolved_native {
+        job = job.fixed_pose(native.pose);
+    }
 
     if let Some(url) = args.stream_url {
         job = job.stream_to(url);
@@ -444,5 +510,94 @@ mod tests {
                 .to_string()
                 .contains("cancelled after 3 frames; finalized output: output.mp4")
         );
+    }
+
+    fn base_stitch_args<'a>(inputs: &'a [String]) -> StitchArgs<'a> {
+        StitchArgs {
+            inputs,
+            live_input: Default::default(),
+            audio_source: reco_io::output::AudioMode::Disabled,
+            calibration: "missing-cal.json",
+            output: "missing-out.mp4",
+            stream_url: None,
+            native_size: false,
+            max_width: None,
+            width: None,
+            height: None,
+            blend: None,
+            seam_offset: None,
+            show_seam_line: false,
+            panorama_arc: None,
+            panorama_vertical_fov: None,
+            window: reco_io::ProcessingWindow::full(),
+            max_frames: None,
+            encoder_name: None,
+            encoder_device: None,
+            codec: None,
+            quality: "balanced",
+            sync_offset: None,
+            model_path: None,
+            detection_interval: 1,
+            lookahead: 0.0,
+            lookahead_memory_bytes: None,
+            tracking_mode: "field",
+            quality_value: None,
+            preset: None,
+            container: None,
+            replay_path: None,
+            replay_scale: None,
+            no_zero_copy: false,
+            cpu: true,
+            events_path: None,
+            trajectory_path: None,
+            panner_config_path: None,
+            panner_preset: None,
+        }
+    }
+
+    #[test]
+    fn native_size_rejects_sweep_and_conflicting_flags_before_opening_files() {
+        let inputs = vec!["left.mp4".to_string(), "right.mp4".to_string()];
+
+        // Default fixed size (omitted width/height -> 1920x1080) is valid.
+        assert!(validate_size_args(&base_stitch_args(&inputs)).is_ok());
+
+        // --size native with --tracking sweep must fail before touching calibration or inputs.
+        let mut sweep = base_stitch_args(&inputs);
+        sweep.native_size = true;
+        sweep.tracking_mode = "sweep";
+        let err = run_stitch(sweep, &Arc::new(AtomicBool::new(false))).unwrap_err();
+        assert!(
+            err.to_string().contains("--tracking sweep"),
+            "expected sweep conflict error before opening calibration, got: {err}"
+        );
+
+        // --max-width without --size native must fail.
+        let mut orphan_max = base_stitch_args(&inputs);
+        orphan_max.max_width = Some(4096);
+        assert!(validate_size_args(&orphan_max).is_err());
+
+        // --size native with explicit --width or --height must fail.
+        let mut with_w = base_stitch_args(&inputs);
+        with_w.native_size = true;
+        with_w.width = Some(1920);
+        assert!(validate_size_args(&with_w).is_err());
+
+        let mut with_h = base_stitch_args(&inputs);
+        with_h.native_size = true;
+        with_h.height = Some(1080);
+        assert!(validate_size_args(&with_h).is_err());
+
+        // --size native with --max-width 0 must fail.
+        let mut zero_max = base_stitch_args(&inputs);
+        zero_max.native_size = true;
+        zero_max.max_width = Some(0);
+        assert!(validate_size_args(&zero_max).is_err());
+
+        // Valid --size native with optional --max-width.
+        let mut valid_native = base_stitch_args(&inputs);
+        valid_native.native_size = true;
+        valid_native.max_width = Some(5760);
+        assert!(validate_size_args(&valid_native).is_ok());
     }
 }

@@ -90,7 +90,16 @@ impl StitchCore {
                 "invalid presentation pose or frame duration".into(),
             ));
         }
-        let pose = if !self.constrained_look {
+        let pose = if let Some(fixed) = self.fixed_render_pose {
+            if !fixed.yaw.is_finite()
+                || !fixed.pitch.is_finite()
+                || !fixed.fov_degrees.is_finite()
+                || !(1.0..=179.0).contains(&fixed.fov_degrees)
+            {
+                return Err(StitchCoreError::Config("invalid fixed render pose".into()));
+            }
+            fixed
+        } else if !self.constrained_look {
             self.calibration().world_to_render_pose(requested)
         } else {
             self.prepare_coverage()?;
