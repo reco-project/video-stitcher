@@ -946,6 +946,11 @@ impl VideoEncoder {
         &self.encoder_name
     }
 
+    /// Configured `(width, height)` frame dimensions in pixels.
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     /// Observe the optional stream independently of recording, including asynchronous and finalization failures.
     /// Returns `None` only when streaming was not requested.
     pub fn stream_monitor(&self) -> Option<StreamMonitor> {

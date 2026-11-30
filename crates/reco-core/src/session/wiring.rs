@@ -5,7 +5,7 @@
 //! or delegates to the underlying [`StitchCore`](crate::core::StitchCore).
 
 use super::StitchSession;
-use crate::session::sinks::{AttachedSink, SinkOptions, validate_sink_input};
+use crate::session::sinks::{AttachedSink, SinkOptions, validate_sink_dims, validate_sink_input};
 use crate::session::types::SessionError;
 use crate::sink::OutputSink;
 
@@ -22,7 +22,9 @@ impl StitchSession {
     /// # Errors
     ///
     /// Rejects sinks whose [`wants`](OutputSink::wants) the session
-    /// cannot provide (see [`Self::delivery_format`]).
+    /// cannot provide (see [`Self::delivery_format`]), or whose
+    /// [`expected_dims`](OutputSink::expected_dims) disagree with
+    /// [`Self::delivery_dims`].
     pub fn add_sink(
         &mut self,
         sink: Box<dyn OutputSink>,
@@ -31,6 +33,8 @@ impl StitchSession {
         validate_sink_input(self.delivery_format(), sink.wants(), sink.name())
             .map_err(SessionError::Config)?;
         let (width, height) = self.delivery_dims();
+        validate_sink_dims(sink.expected_dims(), (width, height), sink.name())
+            .map_err(SessionError::Config)?;
         self.sinks
             .push(AttachedSink::new(sink, options, width, height));
         Ok(())

@@ -161,6 +161,21 @@ pub(crate) fn validate_sink_input(
     }
 }
 
+pub(crate) fn validate_sink_dims(
+    expected: Option<(u32, u32)>,
+    delivered: (u32, u32),
+    name: &str,
+) -> Result<(), String> {
+    match expected {
+        Some(exp) if exp != delivered => Err(format!(
+            "sink '{name}' expects {}x{} frames, but the session delivers {}x{} \
+             (query StitchSession::delivery_dims before opening the sink)",
+            exp.0, exp.1, delivered.0, delivered.1
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Fan one packed frame out to every attached sink, in attach order.
 ///
 /// `pts_us` belongs to this image, not the current render submission.
@@ -458,5 +473,86 @@ mod tests {
         assert!(
             validate_sink_input(DeliveryFormat::Nv12, RgbaSink.wants(), RgbaSink.name()).is_err()
         );
+    }
+
+    #[test]
+    fn mismatched_expected_dims_is_rejected_while_none_and_matching_pass() {
+        assert!(validate_sink_dims(None, (640, 360), "snapshot").is_ok());
+        assert!(validate_sink_dims(Some((640, 360)), (640, 360), "libx264").is_ok());
+
+        let err = validate_sink_dims(Some((642, 360)), (640, 360), "libx264")
+            .expect_err("mismatched dimensions must be rejected");
+        assert!(err.contains("642x360"), "{err}");
+        assert!(err.contains("640x360"), "{err}");
+        assert!(err.contains("delivery_dims"), "{err}");
+    }
+
+    #[test]
+    fn session_add_sink_rejects_mismatched_expected_dims_at_attach_time() {
+        use crate::calibration::{Calibration, Framing, Lens};
+        use crate::projection::Cylinder;
+        use crate::render::viewport::ViewportSize;
+        use crate::session::{SessionError, StitchSession};
+        use crate::stitch::{CpuExecutor, Executor};
+
+        struct FixedSizeSink((u32, u32));
+        impl OutputSink for FixedSizeSink {
+            fn name(&self) -> &str {
+                "fixed-encoder"
+            }
+            fn wants(&self) -> SinkInput {
+                SinkInput::CpuBytes(PixelFormat::Nv12)
+            }
+            fn expected_dims(&self) -> Option<(u32, u32)> {
+                Some(self.0)
+            }
+            fn consume(&mut self, _f: OutputFrame<'_>) -> Result<(), SinkError> {
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+
+        let cal = Calibration::new(
+            vec![Lens::flat(320, 180)],
+            Cylinder::default(),
+            Framing {
+                axis_offset: 0.0,
+                tilt: 0.0,
+                roll: 0.0,
+            },
+        );
+        // Viewport width 642 rounds down to 640 for NV12 delivery.
+        let exec = CpuExecutor::new(
+            cal,
+            ViewportSize {
+                width: 642,
+                height: 360,
+            },
+            vec![(320, 180)],
+            false,
+        )
+        .expect("cpu executor");
+        let mut session = StitchSession::with_executor(Executor::Cpu(Box::new(exec))).unwrap();
+        assert_eq!(session.delivery_dims(), (640, 360));
+
+        let err = session
+            .add_sink(
+                Box::new(FixedSizeSink((642, 360))),
+                SinkOptions::inline_lossy(),
+            )
+            .expect_err("raw viewport width 642 must be rejected when session delivers 640");
+        assert!(
+            matches!(err, SessionError::Config(ref msg) if msg.contains("642x360") && msg.contains("640x360")),
+            "unexpected error: {err:?}"
+        );
+
+        session
+            .add_sink(
+                Box::new(FixedSizeSink((640, 360))),
+                SinkOptions::inline_lossy(),
+            )
+            .expect("matching delivery_dims must attach cleanly");
     }
 }

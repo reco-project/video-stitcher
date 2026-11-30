@@ -38,7 +38,7 @@ pub enum Nv12CpuError {
 /// The single home for the rounding rule the GPU converter and the CPU
 /// kernel share; both delivery paths hand sinks identically-sized
 /// frames for the same viewport.
-pub fn nv12_dims(width: u32, height: u32) -> (u32, u32) {
+pub const fn nv12_dims(width: u32, height: u32) -> (u32, u32) {
     (width & !3, height & !1)
 }
 

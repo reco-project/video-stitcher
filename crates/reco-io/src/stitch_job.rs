@@ -814,6 +814,18 @@ impl StitchJob {
             (w, h, self.fixed_pose)
         };
         let preflight_encoder = |bit_depth: BitDepth| -> Result<(), StitchError> {
+            let delivery_format = match bit_depth {
+                BitDepth::Eight => reco_core::sink::DeliveryFormat::Nv12,
+                BitDepth::Ten => reco_core::sink::DeliveryFormat::P010,
+            };
+            let (enc_w, enc_h) = delivery_format.viewport_dims(out_w, out_h);
+            if enc_w == 0 || enc_h == 0 {
+                return Err(StitchError::Encoder(reco_core::sink::SinkError::Init {
+                    reason: format!(
+                        "output dimensions {out_w}x{out_h} are too small for {delivery_format:?} delivery (aligned size {enc_w}x{enc_h})"
+                    ),
+                }));
+            }
             let preflight_config = crate::ffmpeg::encoder::EncoderConfig {
                 encoder_name: self.encoder_name.clone(),
                 device: self.encoder_device.clone(),
@@ -827,8 +839,8 @@ impl StitchJob {
                 ..Default::default()
             };
             crate::ffmpeg::encoder::VideoEncoder::preflight_dimensions(
-                out_w,
-                out_h,
+                enc_w,
+                enc_h,
                 &preflight_config,
             )
             .map_err(|e| {
@@ -1089,10 +1101,17 @@ impl StitchJob {
                 color_metadata: source_color,
                 metadata_comment: self.metadata_comment.clone(),
             };
+            let (enc_w, enc_h) = session.delivery_dims();
+            if (enc_w, enc_h) != (out_w, out_h) {
+                log::info!(
+                    "Encoder delivery dimensions adjusted from {out_w}x{out_h} to {enc_w}x{enc_h} for {:?} alignment",
+                    session.delivery_format()
+                );
+            }
             let encoder = crate::adapters::FfmpegFileEncoder::with_live_audio(
                 &self.output,
-                out_w,
-                out_h,
+                enc_w,
+                enc_h,
                 (fps_rational.0, fps_rational.1),
                 &enc_config,
                 live_audio,
@@ -1907,5 +1926,68 @@ mod tests {
             min_y > 100,
             "native panorama HEVC frame has dark border pixel min_y={min_y}"
         );
+    }
+
+    #[test]
+    fn stitch_job_aligns_encoder_to_nv12_delivery_dims_for_mod4_width() {
+        use reco_core::source::{FrameSet, SourceError, SourceFrame, SourceInfo, Yuv420pData};
+
+        struct SolidSource {
+            size: (u32, u32),
+            frames: usize,
+            emitted: usize,
+        }
+        impl FrameSource for SolidSource {
+            fn info(&self) -> SourceInfo {
+                SourceInfo {
+                    camera_sizes: vec![self.size, self.size],
+                    fps: 30.0,
+                    fps_rational: Some((30, 1)),
+                    total_frames: Some(self.frames as u64),
+                }
+            }
+            fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+                if self.emitted >= self.frames {
+                    return Ok(None);
+                }
+                self.emitted += 1;
+                let (w, h) = self.size;
+                let img = Arc::new(Yuv420pData {
+                    size: (w, h),
+                    y: vec![180; (w * h) as usize],
+                    u: vec![128; (w * h / 4) as usize],
+                    v: vec![128; (w * h / 4) as usize],
+                });
+                Ok(Some(SourceFrame {
+                    images: FrameSet::Yuv420p(vec![img.clone(), img]),
+                    pts_us: Some((self.emitted as i64 - 1) * 33_333),
+                    capture: None,
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("mod4-width.mp4");
+        // Width 642 is even but not divisible by 4; NV12 delivery rounds to 640x360.
+        let result = StitchJob::from_source(
+            SolidSource {
+                size: (128, 72),
+                frames: 2,
+                emitted: 0,
+            },
+            stereo_4k_calibration(),
+            &output,
+        )
+        .cpu()
+        .resolution(642, 360)
+        .preset("ultrafast")
+        .run(&Arc::new(AtomicBool::new(false)))
+        .expect("StitchJob must align encoder dimensions to session.delivery_dims()");
+        assert_eq!(result.frames_processed, 2);
+
+        let decoder = crate::ffmpeg::decoder::VideoDecoder::open_software(&output)
+            .expect("decode encoded MP4");
+        assert_eq!(decoder.width(), 640);
+        assert_eq!(decoder.height(), 360);
     }
 }

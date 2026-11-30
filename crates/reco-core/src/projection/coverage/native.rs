@@ -59,7 +59,7 @@ const CERTIFY_RECT_BUDGET: usize = 8192;
 /// [`Calibration`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NativePanorama {
-    /// Resolved output width in pixels (positive, even).
+    /// Resolved output width in pixels (positive, multiple of 4 for NV12 alignment).
     pub width: u32,
     /// Resolved output height in pixels (positive, even).
     pub height: u32,
@@ -89,8 +89,8 @@ pub enum NativePanoramaError {
         /// Human-readable projection name.
         projection: &'static str,
     },
-    /// `max_width` was smaller than the minimum even encoder dimension (2 px).
-    #[error("max_width must be at least 2 pixels, got {0}")]
+    /// `max_width` was smaller than the minimum NV12 encoder width (4 px).
+    #[error("max_width must be at least 4 pixels, got {0}")]
     InvalidMaxWidth(u32),
     /// The calibration did not produce a valid covered planar rectangle.
     #[error("calibration does not produce a valid covered native panorama: {0}")]
@@ -105,7 +105,7 @@ impl Calibration {
     /// - 1:1 source-pixel scale at the image center (when not capped by `max_width`),
     /// - the largest certified zero-border interior rectangle (bounded in horizontal
     ///   perspective stretch for wide-angle rigs),
-    /// - encoder-aligned even `(width, height)` dimensions,
+    /// - NV12-aligned `(width, height)` dimensions (width divisible by 4, even height),
     /// - proportional downscaling when `max_width` is `Some(limit)` and native width
     ///   exceeds `limit`.
     ///
@@ -121,7 +121,7 @@ impl Calibration {
             });
         }
         if let Some(limit) = max_width
-            && limit < 2
+            && limit < 4
         {
             return Err(NativePanoramaError::InvalidMaxWidth(limit));
         }
@@ -195,7 +195,7 @@ impl Calibration {
         let native_h_f = 2.0 * t_v * f_center;
         if !native_w_f.is_finite()
             || !native_h_f.is_finite()
-            || native_w_f < 2.0
+            || native_w_f < 4.0
             || native_h_f < 2.0
         {
             return Err(NativePanoramaError::NoValidRegion(
@@ -211,13 +211,13 @@ impl Calibration {
             _ => (native_w_f, native_h_f),
         };
 
-        let mut width = floor_even(target_w_f);
+        let mut width = floor_multiple_of_4(target_w_f);
         if let Some(limit) = max_width {
-            width = width.min(limit & !1);
+            width = width.min(limit & !3);
         }
-        if width < 2 {
+        if width < 4 {
             return Err(NativePanoramaError::NoValidRegion(
-                "resolved width is smaller than minimum even encoder width",
+                "resolved width is smaller than minimum NV12 encoder width",
             ));
         }
         let height = round_even(f64::from(width) * (t_v / t_h)).max(2);
@@ -615,9 +615,9 @@ fn interior_grid_covered(maps: &[(Box<dyn SurfaceMap>, BlendRule)], steps: usize
 }
 
 #[inline]
-fn floor_even(v: f64) -> u32 {
+fn floor_multiple_of_4(v: f64) -> u32 {
     let n = v.floor().max(0.0).min(f64::from(u32::MAX)) as u32;
-    n & !1
+    n & !3
 }
 
 #[inline]
@@ -645,7 +645,7 @@ mod tests {
             pan.width,
             pan.height
         );
-        assert_eq!(pan.width % 2, 0);
+        assert_eq!(pan.width % 4, 0);
         assert_eq!(pan.height % 2, 0);
 
         let size = pan.viewport_size();
@@ -690,7 +690,7 @@ mod tests {
         let capped = cal.native_panorama(Some(4096)).expect("capped");
 
         assert!(capped.width <= 4096);
-        assert_eq!(capped.width % 2, 0);
+        assert_eq!(capped.width % 4, 0);
         assert_eq!(capped.height % 2, 0);
 
         let full_aspect = f64::from(full.width) / f64::from(full.height);
@@ -700,10 +700,13 @@ mod tests {
             "aspect ratio drifted: full={full_aspect:.4} vs capped={capped_aspect:.4}"
         );
 
-        // Odd max_width rounds down to even and stays <= limit.
+        // Non-multiple-of-4 max_width rounds down to a multiple of 4 and stays <= limit.
         let odd_capped = cal.native_panorama(Some(4095)).expect("odd cap");
-        assert!(odd_capped.width <= 4095);
-        assert_eq!(odd_capped.width % 2, 0);
+        assert!(odd_capped.width <= 4092);
+        assert_eq!(odd_capped.width % 4, 0);
+        let mod2_capped = cal.native_panorama(Some(4094)).expect("mod2 cap");
+        assert!(mod2_capped.width <= 4092);
+        assert_eq!(mod2_capped.width % 4, 0);
 
         // max_width larger than native width keeps native size (no upscaling).
         let generous = cal
@@ -729,7 +732,7 @@ mod tests {
             let pan = cal
                 .native_panorama(Some(1280))
                 .unwrap_or_else(|e| panic!("tilt={tilt} roll={roll}: {e}"));
-            assert_eq!(pan.width % 2, 0);
+            assert_eq!(pan.width % 4, 0);
             assert_eq!(pan.height % 2, 0);
             let maps = cal.surface_maps(&pan.viewport_size(), pan.pose);
             assert_eq!(
@@ -755,7 +758,7 @@ mod tests {
             },
         );
         let pan = narrow.native_panorama(None).expect("narrow cylinder");
-        assert_eq!(pan.width % 2, 0);
+        assert_eq!(pan.width % 4, 0);
         assert_eq!(pan.height % 2, 0);
         let maps = narrow.surface_maps(&pan.viewport_size(), pan.pose);
         assert_eq!(
@@ -773,6 +776,7 @@ mod tests {
             },
         );
         let pan_wide = wide.native_panorama(None).expect("wide cylinder");
+        assert_eq!(pan_wide.width % 4, 0);
         let maps_wide = wide.surface_maps(&pan_wide.viewport_size(), pan_wide.pose);
         assert_eq!(
             certify_rect(&maps_wide, [-1.0; 2], [1.0; 2], 0.0, CERTIFY_RECT_BUDGET),
@@ -783,14 +787,12 @@ mod tests {
     #[test]
     fn panorama_projection_and_invalid_max_width_return_typed_errors() {
         let stereo = super::super::stereo();
-        assert!(matches!(
-            stereo.native_panorama(Some(0)),
-            Err(NativePanoramaError::InvalidMaxWidth(0))
-        ));
-        assert!(matches!(
-            stereo.native_panorama(Some(1)),
-            Err(NativePanoramaError::InvalidMaxWidth(1))
-        ));
+        for invalid in 0..=3 {
+            assert!(matches!(
+                stereo.native_panorama(Some(invalid)),
+                Err(NativePanoramaError::InvalidMaxWidth(v)) if v == invalid
+            ));
+        }
 
         let rig = stereo.projection.l_shape().unwrap().clone();
         let panorama_cal = Calibration::new(
