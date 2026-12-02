@@ -103,7 +103,9 @@ fn d3d11_source_repeated_close_releases_current_and_queued_frames() {
             if offset.unsigned_abs() <= 3 {
                 assert!(matches!(
                     source.next_frame().unwrap().map(|frame| frame.images),
-                    Some(FrameSet::D3d11Resident(_))
+                    Some(FrameSet::Native(reco_core::source::NativeFrameSet::D3d11(
+                        _
+                    )))
                 ));
             }
             // Model a stalled consumer so native surfaces remain queued at close.
@@ -132,12 +134,16 @@ fn mixed_extents_keep_one_staging_device_across_seek_generations() {
         assert_ne!(sizes[0], sizes[1]);
         let mut staging =
             D3d11StagingPool::new(&gpu, &sizes, 2, source.gpu_pixel_format()).unwrap();
-        let FrameSet::D3d11Resident(old) = source.next_frame().unwrap().unwrap().images else {
+        let FrameSet::Native(reco_core::source::NativeFrameSet::D3d11(old)) =
+            source.next_frame().unwrap().unwrap().images
+        else {
             panic!("expected D3D11VA frames");
         };
         staging.stage_frames(&old, 0).unwrap();
         source.seek(2).unwrap();
-        let FrameSet::D3d11Resident(new) = source.next_frame().unwrap().unwrap().images else {
+        let FrameSet::Native(reco_core::source::NativeFrameSet::D3d11(new)) =
+            source.next_frame().unwrap().unwrap().images
+        else {
             panic!("expected D3D11VA frames after seek");
         };
         staging.stage_frames(&new, 1).unwrap();

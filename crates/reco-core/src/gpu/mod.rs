@@ -842,7 +842,7 @@ pub mod vram_pool;
 pub mod yuv_converter;
 pub mod yuv_stack_packer;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn wait_for_reads(device: &wgpu::Device) -> Result<(), String> {
     // No index means the most recent submission at the start of this poll,
     // which includes all reads submitted before the worker received the frame.

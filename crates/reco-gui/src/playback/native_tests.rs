@@ -52,7 +52,9 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
         panic!("expected file playback");
     };
     assert!(source.is_gpu_resident(), "{}", source.decode_mode());
-    let FrameSet::GpuResident(leases) = playback.decoded_selection().unwrap() else {
+    let FrameSet::Native(reco_core::source::NativeFrameSet::Cuda(leases)) =
+        playback.decoded_selection().unwrap()
+    else {
         panic!("expected CUDA leases");
     };
     assert_eq!(leases[0].pixel_format(), format);

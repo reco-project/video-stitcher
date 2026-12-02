@@ -305,7 +305,7 @@ impl DecodeInputs {
                     crate::zero_copy::cuda::stage(&decoder.extract_gpu_frame()?, &mut lease)?;
                     Ok(Some(lease))
                 },
-                FrameSet::GpuResident,
+                |cameras| FrameSet::Native(reco_core::source::NativeFrameSet::Cuda(cameras)),
             ),
             #[cfg(all(feature = "gpu", target_os = "macos"))]
             Backend::VideoToolbox => self.collect(
@@ -319,7 +319,7 @@ impl DecodeInputs {
                         RetainedCVPixelBuffer::retain(frame.cv_pixel_buffer)
                     }))
                 },
-                FrameSet::MetalResident,
+                |cameras| FrameSet::Native(reco_core::source::NativeFrameSet::Metal(cameras)),
             ),
             #[cfg(all(feature = "gpu", target_os = "windows"))]
             Backend::D3d11(_) => self.collect(
@@ -333,7 +333,7 @@ impl DecodeInputs {
                         D3d11CameraFrame::from_raw(frame.texture, frame.array_slice, frame)
                     }))
                 },
-                FrameSet::D3d11Resident,
+                |cameras| FrameSet::Native(reco_core::source::NativeFrameSet::D3d11(cameras)),
             ),
         }
     }

@@ -553,7 +553,7 @@ fn host_run_releases_native_history_before_budget_admission() {
                 None,
             )
             .unwrap();
-        assert!(session.gpu_exec_ref().residency.pool.is_some());
+        assert!(session.gpu_exec_ref().importer.has_lookahead_pool());
 
         // Even a rejected host run must not retain the unused native history.
         session.set_lookahead(2, 1);
@@ -566,7 +566,7 @@ fn host_run_releases_native_history_before_budget_admission() {
             ),
             Err(SessionError::Config(_))
         ));
-        assert!(session.gpu_exec_ref().residency.pool.is_none());
+        assert!(!session.gpu_exec_ref().importer.has_lookahead_pool());
 
         session.set_lookahead(depth, (W * H * 3 * 3) as usize);
         assert_eq!(
@@ -581,7 +581,7 @@ fn host_run_releases_native_history_before_budget_admission() {
                 .frames_processed,
             3
         );
-        assert!(session.gpu_exec_ref().residency.pool.is_none());
+        assert!(!session.gpu_exec_ref().importer.has_lookahead_pool());
     }
 }
 

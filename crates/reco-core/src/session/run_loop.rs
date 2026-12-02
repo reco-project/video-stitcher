@@ -79,15 +79,13 @@ fn accept_capture_timing(
 }
 
 impl StitchSession {
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
-    fn cuda_reads<'a>(&self, frame: &'a crate::source::FrameSet) -> Option<CudaReads<'a>> {
-        let crate::source::FrameSet::GpuResident(leases) = frame else {
-            return None;
-        };
-        Some(CudaReads {
-            device: Some(self.core.gpu().device().clone()),
-            _leases: leases,
-        })
+    #[cfg(feature = "gpu")]
+    fn begin_native_reads<'a>(
+        &self,
+        frame: &'a crate::source::FrameSet,
+    ) -> Option<crate::interop::importer::NativeReadGuard<'a>> {
+        let exec = self.core.executor.gpu()?;
+        crate::interop::importer::NativeImporter::begin_reads(exec.pipeline.gpu(), frame)
     }
 
     fn validate_source_frame(&self, frame: &crate::source::FrameSet) -> Result<(), SessionError> {
@@ -98,50 +96,27 @@ impl StitchSession {
         let cameras = match frame {
             FrameSet::Yuv420p(cameras) => cameras.len(),
             FrameSet::Nv12(cameras) => cameras.len(),
-            _ if matches!(self.core.executor, crate::stitch::Executor::Cpu(_)) => {
-                return Err(SessionError::Config(
-                    "native resident frames require a GPU executor".into(),
-                ));
-            }
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            FrameSet::GpuResident(images) => {
-                for (camera, image) in images.iter().enumerate() {
-                    let (y, _) = image.textures();
-                    if self.core.source_sizes().get(camera) != Some(&(y.width(), y.height()))
-                        || self.gpu_pixel_format != image.pixel_format()
-                    {
-                        return Err(SessionError::Config(
-                            "CUDA image layout does not match the configured source".into(),
-                        ));
-                    }
+            #[cfg(any(
+                target_os = "linux",
+                all(
+                    feature = "gpu",
+                    any(target_os = "macos", target_os = "ios", target_os = "windows")
+                )
+            ))]
+            FrameSet::Native(native) => {
+                if matches!(self.core.executor, crate::stitch::Executor::Cpu(_)) {
+                    return Err(SessionError::Config(
+                        "native resident frames require a GPU executor".into(),
+                    ));
                 }
-                images.len()
+                native
+                    .validate(
+                        self.core.source_sizes(),
+                        #[cfg(feature = "gpu")]
+                        self.gpu_pixel_format,
+                    )
+                    .map_err(SessionError::Config)?
             }
-            #[cfg(target_os = "linux")]
-            FrameSet::NvmmResident(images) => {
-                for (camera, image) in images.iter().enumerate() {
-                    let info = image.info();
-                    if self.core.source_sizes().get(camera) != Some(&(info.width, info.height)) {
-                        return Err(SessionError::Config("NVMM image dimensions changed".into()));
-                    }
-                }
-                images.len()
-            }
-            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
-            FrameSet::MetalResident(images) => {
-                for (camera, image) in images.iter().enumerate() {
-                    if self.core.source_sizes().get(camera)
-                        != Some(&(image.width(), image.height()))
-                    {
-                        return Err(SessionError::Config(
-                            "Metal image dimensions changed".into(),
-                        ));
-                    }
-                }
-                images.len()
-            }
-            #[cfg(all(feature = "gpu", target_os = "windows"))]
-            FrameSet::D3d11Resident(images) => images.len(),
         };
         let expected = self.core.calibration().projection.camera_count();
         if cameras != expected {
@@ -192,8 +167,8 @@ impl StitchSession {
     /// Reaching the frame limit takes precedence over a concurrent cancellation.
     ///
     /// Automatically handles CPU-resident and GPU-resident frames:
-    /// - CPU frames (Yuv420p, Nv12): software-rendered or uploaded to the GPU
-    /// - GPU frames (GpuResident): rendered directly from shared textures
+    /// - CPU frames (`Yuv420p`, `Nv12`): software-rendered or uploaded to the GPU
+    /// - GPU frames (`Native`): imported/staged through `NativeImporter`
     ///
     /// Does NOT call [`Self::finish`] - the caller must do that after this
     /// returns to flush the last frame and finalize encoding.
@@ -232,11 +207,7 @@ impl StitchSession {
         if !source.is_gpu_resident()
             && let Some(exec) = self.core.executor.gpu_mut()
         {
-            exec.residency.pool = None;
-            #[cfg(target_os = "windows")]
-            {
-                exec.residency.d3d11_staging = None;
-            }
+            exec.importer.clear_staging();
         }
 
         let result = if self.lookahead_frames > 0 {
@@ -252,9 +223,9 @@ impl StitchSession {
             self.run_immediate(source, frame_limit, interrupted, &mut on_progress)
         };
 
-        #[cfg(all(feature = "gpu", target_os = "linux"))]
+        #[cfg(feature = "gpu")]
         if let Some(exec) = self.core.executor.gpu_mut()
-            && let Err(error) = exec.finish_nvmm_reads()
+            && let Err(error) = exec.finish_native_run()
         {
             if result.is_ok() {
                 return Err(SessionError::ZeroCopy(error));
@@ -376,8 +347,10 @@ impl StitchSession {
 
         // Native decode/capture pools need persistent staging. Metal frames
         // retain CVPixelBuffers and render directly from those buffers.
-        #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
-        if source.is_gpu_resident() {
+        #[cfg(feature = "gpu")]
+        if source.is_gpu_resident()
+            && crate::interop::importer::NativeImporter::uses_lookahead_pool()
+        {
             let pool_size = crate::lookahead::pool_slots(n).map_err(SessionError::Config)?;
             let per_slot = crate::lookahead::image_bytes(
                 self.core.source_sizes(),
@@ -387,28 +360,16 @@ impl StitchSession {
             let required = per_slot
                 .checked_mul(pool_size)
                 .ok_or_else(|| SessionError::Config("lookahead pool byte size overflow".into()))?;
-            if self
-                .gpu_exec_ref()
-                .residency
-                .pool
-                .as_ref()
-                .is_some_and(|p| {
-                    p.capacity() != pool_size || p.pixel_format != self.gpu_pixel_format
-                })
-            {
-                return Err(SessionError::Config(
-                    "lookahead pool size or pixel format changed; create a new session".into(),
-                ));
-            }
+            self.gpu_exec_ref()
+                .importer
+                .validate_lookahead_pool(self.core.source_sizes(), pool_size, self.gpu_pixel_format)
+                .map_err(SessionError::Config)?;
 
             // Pre-flight VRAM budget check: fail fast with a fit suggestion.
             // available_vram() is None on backends with no budget API; there
             // we skip the check and rely on the allocation-time catch in
             // VramPool::new plus graceful teardown for any slip-through.
-            #[cfg(target_os = "windows")]
-            let needs_allocation = self.gpu_exec_ref().residency.d3d11_staging.is_none();
-            #[cfg(not(target_os = "windows"))]
-            let needs_allocation = self.gpu_exec_ref().residency.pool.is_none();
+            let needs_allocation = !self.gpu_exec_ref().importer.has_lookahead_pool();
             if needs_allocation {
                 // Include the larger P010 converter in the memory already committed
                 // when sampling the available lookahead budget.
@@ -462,14 +423,12 @@ impl StitchSession {
                 ))
             })?;
 
-            // Windows uses its D3D11 staging pool instead of a second allocation.
-            #[cfg(target_os = "linux")]
-            if self.gpu_exec_ref().residency.pool.is_none() {
-                let pixel_format = self.gpu_pixel_format;
-                self.gpu_exec()
-                    .create_lookahead_pool(pool_size, pixel_format)
-                    .map_err(SessionError::Config)?;
-            }
+            // Allocate upfront where the platform uses a pre-allocated pool (Linux VramPool);
+            // Windows allocates its D3D11 staging pool lazily on first staged frame.
+            let pixel_format = self.gpu_pixel_format;
+            self.gpu_exec()
+                .create_lookahead_pool(pool_size, pixel_format)
+                .map_err(SessionError::Config)?;
         }
 
         let mut previous_time = None;
@@ -516,8 +475,8 @@ impl StitchSession {
                 ))
             })?;
 
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            let cuda_reads = session.cuda_reads(&frame);
+            #[cfg(feature = "gpu")]
+            let native_reads = session.begin_native_reads(&frame);
 
             // Stage GPU frames to persistent slots BEFORE detection,
             // so detection can use the staged textures.
@@ -537,9 +496,11 @@ impl StitchSession {
                 capture.as_ref(),
                 ctx.frame_seconds,
             );
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
+            #[cfg(feature = "gpu")]
             let world_state = {
-                let finished = finish_cuda_reads(cuda_reads);
+                let finished = native_reads
+                    .map_or(Ok(()), |guard| guard.finish())
+                    .map_err(SessionError::ZeroCopy);
                 world_state.and_then(|state| finished.map(|()| state))
             };
             let (world_state, mut timing) = match world_state {
@@ -556,14 +517,10 @@ impl StitchSession {
 
             // Release native inputs after staging and detection have finished reading.
             // Lookahead owns independent copies, so decode can reuse the inputs.
+            #[cfg(feature = "gpu")]
+            let frame = vram_slot.is_none().then_some(frame);
+            #[cfg(not(feature = "gpu"))]
             let frame = Some(frame);
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            let frame = super::frame_buffer::release_staged_native(frame, vram_slot);
-
-            #[cfg(all(feature = "gpu", target_os = "windows"))]
-            let frame = frame.filter(|f| {
-                !(vram_slot.is_some() && matches!(f, crate::source::FrameSet::D3d11Resident(_)))
-            });
             timing.decode = Some(decode_time);
             timing.upload = Some(staging_time);
             timing.total = Some(frame_t0.elapsed());
@@ -690,8 +647,8 @@ impl StitchSession {
                 });
             }
 
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            let cuda_reads = self.cuda_reads(&frame);
+            #[cfg(feature = "gpu")]
+            let native_reads = self.begin_native_reads(&frame);
             let result = self.process_frame_any(
                 Some(&frame),
                 start.elapsed(),
@@ -703,8 +660,13 @@ impl StitchSession {
                 frame_t0,
                 &ctx,
             );
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            let result = result.and(finish_cuda_reads(cuda_reads));
+            #[cfg(feature = "gpu")]
+            let result = {
+                let finished = native_reads
+                    .map_or(Ok(()), |guard| guard.finish())
+                    .map_err(SessionError::ZeroCopy);
+                result.and(finished)
+            };
             result?;
 
             if let Some(cb) = on_progress.as_mut() {
@@ -720,34 +682,6 @@ impl StitchSession {
             completion,
         })
     }
-}
-
-// Readback can finish an older submission while this frame is still in use.
-// Keep the leases through this completion boundary, including early errors.
-#[cfg(all(feature = "gpu", target_os = "linux"))]
-struct CudaReads<'a> {
-    device: Option<wgpu::Device>,
-    _leases: &'a [crate::interop::cuda_lease::CudaLease],
-}
-
-#[cfg(all(feature = "gpu", target_os = "linux"))]
-impl Drop for CudaReads<'_> {
-    fn drop(&mut self) {
-        if let Some(device) = self.device.take()
-            && let Err(error) = crate::gpu::wait_for_reads(&device)
-        {
-            log::error!("{error}");
-        }
-    }
-}
-
-#[cfg(all(feature = "gpu", target_os = "linux"))]
-fn finish_cuda_reads(reads: Option<CudaReads<'_>>) -> Result<(), SessionError> {
-    if let Some(mut reads) = reads {
-        crate::gpu::wait_for_reads(&reads.device.take().expect("pending CUDA reads"))
-            .map_err(SessionError::ZeroCopy)?;
-    }
-    Ok(())
 }
 
 // Record cancellation where it stops processing, not after finalization when

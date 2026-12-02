@@ -13,6 +13,7 @@ pub mod cuda_lease;
 pub mod d3d11;
 #[cfg(target_os = "linux")]
 pub mod dmabuf;
+pub(crate) mod importer;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
 #[cfg(target_os = "linux")]
