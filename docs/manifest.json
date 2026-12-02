@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "pages": [
+    {
+      "slug": "getting-started",
+      "title": "Getting Started",
+      "icon": "rocket",
+      "description": "Download the desktop app or build from source, calibrate your rig, and run your first stitch."
+    },
+    {
+      "slug": "gui-guide",
+      "title": "Desktop GUI",
+      "icon": "app-window",
+      "description": "Interactive calibration, lens profiles, field ROI editor, live RTSP, export, and RTMP streaming."
+    },
+    {
+      "slug": "cli-reference",
+      "title": "CLI Reference",
+      "icon": "terminal",
+      "description": "Subcommands, verified usage examples, preview controls, and auto-generated flag tables."
+    },
+    {
+      "slug": "architecture",
+      "title": "Architecture",
+      "icon": "cpu",
+      "description": "Pipeline stages, workspace crates, key system boundaries, and CLI vs Desktop GUI."
+    },
+    {
+      "slug": "encoding",
+      "title": "Encoding & Color",
+      "icon": "film",
+      "description": "Color passthrough, 10-bit HDR, hardware encoder matrix, containers, audio, and dual-output RTMP."
+    },
+    {
+      "slug": "tracking",
+      "title": "AI Tracking",
+      "icon": "crosshair",
+      "description": "Field, Ball, and Sweep modes, field ROI polygons, and supported YOLO inference backends."
+    },
+    {
+      "slug": "performance",
+      "title": "Performance",
+      "icon": "gauge",
+      "description": "GPU backends, triple-buffered NV12/P010 conversion, zero-copy decode, lookahead budgets, and profiling."
+    },
+    {
+      "slug": "supported-cameras",
+      "title": "Supported Cameras",
+      "icon": "camera",
+      "description": "Rig requirements, projections, KB4 lens profiles, and automatic IMU/audio sync."
+    },
+    {
+      "slug": "api-reference",
+      "title": "API Reference",
+      "icon": "code",
+      "description": "Rust library entry points, StitchSession & StitchCore, pluggable traits, and Cargo feature flags."
+    }
+  ],
+  "catalogs": [
+    "encoders",
+    "cli"
+  ]
+}

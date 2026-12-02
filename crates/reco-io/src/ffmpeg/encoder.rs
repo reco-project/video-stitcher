@@ -1626,6 +1626,7 @@ mod tests {
     use crate::output::QualityPreset;
 
     mod audio_copy;
+    mod docs_export;
     mod spec_matrix;
 
     fn build_encoder_opts(
