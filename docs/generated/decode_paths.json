@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "decode_paths": [
+    {
+      "id": "linux-cuda",
+      "platform": "linux",
+      "backend": "NVDEC (CUDA)",
+      "priority": 1,
+      "zero_copy_files": "1-2 cameras (equal or mixed)",
+      "zero_copy_rtsp": "batch-only",
+      "ten_bit_zero_copy": true,
+      "shared_hw_device": false,
+      "file_mode_label": "GPU zero-copy (CUDA/Vulkan)",
+      "rtsp_mode_label": "RTSP CUDA/Vulkan",
+      "summary": "NVDEC via CUDA imported into Vulkan external-memory slot pools (CUDA device 0); batch-only for RTSP."
+    },
+    {
+      "id": "linux-vaapi",
+      "platform": "linux",
+      "backend": "VA-API",
+      "priority": 2,
+      "zero_copy_files": "host-transfer",
+      "zero_copy_rtsp": "host-fallback",
+      "ten_bit_zero_copy": false,
+      "shared_hw_device": false,
+      "file_mode_label": null,
+      "rtsp_mode_label": null,
+      "summary": "VA-API hardware decode on Intel/AMD Linux with host YUV420P transfer (Vulkan dmabuf import not yet wired)."
+    },
+    {
+      "id": "windows-d3d11va",
+      "platform": "windows",
+      "backend": "D3D11VA",
+      "priority": 1,
+      "zero_copy_files": "stereo (2 cameras)",
+      "zero_copy_rtsp": "host-fallback",
+      "ten_bit_zero_copy": true,
+      "shared_hw_device": true,
+      "file_mode_label": "D3D11VA zero-copy",
+      "rtsp_mode_label": null,
+      "summary": "D3D11VA decode on a shared device imported into DX12 staging textures for stereo files; mono and RTSP fall back to host."
+    },
+    {
+      "id": "windows-cuda",
+      "platform": "windows",
+      "backend": "NVDEC (CUDA)",
+      "priority": 2,
+      "zero_copy_files": "host-transfer",
+      "zero_copy_rtsp": "host-fallback",
+      "ten_bit_zero_copy": false,
+      "shared_hw_device": false,
+      "file_mode_label": null,
+      "rtsp_mode_label": null,
+      "summary": "NVDEC fallback on Windows when D3D11VA is unavailable; transfers decoded frames to host YUV420P."
+    },
+    {
+      "id": "macos-videotoolbox",
+      "platform": "macos",
+      "backend": "VideoToolbox",
+      "priority": 1,
+      "zero_copy_files": "equal-size stereo",
+      "zero_copy_rtsp": "host-fallback",
+      "ten_bit_zero_copy": true,
+      "shared_hw_device": false,
+      "file_mode_label": "Metal zero-copy (VideoToolbox)",
+      "rtsp_mode_label": null,
+      "summary": "VideoToolbox CVPixelBuffer/IOSurface zero-copy into Metal for equal-size stereo files; mono, mixed sizes, and RTSP fall back to host."
+    }
+  ]
+}

@@ -35,19 +35,16 @@ pub struct GpuFrame {
     pub(super) _owner: VideoFrame,
 }
 
-/// A decoded frame from VideoToolbox, holding a `CVPixelBufferRef`.
+/// A decoded frame from VideoToolbox, holding a retained `CVPixelBufferRef`.
 ///
 /// The pixel buffer is backed by an IOSurface and can be imported into
 /// Metal as a texture via `CVMetalTextureCache` without a CPU copy.
-///
-/// **Lifetime:** The `CVPixelBufferRef` is only valid until the next
-/// `next_frame_vt()` call. The caller must import it into Metal textures
-/// (or retain it) before decoding the next frame.
+/// Owning a [`reco_core::interop::metal::RetainedCVPixelBuffer`] keeps the
+/// surface alive across subsequent decode calls and across thread boundaries.
 #[cfg(all(target_os = "macos", feature = "gpu"))]
 pub struct VtFrame {
-    /// Opaque `CVPixelBufferRef` pointer from the decoded AVFrame.
-    /// Cast from `frame->data[3]` per FFmpeg's hwaccel convention.
-    pub cv_pixel_buffer: *mut std::ffi::c_void,
+    /// Retained `CVPixelBufferRef` from the decoded AVFrame (`frame->data[3]`).
+    pub pixel_buffer: reco_core::interop::metal::RetainedCVPixelBuffer,
     /// Frame width in pixels.
     pub width: u32,
     /// Frame height in pixels.
@@ -99,6 +96,67 @@ impl Drop for D3d11Frame {
 // owns an independent reference that keeps the slice alive across threads.
 #[cfg(all(target_os = "windows", feature = "gpu"))]
 unsafe impl Send for D3d11Frame {}
+
+/// Unified hardware-resident decoded frame returned by [`super::VideoDecoder::next_hw_frame`].
+///
+/// Each variant retains ownership of its underlying GPU/IOSurface/D3D11 allocation
+/// independently of the decoder so subsequent decode calls cannot overwrite it.
+#[cfg(feature = "gpu")]
+pub enum HwFrame {
+    /// NVDEC CUDA device-memory NV12/P010 frame.
+    Cuda(GpuFrame),
+    /// Windows D3D11VA texture-array slice with retained AVFrame reference.
+    #[cfg(target_os = "windows")]
+    D3d11(D3d11Frame),
+    /// macOS VideoToolbox retained `CVPixelBuffer`.
+    #[cfg(target_os = "macos")]
+    VideoToolbox(VtFrame),
+}
+
+#[cfg(feature = "gpu")]
+impl HwFrame {
+    /// Frame width in pixels.
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Cuda(frame) => frame.width,
+            #[cfg(target_os = "windows")]
+            Self::D3d11(frame) => frame.width,
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(frame) => frame.width,
+        }
+    }
+
+    /// Frame height in pixels.
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Cuda(frame) => frame.height,
+            #[cfg(target_os = "windows")]
+            Self::D3d11(frame) => frame.height,
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(frame) => frame.height,
+        }
+    }
+
+    /// Presentation timestamp in microseconds.
+    pub fn timestamp_us(&self) -> i64 {
+        match self {
+            Self::Cuda(frame) => frame.timestamp_us,
+            #[cfg(target_os = "windows")]
+            Self::D3d11(frame) => frame.timestamp_us,
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(frame) => frame.timestamp_us,
+        }
+    }
+
+    /// Extract the inner [`GpuFrame`] if this is a CUDA frame.
+    pub fn into_cuda(self) -> Option<GpuFrame> {
+        match self {
+            Self::Cuda(frame) => Some(frame),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+}
 
 /// Check if a frame is hardware-decoded (lives on GPU memory).
 pub(super) fn is_hw_frame(frame: &VideoFrame) -> bool {
@@ -218,30 +276,11 @@ pub(super) fn attach_shared_hw_device(
     (shared.backend, our_ref)
 }
 
-/// Platform-preferred hwaccel candidates.
+/// Platform-preferred hwaccel candidates from [`super::catalog::ALL_DECODE_PATHS`].
 fn hwaccel_candidates() -> Vec<(ffi::AVHWDeviceType, DecodeBackend)> {
-    vec![
-        #[cfg(target_os = "windows")]
-        (
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
-            DecodeBackend::D3d11va,
-        ),
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        (
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
-            DecodeBackend::Cuda,
-        ),
-        #[cfg(target_os = "linux")]
-        (
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
-            DecodeBackend::Vaapi,
-        ),
-        #[cfg(target_os = "macos")]
-        (
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
-            DecodeBackend::VideoToolbox,
-        ),
-    ]
+    super::catalog::current_platform_paths()
+        .map(|spec| (spec.hw_device_type, spec.backend))
+        .collect()
 }
 
 /// Try to enable hardware-accelerated decoding on the codec context.

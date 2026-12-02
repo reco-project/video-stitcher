@@ -118,8 +118,13 @@ pub(super) fn decode(
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             if let native::Layout::Cuda(format) = layout {
                 return decoder
-                    .next_frame_gpu()?
+                    .next_hw_frame()?
                     .map(|frame| {
+                        let Some(frame) = frame.into_cuda() else {
+                            return Err(DecodeError::ConversionError(
+                                "RTSP native frame backend changed".into(),
+                            ));
+                        };
                         if frame.pixel_format != format {
                             return Err(DecodeError::ConversionError(
                                 "RTSP native plane format changed".into(),

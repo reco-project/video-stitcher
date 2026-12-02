@@ -1,9 +1,9 @@
-//! Retained decoded images are paired before entering the shared CUDA/Vulkan slots.
+//! RTSP multi-camera native residency negotiation and batch staging via [`NativeDelivery`].
 
 use super::*;
-use crate::ffmpeg::decoder::{DecodeBackend, VideoDecoder};
-use reco_core::interop::cuda_lease::CudaSlotPool;
-use reco_core::render::color::YuvColor;
+use crate::ffmpeg::decoder::VideoDecoder;
+use crate::ffmpeg::decoder::catalog::rtsp_zero_copy_path;
+use crate::zero_copy::{NativeDelivery, supports_native_planes};
 use reco_core::render::renderer::GpuPixelFormat;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,10 +22,15 @@ pub(super) fn negotiate(
     if !shared.native_requested {
         return Ok(Layout::Host);
     }
-    let layout = if decoder.backend() == DecodeBackend::Cuda {
-        Layout::Cuda(decoder.pixel_format())
-    } else {
-        Layout::Host
+    let format = decoder.pixel_format();
+    let layout = match rtsp_zero_copy_path(decoder.backend()) {
+        Some(spec)
+            if !spec.requires_plane_feature_check
+                || supports_native_planes(shared.device_features, format) =>
+        {
+            Layout::Cuda(format)
+        }
+        _ => Layout::Host,
     };
     let mut state = shared.lock();
     state.inputs[camera].layout = Some(layout);
@@ -63,42 +68,16 @@ pub(super) fn negotiate(
     }
 }
 
-pub(super) struct Delivery {
-    pools: Vec<CudaSlotPool>,
-    pub format: GpuPixelFormat,
-}
-
-impl Delivery {
-    pub fn new(
-        gpu: &reco_core::gpu::GpuContext,
-        sizes: &[(u32, u32)],
-        format: GpuPixelFormat,
-        color: YuvColor,
-        rotations: [i32; 2],
-    ) -> Result<Self, SourceError> {
-        let pools = crate::zero_copy::cuda::allocate(gpu, sizes, format, color, rotations)
-            .map_err(read_error)?;
-        Ok(Self { pools, format })
-    }
-
-    pub fn stage(&self, captures: &[Capture<Image>]) -> Result<FrameSet, SourceError> {
-        let cameras = self
-            .pools
-            .iter()
-            .zip(captures)
-            .map(|(pool, capture)| {
-                let Image::Cuda(frame) = &capture.image else {
-                    return Err(read_error("RTSP native image residency changed"));
-                };
-                let mut lease = pool.try_acquire().ok_or_else(|| {
-                    read_error("RTSP native delivery still in use by the consumer")
-                })?;
-                crate::zero_copy::cuda::stage(frame, &mut lease).map_err(read_error)?;
-                Ok(lease)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(FrameSet::Native(reco_core::source::NativeFrameSet::Cuda(
-            cameras,
-        )))
-    }
+pub(super) fn stage_captures(
+    delivery: &NativeDelivery,
+    captures: &[Capture<Image>],
+) -> Result<FrameSet, SourceError> {
+    let frames = captures
+        .iter()
+        .map(|capture| match &capture.image {
+            Image::Cuda(frame) => Ok(frame.as_ref()),
+            Image::Host(_) => Err(read_error("RTSP native image residency changed")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    delivery.stage_rtsp_cuda(&frames).map_err(read_error)
 }

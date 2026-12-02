@@ -1540,7 +1540,7 @@ fn wrong_backend_is_error_without_consuming_a_frame() {
     fixture(&path);
     let mut decoder = VideoDecoder::open_software(&path).unwrap();
     assert!(matches!(
-        decoder.next_frame_gpu(),
+        decoder.next_hw_frame(),
         Err(DecodeError::BackendMismatch { .. })
     ));
     drain_cpu(&mut decoder, FRAMES);
@@ -1758,15 +1758,12 @@ fn cuda_drains_reordered_frames_and_seeks() {
         assert_eq!(decoder.backend(), DecodeBackend::Cuda);
         for _ in 0..2 {
             for index in 0..count {
-                let frame = decoder
-                    .next_frame_gpu()
-                    .unwrap()
-                    .expect("missing GPU frame");
-                assert_eq!((frame.width, frame.height), (WIDTH, HEIGHT));
-                assert_eq!(frame.timestamp_us, index as i64 * 1_000_000 / 30);
+                let frame = decoder.next_hw_frame().unwrap().expect("missing GPU frame");
+                assert_eq!((frame.width(), frame.height()), (WIDTH, HEIGHT));
+                assert_eq!(frame.timestamp_us(), index as i64 * 1_000_000 / 30);
             }
             for _ in 0..3 {
-                assert!(decoder.next_frame_gpu().unwrap().is_none());
+                assert!(decoder.next_hw_frame().unwrap().is_none());
             }
             assert!(
                 decoder.next_frame().unwrap().is_none(),
@@ -2089,7 +2086,7 @@ fn check_segment_color_ranges(hardware: bool) {
         loop {
             #[cfg(feature = "gpu")]
             let received = if hardware {
-                decoder.next_frame_gpu().map(|frame| frame.is_some())
+                decoder.next_hw_frame().map(|frame| frame.is_some())
             } else {
                 decoder.next_frame().map(|frame| frame.is_some())
             };
@@ -2459,9 +2456,11 @@ fn cuda_chained_zero_copy_survives_dpb_growth_parameter_changes_and_seeks() {
     assert_eq!(decoder.backend(), DecodeBackend::Cuda);
     for index in 0..total {
         let frame = decoder
-            .next_frame_gpu()
+            .next_hw_frame()
             .unwrap()
-            .expect("missing CUDA chained frame");
+            .expect("missing CUDA chained frame")
+            .into_cuda()
+            .expect("expected CUDA frame");
         assert_eq!((frame.width, frame.height), (w, h));
         assert_eq!(frame.timestamp_us, index as i64 * 1_000_000 / 30);
         let y = sample_cuda_y(frame.y_ptr);
@@ -2471,14 +2470,16 @@ fn cuda_chained_zero_copy_survives_dpb_growth_parameter_changes_and_seeks() {
             expected_luma(index)
         );
     }
-    assert!(decoder.next_frame_gpu().unwrap().is_none());
+    assert!(decoder.next_hw_frame().unwrap().is_none());
 
     for start_index in [n0 + n1, n0, 0] {
         decoder.seek_to_secs(start_index as f64 / 30.0).unwrap();
         let frame = decoder
-            .next_frame_gpu()
+            .next_hw_frame()
             .unwrap()
-            .expect("missing CUDA frame after seek");
+            .expect("missing CUDA frame after seek")
+            .into_cuda()
+            .expect("expected CUDA frame after seek");
         assert_eq!(frame.timestamp_us, start_index as i64 * 1_000_000 / 30);
         let y = sample_cuda_y(frame.y_ptr);
         assert!(

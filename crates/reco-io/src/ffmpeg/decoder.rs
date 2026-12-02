@@ -13,15 +13,17 @@
 
 extern crate ffmpeg_next as ffmpeg;
 
+pub mod catalog;
 mod hw_frame;
 mod probe;
 
+pub use catalog::{ALL_DECODE_PATHS, CameraTopology, DecodePathSpec, Platform};
 #[cfg(all(target_os = "windows", feature = "gpu"))]
 pub use hw_frame::D3d11Frame;
-#[cfg(feature = "gpu")]
-pub use hw_frame::GpuFrame;
 #[cfg(all(target_os = "macos", feature = "gpu"))]
 pub use hw_frame::VtFrame;
+#[cfg(feature = "gpu")]
+pub use hw_frame::{GpuFrame, HwFrame};
 pub use hw_frame::{SharedHwDevice, create_shared_hw_device};
 use hw_frame::{attach_shared_hw_device, is_hw_frame, raw_i32_to_pix_fmt, try_hwaccel};
 
@@ -91,8 +93,8 @@ pub enum DecodeError {
     /// A hardware-only accessor was called on another backend.
     #[error("decoder backend mismatch: expected {expected}, got {actual}")]
     BackendMismatch {
-        /// Required backend.
-        expected: DecodeBackend,
+        /// Required backend or hardware capability.
+        expected: &'static str,
         /// Active backend.
         actual: DecodeBackend,
     },
@@ -159,15 +161,22 @@ pub enum DecodeBackend {
     D3d11va,
 }
 
+impl DecodeBackend {
+    /// Human-readable display label for this decode backend.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            Self::Cuda => "NVDEC (CUDA)",
+            Self::Vaapi => "VA-API",
+            Self::VideoToolbox => "VideoToolbox",
+            Self::D3d11va => "D3D11VA",
+        }
+    }
+}
+
 impl std::fmt::Display for DecodeBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Software => write!(f, "software"),
-            Self::Cuda => write!(f, "NVDEC (CUDA)"),
-            Self::Vaapi => write!(f, "VA-API"),
-            Self::VideoToolbox => write!(f, "VideoToolbox"),
-            Self::D3d11va => write!(f, "D3D11VA"),
-        }
+        f.write_str(self.label())
     }
 }
 
@@ -1512,23 +1521,10 @@ impl VideoDecoder {
         Ok(())
     }
 
-    #[cfg(all(
-        feature = "gpu",
-        any(target_os = "linux", target_os = "windows", target_os = "macos")
-    ))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn probe_native_file_frames(&mut self) -> bool {
-        use ffi::AVHWDeviceType;
-        let (device, format) = match self.backend {
-            #[cfg(target_os = "linux")]
-            DecodeBackend::Cuda => (AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA, Pixel::CUDA),
-            #[cfg(target_os = "windows")]
-            DecodeBackend::D3d11va => (AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA, Pixel::D3D11),
-            #[cfg(target_os = "macos")]
-            DecodeBackend::VideoToolbox => (
-                AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
-                Pixel::VIDEOTOOLBOX,
-            ),
-            _ => return false,
+        let Some(spec) = catalog::file_zero_copy_path(self.backend) else {
+            return false;
         };
         let Some(active) = self.active.as_ref() else {
             return false;
@@ -1549,14 +1545,16 @@ impl VideoDecoder {
                 else {
                     break;
                 };
-                if config.device_type == device && config.pix_fmt == format.into() {
+                if config.device_type == spec.hw_device_type
+                    && config.pix_fmt == spec.hw_pix_fmt.into()
+                {
                     // FFmpeg may pick a software pixel format after trying
                     // to initialize the hardware decoder for this stream.
                     return self
                         .receive_frame()
                         .and_then(|available| {
                             if available {
-                                self.require_native(self.backend, format)?;
+                                self.require_native(spec.backend, spec.hw_pix_fmt)?;
                             }
                             Ok(available)
                         })
@@ -1565,14 +1563,6 @@ impl VideoDecoder {
                 }
             }
         }
-        false
-    }
-
-    #[cfg(all(
-        feature = "gpu",
-        not(any(target_os = "linux", target_os = "windows", target_os = "macos"))
-    ))]
-    pub(crate) fn probe_native_file_frames(&mut self) -> bool {
         false
     }
 
@@ -1810,7 +1800,7 @@ impl VideoDecoder {
     fn require_backend(&self, expected: DecodeBackend) -> Result<(), DecodeError> {
         if self.backend != expected {
             return Err(DecodeError::BackendMismatch {
-                expected,
+                expected: expected.label(),
                 actual: self.backend,
             });
         }
@@ -1826,10 +1816,7 @@ impl VideoDecoder {
         Ok(())
     }
 
-    #[cfg(all(
-        feature = "gpu",
-        any(target_os = "linux", target_os = "windows", target_os = "macos")
-    ))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn require_native(
         &self,
         backend: DecodeBackend,
@@ -1837,6 +1824,23 @@ impl VideoDecoder {
     ) -> Result<(), DecodeError> {
         self.require_backend(backend)?;
         self.require_format(format)
+    }
+
+    /// Expected FFmpeg hardware pixel format for backends that expose a zero-copy
+    /// [`HwFrame`] surface on this target.
+    #[cfg(feature = "gpu")]
+    fn hw_frame_pixel_format(&self) -> Result<Pixel, DecodeError> {
+        match self.backend {
+            DecodeBackend::Cuda => Ok(Pixel::CUDA),
+            #[cfg(target_os = "windows")]
+            DecodeBackend::D3d11va => Ok(Pixel::D3D11),
+            #[cfg(target_os = "macos")]
+            DecodeBackend::VideoToolbox => Ok(Pixel::VIDEOTOOLBOX),
+            actual => Err(DecodeError::BackendMismatch {
+                expected: "hardware zero-copy backend",
+                actual,
+            }),
+        }
     }
 
     /// Decode the next YUV420P frame, or `None` once the decoder is drained.
@@ -1852,62 +1856,25 @@ impl VideoDecoder {
         self.extract_yuv().map(Some)
     }
 
-    /// Decode the next frame and return raw GPU (CUDA) pointers.
+    /// Decode the next hardware-resident frame (CUDA, D3D11VA, or VideoToolbox).
     ///
-    /// Requires [`DecodeBackend::Cuda`] and CUDA-resident output frames;
-    /// backend or residency mismatches return an error, not end-of-stream.
-    /// Returns `None` once the decoder is drained. The returned frame retains
-    /// its allocation independently of the decoder; no image data is copied.
+    /// Requires a zero-copy hardware backend and matching hardware-resident
+    /// output frames; backend or residency mismatches return an error (without
+    /// consuming a frame on backend mismatch), not end-of-stream. Returns `None`
+    /// once the decoder is drained. The returned [`HwFrame`] retains its
+    /// underlying allocation independently of the decoder.
     #[cfg_attr(
         feature = "profiling",
-        tracing::instrument(skip_all, name = "decode_frame_gpu")
+        tracing::instrument(skip_all, name = "decode_frame_hw")
     )]
     #[cfg(feature = "gpu")]
-    pub fn next_frame_gpu(&mut self) -> Result<Option<GpuFrame>, DecodeError> {
-        self.require_backend(DecodeBackend::Cuda)?;
+    pub fn next_hw_frame(&mut self) -> Result<Option<HwFrame>, DecodeError> {
+        let expected = self.hw_frame_pixel_format()?;
         if !self.receive_frame()? {
             return Ok(None);
         }
-        self.require_format(Pixel::CUDA)?;
-        self.extract_gpu_frame().map(Some)
-    }
-
-    /// Decode the next frame and return the D3D11VA texture + array slice.
-    ///
-    /// Requires [`DecodeBackend::D3d11va`] and D3D11-resident output frames;
-    /// backend or residency mismatches return an error, not end-of-stream.
-    /// Returns `None` once the decoder is drained. The caller must stage-copy
-    /// the frame before decoding again, as the decoder may reuse the slice.
-    #[cfg(target_os = "windows")]
-    #[cfg_attr(
-        feature = "profiling",
-        tracing::instrument(skip_all, name = "decode_frame_d3d11")
-    )]
-    #[cfg(feature = "gpu")]
-    pub fn next_frame_d3d11(&mut self) -> Result<Option<D3d11Frame>, DecodeError> {
-        self.require_backend(DecodeBackend::D3d11va)?;
-        if !self.receive_frame()? {
-            return Ok(None);
-        }
-        self.require_format(Pixel::D3D11)?;
-        self.extract_d3d11_frame().map(Some)
-    }
-
-    /// Decode the next frame and return a VideoToolbox `CVPixelBufferRef`.
-    ///
-    /// Requires [`DecodeBackend::VideoToolbox`] and VideoToolbox-resident frames;
-    /// backend or residency mismatches return an error, not end-of-stream.
-    /// Returns `None` once the decoder is drained. Retain or import the buffer
-    /// before decoding again, as the decoder may reuse it.
-    #[cfg(target_os = "macos")]
-    #[cfg(feature = "gpu")]
-    pub fn next_frame_vt(&mut self) -> Result<Option<VtFrame>, DecodeError> {
-        self.require_backend(DecodeBackend::VideoToolbox)?;
-        if !self.receive_frame()? {
-            return Ok(None);
-        }
-        self.require_format(Pixel::VIDEOTOOLBOX)?;
-        self.extract_vt_frame().map(Some)
+        self.require_format(expected)?;
+        self.extract_hw_frame().map(Some)
     }
 
     /// Convert a raw PTS value to microseconds using the active stream time base.
@@ -1947,18 +1914,47 @@ impl VideoDecoder {
             })
     }
 
-    /// Extract the `CVPixelBufferRef` from a VideoToolbox-decoded frame.
+    /// Extract a retained hardware-resident frame from the current decoded `AVFrame`.
+    ///
+    /// Validates both backend eligibility and frame pixel format before retaining
+    /// the underlying surface (CUDA `AVFrame` ref, D3D11 cloned `AVFrame`, or
+    /// VideoToolbox `RetainedCVPixelBuffer`).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn extract_hw_frame(&self) -> Result<HwFrame, DecodeError> {
+        let expected = self.hw_frame_pixel_format()?;
+        self.require_format(expected)?;
+        match self.backend {
+            DecodeBackend::Cuda => self.extract_cuda_frame().map(HwFrame::Cuda),
+            #[cfg(target_os = "windows")]
+            DecodeBackend::D3d11va => self.extract_d3d11_frame().map(HwFrame::D3d11),
+            #[cfg(target_os = "macos")]
+            DecodeBackend::VideoToolbox => self.extract_vt_frame().map(HwFrame::VideoToolbox),
+            _ => unreachable!("hw_frame_pixel_format already validated self.backend"),
+        }
+    }
+
+    /// Extract and retain the `CVPixelBufferRef` from a VideoToolbox-decoded frame.
     ///
     /// Per FFmpeg's hwaccel convention, `frame->data[3]` holds the surface
-    /// pointer (CVPixelBufferRef for VideoToolbox).
-    #[cfg(target_os = "macos")]
-    #[cfg(feature = "gpu")]
-    pub(crate) fn extract_vt_frame(&self) -> Result<VtFrame, DecodeError> {
+    /// pointer (`CVPixelBufferRef` for VideoToolbox).
+    #[cfg(all(target_os = "macos", feature = "gpu"))]
+    fn extract_vt_frame(&self) -> Result<VtFrame, DecodeError> {
         let timestamp_us = self.frame_timestamp_us()?;
         let raw = unsafe { &*self.decoded_frame.as_ptr() };
+        let cv_pixel_buffer = raw.data[3] as *mut std::ffi::c_void;
+        if cv_pixel_buffer.is_null() {
+            return Err(DecodeError::ConversionError(
+                "VideoToolbox frame has null CVPixelBufferRef".into(),
+            ));
+        }
+        // SAFETY: `cv_pixel_buffer` is a non-null CVPixelBufferRef owned by
+        // `self.decoded_frame` until the next receive call; `retain` increments
+        // its CoreFoundation retain count so `VtFrame` owns an independent ref.
+        let pixel_buffer =
+            unsafe { reco_core::interop::metal::RetainedCVPixelBuffer::retain(cv_pixel_buffer) };
 
         Ok(VtFrame {
-            cv_pixel_buffer: raw.data[3] as *mut std::ffi::c_void,
+            pixel_buffer,
             width: self.width,
             height: self.height,
             timestamp_us,
@@ -1969,9 +1965,8 @@ impl VideoDecoder {
     ///
     /// Clones the AVFrame so the texture slice stays pinned in the decode
     /// pool until the `D3d11Frame` is dropped (after staging).
-    #[cfg(target_os = "windows")]
-    #[cfg(feature = "gpu")]
-    pub(crate) fn extract_d3d11_frame(&self) -> Result<D3d11Frame, DecodeError> {
+    #[cfg(all(target_os = "windows", feature = "gpu"))]
+    fn extract_d3d11_frame(&self) -> Result<D3d11Frame, DecodeError> {
         let timestamp_us = self.frame_timestamp_us()?;
         let raw = unsafe { &*self.decoded_frame.as_ptr() };
         let frame_ref = unsafe { ffi::av_frame_clone(self.decoded_frame.as_ptr()) };
@@ -1991,13 +1986,13 @@ impl VideoDecoder {
         })
     }
 
-    /// Extract CUDA device pointers from an NVDEC-decoded NV12 frame.
+    /// Extract CUDA device pointers from an NVDEC-decoded NV12/P010 frame.
     ///
     /// The frame's `data[0]` is the Y plane device pointer, `data[1]` is
     /// the UV plane device pointer. `linesize[0]` and `linesize[1]` are
     /// the respective pitches.
     #[cfg(feature = "gpu")]
-    pub(crate) fn extract_gpu_frame(&self) -> Result<GpuFrame, DecodeError> {
+    fn extract_cuda_frame(&self) -> Result<GpuFrame, DecodeError> {
         let timestamp_us = self.frame_timestamp_us()?;
         let raw = unsafe { &*self.decoded_frame.as_ptr() };
 
@@ -2578,7 +2573,7 @@ mod tests {
         // Exercise that boundary without requiring a GPU on the test host.
         decoder.backend = super::DecodeBackend::Cuda;
         assert!(matches!(
-            decoder.next_frame_gpu(),
+            decoder.next_hw_frame(),
             Err(super::DecodeError::UnexpectedFrameFormat { .. })
         ));
     }
