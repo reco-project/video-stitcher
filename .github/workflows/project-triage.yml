@@ -1,0 +1,315 @@
+name: Project Triage Automation
+
+on:
+  issues:
+    types: [opened, labeled, unlabeled, reopened, closed]
+  # pull_request_target is required so fork PRs can access PROJECTS_TOKEN.
+  # Safety: this workflow NEVER checks out PR code or runs untrusted scripts.
+  pull_request_target:
+    branches: [dev, main]
+    types: [opened, reopened, ready_for_review, closed]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+# Minimal default token permissions; org Project #1 mutations use PROJECTS_TOKEN.
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.issue.number || github.event.pull_request.number || github.event.release.tag_name || 'manual' }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    name: Sync Project #1
+    runs-on: ubuntu-latest
+    if: github.repository == 'reco-project/video-stitcher'
+    steps:
+      - name: Check PROJECTS_TOKEN availability
+        id: token
+        env:
+          PROJECTS_TOKEN: ${{ secrets.PROJECTS_TOKEN }}
+        run: |
+          if [ -n "${PROJECTS_TOKEN:-}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update reco-project Project #1
+        if: steps.token.outputs.configured == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.PROJECTS_TOKEN }}
+          script: |
+            const ORG = 'reco-project';
+            const PROJECT_NUMBER = 1;
+            const REPO_FULL = `${context.repo.owner}/${context.repo.repo}`;
+
+            const meta = await github.graphql(`
+              query($org: String!, $number: Int!) {
+                organization(login: $org) {
+                  projectV2(number: $number) {
+                    id
+                    field(name: "Status") {
+                      ... on ProjectV2SingleSelectField {
+                        id
+                        options { id name }
+                      }
+                    }
+                  }
+                }
+              }
+            `, { org: ORG, number: PROJECT_NUMBER });
+
+            const project = meta.organization.projectV2;
+            const projectId = project.id;
+            const statusFieldId = project.field.id;
+            const statusByName = Object.fromEntries(
+              project.field.options.map((o) => [o.name, o.id])
+            );
+
+            const ensureItem = async (contentId) => {
+              const res = await github.graphql(`
+                mutation($projectId: ID!, $contentId: ID!) {
+                  addProjectV2ItemById(input: { projectId: $projectId, contentId: $contentId }) {
+                    item {
+                      id
+                      isArchived
+                      fieldValueByName(name: "Status") {
+                        ... on ProjectV2ItemFieldSingleSelectValue { name }
+                      }
+                    }
+                  }
+                }
+              `, { projectId, contentId });
+              const item = res.addProjectV2ItemById.item;
+              return {
+                id: item.id,
+                isArchived: Boolean(item.isArchived),
+                status: item.fieldValueByName?.name ?? null,
+              };
+            };
+
+            const setStatus = async (itemId, targetName, currentStatus) => {
+              if (currentStatus === targetName) return;
+              const optionId = statusByName[targetName];
+              if (!optionId) {
+                core.warning(`Status option "${targetName}" not found on Project #${PROJECT_NUMBER}`);
+                return;
+              }
+              await github.graphql(`
+                mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+                  updateProjectV2ItemFieldValue(input: {
+                    projectId: $projectId,
+                    itemId: $itemId,
+                    fieldId: $fieldId,
+                    value: { singleSelectOptionId: $optionId }
+                  }) {
+                    projectV2Item { id }
+                  }
+                }
+              `, { projectId, itemId, fieldId: statusFieldId, optionId });
+              core.info(`Set item ${itemId}: ${currentStatus ?? '(unset)'} -> ${targetName}`);
+            };
+
+            const archiveItem = async (itemId) => {
+              await github.graphql(`
+                mutation($projectId: ID!, $itemId: ID!) {
+                  archiveProjectV2Item(input: { projectId: $projectId, itemId: $itemId }) {
+                    item { id }
+                  }
+                }
+              `, { projectId, itemId });
+              core.info(`Archived item ${itemId}`);
+            };
+
+            const unarchiveItem = async (itemId) => {
+              await github.graphql(`
+                mutation($projectId: ID!, $itemId: ID!) {
+                  unarchiveProjectV2Item(input: { projectId: $projectId, itemId: $itemId }) {
+                    item { id }
+                  }
+                }
+              `, { projectId, itemId });
+              core.info(`Unarchived item ${itemId}`);
+            };
+
+            const fetchIssueNode = async (number) => {
+              try {
+                const res = await github.graphql(`
+                  query($owner: String!, $repo: String!, $number: Int!) {
+                    repository(owner: $owner, name: $repo) {
+                      issue(number: $number) { id state }
+                    }
+                  }
+                `, { owner: context.repo.owner, repo: context.repo.repo, number });
+                return res.repository?.issue ?? null;
+              } catch (err) {
+                core.info(`Skipping #${number}: ${err.message}`);
+                return null;
+              }
+            };
+
+            const extractMatches = (text, regex) => {
+              const out = new Set();
+              if (!text) return out;
+              for (const match of text.matchAll(regex)) {
+                const n = Number.parseInt(match[1], 10);
+                if (Number.isInteger(n) && n > 0) out.add(n);
+              }
+              return out;
+            };
+
+            const eventName = context.eventName;
+            const action = context.payload.action;
+
+            if (eventName === 'issues') {
+              const issue = context.payload.issue;
+              const hasPostponed = (issue.labels || []).some((l) => l.name === 'postponed');
+              const item = await ensureItem(issue.node_id);
+
+              if (action === 'opened') {
+                if (!item.status) {
+                  await setStatus(item.id, hasPostponed ? 'Postponed' : 'Backlog', item.status);
+                }
+              } else if (action === 'labeled') {
+                if (context.payload.label?.name === 'postponed' && issue.state === 'open') {
+                  if (item.isArchived) await unarchiveItem(item.id);
+                  await setStatus(item.id, 'Postponed', item.status);
+                }
+              } else if (action === 'unlabeled') {
+                if (context.payload.label?.name === 'postponed' && issue.state === 'open' && item.status === 'Postponed') {
+                  await setStatus(item.id, 'Backlog', item.status);
+                }
+              } else if (action === 'reopened') {
+                if (item.isArchived) await unarchiveItem(item.id);
+                if (!item.status || item.status === 'On dev' || item.status === 'Released') {
+                  await setStatus(item.id, hasPostponed ? 'Postponed' : 'Backlog', item.status);
+                }
+              } else if (action === 'closed') {
+                if (issue.state_reason === 'not_planned') {
+                  if (!item.isArchived) await archiveItem(item.id);
+                } else if (item.status !== 'On dev' && item.status !== 'Released') {
+                  await setStatus(item.id, 'On dev', item.status);
+                }
+              }
+            } else if (eventName === 'pull_request_target') {
+              const pr = context.payload.pull_request;
+              const prData = await github.graphql(`
+                query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      closingIssuesReferences(first: 25) {
+                        nodes { number id state repository { nameWithOwner } }
+                      }
+                    }
+                  }
+                }
+              `, { owner: context.repo.owner, repo: context.repo.repo, number: pr.number });
+
+              const closingNums = new Set();
+              for (const node of prData.repository?.pullRequest?.closingIssuesReferences?.nodes || []) {
+                if (node.repository?.nameWithOwner === REPO_FULL) closingNums.add(node.number);
+              }
+              const closingRe = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d+)\b/gi;
+              for (const n of extractMatches(pr.body, closingRe)) closingNums.add(n);
+              for (const n of extractMatches(pr.title, closingRe)) closingNums.add(n);
+
+              if (action === 'opened' || action === 'reopened' || action === 'ready_for_review') {
+                if (pr.draft) {
+                  core.info(`PR #${pr.number} is a draft; skipping board move.`);
+                  return;
+                }
+                const workingNums = new Set(closingNums);
+                const refRe = /\b(?:part\s+of|tracks?|refs?|for)\s*:?\s*#(\d+)\b/gi;
+                const titleParenRe = /\(#(\d+)\)/g;
+                for (const n of extractMatches(pr.body, refRe)) workingNums.add(n);
+                for (const n of extractMatches(pr.title, refRe)) workingNums.add(n);
+                for (const n of extractMatches(pr.title, titleParenRe)) workingNums.add(n);
+
+                for (const num of workingNums) {
+                  const issue = await fetchIssueNode(num);
+                  if (!issue || issue.state !== 'OPEN') continue;
+                  const item = await ensureItem(issue.id);
+                  if (item.isArchived) await unarchiveItem(item.id);
+                  if (!item.status || ['Backlog', 'Queued', 'Postponed'].includes(item.status)) {
+                    await setStatus(item.id, 'In progress', item.status);
+                  }
+                }
+              } else if (action === 'closed' && pr.merged) {
+                const baseRef = pr.base?.ref;
+                if (baseRef !== 'dev' && baseRef !== 'main') return;
+                const targetStatus = baseRef === 'main' ? 'Released' : 'On dev';
+                for (const num of closingNums) {
+                  const issue = await fetchIssueNode(num);
+                  if (!issue) continue;
+                  const item = await ensureItem(issue.id);
+                  if (targetStatus === 'On dev' && item.status === 'Released') continue;
+                  await setStatus(item.id, targetStatus, item.status);
+                }
+              }
+            } else if (eventName === 'release' && action === 'published') {
+              const release = context.payload.release;
+              if (release.draft || release.prerelease) {
+                core.info('Skipping draft/prerelease.');
+                return;
+              }
+              let cursor = null;
+              let moved = 0;
+              while (true) {
+                const page = await github.graphql(`
+                  query($projectId: ID!, $cursor: String) {
+                    node(id: $projectId) {
+                      ... on ProjectV2 {
+                        items(first: 100, after: $cursor) {
+                          pageInfo { hasNextPage endCursor }
+                          nodes {
+                            id
+                            isArchived
+                            fieldValueByName(name: "Status") {
+                              ... on ProjectV2ItemFieldSingleSelectValue { name }
+                            }
+                            content {
+                              ... on Issue { repository { nameWithOwner } }
+                              ... on PullRequest { repository { nameWithOwner } }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                `, { projectId, cursor });
+
+                const items = page.node.items;
+                for (const node of items.nodes) {
+                  if (node.isArchived) continue;
+                  if (node.content?.repository?.nameWithOwner !== REPO_FULL) continue;
+                  if (node.fieldValueByName?.name === 'On dev') {
+                    await setStatus(node.id, 'Released', 'On dev');
+                    moved += 1;
+                  }
+                }
+                if (!items.pageInfo.hasNextPage) break;
+                cursor = items.pageInfo.endCursor;
+              }
+              core.info(`Moved ${moved} On dev items to Released for ${release.tag_name}.`);
+            } else if (eventName === 'workflow_dispatch') {
+              const issues = await github.paginate(github.rest.issues.listForRepo, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: 'open',
+                per_page: 100,
+              });
+              for (const issue of issues) {
+                if (issue.pull_request) continue;
+                const hasPostponed = (issue.labels || []).some((l) => l.name === 'postponed');
+                const item = await ensureItem(issue.node_id);
+                if (item.isArchived) continue;
+                if (hasPostponed && item.status !== 'Postponed') {
+                  await setStatus(item.id, 'Postponed', item.status);
+                } else if (!item.status) {
+                  await setStatus(item.id, 'Backlog', item.status);
+                }
+              }
+            }
