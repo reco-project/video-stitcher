@@ -1,0 +1,722 @@
+{
+  "schema_version": 1,
+  "binary": "reco",
+  "about": "GPU-accelerated panoramic video stitching",
+  "subcommands": [
+    {
+      "name": "stitch",
+      "about": "Stitch camera video files or RTSP feeds into a panoramic output",
+      "args": [
+        {
+          "id": "inputs",
+          "short": null,
+          "long": null,
+          "positional": true,
+          "required": true,
+          "help": "Input videos, one per camera in projection order (two for L-shape or panorama calibrations, one pre-stitched panorama for the cylinder). Chain multi-segment recordings per input with `;` (e.g. `a1.mp4;a2.mp4 b1.mp4;b2.mp4`). RTSP inputs require --rtsp-fps and --rtsp-offsets-us",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "rtsp_fps",
+          "short": null,
+          "long": "--rtsp-fps",
+          "positional": false,
+          "required": false,
+          "help": "RTSP output cadence, e.g. 30 or 30000/1001. Required for RTSP input",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "rtsp_offsets_us",
+          "short": null,
+          "long": "--rtsp-offsets-us",
+          "positional": false,
+          "required": false,
+          "help": "One media timestamp offset per input, comma-separated in microseconds. Zero assumes an already shared timestamp origin; arrival order cannot synchronize cameras",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "rtsp_wait_ms",
+          "short": null,
+          "long": "--rtsp-wait-ms",
+          "positional": false,
+          "required": false,
+          "help": "Maximum wait for an RTSP output slot in milliseconds",
+          "defaults": [
+            "150"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "rtsp_skew_ms",
+          "short": null,
+          "long": "--rtsp-skew-ms",
+          "positional": false,
+          "required": false,
+          "help": "Maximum capture-time spread for a new matched RTSP image set in milliseconds",
+          "defaults": [
+            "40"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "rtsp_max_age_ms",
+          "short": null,
+          "long": "--rtsp-max-age-ms",
+          "positional": false,
+          "required": false,
+          "help": "Maximum RTSP image reuse age on the mapped media timeline in milliseconds",
+          "defaults": [
+            "500"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "rtsp_queue",
+          "short": null,
+          "long": "--rtsp-queue",
+          "positional": false,
+          "required": false,
+          "help": "Pending images per camera in each RTSP decode and selection queue",
+          "defaults": [
+            "4"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "rtsp_open_timeout_ms",
+          "short": null,
+          "long": "--rtsp-open-timeout-ms",
+          "positional": false,
+          "required": false,
+          "help": "RTSP initial-image deadline in milliseconds",
+          "defaults": [
+            "5000"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "rtsp_read_timeout_ms",
+          "short": null,
+          "long": "--rtsp-read-timeout-ms",
+          "positional": false,
+          "required": false,
+          "help": "RTSP decoded-image read deadline in milliseconds",
+          "defaults": [
+            "2000"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "audio_source",
+          "short": null,
+          "long": "--audio-source",
+          "positional": false,
+          "required": false,
+          "help": "Copy audio from this zero-based input index, or 'none' to disable source audio. No mixing or transcoding",
+          "defaults": [
+            "0"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "calibration",
+          "short": "-c",
+          "long": "--calibration",
+          "positional": false,
+          "required": true,
+          "help": "Path to the calibration JSON file",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "output",
+          "short": "-o",
+          "long": "--output",
+          "positional": false,
+          "required": false,
+          "help": "Output file path",
+          "defaults": [
+            "output.mp4"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "stream_url",
+          "short": null,
+          "long": "--stream-url",
+          "positional": false,
+          "required": false,
+          "help": "Also publish H.264 + AAC/MP3 to RTMP/RTMPS, paced at media speed. Keeps the recording if streaming fails",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "size",
+          "short": null,
+          "long": "--size",
+          "positional": false,
+          "required": false,
+          "help": "Output sizing mode. Use `native` to derive output dimensions and fixed pose from the calibration at 1:1 center scale with zero borders",
+          "defaults": [],
+          "possible_values": [
+            "native"
+          ]
+        },
+        {
+          "id": "max_width",
+          "short": null,
+          "long": "--max-width",
+          "positional": false,
+          "required": false,
+          "help": "Maximum output width in pixels when using `--size native`. Scales down proportionally while preserving the native aspect ratio",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "width",
+          "short": null,
+          "long": "--width",
+          "positional": false,
+          "required": false,
+          "help": "Output width in pixels (default: 1920). Conflicts with `--size native`",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "height",
+          "short": null,
+          "long": "--height",
+          "positional": false,
+          "required": false,
+          "help": "Output height in pixels (default: 1080). Conflicts with `--size native`",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "start_time",
+          "short": null,
+          "long": "--start-time",
+          "positional": false,
+          "required": false,
+          "help": "Start processing at this time offset (seconds)",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "end_time",
+          "short": null,
+          "long": "--end-time",
+          "positional": false,
+          "required": false,
+          "help": "Stop processing at this time offset (seconds)",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "max_frames",
+          "short": null,
+          "long": "--max-frames",
+          "positional": false,
+          "required": false,
+          "help": "Hard cap on the number of output frames",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "encoder",
+          "short": null,
+          "long": "--encoder",
+          "positional": false,
+          "required": false,
+          "help": "Force a specific encoder (e.g., h264_nvenc, hevc_nvenc, libx264). Auto-detects by default",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "encoder_device",
+          "short": null,
+          "long": "--encoder-device",
+          "positional": false,
+          "required": false,
+          "help": "VAAPI render node or NVENC GPU index. Requires --encoder",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "codec",
+          "short": null,
+          "long": "--codec",
+          "positional": false,
+          "required": false,
+          "help": "Output codec (h264, hevc, av1). With automatic encoder selection, SDR defaults to 8-bit H.264 and HDR to 10-bit HEVC Main 10. HDR requires GPU rendering and an HEVC Main 10 encoder",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "quality",
+          "short": null,
+          "long": "--quality",
+          "positional": false,
+          "required": false,
+          "help": "Quality preset: fast, balanced, high",
+          "defaults": [
+            "balanced"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "blend",
+          "short": null,
+          "long": "--blend",
+          "positional": false,
+          "required": false,
+          "help": "Seam blend width (0.0–1.0). 0 = hard edge. Overrides the calibration's saved value; when omitted, the calibration decides",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "seam_offset",
+          "short": null,
+          "long": "--seam-offset",
+          "positional": false,
+          "required": false,
+          "help": "Manual nudge of the seam position in extended plane UV units (same space as `--blend`). `0.0` = calibration's geometric edge. Overrides the calibration's saved value; when omitted, the calibration decides",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "show_seam_line",
+          "short": null,
+          "long": "--show-seam-line",
+          "positional": false,
+          "required": false,
+          "help": "Draw a thin debug line at the exact seam position (offset included). Pure visualization aid for tuning calibration; has no effect on the blend math itself",
+          "defaults": [
+            "false"
+          ],
+          "possible_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "id": "panorama_arc",
+          "short": null,
+          "long": "--panorama-arc",
+          "positional": false,
+          "required": false,
+          "help": "Export a fixed cylindrical panorama from an L-shape calibration (horizontal degrees)",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "panorama_vertical_fov",
+          "short": null,
+          "long": "--panorama-vertical-fov",
+          "positional": false,
+          "required": false,
+          "help": "Panorama vertical extent in degrees; requires --panorama-arc",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "sync_offset",
+          "short": null,
+          "long": "--sync-offset",
+          "positional": false,
+          "required": false,
+          "help": "Frame offset for temporal sync between cameras. Positive: skip N right frames (right started first). Negative: skip N left frames (left started first)",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "model",
+          "short": null,
+          "long": "--model",
+          "positional": false,
+          "required": false,
+          "help": "Path to a YOLO ONNX model for ball detection and auto-panning. When provided, enables automatic camera direction that follows the ball",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "detection_interval",
+          "short": null,
+          "long": "--detection-interval",
+          "positional": false,
+          "required": false,
+          "help": "Run detection every N frames (default: 1 = every frame). Higher values reduce detection overhead. The panner uses the last known detections on skipped frames",
+          "defaults": [
+            "1"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "lookahead",
+          "short": null,
+          "long": "--lookahead",
+          "positional": false,
+          "required": false,
+          "help": "Maximum future input in seconds for AI panning. Zero disables buffering",
+          "defaults": [
+            "1.5"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "lookahead_memory_bytes",
+          "short": null,
+          "long": "--lookahead-memory-bytes",
+          "positional": false,
+          "required": false,
+          "help": "Override retained lookahead image storage in bytes (not total process memory)",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "tracking",
+          "short": null,
+          "long": "--tracking",
+          "positional": false,
+          "required": false,
+          "help": "Tracking mode: \"field\" (ball + players, default), \"ball\" (ball only), \"sweep\" (no AI, debug pan). field is robust with COCO models; ball-only follows the weak COCO ball alone",
+          "defaults": [
+            "field"
+          ],
+          "possible_values": [
+            "field",
+            "ball",
+            "sweep"
+          ]
+        },
+        {
+          "id": "quality_value",
+          "short": null,
+          "long": "--quality-value",
+          "positional": false,
+          "required": false,
+          "help": "Encoder quality on a 0-100 scale (higher = better). Overrides the quality preset with a precise value. Converted per encoder: CRF-style encoders map to `crf = 40 - (quality/100)*28`, VideoToolbox maps linearly to `global_quality` 30..=90, and MediaFoundation maps linearly to `quality` 35..=95. Examples: 80 = high quality, 65 = balanced, 50 = smaller files",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "preset",
+          "short": null,
+          "long": "--preset",
+          "positional": false,
+          "required": false,
+          "help": "Override encoder preset (e.g. ultrafast, veryfast, fast for x264; p1-p7 for NVENC)",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "container",
+          "short": null,
+          "long": "--container",
+          "positional": false,
+          "required": false,
+          "help": "Output container format. One of: `mp4` (default, finalized at close), `fmp4` (fragmented MP4, readable mid-write), `mkv` (Matroska, crash-safe + streamable), `mov` (QuickTime), or `flv` (Flash Video, SDR H.264/RTMP). Pick `mkv` or `fmp4` if you plan to tee the output to RTMP via a second ffmpeg with `-c copy` while the stitch is still running",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "replay",
+          "short": null,
+          "long": "--replay",
+          "positional": false,
+          "required": false,
+          "help": "Record pre-stitch source frames to this path as a stacked-video file for later replay or cloud upload",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "replay_scale",
+          "short": null,
+          "long": "--replay-scale",
+          "positional": false,
+          "required": false,
+          "help": "Downscale replay tiles to `WIDTHxHEIGHT` (e.g. `1280x720`, `854x480`). Reduces replay file size and CPU encode cost (libx264 at 1080p stacked crawls on ARM / Jetson). GPU pack path only: CPU-resident sources log a warn and record at source dims. Width must be divisible by 4; height must be even. Requires `--replay`",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "no_zero_copy",
+          "short": null,
+          "long": "--no-zero-copy",
+          "positional": false,
+          "required": false,
+          "help": "Request host-memory frame delivery instead of GPU zero-copy (hardware decoding is still used when available; pass `--cpu` to force software decoding). Needed when AI tracking uses CPU detection without TensorRT",
+          "defaults": [
+            "false"
+          ],
+          "possible_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "id": "cpu",
+          "short": null,
+          "long": "--cpu",
+          "positional": false,
+          "required": false,
+          "help": "Stitch entirely on the CPU: software render + CPU decode, no GPU touched. Much slower; for GPU-less machines and for verifying output without GPU variance",
+          "defaults": [
+            "false"
+          ],
+          "possible_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "id": "events",
+          "short": null,
+          "long": "--events",
+          "positional": false,
+          "required": false,
+          "help": "Record pipeline events (detections, filter decisions, pan decisions) to a JSONL file for offline analysis",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "trajectory",
+          "short": null,
+          "long": "--trajectory",
+          "positional": false,
+          "required": false,
+          "help": "Precomputed trajectory CSV (frame,yaw,pitch,fov). Overrides AI tracking with poses read from the file",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "panner_config",
+          "short": null,
+          "long": "--panner-config",
+          "positional": false,
+          "required": false,
+          "help": "FieldPanner tuning as a JSON file (field mode). Only the keys present override the base, e.g. {\"framing\":\"frame_all\", \"dead_zone_rad\":0.087}. Overlays on --panner-preset if both set",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "panner_preset",
+          "short": null,
+          "long": "--panner-preset",
+          "positional": false,
+          "required": false,
+          "help": "Named panner preset: broadcast (default), action, frame_all",
+          "defaults": [],
+          "possible_values": []
+        }
+      ]
+    },
+    {
+      "name": "preview",
+      "about": "Open an interactive preview window to debug the stitch",
+      "args": [
+        {
+          "id": "inputs",
+          "short": null,
+          "long": null,
+          "positional": true,
+          "required": true,
+          "help": "Input videos in calibration order (one panorama or two cameras). Chain segments within an input with `;`, as for `stitch`",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "calibration",
+          "short": "-c",
+          "long": "--calibration",
+          "positional": false,
+          "required": true,
+          "help": "Path to the calibration JSON file",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "width",
+          "short": null,
+          "long": "--width",
+          "positional": false,
+          "required": false,
+          "help": "Window width in pixels",
+          "defaults": [
+            "1280"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "height",
+          "short": null,
+          "long": "--height",
+          "positional": false,
+          "required": false,
+          "help": "Window height in pixels",
+          "defaults": [
+            "720"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "sync_offset",
+          "short": null,
+          "long": "--sync-offset",
+          "positional": false,
+          "required": false,
+          "help": "Frame offset to sync left/right videos. Positive: skip N right frames (right started first). Negative: skip N left frames (left started first)",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "blend",
+          "short": null,
+          "long": "--blend",
+          "positional": false,
+          "required": false,
+          "help": "Seam blend width (0.0 = hard cut). Overrides the calibration's saved value; when omitted, the calibration decides",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "rig_tilt",
+          "short": null,
+          "long": "--rig-tilt",
+          "positional": false,
+          "required": false,
+          "help": "Rig tilt in degrees. Rotates the entire scene to compensate for a tilted camera rig, straightening vertical lines at the edges",
+          "defaults": [
+            "0"
+          ],
+          "possible_values": []
+        }
+      ]
+    },
+    {
+      "name": "calibrate",
+      "about": "Align overlapping camera images and verify the fit on unused frames",
+      "args": [
+        {
+          "id": "left",
+          "short": null,
+          "long": null,
+          "positional": true,
+          "required": true,
+          "help": "Path to the left camera video file",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "right",
+          "short": null,
+          "long": null,
+          "positional": true,
+          "required": true,
+          "help": "Path to the right camera video file",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "left_profile",
+          "short": null,
+          "long": "--left-profile",
+          "positional": false,
+          "required": false,
+          "help": "Path to the left camera lens profile JSON. Missing profiles are estimated from footage; supplied lenses stay fixed. With only one supplied, estimates the other camera's optics",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "right_profile",
+          "short": null,
+          "long": "--right-profile",
+          "positional": false,
+          "required": false,
+          "help": "Path to the right camera lens profile JSON. Independent of --left-profile; a missing side is estimated",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "frames",
+          "short": null,
+          "long": "--frames",
+          "positional": false,
+          "required": false,
+          "help": "Number of frame pairs (1..=16). The first fits; the rest verify alignment",
+          "defaults": [
+            "4"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "sync_offset",
+          "short": null,
+          "long": "--sync-offset",
+          "positional": false,
+          "required": false,
+          "help": "Frame offset for temporal sync between cameras. Right frame index minus left frame index for the same event. Omit to measure timing automatically. Use 0 for synchronized videos",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "skip_start",
+          "short": null,
+          "long": "--skip-start",
+          "positional": false,
+          "required": false,
+          "help": "Seconds to skip from the start of the recording",
+          "defaults": [
+            "0"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "skip_end",
+          "short": null,
+          "long": "--skip-end",
+          "positional": false,
+          "required": false,
+          "help": "Seconds to skip from the end of the video (e.g. teardown)",
+          "defaults": [
+            "0"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "accept_unconfirmed",
+          "short": null,
+          "long": "--accept-unconfirmed",
+          "positional": false,
+          "required": false,
+          "help": "Save a candidate even when independent checks require visual review. Invalid fits still fail",
+          "defaults": [],
+          "possible_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "id": "output",
+          "short": "-o",
+          "long": "--output",
+          "positional": false,
+          "required": false,
+          "help": "Output calibration JSON file path",
+          "defaults": [
+            "match.json"
+          ],
+          "possible_values": []
+        }
+      ]
+    },
+    {
+      "name": "info",
+      "about": "Display information about the GPU and system capabilities",
+      "args": []
+    }
+  ]
+}

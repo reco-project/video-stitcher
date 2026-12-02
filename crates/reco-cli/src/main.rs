@@ -7,6 +7,8 @@
 mod calibrate;
 #[cfg(feature = "gstreamer")]
 mod camera;
+#[cfg(test)]
+mod docs_export_tests;
 mod helpers;
 #[cfg(feature = "libcamera")]
 mod libcamera_cmd;
