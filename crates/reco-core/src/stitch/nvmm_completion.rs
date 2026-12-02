@@ -5,7 +5,7 @@ use crate::source::NvmmFrame;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
-type Pending = [NvmmFrame; 2];
+type Pending = Vec<NvmmFrame>;
 
 pub(crate) struct NvmmCompletion {
     device: wgpu::Device,
@@ -15,7 +15,7 @@ pub(crate) struct NvmmCompletion {
 
 impl NvmmCompletion {
     pub(crate) fn new(gpu: &GpuContext) -> Result<Self, String> {
-        // At most two queued pairs plus the one being retired. Backpressure
+        // At most two queued frame sets plus the one being retired. Backpressure
         // bounds ownership without depending on further capture/submit calls.
         let (sender, receiver) = sync_channel::<Pending>(2);
         let device = gpu.device.clone();
@@ -39,7 +39,7 @@ impl NvmmCompletion {
         })
     }
 
-    pub(crate) fn hold(&self, frames: [NvmmFrame; 2]) -> NvmmRead {
+    pub(crate) fn hold(&self, frames: Vec<NvmmFrame>) -> NvmmRead {
         NvmmRead {
             device: self.device.clone(),
             sender: self
@@ -74,7 +74,7 @@ impl Drop for NvmmCompletion {
 pub(crate) struct NvmmRead {
     device: wgpu::Device,
     sender: SyncSender<Pending>,
-    frames: Option<[NvmmFrame; 2]>,
+    frames: Option<Vec<NvmmFrame>>,
 }
 
 impl Drop for NvmmRead {
@@ -137,7 +137,7 @@ mod tests {
                 completed: completed.clone(),
                 free: free.clone(),
             });
-            let reads = completion.hold([frame.clone(), frame]);
+            let reads = completion.hold(vec![frame.clone(), frame]);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             encoder.clear_buffer(&buffer, 0, None);
             gpu.queue.submit([encoder.finish()]);
@@ -164,7 +164,7 @@ mod tests {
             let weak = Arc::downgrade(&owner);
             let frame = NvmmFrame::lifetime_test_frame(owner);
             let submit_then_fail = || -> Result<(), &'static str> {
-                let _reads = completion.hold([frame.clone(), frame.clone()]);
+                let _reads = completion.hold(vec![frame.clone(), frame.clone()]);
                 gpu.queue.submit([]);
                 Err("sink failed")
             };

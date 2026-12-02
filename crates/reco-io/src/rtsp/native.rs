@@ -97,6 +97,8 @@ impl Delivery {
                 Ok(lease)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(FrameSet::GpuResident(cameras))
+        Ok(FrameSet::Native(reco_core::source::NativeFrameSet::Cuda(
+            cameras,
+        )))
     }
 }

@@ -338,9 +338,8 @@ impl StitchSession {
         let delivery_result: Result<(), SessionError> = Ok(());
         #[cfg(feature = "gpu")]
         let delivery_result = (|| -> Result<(), SessionError> {
-            #[cfg(target_os = "linux")]
             if let Some(exec) = self.core.executor.gpu_mut() {
-                exec.finish_nvmm_reads().map_err(SessionError::ZeroCopy)?;
+                exec.finish_native_run().map_err(SessionError::ZeroCopy)?;
             }
             while let Some(exec) = self.core.executor.gpu_mut() {
                 let Some(frame) = exec.flush_delivery()? else {

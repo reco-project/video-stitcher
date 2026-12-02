@@ -11,103 +11,130 @@
 use super::StitchSession;
 use crate::core::StitchCore;
 use crate::detect::detector::DetectorFrame;
-#[cfg(feature = "gpu")]
-use crate::geometry::CameraIndex;
 use crate::session::types::SessionError;
 use crate::source::FrameSet;
 
-/// Borrow native images without preparing model-specific pixels in the session.
-#[cfg(all(feature = "gpu", target_os = "linux"))]
-pub(super) fn nvmm_frames(
-    cameras: &[crate::source::NvmmFrame; 2],
-) -> [(CameraIndex, DetectorFrame<'_>); 2] {
-    [
-        (0, DetectorFrame::Nvmm(&cameras[0])),
-        (1, DetectorFrame::Nvmm(&cameras[1])),
-    ]
-}
-
-/// Per-camera detection input from D3D11 staging views.
-#[cfg(all(feature = "gpu", target_os = "windows"))]
-pub(super) fn wgpu_nv12_frames<'a>(
-    views: &'a [(wgpu::TextureView, wgpu::TextureView)],
-    sizes: &[(u32, u32)],
-    rotations: [i32; 2],
-) -> Vec<(CameraIndex, DetectorFrame<'a>)> {
-    views
-        .iter()
-        .enumerate()
-        .map(|(camera, (y_view, uv_view))| {
-            (
-                camera,
-                DetectorFrame::WgpuNv12 {
-                    y_view,
-                    uv_view,
-                    width: sizes[camera].0,
-                    height: sizes[camera].1,
-                    rotation: rotations[camera],
-                },
-            )
-        })
-        .collect()
-}
-
-/// Per-camera Metal CVPixelBuffer frames (backends import natively).
-#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
-pub(super) fn metal_frames(
-    cameras: &[crate::interop::metal::RetainedCVPixelBuffer],
-) -> Vec<(CameraIndex, DetectorFrame<'_>)> {
-    cameras
-        .iter()
-        .enumerate()
-        .map(|(camera, frame)| {
-            (
-                camera,
-                DetectorFrame::Metal {
-                    cv_pixel_buffer: frame.as_ptr(),
-                    width: frame.width(),
-                    height: frame.height(),
-                },
-            )
-        })
-        .collect()
-}
-
 impl StitchSession {
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
-    pub(super) fn detect_cuda(
+    /// Dispatch detection for a native GPU-resident frame set.
+    ///
+    /// Returns `Ok(true)` if detection actually executed, or `Ok(false)` when
+    /// the frame was not due or (on D3D11) had no staged views for `sequence`.
+    #[cfg(all(
+        feature = "gpu",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows"
+        )
+    ))]
+    pub(super) fn detect_native(
         &mut self,
-        cameras: &[crate::interop::cuda_lease::CudaLease],
+        native: &crate::source::NativeFrameSet,
+        sequence: u64,
+        due: bool,
         capture_times_us: &[i64],
-    ) -> Result<(), SessionError> {
-        let frames: Vec<_> = if self.core.detector_prefers_cuda_nv12() {
-            cameras
-                .iter()
-                .enumerate()
-                .map(|(camera, lease)| (camera, DetectorFrame::CudaNv12(lease.cuda_frame())))
-                .collect()
-        } else {
-            cameras
-                .iter()
-                .enumerate()
-                .map(|(camera, lease)| {
-                    let (y_view, uv_view) = lease.views();
-                    let frame = lease.cuda_frame();
-                    (
-                        camera,
-                        DetectorFrame::WgpuNv12 {
-                            y_view,
-                            uv_view,
-                            width: frame.width,
-                            height: frame.height,
-                            rotation: frame.rotation,
-                        },
-                    )
-                })
-                .collect()
-        };
-        self.core.run_detection_frames(&frames, capture_times_us)?;
-        Ok(())
+    ) -> Result<bool, SessionError> {
+        let _ = sequence;
+        if !due {
+            return Ok(false);
+        }
+        use crate::source::NativeFrameSet;
+        match native {
+            #[cfg(target_os = "linux")]
+            NativeFrameSet::Cuda(cameras) => {
+                let frames: Vec<_> = if self.core.detector_prefers_cuda_nv12() {
+                    cameras
+                        .iter()
+                        .enumerate()
+                        .map(|(camera, lease)| {
+                            (camera, DetectorFrame::CudaNv12(lease.cuda_frame()))
+                        })
+                        .collect()
+                } else {
+                    cameras
+                        .iter()
+                        .enumerate()
+                        .map(|(camera, lease)| {
+                            let (y_view, uv_view) = lease.views();
+                            let frame = lease.cuda_frame();
+                            (
+                                camera,
+                                DetectorFrame::WgpuNv12 {
+                                    y_view,
+                                    uv_view,
+                                    width: frame.width,
+                                    height: frame.height,
+                                    rotation: frame.rotation,
+                                },
+                            )
+                        })
+                        .collect()
+                };
+                self.core.run_detection_frames(&frames, capture_times_us)?;
+                Ok(true)
+            }
+            #[cfg(target_os = "linux")]
+            NativeFrameSet::Nvmm(cameras) => {
+                let frames: Vec<_> = cameras
+                    .iter()
+                    .enumerate()
+                    .map(|(camera, frame)| (camera, DetectorFrame::Nvmm(frame)))
+                    .collect();
+                self.core.run_detection_frames(&frames, capture_times_us)?;
+                Ok(true)
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            NativeFrameSet::Metal(cameras) => {
+                let frames: Vec<_> = cameras
+                    .iter()
+                    .enumerate()
+                    .map(|(camera, frame)| {
+                        (
+                            camera,
+                            DetectorFrame::Metal {
+                                cv_pixel_buffer: frame.as_ptr(),
+                                width: frame.width(),
+                                height: frame.height(),
+                            },
+                        )
+                    })
+                    .collect();
+                self.core.run_detection_frames(&frames, capture_times_us)?;
+                Ok(true)
+            }
+            #[cfg(target_os = "windows")]
+            NativeFrameSet::D3d11(_) => {
+                let Some(views) = self
+                    .gpu_exec_ref()
+                    .importer
+                    .d3d11_views_for_sequence(sequence)
+                else {
+                    return Ok(false);
+                };
+                crate::profile_scope!("detect_wgpu_nv12");
+                let sizes = self.core.source_sizes();
+                let rotations = [self.left_rotation, self.right_rotation];
+                let frames: Vec<_> = views
+                    .iter()
+                    .enumerate()
+                    .map(|(camera, (y_view, uv_view))| {
+                        (
+                            camera,
+                            DetectorFrame::WgpuNv12 {
+                                y_view,
+                                uv_view,
+                                width: sizes[camera].0,
+                                height: sizes[camera].1,
+                                rotation: rotations.get(camera).copied().unwrap_or(0),
+                            },
+                        )
+                    })
+                    .collect();
+                self.core.run_detection_frames(&frames, capture_times_us)?;
+                Ok(true)
+            }
+        }
     }
 
     /// Shared detection skeleton: gate by the engine's schedule, let
@@ -152,43 +179,28 @@ impl StitchSession {
         let capture_times_us = capture.map_or(&[][..], |capture| capture.times_us.as_slice());
         let due = self.core.detection_due(produce_index);
         let detect_t0 = std::time::Instant::now();
-        if due {
-            match frame {
-                #[cfg(all(feature = "gpu", target_os = "linux"))]
-                FrameSet::GpuResident(cameras) => self.detect_cuda(cameras, capture_times_us)?,
-                #[cfg(all(feature = "gpu", target_os = "windows"))]
-                FrameSet::D3d11Resident(..) => {
-                    let views = self
-                        .gpu_exec_ref()
-                        .d3d11_slot(produce_index)
-                        .and_then(|slot| self.gpu_exec_ref().d3d11_views(slot));
-                    if let Some(views) = views {
-                        crate::profile_scope!("detect_wgpu_nv12");
-                        let frames = wgpu_nv12_frames(
-                            &views,
-                            self.core.source_sizes(),
-                            [self.left_rotation, self.right_rotation],
-                        );
-                        self.core.run_detection_frames(&frames, capture_times_us)?;
-                    }
-                }
-                #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
-                FrameSet::MetalResident(cameras) => {
-                    let frames = metal_frames(cameras);
-                    self.core.run_detection_frames(&frames, capture_times_us)?;
-                }
-                #[cfg(all(feature = "gpu", target_os = "linux"))]
-                FrameSet::NvmmResident(cameras) => {
-                    let frames = nvmm_frames(cameras);
-                    self.core.run_detection_frames(&frames, capture_times_us)?;
-                }
-                _ => {
+        let ran_detection = match frame {
+            #[cfg(all(
+                feature = "gpu",
+                any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "windows"
+                )
+            ))]
+            FrameSet::Native(native) => {
+                self.detect_native(native, produce_index, due, capture_times_us)?
+            }
+            _ => {
+                if due {
                     self.core.run_cpu_detection(frame, capture_times_us)?;
                 }
+                due
             }
-        }
+        };
 
-        let detection = if due {
+        let detection = if ran_detection {
             detect_t0.elapsed()
         } else {
             std::time::Duration::ZERO

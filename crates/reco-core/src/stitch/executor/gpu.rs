@@ -87,8 +87,8 @@ impl GpuExecutorConfig {
 pub struct GpuExecutor {
     pub(crate) pipeline: StitchPipeline,
     /// Native imports and lookahead staging. Populated lazily by the
-    /// configure/stage methods; empty for pure CPU-frame consumers.
-    pub(crate) residency: crate::stitch::residency::Residency,
+    /// native import/stage methods; empty for pure CPU-frame consumers.
+    pub(crate) importer: crate::interop::importer::NativeImporter,
     /// Readback ring for the synchronous [`StitchExecutor::stitch`]
     /// path, created on first use so engine-embedded executors (which
     /// read back through the engine's own pipelined ring) never
@@ -147,7 +147,7 @@ impl GpuExecutor {
         pipeline.set_full_range(config.full_range);
         Ok(Self {
             pipeline,
-            residency: crate::stitch::residency::Residency::default(),
+            importer: crate::interop::importer::NativeImporter::default(),
             sync_readback: None,
             delivery: None,
             delivery_format,
@@ -183,250 +183,125 @@ impl GpuExecutor {
         Some(accepted)
     }
 
-    /// Render from a VRAM lookahead pool slot (buffered path).
-    #[cfg(target_os = "linux")]
-    pub(crate) fn render_pool_slot(
+    /// Render a previously staged lookahead slot (Linux `VramPool` or Windows `D3d11StagingPool`).
+    pub(crate) fn render_staged_slot(
         &mut self,
         slot: usize,
         pose: RenderPose,
-    ) -> Result<wgpu::CommandBuffer, StitchError> {
-        let pool = self
-            .residency
-            .pool
-            .as_ref()
-            .expect("render_pool_slot requires the lookahead pool");
-        Ok(self
-            .pipeline
-            .render_with_bind_groups(pool.bind_groups(slot), pose)?)
+    ) -> Result<wgpu::CommandBuffer, String> {
+        self.importer
+            .render_staged_slot(&mut self.pipeline, slot, pose)
     }
 
-    /// Copy native plane textures into the lookahead pool and await completion.
-    #[cfg(target_os = "linux")]
+    /// Borrow stereo plane views from a staged lookahead slot for GPU stacked replay.
+    pub(crate) fn staged_stereo_views(&self, slot: usize) -> Option<[[wgpu::TextureView; 2]; 2]> {
+        self.importer.staged_stereo_views(slot)
+    }
+
+    /// Stage native frames that require an explicit copy before immediate detection/rendering.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows"
+    ))]
+    pub(crate) fn prepare_immediate_native(
+        &mut self,
+        native: &crate::source::NativeFrameSet,
+        sequence: u64,
+        lookahead_frames: usize,
+        pixel_format: crate::render::renderer::GpuPixelFormat,
+    ) -> Result<bool, String> {
+        let gpu = self.pipeline.gpu();
+        let sizes = self.pipeline.source_sizes();
+        self.importer.prepare_immediate(
+            gpu,
+            sizes,
+            native,
+            sequence,
+            lookahead_frames,
+            pixel_format,
+        )
+    }
+
+    /// Stage native frames into a persistent lookahead slot, returning `Some(slot)`
+    /// when the caller may immediately drop the source frame.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows"
+    ))]
+    pub(crate) fn stage_native_for_lookahead(
+        &mut self,
+        native: &crate::source::NativeFrameSet,
+        sequence: u64,
+        lookahead_frames: usize,
+        pixel_format: crate::render::renderer::GpuPixelFormat,
+    ) -> Result<Option<usize>, String> {
+        let gpu = self.pipeline.gpu();
+        let sizes = self.pipeline.source_sizes();
+        self.importer.stage_for_lookahead(
+            gpu,
+            sizes,
+            native,
+            sequence,
+            lookahead_frames,
+            pixel_format,
+        )
+    }
+
+    /// Import a native frame set for immediate rendering, returning self-contained
+    /// views and any completion guard required through queue submission.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows"
+    ))]
+    pub(crate) fn import_native_for_render<'a>(
+        &mut self,
+        native: &'a crate::source::NativeFrameSet,
+        sequence: u64,
+    ) -> Result<crate::interop::importer::ImportedNative<'a>, String> {
+        let gpu = self.pipeline.gpu();
+        let sizes = self.pipeline.source_sizes();
+        self.importer
+            .import_for_render(gpu, sizes, native, sequence)
+    }
+
+    /// Copy native plane textures directly into the lookahead pool and await completion.
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn stage_textures_to_pool(
         &mut self,
         cameras: &[(&wgpu::Texture, &wgpu::Texture)],
-    ) -> Result<Option<usize>, StitchError> {
-        let Some(pool) = self.residency.pool.as_mut() else {
-            return Ok(None);
-        };
-        let slot = pool.acquire().ok_or_else(|| {
-            StitchError::InvalidConfig(format!(
-                "VRAM pool exhausted ({} slots, {} available)",
-                pool.capacity(),
-                pool.available()
-            ))
-        })?;
-        let gpu = self.pipeline.gpu();
-        pool.copy_from_textures(gpu, slot, cameras);
-        if let Err(error) = crate::gpu::wait_for_reads(&gpu.device) {
-            pool.release(slot);
-            return Err(StitchError::InvalidConfig(error));
-        }
-        Ok(Some(slot))
-    }
-
-    /// Import a stereo NVMM frame's DMA-bufs as Vulkan textures
-    /// (cached by fd) and hand back Arc-backed clones of the four
-    /// Y/UV plane textures `[left_y, left_uv, right_y, right_uv]`.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn import_nvmm(
-        &mut self,
-        left: &crate::source::NvmmFrame,
-        right: &crate::source::NvmmFrame,
-    ) -> Result<[wgpu::Texture; 4], String> {
-        let (left, right) = (left.info(), right.info());
-        if self.residency.nvmm_cache.is_none() {
-            self.residency.nvmm_cache = Some(crate::interop::dmabuf::DmaBufTextureCache::new());
-        }
-        let gpu = self.pipeline.gpu();
-        let cache = self.residency.nvmm_cache.as_mut().expect("created above");
-        cache
-            .ensure_imported(
-                gpu,
-                left.dmabuf_fd,
-                left.width,
-                left.height,
-                left.y_offset,
-                left.uv_offset,
-                left.total_size,
-            )
-            .map_err(|e| format!("left NVMM DMA-buf import: {e}"))?;
-        cache
-            .ensure_imported(
-                gpu,
-                right.dmabuf_fd,
-                right.width,
-                right.height,
-                right.y_offset,
-                right.uv_offset,
-                right.total_size,
-            )
-            .map_err(|e| format!("right NVMM DMA-buf import: {e}"))?;
-        let l = cache.get(left.dmabuf_fd);
-        let r = cache.get(right.dmabuf_fd);
-        Ok([
-            l.y_texture.clone(),
-            l.uv_texture.clone(),
-            r.y_texture.clone(),
-            r.uv_texture.clone(),
-        ])
-    }
-
-    /// Import a stereo NVMM frame and stage it into a pool slot for
-    /// buffered rendering. The blit is awaited so the source may
-    /// recycle the DMA-buf immediately after.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn stage_nvmm_to_pool(
-        &mut self,
-        left: &crate::source::NvmmFrame,
-        right: &crate::source::NvmmFrame,
     ) -> Result<Option<usize>, String> {
-        if self.residency.pool.is_none() {
-            return Ok(None);
-        }
-        let [ly, lu, ry, ru] = self.import_nvmm(left, right)?;
-        self.stage_textures_to_pool(&[(&ly, &lu), (&ry, &ru)])
-            .map_err(|e| e.to_string())
+        self.importer
+            .stage_textures_to_pool(self.pipeline.gpu(), cameras)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn hold_nvmm_reads(
-        &mut self,
-        frames: [crate::source::NvmmFrame; 2],
-    ) -> Result<super::super::nvmm_completion::NvmmRead, String> {
-        if self.residency.nvmm_completion.is_none() {
-            self.residency.nvmm_completion = Some(
-                super::super::nvmm_completion::NvmmCompletion::new(self.pipeline.gpu())?,
-            );
-        }
-        Ok(self
-            .residency
-            .nvmm_completion
-            .as_ref()
-            .expect("created above")
-            .hold(frames))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn finish_nvmm_reads(&mut self) -> Result<(), String> {
-        let result = self
-            .residency
-            .nvmm_completion
-            .take()
-            .map_or(Ok(()), |mut completion| completion.finish());
-        // Do not retain imports from a stopped source across later runs.
-        self.residency.nvmm_cache = None;
-        result
-    }
-
-    /// Import retained cameras using one cache; keep imports until submitted GPU reads finish.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub(crate) fn import_metal(
-        &mut self,
-        cameras: &[crate::interop::metal::RetainedCVPixelBuffer],
-    ) -> Result<crate::interop::metal::ImportedFrame, String> {
-        if cameras.len() != self.pipeline.source_sizes().len()
-            || cameras
-                .iter()
-                .zip(self.pipeline.source_sizes())
-                .any(|(frame, &size)| (frame.width(), frame.height()) != size)
-        {
-            return Err("Metal camera count or dimensions do not match the executor".into());
-        }
-        if self.residency.metal_cache.is_none() {
-            self.residency.metal_cache = Some(
-                crate::interop::metal::MetalTextureCache::new(self.pipeline.gpu())
-                    .map_err(|e| e.to_string())?,
-            );
-        }
-        self.residency
-            .metal_cache
-            .as_mut()
-            .expect("created above")
-            .import_frame(cameras, self.pipeline.gpu())
-            .map_err(|e| e.to_string())
-    }
-
-    /// Lazily allocate complete frame slots, including every camera's own extent.
-    #[cfg(target_os = "windows")]
-    pub(crate) fn ensure_d3d11_staging(
-        &mut self,
-        lookahead_frames: usize,
-        pixel_format: crate::render::renderer::GpuPixelFormat,
-    ) -> Result<(), String> {
-        let slots = crate::lookahead::pool_slots(lookahead_frames)?;
-        let sizes = self.pipeline.source_sizes();
-        if let Some(pool) = self.residency.d3d11_staging.as_ref() {
-            if !pool.matches(sizes, slots, pixel_format) {
-                return Err("D3D11 staging layout changed; create a new session".into());
-            }
-            return Ok(());
-        }
-        self.residency.d3d11_staging = Some(
-            crate::interop::d3d11::D3d11StagingPool::new(
-                self.pipeline.gpu(),
-                sizes,
-                slots,
-                pixel_format,
-            )
-            .map_err(|e| format!("D3D11 staging pool: {e}"))?,
-        );
-        Ok(())
-    }
-
-    /// Stage all cameras into one frame slot and wait for native copy completion.
-    #[cfg(target_os = "windows")]
-    pub(crate) fn stage_d3d11_frames(
-        &mut self,
-        frames: &[crate::source::D3d11CameraFrame],
-        slot: usize,
-    ) -> Result<(), String> {
-        let pool = self
-            .residency
-            .d3d11_staging
-            .as_mut()
-            .ok_or_else(|| "D3D11 staging pool not created".to_string())?;
-        pool.stage_frames(frames, slot)
-            .map_err(|e| format!("D3D11 staging: {e}"))
-    }
-
-    /// Complete frame slot assigned round-robin by sequence number.
-    #[cfg(target_os = "windows")]
-    pub(crate) fn d3d11_slot(&self, sequence: u64) -> Option<usize> {
-        Some(self.residency.d3d11_staging.as_ref()?.slot(sequence))
-    }
-
-    /// Camera-ordered plane views, cloned for use across mutable engine calls.
-    #[cfg(target_os = "windows")]
-    pub(crate) fn d3d11_views(
-        &self,
-        slot: usize,
-    ) -> Option<Vec<(wgpu::TextureView, wgpu::TextureView)>> {
-        self.residency.d3d11_staging.as_ref()?.views(slot)
-    }
-
-    /// Allocate the VRAM lookahead pool.
-    #[cfg(target_os = "linux")]
+    /// Allocate the upfront VRAM lookahead pool when this platform uses one.
     pub(crate) fn create_lookahead_pool(
         &mut self,
         slots: usize,
         pixel_format: crate::render::renderer::GpuPixelFormat,
     ) -> Result<(), String> {
-        let pool = crate::gpu::vram_pool::VramPool::new(
+        self.importer.create_lookahead_pool(
             self.pipeline.gpu(),
             &self.pipeline,
             slots,
             pixel_format,
-        )?;
-        self.residency.pool = Some(pool);
-        Ok(())
+        )
     }
 
     /// Release a lookahead pool slot after its frame rendered.
     pub(crate) fn release_pool_slot(&mut self, slot: usize) {
-        if let Some(pool) = self.residency.pool.as_mut() {
-            pool.release(slot);
-        }
+        self.importer.release_staged_slot(slot);
+    }
+
+    /// Drain pending asynchronous native completions and drop per-run import caches.
+    pub(crate) fn finish_native_run(&mut self) -> Result<(), String> {
+        self.importer.finish_run()
     }
 
     // -----------------------------------------------------------------

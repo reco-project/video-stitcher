@@ -79,7 +79,8 @@ fn retained_rtsp_images_survive_pairing_reuse_and_source_destruction() {
             .as_ref()
             .is_some_and(|previous| previous.iter().zip(&capture.times_us).any(|(a, b)| a == b));
         previous = Some(capture.times_us.clone());
-        let FrameSet::GpuResident(cameras) = frame.images else {
+        let FrameSet::Native(reco_core::source::NativeFrameSet::Cuda(cameras)) = frame.images
+        else {
             panic!("native frame required")
         };
         for (camera, lease) in cameras.iter().enumerate() {

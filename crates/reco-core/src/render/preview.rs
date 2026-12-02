@@ -227,92 +227,104 @@ impl PreviewStorage {
                 }
                 slot
             }
-            #[cfg(target_os = "linux")]
-            FrameSet::GpuResident(images) => {
-                check_count(images.len(), sizes)?;
-                let format = images[0].pixel_format();
-                for (i, image) in images.iter().enumerate() {
-                    if image.device() != gpu.device() || image.pixel_format() != format {
-                        return Err(invalid(format!(
-                            "camera {i} CUDA image device or format does not match"
-                        )));
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "windows"
+            ))]
+            FrameSet::Native(native) => match native {
+                #[cfg(target_os = "linux")]
+                crate::source::NativeFrameSet::Cuda(images) => {
+                    check_count(images.len(), sizes)?;
+                    let format = images[0].pixel_format();
+                    for (i, image) in images.iter().enumerate() {
+                        if image.device() != gpu.device() || image.pixel_format() != format {
+                            return Err(invalid(format!(
+                                "camera {i} CUDA image device or format does not match"
+                            )));
+                        }
+                        sampling[i] = video_sampling(
+                            InputFormat::Nv12,
+                            format,
+                            image.color(),
+                            image.cuda_frame().rotation,
+                        )?;
                     }
-                    sampling[i] = video_sampling(
-                        InputFormat::Nv12,
+                    let slot = self.copy_native(
+                        index,
+                        gpu,
+                        sizes,
                         format,
-                        image.color(),
-                        image.cuda_frame().rotation,
+                        images.iter().map(|image| image.textures()),
                     )?;
+                    gpu.queue().on_submitted_work_done(move || drop(images));
+                    self.drive_completion(gpu);
+                    slot
                 }
-                let slot = self.copy_native(
-                    index,
-                    gpu,
-                    sizes,
-                    format,
-                    images.iter().map(|image| image.textures()),
-                )?;
-                gpu.queue().on_submitted_work_done(move || drop(images));
-                self.drive_completion(gpu);
-                slot
-            }
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            FrameSet::MetalResident(images) => {
-                use crate::interop::metal::MetalTextureCache;
-                check_count(images.len(), sizes)?;
-                let (format, _) = images[0].video_layout().map_err(interop_error)?;
-                validate_copy_format(gpu, format)?;
-                for (i, image) in images.iter().enumerate() {
-                    let (pixel_format, full_range) = image.video_layout().map_err(interop_error)?;
-                    if pixel_format != format || (image.width(), image.height()) != sizes[i] {
-                        return Err(invalid(format!(
-                            "camera {i} Metal image format or size does not match"
-                        )));
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                crate::source::NativeFrameSet::Metal(images) => {
+                    use crate::interop::metal::MetalTextureCache;
+                    check_count(images.len(), sizes)?;
+                    let (format, _) = images[0].video_layout().map_err(interop_error)?;
+                    validate_copy_format(gpu, format)?;
+                    for (i, image) in images.iter().enumerate() {
+                        let (pixel_format, full_range) =
+                            image.video_layout().map_err(interop_error)?;
+                        if pixel_format != format || (image.width(), image.height()) != sizes[i] {
+                            return Err(invalid(format!(
+                                "camera {i} Metal image format or size does not match"
+                            )));
+                        }
+                        sampling[i] = video_sampling(
+                            InputFormat::Nv12,
+                            format,
+                            YuvColor {
+                                full_range,
+                                ..color
+                            },
+                            _rotations[i],
+                        )?;
                     }
-                    sampling[i] = video_sampling(
-                        InputFormat::Nv12,
-                        format,
-                        YuvColor {
-                            full_range,
-                            ..color
-                        },
-                        _rotations[i],
-                    )?;
+                    let cache = match &mut self.metal {
+                        Some(cache) => cache,
+                        cache @ None => {
+                            cache.insert(MetalTextureCache::new(gpu).map_err(interop_error)?)
+                        }
+                    };
+                    let imported = cache.import_frame(&images, gpu).map_err(interop_error)?;
+                    let copied = self.copy_native(index, gpu, sizes, format, imported.textures());
+                    let slot = match copied {
+                        Ok(slot) => slot,
+                        Err(error) => {
+                            imported.discard_unsubmitted();
+                            return Err(error);
+                        }
+                    };
+                    // Drop registers both native owners with the queue after the copy submission.
+                    drop(imported);
+                    self.drive_completion(gpu);
+                    slot
                 }
-                let cache = match &mut self.metal {
-                    Some(cache) => cache,
-                    cache @ None => {
-                        cache.insert(MetalTextureCache::new(gpu).map_err(interop_error)?)
+                #[cfg(target_os = "windows")]
+                crate::source::NativeFrameSet::D3d11(images) => {
+                    check_count(images.len(), sizes)?;
+                    let format = if color.samples == YuvSampleFormat::P010 {
+                        GpuPixelFormat::P010
+                    } else {
+                        GpuPixelFormat::Nv12
+                    };
+                    for i in 0..images.len() {
+                        sampling[i] =
+                            video_sampling(InputFormat::Nv12, format, color, _rotations[i])?;
                     }
-                };
-                let imported = cache.import_frame(&images, gpu).map_err(interop_error)?;
-                let copied = self.copy_native(index, gpu, sizes, format, imported.textures());
-                let slot = match copied {
-                    Ok(slot) => slot,
-                    Err(error) => {
-                        imported.discard_unsubmitted();
-                        return Err(error);
-                    }
-                };
-                // Drop registers both native owners with the queue after the copy submission.
-                drop(imported);
-                self.drive_completion(gpu);
-                slot
-            }
-            #[cfg(target_os = "windows")]
-            FrameSet::D3d11Resident(images) => {
-                check_count(images.len(), sizes)?;
-                let format = if color.samples == YuvSampleFormat::P010 {
-                    GpuPixelFormat::P010
-                } else {
-                    GpuPixelFormat::Nv12
-                };
-                for i in 0..images.len() {
-                    sampling[i] = video_sampling(InputFormat::Nv12, format, color, _rotations[i])?;
+                    self.stage_d3d11(index, gpu, sizes, &images, format)?
                 }
-                self.stage_d3d11(index, gpu, sizes, &images, format)?
-            }
-            #[cfg(target_os = "linux")]
-            FrameSet::NvmmResident(_) => return Err(invalid("NVMM is not a preview input")),
+                #[cfg(target_os = "linux")]
+                crate::source::NativeFrameSet::Nvmm(_) => {
+                    return Err(invalid("NVMM is not a preview input"));
+                }
+            },
         };
         self.slots[index] = Some(Arc::clone(&slot));
         Ok(PreviewFrame {

@@ -82,7 +82,9 @@ impl FrameSource for GstreamerNvmmCameraSource {
     fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
         self.capture.next(&self.interrupted).map(|pair| {
             pair.map(|pair| SourceFrame {
-                images: FrameSet::NvmmResident(pair.images),
+                images: FrameSet::Native(reco_core::source::NativeFrameSet::Nvmm(
+                    pair.images.into(),
+                )),
                 pts_us: Some(pair.pts_us),
                 capture: Some(pair.capture),
             })

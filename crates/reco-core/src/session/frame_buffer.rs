@@ -11,23 +11,6 @@ use crate::detect::mapped_detection::MappedDetection;
 use crate::detect::tracker::WorldState;
 use crate::source::FrameSet;
 
-#[cfg(all(feature = "gpu", target_os = "linux"))]
-pub(super) fn release_staged_native(
-    frame: Option<FrameSet>,
-    slot: Option<usize>,
-) -> Option<FrameSet> {
-    if slot.is_some()
-        && matches!(
-            frame,
-            Some(FrameSet::NvmmResident(_) | FrameSet::GpuResident(_))
-        )
-    {
-        None
-    } else {
-        frame
-    }
-}
-
 /// A single buffered frame: decoded pixels + detection metadata.
 pub(crate) struct BufferedFrame {
     /// None when native input has been replaced by its staged copy.
@@ -101,7 +84,7 @@ mod tests {
     #[cfg(all(feature = "gpu", target_os = "linux"))]
     #[test]
     fn nvmm_lookahead_releases_native_owner_after_staging() {
-        use crate::source::NvmmFrame;
+        use crate::source::{NativeFrameSet, NvmmFrame};
         use std::sync::Arc;
         let mut lookahead = FrameBuffer::new(50);
         for slot in 0..50 {
@@ -110,12 +93,11 @@ mod tests {
             let owner = Arc::new(());
             let weak = Arc::downgrade(&owner);
             let frame = NvmmFrame::lifetime_test_frame(owner);
+            let input = FrameSet::Native(NativeFrameSet::Nvmm(vec![frame.clone(), frame]));
+            let vram_slot = Some(slot);
             let mut buffered = make_frame(0.0);
-            buffered.frame = release_staged_native(
-                Some(FrameSet::NvmmResident([frame.clone(), frame])),
-                Some(slot),
-            );
-            buffered.vram_slot = Some(slot);
+            buffered.frame = vram_slot.is_none().then_some(input);
+            buffered.vram_slot = vram_slot;
             lookahead.push(buffered);
             assert!(weak.upgrade().is_none());
         }
@@ -127,8 +109,9 @@ mod tests {
         let owner = Arc::new(());
         let weak = Arc::downgrade(&owner);
         let frame = NvmmFrame::lifetime_test_frame(owner);
-        let unstaged =
-            release_staged_native(Some(FrameSet::NvmmResident([frame.clone(), frame])), None);
+        let input = FrameSet::Native(NativeFrameSet::Nvmm(vec![frame.clone(), frame]));
+        let vram_slot: Option<usize> = None;
+        let unstaged = vram_slot.is_none().then_some(input);
         assert!(weak.upgrade().is_some());
         drop(unstaged);
         assert!(weak.upgrade().is_none());

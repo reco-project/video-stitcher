@@ -288,6 +288,135 @@ mod nvmm;
 #[cfg(target_os = "linux")]
 pub use nvmm::{NvmmFrame, NvmmPlaneInfo};
 
+/// Homogeneous native GPU-resident camera images, one per camera in projection order.
+///
+/// Residency is a set-level property: every source commits to one zero-copy
+/// backend at open, so mixed-residency camera sets are unrepresentable.
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "gpu",
+        any(target_os = "macos", target_os = "ios", target_os = "windows")
+    )
+))]
+#[non_exhaustive]
+pub enum NativeFrameSet {
+    /// CUDA/Vulkan NV12 or P010 images, one exclusive lease per camera.
+    /// Keep the leases until all GPU reads complete.
+    #[cfg(all(feature = "gpu", target_os = "linux"))]
+    Cuda(Vec<crate::interop::cuda_lease::CudaLease>),
+    /// Jetson NVMM zero-copy: NV12 frames in NvBufSurface DMA-buf memory,
+    /// one per camera. Frames own their native buffers and mapped metadata.
+    #[cfg(target_os = "linux")]
+    Nvmm(Vec<NvmmFrame>),
+    /// Apple zero-copy: retained CVPixelBuffers from VideoToolbox decode,
+    /// one per camera. Imported as Metal textures each frame.
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
+    Metal(Vec<crate::interop::metal::RetainedCVPixelBuffer>),
+    /// Windows D3D11VA zero-copy: decoded frames on D3D11 GPU memory,
+    /// one per camera. Staged into shared NV12/P010 textures for wgpu rendering.
+    #[cfg(all(feature = "gpu", target_os = "windows"))]
+    D3d11(Vec<D3d11CameraFrame>),
+}
+
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "gpu",
+        any(target_os = "macos", target_os = "ios", target_os = "windows")
+    )
+))]
+impl NativeFrameSet {
+    /// Number of camera images in this native set.
+    pub fn len(&self) -> usize {
+        match self {
+            #[cfg(all(feature = "gpu", target_os = "linux"))]
+            Self::Cuda(images) => images.len(),
+            #[cfg(target_os = "linux")]
+            Self::Nvmm(images) => images.len(),
+            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
+            Self::Metal(images) => images.len(),
+            #[cfg(all(feature = "gpu", target_os = "windows"))]
+            Self::D3d11(images) => images.len(),
+        }
+    }
+
+    /// Whether this native set contains no camera images.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Validate per-camera extents and pixel format against the configured source,
+    /// returning the camera count on success.
+    pub(crate) fn validate(
+        &self,
+        sizes: &[(u32, u32)],
+        #[cfg(feature = "gpu")] gpu_pixel_format: crate::render::renderer::GpuPixelFormat,
+    ) -> Result<usize, String> {
+        let _ = sizes;
+        #[cfg(feature = "gpu")]
+        let _ = gpu_pixel_format;
+        match self {
+            #[cfg(all(feature = "gpu", target_os = "linux"))]
+            Self::Cuda(images) => {
+                for (camera, image) in images.iter().enumerate() {
+                    let (y, _) = image.textures();
+                    if sizes.get(camera) != Some(&(y.width(), y.height()))
+                        || gpu_pixel_format != image.pixel_format()
+                    {
+                        return Err("CUDA image layout does not match the configured source".into());
+                    }
+                }
+                Ok(images.len())
+            }
+            #[cfg(target_os = "linux")]
+            Self::Nvmm(images) => {
+                for (camera, image) in images.iter().enumerate() {
+                    let info = image.info();
+                    if sizes.get(camera) != Some(&(info.width, info.height)) {
+                        return Err("NVMM image dimensions changed".into());
+                    }
+                }
+                Ok(images.len())
+            }
+            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
+            Self::Metal(images) => {
+                for (camera, image) in images.iter().enumerate() {
+                    if sizes.get(camera) != Some(&(image.width(), image.height())) {
+                        return Err("Metal image dimensions changed".into());
+                    }
+                }
+                Ok(images.len())
+            }
+            #[cfg(all(feature = "gpu", target_os = "windows"))]
+            Self::D3d11(images) => Ok(images.len()),
+        }
+    }
+
+    /// Conservative image payload budget retained directly by these native handles
+    /// (excluding separately accounted staging pools).
+    pub(crate) fn retained_image_bytes(&self) -> Result<usize, String> {
+        match self {
+            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
+            Self::Metal(frames) => frames.iter().try_fold(0usize, |total, frame| {
+                let bytes = frame.data_size();
+                if bytes == 0 {
+                    return Err("retained Metal image byte size unavailable".to_string());
+                }
+                total
+                    .checked_add(bytes)
+                    .ok_or_else(|| "retained image byte size overflow".to_string())
+            }),
+            #[cfg(all(feature = "gpu", target_os = "linux"))]
+            Self::Cuda(_) => Ok(0),
+            #[cfg(target_os = "linux")]
+            Self::Nvmm(_) => Ok(0),
+            #[cfg(all(feature = "gpu", target_os = "windows"))]
+            Self::D3d11(_) => Ok(0),
+        }
+    }
+}
+
 /// One image from every camera, in projection order
 /// (index `i` pairs with `calibration.lenses[i]`).
 ///
@@ -298,17 +427,13 @@ pub use nvmm::{NvmmFrame, NvmmPlaneInfo};
 ///
 /// Sources produce whichever variant is most efficient for their backend:
 /// - File decode (CPU path): `Yuv420p`
-/// - Jetson ISP / NVDEC NV12: `Nv12`
-/// - CUDA/Vulkan zero-copy shared textures: `GpuResident`
-/// - VideoToolbox/Metal zero-copy: `MetalResident`
-/// - Windows D3D11VA zero-copy: `D3d11Resident`
-/// - Jetson NVMM zero-copy (DMA-buf + NvBufSurface): `NvmmResident`
+/// - Jetson ISP / NVDEC host NV12: `Nv12`
+/// - Zero-copy GPU-resident frames (CUDA/Vulkan, NVMM, Metal, D3D11VA): `Native`
 ///
-/// CPU variants carry one entry per camera; the stitch boundary
+/// Every variant carries one entry per camera; the stitch boundary
 /// rejects a length that does not match the projection's camera count
 /// (`check_camera_count` in `stitch::cpu`, mirrored by the submit
-/// dispatch). CUDA/Vulkan leases also carry one entry per input and are
-/// validated by the session, as are D3D11 and Metal frames. NVMM imports carry stereo pairs.
+/// dispatch and session validation).
 #[non_exhaustive]
 pub enum FrameSet {
     /// Shared CPU-resident YUV420P images (3 planes per camera).
@@ -317,27 +442,15 @@ pub enum FrameSet {
     /// Shared CPU-resident NV12 images (2 planes per camera).
     /// Cloning a camera handle retains the image without copying its planes.
     Nv12(Vec<Arc<Nv12Data>>),
-    /// CUDA/Vulkan NV12 or P010 images, one exclusive lease per camera.
-    /// Keep the leases until all GPU reads complete.
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
-    GpuResident(Vec<crate::interop::cuda_lease::CudaLease>),
-    /// macOS zero-copy: retained CVPixelBuffers from VideoToolbox
-    /// decode, one per camera. The session imports these as Metal
-    /// textures each frame.
-    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
-    MetalResident(Vec<crate::interop::metal::RetainedCVPixelBuffer>),
-    /// Windows D3D11VA zero-copy: decoded frames still on D3D11 GPU
-    /// memory, one per camera. The session stages these into shared
-    /// NV12 textures for wgpu rendering.
-    #[cfg(all(feature = "gpu", target_os = "windows"))]
-    D3d11Resident(Vec<D3d11CameraFrame>),
-    /// Jetson NVMM zero-copy: NV12 frames in NvBufSurface DMA-buf
-    /// memory, one per camera. The session imports the DMA-bufs as
-    /// Vulkan textures for rendering (staged into the VRAM pool for lookahead) and
-    /// runs `NvBufSurfTransform` on the surface pointers for detection.
-    /// Frames own their native buffers and mapped metadata.
-    #[cfg(target_os = "linux")]
-    NvmmResident([NvmmFrame; 2]),
+    /// Native GPU-resident camera images (CUDA/Vulkan, NVMM, Metal, or D3D11VA).
+    #[cfg(any(
+        target_os = "linux",
+        all(
+            feature = "gpu",
+            any(target_os = "macos", target_os = "ios", target_os = "windows")
+        )
+    ))]
+    Native(NativeFrameSet),
 }
 
 impl FrameSet {
@@ -398,36 +511,26 @@ impl FrameSet {
     /// images are charged per reference, even if another frame retains the same allocation.
     pub(crate) fn retained_image_bytes(&self) -> Result<usize, String> {
         let sum = |total: usize, bytes: usize| total.checked_add(bytes);
-        let bytes = match self {
+        match self {
             Self::Yuv420p(frames) => frames
                 .iter()
                 .flat_map(|f| [f.y.capacity(), f.u.capacity(), f.v.capacity()])
-                .try_fold(0, sum),
+                .try_fold(0, sum)
+                .ok_or_else(|| "retained image byte size overflow".into()),
             Self::Nv12(frames) => frames
                 .iter()
                 .flat_map(|f| [f.y.capacity(), f.uv.capacity()])
-                .try_fold(0, sum),
-            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
-            Self::MetalResident(frames) => frames
-                .iter()
-                .try_fold(0usize, |total, frame| {
-                    let bytes = frame.data_size();
-                    if bytes == 0 {
-                        return Err("retained Metal image byte size unavailable".to_string());
-                    }
-                    total
-                        .checked_add(bytes)
-                        .ok_or_else(|| "retained image byte size overflow".to_string())
-                })
-                .map(Some)?,
-            #[cfg(target_os = "linux")]
-            Self::NvmmResident(_) => Some(0),
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            Self::GpuResident(_) => Some(0),
-            #[cfg(all(feature = "gpu", target_os = "windows"))]
-            Self::D3d11Resident(_) => Some(0),
-        };
-        bytes.ok_or_else(|| "retained image byte size overflow".into())
+                .try_fold(0, sum)
+                .ok_or_else(|| "retained image byte size overflow".into()),
+            #[cfg(any(
+                target_os = "linux",
+                all(
+                    feature = "gpu",
+                    any(target_os = "macos", target_os = "ios", target_os = "windows")
+                )
+            ))]
+            Self::Native(native) => native.retained_image_bytes(),
+        }
     }
 }
 
@@ -577,8 +680,7 @@ pub trait FrameSource: Send {
 
     /// Whether this source delivers GPU-resident frames.
     ///
-    /// When `true`, [`next_frame`](Self::next_frame) may return
-    /// `FrameSet::GpuResident` or `FrameSet::MetalResident`.
+    /// When `true`, [`next_frame`](Self::next_frame) may return `FrameSet::Native`.
     /// The session uses this to choose the appropriate rendering and lookahead path.
     fn is_gpu_resident(&self) -> bool {
         false

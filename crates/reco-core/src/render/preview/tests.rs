@@ -355,7 +355,7 @@ fn cuda_preview_recycles_leases_while_paused_and_preserves_nv12_p010_pixels() {
                 .unwrap();
             let preview = core
                 .prepare_preview_frame(
-                    FrameSet::GpuResident(vec![lease]),
+                    FrameSet::Native(crate::source::NativeFrameSet::Cuda(vec![lease])),
                     Default::default(),
                     [0; 2],
                 )

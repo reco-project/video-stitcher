@@ -44,20 +44,30 @@ impl StitchSession {
     ) -> Result<(), SessionError> {
         #[allow(unused_mut)]
         let mut upload_time = std::time::Duration::ZERO;
-        #[cfg(all(feature = "gpu", target_os = "windows"))]
-        if let Some(FrameSet::D3d11Resident(cameras)) = frame
+        #[cfg(all(
+            feature = "gpu",
+            any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "windows"
+            )
+        ))]
+        if let Some(FrameSet::Native(native)) = frame
             && self.current_vram_slot.is_none()
         {
-            // Finish previous GPU reads before reusing the staging slots. Detection
-            // and rendering must both consume the newly staged frame set.
-            self.core
-                .gpu()
-                .device()
-                .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|e| SessionError::ZeroCopy(e.to_string()))?;
-            let staging_t0 = std::time::Instant::now();
-            self.stage_d3d11_frames(cameras, self.frame_count)?;
-            upload_time = staging_t0.elapsed();
+            let sequence = self.frame_count;
+            let lookahead_frames = self.lookahead_frames;
+            let pixel_format = self.gpu_pixel_format;
+            if let Some(exec) = self.core.executor.gpu_mut() {
+                let staging_t0 = std::time::Instant::now();
+                if exec
+                    .prepare_immediate_native(native, sequence, lookahead_frames, pixel_format)
+                    .map_err(SessionError::ZeroCopy)?
+                {
+                    upload_time = staging_t0.elapsed();
+                }
+            }
         }
 
         timing.upload = Some(timing.upload.unwrap_or_default() + upload_time);
@@ -78,49 +88,17 @@ impl StitchSession {
             let due = self.core.detection_due(self.frame_count);
             let detect_t0 = std::time::Instant::now();
             let ran_detection = match frame {
-                #[cfg(all(feature = "gpu", target_os = "linux"))]
-                FrameSet::GpuResident(cameras) => {
-                    if due {
-                        self.detect_cuda(cameras, capture_times_us)?;
-                    }
-                    due
-                }
-                #[cfg(all(feature = "gpu", target_os = "linux"))]
-                FrameSet::NvmmResident(cameras) => {
-                    if due {
-                        let frames = super::detection_dispatch::nvmm_frames(cameras);
-                        self.core.run_detection_frames(&frames, capture_times_us)?;
-                    }
-                    due
-                }
-                #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
-                FrameSet::MetalResident(cameras) => {
-                    if due {
-                        let frames = super::detection_dispatch::metal_frames(cameras);
-                        self.core.run_detection_frames(&frames, capture_times_us)?;
-                    }
-                    due
-                }
-                #[cfg(all(feature = "gpu", target_os = "windows"))]
-                FrameSet::D3d11Resident(..) => {
-                    let views = self
-                        .gpu_exec_ref()
-                        .d3d11_slot(self.frame_count)
-                        .and_then(|slot| self.gpu_exec_ref().d3d11_views(slot));
-                    if let Some(views) = views {
-                        if due {
-                            crate::profile_scope!("detect_wgpu_nv12");
-                            let frames = super::detection_dispatch::wgpu_nv12_frames(
-                                &views,
-                                self.core.source_sizes(),
-                                [self.left_rotation, self.right_rotation],
-                            );
-                            self.core.run_detection_frames(&frames, capture_times_us)?;
-                        }
-                        due
-                    } else {
-                        false
-                    }
+                #[cfg(all(
+                    feature = "gpu",
+                    any(
+                        target_os = "linux",
+                        target_os = "macos",
+                        target_os = "ios",
+                        target_os = "windows"
+                    )
+                ))]
+                FrameSet::Native(native) => {
+                    self.detect_native(native, self.frame_count, due, capture_times_us)?
                 }
                 _ => {
                     if due {
@@ -147,38 +125,21 @@ impl StitchSession {
         // ── 3. Render + replay ─────────────────────────────────────
         let render_t0 = std::time::Instant::now();
         match frame {
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            Some(FrameSet::GpuResident(cameras)) => {
-                let views: Vec<_> = cameras.iter().map(|lease| lease.views()).collect();
-                self.render_frame_imported_nv12(&views, pos, pts_us)?;
-            }
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            Some(FrameSet::NvmmResident([left, right])) => {
-                self.render_nvmm_immediate(left, right, pos, pts_us)?;
-            }
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
+            #[cfg(feature = "gpu")]
             None if self.current_vram_slot.is_some() && ctx.tracking_complete => {
                 self.render_staged_frame(self.current_vram_slot.unwrap(), pos, pts_us)?;
             }
-            #[cfg(all(feature = "gpu", target_os = "windows"))]
-            frame
-                if matches!(frame, Some(FrameSet::D3d11Resident(_)))
-                    || (frame.is_none()
-                        && self.current_vram_slot.is_some()
-                        && ctx.tracking_complete) =>
-            {
-                let slot = self
-                    .current_vram_slot
-                    .or_else(|| self.gpu_exec_ref().d3d11_slot(self.frame_count))
-                    .ok_or_else(|| {
-                        SessionError::ZeroCopy("D3D11 staging pool not created".into())
-                    })?;
-                let views = self
-                    .gpu_exec_ref()
-                    .d3d11_views(slot)
-                    .ok_or_else(|| SessionError::ZeroCopy("D3D11 frame slot not staged".into()))?;
-                let cameras: Vec<_> = views.iter().map(|(y, uv)| (y, uv)).collect();
-                self.render_frame_imported_nv12(&cameras, pos, pts_us)?;
+            #[cfg(all(
+                feature = "gpu",
+                any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "windows"
+                )
+            ))]
+            Some(FrameSet::Native(native)) => {
+                self.render_native_frame(native, pos, pts_us)?;
             }
             Some(frame) => {
                 self.render_frame(frame, pos, pts_us)?;
@@ -222,8 +183,8 @@ impl StitchSession {
         #[cfg(feature = "gpu")]
         if self.core.executor.gpu().is_some() {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            if let FrameSet::MetalResident(cameras) = frame {
-                return self.process_metal_frame(cameras, pose, pts_us);
+            if let FrameSet::Native(native) = frame {
+                return self.render_native_frame(native, pose, pts_us);
             }
             let render_buf = self.core.render_frame_set_at_pose(frame, pose)?;
             self.submit_render_output(render_buf, pts_us)?;
@@ -310,25 +271,33 @@ impl StitchSession {
         Ok(())
     }
 
-    /// Process a MetalResident frame: import CVPixelBuffers as textures, render.
-    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
-    fn process_metal_frame(
+    /// Import a native GPU-resident frame set and render it at `pose`.
+    #[cfg(all(
+        feature = "gpu",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows"
+        )
+    ))]
+    fn render_native_frame(
         &mut self,
-        cameras: &[crate::interop::metal::RetainedCVPixelBuffer],
+        native: &crate::source::NativeFrameSet,
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
+        let sequence = self.frame_count;
         let imported = self
             .gpu_exec()
-            .import_metal(cameras)
+            .import_native_for_render(native, sequence)
             .map_err(SessionError::ZeroCopy)?;
         let views = imported.views();
-        let cameras: Vec<_> = views.iter().map(|(y, uv)| (y, uv)).collect();
-        self.render_frame_imported_nv12(&cameras, pose, pts_us)
+        self.render_frame_imported_nv12(&views, pose, pts_us)
     }
 
-    /// Render the VRAM copy and pack its stereo planes for replay when enabled.
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
+    /// Render a staged lookahead slot and pack its stereo planes for replay when enabled.
+    #[cfg(feature = "gpu")]
     fn render_staged_frame(
         &mut self,
         slot: usize,
@@ -337,16 +306,11 @@ impl StitchSession {
     ) -> Result<(), SessionError> {
         let render_buf = self
             .gpu_exec()
-            .render_pool_slot(slot, pose)
-            .map_err(crate::core::types::StitchCoreError::from)?;
+            .render_staged_slot(slot, pose)
+            .map_err(SessionError::ZeroCopy)?;
         self.submit_render_output(render_buf, pts_us)?;
         if self.core.stacked_atlas_dims().is_some()
-            && let Some([[ly, lu], [ry, ru]]) = self
-                .gpu_exec_ref()
-                .residency
-                .pool
-                .as_ref()
-                .and_then(|p| p.stereo_views(slot))
+            && let Some([[ly, lu], [ry, ru]]) = self.gpu_exec_ref().staged_stereo_views(slot)
         {
             use crate::gpu::yuv_stack_packer::StackedPackSource::Nv12;
             self.core.pack_gpu_stacked_replay_from_views(
@@ -355,56 +319,6 @@ impl StitchSession {
             );
         }
         Ok(())
-    }
-
-    /// Render an NVMM frame directly from imported DMA-buf textures
-    /// (immediate / non-lookahead path).
-    ///
-    /// Imports both cameras' DMA-bufs into Vulkan textures (cached by fd)
-    /// and renders via [`render_frame_imported_nv12`](Self::render_frame_imported_nv12).
-    /// The buffered (lookahead) path uses the VRAM pool instead; this is the
-    /// fallback when no pool exists (`lookahead == 0`).
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
-    fn render_nvmm_immediate(
-        &mut self,
-        left: &crate::source::NvmmFrame,
-        right: &crate::source::NvmmFrame,
-        pose: RenderPose,
-        pts_us: Option<i64>,
-    ) -> Result<(), SessionError> {
-        let _reads = self
-            .gpu_exec()
-            .hold_nvmm_reads([left.clone(), right.clone()])
-            .map_err(SessionError::ZeroCopy)?;
-        let [ly, lu, ry, ru] = self
-            .gpu_exec()
-            .import_nvmm(left, right)
-            .map_err(SessionError::ZeroCopy)?;
-        let [ly_view, lu_view, ry_view, ru_view] = [&ly, &lu, &ry, &ru]
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
-        self.render_frame_imported_nv12(&[(&ly_view, &lu_view), (&ry_view, &ru_view)], pose, pts_us)
-    }
-
-    /// Stage a complete native frame set before detection or rendering reads it.
-    #[cfg(all(feature = "gpu", target_os = "windows"))]
-    fn stage_d3d11_frames(
-        &mut self,
-        cameras: &[crate::source::D3d11CameraFrame],
-        sequence: u64,
-    ) -> Result<usize, SessionError> {
-        let lookahead_frames = self.lookahead_frames;
-        let pixel_format = self.gpu_pixel_format;
-        self.gpu_exec()
-            .ensure_d3d11_staging(lookahead_frames, pixel_format)
-            .map_err(SessionError::ZeroCopy)?;
-        let slot = self
-            .gpu_exec_ref()
-            .d3d11_slot(sequence)
-            .expect("staging pool created above");
-        self.gpu_exec()
-            .stage_d3d11_frames(cameras, slot)
-            .map_err(SessionError::ZeroCopy)?;
-        Ok(slot)
     }
 
     /// Submit a recorded render and fan the packed frame out to the
@@ -449,61 +363,30 @@ impl StitchSession {
 
     /// Stage borrowed native images for buffered rendering.
     ///
-    /// On Linux: copies from shared CUDA/Vulkan textures to VramPool.
-    /// On Windows: stages D3D11 frame to an expanded staging pool slot.
-    /// Returns the rendering slot, or None for owned CPU/Metal frames.
+    /// On Linux: copies from shared CUDA/Vulkan or NVMM textures into `VramPool`.
+    /// On Windows: stages D3D11 frames into an expanded staging pool slot.
+    /// Returns the rendering slot, or `None` for owned CPU/Metal frames.
     #[cfg(feature = "gpu")]
     pub(crate) fn copy_to_vram_pool(
         &mut self,
         frame: &FrameSet,
         produce_index: u64,
     ) -> Result<Option<usize>, SessionError> {
-        self.copy_to_vram_pool_platform(frame, produce_index)
-    }
-
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
-    fn copy_to_vram_pool_platform(
-        &mut self,
-        frame: &FrameSet,
-        _produce_index: u64,
-    ) -> Result<Option<usize>, SessionError> {
-        // NVMM zero-copy: import the DMA-buf as Vulkan textures and copy
-        // them into a VRAM pool slot - the same import-then-copy pattern
-        // as the macOS Metal arm, just sourced from an NvBufSurface fd
-        // instead of a CVPixelBuffer.
-        if let FrameSet::NvmmResident([left, right]) = frame {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows"
+        ))]
+        if let FrameSet::Native(native) = frame {
+            let lookahead_frames = self.lookahead_frames;
+            let pixel_format = self.gpu_pixel_format;
             return self
                 .gpu_exec()
-                .stage_nvmm_to_pool(left, right)
+                .stage_native_for_lookahead(native, produce_index, lookahead_frames, pixel_format)
                 .map_err(SessionError::ZeroCopy);
         }
-        let FrameSet::GpuResident(cameras) = frame else {
-            return Ok(None);
-        };
-        let textures: Vec<_> = cameras.iter().map(|lease| lease.textures()).collect();
-        self.gpu_exec()
-            .stage_textures_to_pool(&textures)
-            .map_err(|e| SessionError::ZeroCopy(e.to_string()))
-    }
-
-    #[cfg(all(feature = "gpu", target_os = "windows"))]
-    fn copy_to_vram_pool_platform(
-        &mut self,
-        frame: &FrameSet,
-        produce_index: u64,
-    ) -> Result<Option<usize>, SessionError> {
-        if let FrameSet::D3d11Resident(cameras) = frame {
-            return self.stage_d3d11_frames(cameras, produce_index).map(Some);
-        }
-        Ok(None)
-    }
-
-    #[cfg(all(feature = "gpu", not(any(target_os = "linux", target_os = "windows"))))]
-    fn copy_to_vram_pool_platform(
-        &mut self,
-        _frame: &FrameSet,
-        _produce_index: u64,
-    ) -> Result<Option<usize>, SessionError> {
+        let _ = (frame, produce_index);
         Ok(None)
     }
 }

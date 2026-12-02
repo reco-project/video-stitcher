@@ -22,9 +22,7 @@
 mod cpu;
 mod executor;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
-mod nvmm_completion;
-#[cfg(feature = "gpu")]
-pub(crate) mod residency;
+pub(crate) mod nvmm_completion;
 
 pub use executor::{CpuExecutor, Executor, StitchError, StitchExecutor};
 #[cfg(feature = "gpu")]

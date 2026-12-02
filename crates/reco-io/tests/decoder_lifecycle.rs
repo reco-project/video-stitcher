@@ -1879,7 +1879,8 @@ fn cuda_file_source_seeks_like_host_decode_and_reuses_leases() {
     let chain = InputPath::Chained(vec![path.clone(), path]);
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
     let native_samples = |frame: &SourceFrame| {
-        let FrameSet::GpuResident(cameras) = &frame.images else {
+        let FrameSet::Native(reco_core::source::NativeFrameSet::Cuda(cameras)) = &frame.images
+        else {
             panic!("expected CUDA leases");
         };
         cuda_ensure_context().unwrap();
@@ -2494,7 +2495,7 @@ fn cuda_chained_zero_copy_survives_dpb_growth_parameter_changes_and_seeks() {
     let aligned_total = total - 3;
     let mut drained = 0usize;
     while let Some(frame) = source.next_frame().unwrap() {
-        let FrameSet::GpuResident(leases) = frame.images else {
+        let FrameSet::Native(reco_core::source::NativeFrameSet::Cuda(leases)) = frame.images else {
             panic!("expected CUDA leases");
         };
         let y0 = sample_cuda_y(leases[0].cuda_frame().y_ptr);
@@ -2507,7 +2508,9 @@ fn cuda_chained_zero_copy_survives_dpb_growth_parameter_changes_and_seeks() {
 
     for target in [n0 + n1 + 4, n0 + 5, 1, n0 + n1, aligned_total - 1] {
         source.seek(target as u64).unwrap();
-        let FrameSet::GpuResident(leases) = source.next_frame().unwrap().unwrap().images else {
+        let FrameSet::Native(reco_core::source::NativeFrameSet::Cuda(leases)) =
+            source.next_frame().unwrap().unwrap().images
+        else {
             panic!("expected CUDA leases");
         };
         let y0 = sample_cuda_y(leases[0].cuda_frame().y_ptr);
