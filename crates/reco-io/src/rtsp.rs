@@ -86,6 +86,8 @@ struct State {
 struct Shared {
     #[cfg(all(feature = "gpu", target_os = "linux"))]
     native_requested: bool,
+    #[cfg(all(feature = "gpu", target_os = "linux"))]
+    device_features: reco_core::wgpu::Features,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -111,7 +113,7 @@ pub struct RtspSource {
     color_metadata: crate::ffmpeg::ColorMetadata,
     selector: Selector<Image>,
     #[cfg(all(feature = "gpu", target_os = "linux"))]
-    native: Option<native::Delivery>,
+    native: Option<crate::zero_copy::NativeDelivery>,
     rotations: [i32; 2],
     media_origin_us: i64,
     wall_shift_us: i64,
@@ -223,8 +225,14 @@ impl RtspSource {
         let shared = Arc::new(Shared {
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             native_requested: !config.software_decode
-                && matches!(inputs.len(), 1 | 2)
+                && crate::ffmpeg::decoder::catalog::rtsp_zero_copy_supported_for_count(
+                    inputs.len(),
+                )
                 && gpu.is_some_and(|gpu| gpu.supports_zero_copy()),
+            #[cfg(all(feature = "gpu", target_os = "linux"))]
+            device_features: gpu.map_or_else(reco_core::wgpu::Features::empty, |gpu| {
+                gpu.device().features()
+            }),
             state: Mutex::new(State {
                 inputs: (0..inputs.len()).map(|_| InputState::default()).collect(),
                 #[cfg(all(feature = "gpu", target_os = "linux"))]
@@ -345,17 +353,21 @@ impl RtspSource {
         let delivery = source.shared.lock().delivery;
         #[cfg(all(feature = "gpu", target_os = "linux"))]
         if let Some(native::Layout::Cuda(format)) = delivery {
-            source.native = Some(native::Delivery::new(
-                gpu.unwrap(),
-                &source.info.camera_sizes,
-                format,
-                reco_core::render::color::YuvColor {
-                    matrix: source.matrix,
-                    full_range: source.full_range,
-                    ..Default::default()
-                },
-                source.rotations,
-            )?);
+            source.native = Some(
+                crate::zero_copy::NativeDelivery::select_rtsp(
+                    gpu.unwrap(),
+                    crate::ffmpeg::decoder::DecodeBackend::Cuda,
+                    &source.info.camera_sizes,
+                    format,
+                    reco_core::render::color::YuvColor {
+                        matrix: source.matrix,
+                        full_range: source.full_range,
+                        ..Default::default()
+                    },
+                    source.rotations,
+                )
+                .map_err(read_error)?,
+            );
         }
         source.media_origin_us = metadata
             .iter()
@@ -588,7 +600,7 @@ impl RtspSource {
     fn deliver(&self, captures: Vec<Capture<Image>>) -> Result<FrameSet, SourceError> {
         #[cfg(all(feature = "gpu", target_os = "linux"))]
         if let Some(native) = &self.native {
-            return native.stage(&captures);
+            return native::stage_captures(native, &captures);
         }
         let images = captures
             .into_iter()
@@ -602,11 +614,11 @@ impl RtspSource {
     }
 
     pub(crate) fn decode_mode(&self) -> &'static str {
-        if self.is_gpu_resident() {
-            "RTSP CUDA/Vulkan"
-        } else {
-            "RTSP host YUV420P"
+        #[cfg(all(feature = "gpu", target_os = "linux"))]
+        if let Some(native) = &self.native {
+            return native.rtsp_mode();
         }
+        crate::ffmpeg::decoder::catalog::HOST_RTSP_MODE_LABEL
     }
 }
 
@@ -641,7 +653,7 @@ impl FrameSource for RtspSource {
     fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
         #[cfg(target_os = "linux")]
         if let Some(native) = &self.native {
-            return native.format;
+            return native.pixel_format();
         }
         reco_core::render::renderer::GpuPixelFormat::Nv12
     }

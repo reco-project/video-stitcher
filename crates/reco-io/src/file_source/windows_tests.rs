@@ -39,7 +39,7 @@ fn shared_d3d11_decoders_start_concurrently_and_drain() {
                 let mut decoder =
                     VideoDecoder::open_input_with_shared_device(&input, &device).unwrap();
                 let mut count = 0;
-                while decoder.next_frame_d3d11().unwrap().is_some() {
+                while decoder.next_hw_frame().unwrap().is_some() {
                     count += 1;
                 }
                 assert_eq!(count, expected);

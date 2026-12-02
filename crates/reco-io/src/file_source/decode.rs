@@ -11,82 +11,39 @@ use reco_core::source::{FrameSet, SourceError, SourceFrame, Yuv420pData};
 
 use crate::InputPath;
 use crate::decode_stream::{Cameras, Cancel, Message};
+use crate::ffmpeg::decoder::catalog::HOST_FILE_MODE_LABEL;
 use crate::ffmpeg::decoder::{DecodeError, VideoDecoder};
-
-#[cfg(all(feature = "gpu", target_os = "linux"))]
-use reco_core::interop::cuda_lease::CudaSlotPool;
-#[cfg(all(feature = "gpu", target_os = "macos"))]
-use reco_core::interop::metal::RetainedCVPixelBuffer;
-#[cfg(all(feature = "gpu", target_os = "windows"))]
-use reco_core::source::D3d11CameraFrame;
+#[cfg(feature = "gpu")]
+use crate::zero_copy::NativeDelivery;
 
 pub(super) enum Backend {
     Host {
         software_decode: bool,
     },
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
-    Cuda(Vec<CudaSlotPool>),
-    #[cfg(all(feature = "gpu", target_os = "macos"))]
-    VideoToolbox,
-    #[cfg(all(feature = "gpu", target_os = "windows"))]
-    D3d11(Mutex<crate::ffmpeg::decoder::SharedHwDevice>),
+    #[cfg(feature = "gpu")]
+    Native(NativeDelivery),
 }
 
 impl Backend {
     #[cfg(feature = "gpu")]
     pub(super) fn native(gpu: &reco_core::gpu::GpuContext, probe: &super::Probe) -> Option<Self> {
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        use crate::ffmpeg::decoder::DecodeBackend;
-
         if !probe.native_eligible {
             return None;
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if !supports_native_planes(gpu.device().features(), probe.pixel_format) {
-            log::info!("Native {:?} plane textures unavailable", probe.pixel_format);
-            return None;
-        }
-        let sizes = &probe.info.camera_sizes;
-        match probe.backend {
-            #[cfg(target_os = "linux")]
-            DecodeBackend::Cuda if matches!(sizes.len(), 1 | 2) => {
-                let color = reco_core::render::color::YuvColor {
-                    full_range: probe.full_range,
-                    matrix: probe.matrix,
-                    ..Default::default()
-                };
-                crate::zero_copy::cuda::allocate(
-                    gpu,
-                    sizes,
-                    probe.pixel_format,
-                    color,
-                    [
-                        probe.rotations[0],
-                        probe.rotations.get(1).copied().unwrap_or(0),
-                    ],
-                )
-                .inspect_err(|error| log::info!("CUDA shared textures unavailable: {error}"))
-                .ok()
-                .map(Self::Cuda)
-            }
-            #[cfg(target_os = "windows")]
-            DecodeBackend::D3d11va if sizes.len() == 2 => {
-                reco_core::interop::d3d11::D3d11StagingPool::new(gpu, sizes, 1, probe.pixel_format)
-                    .inspect_err(|error| log::info!("D3D11 shared textures unavailable: {error}"))
-                    .ok()?;
-                crate::ffmpeg::decoder::create_shared_hw_device()
-                    .filter(|device| device.backend() == DecodeBackend::D3d11va)
-                    .map(|device| Self::D3d11(Mutex::new(device)))
-            }
-            #[cfg(target_os = "macos")]
-            DecodeBackend::VideoToolbox if matches!(sizes.as_slice(), [left, right] if left == right) => {
-                Some(Self::VideoToolbox)
-            }
-            _ => {
-                let _ = (gpu, sizes);
-                None
-            }
-        }
+        let color = reco_core::render::color::YuvColor {
+            full_range: probe.full_range,
+            matrix: probe.matrix,
+            ..Default::default()
+        };
+        NativeDelivery::select_file(
+            gpu,
+            probe.backend,
+            &probe.info.camera_sizes,
+            probe.pixel_format,
+            color,
+            &probe.rotations,
+        )
+        .map(Self::Native)
     }
 
     pub(super) fn is_host(&self) -> bool {
@@ -95,13 +52,9 @@ impl Backend {
 
     pub(super) fn mode(&self) -> &'static str {
         match self {
-            Self::Host { .. } => "Host YUV420P",
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            Self::Cuda(_) => "GPU zero-copy (CUDA/Vulkan)",
-            #[cfg(all(feature = "gpu", target_os = "macos"))]
-            Self::VideoToolbox => "Metal zero-copy (VideoToolbox)",
-            #[cfg(all(feature = "gpu", target_os = "windows"))]
-            Self::D3d11(_) => "D3D11VA zero-copy",
+            Self::Host { .. } => HOST_FILE_MODE_LABEL,
+            #[cfg(feature = "gpu")]
+            Self::Native(delivery) => delivery.file_mode(),
         }
     }
 
@@ -110,33 +63,32 @@ impl Backend {
         input: &InputPath,
         start_segment: usize,
     ) -> Result<VideoDecoder, DecodeError> {
-        match (self, input) {
-            (
-                Self::Host {
-                    software_decode: true,
-                },
-                InputPath::Chained(paths),
-            ) => VideoDecoder::open_chained_at(paths, start_segment, None, true),
-            (
-                Self::Host {
-                    software_decode: true,
-                },
-                InputPath::Single(path),
-            ) => VideoDecoder::open_software(path),
-            #[cfg(all(feature = "gpu", target_os = "windows"))]
-            (Self::D3d11(device), InputPath::Chained(paths)) => {
-                let shared = device.lock().unwrap().new_ref();
-                VideoDecoder::open_chained_at(paths, start_segment, Some(&shared), false)
+        #[cfg(feature = "gpu")]
+        if let Self::Native(delivery) = self
+            && let Some(shared) = delivery.shared_hw_device()
+        {
+            return match input {
+                InputPath::Chained(paths) => {
+                    VideoDecoder::open_chained_at(paths, start_segment, Some(&shared), false)
+                }
+                InputPath::Single(_) => VideoDecoder::open_input_with_shared_device(input, &shared),
+            };
+        }
+        let software = matches!(
+            self,
+            Self::Host {
+                software_decode: true
             }
-            #[cfg(all(feature = "gpu", target_os = "windows"))]
-            (Self::D3d11(device), InputPath::Single(_)) => {
-                let shared = device.lock().unwrap().new_ref();
-                VideoDecoder::open_input_with_shared_device(input, &shared)
+        );
+        match (software, input) {
+            (true, InputPath::Chained(paths)) => {
+                VideoDecoder::open_chained_at(paths, start_segment, None, true)
             }
-            (_, InputPath::Chained(paths)) => {
+            (true, InputPath::Single(path)) => VideoDecoder::open_software(path),
+            (false, InputPath::Chained(paths)) => {
                 VideoDecoder::open_chained_at(paths, start_segment, None, false)
             }
-            (_, InputPath::Single(path)) => VideoDecoder::open(path),
+            (false, InputPath::Single(path)) => VideoDecoder::open(path),
         }
     }
 
@@ -148,36 +100,12 @@ impl Backend {
         if !decoder.receive_frame()? {
             return Ok(false);
         }
-        #[cfg(all(
-            feature = "gpu",
-            any(target_os = "linux", target_os = "windows", target_os = "macos")
-        ))]
-        {
-            use crate::ffmpeg::decoder::DecodeBackend;
-            use ffmpeg_next::format::Pixel;
-            match self {
-                #[cfg(target_os = "linux")]
-                Self::Cuda(_) => decoder.require_native(DecodeBackend::Cuda, Pixel::CUDA)?,
-                #[cfg(target_os = "windows")]
-                Self::D3d11(_) => decoder.require_native(DecodeBackend::D3d11va, Pixel::D3D11)?,
-                #[cfg(target_os = "macos")]
-                Self::VideoToolbox => {
-                    decoder.require_native(DecodeBackend::VideoToolbox, Pixel::VIDEOTOOLBOX)?
-                }
-                _ => {}
-            }
+        #[cfg(feature = "gpu")]
+        if let Self::Native(delivery) = self {
+            delivery.verify_frame(decoder)?;
         }
         Ok(true)
     }
-}
-
-#[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "macos")))]
-fn supports_native_planes(
-    features: reco_core::wgpu::Features,
-    format: reco_core::render::renderer::GpuPixelFormat,
-) -> bool {
-    features
-        .contains(format.y_format().required_features() | format.uv_format().required_features())
 }
 
 type Stage<T> = fn(&Backend, &mut VideoDecoder, usize, &Cancel) -> Result<Option<T>, DecodeError>;
@@ -290,50 +218,18 @@ impl DecodeInputs {
                 },
                 FrameSet::Yuv420p,
             ),
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            Backend::Cuda(_) => self.collect(
+            #[cfg(feature = "gpu")]
+            Backend::Native(_) => self.collect(
                 target,
                 tx,
                 stop,
                 |backend, decoder, camera, stop| {
-                    let Backend::Cuda(pools) = backend else {
+                    let Backend::Native(delivery) = backend else {
                         unreachable!()
                     };
-                    let Some(mut lease) = pools[camera].acquire(&stop.signal) else {
-                        return Ok(None);
-                    };
-                    crate::zero_copy::cuda::stage(&decoder.extract_gpu_frame()?, &mut lease)?;
-                    Ok(Some(lease))
+                    delivery.stage_camera(decoder, camera, stop)
                 },
-                |cameras| FrameSet::Native(reco_core::source::NativeFrameSet::Cuda(cameras)),
-            ),
-            #[cfg(all(feature = "gpu", target_os = "macos"))]
-            Backend::VideoToolbox => self.collect(
-                target,
-                tx,
-                stop,
-                |_, decoder, _, _| {
-                    let frame = decoder.extract_vt_frame()?;
-                    // SAFETY: FFmpeg owns this buffer until the next receive call.
-                    Ok(Some(unsafe {
-                        RetainedCVPixelBuffer::retain(frame.cv_pixel_buffer)
-                    }))
-                },
-                |cameras| FrameSet::Native(reco_core::source::NativeFrameSet::Metal(cameras)),
-            ),
-            #[cfg(all(feature = "gpu", target_os = "windows"))]
-            Backend::D3d11(_) => self.collect(
-                target,
-                tx,
-                stop,
-                |_, decoder, _, _| {
-                    let frame = decoder.extract_d3d11_frame()?;
-                    // SAFETY: the retained AVFrame pins this texture slice.
-                    Ok(Some(unsafe {
-                        D3d11CameraFrame::from_raw(frame.texture, frame.array_slice, frame)
-                    }))
-                },
-                |cameras| FrameSet::Native(reco_core::source::NativeFrameSet::D3d11(cameras)),
+                NativeDelivery::assemble,
             ),
         }
     }
@@ -533,27 +429,5 @@ mod locate_tests {
         assert_eq!(locate_verified_segment(&[30, 24], 61), (2, 7));
         assert_eq!(locate_verified_segment(&[10, 0, 5], 10), (2, 0));
         assert_eq!(locate_verified_segment(&[10, 0, 5], 15), (3, 0));
-    }
-}
-
-#[cfg(all(test, feature = "gpu", any(target_os = "linux", target_os = "macos")))]
-mod tests {
-    use super::supports_native_planes;
-    use reco_core::{render::renderer::GpuPixelFormat, wgpu::Features};
-
-    #[test]
-    fn native_p010_planes_require_16bit_norm_on_the_device() {
-        assert!(supports_native_planes(
-            Features::empty(),
-            GpuPixelFormat::Nv12
-        ));
-        assert!(!supports_native_planes(
-            Features::TEXTURE_FORMAT_P010,
-            GpuPixelFormat::P010
-        ));
-        assert!(supports_native_planes(
-            Features::TEXTURE_FORMAT_16BIT_NORM,
-            GpuPixelFormat::P010
-        ));
     }
 }
