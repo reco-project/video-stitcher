@@ -148,7 +148,7 @@ impl Probe {
         inputs: &[InputPath],
         offset: i64,
         software: bool,
-        #[cfg(feature = "gpu")] probe_native: bool,
+        #[cfg(feature = "gpu")] gpu: Option<&reco_core::gpu::GpuContext>,
     ) -> Result<Self, SourceError> {
         let Some(first) = inputs.first() else {
             return Err(SourceError::Init {
@@ -193,12 +193,13 @@ impl Probe {
         #[cfg(feature = "gpu")]
         let mut native_eligible = {
             let mut decoder = decoder;
-            probe_native && decoder.probe_native_file_frames()
+            gpu.is_some_and(|gpu| probe_camera_native(&mut decoder, gpu, pixel_format, 0))
         };
         #[cfg(not(feature = "gpu"))]
         drop(decoder);
 
-        for input in &inputs[1..] {
+        for (index, input) in inputs[1..].iter().enumerate() {
+            let _ = index;
             let decoder = open(input)?;
             if decoder.is_full_range() != full_range {
                 return Err(SourceError::Init {
@@ -218,7 +219,9 @@ impl Probe {
                 native_eligible = native_eligible
                     && decoder.backend() == backend
                     && decoder.pixel_format() == pixel_format
-                    && decoder.probe_native_file_frames();
+                    && gpu.is_some_and(|gpu| {
+                        probe_camera_native(&mut decoder, gpu, pixel_format, index + 1)
+                    });
             }
         }
         let (counts, reports) = probe_recordings_with_first(inputs, &first_segments);
@@ -248,6 +251,65 @@ impl Probe {
     }
 }
 
+#[cfg(feature = "gpu")]
+fn probe_camera_native(
+    decoder: &mut VideoDecoder,
+    gpu: &reco_core::gpu::GpuContext,
+    pixel_format: reco_core::render::renderer::GpuPixelFormat,
+    camera: usize,
+) -> bool {
+    let backend = decoder.backend();
+    let gpu_ready = match backend {
+        #[cfg(target_os = "linux")]
+        DecodeBackend::Cuda => gpu.supports_cuda_zero_copy(),
+        #[cfg(target_os = "linux")]
+        DecodeBackend::Vaapi => gpu.supports_dmabuf_zero_copy(),
+        _ => gpu.supports_zero_copy(),
+    };
+    if !gpu_ready || !decoder.probe_native_file_frames() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if backend == DecodeBackend::Vaapi {
+        let frame = match decoder.extract_hw_frame() {
+            Ok(crate::ffmpeg::decoder::HwFrame::Vaapi(vaapi)) => vaapi.frame,
+            Ok(_) => return false,
+            Err(error) => {
+                log::info!(
+                    "VAAPI DRM_PRIME probe failed for camera {camera} ({error}); falling back to host"
+                );
+                return false;
+            }
+        };
+        let expected_sample = match pixel_format {
+            reco_core::render::renderer::GpuPixelFormat::Nv12 => {
+                reco_core::render::color::YuvSampleFormat::Unorm8
+            }
+            reco_core::render::renderer::GpuPixelFormat::P010 => {
+                reco_core::render::color::YuvSampleFormat::P010
+            }
+            _ => return false,
+        };
+        if frame.info().sample_format != expected_sample {
+            log::info!(
+                "VAAPI camera {camera} sample format {:?} does not match expected {:?}; falling back to host",
+                frame.info().sample_format,
+                expected_sample
+            );
+            return false;
+        }
+        if let Err(error) = reco_core::interop::dmabuf::probe_dmabuf_import(gpu, frame.info()) {
+            log::info!(
+                "VAAPI DMA-BUF Vulkan probe failed for camera {camera} ({error}); falling back to host"
+            );
+            return false;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (pixel_format, camera);
+    true
+}
+
 impl FileSource {
     /// Probe and open host YUV420P delivery for one or more cameras.
     ///
@@ -263,7 +325,7 @@ impl FileSource {
             sync_offset,
             software_decode,
             #[cfg(feature = "gpu")]
-            false,
+            None,
         )?;
         Ok(Self::new(
             inputs,
@@ -284,7 +346,7 @@ impl FileSource {
         gpu: &reco_core::gpu::GpuContext,
         sync_offset: i64,
     ) -> Result<Self, SourceError> {
-        let probe = Probe::open(inputs, sync_offset, false, gpu.supports_zero_copy())?;
+        let probe = Probe::open(inputs, sync_offset, false, Some(gpu))?;
         let backend = Backend::native(gpu, &probe).unwrap_or(Backend::Host {
             software_decode: false,
         });

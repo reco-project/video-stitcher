@@ -84,7 +84,7 @@ mod tests {
     #[cfg(all(feature = "gpu", target_os = "linux"))]
     #[test]
     fn nvmm_lookahead_releases_native_owner_after_staging() {
-        use crate::source::{NativeFrameSet, NvmmFrame};
+        use crate::source::{DmaBufFrame, NativeFrameSet};
         use std::sync::Arc;
         let mut lookahead = FrameBuffer::new(50);
         for slot in 0..50 {
@@ -92,8 +92,8 @@ mod tests {
             // the previous capture owner remained in the lookahead queue.
             let owner = Arc::new(());
             let weak = Arc::downgrade(&owner);
-            let frame = NvmmFrame::lifetime_test_frame(owner);
-            let input = FrameSet::Native(NativeFrameSet::Nvmm(vec![frame.clone(), frame]));
+            let frame = DmaBufFrame::lifetime_test_frame(owner);
+            let input = FrameSet::Native(NativeFrameSet::DmaBuf(vec![frame.clone(), frame]));
             let vram_slot = Some(slot);
             let mut buffered = make_frame(0.0);
             buffered.frame = vram_slot.is_none().then_some(input);
@@ -108,8 +108,8 @@ mod tests {
         }
         let owner = Arc::new(());
         let weak = Arc::downgrade(&owner);
-        let frame = NvmmFrame::lifetime_test_frame(owner);
-        let input = FrameSet::Native(NativeFrameSet::Nvmm(vec![frame.clone(), frame]));
+        let frame = DmaBufFrame::lifetime_test_frame(owner);
+        let input = FrameSet::Native(NativeFrameSet::DmaBuf(vec![frame.clone(), frame]));
         let vram_slot: Option<usize> = None;
         let unstaged = vram_slot.is_none().then_some(input);
         assert!(weak.upgrade().is_some());

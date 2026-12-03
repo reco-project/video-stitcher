@@ -284,9 +284,9 @@ impl D3d11CameraFrame {
     }
 }
 #[cfg(target_os = "linux")]
-mod nvmm;
+mod dmabuf;
 #[cfg(target_os = "linux")]
-pub use nvmm::{NvmmFrame, NvmmPlaneInfo};
+pub use dmabuf::{DmaBufFrame, DmaBufFrameInfo, DmaBufOrigin, DmaBufPlane, DmaBufTiling};
 
 /// Homogeneous native GPU-resident camera images, one per camera in projection order.
 ///
@@ -305,10 +305,11 @@ pub enum NativeFrameSet {
     /// Keep the leases until all GPU reads complete.
     #[cfg(all(feature = "gpu", target_os = "linux"))]
     Cuda(Vec<crate::interop::cuda_lease::CudaLease>),
-    /// Jetson NVMM zero-copy: NV12 frames in NvBufSurface DMA-buf memory,
-    /// one per camera. Frames own their native buffers and mapped metadata.
+    /// Linux DMA-BUF zero-copy: NV12 or P010 frames from Jetson NVMM capture or
+    /// Linux VAAPI `DRM_PRIME_2` decode, one per camera. Frames retain their
+    /// native buffers until GPU reads complete.
     #[cfg(target_os = "linux")]
-    Nvmm(Vec<NvmmFrame>),
+    DmaBuf(Vec<DmaBufFrame>),
     /// Apple zero-copy: retained CVPixelBuffers from VideoToolbox decode,
     /// one per camera. Imported as Metal textures each frame.
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
@@ -333,7 +334,7 @@ impl NativeFrameSet {
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             Self::Cuda(images) => images.len(),
             #[cfg(target_os = "linux")]
-            Self::Nvmm(images) => images.len(),
+            Self::DmaBuf(images) => images.len(),
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
             Self::Metal(images) => images.len(),
             #[cfg(all(feature = "gpu", target_os = "windows"))]
@@ -370,11 +371,27 @@ impl NativeFrameSet {
                 Ok(images.len())
             }
             #[cfg(target_os = "linux")]
-            Self::Nvmm(images) => {
+            Self::DmaBuf(images) => {
                 for (camera, image) in images.iter().enumerate() {
                     let info = image.info();
                     if sizes.get(camera) != Some(&(info.width, info.height)) {
-                        return Err("NVMM image dimensions changed".into());
+                        return Err("DMA-BUF image dimensions changed".into());
+                    }
+                    #[cfg(feature = "gpu")]
+                    {
+                        let expected_sample = match gpu_pixel_format {
+                            crate::render::renderer::GpuPixelFormat::Nv12 => {
+                                crate::render::color::YuvSampleFormat::Unorm8
+                            }
+                            crate::render::renderer::GpuPixelFormat::P010 => {
+                                crate::render::color::YuvSampleFormat::P010
+                            }
+                        };
+                        if info.sample_format != expected_sample {
+                            return Err(
+                                "DMA-BUF sample format does not match the configured source".into(),
+                            );
+                        }
                     }
                 }
                 Ok(images.len())
@@ -410,7 +427,7 @@ impl NativeFrameSet {
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             Self::Cuda(_) => Ok(0),
             #[cfg(target_os = "linux")]
-            Self::Nvmm(_) => Ok(0),
+            Self::DmaBuf(_) => Ok(0),
             #[cfg(all(feature = "gpu", target_os = "windows"))]
             Self::D3d11(_) => Ok(0),
         }

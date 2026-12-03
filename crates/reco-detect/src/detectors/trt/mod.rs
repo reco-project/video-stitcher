@@ -413,9 +413,12 @@ impl TrtGpuDetector {
                     self.nvmm = Some(nvmm::NvmmPreprocessor::new(self.model.size)?);
                 }
                 let prepared = self.nvmm.as_mut().unwrap();
+                let surface_ptr = frame
+                    .nvmm_surface_ptr()
+                    .ok_or("expected NVMM surface pointer for TRT NVMM detection")?;
                 // SAFETY: the borrowed frame retains its mapped native surface through this synchronous call.
                 unsafe {
-                    prepared.transform(frame.info().surface_ptr, layout)?;
+                    prepared.transform(surface_ptr, layout)?;
                 }
                 let (ptr, pitch) = (prepared.data_ptr, prepared.pitch);
                 self.normalize_letterboxed(ptr, pitch)

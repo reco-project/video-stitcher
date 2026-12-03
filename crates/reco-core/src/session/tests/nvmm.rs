@@ -35,9 +35,9 @@ fn native_detection_dispatch_preserves_ownership_camera_order_and_capture_retrie
     for buffered in [false, true] {
         let owners = [Arc::new(()), Arc::new(())];
         let weak = owners.each_ref().map(Arc::downgrade);
-        let frame = FrameSet::Native(crate::source::NativeFrameSet::Nvmm(
+        let frame = FrameSet::Native(crate::source::NativeFrameSet::DmaBuf(
             owners
-                .map(crate::source::NvmmFrame::lifetime_test_frame)
+                .map(crate::source::DmaBufFrame::lifetime_test_frame)
                 .into(),
         ));
         let calls = Arc::new(Mutex::new(Vec::new()));

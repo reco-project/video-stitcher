@@ -20,9 +20,9 @@
 //! `PlaneMap` per camera; cylinder provides one map. The CPU gather loop composites the ordered surface list returned by calibration. External compositors can use the same maps and blend weights; `tests/calibrated_mapping.rs` checks that public path against CPU rendering for both shapes.
 
 mod cpu;
-mod executor;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
-pub(crate) mod nvmm_completion;
+pub(crate) mod dmabuf_completion;
+mod executor;
 
 pub use executor::{CpuExecutor, Executor, StitchError, StitchExecutor};
 #[cfg(feature = "gpu")]

@@ -453,7 +453,7 @@ fn cuda_decode_uses_host_transfer_for_an_incompatible_renderer() {
         DecodeBackend::Cuda
     );
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
-    assert!(!gpu.supports_zero_copy());
+    assert!(!gpu.supports_cuda_zero_copy());
     let input = InputPath::Single(path);
     for count in [1, 2] {
         let mut source = reco_io::FileSource::open(&vec![input.clone(); count], &gpu, 0).unwrap();
@@ -651,6 +651,158 @@ fn cuda_mono_session_preserves_pixels_order_and_buffered_tail() {
             panic!("one byte below the required budget must fail");
         };
         assert!(error.contains("image storage"), "{error}");
+    }
+}
+
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+#[test]
+#[ignore = "requires Linux VA-API hardware decode and Vulkan DMA-BUF modifier import"]
+fn vaapi_zero_copy_preserves_pixels_immediate_and_lookahead() {
+    use reco_core::calibration::{Calibration, Framing, Lens};
+    use reco_core::projection::{Cylinder, LShape};
+    use reco_core::render::renderer::InputFormat;
+    use reco_core::session::{SinkOptions, StitchSession};
+    use reco_core::sink::{OutputFrame, OutputSink, SinkError, SinkInput};
+    use reco_core::stitch::{Executor, GpuExecutor, GpuExecutorConfig};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+    struct Capture(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl OutputSink for Capture {
+        fn name(&self) -> &str {
+            "capture"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(reco_core::sink::PixelFormat::Nv12)
+        }
+        fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            self.0.lock().unwrap().push(frame.data.to_vec());
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
+    assert!(
+        gpu.supports_dmabuf_zero_copy(),
+        "adapter {} does not support Vulkan DMA-BUF modifier import",
+        gpu.gpu_name()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vaapi_reordered.mp4");
+    fixture(&path);
+    assert_eq!(
+        VideoDecoder::open(&path).unwrap().backend(),
+        DecodeBackend::Vaapi,
+        "expected VA-API decode backend (hint: set CUDA_VISIBLE_DEVICES=\"\" on hybrid hosts)"
+    );
+    let input = InputPath::Single(path);
+
+    for cameras in [1usize, 2usize] {
+        let inputs = vec![input.clone(); cameras];
+        let run = |native: bool, depth: usize| {
+            let mut source = if native {
+                reco_io::FileSource::open(&inputs, &gpu, 0).unwrap()
+            } else {
+                reco_io::FileSource::open_host(&inputs, 0, true).unwrap()
+            };
+            assert_eq!(
+                source.is_gpu_resident(),
+                native,
+                "adapter={}, mode={}, cameras={cameras}",
+                gpu.gpu_name(),
+                source.decode_mode()
+            );
+            if native {
+                assert_eq!(source.decode_mode(), "VAAPI zero-copy (DRM/Vulkan)");
+            }
+            let framing = Framing {
+                axis_offset: if cameras == 1 { 0.0 } else { 1.0 },
+                tilt: 0.0,
+                roll: 0.0,
+            };
+            let cal = if cameras == 1 {
+                Calibration::new(
+                    vec![Lens::flat(WIDTH, HEIGHT)],
+                    Cylinder {
+                        radius: f64::from(WIDTH),
+                        ..Default::default()
+                    },
+                    framing,
+                )
+            } else {
+                Calibration::new(
+                    vec![Lens::flat(WIDTH, HEIGHT); 2],
+                    LShape {
+                        intersect: 0.5,
+                        x_ty: 0.0,
+                        x_rx: 0.0,
+                        x_rz: 0.0,
+                        z_rx: 0.0,
+                        z_rz: 0.0,
+                        blend_width: 0.05,
+                        seam_offset: 0.0,
+                    },
+                    framing,
+                )
+            };
+            let source_sizes = vec![(WIDTH, HEIGHT); cameras];
+            let mut config = GpuExecutorConfig::new(
+                cal,
+                source_sizes,
+                if native {
+                    InputFormat::Nv12
+                } else {
+                    InputFormat::Yuv420p
+                },
+            );
+            config.viewport_size = reco_core::render::viewport::ViewportSize {
+                width: 64,
+                height: 48,
+            };
+            let executor = GpuExecutor::new(gpu.clone(), config).unwrap();
+            let mut session =
+                StitchSession::with_executor(Executor::Gpu(Box::new(executor))).unwrap();
+            session.core_mut().set_constrained_look(false);
+            session.set_lookahead(depth, usize::MAX);
+            let frames = Arc::new(Mutex::new(Vec::new()));
+            session
+                .add_sink(
+                    Box::new(Capture(frames.clone())),
+                    SinkOptions::inline_lossy(),
+                )
+                .unwrap();
+            let result = session
+                .run(&mut source, u64::MAX, &AtomicBool::new(false), None)
+                .unwrap();
+            session.finish().unwrap();
+            let captured = frames.lock().unwrap().clone();
+            assert_eq!(result.frames_processed as usize, captured.len());
+            captured
+        };
+
+        let reference = run(false, 0);
+        assert_eq!(reference.len(), FRAMES);
+        assert!(reference.windows(2).all(|pair| pair[0] != pair[1]));
+
+        for depth in [0usize, 5usize] {
+            let actual = run(true, depth);
+            assert_eq!(actual.len(), FRAMES);
+            for (index, (expected, actual)) in reference.iter().zip(&actual).enumerate() {
+                assert_eq!(expected.len(), actual.len());
+                let max_error = expected
+                    .iter()
+                    .zip(actual)
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap();
+                assert!(
+                    max_error <= 2,
+                    "cameras={cameras} frame {index} depth {depth}: max pixel error {max_error}"
+                );
+            }
+        }
     }
 }
 

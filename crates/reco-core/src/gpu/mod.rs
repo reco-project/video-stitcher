@@ -208,14 +208,13 @@ impl GpuContext {
             );
         }
         log::debug!("Requesting device with features: {features:?}");
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("reco"),
-                required_features: features,
-                required_limits: clamp_limits(&limits, &adapter.limits()),
-                ..Default::default()
-            })
-            .await?;
+        let desc = wgpu::DeviceDescriptor {
+            label: Some("reco"),
+            required_features: features,
+            required_limits: clamp_limits(&limits, &adapter.limits()),
+            ..Default::default()
+        };
+        let (device, queue) = Self::request_device(&adapter, &adapter_info, &desc).await?;
         log::debug!("Device created successfully");
 
         Ok(Self {
@@ -225,6 +224,111 @@ impl GpuContext {
             device,
             queue,
         })
+    }
+
+    async fn request_device(
+        adapter: &wgpu::Adapter,
+        adapter_info: &wgpu::AdapterInfo,
+        desc: &wgpu::DeviceDescriptor<'_>,
+    ) -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
+        #[cfg(target_os = "linux")]
+        if adapter_info.backend == wgpu::Backend::Vulkan
+            && let Some(result) = Self::request_vulkan_dmabuf_device(adapter, desc)
+        {
+            return result;
+        }
+        let _ = adapter_info;
+        Ok(adapter.request_device(desc).await?)
+    }
+
+    /// Open the Vulkan HAL device with `VK_EXT_external_memory_dma_buf`,
+    /// `VK_EXT_image_drm_format_modifier`, and optional `VK_EXT_queue_family_foreign`
+    /// enabled when the physical device advertises them.
+    ///
+    /// Returns `None` if the adapter is not Vulkan or does not support DRM
+    /// format modifier DMA-BUF import, allowing the caller to use standard
+    /// `adapter.request_device()`.
+    #[cfg(target_os = "linux")]
+    fn request_vulkan_dmabuf_device(
+        adapter: &wgpu::Adapter,
+        desc: &wgpu::DeviceDescriptor<'_>,
+    ) -> Option<Result<(wgpu::Device, wgpu::Queue), GpuError>> {
+        use ash::vk;
+        use std::ffi::CStr;
+        use wgpu::hal::api::Vulkan;
+
+        let open_device = {
+            // SAFETY: guard borrows `adapter` until end of block and is dropped
+            // before `create_device_from_hal`.
+            let hal_adapter = unsafe { adapter.as_hal::<Vulkan>() }?;
+            let instance = hal_adapter.shared_instance().raw_instance();
+            let physical = hal_adapter.raw_physical_device();
+            let api_version =
+                unsafe { instance.get_physical_device_properties(physical) }.api_version;
+            let available =
+                unsafe { instance.enumerate_device_extension_properties(physical) }.ok()?;
+            let supports = |name: &CStr| {
+                available.iter().any(|ext| {
+                    // SAFETY: Vulkan guarantees `extension_name` is NUL-terminated.
+                    unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) == name }
+                })
+            };
+
+            let has_fd = supports(ash::khr::external_memory_fd::NAME);
+            let has_dmabuf = supports(ash::ext::external_memory_dma_buf::NAME);
+            let has_modifier = supports(ash::ext::image_drm_format_modifier::NAME);
+            let needs_format_list = api_version < vk::API_VERSION_1_2;
+            let has_format_list = supports(ash::khr::image_format_list::NAME);
+            let has_foreign = supports(ash::ext::queue_family_foreign::NAME);
+
+            if !(has_fd && has_dmabuf && has_modifier && (!needs_format_list || has_format_list)) {
+                return None;
+            }
+
+            let mut extra: Vec<&'static CStr> = vec![
+                ash::khr::external_memory_fd::NAME,
+                ash::ext::external_memory_dma_buf::NAME,
+                ash::ext::image_drm_format_modifier::NAME,
+            ];
+            if has_format_list {
+                extra.push(ash::khr::image_format_list::NAME);
+            }
+            if has_foreign {
+                extra.push(ash::ext::queue_family_foreign::NAME);
+            }
+
+            // SAFETY: every extension pushed in `extra` was verified against
+            // `vkEnumerateDeviceExtensionProperties`, none add feature structs,
+            // and `desc.required_features` is validated by `from_adapter`.
+            let opened = unsafe {
+                hal_adapter.open_with_callback(
+                    desc.required_features,
+                    &desc.memory_hints,
+                    Some(Box::new(move |args| {
+                        for ext in &extra {
+                            if !args.extensions.contains(ext) {
+                                args.extensions.push(*ext);
+                            }
+                        }
+                    })),
+                )
+            };
+            match opened {
+                Ok(open) => open,
+                Err(error) => {
+                    log::warn!(
+                        "Vulkan HAL open with DRM modifier extensions failed ({error}); falling back to default request_device"
+                    );
+                    return None;
+                }
+            }
+        };
+
+        // SAFETY: `open_device` was just created from `adapter` with `desc.required_features`.
+        Some(
+            unsafe { adapter.create_device_from_hal::<Vulkan>(open_device, desc) }
+                .map_err(GpuError::from),
+        )
     }
 
     /// Create a context with reduced limits on the same instance and adapter
@@ -539,12 +643,8 @@ impl GpuContext {
         self.adapter_info.backend == wgpu::Backend::Dx12
     }
 
-    /// Whether this GPU context supports zero-copy decode.
-    ///
-    /// On Linux, requires Vulkan to match both the current CUDA device and
-    /// the default decode device. Other platforms require their native backend.
-    /// Input formats and import capabilities are validated when opening a source.
-    pub fn supports_zero_copy(&self) -> bool {
+    /// Whether this GPU context matches the default CUDA device for Linux CUDA/Vulkan zero-copy.
+    pub fn supports_cuda_zero_copy(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
             match crate::interop::vulkan::require_matching_cuda_device(self) {
@@ -554,6 +654,35 @@ impl GpuContext {
                     false
                 }
             }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Whether this GPU context supports Linux Vulkan DMA-BUF import with explicit DRM format modifiers.
+    pub fn supports_dmabuf_zero_copy(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            crate::interop::dmabuf::supports_drm_modifier_import(self)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Whether this GPU context supports any zero-copy decode path.
+    ///
+    /// On Linux, returns `true` when either CUDA/Vulkan device matching or
+    /// Vulkan DMA-BUF DRM-modifier import is available. Other platforms require
+    /// their native backend. Per-source format and modifier compatibility is
+    /// validated when opening a source.
+    pub fn supports_zero_copy(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.supports_cuda_zero_copy() || self.supports_dmabuf_zero_copy()
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {

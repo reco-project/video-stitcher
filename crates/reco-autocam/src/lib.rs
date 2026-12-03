@@ -234,9 +234,13 @@ fn select_detector(
         }
     }
 
-    // CUDA input requires a CUDA-compatible inference provider; wgpu input uses the adapter below.
+    // CUDA input requires a CUDA-compatible inference provider; VAAPI DMA-BUF and other wgpu inputs use the adapter below.
     #[cfg(all(feature = "ort", target_os = "linux"))]
-    if source_is_gpu_resident {
+    if source_is_gpu_resident
+        && target
+            .gpu()
+            .is_some_and(|gpu| gpu.supports_cuda_zero_copy())
+    {
         match OrtGpuDetector::try_new(model_path, sizes, confidence, Vec::new(), config.is_10bit) {
             Ok(Some(detector)) => return Ok(Some(Box::new(detector))),
             Ok(None) => log::warn!(

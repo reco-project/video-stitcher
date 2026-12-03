@@ -17,7 +17,7 @@ use reco_core::source::{FrameSet, NativeFrameSet};
 use crate::decode_stream::Cancel;
 #[cfg(target_os = "linux")]
 use crate::ffmpeg::decoder::GpuFrame;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use crate::ffmpeg::decoder::HwFrame;
 use crate::ffmpeg::decoder::catalog::{DecodePathSpec, HOST_FILE_MODE_LABEL, file_zero_copy_path};
 #[cfg(target_os = "linux")]
@@ -30,6 +30,8 @@ use reco_core::interop::cuda_lease::{CudaLease, CudaSlotPool};
 use reco_core::interop::metal::RetainedCVPixelBuffer;
 #[cfg(target_os = "windows")]
 use reco_core::source::D3d11CameraFrame;
+#[cfg(target_os = "linux")]
+use reco_core::source::DmaBufFrame;
 
 /// Whether the active GPU device exposes the plane texture features needed for
 /// importing separate Y and UV zero-copy planes (`R8`/`RG8` or `R16Unorm`/`RG16Unorm`).
@@ -44,7 +46,9 @@ pub(crate) fn supports_native_planes(
 /// One camera's staged native frame ready for multi-camera assembly into [`FrameSet`].
 pub(crate) enum StagedCamera {
     #[cfg(target_os = "linux")]
-    Cuda(CudaLease),
+    Cuda(Box<CudaLease>),
+    #[cfg(target_os = "linux")]
+    DmaBuf(DmaBufFrame),
     #[cfg(target_os = "windows")]
     D3d11(D3d11CameraFrame),
     #[cfg(target_os = "macos")]
@@ -59,6 +63,8 @@ enum DeliveryKind {
         pools: Vec<CudaSlotPool>,
         format: GpuPixelFormat,
     },
+    #[cfg(target_os = "linux")]
+    Vaapi,
     #[cfg(target_os = "windows")]
     D3d11(Mutex<SharedHwDevice>),
     #[cfg(target_os = "macos")]
@@ -118,6 +124,17 @@ impl NativeDelivery {
                     format: pixel_format,
                 },
             }),
+            #[cfg(target_os = "linux")]
+            DecodeBackend::Vaapi => {
+                if !gpu.supports_dmabuf_zero_copy() {
+                    log::info!("VAAPI DMA-BUF Vulkan import unavailable on this GPU");
+                    return None;
+                }
+                Some(Self {
+                    spec,
+                    kind: DeliveryKind::Vaapi,
+                })
+            }
             #[cfg(target_os = "windows")]
             DecodeBackend::D3d11va => {
                 reco_core::interop::d3d11::D3d11StagingPool::new(gpu, sizes, 1, pixel_format)
@@ -193,8 +210,10 @@ impl NativeDelivery {
     /// Pixel format of the active RTSP native delivery pools.
     #[cfg(target_os = "linux")]
     pub(crate) fn pixel_format(&self) -> GpuPixelFormat {
-        let DeliveryKind::Cuda { format, .. } = &self.kind;
-        *format
+        match &self.kind {
+            DeliveryKind::Cuda { format, .. } => *format,
+            DeliveryKind::Vaapi => unreachable!("VAAPI does not enable RTSP zero-copy"),
+        }
     }
 
     /// Clone a handle to the shared hardware device when this path requires one
@@ -238,7 +257,17 @@ impl NativeDelivery {
                     });
                 };
                 cuda::stage(&frame, &mut lease)?;
-                Ok(Some(StagedCamera::Cuda(lease)))
+                Ok(Some(StagedCamera::Cuda(Box::new(lease))))
+            }
+            #[cfg(target_os = "linux")]
+            DeliveryKind::Vaapi => {
+                let HwFrame::Vaapi(frame) = decoder.extract_hw_frame()? else {
+                    return Err(DecodeError::BackendMismatch {
+                        expected: self.spec.backend.label(),
+                        actual: decoder.backend(),
+                    });
+                };
+                Ok(Some(StagedCamera::DmaBuf(frame.frame)))
             }
             #[cfg(target_os = "macos")]
             DeliveryKind::VideoToolbox => {
@@ -272,13 +301,32 @@ impl NativeDelivery {
     pub(crate) fn assemble(frames: Vec<StagedCamera>) -> FrameSet {
         #[cfg(target_os = "linux")]
         {
-            let cameras = frames
-                .into_iter()
-                .map(|frame| match frame {
-                    StagedCamera::Cuda(lease) => lease,
-                })
-                .collect();
-            FrameSet::Native(NativeFrameSet::Cuda(cameras))
+            match frames.first() {
+                Some(StagedCamera::DmaBuf(_)) => {
+                    let cameras = frames
+                        .into_iter()
+                        .map(|frame| match frame {
+                            StagedCamera::DmaBuf(frame) => frame,
+                            StagedCamera::Cuda(_) => {
+                                unreachable!("mixed CUDA and DMA-BUF cameras in one FileSource")
+                            }
+                        })
+                        .collect();
+                    FrameSet::Native(NativeFrameSet::DmaBuf(cameras))
+                }
+                _ => {
+                    let cameras = frames
+                        .into_iter()
+                        .map(|frame| match frame {
+                            StagedCamera::Cuda(lease) => *lease,
+                            StagedCamera::DmaBuf(_) => {
+                                unreachable!("mixed CUDA and DMA-BUF cameras in one FileSource")
+                            }
+                        })
+                        .collect();
+                    FrameSet::Native(NativeFrameSet::Cuda(cameras))
+                }
+            }
         }
         #[cfg(target_os = "windows")]
         {
@@ -313,7 +361,9 @@ impl NativeDelivery {
     /// the consumer is still holding every slot).
     #[cfg(target_os = "linux")]
     pub(crate) fn stage_rtsp_cuda(&self, frames: &[&GpuFrame]) -> Result<FrameSet, String> {
-        let DeliveryKind::Cuda { pools, .. } = &self.kind;
+        let DeliveryKind::Cuda { pools, .. } = &self.kind else {
+            unreachable!("VAAPI does not enable RTSP zero-copy");
+        };
         if pools.len() != frames.len() {
             return Err(format!(
                 "RTSP native camera count mismatch: expected {}, got {}",

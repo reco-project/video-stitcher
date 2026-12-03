@@ -183,6 +183,19 @@ impl VramPool {
         gpu.queue.submit(std::iter::once(encoder.finish()));
     }
 
+    pub(crate) fn camera_views(&self, slot: usize) -> Vec<(wgpu::TextureView, wgpu::TextureView)> {
+        self.slots[slot]
+            .textures
+            .iter()
+            .map(|[y, uv]| {
+                (
+                    y.create_view(&Default::default()),
+                    uv.create_view(&Default::default()),
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn stereo_views(&self, slot: usize) -> Option<[[wgpu::TextureView; 2]; 2]> {
         let [left, right] = self.slots[slot].textures.as_slice() else {
             return None;

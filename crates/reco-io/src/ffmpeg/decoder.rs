@@ -16,10 +16,14 @@ extern crate ffmpeg_next as ffmpeg;
 pub mod catalog;
 mod hw_frame;
 mod probe;
+#[cfg(all(target_os = "linux", feature = "gpu"))]
+mod vaapi;
 
 pub use catalog::{ALL_DECODE_PATHS, CameraTopology, DecodePathSpec, Platform};
 #[cfg(all(target_os = "windows", feature = "gpu"))]
 pub use hw_frame::D3d11Frame;
+#[cfg(all(target_os = "linux", feature = "gpu"))]
+pub use hw_frame::VaapiFrame;
 #[cfg(all(target_os = "macos", feature = "gpu"))]
 pub use hw_frame::VtFrame;
 #[cfg(feature = "gpu")]
@@ -194,8 +198,8 @@ fn decoder_threading(
     config.count = match (backend, codec) {
         // FFmpeg adds a surface per active frame thread to the hardware
         // pool. Disable frame threading to keep D3D11VA's fixed texture
-        // array at its base size.
-        (DecodeBackend::D3d11va, _) => 1,
+        // array and VA-API's surface pool at their base size.
+        (DecodeBackend::D3d11va | DecodeBackend::Vaapi, _) => 1,
         // Leave room for the reference/reorder pool within NVDEC's
         // 32-surface limit for H.264.
         (DecodeBackend::Cuda, ffmpeg::codec::Id::H264) => 1,
@@ -594,6 +598,14 @@ impl VideoDecoder {
         let hw_device_ref = OwnedHwDeviceRef(raw_device_ref);
 
         context.set_threading(decoder_threading(backend, context.id(), live));
+        if backend == DecodeBackend::Vaapi {
+            // Reserve extra VA surfaces so frames retained in the decode queue
+            // and DmaBufCompletion worker do not exhaust libva's surface pool.
+            // SAFETY: `context` owns a live `AVCodecContext` before avcodec_open2.
+            unsafe {
+                (*context.as_mut_ptr()).extra_hw_frames = 8;
+            }
+        }
         let decoder = context.decoder().video()?;
 
         let width = decoder.width();
@@ -1832,6 +1844,8 @@ impl VideoDecoder {
     fn hw_frame_pixel_format(&self) -> Result<Pixel, DecodeError> {
         match self.backend {
             DecodeBackend::Cuda => Ok(Pixel::CUDA),
+            #[cfg(target_os = "linux")]
+            DecodeBackend::Vaapi => Ok(Pixel::VAAPI),
             #[cfg(target_os = "windows")]
             DecodeBackend::D3d11va => Ok(Pixel::D3D11),
             #[cfg(target_os = "macos")]
@@ -1856,7 +1870,7 @@ impl VideoDecoder {
         self.extract_yuv().map(Some)
     }
 
-    /// Decode the next hardware-resident frame (CUDA, D3D11VA, or VideoToolbox).
+    /// Decode the next hardware-resident frame (CUDA, VAAPI, D3D11VA, or VideoToolbox).
     ///
     /// Requires a zero-copy hardware backend and matching hardware-resident
     /// output frames; backend or residency mismatches return an error (without
@@ -1917,14 +1931,25 @@ impl VideoDecoder {
     /// Extract a retained hardware-resident frame from the current decoded `AVFrame`.
     ///
     /// Validates both backend eligibility and frame pixel format before retaining
-    /// the underlying surface (CUDA `AVFrame` ref, D3D11 cloned `AVFrame`, or
-    /// VideoToolbox `RetainedCVPixelBuffer`).
+    /// the underlying surface (CUDA `AVFrame` ref, VAAPI `DRM_PRIME_2` mapped
+    /// `AVFrame`, D3D11 cloned `AVFrame`, or VideoToolbox `RetainedCVPixelBuffer`).
     #[cfg(feature = "gpu")]
     pub(crate) fn extract_hw_frame(&self) -> Result<HwFrame, DecodeError> {
         let expected = self.hw_frame_pixel_format()?;
         self.require_format(expected)?;
         match self.backend {
             DecodeBackend::Cuda => self.extract_cuda_frame().map(HwFrame::Cuda),
+            #[cfg(target_os = "linux")]
+            DecodeBackend::Vaapi => {
+                let timestamp_us = self.frame_timestamp_us()?;
+                vaapi::extract_vaapi_frame(
+                    &self.decoded_frame,
+                    self.width,
+                    self.height,
+                    timestamp_us,
+                )
+                .map(HwFrame::Vaapi)
+            }
             #[cfg(target_os = "windows")]
             DecodeBackend::D3d11va => self.extract_d3d11_frame().map(HwFrame::D3d11),
             #[cfg(target_os = "macos")]
