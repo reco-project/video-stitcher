@@ -75,14 +75,27 @@ impl StitchSession {
                 Ok(true)
             }
             #[cfg(target_os = "linux")]
-            NativeFrameSet::Nvmm(cameras) => {
-                let frames: Vec<_> = cameras
-                    .iter()
-                    .enumerate()
-                    .map(|(camera, frame)| (camera, DetectorFrame::Nvmm(frame)))
-                    .collect();
-                self.core.run_detection_frames(&frames, capture_times_us)?;
-                Ok(true)
+            NativeFrameSet::DmaBuf(cameras) => {
+                if cameras.iter().all(|frame| frame.is_nvmm()) {
+                    let frames: Vec<_> = cameras
+                        .iter()
+                        .enumerate()
+                        .map(|(camera, frame)| (camera, DetectorFrame::Nvmm(frame)))
+                        .collect();
+                    self.core.run_detection_frames(&frames, capture_times_us)?;
+                    Ok(true)
+                } else {
+                    let Some(views) = self
+                        .core
+                        .executor
+                        .gpu()
+                        .and_then(|exec| exec.importer.dmabuf_views_for_sequence(sequence))
+                    else {
+                        return Ok(false);
+                    };
+                    self.run_wgpu_nv12_detection(&views, capture_times_us)?;
+                    Ok(true)
+                }
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             NativeFrameSet::Metal(cameras) => {
@@ -112,29 +125,39 @@ impl StitchSession {
                 else {
                     return Ok(false);
                 };
-                crate::profile_scope!("detect_wgpu_nv12");
-                let sizes = self.core.source_sizes();
-                let rotations = [self.left_rotation, self.right_rotation];
-                let frames: Vec<_> = views
-                    .iter()
-                    .enumerate()
-                    .map(|(camera, (y_view, uv_view))| {
-                        (
-                            camera,
-                            DetectorFrame::WgpuNv12 {
-                                y_view,
-                                uv_view,
-                                width: sizes[camera].0,
-                                height: sizes[camera].1,
-                                rotation: rotations.get(camera).copied().unwrap_or(0),
-                            },
-                        )
-                    })
-                    .collect();
-                self.core.run_detection_frames(&frames, capture_times_us)?;
+                self.run_wgpu_nv12_detection(&views, capture_times_us)?;
                 Ok(true)
             }
         }
+    }
+
+    #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+    fn run_wgpu_nv12_detection(
+        &mut self,
+        views: &[(wgpu::TextureView, wgpu::TextureView)],
+        capture_times_us: &[i64],
+    ) -> Result<(), SessionError> {
+        crate::profile_scope!("detect_wgpu_nv12");
+        let sizes = self.core.source_sizes();
+        let rotations = [self.left_rotation, self.right_rotation];
+        let frames: Vec<_> = views
+            .iter()
+            .enumerate()
+            .map(|(camera, (y_view, uv_view))| {
+                (
+                    camera,
+                    DetectorFrame::WgpuNv12 {
+                        y_view,
+                        uv_view,
+                        width: sizes[camera].0,
+                        height: sizes[camera].1,
+                        rotation: rotations.get(camera).copied().unwrap_or(0),
+                    },
+                )
+            })
+            .collect();
+        self.core.run_detection_frames(&frames, capture_times_us)?;
+        Ok(())
     }
 
     /// Shared detection skeleton: gate by the engine's schedule, let

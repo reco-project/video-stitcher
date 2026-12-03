@@ -19,13 +19,13 @@
       "platform": "linux",
       "backend": "VA-API",
       "priority": 2,
-      "zero_copy_files": "host-transfer",
+      "zero_copy_files": "1-2 cameras (equal or mixed)",
       "zero_copy_rtsp": "host-fallback",
-      "ten_bit_zero_copy": false,
+      "ten_bit_zero_copy": true,
       "shared_hw_device": false,
-      "file_mode_label": null,
+      "file_mode_label": "VAAPI zero-copy (DRM/Vulkan)",
       "rtsp_mode_label": null,
-      "summary": "VA-API hardware decode on Intel/AMD Linux with host YUV420P transfer (Vulkan dmabuf import not yet wired)."
+      "summary": "VA-API decode on Intel/AMD Linux exported via DRM_PRIME_2 and imported into Vulkan DMA-BUF textures for 1-2 camera files (NV12/P010); RTSP uses host transfer."
     },
     {
       "id": "windows-d3d11va",

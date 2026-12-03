@@ -2,7 +2,7 @@
 
 use super::camera::{CameraConfig, validate_device_string};
 use super::capture::CapturePair;
-use reco_core::source::{FrameSet, FrameSource, NvmmFrame, SourceError, SourceFrame, SourceInfo};
+use reco_core::source::{DmaBufFrame, FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo};
 use std::sync::{Arc, atomic::AtomicBool};
 
 fn pipeline_string(
@@ -33,7 +33,7 @@ fn pipeline_string(
 /// Stereo Jetson source. Each returned frame retains its mapped NVMM buffer
 /// independently of subsequent capture calls and source shutdown.
 pub struct GstreamerNvmmCameraSource {
-    capture: CapturePair<NvmmFrame>,
+    capture: CapturePair<DmaBufFrame>,
     info: SourceInfo,
     interrupted: Arc<AtomicBool>,
 }
@@ -82,7 +82,7 @@ impl FrameSource for GstreamerNvmmCameraSource {
     fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
         self.capture.next(&self.interrupted).map(|pair| {
             pair.map(|pair| SourceFrame {
-                images: FrameSet::Native(reco_core::source::NativeFrameSet::Nvmm(
+                images: FrameSet::Native(reco_core::source::NativeFrameSet::DmaBuf(
                     pair.images.into(),
                 )),
                 pts_us: Some(pair.pts_us),

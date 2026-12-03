@@ -228,7 +228,7 @@ impl RtspSource {
                 && crate::ffmpeg::decoder::catalog::rtsp_zero_copy_supported_for_count(
                     inputs.len(),
                 )
-                && gpu.is_some_and(|gpu| gpu.supports_zero_copy()),
+                && gpu.is_some_and(|gpu| gpu.supports_cuda_zero_copy()),
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             device_features: gpu.map_or_else(reco_core::wgpu::Features::empty, |gpu| {
                 gpu.device().features()

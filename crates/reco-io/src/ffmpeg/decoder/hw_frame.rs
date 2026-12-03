@@ -97,14 +97,31 @@ impl Drop for D3d11Frame {
 #[cfg(all(target_os = "windows", feature = "gpu"))]
 unsafe impl Send for D3d11Frame {}
 
+/// A decoded VAAPI frame exported as a `DRM_PRIME_2` DMA-BUF descriptor.
+///
+/// The inner [`reco_core::source::DmaBufFrame`] retains the mapped `AVFrame`
+/// (and therefore the underlying VA surface and PRIME file descriptors) until
+/// all GPU reads complete and the final handle is dropped.
+#[cfg(all(target_os = "linux", feature = "gpu"))]
+pub struct VaapiFrame {
+    /// Retained DMA-BUF frame descriptor and mapped `AVFrame` owner.
+    pub frame: reco_core::source::DmaBufFrame,
+    /// Presentation timestamp in microseconds.
+    pub timestamp_us: i64,
+}
+
 /// Unified hardware-resident decoded frame returned by [`super::VideoDecoder::next_hw_frame`].
 ///
-/// Each variant retains ownership of its underlying GPU/IOSurface/D3D11 allocation
-/// independently of the decoder so subsequent decode calls cannot overwrite it.
+/// Each variant retains ownership of its underlying GPU/DMA-BUF/IOSurface/D3D11
+/// allocation independently of the decoder so subsequent decode calls cannot
+/// overwrite it.
 #[cfg(feature = "gpu")]
 pub enum HwFrame {
     /// NVDEC CUDA device-memory NV12/P010 frame.
     Cuda(GpuFrame),
+    /// Linux VAAPI `DRM_PRIME_2` DMA-BUF NV12/P010 frame.
+    #[cfg(target_os = "linux")]
+    Vaapi(VaapiFrame),
     /// Windows D3D11VA texture-array slice with retained AVFrame reference.
     #[cfg(target_os = "windows")]
     D3d11(D3d11Frame),
@@ -119,6 +136,8 @@ impl HwFrame {
     pub fn width(&self) -> u32 {
         match self {
             Self::Cuda(frame) => frame.width,
+            #[cfg(target_os = "linux")]
+            Self::Vaapi(frame) => frame.frame.info().width,
             #[cfg(target_os = "windows")]
             Self::D3d11(frame) => frame.width,
             #[cfg(target_os = "macos")]
@@ -130,6 +149,8 @@ impl HwFrame {
     pub fn height(&self) -> u32 {
         match self {
             Self::Cuda(frame) => frame.height,
+            #[cfg(target_os = "linux")]
+            Self::Vaapi(frame) => frame.frame.info().height,
             #[cfg(target_os = "windows")]
             Self::D3d11(frame) => frame.height,
             #[cfg(target_os = "macos")]
@@ -141,6 +162,8 @@ impl HwFrame {
     pub fn timestamp_us(&self) -> i64 {
         match self {
             Self::Cuda(frame) => frame.timestamp_us,
+            #[cfg(target_os = "linux")]
+            Self::Vaapi(frame) => frame.timestamp_us,
             #[cfg(target_os = "windows")]
             Self::D3d11(frame) => frame.timestamp_us,
             #[cfg(target_os = "macos")]
@@ -234,18 +257,74 @@ impl Drop for SharedHwDevice {
     }
 }
 
+/// Create an FFmpeg hardware device context for `hw_type`.
+///
+/// Tries FFmpeg's default device first. On Linux, when default VAAPI
+/// initialization fails (for example on multi-GPU systems where
+/// `/dev/dri/renderD128` is a non-VAAPI discrete GPU and the VAAPI-capable
+/// GPU sits on `/dev/dri/renderD129`), probes `/dev/dri/renderD*` in order.
+fn create_hw_device_ctx(hw_type: ffi::AVHWDeviceType) -> Result<*mut ffi::AVBufferRef, i32> {
+    let mut device_ref: *mut ffi::AVBufferRef = ptr::null_mut();
+    // SAFETY: `device_ref` is a valid out-pointer; null device/options select defaults.
+    let ret = unsafe {
+        ffi::av_hwdevice_ctx_create(&mut device_ref, hw_type, ptr::null(), ptr::null_mut(), 0)
+    };
+    if ret >= 0 {
+        return Ok(device_ref);
+    }
+
+    #[cfg(target_os = "linux")]
+    if hw_type == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI {
+        for path in drm_render_nodes() {
+            let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
+                continue;
+            };
+            let mut candidate_ref: *mut ffi::AVBufferRef = ptr::null_mut();
+            // SAFETY: `candidate_ref` is a valid out-pointer and `c_path` is a valid NUL-terminated path.
+            let node_ret = unsafe {
+                ffi::av_hwdevice_ctx_create(
+                    &mut candidate_ref,
+                    hw_type,
+                    c_path.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            if node_ret >= 0 {
+                log::debug!("VAAPI initialized on DRM render node {}", path.display());
+                return Ok(candidate_ref);
+            }
+        }
+    }
+
+    Err(ret)
+}
+
+#[cfg(target_os = "linux")]
+fn drm_render_nodes() -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<std::path::PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("renderD"))
+        })
+        .collect();
+    nodes.sort();
+    nodes
+}
+
 /// Create a shared hardware device for multi-decoder use.
 ///
 /// Returns `None` if no hardware device is available (falls back to software).
 pub fn create_shared_hw_device() -> Option<SharedHwDevice> {
     let candidates = hwaccel_candidates();
     for (hw_type, backend) in candidates {
-        let mut device_ref: *mut ffi::AVBufferRef = ptr::null_mut();
-        // SAFETY: `device_ref` is a valid out-pointer; null device/options select defaults.
-        let ret = unsafe {
-            ffi::av_hwdevice_ctx_create(&mut device_ref, hw_type, ptr::null(), ptr::null_mut(), 0)
-        };
-        if ret >= 0 {
+        if let Ok(device_ref) = create_hw_device_ctx(hw_type) {
             log::info!("Shared hw device created: {backend}");
             return Some(SharedHwDevice {
                 device_ref,
@@ -304,23 +383,13 @@ pub(super) fn try_hwaccel(
             }
         };
 
-        // Try to create a hardware device context
-        let mut device_ref: *mut ffi::AVBufferRef = ptr::null_mut();
-        // SAFETY: `device_ref` is a valid out-pointer; null device/options select defaults.
-        let ret = unsafe {
-            ffi::av_hwdevice_ctx_create(
-                &mut device_ref,
-                hw_type,
-                ptr::null(),     // default device
-                ptr::null_mut(), // no options
-                0,               // no flags
-            )
+        let device_ref = match create_hw_device_ctx(hw_type) {
+            Ok(device_ref) => device_ref,
+            Err(ret) => {
+                log::debug!("Hardware decode {hw_type_name}: not available (error {ret})");
+                continue;
+            }
         };
-
-        if ret < 0 {
-            log::debug!("Hardware decode {hw_type_name}: not available (error {ret})");
-            continue;
-        }
 
         // Assign the hardware device context to the codec context.
         // The codec context takes a reference (av_buffer_ref), so we keep our own.

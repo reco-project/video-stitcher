@@ -5,9 +5,10 @@
 //! backend-specific completion synchronization:
 //! - Linux CUDA/Vulkan: exclusive leases pinned through [`NativeReadGuard`],
 //!   staged into [`VramPool`] for lookahead.
-//! - Linux NVMM: DMA-buf imports cached by allocation identity, retired
-//!   asynchronously via `NvmmCompletion` on the immediate path and staged into
-//!   [`VramPool`] for lookahead.
+//! - Linux NVMM / VAAPI: DMA-BUF imports (cached by allocation identity for
+//!   fixed NVMM capture pools, imported directly per frame for VAAPI
+//!   `DRM_PRIME_2`), retired asynchronously via `DmaBufCompletion` on the
+//!   immediate path and staged into [`VramPool`] for lookahead.
 //! - Apple Metal: `CVPixelBuffer` imports via `MetalTextureCache` with
 //!   queue-completion retention; lookahead retains the pixel buffers directly.
 //! - Windows D3D11VA: `D3D11` -> `DX12` shared staging pool sized for immediate
@@ -78,9 +79,10 @@ pub(crate) enum ImportedNative<'a> {
     #[cfg(target_os = "linux")]
     Cuda(Vec<(&'a wgpu::TextureView, &'a wgpu::TextureView)>),
     #[cfg(target_os = "linux")]
-    Nvmm {
+    DmaBuf {
         views: Vec<(wgpu::TextureView, wgpu::TextureView)>,
-        _reads: crate::stitch::nvmm_completion::NvmmRead,
+        _textures: Vec<super::dmabuf::DmaBufTextures>,
+        _reads: crate::stitch::dmabuf_completion::DmaBufRead,
     },
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     Metal {
@@ -108,7 +110,7 @@ impl ImportedNative<'_> {
             #[cfg(target_os = "linux")]
             Self::Cuda(views) => views.clone(),
             #[cfg(target_os = "linux")]
-            Self::Nvmm { views, .. } => views.iter().map(|(y, uv)| (y, uv)).collect(),
+            Self::DmaBuf { views, .. } => views.iter().map(|(y, uv)| (y, uv)).collect(),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Self::Metal { views, .. } => views.iter().map(|(y, uv)| (y, uv)).collect(),
             #[cfg(target_os = "windows")]
@@ -126,9 +128,13 @@ pub(crate) struct NativeImporter {
     #[cfg(target_os = "linux")]
     vram_pool: Option<crate::gpu::vram_pool::VramPool>,
     #[cfg(target_os = "linux")]
-    nvmm_cache: Option<super::dmabuf::DmaBufTextureCache>,
+    dmabuf_cache: Option<super::dmabuf::DmaBufTextureCache>,
     #[cfg(target_os = "linux")]
-    nvmm_completion: Option<crate::stitch::nvmm_completion::NvmmCompletion>,
+    dmabuf_completion: Option<crate::stitch::dmabuf_completion::DmaBufCompletion>,
+    #[cfg(target_os = "linux")]
+    prepared_dmabuf: Option<(u64, Vec<super::dmabuf::DmaBufTextures>)>,
+    #[cfg(target_os = "linux")]
+    last_staged_slot: Option<(u64, usize)>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     metal_cache: Option<super::metal::MetalTextureCache>,
     #[cfg(target_os = "windows")]
@@ -163,6 +169,7 @@ impl NativeImporter {
         #[cfg(target_os = "linux")]
         {
             self.vram_pool = None;
+            self.last_staged_slot = None;
         }
         #[cfg(target_os = "windows")]
         {
@@ -231,10 +238,11 @@ impl NativeImporter {
         None
     }
 
-    /// Stage native frames that require an explicit GPU-to-GPU copy before
-    /// immediate-mode detection and rendering (Windows D3D11VA).
+    /// Stage native frames that require an upfront import or GPU-to-GPU copy
+    /// before immediate-mode detection and rendering (Linux VAAPI DMA-BUF and
+    /// Windows D3D11VA).
     ///
-    /// Returns `Ok(true)` when staging occurred, `Ok(false)` when no-op.
+    /// Returns `Ok(true)` when staging/import occurred, `Ok(false)` when no-op.
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
@@ -251,6 +259,14 @@ impl NativeImporter {
         pixel_format: GpuPixelFormat,
     ) -> Result<bool, String> {
         let _ = (gpu, sizes, native, sequence, lookahead_frames, pixel_format);
+        #[cfg(target_os = "linux")]
+        if let NativeFrameSet::DmaBuf(cameras) = native
+            && !cameras.iter().all(|frame| frame.is_nvmm())
+        {
+            let imported = Self::import_uncached_dmabuf(gpu, cameras)?;
+            self.prepared_dmabuf = Some((sequence, imported));
+            return Ok(true);
+        }
         #[cfg(target_os = "windows")]
         if let NativeFrameSet::D3d11(cameras) = native {
             self.stage_d3d11(
@@ -294,13 +310,26 @@ impl NativeImporter {
                 self.stage_textures_to_pool(gpu, &textures)
             }
             #[cfg(target_os = "linux")]
-            NativeFrameSet::Nvmm(cameras) => {
+            NativeFrameSet::DmaBuf(cameras) => {
                 if self.vram_pool.is_none() {
                     return Ok(None);
                 }
-                let imported = self.import_nvmm(gpu, cameras)?;
-                let refs: Vec<_> = imported.iter().map(|(y, uv)| (y, uv)).collect();
-                self.stage_textures_to_pool(gpu, &refs)
+                let slot = if cameras.iter().all(|frame| frame.is_nvmm()) {
+                    let imported = self.import_cached_dmabuf(gpu, cameras)?;
+                    let refs: Vec<_> = imported.iter().map(|(y, uv)| (y, uv)).collect();
+                    self.stage_textures_to_pool(gpu, &refs)?
+                } else {
+                    let imported = Self::import_uncached_dmabuf(gpu, cameras)?;
+                    let refs: Vec<_> = imported
+                        .iter()
+                        .map(|tex| (&tex.y_texture, &tex.uv_texture))
+                        .collect();
+                    self.stage_textures_to_pool(gpu, &refs)?
+                };
+                if let Some(slot) = slot {
+                    self.last_staged_slot = Some((sequence, slot));
+                }
+                Ok(slot)
             }
             #[cfg(target_os = "windows")]
             NativeFrameSet::D3d11(cameras) => self
@@ -347,8 +376,13 @@ impl NativeImporter {
     pub(crate) fn release_staged_slot(&mut self, slot: usize) {
         let _ = slot;
         #[cfg(target_os = "linux")]
-        if let Some(pool) = self.vram_pool.as_mut() {
-            pool.release(slot);
+        {
+            if self.last_staged_slot.is_some_and(|(_, s)| s == slot) {
+                self.last_staged_slot = None;
+            }
+            if let Some(pool) = self.vram_pool.as_mut() {
+                pool.release(slot);
+            }
         }
     }
 
@@ -374,22 +408,46 @@ impl NativeImporter {
                 cameras.iter().map(|lease| lease.views()).collect(),
             )),
             #[cfg(target_os = "linux")]
-            NativeFrameSet::Nvmm(cameras) => {
-                let reads = self.hold_nvmm_reads(gpu, cameras.to_vec())?;
-                let imported = self.import_nvmm(gpu, cameras)?;
-                let views = imported
-                    .iter()
-                    .map(|(y, uv)| {
-                        (
-                            y.create_view(&wgpu::TextureViewDescriptor::default()),
-                            uv.create_view(&wgpu::TextureViewDescriptor::default()),
-                        )
+            NativeFrameSet::DmaBuf(cameras) => {
+                let reads = self.hold_dmabuf_reads(gpu, cameras.to_vec())?;
+                if cameras.iter().all(|frame| frame.is_nvmm()) {
+                    let imported = self.import_cached_dmabuf(gpu, cameras)?;
+                    let views = imported
+                        .iter()
+                        .map(|(y, uv)| {
+                            (
+                                y.create_view(&wgpu::TextureViewDescriptor::default()),
+                                uv.create_view(&wgpu::TextureViewDescriptor::default()),
+                            )
+                        })
+                        .collect();
+                    Ok(ImportedNative::DmaBuf {
+                        views,
+                        _textures: Vec::new(),
+                        _reads: reads,
                     })
-                    .collect();
-                Ok(ImportedNative::Nvmm {
-                    views,
-                    _reads: reads,
-                })
+                } else {
+                    let imported = match self.prepared_dmabuf.take() {
+                        Some((seq, imported)) if seq == sequence => imported,
+                        _ => Self::import_uncached_dmabuf(gpu, cameras)?,
+                    };
+                    let views = imported
+                        .iter()
+                        .map(|tex| {
+                            (
+                                tex.y_texture
+                                    .create_view(&wgpu::TextureViewDescriptor::default()),
+                                tex.uv_texture
+                                    .create_view(&wgpu::TextureViewDescriptor::default()),
+                            )
+                        })
+                        .collect();
+                    Ok(ImportedNative::DmaBuf {
+                        views,
+                        _textures: imported,
+                        _reads: reads,
+                    })
+                }
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             NativeFrameSet::Metal(cameras) => {
@@ -486,6 +544,39 @@ impl NativeImporter {
         }
     }
 
+    /// Camera-ordered plane views for a staged or prepared non-NVMM DMA-BUF
+    /// sequence number (for `WgpuNv12` detection without double import).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dmabuf_views_for_sequence(
+        &self,
+        sequence: u64,
+    ) -> Option<Vec<(wgpu::TextureView, wgpu::TextureView)>> {
+        if let Some((seq, slot)) = self.last_staged_slot
+            && seq == sequence
+            && let Some(pool) = self.vram_pool.as_ref()
+        {
+            return Some(pool.camera_views(slot));
+        }
+        if let Some((seq, imported)) = self.prepared_dmabuf.as_ref()
+            && *seq == sequence
+        {
+            return Some(
+                imported
+                    .iter()
+                    .map(|tex| {
+                        (
+                            tex.y_texture
+                                .create_view(&wgpu::TextureViewDescriptor::default()),
+                            tex.uv_texture
+                                .create_view(&wgpu::TextureViewDescriptor::default()),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        None
+    }
+
     /// Camera-ordered plane views for a staged D3D11 sequence number (for detection).
     #[cfg(target_os = "windows")]
     pub(crate) fn d3d11_views_for_sequence(
@@ -501,11 +592,13 @@ impl NativeImporter {
         #[cfg(target_os = "linux")]
         {
             let result = self
-                .nvmm_completion
+                .dmabuf_completion
                 .take()
                 .map_or(Ok(()), |mut completion| completion.finish());
             // Do not retain imports from a stopped source across later runs.
-            self.nvmm_cache = None;
+            self.dmabuf_cache = None;
+            self.prepared_dmabuf = None;
+            self.last_staged_slot = None;
             result
         }
         #[cfg(not(target_os = "linux"))]
@@ -513,49 +606,57 @@ impl NativeImporter {
     }
 
     #[cfg(target_os = "linux")]
-    fn import_nvmm(
+    fn import_cached_dmabuf(
         &mut self,
         gpu: &GpuContext,
-        cameras: &[crate::source::NvmmFrame],
+        cameras: &[crate::source::DmaBufFrame],
     ) -> Result<Vec<(wgpu::Texture, wgpu::Texture)>, String> {
-        if self.nvmm_cache.is_none() {
-            self.nvmm_cache = Some(super::dmabuf::DmaBufTextureCache::new());
+        if self.dmabuf_cache.is_none() {
+            self.dmabuf_cache = Some(super::dmabuf::DmaBufTextureCache::new());
         }
-        let cache = self.nvmm_cache.as_mut().expect("created above");
+        let cache = self.dmabuf_cache.as_mut().expect("created above");
         for (camera, frame) in cameras.iter().enumerate() {
-            let info = frame.info();
             cache
-                .ensure_imported(
-                    gpu,
-                    info.dmabuf_fd,
-                    info.width,
-                    info.height,
-                    info.y_offset,
-                    info.uv_offset,
-                    info.total_size,
-                )
-                .map_err(|e| format!("camera {camera} NVMM DMA-buf import: {e}"))?;
+                .ensure_imported(gpu, frame.info())
+                .map_err(|e| format!("camera {camera} NVMM DMA-BUF import: {e}"))?;
         }
         Ok(cameras
             .iter()
             .map(|frame| {
-                let imported = cache.get(frame.info().dmabuf_fd);
+                let imported = cache.get(frame.info());
                 (imported.y_texture.clone(), imported.uv_texture.clone())
             })
             .collect())
     }
 
     #[cfg(target_os = "linux")]
-    fn hold_nvmm_reads(
+    fn import_uncached_dmabuf(
+        gpu: &GpuContext,
+        cameras: &[crate::source::DmaBufFrame],
+    ) -> Result<Vec<super::dmabuf::DmaBufTextures>, String> {
+        cameras
+            .iter()
+            .enumerate()
+            .map(|(camera, frame)| {
+                super::dmabuf::import_dmabuf(gpu, frame.info())
+                    .map_err(|e| format!("camera {camera} DMA-BUF import: {e}"))
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hold_dmabuf_reads(
         &mut self,
         gpu: &GpuContext,
-        frames: Vec<crate::source::NvmmFrame>,
-    ) -> Result<crate::stitch::nvmm_completion::NvmmRead, String> {
-        if self.nvmm_completion.is_none() {
-            self.nvmm_completion = Some(crate::stitch::nvmm_completion::NvmmCompletion::new(gpu)?);
+        frames: Vec<crate::source::DmaBufFrame>,
+    ) -> Result<crate::stitch::dmabuf_completion::DmaBufRead, String> {
+        if self.dmabuf_completion.is_none() {
+            self.dmabuf_completion = Some(crate::stitch::dmabuf_completion::DmaBufCompletion::new(
+                gpu,
+            )?);
         }
         Ok(self
-            .nvmm_completion
+            .dmabuf_completion
             .as_ref()
             .expect("created above")
             .hold(frames))

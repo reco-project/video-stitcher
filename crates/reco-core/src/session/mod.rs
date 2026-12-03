@@ -98,10 +98,10 @@ pub struct StitchSession {
     /// Camera rotation from stream metadata, populated by
     /// [`configure_from_source`](Self::configure_from_source).
     /// Used to tell the GPU detector to flip frames during preprocessing.
-    #[cfg(all(feature = "gpu", target_os = "windows"))]
+    #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
     pub(crate) left_rotation: i32,
     /// Right camera rotation from stream metadata.
-    #[cfg(all(feature = "gpu", target_os = "windows"))]
+    #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
     pub(crate) right_rotation: i32,
     delivery_color: crate::render::color::YuvColor,
     /// GPU pixel format (NV12 or P010) for D3D11VA staging pool creation.
@@ -200,9 +200,9 @@ impl StitchSession {
             last_submit_time: std::time::Duration::ZERO,
             #[cfg(feature = "gpu")]
             current_vram_slot: None,
-            #[cfg(all(feature = "gpu", target_os = "windows"))]
+            #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
             left_rotation: 0,
-            #[cfg(all(feature = "gpu", target_os = "windows"))]
+            #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
             right_rotation: 0,
             delivery_color: Default::default(),
             #[cfg(feature = "gpu")]

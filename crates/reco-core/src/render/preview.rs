@@ -321,8 +321,49 @@ impl PreviewStorage {
                     self.stage_d3d11(index, gpu, sizes, &images, format)?
                 }
                 #[cfg(target_os = "linux")]
-                crate::source::NativeFrameSet::Nvmm(_) => {
-                    return Err(invalid("NVMM is not a preview input"));
+                crate::source::NativeFrameSet::DmaBuf(images) => {
+                    if images.iter().any(|image| image.is_nvmm()) {
+                        return Err(invalid("NVMM is not a preview input"));
+                    }
+                    check_count(images.len(), sizes)?;
+                    let sample_format = images[0].info().sample_format;
+                    let format = match sample_format {
+                        YuvSampleFormat::Unorm8 => GpuPixelFormat::Nv12,
+                        YuvSampleFormat::P010 => GpuPixelFormat::P010,
+                    };
+                    validate_copy_format(gpu, format)?;
+                    for (i, image) in images.iter().enumerate() {
+                        let info = image.info();
+                        if info.sample_format != sample_format
+                            || (info.width, info.height) != sizes[i]
+                        {
+                            return Err(invalid(format!(
+                                "camera {i} DMA-BUF image format or size does not match"
+                            )));
+                        }
+                        sampling[i] =
+                            video_sampling(InputFormat::Nv12, format, color, _rotations[i])?;
+                    }
+                    let imported = images
+                        .iter()
+                        .enumerate()
+                        .map(|(i, image)| {
+                            crate::interop::dmabuf::import_dmabuf(gpu, image.info()).map_err(|e| {
+                                interop_error(format!("camera {i} DMA-BUF preview import: {e}"))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let slot = self.copy_native(
+                        index,
+                        gpu,
+                        sizes,
+                        format,
+                        imported.iter().map(|tex| (&tex.y_texture, &tex.uv_texture)),
+                    )?;
+                    gpu.queue()
+                        .on_submitted_work_done(move || drop((imported, images)));
+                    self.drive_completion(gpu);
+                    slot
                 }
             },
         };

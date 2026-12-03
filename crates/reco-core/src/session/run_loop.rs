@@ -151,8 +151,8 @@ impl StitchSession {
         if lr == 180 || rr == 180 {
             log::info!("Rotation: UV flip left={}, right={}", lr == 180, rr == 180);
         }
-        // D3D11 detection consumes the source orientation independently.
-        #[cfg(all(feature = "gpu", target_os = "windows"))]
+        // WgpuNv12 detection (Linux VAAPI and Windows D3D11) consumes source orientation independently.
+        #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
         {
             self.left_rotation = lr;
             self.right_rotation = rr;

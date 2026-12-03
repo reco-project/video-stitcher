@@ -257,7 +257,7 @@ fn native_negotiation_cancels_when_another_camera_never_opens() {
 fn rtsp_host_fallback_with_incompatible_renderer() {
     let gpu = GpuContext::new_blocking().unwrap();
     assert!(
-        !gpu.supports_zero_copy(),
+        !gpu.supports_cuda_zero_copy(),
         "select a non-CUDA Vulkan adapter"
     );
     let peer = Peer::ramp(30, 0, None);

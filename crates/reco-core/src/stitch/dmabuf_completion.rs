@@ -1,26 +1,26 @@
-//! Retire native camera inputs after their GPU reads, even while capture waits.
+//! Retire DMA-BUF camera inputs after their GPU reads, even while capture or decode waits.
 
 use crate::gpu::{GpuContext, wait_for_reads};
-use crate::source::NvmmFrame;
+use crate::source::DmaBufFrame;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
-type Pending = Vec<NvmmFrame>;
+type Pending = Vec<DmaBufFrame>;
 
-pub(crate) struct NvmmCompletion {
+pub(crate) struct DmaBufCompletion {
     device: wgpu::Device,
     sender: Option<SyncSender<Pending>>,
     worker: Option<JoinHandle<Result<(), String>>>,
 }
 
-impl NvmmCompletion {
+impl DmaBufCompletion {
     pub(crate) fn new(gpu: &GpuContext) -> Result<Self, String> {
         // At most two queued frame sets plus the one being retired. Backpressure
         // bounds ownership without depending on further capture/submit calls.
         let (sender, receiver) = sync_channel::<Pending>(2);
         let device = gpu.device.clone();
         let worker = std::thread::Builder::new()
-            .name("nvmm_completion".into())
+            .name("dmabuf_completion".into())
             .spawn(move || {
                 let mut result = Ok(());
                 while let Ok(frames) = receiver.recv() {
@@ -31,7 +31,7 @@ impl NvmmCompletion {
                 }
                 result
             })
-            .map_err(|e| format!("start NVMM completion worker: {e}"))?;
+            .map_err(|e| format!("start DMA-BUF completion worker: {e}"))?;
         Ok(Self {
             device: gpu.device.clone(),
             sender: Some(sender),
@@ -39,8 +39,8 @@ impl NvmmCompletion {
         })
     }
 
-    pub(crate) fn hold(&self, frames: Vec<NvmmFrame>) -> NvmmRead {
-        NvmmRead {
+    pub(crate) fn hold(&self, frames: Vec<DmaBufFrame>) -> DmaBufRead {
+        DmaBufRead {
             device: self.device.clone(),
             sender: self
                 .sender
@@ -56,13 +56,13 @@ impl NvmmCompletion {
         if let Some(worker) = self.worker.take() {
             worker
                 .join()
-                .map_err(|_| "NVMM completion worker panicked".to_string())??;
+                .map_err(|_| "DMA-BUF completion worker panicked".to_string())??;
         }
         Ok(())
     }
 }
 
-impl Drop for NvmmCompletion {
+impl Drop for DmaBufCompletion {
     fn drop(&mut self) {
         if let Err(error) = self.finish() {
             log::error!("{error}");
@@ -71,17 +71,17 @@ impl Drop for NvmmCompletion {
 }
 
 /// Scope covers render, sink errors and replay submission, including unwinding.
-pub(crate) struct NvmmRead {
+pub(crate) struct DmaBufRead {
     device: wgpu::Device,
     sender: SyncSender<Pending>,
-    frames: Option<Vec<NvmmFrame>>,
+    frames: Option<Vec<DmaBufFrame>>,
 }
 
-impl Drop for NvmmRead {
+impl Drop for DmaBufRead {
     fn drop(&mut self) {
         let frames = self.frames.take().expect("owned native inputs");
         // Every native read in this scope has been submitted before retirement.
-        // The worker polls independently, including when the next capture blocks.
+        // The worker polls independently, including when the next capture/decode blocks.
         if let Err(error) = self.sender.send(frames) {
             // A failed worker must not turn a failed send into early recycling.
             let frames = error.0;
@@ -118,12 +118,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a GPU; lifetime-only inputs, no NVMM import"]
-    fn nvmm_completion_progresses_with_one_capture_buffer() {
+    #[ignore = "requires a GPU; lifetime-only inputs, no DMA-BUF import"]
+    fn dmabuf_completion_progresses_with_one_capture_buffer() {
         let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
             return;
         };
-        let mut completion = NvmmCompletion::new(&gpu).unwrap();
+        let mut completion = DmaBufCompletion::new(&gpu).unwrap();
         let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("completion regression"),
             size: 1024 * 1024,
@@ -133,7 +133,7 @@ mod tests {
         let (free, recycled) = mpsc::channel();
         for _ in 0..900 {
             let completed = Arc::new(AtomicBool::new(false));
-            let frame = NvmmFrame::lifetime_test_frame(Recycle {
+            let frame = DmaBufFrame::lifetime_test_frame(Recycle {
                 completed: completed.clone(),
                 free: free.clone(),
             });
@@ -144,7 +144,7 @@ mod tests {
             gpu.queue
                 .on_submitted_work_done(move || completed.store(true, Ordering::Release));
             drop(reads);
-            // Simulate capture waiting for its sole buffer. No more submissions
+            // Simulate producer waiting for its sole buffer. No more submissions
             // or main-thread polling can drive completion during this wait.
             recycled.recv_timeout(Duration::from_secs(5)).unwrap();
         }
@@ -153,16 +153,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a GPU; lifetime-only inputs, no NVMM import"]
-    fn nvmm_completion_drains_after_failed_frame_and_drop() {
+    #[ignore = "requires a GPU; lifetime-only inputs, no DMA-BUF import"]
+    fn dmabuf_completion_drains_after_failed_frame_and_drop() {
         let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
             return;
         };
         for explicit_finish in [false, true] {
-            let mut completion = NvmmCompletion::new(&gpu).unwrap();
+            let mut completion = DmaBufCompletion::new(&gpu).unwrap();
             let owner = Arc::new(());
             let weak = Arc::downgrade(&owner);
-            let frame = NvmmFrame::lifetime_test_frame(owner);
+            let frame = DmaBufFrame::lifetime_test_frame(owner);
             let submit_then_fail = || -> Result<(), &'static str> {
                 let _reads = completion.hold(vec![frame.clone(), frame.clone()]);
                 gpu.queue.submit([]);

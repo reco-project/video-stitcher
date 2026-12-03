@@ -199,7 +199,7 @@ pub enum DetectorFrame<'a> {
     /// Retained Jetson NVMM NV12 image. The backend owns model-specific preprocessing.
     /// Native reads must complete before returning from detection or retain a frame clone until completion.
     #[cfg(all(target_os = "linux", feature = "gpu"))]
-    Nvmm(&'a crate::source::NvmmFrame),
+    Nvmm(&'a crate::source::DmaBufFrame),
 
     /// Metal / VideoToolbox `CVPixelBufferRef`. Local only.
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]

@@ -76,8 +76,8 @@ pub(crate) struct NvBufSurface {
 /// Extract an owned mapping from an NVMM-producing pipeline.
 pub(super) fn extract_sample(
     sample: &gstreamer::Sample,
-) -> Result<reco_core::source::NvmmFrame, reco_core::source::SourceError> {
-    use reco_core::source::{NvmmFrame, SourceError};
+) -> Result<reco_core::source::DmaBufFrame, reco_core::source::SourceError> {
+    use reco_core::source::{DmaBufFrame, SourceError};
     let read_error = |reason: &str| SourceError::Read {
         reason: reason.into(),
     };
@@ -106,11 +106,14 @@ pub(super) fn extract_sample(
         unsafe { extract_info(map.as_slice()) }.map_err(|reason| SourceError::Read { reason })?;
     // SAFETY: the owned mapping pins the GstBuffer and metadata together.
     // GStreamer will not recycle the pool buffer until its final owner drops.
-    Ok(unsafe { NvmmFrame::new(info, map) })
+    Ok(unsafe { DmaBufFrame::new(info, map) })
 }
 
 /// The slice must come from an NVMM buffer with valid native pointer fields.
-unsafe fn extract_info(mapped: &[u8]) -> Result<reco_core::source::NvmmPlaneInfo, String> {
+unsafe fn extract_info(mapped: &[u8]) -> Result<reco_core::source::DmaBufFrameInfo, String> {
+    use reco_core::render::color::YuvSampleFormat;
+    use reco_core::source::{DmaBufFrameInfo, DmaBufOrigin, DmaBufPlane, DmaBufTiling};
+
     let ptr = mapped.as_ptr();
     if mapped.len() < std::mem::size_of::<NvBufSurface>()
         || !ptr.cast::<NvBufSurface>().is_aligned()
@@ -158,14 +161,33 @@ unsafe fn extract_info(mapped: &[u8]) -> Result<reco_core::source::NvmmPlaneInfo
         }
         params.data_size
     };
-    Ok(reco_core::source::NvmmPlaneInfo {
-        dmabuf_fd,
+    let y_pitch = if params.plane_params.pitch[0] > 0 {
+        params.plane_params.pitch[0]
+    } else {
+        params.width
+    };
+    let uv_pitch = params.plane_params.pitch[1];
+    Ok(DmaBufFrameInfo {
         width: params.width,
         height: params.height,
-        y_offset: params.plane_params.offset[0],
-        uv_offset: params.plane_params.offset[1],
-        total_size,
-        surface_ptr: ptr as *mut c_void,
+        sample_format: YuvSampleFormat::Unorm8,
+        y: DmaBufPlane {
+            fd: dmabuf_fd,
+            offset: u64::from(params.plane_params.offset[0]),
+            pitch: u64::from(y_pitch),
+            object_size: u64::from(total_size),
+            tiling: DmaBufTiling::Optimal,
+        },
+        uv: DmaBufPlane {
+            fd: dmabuf_fd,
+            offset: u64::from(params.plane_params.offset[1]),
+            pitch: u64::from(uv_pitch),
+            object_size: u64::from(total_size),
+            tiling: DmaBufTiling::Optimal,
+        },
+        origin: DmaBufOrigin::Nvmm {
+            surface_ptr: ptr as *mut c_void,
+        },
     })
 }
 
@@ -231,7 +253,12 @@ mod tests {
         drop(frame);
         assert!(weak.upgrade().is_some());
         assert_eq!(clone.info().width, 64);
-        let metadata = unsafe { &*clone.info().surface_ptr.cast::<NvBufSurface>() };
+        let metadata = unsafe {
+            &*clone
+                .nvmm_surface_ptr()
+                .expect("NVMM origin")
+                .cast::<NvBufSurface>()
+        };
         assert_eq!(metadata.num_filled, 1);
         assert_eq!(unsafe { &*metadata.surface_list }.width, 64);
         std::thread::spawn(move || drop(clone)).join().unwrap();

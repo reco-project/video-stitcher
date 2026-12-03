@@ -573,7 +573,7 @@ mod tests {
     fn mismatched_device_is_rejected_before_import() {
         capture_validation_errors();
         let gpu = GpuContext::new_blocking().unwrap();
-        assert!(!gpu.supports_zero_copy());
+        assert!(!gpu.supports_cuda_zero_copy());
         assert!(matches!(
             create_shared_texture(&gpu, 128, 96, wgpu::TextureFormat::R8Unorm),
             Err(CudaInteropError::DeviceMismatch)
@@ -589,7 +589,7 @@ mod tests {
         capture_validation_errors();
         let gpu = GpuContext::new_blocking().unwrap();
         assert!(
-            gpu.supports_zero_copy(),
+            gpu.supports_cuda_zero_copy(),
             "select the default CUDA device's Vulkan adapter"
         );
         cuda_ensure_context().unwrap();
