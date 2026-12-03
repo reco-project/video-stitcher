@@ -1,9 +1,6 @@
 //! Checked storage accounting for lookahead scheduling.
 
-#[cfg(any(
-    all(feature = "gpu", any(target_os = "linux", target_os = "windows")),
-    test
-))]
+#[cfg(any(feature = "gpu", test))]
 pub(crate) fn pool_slots(frames: usize) -> Result<usize, String> {
     // Immediate D3D11 submission uses two alternating slots. Buffered runs
     // retain the frame being presented plus exactly the requested future frames.
