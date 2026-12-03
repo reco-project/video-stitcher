@@ -157,11 +157,12 @@ fn bind_planes(
 pub(crate) struct PreviewStorage {
     slots: [Option<Arc<Slot>>; 2],
     #[cfg(test)]
-    pub(super) plane_transfers: usize,
+    pub(crate) plane_transfers: usize,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
     completion: Option<std::sync::mpsc::SyncSender<()>>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    metal: Option<crate::interop::metal::MetalTextureCache>,
+    /// Dedicated 2-slot preview D3D11 staging pool, isolated from batch lookahead
+    /// staging so source switches can recreate the pool with a new generation
+    /// without invalidating a live `PreviewFrame`.
     #[cfg(target_os = "windows")]
     d3d11: Option<(u64, D3d11StagingPool)>,
 }
@@ -171,6 +172,7 @@ impl PreviewStorage {
         &mut self,
         gpu: &GpuContext,
         sizes: &[(u32, u32)],
+        #[allow(unused_variables)] importer: &mut crate::interop::importer::NativeImporter,
         frames: FrameSet,
         color: YuvColor,
         _rotations: [i32; 2],
@@ -264,7 +266,6 @@ impl PreviewStorage {
                 }
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 crate::source::NativeFrameSet::Metal(images) => {
-                    use crate::interop::metal::MetalTextureCache;
                     check_count(images.len(), sizes)?;
                     let (format, _) = images[0].video_layout().map_err(interop_error)?;
                     validate_copy_format(gpu, format)?;
@@ -286,13 +287,9 @@ impl PreviewStorage {
                             _rotations[i],
                         )?;
                     }
-                    let cache = match &mut self.metal {
-                        Some(cache) => cache,
-                        cache @ None => {
-                            cache.insert(MetalTextureCache::new(gpu).map_err(interop_error)?)
-                        }
-                    };
-                    let imported = cache.import_frame(&images, gpu).map_err(interop_error)?;
+                    let imported = importer
+                        .import_metal_frame(gpu, &images)
+                        .map_err(interop_error)?;
                     let copied = self.copy_native(index, gpu, sizes, format, imported.textures());
                     let slot = match copied {
                         Ok(slot) => slot,
@@ -322,10 +319,14 @@ impl PreviewStorage {
                 }
                 #[cfg(target_os = "linux")]
                 crate::source::NativeFrameSet::DmaBuf(images) => {
-                    if images.iter().any(|image| image.is_nvmm()) {
-                        return Err(invalid("NVMM is not a preview input"));
-                    }
                     check_count(images.len(), sizes)?;
+                    let all_nvmm = images.iter().all(|image| image.is_nvmm());
+                    let any_nvmm = images.iter().any(|image| image.is_nvmm());
+                    if any_nvmm && !all_nvmm {
+                        return Err(invalid(
+                            "cannot mix NVMM and non-NVMM DMA-BUF preview frames",
+                        ));
+                    }
                     let sample_format = images[0].info().sample_format;
                     let format = match sample_format {
                         YuvSampleFormat::Unorm8 => GpuPixelFormat::Nv12,
@@ -344,26 +345,39 @@ impl PreviewStorage {
                         sampling[i] =
                             video_sampling(InputFormat::Nv12, format, color, _rotations[i])?;
                     }
-                    let imported = images
-                        .iter()
-                        .enumerate()
-                        .map(|(i, image)| {
-                            crate::interop::dmabuf::import_dmabuf(gpu, image.info()).map_err(|e| {
-                                interop_error(format!("camera {i} DMA-BUF preview import: {e}"))
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let slot = self.copy_native(
-                        index,
-                        gpu,
-                        sizes,
-                        format,
-                        imported.iter().map(|tex| (&tex.y_texture, &tex.uv_texture)),
-                    )?;
-                    gpu.queue()
-                        .on_submitted_work_done(move || drop((imported, images)));
-                    self.drive_completion(gpu);
-                    slot
+                    if all_nvmm {
+                        let imported = importer
+                            .import_cached_dmabuf(gpu, &images)
+                            .map_err(interop_error)?;
+                        let slot = self.copy_native(
+                            index,
+                            gpu,
+                            sizes,
+                            format,
+                            imported.iter().map(|(y, uv)| (y, uv)),
+                        )?;
+                        gpu.queue()
+                            .on_submitted_work_done(move || drop((imported, images)));
+                        self.drive_completion(gpu);
+                        slot
+                    } else {
+                        let imported =
+                            crate::interop::importer::NativeImporter::import_uncached_dmabuf(
+                                gpu, &images,
+                            )
+                            .map_err(interop_error)?;
+                        let slot = self.copy_native(
+                            index,
+                            gpu,
+                            sizes,
+                            format,
+                            imported.iter().map(|tex| (&tex.y_texture, &tex.uv_texture)),
+                        )?;
+                        gpu.queue()
+                            .on_submitted_work_done(move || drop((imported, images)));
+                        self.drive_completion(gpu);
+                        slot
+                    }
                 }
             },
         };
@@ -553,13 +567,7 @@ fn video_sampling(
         GpuPixelFormat::Nv12 => YuvSampleFormat::Unorm8,
         GpuPixelFormat::P010 => YuvSampleFormat::P010,
     };
-    let orientation = match rotation.rem_euclid(360) {
-        0 => 0,
-        180 => 1,
-        90 => 2,
-        270 => 3,
-        _ => return Err(invalid(format!("unsupported preview rotation {rotation}°"))),
-    };
+    let orientation = super::renderer::rotation_to_orientation(rotation).map_err(invalid)?;
     Ok(VideoSampling {
         format,
         orientation,

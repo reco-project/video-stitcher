@@ -1088,8 +1088,6 @@ impl StitchJob {
                         BitDepth::Ten => reco_core::gpu::OutputFormat::Rgb10a2Unorm,
                     },
                     input_format: opened.input_format(),
-                    left_rotation: opened.left_rotation(),
-                    right_rotation: opened.right_rotation(),
                 };
                 reco_core::session::StitchSession::with_gpu(gpu, session_config)?
             }

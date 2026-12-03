@@ -162,8 +162,6 @@ pub fn run_camera(
         source_sizes: vec![(capture_width, capture_height); 2],
         output_format: reco_core::gpu::OutputFormat::Rgba8Unorm,
         input_format,
-        left_rotation: 0,
-        right_rotation: 0,
     };
     let mut session = reco_core::session::StitchSession::with_gpu(gpu, session_config)?;
 

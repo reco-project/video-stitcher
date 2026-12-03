@@ -210,23 +210,34 @@ impl Executor {
         }
     }
 
-    /// Flip each camera's source 180 degrees at sample time (rotated
-    /// mounts whose streams carry rotation=180 metadata).
+    /// Configure clockwise camera rotations in degrees (`0`, `90`, `180`, `270`)
+    /// at GPU sample time (rotated mounts whose streams carry rotation metadata).
     ///
-    /// GPU sampling only: the CPU decode path reverses buffers at
-    /// extraction, so a CPU engine has nothing to flip here.
-    pub fn set_flip_180(&mut self, left: bool, right: bool) {
+    /// GPU sampling only: host decoders apply rotation before CPU extraction,
+    /// so the CPU executor validates the angles and ignores non-zero values.
+    pub fn set_camera_rotations(&mut self, rotations: [i32; 2]) -> Result<(), StitchError> {
         match self {
             Executor::Cpu(_) => {
-                if left || right {
+                for deg in rotations {
+                    if !matches!(deg.rem_euclid(360), 0 | 90 | 180 | 270) {
+                        return Err(StitchError::InvalidConfig(format!(
+                            "unsupported camera rotation {deg}°"
+                        )));
+                    }
+                }
+                if rotations != [0, 0] {
                     log::warn!(
-                        "set_flip_180 ignored on the CPU executor - CPU sources reverse \
-                         buffers at decode"
+                        "set_camera_rotations({rotations:?}) ignored on the CPU executor - \
+                         host sources rotate frames at decode"
                     );
                 }
+                Ok(())
             }
             #[cfg(feature = "gpu")]
-            Executor::Gpu(g) => g.pipeline.set_flip_180(left, right),
+            Executor::Gpu(g) => g
+                .pipeline
+                .set_camera_rotations(rotations)
+                .map_err(StitchError::from),
         }
     }
 
@@ -661,7 +672,6 @@ mod tests {
                 })
                 .unwrap();
                 let prepared = executor
-                    .pipeline
                     .prepare_preview_frame(preview_inputs, Default::default(), [0; 2])
                     .unwrap();
                 for (width, height) in [(80, 48), (48, 80)] {
@@ -756,7 +766,6 @@ mod tests {
                     }
                     assert!(
                         executor
-                            .pipeline
                             .prepare_preview_frame(
                                 FrameSet::Nv12(vec![]),
                                 Default::default(),
@@ -778,7 +787,6 @@ mod tests {
                     );
                     assert!(
                         executor
-                            .pipeline
                             .prepare_preview_frame(short, Default::default(), [0; 2])
                             .is_err()
                     );

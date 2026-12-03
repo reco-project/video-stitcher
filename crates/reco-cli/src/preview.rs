@@ -9,11 +9,11 @@
 //! - +/- / scroll: zoom (FOV)
 //! - Q / Escape: quit
 //!
-//! This module is intentionally CLI-only. The rendering is already handled by
-//! `StitchCore` in reco-core. What remains here is the winit event loop,
-//! surface management, input handling, and frame pacing - all tightly coupled
-//! to the CLI preview window. Other consumers use their own event loops
-//! and call the same `StitchCore` API directly.
+//! This module is intentionally CLI-only. Rendering and recording delivery are
+//! handled by `StitchSession` in reco-core. What remains here is the winit event
+//! loop, surface management, input handling, and frame pacing - all tightly
+//! coupled to the CLI preview window. Other consumers use their own event loops
+//! and call the same `StitchSession` API directly.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 
 use reco_control::ControlIntent;
-use reco_core::core::{PreviewFrame, StitchCore};
+use reco_core::core::PreviewFrame;
 use reco_core::render::viewport::ViewportSize;
-use reco_core::sink::{OutputFrame, OutputSink, PixelFormat};
+use reco_core::session::{SinkOptions, StitchSession};
 use reco_core::source::{FrameSource, SourceInfo};
 use reco_core::stitch::{Executor, GpuExecutor, GpuExecutorConfig};
 use winit::application::ApplicationHandler;
@@ -52,6 +52,39 @@ const FOV_DEFAULT: f32 = 75.0;
 const FRAME_SKIP_COUNT: usize = 30;
 /// Number of seconds to seek on `[`/`]` key press.
 const SEEK_STEP_SECS: f64 = 5.0;
+
+/// Strictly monotonic wall-clock presentation timestamp generator for interactive recording.
+struct RecordingClock {
+    start: Instant,
+    last_pts_us: Option<i64>,
+}
+
+impl RecordingClock {
+    fn start() -> Self {
+        Self {
+            start: Instant::now(),
+            last_pts_us: None,
+        }
+    }
+
+    fn next_pts_us(&mut self) -> i64 {
+        let elapsed_us = i64::try_from(self.start.elapsed().as_micros()).unwrap_or(i64::MAX);
+        let pts = match self.last_pts_us {
+            Some(prev) => elapsed_us.max(prev.saturating_add(1)),
+            None => elapsed_us.max(0),
+        };
+        self.last_pts_us = Some(pts);
+        pts
+    }
+
+    fn elapsed_since_last(&self) -> Duration {
+        let Some(prev) = self.last_pts_us else {
+            return Duration::ZERO;
+        };
+        let elapsed_us = i64::try_from(self.start.elapsed().as_micros()).unwrap_or(i64::MAX);
+        Duration::from_micros(elapsed_us.saturating_sub(prev).max(0) as u64)
+    }
+}
 
 /// Configuration for the interactive preview window.
 pub struct PreviewConfig<'a> {
@@ -129,10 +162,11 @@ pub fn run_preview(
         surface: None,
         surface_format: reco_core::wgpu::TextureFormat::Bgra8UnormSrgb, // overwritten in resumed()
         alpha_mode: reco_core::wgpu::CompositeAlphaMode::Auto,          // overwritten in resumed()
-        renderer: None,
+        session: None,
         cal,
         width,
         height,
+        pending_resize: None,
         preview: None,
 
         pose: {
@@ -165,10 +199,9 @@ pub fn run_preview(
         failure: None,
         coverage_error_reported: false,
         interrupted: interrupted.clone(),
-        recording: None,
+        recording_clock: None,
         recording_path: None,
         recording_frames: 0,
-        record_frame: false,
         fps: 0.0,
         total_frames: None,
         pending_seek: None,
@@ -180,11 +213,11 @@ pub fn run_preview(
 
 struct App {
     // Release the selected frame and drain decoder workers while the display
-    // renderer and surface are still alive. Rust drops fields in declaration order.
+    // session and surface are still alive. Rust drops fields in declaration order.
     preview: Option<PreviewFrame>,
     source: Option<reco_io::OpenedSource>,
     decoder_cleanup: reco_io::DecoderCleanup,
-    renderer: Option<StitchCore>,
+    session: Option<StitchSession>,
     surface: Option<reco_core::wgpu::Surface<'static>>,
     window: Option<Arc<Window>>,
     surface_format: reco_core::wgpu::TextureFormat,
@@ -193,6 +226,8 @@ struct App {
     cal: reco_core::calibration::Calibration,
     width: u32,
     height: u32,
+    /// Deferred window resize received while recording was active.
+    pending_resize: Option<(u32, u32)>,
     /// Requested and accepted render-space pose, with no temporal smoothing.
     pose: reco_control::pose_control::PoseControl,
     frame_count: u64,
@@ -212,10 +247,9 @@ struct App {
     /// Ctrl-C signal from the main thread.
     interrupted: Arc<AtomicBool>,
     // -- Recording state --
-    recording: Option<Box<dyn OutputSink>>,
+    recording_clock: Option<RecordingClock>,
     recording_path: Option<String>,
     recording_frames: u64,
-    record_frame: bool,
     fps: f64,
     // -- Seek state --
     total_frames: Option<u64>,
@@ -224,20 +258,51 @@ struct App {
     pending_seek: Option<u64>,
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.is_recording() {
+            self.stop_recording();
+        }
+    }
+}
+
 impl App {
+    fn is_recording(&self) -> bool {
+        self.recording_clock.is_some()
+    }
+
+    fn configure_surface(&self) {
+        let (Some(surface), Some(session)) = (&self.surface, &self.session) else {
+            return;
+        };
+        let render_format = reco_core::render::strip_srgb(self.surface_format);
+        let view_formats = if render_format != self.surface_format {
+            vec![render_format]
+        } else {
+            vec![]
+        };
+        surface.configure(
+            session.gpu().device(),
+            &reco_core::wgpu::SurfaceConfiguration {
+                usage: reco_core::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: self.surface_format,
+                width: self.width,
+                height: self.height,
+                present_mode: reco_core::wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: self.alpha_mode,
+                view_formats,
+            },
+        );
+    }
+
     fn advance_playback(&mut self) {
-        if (self.playing || self.recording.is_some())
+        if self.playing
             && let Some(clock) =
                 advance_playback_clock(self.last_frame_time, Instant::now(), self.frame_duration)
         {
             self.last_frame_time = clock;
-            if self.playing {
-                self.advance_frame();
-            }
-            if self.recording.is_some() {
-                self.record_frame = true;
-                self.needs_redraw = true;
-            }
+            self.advance_frame();
         }
     }
 
@@ -247,16 +312,13 @@ impl App {
             .unwrap_or_default()
             .as_secs();
         let path = format!("reco_recording_{epoch}.mp4");
-        // NV12 requires width divisible by 4 and height divisible by 2.
-        let (Some(renderer), Some(source)) = (&self.renderer, &self.source) else {
+        let (Some(session), Some(source)) = (&mut self.session, &self.source) else {
             return;
         };
         let Some(fps_rational) = source.info().fps_rational else {
             return;
         };
-        let (width, height) = renderer.output_dims();
-        let rec_w = width & !3;
-        let rec_h = height & !1;
+        let (rec_w, rec_h) = session.delivery_dims();
         let encoder = match reco_io::adapters::FfmpegFileEncoder::new(
             Path::new(&path),
             rec_w,
@@ -274,41 +336,46 @@ impl App {
                 return;
             }
         };
-        println!("[REC] Recording to {path} ({})", encoder.encoder_name());
-        self.recording = Some(Box::new(encoder));
+        let encoder_name = encoder.encoder_name().to_owned();
+        if let Err(e) = session.add_sink(Box::new(encoder), SinkOptions::threaded(4)) {
+            eprintln!("Failed to attach recording sink: {e}");
+            return;
+        }
+        println!("[REC] Recording to {path} ({encoder_name})");
+        self.recording_clock = Some(RecordingClock::start());
         self.recording_path = Some(path);
         self.recording_frames = 0;
-        self.record_frame = true;
         self.needs_redraw = true;
     }
 
     fn stop_recording(&mut self) {
-        self.record_frame = false;
-        // Flush remaining NV12 frames from triple-buffer.
-        if let Some(ref mut renderer) = self.renderer {
-            let (width, height) = renderer.output_dims();
-            for _ in 0..2 {
-                if let Ok(Some(nv12)) = renderer.flush_nv12()
-                    && let Some(ref mut enc) = self.recording
-                {
-                    let _ = enc.consume(OutputFrame {
-                        data: nv12,
-                        width: width & !3,
-                        height: height & !1,
-                        format: PixelFormat::Nv12,
-                        pts_us: None,
-                    });
-                    self.recording_frames += 1;
-                }
+        if let Some(mut clock) = self.recording_clock.take()
+            && self.recording_frames > 0
+            && clock.elapsed_since_last() >= self.frame_duration
+            && let (Some(session), Some(preview)) = (&mut self.session, &self.preview)
+        {
+            match session.render_prepared_frame(
+                preview,
+                self.pose.current_pose(),
+                Some(clock.next_pts_us()),
+            ) {
+                Ok(()) => self.recording_frames += 1,
+                Err(e) => eprintln!("Failed to record final hold frame: {e}"),
             }
         }
-        if let Some(mut enc) = self.recording.take()
-            && let Err(e) = enc.finish()
+        if let Some(ref mut session) = self.session
+            && let Err(e) = session.finish_sinks()
         {
             eprintln!("Failed to finalize recording: {e}");
         }
         if let Some(path) = self.recording_path.take() {
             println!("[STOP] Recorded {} frames to {path}", self.recording_frames);
+        }
+        if let Some((width, height)) = self.pending_resize.take() {
+            self.width = width;
+            self.height = height;
+            self.configure_surface();
+            self.needs_redraw = true;
         }
     }
 
@@ -332,21 +399,21 @@ impl App {
 
     /// Accept an edited document before updating preview controls.
     fn edit_calibration(&mut self, edit: impl FnOnce(&mut reco_core::calibration::Calibration)) {
-        let Some(renderer) = self.renderer.as_mut() else {
+        let Some(session) = self.session.as_mut() else {
             return;
         };
-        let mut draft = renderer.calibration().clone();
+        let mut draft = session.core().calibration().clone();
         edit(&mut draft);
-        if let Err(error) = renderer.update_calibration_preview(draft) {
+        if let Err(error) = session.update_calibration_preview(draft) {
             eprintln!("Calibration unchanged: {error}");
             return;
         }
-        self.cal = renderer.calibration().clone();
+        self.cal = session.core().calibration().clone();
         self.needs_redraw = true;
     }
 
     fn read_frame(&mut self, blocking: bool) -> anyhow::Result<bool> {
-        let (Some(source), Some(renderer)) = (&mut self.source, &mut self.renderer) else {
+        let (Some(source), Some(session)) = (&mut self.source, &mut self.session) else {
             return Ok(false);
         };
         let frame = if blocking {
@@ -362,7 +429,7 @@ impl App {
             return Ok(false);
         };
         self.preview = Some(
-            renderer
+            session
                 .prepare_preview_frame(
                     frame.images,
                     source.yuv_color(),
@@ -396,9 +463,9 @@ impl App {
 
     /// Resolve each input against the accepted pose, discarding blocked movement.
     fn apply_camera(&mut self) {
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_constrained_look(self.clamp_enabled);
-            match self.pose.constrain_preview(renderer) {
+        if let Some(session) = &mut self.session {
+            session.core_mut().set_constrained_look(self.clamp_enabled);
+            match self.pose.constrain_preview(session.core_mut()) {
                 Ok(()) => self.coverage_error_reported = false,
                 Err(error) => {
                     if !self.coverage_error_reported {
@@ -499,17 +566,21 @@ impl App {
             },
         )
         .context("Create preview executor")?;
-        let renderer =
-            StitchCore::new(Executor::Gpu(Box::new(executor))).context("Create preview engine")?;
+        let session = StitchSession::with_executor(Executor::Gpu(Box::new(executor)))
+            .context("Create preview session")?;
         let initial_world = reco_core::geometry::WorldPose {
             fov_degrees: self.pose.target_pose().fov_degrees,
             ..Default::default()
         };
-        self.pose
-            .set_target(renderer.calibration().world_to_render_pose(initial_world));
+        self.pose.set_target(
+            session
+                .core()
+                .calibration()
+                .world_to_render_pose(initial_world),
+        );
 
-        let gpu_name = renderer.gpu().gpu_name().to_owned();
-        self.renderer = Some(renderer);
+        let gpu_name = session.gpu_name().to_owned();
+        self.session = Some(session);
         self.source = Some(source);
         anyhow::ensure!(
             self.read_frame(true)
@@ -559,34 +630,20 @@ impl ApplicationHandler for App {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                if self.recording.is_some() {
+                if self.is_recording() {
                     self.stop_recording();
                 }
                 event_loop.exit();
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                self.width = size.width;
-                self.height = size.height;
-                if let (Some(surface), Some(renderer)) = (&self.surface, &mut self.renderer) {
-                    let render_format = reco_core::render::strip_srgb(self.surface_format);
-                    let view_formats = if render_format != self.surface_format {
-                        vec![render_format]
-                    } else {
-                        vec![]
-                    };
-                    surface.configure(
-                        renderer.gpu().device(),
-                        &reco_core::wgpu::SurfaceConfiguration {
-                            usage: reco_core::wgpu::TextureUsages::RENDER_ATTACHMENT,
-                            format: self.surface_format,
-                            width: self.width,
-                            height: self.height,
-                            present_mode: reco_core::wgpu::PresentMode::Fifo,
-                            desired_maximum_frame_latency: 2,
-                            alpha_mode: self.alpha_mode,
-                            view_formats,
-                        },
-                    );
+                if self.is_recording() {
+                    // Defer swapchain and pipeline resize until recording stops so
+                    // the active encoder's fixed dimensions remain matched.
+                    self.pending_resize = Some((size.width, size.height));
+                } else {
+                    self.width = size.width;
+                    self.height = size.height;
+                    self.configure_surface();
                     self.needs_redraw = true;
                 }
             }
@@ -605,7 +662,7 @@ impl ApplicationHandler for App {
                     } else {
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::Escape | KeyCode::KeyQ) => {
-                                if self.recording.is_some() {
+                                if self.is_recording() {
                                     self.stop_recording();
                                 }
                                 event_loop.exit();
@@ -729,9 +786,9 @@ impl ApplicationHandler for App {
                                 );
                                 match self.cal.save_with_archive(path, metadata) {
                                     Ok(saved) => {
-                                        if let Some(renderer) = self.renderer.as_mut() {
+                                        if let Some(session) = self.session.as_mut() {
                                             let _ =
-                                                renderer.update_calibration_preview(saved.clone());
+                                                session.update_calibration_preview(saved.clone());
                                         }
                                         self.cal = saved;
                                         println!("Calibration saved to {}", path.display());
@@ -740,7 +797,7 @@ impl ApplicationHandler for App {
                                 }
                             }
                             PhysicalKey::Code(KeyCode::KeyR) if !event.repeat => {
-                                if self.recording.is_some() {
+                                if self.is_recording() {
                                     self.stop_recording();
                                 } else {
                                     self.start_recording();
@@ -817,9 +874,6 @@ impl ApplicationHandler for App {
                 // frame after that wait rather than presenting stale content.
                 self.advance_playback();
                 self.needs_redraw = false;
-                let Some(renderer) = self.renderer.as_mut() else {
-                    return;
-                };
                 let render_format = reco_core::render::strip_srgb(self.surface_format);
                 let view = frame
                     .texture
@@ -828,41 +882,30 @@ impl ApplicationHandler for App {
                         ..Default::default()
                     });
 
-                let Some(preview) = self.preview.as_ref() else {
-                    return;
-                };
                 let render = self.pose.current_pose();
-                if let Err(e) = renderer.render_to_view(preview, render, &view) {
-                    log::error!("Render failed: {e}");
+                let pts_us = self
+                    .recording_clock
+                    .as_mut()
+                    .map(RecordingClock::next_pts_us);
+                let render_result = {
+                    let (Some(session), Some(preview)) =
+                        (self.session.as_mut(), self.preview.as_ref())
+                    else {
+                        return;
+                    };
+                    session.present_preview_frame(preview, render, &view, pts_us)
+                };
+                if let Err(e) = render_result {
+                    if pts_us.is_some() {
+                        eprintln!("Recording failed: {e}");
+                        self.stop_recording();
+                    } else {
+                        log::error!("Render failed: {e}");
+                    }
                     return;
                 }
-
-                // Record: render to internal target + NV12 readback.
-                if self.recording.is_some() && self.record_frame {
-                    self.record_frame = false;
-                    let (width, height) = renderer.output_dims();
-                    match renderer.render_and_readback_nv12(preview, render) {
-                        Ok(Some(nv12)) => {
-                            if let Some(ref mut enc) = self.recording
-                                && let Err(e) = enc.consume(OutputFrame {
-                                    data: nv12,
-                                    width: width & !3,
-                                    height: height & !1,
-                                    format: PixelFormat::Nv12,
-                                    pts_us: None,
-                                })
-                            {
-                                eprintln!("Recording encode error: {e}");
-                                self.stop_recording();
-                            }
-                            self.recording_frames += 1;
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            eprintln!("Recording readback error: {e}");
-                            self.stop_recording();
-                        }
-                    }
+                if pts_us.is_some() {
+                    self.recording_frames += 1;
                 }
 
                 frame.present();
@@ -881,7 +924,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // Check Ctrl-C
         if self.interrupted.load(Ordering::Relaxed) {
-            if self.recording.is_some() {
+            if self.is_recording() {
                 self.stop_recording();
             }
             event_loop.exit();
@@ -897,14 +940,15 @@ impl ApplicationHandler for App {
         }
 
         let mut resizing = false;
-        if self.recording.is_none()
-            && let Some(renderer) = &mut self.renderer
+        if !self.is_recording()
+            && let Some(session) = &mut self.session
         {
-            let before = renderer.output_dims();
-            match renderer.resize_preview(self.width, self.height) {
+            let before = session.core().output_dims();
+            match session.resize_preview(self.width, self.height) {
                 Ok(()) => {
-                    resizing = self.clamp_enabled && renderer.coverage_max_fov_degrees().is_none();
-                    if renderer.output_dims() != before {
+                    resizing =
+                        self.clamp_enabled && session.core().coverage_max_fov_degrees().is_none();
+                    if session.core().output_dims() != before {
                         self.needs_redraw = true;
                     }
                 }
@@ -923,7 +967,7 @@ impl ApplicationHandler for App {
             resizing = !self.coverage_error_reported;
         }
 
-        if self.playing || self.recording.is_some() {
+        if self.playing {
             self.advance_playback();
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 self.last_frame_time + self.frame_duration,

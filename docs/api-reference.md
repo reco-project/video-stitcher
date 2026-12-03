@@ -64,14 +64,15 @@ let telemetry = session.telemetry_snapshot();
 
 - Use `StitchSession::with_executor` when running CPU-only or supplying a pre-configured `GpuExecutor`.
 - Attach multiple sinks (for example, local file recording + RTMP stream with `SinkErrorPolicy::Detach` so network drops never abort recording).
+- **Interactive preview & quick recording (GPU):** `prepare_preview_frame`, `present_preview_frame(&PreviewFrame, RenderPose, &TextureView, Option<i64>)`, `render_prepared_frame`, `resize_preview`, `update_calibration_preview`, `has_sinks`, and `finish_sinks`. When sinks are attached, `present_preview_frame` runs a single stitch render pass to feed both the display texture and GPU YUV conversion/readback while preserving explicit `pts_us` timestamps.
 - Call `set_lookahead(frames, max_image_bytes)` to enable lookahead buffering with hard memory admission.
 
-### `StitchCore` (Push & Interactive Preview)
+### `StitchCore` (Push & Low-Level Control)
 
 `StitchCore` wraps an `Executor` for direct frame submission and interactive control:
 
-- **Preview rendering (GPU):** `prepare_preview_frame(&PreviewFrame)` stages host or native zero-copy frames into a 2-slot preview buffer; `render_to_view(&TextureView)` draws straight to a swapchain or UI texture; `render_and_readback_nv12()` encodes 8-bit NV12 preview captures.
-- **Pose & live edits:** `advance_pose`, `constrain_render_pose`, `constrain_preview_pose`, `resize` / `resize_preview`, and `update_calibration` / `update_calibration_preview`.
+- **Preview rendering (GPU):** `prepare_preview_frame` stages host or native zero-copy frames (CUDA, Metal, D3D11, DMA-BUF / NVMM) via `NativeImporter` into a 2-slot preview buffer; `render_to_view(&TextureView)` draws straight to a swapchain or UI texture.
+- **Pose & live edits:** `advance_pose`, `constrain_render_pose`, `constrain_preview_pose`, `set_camera_rotations([i32; 2])`, `resize` / `resize_preview`, and `update_calibration` / `update_calibration_preview`.
 
 ### Detection & Tracking Traits
 

@@ -16,6 +16,7 @@ mod cpu_detection;
 mod lookahead;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 mod nvmm;
+mod preview_recording;
 mod telemetry;
 mod timing;
 use super::types::*;

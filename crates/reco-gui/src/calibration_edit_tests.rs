@@ -630,15 +630,43 @@ fn export_preview_restores_exact_source_frame_pose_and_calibration_reset_baselin
         .prepare_preview(state.bridge.as_mut().unwrap().engine_mut())
         .unwrap();
     let pixels = |state: &mut AppState| {
-        let engine = state.bridge.as_mut().unwrap().engine_mut();
+        use reco_core::session::{SinkDelivery, SinkErrorPolicy, SinkOptions};
+        use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+
+        struct CaptureSink(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+        impl OutputSink for CaptureSink {
+            fn name(&self) -> &str {
+                "capture"
+            }
+            fn wants(&self) -> SinkInput {
+                SinkInput::CpuBytes(PixelFormat::Nv12)
+            }
+            fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
+                self.0.lock().unwrap().push(frame.data.to_vec());
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+
+        let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = state.bridge.as_mut().unwrap().session_mut();
+        session
+            .add_sink(
+                Box::new(CaptureSink(Arc::clone(&frames))),
+                SinkOptions {
+                    delivery: SinkDelivery::Inline,
+                    on_error: SinkErrorPolicy::Abort,
+                },
+            )
+            .unwrap();
         let frame = state.playback.preview().unwrap();
-        assert!(
-            engine
-                .render_and_readback_nv12(frame, pose)
-                .unwrap()
-                .is_none()
-        );
-        engine.flush_nv12().unwrap().unwrap().to_vec()
+        session.render_prepared_frame(frame, pose, None).unwrap();
+        session.finish_sinks().unwrap();
+        let mut captured = frames.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        captured.pop().unwrap()
     };
     let frame = state.playback.frame_index();
     let before = pixels(&mut state);
@@ -915,8 +943,35 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
     );
     state.use_constrained_look = true;
     // A recording sink must not change interactive camera acceptance or editing.
-    let (tx, _rx) = std::sync::mpsc::sync_channel(4);
-    state.recording_tx = Some(tx);
+    {
+        use reco_core::session::SinkOptions;
+        use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+
+        struct StubSink;
+        impl OutputSink for StubSink {
+            fn name(&self) -> &str {
+                "stub"
+            }
+            fn wants(&self) -> SinkInput {
+                SinkInput::CpuBytes(PixelFormat::Nv12)
+            }
+            fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+
+        state
+            .bridge
+            .as_mut()
+            .unwrap()
+            .session_mut()
+            .add_sink(Box::new(StubSink), SinkOptions::threaded(2))
+            .unwrap();
+        state.recording_clock = Some(RecordingClock::start());
+    }
     assert!(state.is_recording());
     assert!(state.clamp_targets());
     assert!(state.coverage_pending);
@@ -998,7 +1053,7 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
     let before = state.pose.current_pose();
     state.apply_pan(20.0, 10.0, 640.0, 360.0);
     assert_ne!(before, state.pose.current_pose());
-    state.recording_tx = None;
+    let _ = state.stop_recording();
 }
 
 #[test]

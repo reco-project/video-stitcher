@@ -14,17 +14,19 @@ A consumer can't distinguish "making progress" from "hung."
 
 **Impact**: Low. Blocked on Slint upstream exposing the adapter reference.
 
-### N16. Recording lags preview and drops frames during panning
-
-**Impact**: High. Recording rerenders the scene for NV12 readback on the UI thread and reduces display updates to every fifth recording frame. Readback may block despite triple buffering. An independent background StitchSession would not capture the image selected for display, including paused camera edits or lens preview. Interactive recording needs an owned rendered-frame capture boundary with bounded background conversion/delivery and explicit failure reporting, preserving the displayed frame's timestamp through readback. Encoding must not require a second stitch or a platform-specific desktop-capture API.
-
-### N20. Preview recording has no image-associated presentation timeline
-
-**Impact**: High. Preview recording uses fixed-rate output, so missing interactive frames compress time rather than preserving elapsed duration. The file sink accepts explicit presentation timestamps (`reco-io/tests/encoder_timing.rs`), and session delivery retains them through GPU readback (`reco-core/src/session/tests/timing.rs`). Preview uses the engine's separate `render_and_readback_nv12` path, which returns bytes without their originating presentation time. Correct recording needs the displayed image and its time captured together, including paused camera edits; substituting the current callback time after readback would timestamp an older image.
-
 ### N18. Reported native slider pointer loss inside ScrollView
 
 **Impact**: Low, not reproduced by `camera_slider_keeps_pointer_while_dragging_inside_the_scroller` in `src/ui_tests.rs`, which dispatches continuous pointer input with small vertical deviations. Native pointer delivery still needs verification on the affected desktop. There is no confirmed upstream cause; do not duplicate slider controls or move them solely to hide the report.
+
+## Resolved
+
+### N16. Recording lags preview and drops frames during panning (resolved)
+
+`PreviewBridge` wraps `StitchSession` directly. Quick recording attaches `FfmpegFileEncoder` as a threaded `OutputSink` (`SinkOptions::threaded(4)`), presents and converts each frame in a single stitch render pass (`present_preview_frame`), drops the 1-in-5 display throttle, drains cleanly via `finish_sinks()`, and surfaces sink/finalization errors via UI toasts.
+
+### N20. Preview recording has no image-associated presentation timeline (resolved)
+
+Interactive recording generates strictly monotonic wall-clock `pts_us` timestamps at presentation time (`RecordingClock`), passes them into `StitchSession::present_preview_frame` (and a trailing hold frame on stop-after-pause), and preserves them through the session's triple-buffered GPU readback into the file sink.
 
 ### N21. Native file preview delivery (resolved)
 

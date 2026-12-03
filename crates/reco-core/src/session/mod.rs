@@ -144,11 +144,8 @@ impl StitchSession {
         // layers on sink delivery, lookahead, and the per-platform
         // frame dispatch.
         //
-        // Rotation is NOT applied here. It's handled by:
-        // - CPU path: decoder reverses buffers in extract_yuv()
-        // - GPU path: configure_from_source() sets shader UV flip in run()
-        // SessionConfig.left_rotation/right_rotation are kept for Layer 1
-        // consumers who call set_flip_180() manually.
+        // Source rotation is applied automatically by `configure_from_source()`
+        // in `run()` for GPU-resident sources (and in the decoder for CPU sources).
         let executor = GpuExecutor::new(
             gpu,
             GpuExecutorConfig {
@@ -325,22 +322,16 @@ impl StitchSession {
         }
     }
 
-    /// Flush any pending delivery frames and finalize every sink.
-    ///
-    /// The GPU arm's packed delivery is triple-buffered, so its last two
-    /// frames are drained here and fanned out to the attached sinks;
-    /// the CPU arm delivers synchronously and has nothing pending.
-    /// Then calls
-    /// [`OutputSink::finish`](crate::sink::OutputSink::finish) on each
-    /// sink in attach order. Must be called after the frame loop ends.
-    pub fn finish(&mut self) -> Result<(), SessionError> {
+    /// Whether any output sinks are currently attached to this session.
+    pub fn has_sinks(&self) -> bool {
+        !self.sinks.is_empty()
+    }
+
+    fn drain_and_finish_sinks(&mut self) -> Result<(), SessionError> {
         #[cfg(not(feature = "gpu"))]
         let delivery_result: Result<(), SessionError> = Ok(());
         #[cfg(feature = "gpu")]
         let delivery_result = (|| -> Result<(), SessionError> {
-            if let Some(exec) = self.core.executor.gpu_mut() {
-                exec.finish_native_run().map_err(SessionError::ZeroCopy)?;
-            }
             while let Some(exec) = self.core.executor.gpu_mut() {
                 let Some(frame) = exec.flush_delivery()? else {
                     break;
@@ -356,6 +347,45 @@ impl StitchSession {
             stats.1 += stalls;
             stats.2 += ms;
         });
+        // Finalize every attached sink even when pending delivery failed.
+        if delivery_result.is_err()
+            && let Err(error) = &result
+        {
+            log::warn!("sink finalization also failed: {error}");
+        }
+        delivery_result?;
+        result?;
+        Ok(())
+    }
+
+    /// Flush any pending delivery frames, finalize every attached sink, and detach them.
+    ///
+    /// Unlike [`Self::finish`], this keeps the session and any native preview/import caches
+    /// live so interactive preview sessions can start and stop multiple recordings on the
+    /// same open source.
+    pub fn finish_sinks(&mut self) -> Result<(), SessionError> {
+        self.drain_and_finish_sinks()
+    }
+
+    /// Flush any pending delivery frames and finalize every sink.
+    ///
+    /// The GPU arm's packed delivery is triple-buffered, so its last two
+    /// frames are drained here and fanned out to the attached sinks;
+    /// the CPU arm delivers synchronously and has nothing pending.
+    /// Then calls
+    /// [`OutputSink::finish`](crate::sink::OutputSink::finish) on each
+    /// sink in attach order. Must be called after the frame loop ends.
+    pub fn finish(&mut self) -> Result<(), SessionError> {
+        #[cfg(feature = "gpu")]
+        let native_result = if let Some(exec) = self.core.executor.gpu_mut() {
+            exec.finish_native_run().map_err(SessionError::ZeroCopy)
+        } else {
+            Ok(())
+        };
+        #[cfg(not(feature = "gpu"))]
+        let native_result: Result<(), SessionError> = Ok(());
+
+        let sinks_result = self.drain_and_finish_sinks();
         let events = self
             .core
             .event_sink
@@ -366,14 +396,13 @@ impl StitchSession {
                 reason: format!("event output: {e}"),
             });
         self.publish_telemetry(true);
-        // Finalize every attached sink even when pending delivery failed.
-        if delivery_result.is_err()
-            && let Err(error) = &result
+        if native_result.is_err()
+            && let Err(error) = &sinks_result
         {
             log::warn!("sink finalization also failed: {error}");
         }
-        delivery_result?;
-        result?;
+        native_result?;
+        sinks_result?;
         events?;
 
         Ok(())

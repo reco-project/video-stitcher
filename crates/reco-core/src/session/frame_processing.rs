@@ -389,4 +389,116 @@ impl StitchSession {
         let _ = (frame, produce_index);
         Ok(None)
     }
+
+    // -----------------------------------------------------------------
+    // Interactive preview + unified single-pass sink delivery
+    // -----------------------------------------------------------------
+
+    /// Prepare a complete candidate for interactive panorama, lens, and recording draws.
+    ///
+    /// Delegates to [`StitchCore::prepare_preview_frame`](crate::core::StitchCore::prepare_preview_frame).
+    #[cfg(feature = "gpu")]
+    pub fn prepare_preview_frame(
+        &mut self,
+        frames: FrameSet,
+        color: crate::render::color::YuvColor,
+        rotations: [i32; 2],
+    ) -> Result<crate::core::PreviewFrame, SessionError> {
+        Ok(self.core.prepare_preview_frame(frames, color, rotations)?)
+    }
+
+    /// Submit a prepared preview frame straight to a caller-supplied display view,
+    /// without delivering to attached sinks.
+    #[cfg(feature = "gpu")]
+    pub fn render_to_view(
+        &self,
+        frame: &crate::core::PreviewFrame,
+        pose: RenderPose,
+        view: &wgpu::TextureView,
+    ) -> Result<wgpu::SubmissionIndex, SessionError> {
+        Ok(self.core.render_to_view(frame, pose, view)?)
+    }
+
+    /// Ensure the GPU delivery converter's matrix matches `matrix`, flushing any
+    /// in-flight triple-buffered frames into attached sinks before switching.
+    #[cfg(feature = "gpu")]
+    fn ensure_preview_delivery_matrix(
+        &mut self,
+        matrix: crate::render::color::YuvMatrix,
+    ) -> Result<(), SessionError> {
+        let needs_switch = self
+            .core
+            .executor
+            .gpu()
+            .ok_or(crate::core::types::StitchCoreError::RequiresGpu)?
+            .delivery_matrix_differs(matrix);
+        if needs_switch {
+            while let Some(exec) = self.core.executor.gpu_mut() {
+                let Some(frame) = exec.flush_delivery()? else {
+                    break;
+                };
+                super::sinks::deliver_frame(&mut self.sinks, frame)?;
+            }
+            if let Some(exec) = self.core.executor.gpu_mut() {
+                exec.set_delivery_matrix(matrix);
+            }
+        }
+        Ok(())
+    }
+
+    /// Present a prepared preview frame to `view`, and when output sinks are attached,
+    /// fan the exact same stitched frame out to every sink in a single stitch render pass.
+    ///
+    /// When no sinks are attached, this draws directly to `view` with zero readback or
+    /// intermediate copy overhead. When sinks are attached, the stitch renders once to
+    /// the session's internal target, copies or blits to `view`, and runs GPU YUV
+    /// conversion + readback in the same queue submission, preserving `pts_us` through
+    /// the triple-buffered readback ring.
+    #[cfg(feature = "gpu")]
+    pub fn present_preview_frame(
+        &mut self,
+        frame: &crate::core::PreviewFrame,
+        pose: RenderPose,
+        view: &wgpu::TextureView,
+        pts_us: Option<i64>,
+    ) -> Result<(), SessionError> {
+        if !self.has_sinks() {
+            self.core.render_to_view(frame, pose, view)?;
+            return Ok(());
+        }
+        self.ensure_preview_delivery_matrix(frame.camera(0).1.color.matrix)?;
+        let cmd = {
+            let gpu = self
+                .core
+                .executor
+                .gpu_mut()
+                .ok_or(crate::core::types::StitchCoreError::RequiresGpu)?;
+            gpu.pipeline.draw_preview_and_present(frame, pose, view)?
+        };
+        self.submit_render_output(cmd, pts_us)
+    }
+
+    /// Render a prepared preview frame to the session's internal target and deliver it
+    /// to attached sinks without presenting to a display view.
+    ///
+    /// Useful for emitting a final hold frame when stopping a paused recording and for
+    /// headless preview-to-sink verification.
+    #[cfg(feature = "gpu")]
+    pub fn render_prepared_frame(
+        &mut self,
+        frame: &crate::core::PreviewFrame,
+        pose: RenderPose,
+        pts_us: Option<i64>,
+    ) -> Result<(), SessionError> {
+        self.ensure_preview_delivery_matrix(frame.camera(0).1.color.matrix)?;
+        let cmd = {
+            let gpu = self
+                .core
+                .executor
+                .gpu_mut()
+                .ok_or(crate::core::types::StitchCoreError::RequiresGpu)?;
+            gpu.pipeline.draw_preview(frame, pose, None)?
+        };
+        self.submit_render_output(cmd, pts_us)
+    }
 }

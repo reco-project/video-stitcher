@@ -2,19 +2,21 @@
 
 use super::*;
 use crate::calibration::{Calibration, Framing, Lens};
-use crate::core::StitchCore;
 use crate::geometry::RenderPose;
 use crate::gpu::rgba_readback::RgbaReadback;
 use crate::lens::preview::LensPreviewRenderer;
 use crate::projection::Cylinder;
 use crate::render::color::{YuvMatrix, yuv_to_rgb};
 use crate::render::viewport::ViewportSize;
+use crate::session::{SinkDelivery, SinkErrorPolicy, SinkOptions, StitchSession};
+use crate::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
 use crate::source::{Nv12Data, Yuv420pData};
 use crate::stitch::{Executor, GpuExecutor, GpuExecutorConfig, test_support::gpu_or_skip};
+use std::sync::Mutex;
 
 const SIZE: (u32, u32) = (64, 48);
 
-fn engine(gpu: &GpuContext) -> StitchCore {
+fn engine(gpu: &GpuContext) -> StitchSession {
     let calibration = Calibration::new(
         vec![Lens::flat(SIZE.0, SIZE.1)],
         Cylinder {
@@ -28,7 +30,7 @@ fn engine(gpu: &GpuContext) -> StitchCore {
             roll: 0.0,
         },
     );
-    StitchCore::new(Executor::Gpu(Box::new(
+    StitchSession::with_executor(Executor::Gpu(Box::new(
         GpuExecutor::new(
             gpu.clone(),
             GpuExecutorConfig {
@@ -54,9 +56,9 @@ fn capture(gpu: &GpuContext, target: &wgpu::Texture) -> Vec<u8> {
     readback.flush_pending(gpu).unwrap().unwrap().to_vec()
 }
 
-fn panorama(core: &StitchCore, frame: &PreviewFrame, pose: RenderPose) -> Vec<u8> {
-    let (width, height) = core.output_dims();
-    let target = core
+fn panorama(session: &StitchSession, frame: &PreviewFrame, pose: RenderPose) -> Vec<u8> {
+    let (width, height) = session.core().output_dims();
+    let target = session
         .gpu()
         .device()
         .create_texture(&wgpu::TextureDescriptor {
@@ -73,27 +75,54 @@ fn panorama(core: &StitchCore, frame: &PreviewFrame, pose: RenderPose) -> Vec<u8
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-    core.render_to_view(frame, pose, &target.create_view(&Default::default()))
+    session
+        .render_to_view(frame, pose, &target.create_view(&Default::default()))
         .unwrap();
-    capture(core.gpu(), &target)
+    capture(session.gpu(), &target)
 }
 
-fn record(core: &mut StitchCore, frame: &PreviewFrame, pose: RenderPose) -> Vec<u8> {
-    assert!(
-        core.render_and_readback_nv12(frame, pose)
-            .unwrap()
-            .is_none()
-    );
-    let bytes = core.flush_nv12().unwrap().unwrap().to_vec();
-    assert!(core.flush_nv12().unwrap().is_none());
-    bytes
+fn record(session: &mut StitchSession, frame: &PreviewFrame, pose: RenderPose) -> Vec<u8> {
+    struct SingleCapture(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl OutputSink for SingleCapture {
+        fn name(&self) -> &str {
+            "single_capture"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            self.0.lock().unwrap().push(frame.data.to_vec());
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    session
+        .add_sink(
+            Box::new(SingleCapture(captured.clone())),
+            SinkOptions {
+                delivery: SinkDelivery::Inline,
+                on_error: SinkErrorPolicy::Abort,
+            },
+        )
+        .unwrap();
+    session.render_prepared_frame(frame, pose, None).unwrap();
+    assert!(captured.lock().unwrap().is_empty());
+    session.finish_sinks().unwrap();
+    let mut frames = captured.lock().unwrap();
+    assert_eq!(frames.len(), 1);
+    frames.pop().unwrap()
 }
 
-fn transfers(core: &StitchCore) -> usize {
-    core.executor
+fn transfers(session: &StitchSession) -> usize {
+    session
+        .core()
+        .executor
         .gpu()
         .unwrap()
-        .pipeline
         .preview_plane_transfers()
 }
 
@@ -129,7 +158,7 @@ fn host_layouts_share_panorama_lens_and_recording_color() {
     let mut core = engine(&gpu);
     let mut lens = lens(&gpu);
     let pose = RenderPose::default();
-    let cal_lens = core.calibration().lenses[0].clone();
+    let cal_lens = core.core().calibration().lenses[0].clone();
     for matrix in [YuvMatrix::Bt709, YuvMatrix::Bt601, YuvMatrix::Bt2020Ncl] {
         for full_range in [false, true] {
             let yuv = [140, 82, 149];
@@ -188,7 +217,7 @@ fn failed_candidate_preserves_display_and_slots_reuse_after_release() {
     let Some(gpu) = gpu_or_skip() else { return };
     let mut core = engine(&gpu);
     let pose = RenderPose::default();
-    let prepare = |core: &mut StitchCore, y| {
+    let prepare = |core: &mut StitchSession, y| {
         core.prepare_preview_frame(
             FrameSet::Nv12(vec![nv12([y, 128, 128]).into()]),
             Default::default(),
@@ -252,11 +281,11 @@ fn paused_host_redraw_releases_source_and_leaves_planes_untouched() {
         yaw: 0.17,
         ..Default::default()
     };
-    let mut calibration = core.calibration().clone();
+    let mut calibration = core.core().calibration().clone();
     calibration.lenses[0].correction = 0.4;
     core.update_calibration_preview(calibration).unwrap();
     let lens_image = lens(&gpu)
-        .render(&frame, 0, &core.calibration().lenses[0])
+        .render(&frame, 0, &core.core().calibration().lenses[0])
         .unwrap();
     assert!(
         capture(&gpu, &lens_image)
@@ -387,7 +416,7 @@ fn cuda_preview_recycles_leases_while_paused_and_preserves_nv12_p010_pixels() {
                 for engine in [&mut core, &mut reference] {
                     engine.resize_preview(width, height).unwrap();
                 }
-                let mut params = core.calibration().lenses[0].clone();
+                let mut params = core.core().calibration().lenses[0].clone();
                 params.correction = correction;
                 let pose = RenderPose {
                     yaw,

@@ -274,9 +274,7 @@ impl super::StitchCore {
             .executor
             .gpu_mut()
             .ok_or(StitchCoreError::RequiresGpu)?;
-        Ok(gpu
-            .pipeline
-            .prepare_preview_frame(frames, color, rotations)?)
+        Ok(gpu.prepare_preview_frame(frames, color, rotations)?)
     }
 
     /// Submit a prepared frame at the supplied pose, without detection or readback.
@@ -295,47 +293,6 @@ impl super::StitchCore {
         let gpu = self.executor.gpu().ok_or(StitchCoreError::RequiresGpu)?;
         let cmd = gpu.pipeline.draw_preview(frame, pose, Some(view))?;
         Ok(gpu.pipeline.gpu().queue().submit(Some(cmd)))
-    }
-
-    /// Render and queue NV12 readback from the same prepared preview planes.
-    ///
-    /// Encodes limited-range NV12 using the first camera's YUV matrix.
-    /// Requires an NV12 delivery target. Returns `None` during readback
-    /// warmup, then the oldest completed frame. Drain the tail with
-    /// [`Self::flush_nv12`].
-    #[cfg(feature = "gpu")]
-    pub fn render_and_readback_nv12(
-        &mut self,
-        frame: &super::PreviewFrame,
-        pose: RenderPose,
-    ) -> Result<Option<&[u8]>, StitchCoreError> {
-        if self.delivery_format() != crate::sink::DeliveryFormat::Nv12 {
-            return Err(StitchCoreError::Config(
-                "preview recording requires NV12 delivery".into(),
-            ));
-        }
-        let gpu = self
-            .executor
-            .gpu_mut()
-            .ok_or(StitchCoreError::RequiresGpu)?;
-        let cmd = gpu.pipeline.draw_preview(frame, pose, None)?;
-        gpu.set_delivery_matrix(frame.camera(0).1.color.matrix);
-        Ok(gpu.convert_delivery(cmd, None)?.map(|frame| frame.data))
-    }
-
-    /// Drain one pending NV12 frame from the preview recording tap.
-    #[cfg(feature = "gpu")]
-    pub fn flush_nv12(&mut self) -> Result<Option<&[u8]>, StitchCoreError> {
-        if self.delivery_format() != crate::sink::DeliveryFormat::Nv12 {
-            return Err(StitchCoreError::Config(
-                "preview recording requires NV12 delivery".into(),
-            ));
-        }
-        let gpu = self
-            .executor
-            .gpu_mut()
-            .ok_or(StitchCoreError::RequiresGpu)?;
-        Ok(gpu.flush_delivery()?.map(|frame| frame.data))
     }
 
     // Session encoding combines a single frame's rendering and conversion in one submission.

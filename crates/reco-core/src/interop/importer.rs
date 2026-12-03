@@ -137,6 +137,8 @@ pub(crate) struct NativeImporter {
     last_staged_slot: Option<(u64, usize)>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     metal_cache: Option<super::metal::MetalTextureCache>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    metal_imports: u64,
     #[cfg(target_os = "windows")]
     d3d11_staging: Option<super::d3d11::D3d11StagingPool>,
 }
@@ -459,16 +461,7 @@ impl NativeImporter {
                 {
                     return Err("Metal camera count or dimensions do not match the executor".into());
                 }
-                if self.metal_cache.is_none() {
-                    self.metal_cache =
-                        Some(super::metal::MetalTextureCache::new(gpu).map_err(|e| e.to_string())?);
-                }
-                let frame = self
-                    .metal_cache
-                    .as_mut()
-                    .expect("created above")
-                    .import_frame(cameras, gpu)
-                    .map_err(|e| e.to_string())?;
+                let frame = self.import_metal_frame(gpu, cameras)?;
                 let views = frame.views();
                 Ok(ImportedNative::Metal {
                     views,
@@ -606,7 +599,7 @@ impl NativeImporter {
     }
 
     #[cfg(target_os = "linux")]
-    fn import_cached_dmabuf(
+    pub(crate) fn import_cached_dmabuf(
         &mut self,
         gpu: &GpuContext,
         cameras: &[crate::source::DmaBufFrame],
@@ -630,7 +623,7 @@ impl NativeImporter {
     }
 
     #[cfg(target_os = "linux")]
-    fn import_uncached_dmabuf(
+    pub(crate) fn import_uncached_dmabuf(
         gpu: &GpuContext,
         cameras: &[crate::source::DmaBufFrame],
     ) -> Result<Vec<super::dmabuf::DmaBufTextures>, String> {
@@ -642,6 +635,27 @@ impl NativeImporter {
                     .map_err(|e| format!("camera {camera} DMA-BUF import: {e}"))
             })
             .collect()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(crate) fn import_metal_frame(
+        &mut self,
+        gpu: &GpuContext,
+        cameras: &[crate::source::MetalCameraFrame],
+    ) -> Result<super::metal::ImportedFrame, String> {
+        if self.metal_cache.is_none() {
+            self.metal_cache =
+                Some(super::metal::MetalTextureCache::new(gpu).map_err(|e| e.to_string())?);
+        }
+        let cache = self.metal_cache.as_mut().expect("created above");
+        let imported = cache
+            .import_frame(cameras, gpu)
+            .map_err(|e| e.to_string())?;
+        self.metal_imports = self.metal_imports.wrapping_add(1);
+        if self.metal_imports.is_multiple_of(60) {
+            cache.flush();
+        }
+        Ok(imported)
     }
 
     #[cfg(target_os = "linux")]

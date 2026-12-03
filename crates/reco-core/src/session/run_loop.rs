@@ -131,7 +131,7 @@ impl StitchSession {
     ///
     /// Called at the start of [`run`](Self::run). Applies rotation from
     /// the source's metadata.
-    fn configure_from_source(&mut self, source: &dyn FrameSource) {
+    fn configure_from_source(&mut self, source: &dyn FrameSource) -> Result<(), SessionError> {
         #[cfg(feature = "gpu")]
         {
             self.gpu_pixel_format = source.gpu_pixel_format();
@@ -139,17 +139,17 @@ impl StitchSession {
         let color = source.yuv_color();
         self.core.set_source_color(color);
         self.delivery_color = crate::render::color::YuvColor::delivery(color.matrix);
-        // Apply rotation via shader UV flip ONLY for GPU-resident sources.
-        // CPU sources handle rotation via buffer reversal in the decoder,
-        // so applying the shader flip too would rotate 360 degrees (no-op but wrong).
+        // Apply rotation in the GPU shader ONLY for GPU-resident sources.
+        // CPU sources already deliver upright host planes from the decoder,
+        // so applying the shader rotation too would double-rotate them.
         let (lr, rr) = if source.is_gpu_resident() {
             (source.left_rotation(), source.right_rotation())
         } else {
             (0, 0)
         };
-        self.core.set_flip_180(lr == 180, rr == 180);
-        if lr == 180 || rr == 180 {
-            log::info!("Rotation: UV flip left={}, right={}", lr == 180, rr == 180);
+        self.core.set_camera_rotations([lr, rr])?;
+        if lr != 0 || rr != 0 {
+            log::info!("Rotation: GPU sample orientation left={lr}°, right={rr}°");
         }
         // WgpuNv12 detection (Linux VAAPI and Windows D3D11) consumes source orientation independently.
         #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
@@ -157,6 +157,7 @@ impl StitchSession {
             self.left_rotation = lr;
             self.right_rotation = rr;
         }
+        Ok(())
     }
 
     /// Batch-process frames from a source into the attached sinks.
@@ -197,7 +198,7 @@ impl StitchSession {
         }
 
         self.telemetry.start();
-        self.configure_from_source(source);
+        self.configure_from_source(source)?;
         // A new source run owns its own capture-clock origin and observations.
         self.core.clear_detection_cache();
 

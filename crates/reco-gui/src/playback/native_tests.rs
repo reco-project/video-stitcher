@@ -10,14 +10,44 @@ use reco_core::render::renderer::GpuPixelFormat;
 use crate::preview::PreviewBridge;
 
 fn recorded_pixels(bridge: &mut PreviewBridge, frame: &PreviewFrame, pose: RenderPose) -> Vec<u8> {
-    let engine = bridge.engine_mut();
-    assert!(
-        engine
-            .render_and_readback_nv12(frame, pose)
-            .unwrap()
-            .is_none()
-    );
-    engine.flush_nv12().unwrap().unwrap().to_vec()
+    use std::sync::{Arc, Mutex};
+
+    use reco_core::session::{SinkDelivery, SinkErrorPolicy, SinkOptions};
+    use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+
+    struct CaptureSink(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl OutputSink for CaptureSink {
+        fn name(&self) -> &str {
+            "capture"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            self.0.lock().unwrap().push(frame.data.to_vec());
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let session = bridge.session_mut();
+    session
+        .add_sink(
+            Box::new(CaptureSink(Arc::clone(&frames))),
+            SinkOptions {
+                delivery: SinkDelivery::Inline,
+                on_error: SinkErrorPolicy::Abort,
+            },
+        )
+        .unwrap();
+    session.render_prepared_frame(frame, pose, None).unwrap();
+    session.finish_sinks().unwrap();
+    let mut captured = frames.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    captured.pop().unwrap()
 }
 
 fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
@@ -142,7 +172,11 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
     };
     let displayed = playback.preview().unwrap();
     assert_eq!(
-        bridge.render_frame(displayed, pose).unwrap().size().width,
+        bridge
+            .render_frame(displayed, pose, None)
+            .unwrap()
+            .size()
+            .width,
         96
     );
     assert_eq!(
