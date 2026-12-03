@@ -188,20 +188,24 @@ fn live_job_copies_available_audio_and_honors_disable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("job.mp4");
         let has_audio = matches!(mode, AudioMode::CopyFrom(_));
-        let result = crate::StitchJob::from_rtsp(inputs, config(), pipeline::calibration(), &path)
-            .audio(mode)
-            .cpu()
-            .resolution(64, 32)
-            .encoder_name("libx264")
-            .lookahead(0.3)
-            .lookahead_memory_limit(1024 * 1024)
-            .max_frames(12)
-            .on_session(|session, _| {
-                session.core_mut().set_constrained_look(false);
-                Ok(())
-            })
-            .run(&Arc::new(AtomicBool::new(false)))
-            .unwrap();
+        let result = crate::StitchJob::with_calibration(
+            crate::SourceSpec::rtsp(inputs, config()).unwrap(),
+            pipeline::calibration(),
+            &path,
+        )
+        .audio(mode)
+        .cpu()
+        .resolution(64, 32)
+        .encoder_name("libx264")
+        .lookahead(0.3)
+        .lookahead_memory_limit(1024 * 1024)
+        .max_frames(12)
+        .on_session(|session, _| {
+            session.core_mut().set_constrained_look(false);
+            Ok(())
+        })
+        .run(&Arc::new(AtomicBool::new(false)))
+        .unwrap();
         assert_eq!(result.frames_processed, 12);
         let mut output = ffmpeg::format::input(&path).unwrap();
         let audio = output

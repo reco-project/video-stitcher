@@ -6,6 +6,10 @@ use reco_core::projection::LShape;
 use slint::Model;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 
+fn chained(paths: Vec<PathBuf>) -> reco_io::FileInput {
+    reco_io::FileInput::from_segments(paths).unwrap()
+}
+
 #[test]
 fn preview_rest_and_reset_keep_the_world_direction_on_tilted_rigs() {
     use reco_core::core::StitchCore;
@@ -220,16 +224,16 @@ fn inputs_follow_calibration_without_duplicating_mono_frames() {
         },
     );
     assert!(state.selected_inputs(&mono).is_none());
-    let left = reco_io::InputPath::Chained(vec![
+    let left = chained(vec![
         PathBuf::from("first.mp4"),
         PathBuf::from("second.mp4"),
     ]);
     state.left_input = Some(left);
     let inputs = state.selected_inputs(&mono).unwrap();
     assert_eq!(inputs.len(), 1);
-    assert!(matches!(&inputs[0], reco_io::InputPath::Chained(paths) if paths.len() == 2));
+    assert_eq!(inputs[0].len(), 2);
     assert!(state.selected_inputs(&calibration()).is_none());
-    state.right_input = Some(reco_io::InputPath::Single(PathBuf::from("right.mp4")));
+    state.right_input = Some(reco_io::FileInput::single(PathBuf::from("right.mp4")));
     assert_eq!(state.selected_inputs(&calibration()).unwrap().len(), 2);
     assert_eq!(state.selected_inputs(&mono).unwrap().len(), 1);
 }
@@ -339,10 +343,10 @@ fn save_calibration_writes_metadata_and_archives_prior_runs() {
     cal.framing.roll = 0.01;
     state.calibration = Some(cal.clone());
     state.calibration_path = Some(path.clone());
-    state.left_input = Some(reco_io::InputPath::Single(PathBuf::from(
+    state.left_input = Some(reco_io::FileInput::single(PathBuf::from(
         "/home/alice/videos/left.mp4",
     )));
-    state.right_input = Some(reco_io::InputPath::Single(PathBuf::from(
+    state.right_input = Some(reco_io::FileInput::single(PathBuf::from(
         "/home/alice/videos/right.mp4",
     )));
     state.set_lens_profile_for_side("both", "GoPro HERO10 - Wide - 3840x2160".into());
@@ -401,8 +405,7 @@ fn save_calibration_writes_metadata_and_archives_prior_runs() {
 #[ignore = "requires RECO_PLAYBACK_TEST_VIDEO pointing to a video with at least 30 frames"]
 fn relative_seek_uses_the_displayed_frame_without_fractional_rounding() {
     let mut state = AppState::new(Default::default());
-    let input =
-        reco_io::InputPath::Single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap().into());
+    let input = reco_io::FileInput::single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
     state
         .playback
         .open(&[input], None, 0, &state.decoder_cleanup)
@@ -475,19 +478,11 @@ fn calibration_result_requires_the_same_inputs_and_document() {
         let mut state = AppState::new(Default::default());
         state.calibration = Some(calibration());
         state.calibration_path = Some("first.json".into());
-        state.left_input = Some(reco_io::InputPath::Chained(vec![
-            "first.mp4".into(),
-            "second.mp4".into(),
-        ]));
-        state.right_input = Some(reco_io::InputPath::Single("right.mp4".into()));
+        state.left_input = Some(chained(vec!["first.mp4".into(), "second.mp4".into()]));
+        state.right_input = Some(reco_io::FileInput::single("right.mp4"));
         let (sender, _) = pending_calibration(&mut state);
         match change {
-            0 => {
-                state.left_input = Some(reco_io::InputPath::Chained(vec![
-                    "first.mp4".into(),
-                    "new.mp4".into(),
-                ]))
-            }
+            0 => state.left_input = Some(chained(vec!["first.mp4".into(), "new.mp4".into()])),
             1 => state.right_input = None,
             2 => state.calibration_path = Some("second.json".into()),
             _ => state.calibration.as_mut().unwrap().framing.roll = 0.2,
@@ -585,20 +580,14 @@ fn explicit_calibration_cancellation_keeps_the_current_preview() {
 fn export_bookmark_matches_the_document_and_every_source_segment() {
     let mut state = AppState::new(Default::default());
     state.calibration = Some(calibration());
-    state.left_input = Some(reco_io::InputPath::Chained(vec![
-        "left-1.mp4".into(),
-        "left-2.mp4".into(),
-    ]));
-    state.right_input = Some(reco_io::InputPath::Single("right.mp4".into()));
+    state.left_input = Some(chained(vec!["left-1.mp4".into(), "left-2.mp4".into()]));
+    state.right_input = Some(reco_io::FileInput::single("right.mp4"));
     let bookmark = PreviewBookmark::capture(&state).unwrap();
     assert!(bookmark.matches(&state));
     state.calibration.as_mut().unwrap().framing.roll = 0.1;
     assert!(!bookmark.matches(&state));
     state.calibration = Some(calibration());
-    state.left_input = Some(reco_io::InputPath::Chained(vec![
-        "left-1.mp4".into(),
-        "different.mp4".into(),
-    ]));
+    state.left_input = Some(chained(vec!["left-1.mp4".into(), "different.mp4".into()]));
     assert!(!bookmark.matches(&state));
     state.suspend_preview_for_export();
     assert!(state.export_preview.is_some());
@@ -611,8 +600,7 @@ fn export_bookmark_matches_the_document_and_every_source_segment() {
 fn decoded_gpu_state() -> AppState {
     let mut state = AppState::new(Default::default());
     state.shared_gpu = Some(GpuContext::new_blocking().unwrap());
-    let input =
-        reco_io::InputPath::Single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap().into());
+    let input = reco_io::FileInput::single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
     state.left_input = Some(input.clone());
     state.right_input = Some(input);
     state.use_constrained_look = false;
@@ -698,11 +686,8 @@ fn rebuilding_sources_preserves_unsaved_calibration_and_reset_baseline() {
     app.set_lens_info_available(true);
     app.set_lens_left_camera("Camera fixture".into());
     let edited = state.calibration.clone().unwrap();
-    state.left_input = Some(reco_io::InputPath::Chained(vec![
-        path.clone(),
-        path.clone(),
-    ]));
-    state.right_input = Some(reco_io::InputPath::Chained(vec![path.clone(), path]));
+    state.left_input = Some(chained(vec![path.clone(), path.clone()]));
+    state.right_input = Some(chained(vec![path.clone(), path]));
     state.unload_pipeline();
     let state = Rc::new(RefCell::new(state));
     try_init_and_update(&state, &app.as_weak());
@@ -723,7 +708,7 @@ fn rebuilding_sources_preserves_unsaved_calibration_and_reset_baseline() {
         "an accepted document does not depend on rereading its file"
     );
     assert_eq!(state.borrow().calibration.as_ref(), Some(&edited));
-    state.borrow_mut().left_input = Some(reco_io::InputPath::Single(cal_path));
+    state.borrow_mut().left_input = Some(reco_io::FileInput::single(cal_path));
     try_init_and_update(&state, &app.as_weak());
     assert!(!app.get_files_loaded());
     assert!(state.borrow().bridge.is_none());
@@ -1063,12 +1048,13 @@ fn editor_rolls_back_invalid_controls_and_keeps_preview_and_document_together() 
 
     // A failed reorder leaves the selected input order and renderer in place.
     let paths = vec![PathBuf::from("first.mp4"), PathBuf::from("second.mp4")];
-    state.left_input = Some(reco_io::InputPath::Chained(paths.clone()));
+    state.left_input = Some(chained(paths.clone()));
     state.right_input = state.left_input.clone();
     app.set_files_loaded(true);
     state.reorder_segment(&app, true, 0, 1);
-    assert!(
-        matches!(&state.left_input, Some(reco_io::InputPath::Chained(current)) if current == &paths)
+    assert_eq!(
+        state.left_input.as_ref().map(reco_io::FileInput::segments),
+        Some(paths.as_slice())
     );
     assert!(state.bridge.is_some());
     assert!(app.get_files_loaded());

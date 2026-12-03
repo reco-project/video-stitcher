@@ -154,9 +154,8 @@ fn native_rtsp_job_preserves_detection_and_encoded_lookahead() {
         let samples = seen.clone();
         let replay = Arc::new(Mutex::new(Vec::new()));
         let recorded = replay.clone();
-        let result = crate::StitchJob::from_rtsp(
-            peers.iter().map(input).collect(),
-            options(),
+        let result = crate::StitchJob::with_calibration(
+            crate::SourceSpec::rtsp(peers.iter().map(input).collect(), options()).unwrap(),
             pipeline::calibration(),
             &output,
         )

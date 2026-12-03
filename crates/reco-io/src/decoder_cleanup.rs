@@ -1,23 +1,28 @@
 //! Scoped ownership of retired decoders.
 
+#[cfg(feature = "ffmpeg")]
 use std::sync::{Arc, Mutex, Weak};
+#[cfg(feature = "ffmpeg")]
 use std::thread::JoinHandle;
 
 /// Defers decoder cleanup until this scope is dropped.
 ///
-/// Pass to [`crate::FileSource::defer_cleanup`] or [`crate::rtsp::RtspSource::defer_cleanup`] to keep source
-/// replacement and cancellation from waiting on native decoder teardown.
+/// Pass via [`crate::SourceOpenOptions::with_cleanup`] or [`crate::OpenedSource::defer_cleanup`]
+/// to keep source replacement and cancellation from waiting on native decoder teardown.
 /// Drop sources before this scope: its destructor waits for their retired
 /// workers. Sources that outlive the scope instead wait in their own destructor.
 /// Native I/O has no shutdown deadline.
 #[derive(Default)]
 pub struct DecoderCleanup {
+    #[cfg(feature = "ffmpeg")]
     retired: Arc<Retired>,
 }
 
+#[cfg(feature = "ffmpeg")]
 #[derive(Default)]
 struct Retired(Mutex<Vec<JoinHandle<()>>>);
 
+#[cfg(feature = "ffmpeg")]
 impl Retired {
     fn push(&self, worker: JoinHandle<()>) {
         let mut workers = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -33,6 +38,7 @@ impl Retired {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 impl Drop for Retired {
     fn drop(&mut self) {
         for worker in self
@@ -47,12 +53,14 @@ impl Drop for Retired {
 }
 
 /// Must be dropped after disconnecting the worker's input/output queues.
+#[cfg(feature = "ffmpeg")]
 #[derive(Default)]
 pub(crate) struct DecoderTask {
     worker: Option<JoinHandle<()>>,
     retired: Weak<Retired>,
 }
 
+#[cfg(feature = "ffmpeg")]
 impl DecoderTask {
     pub(crate) fn new(worker: JoinHandle<()>) -> Self {
         Self {
@@ -71,6 +79,7 @@ impl DecoderTask {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 impl Drop for DecoderTask {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
@@ -83,13 +92,14 @@ impl Drop for DecoderTask {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 fn join(worker: JoinHandle<()>) {
     if worker.join().is_err() {
         log::error!("decode coordinator panicked during cleanup");
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ffmpeg"))]
 mod tests {
     use super::*;
     use crate::decode_stream::{Cancel, Restartable};

@@ -296,7 +296,7 @@ mod tests {
             pose,
         ));
         state.calibration = Some(cal);
-        state.left_input = Some(reco_io::InputPath::Single("panorama.mp4".into()));
+        state.left_input = Some(reco_io::FileInput::single("panorama.mp4"));
         let shared = Rc::new(RefCell::new(state));
         install(&app, &shared);
         (app, shared)

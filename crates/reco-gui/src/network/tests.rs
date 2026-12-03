@@ -38,13 +38,10 @@ fn calibration() -> Calibration {
     )
 }
 
-fn config(url: &str) -> Config {
-    Config {
-        inputs: vec![RtspInput {
-            url: url.into(),
-            timestamp_offset_us: 0,
-        }],
-        options: RtspConfig {
+fn spec(url: &str) -> SourceSpec {
+    SourceSpec::rtsp(
+        vec![RtspInput::new(url, 0)],
+        RtspConfig {
             fps: (10, 1),
             synchronization: reco_io::frame_sync::Config {
                 wait_us: 150_000,
@@ -56,7 +53,8 @@ fn config(url: &str) -> Config {
             read_timeout: Duration::from_millis(500),
             software_decode: true,
         },
-    }
+    )
+    .unwrap()
 }
 
 fn wait_open(state: &mut AppState, app: &RecoApp) {
@@ -87,10 +85,12 @@ fn form_requires_explicit_clocks_and_preserves_camera_order_without_echoing_urls
     first.offset = "0".into();
     rows.set_row_data(0, first.clone());
     app.set_network_fps("30000/1001".into());
-    let request = parse(&app, 2).unwrap();
-    assert_eq!(request.options.fps, (30000, 1001));
-    assert_eq!(request.inputs[0].timestamp_offset_us, 0);
-    assert_eq!(request.inputs[1].timestamp_offset_us, -7_000_000);
+    let SourceSpec::Rtsp { inputs, config } = parse(&app, 2).unwrap() else {
+        panic!("expected RTSP SourceSpec");
+    };
+    assert_eq!(config.fps, (30000, 1001));
+    assert_eq!(inputs[0].timestamp_offset_us, 0);
+    assert_eq!(inputs[1].timestamp_offset_us, -7_000_000);
     assert!(parse(&app, 1).is_err());
     for invalid in ["0", "nan", "30/0", "30/-1", "30000/1001/2"] {
         app.set_network_fps(invalid.into());
@@ -107,14 +107,14 @@ fn cancellation_and_stale_open_do_not_replace_the_document_or_reconnect() {
     let mut state = AppState::new(Default::default());
     state.calibration = Some(calibration());
     let peer = peer::Peer::silent();
-    state.network.begin(config(&peer.url), calibration());
+    state.network.begin(spec(&peer.url), calibration());
     state.network.cancel();
     wait_open(&mut state, &app);
     assert!(state.network.active.is_none());
     assert_eq!(state.calibration, Some(calibration()));
     assert!(!app.get_network_message().is_empty());
     let peer = peer::Peer::mapped(30, 0, None);
-    state.network.begin(config(&peer.url), calibration());
+    state.network.begin(spec(&peer.url), calibration());
     state.calibration.as_mut().unwrap().framing.roll = 0.1;
     wait_open(&mut state, &app);
     assert!(state.network.active.is_none());
@@ -128,12 +128,9 @@ fn cancellation_and_stale_open_do_not_replace_the_document_or_reconnect() {
 fn live_playback_polls_pauses_and_preserves_the_displayed_image_on_failure() {
     let peer = peer::Peer::video(40, None);
     let cleanup = reco_io::DecoderCleanup::default();
-    let mut source = RtspSource::open(
-        config(&peer.url).inputs,
-        config(&peer.url).options,
-        Arc::default(),
-    )
-    .unwrap();
+    let mut source = spec(&peer.url)
+        .open(SourceOpenOptions::interactive())
+        .unwrap();
     let first = source.next_frame().unwrap().unwrap();
     let mut playback = Playback::from_live(source, first, &cleanup);
     assert!(playback.is_live());
@@ -173,7 +170,7 @@ fn actual_live_preview_then_recording_stops_and_finalizes_audio() {
     state.use_constrained_look = false;
     state.calibration = Some(calibration());
     let peer = peer::Peer::video(50, None);
-    state.network.begin(config(&peer.url), calibration());
+    state.network.begin(spec(&peer.url), calibration());
     wait_open(&mut state, &app);
     assert!(state.playback.is_live(), "{}", app.get_network_message());
     assert!(app.get_network_active());
@@ -206,7 +203,7 @@ fn actual_live_preview_then_recording_stops_and_finalizes_audio() {
     let outcome = crate::export::run_export(
         crate::export::ExportRequest {
             calibration_path: None,
-            inputs: crate::export::Inputs::Network(config(&peer.url)),
+            source: spec(&peer.url),
             calibration: calibration(),
             output: path.clone(),
             stream_url: None,

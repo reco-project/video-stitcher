@@ -307,7 +307,7 @@ fn rtmp_disconnect_is_reported_without_truncating_recording() {
 #[ignore = "requires linked FFmpeg 8+, ffmpeg and Linux ss; owns bounded RTSP/RTMP loopback peers"]
 fn rtsp_audio_recording_and_broadcast_share_packets_and_survive_receiver_failure() {
     use reco_io::output::AudioMode;
-    use reco_io::rtsp::{RtspConfig, RtspInput};
+    use reco_io::{RtspConfig, RtspInput, SourceSpec};
     assert!(ffmpeg::format::version() >> 16 >= 62);
     for disconnect in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -360,43 +360,47 @@ fn rtsp_audio_recording_and_broadcast_share_packets_and_survive_receiver_failure
         let progress = monitor.clone();
         let receiver_pid = receiver.child.id();
         let mut killed = false;
-        let result = reco_io::StitchJob::from_rtsp(inputs, config, cal, &output)
-            .cpu()
-            .resolution(64, 32)
-            .encoder_name("libx264")
-            .preset("ultrafast")
-            .audio(AudioMode::CopyFrom(1))
-            .lookahead(0.3)
-            .lookahead_memory_limit(1024 * 1024)
-            .max_frames(40)
-            .stream_to(&receiver.url)
-            .on_stream_ready(move |value| {
-                ready.set(value).unwrap();
-            })
-            .on_progress(move |p| {
-                if disconnect
-                    && !killed
-                    && p.frames_completed >= 15
-                    && progress
-                        .get()
-                        .is_some_and(|m| m.status() == StreamStatus::Connected)
-                {
-                    assert!(
-                        Command::new("kill")
-                            .args(["-TERM", &receiver_pid.to_string()])
-                            .status()
-                            .unwrap()
-                            .success()
-                    );
-                    killed = true;
-                }
-            })
-            .on_session(|session, _| {
-                session.core_mut().set_constrained_look(false);
-                Ok(())
-            })
-            .run(&Arc::new(AtomicBool::new(false)))
-            .unwrap();
+        let result = reco_io::StitchJob::with_calibration(
+            SourceSpec::rtsp(inputs, config).unwrap(),
+            cal,
+            &output,
+        )
+        .cpu()
+        .resolution(64, 32)
+        .encoder_name("libx264")
+        .preset("ultrafast")
+        .audio(AudioMode::CopyFrom(1))
+        .lookahead(0.3)
+        .lookahead_memory_limit(1024 * 1024)
+        .max_frames(40)
+        .stream_to(&receiver.url)
+        .on_stream_ready(move |value| {
+            ready.set(value).unwrap();
+        })
+        .on_progress(move |p| {
+            if disconnect
+                && !killed
+                && p.frames_completed >= 15
+                && progress
+                    .get()
+                    .is_some_and(|m| m.status() == StreamStatus::Connected)
+            {
+                assert!(
+                    Command::new("kill")
+                        .args(["-TERM", &receiver_pid.to_string()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                killed = true;
+            }
+        })
+        .on_session(|session, _| {
+            session.core_mut().set_constrained_look(false);
+            Ok(())
+        })
+        .run(&Arc::new(AtomicBool::new(false)))
+        .unwrap();
         assert_eq!(result.frames_processed, 40);
         receiver.finish(disconnect);
         drop(peers);
@@ -480,45 +484,49 @@ fn run_workflow(disconnect: bool) {
     let disconnected = Arc::new(AtomicBool::new(false));
     let disconnect_once = disconnected.clone();
     let receiver_pid = receiver.child.id();
-    let result = reco_io::StitchJob::with_calibration([input.clone(), input], cal, &output)
-        .cpu()
-        .resolution(64, 32)
-        .encoder_name("libx264")
-        .preset("ultrafast")
-        .window(reco_io::ProcessingWindow::from_start(0.25).unwrap())
-        .max_frames(45)
-        .lookahead(0.1)
-        .stream_to(&receiver.url)
-        .on_stream_ready(move |monitor| {
-            ready.set(monitor).unwrap();
-        })
-        .on_progress(move |p| {
-            progress_clock
-                .lock()
-                .unwrap()
-                .push((p.frames_completed, Instant::now()));
-            if disconnect
-                && p.frames_completed >= 15
-                && progress_monitor
-                    .get()
-                    .is_some_and(|monitor| monitor.status() == StreamStatus::Connected)
-                && !disconnect_once.swap(true, Ordering::Relaxed)
-            {
-                assert!(
-                    Command::new("kill")
-                        .args(["-TERM", &receiver_pid.to_string()])
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-            }
-        })
-        .on_session(|session, _| {
-            session.core_mut().set_constrained_look(false);
-            Ok(())
-        })
-        .run(&Arc::new(AtomicBool::new(false)))
-        .unwrap();
+    let result = reco_io::StitchJob::with_calibration(
+        reco_io::SourceSpec::stereo_files(input.clone(), input),
+        cal,
+        &output,
+    )
+    .cpu()
+    .resolution(64, 32)
+    .encoder_name("libx264")
+    .preset("ultrafast")
+    .window(reco_io::ProcessingWindow::from_start(0.25).unwrap())
+    .max_frames(45)
+    .lookahead(0.1)
+    .stream_to(&receiver.url)
+    .on_stream_ready(move |monitor| {
+        ready.set(monitor).unwrap();
+    })
+    .on_progress(move |p| {
+        progress_clock
+            .lock()
+            .unwrap()
+            .push((p.frames_completed, Instant::now()));
+        if disconnect
+            && p.frames_completed >= 15
+            && progress_monitor
+                .get()
+                .is_some_and(|monitor| monitor.status() == StreamStatus::Connected)
+            && !disconnect_once.swap(true, Ordering::Relaxed)
+        {
+            assert!(
+                Command::new("kill")
+                    .args(["-TERM", &receiver_pid.to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    })
+    .on_session(|session, _| {
+        session.core_mut().set_constrained_look(false);
+        Ok(())
+    })
+    .run(&Arc::new(AtomicBool::new(false)))
+    .unwrap();
     assert_eq!(result.frames_processed, 45);
     assert_eq!(result.stream_status, Some(observed.get().unwrap().status()));
     receiver.finish(disconnect);

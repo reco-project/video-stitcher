@@ -56,7 +56,7 @@ impl CalibrationSnapshot {
 
     fn inputs(state: &AppState) -> [Option<Vec<PathBuf>>; 2] {
         [&state.left_input, &state.right_input]
-            .map(|input| input.as_ref().map(reco_io::InputPath::all_paths))
+            .map(|input| input.as_ref().map(|i| i.segments().to_vec()))
     }
 
     pub fn matches(&self, state: &AppState) -> bool {

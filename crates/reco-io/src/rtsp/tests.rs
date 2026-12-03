@@ -6,6 +6,7 @@ mod native;
 mod peer;
 mod pipeline;
 use super::*;
+use crate::frame_sync::Config;
 use peer::Peer;
 
 fn config() -> RtspConfig {

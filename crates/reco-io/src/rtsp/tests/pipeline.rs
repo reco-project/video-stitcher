@@ -219,9 +219,8 @@ fn run_job(gpu: bool) {
         let path = dir.path().join("job.mp4");
         let calls = Arc::new(Mutex::new([0; 2]));
         let observed = calls.clone();
-        let job = crate::StitchJob::from_rtsp(
-            peers.iter().map(input).collect(),
-            config(),
+        let job = crate::StitchJob::with_calibration(
+            crate::SourceSpec::rtsp(peers.iter().map(input).collect(), config()).unwrap(),
             calibration(),
             &path,
         )
@@ -261,15 +260,18 @@ fn job_rejects_file_only_controls_before_open_and_preserves_destination() {
     let path = dir.path().join("keep.mp4");
     std::fs::write(&path, b"existing output").unwrap();
     let make = || {
-        crate::StitchJob::from_rtsp(
-            vec![
-                RtspInput {
-                    url: "rtsp://127.0.0.1:1/unopened".into(),
-                    timestamp_offset_us: 0
-                };
-                2
-            ],
-            config(),
+        crate::StitchJob::with_calibration(
+            crate::SourceSpec::rtsp(
+                vec![
+                    RtspInput {
+                        url: "rtsp://127.0.0.1:1/unopened".into(),
+                        timestamp_offset_us: 0
+                    };
+                    2
+                ],
+                config(),
+            )
+            .unwrap(),
             calibration(),
             &path,
         )
@@ -295,9 +297,8 @@ fn job_finalizes_recording_when_live_input_stalls() {
     let peers = [Peer::video(8, None), Peer::video(8, None)];
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("stalled.mp4");
-    let result = crate::StitchJob::from_rtsp(
-        peers.iter().map(input).collect(),
-        config(),
+    let result = crate::StitchJob::with_calibration(
+        crate::SourceSpec::rtsp(peers.iter().map(input).collect(), config()).unwrap(),
         calibration(),
         &path,
     )

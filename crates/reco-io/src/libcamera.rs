@@ -4,6 +4,7 @@
 //! pairing follows arrival order, not capture timestamps. A single camera
 //! index duplicates each frame for the two-input consumer.
 
+use crate::source::LibcameraConfig;
 use reco_core::source::{FrameSet, SourceError, SourceFrame, SourceInfo, Yuv420pData};
 use std::io::{self, Read};
 use std::process::{Child, Command, Stdio};
@@ -11,21 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
-
-/// libcamera capture configuration.
-#[derive(Debug, Clone)]
-pub struct LibcameraConfig {
-    /// Capture width in pixels, positive and even.
-    pub width: u32,
-    /// Capture height in pixels, positive and even.
-    pub height: u32,
-    /// Positive capture frame rate.
-    pub fps: u32,
-    /// Left camera index (0, 1, ...).
-    pub left_camera: u32,
-    /// Right camera index. Equal indices duplicate a single camera's frames.
-    pub right_camera: u32,
-}
 
 /// Stereo camera source using `rpicam-vid` (installed separately).
 ///

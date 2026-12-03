@@ -129,7 +129,7 @@ fn check_offsets(cases: &[(i64, usize, f64, bool)]) {
             .join(format!("out-{offset}-{camera}-{start}-{explicit}.mp4"));
         // A conflicting saved offset proves an explicit job offset takes precedence.
         let mut job = StitchJob::with_calibration(
-            [input.clone(), input.clone()],
+            reco_io::SourceSpec::stereo_files(input.clone(), input.clone()),
             calibration(if explicit { -offset } else { offset }),
             &output,
         )
@@ -224,7 +224,7 @@ fn processing_window_shapes_align_video_and_audio_on_fractional_fps() {
             let expected_frames = resolved.estimated_frames(total_source_frames);
 
             let result = StitchJob::with_calibration(
-                [input.clone(), input.clone()],
+                reco_io::SourceSpec::stereo_files(input.clone(), input.clone()),
                 calibration(0),
                 &output,
             )
@@ -281,20 +281,23 @@ fn audio_origin_follows_rounded_start_frame_not_raw_start_time() {
     assert_eq!(resolved.start_frame(), 10);
     assert_eq!(resolved.audio_start_secs(), 1.0);
 
-    let result =
-        StitchJob::with_calibration([input.clone(), input.clone()], calibration(0), &output)
-            .cpu()
-            .resolution(64, 64)
-            .audio(AudioMode::CopyFrom(0))
-            .encoder_name("libx264")
-            .preset("ultrafast")
-            .window(window)
-            .on_session(|session, _| {
-                session.core_mut().set_constrained_look(false);
-                Ok(())
-            })
-            .run(&Arc::new(AtomicBool::new(false)))
-            .unwrap();
+    let result = StitchJob::with_calibration(
+        reco_io::SourceSpec::stereo_files(input.clone(), input.clone()),
+        calibration(0),
+        &output,
+    )
+    .cpu()
+    .resolution(64, 64)
+    .audio(AudioMode::CopyFrom(0))
+    .encoder_name("libx264")
+    .preset("ultrafast")
+    .window(window)
+    .on_session(|session, _| {
+        session.core_mut().set_constrained_look(false);
+        Ok(())
+    })
+    .run(&Arc::new(AtomicBool::new(false)))
+    .unwrap();
 
     assert_eq!(result.frames_processed, 10);
 

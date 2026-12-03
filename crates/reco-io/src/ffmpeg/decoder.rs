@@ -460,38 +460,35 @@ impl VideoDecoder {
 
     /// [`Self::open_input`] with software decode forced (see
     /// [`Self::open_software`]).
-    pub fn open_input_software(
-        input_path: &crate::stitch_job::InputPath,
-    ) -> Result<Self, DecodeError> {
-        match input_path {
-            crate::stitch_job::InputPath::Single(p) => Self::open_software(p),
-            crate::stitch_job::InputPath::Chained(paths) => {
-                Self::open_chained_at(paths, 0, None, true)
-            }
+    pub fn open_input_software(input_path: &crate::FileInput) -> Result<Self, DecodeError> {
+        if input_path.is_chained() {
+            Self::open_chained_at(input_path.segments(), 0, None, true)
+        } else {
+            Self::open_software(input_path.first())
         }
     }
 
-    /// Open from an `InputPath` (single file or chained segments).
-    pub fn open_input(input_path: &crate::stitch_job::InputPath) -> Result<Self, DecodeError> {
-        match input_path {
-            crate::stitch_job::InputPath::Single(p) => Self::open(p),
-            crate::stitch_job::InputPath::Chained(paths) => Self::open_chained(paths),
+    /// Open from a [`FileInput`](crate::FileInput) (single file or chained segments).
+    pub fn open_input(input_path: &crate::FileInput) -> Result<Self, DecodeError> {
+        if input_path.is_chained() {
+            Self::open_chained(input_path.segments())
+        } else {
+            Self::open(input_path.first())
         }
     }
 
     /// Probe the first segment's stream properties and validate colour across the chain.
     pub(crate) fn open_input_probe(
-        source: &crate::stitch_job::InputPath,
+        source: &crate::FileInput,
         force_software: bool,
     ) -> Result<Self, DecodeError> {
         crate::init();
-        let path = source.first_path();
+        let path = source.first();
         let context = input(path)?;
-        let probe = match source {
-            crate::stitch_job::InputPath::Chained(paths) if paths.len() > 1 => {
-                Some(probe_chain(paths, 0, &context)?)
-            }
-            _ => None,
+        let probe = if source.is_chained() {
+            Some(probe_chain(source.segments(), 0, &context)?)
+        } else {
+            None
         };
         let mut decoder = Self::from_input_context_inner(context, None, force_software, false)?;
         if let Some(probe) = probe {
@@ -508,22 +505,20 @@ impl VideoDecoder {
     /// Both decoders in a stereo pair must share the same device so D3D11VA
     /// textures are on a single device (required by `CopySubresourceRegion`).
     pub fn open_input_with_shared_device(
-        input_path: &crate::stitch_job::InputPath,
+        input_path: &crate::FileInput,
         shared: &SharedHwDevice,
     ) -> Result<Self, DecodeError> {
         crate::init();
-        match input_path {
-            crate::stitch_job::InputPath::Single(p) => {
-                let ictx = input(p)?;
-                let mut decoder = Self::from_input_context_with_shared(ictx, shared)?;
-                decoder.set_single_source(p, Some(shared), false);
-                Ok(decoder)
-            }
+        if input_path.is_chained() {
             // Chained segments must also attach the shared device so every segment
             // stays on the same D3D11 device as the staging pool.
-            crate::stitch_job::InputPath::Chained(paths) => {
-                Self::open_chained_at(paths, 0, Some(shared), false)
-            }
+            Self::open_chained_at(input_path.segments(), 0, Some(shared), false)
+        } else {
+            let p = input_path.first();
+            let ictx = input(p)?;
+            let mut decoder = Self::from_input_context_with_shared(ictx, shared)?;
+            decoder.set_single_source(p, Some(shared), false);
+            Ok(decoder)
         }
     }
 
@@ -2700,7 +2695,7 @@ mod tests {
         );
         use reco_core::source::FrameSource;
         let mut source =
-            crate::FileSource::open_host(&[crate::InputPath::Single(path)], 0, true).unwrap();
+            crate::FileSource::open_host(&[crate::FileInput::single(path)], 0, true).unwrap();
         assert!(source.is_full_range());
         let reco_core::source::FrameSet::Yuv420p(planes) =
             source.next_frame().unwrap().unwrap().images
@@ -2731,7 +2726,7 @@ mod tests {
             .unwrap();
         encoder.finish().unwrap();
         for paths in [[full.clone(), limited.clone()], [limited, full]] {
-            let inputs = paths.map(crate::InputPath::Single);
+            let inputs = paths.map(crate::FileInput::single);
             let error = crate::FileSource::open_host(&inputs, 0, true)
                 .err()
                 .expect("mixed range must fail");

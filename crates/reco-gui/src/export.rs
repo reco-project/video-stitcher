@@ -32,7 +32,7 @@ pub(crate) fn initial_codec(
 
 /// Settings snapshotted on the UI thread for one processed-output job.
 pub struct ExportRequest {
-    pub inputs: Inputs,
+    pub source: reco_io::SourceSpec,
     pub calibration: Calibration,
     pub calibration_path: Option<PathBuf>,
     pub output: PathBuf,
@@ -47,12 +47,6 @@ pub struct ExportRequest {
     pub quality: String,
     pub window: reco_io::ProcessingWindow,
     pub autocam: AutocamUiConfig,
-}
-
-/// Input opening remains owned by the shared job, not the interactive event loop.
-pub enum Inputs {
-    Files(Vec<reco_io::InputPath>),
-    Network(crate::network::Config),
 }
 
 /// Observes optional publishing independently of the output worker's progress.
@@ -226,7 +220,7 @@ pub fn run_export(
     use reco_io::output::{Codec, Quality};
 
     let ExportRequest {
-        inputs,
+        source,
         calibration: cal,
         calibration_path,
         output,
@@ -293,50 +287,47 @@ pub fn run_export(
         )
     });
 
-    let live = matches!(inputs, Inputs::Network(_));
-    let mut job = match inputs {
-        Inputs::Files(inputs) => reco_io::StitchJob::with_calibration(inputs, cal, &output),
-        Inputs::Network(config) => {
-            reco_io::StitchJob::from_rtsp(config.inputs, config.options, cal, &output)
-        }
-    }
-    .audio(audio)
-    .on_stream_ready(move |monitor| {
-        let _ = stream_monitor.set(monitor);
-    })
-    .codec(codec)
-    .quality(quality)
-    .container(format)
-    .resolution(width, height)
-    .on_progress(move |p: &reco_core::session::types::FrameProgress| {
-        let frames = p.frames_completed;
-        let elapsed = progress_start.elapsed().as_secs_f64();
-        let fps = if elapsed > 0.0 {
-            frames as f64 / elapsed
-        } else {
-            0.0
-        };
+    let live = source.is_live();
+    let mut job = reco_io::StitchJob::with_calibration(source, cal, &output)
+        .audio(audio)
+        .on_stream_ready(move |monitor| {
+            let _ = stream_monitor.set(monitor);
+        })
+        .codec(codec)
+        .quality(quality)
+        .container(format)
+        .resolution(width, height)
+        .on_progress(move |p: &reco_core::session::types::FrameProgress| {
+            let frames = p.frames_completed;
+            let elapsed = progress_start.elapsed().as_secs_f64();
+            let fps = if elapsed > 0.0 {
+                frames as f64 / elapsed
+            } else {
+                0.0
+            };
 
-        let weak = progress_weak.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
-                app.set_export_frames_done(frames as i32);
-                let total = app.get_export_frames_total();
-                if total > 0 {
-                    app.set_export_progress((frames as f32 / total as f32).min(1.0));
+            let weak = progress_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.set_export_frames_done(frames as i32);
+                    let total = app.get_export_frames_total();
+                    if total > 0 {
+                        app.set_export_progress((frames as f32 / total as f32).min(1.0));
+                    }
+                    let eta = if total > 0 && fps > 0.0 {
+                        let remaining = (total as f64 - frames as f64) / fps;
+                        let mins = remaining as u64 / 60;
+                        let secs = remaining as u64 % 60;
+                        format!(" - ~{mins}:{secs:02} remaining")
+                    } else {
+                        String::new()
+                    };
+                    app.set_export_status_text(
+                        format!("Frame {frames} ({fps:.0} fps){eta}").into(),
+                    );
                 }
-                let eta = if total > 0 && fps > 0.0 {
-                    let remaining = (total as f64 - frames as f64) / fps;
-                    let mins = remaining as u64 / 60;
-                    let secs = remaining as u64 % 60;
-                    format!(" - ~{mins}:{secs:02} remaining")
-                } else {
-                    String::new()
-                };
-                app.set_export_status_text(format!("Frame {frames} ({fps:.0} fps){eta}").into());
-            }
+            });
         });
-    });
 
     if let Some(comment) = metadata_comment {
         job = job.metadata_comment(comment);
@@ -639,9 +630,7 @@ mod tests {
             let monitor = Arc::new(OnceLock::new());
             let result = run_export(
                 ExportRequest {
-                    inputs: Inputs::Files(vec![reco_io::InputPath::Single(
-                        dir.path().join("unopened-input.mp4"),
-                    )]),
+                    source: reco_io::SourceSpec::file(dir.path().join("unopened-input.mp4")),
                     calibration_path: None,
                     calibration: Calibration::new(
                         vec![Lens::flat(64, 36)],
@@ -823,7 +812,7 @@ mod tests {
         let monitor = Arc::new(OnceLock::new());
         let outcome = run_export(
             ExportRequest {
-                inputs: Inputs::Files(vec![reco_io::InputPath::Single(input)]),
+                source: reco_io::SourceSpec::file(input),
                 calibration: cal,
                 calibration_path: None,
                 output: output.clone(),
@@ -938,10 +927,10 @@ mod tests {
         let output = dir.path().join("native-h264.mp4");
         let outcome = run_export(
             ExportRequest {
-                inputs: Inputs::Files(vec![
-                    reco_io::InputPath::Single(dir.path().join("missing-left.mp4")),
-                    reco_io::InputPath::Single(dir.path().join("missing-right.mp4")),
-                ]),
+                source: reco_io::SourceSpec::stereo_files(
+                    dir.path().join("missing-left.mp4"),
+                    dir.path().join("missing-right.mp4"),
+                ),
                 calibration: cal,
                 calibration_path: None,
                 output: output.clone(),

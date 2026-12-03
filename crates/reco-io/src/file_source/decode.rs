@@ -9,7 +9,7 @@ use std::sync::{
 use crossbeam_channel::Sender;
 use reco_core::source::{FrameSet, SourceError, SourceFrame, Yuv420pData};
 
-use crate::InputPath;
+use crate::FileInput;
 use crate::decode_stream::{Cameras, Cancel, Message};
 use crate::ffmpeg::decoder::catalog::HOST_FILE_MODE_LABEL;
 use crate::ffmpeg::decoder::{DecodeError, VideoDecoder};
@@ -60,18 +60,17 @@ impl Backend {
 
     fn open_decoder_at(
         &self,
-        input: &InputPath,
+        input: &FileInput,
         start_segment: usize,
     ) -> Result<VideoDecoder, DecodeError> {
         #[cfg(feature = "gpu")]
         if let Self::Native(delivery) = self
             && let Some(shared) = delivery.shared_hw_device()
         {
-            return match input {
-                InputPath::Chained(paths) => {
-                    VideoDecoder::open_chained_at(paths, start_segment, Some(&shared), false)
-                }
-                InputPath::Single(_) => VideoDecoder::open_input_with_shared_device(input, &shared),
+            return if input.is_chained() {
+                VideoDecoder::open_chained_at(input.segments(), start_segment, Some(&shared), false)
+            } else {
+                VideoDecoder::open_input_with_shared_device(input, &shared)
             };
         }
         let software = matches!(
@@ -80,15 +79,12 @@ impl Backend {
                 software_decode: true
             }
         );
-        match (software, input) {
-            (true, InputPath::Chained(paths)) => {
-                VideoDecoder::open_chained_at(paths, start_segment, None, true)
-            }
-            (true, InputPath::Single(path)) => VideoDecoder::open_software(path),
-            (false, InputPath::Chained(paths)) => {
-                VideoDecoder::open_chained_at(paths, start_segment, None, false)
-            }
-            (false, InputPath::Single(path)) => VideoDecoder::open(path),
+        if input.is_chained() {
+            VideoDecoder::open_chained_at(input.segments(), start_segment, None, software)
+        } else if software {
+            VideoDecoder::open_software(input.first())
+        } else {
+            VideoDecoder::open(input.first())
         }
     }
 
@@ -119,7 +115,7 @@ pub(super) fn camera_offset(count: usize, camera: usize, offset: i64) -> u64 {
 }
 
 struct Input {
-    path: InputPath,
+    path: FileInput,
     offset: u64,
     seekable: AtomicBool,
     verified: AtomicU64,
@@ -155,7 +151,7 @@ pub(super) struct DecodeInputs {
 
 impl DecodeInputs {
     pub(super) fn new(
-        inputs: &[InputPath],
+        inputs: &[FileInput],
         offset: i64,
         backend: Backend,
         probe_seekable: &[bool],

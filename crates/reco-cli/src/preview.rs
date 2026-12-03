@@ -117,16 +117,12 @@ pub fn run_preview(
         (cal.framing.tilt as f32).to_degrees()
     };
 
-    let inputs = inputs
-        .iter()
-        .map(|p| reco_io::InputPath::parse_segments(p))
-        .collect();
+    let spec = reco_io::SourceSpec::parse_inputs(inputs)?.with_sync_offset(effective_sync)?;
     let event_loop = EventLoop::new()?;
     let rig_roll = cal.framing.roll as f32;
 
     let mut app = App {
-        inputs,
-        effective_sync,
+        spec,
         source: None,
         decoder_cleanup: reco_io::DecoderCleanup::default(),
         window: None,
@@ -186,15 +182,14 @@ struct App {
     // Release the selected frame and drain decoder workers while the display
     // renderer and surface are still alive. Rust drops fields in declaration order.
     preview: Option<PreviewFrame>,
-    source: Option<reco_io::FileSource>,
+    source: Option<reco_io::OpenedSource>,
     decoder_cleanup: reco_io::DecoderCleanup,
     renderer: Option<StitchCore>,
     surface: Option<reco_core::wgpu::Surface<'static>>,
     window: Option<Arc<Window>>,
     surface_format: reco_core::wgpu::TextureFormat,
     alpha_mode: reco_core::wgpu::CompositeAlphaMode,
-    inputs: Vec<reco_io::InputPath>,
-    effective_sync: i64,
+    spec: reco_io::SourceSpec,
     cal: reco_core::calibration::Calibration,
     width: u32,
     height: u32,
@@ -478,9 +473,14 @@ impl App {
 
         self.surface = Some(surface);
         self.window = Some(window);
-        let mut source = reco_io::FileSource::open(&self.inputs, &gpu, self.effective_sync)
+        let source = self
+            .spec
+            .open(
+                reco_io::SourceOpenOptions::interactive()
+                    .with_gpu(&gpu)
+                    .with_cleanup(&self.decoder_cleanup),
+            )
             .context("Open preview inputs")?;
-        source.defer_cleanup(&self.decoder_cleanup);
         let info = source.info();
         self.frame_duration = preview_frame_duration(&info)?;
         self.fps = info.fps;
@@ -706,9 +706,9 @@ impl ApplicationHandler for App {
                                 // Save calibration
                                 let path = std::path::Path::new("calibration_adjusted.json");
                                 let mut source_footage: Vec<String> = self
-                                    .inputs
-                                    .iter()
-                                    .flat_map(reco_io::InputPath::all_paths)
+                                    .spec
+                                    .file_paths()
+                                    .into_iter()
                                     .map(|p| {
                                         p.file_name()
                                             .map(|n| n.to_string_lossy().into_owned())

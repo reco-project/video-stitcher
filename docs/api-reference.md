@@ -6,7 +6,7 @@ Reco is structured as modular Rust crates (`edition = "2024"`, MSRV **1.92**). M
 
 | Layer | Primary Entry Point | Crate | Best For |
 | --- | --- | --- | --- |
-| High-level batch job | `StitchJob` | `reco-io` | Standard file/RTSP stitching with FFmpeg decode, audio, RTMP, and lookahead budgets |
+| High-level batch job | `StitchJob` | `reco-io` | Unified `SourceSpec` (files, RTSP, GStreamer, libcamera) stitching with FFmpeg decode/encode, audio, RTMP, and lookahead budgets |
 | Pull-based session | `StitchSession` / `StitchSessionBuilder` | `reco-core` | Custom `FrameSource` / `OutputSink` pipelines with threaded sinks, tracking, and telemetry |
 | Push-based core | `StitchCore` | `reco-core` | Interactive preview windows, frame-by-frame rendering, live pose/calibration updates |
 
@@ -77,9 +77,11 @@ let telemetry = session.telemetry_snapshot();
 
 `reco-core::detect` defines domain-generic contracts (`Detector`, `DetectionFilter`, `Tracker`, `Panner`, `DetectionTarget`, `PipelineEventSink`). Concrete YOLO runtimes live in `reco-detect`, and sports framing presets (`AutocamConfig`, `TrackingMode`, `FieldPannerConfig`, `setup_autocam`) live in `reco-autocam`.
 
-## High-Level Job API (`reco-io`)
+## Unified Sources & High-Level Job API (`reco-io`)
 
-For standard file or RTSP batch stitching without wiring `FrameSource` and encoders manually, call `reco_io::init()` and configure `reco_io::StitchJob` (`InputPath`, `ProcessingWindow`, encoder/container selection, audio passthrough, RTMP tee, and lookahead budgeting).
+- **`SourceSpec` / `OpenedSource`** (`reco_io::source`, re-exported at `reco_io`) — Single declarative specification for every input backend: files (`SourceSpec::files`, `FileInput`, `SourceSpec::parse_inputs`), RTSP (`SourceSpec::rtsp`, `RtspInput`, `RtspConfig`), GStreamer live cameras (`SourceSpec::gstreamer`, `GstreamerConfig`, `GstreamerPixelFormat`, behind `gstreamer`), and Raspberry Pi CSI cameras (`SourceSpec::libcamera`, `LibcameraConfig`, behind `libcamera`).
+- **`SourceSpec::open(SourceOpenOptions)`** — Opens any `SourceSpec` into an `OpenedSource` (which implements `FrameSource` and exposes `source_kind()`, `is_live()`, `total_frames()`, `into_source()`, and backend hooks), choosing interactive vs. batch mode (`SourceOpenOptions::interactive()` / `SourceOpenOptions::batch()`) with optional GPU zero-copy, cancellation token, and async decoder cleanup.
+- **`StitchJob`** (`reco_io::StitchJob`) — For standard batch or live stitching without wiring `FrameSource` and encoders manually, call `reco_io::init()` and configure `StitchJob::new(source, calibration_path, output)` or `StitchJob::with_calibration(source, calibration, output)` with any `SourceSpec`, `ProcessingWindow`, encoder/container selection, audio passthrough, RTMP tee, and lookahead budgeting.
 
 ## Cargo Feature Flags
 

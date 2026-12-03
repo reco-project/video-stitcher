@@ -212,7 +212,7 @@ fn non_seekable_file_source_seeks_forward_backward_and_with_start_time() {
     write_numbered_mkv(&left, 12, 24);
     write_numbered_mkv(&right, 12, 30);
 
-    let inputs = [InputPath::Single(left), InputPath::Single(right)];
+    let inputs = [FileInput::single(left), FileInput::single(right)];
     // Positive sync offset discards 2 leading frames from camera 1.
     let mut source = FileSource::open_host(&inputs, 2, true).unwrap();
     source.inputs.set_seekable(0, false);
@@ -285,7 +285,7 @@ fn decode_inputs_discovers_non_seekable_stream_and_remembers_across_seeks() {
     // Deliberately initialize probe_seekable as true so DecodeInputs must discover
     // non-seekability at runtime and remember it for all subsequent seeks.
     let inputs = Arc::new(DecodeInputs::new(
-        &[InputPath::Single(url)],
+        &[FileInput::single(url)],
         0,
         Backend::Host {
             software_decode: true,
