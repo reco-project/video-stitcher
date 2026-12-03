@@ -1082,6 +1082,12 @@ impl VideoEncoder {
                 "secondary FLV streaming requires H.264".into(),
             ));
         }
+        // SAFETY: `params` is a live `AVCodecParameters` owned by `primary_video`.
+        if unsafe { (*params.as_ptr()).video_delay } > 0 {
+            return Err(EncodeError::InvalidConfig(
+                "secondary FLV streaming requires zero B-frame reordering (low_latency)".into(),
+            ));
+        }
         let extradata_len = unsafe { (*params.as_ptr()).extradata_size };
         log::info!("Stream output: copying H.264 params (extradata={extradata_len} bytes)");
         if extradata_len == 0 {
@@ -1859,6 +1865,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn configure_stream_output_rejects_b_frame_streams() {
+        crate::init();
+        let dir = tempfile::tempdir().unwrap();
+
+        // Offline H.264 encoder has bf=2 (video_delay > 0) and must be rejected for FLV streaming.
+        let offline_cfg = EncoderConfig {
+            software_only: true,
+            encoder_name: Some("libx264".into()),
+            preset: Some("ultrafast".into()),
+            ..Default::default()
+        };
+        let offline = VideoEncoder::new(
+            &dir.path().join("offline.mp4"),
+            64,
+            64,
+            Rational(30, 1),
+            &offline_cfg,
+        )
+        .unwrap();
+        let flv_rejected =
+            OutputIo::open(&dir.path().join("rejected.flv"), "flv", &offline_cfg, false).unwrap();
+        let err = VideoEncoder::configure_stream_output(
+            flv_rejected,
+            &offline.octx,
+            offline.stream_index,
+        )
+        .err()
+        .expect("B-frame stream must be rejected by secondary FLV output");
+        assert!(
+            matches!(err, EncodeError::InvalidConfig(ref msg) if msg.contains("B-frame")),
+            "unexpected error: {err}"
+        );
+
+        // Low-latency encoder has bf=0 (video_delay == 0) and must be accepted.
+        let live_cfg = EncoderConfig {
+            low_latency: true,
+            ..offline_cfg
+        };
+        let live = VideoEncoder::new(
+            &dir.path().join("live.mp4"),
+            64,
+            64,
+            Rational(30, 1),
+            &live_cfg,
+        )
+        .unwrap();
+        let flv_ok = OutputIo::open(&dir.path().join("ok.flv"), "flv", &live_cfg, false).unwrap();
+        assert!(
+            VideoEncoder::configure_stream_output(flv_ok, &live.octx, live.stream_index).is_ok()
+        );
     }
 
     #[test]

@@ -57,6 +57,10 @@ fn config() -> EncoderConfig {
         software_only: true,
         encoder_name: Some("libx264".into()),
         preset: Some("ultrafast".into()),
+        // Live/FIFO streaming paths enforce bf=0 in production; keep the
+        // streaming test fixture config aligned so standalone references and
+        // FLV FIFO inputs match production decode-order streams.
+        low_latency: true,
         network_timeout: Some(Duration::from_millis(250)),
         ..Default::default()
     }
