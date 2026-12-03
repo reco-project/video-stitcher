@@ -72,6 +72,7 @@ fn compare_outputs(preset: &str, start: f64, chained: bool, gaps: bool) {
             vec![input]
         }),
         audio_window: crate::ProcessingWindow::from_start(start).unwrap(),
+        low_latency: true,
         ..Default::default()
     };
     let mut encoder = VideoEncoder::new(&primary, 64, 64, Rational(30, 1), &config).unwrap();

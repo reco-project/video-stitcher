@@ -188,3 +188,122 @@ fn copied_audio_uses_presentation_end_not_submitted_frame_count() {
         );
     }
 }
+
+#[test]
+fn b_frame_packets_maintain_monotonic_dts_and_dts_le_pts_across_containers() {
+    use reco_io::output::Container;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("offline.mp4", Container::Mp4, false, "libx264", true),
+        ("offline.mkv", Container::Mkv, false, "libx264", true),
+        ("offline.mov", Container::Mov, false, "libx264", true),
+        ("offline_hevc.mp4", Container::Mp4, false, "libx265", true),
+        ("low_latency.mp4", Container::Mp4, true, "libx264", false),
+        (
+            "fragmented.mp4",
+            Container::Mp4Fragmented,
+            false,
+            "libx264",
+            false,
+        ),
+        ("live.flv", Container::Flv, false, "libx264", false),
+    ];
+
+    for (filename, container, low_latency, encoder_name, expect_reordering) in cases {
+        let path = dir.path().join(filename);
+        let config = EncoderConfig {
+            encoder_name: Some(encoder_name.into()),
+            container,
+            low_latency,
+            ..Default::default()
+        };
+        let mut encoder = FfmpegFileEncoder::new(&path, 128, 64, (30, 1), &config).unwrap();
+        let mut data = vec![128u8; 128 * 64 * 3 / 2];
+        // Enough varying frames for a full I-B-B-P-B-B-P cycle.
+        for i in 0..12u8 {
+            for (idx, px) in data[..128 * 64].iter_mut().enumerate() {
+                *px = 32u8.wrapping_add(((idx as u8).wrapping_mul(3)).wrapping_add(i * 15));
+            }
+            encoder
+                .consume(OutputFrame {
+                    data: &data,
+                    width: 128,
+                    height: 64,
+                    format: PixelFormat::Nv12,
+                    pts_us: None,
+                })
+                .unwrap();
+        }
+        encoder.finish().unwrap();
+        drop(encoder);
+
+        // Verify packet-level DTS monotonicity and dts <= pts on demux.
+        let mut input = ffmpeg_next::format::input(&path).unwrap();
+        let stream_index = input
+            .streams()
+            .best(ffmpeg_next::media::Type::Video)
+            .unwrap()
+            .index();
+        let mut prev_dts = i64::MIN;
+        let mut max_pts = i64::MIN;
+        let mut saw_reorder = false;
+        let mut packet_count = 0usize;
+        let mut dts_count = 0usize;
+        for (stream, packet) in input.packets() {
+            if stream.index() != stream_index {
+                continue;
+            }
+            packet_count += 1;
+            let pts = packet.pts().expect("video packet pts");
+            if pts < max_pts {
+                saw_reorder = true;
+            }
+            max_pts = max_pts.max(pts);
+            if let Some(dts) = packet.dts() {
+                dts_count += 1;
+                assert!(
+                    dts > prev_dts,
+                    "{filename}: non-monotonic DTS {dts} <= {prev_dts}"
+                );
+                assert!(dts <= pts, "{filename}: DTS ({dts}) exceeded PTS ({pts})");
+                if dts < pts {
+                    saw_reorder = true;
+                }
+                prev_dts = dts;
+            }
+        }
+        assert_eq!(packet_count, 12, "{filename}: expected 12 packets");
+        if container != Container::Mkv {
+            assert_eq!(
+                dts_count, packet_count,
+                "{filename}: expected DTS on every video packet"
+            );
+        }
+        if expect_reordering {
+            assert!(
+                saw_reorder,
+                "{filename}: expected offline B-frame reordering"
+            );
+        } else {
+            assert!(
+                !saw_reorder,
+                "{filename}: expected bf=0 (no B-frame reordering) for low-latency/fragmented/FLV output"
+            );
+        }
+
+        // Verify every frame decodes cleanly in monotonically increasing display order.
+        let mut decoder = VideoDecoder::open_software(&path).unwrap();
+        let mut decoded = 0usize;
+        let mut prev_pts = i64::MIN;
+        while let Some(frame) = decoder.next_frame().unwrap() {
+            assert!(
+                frame.timestamp_us > prev_pts,
+                "{filename}: decoded PTS went backwards"
+            );
+            prev_pts = frame.timestamp_us;
+            decoded += 1;
+        }
+        assert_eq!(decoded, 12, "{filename}: expected 12 decoded frames");
+    }
+}

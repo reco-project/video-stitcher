@@ -1,6 +1,34 @@
 # Encoding & Color
 
-Reco prioritizes hardware video encoders across NVIDIA, Intel, Apple, and AMD, falling back to software encoders automatically when hardware is unavailable.
+Reco selects hardware video encoders first across NVIDIA, Intel, Apple, and AMD, falling back to software encoders automatically when hardware is unavailable. Quality presets, numeric quality (`0–100`), bitrate budgets, B-frames, and pre-encode chroma siting are standardized across backends so exports behave predictably on every platform.
+
+## Target Bitrate Budgets & Quality Scaling
+
+Rate-controlled hardware encoders share one codec-level 1080p30 8-bit baseline (`target / maxrate` in Mbps):
+
+| Codec | Fast (`25`) | Balanced (`50`) | High (`75`) |
+| --- | --- | --- | --- |
+| **H.264** | 8 / 12 Mbps | 12 / 18 Mbps | 20 / 30 Mbps |
+| **HEVC** | 6 / 10 Mbps | 9 / 14 Mbps | 15 / 22 Mbps |
+| **AV1** | 5 / 8 Mbps | 7 / 11 Mbps | 12 / 18 Mbps |
+
+- **Output scaling** — Baselines scale from 1080p30 8-bit by pixel area `(w × h) / (1920 × 1080)` (clamped `0.5x–8x`), sublinear frame rate `(fps / 30)^0.55` (clamped `0.5x–4x`; `1.0x` at 30 fps, `~1.46x` at 60 fps, `~0.89x` at 24 fps), and `1.20x` headroom for 10-bit HEVC HDR.
+- **VBV buffer sizing** — Whenever `maxrate` is set (NVENC, QuickSync, VideoToolbox), `bufsize` is `2 × maxrate` for offline file exports and `1 × maxrate` for live, fragmented, or low-latency outputs.
+- **Unified numeric quality (`0–100`)** — Piecewise-linear mapping anchored so `25 = Fast`, `50 = Balanced`, and `75 = High` on every encoder that supports numeric quality, extrapolating monotonically down to `0` and up to `100` (`0.5x` Fast to `2.0x` High on bitrate ceilings).
+- **Constant-quality backends** — Software CRF (`libx264`, `libx265`, `libsvtav1`, `libaom-av1` with `b=0`), VAAPI (`qp` for H.264/HEVC; `rc_mode=CQP` + `global_quality` for AV1), and AMF (`rc=cqp`) use matched per-tier quality anchors with no artificial bitrate cap.
+
+## Delivery Modes, GOP & B-Frames
+
+- **Default GOP** — Offline exports default to a 2-second keyframe interval (`round(fps × 2)`) unless `--gop` / `gop_size` is explicitly configured.
+- **Offline B-frames (`bf=2`)** — Enabled automatically on non-fragmented local file exports (MP4, MOV, MKV) for H.264/HEVC NVENC, QuickSync, VideoToolbox, `libx264`, and `libx265`, cutting file sizes by roughly 13–24% at matched quality while preserving monotonic DTS and exact presentation-order PTS. If a hardware driver rejects B-frames at open time, Reco retries the same encoder with `bf=0` before falling back to the next candidate.
+- **Zero-reorder paths (`bf=0`)** — Live RTMP/RTMPS streams, FLV, fragmented MP4 (`Mp4Fragmented`), and low-latency preview/replay recording enforce `bf=0` (`DTS == PTS`). VAAPI, AMF, MediaFoundation, V4L2 M2M, and MediaCodec also emit `bf=0` for driver stability.
+- **AV1 reordering** — AV1 encoders (`av1_nvenc`, `av1_qsv`, `av1_amf`, `av1_vaapi`, `libsvtav1`, `libaom-av1`) manage alt-ref / internal frame reordering natively (`codec-managed`, `bf` omitted).
+
+## Pre-Encode Sampling & Chroma Siting
+
+- **Adaptive anisotropic RGSS** — Perspective warping uses exact single-tap bilinear sampling when both axes sample at `<= 1.35` texels/px (1:1, magnified, or mild perspective warps) to avoid unnecessary softening. Across `1.35–2.0` texels/px, 4-tap rotated-grid supersampling ramps per axis independently so oblique warps antialias the minified axis without blurring the unminified axis.
+- **4:4:4 preview vs. 4:2:0 export** — Interactive preview renders directly to full-resolution 4:4:4 RGBA. Video encoding converts RGBA to 4:2:0 (`NV12` / `P010LE` / `YUV420P`) on the GPU (or matching CPU fallback) using a cosited-left `[1, 2, 1]/4` horizontal × `[1, 1]/2` vertical filter centered on even luma columns.
+- **Explicit chroma location metadata** — Encoders tag streams and staging frames with `AVCHROMA_LOC_LEFT` (and HEVC VUI `chroma_sample_loc_type=0` via `hevc_metadata`), matching the `[1, 2, 1]/4` filter and eliminating the half-pixel horizontal chroma shift produced by naive 2×2 box averaging.
 
 ## Color & 10-Bit HDR
 
@@ -11,7 +39,7 @@ Reco prioritizes hardware video encoders across NVIDIA, Intel, Apple, and AMD, f
 
 ## Video Encoders
 
-Encoders are tried in hardware-first order within each codec. Bitrate targets scale linearly from 1080p by output pixel area (clamped `0.5x`–`8x`), and numeric quality (`0–100`) maps to each backend's native scale where supported.
+Encoders are tried in hardware-first order within each codec.
 
 <!-- generated:encoders -->
 
@@ -21,3 +49,12 @@ Encoders are tried in hardware-first order within each codec. Bitrate targets sc
 
 - **Audio** — File and chained-clip exports pass through audio from one selected camera aligned to the output window (preserving sync across silent chapters). Live RTSP audio uses a bounded buffer.
 - **Dual-output RTMP / RTMPS** — Streams H.264 + AAC/MP3 alongside a local file recording (synthesizing silent AAC if no source audio is present). Requires FFmpeg 8+ and isolates network failures so a dropped stream never interrupts the local recording.
+
+## Why Per-Frame ROI Encoding Is Not Enabled
+
+FFmpeg exposes per-frame region-of-interest QP offsets via `AV_FRAME_DATA_REGIONS_OF_INTEREST`, which is occasionally proposed for weighting a playing field over static crowds. Upstream FFmpeg support is uneven across Reco's primary GPU backends:
+
+- **Supported upstream** — `libx264` (requires AQ enabled), `libx265` (requires `aq-mode != 0`), `libvpx`, `vaapi` (driver/profile-dependent via `VAConfigAttribEncROI`), and `qsv` (H.264/HEVC only; not AV1).
+- **Silently ignored upstream** — `nvenc`, `videotoolbox`, `amf`, and `mf`.
+
+Because the main GPU export backends on NVIDIA, Apple Silicon, AMD Windows, and Windows MediaFoundation silently ignore ROI side data, Reco prioritizes portable quality levers that improve output consistently across every backend: standardized bitrate budgets, hardware spatial/temporal AQ (`spatial-aq`/`temporal-aq`), offline B-frames, adaptive anisotropic RGSS, and cosited-left chroma siting.

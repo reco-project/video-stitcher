@@ -49,7 +49,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     output[y] = pack(luma(a), luma(b));
     output[y + stride] = pack(luma(c), luma(d));
 
-    let rgb = (a + b + c + d) * 0.25;
+    let px_prev = select(xy.x - 1u, 0u, xy.x == 0u);
+    let left_t = textureLoad(input, vec2<u32>(px_prev, xy.y), 0).rgb;
+    let left_b = textureLoad(input, vec2<u32>(px_prev, xy.y + 1u), 0).rgb;
+
+    // Cosited-left [1, 2, 1]/4 horizontal × [1, 1]/2 vertical filter centered on
+    // even luma column `xy.x` (matching AVCHROMA_LOC_LEFT / HEVC chroma_sample_loc_type=0).
+    let rgb = ((left_t + 2.0 * a + b) + (left_b + 2.0 * c + d)) * 0.125;
     let cb = quantize(512.0 + c_scale * dot(vec3<f32>(-cb_r, -cb_g, 0.5), rgb));
     let cr = quantize(512.0 + c_scale * dot(vec3<f32>(0.5, -cr_g, -cr_b), rgb));
     let uv = (params.height + gid.y) * stride + gid.x;

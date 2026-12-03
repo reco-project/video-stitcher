@@ -1033,6 +1033,7 @@ impl AppState {
             codec: Some(codec.parse::<reco_io::output::Codec>()?),
             quality: quality.parse()?,
             color_metadata: self.playback.color_metadata(),
+            low_latency: true,
             ..Default::default()
         };
         let encoder =

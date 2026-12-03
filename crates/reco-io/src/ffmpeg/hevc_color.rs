@@ -61,6 +61,8 @@ impl HevcColor {
                 (c"transfer_characteristics", transfer),
                 (c"matrix_coefficients", matrix),
                 (c"video_full_range_flag", range),
+                // Match Reco's cosited-left 4:2:0 subsampling (ITU-T H.265 Figure E-1 type 0).
+                (c"chroma_sample_loc_type", 0),
             ] {
                 check(ffi::av_opt_set_int(
                     context.priv_data,

@@ -1100,6 +1100,7 @@ impl StitchJob {
                 network_timeout: None,
                 color_metadata: source_color,
                 metadata_comment: self.metadata_comment.clone(),
+                low_latency: false,
             };
             let (enc_w, enc_h) = session.delivery_dims();
             if (enc_w, enc_h) != (out_w, out_h) {

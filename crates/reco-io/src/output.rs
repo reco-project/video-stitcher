@@ -166,6 +166,11 @@ impl Container {
     pub fn is_streaming(&self) -> bool {
         matches!(self, Self::Flv)
     }
+
+    /// Whether this format writes fragmented segments for live / write-while-read workflows.
+    pub fn is_fragmented(&self) -> bool {
+        matches!(self, Self::Mp4Fragmented)
+    }
 }
 
 impl FromStr for Container {

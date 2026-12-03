@@ -29,7 +29,7 @@
       "slug": "encoding",
       "title": "Encoding & Color",
       "icon": "film",
-      "description": "Color passthrough, 10-bit HDR, hardware encoder matrix, containers, audio, and dual-output RTMP."
+      "description": "Bitrate budgets, offline B-frames, anisotropic RGSS, cosited-left chroma siting, 10-bit HDR, encoder matrix, and RTMP."
     },
     {
       "slug": "tracking",

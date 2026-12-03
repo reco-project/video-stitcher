@@ -1,11 +1,11 @@
 //! CPU RGBA -> NV12 conversion for the software delivery path.
 //!
 //! Mirrors the GPU compute converter byte-for-byte (within float
-//! rounding): nonlinear RGB to YCbCr, one chroma sample
-//! per 2x2 block via plain averaging, `+0.5`-then-truncate rounding.
+//! rounding): nonlinear RGB to YCbCr, one cosited-left chroma sample
+//! per 2x2 block via `[1, 2, 1]/4 × [1, 1]/2` filtering, `+0.5`-then-truncate rounding.
 //!
 //! SYNC_WITH: shaders/rgba_to_nv12.wgsl - the coefficient set, the
-//! chroma averaging order, and the rounding must match exactly; the
+//! chroma tap weights/order, and the rounding must match exactly; the
 //! GPU-vs-CPU oracle test pins the agreement to 1 LSB.
 
 use super::color::YuvColor;
@@ -110,18 +110,22 @@ pub fn rgba_to_nv12_with_color_into(
             y_plane[row * w + col] = (y + 0.5).clamp(0.0, 255.0) as u8;
         }
 
-        // One (Cb, Cr) pair per 2x2 block, averaging in the shader's
-        // exact order: top-left + top-right + bottom-left + bottom-right.
+        // One cosited-left (Cb, Cr) pair per 2x2 block, matching rgba_to_nv12.wgsl's
+        // exact [1, 2, 1]/4 horizontal × [1, 1]/2 vertical tap order centered on `x`.
         if row.is_multiple_of(2) {
             for pair in 0..w / 2 {
                 let x = pair * 2;
+                let x_prev = x.saturating_sub(1);
+                let x_next = (x + 1).min(w - 1);
+                let (pl_r, pl_g, pl_b) = px_rgb(x_prev, row);
                 let (tl_r, tl_g, tl_b) = px_rgb(x, row);
-                let (tr_r, tr_g, tr_b) = px_rgb(x + 1, row);
+                let (tr_r, tr_g, tr_b) = px_rgb(x_next, row);
+                let (pbl_r, pbl_g, pbl_b) = px_rgb(x_prev, row + 1);
                 let (bl_r, bl_g, bl_b) = px_rgb(x, row + 1);
-                let (br_r, br_g, br_b) = px_rgb(x + 1, row + 1);
-                let r = (tl_r + tr_r + bl_r + br_r) * 0.25;
-                let g = (tl_g + tr_g + bl_g + br_g) * 0.25;
-                let b = (tl_b + tr_b + bl_b + br_b) * 0.25;
+                let (br_r, br_g, br_b) = px_rgb(x_next, row + 1);
+                let r = ((pl_r + 2.0 * tl_r + tr_r) + (pbl_r + 2.0 * bl_r + br_r)) * 0.125;
+                let g = ((pl_g + 2.0 * tl_g + tr_g) + (pbl_g + 2.0 * bl_g + br_g)) * 0.125;
+                let b = ((pl_b + 2.0 * tl_b + tr_b) + (pbl_b + 2.0 * bl_b + br_b)) * 0.125;
 
                 let cb = 128.0 + c_scale * (cb_r * r + cb_g * g + 0.5 * b);
                 let cr = 128.0 + c_scale * (0.5 * r + cr_g * g + cr_b * b);
@@ -179,10 +183,8 @@ mod tests {
 
     #[test]
     fn chroma_averages_the_2x2_block() {
-        // Left 2x2 block: one white pixel, three black -> Y avg not
-        // relevant, chroma stays neutral (grey axis); instead use
-        // red/blue split so the average is measurable.
-        // Top row red, bottom row blue: avg = (0.5, 0, 0.5).
+        // Top row red, bottom row blue: horizontally uniform on each row so
+        // cosited-left [1,2,1]/4 x [1,1]/2 yields avg = (0.5, 0, 0.5).
         let w = 2usize;
         let mut rgba = Vec::new();
         rgba.extend_from_slice(&[255, 0, 0, 255, 255, 0, 0, 255]); // row 0: red red
@@ -193,6 +195,38 @@ mod tests {
         // 171.2 -> 171; Cr = 128 + 224*(0.25 - 0.0229) -> 178.9 -> 179.
         assert_eq!(out[4], 171, "Cb of the averaged block");
         assert_eq!(out[5], 179, "Cr of the averaged block");
+    }
+
+    #[test]
+    fn chroma_is_cosited_left_without_half_pixel_shift() {
+        // 6x2 black image with a 1-column pure-red vertical line at even column x = 2:
+        // cosited-left [1, 2, 1]/4 puts 0.5*red at chroma site x=2 and 0 at x=0 and x=4.
+        let mut even_line = solid(0, 0, 0, 6, 2);
+        for row in 0..2 {
+            let off = (row * 6 + 2) * 4;
+            even_line[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let nv12_even = convert(&even_line, 6, 6, 2);
+        let uv_even = &nv12_even[12..];
+        assert_eq!((uv_even[0], uv_even[1]), (128, 128), "x=0 stays neutral");
+        // 0.5 * red -> Cr = 128 + 224 * (0.5 * 0.5) = 184
+        assert_eq!(uv_even[3], 184, "x=2 peaks at 0.5*red");
+        assert_eq!((uv_even[4], uv_even[5]), (128, 128), "x=4 stays neutral");
+
+        // 1-column pure-red line at odd column x = 3 (midpoint between x=2 and x=4):
+        // cosited-left splits symmetrically 0.25*red to x=2 and 0.25*red to x=4.
+        let mut odd_line = solid(0, 0, 0, 6, 2);
+        for row in 0..2 {
+            let off = (row * 6 + 3) * 4;
+            odd_line[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let nv12_odd = convert(&odd_line, 6, 6, 2);
+        let uv_odd = &nv12_odd[12..];
+        assert_eq!((uv_odd[0], uv_odd[1]), (128, 128), "x=0 stays neutral");
+        // 0.25 * red -> Cr = 128 + 224 * (0.5 * 0.25) = 156
+        assert_eq!(uv_odd[3], 156, "x=2 gets 0.25*red");
+        assert_eq!(uv_odd[5], 156, "x=4 gets symmetric 0.25*red");
+        assert_eq!(uv_odd[2], uv_odd[4], "Cb is symmetric across x=2 and x=4");
     }
 
     #[test]

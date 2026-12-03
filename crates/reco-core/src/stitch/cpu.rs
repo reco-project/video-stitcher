@@ -139,10 +139,10 @@ fn stitch_with(
     )
 }
 
-/// Squared minification range in source texels per output pixel.
+/// Squared minification range in source texels per output pixel (`1.35^2..2.0^2`).
 /// SYNC_WITH: `shaders/video_sampling.wgsl` `RGSS_MIN_SQ` / `RGSS_FULL_SQ`.
-const RGSS_MIN_SQ: f64 = 1.1025;
-const RGSS_FULL_SQ: f64 = 1.5625;
+const RGSS_MIN_SQ: f64 = 1.8225;
+const RGSS_FULL_SQ: f64 = 4.0;
 
 /// Canonical 4-tap rotated-grid supersampling sub-pixel offsets.
 /// SYNC_WITH: `shaders/video_sampling.wgsl` `sample_video_aa`.
@@ -153,7 +153,7 @@ const RGSS_OFFSETS: [(f64, f64); 4] = [
     (0.375, 0.125),
 ];
 
-/// Adaptive 4-tap RGSS matching `video_sampling.wgsl`'s `sample_video_aa`.
+/// Adaptive anisotropic 4-tap RGSS matching `video_sampling.wgsl`'s `sample_video_aa`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn sample_surface_aa(
@@ -188,9 +188,11 @@ fn sample_surface_aa(
         return sample(center.u, center.v);
     }
 
-    let spread = ((footprint_sq - RGSS_MIN_SQ) / (RGSS_FULL_SQ - RGSS_MIN_SQ)).min(1.0);
-    let (sdu_dx, sdv_dx) = (du_dx * spread, dv_dx * spread);
-    let (sdu_dy, sdv_dy) = (du_dy * spread, dv_dy * spread);
+    let inv_span = 1.0 / (RGSS_FULL_SQ - RGSS_MIN_SQ);
+    let spread_x = ((dx_sq - RGSS_MIN_SQ) * inv_span).clamp(0.0, 1.0);
+    let spread_y = ((dy_sq - RGSS_MIN_SQ) * inv_span).clamp(0.0, 1.0);
+    let (sdu_dx, sdv_dx) = (du_dx * spread_x, dv_dx * spread_x);
+    let (sdu_dy, sdv_dy) = (du_dy * spread_y, dv_dy * spread_y);
 
     let mut accum = [0.0f64; 3];
     let mut weight = 0.0f64;

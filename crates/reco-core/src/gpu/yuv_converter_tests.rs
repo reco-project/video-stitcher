@@ -32,12 +32,21 @@ fn p010_reference(rgb: &[[u16; 3]], width: usize, height: usize, color: YuvColor
     codes.extend(ycbcr.iter().map(|&(y, _, _)| quantize(black + y_span * y)));
     for row in ycbcr.chunks_exact(width * 2) {
         for x in (0..width).step_by(2) {
+            let xl = x.saturating_sub(1);
+            let xr = (x + 1).min(width - 1);
             let mut chroma = [0.0; 2];
-            for i in [x, x + 1, x + width, x + width + 1] {
-                chroma[0] += row[i].1;
-                chroma[1] += row[i].2;
+            for (i, w) in [
+                (xl, 1.0),
+                (x, 2.0),
+                (xr, 1.0),
+                (xl + width, 1.0),
+                (x + width, 2.0),
+                (xr + width, 1.0),
+            ] {
+                chroma[0] += row[i].1 * w;
+                chroma[1] += row[i].2 * w;
             }
-            codes.extend(chroma.map(|c| quantize(512.0 + c_span * c / 4.0)));
+            codes.extend(chroma.map(|c| quantize(512.0 + c_span * c / 8.0)));
         }
     }
     codes
@@ -49,7 +58,9 @@ fn gpu_p010_matches_cpu_reference_in_all_matrices_and_ranges() {
         return;
     };
     // Exercise partial workgroups, even widths not divisible by four,
-    // heterogeneous 2x2 blocks, neutral ramps and both chroma extremes.
+    // heterogeneous 2x2 blocks, cosited-left swatch transitions, neutral
+    // ramps, and both chroma extremes (4px swatches so the interior chroma
+    // site at 4k+2 sits strictly inside each uniform swatch).
     let size = wgpu::Extent3d {
         width: 38,
         height: 10,
@@ -68,8 +79,8 @@ fn gpu_p010_matches_cpu_reference_in_all_matrices_and_ranges() {
     let rgb: Vec<_> = (0..size.height)
         .flat_map(|y| {
             (0..size.width).map(move |x| {
-                if y < 2 && x < 16 {
-                    colors[(x / 2) as usize]
+                if y < 2 && x < 32 {
+                    colors[(x / 4) as usize]
                 } else {
                     [233 * x + 91 * y, 599 * y + 79 * x, 885 * x + 199 * y]
                         .map(|code| (code % 1024) as u16)
@@ -144,13 +155,13 @@ fn gpu_p010_matches_cpu_reference_in_all_matrices_and_ranges() {
                 );
             }
             assert_eq!(
-                (actual[0], actual[2]),
+                (actual[0], actual[4]),
                 if full_range { (0, 1023) } else { (64, 940) }
             );
             let chroma = &actual[(size.width * size.height) as usize..];
-            assert_eq!(&chroma[..8], &[512; 8]);
+            assert_eq!(&chroma[..16], &[512; 16]);
             assert_eq!(
-                (chroma[9], chroma[11], chroma[12], chroma[14]),
+                (chroma[19], chroma[23], chroma[26], chroma[30]),
                 if full_range {
                     (1023, 1, 1023, 1)
                 } else {
@@ -158,7 +169,7 @@ fn gpu_p010_matches_cpu_reference_in_all_matrices_and_ranges() {
                 }
             );
             assert!(
-                actual[4] < actual[6],
+                actual[8] < actual[12],
                 "adjacent ten-bit greys must stay distinct"
             );
             assert!(converter.flush_pending(&gpu).unwrap().is_none());
