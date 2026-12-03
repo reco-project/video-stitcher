@@ -2634,4 +2634,152 @@ mod tests {
             }
         }
     }
+
+    /// Issue #558: under mild minification (~1.2x texels/px, below the 1.35x
+    /// RGSS floor), adaptive RGSS keeps exact single-tap bilinear sharpness.
+    /// Under anisotropic minification (minified horizontally > 2.0x, unminified
+    /// vertically <= 1.0x), per-axis spread antialiases X without blurring
+    /// horizontal stripes along Y.
+    #[test]
+    fn rgss_keeps_mild_minification_sharp_and_anisotropic_y_unblurred() {
+        use crate::render::color::YuvColor;
+
+        let color = YuvColor {
+            full_range: true,
+            ..Default::default()
+        };
+
+        // 1. Mild minification (~1.20x at center): fx=220, cam=256x144, out=200x112,
+        //    FOV=42 deg -> ~1.20 texels/px in the center (< 1.35 threshold).
+        let (cam_w, cam_h) = (256u32, 144u32);
+        let cal = calib(cam_w, cam_h);
+        let viewport = ViewportSize {
+            width: 200,
+            height: 112,
+        };
+        let pose = RenderPose {
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_degrees: 42.0,
+        };
+        let mut cy = vec![0u8; (cam_w * cam_h) as usize];
+        for py in 0..cam_h {
+            for px in 0..cam_w {
+                let on = ((px / 2) + (py / 2)) % 2 == 0;
+                cy[(py * cam_w + px) as usize] = if on { 235 } else { 20 };
+            }
+        }
+        let cuv = vec![128u8; (cam_w * (cam_h / 2)) as usize];
+        let planes = [
+            Nv12Planes { y: &cy, uv: &cuv },
+            Nv12Planes { y: &cy, uv: &cuv },
+        ];
+        let cpu = stitch_rgba(&planes, &[(cam_w, cam_h); 2], &cal, &viewport, pose, color).unwrap();
+        let maps = cal.surface_maps(&viewport, pose);
+        // Check central region where footprint is strictly between 1.05 and 1.35 texels/px.
+        let mut mild_checked = 0usize;
+        for py in 32..80 {
+            for px in 64..136 {
+                let ndc = viewport.pixel_ndc(px, py);
+                let off = ((py * viewport.width + px) * 4) as usize;
+                let mut val = 0.0;
+                let mut cov = false;
+                for (map, rule) in &maps {
+                    if let Some(s) = map.sample_uv(ndc) {
+                        let c = sample_full_range_luma(&cy, cam_w, cam_h, s.u, s.v);
+                        if !cov {
+                            val = c;
+                            cov = true;
+                        } else {
+                            val += (c - val) * rule.alpha(s.edge);
+                        }
+                    }
+                }
+                if cov {
+                    let expected = val.round().clamp(0.0, 255.0) as u8;
+                    assert!(
+                        cpu[off].abs_diff(expected) <= 1,
+                        "mild-minification pixel ({px},{py}) blurred: got {} vs single-tap {expected}",
+                        cpu[off]
+                    );
+                    mild_checked += 1;
+                }
+            }
+        }
+        assert!(
+            mild_checked > 2_000,
+            "expected >2k mild-minification pixels"
+        );
+
+        // 2. Anisotropic minification: narrow viewport width forces >2x horizontal
+        //    minification while keeping ~1.0x vertical sampling on horizontal stripes.
+        let (stripe_w, stripe_h) = (512u32, 144u32);
+        let mut aniso_cal = calib(stripe_w, stripe_h);
+        for lens in &mut aniso_cal.lenses {
+            lens.fy = 200.0;
+        }
+        let aniso_vp = ViewportSize {
+            width: 128,
+            height: 144,
+        };
+        let aniso_pose = RenderPose {
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_degrees: 38.0,
+        };
+        // Purely horizontal stripes (constant in X, alternating every 2 rows in Y):
+        // horizontal RGSS taps must NOT blur vertically when dy_sq <= RGSS_MIN_SQ.
+        let mut hy = vec![0u8; (stripe_w * stripe_h) as usize];
+        for py in 0..stripe_h {
+            let v = if (py / 2) % 2 == 0 { 230 } else { 25 };
+            for px in 0..stripe_w {
+                hy[(py * stripe_w + px) as usize] = v;
+            }
+        }
+        let huv = vec![128u8; (stripe_w * (stripe_h / 2)) as usize];
+        let aniso_planes = [
+            Nv12Planes { y: &hy, uv: &huv },
+            Nv12Planes { y: &hy, uv: &huv },
+        ];
+        let aniso_cpu = stitch_rgba(
+            &aniso_planes,
+            &[(stripe_w, stripe_h); 2],
+            &aniso_cal,
+            &aniso_vp,
+            aniso_pose,
+            color,
+        )
+        .unwrap();
+        let aniso_maps = aniso_cal.surface_maps(&aniso_vp, aniso_pose);
+        let mut aniso_checked = 0usize;
+        for py in 48..96 {
+            for px in 44..84 {
+                let ndc = aniso_vp.pixel_ndc(px, py);
+                let off = ((py * aniso_vp.width + px) * 4) as usize;
+                let mut val = 0.0;
+                let mut cov = false;
+                for (map, rule) in &aniso_maps {
+                    if let Some(s) = map.sample_uv(ndc) {
+                        let c = sample_full_range_luma(&hy, stripe_w, stripe_h, s.u, s.v);
+                        if !cov {
+                            val = c;
+                            cov = true;
+                        } else {
+                            val += (c - val) * rule.alpha(s.edge);
+                        }
+                    }
+                }
+                if cov {
+                    let expected = val.round().clamp(0.0, 255.0) as u8;
+                    assert!(
+                        aniso_cpu[off].abs_diff(expected) <= 2,
+                        "anisotropic pixel ({px},{py}) blurred vertically: got {} vs {expected}",
+                        aniso_cpu[off]
+                    );
+                    aniso_checked += 1;
+                }
+            }
+        }
+        assert!(aniso_checked > 1_000, "expected >1k anisotropic pixels");
+    }
 }

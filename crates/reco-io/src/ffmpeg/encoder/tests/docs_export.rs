@@ -9,15 +9,29 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use super::super::catalog::{ALL_ENCODERS, EncoderSpec, QualityModel};
+use super::super::catalog::{
+    ALL_BITRATE_BUDGETS, ALL_ENCODERS, CodecBitrateBudget, EncoderSpec, QualityModel,
+};
 use super::super::container::{ALL_CONTAINERS, ContainerPolicy};
 use crate::output::BitDepth;
 
 #[derive(Serialize)]
 struct EncodersDoc {
     schema_version: u32,
+    bitrate_budgets: Vec<BitrateBudgetEntry>,
     encoders: Vec<EncoderEntry>,
     containers: Vec<ContainerEntry>,
+}
+
+#[derive(Serialize)]
+struct BitrateBudgetEntry {
+    codec: &'static str,
+    fast_target_mbps: u32,
+    fast_maxrate_mbps: u32,
+    balanced_target_mbps: u32,
+    balanced_maxrate_mbps: u32,
+    high_target_mbps: u32,
+    high_maxrate_mbps: u32,
 }
 
 #[derive(Serialize)]
@@ -30,6 +44,7 @@ struct EncoderEntry {
     main10: bool,
     staging_10bit: Option<&'static str>,
     numeric_quality: bool,
+    b_frame_policy: String,
     max_width: u32,
     max_height: u32,
     presets_1080p: String,
@@ -45,48 +60,72 @@ struct ContainerEntry {
     hevc_tag: Option<&'static str>,
 }
 
-fn format_presets(model: QualityModel) -> String {
-    match model {
+fn format_presets(spec: &EncoderSpec) -> String {
+    let budget = CodecBitrateBudget::for_codec(spec.codec);
+    match spec.quality_model {
         QualityModel::NvencVbr {
             fast,
             balanced,
             high,
             ..
         } => format!(
-            "Fast: {}/{}M CQ{} · Bal: {}/{}M CQ{} · High: {}/{}M CQ{}",
-            fast.bitrate_mbps,
-            fast.maxrate_mbps,
+            "Fast: {}/{}M CQ{} ({}) · Bal: {}/{}M CQ{} ({}) · High: {}/{}M CQ{} ({})",
+            budget.fast.0,
+            budget.fast.1,
             fast.cq,
-            balanced.bitrate_mbps,
-            balanced.maxrate_mbps,
+            fast.preset,
+            budget.balanced.0,
+            budget.balanced.1,
             balanced.cq,
-            high.bitrate_mbps,
-            high.maxrate_mbps,
+            balanced.preset,
+            budget.high.0,
+            budget.high.1,
             high.cq,
+            high.preset,
         ),
-        QualityModel::Qsv { .. } => "QSV global quality".into(),
-        QualityModel::VideoToolbox {
-            fast_maxrate_mbps,
-            balanced_maxrate_mbps,
-            high_maxrate_mbps,
+        QualityModel::Qsv {
+            fast_gq,
+            balanced_gq,
+            high_gq,
             ..
         } => format!(
-            "Maxrate {fast_maxrate_mbps} / {balanced_maxrate_mbps} / {high_maxrate_mbps} Mbps"
+            "Fast: Q{fast_gq} (max {}M) · Bal: Q{balanced_gq} (max {}M) · High: Q{high_gq} (max {}M)",
+            budget.fast.1, budget.balanced.1, budget.high.1,
         ),
-        QualityModel::VaapiQp { .. } => "VAAPI constant QP".into(),
-        QualityModel::AmfCqp => "AMF constant QP".into(),
-        QualityModel::MediaFoundation {
-            fast,
-            balanced,
-            high,
+        QualityModel::VideoToolbox {
+            fast_quality,
+            balanced_quality,
+            high_quality,
+            ..
         } => format!(
-            "Fast: Q{} {}M · Bal: Q{} {}M · High: Q{} {}M",
-            fast.quality,
-            fast.bitrate_mbps,
-            balanced.quality,
-            balanced.bitrate_mbps,
-            high.quality,
-            high.bitrate_mbps,
+            "Fast: Q{fast_quality} (max {}M) · Bal: Q{balanced_quality} (max {}M) · High: Q{high_quality} (max {}M)",
+            budget.fast.1, budget.balanced.1, budget.high.1,
+        ),
+        QualityModel::VaapiQp {
+            fast_qp,
+            balanced_qp,
+            high_qp,
+            use_global_quality,
+            ..
+        } => {
+            if use_global_quality {
+                format!("CQP q_index {fast_qp} / {balanced_qp} / {high_qp}")
+            } else {
+                format!("QP {fast_qp} / {balanced_qp} / {high_qp}")
+            }
+        }
+        QualityModel::AmfCqp {
+            fast_qp,
+            balanced_qp,
+            high_qp,
+        } => format!("CQP {fast_qp} / {balanced_qp} / {high_qp}"),
+        QualityModel::MediaFoundation {
+            fast_quality,
+            balanced_quality,
+            high_quality,
+        } => format!(
+            "Fast: Q{fast_quality} {}M · Bal: Q{balanced_quality} {}M · High: Q{high_quality} {}M",
+            budget.fast.0, budget.balanced.0, budget.high.0,
         ),
         QualityModel::SoftwareCrf {
             fast,
@@ -120,10 +159,26 @@ fn entry_from_spec(spec: &EncoderSpec) -> EncoderEntry {
         main10: staging_10bit.is_some(),
         staging_10bit,
         numeric_quality: spec.quality_model.supports_numeric_quality(),
+        b_frame_policy: spec.b_frames.label(),
         max_width: spec.max_width,
         max_height: spec.max_height,
-        presets_1080p: format_presets(spec.quality_model),
+        presets_1080p: format_presets(spec),
     }
+}
+
+fn bitrate_budget_entries() -> Vec<BitrateBudgetEntry> {
+    ALL_BITRATE_BUDGETS
+        .iter()
+        .map(|b| BitrateBudgetEntry {
+            codec: b.codec.label(),
+            fast_target_mbps: b.fast.0,
+            fast_maxrate_mbps: b.fast.1,
+            balanced_target_mbps: b.balanced.0,
+            balanced_maxrate_mbps: b.balanced.1,
+            high_target_mbps: b.high.0,
+            high_maxrate_mbps: b.high.1,
+        })
+        .collect()
 }
 
 fn container_entries() -> Vec<ContainerEntry> {
@@ -156,6 +211,7 @@ fn docs_json_path() -> PathBuf {
 fn exported_encoder_catalog_matches_docs_json() {
     let doc = EncodersDoc {
         schema_version: 1,
+        bitrate_budgets: bitrate_budget_entries(),
         encoders: ALL_ENCODERS.iter().map(entry_from_spec).collect(),
         containers: container_entries(),
     };

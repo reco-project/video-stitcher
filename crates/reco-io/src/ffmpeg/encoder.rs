@@ -14,14 +14,14 @@ mod silent_audio;
 
 use audio::AudioPassthrough;
 use catalog::{
-    EncoderFamily, EncoderSpec, StagingMode, find_encoder_spec, max_dimensions, specs_for_codec,
-    validate_selection,
+    BFramePolicy, EncoderFamily, EncoderSpec, StagingMode, find_encoder_spec, max_dimensions,
+    specs_for_codec, validate_selection,
 };
 use container::{
     ContainerPolicy, HevcHeaderCheck, OutputColor, apply_video_codec_tag,
     muxer_requires_global_header,
 };
-use options::validate_encoder_options;
+use options::{EncodeContext, default_gop_size, validate_encoder_options};
 use silent_audio::SilentAudio;
 // Re-imported for `audio.rs` (`use super::*`) and unit tests.
 use silent_audio::seconds_to_pts;
@@ -130,12 +130,16 @@ pub struct EncoderConfig {
     /// Matroska for streamable / write-while-read workflows (e.g.,
     /// the stacked-video replay backend).
     pub container: Container,
-    /// Override the encoder's group-of-pictures size (frames
-    /// between keyframes). `None` leaves ffmpeg / libx264 defaults
-    /// (typically 250 frames). Set a small value (e.g. 30) when
-    /// the output needs frequent keyframes for seekable replay or
-    /// fragmented-MP4 fragment flush cadence.
+    /// Override the encoder's group-of-pictures size (frames between keyframes).
+    /// `None` uses Reco's standard 2-second keyframe cadence (`round(2 * fps)`).
+    /// Set a shorter value (e.g. `30`) when replay or fragmented-MP4 consumers
+    /// need more frequent keyframes.
     pub gop_size: Option<u32>,
+    /// Enforce zero-B-frame low-latency encoding (`bf=0`) and tighter VBV buffer
+    /// sizing (`bufsize = maxrate`). Automatically enabled for network URLs,
+    /// FLV, fragmented MP4, and dual-output `stream_url`; set explicitly for
+    /// live preview recording or concurrent write-while-read replay.
+    pub low_latency: bool,
     /// Optional RTMP stream URL for simultaneous file + stream output.
     ///
     /// Shares the primary encoded packets through a bounded 60-packet FIFO.
@@ -167,6 +171,14 @@ impl EncoderConfig {
             BitDepth::Ten => Codec::HEVC,
         })
     }
+
+    fn is_live_or_low_latency(&self, path: &Path) -> bool {
+        self.low_latency
+            || crate::output::is_network_destination(path)
+            || self.container.is_streaming()
+            || self.container.is_fragmented()
+            || self.stream_url.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -175,6 +187,7 @@ struct ResolvedCandidate<'a> {
     family: EncoderFamily,
     is_hardware: bool,
     staging: StagingMode,
+    b_frames: BFramePolicy,
 }
 
 struct OpenedVideoEncoder {
@@ -222,6 +235,7 @@ pub struct VideoEncoder {
     stream: Option<StreamOutput>,
     stream_monitor: Option<StreamMonitor>,
     broadcast_clock: Option<super::encoder_timing::BroadcastClock>,
+    reorder_dts: Option<super::encoder_timing::ReorderDts>,
 }
 
 /// State for a secondary RTMP stream output that receives cloned packets
@@ -357,6 +371,7 @@ impl VideoEncoder {
         let candidates = Self::resolve_candidates(config)?;
         let candidates = Self::filter_candidates_by_dimensions(candidates, width, height, config)?;
         let policy = ContainerPolicy::for_container(config.container);
+        let is_live = config.is_live_or_low_latency(path);
 
         // Try each candidate — create a fresh output context per attempt
         // because add_stream + write_header can leave the context in a
@@ -373,57 +388,90 @@ impl VideoEncoder {
                 continue;
             }
 
-            // The selected container is authoritative, even without a matching extension.
-            let mut octx = OutputIo::open(path, policy.muxer_name(), config, false)?;
+            // If a hardware encoder rejects offline B-frames (e.g. older GPUs or
+            // low-power QSV paths), retry the same hardware encoder with bf=0
+            // before falling back to software.
+            let initial_allow_b_frames = !is_live;
+            let mut open_attempts = Vec::with_capacity(2);
+            open_attempts.push(initial_allow_b_frames);
+            if candidate.is_hardware
+                && candidate
+                    .b_frames
+                    .effective_bf(initial_allow_b_frames)
+                    .is_some_and(|bf| bf > 0)
+            {
+                open_attempts.push(false);
+            }
 
-            match Self::try_open(
-                &mut octx, codec, candidate, width, height, fps, config, color,
-            ) {
-                Ok(opened) => {
-                    let hevc_color = if color.has_tags() && codec.id() == codec::Id::HEVC {
-                        let filter =
-                            match HevcColor::new(&opened.encoder, color.metadata, color.full_range)
-                            {
+            for (attempt_idx, allow_b_frames) in open_attempts.into_iter().enumerate() {
+                // The selected container is authoritative, even without a matching extension.
+                let mut octx = OutputIo::open(path, policy.muxer_name(), config, false)?;
+
+                match Self::try_open(
+                    &mut octx,
+                    codec,
+                    candidate,
+                    width,
+                    height,
+                    fps,
+                    config,
+                    color,
+                    is_live,
+                    allow_b_frames,
+                ) {
+                    Ok(opened) => {
+                        let hevc_color = if color.has_tags() && codec.id() == codec::Id::HEVC {
+                            let filter = match HevcColor::new(
+                                &opened.encoder,
+                                color.metadata,
+                                color.full_range,
+                            ) {
                                 Ok(filter) => filter,
                                 Err(error) => {
                                     last_err = Some(error.into());
-                                    continue;
+                                    break;
                                 }
                             };
-                        octx.stream_mut(opened.stream_index)
-                            .expect("video stream we just added")
-                            .set_parameters(filter.parameters()?);
-                        Some(filter)
-                    } else {
-                        None
-                    };
+                            octx.stream_mut(opened.stream_index)
+                                .expect("video stream we just added")
+                                .set_parameters(filter.parameters()?);
+                            Some(filter)
+                        } else {
+                            None
+                        };
 
-                    return Self::finish_muxer_setup(
-                        octx,
-                        opened,
-                        hevc_color,
-                        codec.id(),
-                        candidate,
-                        policy,
-                        path,
-                        width,
-                        height,
-                        fps,
-                        config,
-                        color,
-                        live_audio,
-                    );
-                }
-                Err(e) => {
-                    if forced_encoder {
-                        log::warn!("Encoder {} failed to open: {e}", candidate.name);
-                    } else {
-                        log::debug!(
-                            "Encoder {} failed to open: {e}, trying next...",
-                            candidate.name
+                        return Self::finish_muxer_setup(
+                            octx,
+                            opened,
+                            hevc_color,
+                            codec.id(),
+                            candidate,
+                            policy,
+                            path,
+                            width,
+                            height,
+                            fps,
+                            config,
+                            color,
+                            live_audio,
                         );
                     }
-                    last_err = Some(e);
+                    Err(e) => {
+                        if attempt_idx == 0 && allow_b_frames && candidate.is_hardware {
+                            log::warn!(
+                                "Hardware encoder {} failed with offline B-frames ({e}); retrying with bf=0",
+                                candidate.name
+                            );
+                        } else if forced_encoder {
+                            log::warn!("Encoder {} failed to open: {e}", candidate.name);
+                        } else {
+                            log::debug!(
+                                "Encoder {} failed to open: {e}, trying next...",
+                                candidate.name
+                            );
+                        }
+                        last_err = Some(e);
+                    }
                 }
             }
         }
@@ -593,11 +641,13 @@ impl VideoEncoder {
                 .or_else(|| EncoderFamily::from_suffix(name))
                 .unwrap_or(EncoderFamily::Software);
             let is_hardware = spec.is_some_and(EncoderSpec::is_hardware);
+            let b_frames = spec.map_or(BFramePolicy::Disabled, |s| s.b_frames);
             vec![ResolvedCandidate {
                 name: name.as_str(),
                 family,
                 is_hardware,
                 staging,
+                b_frames,
             }]
         } else {
             specs_for_codec(config.auto_codec())
@@ -611,6 +661,7 @@ impl VideoEncoder {
                         family: spec.family,
                         is_hardware: spec.is_hardware(),
                         staging: spec.staging_for(bit_depth)?,
+                        b_frames: spec.b_frames,
                     })
                 })
                 .collect()
@@ -636,6 +687,8 @@ impl VideoEncoder {
         fps: Rational,
         config: &EncoderConfig,
         color: OutputColor,
+        is_live: bool,
+        allow_b_frames: bool,
     ) -> Result<OpenedVideoEncoder, EncodeError> {
         let needs_global_header = muxer_requires_global_header(octx);
 
@@ -649,6 +702,13 @@ impl VideoEncoder {
         enc.set_width(width);
         enc.set_height(height);
         enc.set_format(candidate.staging.encoder_pixel_format());
+        // Explicitly signal cosited-left 4:2:0 chroma (MPEG-2 / H.264 / HEVC / AV1 default),
+        // matching both swscale and reco-core's GPU/CPU NV12 and P010 shaders.
+        // SAFETY: `enc` is a live, not-yet-opened encoder context.
+        unsafe {
+            (*enc.as_mut_ptr()).chroma_sample_location =
+                ffmpeg::sys::AVChromaLocation::AVCHROMA_LOC_LEFT;
+        }
         if let Some(primaries) = color.metadata.primaries {
             enc.set_color_primaries(primaries);
         }
@@ -669,12 +729,10 @@ impl VideoEncoder {
         let encoder_time_base = super::encoder_timing::TIME_BASE;
         enc.set_time_base(encoder_time_base);
 
-        // Optional GOP override for callers that need short keyframe
-        // intervals (replay-recording fMP4, live streaming). Applied
-        // before `open_with` so libx264 / libx265 / etc. pick it up.
-        if let Some(gop) = config.gop_size {
-            enc.set_gop(gop);
-        }
+        // Standardize GOP to a 2-second keyframe cadence unless caller overrides it.
+        let fps_f64 = f64::from(fps.0) / f64::from(fps.1);
+        let gop = config.gop_size.unwrap_or_else(|| default_gop_size(fps_f64));
+        enc.set_gop(gop);
 
         if needs_global_header {
             enc.set_flags(codec::Flags::GLOBAL_HEADER);
@@ -707,25 +765,25 @@ impl VideoEncoder {
         // canonical ffmpeg-next transcode example follows the same
         // pattern: set params, open, re-set params.
         ost.set_parameters(&enc);
+        let encode_ctx = EncodeContext {
+            width,
+            height,
+            fps: fps_f64,
+            bit_depth: config.bit_depth,
+            is_live,
+            allow_b_frames,
+        };
         let mut opts = options::build_encoder_opts(
             candidate.name,
             config.quality,
             config.preset.as_deref(),
-            width,
-            height,
-            config.bit_depth,
+            encode_ctx,
         );
         if candidate.family == EncoderFamily::Nvenc
             && let Some(device) = &config.device
         {
             opts.set("gpu", device);
         }
-        // B-frames cause negative initial PTS offsets and frame reordering
-        // in the encoded output. For real-time stitching they add latency
-        // with no visual benefit, so default to 0. RECO_X264_BFRAMES
-        // overrides for offline encodes that can tolerate the reordering.
-        let bf = std::env::var("RECO_X264_BFRAMES").unwrap_or_else(|_| "0".to_string());
-        opts.set("bf", &bf);
         validate_encoder_options(&enc, &opts)?;
         let encoder = enc.open_with(opts)?;
         ost.set_parameters(&encoder);
@@ -870,6 +928,29 @@ impl VideoEncoder {
             config.interrupted.clone(),
         );
 
+        let mut yuv_frame =
+            VideoFrame::new(candidate.staging.staging_pixel_format(), width, height);
+        // SAFETY: `yuv_frame` is newly allocated and uniquely owned.
+        unsafe {
+            (*yuv_frame.as_mut_ptr()).chroma_location =
+                ffmpeg::sys::AVChromaLocation::AVCHROMA_LOC_LEFT;
+        }
+
+        let timeline = super::encoder_timing::Timeline::new(fps);
+        let reorder_dts = if matches!(
+            catalog::find_encoder_spec(candidate.name).map(|s| s.family),
+            Some(catalog::EncoderFamily::Nvenc | catalog::EncoderFamily::Qsv)
+        ) {
+            // SAFETY: `opened.encoder` is a live, opened FFmpeg encoder context.
+            let delay = unsafe {
+                let raw = &*opened.encoder.as_ptr();
+                raw.has_b_frames.max(raw.max_b_frames).max(0) as usize
+            };
+            super::encoder_timing::ReorderDts::new(delay, timeline.duration_us())
+        } else {
+            None
+        };
+
         Ok(Self {
             octx,
             encoder: opened.encoder,
@@ -879,19 +960,20 @@ impl VideoEncoder {
             stream_index: opened.stream_index,
             encoder_time_base: opened.encoder_time_base,
             output_time_base,
-            timeline: super::encoder_timing::Timeline::new(fps),
+            timeline,
             width,
             height,
             finished: false,
             encoder_name: candidate.name.to_string(),
             header_check,
             hevc_color,
-            yuv_frame: VideoFrame::new(candidate.staging.staging_pixel_format(), width, height),
+            yuv_frame,
             hardware_upload: opened.hardware_upload,
             audio,
             stream,
             stream_monitor,
             broadcast_clock,
+            reorder_dts,
         })
     }
 
@@ -1112,6 +1194,9 @@ impl VideoEncoder {
             }
         }
         self.timeline.accept(pts, pts_us.is_some());
+        if let Some(ref mut reorder_dts) = self.reorder_dts {
+            reorder_dts.push_frame_pts(pts);
+        }
         self.receive_and_write_packets()?;
         Ok(())
     }
@@ -1132,6 +1217,20 @@ impl VideoEncoder {
         Ok(())
     }
 
+    /// Guarantee `self.yuv_frame` owns writable plane buffers before mutating it.
+    ///
+    /// With B-frames or lookahead enabled, libavcodec retains `AVBufferRef`
+    /// references to previously submitted frames; mutating planes in place
+    /// without `av_frame_make_writable` would corrupt buffered reference frames.
+    fn ensure_yuv_frame_writable(&mut self) -> Result<(), EncodeError> {
+        // SAFETY: the staging AVFrame is live and exclusively owned by `self`.
+        let status = unsafe { ffmpeg::sys::av_frame_make_writable(self.yuv_frame.as_mut_ptr()) };
+        if status < 0 {
+            return Err(ffmpeg::Error::from(status).into());
+        }
+        Ok(())
+    }
+
     /// Write an RGBA frame to an 8-bit encoder.
     ///
     /// `pts_us` follows [`reco_core::sink::OutputFrame::pts_us`]. The output uses a microsecond encoder clock; the container may quantize it further. Network destinations pace encoded packets on one wall clock; ordinary file output is unrestricted. Frames are not duplicated.
@@ -1147,10 +1246,6 @@ impl VideoEncoder {
         pts_us: Option<i64>,
     ) -> Result<(), EncodeError> {
         self.require_8bit_input()?;
-        let (scaler, rgba_frame) = self
-            .rgba_input
-            .as_mut()
-            .expect("8-bit encoder has an RGBA scaler");
         let expected = self.width as usize * self.height as usize * 4;
         if rgba_data.len() != expected {
             return Err(EncodeError::FrameSizeMismatch {
@@ -1158,7 +1253,12 @@ impl VideoEncoder {
                 actual: rgba_data.len(),
             });
         }
+        self.ensure_yuv_frame_writable()?;
 
+        let (scaler, rgba_frame) = self
+            .rgba_input
+            .as_mut()
+            .expect("8-bit encoder has an RGBA scaler");
         let stride = rgba_frame.stride(0);
         let row_bytes = self.width as usize * 4;
         if stride == row_bytes {
@@ -1202,6 +1302,7 @@ impl VideoEncoder {
                 actual: nv12_data.len(),
             });
         }
+        self.ensure_yuv_frame_writable()?;
 
         let w = self.width as usize;
         let h = self.height as usize;
@@ -1283,12 +1384,7 @@ impl VideoEncoder {
             });
         }
 
-        // SAFETY: the staging AVFrame is live. The encoder may still hold a
-        // reference after a previous submission, so ensure the planes are writable.
-        let status = unsafe { ffmpeg::sys::av_frame_make_writable(self.yuv_frame.as_mut_ptr()) };
-        if status < 0 {
-            return Err(ffmpeg::Error::from(status).into());
-        }
+        self.ensure_yuv_frame_writable()?;
         p010::stage(p010_data, &mut self.yuv_frame);
         self.send_current_yuv_frame(pts_us)
     }
@@ -1347,6 +1443,7 @@ impl VideoEncoder {
                 actual: u.len().max(v.len()),
             });
         }
+        self.ensure_yuv_frame_writable()?;
 
         // Y plane: identical for both YUV420P and NV12.
         let y_stride = self.yuv_frame.stride(0);
@@ -1475,6 +1572,11 @@ impl VideoEncoder {
     fn receive_and_write_packets(&mut self) -> Result<(), EncodeError> {
         let mut packet = ffmpeg::Packet::empty();
         while receive_encoded_packet(&mut self.encoder, &mut packet)? {
+            if let Some(ref mut reorder_dts) = self.reorder_dts
+                && let Some(dts) = reorder_dts.pop_packet_dts()
+            {
+                packet.set_dts(Some(dts));
+            }
             if let Some(check) = &mut self.header_check
                 && check.verify(&packet, (self.width, self.height))?
             {
@@ -1624,7 +1726,16 @@ mod tests {
         width: u32,
         height: u32,
     ) -> ffmpeg::Dictionary<'static> {
-        options::build_encoder_opts(name, quality, preset, width, height, BitDepth::Eight)
+        options::build_encoder_opts(
+            name,
+            quality,
+            preset,
+            EncodeContext {
+                width,
+                height,
+                ..EncodeContext::offline_1080p30()
+            },
+        )
     }
 
     #[test]
@@ -1657,6 +1768,7 @@ mod tests {
                     software_only: true,
                     encoder_name: Some("libx264".into()),
                     preset: Some("ultrafast".into()),
+                    low_latency: true,
                     ..Default::default()
                 };
                 let mut encoder =
@@ -1976,20 +2088,51 @@ mod tests {
         assert_eq!(seconds_to_pts(f64::NAN, Rational(1, 44_100)), 0);
     }
 
-    /// Bitrate ceilings scale with output resolution vs the 1080p baseline.
+    /// Bitrate ceilings scale with output resolution, frame rate, and bit depth
+    /// relative to the 1080p30 8-bit baseline.
     #[test]
-    fn bitrate_scales_with_resolution() {
-        // 1080p: unchanged baseline.
-        assert_eq!(scale_bitrate_mbps(30, 1920, 1080), 30);
+    fn bitrate_scales_with_resolution_fps_and_bit_depth() {
+        // 1080p30 8-bit: unchanged baseline.
+        assert_eq!(
+            scale_bitrate_mbps(30, 1920, 1080, 30.0, BitDepth::Eight),
+            30
+        );
         // 2560x1440 (~1.78x pixels).
-        assert_eq!(scale_bitrate_mbps(30, 2560, 1440), 53);
+        assert_eq!(
+            scale_bitrate_mbps(30, 2560, 1440, 30.0, BitDepth::Eight),
+            53
+        );
         // 4K (4x pixels).
-        assert_eq!(scale_bitrate_mbps(30, 3840, 2160), 120);
+        assert_eq!(
+            scale_bitrate_mbps(30, 3840, 2160, 30.0, BitDepth::Eight),
+            120
+        );
         // Clamped: very high res caps at 8x.
-        assert_eq!(scale_bitrate_mbps(30, 7680, 4320), 240);
+        assert_eq!(
+            scale_bitrate_mbps(30, 7680, 4320, 30.0, BitDepth::Eight),
+            240
+        );
         // Clamped: low res floors at 0.5x, never below 1 Mbps.
-        assert_eq!(scale_bitrate_mbps(30, 640, 360), 15);
-        assert_eq!(scale_bitrate_mbps(1, 320, 240), 1);
+        assert_eq!(scale_bitrate_mbps(30, 640, 360, 30.0, BitDepth::Eight), 15);
+        assert_eq!(scale_bitrate_mbps(1, 320, 240, 30.0, BitDepth::Eight), 1);
+
+        // Sublinear FPS scaling: (fps / 30)^0.55 (~1.464x at 60 fps, ~0.885x at 24 fps).
+        assert_eq!(
+            scale_bitrate_mbps(12, 1920, 1080, 60.0, BitDepth::Eight),
+            18
+        );
+        assert_eq!(
+            scale_bitrate_mbps(12, 1920, 1080, 24.0, BitDepth::Eight),
+            11
+        );
+        assert_eq!(
+            scale_bitrate_mbps(12, 1920, 1080, 120.0, BitDepth::Eight),
+            26
+        );
+
+        // 10-bit / HDR headroom: 1.20x.
+        assert_eq!(scale_bitrate_mbps(15, 1920, 1080, 30.0, BitDepth::Ten), 18);
+        assert_eq!(scale_bitrate_mbps(22, 1920, 1080, 30.0, BitDepth::Ten), 26);
     }
 
     fn parse_mbps(value: &str) -> u32 {
@@ -2011,7 +2154,7 @@ mod tests {
                 "60",
                 18,
             ),
-            ("h264_videotoolbox", "high", QualityPreset::High, "70", 30),
+            ("h264_videotoolbox", "high", QualityPreset::High, "75", 30),
             ("hevc_videotoolbox", "main", QualityPreset::Fast, "50", 10),
             (
                 "hevc_videotoolbox",
@@ -2020,7 +2163,7 @@ mod tests {
                 "60",
                 14,
             ),
-            ("hevc_videotoolbox", "main", QualityPreset::High, "70", 22),
+            ("hevc_videotoolbox", "main", QualityPreset::High, "75", 22),
         ];
 
         for (encoder, profile, preset, expected_gq, base_mbps) in cases {
@@ -2030,6 +2173,11 @@ mod tests {
                 opts_1080p.get("maxrate").map(parse_mbps),
                 Some(base_mbps),
                 "{encoder} {preset:?} 1080p maxrate"
+            );
+            assert_eq!(
+                opts_1080p.get("bufsize").map(parse_mbps),
+                Some(base_mbps * 2),
+                "{encoder} {preset:?} 1080p offline bufsize"
             );
             assert_eq!(opts_1080p.get("profile"), Some(profile));
 
@@ -2045,7 +2193,13 @@ mod tests {
             let opts_720p = build_encoder_opts(encoder, Quality::Preset(preset), None, 1280, 720);
             assert_eq!(
                 opts_720p.get("maxrate").map(parse_mbps),
-                Some(scale_bitrate_mbps(base_mbps, 1280, 720)),
+                Some(scale_bitrate_mbps(
+                    base_mbps,
+                    1280,
+                    720,
+                    30.0,
+                    BitDepth::Eight
+                )),
                 "{encoder} {preset:?} 720p maxrate"
             );
         }
@@ -2306,5 +2460,189 @@ mod tests {
 
         let err = set_container_metadata_tag(&mut octx, "comment", "bad\0value").unwrap_err();
         assert!(matches!(err, EncodeError::InvalidConfig(_)));
+    }
+
+    /// Build a moving gradient NV12 frame so B-frame predictors are exercised
+    /// and reference-frame overwrite bugs would immediately corrupt decoding.
+    fn synthetic_moving_nv12(width: usize, height: usize, frame_idx: usize) -> Vec<u8> {
+        let mut buf = vec![128u8; width * height * 3 / 2];
+        let y_plane = &mut buf[..width * height];
+        for row in 0..height {
+            for col in 0..width {
+                let wave = ((col + frame_idx * 5) ^ (row + frame_idx * 3)) & 0x7f;
+                y_plane[row * width + col] = 32 + wave as u8;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn offline_exports_enable_b_frames_with_valid_pts_dts_across_containers() {
+        crate::init();
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h, count) = (128u32, 96u32, 24usize);
+
+        for (container, ext) in [
+            (Container::Mp4, "mp4"),
+            (Container::Mov, "mov"),
+            (Container::Mkv, "mkv"),
+        ] {
+            let path = dir.path().join(format!("offline_bf.{ext}"));
+            let config = EncoderConfig {
+                software_only: true,
+                encoder_name: Some("libx264".into()),
+                preset: Some("faster".into()),
+                container,
+                ..Default::default()
+            };
+            let mut enc = VideoEncoder::new(&path, w, h, Rational(30, 1), &config).unwrap();
+            for i in 0..count {
+                let frame = synthetic_moving_nv12(w as usize, h as usize, i);
+                enc.write_nv12_frame(&frame, None).unwrap();
+            }
+            enc.finish().unwrap();
+            drop(enc);
+
+            let mut ictx = format::input(&path).unwrap();
+            let video_stream = ictx.streams().best(ffmpeg::media::Type::Video).unwrap();
+            let stream_idx = video_stream.index();
+            let mut decoder = codec::context::Context::from_parameters(video_stream.parameters())
+                .unwrap()
+                .decoder()
+                .video()
+                .unwrap();
+
+            let mut packet_count = 0usize;
+            let mut prev_dts: Option<i64> = None;
+            let mut decoded_pts = Vec::new();
+            let mut b_frame_count = 0usize;
+            let mut frame = VideoFrame::empty();
+
+            for (stream, packet) in ictx.packets() {
+                if stream.index() != stream_idx {
+                    continue;
+                }
+                packet_count += 1;
+                if let (Some(dts), Some(pts)) = (packet.dts(), packet.pts()) {
+                    assert!(
+                        dts <= pts,
+                        "{container:?}: packet dts ({dts}) > pts ({pts})"
+                    );
+                }
+                if let Some(dts) = packet.dts() {
+                    if let Some(prev) = prev_dts {
+                        assert!(
+                            dts > prev,
+                            "{container:?}: non-monotonic dts ({dts} <= {prev})"
+                        );
+                    }
+                    prev_dts = Some(dts);
+                }
+                decoder.send_packet(&packet).unwrap();
+                while decoder.receive_frame(&mut frame).is_ok() {
+                    if frame.kind() == ffmpeg::picture::Type::B {
+                        b_frame_count += 1;
+                    }
+                    decoded_pts.push(frame.pts().expect("decoded frame pts"));
+                }
+            }
+            decoder.send_eof().unwrap();
+            while decoder.receive_frame(&mut frame).is_ok() {
+                if frame.kind() == ffmpeg::picture::Type::B {
+                    b_frame_count += 1;
+                }
+                decoded_pts.push(frame.pts().expect("decoded frame pts"));
+            }
+
+            assert_eq!(packet_count, count, "{container:?}: packet count mismatch");
+            assert_eq!(
+                decoded_pts.len(),
+                count,
+                "{container:?}: decoded frame count mismatch"
+            );
+            assert!(
+                b_frame_count > 0,
+                "{container:?}: expected offline B-frames, got 0"
+            );
+            assert_eq!(
+                decoded_pts[0], 0,
+                "{container:?}: first decoded frame must start at PTS 0"
+            );
+            assert!(
+                decoded_pts.windows(2).all(|pair| pair[0] < pair[1]),
+                "{container:?}: decoded PTS must be strictly increasing: {decoded_pts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_and_low_latency_outputs_disable_b_frames() {
+        crate::init();
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h, count) = (128u32, 96u32, 18usize);
+
+        let cases = [
+            ("low_latency_mp4.mp4", Container::Mp4, true),
+            ("fragmented.mp4", Container::Mp4Fragmented, false),
+            ("stream.flv", Container::Flv, false),
+        ];
+
+        for (filename, container, low_latency) in cases {
+            let path = dir.path().join(filename);
+            let config = EncoderConfig {
+                software_only: true,
+                encoder_name: Some("libx264".into()),
+                preset: Some("faster".into()),
+                container,
+                low_latency,
+                ..Default::default()
+            };
+            let mut enc = VideoEncoder::new(&path, w, h, Rational(30, 1), &config).unwrap();
+            for i in 0..count {
+                let frame = synthetic_moving_nv12(w as usize, h as usize, i);
+                enc.write_nv12_frame(&frame, None).unwrap();
+            }
+            enc.finish().unwrap();
+            drop(enc);
+
+            let mut ictx = format::input(&path).unwrap();
+            let video_stream = ictx.streams().best(ffmpeg::media::Type::Video).unwrap();
+            let stream_idx = video_stream.index();
+            let mut decoder = codec::context::Context::from_parameters(video_stream.parameters())
+                .unwrap()
+                .decoder()
+                .video()
+                .unwrap();
+
+            let mut frame = VideoFrame::empty();
+            let mut b_frame_count = 0usize;
+            for (stream, packet) in ictx.packets() {
+                if stream.index() != stream_idx {
+                    continue;
+                }
+                if let (Some(dts), Some(pts)) = (packet.dts(), packet.pts()) {
+                    assert_eq!(
+                        dts, pts,
+                        "{filename}: low-latency/live output must have dts == pts"
+                    );
+                }
+                decoder.send_packet(&packet).unwrap();
+                while decoder.receive_frame(&mut frame).is_ok() {
+                    if frame.kind() == ffmpeg::picture::Type::B {
+                        b_frame_count += 1;
+                    }
+                }
+            }
+            decoder.send_eof().unwrap();
+            while decoder.receive_frame(&mut frame).is_ok() {
+                if frame.kind() == ffmpeg::picture::Type::B {
+                    b_frame_count += 1;
+                }
+            }
+            assert_eq!(
+                b_frame_count, 0,
+                "{filename}: low-latency/live output must emit zero B-frames"
+            );
+        }
     }
 }

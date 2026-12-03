@@ -86,18 +86,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y_word_idx = (py * w + px) / 4u;
     output[y_word_idx] = y_packed;
 
-    // UV plane: only on even rows (one chroma sample per 2×2 block)
+    // UV plane: only on even rows (one cosited-left chroma sample per 2×2 block,
+    // matching MPEG-2/H.264/HEVC AVCHROMA_LOC_LEFT siting with [1, 2, 1]/4 horizontal
+    // and [1, 1]/2 vertical filtering).
     if (py & 1u) == 0u {
-        // Load pixels from the row below for chroma averaging
         let ny = min(py + 1u, h - 1u);
+        let px_prev = select(px - 1u, 0u, px == 0u);
+        let rgb_prev = textureLoad(input, vec2<u32>(px_prev, py), 0).rgb;
+        let rgb_prev_b = textureLoad(input, vec2<u32>(px_prev, ny), 0).rgb;
         let rgb0b = textureLoad(input, vec2<u32>(px, ny), 0).rgb;
         let rgb1b = textureLoad(input, vec2<u32>(min(px + 1u, w - 1u), ny), 0).rgb;
         let rgb2b = textureLoad(input, vec2<u32>(min(px + 2u, w - 1u), ny), 0).rgb;
         let rgb3b = textureLoad(input, vec2<u32>(min(px + 3u, w - 1u), ny), 0).rgb;
 
-        // Average each 2×2 block for chroma
-        let avg_left = (rgb0 + rgb1 + rgb0b + rgb1b) * 0.25;
-        let avg_right = (rgb2 + rgb3 + rgb2b + rgb3b) * 0.25;
+        // Cosited-left [1, 2, 1]/4 horizontal × [1, 1]/2 vertical filter centered on
+        // even luma columns `px` (left pair) and `px + 2` (right pair).
+        let avg_left = ((rgb_prev + 2.0 * rgb0 + rgb1) + (rgb_prev_b + 2.0 * rgb0b + rgb1b)) * 0.125;
+        let avg_right = ((rgb1 + 2.0 * rgb2 + rgb3) + (rgb1b + 2.0 * rgb2b + rgb3b)) * 0.125;
 
         let cb0 = srgb_to_cb(avg_left);
         let cr0 = srgb_to_cr(avg_left);

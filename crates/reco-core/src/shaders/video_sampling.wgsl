@@ -94,17 +94,19 @@ fn sample_video(uv: vec2<f32>, flags: vec4<u32>) -> vec4<f32> {
 }
 
 // Squared minification range in source texels per output pixel.
-// Below RGSS_MIN_SQ (1.05^2): exact single-tap bilinear (zero overhead, no blur).
-// Across [1.05, 1.25]: tap spread ramps continuously from 0 to 1 (no seam pop).
-// Above RGSS_FULL_SQ (1.25^2): full canonical 4-tap RGSS.
+// Below RGSS_MIN_SQ (1.35^2): exact single-tap bilinear (preserves crispness
+// through mild perspective warps with zero overhead).
+// Across [1.35, 2.0]: per-axis tap spread ramps continuously from 0 to 1 so
+// anisotropic perspective warps only antialias along the minified axis.
+// Above RGSS_FULL_SQ (2.0^2): full canonical 4-tap RGSS.
 // SYNC_WITH: stitch/cpu.rs `RGSS_MIN_SQ` / `RGSS_FULL_SQ`.
-const RGSS_MIN_SQ: f32 = 1.1025;
-const RGSS_FULL_SQ: f32 = 1.5625;
+const RGSS_MIN_SQ: f32 = 1.8225;
+const RGSS_FULL_SQ: f32 = 4.0;
 
-/// Sample the input planes with adaptive 4-tap rotated-grid supersampling
-/// (RGSS) when the warp minifies the source. At 1:1 or magnified sampling
-/// (`<= 1.05` texels/px) this takes a single bilinear fetch with zero extra
-/// overhead or blurring.
+/// Sample the input planes with adaptive anisotropic 4-tap rotated-grid
+/// supersampling (RGSS) when the warp minifies the source. At 1:1, magnified,
+/// or mildly minified sampling (`<= 1.35` texels/px on both axes) this takes a
+/// single bilinear fetch with zero extra overhead or blurring.
 ///
 /// `ddx` and `ddy` must be computed by the caller in uniform control flow.
 /// Only taps inside the valid `[0, 1]^2` source domain are averaged so lens
@@ -119,14 +121,18 @@ fn sample_video_aa(
     let tex_size = select(raw_dims, raw_dims.yx, flags.z == 2u || flags.z == 3u);
     let dx_tex = ddx * tex_size;
     let dy_tex = ddy * tex_size;
-    let footprint_sq = max(dot(dx_tex, dx_tex), dot(dy_tex, dy_tex));
+    let dx_sq = dot(dx_tex, dx_tex);
+    let dy_sq = dot(dy_tex, dy_tex);
+    let footprint_sq = max(dx_sq, dy_sq);
     if !(footprint_sq > RGSS_MIN_SQ) {
         return sample_video(uv, flags);
     }
 
-    let spread = min((footprint_sq - RGSS_MIN_SQ) * (1.0 / (RGSS_FULL_SQ - RGSS_MIN_SQ)), 1.0);
-    let sddx = ddx * spread;
-    let sddy = ddy * spread;
+    let inv_span = 1.0 / (RGSS_FULL_SQ - RGSS_MIN_SQ);
+    let spread_x = clamp((dx_sq - RGSS_MIN_SQ) * inv_span, 0.0, 1.0);
+    let spread_y = clamp((dy_sq - RGSS_MIN_SQ) * inv_span, 0.0, 1.0);
+    let sddx = ddx * spread_x;
+    let sddy = ddy * spread_y;
 
     var accum = vec3<f32>(0.0);
     var weight = 0.0;

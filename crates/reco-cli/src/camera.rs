@@ -317,6 +317,7 @@ pub fn run_camera(
         gop_size: Some(60),
         stream_url: stream_url.map(|s| s.to_string()),
         interrupted: Some(interrupted.clone()),
+        low_latency: true,
         ..Default::default()
     };
 

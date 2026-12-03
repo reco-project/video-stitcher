@@ -269,6 +269,7 @@ impl App {
             fps_rational,
             &reco_io::ffmpeg::encoder::EncoderConfig {
                 color_metadata: source.color_metadata(),
+                low_latency: true,
                 ..Default::default()
             },
         ) {

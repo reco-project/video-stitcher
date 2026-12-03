@@ -64,6 +64,7 @@ impl Default for StackedEncoderConfig {
                 // at 30fps costs ~5-10% bitrate vs the libx264
                 // default of 250.
                 gop_size: Some(30),
+                low_latency: true,
                 stream_url: None,
                 ..Default::default()
             },
