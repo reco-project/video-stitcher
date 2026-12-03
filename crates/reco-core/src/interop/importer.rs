@@ -641,7 +641,7 @@ impl NativeImporter {
     pub(crate) fn import_metal_frame(
         &mut self,
         gpu: &GpuContext,
-        cameras: &[crate::source::MetalCameraFrame],
+        cameras: &[super::metal::RetainedCVPixelBuffer],
     ) -> Result<super::metal::ImportedFrame, String> {
         if self.metal_cache.is_none() {
             self.metal_cache =
