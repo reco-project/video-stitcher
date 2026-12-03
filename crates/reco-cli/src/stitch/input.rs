@@ -1,7 +1,8 @@
 //! Live input policy at the command boundary; execution stays in reco-io.
 
-use reco_io::rtsp::{RtspConfig, RtspInput};
 use std::time::Duration;
+
+use reco_io::{RtspConfig, SourceSpec};
 
 /// Parse one selected camera's encoded audio, or an explicit opt-out.
 pub fn parse_audio_source(value: &str) -> Result<reco_io::output::AudioMode, String> {
@@ -20,7 +21,7 @@ pub fn parse_audio_source(value: &str) -> Result<reco_io::output::AudioMode, Str
 #[group(skip)]
 pub struct LiveInputArgs {
     /// RTSP output cadence, e.g. 30 or 30000/1001. Required for RTSP input.
-    #[arg(long, value_parser = parse_rate, requires = "rtsp_offsets_us", conflicts_with_all = ["start_time", "end_time", "sync_offset"])]
+    #[arg(long, value_parser = reco_io::source::parse_fps_rational, requires = "rtsp_offsets_us", conflicts_with_all = ["start_time", "end_time", "sync_offset"])]
     rtsp_fps: Option<(u32, u32)>,
 
     /// One media timestamp offset per input, comma-separated in microseconds. Zero assumes an already shared timestamp origin; arrival order cannot synchronize cameras.
@@ -64,27 +65,21 @@ impl LiveInputArgs {
         calibration: reco_core::calibration::Calibration,
         output: &str,
     ) -> anyhow::Result<reco_io::StitchJob> {
-        let network = inputs.iter().any(|input| input.contains("://"));
-        if !network {
+        let mut spec = SourceSpec::parse_inputs(inputs)?;
+        if spec.is_file() {
             anyhow::ensure!(self.rtsp_fps.is_none(), "RTSP options require RTSP inputs");
-            let inputs = inputs
-                .iter()
-                .map(|input| reco_io::InputPath::parse_segments(input));
             return Ok(reco_io::StitchJob::with_calibration(
-                inputs,
+                spec,
                 calibration,
                 output,
             ));
         }
-        anyhow::ensure!(
-            inputs.iter().all(|input| input.starts_with("rtsp://")),
-            "network input requires only rtsp:// URLs; file/stream mixing is unsupported"
-        );
+
         let fps = self.rtsp_fps.ok_or_else(|| {
             anyhow::anyhow!("RTSP input requires --rtsp-fps and --rtsp-offsets-us")
         })?;
         anyhow::ensure!(
-            self.rtsp_offsets_us.len() == inputs.len(),
+            self.rtsp_offsets_us.len() == spec.camera_count(),
             "--rtsp-offsets-us needs one offset per RTSP input"
         );
         anyhow::ensure!(
@@ -103,14 +98,9 @@ impl LiveInputArgs {
             read_timeout: Duration::from_millis(u64::from(self.rtsp_read_timeout_ms)),
             software_decode: false,
         };
-        let inputs = inputs
-            .iter()
-            .zip(&self.rtsp_offsets_us)
-            .map(|(url, &timestamp_offset_us)| RtspInput {
-                url: url.clone(),
-                timestamp_offset_us,
-            })
-            .collect();
+        spec = spec
+            .with_rtsp_config(config)?
+            .with_rtsp_offsets(&self.rtsp_offsets_us)?;
         log::info!(
             "RTSP video input: {}/{}, wait={} ms, skew={} ms, max age={} ms, queue={}; available selected audio follows the same connection",
             fps.0,
@@ -120,30 +110,12 @@ impl LiveInputArgs {
             self.rtsp_max_age_ms,
             self.rtsp_queue
         );
-        Ok(reco_io::StitchJob::from_rtsp(
-            inputs,
-            config,
+        Ok(reco_io::StitchJob::with_calibration(
+            spec,
             calibration,
             output,
         ))
     }
-}
-
-fn parse_rate(value: &str) -> Result<(u32, u32), String> {
-    let invalid =
-        || "expected positive FPS or numerator/denominator (e.g. 30 or 30000/1001)".to_string();
-    let (n, d) = value.split_once('/').unwrap_or((value, "1"));
-    let n = n.parse::<u32>().map_err(|_| invalid())?;
-    let d = d.parse::<u32>().map_err(|_| invalid())?;
-    if n == 0
-        || d == 0
-        || n > i32::MAX as u32
-        || d > i32::MAX as u32
-        || u64::from(n) > 1_000_000 * u64::from(d)
-    {
-        return Err(invalid());
-    }
-    Ok((n, d))
 }
 
 #[cfg(test)]
@@ -203,9 +175,15 @@ mod tests {
             );
         }
         for value in ["0", "0/1", "1/0", "30/1/1", "NaN", "2147483648", "1000001"] {
-            assert!(parse_rate(value).is_err(), "{value}");
+            assert!(
+                reco_io::source::parse_fps_rational(value).is_err(),
+                "{value}"
+            );
         }
-        assert_eq!(parse_rate("30").unwrap(), (30, 1));
-        assert_eq!(parse_rate("24000/1001").unwrap(), (24000, 1001));
+        assert_eq!(reco_io::source::parse_fps_rational("30").unwrap(), (30, 1));
+        assert_eq!(
+            reco_io::source::parse_fps_rational("24000/1001").unwrap(),
+            (24000, 1001)
+        );
     }
 }

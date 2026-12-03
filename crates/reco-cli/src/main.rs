@@ -928,7 +928,7 @@ fn main() -> anyhow::Result<()> {
             left_lens_profile,
             right_lens_profile,
         } => {
-            use reco_io::gstreamer::camera::CameraConfig;
+            use reco_io::{GstreamerConfig, GstreamerPixelFormat};
 
             const MAX_DIM: u32 = 8192;
             anyhow::ensure!(
@@ -940,12 +940,13 @@ fn main() -> anyhow::Result<()> {
 
             log::info!("Camera capture: {left_device} + {right_device}");
 
-            let cam_config = CameraConfig {
+            let cam_config = GstreamerConfig {
                 width: capture_width,
                 height: capture_height,
                 fps: capture_fps,
                 left_device,
                 right_device,
+                pixel_format: GstreamerPixelFormat::Auto,
                 synchronization: None,
             };
 
@@ -991,7 +992,7 @@ fn main() -> anyhow::Result<()> {
                     replay_path: replay.as_deref(),
                     replay_scale,
                     stream_url: stream_url.as_deref(),
-                    use_nvmm: !v4l2_direct && helpers::is_tegra(),
+                    use_nvmm: !v4l2_direct && reco_io::source::is_tegra(),
                     v4l2_direct,
                     exposure,
                     sensor_gain,
@@ -1023,7 +1024,7 @@ fn main() -> anyhow::Result<()> {
             quality_value,
             preset,
         } => {
-            use reco_io::libcamera::LibcameraConfig;
+            use reco_io::LibcameraConfig;
 
             const MAX_DIM: u32 = 8192;
             anyhow::ensure!(

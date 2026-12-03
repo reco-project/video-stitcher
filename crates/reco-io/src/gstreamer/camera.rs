@@ -9,31 +9,11 @@
 //! - **NV12**: Y + interleaved UV, native NVIDIA ISP output - skips
 //!   format conversion on Jetson for lower latency
 
+use crate::source::{GstreamerConfig, is_tegra};
 use gstreamer as gst;
 use reco_core::source::{FrameSet, Nv12Data, SourceError, SourceFrame, SourceInfo, Yuv420pData};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-
-/// Camera capture configuration.
-#[derive(Debug, Clone)]
-pub struct CameraConfig {
-    /// Capture width in pixels.
-    pub width: u32,
-    /// Capture height in pixels.
-    pub height: u32,
-    /// Capture frame rate.
-    pub fps: u32,
-    /// Left camera device or sensor ID.
-    ///
-    /// - Jetson: sensor index as string ("0", "1")
-    /// - Linux: V4L2 device path ("/dev/video0")
-    pub left_device: String,
-    /// Right camera device or sensor ID.
-    pub right_device: String,
-    /// Optional bounded matching/reuse policy. None preserves arrival-order capture without an age guarantee.
-    pub synchronization: Option<crate::frame_sync::Config>,
-}
 
 /// Capture pixel format for the GStreamer pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,14 +127,6 @@ fn build_pipeline_string(
     Ok(pipeline)
 }
 
-/// Detect if we're running on NVIDIA Tegra (Jetson platform).
-fn is_tegra() -> bool {
-    Path::new("/etc/nv_tegra_release").exists()
-        || std::fs::read_to_string("/proc/device-tree/compatible")
-            .unwrap_or_default()
-            .contains("nvidia,tegra")
-}
-
 /// Extract I420 planes from a GStreamer buffer.
 fn extract_i420(data: &[u8], width: u32, height: u32) -> Result<Yuv420pData, SourceError> {
     let y_size = (width * height) as usize;
@@ -210,7 +182,7 @@ struct HostCapture<T> {
 
 impl<T: Send + Sync + 'static> HostCapture<T> {
     fn open(
-        config: &CameraConfig,
+        config: &GstreamerConfig,
         format: CaptureFormat,
         interrupted: Arc<AtomicBool>,
         extract: fn(&[u8], u32, u32) -> Result<T, SourceError>,
@@ -271,10 +243,18 @@ pub struct GstreamerCameraSource {
 impl GstreamerCameraSource {
     /// Start both cameras. Capture waits observe the supplied cancellation flag.
     /// Pipeline initialization failures are returned directly.
-    pub fn open(config: &CameraConfig, interrupted: Arc<AtomicBool>) -> Result<Self, SourceError> {
+    pub fn open(
+        config: &GstreamerConfig,
+        interrupted: Arc<AtomicBool>,
+    ) -> Result<Self, SourceError> {
         Ok(Self {
             capture: HostCapture::open(config, CaptureFormat::I420, interrupted, extract_i420)?,
         })
+    }
+
+    /// Stop the capture pipeline and join both extraction workers.
+    pub fn stop(&mut self) -> Result<(), SourceError> {
+        self.capture.pair.stop()
     }
 }
 
@@ -308,7 +288,10 @@ pub struct GstreamerNv12CameraSource {
 impl GstreamerNv12CameraSource {
     /// Start both cameras. Capture waits observe the supplied cancellation flag.
     /// Pipeline initialization failures are returned directly.
-    pub fn open(config: &CameraConfig, interrupted: Arc<AtomicBool>) -> Result<Self, SourceError> {
+    pub fn open(
+        config: &GstreamerConfig,
+        interrupted: Arc<AtomicBool>,
+    ) -> Result<Self, SourceError> {
         Ok(Self {
             capture: HostCapture::open(config, CaptureFormat::Nv12, interrupted, extract_nv12)?,
         })
@@ -449,13 +432,14 @@ mod tests {
     fn invalid_capture_input_is_error_not_eof() {
         use super::*;
         use reco_core::source::FrameSource;
-        let config = CameraConfig {
+        let config = GstreamerConfig {
             width: 64,
             height: 32,
             fps: 30,
             left_device: "invalid-device".into(),
             right_device: "invalid-device".into(),
             synchronization: None,
+            pixel_format: crate::source::GstreamerPixelFormat::Auto,
         };
         let result = GstreamerCameraSource::open(&config, Arc::new(AtomicBool::new(false)))
             .and_then(|mut source| source.next_frame());

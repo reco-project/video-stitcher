@@ -10,7 +10,7 @@ use super::{
     AppState, Calibration, NetworkInputRow, Playback, RecoApp, sync_segments, update_preview_ui,
 };
 use reco_core::source::{FrameSource, SourceFrame};
-use reco_io::rtsp::{RtspConfig, RtspInput, RtspSource};
+use reco_io::{OpenedSource, RtspConfig, RtspInput, SourceOpenOptions, SourceSpec};
 use slint::ComponentHandle;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,22 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-/// Session-only input selection; URLs are neither logged nor persisted by this controller.
-#[derive(Clone)]
-pub struct Config {
-    /// Camera-ordered addresses and explicit clock mappings.
-    pub inputs: Vec<RtspInput>,
-    /// Capture limits shared by preview and processed output.
-    pub options: RtspConfig,
-}
-
 struct Ready {
-    source: RtspSource,
+    source: OpenedSource,
     first: SourceFrame,
 }
 
 struct Opening {
-    config: Config,
+    spec: SourceSpec,
     calibration: Calibration,
     interrupted: Arc<AtomicBool>,
     receiver: Receiver<Result<Ready, String>>,
@@ -54,7 +45,7 @@ impl Drop for Opening {
 #[derive(Default)]
 pub struct State {
     /// Selected live inputs, including while preview is suspended for output.
-    pub active: Option<Config>,
+    pub active: Option<SourceSpec>,
     opening: Option<Opening>,
 }
 
@@ -71,14 +62,15 @@ impl State {
         }
     }
 
-    fn begin(&mut self, config: Config, calibration: Calibration) {
+    fn begin(&mut self, spec: SourceSpec, calibration: Calibration) {
         let interrupted = Arc::new(AtomicBool::new(false));
         let token = interrupted.clone();
-        let request = config.clone();
+        let request = spec.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let result = (|| {
-                let mut source = RtspSource::open(request.inputs, request.options, token)
+                let mut source = request
+                    .open(SourceOpenOptions::interactive().with_interrupted(token))
                     .map_err(|error| error.to_string())?;
                 let first = source
                     .next_frame()
@@ -89,7 +81,7 @@ impl State {
             let _ = sender.send(result);
         });
         self.opening = Some(Opening {
-            config,
+            spec,
             calibration,
             interrupted,
             receiver,
@@ -98,45 +90,37 @@ impl State {
     }
 }
 
-fn parse(app: &RecoApp, cameras: usize) -> Result<Config, String> {
+fn parse(app: &RecoApp, cameras: usize) -> Result<SourceSpec, String> {
     use slint::Model;
     let rows = app.get_network_inputs();
     if cameras == 0 || rows.row_count() != cameras {
         return Err("Load the calibration for these cameras first.".into());
     }
-    let inputs = rows.iter().enumerate().map(|(camera, row)| {
-        let url = row.url.trim();
-        if !url.starts_with("rtsp://") || url.len() <= 7
-            || url.bytes().any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
-        {
-            return Err(format!("Camera {} needs an rtsp:// URL without whitespace.", camera + 1));
-        }
-        let timestamp_offset_us = row.offset.trim().parse::<i64>()
-            .map_err(|_| format!("Enter camera {}'s measured timestamp offset in microseconds (0 if already aligned).", camera + 1))?;
-        Ok(RtspInput { url: url.into(), timestamp_offset_us })
-    }).collect::<Result<Vec<_>, String>>()?;
-    let fps_text = app.get_network_fps();
-    let (num, den) = fps_text
-        .trim()
-        .split_once('/')
-        .unwrap_or((fps_text.trim(), "1"));
-    let fps = (
-        num.parse::<u32>()
-            .map_err(|_| "Enter FPS as 30 or 30000/1001.")?,
-        den.parse::<u32>()
-            .map_err(|_| "Enter FPS as 30 or 30000/1001.")?,
-    );
-    if fps.0 == 0
-        || fps.1 == 0
-        || fps.0 > i32::MAX as u32
-        || fps.1 > i32::MAX as u32
-        || u64::from(fps.0) > 1_000_000 * u64::from(fps.1)
-    {
-        return Err("Frame rate must be positive and representable.".into());
-    }
-    Ok(Config {
+    let inputs = rows
+        .iter()
+        .enumerate()
+        .map(|(camera, row)| {
+            let url = row.url.trim();
+            reco_io::source::validate_rtsp_url(url).map_err(|_| {
+                format!(
+                    "Camera {} needs an rtsp:// URL without whitespace.",
+                    camera + 1
+                )
+            })?;
+            let timestamp_offset_us = row.offset.trim().parse::<i64>().map_err(|_| {
+                format!(
+                    "Enter camera {}'s measured timestamp offset in microseconds (0 if already aligned).",
+                    camera + 1
+                )
+            })?;
+            Ok(RtspInput::new(url, timestamp_offset_us))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let fps = reco_io::source::parse_fps_rational(app.get_network_fps().trim())
+        .map_err(|_| "Enter FPS as 30 or 30000/1001.".to_string())?;
+    SourceSpec::rtsp(
         inputs,
-        options: RtspConfig {
+        RtspConfig {
             fps,
             synchronization: reco_io::frame_sync::Config {
                 wait_us: 150_000,
@@ -148,7 +132,8 @@ fn parse(app: &RecoApp, cameras: usize) -> Result<Config, String> {
             read_timeout: Duration::from_secs(3),
             software_decode: false,
         },
-    })
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Connect the source dialog to application state without moving Slint objects to workers.
@@ -278,7 +263,7 @@ pub fn poll(state: &mut AppState, weak: &slint::Weak<RecoApp>) {
         state.right_path = None;
         state.playback = playback;
         state.bridge = Some(bridge);
-        state.network.active = Some(opening.config.clone());
+        state.network.active = Some(opening.spec.clone());
         state.reset_view();
         Ok(())
     });

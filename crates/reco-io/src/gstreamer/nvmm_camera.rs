@@ -1,13 +1,14 @@
 //! Stereo NVMM capture with frame-owned native buffers.
 
-use super::camera::{CameraConfig, validate_device_string};
+use super::camera::validate_device_string;
 use super::capture::CapturePair;
+use crate::source::GstreamerConfig;
 use reco_core::source::{DmaBufFrame, FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo};
 use std::sync::{Arc, atomic::AtomicBool};
 
 fn pipeline_string(
     device: &str,
-    config: &CameraConfig,
+    config: &GstreamerConfig,
     file: Option<&str>,
 ) -> Result<String, String> {
     if let Some(path) = file {
@@ -41,7 +42,10 @@ pub struct GstreamerNvmmCameraSource {
 impl GstreamerNvmmCameraSource {
     /// Open both cameras; failures stop any partially initialized pipeline.
     /// Recorded-input overrides cannot use live synchronization (`tests::recorded_nvmm_input_rejects_live_synchronization`).
-    pub fn open(config: &CameraConfig, interrupted: Arc<AtomicBool>) -> Result<Self, SourceError> {
+    pub fn open(
+        config: &GstreamerConfig,
+        interrupted: Arc<AtomicBool>,
+    ) -> Result<Self, SourceError> {
         let build = |device: &str, key: &str| {
             pipeline_string(device, config, std::env::var(key).ok().as_deref()).map_err(|reason| {
                 SourceError::Init {
@@ -107,7 +111,7 @@ mod tests {
 
     #[test]
     fn recorded_nvmm_input_rejects_live_synchronization() {
-        let mut config = CameraConfig {
+        let mut config = GstreamerConfig {
             width: 64,
             height: 32,
             fps: 30,
@@ -119,6 +123,7 @@ mod tests {
                 max_age_us: 150_000,
                 capacity: 2,
             }),
+            pixel_format: crate::source::GstreamerPixelFormat::Nvmm,
         };
         for device in [&config.left_device, &config.right_device] {
             let error = pipeline_string(device, &config, Some("recorded.mp4"))

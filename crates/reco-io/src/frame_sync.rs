@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Explicit capture selection policy; no platform or cadence defaults are implied.
 pub struct Config {
     /// Latest arrival permitted for a slot, measured from its scheduled time.

@@ -11,7 +11,8 @@ mod worker;
 
 use crate::decoder_cleanup::DecoderTask;
 use crate::ffmpeg::live_audio::LiveAudio;
-use crate::frame_sync::{Capture, Config, Selector};
+use crate::frame_sync::{Capture, Selector};
+use crate::source::{RtspConfig, RtspInput, validate_rtsp_url};
 use reco_core::source::{
     CaptureTiming, FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo, Yuv420pData,
 };
@@ -19,30 +20,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-
-/// RTSP video input and its mapping to the source's common media timeline.
-#[derive(Clone)]
-pub struct RtspInput {
-    /// RTSP URL. Credentials are not included in Reco errors or source labels.
-    pub url: String,
-    /// Microseconds added to decoded media timestamps. Equal offsets only synchronize streams that already have a common timestamp origin/rate. This is not clock-drift estimation.
-    pub timestamp_offset_us: i64,
-}
-
-/// Explicit resource, cadence and matching policy for RTSP capture.
-#[derive(Clone, Copy, Debug)]
-pub struct RtspConfig {
-    /// Output cadence as `(numerator, denominator)`, including rates such as `(30000, 1001)`.
-    pub fps: (u32, u32),
-    /// Matching/reuse limits on the common media timeline. Capacity bounds both each worker queue and each selector queue separately.
-    pub synchronization: Config,
-    /// Deadline for connecting, probing and receiving the initial image from every input.
-    pub open_timeout: Duration,
-    /// Deadline for obtaining another decoded image. Includes demux reads, not only socket silence.
-    pub read_timeout: Duration,
-    /// Disable hardware decode probes. Rendering is selected separately by the consumer.
-    pub software_decode: bool,
-}
 
 #[derive(Clone, Copy)]
 struct Metadata {
@@ -189,11 +166,9 @@ impl RtspSource {
             reason: reason.into(),
         };
         if inputs.is_empty()
-            || inputs.iter().any(|input| {
-                !input.url.starts_with("rtsp://")
-                    || input.url.len() == 7
-                    || input.url.bytes().any(|b| b == 0 || b.is_ascii_control())
-            })
+            || inputs
+                .iter()
+                .any(|input| validate_rtsp_url(&input.url).is_err())
         {
             return Err(invalid(
                 "expected nonempty rtsp:// inputs without control characters",
@@ -202,21 +177,8 @@ impl RtspSource {
         if audio_camera.is_some_and(|camera| camera >= inputs.len()) {
             return Err(invalid("audio camera index exceeds the RTSP input count"));
         }
-        if config.fps.0 == 0
-            || config.fps.1 == 0
-            || config.fps.0 > i32::MAX as u32
-            || config.fps.1 > i32::MAX as u32
-            || u64::from(config.fps.0) > 1_000_000 * u64::from(config.fps.1)
-        {
-            return Err(invalid("invalid RTSP output cadence"));
-        }
-        if [config.open_timeout, config.read_timeout]
-            .iter()
-            .any(|duration| duration.as_micros() == 0 || duration.as_micros() > i64::MAX as u128)
-        {
-            return Err(invalid(
-                "RTSP timeouts must be positive representable microseconds",
-            ));
+        if let Err(err) = config.validate() {
+            return Err(invalid(&err.to_string()));
         }
         let selector = Selector::new(inputs.len(), config.synchronization).map_err(read_error)?;
         if interrupted.load(Ordering::Relaxed) {

@@ -535,18 +535,22 @@ fn stitch_job_exports_bt2020_pixels_and_rejects_mixed_hdr_sdr() {
     #[cfg(feature = "gpu")]
     if reco_core::gpu::GpuContext::new_blocking().is_ok() {
         let output = dir.path().join("stitched-hdr.mp4");
-        StitchJob::with_calibration([hdr_in.clone(), hdr_in.clone()], calibration(), &output)
-            .force_cpu_decode()
-            .resolution(64, 64)
-            .encoder_name("libx265")
-            .quality(reco_io::output::Quality::Value(100))
-            .max_frames(4)
-            .on_session(|session, _| {
-                session.core_mut().set_constrained_look(false);
-                Ok(())
-            })
-            .run(&Arc::new(AtomicBool::new(false)))
-            .unwrap();
+        StitchJob::with_calibration(
+            reco_io::SourceSpec::stereo_files(hdr_in.clone(), hdr_in.clone()),
+            calibration(),
+            &output,
+        )
+        .force_cpu_decode()
+        .resolution(64, 64)
+        .encoder_name("libx265")
+        .quality(reco_io::output::Quality::Value(100))
+        .max_frames(4)
+        .on_session(|session, _| {
+            session.core_mut().set_constrained_look(false);
+            Ok(())
+        })
+        .run(&Arc::new(AtomicBool::new(false)))
+        .unwrap();
         assert_color_metadata(&output, hlg_bt2020, false);
         let mut decoder = VideoDecoder::open_software(&output).unwrap();
         let frame = decoder.next_frame().unwrap().unwrap();
@@ -569,7 +573,7 @@ fn stitch_job_exports_bt2020_pixels_and_rejects_mixed_hdr_sdr() {
 
     let mismatched_out = dir.path().join("stitched-mismatch.mp4");
     let error = StitchJob::with_calibration(
-        [hdr_in.clone(), sdr_in.clone()],
+        reco_io::SourceSpec::stereo_files(hdr_in.clone(), sdr_in.clone()),
         calibration(),
         &mismatched_out,
     )
@@ -639,7 +643,7 @@ const UNSPECIFIED_H264_COLOR: &str = "h264_metadata=video_format=0:colour_primar
 
 #[test]
 fn concat_rejects_incompatible_segment_color_before_decoding() {
-    use reco_io::{FileSource, InputPath};
+    use reco_io::{FileInput, FileSource};
 
     let dir = tempfile::tempdir().unwrap();
     let hdr = dir.path().join("hdr.mp4");
@@ -663,7 +667,7 @@ fn concat_rejects_incompatible_segment_color_before_decoding() {
         ([hdr, untagged.clone()], "segment color metadata differ"),
         ([untagged, full_range], "segment color ranges differ"),
     ] {
-        let input = InputPath::Chained(paths.to_vec());
+        let input = FileInput::from_segments(paths.to_vec()).unwrap();
         let decoder_error = VideoDecoder::open_input_software(&input)
             .err()
             .expect("concat open");

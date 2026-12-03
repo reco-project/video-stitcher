@@ -9,8 +9,8 @@ use std::sync::atomic::AtomicBool;
 
 use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::projection::LShape;
-use reco_io::StitchJob;
 use reco_io::stitch_job::StitchError;
+use reco_io::{SourceSpec, StitchJob};
 
 const WIDTH: u32 = 256;
 const HEIGHT: u32 = 256;
@@ -82,7 +82,8 @@ fn job(input: &Path, output: &Path) -> StitchJob {
             roll: 0.0,
         },
     );
-    StitchJob::with_calibration([input, input], calibration, output).resolution(WIDTH, HEIGHT)
+    StitchJob::with_calibration(SourceSpec::stereo_files(input, input), calibration, output)
+        .resolution(WIDTH, HEIGHT)
 }
 
 fn video_info(path: &Path) -> serde_json::Value {

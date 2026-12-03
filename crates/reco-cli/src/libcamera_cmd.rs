@@ -17,7 +17,7 @@ use crate::helpers;
 /// Always uses YUV420P (I420) format from the RPi ISP.
 /// Configuration for libcamera live stitching.
 pub struct LibcameraRunConfig<'a> {
-    pub cam_config: reco_io::libcamera::LibcameraConfig,
+    pub cam_config: reco_io::LibcameraConfig,
     pub calibration: &'a str,
     pub output: &'a str,
     pub width: u32,
@@ -69,9 +69,9 @@ pub fn run_libcamera(
         .map(str::parse)
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let source = reco_io::libcamera::LibcameraCameraSource::open(&cam_config, interrupted.clone())?;
+    let spec = reco_io::SourceSpec::libcamera(cam_config.clone());
     let progress = helpers::ProgressReporter::new(30);
-    let mut job = reco_io::StitchJob::from_source(source, cal, output)
+    let mut job = reco_io::StitchJob::with_calibration(spec, cal, output)
         .protect_input(calibration)
         .resolution(width, height)
         .quality(quality_value.map_or(out_quality, reco_io::output::Quality::Value))

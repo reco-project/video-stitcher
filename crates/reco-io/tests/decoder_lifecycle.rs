@@ -4,13 +4,17 @@
 
 use ffmpeg_next as ffmpeg;
 use reco_core::source::{FrameSet, FrameSource};
+use reco_io::FileInput;
 use reco_io::FileSource;
-use reco_io::InputPath;
 use reco_io::ffmpeg::decoder::{DecodeBackend, DecodeError, VideoDecoder};
 
 const FRAMES: usize = 48;
 const WIDTH: u32 = 128;
 const HEIGHT: u32 = 96;
+
+fn chained(paths: Vec<std::path::PathBuf>) -> FileInput {
+    FileInput::from_segments(paths).unwrap()
+}
 
 #[test]
 fn recording_rotation_changes_follow_the_camera_baseline_not_the_other_camera() {
@@ -42,10 +46,8 @@ fn recording_rotation_changes_follow_the_camera_baseline_not_the_other_camera() 
             VideoDecoder::open_software(&later).unwrap().rotation(),
             expected
         );
-        let reports = reco_io::adapters::inspect_recordings(&[InputPath::Chained(vec![
-            first.clone(),
-            later.clone(),
-        ])]);
+        let reports =
+            reco_io::adapters::inspect_recordings(&[chained(vec![first.clone(), later.clone()])]);
         assert_eq!(reports[0].different, [false, expected != 0]);
         assert_eq!(reports[0].recording_warnings.len(), 2);
         assert!(reports[0].recording_warnings[0].is_empty());
@@ -59,7 +61,7 @@ fn recording_rotation_changes_follow_the_camera_baseline_not_the_other_camera() 
                     "rotation-{angle}.mp4: rotation {expected}° (expected 0°)."
                 )]
             );
-            let reordered = reco_io::adapters::inspect_recordings(&[InputPath::Chained(vec![
+            let reordered = reco_io::adapters::inspect_recordings(&[chained(vec![
                 later.clone(),
                 first.clone(),
             ])]);
@@ -72,8 +74,8 @@ fn recording_rotation_changes_follow_the_camera_baseline_not_the_other_camera() 
             );
         }
         let cameras = reco_io::adapters::inspect_recordings(&[
-            InputPath::Single(first.clone()),
-            InputPath::Single(later),
+            FileInput::single(first.clone()),
+            FileInput::single(later),
         ]);
         assert!(
             cameras
@@ -93,10 +95,8 @@ fn chained_recordings_warn_on_later_settings_before_playback_reaches_them() {
     fixture_size(&resized, "libx264", 256, 192);
     fixture_rate(&faster, "libx264", 128, 96, (60, 1));
     for later in [&resized, &faster] {
-        let warnings = reco_io::adapters::inspect_recordings(&[InputPath::Chained(vec![
-            first.clone(),
-            later.clone(),
-        ])]);
+        let warnings =
+            reco_io::adapters::inspect_recordings(&[chained(vec![first.clone(), later.clone()])]);
         assert_eq!(warnings[0].warnings.len(), 1);
         assert_eq!(warnings[0].different, vec![false, true]);
         assert!(warnings[0].recording_warnings[0].is_empty());
@@ -104,10 +104,8 @@ fn chained_recordings_warn_on_later_settings_before_playback_reaches_them() {
         assert_eq!(warnings[0].first_size, Some((128, 96)));
         assert_eq!(warnings[0].first_rate, Some((30, 1)));
         assert!(warnings[0].warnings[0].contains(later.file_name().unwrap().to_str().unwrap()));
-        let reordered = reco_io::adapters::inspect_recordings(&[InputPath::Chained(vec![
-            later.clone(),
-            first.clone(),
-        ])]);
+        let reordered =
+            reco_io::adapters::inspect_recordings(&[chained(vec![later.clone(), first.clone()])]);
         assert_eq!(
             reordered[0].first_size,
             Some(if later == &resized {
@@ -123,15 +121,13 @@ fn chained_recordings_warn_on_later_settings_before_playback_reaches_them() {
         assert_eq!(reordered[0].different, vec![false, true]);
         assert!(reordered[0].warnings[0].contains("first.mp4"));
     }
-    let matching = reco_io::adapters::inspect_recordings(&[InputPath::Chained(vec![
-        first.clone(),
-        first.clone(),
-    ])]);
+    let matching =
+        reco_io::adapters::inspect_recordings(&[chained(vec![first.clone(), first.clone()])]);
     assert!(matching[0].warnings.is_empty());
     assert_eq!(matching[0].different, vec![false, false]);
     let differences = reco_io::adapters::inspect_recordings(&[
-        InputPath::Single(first.clone()),
-        InputPath::Single(resized),
+        FileInput::single(first.clone()),
+        FileInput::single(resized),
     ]);
     assert_eq!(differences[0].different, vec![false]);
     assert_eq!(differences[1].different, vec![true]);
@@ -142,14 +138,14 @@ fn chained_recordings_warn_on_later_settings_before_playback_reaches_them() {
             && report.warnings[0].contains("resolutions differ"))
     );
     let differences = reco_io::adapters::inspect_recordings(&[
-        InputPath::Single(first.clone()),
-        InputPath::Single(faster),
+        FileInput::single(first.clone()),
+        FileInput::single(faster),
     ]);
     assert!(
         differences.iter().all(|report| report.warnings.len() == 1
             && report.warnings[0].contains("without resampling"))
     );
-    let unreadable = reco_io::adapters::inspect_recordings(&[InputPath::Chained(vec![
+    let unreadable = reco_io::adapters::inspect_recordings(&[chained(vec![
         dir.path().join("missing.mp4"),
         first,
     ])]);
@@ -176,7 +172,7 @@ fn independent_input_dimensions_survive_decode_and_cpu_render() {
         path
     });
     for order in [[0, 1], [1, 0], [0, 2], [2, 0]] {
-        let inputs = order.map(|i| InputPath::Single(paths[i].clone()));
+        let inputs = order.map(|i| FileInput::single(paths[i].clone()));
         let expected = order.map(|i| sizes[i]);
         let mut source = FileSource::open_host(&inputs, 0, true).unwrap();
         assert_eq!(source.info().camera_sizes, expected);
@@ -305,7 +301,7 @@ fn mixed_native_inputs_preserve_pixels_detection_order_and_lookahead() {
         path
     });
     for order in [[0, 1], [1, 0], [0, 2], [2, 0]] {
-        let inputs = order.map(|i| InputPath::Single(paths[i].clone()));
+        let inputs = order.map(|i| FileInput::single(paths[i].clone()));
         let source_sizes: Vec<_> = order.iter().map(|&i| sizes[i]).collect();
         let run = |native: bool, depth: usize| {
             let mut source = if native {
@@ -431,7 +427,7 @@ fn file_source_falls_back_at_open_when_hwaccel_is_disabled() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("host.mp4");
     fixture(&path);
-    let mut source = FileSource::open(&[InputPath::Single(path)], &gpu, 0).unwrap();
+    let mut source = FileSource::open(&[FileInput::single(path)], &gpu, 0).unwrap();
     assert_eq!(source.decode_backend(), DecodeBackend::Software);
     assert_eq!(source.decode_mode(), "Host YUV420P");
     assert!(!source.is_gpu_resident());
@@ -454,7 +450,7 @@ fn cuda_decode_uses_host_transfer_for_an_incompatible_renderer() {
     );
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
     assert!(!gpu.supports_cuda_zero_copy());
-    let input = InputPath::Single(path);
+    let input = FileInput::single(path);
     for count in [1, 2] {
         let mut source = reco_io::FileSource::open(&vec![input.clone(); count], &gpu, 0).unwrap();
         assert!(!source.is_gpu_resident());
@@ -505,7 +501,7 @@ fn cuda_mono_session_preserves_pixels_order_and_buffered_tail() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reordered.mp4");
         fixture_size(&path, "libx264", width, height);
-        let input = InputPath::Single(path);
+        let input = FileInput::single(path);
         let run = |native: bool, depth: usize, limit: u64, budget: usize| {
             let mut source = if native {
                 reco_io::FileSource::open(std::slice::from_ref(&input), &gpu, 0).unwrap()
@@ -697,7 +693,7 @@ fn vaapi_zero_copy_preserves_pixels_immediate_and_lookahead() {
         DecodeBackend::Vaapi,
         "expected VA-API decode backend (hint: set CUDA_VISIBLE_DEVICES=\"\" on hybrid hosts)"
     );
-    let input = InputPath::Single(path);
+    let input = FileInput::single(path);
 
     for cameras in [1usize, 2usize] {
         let inputs = vec![input.clone(); cameras];
@@ -839,7 +835,7 @@ fn assert_source_rates(native: bool) {
     fixture(&normal);
     #[cfg(feature = "gpu")]
     let gpu = native.then(|| reco_core::gpu::GpuContext::new_blocking().unwrap());
-    let open = |inputs: &[InputPath]| {
+    let open = |inputs: &[FileInput]| {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &gpu {
             return reco_io::FileSource::open(inputs, gpu, 0);
@@ -851,7 +847,7 @@ fn assert_source_rates(native: bool) {
         vec![path.clone(), normal.clone()],
         vec![normal.clone(), path.clone()],
     ] {
-        let inputs: Vec<_> = paths.into_iter().map(InputPath::Single).collect();
+        let inputs: Vec<_> = paths.into_iter().map(FileInput::single).collect();
         let mut source = open(&inputs).unwrap();
         assert_eq!(source.is_gpu_resident(), native);
         assert_eq!(source.info().fps_rational, None);
@@ -890,8 +886,12 @@ fn assert_source_rates(native: bool) {
         };
         let output = dir.path().join("output.mp4");
         let job = || {
-            let job = reco_io::StitchJob::with_calibration(inputs.clone(), cal.clone(), &output)
-                .on_session(|_, _| panic!("invalid timing must fail before session setup"));
+            let job = reco_io::StitchJob::with_calibration(
+                reco_io::SourceSpec::files(inputs.clone()).unwrap(),
+                cal.clone(),
+                &output,
+            )
+            .on_session(|_, _| panic!("invalid timing must fail before session setup"));
             if native { job } else { job.cpu() }
         };
         for existing in [false, true] {
@@ -934,14 +934,14 @@ fn assert_source_rates(native: bool) {
         [normal.clone(), different.clone()],
         [different, normal.clone()],
     ] {
-        let error = open(&paths.map(InputPath::Single))
+        let error = open(&paths.map(FileInput::single))
             .err()
             .expect("mismatched input rates must fail at source setup");
         assert!(error.to_string().contains("frame rate mismatch"), "{error}");
     }
     let fractional = dir.path().join("fractional.mp4");
     fixture_rate(&fractional, "libx264", WIDTH, HEIGHT, (30000, 1001));
-    let inputs = [InputPath::Single(fractional), InputPath::Single(normal)];
+    let inputs = [FileInput::single(fractional), FileInput::single(normal)];
     let source = open(&inputs).unwrap();
     assert_eq!(source.info().fps_rational, Some((30000, 1001)));
 }
@@ -957,11 +957,11 @@ fn assert_file_counts(native: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("input.mp4");
     fixture(&path);
-    let single = InputPath::Single(path.clone());
-    let chain = InputPath::Chained(vec![path.clone(), path]);
+    let single = FileInput::single(path.clone());
+    let chain = chained(vec![path.clone(), path]);
     #[cfg(feature = "gpu")]
     let gpu = native.then(|| reco_core::gpu::GpuContext::new_blocking().unwrap());
-    let open = |inputs: &[InputPath], offset| {
+    let open = |inputs: &[FileInput], offset| {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &gpu {
             return reco_io::FileSource::open(inputs, gpu, offset);
@@ -1027,15 +1027,19 @@ fn job_setup_and_completion_are_explicit() {
                 roll: 0.0,
             },
         );
-        reco_io::StitchJob::with_calibration([input.clone(), input.clone()], cal, &output)
-            .cpu()
-            .resolution(64, 64)
-            .audio(reco_io::output::AudioMode::Disabled)
-            .encoder_name("libx264")
-            .on_session(|session, _| {
-                session.core_mut().set_constrained_look(false);
-                Ok(())
-            })
+        reco_io::StitchJob::with_calibration(
+            reco_io::SourceSpec::files([input.clone(), input.clone()]).unwrap(),
+            cal,
+            &output,
+        )
+        .cpu()
+        .resolution(64, 64)
+        .audio(reco_io::output::AudioMode::Disabled)
+        .encoder_name("libx264")
+        .on_session(|session, _| {
+            session.core_mut().set_constrained_look(false);
+            Ok(())
+        })
     };
     let error = job()
         .on_session(|_, _| Err(StitchError::Other("setup failure".into())))
@@ -1165,17 +1169,21 @@ fn host_file_job_preserves_pixels_timing_and_lookahead_tail() {
                 roll: 0.0,
             },
         );
-        let mut job = reco_io::StitchJob::with_calibration([input.clone()], calibration, &output)
-            .resolution(64, 32)
-            .audio(reco_io::output::AudioMode::Disabled)
-            .encoder_name("libx264")
-            .lookahead(0.1)
-            .lookahead_memory_limit(1024 * 1024)
-            .on_session(|session, source| {
-                assert!(!source.is_gpu_resident());
-                session.core_mut().set_constrained_look(false);
-                Ok(())
-            });
+        let mut job = reco_io::StitchJob::with_calibration(
+            reco_io::SourceSpec::files([input.clone()]).unwrap(),
+            calibration,
+            &output,
+        )
+        .resolution(64, 32)
+        .audio(reco_io::output::AudioMode::Disabled)
+        .encoder_name("libx264")
+        .lookahead(0.1)
+        .lookahead_memory_limit(1024 * 1024)
+        .on_session(|session, source| {
+            assert!(!source.is_gpu_resident());
+            session.core_mut().set_constrained_look(false);
+            Ok(())
+        });
         if software {
             job = job.cpu();
         }
@@ -1468,30 +1476,33 @@ fn failed_job_finalizes_its_rendered_prefix(software: bool) {
                 finishes: finishes.clone(),
                 fail_finish,
             };
-            let mut job =
-                reco_io::StitchJob::with_calibration([input.clone()], calibration, &output)
-                    .resolution(64, 32)
-                    .audio(reco_io::output::AudioMode::Disabled)
-                    .encoder_name("libx264")
-                    .lookahead(lookahead)
-                    .on_session(move |session, _| {
-                        session.core_mut().set_constrained_look(false);
-                        session.set_detector(Box::new(FailAfter(12)));
-                        session.add_sink(
-                            Box::new(observer),
-                            SinkOptions {
-                                delivery: SinkDelivery::Inline,
-                                on_error: SinkErrorPolicy::Abort,
-                            },
-                        )?;
-                        Ok(())
-                    })
-                    .on_progress(move |frame| {
-                        progress.store(frame.frames_completed, Ordering::Relaxed);
-                    })
-                    .on_finalizing(move || {
-                        notify.store(true, Ordering::Relaxed);
-                    });
+            let mut job = reco_io::StitchJob::with_calibration(
+                reco_io::SourceSpec::files([input.clone()]).unwrap(),
+                calibration,
+                &output,
+            )
+            .resolution(64, 32)
+            .audio(reco_io::output::AudioMode::Disabled)
+            .encoder_name("libx264")
+            .lookahead(lookahead)
+            .on_session(move |session, _| {
+                session.core_mut().set_constrained_look(false);
+                session.set_detector(Box::new(FailAfter(12)));
+                session.add_sink(
+                    Box::new(observer),
+                    SinkOptions {
+                        delivery: SinkDelivery::Inline,
+                        on_error: SinkErrorPolicy::Abort,
+                    },
+                )?;
+                Ok(())
+            })
+            .on_progress(move |frame| {
+                progress.store(frame.frames_completed, Ordering::Relaxed);
+            })
+            .on_finalizing(move || {
+                notify.store(true, Ordering::Relaxed);
+            });
             if software {
                 job = job.cpu();
             }
@@ -1669,10 +1680,10 @@ fn reordered_frames_drain_and_seek_without_loss() {
     let path = dir.path().join("reordered.mp4");
     fixture(&path);
     for input in [
-        InputPath::Single(path.clone()),
-        InputPath::Chained(vec![path.clone(), path.clone()]),
+        FileInput::single(path.clone()),
+        chained(vec![path.clone(), path.clone()]),
     ] {
-        let count = if matches!(input, InputPath::Chained(_)) {
+        let count = if input.is_chained() {
             FRAMES * 2
         } else {
             FRAMES
@@ -1703,7 +1714,7 @@ fn missing_segment_fails_color_preflight() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reordered.mp4");
     fixture(&path);
-    let input = InputPath::Chained(vec![path, dir.path().join("missing.mp4")]);
+    let input = chained(vec![path, dir.path().join("missing.mp4")]);
     let error = VideoDecoder::open_input_software(&input)
         .err()
         .expect("missing segment must fail preflight");
@@ -1735,14 +1746,18 @@ fn missing_segment_fails_color_preflight() {
         },
     );
     let output = dir.path().join("out.mp4");
-    let result = reco_io::StitchJob::with_calibration([input.clone(), input], calibration, &output)
-        .cpu()
-        .resolution(64, 64)
-        .audio(reco_io::output::AudioMode::Disabled)
-        .encoder_name("libx264")
-        .run(&std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-            false,
-        )));
+    let result = reco_io::StitchJob::with_calibration(
+        reco_io::SourceSpec::files([input.clone(), input]).unwrap(),
+        calibration,
+        &output,
+    )
+    .cpu()
+    .resolution(64, 64)
+    .audio(reco_io::output::AudioMode::Disabled)
+    .encoder_name("libx264")
+    .run(&std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        false,
+    )));
     assert!(
         matches!(result, Err(reco_io::stitch_job::StitchError::Source(_))),
         "{result:?}"
@@ -1757,7 +1772,7 @@ fn segment_lost_after_open_is_a_read_error() {
     let second = dir.path().join("second.mp4");
     fixture(&first);
     std::fs::copy(&first, &second).unwrap();
-    let input = InputPath::Chained(vec![first, second.clone()]);
+    let input = chained(vec![first, second.clone()]);
     let mut decoder = VideoDecoder::open_input_software(&input).unwrap();
     std::fs::remove_file(second).unwrap();
     assert!(decoder.next_frame().unwrap().is_some());
@@ -1777,7 +1792,7 @@ fn file_source_delivers_every_frame_and_persists_eof() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reordered.mp4");
     fixture(&path);
-    let input = InputPath::Single(path);
+    let input = FileInput::single(path);
     for inputs in [vec![input.clone()], vec![input.clone(); 2], vec![input; 3]] {
         let mut source = FileSource::open_host(&inputs, 0, true).unwrap();
         assert_eq!(source.decode_backend(), DecodeBackend::Software);
@@ -1814,7 +1829,7 @@ fn seek_frame_respects_container_timestamp_precision() {
         for rate in [(30, 1), (30000, 1001)] {
             let path = dir.path().join(format!("seek-{}.{}", rate.1, extension));
             fixture_rate(&path, codec, WIDTH, HEIGHT, rate);
-            let input = InputPath::Single(path);
+            let input = FileInput::single(path);
             for offset in [-3_i64, 0, 3] {
                 let mut source =
                     FileSource::open_host(&[input.clone(), input.clone()], offset, true).unwrap();
@@ -1850,7 +1865,7 @@ fn assert_seek_replacements(software_decode: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("seek.mp4");
     fixture(&path);
-    let input = InputPath::Single(path);
+    let input = FileInput::single(path);
     for (count, offset) in [(1, 0_i64), (2, 0), (2, -3), (2, 3), (3, 0)] {
         let mut source =
             FileSource::open_host(&vec![input.clone(); count], offset, software_decode).unwrap();
@@ -1898,10 +1913,10 @@ fn cuda_drains_reordered_frames_and_seeks() {
     let path = dir.path().join("reordered.mp4");
     fixture(&path);
     for input in [
-        InputPath::Single(path.clone()),
-        InputPath::Chained(vec![path.clone(), path.clone()]),
+        FileInput::single(path.clone()),
+        chained(vec![path.clone(), path.clone()]),
     ] {
-        let count = if matches!(input, InputPath::Chained(_)) {
+        let count = if input.is_chained() {
             FRAMES * 2
         } else {
             FRAMES
@@ -1964,7 +1979,7 @@ fn incompatible_detector_releases_native_decode_workers() {
     let path = dir.path().join("reordered.mp4");
     fixture(&path);
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
-    let input = InputPath::Single(path);
+    let input = FileInput::single(path);
     for depth in [0, 3] {
         for cuda in [false, true] {
             let mut source =
@@ -2024,8 +2039,8 @@ fn cuda_file_source_seeks_like_host_decode_and_reuses_leases() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fractional.mp4");
     fixture_rate(&path, "libx264", WIDTH, HEIGHT, (30000, 1001));
-    let input = InputPath::Single(path.clone());
-    let chain = InputPath::Chained(vec![path.clone(), path]);
+    let input = FileInput::single(path.clone());
+    let chain = chained(vec![path.clone(), path]);
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
     let native_samples = |frame: &SourceFrame| {
         let FrameSet::Native(reco_core::source::NativeFrameSet::Cuda(cameras)) = &frame.images
@@ -2117,8 +2132,8 @@ fn cuda_file_source_falls_back_at_open_and_preserves_decode_errors() {
     let software_path = dir.path().join("software.mkv");
     fixture_encoding(&software_path, "ffv1");
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
-    let input = InputPath::Single(path.clone());
-    let software_input = InputPath::Single(software_path);
+    let input = FileInput::single(path.clone());
+    let software_input = FileInput::single(software_path);
     for inputs in [
         [input.clone(), software_input.clone()],
         [software_input, input],
@@ -2139,7 +2154,7 @@ fn cuda_file_source_falls_back_at_open_and_preserves_decode_errors() {
         VideoDecoder::open(&small_hevc).unwrap().backend(),
         DecodeBackend::Cuda
     );
-    let mut source = FileSource::open(&[InputPath::Single(small_hevc)], &gpu, 0).unwrap();
+    let mut source = FileSource::open(&[FileInput::single(small_hevc)], &gpu, 0).unwrap();
     assert!(!source.is_gpu_resident());
     assert!(matches!(
         source.next_frame().unwrap().unwrap().images,
@@ -2148,7 +2163,7 @@ fn cuda_file_source_falls_back_at_open_and_preserves_decode_errors() {
 
     let smaller = dir.path().join("smaller.mp4");
     fixture_size(&smaller, "libx264", 64, 64);
-    let resized = InputPath::Chained(vec![path, smaller]);
+    let resized = chained(vec![path, smaller]);
     let mut source = FileSource::open(&[resized.clone(), resized], &gpu, 0).unwrap();
     assert!(source.is_gpu_resident());
     source.seek((FRAMES * 2) as u64).unwrap();
@@ -2172,7 +2187,7 @@ fn dimensions_cannot_change_under_a_fixed_frame_layout() {
     let second = dir.path().join("smaller.mp4");
     fixture(&first);
     fixture_size(&second, "libx264", 64, 64);
-    let input = InputPath::Chained(vec![first, second]);
+    let input = chained(vec![first, second]);
     let mut decoder = VideoDecoder::open_input_software(&input).unwrap();
     let mut count = 0;
     loop {
@@ -2213,7 +2228,7 @@ fn check_segment_color_ranges(hardware: bool) {
         fixture_color(path, "libx264", WIDTH, HEIGHT, (30, 1), range);
     }
     for order in [[0, 1], [1, 0], [0, 0], [1, 1]] {
-        let input = InputPath::Chained(order.map(|index| paths[index].clone()).to_vec());
+        let input = chained(order.map(|index| paths[index].clone()).to_vec());
         let result = if hardware {
             VideoDecoder::open_input(&input)
         } else {
@@ -2258,10 +2273,7 @@ fn aligned_seek_crosses_concat_boundaries_and_recovers_from_eof() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fractional.mp4");
     fixture_rate(&path, "libx264", WIDTH, HEIGHT, (30000, 1001));
-    let inputs = [
-        InputPath::Chained(vec![path.clone(); 9]),
-        InputPath::Chained(vec![path; 8]),
-    ];
+    let inputs = [chained(vec![path.clone(); 9]), chained(vec![path; 8])];
     let read = |source: &mut reco_io::FileSource| {
         source.next_frame().unwrap().map(|frame| {
             let FrameSet::Yuv420p(cameras) = frame.images else {
@@ -2289,7 +2301,7 @@ fn file_source_seek_clears_a_sticky_decoder_open_failure() {
     let saved = dir.path().join("saved.mp4");
     fixture(&path);
     let mut source =
-        reco_io::FileSource::open_host(&[InputPath::Single(path.clone())], 0, true).unwrap();
+        reco_io::FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
     std::fs::rename(&path, &saved).unwrap();
     let error = source.next_frame().err().unwrap().to_string();
     assert!(!source.is_exhausted());
@@ -2316,7 +2328,7 @@ fn seeking_matches_ordinals_across_keyframes_and_timestamp_discontinuities() {
             12,
             |i| origin + i + if i >= 10 { gap } else { 0 },
         );
-        let input = InputPath::Single(path);
+        let input = FileInput::single(path);
         let mut source = FileSource::open_host(&[input], 0, true).unwrap();
         for target in [34, 11, 2, 20, 10, 31, 0] {
             source.seek(target).unwrap();
@@ -2447,7 +2459,7 @@ fn chained_segments_survive_parameter_changes_apostrophes_and_direct_seeks() {
         }
     };
 
-    let chain = InputPath::Chained(vec![seg0.clone(), seg1.clone(), seg2.clone()]);
+    let chain = chained(vec![seg0.clone(), seg1.clone(), seg2.clone()]);
     let mut decoder = VideoDecoder::open_input_software(&chain).unwrap();
     let duration = decoder.duration_secs().expect("known chain duration");
     assert!((duration - total as f64 / 30.0).abs() < 0.002, "{duration}");
@@ -2601,7 +2613,7 @@ fn cuda_chained_zero_copy_survives_dpb_growth_parameter_changes_and_seeks() {
         byte
     };
 
-    let chain = InputPath::Chained(vec![seg0, seg1, seg2]);
+    let chain = chained(vec![seg0, seg1, seg2]);
 
     // 1. Direct VideoDecoder CUDA zero-copy path across all 3 segments + direct seeks.
     let mut decoder = VideoDecoder::open_input(&chain).unwrap();
@@ -2693,12 +2705,16 @@ fn cuda_chained_zero_copy_survives_dpb_growth_parameter_changes_and_seeks() {
         },
     );
     let output = dir.path().join("chained_gpu_export.mp4");
-    let result = reco_io::StitchJob::with_calibration([chain.clone(), chain], calibration, &output)
-        .resolution(128, 64)
-        .audio(reco_io::output::AudioMode::Disabled)
-        .encoder_name("libx264")
-        .run(&Arc::new(AtomicBool::new(false)))
-        .unwrap();
+    let result = reco_io::StitchJob::with_calibration(
+        reco_io::SourceSpec::files([chain.clone(), chain]).unwrap(),
+        calibration,
+        &output,
+    )
+    .resolution(128, 64)
+    .audio(reco_io::output::AudioMode::Disabled)
+    .encoder_name("libx264")
+    .run(&Arc::new(AtomicBool::new(false)))
+    .unwrap();
     assert_eq!(result.frames_processed, total as u64);
 
     let mut exported = VideoDecoder::open_software(&output).unwrap();

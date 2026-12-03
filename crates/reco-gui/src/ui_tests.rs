@@ -367,7 +367,7 @@ fn real_footage_field_selection_drag_and_pan() {
     let inputs: Vec<_> = std::env::var("RECO_FIELD_TEST_INPUTS")
         .unwrap()
         .split(';')
-        .map(|p| reco_io::InputPath::Single(p.into()))
+        .map(reco_io::FileInput::single)
         .collect();
     let mut source = reco_io::FileSource::open_host(&inputs, cal.sync_offset, true).unwrap();
     let FrameSet::Yuv420p(cameras) = source.next_frame().unwrap().unwrap().images else {
@@ -406,9 +406,9 @@ fn real_footage_field_selection_drag_and_pan() {
     app.set_preview_frame(render(pose));
     app.set_is_l_shape(cal.projection.l_shape().is_some());
     app.set_calibration_path(super::display_name(&calibration_path).into());
-    app.set_left_path(super::display_name(inputs[0].first_path()).into());
+    app.set_left_path(super::display_name(inputs[0].first()).into());
     if let Some(right) = inputs.get(1) {
-        app.set_right_path(super::display_name(right.first_path()).into());
+        app.set_right_path(super::display_name(right.first()).into());
     }
     app.set_status_text("Calibrated preview".into());
     let mut state = super::AppState::new(Default::default());

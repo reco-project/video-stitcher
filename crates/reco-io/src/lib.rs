@@ -20,9 +20,7 @@ pub mod ffmpeg;
 #[cfg(feature = "ffmpeg")]
 mod decode_stream;
 
-#[cfg(feature = "ffmpeg")]
 mod decoder_cleanup;
-#[cfg(feature = "ffmpeg")]
 pub use decoder_cleanup::DecoderCleanup;
 
 #[cfg(feature = "gstreamer")]
@@ -44,6 +42,7 @@ pub mod jsonl_sink;
 /// Application policy for retained lookahead images.
 pub mod lookahead;
 pub mod output;
+pub mod source;
 pub mod window;
 
 #[cfg(feature = "ffmpeg")]
@@ -66,8 +65,13 @@ pub mod stacked_video;
 #[cfg(feature = "ffmpeg")]
 pub use file_source::FileSource;
 
+pub use source::{
+    FileInput, GstreamerConfig, GstreamerPixelFormat, LibcameraConfig, OpenMode, OpenedSource,
+    RtspConfig, RtspInput, SourceKind, SourceOpenOptions, SourceSpec, SourceSpecError,
+};
+
 #[cfg(feature = "ffmpeg")]
-pub use stitch_job::{InputPath, StitchJob, StitchResult};
+pub use stitch_job::{StitchJob, StitchResult};
 
 pub use window::{ProcessingWindow, ProcessingWindowError, ResolvedWindow};
 

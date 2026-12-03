@@ -13,6 +13,7 @@ use reco_core::session::{SinkOptions, StitchSession};
 use reco_core::sink::{OutputFrame, OutputSink, SinkError, SinkInput};
 use reco_core::source::FrameSource;
 use reco_core::stitch::{CpuExecutor, Executor};
+use std::path::Path;
 use std::sync::Mutex;
 
 const TIMES: [u64; 4] = [1_000_000, 1_033_333, 1_133_333, 1_141_667];

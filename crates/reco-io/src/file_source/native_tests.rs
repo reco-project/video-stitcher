@@ -1,7 +1,7 @@
 //! Native source-frame identity checks at the detector and output boundaries.
 
 use super::*;
-use crate::InputPath;
+use crate::FileInput;
 use crate::ffmpeg::decoder::{DecodeBackend, VideoDecoder};
 use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
 use reco_core::gpu::GpuContext;
@@ -150,7 +150,7 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
     use reco_core::stitch::{Executor, GpuExecutor, GpuExecutorConfig};
 
     let inputs: Vec<_> = ["RECO_DECODE_TEST_VIDEO", "RECO_DECODE_TEST_VIDEO_OTHER"]
-        .map(|key| InputPath::Single(std::env::var(key).unwrap().into()))
+        .map(|key| FileInput::single(std::env::var(key).unwrap()))
         .into();
     let gpu = GpuContext::new_blocking().unwrap();
     let mut sizes = Vec::new();

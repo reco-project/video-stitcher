@@ -24,9 +24,9 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
     let gpu = GpuContext::new_blocking().unwrap();
     assert!(gpu.supports_zero_copy());
 
-    let input = InputPath::Single(path.into());
+    let input = FileInput::single(path);
     let inputs = std::slice::from_ref(&input);
-    let mut oracle = FileSource::open_host(inputs, 0, true).unwrap();
+    let mut oracle = reco_io::FileSource::open_host(inputs, 0, true).unwrap();
     let sizes = oracle.info().camera_sizes;
     let (width, height) = sizes[0];
     let lens = Lens::flat(width, height);
@@ -48,9 +48,10 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
     let cleanup = reco_io::DecoderCleanup::default();
     let mut playback = Playback::new();
     playback.open(inputs, Some(&gpu), 0, &cleanup).unwrap();
-    let Some(Source::File(source)) = &playback.source else {
+    let Some(source) = &playback.source else {
         panic!("expected file playback");
     };
+    assert!(!source.is_live());
     assert!(source.is_gpu_resident(), "{}", source.decode_mode());
     let FrameSet::Native(reco_core::source::NativeFrameSet::Cuda(leases)) =
         playback.decoded_selection().unwrap()

@@ -186,8 +186,8 @@ impl AutoloadSpec {
 struct AppState {
     left_path: Option<PathBuf>,
     right_path: Option<PathBuf>,
-    left_input: Option<reco_io::stitch_job::InputPath>,
-    right_input: Option<reco_io::stitch_job::InputPath>,
+    left_input: Option<reco_io::FileInput>,
+    right_input: Option<reco_io::FileInput>,
     calibration_path: Option<PathBuf>,
     calibration: Option<Calibration>,
     /// Per-camera lens profile identifiers selected via picker, file, or loaded metadata.
@@ -403,7 +403,7 @@ impl PreviewBookmark {
         let calibration = state.calibration.clone()?;
         let inputs = state.selected_inputs(&calibration)?;
         Some(Self {
-            inputs: inputs.iter().map(reco_io::InputPath::all_paths).collect(),
+            inputs: inputs.iter().map(|i| i.segments().to_vec()).collect(),
             calibration,
             pose: state.pose.clone(),
             frame: state.playback.frame_index().saturating_sub(1),
@@ -420,8 +420,8 @@ impl PreviewBookmark {
                 .is_some_and(|inputs| {
                     inputs
                         .iter()
-                        .map(reco_io::InputPath::all_paths)
-                        .eq(self.inputs.iter().cloned())
+                        .map(|i| i.segments())
+                        .eq(self.inputs.iter().map(Vec::as_slice))
                 })
     }
 }
@@ -818,12 +818,12 @@ impl AppState {
 
     fn calibration_save_metadata(&self) -> reco_core::calibration::CalibrationMetadata {
         let mut source_footage = Vec::new();
-        let push_input = |input: &Option<reco_io::InputPath>,
+        let push_input = |input: &Option<reco_io::FileInput>,
                           fallback: &Option<PathBuf>,
                           out: &mut Vec<String>| {
             if let Some(input) = input {
-                for path in input.all_paths() {
-                    out.push(display_name(&path));
+                for path in input.segments() {
+                    out.push(display_name(path));
                 }
             } else if let Some(path) = fallback {
                 out.push(display_name(path));
@@ -865,7 +865,7 @@ impl AppState {
     }
 
     /// Select only the inputs consumed by the calibration.
-    fn selected_inputs(&self, cal: &Calibration) -> Option<Vec<reco_io::InputPath>> {
+    fn selected_inputs(&self, cal: &Calibration) -> Option<Vec<reco_io::FileInput>> {
         match cal.projection.camera_count() {
             1 => Some(vec![self.left_input.clone()?]),
             2 => Some(vec![self.left_input.clone()?, self.right_input.clone()?]),
@@ -1291,26 +1291,22 @@ impl AppState {
         } else {
             &mut self.right_input
         };
-        let Some(reco_io::InputPath::Chained(paths)) = input else {
+        let Some(input) = input else {
             return;
         };
-        if from >= paths.len() || to >= paths.len() || from == to {
+        if !input.reorder(from, to) {
             return;
         }
-
-        let segment = paths.remove(from);
-        paths.insert(to, segment);
-        let first = paths[0].clone();
-        let label = format!("{} ({} segments)", display_name(&first), paths.len());
+        let first = input.first().to_path_buf();
+        let label = input_label(input);
         if let Err(error) = self.reopen_source() {
             let input = if left {
                 &mut self.left_input
             } else {
                 &mut self.right_input
             };
-            if let Some(reco_io::InputPath::Chained(paths)) = input {
-                let segment = paths.remove(to);
-                paths.insert(from, segment);
+            if let Some(input) = input {
+                input.reorder(to, from);
             }
             self.toasts
                 .push(Severity::Error, "Could not reopen reordered inputs", error);
@@ -1588,19 +1584,24 @@ fn sync_recent_paths(settings: &settings::GuiSettings, app: &RecoApp) {
     app.set_recent_calibration_paths(to_model(settings.recent_calibration.entries()));
 }
 
+fn input_label(input: &reco_io::FileInput) -> String {
+    if input.is_chained() {
+        format!("{} ({} segments)", display_name(input.first()), input.len())
+    } else {
+        display_name(input.first())
+    }
+}
+
 /// Push the per-side segment filenames into the Slint left/right-segments
 /// models so the Files panel shows what was imported.
 fn sync_segments(state: &AppState, app: &RecoApp) {
-    fn input_to_names(input: &Option<reco_io::stitch_job::InputPath>) -> Vec<slint::SharedString> {
-        match input {
-            Some(reco_io::stitch_job::InputPath::Single(p)) => {
-                vec![display_name(p).into()]
-            }
-            Some(reco_io::stitch_job::InputPath::Chained(ps)) => {
-                ps.iter().map(|p| display_name(p).into()).collect()
-            }
-            None => vec![],
-        }
+    fn input_to_names(input: &Option<reco_io::FileInput>) -> Vec<slint::SharedString> {
+        input.as_ref().map_or_else(Vec::new, |i| {
+            i.segments()
+                .iter()
+                .map(|p| display_name(p).into())
+                .collect()
+        })
     }
     app.set_left_segments(slint::ModelRc::new(slint::VecModel::from(input_to_names(
         &state.left_input,
@@ -1980,13 +1981,10 @@ fn main() -> anyhow::Result<()> {
                     let s = state_ref.borrow();
                     match &s.left_input {
                         Some(existing) => {
-                            let mut all = match existing {
-                                reco_io::stitch_job::InputPath::Single(p) => vec![p.clone()],
-                                reco_io::stitch_job::InputPath::Chained(ps) => ps.clone(),
-                            };
-                            all.extend(paths);
-                            log::info!("Left: appended to {} total segments", all.len());
-                            reco_io::stitch_job::InputPath::Chained(all)
+                            let mut next = existing.clone();
+                            next.extend_segments(paths);
+                            log::info!("Left: appended to {} total segments", next.len());
+                            next
                         }
                         None => {
                             if paths.len() > 1 {
@@ -1995,14 +1993,11 @@ fn main() -> anyhow::Result<()> {
                                     paths.len()
                                 );
                             }
-                            reco_io::stitch_job::InputPath::from_segments(paths)
+                            reco_io::FileInput::from_segments(paths).expect("non-empty paths")
                         }
                     }
                 };
-                let first = match &input {
-                    reco_io::stitch_job::InputPath::Single(p) => p.clone(),
-                    reco_io::stitch_job::InputPath::Chained(ps) => ps[0].clone(),
-                };
+                let first = input.first().to_path_buf();
                 {
                     let mut s = state_ref.borrow_mut();
                     let changed = s.left_path.as_ref() != Some(&first);
@@ -2016,13 +2011,7 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     if let Some(app) = app_weak.upgrade() {
-                        let label = match &input {
-                            reco_io::stitch_job::InputPath::Single(p) => display_name(p),
-                            reco_io::stitch_job::InputPath::Chained(ps) => {
-                                format!("{} ({} segments)", display_name(&ps[0]), ps.len())
-                            }
-                        };
-                        app.set_left_path(label.into());
+                        app.set_left_path(input_label(&input).into());
                     }
                     s.user_settings.push_left(first.clone());
                     if let Some(app) = app_weak.upgrade() {
@@ -2062,13 +2051,10 @@ fn main() -> anyhow::Result<()> {
                     let s = state_ref.borrow();
                     match &s.right_input {
                         Some(existing) => {
-                            let mut all = match existing {
-                                reco_io::stitch_job::InputPath::Single(p) => vec![p.clone()],
-                                reco_io::stitch_job::InputPath::Chained(ps) => ps.clone(),
-                            };
-                            all.extend(paths);
-                            log::info!("Right: appended to {} total segments", all.len());
-                            reco_io::stitch_job::InputPath::Chained(all)
+                            let mut next = existing.clone();
+                            next.extend_segments(paths);
+                            log::info!("Right: appended to {} total segments", next.len());
+                            next
                         }
                         None => {
                             if paths.len() > 1 {
@@ -2077,14 +2063,11 @@ fn main() -> anyhow::Result<()> {
                                     paths.len()
                                 );
                             }
-                            reco_io::stitch_job::InputPath::from_segments(paths)
+                            reco_io::FileInput::from_segments(paths).expect("non-empty paths")
                         }
                     }
                 };
-                let first = match &input {
-                    reco_io::stitch_job::InputPath::Single(p) => p.clone(),
-                    reco_io::stitch_job::InputPath::Chained(ps) => ps[0].clone(),
-                };
+                let first = input.first().to_path_buf();
                 {
                     let mut s = state_ref.borrow_mut();
                     let changed = s.right_path.as_ref() != Some(&first);
@@ -2098,13 +2081,7 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     if let Some(app) = app_weak.upgrade() {
-                        let label = match &input {
-                            reco_io::stitch_job::InputPath::Single(p) => display_name(p),
-                            reco_io::stitch_job::InputPath::Chained(ps) => {
-                                format!("{} ({} segments)", display_name(&ps[0]), ps.len())
-                            }
-                        };
-                        app.set_right_path(label.into());
+                        app.set_right_path(input_label(&input).into());
                     }
                     s.user_settings.push_right(first.clone());
                     if let Some(app) = app_weak.upgrade() {
@@ -2167,7 +2144,7 @@ fn main() -> anyhow::Result<()> {
         // try_init and the segment list read left_input, not left_path -
         // without it a recent pick never loads and the UI keeps saying
         // "No video selected" (#328).
-        s.left_input = Some(reco_io::stitch_job::InputPath::Single(path.clone()));
+        s.left_input = Some(reco_io::FileInput::single(path.clone()));
         s.left_path = Some(path);
         drop(s);
         try_init_and_update(&state_ref, &app_weak);
@@ -2193,7 +2170,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(app) = app_weak.upgrade() {
             sync_recent_paths(&s.user_settings, &app);
         }
-        s.right_input = Some(reco_io::stitch_job::InputPath::Single(path.clone()));
+        s.right_input = Some(reco_io::FileInput::single(path.clone()));
         s.right_path = Some(path);
         drop(s);
         try_init_and_update(&state_ref, &app_weak);
@@ -2274,46 +2251,13 @@ fn main() -> anyhow::Result<()> {
     let state_ref = Rc::clone(&state);
     app.on_remove_left_segment(move |idx| {
         let mut s = state_ref.borrow_mut();
-        let removed = match s.left_input {
-            Some(reco_io::stitch_job::InputPath::Single(_)) if idx == 0 => {
-                s.left_input = None;
-                s.left_path = None;
-                true
-            }
-            Some(reco_io::stitch_job::InputPath::Chained(ref mut paths)) => {
-                let idx = idx as usize;
-                if idx < paths.len() {
-                    paths.remove(idx);
-                    if paths.is_empty() {
-                        s.left_input = None;
-                        s.left_path = None;
-                    } else if paths.len() == 1 {
-                        let p = paths[0].clone();
-                        s.left_path = Some(p.clone());
-                        s.left_input = Some(reco_io::stitch_job::InputPath::Single(p));
-                    } else {
-                        s.left_path = Some(paths[0].clone());
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
+        let removed =
+            idx >= 0 && reco_io::FileInput::remove_from_slot(&mut s.left_input, idx as usize);
         if removed {
+            s.left_path = s.left_input.as_ref().map(|i| i.first().to_path_buf());
             s.unload_pipeline();
             if let Some(app) = app_weak.upgrade() {
-                let label = s
-                    .left_input
-                    .as_ref()
-                    .map(|i| match i {
-                        reco_io::stitch_job::InputPath::Single(p) => display_name(p),
-                        reco_io::stitch_job::InputPath::Chained(ps) => {
-                            format!("{} ({} segments)", display_name(&ps[0]), ps.len())
-                        }
-                    })
-                    .unwrap_or_default();
+                let label = s.left_input.as_ref().map(input_label).unwrap_or_default();
                 app.set_left_path(label.into());
                 app.set_files_loaded(false);
                 sync_segments(&s, &app);
@@ -2327,46 +2271,13 @@ fn main() -> anyhow::Result<()> {
     let state_ref = Rc::clone(&state);
     app.on_remove_right_segment(move |idx| {
         let mut s = state_ref.borrow_mut();
-        let removed = match s.right_input {
-            Some(reco_io::stitch_job::InputPath::Single(_)) if idx == 0 => {
-                s.right_input = None;
-                s.right_path = None;
-                true
-            }
-            Some(reco_io::stitch_job::InputPath::Chained(ref mut paths)) => {
-                let idx = idx as usize;
-                if idx < paths.len() {
-                    paths.remove(idx);
-                    if paths.is_empty() {
-                        s.right_input = None;
-                        s.right_path = None;
-                    } else if paths.len() == 1 {
-                        let p = paths[0].clone();
-                        s.right_path = Some(p.clone());
-                        s.right_input = Some(reco_io::stitch_job::InputPath::Single(p));
-                    } else {
-                        s.right_path = Some(paths[0].clone());
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
+        let removed =
+            idx >= 0 && reco_io::FileInput::remove_from_slot(&mut s.right_input, idx as usize);
         if removed {
+            s.right_path = s.right_input.as_ref().map(|i| i.first().to_path_buf());
             s.unload_pipeline();
             if let Some(app) = app_weak.upgrade() {
-                let label = s
-                    .right_input
-                    .as_ref()
-                    .map(|i| match i {
-                        reco_io::stitch_job::InputPath::Single(p) => display_name(p),
-                        reco_io::stitch_job::InputPath::Chained(ps) => {
-                            format!("{} ({} segments)", display_name(&ps[0]), ps.len())
-                        }
-                    })
-                    .unwrap_or_default();
+                let label = s.right_input.as_ref().map(input_label).unwrap_or_default();
                 app.set_right_path(label.into());
                 app.set_files_loaded(false);
                 sync_segments(&s, &app);
@@ -2593,7 +2504,7 @@ fn main() -> anyhow::Result<()> {
         if [&s.left_input, &s.right_input]
             .into_iter()
             .flatten()
-            .any(|input| matches!(input, reco_io::InputPath::Chained(_)))
+            .any(reco_io::FileInput::is_chained)
         {
             if let Some(app) = app_weak.upgrade() {
                 app.set_status_text(
@@ -3471,10 +3382,16 @@ fn main() -> anyhow::Result<()> {
             log::error!("Cannot start export without calibration");
             return;
         };
-        let inputs = if let Some(config) = &s.network.active {
-            crate::export::Inputs::Network(config.clone())
+        let source = if let Some(spec) = &s.network.active {
+            spec.clone()
         } else if let Some(inputs) = s.selected_inputs(&cal) {
-            crate::export::Inputs::Files(inputs)
+            match reco_io::SourceSpec::files(inputs) {
+                Ok(spec) => spec,
+                Err(err) => {
+                    log::error!("Cannot start export: {err}");
+                    return;
+                }
+            }
         } else {
             log::error!("Cannot start export without the calibrated inputs");
             return;
@@ -3610,7 +3527,7 @@ fn main() -> anyhow::Result<()> {
             drop(preview_cleanup);
             let outcome = crate::export::run_export(
                 crate::export::ExportRequest {
-                    inputs, calibration: cal, calibration_path, output: output_for_thread, stream_url, audio,
+                    source, calibration: cal, calibration_path, output: output_for_thread, stream_url, audio,
                     replay_enabled, events_path, width, height, fixed_pose, codec: codec_str, quality: quality_str,
                     window, autocam,
                 },
@@ -4181,8 +4098,9 @@ fn run_autoload(
         spec.right.len(),
         spec.cal.display()
     );
-    let make_input =
-        |paths: &[PathBuf]| reco_io::stitch_job::InputPath::from_segments(paths.to_vec());
+    let make_input = |paths: &[PathBuf]| {
+        reco_io::FileInput::from_segments(paths.to_vec()).expect("non-empty autoload segments")
+    };
     {
         let mut s = state.borrow_mut();
         s.left_input = Some(make_input(&spec.left));

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use reco_core::render::viewport::ViewportSize;
-use reco_io::gstreamer::camera::CameraConfig;
+use reco_io::{GstreamerConfig, GstreamerPixelFormat, OpenedSource, SourceOpenOptions, SourceSpec};
 
 use crate::helpers;
 use crate::snapshot::SnapshotWriter;
@@ -24,7 +24,7 @@ use crate::snapshot::SnapshotWriter;
 /// EKF tracking and a ball-following panner for automatic panning.
 /// Configuration for live camera stitching.
 pub struct CameraRunConfig<'a> {
-    pub cam_config: CameraConfig,
+    pub cam_config: GstreamerConfig,
     pub calibration: &'a str,
     pub output: &'a str,
     pub width: u32,
@@ -147,7 +147,7 @@ pub fn run_camera(
     let (use_nv12_capture, input_format) = if v4l2_direct {
         // V4L2 direct: raw Bayer -> GPU demosaic -> RGBA -> stitch via BGRA path.
         (true, reco_core::render::renderer::InputFormat::Rgba)
-    } else if use_nvmm || helpers::is_tegra() {
+    } else if use_nvmm || reco_io::source::is_tegra() {
         (true, reco_core::render::renderer::InputFormat::Nv12)
     } else {
         (false, reco_core::render::renderer::InputFormat::Yuv420p)
@@ -519,50 +519,25 @@ pub fn run_camera(
                 drop(source);
                 Ok((progress, frame_count))
             }
-        } else if use_nvmm {
-            // NVMM zero-copy path: DMA-buf Vulkan import for rendering,
-            // NvBufSurfTransform for detection. No CPU copies at all.
-            //
-            // The shared session loop owns rendering, detection and lookahead.
-            #[cfg(target_os = "linux")]
-            {
-                use reco_io::gstreamer::camera::GstreamerNvmmCameraSource;
-
-                let mut source = GstreamerNvmmCameraSource::open(&cam_config, interrupted.clone())?;
-
+        } else {
+            let mut cam_config = cam_config;
+            cam_config.pixel_format = if use_nvmm {
+                GstreamerPixelFormat::Nvmm
+            } else if use_nv12_capture {
+                GstreamerPixelFormat::Nv12
+            } else {
+                GstreamerPixelFormat::I420
+            };
+            let mut source = SourceSpec::gstreamer(cam_config)
+                .open(SourceOpenOptions::batch().with_interrupted(interrupted.clone()))?;
+            if use_nvmm {
                 println!("Starting NVMM capture...");
-                let frame_count =
-                    helpers::run_capture_source(session, &mut source, frame_limit, interrupted)?
-                        .frames_processed;
-                source.stop()?;
-                Ok((summary, frame_count))
             }
-
-            #[cfg(not(target_os = "linux"))]
-            anyhow::bail!("NVMM zero-copy is only available on Linux/Jetson");
-        } else if use_nv12_capture {
-            // NV12 path: skip nvvidconv format conversion, upload 2 planes
-            let mut source = reco_io::gstreamer::camera::GstreamerNv12CameraSource::open(
-                &cam_config,
-                interrupted.clone(),
-            )?;
-
             let frame_count =
                 helpers::run_capture_source(session, &mut source, frame_limit, interrupted)?
                     .frames_processed;
             // Stop cameras before finishing the encoder.
             source.stop()?;
-            Ok((summary, frame_count))
-        } else {
-            // I420 path: standard YUV420P upload with 3 planes
-            let mut source = reco_io::gstreamer::camera::GstreamerCameraSource::open(
-                &cam_config,
-                interrupted.clone(),
-            )?;
-
-            let frame_count =
-                helpers::run_capture_source(session, &mut source, frame_limit, interrupted)?
-                    .frames_processed;
             Ok((summary, frame_count))
         }
     });
@@ -598,7 +573,7 @@ fn nv12_to_yuv(
 }
 
 struct Nv12CameraCalibSource {
-    source: reco_io::gstreamer::camera::GstreamerNv12CameraSource,
+    source: OpenedSource,
     width: u32,
     height: u32,
     fps: u32,
@@ -651,7 +626,7 @@ impl reco_calibrate::live::LiveFramePairSource for Nv12CameraCalibSource {
 
 /// Run live calibration from camera feeds.
 pub fn run_live_calibrate(
-    cam_config: CameraConfig,
+    mut cam_config: GstreamerConfig,
     output_path: &str,
     capture_width: u32,
     capture_height: u32,
@@ -674,17 +649,17 @@ pub fn run_live_calibrate(
     let left_params = left_profile.map(load).transpose()?;
     let right_params = right_profile.map(load).transpose()?;
 
-    let source = reco_io::gstreamer::camera::GstreamerNv12CameraSource::open(
-        &cam_config,
-        interrupted.clone(),
-    )?;
+    cam_config.pixel_format = GstreamerPixelFormat::Nv12;
+    let fps = cam_config.fps;
+    let source = SourceSpec::gstreamer(cam_config)
+        .open(SourceOpenOptions::batch().with_interrupted(interrupted.clone()))?;
     eprintln!("Cameras open, warming up ISP...");
 
     let mut calib_source = Nv12CameraCalibSource {
         source,
         width: capture_width,
         height: capture_height,
-        fps: cam_config.fps,
+        fps,
         frame_count: 0,
     };
 

@@ -34,20 +34,20 @@ pub struct RecordingInspection {
 /// Different camera dimensions can be supported; differing frame rates are
 /// not resampled by the frame-pairing source. No warning certifies lens identity.
 #[cfg(feature = "ffmpeg")]
-pub fn inspect_recordings(inputs: &[crate::stitch_job::InputPath]) -> Vec<RecordingInspection> {
+pub fn inspect_recordings(inputs: &[crate::FileInput]) -> Vec<RecordingInspection> {
     probe_recordings(inputs).1
 }
 
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn probe_recordings(
-    inputs: &[crate::stitch_job::InputPath],
+    inputs: &[crate::FileInput],
 ) -> (Vec<Option<Vec<u64>>>, Vec<RecordingInspection>) {
     probe_recordings_with_first(inputs, &[])
 }
 
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn probe_recordings_with_first(
-    inputs: &[crate::stitch_job::InputPath],
+    inputs: &[crate::FileInput],
     first_segments: &[Option<ffmpeg::decoder::RecordingMetadata>],
 ) -> (Vec<Option<Vec<u64>>>, Vec<RecordingInspection>) {
     let mut warnings = Vec::new();
@@ -59,7 +59,7 @@ pub(crate) fn probe_recordings_with_first(
             let mut issues = RecordingInspection::default();
             let mut baseline = None;
             let counts = input
-                .all_paths()
+                .segments()
                 .iter()
                 .enumerate()
                 .map(|(index, path)| {

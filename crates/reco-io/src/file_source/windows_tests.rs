@@ -3,26 +3,25 @@
 use crate::ffmpeg::decoder::{
     DecodeBackend, SharedHwDevice, VideoDecoder, create_shared_hw_device,
 };
-use crate::{FileSource, InputPath};
+use crate::{FileInput, FileSource};
 use reco_core::source::{FrameSet, FrameSource};
 
-fn input() -> InputPath {
+fn input() -> FileInput {
     let path = std::path::PathBuf::from(std::env::var("RECO_DECODE_TEST_VIDEO").unwrap());
     assert_eq!(
         VideoDecoder::open(&path).unwrap().backend(),
         DecodeBackend::D3d11va
     );
-    InputPath::Single(path)
+    FileInput::single(path)
 }
 
 #[test]
 #[ignore = "requires Windows D3D11VA and RECO_DECODE_TEST_VIDEO, a short multi-frame file"]
 fn shared_d3d11_decoders_start_concurrently_and_drain() {
     let single = input();
-    let chained = InputPath::Chained(vec![
-        single.first_path().to_owned(),
-        single.first_path().to_owned(),
-    ]);
+    let chained =
+        FileInput::from_segments(vec![single.first().to_owned(), single.first().to_owned()])
+            .unwrap();
     for input in [single, chained] {
         let mut reference = VideoDecoder::open_input_software(&input).unwrap();
         let mut expected = 0;
@@ -77,10 +76,10 @@ fn d3d11_source_drain_eof_and_propagate_failure() {
     }
     let dir = tempfile::tempdir().unwrap();
     let later = dir.path().join("later.mp4");
-    std::fs::copy(input.first_path(), &later).unwrap();
-    let broken = InputPath::Chained(vec![input.first_path().to_owned(), later.clone()]);
+    std::fs::copy(input.first(), &later).unwrap();
+    let broken = FileInput::from_segments(vec![input.first().to_owned(), later.clone()]).unwrap();
     for (left, right) in [(&broken, &input), (&input, &broken)] {
-        std::fs::copy(input.first_path(), &later).unwrap();
+        std::fs::copy(input.first(), &later).unwrap();
         let mut source = FileSource::open(&[left.clone(), right.clone()], &gpu, 0).unwrap();
         assert!(source.is_gpu_resident());
         std::fs::remove_file(&later).unwrap();
@@ -121,7 +120,7 @@ fn mixed_extents_keep_one_staging_device_across_seek_generations() {
     use reco_core::interop::d3d11::D3d11StagingPool;
 
     let first = input();
-    let other = InputPath::Single(
+    let other = FileInput::single(
         std::env::var("RECO_DECODE_TEST_VIDEO_OTHER")
             .unwrap()
             .into(),

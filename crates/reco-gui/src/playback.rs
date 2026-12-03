@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 use reco_core::core::{PreviewFrame, StitchCore, types::StitchCoreError};
 use reco_core::gpu::GpuContext;
 use reco_core::source::{FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo};
-use reco_io::FileSource;
-use reco_io::stitch_job::InputPath;
+use reco_io::{FileInput, OpenedSource, SourceOpenOptions, SourceSpec};
 
 /// Playback state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,27 +27,6 @@ struct PendingSeek {
     ready: Option<FrameSet>,
 }
 
-enum Source {
-    File(Box<FileSource>),
-    Live(Box<reco_io::rtsp::RtspSource>),
-}
-
-impl Source {
-    fn frames(&self) -> &dyn FrameSource {
-        match self {
-            Self::File(source) => source.as_ref(),
-            Self::Live(source) => source.as_ref(),
-        }
-    }
-
-    fn frames_mut(&mut self) -> &mut dyn FrameSource {
-        match self {
-            Self::File(source) => source.as_mut(),
-            Self::Live(source) => source.as_mut(),
-        }
-    }
-}
-
 /// Controls video file playback for the GUI.
 ///
 /// Uses drift-free scheduling: frame advance timing is computed from a
@@ -61,7 +39,7 @@ pub struct Playback {
     decoded: Option<FrameSet>,
     preview: Option<(PreviewFrame, u64)>,
     pending_seek: Option<PendingSeek>,
-    source: Option<Source>,
+    source: Option<OpenedSource>,
     info: Option<SourceInfo>,
     state: PlayState,
     frame_index: u64,
@@ -75,11 +53,9 @@ pub struct Playback {
 
 impl Playback {
     pub fn color_metadata(&self) -> reco_io::ffmpeg::ColorMetadata {
-        match &self.source {
-            Some(Source::File(source)) => source.color_metadata(),
-            Some(Source::Live(source)) => source.color_metadata(),
-            None => Default::default(),
-        }
+        self.source
+            .as_ref()
+            .map_or_else(Default::default, OpenedSource::color_metadata)
     }
 
     /// Create an empty playback controller (no source loaded).
@@ -100,27 +76,35 @@ impl Playback {
 
     /// Open the calibrated camera inputs.
     ///
-    /// Takes [`InputPath`] so multi-segment (concat) inputs span every file
+    /// Takes [`FileInput`] so multi-segment (concat) inputs span every file
     /// in the timeline - total frames, seeking, and the duration range cover
     /// the whole chain, not just the first segment.
     /// Selects native delivery when the display device and inputs support it.
     pub fn open(
         &mut self,
-        inputs: &[InputPath],
+        inputs: &[FileInput],
         gpu: Option<&GpuContext>,
         sync_offset: i64,
         cleanup: &reco_io::DecoderCleanup,
     ) -> Result<(), SourceError> {
-        let mut source = match gpu {
-            Some(gpu) => FileSource::open(inputs, gpu, sync_offset)?,
-            None => FileSource::open_host(inputs, sync_offset, false)?,
-        };
-        source.defer_cleanup(cleanup);
+        let spec = SourceSpec::files(inputs.iter().cloned())
+            .and_then(|spec| spec.with_sync_offset(sync_offset))
+            .map_err(|err| SourceError::Init {
+                path: inputs
+                    .first()
+                    .map_or_else(String::new, |i| i.first().display().to_string()),
+                reason: err.to_string(),
+            })?;
+        let mut options = SourceOpenOptions::interactive().with_cleanup(cleanup);
+        if let Some(gpu) = gpu {
+            options = options.with_gpu(gpu);
+        }
+        let source = spec.open(options)?;
         let info = source.info();
         let fps = info.fps;
         if info.fps_rational.is_none() {
             return Err(SourceError::Init {
-                path: inputs[0].first_path().display().to_string(),
+                path: inputs[0].first().display().to_string(),
                 reason: "video frame rate is unknown; timed playback is unavailable".into(),
             });
         }
@@ -128,7 +112,7 @@ impl Playback {
         candidate.total_frames = source.total_frames();
         candidate.frame_duration = Duration::from_secs_f64(1.0 / fps);
         candidate.info = Some(info);
-        candidate.source = Some(Source::File(Box::new(source)));
+        candidate.source = Some(source);
         candidate.state = PlayState::Paused;
 
         // Keep the working source until the replacement can display a frame.
@@ -144,14 +128,14 @@ impl Playback {
 
     /// Adopt an opened live source and its first selected image without waiting on network I/O.
     pub fn from_live(
-        mut source: reco_io::rtsp::RtspSource,
+        mut source: OpenedSource,
         first: SourceFrame,
         cleanup: &reco_io::DecoderCleanup,
     ) -> Self {
         source.defer_cleanup(cleanup);
         Self {
             info: Some(source.info()),
-            source: Some(Source::Live(Box::new(source))),
+            source: Some(source),
             state: PlayState::Playing,
             decoded: Some(first.images),
             frame_index: 1,
@@ -161,7 +145,7 @@ impl Playback {
 
     /// Whether selection follows a live source clock instead of a seekable file timeline.
     pub fn is_live(&self) -> bool {
-        matches!(self.source, Some(Source::Live(_)))
+        self.source.as_ref().is_some_and(OpenedSource::is_live)
     }
 
     /// Blocking read for initialization/restoration, completing a pending seek if present.
@@ -192,9 +176,8 @@ impl Playback {
     }
 
     fn read_frame(&mut self, blocking: bool) -> Result<Option<FrameSet>, SourceError> {
-        let source = match self.source.as_mut() {
-            Some(s) => s.frames_mut(),
-            None => return Ok(None),
+        let Some(source) = self.source.as_mut() else {
+            return Ok(None);
         };
 
         let result = if blocking {
@@ -325,7 +308,7 @@ impl Playback {
             {
                 return Ok(());
             }
-            source.frames_mut().seek(target)?;
+            source.seek(target)?;
             self.pending_seek = Some(PendingSeek {
                 target,
                 ready: None,
@@ -357,7 +340,6 @@ impl Playback {
     pub fn prepare_preview(&mut self, engine: &mut StitchCore) -> Result<(), StitchCoreError> {
         if let Some(decoded) = self.decoded.take() {
             let (color, rotations) = self.source.as_ref().map_or(Default::default(), |source| {
-                let source = source.frames();
                 (
                     source.yuv_color(),
                     [source.left_rotation(), source.right_rotation()],
@@ -430,7 +412,7 @@ mod tests {
     #[test]
     #[ignore = "requires RECO_PLAYBACK_TEST_VIDEO pointing to a video with at least 30 frames"]
     fn pending_seeks_preserve_displayed_pixels_and_accept_only_the_latest_target() {
-        let input = InputPath::Single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap().into());
+        let input = FileInput::single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
         let cleanup = reco_io::DecoderCleanup::default();
         let mut playback = Playback::new();
         playback
@@ -477,7 +459,7 @@ mod tests {
         playback.seek_frame(14).unwrap();
         finish_seek(&mut playback);
         assert_eq!(playback.frame_index(), 15);
-        let mut oracle = FileSource::open_host(&[input], 0, false).unwrap();
+        let mut oracle = reco_io::FileSource::open_host(&[input], 0, false).unwrap();
         oracle.seek(14).unwrap();
         let FrameSet::Yuv420p(expected) = oracle.next_frame().unwrap().unwrap().images else {
             panic!("YUV420P")
@@ -549,10 +531,10 @@ mod tests {
             hash.finish()
         }
 
-        let input = InputPath::Single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap().into());
+        let input = FileInput::single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
         for (cameras, offset) in [(1, 0), (2, -3), (2, 3), (3, 0)] {
             let inputs = vec![input.clone(); cameras];
-            let mut oracle = FileSource::open_host(&inputs, offset, false).unwrap();
+            let mut oracle = reco_io::FileSource::open_host(&inputs, offset, false).unwrap();
             let expected: Vec<_> = (0..24)
                 .map(|_| fingerprint(&oracle.next_frame().unwrap().unwrap().images))
                 .collect();
@@ -626,7 +608,7 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
         state
             .playback
-            .open(&[InputPath::Single(path)], None, 0, &state.decoder_cleanup)
+            .open(&[FileInput::single(path)], None, 0, &state.decoder_cleanup)
             .unwrap();
         assert_eq!(state.playback.toggle(), PlayState::Playing);
         app.set_playing(true);
@@ -678,7 +660,7 @@ mod tests {
         state
             .playback
             .open(
-                &[InputPath::Chained(vec![path, resized])],
+                &[FileInput::from_segments(vec![path, resized]).unwrap()],
                 None,
                 0,
                 &state.decoder_cleanup,
@@ -749,7 +731,7 @@ mod tests {
             &cameras[0].y
         }
         let path = std::path::PathBuf::from(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
-        let input = InputPath::Single(path.clone());
+        let input = FileInput::single(path.clone());
         let missing = path.with_file_name("missing-playback-test-input.mp4");
         assert!(!missing.exists());
         let cleanup = reco_io::DecoderCleanup::default();
@@ -758,12 +740,13 @@ mod tests {
             .open(&[input.clone(), input.clone()], None, 0, &cleanup)
             .unwrap();
         if std::env::var_os("RECO_REQUIRE_CUDA").is_some() {
-            let Some(Source::File(source)) = &playback.source else {
+            let Some(source) = &playback.source else {
                 panic!("file source")
             };
-            assert_eq!(
-                source.decode_backend(),
-                reco_io::ffmpeg::decoder::DecodeBackend::Cuda
+            assert!(
+                source.decode_mode().starts_with("CUDA"),
+                "{}",
+                source.decode_mode()
             );
         }
         let total_frames = playback.total_frames().unwrap();
@@ -783,7 +766,7 @@ mod tests {
         let total = playback.total_frames();
         let past_end = (total.unwrap() * 2 + 1) as i64;
         // The probe rejects a missing segment before the candidate starts.
-        let broken = InputPath::Chained(vec![path, missing]);
+        let broken = FileInput::from_segments(vec![path, missing]).unwrap();
         let error = playback
             .open(&[input.clone(), broken], None, past_end, &cleanup)
             .unwrap_err();

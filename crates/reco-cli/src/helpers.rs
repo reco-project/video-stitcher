@@ -149,14 +149,6 @@ impl ProgressReporter {
     }
 }
 
-/// Detect NVIDIA Jetson (Tegra) platform.
-#[cfg(feature = "gstreamer")]
-pub fn is_tegra() -> bool {
-    std::path::Path::new("/etc/nv_tegra_release").exists()
-        || std::fs::read_to_string("/proc/device-tree/compatible")
-            .is_ok_and(|s| s.contains("nvidia,tegra"))
-}
-
 /// Process a capture source with shared timing, lookahead and progress reporting.
 /// The caller owns capture shutdown and output finalization.
 #[cfg(feature = "gstreamer")]

@@ -12,7 +12,7 @@ use crate::ffmpeg::{
     ColorMetadata,
     decoder::{DecodeBackend, VideoDecoder},
 };
-use crate::{DecoderCleanup, InputPath};
+use crate::{DecoderCleanup, FileInput};
 
 mod decode;
 use decode::{Backend, DecodeInputs};
@@ -145,7 +145,7 @@ struct Probe {
 
 impl Probe {
     fn open(
-        inputs: &[InputPath],
+        inputs: &[FileInput],
         offset: i64,
         software: bool,
         #[cfg(feature = "gpu")] gpu: Option<&reco_core::gpu::GpuContext>,
@@ -157,18 +157,18 @@ impl Probe {
             });
         };
         for input in inputs {
-            if matches!(input, InputPath::Chained(paths) if paths.is_empty()) {
+            if input.is_empty() {
                 return Err(SourceError::Init {
                     path: "(none)".into(),
                     reason: "a chained camera input requires at least one recording".into(),
                 });
             }
-            reco_core::source::validate_input_path(input.first_path())?;
+            reco_core::source::validate_input_path(input.first())?;
         }
 
-        let open = |input: &InputPath| {
+        let open = |input: &FileInput| {
             VideoDecoder::open_input_probe(input, software).map_err(|error| SourceError::Init {
-                path: input.first_path().display().to_string(),
+                path: input.first().display().to_string(),
                 reason: error.to_string(),
             })
         };
@@ -203,11 +203,11 @@ impl Probe {
             let decoder = open(input)?;
             if decoder.is_full_range() != full_range {
                 return Err(SourceError::Init {
-                    path: input.first_path().display().to_string(),
+                    path: input.first().display().to_string(),
                     reason: "camera color ranges differ; mixed full-range and limited-range inputs are not supported".into(),
                 });
             }
-            merge_frame_rate(&mut info, decoder.frame_rate(), input.first_path())?;
+            merge_frame_rate(&mut info, decoder.frame_rate(), input.first())?;
             first_segments.push(decoder.recording_metadata().ok());
             seekable.push(decoder.is_seekable());
             info.camera_sizes.push((decoder.width(), decoder.height()));
@@ -231,7 +231,7 @@ impl Probe {
         info.total_frames = frame_set_count(&counts, offset);
         let (color, matrix) =
             ColorMetadata::reconcile(&colors).map_err(|reason| SourceError::Init {
-                path: first.first_path().display().to_string(),
+                path: first.first().display().to_string(),
                 reason,
             })?;
         Ok(Self {
@@ -316,7 +316,7 @@ impl FileSource {
     /// With hardware decoding available, the decoder transfers its frames
     /// to host memory. Set `software_decode` to decode entirely on the CPU.
     pub fn open_host(
-        inputs: &[InputPath],
+        inputs: &[FileInput],
         sync_offset: i64,
         software_decode: bool,
     ) -> Result<Self, SourceError> {
@@ -342,7 +342,7 @@ impl FileSource {
     /// fixed for the lifetime of the source, including across later segments.
     #[cfg(feature = "gpu")]
     pub fn open(
-        inputs: &[InputPath],
+        inputs: &[FileInput],
         gpu: &reco_core::gpu::GpuContext,
         sync_offset: i64,
     ) -> Result<Self, SourceError> {
@@ -353,7 +353,7 @@ impl FileSource {
         Ok(Self::new(inputs, sync_offset, probe, backend))
     }
 
-    fn new(inputs: &[InputPath], offset: i64, probe: Probe, backend: Backend) -> Self {
+    fn new(inputs: &[FileInput], offset: i64, probe: Probe, backend: Backend) -> Self {
         log::info!(
             "FileSource: {} ({:?})",
             backend.mode(),

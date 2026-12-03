@@ -15,10 +15,14 @@
 //! # Example
 //!
 //! ```rust,ignore
-//! use reco_io::StitchJob;
+//! use reco_io::{SourceSpec, StitchJob};
 //! use reco_io::output::{Codec, Quality, QualityPreset};
 //!
-//! StitchJob::new(["left.mp4", "right.mp4"], "match.json", "output.mp4")
+//! StitchJob::new(
+//!     SourceSpec::stereo_files("left.mp4", "right.mp4"),
+//!     "match.json",
+//!     "output.mp4",
+//! )
 //!     .codec(Codec::HEVC)
 //!     .quality(Quality::Preset(QualityPreset::High))
 //!     .on_progress(|p| println!("{:.0}%", p.percent()))
@@ -31,6 +35,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::output::{AudioMode, BitDepth, Codec, Container, Quality};
+use crate::source::{OpenedSource, SourceOpenOptions, SourceSpec};
 use crate::stacked_video::replay::ReplayRecordingSource;
 use crate::window::{ProcessingWindow, ProcessingWindowError};
 use reco_core::render::viewport::ViewportSize;
@@ -38,10 +43,8 @@ use reco_core::session::StitchSession;
 use reco_core::session::types::FrameProgress;
 use reco_core::source::FrameSource;
 
-mod input;
 #[cfg(test)]
 mod source_tests;
-use input::Inputs;
 
 /// One-shot stitching job: camera-ordered images in, encoded video out.
 ///
@@ -49,11 +52,10 @@ use input::Inputs;
 /// [`run`](Self::run) to execute. All GPU, encoder, and decode lifecycle
 /// is managed internally.
 pub struct StitchJob {
-    /// One input per camera, in projection order (index i pairs with
-    /// `calibration.lenses[i]`). Arity is validated against the
-    /// calibration's projection in [`run`](Self::run) before any decoder
-    /// spins up.
-    inputs: Inputs,
+    /// Camera source specification or externally supplied [`FrameSource`].
+    /// Arity is validated against the calibration's projection in [`run`](Self::run)
+    /// before any decoder spins up.
+    source: JobSource,
     calibration: CalibrationSource,
     auxiliary_inputs: Vec<PathBuf>,
     output: PathBuf,
@@ -149,84 +151,136 @@ enum CalibrationSource {
     Memory(Box<reco_core::calibration::Calibration>),
 }
 
-/// Input video file path(s), supporting chained/segmented recordings.
-#[derive(Debug, Clone)]
-pub enum InputPath {
-    /// A single video file.
-    Single(PathBuf),
-    /// Multiple segments that form one continuous recording (e.g. DJI 4GB splits).
-    Chained(Vec<PathBuf>),
+enum JobSource {
+    Spec(SourceSpec),
+    Supplied(Box<dyn FrameSource>),
 }
 
-impl InputPath {
-    /// Get the first file path (for audio extraction, probing, etc.).
-    pub fn first_path(&self) -> &Path {
+impl JobSource {
+    fn camera_count(&self) -> usize {
         match self {
-            Self::Single(p) => p,
-            Self::Chained(v) => &v[0],
+            Self::Spec(spec) => spec.camera_count(),
+            Self::Supplied(source) => source.info().camera_sizes.len(),
         }
     }
 
-    /// All segment paths in order (one element for `Single`). Used for audio
-    /// passthrough, which must span every chained segment, not just the first.
-    pub fn all_paths(&self) -> Vec<PathBuf> {
+    fn is_file(&self) -> bool {
+        matches!(self, Self::Spec(spec) if spec.is_file())
+    }
+
+    fn spec_sync_offset(&self) -> Option<i64> {
         match self {
-            Self::Single(p) => vec![p.clone()],
-            Self::Chained(v) => v.clone(),
+            Self::Spec(SourceSpec::Files { sync_offset, .. }) if *sync_offset != 0 => {
+                Some(*sync_offset)
+            }
+            _ => None,
         }
     }
 
-    /// Build from an ordered, non-empty segment list: one path stays
-    /// [`Single`](Self::Single), several chain sequentially across segments.
-    /// The vec-shaped twin of [`Self::parse_segments`] for consumers
-    /// that collect paths themselves (file pickers, env specs).
-    pub fn from_segments(mut paths: Vec<PathBuf>) -> Self {
-        debug_assert!(!paths.is_empty(), "an input needs at least one segment");
-        if paths.len() == 1 {
-            Self::Single(paths.remove(0))
-        } else {
-            Self::Chained(paths)
+    fn validate_options(
+        &self,
+        window: ProcessingWindow,
+        offset: Option<i64>,
+        audio: &AudioMode,
+    ) -> Result<(), StitchError> {
+        if let AudioMode::CopyFrom(camera) = audio
+            && *camera >= self.camera_count()
+        {
+            return Err(StitchError::Other(
+                "audio camera index exceeds the input count".into(),
+            ));
+        }
+        match self {
+            Self::Spec(spec) => {
+                spec.validate()
+                    .map_err(|err| StitchError::Other(err.to_string()))?;
+                match spec {
+                    SourceSpec::Files { .. } => {}
+                    SourceSpec::Rtsp { .. } => {
+                        if !window.is_full() || offset.is_some() {
+                            return Err(StitchError::Other(
+                                "RTSP jobs do not support file time windows or frame sync offsets; configure RTSP media timestamp offsets instead".into(),
+                            ));
+                        }
+                    }
+                    SourceSpec::Gstreamer(_) | SourceSpec::Libcamera(_) => {
+                        if window.start() > 0.0 || offset.is_some() {
+                            return Err(StitchError::Other(
+                                "live camera sources do not support start times or frame sync offsets".into(),
+                            ));
+                        }
+                        if !matches!(audio, AudioMode::Disabled) {
+                            return Err(StitchError::Other(
+                                "live camera sources deliver images only; source audio copying is unavailable".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            Self::Supplied(source) => {
+                if source.is_gpu_resident() {
+                    return Err(StitchError::Other(
+                        "supplied native GPU sources require device-aware StitchSession setup"
+                            .into(),
+                    ));
+                }
+                if window.start() > 0.0 || offset.is_some() {
+                    return Err(StitchError::Other(
+                        "supplied sources own seeking and synchronization; job start time and frame sync offsets are unavailable".into(),
+                    ));
+                }
+                if !matches!(audio, AudioMode::Disabled) {
+                    return Err(StitchError::Other(
+                        "supplied FrameSource delivers images only; source audio copying is unavailable".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn audio_paths(&self, mode: &AudioMode) -> Option<Vec<PathBuf>> {
+        match self {
+            Self::Spec(spec) => spec.audio_file_paths(mode),
+            Self::Supplied(_) => None,
         }
     }
 
-    /// Parse a `;`-separated segment string (`a.mp4;b.mp4;c.mp4`) into
-    /// a chained input; a single path stays `Single`. Segments are
-    /// trimmed and empty entries (doubled or trailing `;`) dropped, so
-    /// `"a.mp4;"` is the single input `a.mp4`, not a path with a
-    /// stray semicolon. A string with no usable segment keeps the raw
-    /// text so `open` reports it as an invalid path.
-    pub fn parse_segments(s: &str) -> Self {
-        let parts: Vec<PathBuf> = s
-            .split(';')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        if parts.is_empty() {
-            return Self::Single(PathBuf::from(s.trim()));
+    fn open(
+        self,
+        sync_offset: i64,
+        software_only: bool,
+        force_cpu_decode: bool,
+        #[cfg(feature = "gpu")] gpu: Option<&reco_core::gpu::GpuContext>,
+        interrupted: &Arc<AtomicBool>,
+        audio: &AudioMode,
+    ) -> Result<OpenedSource, StitchError> {
+        match self {
+            Self::Spec(spec) => {
+                let spec = if spec.is_file() {
+                    spec.with_sync_offset(sync_offset)
+                        .map_err(|err| StitchError::Other(err.to_string()))?
+                } else {
+                    spec
+                };
+                let opts = SourceOpenOptions::batch()
+                    .with_software_decode(software_only)
+                    .with_zero_copy(!force_cpu_decode && !software_only)
+                    .with_interrupted(interrupted.clone())
+                    .with_audio_camera(match audio {
+                        AudioMode::CopyFrom(camera) => Some(*camera),
+                        AudioMode::Disabled => None,
+                    });
+                #[cfg(feature = "gpu")]
+                let opts = if let Some(gpu) = gpu {
+                    opts.with_gpu(gpu)
+                } else {
+                    opts
+                };
+                Ok(spec.open(opts)?)
+            }
+            Self::Supplied(source) => Ok(OpenedSource::from_boxed_frame_source(source)),
         }
-        if parts.len() > 1 {
-            log::info!("input: {} chained segments", parts.len());
-        }
-        Self::from_segments(parts)
-    }
-}
-
-impl From<&str> for InputPath {
-    fn from(s: &str) -> Self {
-        Self::Single(PathBuf::from(s))
-    }
-}
-
-impl From<&Path> for InputPath {
-    fn from(p: &Path) -> Self {
-        Self::Single(p.to_path_buf())
-    }
-}
-
-impl From<PathBuf> for InputPath {
-    fn from(p: PathBuf) -> Self {
-        Self::Single(p)
     }
 }
 
@@ -299,25 +353,80 @@ impl StitchJob {
             .unwrap_or_else(|| Container::for_output(&self.output.to_string_lossy()))
     }
 
-    /// Create a job from file paths (loads calibration from JSON).
+    /// Create a job from a [`SourceSpec`] (loads calibration from JSON).
     ///
-    /// `inputs` is one video per camera in projection order; the
-    /// calibration's projection decides how many are required (the
-    /// L-shape consumes two, the cylinder one).
+    /// Camera arity is validated against the calibration's projection before
+    /// any decoder or capture device opens. Audio defaults to copying from
+    /// camera 0 for file and RTSP sources, and is disabled by default for
+    /// video-only live camera sources.
     pub fn new(
-        inputs: impl IntoIterator<Item = impl Into<InputPath>>,
+        source: SourceSpec,
         calibration: impl AsRef<Path>,
         output: impl AsRef<Path>,
     ) -> Self {
+        let default_audio = match &source {
+            SourceSpec::Files { .. } | SourceSpec::Rtsp { .. } => AudioMode::default(),
+            _ => AudioMode::Disabled,
+        };
+        Self::new_inner(
+            JobSource::Spec(source),
+            CalibrationSource::File(calibration.as_ref().to_path_buf()),
+            output.as_ref().to_path_buf(),
+            default_audio,
+        )
+    }
+
+    /// Create a job from a [`SourceSpec`] with in-memory calibration (no JSON file needed).
+    pub fn with_calibration(
+        source: SourceSpec,
+        calibration: reco_core::calibration::Calibration,
+        output: impl AsRef<Path>,
+    ) -> Self {
+        let default_audio = match &source {
+            SourceSpec::Files { .. } | SourceSpec::Rtsp { .. } => AudioMode::default(),
+            _ => AudioMode::Disabled,
+        };
+        Self::new_inner(
+            JobSource::Spec(source),
+            CalibrationSource::Memory(Box::new(calibration)),
+            output.as_ref().to_path_buf(),
+            default_audio,
+        )
+    }
+
+    /// Create a job from a caller-owned host-backed image source.
+    ///
+    /// The job takes ownership of the source. On success or error, the job attempts to finalize attached outputs before dropping the session and its sinks. The source is dropped last, including during unwinding. The source owns acquisition, timestamp mapping and cancellation; pass the same interruption flag to its opener and [`Self::run`]. Metadata and image layout must remain fixed. Native GPU sources require device-aware [`StitchSession`] setup and are rejected here.
+    ///
+    /// Audio is disabled because [`FrameSource`] delivers images only. File start-time and frame-offset settings are unavailable; [`Self::window`] with `start == 0.0` (e.g. [`ProcessingWindow::until`]) converts duration to a frame limit using the source rate, and [`Self::max_frames`] limits the number of images processed.
+    pub fn from_source(
+        source: impl FrameSource + 'static,
+        calibration: reco_core::calibration::Calibration,
+        output: impl AsRef<Path>,
+    ) -> Self {
+        Self::new_inner(
+            JobSource::Supplied(Box::new(source)),
+            CalibrationSource::Memory(Box::new(calibration)),
+            output.as_ref().to_path_buf(),
+            AudioMode::Disabled,
+        )
+    }
+
+    fn new_inner(
+        source: JobSource,
+        calibration: CalibrationSource,
+        output: PathBuf,
+        audio: AudioMode,
+    ) -> Self {
         Self {
-            inputs: Inputs::Files(inputs.into_iter().map(Into::into).collect()),
-            calibration: CalibrationSource::File(calibration.as_ref().to_path_buf()),
+            source,
+            calibration,
             auxiliary_inputs: Vec::new(),
-            output: output.as_ref().to_path_buf(),
+            output,
             codec: None,
             quality: Quality::default(),
             container: None,
-            audio: AudioMode::default(),
+            audio,
             resolution: None,
             native_panorama: None,
             fixed_pose: None,
@@ -343,47 +452,6 @@ impl StitchJob {
             lookahead_memory_bytes: None,
             events_path: None,
         }
-    }
-
-    /// Create a job with in-memory calibration (no JSON file needed).
-    pub fn with_calibration(
-        inputs: impl IntoIterator<Item = impl Into<InputPath>>,
-        calibration: reco_core::calibration::Calibration,
-        output: impl AsRef<Path>,
-    ) -> Self {
-        let mut job = Self::new(inputs, Path::new(""), output);
-        job.calibration = CalibrationSource::Memory(Box::new(calibration));
-        job
-    }
-
-    /// Create a job from RTSP video inputs using explicit media-clock mapping and bounded synchronization.
-    ///
-    /// The source is opened by [`Self::run`], after calibration arity validation. Compatible Linux CUDA/Vulkan jobs retain native images through pairing; other configurations deliver host images. File seek and frame-offset options are rejected: RTSP synchronization belongs in each [`crate::rtsp::RtspInput`]. Selected audio is copied from the same RTSP connection and mapped onto the selected video timeline, without mixing or transcoding.
-    pub fn from_rtsp(
-        inputs: Vec<crate::rtsp::RtspInput>,
-        config: crate::rtsp::RtspConfig,
-        calibration: reco_core::calibration::Calibration,
-        output: impl AsRef<Path>,
-    ) -> Self {
-        let mut job = Self::with_calibration(Vec::<InputPath>::new(), calibration, output);
-        job.inputs = Inputs::Rtsp { inputs, config };
-        job
-    }
-
-    /// Create a job from a caller-owned host-backed image source.
-    ///
-    /// The job takes ownership of the source. On success or error, the job attempts to finalize attached outputs before dropping the session and its sinks. The source is dropped last, including during unwinding. The source owns acquisition, timestamp mapping and cancellation; pass the same interruption flag to its opener and [`Self::run`]. Metadata and image layout must remain fixed. Native GPU sources require device-aware [`StitchSession`] setup and are rejected here.
-    ///
-    /// Audio is disabled because [`FrameSource`] delivers images only. File start-time and frame-offset settings are unavailable; [`Self::window`] with `start == 0.0` (e.g. [`ProcessingWindow::until`]) converts duration to a frame limit using the source rate, and [`Self::max_frames`] limits the number of images processed.
-    pub fn from_source(
-        source: impl FrameSource + 'static,
-        calibration: reco_core::calibration::Calibration,
-        output: impl AsRef<Path>,
-    ) -> Self {
-        let mut job = Self::with_calibration(Vec::<InputPath>::new(), calibration, output);
-        job.inputs = Inputs::Supplied(Box::new(source));
-        job.audio = AudioMode::Disabled;
-        job
     }
 
     // ── Output settings ──
@@ -689,8 +757,13 @@ impl StitchJob {
     ///
     /// ```rust,ignore
     /// use reco_autocam::{AutocamConfig, TrackingMode};
+    /// use reco_io::{SourceSpec, StitchJob};
     ///
-    /// StitchJob::new(["left.mp4", "right.mp4"], "match.json", "out.mp4")
+    /// StitchJob::new(
+    ///     SourceSpec::stereo_files("left.mp4", "right.mp4"),
+    ///     "match.json",
+    ///     "out.mp4",
+    /// )
     ///     .on_session(|session, source| {
     ///         let config = AutocamConfig::new("model.onnx")
     ///             .with_tracking_mode(TrackingMode::Field)
@@ -729,9 +802,9 @@ impl StitchJob {
                 .map(|cfg| ffmpeg_file_path(&cfg.path)),
         );
         let mut sources = std::mem::take(&mut self.auxiliary_inputs);
-        if let Inputs::Files(inputs) = &self.inputs {
-            for path in inputs.iter().flat_map(InputPath::all_paths) {
-                sources.push(ffmpeg_file_path(&path).to_owned());
+        if let JobSource::Spec(spec) = &self.source {
+            for path in spec.file_paths() {
+                sources.push(ffmpeg_file_path(path).to_owned());
             }
         }
         if let CalibrationSource::File(path) = &self.calibration {
@@ -772,11 +845,15 @@ impl StitchJob {
             }
             CalibrationSource::Memory(cal) => *cal,
         };
-        self.inputs
+        self.source
             .validate_options(self.window, self.sync_offset, &self.audio)?;
-        let effective_sync = self.sync_offset.unwrap_or(cal.sync_offset);
-        if matches!(self.inputs, Inputs::Files(_))
+        let effective_sync = self
+            .sync_offset
+            .or_else(|| self.source.spec_sync_offset())
+            .unwrap_or(cal.sync_offset);
+        if self.source.is_file()
             && self.sync_offset.is_none()
+            && self.source.spec_sync_offset().is_none()
             && cal.sync_offset != 0
         {
             log::info!("Sync offset: {} frames (from calibration)", effective_sync);
@@ -786,11 +863,11 @@ impl StitchJob {
         // decoder spins up. The projection decides the camera count -
         // never the number of inputs handed in.
         let camera_count = cal.projection.camera_count();
-        if self.inputs.len() != camera_count {
+        if self.source.camera_count() != camera_count {
             return Err(StitchError::Other(format!(
                 "this calibration's projection consumes {camera_count} camera input(s), \
                  but {} were given",
-                self.inputs.len()
+                self.source.camera_count()
             )));
         }
         let (out_w, out_h, resolved_fixed_pose) = if let Some(max_width) = self.native_panorama {
@@ -869,8 +946,8 @@ impl StitchJob {
             }
             Some(gpu)
         };
-        let audio_source = self.inputs.audio_paths(&self.audio);
-        let opened = self.inputs.open(
+        let audio_source = self.source.audio_paths(&self.audio);
+        let opened = self.source.open(
             effective_sync,
             self.cpu_stitch,
             self.force_cpu_decode,
@@ -909,8 +986,7 @@ impl StitchJob {
         // creating any session or output files (auto-codec picks H.264 for SDR
         // and HEVC Main 10 for HDR).
         preflight_encoder(bit_depth)?;
-        let frames = opened.frames();
-        let info = frames.info();
+        let info = opened.info();
         let fps_rational = info.fps_rational.ok_or_else(|| StitchError::Other(
             "video frame rate is unknown for one or more inputs; cannot export with reliable timing".into()
         ))?;
@@ -1011,9 +1087,9 @@ impl StitchJob {
                         BitDepth::Eight => reco_core::gpu::OutputFormat::Rgba8Unorm,
                         BitDepth::Ten => reco_core::gpu::OutputFormat::Rgb10a2Unorm,
                     },
-                    input_format: frames.input_format(),
-                    left_rotation: frames.left_rotation(),
-                    right_rotation: frames.right_rotation(),
+                    input_format: opened.input_format(),
+                    left_rotation: opened.left_rotation(),
+                    right_rotation: opened.right_rotation(),
                 };
                 reco_core::session::StitchSession::with_gpu(gpu, session_config)?
             }
@@ -1038,8 +1114,8 @@ impl StitchJob {
         session.telemetry_mut().set_decode_mode(decode_mode.clone());
 
         let live_audio = opened.audio();
-        let file_source = matches!(&opened, input::OpenedSource::Files(_));
-        source = opened.into_frames();
+        let file_source = opened.is_seekable();
+        source = opened.into_frame_source();
         let output_color = reco_core::render::color::YuvColor::delivery(source.yuv_color().matrix);
 
         let start_frame = resolved_window.start_frame();
@@ -1510,7 +1586,8 @@ mod tests {
         std::fs::write(&output, b"sentinel").unwrap();
         let alias = dir.path().join("events.jsonl");
         std::fs::hard_link(&output, &alias).unwrap();
-        let job = StitchJob::new(["missing.mp4"], "missing.json", &output).events(alias);
+        let job =
+            StitchJob::new(SourceSpec::file("missing.mp4"), "missing.json", &output).events(alias);
         let err = job.run(&Arc::new(AtomicBool::new(false))).unwrap_err();
         assert!(err.to_string().contains("distinct"), "{err}");
         assert_eq!(std::fs::read(&output).unwrap(), b"sentinel");
@@ -1521,9 +1598,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let chapter = dir.path().join("second.mkv");
         std::fs::write(&chapter, b"preserve chapter").unwrap();
-        let input = InputPath::Chained(vec![dir.path().join("first.mkv"), chapter.clone()]);
-        let job = StitchJob::new([input], "missing.json", dir.path().join("out.mp4"))
-            .with_replay_recording(format!("file:{}", chapter.display()));
+        let input =
+            crate::FileInput::from_segments(vec![dir.path().join("first.mkv"), chapter.clone()])
+                .unwrap();
+        let job = StitchJob::new(
+            SourceSpec::file(input),
+            "missing.json",
+            dir.path().join("out.mp4"),
+        )
+        .with_replay_recording(format!("file:{}", chapter.display()));
         let error = job.run(&Arc::new(AtomicBool::new(false))).unwrap_err();
         assert!(error.to_string().contains("distinct"), "{error}");
         assert_eq!(std::fs::read(chapter).unwrap(), b"preserve chapter");
@@ -1536,7 +1619,8 @@ mod tests {
         let target = dir.path().join("new.mp4");
         let alias = dir.path().join("events");
         std::os::unix::fs::symlink(&target, &alias).unwrap();
-        let job = StitchJob::new(["missing.mp4"], "missing.json", &target).events(alias);
+        let job =
+            StitchJob::new(SourceSpec::file("missing.mp4"), "missing.json", &target).events(alias);
         let error = job.run(&Arc::new(AtomicBool::new(false))).unwrap_err();
         assert!(error.to_string().contains("symlink"), "{error}");
         assert!(!target.exists());
@@ -1549,7 +1633,7 @@ mod tests {
             ("out.mov", Container::Mov),
             ("out.mp4", Container::Mp4),
         ] {
-            let job = StitchJob::new(["missing.mp4"], "missing.json", path);
+            let job = StitchJob::new(SourceSpec::file("missing.mp4"), "missing.json", path);
             assert_eq!(job.resolved_container(), expected);
             assert_eq!(
                 job.container(Container::Mp4Fragmented).resolved_container(),
@@ -1560,7 +1644,7 @@ mod tests {
 
     #[test]
     fn device_without_encoder_is_rejected_before_loading_calibration() {
-        let job = StitchJob::new(["missing.mp4"], "missing.json", "out.mp4")
+        let job = StitchJob::new(SourceSpec::file("missing.mp4"), "missing.json", "out.mp4")
             .encoder_device("/dev/dri/renderD129");
         let error = job.run(&Arc::new(AtomicBool::new(false))).unwrap_err();
         assert!(error.to_string().contains("encoder"), "{error}");
@@ -1602,8 +1686,11 @@ mod tests {
                 roll: 0.0,
             },
         );
-        let job =
-            StitchJob::with_calibration(["does-not-exist.mp4"], cal, "arity-mismatch-out.mp4");
+        let job = StitchJob::with_calibration(
+            SourceSpec::file("does-not-exist.mp4"),
+            cal,
+            "arity-mismatch-out.mp4",
+        );
         let interrupted = Arc::new(AtomicBool::new(false));
         let err = job.run(&interrupted).expect_err("1 input vs 2 cameras");
         let msg = err.to_string();
@@ -1611,56 +1698,6 @@ mod tests {
             msg.contains("consumes 2 camera input(s), but 1 were given"),
             "expected the typed arity error, got: {msg}"
         );
-    }
-
-    #[test]
-    fn parse_segments_handles_single_chained_and_stray_separators() {
-        assert!(matches!(
-            InputPath::parse_segments("a.mp4"),
-            InputPath::Single(p) if p == std::path::Path::new("a.mp4")
-        ));
-        assert!(matches!(
-            InputPath::parse_segments("a.mp4;b.mp4"),
-            InputPath::Chained(v) if v.len() == 2
-        ));
-        // A trailing separator is one input, not a path with a stray
-        // semicolon (the old CLI closure wrapped the raw string).
-        assert!(matches!(
-            InputPath::parse_segments("a.mp4;"),
-            InputPath::Single(p) if p == std::path::Path::new("a.mp4")
-        ));
-        assert!(matches!(
-            InputPath::parse_segments(" a.mp4 ; b.mp4 "),
-            InputPath::Chained(v) if v == vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")]
-        ));
-        // Nothing usable: the raw text flows into open()'s
-        // invalid-path reporting instead of an empty chain.
-        assert!(matches!(
-            InputPath::parse_segments(";;"),
-            InputPath::Single(p) if p == std::path::Path::new(";;")
-        ));
-    }
-
-    #[test]
-    fn all_paths_returns_every_chained_segment() {
-        let single = InputPath::Single(PathBuf::from("a.mp4"));
-        assert_eq!(single.all_paths(), vec![PathBuf::from("a.mp4")]);
-
-        let chained = InputPath::Chained(vec![
-            PathBuf::from("a.mp4"),
-            PathBuf::from("b.mp4"),
-            PathBuf::from("c.mp4"),
-        ]);
-        assert_eq!(
-            chained.all_paths(),
-            vec![
-                PathBuf::from("a.mp4"),
-                PathBuf::from("b.mp4"),
-                PathBuf::from("c.mp4"),
-            ]
-        );
-        // first_path stays the first segment; all_paths must not drop the rest.
-        assert_eq!(chained.first_path(), std::path::Path::new("a.mp4"));
     }
 
     fn stereo_4k_calibration() -> reco_core::calibration::Calibration {
@@ -1793,7 +1830,7 @@ mod tests {
         // Case A: explicit H.264 fails before opening input files or creating output.
         let out_a = dir.path().join("explicit-h264.mp4");
         let err_a = StitchJob::with_calibration(
-            ["does-not-exist-left.mp4", "does-not-exist-right.mp4"],
+            SourceSpec::stereo_files("does-not-exist-left.mp4", "does-not-exist-right.mp4"),
             cal.clone(),
             &out_a,
         )
