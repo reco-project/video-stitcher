@@ -26,6 +26,38 @@ pub enum RenderError {
     FrameSizeMismatch { expected: usize, actual: usize },
 }
 
+/// Convert a clockwise camera rotation in degrees (`0`, `90`, `180`, `270`)
+/// into the WGSL `VideoSampling.orientation` code (`0=0°`, `1=180°`, `2=90°`, `3=270°`).
+pub(crate) fn rotation_to_orientation(rotation: i32) -> Result<u32, String> {
+    match rotation.rem_euclid(360) {
+        0 => Ok(0),
+        180 => Ok(1),
+        90 => Ok(2),
+        270 => Ok(3),
+        _ => Err(format!("unsupported camera rotation {rotation}°")),
+    }
+}
+
+/// Bit-exact 1:1 fullscreen texture blit fallback used when presenting the
+/// internal `render_target` to a view whose underlying texture cannot use
+/// `copy_texture_to_texture` (e.g. an sRGB swapchain with a stripped non-sRGB
+/// view, or a surface without `COPY_DST`).
+const BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+
+@vertex
+fn vs_blit(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_blit(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(src_tex, vec2<i32>(pos.xy), 0);
+}
+"#;
+
 // ---- GPU-side structs ----
 
 /// Uniform buffer layout (must match `Uniforms` in fisheye.wgsl exactly).
@@ -222,6 +254,11 @@ pub(crate) struct Renderer {
     cameras: Vec<CameraResources>,
     /// Caller-owned previews do not allocate an unused internal output texture.
     render_target: OnceLock<(wgpu::Texture, wgpu::TextureView)>,
+    /// Lazily compiled fullscreen copy pass for presenting `render_target` to a
+    /// target view whose underlying texture cannot use `copy_texture_to_texture`.
+    blit_pipeline: OnceLock<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
+    /// Cached bind group for `render_target` used by `blit_pipeline` (cleared on resize).
+    blit_bind_group: OnceLock<wgpu::BindGroup>,
     output_format: wgpu::TextureFormat,
     output_width: u32,
     output_height: u32,
@@ -234,10 +271,11 @@ pub(crate) struct Renderer {
     sampler: wgpu::Sampler,
     /// Device handle for creating bind groups (Arc-based, cheap to clone).
     device: wgpu::Device,
-    /// Whether to flip UV coordinates for 180-degree rotation per camera [left, right].
-    /// Set by the zero-copy path when the source video has rotation metadata.
-    /// The CPU decode path handles rotation by reversing buffers instead.
-    flip_180: [bool; 2],
+    /// WGSL `VideoSampling.orientation` code per camera `[left, right]`
+    /// (`0=0°`, `1=180°`, `2=90°`, `3=270°`).
+    /// Set by the GPU zero-copy path when the source video carries rotation metadata;
+    /// host decoders apply rotation before upload.
+    orientations: [u32; 2],
     /// Draw a thin debug line at the exact rendered seam position. Pure
     /// visualization toggle, not persisted in Calibration.
     show_seam_line: bool,
@@ -408,6 +446,8 @@ impl Renderer {
             vertex_buffer,
             cameras,
             render_target: OnceLock::new(),
+            blit_pipeline: OnceLock::new(),
+            blit_bind_group: OnceLock::new(),
             output_format,
             output_width,
             output_height,
@@ -416,7 +456,7 @@ impl Renderer {
             texture_layout,
             sampler,
             device: device.clone(),
-            flip_180: [false, false],
+            orientations: [0, 0],
             show_seam_line: false,
         }
     }
@@ -662,12 +702,16 @@ impl Renderer {
         )
     }
 
-    /// Enable 180-degree UV flip for the GPU zero-copy path.
+    /// Configure clockwise camera rotations in degrees (`0`, `90`, `180`, `270`)
+    /// for the GPU zero-copy sampling path.
     ///
-    /// When set, the shader flips texture coordinates before sampling,
-    /// equivalent to the CPU path's buffer reversal for rotated video.
-    pub fn set_flip_180(&mut self, left: bool, right: bool) {
-        self.flip_180 = [left, right];
+    /// Uses the same `VideoSampling` orientation codes as interactive preview.
+    /// Host decoders rotate CPU frames before upload, so host sources keep `[0, 0]`.
+    pub fn set_camera_rotations(&mut self, rotations: [i32; 2]) -> Result<(), String> {
+        let left = rotation_to_orientation(rotations[0])?;
+        let right = rotation_to_orientation(rotations[1])?;
+        self.orientations = [left, right];
+        Ok(())
     }
 
     /// Toggle the seam debug overlay line drawn by the fragment shader.
@@ -736,9 +780,9 @@ impl Renderer {
     /// Encode the shared stitch render pass: projection, uniforms, and draw calls.
     ///
     /// Returns the command encoder with the render pass already recorded.
-    /// Callers handle submission, readback, or further encoding as needed.
+    /// Callers handle submission, presentation copy/blit, or readback as needed.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_bound<'a>(
+    fn encode_draw_bound<'a>(
         &self,
         gpu: &GpuContext,
         scene: Option<&PlaneScene>,
@@ -746,7 +790,7 @@ impl Renderer {
         pose: RenderPose,
         target_view: Option<&wgpu::TextureView>,
         camera: impl Fn(usize) -> (&'a wgpu::BindGroup, VideoSampling),
-    ) -> wgpu::CommandBuffer {
+    ) -> wgpu::CommandEncoder {
         let blend_width = calibration.projection.blend_width();
         let aspect = self.output_width as f32 / self.output_height as f32;
         let target_view = target_view.unwrap_or_else(|| &self.output_target().1);
@@ -915,7 +959,159 @@ impl Renderer {
             }
         }
 
+        encoder
+    }
+
+    /// Encode one stitch render pass and finalize the command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_bound<'a>(
+        &self,
+        gpu: &GpuContext,
+        scene: Option<&PlaneScene>,
+        calibration: &Calibration,
+        pose: RenderPose,
+        target_view: Option<&wgpu::TextureView>,
+        camera: impl Fn(usize) -> (&'a wgpu::BindGroup, VideoSampling),
+    ) -> wgpu::CommandBuffer {
+        self.encode_draw_bound(gpu, scene, calibration, pose, target_view, camera)
+            .finish()
+    }
+
+    /// Render once into the persistent internal `render_target` and copy/blit
+    /// that exact image to `present_view` in the same command buffer.
+    ///
+    /// Used when displaying a frame while output sinks (e.g. preview recording)
+    /// are attached: `YuvConverter` then samples `render_target` directly in the
+    /// same queue submission without re-running the stitch shader or rebuilding
+    /// per-frame descriptor sets.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_bound_and_present<'a>(
+        &self,
+        gpu: &GpuContext,
+        scene: Option<&PlaneScene>,
+        calibration: &Calibration,
+        pose: RenderPose,
+        present_view: &wgpu::TextureView,
+        camera: impl Fn(usize) -> (&'a wgpu::BindGroup, VideoSampling),
+    ) -> wgpu::CommandBuffer {
+        let mut encoder = self.encode_draw_bound(gpu, scene, calibration, pose, None, camera);
+        let (render_target, _) = self.output_target();
+        let dst = present_view.texture();
+        if dst.format() == render_target.format()
+            && dst.width() == render_target.width()
+            && dst.height() == render_target.height()
+            && dst.usage().contains(wgpu::TextureUsages::COPY_DST)
+        {
+            encoder.copy_texture_to_texture(
+                render_target.as_image_copy(),
+                dst.as_image_copy(),
+                render_target.size(),
+            );
+        } else {
+            let (_, blit_pipeline) = self.blit_pipeline();
+            let blit_bind_group = self.blit_bind_group();
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("present_blit_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: present_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(blit_pipeline);
+            pass.set_bind_group(0, blit_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
         encoder.finish()
+    }
+
+    fn blit_pipeline(&self) -> &(wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+        self.blit_pipeline.get_or_init(|| {
+            let layout = self
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("present_blit_layout"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    }],
+                });
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("present_blit_shader"),
+                    source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+                });
+            let pipeline_layout =
+                self.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("present_blit_pipeline_layout"),
+                        bind_group_layouts: &[&layout],
+                        immediate_size: 0,
+                    });
+            let pipeline = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("present_blit_pipeline"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_blit"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_blit"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: self.output_format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            (layout, pipeline)
+        })
+    }
+
+    fn blit_bind_group(&self) -> &wgpu::BindGroup {
+        self.blit_bind_group.get_or_init(|| {
+            let (layout, _) = self.blit_pipeline();
+            let (_, view) = self.output_target();
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("present_blit_bind_group"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                }],
+            })
+        })
     }
 
     /// Render a stitched frame to the internal render target, without readback.
@@ -956,7 +1152,7 @@ impl Renderer {
                 group,
                 VideoSampling {
                     format: self.input_format,
-                    orientation: u32::from(self.flip_180[i]),
+                    orientation: self.orientations[i],
                     color,
                 },
             )
@@ -984,6 +1180,7 @@ impl Renderer {
     pub fn resize(&mut self, width: u32, height: u32) {
         if (width, height) != (self.output_width, self.output_height) {
             self.render_target.take();
+            self.blit_bind_group.take();
             self.output_width = width;
             self.output_height = height;
         }
@@ -1048,7 +1245,7 @@ impl Renderer {
             0.0,
             VideoSampling {
                 format: self.input_format,
-                orientation: u32::from(self.flip_180[camera]),
+                orientation: self.orientations[camera],
                 color: self.color,
             },
         );

@@ -447,11 +447,11 @@ impl StitchCore {
         self.executor.set_source_color(color);
     }
 
-    /// Flip each camera's source 180 degrees at sample time (for
-    /// rotated mounts). GPU sampling only; CPU sources reverse
-    /// buffers at decode.
-    pub fn set_flip_180(&mut self, left: bool, right: bool) {
-        self.executor.set_flip_180(left, right);
+    /// Configure clockwise source camera rotations (`0`, `90`, `180`, `270` degrees)
+    /// applied at GPU sample time (for rotated mounts). CPU sources rotate buffers at decode.
+    pub fn set_camera_rotations(&mut self, rotations: [i32; 2]) -> Result<(), StitchCoreError> {
+        self.executor.set_camera_rotations(rotations)?;
+        Ok(())
     }
 
     /// Toggle the seam debug overlay line (GPU executor only; no-op on CPU).
@@ -1087,15 +1087,40 @@ mod tests {
     #[test]
     #[cfg(feature = "gpu")]
     fn nv12_after_preview_resize_matches_fresh_output_without_rgba_staging() {
-        use crate::core::StitchCore;
         use crate::render::renderer::InputFormat;
         use crate::render::viewport::ViewportSize;
+        use crate::session::{SinkDelivery, SinkErrorPolicy, SinkOptions, StitchSession};
+        use crate::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
         use crate::source::{FrameSet, Nv12Data};
         use crate::stitch::test_support::{calib, gpu_or_skip, nv12};
         use crate::stitch::{Executor, GpuExecutor, GpuExecutorConfig};
+        use std::sync::{Arc, Mutex};
+
+        let inline_sink = || SinkOptions {
+            delivery: SinkDelivery::Inline,
+            on_error: SinkErrorPolicy::Abort,
+        };
+
+        struct Collector(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl OutputSink for Collector {
+            fn name(&self) -> &str {
+                "collector"
+            }
+            fn wants(&self) -> SinkInput {
+                SinkInput::CpuBytes(PixelFormat::Nv12)
+            }
+            fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
+                self.0.lock().unwrap().push(frame.data.to_vec());
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+
         let Some(gpu) = gpu_or_skip() else { return };
         let create = |width, height| {
-            StitchCore::new(Executor::Gpu(Box::new(
+            StitchSession::with_executor(Executor::Gpu(Box::new(
                 GpuExecutor::new(
                     gpu.clone(),
                     GpuExecutorConfig {
@@ -1133,30 +1158,47 @@ mod tests {
         for (width, height) in [(80, 48), (81, 49), (48, 80), (256, 144), (80, 48)] {
             resized.resize_preview(width, height).unwrap();
             let mut fresh = create(width, height);
+            let actual_frames = Arc::new(Mutex::new(Vec::new()));
+            let expected_frames = Arc::new(Mutex::new(Vec::new()));
+            resized
+                .add_sink(Box::new(Collector(actual_frames.clone())), inline_sink())
+                .unwrap();
+            fresh
+                .add_sink(Box::new(Collector(expected_frames.clone())), inline_sink())
+                .unwrap();
             for step in 0..5 {
                 let pose = RenderPose {
                     yaw: step as f32 * 0.1,
                     pitch: 0.05,
                     fov_degrees: 50.0,
                 };
-                let actual = resized.render_and_readback_nv12(&frame, pose).unwrap();
-                let expected = fresh.render_and_readback_nv12(&frame, pose).unwrap();
-                assert!(actual == expected, "{width}x{height}, step {step}");
-                if let Some(bytes) = actual {
-                    assert_eq!(bytes.len(), ((width & !3) * (height & !1) * 3 / 2) as usize);
-                }
+                resized.render_prepared_frame(&frame, pose, None).unwrap();
+                fresh.render_prepared_frame(&frame, pose, None).unwrap();
             }
-            assert!(resized.readback.is_none());
-            assert!(fresh.readback.is_none());
+            resized.finish_sinks().unwrap();
+            fresh.finish_sinks().unwrap();
+            let actual = actual_frames.lock().unwrap();
+            let expected = expected_frames.lock().unwrap();
+            assert_eq!(actual.len(), 5, "{width}x{height}");
+            assert_eq!(*actual, *expected, "{width}x{height}");
+            for bytes in actual.iter() {
+                assert_eq!(bytes.len(), ((width & !3) * (height & !1) * 3 / 2) as usize);
+            }
+            assert!(resized.core().readback.is_none());
+            assert!(fresh.core().readback.is_none());
         }
         resized.resize_preview(48, 80).unwrap();
         resized.resize_preview(80, 48).unwrap();
-        assert!(
-            resized
-                .render_and_readback_nv12(&frame, RenderPose::default())
-                .unwrap()
-                .is_none()
-        );
+        let after = Arc::new(Mutex::new(Vec::new()));
+        resized
+            .add_sink(Box::new(Collector(after.clone())), inline_sink())
+            .unwrap();
+        resized
+            .render_prepared_frame(&frame, RenderPose::default(), None)
+            .unwrap();
+        assert!(after.lock().unwrap().is_empty());
+        resized.finish_sinks().unwrap();
+        assert_eq!(after.lock().unwrap().len(), 1);
     }
 
     /// `StitchCoreError` is `std::error::Error` (so downstream

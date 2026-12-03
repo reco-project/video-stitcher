@@ -132,7 +132,7 @@ impl StitchSession {
     }
 
     #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
-    fn run_wgpu_nv12_detection(
+    pub(super) fn run_wgpu_nv12_detection(
         &mut self,
         views: &[(wgpu::TextureView, wgpu::TextureView)],
         capture_times_us: &[i64],
@@ -140,6 +140,15 @@ impl StitchSession {
         crate::profile_scope!("detect_wgpu_nv12");
         let sizes = self.core.source_sizes();
         let rotations = [self.left_rotation, self.right_rotation];
+        if rotations
+            .iter()
+            .any(|&rotation| !matches!(rotation.rem_euclid(360), 0 | 180))
+        {
+            return Err(SessionError::Config(format!(
+                "GPU WgpuNv12 detection only supports 0° and 180° camera rotations (got left={}°, right={}°)",
+                self.left_rotation, self.right_rotation
+            )));
+        }
         let frames: Vec<_> = views
             .iter()
             .enumerate()
@@ -151,7 +160,7 @@ impl StitchSession {
                         uv_view,
                         width: sizes[camera].0,
                         height: sizes[camera].1,
-                        rotation: rotations.get(camera).copied().unwrap_or(0),
+                        rotation: rotations.get(camera).copied().unwrap_or(0).rem_euclid(360),
                     },
                 )
             })

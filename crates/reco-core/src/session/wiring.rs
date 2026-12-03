@@ -236,4 +236,30 @@ impl StitchSession {
         self.core.update_calibration(calibration)?;
         Ok(())
     }
+
+    /// Update calibration parameters in place for interactive preview editing.
+    ///
+    /// Delegates to [`StitchCore::update_calibration_preview`](crate::core::StitchCore::update_calibration_preview).
+    pub fn update_calibration_preview(
+        &mut self,
+        calibration: crate::calibration::Calibration,
+    ) -> Result<(), SessionError> {
+        self.core.update_calibration_preview(calibration)?;
+        Ok(())
+    }
+
+    /// Resize the preview viewport without discarding prepared preview frames.
+    ///
+    /// Rejected while output sinks are attached so fixed-dimension encoders never receive
+    /// mismatched delivery frames; finish sinks with [`Self::finish_sinks`] before resizing.
+    pub fn resize_preview(&mut self, width: u32, height: u32) -> Result<(), SessionError> {
+        if self.has_sinks() {
+            return Err(SessionError::Config(
+                "cannot resize preview while output sinks are attached; call finish_sinks first"
+                    .into(),
+            ));
+        }
+        self.core.resize_preview(width, height)?;
+        Ok(())
+    }
 }

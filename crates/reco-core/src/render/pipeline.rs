@@ -81,7 +81,6 @@ pub(crate) struct StitchPipeline {
     source_sizes: Vec<(u32, u32)>,
     /// Weak identity keeps allocations distinct without retaining decoded pixels. `Arc::make_mut` dissociates weak references, so edited images upload again.
     uploaded: Vec<Option<UploadedImage>>,
-    preview: super::preview::PreviewStorage,
 }
 
 #[derive(Clone)]
@@ -185,7 +184,6 @@ impl StitchPipeline {
             viewport_size,
             renderer,
             uploaded: vec![None; source_sizes.len()],
-            preview: Default::default(),
             source_sizes,
         })
     }
@@ -439,21 +437,6 @@ impl StitchPipeline {
         self.render_to_target_gpu(pose)
     }
 
-    pub(crate) fn prepare_preview_frame(
-        &mut self,
-        frames: crate::source::FrameSet,
-        color: super::color::YuvColor,
-        rotations: [i32; 2],
-    ) -> Result<super::preview::PreviewFrame, PipelineError> {
-        self.preview
-            .prepare(&self.gpu, &self.source_sizes, frames, color, rotations)
-    }
-
-    #[cfg(test)]
-    pub(super) fn preview_plane_transfers(&self) -> usize {
-        self.preview.plane_transfers
-    }
-
     pub(crate) fn draw_preview(
         &self,
         frame: &super::preview::PreviewFrame,
@@ -470,6 +453,24 @@ impl StitchPipeline {
             &self.calibration,
             pose,
             target,
+            |i| frame.camera(i),
+        ))
+    }
+
+    pub(crate) fn draw_preview_and_present(
+        &self,
+        frame: &super::preview::PreviewFrame,
+        pose: RenderPose,
+        present_view: &wgpu::TextureView,
+    ) -> Result<wgpu::CommandBuffer, PipelineError> {
+        frame.validate(self.gpu.device(), &self.source_sizes)?;
+        self.validate_target(present_view)?;
+        Ok(self.renderer.draw_bound_and_present(
+            &self.gpu,
+            self.scene.as_ref(),
+            &self.calibration,
+            pose,
+            present_view,
             |i| frame.camera(i),
         ))
     }
@@ -563,13 +564,12 @@ impl StitchPipeline {
         )
     }
 
-    /// Enable 180-degree UV flip for the GPU zero-copy path.
-    ///
-    /// When set, the shader flips texture coordinates before sampling,
-    /// equivalent to the CPU path's buffer reversal for rotated video
-    /// (e.g., DJI cameras with rotation=180 metadata).
-    pub fn set_flip_180(&mut self, left: bool, right: bool) {
-        self.renderer.set_flip_180(left, right);
+    /// Configure clockwise camera rotations in degrees (`0`, `90`, `180`, `270`)
+    /// for GPU zero-copy sampling.
+    pub fn set_camera_rotations(&mut self, rotations: [i32; 2]) -> Result<(), PipelineError> {
+        self.renderer
+            .set_camera_rotations(rotations)
+            .map_err(|reason| PipelineError::InvalidConfig { reason })
     }
 
     /// Toggle the seam debug overlay line (GPU-only visualization aid).

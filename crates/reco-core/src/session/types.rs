@@ -73,14 +73,6 @@ pub struct SessionConfig {
     pub output_format: OutputFormat,
     /// Input pixel format (YUV420P or NV12).
     pub input_format: InputFormat,
-    /// Left camera rotation from stream metadata (0, 90, 180, 270 degrees).
-    ///
-    /// The session applies rotation automatically based on the active path:
-    /// the CPU decode path handles rotation via buffer reversal in the decoder,
-    /// while the GPU zero-copy path uses a shader UV flip.
-    pub left_rotation: i32,
-    /// Right camera rotation from stream metadata (0, 90, 180, 270 degrees).
-    pub right_rotation: i32,
 }
 
 /// Progress information passed to the progress callback.
@@ -298,8 +290,6 @@ impl StitchSessionBuilder {
             source_sizes,
             output_format: self.output_format,
             input_format: self.input_format,
-            left_rotation: 0,
-            right_rotation: 0,
         };
 
         let mut session = super::StitchSession::with_gpu(gpu, config)?;

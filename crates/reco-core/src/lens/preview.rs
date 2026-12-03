@@ -333,6 +333,7 @@ mod tests {
             LensPreviewRenderer::new(&gpu, width, height, wgpu::TextureFormat::Rgba8Unorm);
         let mut converter = YuvConverter::new(&gpu, width, height).unwrap();
         let mut storage = PreviewStorage::default();
+        let mut importer = crate::interop::importer::NativeImporter::default();
         let chroma = vec![128; (width * height / 4) as usize];
         let lens = Lens::fisheye(
             1024,
@@ -382,6 +383,7 @@ mod tests {
                         .prepare(
                             &gpu,
                             &[(width, height)],
+                            &mut importer,
                             FrameSet::Yuv420p(vec![
                                 Yuv420pData {
                                     size: (width, height),
@@ -436,6 +438,7 @@ mod tests {
         };
         let mut preview = LensPreviewRenderer::new(&gpu, 8, 8, wgpu::TextureFormat::Rgba8Unorm);
         let mut storage = PreviewStorage::default();
+        let mut importer = crate::interop::importer::NativeImporter::default();
         let image = std::sync::Arc::new(Yuv420pData {
             size: (8, 8),
             y: vec![160; 64],
@@ -451,6 +454,7 @@ mod tests {
                 .prepare(
                     &gpu,
                     &[(8, 8)],
+                    &mut importer,
                     FrameSet::Yuv420p(vec![image.clone()]),
                     color,
                     [0; 2],

@@ -30,14 +30,14 @@ Minimum supported Rust version is **1.92**. Prebuilt release bundles ship FFmpeg
 ## Key System Boundaries
 
 - **Calibration format** — Strict Schema v2 validation rejects unknown fields and oversized dimensions before opening media. Fixed `Panorama` projections render full-field output without virtual-camera coverage clamping or auto-calibration.
-- **Rotation** — Batch exports handle `0°` and `180°` (upside-down) camera mounts; interactive preview supports all 90° steps.
+- **Rotation** — Both batch exports and interactive preview support all 90° camera-mount rotations (`0°`, `90°`, `180°`, `270°`) through unified `VideoSampling` shader orientation.
 - **Memory safety** — Buffered lookahead computes strict budgets against discrete VRAM, Apple Silicon unified memory, and Linux cgroup limits, failing cleanly instead of running out of memory.
 - **Color & encoding** — Nonlinear color passthrough and hardware-first encoding; see [Encoding & Color](./encoding.md).
 - **Zero-copy decode** — Platform- and source-specific GPU import; see [Performance](./performance.md#zero-copy-decode).
 
 ## CLI vs Desktop GUI
 
-Both apps share the same batch stitching, encoding, and calibration engine. Key differences:
+Both apps share the same `StitchSession` pipeline for batch exports, interactive preview, and quick recording, as well as the same encoding and calibration engine. Key differences:
 
 | Area | CLI (`reco-cli`) | Desktop GUI (`reco-gui`) |
 | --- | --- | --- |

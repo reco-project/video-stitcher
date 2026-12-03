@@ -89,6 +89,9 @@ pub struct GpuExecutor {
     /// Native imports and lookahead staging. Populated lazily by the
     /// native import/stage methods; empty for pure CPU-frame consumers.
     pub(crate) importer: crate::interop::importer::NativeImporter,
+    /// Prepared 2-slot preview frame storage, sharing native import caches
+    /// through `importer`.
+    preview: crate::render::preview::PreviewStorage,
     /// Readback ring for the synchronous [`StitchExecutor::stitch`]
     /// path, created on first use so engine-embedded executors (which
     /// read back through the engine's own pipelined ring) never
@@ -148,6 +151,7 @@ impl GpuExecutor {
         Ok(Self {
             pipeline,
             importer: crate::interop::importer::NativeImporter::default(),
+            preview: Default::default(),
             sync_readback: None,
             delivery: None,
             delivery_format,
@@ -155,9 +159,38 @@ impl GpuExecutor {
         })
     }
 
+    pub(crate) fn prepare_preview_frame(
+        &mut self,
+        frames: crate::source::FrameSet,
+        color: crate::render::color::YuvColor,
+        rotations: [i32; 2],
+    ) -> Result<crate::render::preview::PreviewFrame, crate::render::pipeline::PipelineError> {
+        self.preview.prepare(
+            self.pipeline.gpu(),
+            self.pipeline.source_sizes(),
+            &mut self.importer,
+            frames,
+            color,
+            rotations,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_plane_transfers(&self) -> usize {
+        self.preview.plane_transfers
+    }
+
     pub(super) fn set_source_color(&mut self, color: crate::render::color::YuvColor) {
         self.pipeline.set_source_color(color);
         self.set_delivery_matrix(color.matrix);
+    }
+
+    /// True when an active delivery converter exists and was configured for a
+    /// different YUV matrix than `matrix` (caller should flush pending frames
+    /// before switching).
+    pub(crate) fn delivery_matrix_differs(&self, matrix: crate::render::color::YuvMatrix) -> bool {
+        self.delivery.is_some()
+            && self.delivery_color != crate::render::color::YuvColor::delivery(matrix)
     }
 
     pub(crate) fn set_delivery_matrix(&mut self, matrix: crate::render::color::YuvMatrix) {

@@ -197,8 +197,8 @@ struct AppState {
     // Playback cancels before this scope waits for all retired decoders.
     decoder_cleanup: reco_io::DecoderCleanup,
     bridge: Option<PreviewBridge>,
-    recording_tx: Option<std::sync::mpsc::SyncSender<RecordingFrame>>,
-    recording_thread: Option<std::thread::JoinHandle<()>>,
+    recording_clock: Option<RecordingClock>,
+    recording_error: Option<String>,
     recording_path: Option<PathBuf>,
     recording_frames: u64,
     /// Owns a calibration worker and the document it was started for.
@@ -385,10 +385,37 @@ fn build_bug_report(state: &AppState, app_weak: &slint::Weak<RecoApp>) -> String
     report
 }
 
-struct RecordingFrame {
-    data: Vec<u8>,
-    width: u32,
-    height: u32,
+/// Strictly monotonic wall-clock presentation timestamp generator for quick recording.
+struct RecordingClock {
+    start: Instant,
+    last_pts_us: Option<i64>,
+}
+
+impl RecordingClock {
+    fn start() -> Self {
+        Self {
+            start: Instant::now(),
+            last_pts_us: None,
+        }
+    }
+
+    fn next_pts_us(&mut self) -> i64 {
+        let elapsed_us = i64::try_from(self.start.elapsed().as_micros()).unwrap_or(i64::MAX);
+        let pts = match self.last_pts_us {
+            Some(prev) => elapsed_us.max(prev.saturating_add(1)),
+            None => elapsed_us.max(0),
+        };
+        self.last_pts_us = Some(pts);
+        pts
+    }
+
+    fn elapsed_since_last(&self) -> Duration {
+        let Some(prev) = self.last_pts_us else {
+            return Duration::ZERO;
+        };
+        let elapsed_us = i64::try_from(self.start.elapsed().as_micros()).unwrap_or(i64::MAX);
+        Duration::from_micros(elapsed_us.saturating_sub(prev).max(0) as u64)
+    }
 }
 
 struct PreviewBookmark {
@@ -506,8 +533,8 @@ impl AppState {
             network: network::State::default(),
             decoder_cleanup: reco_io::DecoderCleanup::default(),
             bridge: None,
-            recording_tx: None,
-            recording_thread: None,
+            recording_clock: None,
+            recording_error: None,
             recording_path: None,
             recording_frames: 0,
             calibration_job: None,
@@ -977,7 +1004,7 @@ impl AppState {
             .map_err(|e| e.to_string())?;
 
         self.cancel_calibration();
-        self.stop_recording();
+        let _ = self.stop_recording();
         if cal.projection.camera_count() == 1 {
             self.lens_preview_active = false;
             self.lens_preview_side = "left".into();
@@ -997,17 +1024,25 @@ impl AppState {
         self.network.active = None;
         self.field_editor = None;
         self.displayed_view = None;
-        self.stop_recording();
+        let _ = self.stop_recording();
         self.reset_pipeline();
     }
 
     fn start_recording(&mut self, codec: &str, quality: &str) -> Result<PathBuf, String> {
-        let bridge = self.bridge.as_ref().ok_or("No pipeline")?;
-        let (w, h) = bridge.viewport_size();
-        let rec_w = w & !3;
-        let rec_h = h & !1;
-        let fps = self.playback.fps();
-        let fps_r = (fps.round() as i32, 1);
+        let (rec_w, rec_h) = self
+            .bridge
+            .as_ref()
+            .ok_or("No pipeline")?
+            .session()
+            .delivery_dims();
+        let fps_r = self.playback.fps_rational().unwrap_or_else(|| {
+            let fps = self.playback.fps();
+            if fps.is_finite() && fps > 0.0 {
+                (fps.round().max(1.0) as i32, 1)
+            } else {
+                (30, 1)
+            }
+        });
 
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1039,52 +1074,83 @@ impl AppState {
         let encoder =
             reco_io::adapters::FfmpegFileEncoder::new(&path, rec_w, rec_h, fps_r, &config)
                 .map_err(|e| format!("Failed to start recording: {e}"))?;
-        let enc_name = encoder.encoder_name();
+        let enc_name = encoder.encoder_name().to_owned();
+
+        let bridge = self.bridge.as_mut().ok_or("No pipeline")?;
+        bridge
+            .session_mut()
+            .add_sink(
+                Box::new(encoder),
+                reco_core::session::SinkOptions::threaded(4),
+            )
+            .map_err(|e| format!("Failed to attach recording sink: {e}"))?;
 
         log::info!(
             "Recording started: {} ({enc_name}, {codec}/{quality})",
             path.display()
         );
 
-        // Spawn encoder thread with bounded channel (4 frames deep).
-        // The UI thread sends NV12 data without blocking on FFmpeg.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<RecordingFrame>(4);
-        let handle = std::thread::spawn(move || {
-            let mut encoder: Box<dyn reco_core::sink::OutputSink> = Box::new(encoder);
-            while let Ok(frame) = rx.recv() {
-                let _ = encoder.consume(reco_core::sink::OutputFrame {
-                    data: &frame.data,
-                    width: frame.width,
-                    height: frame.height,
-                    format: reco_core::sink::PixelFormat::Nv12,
-                    pts_us: None,
-                });
-            }
-            let _ = encoder.finish();
-        });
-
-        self.recording_tx = Some(tx);
-        self.recording_thread = Some(handle);
+        self.lens_preview_active = false;
+        self.preview_dirty = true;
+        self.recording_clock = Some(RecordingClock::start());
+        self.recording_error = None;
         self.recording_path = Some(path.clone());
         self.recording_frames = 0;
         Ok(path)
     }
 
-    fn stop_recording(&mut self) -> Option<(PathBuf, u64)> {
-        // Drop the sender to signal the encoder thread to finish.
-        self.recording_tx = None;
-        if let Some(handle) = self.recording_thread.take() {
-            let _ = handle.join();
+    fn stop_recording(&mut self) -> Option<Result<(PathBuf, u64), String>> {
+        let path = self.recording_path.take();
+        let clock = self.recording_clock.take();
+        self.recording_error = None;
+
+        let mut finish_err: Option<String> = None;
+        if let Some(mut clock) = clock
+            && !self.lens_preview_active
+            && clock.elapsed_since_last() >= Duration::from_millis(50)
+            && let Some(frame) = self.playback.preview()
+            && let Some(bridge) = self.bridge.as_mut()
+            && bridge.session().has_sinks()
+        {
+            let pose = self.pose.current_pose();
+            match bridge
+                .session_mut()
+                .render_prepared_frame(frame, pose, Some(clock.next_pts_us()))
+            {
+                Ok(()) => self.recording_frames += 1,
+                Err(e) => finish_err = Some(e.to_string()),
+            }
         }
-        let path = self.recording_path.take()?;
+
+        if let Some(bridge) = self.bridge.as_mut()
+            && bridge.session().has_sinks()
+            && let Err(e) = bridge.session_mut().finish_sinks()
+            && finish_err.is_none()
+        {
+            finish_err = Some(e.to_string());
+        }
+
         let frames = self.recording_frames;
         self.recording_frames = 0;
-        log::info!("Recording stopped: {frames} frames to {}", path.display());
-        Some((path, frames))
+        let path = path?;
+        Some(match finish_err {
+            Some(err) => {
+                log::error!("Recording stopped with error ({frames} frames): {err}");
+                Err(err)
+            }
+            None => {
+                log::info!("Recording stopped: {frames} frames to {}", path.display());
+                Ok((path, frames))
+            }
+        })
     }
 
     fn is_recording(&self) -> bool {
-        self.recording_tx.is_some()
+        self.recording_path.is_some()
+            || self
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.session().has_sinks())
     }
 
     /// Redraw the accepted frame, preparing a new selection when one is available.
@@ -1097,12 +1163,11 @@ impl AppState {
         if !self.lens_preview_active && !self.clamp_targets() {
             return None;
         }
-        let recording = self.is_recording();
         let frame = self.playback.preview()?;
-        let bridge = self.bridge.as_mut()?;
 
         // Lens preview mode: render single camera flat
         if self.lens_preview_active {
+            let bridge = self.bridge.as_mut()?;
             let cal = bridge.engine().calibration();
             let camera = usize::from(self.lens_preview_side == "right");
             let size = *bridge.engine().source_sizes().get(camera)?;
@@ -1117,45 +1182,32 @@ impl AppState {
         }
 
         let pose = self.pose.current_pose();
-
-        if recording {
-            let (w, h) = bridge.viewport_size();
-
-            // Encode the accepted interactive pose, also used by the display below.
-            match bridge.engine_mut().render_and_readback_nv12(frame, pose) {
-                Ok(Some(nv12)) => {
-                    if let Some(tx) = self.recording_tx.as_ref() {
-                        let _ = tx.try_send(RecordingFrame {
-                            data: nv12.to_vec(),
-                            width: w & !3,
-                            height: h & !1,
-                        });
-                    }
-                    self.recording_frames += 1;
-                }
-                Ok(None) => {
-                    self.recording_frames += 1;
-                }
-                Err(e) => log::error!("NV12 readback error: {e}"),
-            }
-
-            // Display preview at reduced rate (every 5th frame).
-            // The display render is cheap compared to the NV12 readback
-            // but we skip most frames to keep encoding smooth.
-            if self.recording_frames.is_multiple_of(5) {
-                match bridge.render_frame(frame, pose) {
-                    Ok(img) => return Some(img),
-                    Err(e) => log::error!("Preview render error: {e}"),
-                }
-            }
-            None
+        let recording = self.is_recording();
+        let pts_us = if recording {
+            self.recording_clock
+                .as_mut()
+                .map(RecordingClock::next_pts_us)
         } else {
-            match bridge.render_frame(frame, pose) {
-                Ok(img) => Some(img),
-                Err(e) => {
-                    log::error!("Render error: {e}");
-                    None
+            None
+        };
+        let bridge = self.bridge.as_mut()?;
+
+        match bridge.render_frame(frame, pose, pts_us) {
+            Ok(img) => {
+                if recording && pts_us.is_some() {
+                    self.recording_frames += 1;
                 }
+                Some(img)
+            }
+            Err(e) => {
+                if recording {
+                    log::error!("Recording render error: {e}");
+                    self.recording_clock = None;
+                    self.recording_error = Some(e.to_string());
+                } else {
+                    log::error!("Render error: {e}");
+                }
+                None
             }
         }
     }
@@ -3134,6 +3186,16 @@ fn main() -> anyhow::Result<()> {
             return;
         };
         let mut s = state_ref.borrow_mut();
+        if s.is_recording() && app.get_lens_preview_active() {
+            app.set_lens_preview_active(false);
+            s.toasts.push(
+                crate::toast::Severity::Info,
+                "Lens preview unavailable",
+                "Stop quick recording before switching to lens preview.",
+            );
+            crate::toast::sync_to_ui(&s.toasts, &app);
+            return;
+        }
         s.lens_preview_active = app.get_lens_preview_active();
         s.lens_preview_side = app.get_lens_preview_side().to_string();
         field_editor::sync(&mut s, &app);
@@ -3555,23 +3617,32 @@ fn main() -> anyhow::Result<()> {
             return;
         }
         if s.is_recording() {
-            if let Some((path, frames)) = s.stop_recording()
+            if let Some(result) = s.stop_recording()
                 && let Some(app) = app_weak.upgrade()
             {
                 app.set_recording(false);
-                app.set_last_output_path(path.display().to_string().into());
-                s.toasts.push_with_ttl(
-                    crate::toast::Severity::Info,
-                    "Recording saved",
-                    format!("{frames} frames\n{}", path.display()),
-                    Duration::from_secs(8),
-                );
+                match result {
+                    Ok((path, frames)) => {
+                        app.set_last_output_path(path.display().to_string().into());
+                        s.toasts.push_with_ttl(
+                            crate::toast::Severity::Info,
+                            "Recording saved",
+                            format!("{frames} frames\n{}", path.display()),
+                            Duration::from_secs(8),
+                        );
+                    }
+                    Err(e) => {
+                        s.toasts
+                            .push(crate::toast::Severity::Error, "Recording failed", e);
+                    }
+                }
                 crate::toast::sync_to_ui(&s.toasts, &app);
             }
         } else {
             match s.start_recording(codec.as_str(), quality.as_str()) {
                 Ok(path) => {
                     if let Some(app) = app_weak.upgrade() {
+                        app.set_lens_preview_active(false);
                         app.set_recording(true);
                         s.toasts.push(
                             crate::toast::Severity::Info,
@@ -4031,6 +4102,15 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
     }
 
     let img = s.render_current();
+    if let Some(error) = s.recording_error.take() {
+        let _ = s.stop_recording();
+        if let Some(app) = app_weak.upgrade() {
+            app.set_recording(false);
+            s.toasts
+                .push(crate::toast::Severity::Error, "Recording failed", error);
+            crate::toast::sync_to_ui(&s.toasts, &app);
+        }
+    }
     if let (Some(app), Some(img)) = (app_weak.upgrade(), img) {
         s.displayed_view = (!s.lens_preview_active).then_some((
             ViewportSize {
@@ -4225,6 +4305,15 @@ fn update_preview_ui(
             s.clamp_targets();
             let clamped_fov = s.pose.current_fov_deg();
             let img = s.render_current();
+            if let Some(error) = s.recording_error.take() {
+                let _ = s.stop_recording();
+                if let Some(app) = app_weak.upgrade() {
+                    app.set_recording(false);
+                    s.toasts
+                        .push(crate::toast::Severity::Error, "Recording failed", error);
+                    crate::toast::sync_to_ui(&s.toasts, &app);
+                }
+            }
             if let Some(app) = app_weak.upgrade() {
                 app.set_files_loaded(true);
                 app.set_has_roi(

@@ -380,6 +380,10 @@ impl Playback {
         self.info.as_ref().map_or(0.0, |i| i.fps)
     }
 
+    pub fn fps_rational(&self) -> Option<(i32, i32)> {
+        self.info.as_ref().and_then(|i| i.fps_rational)
+    }
+
     pub fn input_dimensions(&self) -> Option<(u32, u32)> {
         self.source_sizes()?.first().copied()
     }
