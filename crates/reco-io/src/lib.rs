@@ -35,6 +35,7 @@ pub mod libcamera;
 pub mod v4l2;
 
 pub mod adapters;
+pub mod capabilities;
 pub mod frame_sync;
 /// Default shipping [`reco_core::detect::pipeline_event::PipelineEventSink`]:
 /// writes each event as one JSON line. Wrap in `BackpressuredSink`

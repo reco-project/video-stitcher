@@ -6,8 +6,8 @@
 extern crate ffmpeg_next as ffmpeg;
 
 mod audio;
-mod catalog;
-mod container;
+pub(crate) mod catalog;
+pub(crate) mod container;
 mod options;
 mod p010;
 mod silent_audio;
@@ -32,7 +32,6 @@ use super::live_audio::LiveAudio;
 use super::output_io::OutputIo;
 pub use super::output_io::{StreamMonitor, StreamStatus};
 use crate::output::{BitDepth, Codec, Container, Quality};
-pub use catalog::{available_encoders, available_h264_encoders};
 
 use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{context::Context as ScalingContext, flag::Flags as ScalingFlags};
@@ -94,17 +93,6 @@ pub enum EncodeError {
         /// Actionable suggestion for the caller.
         hint: String,
     },
-}
-
-/// Information about an available encoder.
-#[derive(Debug, Clone)]
-pub struct EncoderInfo {
-    /// FFmpeg codec name (e.g., `"h264_nvenc"`, `"libx264"`).
-    pub name: String,
-    /// Human-readable description from FFmpeg.
-    pub description: String,
-    /// Whether this is a hardware-accelerated encoder.
-    pub is_hardware: bool,
 }
 
 /// Configuration for the video encoder.

@@ -26,14 +26,15 @@ required-features = ["autocam"]
 # so the prebuilt ort-sys (glibc-sensitive) isn't pulled.
 default = ["autocam", "ort"]
 autocam = ["dep:reco-autocam"]
-ort = ["autocam", "reco-autocam/ort"]
-cuda = ["autocam", "reco-autocam/cuda"]
-tensorrt = ["autocam", "reco-autocam/tensorrt"]
-coreml = ["autocam", "reco-autocam/coreml"]
-directml = ["autocam", "reco-autocam/directml"]
-load-dynamic = ["autocam", "reco-autocam/load-dynamic"]
-tensorrt-native = ["autocam", "reco-autocam/tensorrt-native"]
-ncnn = ["autocam", "reco-autocam/ncnn"]
+detectors = ["autocam", "reco-autocam/detectors"]
+ort = ["detectors", "reco-autocam/ort"]
+cuda = ["ort", "reco-autocam/cuda"]
+tensorrt = ["ort", "reco-autocam/tensorrt"]
+coreml = ["ort", "reco-autocam/coreml"]
+directml = ["ort", "reco-autocam/directml"]
+load-dynamic = ["ort", "reco-autocam/load-dynamic"]
+tensorrt-native = ["detectors", "reco-autocam/tensorrt-native"]
+ncnn = ["detectors", "reco-autocam/ncnn"]
 gopro = ["reco-control/gopro"]
 gstreamer = ["reco-io/gstreamer"]
 v4l2 = ["reco-io/v4l2"]
@@ -57,6 +58,7 @@ clap = { version = "4", features = ["derive"] }
 # bug-report logs have a single structured source of truth.
 log = "0.4"
 anyhow = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 pollster = "0.4"
 winit = "0.30"

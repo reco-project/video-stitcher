@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "detectors": [
+    {
+      "id": "ort-tensorrt",
+      "name": "TensorRT",
+      "runtime": "ONNX Runtime",
+      "priority": 1,
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "cargo_feature": "tensorrt",
+      "gpu_accelerated": true,
+      "zero_copy_inputs": [
+        "cuda"
+      ],
+      "model_formats": [
+        ".onnx"
+      ],
+      "summary": "ONNX Runtime TensorRT execution provider with FP16 engine caching and fused CUDA preprocessing on NVIDIA GPUs."
+    },
+    {
+      "id": "ort-cuda",
+      "name": "CUDA",
+      "runtime": "ONNX Runtime",
+      "priority": 2,
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "cargo_feature": "cuda",
+      "gpu_accelerated": true,
+      "zero_copy_inputs": [
+        "cuda"
+      ],
+      "model_formats": [
+        ".onnx"
+      ],
+      "summary": "ONNX Runtime CUDA execution provider with fused GPU NV12/P010 preprocessing on NVIDIA GPUs."
+    },
+    {
+      "id": "ort-coreml",
+      "name": "CoreML",
+      "runtime": "ONNX Runtime",
+      "priority": 3,
+      "platforms": [
+        "macos"
+      ],
+      "cargo_feature": "coreml",
+      "gpu_accelerated": true,
+      "zero_copy_inputs": [
+        "metal"
+      ],
+      "model_formats": [
+        ".onnx"
+      ],
+      "summary": "ONNX Runtime CoreML execution provider paired with Metal compute preprocessing for `.onnx` models on macOS."
+    },
+    {
+      "id": "ort-directml",
+      "name": "DirectML",
+      "runtime": "ONNX Runtime",
+      "priority": 4,
+      "platforms": [
+        "windows"
+      ],
+      "cargo_feature": "ort",
+      "gpu_accelerated": true,
+      "zero_copy_inputs": [
+        "wgpu"
+      ],
+      "model_formats": [
+        ".onnx"
+      ],
+      "summary": "ONNX Runtime DirectML execution provider enabled by default on Windows builds without TensorRT/CUDA EPs; pairs with wgpu GPU preprocessing."
+    },
+    {
+      "id": "ort-cpu",
+      "name": "CPU",
+      "runtime": "ONNX Runtime",
+      "priority": 5,
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "cargo_feature": "ort",
+      "gpu_accelerated": false,
+      "zero_copy_inputs": [
+        "wgpu"
+      ],
+      "model_formats": [
+        ".onnx"
+      ],
+      "summary": "ONNX Runtime CPU execution provider; universal fallback across all platforms, optionally fed by wgpu GPU preprocessing."
+    },
+    {
+      "id": "tensorrt-native",
+      "name": "TensorRT (native)",
+      "runtime": "TensorRT (native)",
+      "priority": 1,
+      "platforms": [
+        "linux"
+      ],
+      "cargo_feature": "tensorrt-native",
+      "gpu_accelerated": true,
+      "zero_copy_inputs": [
+        "cuda",
+        "nvmm"
+      ],
+      "model_formats": [
+        ".engine"
+      ],
+      "summary": "Direct TensorRT engine runtime without ONNX Runtime dependency; supports CUDA and Jetson NVMM zero-copy inputs."
+    },
+    {
+      "id": "coreml-native",
+      "name": "CoreML (native)",
+      "runtime": "CoreML (native)",
+      "priority": 1,
+      "platforms": [
+        "macos"
+      ],
+      "cargo_feature": "ort",
+      "gpu_accelerated": true,
+      "zero_copy_inputs": [
+        "metal"
+      ],
+      "model_formats": [
+        ".mlmodelc"
+      ],
+      "summary": "Native Apple CoreML execution for compiled `.mlmodelc` models fed by Metal compute preprocessing on macOS."
+    },
+    {
+      "id": "ncnn",
+      "name": "NCNN",
+      "runtime": "NCNN",
+      "priority": 1,
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "cargo_feature": "ncnn",
+      "gpu_accelerated": false,
+      "zero_copy_inputs": [],
+      "model_formats": [
+        "ncnn-dir"
+      ],
+      "summary": "Lightweight NCNN CPU runtime optimized for ARM / Raspberry Pi 5 and low-overhead edge deployments."
+    }
+  ]
+}

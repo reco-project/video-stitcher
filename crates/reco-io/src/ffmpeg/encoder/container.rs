@@ -58,22 +58,66 @@ impl OutputColor {
     }
 }
 
+/// Declarative metadata for one supported output container format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContainerSpec {
+    pub(crate) container: Container,
+    pub(crate) name: &'static str,
+    pub(crate) codecs: &'static str,
+    pub(crate) hdr10: bool,
+}
+
+/// Complete catalog of supported output containers, driving both
+/// `reco_io::capabilities` and `docs/generated/encoders.json`.
+pub(crate) const ALL_CONTAINERS: &[ContainerSpec] = &[
+    ContainerSpec {
+        container: Container::Mp4,
+        name: "MP4",
+        codecs: "H.264, HEVC, AV1",
+        hdr10: true,
+    },
+    ContainerSpec {
+        container: Container::Mp4Fragmented,
+        name: "MP4 (Fragmented)",
+        codecs: "H.264, HEVC, AV1",
+        hdr10: true,
+    },
+    ContainerSpec {
+        container: Container::Mov,
+        name: "MOV",
+        codecs: "H.264, HEVC, AV1",
+        hdr10: true,
+    },
+    ContainerSpec {
+        container: Container::Mkv,
+        name: "MKV",
+        codecs: "H.264, HEVC, AV1",
+        hdr10: true,
+    },
+    ContainerSpec {
+        container: Container::Flv,
+        name: "FLV",
+        codecs: "H.264",
+        hdr10: false,
+    },
+];
+
 /// Pure, unit-testable container muxer policy for a [`Container`].
 ///
 /// Isolates ISOBMFF quirks (`movflags` for fragmentation and `write_colr`,
 /// `hvc1` codec tag selection, and muxer name resolution) without requiring
 /// an opened FFmpeg context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ContainerPolicy {
+pub(crate) struct ContainerPolicy {
     container: Container,
 }
 
 impl ContainerPolicy {
-    pub(super) const fn for_container(container: Container) -> Self {
+    pub(crate) const fn for_container(container: Container) -> Self {
         Self { container }
     }
 
-    pub(super) const fn muxer_name(self) -> &'static str {
+    pub(crate) const fn muxer_name(self) -> &'static str {
         self.container.muxer_name()
     }
 
@@ -84,7 +128,7 @@ impl ContainerPolicy {
         )
     }
 
-    pub(super) const fn is_fragmented(self) -> bool {
+    pub(crate) const fn is_fragmented(self) -> bool {
         matches!(self.container, Container::Mp4Fragmented)
     }
 
@@ -117,8 +161,7 @@ impl ContainerPolicy {
     }
 
     /// Compute the explicit video `codec_tag` for `codec_id` under this container's muxer.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn codec_tag(self, codec_id: codec::Id, has_global_header: bool) -> Option<u32> {
+    pub(crate) fn codec_tag(self, codec_id: codec::Id, has_global_header: bool) -> Option<u32> {
         video_codec_tag(codec_id, self.muxer_name(), has_global_header)
     }
 }

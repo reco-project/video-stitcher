@@ -79,11 +79,14 @@ reco preview "left_1.mp4;left_2.mp4" "right_1.mp4;right_2.mp4" -c match.json \
 
 ## `reco info`
 
-Print the active GPU adapter, graphics backend, driver info, and available hardware/software H.264 encoders.
+Inspect the active GPU adapter, zero-copy decode readiness, available hardware/software encoders across H.264/HEVC/AV1, container policies, compiled I/O backends, and AI detection providers. Pass `--json` for machine-readable output (logs are routed to `stderr` so `stdout` stays valid JSON).
 
 ```bash
 reco info
+reco info --json
 ```
+
+<!-- generated:cli:info -->
 
 ## Optional Live Subcommands & Build Features
 

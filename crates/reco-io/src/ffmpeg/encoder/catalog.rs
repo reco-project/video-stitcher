@@ -8,7 +8,7 @@ extern crate ffmpeg_next as ffmpeg;
 use ffmpeg::format::Pixel;
 use ffmpeg::{codec, encoder};
 
-use super::{EncodeError, EncoderConfig, EncoderInfo};
+use super::{EncodeError, EncoderConfig};
 use crate::output::{BitDepth, Codec, Quality};
 
 impl Codec {
@@ -20,7 +20,7 @@ impl Codec {
         }
     }
 
-    pub(super) const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::H264 => "H.264",
             Self::HEVC => "HEVC",
@@ -35,7 +35,7 @@ impl Codec {
 /// encoder's input format, CPU staging format, and whether explicit VAAPI
 /// surface upload is required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StagingMode {
+pub(crate) enum StagingMode {
     /// CPU stages NV12 and hands it directly to the encoder (implicit driver upload).
     Nv12,
     /// CPU stages planar YUV420P for software encoders.
@@ -49,6 +49,19 @@ pub(super) enum StagingMode {
 }
 
 impl StagingMode {
+    /// Human-readable staging label for generated docs.
+    #[cfg(test)]
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Nv12 => "NV12",
+            Self::Yuv420p => "YUV420P",
+            Self::P010 => "P010LE",
+            Self::Yuv420p10 => "YUV420P10LE",
+            Self::VaapiSurface(BitDepth::Eight) => "VAAPI (NV12)",
+            Self::VaapiSurface(BitDepth::Ten) => "VAAPI (P010)",
+        }
+    }
+
     /// Pixel format configured on the FFmpeg `AVCodecContext`.
     pub(super) const fn encoder_pixel_format(self) -> Pixel {
         match self {
@@ -75,7 +88,7 @@ impl StagingMode {
 
 /// Hardware or software backend family for an FFmpeg encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EncoderFamily {
+pub(crate) enum EncoderFamily {
     Nvenc,
     Qsv,
     VideoToolbox,
@@ -88,8 +101,23 @@ pub(super) enum EncoderFamily {
 }
 
 impl EncoderFamily {
+    /// Human-readable backend family label for capability reports and docs.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Nvenc => "NVENC",
+            Self::Qsv => "QuickSync",
+            Self::VideoToolbox => "VideoToolbox",
+            Self::Amf => "AMF",
+            Self::Vaapi => "VAAPI",
+            Self::V4l2M2m => "V4L2 M2M",
+            Self::MediaCodec => "MediaCodec",
+            Self::MediaFoundation => "MediaFoundation",
+            Self::Software => "Software",
+        }
+    }
+
     /// Whether this backend uses hardware acceleration.
-    pub(super) const fn is_hardware(self) -> bool {
+    pub(crate) const fn is_hardware(self) -> bool {
         !matches!(self, Self::Software)
     }
 
@@ -288,20 +316,20 @@ impl QualityModel {
 
 /// Declarative specification of a known FFmpeg video encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct EncoderSpec {
-    pub(super) name: &'static str,
-    pub(super) codec: Codec,
-    pub(super) family: EncoderFamily,
+pub(crate) struct EncoderSpec {
+    pub(crate) name: &'static str,
+    pub(crate) codec: Codec,
+    pub(crate) family: EncoderFamily,
     pub(super) staging: StagingMode,
     pub(super) quality_model: QualityModel,
     /// Maximum supported output width in pixels.
-    pub(super) max_width: u32,
+    pub(crate) max_width: u32,
     /// Maximum supported output height in pixels.
-    pub(super) max_height: u32,
+    pub(crate) max_height: u32,
 }
 
 impl EncoderSpec {
-    pub(super) const fn is_hardware(&self) -> bool {
+    pub(crate) const fn is_hardware(&self) -> bool {
         self.family.is_hardware()
     }
 
@@ -313,7 +341,7 @@ impl EncoderSpec {
         self.family.auto_candidate_allowed(self.name, bit_depth)
     }
 
-    pub(super) fn staging_for(&self, bit_depth: BitDepth) -> Option<StagingMode> {
+    pub(crate) fn staging_for(&self, bit_depth: BitDepth) -> Option<StagingMode> {
         if bit_depth == BitDepth::Eight {
             return Some(self.staging);
         }
@@ -340,7 +368,7 @@ impl EncoderSpec {
 /// NVIDIA (NVENC), Intel (QSV), Apple (VideoToolbox), AMD (AMF/VAAPI),
 /// embedded Linux (V4L2 M2M), Android (MediaCodec), Windows fallback (MF),
 /// and software encoders last.
-pub(super) const ALL_ENCODERS: &[EncoderSpec] = &[
+pub(crate) const ALL_ENCODERS: &[EncoderSpec] = &[
     // ── H.264 ────────────────────────────────────────────────────────────
     EncoderSpec {
         name: "h264_nvenc",
@@ -748,27 +776,6 @@ pub(super) fn max_dimensions(name: &str, codec: Codec) -> (u32, u32) {
 /// Iterate over known encoder specs for `codec` in preference order.
 pub(super) fn specs_for_codec(codec: Codec) -> impl Iterator<Item = &'static EncoderSpec> {
     ALL_ENCODERS.iter().filter(move |spec| spec.codec == codec)
-}
-
-/// List encoders registered in FFmpeg for a given codec.
-///
-/// Returns encoders in preference order (hardware first, then software). Registration does not guarantee that the required hardware or driver is usable.
-pub fn available_encoders(codec: Codec) -> Vec<EncoderInfo> {
-    crate::init();
-    specs_for_codec(codec)
-        .filter_map(|spec| {
-            encoder::find_by_name(spec.name).map(|found| EncoderInfo {
-                name: spec.name.to_string(),
-                description: found.description().to_string(),
-                is_hardware: spec.is_hardware(),
-            })
-        })
-        .collect()
-}
-
-/// Detect which H.264 encoders are available (convenience wrapper).
-pub fn available_h264_encoders() -> Vec<EncoderInfo> {
-    available_encoders(Codec::H264)
 }
 
 /// Validate device and numeric-quality selections against a candidate encoder.

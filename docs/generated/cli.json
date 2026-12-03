@@ -715,8 +715,22 @@
     },
     {
       "name": "info",
-      "about": "Display information about the GPU and system capabilities",
-      "args": []
+      "about": "Display GPU, codec, zero-copy decode, and AI detector capabilities",
+      "args": [
+        {
+          "id": "json",
+          "short": null,
+          "long": "--json",
+          "positional": false,
+          "required": false,
+          "help": "Emit machine-readable JSON instead of human-readable text",
+          "defaults": [],
+          "possible_values": [
+            "true",
+            "false"
+          ]
+        }
+      ]
     }
   ]
 }

@@ -18,6 +18,7 @@ This directory is the single source of truth for Reco's technical and user docum
 - **Code-generated catalogs (`docs/generated/*.json`):**
   - [`generated/encoders.json`](./generated/encoders.json) — Emitted from `ALL_ENCODERS` and `ContainerPolicy` in `reco-io`
   - [`generated/decode_paths.json`](./generated/decode_paths.json) — Emitted from `ALL_DECODE_PATHS` in `reco-io`
+  - [`generated/detectors.json`](./generated/detectors.json) — Emitted from `ALL_DETECTOR_BACKENDS` in `reco-detect`
   - [`generated/cli.json`](./generated/cli.json) — Emitted from `Cli::command()` (`clap`) in `reco-cli`
 - **Assets (`docs/assets/`):** Optional SVG/PNG illustrations referenced via standard relative links (`![Caption](./assets/diagram.svg)`) so they render on both GitHub and the website.
 
@@ -30,11 +31,12 @@ This directory is the single source of truth for Reco's technical and user docum
 
 ## Regenerating Catalogs
 
-`cargo test` checks that `docs/generated/*.json` matches the Rust source and fails if anything drifts. To update snapshots after changing encoders, containers, decode paths, or CLI flags:
+`cargo test` checks that `docs/generated/*.json` matches the Rust source and fails if anything drifts. To update snapshots after changing encoders, containers, decode paths, detector backends, or CLI flags:
 
 ```bash
 RECO_UPDATE_DOCS=1 cargo test -p reco-io --lib exported_encoder_catalog_matches_docs_json
 RECO_UPDATE_DOCS=1 cargo test -p reco-io --lib exported_decode_paths_catalog_matches_docs_json
+RECO_UPDATE_DOCS=1 cargo test -p reco-detect --lib exported_detector_catalog_matches_docs_json
 RECO_UPDATE_DOCS=1 cargo test -p reco-cli --bin reco exported_cli_reference_matches_docs_json
 ```
 

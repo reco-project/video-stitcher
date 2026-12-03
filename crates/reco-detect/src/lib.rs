@@ -12,6 +12,7 @@
 //! The native TensorRT backend is gated behind `tensorrt-native`.
 //! The NCNN backend is gated behind `ncnn`.
 
+pub mod catalog;
 pub mod detectors;
 mod letterbox;
 #[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
@@ -19,7 +20,6 @@ mod letterbox;
 mod metal_params;
 #[cfg(feature = "ort")]
 pub mod ort_session;
-#[cfg(feature = "ort")]
 pub mod probe;
 
 // GPU preprocessing primitives consumed by the backends above. These
@@ -62,15 +62,21 @@ pub use detectors::ort_gpu::OrtGpuDetector;
 #[cfg(feature = "tensorrt-native")]
 pub use detectors::trt::TrtGpuDetector;
 
-// Re-export shared utilities.
+// Re-export shared utilities and declarative capability catalog.
+pub use catalog::{
+    ALL_DETECTOR_BACKENDS, DetectorBackendSpec, DetectorRuntime, OrtExecutionProvider,
+    compiled_detector_backends,
+};
 pub use detectors::postprocess;
 pub use detectors::read_labels_file;
 #[cfg(any(feature = "tensorrt", feature = "coreml"))]
 pub use ort_session::reco_cache_dir;
 #[cfg(feature = "ort")]
 pub use ort_session::{SessionError, create_ort_session};
-#[cfg(feature = "ort")]
-pub use probe::{AiProbeResult, probe_execution_providers};
+pub use probe::{
+    AiProbeResult, DetectorBackendStatus, DetectorCapabilities, probe_capabilities,
+    probe_execution_providers,
+};
 
 /// Fuzz entry-point re-export for the ONNX `names` metadata parser.
 ///

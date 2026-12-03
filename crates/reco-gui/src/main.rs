@@ -1908,16 +1908,12 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    let mut codecs: Vec<slint::SharedString> = Vec::new();
-    for (label, codec) in [
-        ("h264", reco_io::output::Codec::H264),
-        ("hevc", reco_io::output::Codec::HEVC),
-        ("av1", reco_io::output::Codec::AV1),
-    ] {
-        if !reco_io::ffmpeg::encoder::available_encoders(codec).is_empty() {
-            codecs.push(label.into());
-        }
-    }
+    let io_caps = reco_io::capabilities::probe();
+    let mut codecs: Vec<slint::SharedString> = io_caps
+        .available_codecs
+        .iter()
+        .map(|&label| label.into())
+        .collect();
     if codecs.is_empty() {
         log::warn!("No video encoders available - export will fail");
         codecs.push("h264".into());

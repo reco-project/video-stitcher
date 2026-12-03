@@ -271,54 +271,98 @@ pub(crate) fn session_builder(
 fn configured_providers(
     model_path: Option<&Path>,
 ) -> Result<Vec<(&'static str, bool, ort::ep::ExecutionProviderDispatch)>, SessionError> {
+    use crate::catalog::{ALL_DETECTOR_BACKENDS, OrtExecutionProvider};
+
     #[cfg(not(feature = "tensorrt"))]
     let _ = model_path;
-    Ok(vec![
-        #[cfg(feature = "tensorrt")]
-        ("TensorRT", true, {
-            let cache = reco_cache_dir("trt-cache");
-            let path = cache.to_string_lossy();
-            let mut provider = ort::ep::TensorRT::default()
-                .with_fp16(true)
-                .with_engine_cache(model_path.is_some())
-                .with_engine_cache_path(&path)
-                .with_timing_cache(true)
-                .with_timing_cache_path(&path)
-                .with_builder_optimization_level(3);
-            if let Some(model) = model_path {
-                let prefix = cache::engine_prefix(model, ort::info()).map_err(|source| {
-                    SessionError::ModelRead {
-                        path: model.to_owned(),
-                        source,
+
+    let mut providers = Vec::new();
+    for spec in ALL_DETECTOR_BACKENDS.iter().filter(|s| s.is_compiled()) {
+        let Some(ep) = spec.ort_ep else {
+            continue;
+        };
+        let dispatch = match ep {
+            OrtExecutionProvider::TensorRt => {
+                #[cfg(feature = "tensorrt")]
+                {
+                    let cache = reco_cache_dir("trt-cache");
+                    let path = cache.to_string_lossy();
+                    let mut provider = ort::ep::TensorRT::default()
+                        .with_fp16(true)
+                        .with_engine_cache(model_path.is_some())
+                        .with_engine_cache_path(&path)
+                        .with_timing_cache(true)
+                        .with_timing_cache_path(&path)
+                        .with_builder_optimization_level(3);
+                    if let Some(model) = model_path {
+                        let prefix =
+                            cache::engine_prefix(model, ort::info()).map_err(|source| {
+                                SessionError::ModelRead {
+                                    path: model.to_owned(),
+                                    source,
+                                }
+                            })?;
+                        provider = provider.with_engine_cache_prefix(prefix);
                     }
-                })?;
-                provider = provider.with_engine_cache_prefix(prefix);
+                    Some(provider.build())
+                }
+                #[cfg(not(feature = "tensorrt"))]
+                {
+                    None
+                }
             }
-            provider.build()
-        }),
-        #[cfg(feature = "cuda")]
-        ("CUDA", true, ort::ep::CUDA::default().build()),
-        #[cfg(feature = "coreml")]
-        ("CoreML", false, {
-            let cache = reco_cache_dir("coreml-cache");
-            ort::ep::CoreML::default()
-                .with_compute_units(ort::ep::coreml::ComputeUnits::All)
-                .with_model_cache_dir(cache.to_string_lossy())
-                .build()
-        }),
-        // DirectML is mutually exclusive with TensorRT and CUDA in the same
-        // ORT session: `commit_from_file` rejects the provider list outright
-        // with "DML EP can only be used with CPU EPs", regardless of whether
-        // TensorRT/CUDA can actually load on this machine. Since Windows
-        // builds unconditionally enable `ort/directml`, omit DirectML whenever
-        // `tensorrt` or `cuda` is compiled in so each session queues only one
-        // GPU EP family plus ORT's implicit CPU fallback.
-        #[cfg(all(
-            target_os = "windows",
-            not(any(feature = "tensorrt", feature = "cuda"))
-        ))]
-        ("DirectML", false, ort::ep::DirectML::default().build()),
-    ])
+            OrtExecutionProvider::Cuda => {
+                #[cfg(feature = "cuda")]
+                {
+                    Some(ort::ep::CUDA::default().build())
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    None
+                }
+            }
+            OrtExecutionProvider::CoreMl => {
+                #[cfg(feature = "coreml")]
+                {
+                    let cache = reco_cache_dir("coreml-cache");
+                    Some(
+                        ort::ep::CoreML::default()
+                            .with_compute_units(ort::ep::coreml::ComputeUnits::All)
+                            .with_model_cache_dir(cache.to_string_lossy())
+                            .build(),
+                    )
+                }
+                #[cfg(not(feature = "coreml"))]
+                {
+                    None
+                }
+            }
+            OrtExecutionProvider::DirectMl => {
+                // DirectML is mutually exclusive with TensorRT and CUDA in the same
+                // ORT session (enforced in `DetectorBackendSpec::is_compiled()`).
+                #[cfg(all(
+                    target_os = "windows",
+                    not(any(feature = "tensorrt", feature = "cuda"))
+                ))]
+                {
+                    Some(ort::ep::DirectML::default().build())
+                }
+                #[cfg(not(all(
+                    target_os = "windows",
+                    not(any(feature = "tensorrt", feature = "cuda"))
+                )))]
+                {
+                    None
+                }
+            }
+            // CPU fallback is implicitly registered by ORT.
+            OrtExecutionProvider::Cpu => None,
+        };
+        if let Some(dispatch) = dispatch {
+            providers.push((spec.name, spec.supports_cuda_input(), dispatch));
+        }
+    }
+    Ok(providers)
 }
 
 fn create_session(

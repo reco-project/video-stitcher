@@ -59,6 +59,7 @@
   "catalogs": [
     "encoders",
     "cli",
-    "decode_paths"
+    "decode_paths",
+    "detectors"
   ]
 }
