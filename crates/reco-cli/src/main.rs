@@ -10,6 +10,7 @@ mod camera;
 #[cfg(test)]
 mod docs_export_tests;
 mod helpers;
+mod info;
 #[cfg(feature = "libcamera")]
 mod libcamera_cmd;
 mod preview;
@@ -28,23 +29,40 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Routes legacy `log::*` macro calls from reco-core / reco-io /
 /// reco-calibrate into the tracing pipeline so a single structured
 /// source of truth carries every event. Reads `RUST_LOG` for level
-/// filtering; defaults to `info` if unset.
+/// filtering; defaults to `info` if unset (or `warn` on stderr when
+/// `json_stdout` is true so stdout remains pure JSON).
 #[cfg(not(feature = "profiling"))]
-fn init_tracing() {
+fn init_tracing(json_stdout: bool) {
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
     // Bridge legacy `log::*` calls into tracing. Ignores "already set"
     // errors so tests that construct multiple CLIs don't panic.
     let _ = tracing_log::LogTracer::init();
 
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,ort::logging=warn"));
-    let fmt_layer = fmt::layer().with_target(true).with_level(true);
+    let default_filter = if json_stdout {
+        "warn"
+    } else {
+        "info,ort::logging=warn"
+    };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
 
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt_layer)
-        .try_init();
+    if json_stdout {
+        let fmt_layer = fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_target(true)
+            .with_level(true);
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt_layer)
+            .try_init();
+    } else {
+        let fmt_layer = fmt::layer().with_target(true).with_level(true);
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt_layer)
+            .try_init();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -632,8 +650,12 @@ enum Commands {
     /// Align overlapping camera images and verify the fit on unused frames.
     Calibrate(calibrate::Args),
 
-    /// Display information about the GPU and system capabilities.
-    Info,
+    /// Display GPU, codec, zero-copy decode, and AI detector capabilities.
+    Info {
+        /// Emit machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Query a connected GoPro camera via USB or WiFi.
     #[cfg(feature = "gopro")]
@@ -730,7 +752,7 @@ fn main() -> anyhow::Result<()> {
     #[cfg(feature = "profiling")]
     let _profiling_guard = profiling::init()?;
     #[cfg(not(feature = "profiling"))]
-    init_tracing();
+    init_tracing(matches!(cli.command, Commands::Info { json: true }));
     install_panic_hook();
 
     // Set up Ctrl-C handler so stitch can finalize the output file
@@ -1047,24 +1069,7 @@ fn main() -> anyhow::Result<()> {
 
         Commands::Calibrate(args) => calibrate::run_calibrate(args, &interrupted),
 
-        Commands::Info => {
-            let gpu = reco_core::gpu::GpuContext::new_blocking()?;
-            println!("GPU: {}", gpu.gpu_name());
-            println!("Backend: {}", gpu.backend_name());
-            println!("Driver: {}", gpu.driver_info());
-
-            println!("\nH.264 encoders:");
-            let encoders = reco_io::ffmpeg::encoder::available_h264_encoders();
-            if encoders.is_empty() {
-                println!("  (none found)");
-            } else {
-                for enc in &encoders {
-                    let tag = if enc.is_hardware { "HW" } else { "SW" };
-                    println!("  {} [{}] — {}", enc.name, tag, enc.description);
-                }
-            }
-            Ok(())
-        }
+        Commands::Info { json } => info::run_info(json),
         #[cfg(feature = "gopro")]
         Commands::Gopro {
             serial,

@@ -15,13 +15,6 @@ Reco can automatically frame and follow the match inside the stitched panorama, 
 
 ## Detection Backends
 
-Reco supports multiple inference runtimes depending on platform and build features:
+Reco supports multiple inference runtimes depending on platform and build features. Inspect the compiled backends and registered ONNX Runtime execution providers on any machine with `reco info --json`.
 
-| Backend | Platforms | Input | Notes |
-| --- | --- | --- | --- |
-| ONNX Runtime (CPU) | Linux, macOS, Windows | Host | Default fallback, CI-verified |
-| wgpu Preprocess + ORT | Cross-platform GPU | GPU / Host | Handles 8/10-bit and rotation on GPU |
-| ONNX Runtime (CUDA / DirectML) | Linux (NVIDIA), Windows | GPU | Fused GPU preprocessing on Linux CUDA |
-| TensorRT (`tensorrt-native`) | Linux NVIDIA, Jetson | CUDA / NVMM | Zero-copy inference on Jetson and Linux GPUs |
-| CoreML / Metal | macOS | CVPixelBuffer / Metal | Supports `.mlmodelc` and `.onnx` models |
-| NCNN | Linux, ARM, Raspberry Pi, Android | Host CPU | Lightweight CPU backend (640 px models) |
+<!-- generated:detectors -->

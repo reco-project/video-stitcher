@@ -9,9 +9,9 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use super::super::catalog::{ALL_ENCODERS, EncoderFamily, EncoderSpec, QualityModel, StagingMode};
-use super::super::container::ContainerPolicy;
-use crate::output::{BitDepth, Container};
+use super::super::catalog::{ALL_ENCODERS, EncoderSpec, QualityModel};
+use super::super::container::{ALL_CONTAINERS, ContainerPolicy};
+use crate::output::BitDepth;
 
 #[derive(Serialize)]
 struct EncodersDoc {
@@ -43,31 +43,6 @@ struct ContainerEntry {
     hdr10: bool,
     fragmented: bool,
     hevc_tag: Option<&'static str>,
-}
-
-const fn family_label(family: EncoderFamily) -> &'static str {
-    match family {
-        EncoderFamily::Nvenc => "NVENC",
-        EncoderFamily::Qsv => "QuickSync",
-        EncoderFamily::VideoToolbox => "VideoToolbox",
-        EncoderFamily::Amf => "AMF",
-        EncoderFamily::Vaapi => "VAAPI",
-        EncoderFamily::V4l2M2m => "V4L2 M2M",
-        EncoderFamily::MediaCodec => "MediaCodec",
-        EncoderFamily::MediaFoundation => "MediaFoundation",
-        EncoderFamily::Software => "Software",
-    }
-}
-
-const fn staging_label(mode: StagingMode) -> &'static str {
-    match mode {
-        StagingMode::Nv12 => "NV12",
-        StagingMode::Yuv420p => "YUV420P",
-        StagingMode::P010 => "P010LE",
-        StagingMode::Yuv420p10 => "YUV420P10LE",
-        StagingMode::VaapiSurface(BitDepth::Eight) => "VAAPI (NV12)",
-        StagingMode::VaapiSurface(BitDepth::Ten) => "VAAPI (P010)",
-    }
 }
 
 fn format_presets(model: QualityModel) -> String {
@@ -135,13 +110,13 @@ fn format_presets(model: QualityModel) -> String {
 }
 
 fn entry_from_spec(spec: &EncoderSpec) -> EncoderEntry {
-    let staging_10bit = spec.staging_for(BitDepth::Ten).map(staging_label);
+    let staging_10bit = spec.staging_for(BitDepth::Ten).map(|mode| mode.label());
     EncoderEntry {
         name: spec.name,
         codec: spec.codec.label(),
-        family: family_label(spec.family),
+        family: spec.family.label(),
         hardware: spec.is_hardware(),
-        staging_8bit: staging_label(spec.staging),
+        staging_8bit: spec.staging.label(),
         main10: staging_10bit.is_some(),
         staging_10bit,
         numeric_quality: spec.quality_model.supports_numeric_quality(),
@@ -152,30 +127,18 @@ fn entry_from_spec(spec: &EncoderSpec) -> EncoderEntry {
 }
 
 fn container_entries() -> Vec<ContainerEntry> {
-    let defs = [
-        (Container::Mp4, "MP4", "H.264, HEVC, AV1", true),
-        (
-            Container::Mp4Fragmented,
-            "MP4 (Fragmented)",
-            "H.264, HEVC, AV1",
-            true,
-        ),
-        (Container::Mov, "MOV", "H.264, HEVC, AV1", true),
-        (Container::Mkv, "MKV", "H.264, HEVC, AV1", true),
-        (Container::Flv, "FLV", "H.264", false),
-    ];
-
-    defs.into_iter()
-        .map(|(container, name, codecs, hdr10)| {
-            let policy = ContainerPolicy::for_container(container);
+    ALL_CONTAINERS
+        .iter()
+        .map(|spec| {
+            let policy = ContainerPolicy::for_container(spec.container);
             let hevc_tag = policy
                 .codec_tag(ffmpeg_next::codec::Id::HEVC, true)
                 .map(|_| "hvc1");
             ContainerEntry {
-                name,
+                name: spec.name,
                 muxer: policy.muxer_name(),
-                codecs,
-                hdr10,
+                codecs: spec.codecs,
+                hdr10: spec.hdr10,
                 fragmented: policy.is_fragmented(),
                 hevc_tag,
             }

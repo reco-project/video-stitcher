@@ -42,6 +42,7 @@ libloading = { version = "0.9", optional = true }
 wgpu = "28"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 # libloading: used by npp_interop (dynamically loads NPP libraries so
@@ -83,4 +84,5 @@ objc2-core-ml = { version = "0.3", features = [
 cc = "1"
 
 [dev-dependencies]
+serde_json = "1"
 tempfile = "3"

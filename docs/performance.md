@@ -38,16 +38,11 @@ Instead of reading back full 32-bit RGBA frames over PCIe, `YuvConverter` runs a
 
 ## Zero-Copy Decode
 
-Where supported, hardware-decoded frames are imported directly as GPU textures without copying through host RAM. Unsupported topologies fall back to host staging automatically:
+Where supported, hardware-decoded frames are imported directly as GPU textures without copying through host RAM. Unsupported topologies fall back to host staging automatically. Inspect active GPU zero-copy readiness on any machine with `reco info --json`.
 
-| Platform | Backend | Video Files | RTSP | 10-Bit | Notes |
-| --- | --- | --- | --- | --- | --- |
-| Linux (NVIDIA) | NVDEC → CUDA → Vulkan | 1–2 cameras (equal or mixed) | Batch only | Yes | CUDA device 0 |
-| Linux (Intel / AMD) | VAAPI | Host transfer | Host transfer | No | CPU bounce; GPU `dmabuf` import not yet wired |
-| Windows (NVIDIA / AMD / Intel) | D3D11VA → DX12 | Stereo (2 cameras) | Host fallback | Yes (stereo) | Mono falls back to host |
-| macOS | VideoToolbox → Metal | Equal-size stereo | Host fallback | Yes (equal stereo) | Mono and mixed sizes fall back to host |
-| NVIDIA Jetson | GStreamer NVMM → Vulkan | Via CUDA | Host / CUDA | No | Zero-copy live stereo camera capture |
-| Raspberry Pi / Generic Linux | GStreamer / libcamera / V4L2 | Host CPU | Host CPU | No | 8-bit host path |
+<!-- generated:decode_paths -->
+
+- **Live camera capture** — NVIDIA Jetson uses GStreamer NVMM DMA-BUF zero-copy into Vulkan (and direct NVMM handoff to native TensorRT); Raspberry Pi and generic Linux GStreamer, `libcamera`, and V4L2 capture paths use host memory.
 
 Pass `--no-zero-copy` on the CLI if you need host-memory frames (for example, when running CPU ONNX Runtime detection without TensorRT).
 

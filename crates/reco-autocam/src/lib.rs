@@ -58,6 +58,10 @@ pub use reco_detect::MetalYoloDetector;
 pub use reco_detect::OrtGpuDetector;
 #[cfg(feature = "tensorrt-native")]
 pub use reco_detect::TrtGpuDetector;
+#[cfg(feature = "detectors")]
+pub use reco_detect::{
+    AiProbeResult, DetectorBackendStatus, DetectorCapabilities, probe_capabilities,
+};
 
 pub use roi_filter::{RoiAnchor, RoiFilter};
 #[cfg(feature = "detectors")]
