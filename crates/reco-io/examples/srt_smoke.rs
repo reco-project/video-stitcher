@@ -7,7 +7,25 @@ use std::path::Path;
 use ffmpeg_next::Rational;
 use reco_io::ffmpeg::encoder::{Container, EncoderConfig, VideoEncoder};
 
+/// Minimaler stderr-Logger, damit Reconnect-Meldungen sichtbar sind (ohne Extra-Dependency).
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) && r.target().starts_with("reco_io") {
+            eprintln!("[{}] {}", r.level(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
 fn main() {
+    log::set_logger(&StderrLogger)
+        .map(|()| log::set_max_level(log::LevelFilter::Info))
+        .ok();
     let mut args = std::env::args().skip(1);
     let url = args
         .next()
