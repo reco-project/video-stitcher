@@ -640,6 +640,145 @@ fn timeline_seeks_once_on_release_and_keeps_exact_frame_endpoints() {
 }
 
 #[test]
+fn timeline_slider_still_tracks_playback_after_pointer_and_keyboard_seeks() {
+    let (app, window) = workspace();
+    let width = 1280;
+    let height = 820;
+    app.set_files_loaded(true);
+    app.set_total_frames(60);
+    app.set_current_frame(5);
+    let targets = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let recorded = targets.clone();
+    app.on_seek_frame(move |frame| recorded.borrow_mut().push(frame));
+
+    // Helper counting changed pixels strictly inside an x-range of the timeline
+    // slider band (transport bar sits around y=748, slider spans roughly x=240..920).
+    let slider_diff_x =
+        |a: &[slint::Rgb8Pixel], b: &[slint::Rgb8Pixel], x_range: std::ops::Range<u32>| -> usize {
+            let mut changed = 0;
+            for y in 736..760u32 {
+                let row = (y * width) as usize;
+                for x in x_range.clone() {
+                    let idx = row + x as usize;
+                    if a[idx] != b[idx] {
+                        changed += 1;
+                    }
+                }
+            }
+            changed
+        };
+    let slider_diff =
+        |a: &[slint::Rgb8Pixel], b: &[slint::Rgb8Pixel]| slider_diff_x(a, b, 240..920);
+
+    let before_frame_5 = draw(&window, width, height);
+    app.set_current_frame(55);
+    let before_frame_55 = draw(&window, width, height);
+    let baseline_diff = slider_diff(&before_frame_5, &before_frame_55);
+    assert!(
+        baseline_diff > 1_000,
+        "sanity check: slider must visibly move before interaction (changed={baseline_diff})"
+    );
+    assert!(
+        targets.borrow().is_empty(),
+        "playback updates before interaction must not echo as a seek"
+    );
+
+    // Drag the slider; playback updates mid-drag must not fight the thumb or seek early.
+    let button = slint::platform::PointerEventButton::Left;
+    app.window().dispatch_event(WindowEvent::PointerPressed {
+        position: slint::LogicalPosition::new(500.0, 748.0),
+        button,
+    });
+    app.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(530.0, 748.0),
+    });
+    let mid_drag = draw(&window, width, height);
+    app.set_current_frame(10);
+    let mid_drag_after_playback = draw(&window, width, height);
+    // Check the track well left of the thumb (x=240..490) to ignore the thumb's
+    // own 150ms press animation while still catching any jump back to frame 10.
+    assert_eq!(
+        slider_diff_x(&mid_drag, &mid_drag_after_playback, 240..490),
+        0,
+        "playback updates must not fight the slider while dragging"
+    );
+    assert!(
+        targets.borrow().is_empty(),
+        "drag must not emit seek before release"
+    );
+    app.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(560.0, 748.0),
+    });
+    app.window().dispatch_event(WindowEvent::PointerReleased {
+        position: slint::LogicalPosition::new(560.0, 748.0),
+        button,
+    });
+    draw(&window, width, height);
+    assert_eq!(targets.borrow().len(), 1);
+
+    // After pointer interaction, programmatic playback updates must still move the thumb.
+    app.set_current_frame(5);
+    let after_drag_5 = draw(&window, width, height);
+    app.set_current_frame(55);
+    let after_drag_55 = draw(&window, width, height);
+    let post_drag_diff = slider_diff(&after_drag_5, &after_drag_55);
+    assert!(
+        post_drag_diff > 1_000,
+        "slider thumb stayed frozen after pointer drag/release (changed={post_drag_diff}, baseline={baseline_diff})"
+    );
+    assert_eq!(
+        targets.borrow().len(),
+        1,
+        "playback updates after drag must not echo as a seek"
+    );
+
+    // After keyboard seeks, programmatic playback updates must still move the thumb.
+    key(&app, slint::platform::Key::Home);
+    assert_eq!(*targets.borrow().last().unwrap(), 0);
+    key(&app, slint::platform::Key::RightArrow);
+    assert_eq!(*targets.borrow().last().unwrap(), 1);
+    key(&app, slint::platform::Key::End);
+    assert_eq!(*targets.borrow().last().unwrap(), 59);
+    assert_eq!(targets.borrow().len(), 4);
+
+    app.set_current_frame(5);
+    let after_keys_5 = draw(&window, width, height);
+    app.set_current_frame(55);
+    let after_keys_55 = draw(&window, width, height);
+    let post_keys_diff = slider_diff(&after_keys_5, &after_keys_55);
+    assert!(
+        post_keys_diff > 1_000,
+        "slider thumb stayed frozen after keyboard seeks (changed={post_keys_diff}, baseline={baseline_diff})"
+    );
+    assert_eq!(
+        targets.borrow().len(),
+        4,
+        "playback updates after keyboard seek must not echo as a seek"
+    );
+
+    // An interrupted drag (focus stolen before release) must not leave scrubbing stuck.
+    app.window().dispatch_event(WindowEvent::PointerPressed {
+        position: slint::LogicalPosition::new(500.0, 748.0),
+        button,
+    });
+    app.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(540.0, 748.0),
+    });
+    draw(&window, width, height);
+    app.invoke_refocus();
+    draw(&window, width, height);
+    app.set_current_frame(5);
+    let after_interrupt_5 = draw(&window, width, height);
+    app.set_current_frame(55);
+    let after_interrupt_55 = draw(&window, width, height);
+    let post_interrupt_diff = slider_diff(&after_interrupt_5, &after_interrupt_55);
+    assert!(
+        post_interrupt_diff > 1_000,
+        "slider remained stuck after interrupted drag (changed={post_interrupt_diff})"
+    );
+}
+
+#[test]
 fn native_picker_completion_cancellation_and_disconnect_release_the_guard() {
     use super::{AppState, FileDialogAction, SelectedFileDialog, poll_file_dialog};
     use std::cell::RefCell;
