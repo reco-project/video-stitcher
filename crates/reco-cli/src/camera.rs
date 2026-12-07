@@ -55,7 +55,7 @@ pub struct CameraRunConfig<'a> {
     /// Optional downscaled replay tile dims `(width, height)`.
     /// GPU-pack path only; no-op when replay_path is None.
     pub replay_scale: Option<(u32, u32)>,
-    /// RTMP stream URL for simultaneous file + stream output.
+    /// RTMP/SRT stream URL for simultaneous file + stream output.
     pub stream_url: Option<&'a str>,
     /// Use NVMM zero-copy capture (DMA-buf + NvBufSurfTransform).
     /// Auto-enabled on Tegra when NvBufSurfTransform is available.

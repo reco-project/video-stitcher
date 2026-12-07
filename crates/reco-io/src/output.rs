@@ -120,7 +120,7 @@ pub enum Format {
 
 impl Format {
     /// Detect the appropriate container from an output path or URL.
-    /// RTMP/RTSP URLs get FLV; file paths infer from extension.
+    /// RTMP URLs get FLV, `srt://` gets Matroska; file paths infer from extension.
     pub fn for_output(path: &str) -> Self {
         if path.starts_with("rtmp://") || path.starts_with("rtmps://") {
             Self::Flv

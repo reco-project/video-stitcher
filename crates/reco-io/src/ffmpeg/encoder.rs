@@ -452,10 +452,11 @@ pub struct EncoderConfig {
     /// the output needs frequent keyframes for seekable replay or
     /// fragmented-MP4 fragment flush cadence.
     pub gop_size: Option<u32>,
-    /// Optional RTMP stream URL for simultaneous file + stream output.
+    /// Optional stream URL (`rtmp://`, `rtmps://` or `srt://`) for
+    /// simultaneous file + stream output.
     ///
     /// When set, the encoder writes encoded packets to both the primary
-    /// output file AND this RTMP endpoint. Single encode pass, zero
+    /// output file AND this endpoint. Single encode pass, zero
     /// extra CPU. Stream failures are non-fatal (recording continues).
     pub stream_url: Option<String>,
 }
@@ -503,6 +504,36 @@ pub struct VideoEncoder {
     audio: Option<AudioPassthrough>,
     /// Secondary output context for RTMP streaming (same encoded packets).
     stream: Option<StreamOutput>,
+    /// Stream target and reconnect state. When the stream is down
+    /// (initial open failed or a write error occurred) the encoder retries
+    /// at keyframes with exponential backoff; the file recording is never
+    /// interrupted.
+    reconnect: Option<StreamReconnect>,
+}
+
+/// Reconnect bookkeeping for the secondary stream output.
+struct StreamReconnect {
+    url: String,
+    fps: Rational,
+    backoff: std::time::Duration,
+    next_attempt: std::time::Instant,
+}
+
+const RECONNECT_BACKOFF_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+const RECONNECT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+/// Upper bound for a single blocking reconnect attempt (SRT `connect_timeout`).
+const RECONNECT_CONNECT_TIMEOUT_MS: u32 = 500;
+
+/// Add a short `connect_timeout` to SRT URLs for reconnect attempts so a
+/// dead receiver cannot stall the encode loop. Other schemes are unchanged;
+/// an explicit `connect_timeout` in the URL wins.
+fn url_with_connect_timeout(url: &str, ms: u32) -> String {
+    if url.starts_with("srt://") && !url.contains("connect_timeout") {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{sep}connect_timeout={ms}")
+    } else {
+        url.to_string()
+    }
 }
 
 /// State for a secondary RTMP stream output that receives cloned packets
@@ -720,14 +751,15 @@ impl VideoEncoder {
                     });
 
                     let stream = if let Some(ref url) = config.stream_url {
-                        match Self::open_stream_output(url, &octx, stream_index, fps) {
+                        match Self::open_stream_output(url, &octx, stream_index, fps, 0) {
                             Ok(s) => {
                                 log::info!("Stream output opened: {url}");
                                 Some(s)
                             }
                             Err(e) => {
                                 log::warn!(
-                                    "Failed to open stream output ({e}), recording without stream"
+                                    "Failed to open stream output ({e}), recording without \
+                                     stream; will retry at keyframes"
                                 );
                                 None
                             }
@@ -753,6 +785,12 @@ impl VideoEncoder {
                         hardware_upload,
                         audio,
                         stream,
+                        reconnect: config.stream_url.clone().map(|url| StreamReconnect {
+                            url,
+                            fps,
+                            backoff: RECONNECT_BACKOFF_MIN,
+                            next_attempt: std::time::Instant::now() + RECONNECT_BACKOFF_MIN,
+                        }),
                     });
                 }
                 Err(e) => {
@@ -1011,17 +1049,21 @@ impl VideoEncoder {
         }
     }
 
-    /// Open a secondary FLV output context for RTMP streaming.
+    /// Open a secondary output context for network streaming (RTMP/FLV or
+    /// SRT/MPEG-TS, chosen from the URL scheme by [`stream_muxer_for_url`]).
     ///
     /// Copies codec parameters from the primary video stream and adds a
-    /// silent AAC audio track (YouTube RTMP rejects video-only FLV).
+    /// silent AAC audio track (YouTube RTMP rejects video-only FLV; players
+    /// and ingest servers behave better with an audio track present).
     fn open_stream_output(
         url: &str,
         primary_octx: &format::context::Output,
         primary_video_index: usize,
         fps: Rational,
+        resume_samples: i64,
     ) -> Result<StreamOutput, EncodeError> {
-        let mut octx = format::output_as(url, "flv")?;
+        let muxer = stream_muxer_for_url(url);
+        let mut octx = format::output_as(url, muxer)?;
 
         let primary_video = primary_octx
             .stream(primary_video_index)
@@ -1058,6 +1100,9 @@ impl VideoEncoder {
             if let Some(s) = octx.stream(sa.stream_index) {
                 sa.output_time_base = s.time_base();
             }
+            // On reconnect, continue the silent track at the current video
+            // position instead of back-filling from zero.
+            sa.next_pts = resume_samples.max(0);
             sa
         };
 
@@ -1072,7 +1117,9 @@ impl VideoEncoder {
             log::warn!("Stream audio preroll failed: {e}");
         }
 
-        log::info!("Stream output ready: {url} (video tb={video_time_base}, fps={fps})");
+        log::info!(
+            "Stream output ready: {url} (muxer={muxer}, video tb={video_time_base}, fps={fps})"
+        );
 
         Ok(StreamOutput {
             octx,
@@ -1473,12 +1520,51 @@ impl VideoEncoder {
         if let Some(ref mut stream) = self.stream
             && let Err(e) = stream.octx.write_trailer()
         {
-            log::warn!("RTMP stream finalization failed: {e}");
+            log::warn!("Stream finalization failed: {e}");
         }
         self.stream = None;
 
         self.octx.write_trailer()?;
         Ok(())
+    }
+
+    /// Re-open the stream output if it is down, backoff has elapsed and
+    /// `packet` is a keyframe (a receiver must start on an IDR frame).
+    /// One attempt blocks at most `RECONNECT_CONNECT_TIMEOUT_MS` for SRT.
+    fn try_reconnect_stream(&mut self, packet: &ffmpeg::Packet) {
+        if self.stream.is_some() || !packet.is_key() {
+            return;
+        }
+        let Some(rc) = self.reconnect.as_mut() else {
+            return;
+        };
+        if std::time::Instant::now() < rc.next_attempt {
+            return;
+        }
+        let resume_samples = unsafe {
+            ffmpeg::sys::av_rescale_q(
+                packet.pts().unwrap_or(0),
+                self.output_time_base.into(),
+                Rational(1, 44100).into(),
+            )
+        };
+        let url = url_with_connect_timeout(&rc.url, RECONNECT_CONNECT_TIMEOUT_MS);
+        match Self::open_stream_output(&url, &self.octx, self.stream_index, rc.fps, resume_samples)
+        {
+            Ok(s) => {
+                log::info!("Stream reconnected: {}", rc.url);
+                rc.backoff = RECONNECT_BACKOFF_MIN;
+                self.stream = Some(s);
+            }
+            Err(e) => {
+                rc.backoff = (rc.backoff * 2).min(RECONNECT_BACKOFF_MAX);
+                rc.next_attempt = std::time::Instant::now() + rc.backoff;
+                log::warn!(
+                    "Stream reconnect failed ({e}); next attempt in {}s",
+                    rc.backoff.as_secs()
+                );
+            }
+        }
     }
 
     fn receive_and_write_packets(&mut self) -> Result<(), EncodeError> {
@@ -1508,6 +1594,8 @@ impl VideoEncoder {
                 packet.set_duration(one_frame.max(1));
             }
 
+            self.try_reconnect_stream(&packet);
+
             // Clone for stream BEFORE primary write (write_interleaved unrefs the packet).
             if let Some(ref mut stream) = self.stream {
                 let mut clone = packet.clone();
@@ -1517,7 +1605,11 @@ impl VideoEncoder {
                 // (av_interleaved_write_frame resets all fields to defaults).
                 let video_pts = clone.pts().unwrap_or(0);
                 if let Err(e) = clone.write_interleaved(&mut stream.octx) {
-                    log::warn!("RTMP stream write failed ({e}), disabling stream");
+                    log::warn!("Stream write failed ({e}), will reconnect at next keyframe");
+                    if let Some(rc) = self.reconnect.as_mut() {
+                        rc.backoff = RECONNECT_BACKOFF_MIN;
+                        rc.next_attempt = std::time::Instant::now() + rc.backoff;
+                    }
                     self.stream = None;
                 } else if let Some(ref mut sa) = stream.audio {
                     // Write silent audio to keep up with video PTS.
@@ -1560,13 +1652,28 @@ fn seconds_to_pts(secs: f64, time_base: Rational) -> i64 {
     }
 }
 
+/// FFmpeg muxer for a network stream URL.
+///
+/// `srt://` carries MPEG-TS (the de-facto SRT payload, understood by
+/// MediaMTX, SRS, OBS, vMix, ffmpeg). Everything else (RTMP/RTMPS) uses FLV.
+fn stream_muxer_for_url(url: &str) -> &'static str {
+    if url.starts_with("srt://") {
+        "mpegts"
+    } else {
+        "flv"
+    }
+}
+
 impl SilentAudio {
     /// Add a silent AAC audio stream to the output context and prepare the encoder.
     fn new(octx: &mut format::context::Output) -> Result<Self, EncodeError> {
         let aac = ffmpeg::encoder::find(codec::Id::AAC)
             .ok_or_else(|| EncodeError::CodecNotFound("AAC".into()))?;
 
-        let needs_global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
+        // The AAC encoder always emits global-header extradata. FLV/MP4/MKV
+        // want it anyway, and the MPEG-TS muxer (used for SRT) needs it to
+        // wrap raw AAC frames as ADTS; it does not set GLOBAL_HEADER itself.
+        let needs_global_header = true;
 
         let mut ost = octx.add_stream(aac)?;
         let stream_index = ost.index();
@@ -1926,7 +2033,40 @@ fn build_encoder_opts(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reconnect_url_gets_short_connect_timeout() {
+        assert_eq!(
+            super::url_with_connect_timeout("srt://h:1?latency=2000", 500),
+            "srt://h:1?latency=2000&connect_timeout=500"
+        );
+        assert_eq!(
+            super::url_with_connect_timeout("srt://h:1", 500),
+            "srt://h:1?connect_timeout=500"
+        );
+        assert_eq!(
+            super::url_with_connect_timeout("srt://h:1?connect_timeout=900", 500),
+            "srt://h:1?connect_timeout=900"
+        );
+        assert_eq!(
+            super::url_with_connect_timeout("rtmp://h/live/key", 500),
+            "rtmp://h/live/key"
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn stream_muxer_selected_by_url_scheme() {
+        assert_eq!(
+            super::stream_muxer_for_url("srt://host:8890?streamid=publish:game"),
+            "mpegts"
+        );
+        assert_eq!(
+            super::stream_muxer_for_url("rtmp://a.rtmp.youtube.com/live2/key"),
+            "flv"
+        );
+        assert_eq!(super::stream_muxer_for_url("rtmps://host/live/key"), "flv");
+    }
 
     /// Only a positive, finite start time should shift audio; anything else
     /// (default exports, garbage values) must leave the soundtrack untouched.
