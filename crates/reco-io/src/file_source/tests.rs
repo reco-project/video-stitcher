@@ -291,6 +291,11 @@ fn decode_inputs_discovers_non_seekable_stream_and_remembers_across_seeks() {
             software_decode: true,
         },
         &[true],
+        &[None],
+        &[],
+        &[],
+        #[cfg(feature = "gpu")]
+        None,
     ));
     assert!(inputs.is_seekable(0));
 
@@ -332,4 +337,442 @@ fn decode_inputs_discovers_non_seekable_stream_and_remembers_across_seeks() {
     stop.store(true, Ordering::Release);
     let _ = std::net::TcpStream::connect(addr);
     server.join().unwrap();
+}
+
+fn encode_frame_index(y: &mut [u8], width: usize, height: usize, index: usize) {
+    let hi = 24 + (index / 16) as u8 * 7;
+    let lo = 24 + (index % 16) as u8 * 12;
+    let half = (height / 2) * width;
+    y[..half].fill(hi);
+    y[half..].fill(lo);
+}
+
+fn decode_frame_index(frame: &SourceFrame, camera: usize) -> usize {
+    let reco_core::source::FrameSet::Yuv420p(planes) = &frame.images else {
+        panic!("expected host YUV420P planes");
+    };
+    let (w, h) = planes[camera].size;
+    let w = w as usize;
+    let h = h as usize;
+    let top = planes[camera].y[(h / 4) * w + (w / 2)] as i32;
+    let bot = planes[camera].y[(3 * h / 4) * w + (w / 2)] as i32;
+    let hi = ((top - 24 + 3) / 7).max(0) as usize;
+    let lo = ((bot - 24 + 6) / 12).max(0) as usize;
+    hi * 16 + lo
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_indexed_fixture(
+    path: &std::path::Path,
+    codec_name: &str,
+    frames: usize,
+    gop: u32,
+    max_b_frames: usize,
+    extra_opts: &[(&str, &str)],
+    enc_tb: (i32, i32),
+    rate: (i32, i32),
+    pts_for: impl Fn(usize) -> i64,
+    index_offset: usize,
+) {
+    use ffmpeg_next as ffmpeg;
+    crate::init();
+    let (w, h) = (64u32, 64u32);
+    let codec = ffmpeg::encoder::find_by_name(codec_name).expect("test encoder");
+    let mut output = ffmpeg::format::output(path).unwrap();
+    let mut stream = output.add_stream(codec).unwrap();
+    let mut encoder = ffmpeg::codec::context::Context::new_with_codec(codec)
+        .encoder()
+        .video()
+        .unwrap();
+    encoder.set_width(w);
+    encoder.set_height(h);
+    encoder.set_format(ffmpeg::format::Pixel::YUV420P);
+    encoder.set_time_base(enc_tb);
+    encoder.set_frame_rate(Some(rate));
+    encoder.set_gop(gop);
+    encoder.set_max_b_frames(max_b_frames);
+    encoder.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+    stream.set_parameters(&encoder);
+    let mut options = ffmpeg::Dictionary::new();
+    for &(k, v) in extra_opts {
+        options.set(k, v);
+    }
+    let mut encoder = encoder.open_with(options).unwrap();
+    stream.set_parameters(&encoder);
+    stream.set_time_base(enc_tb);
+    output.write_header().unwrap();
+    let stream_tb = output.stream(0).unwrap().time_base();
+
+    let drain = |encoder: &mut ffmpeg::encoder::video::Encoder,
+                 output: &mut ffmpeg::format::context::Output| {
+        loop {
+            let mut packet = ffmpeg::Packet::empty();
+            match encoder.receive_packet(&mut packet) {
+                Ok(()) => {
+                    packet.set_stream(0);
+                    packet.rescale_ts(enc_tb, stream_tb);
+                    packet.write_interleaved(output).unwrap();
+                }
+                Err(ffmpeg::Error::Eof) => break,
+                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
+                Err(error) => panic!("encode: {error}"),
+            }
+        }
+    };
+
+    let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, w, h);
+    let stride = frame.stride(0);
+    for i in 0..frames {
+        let mut y_packed = vec![0u8; (w * h) as usize];
+        encode_frame_index(&mut y_packed, w as usize, h as usize, index_offset + i);
+        for row in 0..h as usize {
+            frame.data_mut(0)[row * stride..row * stride + w as usize]
+                .copy_from_slice(&y_packed[row * w as usize..(row + 1) * w as usize]);
+        }
+        frame.data_mut(1).fill(128);
+        frame.data_mut(2).fill(128);
+        frame.set_pts(Some(pts_for(i)));
+        encoder.send_frame(&frame).unwrap();
+        drain(&mut encoder, &mut output);
+    }
+    encoder.send_eof().unwrap();
+    drain(&mut encoder, &mut output);
+    output.write_trailer().unwrap();
+}
+
+#[test]
+fn unvisited_forward_seek_uses_keyframe_seek_instead_of_linear_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mp4 = dir.path().join("cfr.mp4");
+    let mkv = dir.path().join("cfr.mkv");
+    let opts = [
+        ("preset", "ultrafast"),
+        ("crf", "14"),
+        ("x264-params", "scenecut=0:bframes=0"),
+    ];
+    for path in [&mp4, &mkv] {
+        write_indexed_fixture(
+            path,
+            "libx264",
+            420,
+            30,
+            0,
+            &opts,
+            (1, 30),
+            (30, 1),
+            |i| i as i64,
+            0,
+        );
+    }
+
+    for path in [&mp4, &mkv] {
+        let mut source =
+            FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
+        // Unvisited forward seek on a freshly opened file (never decoded frame 0).
+        source.seek(375).unwrap();
+        let frame = source.next_frame().unwrap().expect("missing frame 375");
+        assert_eq!(decode_frame_index(&frame, 0), 375, "{}", path.display());
+        let (decoded, fallbacks) = source.inputs.take_seek_stats();
+        assert_eq!(fallbacks, 0, "{}: expected zero fallbacks", path.display());
+        assert!(
+            decoded <= 60,
+            "{}: unvisited forward seek decoded {decoded} frames (expected keyframe seek, not linear from 0)",
+            path.display()
+        );
+
+        // Backward seek to an unvisited earlier GOP.
+        source.seek(45).unwrap();
+        let frame = source.next_frame().unwrap().expect("missing frame 45");
+        assert_eq!(decode_frame_index(&frame, 0), 45, "{}", path.display());
+        let (decoded, fallbacks) = source.inputs.take_seek_stats();
+        assert_eq!(fallbacks, 0, "{}", path.display());
+        assert!(
+            decoded <= 60,
+            "{}: backward seek decoded {decoded} frames",
+            path.display()
+        );
+
+        // Long forward seek (> 10s threshold) triggers keyframe seek as well.
+        source.seek(395).unwrap();
+        let frame = source.next_frame().unwrap().expect("missing frame 395");
+        assert_eq!(decode_frame_index(&frame, 0), 395, "{}", path.display());
+        let (decoded, fallbacks) = source.inputs.take_seek_stats();
+        assert_eq!(fallbacks, 0, "{}", path.display());
+        assert!(
+            decoded <= 60,
+            "{}: >10s forward seek decoded {decoded} frames",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn vfr_jittered_and_nonzero_start_time_fast_seek_forward_and_backward() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = [
+        ("preset", "ultrafast"),
+        ("crf", "14"),
+        ("x264-params", "scenecut=0:bframes=0"),
+    ];
+
+    // 1. VFR smartphone-style jittered PTS (1/90000 timebase, ±4ms per-frame jitter).
+    let vfr_mp4 = dir.path().join("vfr_jitter.mp4");
+    let vfr_mkv = dir.path().join("vfr_jitter.mkv");
+    let jitter_pts = |i: usize| -> i64 {
+        let jitter = match i % 5 {
+            0 => 0,
+            1 => 360,
+            2 => -270,
+            3 => 180,
+            _ => -330,
+        };
+        (i as i64) * 3000 + if i == 0 { 0 } else { jitter }
+    };
+    write_indexed_fixture(
+        &vfr_mp4,
+        "libx264",
+        420,
+        30,
+        0,
+        &opts,
+        (1, 90_000),
+        (30, 1),
+        jitter_pts,
+        0,
+    );
+    write_indexed_fixture(
+        &vfr_mkv,
+        "libx264",
+        420,
+        30,
+        0,
+        &opts,
+        (1, 90_000),
+        (30, 1),
+        jitter_pts,
+        0,
+    );
+
+    // 2. Non-zero start_time (5.0s = 450_000 ticks at 1/90000).
+    let nonzero_mp4 = dir.path().join("nonzero_start.mp4");
+    let nonzero_mkv = dir.path().join("nonzero_start.mkv");
+    let offset_pts = |i: usize| -> i64 { 450_000 + (i as i64) * 3000 };
+    write_indexed_fixture(
+        &nonzero_mp4,
+        "libx264",
+        420,
+        30,
+        0,
+        &opts,
+        (1, 90_000),
+        (30, 1),
+        offset_pts,
+        0,
+    );
+    write_indexed_fixture(
+        &nonzero_mkv,
+        "libx264",
+        420,
+        30,
+        0,
+        &opts,
+        (1, 90_000),
+        (30, 1),
+        offset_pts,
+        0,
+    );
+
+    for path in [&vfr_mp4, &vfr_mkv, &nonzero_mp4, &nonzero_mkv] {
+        let mut source =
+            FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
+        for target in [375u64, 45, 395, 135] {
+            source.seek(target).unwrap();
+            let frame = source.next_frame().unwrap().expect("missing target frame");
+            assert_eq!(
+                decode_frame_index(&frame, 0),
+                target as usize,
+                "{} at target {target}",
+                path.display()
+            );
+            let (decoded, fallbacks) = source.inputs.take_seek_stats();
+            assert_eq!(
+                fallbacks,
+                0,
+                "{} at target {target}: unexpected sequential fallback",
+                path.display()
+            );
+            assert!(
+                decoded <= 70,
+                "{} at target {target}: decoded {decoded} frames (expected keyframe seek)",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn unvisited_chained_segment_seek_jumps_directly_into_later_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = [
+        ("preset", "ultrafast"),
+        ("crf", "14"),
+        ("x264-params", "scenecut=0:bframes=0"),
+    ];
+    let mut segs = Vec::new();
+    for seg in 0..3 {
+        let path = dir.path().join(format!("seg{seg}.mp4"));
+        write_indexed_fixture(
+            &path,
+            "libx264",
+            120,
+            30,
+            0,
+            &opts,
+            (1, 30),
+            (30, 1),
+            |i| i as i64,
+            seg * 120,
+        );
+        segs.push(path);
+    }
+    let chain = FileInput::from_segments(segs).unwrap();
+    let mut source = FileSource::open_host(&[chain.clone(), chain], 5, true).unwrap();
+
+    // Unvisited seek directly into segment 2 (cam0 frame 310 -> seg2 local 70;
+    // cam1 frame 315 -> seg2 local 75).
+    source.seek(310).unwrap();
+    let frame = source.next_frame().unwrap().expect("missing chained frame");
+    assert_eq!(decode_frame_index(&frame, 0), 310);
+    assert_eq!(decode_frame_index(&frame, 1), 315);
+    let (decoded, fallbacks) = source.inputs.take_seek_stats();
+    assert_eq!(fallbacks, 0);
+    assert!(
+        decoded <= 120,
+        "unvisited chained seek decoded {decoded} frames across 2 cameras (expected direct segment 2 jump, not 625+)"
+    );
+}
+
+#[test]
+fn open_gop_h264_and_hevc_seek_matches_every_frame_ordinal() {
+    let dir = tempfile::tempdir().unwrap();
+    let h264 = dir.path().join("open_gop_h264.mp4");
+    let hevc = dir.path().join("open_gop_hevc.mp4");
+
+    write_indexed_fixture(
+        &h264,
+        "libx264",
+        48,
+        12,
+        3,
+        &[
+            ("crf", "10"),
+            ("x264-params", "b-adapt=0:scenecut=0:open-gop=1"),
+        ],
+        (1001, 30_000),
+        (30_000, 1001),
+        |i| i as i64,
+        0,
+    );
+    write_indexed_fixture(
+        &hevc,
+        "libx265",
+        48,
+        12,
+        3,
+        &[("crf", "12"), ("x265-params", "log-level=error:open-gop=1")],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+
+    for path in [&h264, &hevc] {
+        // Test every frame around keyframe/RASL boundaries via fresh unvisited seeks
+        // as well as backward seeks so short_forward never hides a seek bug.
+        let targets = [37u64, 36, 35, 34, 25, 24, 23, 22, 13, 12, 11, 10, 47, 1, 0];
+        let mut source =
+            FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
+        for target in targets {
+            source.seek(target).unwrap();
+            let frame = source
+                .next_frame()
+                .unwrap()
+                .expect("missing open-GOP frame");
+            assert_eq!(
+                decode_frame_index(&frame, 0),
+                target as usize,
+                "{} at target {target}",
+                path.display()
+            );
+            let (_decoded, fallbacks) = source.inputs.take_seek_stats();
+            assert_eq!(
+                fallbacks,
+                0,
+                "{} at target {target}: unexpected sequential fallback",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_chained_seek_rejects_mismatched_segment_dimensions_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg0 = dir.path().join("seg0_64.mp4");
+    let seg1 = dir.path().join("seg1_128.mp4");
+    let opts = [
+        ("preset", "ultrafast"),
+        ("crf", "14"),
+        ("x264-params", "scenecut=0:bframes=0"),
+    ];
+    write_indexed_fixture(
+        &seg0,
+        "libx264",
+        30,
+        15,
+        0,
+        &opts,
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    // Write a 128x96 second segment.
+    {
+        let config = crate::ffmpeg::encoder::EncoderConfig {
+            encoder_name: Some("libx264".into()),
+            gop_size: Some(15),
+            ..Default::default()
+        };
+        let mut encoder = crate::ffmpeg::encoder::VideoEncoder::new(
+            &seg1,
+            128,
+            96,
+            ffmpeg_next::Rational(30, 1),
+            &config,
+        )
+        .unwrap();
+        let pixels = vec![128u8; 128 * 96 * 3 / 2];
+        for _ in 0..30 {
+            encoder.write_nv12_frame(&pixels, None).unwrap();
+        }
+        encoder.finish().unwrap();
+    }
+
+    let chain = FileInput::from_segments(vec![seg0, seg1]).unwrap();
+    let mut source = FileSource::open_host(&[chain], 0, true).unwrap();
+    for bad_target in [40u64, 60] {
+        source.seek(bad_target).unwrap();
+        let err = source
+            .next_frame()
+            .err()
+            .expect("dimension change must fail");
+        assert!(
+            err.to_string().contains("decoded dimensions changed"),
+            "{err}"
+        );
+        assert!(!source.is_exhausted());
+    }
+    source.seek(0).unwrap();
+    assert!(source.next_frame().unwrap().is_some());
 }

@@ -40,11 +40,14 @@ mod windows_tests;
 /// and all previous workers have exited. The caller never opens or joins a
 /// decoder during seek. An in-flight native call may delay the replacement.
 ///
-/// Workers can seek to a keyframe and compare timestamps on the stream's
-/// native grid where sequential decoding has verified that mapping for all
-/// cameras (including across chained segments). With an unverified timestamp
-/// origin or cadence, workers count frames in decode order and discard before
-/// staging.
+/// Workers jump directly to a keyframe for seekable inputs. For containers
+/// with a complete per-frame index (such as MP4/MOV/AVI without discarded
+/// edit-list frames), workers seek by keyframe index and count exact frame
+/// ordinals, handling VFR jitter, timestamp discontinuities, non-zero
+/// `start_time`, and open-GOP leading frames. Other seekable containers seek
+/// by stream timestamp anchored to the stream's `start_time` with overshoot
+/// recovery. Non-seekable inputs and streams without usable seek metadata fall
+/// back to sequential decoding from frame zero and discard before staging.
 ///
 /// # Reads and cancellation
 ///
@@ -362,7 +365,17 @@ impl FileSource {
         Self {
             stream: None,
             cleanup: DecoderTask::default(),
-            inputs: Arc::new(DecodeInputs::new(inputs, offset, backend, &probe.seekable)),
+            inputs: Arc::new(DecodeInputs::new(
+                inputs,
+                offset,
+                backend,
+                &probe.seekable,
+                &probe.counts,
+                &probe.info.camera_sizes,
+                &probe.rotations,
+                #[cfg(feature = "gpu")]
+                Some(probe.pixel_format),
+            )),
             probe,
             current_frame: 0,
             target: 0,

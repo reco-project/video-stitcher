@@ -227,6 +227,61 @@ impl Drop for OwnedHwDeviceRef {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct PostSeekPackets {
+    seen_any: bool,
+    in_initial_gop: bool,
+    pub(crate) first_dts: Option<i64>,
+    pub(crate) first_pts: Option<i64>,
+    pub(crate) leading_packets: u64,
+    pub(crate) saw_missing_pts: bool,
+    pub(crate) saw_discard: bool,
+}
+
+impl PostSeekPackets {
+    fn record(&mut self, packet: &ffmpeg::Packet) {
+        let pkt_dts = packet.dts();
+        let pkt_pts = packet.pts();
+        use ffmpeg::packet::Ref as _;
+        // SAFETY: `packet` is a live AVPacket owned by the caller.
+        let pkt_discard = unsafe { ((*packet.as_ptr()).flags & ffi::AV_PKT_FLAG_DISCARD) != 0 };
+        if pkt_discard {
+            self.saw_discard = true;
+        }
+        if !self.seen_any {
+            self.seen_any = true;
+            self.in_initial_gop = true;
+            self.first_dts = pkt_dts;
+            self.first_pts = pkt_pts;
+            if pkt_pts.is_none() {
+                self.saw_missing_pts = true;
+            }
+            return;
+        }
+        if packet.is_key() {
+            self.in_initial_gop = false;
+        }
+        if self.in_initial_gop {
+            match (self.first_pts, pkt_pts) {
+                (Some(kf_pts), Some(pts)) if pts < kf_pts => {
+                    self.leading_packets = self.leading_packets.saturating_add(1);
+                }
+                (_, None) => {
+                    self.saw_missing_pts = true;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StreamTiming {
+    pub(crate) rate: ffmpeg::Rational,
+    pub(crate) start_pts: i64,
+    pub(crate) frame_ticks: i64,
+}
+
 struct ActiveSegment {
     decoder: ffmpeg::decoder::Video,
     scaler: Option<ScalingContext>,
@@ -236,6 +291,7 @@ struct ActiveSegment {
     start_time_us: i64,
     eof_sent: bool,
     seek_verified: bool,
+    post_seek: PostSeekPackets,
     backend: DecodeBackend,
     #[cfg(target_os = "windows")]
     pending_hw_init: Option<Arc<Mutex<()>>>,
@@ -310,6 +366,7 @@ impl ActiveSegment {
         })?;
         self.decoder.flush();
         self.eof_sent = false;
+        self.post_seek = PostSeekPackets::default();
         Ok(())
     }
 
@@ -686,6 +743,7 @@ impl VideoDecoder {
             start_time_us,
             eof_sent: false,
             seek_verified: false,
+            post_seek: PostSeekPackets::default(),
             backend,
             #[cfg(target_os = "windows")]
             pending_hw_init: if backend == DecodeBackend::D3d11va {
@@ -1471,21 +1529,190 @@ impl VideoDecoder {
         Ok(())
     }
 
-    pub(crate) fn zero_origin_frame_rate(&self) -> Option<ffmpeg::Rational> {
+    pub(crate) fn stream_timing(&self) -> Option<StreamTiming> {
         let active = self.active.as_ref()?;
         let stream = active.input.stream(active.video_stream_index)?;
         let rate = active.frame_rate()?;
-        // Distinct ordinals must have distinct stream timestamps.
+        // Distinct ordinals must map to distinct stream timestamps.
         let ticks_per_frame = f64::from(rate.invert()) / f64::from(active.time_base);
-        (stream.start_time() == 0 && ticks_per_frame >= 1.0).then_some(rate)
+        if !ticks_per_frame.is_finite() || ticks_per_frame < 1.0 {
+            return None;
+        }
+        let start_pts = match stream.start_time() {
+            ffi::AV_NOPTS_VALUE => 0,
+            start => start,
+        };
+        let frame_ticks = 1_i64.rescale(rate.invert(), active.time_base).max(1);
+        Some(StreamTiming {
+            rate,
+            start_pts,
+            frame_ticks,
+        })
     }
 
-    pub(crate) fn frame_grid_pts(&self, frame: u64, rate: ffmpeg::Rational) -> Option<i64> {
+    pub(crate) fn frame_pts_for_timing(&self, frame: u64, timing: StreamTiming) -> Option<i64> {
         let active = self.active.as_ref()?;
-        let pts = i64::try_from(frame)
+        let offset = i64::try_from(frame)
             .ok()?
-            .rescale(rate.invert(), active.time_base);
-        (pts >= 0).then_some(pts)
+            .rescale(timing.rate.invert(), active.time_base);
+        timing.start_pts.checked_add(offset)
+    }
+
+    /// Frame count when the active demuxer provides a complete, non-discarding
+    /// per-frame `AVIndexEntry` table (e.g. MP4/MOV/AVI without edit-list trim).
+    pub(crate) fn full_frame_index_count(&self) -> Option<u64> {
+        let active = self.active.as_ref()?;
+        let stream = active.input.stream(active.video_stream_index)?;
+        let nb_frames = stream.frames();
+        if nb_frames <= 0 {
+            return None;
+        }
+        // SAFETY: `active.input` owns `video_stream_index` and its stream table.
+        unsafe {
+            let st_ptr = *(*active.input.as_ptr())
+                .streams
+                .add(active.video_stream_index);
+            if st_ptr.is_null() {
+                return None;
+            }
+            let count = ffi::avformat_index_get_entries_count(st_ptr);
+            if count <= 0 || i64::from(count) != nb_frames {
+                return None;
+            }
+            let mut saw_keyframe = false;
+            let mut prev_ts: Option<i64> = None;
+            for idx in 0..count {
+                let entry = ffi::avformat_index_get_entry(st_ptr, idx);
+                if entry.is_null() {
+                    return None;
+                }
+                let entry = &*entry;
+                let flags = entry.flags();
+                if (flags & ffi::AVINDEX_DISCARD_FRAME) != 0 {
+                    return None;
+                }
+                if prev_ts.is_some_and(|prev| entry.timestamp <= prev) {
+                    return None;
+                }
+                prev_ts = Some(entry.timestamp);
+                if (flags & ffi::AVINDEX_KEYFRAME) != 0 {
+                    saw_keyframe = true;
+                }
+            }
+            saw_keyframe.then_some(count as u64)
+        }
+    }
+
+    /// Return `(keyframe_index, keyframe_dts)` for the latest keyframe at or before `frame`
+    /// in the active stream's index table.
+    pub(crate) fn index_keyframe_at_or_before(&self, frame: u64) -> Option<(u64, i64)> {
+        let active = self.active.as_ref()?;
+        let frame_idx = i32::try_from(frame).ok()?;
+        // SAFETY: `active.input` owns `video_stream_index` and its stream table.
+        unsafe {
+            let st_ptr = *(*active.input.as_ptr())
+                .streams
+                .add(active.video_stream_index);
+            if st_ptr.is_null() {
+                return None;
+            }
+            let count = ffi::avformat_index_get_entries_count(st_ptr);
+            if frame_idx < 0 || frame_idx >= count {
+                return None;
+            }
+            for idx in (0..=frame_idx).rev() {
+                let entry = ffi::avformat_index_get_entry(st_ptr, idx);
+                if entry.is_null() {
+                    return None;
+                }
+                let entry = &*entry;
+                if (entry.flags() & ffi::AVINDEX_KEYFRAME) != 0 {
+                    return Some((idx as u64, entry.timestamp));
+                }
+            }
+            None
+        }
+    }
+
+    /// Locate a keyframe index `<= hint_max` whose index entry timestamp equals `dts`.
+    pub(crate) fn index_find_keyframe_dts(&self, dts: i64, hint_max: u64) -> Option<u64> {
+        let active = self.active.as_ref()?;
+        let hint_idx = i32::try_from(hint_max).ok()?;
+        // SAFETY: `active.input` owns `video_stream_index` and its stream table.
+        unsafe {
+            let st_ptr = *(*active.input.as_ptr())
+                .streams
+                .add(active.video_stream_index);
+            if st_ptr.is_null() {
+                return None;
+            }
+            let count = ffi::avformat_index_get_entries_count(st_ptr);
+            if hint_idx < 0 || hint_idx >= count {
+                return None;
+            }
+            let hint_entry = ffi::avformat_index_get_entry(st_ptr, hint_idx);
+            if !hint_entry.is_null() {
+                let entry = &*hint_entry;
+                if entry.timestamp == dts && (entry.flags() & ffi::AVINDEX_KEYFRAME) != 0 {
+                    return Some(hint_max);
+                }
+                if dts > entry.timestamp {
+                    return None;
+                }
+            }
+            for idx in (0..hint_idx).rev() {
+                let entry = ffi::avformat_index_get_entry(st_ptr, idx);
+                if entry.is_null() {
+                    return None;
+                }
+                let entry = &*entry;
+                if entry.timestamp == dts && (entry.flags() & ffi::AVINDEX_KEYFRAME) != 0 {
+                    return Some(idx as u64);
+                }
+                if entry.timestamp < dts {
+                    return None;
+                }
+            }
+            None
+        }
+    }
+
+    pub(crate) fn post_seek_packets(&self) -> Option<PostSeekPackets> {
+        self.active.as_ref().map(|active| active.post_seek)
+    }
+
+    pub(crate) fn has_b_frames(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            // SAFETY: `active.decoder` owns a live AVCodecContext.
+            unsafe { (*active.decoder.as_ptr()).has_b_frames > 0 }
+        })
+    }
+
+    pub(crate) fn validate_expected_layout(
+        &self,
+        expected_size: (u32, u32),
+        expected_rotation: i32,
+        #[cfg(feature = "gpu")] expected_pixel_format: reco_core::render::renderer::GpuPixelFormat,
+    ) -> Result<(), DecodeError> {
+        if (self.width, self.height) != expected_size {
+            return Err(DecodeError::ConversionError(format!(
+                "decoded dimensions changed from {}x{} to {}x{}",
+                expected_size.0, expected_size.1, self.width, self.height
+            )));
+        }
+        if self.rotation != expected_rotation {
+            return Err(DecodeError::ConversionError(format!(
+                "decoded rotation changed from {expected_rotation} to {}",
+                self.rotation
+            )));
+        }
+        #[cfg(feature = "gpu")]
+        if self.pixel_format() != expected_pixel_format {
+            return Err(DecodeError::ConversionError(
+                "decoded bit depth changed; the source requires a fixed pixel format".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn decoded_pts(&self) -> Option<i64> {
@@ -1524,6 +1751,7 @@ impl VideoDecoder {
         let active = self.active_mut()?;
         active.decoder.flush();
         active.eof_sent = false;
+        active.post_seek = PostSeekPackets::default();
         self.reset_seek_position_state();
         Ok(())
     }
@@ -1746,6 +1974,7 @@ impl VideoDecoder {
                 match packet.read(&mut active.input) {
                     Ok(()) if packet.stream() == active.video_stream_index => {
                         profile_scope!("send_packet");
+                        active.post_seek.record(&packet);
                         active.decoder.send_packet(&packet)?;
                         break;
                     }
@@ -3107,9 +3336,11 @@ mod tests {
             assert!(decoder.next_frame().unwrap().is_some());
         }
 
-        let rate = decoder.zero_origin_frame_rate().expect("zero-origin rate");
-        let target_pts = decoder.frame_grid_pts(2, rate).expect("pts for frame 2");
-        // Matches FileSource::seek_grid: seek_stream_pts followed by receive_frame.
+        let timing = decoder.stream_timing().expect("stream timing");
+        let target_pts = decoder
+            .frame_pts_for_timing(2, timing)
+            .expect("pts for frame 2");
+        // Matches FileSource timestamp seek: seek_stream_pts followed by receive_frame.
         let outcome = decoder
             .seek_stream_pts(target_pts)
             .and_then(|()| decoder.receive_frame().map(|_| ()));
