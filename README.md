@@ -155,7 +155,7 @@ cargo run --release -p reco-cli --features profiling -- \
 
 ## Privacy
 
-Reco collects no usage data, sends no telemetry, and makes no network requests except those you explicitly configure (RTMP streaming, etc.). All performance statistics shown in the Stats panel are computed locally in memory and never leave your machine.
+Reco collects no usage data, sends no telemetry, and makes no network requests except those you explicitly configure (RTMP or SRT streaming, etc.). All performance statistics shown in the Stats panel are computed locally in memory and never leave your machine.
 
 ## License
 

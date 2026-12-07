@@ -400,11 +400,13 @@ enum Commands {
         #[arg(long)]
         container: Option<String>,
 
-        /// RTMP stream URL for simultaneous file + stream output.
-        /// The encoder writes the same packets to both the local
-        /// file and this URL in a single encode pass (zero extra
-        /// CPU). A silent audio track is added automatically for
-        /// YouTube RTMP compatibility.
+        /// Stream URL (`rtmp://`, `rtmps://` or `srt://`) for
+        /// simultaneous file + stream output. The encoder writes the
+        /// same packets to both the local file and this URL in a single
+        /// encode pass (zero extra CPU). A silent audio track is added
+        /// automatically for YouTube RTMP compatibility. SRT is sent
+        /// as MPEG-TS, e.g.
+        /// `srt://host:8890?streamid=publish:game&latency=2000`.
         #[arg(long)]
         stream_url: Option<String>,
 
