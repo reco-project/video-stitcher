@@ -533,11 +533,15 @@ fn report_result(result: &reco_io::StitchResult, output: &str) -> anyhow::Result
         result.frames_processed,
         output
     );
+    let (elapsed, fps) = match &result.telemetry {
+        Some(snap) => (snap.elapsed, f64::from(snap.fps_average)),
+        None => (result.elapsed, result.fps()),
+    };
     println!(
         "\nDone: {} frames in {:.1}s ({:.1} fps) -> {}",
         result.frames_processed,
-        result.elapsed.as_secs_f64(),
-        result.fps(),
+        elapsed.as_secs_f64(),
+        fps,
         output
     );
 

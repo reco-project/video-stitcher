@@ -317,17 +317,24 @@ impl super::StitchCore {
             .render_from_gpu_rgba(left_rgba, right_rgba, pose)?)
     }
 
-    /// Encode host YUV420P/NV12 input at an explicit pose. Submit the returned commands before another render changes the shared uniforms or upload textures.
+    /// Encode host YUV420P/NV12 input at an explicit pose, returning `(commands, upload_time, stitch_time)`.
     #[cfg(feature = "gpu")]
-    pub(crate) fn render_frame_set_at_pose(
+    pub(crate) fn render_frame_set_at_pose_timed(
         &mut self,
         frames: &crate::source::FrameSet,
         pose: RenderPose,
-    ) -> Result<wgpu::CommandBuffer, StitchCoreError> {
+    ) -> Result<
+        (
+            wgpu::CommandBuffer,
+            std::time::Duration,
+            std::time::Duration,
+        ),
+        StitchCoreError,
+    > {
         let Executor::Gpu(gpu) = &mut self.executor else {
             return Err(StitchCoreError::RequiresGpu);
         };
-        Ok(gpu.pipeline.render_frame_set(frames, pose)?)
+        Ok(gpu.pipeline.render_frame_set_timed(frames, pose)?)
     }
 
     /// Encode imported NV12/P010 camera planes. Submit before another render changes the shared uniforms. Encoded commands retain wgpu bindings, not native producer-reuse protection.

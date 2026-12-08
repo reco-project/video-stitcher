@@ -336,6 +336,7 @@ pub fn run_camera(
     println!("Encoder: {}", encoder.encoder_name());
     let stream_monitor = encoder.stream_monitor();
 
+    session.set_nominal_fps(capture_fps as f64);
     session.add_sink(
         Box::new(encoder),
         reco_core::session::SinkOptions::threaded(2),

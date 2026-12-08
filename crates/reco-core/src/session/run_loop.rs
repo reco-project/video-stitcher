@@ -44,7 +44,7 @@ fn accept_capture_timing(
     previous: &mut Option<Option<crate::source::CaptureTiming>>,
     capture: Option<&crate::source::CaptureTiming>,
     cameras: usize,
-) -> Result<(), SourceError> {
+) -> Result<Option<(f32, bool)>, SourceError> {
     if let Some(capture) = capture {
         capture
             .validate(cameras)
@@ -69,13 +69,30 @@ fn accept_capture_timing(
             reason: "capture timing must remain ordered, with consistent availability and age policy; bounded assessment time must advance".into(),
         });
     }
+    let freshness = capture.map(|next| {
+        let repeated = matches!(
+            previous.as_ref(),
+            Some(Some(last))
+                if last
+                    .times_us
+                    .iter()
+                    .zip(&next.times_us)
+                    .any(|(prev, curr)| curr == prev)
+        );
+        let max_age_ms = next
+            .times_us
+            .iter()
+            .map(|&t| (next.at_us - t).max(0) as f32 / 1000.0)
+            .fold(0.0_f32, f32::max);
+        (max_age_ms, repeated)
+    });
     if let (Some(Some(last)), Some(next)) = (previous.as_mut(), capture) {
         last.times_us.clone_from(&next.times_us);
         last.at_us = next.at_us;
     } else {
         *previous = Some(capture.cloned());
     }
-    Ok(())
+    Ok(freshness)
 }
 
 impl StitchSession {
@@ -198,6 +215,11 @@ impl StitchSession {
         }
 
         self.telemetry.start();
+        self.telemetry.set_nominal_fps(source.info().fps);
+        #[cfg(feature = "gpu")]
+        if self.core.executor.gpu().is_some() {
+            self.delivery_delay_frames = crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES;
+        }
         self.configure_from_source(source)?;
         // A new source run owns its own capture-clock origin and observations.
         self.core.clear_detection_cache();
@@ -212,6 +234,7 @@ impl StitchSession {
         }
 
         let result = if self.lookahead_frames > 0 {
+            self.active_lookahead_frames = self.lookahead_frames;
             let fps = source.info().fps.max(1.0);
             log::info!(
                 "Lookahead: {} frames ({:.1}s at {:.2} fps)",
@@ -221,6 +244,7 @@ impl StitchSession {
             );
             self.run_buffered(source, frame_limit, interrupted, &mut on_progress)
         } else {
+            self.active_lookahead_frames = 0;
             self.run_immediate(source, frame_limit, interrupted, &mut on_progress)
         };
 
@@ -289,13 +313,20 @@ impl StitchSession {
             self.current_vram_slot = oldest.vram_slot;
         }
 
+        let frame_ctx = crate::session::types::FrameLoopContext {
+            capture_age_ms: oldest.capture_age_ms,
+            repeated_source: oldest.repeated_source,
+            tracking_complete: ctx.tracking_complete,
+            capture: None,
+            frame_seconds: ctx.frame_seconds,
+        };
         let result = self.process_frame_any(
             oldest.frame.as_ref(),
             start.elapsed(),
             oldest.pts_us,
             oldest.timing,
             frame_t0,
-            ctx,
+            &frame_ctx,
         );
 
         #[cfg(feature = "gpu")]
@@ -336,6 +367,7 @@ impl StitchSession {
             tracking_complete: true,
             capture: None,
             frame_seconds: frame_seconds(source.info().fps)?,
+            ..Default::default()
         };
         let n = self.lookahead_frames;
         let mut image_budget = crate::lookahead::ImageBudget::new(self.lookahead_memory_bytes)
@@ -443,16 +475,19 @@ impl StitchSession {
                                completion: &mut super::types::RunCompletion|
          -> Result<bool, SessionError> {
             let frame_t0 = std::time::Instant::now();
-            let frame = match source.next_frame()? {
-                Some(f) => f,
-                None => {
-                    if interrupted.load(Ordering::Relaxed) {
-                        *completion = super::types::RunCompletion::Cancelled;
+            let frame = {
+                crate::profile_scope!("wait_decode");
+                match source.next_frame()? {
+                    Some(f) => f,
+                    None => {
+                        if interrupted.load(Ordering::Relaxed) {
+                            *completion = super::types::RunCompletion::Cancelled;
+                        }
+                        return Ok(false);
                     }
-                    return Ok(false);
                 }
             };
-            let decode_time = frame_t0.elapsed();
+            let source_wait = frame_t0.elapsed();
             let elapsed = start.elapsed();
             let SourceFrame {
                 images: frame,
@@ -460,7 +495,7 @@ impl StitchSession {
                 capture,
             } = frame;
             accept_source_time(&mut previous_time, pts_us)?;
-            accept_capture_timing(
+            let freshness = accept_capture_timing(
                 &mut previous_capture_times,
                 capture.as_ref(),
                 session.core.calibration().projection.camera_count(),
@@ -522,7 +557,7 @@ impl StitchSession {
             let frame = vram_slot.is_none().then_some(frame);
             #[cfg(not(feature = "gpu"))]
             let frame = Some(frame);
-            timing.decode = Some(decode_time);
+            timing.source_wait = Some(source_wait);
             timing.upload = Some(staging_time);
             timing.total = Some(frame_t0.elapsed());
             buffer.push(BufferedFrame {
@@ -532,6 +567,8 @@ impl StitchSession {
                 detections,
                 elapsed_ms: elapsed.as_secs_f64() * 1000.0,
                 timing,
+                capture_age_ms: freshness.map(|(age, _)| age),
+                repeated_source: freshness.is_some_and(|(_, repeated)| repeated),
                 #[cfg(feature = "gpu")]
                 vram_slot,
                 retained_bytes,
@@ -581,11 +618,18 @@ impl StitchSession {
                 completion,
             })
         })();
-        #[cfg(feature = "gpu")]
+        let mut discarded = 0u64;
         while let Some(frame) = buffer.pop() {
+            discarded += 1;
+            #[cfg(feature = "gpu")]
             if let Some(slot) = frame.vram_slot {
                 self.gpu_exec().release_pool_slot(slot);
             }
+            #[cfg(not(feature = "gpu"))]
+            let _ = frame;
+        }
+        if discarded > 0 {
+            self.telemetry.record_lookahead_discarded(discarded);
         }
         result
     }
@@ -608,6 +652,7 @@ impl StitchSession {
             tracking_complete: false,
             capture: None,
             frame_seconds: frame_seconds(source.info().fps)?,
+            ..Default::default()
         };
 
         while continue_run(&mut completion, self.frame_count, frame_limit, interrupted) {
@@ -625,7 +670,7 @@ impl StitchSession {
                     }
                 }
             };
-            let decode_time = frame_t0.elapsed();
+            let source_wait = frame_t0.elapsed();
 
             let SourceFrame {
                 images: frame,
@@ -633,12 +678,14 @@ impl StitchSession {
                 capture,
             } = frame;
             accept_source_time(&mut previous_time, pts_us)?;
-            accept_capture_timing(
+            let freshness = accept_capture_timing(
                 &mut previous_capture_times,
                 capture.as_ref(),
                 self.core.calibration().projection.camera_count(),
             )?;
             ctx.capture = capture;
+            ctx.capture_age_ms = freshness.map(|(age, _)| age);
+            ctx.repeated_source = freshness.is_some_and(|(_, repeated)| repeated);
             self.validate_source_frame(&frame)?;
 
             if let Some(sink) = self.core.event_sink.as_deref_mut() {
@@ -650,25 +697,19 @@ impl StitchSession {
 
             #[cfg(feature = "gpu")]
             let native_reads = self.begin_native_reads(&frame);
-            let result = self.process_frame_any(
+            self.process_frame_any_inner(
                 Some(&frame),
                 start.elapsed(),
                 pts_us,
                 crate::telemetry::FrameTiming {
-                    decode: Some(decode_time),
+                    source_wait: Some(source_wait),
                     ..Default::default()
                 },
                 frame_t0,
                 &ctx,
-            );
-            #[cfg(feature = "gpu")]
-            let result = {
-                let finished = native_reads
-                    .map_or(Ok(()), |guard| guard.finish())
-                    .map_err(SessionError::ZeroCopy);
-                result.and(finished)
-            };
-            result?;
+                #[cfg(feature = "gpu")]
+                native_reads,
+            )?;
 
             if let Some(cb) = on_progress.as_mut() {
                 cb(&FrameProgress {

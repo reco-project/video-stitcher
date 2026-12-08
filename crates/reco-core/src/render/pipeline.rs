@@ -363,6 +363,28 @@ impl StitchPipeline {
         self.render_to_target_gpu(pose)
     }
 
+    /// Like [`Self::render_frame_set`], returning disjoint host upload and draw command-encoding durations.
+    pub(crate) fn render_frame_set_timed(
+        &mut self,
+        frames: &crate::source::FrameSet,
+        pose: RenderPose,
+    ) -> Result<
+        (
+            wgpu::CommandBuffer,
+            std::time::Duration,
+            std::time::Duration,
+        ),
+        PipelineError,
+    > {
+        let upload_t0 = std::time::Instant::now();
+        self.upload_frame_set(frames)?;
+        let upload = upload_t0.elapsed();
+        let stitch_t0 = std::time::Instant::now();
+        let cmd = self.render_to_target_gpu(pose)?;
+        let stitch = stitch_t0.elapsed();
+        Ok((cmd, upload, stitch))
+    }
+
     fn upload_frame_set(
         &mut self,
         frames: &crate::source::FrameSet,

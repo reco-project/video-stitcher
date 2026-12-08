@@ -225,6 +225,7 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
                     tracking_complete: true,
                     capture: None,
                     frame_seconds: 1.0 / 30.0,
+                    ..Default::default()
                 };
                 session
                     .process_frame_any(

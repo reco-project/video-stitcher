@@ -157,6 +157,13 @@ pub trait OutputSink: Send {
         None
     }
 
+    /// Cumulative frames dropped internally by this sink (for example, lossy
+    /// snapshot or preview taps dropping frames on a full internal queue).
+    /// Lossless sinks keep the default of `0`.
+    fn dropped_frames(&self) -> u64 {
+        0
+    }
+
     /// Consume a rendered frame.
     ///
     /// Frames arrive in presentation order. The sink is responsible

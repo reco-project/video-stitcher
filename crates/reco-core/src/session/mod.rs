@@ -78,17 +78,16 @@ pub struct StitchSession {
     pub(crate) cpu_nv12: Vec<u8>,
     /// Number of lookahead frames (0 = disabled).
     pub(crate) lookahead_frames: usize,
+    /// Lookahead frames active on the most recent processing path (`0` for immediate/manual renders).
+    pub(crate) active_lookahead_frames: usize,
     pub(crate) lookahead_memory_bytes: usize,
     pub(crate) frame_count: u64,
     pub(crate) telemetry: crate::telemetry::TelemetryCollector,
     telemetry_sink: Option<(Box<dyn crate::telemetry::TelemetrySink>, u64)>,
-    /// Final worker average maximum, backpressure count and milliseconds after sink release.
-    finished_sink_stats: (f32, u64, f32),
-    /// Sub-timing from the last `submit_render_output` call.
-    /// Used by `process_frame_any` to split "stitch" into
-    /// render / readback / encode for accurate telemetry.
-    pub(crate) last_readback_time: std::time::Duration,
-    pub(crate) last_submit_time: std::time::Duration,
+    /// Final telemetry snapshots of detached or finalized sinks in the current recording cycle.
+    pub(crate) retired_sinks: Vec<crate::telemetry::SinkTelemetry>,
+    /// Fixed delivery-ring latency in frames (`0` on CPU, `2` on GPU packed delivery).
+    pub(crate) delivery_delay_frames: u32,
     /// VRAM pool slot for the frame currently being rendered
     /// (buffered lookahead path; the pool itself lives on the
     /// GPU executor).
@@ -188,13 +187,13 @@ impl StitchSession {
             core,
             cpu_nv12: Vec::new(),
             lookahead_frames: 0,
+            active_lookahead_frames: 0,
             lookahead_memory_bytes: 0,
             frame_count: 0,
             telemetry: crate::telemetry::TelemetryCollector::new(),
             telemetry_sink: None,
-            finished_sink_stats: (0.0, 0, 0.0),
-            last_readback_time: std::time::Duration::ZERO,
-            last_submit_time: std::time::Duration::ZERO,
+            retired_sinks: Vec::new(),
+            delivery_delay_frames: 0,
             #[cfg(feature = "gpu")]
             current_vram_slot: None,
             #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
@@ -276,26 +275,23 @@ impl StitchSession {
         self.gpu().gpu_name()
     }
 
-    /// Snapshot of the session's telemetry collector.
-    ///
-    /// Merges the sink threads' overlapped consume cost and
-    /// backpressure into the snapshot (the collector only sees the
-    /// per-frame submit cost). With several threaded sinks the worker
-    /// cost is the largest sink average and the
-    /// backpressure stalls are summed - the render loop delivers
-    /// serially, so every sink's stall delays it.
+    /// Snapshot of the session's telemetry, including per-sink health,
+    /// overlapped worker timings, bottleneck classification, and fixed `pipeline_delay_ms`.
     pub fn telemetry_snapshot(&self) -> crate::telemetry::TelemetrySnapshot {
-        let mut snap = self.telemetry.snapshot();
-        snap.avg_encode_worker_ms = self.finished_sink_stats.0;
-        snap.backpressure_stalls = self.finished_sink_stats.1;
-        snap.backpressure_ms = self.finished_sink_stats.2;
-        for stats in self.sinks.iter().filter_map(|s| s.thread_stats()) {
-            let (_frames, avg_consume_ms, bp_stalls, bp_ms) = stats;
-            snap.avg_encode_worker_ms = snap.avg_encode_worker_ms.max(avg_consume_ms);
-            snap.backpressure_stalls += bp_stalls;
-            snap.backpressure_ms += bp_ms;
-        }
-        snap
+        let mut sinks = Vec::with_capacity(self.retired_sinks.len() + self.sinks.len());
+        sinks.extend(self.retired_sinks.iter().cloned());
+        sinks.extend(self.sinks.iter().map(sinks::AttachedSink::telemetry));
+        let pipeline_delay_frames = self
+            .delivery_delay_frames
+            .saturating_add(u32::try_from(self.active_lookahead_frames).unwrap_or(u32::MAX));
+        self.telemetry
+            .snapshot_for_session(sinks, pipeline_delay_frames)
+    }
+
+    /// Set the nominal frame rate used to compute fixed `pipeline_delay_ms` for manual loops.
+    /// Batch [`Self::run`] configures this automatically from `source.info().fps`.
+    pub fn set_nominal_fps(&mut self, fps: f64) {
+        self.telemetry.set_nominal_fps(fps);
     }
 
     /// Mutable reference to the telemetry collector.
@@ -336,22 +332,23 @@ impl StitchSession {
                 let Some(frame) = exec.flush_delivery()? else {
                     break;
                 };
-                sinks::deliver_frame(&mut self.sinks, frame)?;
+                sinks::deliver_frame(&mut self.sinks, &mut self.retired_sinks, frame)?;
             }
             Ok(())
         })();
 
-        let stats = &mut self.finished_sink_stats;
-        let result = sinks::finish_all(&mut self.sinks, |(_, avg_ms, stalls, ms)| {
-            stats.0 = stats.0.max(avg_ms);
-            stats.1 += stalls;
-            stats.2 += ms;
-        });
-        // Finalize every attached sink even when pending delivery failed.
-        if delivery_result.is_err()
-            && let Err(error) = &result
-        {
-            log::warn!("sink finalization also failed: {error}");
+        let result = sinks::finish_all(&mut self.sinks, &mut self.retired_sinks);
+        // Finalize every attached sink even when pending delivery failed,
+        // and discard any undrained GPU delivery frames so a subsequent
+        // recording on this session cannot inherit stale images or timestamps.
+        if delivery_result.is_err() {
+            #[cfg(feature = "gpu")]
+            if let Some(exec) = self.core.executor.gpu_mut() {
+                exec.discard_delivery();
+            }
+            if let Err(error) = &result {
+                log::warn!("sink finalization also failed: {error}");
+            }
         }
         delivery_result?;
         result?;
@@ -364,7 +361,10 @@ impl StitchSession {
     /// live so interactive preview sessions can start and stop multiple recordings on the
     /// same open source.
     pub fn finish_sinks(&mut self) -> Result<(), SessionError> {
-        self.drain_and_finish_sinks()
+        let result = self.drain_and_finish_sinks();
+        self.publish_telemetry(true);
+        self.delivery_delay_frames = 0;
+        result
     }
 
     /// Flush any pending delivery frames and finalize every sink.

@@ -35,6 +35,14 @@ impl StitchSession {
         let (width, height) = self.delivery_dims();
         validate_sink_dims(sink.expected_dims(), (width, height), sink.name())
             .map_err(SessionError::Config)?;
+        // Starting a fresh sink cycle after finish_sinks() drops stale retired stats from the prior recording.
+        if self.sinks.is_empty() {
+            self.retired_sinks.clear();
+        }
+        #[cfg(feature = "gpu")]
+        if self.core.executor.gpu().is_some() {
+            self.delivery_delay_frames = crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES;
+        }
         self.sinks
             .push(AttachedSink::new(sink, options, width, height));
         Ok(())
@@ -111,6 +119,7 @@ impl StitchSession {
     /// aborts the run without shortening the requested lookahead.
     pub fn set_lookahead(&mut self, frames: usize, max_image_bytes: usize) {
         self.lookahead_frames = frames;
+        self.active_lookahead_frames = frames;
         self.lookahead_memory_bytes = max_image_bytes;
     }
 

@@ -1,12 +1,34 @@
 //! Per-frame render and encode methods for [`StitchSession`].
 //!
 //! These methods are called once per frame to render a frame set,
-//! convert to NV12, and fan out to attached sinks.
+//! convert to NV12/P010, and fan out to attached sinks.
+
+use std::time::{Duration, Instant};
 
 use super::StitchSession;
 use crate::geometry::RenderPose;
 use crate::session::types::{FrameLoopContext, SessionError};
+#[cfg(feature = "gpu")]
+use crate::sink_thread::SubmitTiming;
 use crate::source::FrameSet;
+
+/// Disjoint pipeline-thread timings from one render + readback + sink-delivery step.
+#[derive(Debug, Clone, Copy, Default)]
+struct RenderTiming {
+    upload: Duration,
+    stitch: Duration,
+    readback: Duration,
+    submit: Duration,
+    sink_wait: Duration,
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DeliveryTiming {
+    readback: Duration,
+    submit: Duration,
+    sink_wait: Duration,
+}
 
 impl StitchSession {
     /// Resolve the latest world-space camera decision for the next submitted frame.
@@ -20,10 +42,28 @@ impl StitchSession {
         )?)
     }
 
+    /// Record telemetry for direct/manual render entry points so `telemetry.frames_processed`
+    /// stays consistent with `session.frame_count()` outside `StitchSession::run`.
+    fn record_direct_render(&mut self, render: RenderTiming, total: Duration) {
+        self.active_lookahead_frames = 0;
+        self.telemetry.record_frame(crate::telemetry::FrameTiming {
+            source_wait: Some(Duration::ZERO),
+            upload: Some(render.upload),
+            detection: Some(Duration::ZERO),
+            tracking: Some(Duration::ZERO),
+            stitch: Some(render.stitch),
+            readback: Some(render.readback),
+            submit: Some(render.submit),
+            sink_wait: Some(render.sink_wait),
+            total: Some(total),
+        });
+        self.publish_telemetry(false);
+    }
+
     /// Full per-frame pipeline: detect, pose, render, replay, telemetry.
     ///
     /// Dispatches to the correct detection and render path per
-    /// [`FrameSet`] variant. Every variant gets the same five stages;
+    /// [`FrameSet`] variant. Every variant gets the same stages;
     /// the dispatch inside each stage takes platform shortcuts (CUDA
     /// shared textures, Metal IOSurface import, D3D11 staging, etc.).
     ///
@@ -36,14 +76,37 @@ impl StitchSession {
     pub(crate) fn process_frame_any(
         &mut self,
         frame: Option<&FrameSet>,
-        elapsed: std::time::Duration,
+        elapsed: Duration,
         pts_us: Option<i64>,
-        mut timing: crate::telemetry::FrameTiming,
-        frame_t0: std::time::Instant,
+        timing: crate::telemetry::FrameTiming,
+        frame_t0: Instant,
         ctx: &FrameLoopContext,
     ) -> Result<(), SessionError> {
+        self.process_frame_any_inner(
+            frame,
+            elapsed,
+            pts_us,
+            timing,
+            frame_t0,
+            ctx,
+            #[cfg(feature = "gpu")]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_frame_any_inner(
+        &mut self,
+        frame: Option<&FrameSet>,
+        elapsed: Duration,
+        pts_us: Option<i64>,
+        mut timing: crate::telemetry::FrameTiming,
+        frame_t0: Instant,
+        ctx: &FrameLoopContext,
+        #[cfg(feature = "gpu")] native_reads: Option<crate::interop::importer::NativeReadGuard<'_>>,
+    ) -> Result<(), SessionError> {
         #[allow(unused_mut)]
-        let mut upload_time = std::time::Duration::ZERO;
+        let mut upload_time = Duration::ZERO;
         #[cfg(all(
             feature = "gpu",
             any(
@@ -60,7 +123,7 @@ impl StitchSession {
             let lookahead_frames = self.lookahead_frames;
             let pixel_format = self.gpu_pixel_format;
             if let Some(exec) = self.core.executor.gpu_mut() {
-                let staging_t0 = std::time::Instant::now();
+                let staging_t0 = Instant::now();
                 if exec
                     .prepare_immediate_native(native, sequence, lookahead_frames, pixel_format)
                     .map_err(SessionError::ZeroCopy)?
@@ -75,7 +138,7 @@ impl StitchSession {
         // In the buffered lookahead path, detection already ran during
         // the produce phase. Skip it here and go straight to pose.
         if !ctx.tracking_complete {
-            let expiry_t0 = std::time::Instant::now();
+            let expiry_t0 = Instant::now();
             self.core
                 .expire_observations(ctx.capture.as_ref(), ctx.frame_seconds)?;
             let expiry_time = expiry_t0.elapsed();
@@ -86,7 +149,7 @@ impl StitchSession {
             let frame =
                 frame.ok_or_else(|| SessionError::Config("missing input for detection".into()))?;
             let due = self.core.detection_due(self.frame_count);
-            let detect_t0 = std::time::Instant::now();
+            let detect_t0 = Instant::now();
             let ran_detection = match frame {
                 #[cfg(all(
                     feature = "gpu",
@@ -110,24 +173,23 @@ impl StitchSession {
             timing.detection = Some(if ran_detection {
                 detect_t0.elapsed()
             } else {
-                std::time::Duration::ZERO
+                Duration::ZERO
             });
-            let tracking_t0 = std::time::Instant::now();
+            let tracking_t0 = Instant::now();
             self.update_world_pose(elapsed)?;
             timing.tracking = Some(expiry_time + tracking_t0.elapsed());
         }
 
         // Resolve the presented render-space pose.
-        let pose_t0 = std::time::Instant::now();
+        let pose_t0 = Instant::now();
         let pos = self.advance_render_pose(ctx.frame_seconds)?;
         timing.tracking = Some(timing.tracking.unwrap_or_default() + pose_t0.elapsed());
 
-        // ── 3. Render + replay ─────────────────────────────────────
-        let render_t0 = std::time::Instant::now();
-        match frame {
+        // ── 3. Render + readback + sink delivery ───────────────────
+        let render_result = match frame {
             #[cfg(feature = "gpu")]
             None if self.current_vram_slot.is_some() && ctx.tracking_complete => {
-                self.render_staged_frame(self.current_vram_slot.unwrap(), pos, pts_us)?;
+                self.render_staged_frame_timed(self.current_vram_slot.unwrap(), pos, pts_us)
             }
             #[cfg(all(
                 feature = "gpu",
@@ -138,29 +200,39 @@ impl StitchSession {
                     target_os = "windows"
                 )
             ))]
-            Some(FrameSet::Native(native)) => {
-                self.render_native_frame(native, pos, pts_us)?;
-            }
-            Some(frame) => {
-                self.render_frame(frame, pos, pts_us)?;
-            }
-            None => {
-                return Err(SessionError::Config(
-                    "missing staged input for rendering".into(),
-                ));
-            }
-        }
-        let render_time = render_t0.elapsed();
+            Some(FrameSet::Native(native)) => self.render_native_frame_timed(native, pos, pts_us),
+            Some(frame) => self.render_frame_timed(frame, pos, pts_us),
+            None => Err(SessionError::Config(
+                "missing staged input for rendering".into(),
+            )),
+        };
 
-        // ── 4. Telemetry (uniform for all paths) ───────────────────
-        let stitch_time = render_time
-            .saturating_sub(self.last_readback_time)
-            .saturating_sub(self.last_submit_time);
-        timing.stitch = Some(stitch_time);
-        timing.readback = Some(self.last_readback_time);
-        timing.submit = Some(self.last_submit_time);
-        timing.total = Some(timing.total.unwrap_or_default() + frame_t0.elapsed());
-        self.telemetry.record_frame(timing);
+        // Finish native read guards before recording telemetry so immediate and
+        // buffered modes account for GPU completion synchronization identically.
+        #[cfg(feature = "gpu")]
+        let (render_result, native_sync_time) = {
+            let sync_t0 = Instant::now();
+            let finished = native_reads
+                .map_or(Ok(()), |guard| guard.finish())
+                .map_err(SessionError::ZeroCopy);
+            let sync_time = sync_t0.elapsed();
+            (render_result.and_then(|r| finished.map(|()| r)), sync_time)
+        };
+        #[cfg(not(feature = "gpu"))]
+        let native_sync_time = Duration::ZERO;
+
+        let render = render_result?;
+
+        // ── 4. Telemetry (uniform, disjoint stage accounting) ──────
+        timing.upload = Some(timing.upload.unwrap_or_default() + render.upload);
+        timing.stitch = Some(render.stitch);
+        timing.readback = Some(render.readback + native_sync_time);
+        timing.submit = Some(render.submit);
+        timing.sink_wait = Some(render.sink_wait);
+        let segment_total = frame_t0.elapsed();
+        timing.total = Some(timing.total.unwrap_or_default() + segment_total);
+        self.telemetry
+            .record_frame_with_freshness(timing, ctx.capture_age_ms, ctx.repeated_source);
         self.publish_telemetry(false);
 
         Ok(())
@@ -170,36 +242,57 @@ impl StitchSession {
     ///
     /// Handles CPU YUV420P/NV12 and, on Apple platforms, Metal-resident input. Other GPU inputs use the residency-specific render methods. Does not run detection, update trackers or resolve coverage.
     /// `pts_us` follows [`crate::sink::OutputFrame::pts_us`] and stays with this image through delayed readback.
-    #[cfg_attr(
-        feature = "profiling",
-        tracing::instrument(skip_all, name = "session_render_frame")
-    )]
     pub fn render_frame(
         &mut self,
         frame: &FrameSet,
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
+        let total_t0 = Instant::now();
+        let render = self.render_frame_timed(frame, pose, pts_us)?;
+        self.record_direct_render(render, total_t0.elapsed());
+        Ok(())
+    }
+
+    #[cfg_attr(
+        feature = "profiling",
+        tracing::instrument(skip_all, name = "session_render_frame")
+    )]
+    fn render_frame_timed(
+        &mut self,
+        frame: &FrameSet,
+        pose: RenderPose,
+        pts_us: Option<i64>,
+    ) -> Result<RenderTiming, SessionError> {
         #[cfg(feature = "gpu")]
         if self.core.executor.gpu().is_some() {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             if let FrameSet::Native(native) = frame {
-                return self.render_native_frame(native, pose, pts_us);
+                return self.render_native_frame_timed(native, pose, pts_us);
             }
-            let render_buf = self.core.render_frame_set_at_pose(frame, pose)?;
-            self.submit_render_output(render_buf, pts_us)?;
+            let (render_buf, upload, stitch) =
+                self.core.render_frame_set_at_pose_timed(frame, pose)?;
+            let delivery = self.submit_render_output(render_buf, pts_us)?;
             self.core.pack_replay_from_pipeline();
-            return Ok(());
+            return Ok(RenderTiming {
+                upload,
+                stitch,
+                readback: delivery.readback,
+                submit: delivery.submit,
+                sink_wait: delivery.sink_wait,
+            });
         }
 
         let (width, height) = self.delivery_dims();
         let render_width = self.core.executor.viewport_size().width;
+        let stitch_t0 = Instant::now();
         let crate::core::types::RenderOutcome::Rgba(rgba) =
             self.core.submit_frame_at_pose(frame, pose)?
         else {
             unreachable!("software rendering is synchronous");
         };
-        let convert_t0 = std::time::Instant::now();
+        let stitch = stitch_t0.elapsed();
+        let convert_t0 = Instant::now();
         crate::render::nv12_cpu::rgba_to_nv12_with_color_into(
             rgba,
             render_width,
@@ -208,10 +301,10 @@ impl StitchSession {
             self.delivery_color,
             &mut self.cpu_nv12,
         )?;
-        self.last_readback_time = convert_t0.elapsed();
-        let submit_t0 = std::time::Instant::now();
-        super::sinks::deliver_frame(
+        let readback = convert_t0.elapsed();
+        let submit_timing = super::sinks::deliver_frame(
             &mut self.sinks,
+            &mut self.retired_sinks,
             crate::sink::OutputFrame {
                 data: &self.cpu_nv12,
                 width,
@@ -220,9 +313,14 @@ impl StitchSession {
                 pts_us,
             },
         )?;
-        self.last_submit_time = submit_t0.elapsed();
         self.frame_count += 1;
-        Ok(())
+        Ok(RenderTiming {
+            upload: Duration::ZERO,
+            stitch,
+            readback,
+            submit: submit_timing.work,
+            sink_wait: submit_timing.wait,
+        })
     }
 
     /// Process a frame from GPU-resident RGBA textures (e.g. Bayer demosaic output).
@@ -241,11 +339,24 @@ impl StitchSession {
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
+        let total_t0 = Instant::now();
+        let stitch_t0 = Instant::now();
         let render_buf = self
             .core
             .render_gpu_rgba_at_pose(left_rgba, right_rgba, pose)?;
-        self.submit_render_output(render_buf, pts_us)?;
+        let stitch = stitch_t0.elapsed();
+        let delivery = self.submit_render_output(render_buf, pts_us)?;
         self.core.pack_replay_from_pipeline();
+        self.record_direct_render(
+            RenderTiming {
+                upload: Duration::ZERO,
+                stitch,
+                readback: delivery.readback,
+                submit: delivery.submit,
+                sink_wait: delivery.sink_wait,
+            },
+            total_t0.elapsed(),
+        );
         Ok(())
     }
 
@@ -259,8 +370,23 @@ impl StitchSession {
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
+        let total_t0 = Instant::now();
+        let render = self.render_frame_imported_nv12_timed(cameras, pose, pts_us)?;
+        self.record_direct_render(render, total_t0.elapsed());
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
+    fn render_frame_imported_nv12_timed(
+        &mut self,
+        cameras: &[(&wgpu::TextureView, &wgpu::TextureView)],
+        pose: RenderPose,
+        pts_us: Option<i64>,
+    ) -> Result<RenderTiming, SessionError> {
+        let stitch_t0 = Instant::now();
         let render_buf = self.core.render_imported_nv12_at_pose(cameras, pose)?;
-        self.submit_render_output(render_buf, pts_us)?;
+        let stitch = stitch_t0.elapsed();
+        let delivery = self.submit_render_output(render_buf, pts_us)?;
 
         if let [(ly, lu), (ry, ru)] = cameras {
             self.core.pack_gpu_stacked_replay_from_views(
@@ -268,7 +394,13 @@ impl StitchSession {
                 crate::gpu::yuv_stack_packer::StackedPackSource::Nv12 { y: ry, uv: ru },
             );
         }
-        Ok(())
+        Ok(RenderTiming {
+            upload: Duration::ZERO,
+            stitch,
+            readback: delivery.readback,
+            submit: delivery.submit,
+            sink_wait: delivery.sink_wait,
+        })
     }
 
     /// Import a native GPU-resident frame set and render it at `pose`.
@@ -281,34 +413,40 @@ impl StitchSession {
             target_os = "windows"
         )
     ))]
-    fn render_native_frame(
+    fn render_native_frame_timed(
         &mut self,
         native: &crate::source::NativeFrameSet,
         pose: RenderPose,
         pts_us: Option<i64>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<RenderTiming, SessionError> {
         let sequence = self.frame_count;
+        let import_t0 = Instant::now();
         let imported = self
             .gpu_exec()
             .import_native_for_render(native, sequence)
             .map_err(SessionError::ZeroCopy)?;
+        let import_time = import_t0.elapsed();
         let views = imported.views();
-        self.render_frame_imported_nv12(&views, pose, pts_us)
+        let mut timing = self.render_frame_imported_nv12_timed(&views, pose, pts_us)?;
+        timing.stitch += import_time;
+        Ok(timing)
     }
 
     /// Render a staged lookahead slot and pack its stereo planes for replay when enabled.
     #[cfg(feature = "gpu")]
-    fn render_staged_frame(
+    fn render_staged_frame_timed(
         &mut self,
         slot: usize,
         pose: RenderPose,
         pts_us: Option<i64>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<RenderTiming, SessionError> {
+        let stitch_t0 = Instant::now();
         let render_buf = self
             .gpu_exec()
             .render_staged_slot(slot, pose)
             .map_err(SessionError::ZeroCopy)?;
-        self.submit_render_output(render_buf, pts_us)?;
+        let stitch = stitch_t0.elapsed();
+        let delivery = self.submit_render_output(render_buf, pts_us)?;
         if self.core.stacked_atlas_dims().is_some()
             && let Some([[ly, lu], [ry, ru]]) = self.gpu_exec_ref().staged_stereo_views(slot)
         {
@@ -318,7 +456,13 @@ impl StitchSession {
                 Nv12 { y: &ry, uv: &ru },
             );
         }
-        Ok(())
+        Ok(RenderTiming {
+            upload: Duration::ZERO,
+            stitch,
+            readback: delivery.readback,
+            submit: delivery.submit,
+            sink_wait: delivery.sink_wait,
+        })
     }
 
     /// Submit a recorded render and fan the packed frame out to the
@@ -336,29 +480,34 @@ impl StitchSession {
         &mut self,
         render_commands: wgpu::CommandBuffer,
         pts_us: Option<i64>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<DeliveryTiming, SessionError> {
+        self.delivery_delay_frames = crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES;
         // Field-path borrow: the output borrows the executor inside
         // `core` for the rest of the function, while the sink fan-out
         // below touches only session-owned fields.
-        let readback_t0 = std::time::Instant::now();
+        let readback_t0 = Instant::now();
         let output = self
             .core
             .executor
             .gpu_mut()
             .expect("the streaming session runs on the GPU executor")
             .convert_delivery(render_commands, pts_us)?;
-        self.last_readback_time = readback_t0.elapsed();
+        let readback = readback_t0.elapsed();
 
         // First two calls return None (triple-buffer warmup).
         // From the third call onward, we get data from 2 frames ago.
-        let submit_t0 = std::time::Instant::now();
-        if let Some(frame) = output {
-            super::sinks::deliver_frame(&mut self.sinks, frame)?;
-        }
-        self.last_submit_time = submit_t0.elapsed();
+        let submit_timing = if let Some(frame) = output {
+            super::sinks::deliver_frame(&mut self.sinks, &mut self.retired_sinks, frame)?
+        } else {
+            SubmitTiming::default()
+        };
 
         self.frame_count += 1;
-        Ok(())
+        Ok(DeliveryTiming {
+            readback,
+            submit: submit_timing.work,
+            sink_wait: submit_timing.wait,
+        })
     }
 
     /// Stage borrowed native images for buffered rendering.
@@ -437,7 +586,7 @@ impl StitchSession {
                 let Some(frame) = exec.flush_delivery()? else {
                     break;
                 };
-                super::sinks::deliver_frame(&mut self.sinks, frame)?;
+                super::sinks::deliver_frame(&mut self.sinks, &mut self.retired_sinks, frame)?;
             }
             if let Some(exec) = self.core.executor.gpu_mut() {
                 exec.set_delivery_matrix(matrix);
@@ -463,10 +612,14 @@ impl StitchSession {
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
         if !self.has_sinks() {
+            self.active_lookahead_frames = 0;
+            self.delivery_delay_frames = 0;
             self.core.render_to_view(frame, pose, view)?;
             return Ok(());
         }
+        let total_t0 = Instant::now();
         self.ensure_preview_delivery_matrix(frame.camera(0).1.color.matrix)?;
+        let stitch_t0 = Instant::now();
         let cmd = {
             let gpu = self
                 .core
@@ -475,7 +628,19 @@ impl StitchSession {
                 .ok_or(crate::core::types::StitchCoreError::RequiresGpu)?;
             gpu.pipeline.draw_preview_and_present(frame, pose, view)?
         };
-        self.submit_render_output(cmd, pts_us)
+        let stitch = stitch_t0.elapsed();
+        let delivery = self.submit_render_output(cmd, pts_us)?;
+        self.record_direct_render(
+            RenderTiming {
+                upload: Duration::ZERO,
+                stitch,
+                readback: delivery.readback,
+                submit: delivery.submit,
+                sink_wait: delivery.sink_wait,
+            },
+            total_t0.elapsed(),
+        );
+        Ok(())
     }
 
     /// Render a prepared preview frame to the session's internal target and deliver it
@@ -490,7 +655,9 @@ impl StitchSession {
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
+        let total_t0 = Instant::now();
         self.ensure_preview_delivery_matrix(frame.camera(0).1.color.matrix)?;
+        let stitch_t0 = Instant::now();
         let cmd = {
             let gpu = self
                 .core
@@ -499,6 +666,18 @@ impl StitchSession {
                 .ok_or(crate::core::types::StitchCoreError::RequiresGpu)?;
             gpu.pipeline.draw_preview(frame, pose, None)?
         };
-        self.submit_render_output(cmd, pts_us)
+        let stitch = stitch_t0.elapsed();
+        let delivery = self.submit_render_output(cmd, pts_us)?;
+        self.record_direct_render(
+            RenderTiming {
+                upload: Duration::ZERO,
+                stitch,
+                readback: delivery.readback,
+                submit: delivery.submit,
+                sink_wait: delivery.sink_wait,
+            },
+            total_t0.elapsed(),
+        );
+        Ok(())
     }
 }

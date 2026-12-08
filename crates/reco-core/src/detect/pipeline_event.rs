@@ -108,12 +108,14 @@ pub enum PipelineEvent {
 /// Compact per-stage timing in microseconds for JSONL serialization.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct FrameTimingMicros {
-    pub decode_us: Option<u32>,
+    pub source_wait_us: Option<u32>,
     pub upload_us: Option<u32>,
+    pub detection_us: Option<u32>,
+    pub tracking_us: Option<u32>,
     pub stitch_us: Option<u32>,
     pub readback_us: Option<u32>,
     pub submit_us: Option<u32>,
-    pub detection_us: Option<u32>,
+    pub sink_wait_us: Option<u32>,
     pub total_us: u32,
 }
 
@@ -121,12 +123,14 @@ impl From<&crate::telemetry::FrameTiming> for FrameTimingMicros {
     fn from(t: &crate::telemetry::FrameTiming) -> Self {
         let to_us = |d: Option<std::time::Duration>| d.map(|d| d.as_micros() as u32);
         Self {
-            decode_us: to_us(t.decode),
+            source_wait_us: to_us(t.source_wait),
             upload_us: to_us(t.upload),
+            detection_us: to_us(t.detection),
+            tracking_us: to_us(t.tracking),
             stitch_us: to_us(t.stitch),
             readback_us: to_us(t.readback),
             submit_us: to_us(t.submit),
-            detection_us: to_us(t.detection),
+            sink_wait_us: to_us(t.sink_wait),
             total_us: t.total.map_or(0, |d| d.as_micros() as u32),
         }
     }
@@ -384,12 +388,14 @@ mod tests {
                 frame_index: 6,
                 timestamp_ms: 2.0,
                 timing: FrameTimingMicros {
-                    decode_us: Some(1000),
+                    source_wait_us: Some(1000),
                     upload_us: None,
+                    detection_us: None,
+                    tracking_us: Some(250),
                     stitch_us: Some(500),
                     readback_us: None,
                     submit_us: Some(2000),
-                    detection_us: None,
+                    sink_wait_us: Some(0),
                     total_us: 5000,
                 },
                 detection_count: 0,

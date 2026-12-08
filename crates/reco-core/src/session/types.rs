@@ -96,6 +96,10 @@ pub(crate) struct FrameLoopContext {
     pub(crate) tracking_complete: bool,
     /// Output frame duration, independent of decode and processing time.
     pub(crate) frame_seconds: f32,
+    /// Maximum per-camera capture age in milliseconds for this frame, when available.
+    pub(crate) capture_age_ms: Option<f32>,
+    /// Whether at least one camera repeated its previous capture timestamp on this frame.
+    pub(crate) repeated_source: bool,
 }
 
 /// Errors from [`StitchSession`](super::StitchSession). `Clone + Send + Sync` so consumers

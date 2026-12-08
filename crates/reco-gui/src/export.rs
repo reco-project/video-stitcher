@@ -6,7 +6,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 use reco_core::calibration::Calibration;
 
@@ -178,6 +177,77 @@ pub struct AutocamUiConfig {
     pub frame_all_margin_deg: f32,
 }
 
+/// Format the highest-priority sink issue for compact GUI and diagnostics display.
+fn format_sink_issue(sinks: &[reco_core::telemetry::SinkTelemetry]) -> String {
+    use reco_core::telemetry::SinkHealth;
+
+    let priority = |s: &reco_core::telemetry::SinkTelemetry| -> Option<u8> {
+        match s.health {
+            SinkHealth::Failed => Some(3),
+            SinkHealth::Detached => Some(2),
+            SinkHealth::Degraded => Some(1),
+            SinkHealth::Healthy | SinkHealth::Finished if s.frames_dropped > 0 => Some(1),
+            SinkHealth::Healthy | SinkHealth::Finished => None,
+        }
+    };
+
+    let Some(sink) = sinks
+        .iter()
+        .filter_map(|s| priority(s).map(|p| (p, s)))
+        .max_by_key(|(p, _)| *p)
+        .map(|(_, s)| s)
+    else {
+        return String::new();
+    };
+
+    if let Some(err) = sink
+        .last_error
+        .as_deref()
+        .and_then(|e| e.lines().next())
+        .filter(|line| !line.is_empty())
+    {
+        format!("{}: {} ({err})", sink.name, sink.health)
+    } else if sink.frames_dropped > 0 {
+        format!("{}: {} dropped", sink.name, sink.frames_dropped)
+    } else {
+        format!("{}: {}", sink.name, sink.health)
+    }
+}
+
+/// Apply a structured [`TelemetrySnapshot`](reco_core::telemetry::TelemetrySnapshot) to UI properties.
+pub fn apply_telemetry_snapshot(app: &RecoApp, snap: &reco_core::telemetry::TelemetrySnapshot) {
+    app.set_telem_fps_avg(snap.fps_average);
+    app.set_telem_fps_recent(snap.fps_recent);
+    app.set_telem_source_wait_ms(snap.avg_source_wait_ms);
+    app.set_telem_upload_ms(snap.avg_upload_ms);
+    app.set_telem_stitch_ms(snap.avg_stitch_ms);
+    app.set_telem_readback_ms(snap.avg_readback_ms);
+    app.set_telem_submit_ms(snap.avg_submit_ms);
+    app.set_telem_sink_wait_ms(snap.avg_sink_wait_ms);
+    app.set_telem_total_ms(snap.avg_total_ms);
+    app.set_telem_p99_ms(snap.p99_total_ms);
+    app.set_telem_detection_ms(snap.avg_detection_ms);
+    app.set_telem_tracking_ms(snap.avg_tracking_ms);
+    app.set_telem_encode_ms(snap.avg_encode_worker_ms);
+    app.set_telem_backpressure_ms(snap.backpressure_ms);
+    app.set_telem_delay_ms(snap.pipeline_delay_ms);
+    app.set_telem_bottleneck(snap.bottleneck.to_string().into());
+    app.set_telem_health_status(snap.health.status.to_string().into());
+    app.set_telem_recording_unaffected(snap.health.recording_unaffected);
+    app.set_telem_sink_issue(format_sink_issue(&snap.sinks).into());
+    app.set_telem_frames_dropped(snap.health.sink_frames_dropped.min(i32::MAX as u64) as i32);
+    app.set_telem_active_tracks(snap.active_tracks as i32);
+    app.set_telem_ball_pct(snap.ball_presence_pct);
+    app.set_telem_det_per_frame(snap.detections_per_frame);
+    app.set_telem_gpu_name(snap.gpu_name.clone().into());
+}
+
+/// Clear all export telemetry UI properties before starting a new export.
+pub fn reset_telemetry(app: &RecoApp) {
+    let empty = reco_core::telemetry::TelemetryCollector::new().snapshot();
+    apply_telemetry_snapshot(app, &empty);
+}
+
 /// Telemetry sink that forwards snapshots to the Slint UI thread.
 struct ExportTelemetrySink {
     window: slint::Weak<RecoApp>,
@@ -189,22 +259,7 @@ impl reco_core::telemetry::TelemetrySink for ExportTelemetrySink {
         let weak = self.window.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak.upgrade() {
-                app.set_telem_fps_avg(snap.fps_average);
-                app.set_telem_fps_recent(snap.fps_recent);
-                app.set_telem_decode_ms(snap.avg_decode_ms + snap.avg_upload_ms);
-                app.set_telem_stitch_ms(snap.avg_stitch_ms);
-                app.set_telem_readback_ms(snap.avg_readback_ms);
-                app.set_telem_submit_ms(snap.avg_submit_ms);
-                app.set_telem_total_ms(snap.avg_total_ms);
-                app.set_telem_p99_ms(snap.p99_total_ms);
-                app.set_telem_detection_ms(snap.avg_detection_ms);
-                app.set_telem_tracking_ms(snap.avg_tracking_ms);
-                app.set_telem_encode_ms(snap.avg_encode_worker_ms);
-                app.set_telem_backpressure_ms(snap.backpressure_ms);
-                app.set_telem_active_tracks(snap.active_tracks as i32);
-                app.set_telem_ball_pct(snap.ball_presence_pct);
-                app.set_telem_det_per_frame(snap.detections_per_frame);
-                app.set_telem_gpu_name(snap.gpu_name.clone().into());
+                apply_telemetry_snapshot(&app, &snap);
             }
         });
     }
@@ -270,7 +325,6 @@ pub fn run_export(
     post_status("Opening encoder and decoders...".into());
 
     let progress_weak = app_weak.clone();
-    let progress_start = Instant::now();
     let output_str = output.to_string_lossy();
     let format = reco_io::output::Container::for_output(&output_str);
     let autocam_active = autocam.enabled && fixed_pose.is_none();
@@ -299,7 +353,9 @@ pub fn run_export(
         .resolution(width, height)
         .on_progress(move |p: &reco_core::session::types::FrameProgress| {
             let frames = p.frames_completed;
-            let elapsed = progress_start.elapsed().as_secs_f64();
+            // Use the session's own loop clock so progress FPS agrees with
+            // ExportTelemetrySink and excludes GPU/decoder/encoder init.
+            let elapsed = p.elapsed.as_secs_f64();
             let fps = if elapsed > 0.0 {
                 frames as f64 / elapsed
             } else {
@@ -752,7 +808,7 @@ mod tests {
         use std::io::Read;
         use std::net::TcpListener;
         use std::sync::atomic::Ordering;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         let input = PathBuf::from(std::env::var("RECO_EXPORT_TEST_VIDEO").unwrap());
         let source = reco_io::ffmpeg::decoder::VideoDecoder::open_software(&input).unwrap();
@@ -1103,5 +1159,60 @@ mod tests {
             "srt://127.0.0.1:9000",
             Container::Mkv
         ));
+    }
+
+    #[test]
+    fn format_sink_issue_prioritizes_failures_and_ignores_healthy_backpressure() {
+        use reco_core::telemetry::{SinkDeliveryKind, SinkHealth, SinkPolicyKind, SinkTelemetry};
+
+        let healthy = SinkTelemetry {
+            name: "h264_nvenc".into(),
+            delivery: SinkDeliveryKind::Threaded,
+            error_policy: SinkPolicyKind::Abort,
+            health: SinkHealth::Healthy,
+            frames_submitted: 100,
+            frames_consumed: 98,
+            frames_dropped: 0,
+            queue_depth: 2,
+            queue_capacity: 2,
+            avg_consume_ms: 12.0,
+            backpressure_stalls: 40,
+            backpressure_ms: 120.0,
+            backpressure_recent: true,
+            last_error: None,
+        };
+        assert_eq!(format_sink_issue(std::slice::from_ref(&healthy)), "");
+
+        let detached = SinkTelemetry {
+            name: "rtmp".into(),
+            delivery: SinkDeliveryKind::Threaded,
+            error_policy: SinkPolicyKind::Detach,
+            health: SinkHealth::Detached,
+            frames_submitted: 20,
+            frames_consumed: 18,
+            frames_dropped: 2,
+            queue_depth: 0,
+            queue_capacity: 2,
+            avg_consume_ms: 3.0,
+            backpressure_stalls: 0,
+            backpressure_ms: 0.0,
+            backpressure_recent: false,
+            last_error: Some("broken pipe\ndetail".into()),
+        };
+        assert_eq!(
+            format_sink_issue(&[healthy.clone(), detached.clone()]),
+            "rtmp: detached (broken pipe)"
+        );
+
+        let failed = SinkTelemetry {
+            name: "h264_nvenc".into(),
+            health: SinkHealth::Failed,
+            last_error: Some("disk full".into()),
+            ..healthy
+        };
+        assert_eq!(
+            format_sink_issue(&[detached, failed]),
+            "h264_nvenc: failed (disk full)"
+        );
     }
 }
