@@ -7,7 +7,7 @@ Reco works with any fixed camera rig that produces FFmpeg-decodable video or RTS
 - **Fixed stereo mount (`LShape`)** — Two wide-angle or fisheye cameras mounted rigidly side-by-side with overlapping horizontal field of view. Disable electronic stabilization (such as HyperSmooth or horizon leveling) on fixed rigs so camera extrinsics stay constant.
 - **Resolution & frame rate** — Per-camera dimensions must be within `64`–`8192` px (up to 16 MP per camera during calibration). Both cameras must record at the **same constant frame rate** and constant resolution throughout a clip.
 - **Uncropped sensor frames** — Uniform downscaling is handled automatically via lens rescaling, but arbitrary cropping invalidates camera intrinsics.
-- **Live sources** — Supports TCP RTSP streams (with shared clock or measured microsecond offset), plus optional feature-gated live capture via GStreamer (Linux/Jetson CSI), `libcamera` (`rpicam-vid` on Raspberry Pi CSI), direct V4L2 raw Bayer capture, and GoPro HTTP control (`--features gopro`, including `--sports-preset`).
+- **Live sources** — Supports TCP RTSP streams (with shared clock or measured microsecond offset), plus optional feature-gated live capture via GStreamer (Linux/Jetson CSI), `libcamera` (`rpicam-vid` on Raspberry Pi CSI), and direct V4L2 raw Bayer capture.
 
 ## Projections
 

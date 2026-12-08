@@ -47,14 +47,13 @@ Write clear commit messages. Use conventional prefixes:
 
 ## Architecture
 
-The project is a Cargo workspace with eight crates:
+The project is a Cargo workspace with seven crates:
 
-- **reco-core** - GPU stitching engine (library, no I/O deps)
+- **reco-core** - GPU stitching engine and interactive pose control (library, no I/O deps)
 - **reco-io** - FFmpeg/GStreamer/libcamera/V4L2 backends
 - **reco-detect** - AI detection (ORT, TensorRT, NCNN, CoreML)
 - **reco-autocam** - AI camera control
 - **reco-calibrate** - Stereo calibration
-- **reco-control** - Operator pose-control state machine + intent dispatch
 - **reco-cli** - CLI binary
 - **reco-gui** - Slint desktop GUI
 

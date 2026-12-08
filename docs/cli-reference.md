@@ -99,6 +99,5 @@ Default builds (`--features autocam,ort`) include `stitch`, `calibrate`, `previe
 | `coreml`, `directml`, `ncnn` | macOS CoreML, Windows DirectML, or lightweight NCNN CPU detection |
 | `gstreamer` | `reco camera` subcommand for live stereo GStreamer capture (`--live-calibrate`, `--v4l2-direct`) |
 | `libcamera` | `reco libcamera` subcommand for Raspberry Pi CSI cameras via `rpicam-vid` |
-| `gopro` | `reco gopro` subcommand to control GoPro cameras over USB or WiFi |
 | `v4l2`, `rpi` | V4L2 and Raspberry Pi I/O backends in `reco-io` |
 | `profiling` | Chrome/Perfetto trace export via `tracing-chrome` |

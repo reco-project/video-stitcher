@@ -4,7 +4,7 @@ Slint 1.15 desktop consumer with wgpu 28 zero-copy preview.
 
 ## What you get
 
-- Interactive panorama preview with pan/zoom via mouse + keyboard, driven by `reco-control::PoseControl` and core's shared render-space coverage constraints.
+- Interactive panorama preview with pan/zoom via mouse + keyboard, driven by `reco_core::pose_control::PoseControl` and core's shared render-space coverage constraints.
 - One Setup/Adjust inspector for sources, calibration, tracking region and camera/lens controls, with dark and light themes. Loaded file details collapse to keep calibration and field setup reachable on small windows; live inputs have their own connection summary and preview controls.
 - Calibration with progress and match-support reporting. Match support is not an optical-quality score.
 - Single-camera lens preview and four-corner field selection directly in the stitched preview. Drag corners to adjust, drag elsewhere to pan, and scroll to zoom. Apply accepts the region; Save persists it with the calibration.

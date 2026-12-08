@@ -2,7 +2,7 @@
 //!
 //! Calibrated panoramic rendering with shared CPU and GPU engine orchestration.
 //!
-//! [`calibration::Calibration`] owns lenses, projection geometry and rig framing. It supports stereo L-shape and mono cylindrical inputs; [`core::StitchCore`] owns coverage, render-pose resolution and optional tracking. [`session::StitchSession`] drives the engine from a source through immediate or lookahead processing into output sinks.
+//! [`calibration::Calibration`] owns lenses, projection geometry and rig framing. It supports stereo L-shape and mono cylindrical inputs; [`core::StitchCore`] owns coverage, render-pose resolution and optional tracking; [`pose_control::PoseControl`] handles direct render-space viewport pan/zoom input. [`session::StitchSession`] drives the engine from a source through immediate or lookahead processing into output sinks.
 //!
 //! ## Architecture
 //!
@@ -84,6 +84,7 @@ pub mod gpu;
 pub mod interop;
 pub mod lens;
 mod lookahead;
+pub mod pose_control;
 pub mod projection;
 pub mod render;
 pub mod session;

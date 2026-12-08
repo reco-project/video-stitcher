@@ -6,7 +6,6 @@ members = [
     "crates/reco-io",
     "crates/reco-autocam",
     "crates/reco-calibrate",
-    "crates/reco-control",
     "crates/reco-detect",
     "crates/reco-gui",
 ]

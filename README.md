@@ -97,20 +97,19 @@ LIBVA_MESSAGING_LEVEL=2 ./target/release/reco stitch left.mp4 right.mp4 -c match
 
 ## Architecture
 
-Eight Rust crates. Strict dependency direction keeps the engine reusable as a library.
+Seven Rust crates. Strict dependency direction keeps the engine reusable as a library.
 
 ```
-reco-core        GPU stitching engine (wgpu). No I/O, no domain logic.
+reco-core        GPU stitching engine (wgpu), shared pose control. No I/O, no domain logic.
 reco-io          FFmpeg decode/encode, GStreamer cameras, StitchJob API, stacked-video pack/unpack.
 reco-detect      Inference backends: ORT (CPU/CUDA/CoreML), NCNN, native TensorRT.
 reco-autocam     Panners (field, ball, sweep), ROI filters.
 reco-calibrate   Direct pixel alignment, stereo optimization, lens database, live-calibration source trait.
-reco-control     Operator intent vocabulary (keyboard today; gopro/mobile/websocket scaffolds).
 reco-cli         Terminal consumer: stitch / calibrate / preview / camera / info.
 reco-gui         Slint desktop consumer with wgpu preview + export UI.
 ```
 
-**Dependency direction:** `reco-cli` and `reco-gui` use `reco-autocam`, `reco-calibrate`, `reco-detect`, and `reco-io`, which depend on `reco-core`. Both consumers use `reco-control` for interactive input.
+**Dependency direction:** `reco-cli` and `reco-gui` use `reco-autocam`, `reco-calibrate`, `reco-detect`, and `reco-io`, which depend on `reco-core`.
 
 Push-based is the canonical ingestion path: consumers call `StitchCore::submit_frame` with a per-camera `FrameSet` each frame (interactive consumers use the `submit_frame_*_at_pose` variants). Batch file processing (`StitchSession::run`) is a thin pull-adapter on top.
 
@@ -154,7 +153,6 @@ Workspace feature flags exist only at real external, platform, or packaging depe
 | `tensorrt-native` | `reco-detect`, `reco-autocam`, `reco-cli`, `reco-gui` | Native TensorRT for `.engine` files (Jetson, no ORT glibc dep) |
 | `ncnn` | `reco-detect`, `reco-autocam`, `reco-cli`, `reco-gui` | NCNN inference backend for mobile / embedded |
 | `io` | `reco-calibrate` | File-based calibration via `reco-io` |
-| `gopro` | `reco-control`, `reco-cli` | Optional OpenGoPro HTTP device helper (`reqwest`) |
 | `automation` | `reco-gui` | Dev/CI headless preload and auto-export hook (`RECO_AUTOLOAD` / `RECO_AUTOEXPORT`) |
 | `profiling` | workspace | `tracing` (+ `tracing-chrome` in `reco-cli`) instrumentation, zero-cost when off |
 

@@ -36,10 +36,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use reco_calibrate::{LensProfileInfo, ProfileSource};
-use reco_control::ControlIntent;
-use reco_control::pose_control::{PoseControl, PoseControlConfig};
 use reco_core::calibration::Calibration;
 use reco_core::gpu::GpuContext;
+use reco_core::pose_control::{ControlIntent, PoseControl, PoseControlConfig};
 use reco_core::render::viewport::ViewportSize;
 
 use crate::playback::{PlayState, Playback};

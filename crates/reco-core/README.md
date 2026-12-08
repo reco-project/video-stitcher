@@ -15,10 +15,11 @@ src/
   projection/  - Coordinate math, coverage boundary, virtual camera
   lens/        - KB4 fisheye model and undistortion
   stitch/      - Projection-agnostic CPU/GPU stitch backends + agreement oracle
-  calibration.rs - Calibration (lenses, projection, framing)
-  source.rs      - FrameSource trait, FrameSet enum
-  sink.rs        - OutputSink trait
-  telemetry.rs   - Per-frame timing collection
+  calibration.rs  - Calibration (lenses, projection, framing)
+  pose_control.rs - Interactive render-space pose control and intent dispatch
+  source.rs       - FrameSource trait, FrameSet enum
+  sink.rs         - OutputSink trait
+  telemetry.rs    - Per-frame timing collection
 ```
 
 ## What it does NOT own

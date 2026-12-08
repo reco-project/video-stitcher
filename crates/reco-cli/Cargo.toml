@@ -35,7 +35,6 @@ directml = ["ort", "reco-autocam/directml"]
 load-dynamic = ["ort", "reco-autocam/load-dynamic"]
 tensorrt-native = ["detectors", "reco-autocam/tensorrt-native"]
 ncnn = ["detectors", "reco-autocam/ncnn"]
-gopro = ["reco-control/gopro"]
 gstreamer = ["reco-io/gstreamer"]
 v4l2 = ["reco-io/v4l2"]
 libcamera = ["reco-io/libcamera"]
@@ -44,7 +43,6 @@ profiling = ["reco-core/profiling", "reco-io/profiling", "reco-calibrate/profili
 
 [dependencies]
 reco-core = { path = "../reco-core" }
-reco-control = { path = "../reco-control" }
 reco-io = { path = "../reco-io", features = ["ffmpeg"] }
 # default-features = false so autocam's own default (ort) doesn't
 # force ort on Jetson / tensorrt-native builds. reco-cli's default

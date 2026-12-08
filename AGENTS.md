@@ -16,13 +16,12 @@ consumer-side workaround.
 
 ## Architecture (Rust + wgpu)
 
-- `crates/reco-core/` — GPU stitching engine (library crate, no I/O deps)
+- `crates/reco-core/` — GPU stitching engine and interactive pose control (library crate, no I/O deps)
 - `crates/reco-cli/` — CLI binary (`reco stitch`, `reco info`, `reco calibrate`, `reco preview`)
 - `crates/reco-io/` — Pluggable I/O backends (FFmpeg decode/encode, GStreamer, libcamera)
 - `crates/reco-detect/` — AI detection backends (ORT CPU/GPU, TensorRT, NCNN, CoreML/Metal)
 - `crates/reco-autocam/` — AI camera control (trackers, panners, ROI filtering)
 - `crates/reco-calibrate/` — Stereo camera calibration from pixel overlap
-- `crates/reco-control/` — Typed control intents (pose, hotkeys) shared by interactive consumers
 - `crates/reco-gui/` — Slint GUI consumer (wgpu zero-copy preview)
 
 ## Key commands
