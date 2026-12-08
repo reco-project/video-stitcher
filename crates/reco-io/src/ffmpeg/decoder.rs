@@ -1533,20 +1533,26 @@ impl VideoDecoder {
         let active = self.active.as_ref()?;
         let stream = active.input.stream(active.video_stream_index)?;
         let rate = active.frame_rate()?;
+        if rate.0 <= 0 || rate.1 <= 0 || active.time_base.0 <= 0 || active.time_base.1 <= 0 {
+            return None;
+        }
+        let start_pts = stream.start_time();
+        if start_pts == ffi::AV_NOPTS_VALUE {
+            return None;
+        }
         // Distinct ordinals must map to distinct stream timestamps.
         let ticks_per_frame = f64::from(rate.invert()) / f64::from(active.time_base);
         if !ticks_per_frame.is_finite() || ticks_per_frame < 1.0 {
             return None;
         }
-        let start_pts = match stream.start_time() {
-            ffi::AV_NOPTS_VALUE => 0,
-            start => start,
-        };
-        let frame_ticks = 1_i64.rescale(rate.invert(), active.time_base).max(1);
+        let frame_ticks = 1_i64.rescale(rate.invert(), active.time_base);
+        if frame_ticks == i64::MIN {
+            return None;
+        }
         Some(StreamTiming {
             rate,
             start_pts,
-            frame_ticks,
+            frame_ticks: frame_ticks.max(1),
         })
     }
 
@@ -1555,7 +1561,13 @@ impl VideoDecoder {
         let offset = i64::try_from(frame)
             .ok()?
             .rescale(timing.rate.invert(), active.time_base);
-        timing.start_pts.checked_add(offset)
+        if offset == i64::MIN {
+            return None;
+        }
+        timing
+            .start_pts
+            .checked_add(offset)
+            .filter(|&pts| pts != ffi::AV_NOPTS_VALUE)
     }
 
     /// Frame count when the active demuxer provides a complete, non-discarding
@@ -1563,56 +1575,18 @@ impl VideoDecoder {
     pub(crate) fn full_frame_index_count(&self) -> Option<u64> {
         let active = self.active.as_ref()?;
         let stream = active.input.stream(active.video_stream_index)?;
-        let nb_frames = stream.frames();
-        if nb_frames <= 0 {
-            return None;
-        }
-        // SAFETY: `active.input` owns `video_stream_index` and its stream table.
-        unsafe {
-            let st_ptr = *(*active.input.as_ptr())
-                .streams
-                .add(active.video_stream_index);
-            if st_ptr.is_null() {
-                return None;
-            }
-            let count = ffi::avformat_index_get_entries_count(st_ptr);
-            if count <= 0 || i64::from(count) != nb_frames {
-                return None;
-            }
-            let mut saw_keyframe = false;
-            let mut prev_ts: Option<i64> = None;
-            for idx in 0..count {
-                let entry = ffi::avformat_index_get_entry(st_ptr, idx);
-                if entry.is_null() {
-                    return None;
-                }
-                let entry = &*entry;
-                let flags = entry.flags();
-                if (flags & ffi::AVINDEX_DISCARD_FRAME) != 0 {
-                    return None;
-                }
-                if prev_ts.is_some_and(|prev| entry.timestamp <= prev) {
-                    return None;
-                }
-                prev_ts = Some(entry.timestamp);
-                if (flags & ffi::AVINDEX_KEYFRAME) != 0 {
-                    saw_keyframe = true;
-                }
-            }
-            saw_keyframe.then_some(count as u64)
-        }
+        probe::stream_full_frame_index_count(&stream)
     }
 
     /// Return `(keyframe_index, keyframe_dts)` for the latest keyframe at or before `frame`
     /// in the active stream's index table.
     pub(crate) fn index_keyframe_at_or_before(&self, frame: u64) -> Option<(u64, i64)> {
         let active = self.active.as_ref()?;
+        let stream = active.input.stream(active.video_stream_index)?;
         let frame_idx = i32::try_from(frame).ok()?;
-        // SAFETY: `active.input` owns `video_stream_index` and its stream table.
+        // SAFETY: `stream` borrows a live `AVStream` owned by `active.input`.
         unsafe {
-            let st_ptr = *(*active.input.as_ptr())
-                .streams
-                .add(active.video_stream_index);
+            let st_ptr = stream.as_ptr().cast_mut();
             if st_ptr.is_null() {
                 return None;
             }
@@ -1626,6 +1600,9 @@ impl VideoDecoder {
                     return None;
                 }
                 let entry = &*entry;
+                if entry.timestamp == ffi::AV_NOPTS_VALUE {
+                    return None;
+                }
                 if (entry.flags() & ffi::AVINDEX_KEYFRAME) != 0 {
                     return Some((idx as u64, entry.timestamp));
                 }
@@ -1636,13 +1613,15 @@ impl VideoDecoder {
 
     /// Locate a keyframe index `<= hint_max` whose index entry timestamp equals `dts`.
     pub(crate) fn index_find_keyframe_dts(&self, dts: i64, hint_max: u64) -> Option<u64> {
+        if dts == ffi::AV_NOPTS_VALUE {
+            return None;
+        }
         let active = self.active.as_ref()?;
+        let stream = active.input.stream(active.video_stream_index)?;
         let hint_idx = i32::try_from(hint_max).ok()?;
-        // SAFETY: `active.input` owns `video_stream_index` and its stream table.
+        // SAFETY: `stream` borrows a live `AVStream` owned by `active.input`.
         unsafe {
-            let st_ptr = *(*active.input.as_ptr())
-                .streams
-                .add(active.video_stream_index);
+            let st_ptr = stream.as_ptr().cast_mut();
             if st_ptr.is_null() {
                 return None;
             }
@@ -1653,6 +1632,9 @@ impl VideoDecoder {
             let hint_entry = ffi::avformat_index_get_entry(st_ptr, hint_idx);
             if !hint_entry.is_null() {
                 let entry = &*hint_entry;
+                if entry.timestamp == ffi::AV_NOPTS_VALUE {
+                    return None;
+                }
                 if entry.timestamp == dts && (entry.flags() & ffi::AVINDEX_KEYFRAME) != 0 {
                     return Some(hint_max);
                 }
@@ -1666,6 +1648,9 @@ impl VideoDecoder {
                     return None;
                 }
                 let entry = &*entry;
+                if entry.timestamp == ffi::AV_NOPTS_VALUE {
+                    return None;
+                }
                 if entry.timestamp == dts && (entry.flags() & ffi::AVINDEX_KEYFRAME) != 0 {
                     return Some(idx as u64);
                 }

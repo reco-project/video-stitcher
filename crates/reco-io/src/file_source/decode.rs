@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 use crossbeam_channel::Sender;
+use ffmpeg_next::ffi;
 use reco_core::source::{FrameSet, SourceError, SourceFrame, Yuv420pData};
 
 use crate::FileInput;
@@ -122,8 +123,9 @@ struct Input {
     #[cfg(feature = "gpu")]
     expected_pixel_format: Option<reco_core::render::renderer::GpuPixelFormat>,
     seekable: AtomicBool,
-    /// Probed per-segment frame counts from container metadata, when known for every segment.
-    probed_segments: Option<Vec<u64>>,
+    /// Exact per-segment frame counts verified from complete non-discarding
+    /// `AVIndexEntry` tables during probing (`None` for non-indexed segments).
+    indexed_segments: Vec<Option<u64>>,
     /// Exact frame counts of completed segments `0..k` observed during sequential decode,
     /// published before advancing `observed_frames` with `Ordering::Release`.
     observed_segments: Mutex<Vec<u64>>,
@@ -143,28 +145,22 @@ impl Input {
         if !self.path.is_chained() {
             return Some((0, frame));
         }
-        if frame < self.observed_frames.load(Ordering::Acquire) {
-            let segments = self.observed_segments.lock().unwrap();
-            return Some(locate_segment_in_chain(&segments, self.path.len(), frame));
-        }
-        let counts = self.probed_segments.as_deref()?;
-        if counts.len() != self.path.len() {
-            return None;
-        }
-        Some(locate_segment_in_chain(counts, self.path.len(), frame))
+        let observed_frames = self.observed_frames.load(Ordering::Acquire);
+        let observed = self.observed_segments.lock().unwrap();
+        locate_segment_in_chain(
+            &observed,
+            observed_frames,
+            &self.indexed_segments,
+            self.path.len(),
+            frame,
+        )
     }
 
     fn can_locate_target(&self, target: u64) -> bool {
-        let Some(frame) = target.checked_add(self.offset) else {
-            return false;
-        };
-        if !self.path.is_chained() {
-            return true;
-        }
-        self.probed_segments
-            .as_ref()
-            .is_some_and(|counts| counts.len() == self.path.len())
-            || frame < self.observed_frames.load(Ordering::Acquire)
+        target
+            .checked_add(self.offset)
+            .and_then(|frame| self.locate_segment(frame))
+            .is_some()
     }
 
     fn validate_segment_layout(&self, decoder: &VideoDecoder) -> Result<(), DecodeError> {
@@ -184,15 +180,44 @@ impl Input {
     }
 }
 
-fn locate_segment_in_chain(counts: &[u64], num_segments: usize, mut frame: u64) -> (usize, u64) {
-    let last = num_segments.saturating_sub(1);
-    for (index, &count) in counts.iter().enumerate() {
-        if index == last || frame < count {
-            return (index, frame);
-        }
-        frame -= count;
+fn locate_segment_in_chain(
+    observed: &[u64],
+    observed_frames: u64,
+    indexed: &[Option<u64>],
+    num_segments: usize,
+    frame: u64,
+) -> Option<(usize, u64)> {
+    if num_segments == 0 {
+        return None;
     }
-    (counts.len().min(last), frame)
+    let last = num_segments - 1;
+    let mut remaining = frame;
+    let mut consumed = 0u64;
+    for index in 0..num_segments {
+        if index == last {
+            return Some((last, remaining));
+        }
+        if let Some(count) = observed
+            .get(index)
+            .copied()
+            .or_else(|| indexed.get(index).copied().flatten())
+        {
+            if remaining < count {
+                return Some((index, remaining));
+            }
+            remaining -= count;
+            consumed = consumed.saturating_add(count);
+            continue;
+        }
+        if index == observed.len() {
+            let observed_in_segment = observed_frames.saturating_sub(consumed);
+            if remaining < observed_in_segment {
+                return Some((index, remaining));
+            }
+        }
+        return None;
+    }
+    None
 }
 
 enum SeekOutcome {
@@ -219,7 +244,7 @@ impl DecodeInputs {
         offset: i64,
         backend: Backend,
         probe_seekable: &[bool],
-        probe_counts: &[Option<Vec<u64>>],
+        exact_counts: &[Vec<Option<u64>>],
         camera_sizes: &[(u32, u32)],
         rotations: &[i32],
         #[cfg(feature = "gpu")] pixel_format: Option<reco_core::render::renderer::GpuPixelFormat>,
@@ -244,7 +269,7 @@ impl DecodeInputs {
                         #[cfg(feature = "gpu")]
                         expected_pixel_format: pixel_format,
                         seekable: AtomicBool::new(seekable),
-                        probed_segments: probe_counts.get(camera).cloned().flatten(),
+                        indexed_segments: exact_counts.get(camera).cloned().unwrap_or_default(),
                         observed_segments: Mutex::new(Vec::new()),
                         observed_frames: AtomicU64::new(0),
                     }
@@ -392,16 +417,19 @@ impl DecodeInputs {
         let mut offset = input.offset;
         let mut discard = target;
         let mut ready = false;
+        let mut sequential = !fast;
         if fast {
             let can_seek = input.seekable.load(Ordering::Acquire) && decoder.is_seekable();
             let mut decoder_advanced = false;
             let outcome = if can_seek {
                 let is_last_segment = start_segment + 1 >= input.path.len();
+                let cached_index = input.indexed_segments.get(start_segment).copied();
                 match self.fast_seek(
                     &mut decoder,
                     start_segment,
                     local_frame,
                     is_last_segment,
+                    cached_index,
                     stop,
                     &mut decoder_advanced,
                 ) {
@@ -434,6 +462,10 @@ impl DecodeInputs {
                         drop(decoder);
                         decoder = open(0)?;
                     }
+                    current_segment = 0;
+                    segment_frame = 0;
+                    position = 0;
+                    sequential = true;
                     // The other cameras already start at the target in this generation.
                     offset += target;
                 }
@@ -445,7 +477,7 @@ impl DecodeInputs {
                 break;
             }
             ready = false;
-            if !fast {
+            if sequential {
                 let seg = decoder.segment_index();
                 if seg != current_segment {
                     if seg > current_segment
@@ -471,7 +503,7 @@ impl DecodeInputs {
                 };
                 Some(frame)
             };
-            if !fast && input.observed_frames.load(Ordering::Relaxed) == position {
+            if sequential && input.observed_frames.load(Ordering::Relaxed) == position {
                 input.observed_frames.store(position + 1, Ordering::Release);
             }
             position = position.saturating_add(1);
@@ -488,12 +520,14 @@ impl DecodeInputs {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fast_seek(
         &self,
         decoder: &mut VideoDecoder,
         segment: usize,
         local_frame: u64,
         is_last_segment: bool,
+        cached_index: Option<Option<u64>>,
         stop: &Cancel,
         decoder_advanced: &mut bool,
     ) -> Result<SeekOutcome, DecodeError> {
@@ -510,6 +544,7 @@ impl DecodeInputs {
             segment,
             local_frame,
             is_last_segment,
+            cached_index,
             stop,
             decoder_advanced,
         )? {
@@ -530,17 +565,24 @@ impl DecodeInputs {
     ///
     /// Returns `Ok(None)` when the active demuxer does not expose a full
     /// per-frame index (e.g. MKV/WebM/TS or edit-list trimmed MP4).
+    #[allow(clippy::too_many_arguments)]
     fn seek_indexed_frame(
         &self,
         decoder: &mut VideoDecoder,
         segment: usize,
         local_frame: u64,
         is_last_segment: bool,
+        cached_index: Option<Option<u64>>,
         stop: &Cancel,
         decoder_advanced: &mut bool,
     ) -> Result<Option<SeekOutcome>, DecodeError> {
-        let Some(count) = decoder.full_frame_index_count() else {
-            return Ok(None);
+        let count = match cached_index {
+            Some(Some(count)) => count,
+            Some(None) => return Ok(None),
+            None => match decoder.full_frame_index_count() {
+                Some(count) => count,
+                None => return Ok(None),
+            },
         };
         if local_frame >= count {
             return Ok(Some(if is_last_segment {
@@ -583,13 +625,12 @@ impl DecodeInputs {
                 if post_seek.saw_discard {
                     return Ok(Some(SeekOutcome::FallbackSequential));
                 }
-                if let (Some(kf_pts), Some(frame_pts)) =
-                    (post_seek.first_pts, decoder.decoded_pts())
-                    && frame_pts < kf_pts
-                {
-                    continue;
+                match (post_seek.first_pts, decoder.decoded_pts()) {
+                    (Some(kf_pts), Some(frame_pts)) if frame_pts < kf_pts => continue,
+                    (Some(kf_pts), Some(frame_pts)) if frame_pts == kf_pts => break,
+                    (Some(_), _) => return Ok(Some(SeekOutcome::FallbackSequential)),
+                    (None, _) => break,
                 }
-                break;
             }
 
             let Some(post_seek) = decoder.post_seek_packets() else {
@@ -648,24 +689,34 @@ impl DecodeInputs {
         stop: &Cancel,
         decoder_advanced: &mut bool,
     ) -> Result<SeekOutcome, DecodeError> {
-        let Some(mut timing) = decoder.stream_timing() else {
+        let Some(timing) = decoder.stream_timing() else {
             return Ok(SeekOutcome::FallbackSequential);
         };
-        let Some(mut target_pts) = decoder.frame_pts_for_timing(local_frame, timing) else {
+        let Some(target_pts) = decoder.frame_pts_for_timing(local_frame, timing) else {
             return Ok(SeekOutcome::FallbackSequential);
         };
         let half_frame = (timing.frame_ticks / 2).saturating_sub(1);
-        let mut stop_threshold = target_pts.saturating_sub(half_frame);
+        let stop_threshold = target_pts.saturating_sub(half_frame);
         let mut seek_pts = target_pts;
         let mut prev_landed_pts: Option<i64> = None;
-        let mut reanchored = false;
 
         for _ in 0..MAX_SEEK_ATTEMPTS {
             if stop.is_cancelled() {
                 return Ok(SeekOutcome::FallbackSequential);
             }
+            if seek_pts == ffi::AV_NOPTS_VALUE {
+                return Ok(SeekOutcome::FallbackSequential);
+            }
             *decoder_advanced = true;
-            decoder.seek_stream_pts(seek_pts)?;
+            if let Err(error) = decoder.seek_stream_pts(seek_pts) {
+                if error.is_non_seekable() {
+                    return Err(error);
+                }
+                if seek_pts < timing.start_pts {
+                    return Ok(SeekOutcome::FallbackSequential);
+                }
+                return Err(error);
+            }
             if !self.decode_next(decoder)? {
                 return Ok(if is_last_segment {
                     SeekOutcome::Eof
@@ -681,19 +732,6 @@ impl DecodeInputs {
             };
             if first_pts > target_pts {
                 if prev_landed_pts == Some(first_pts) {
-                    if !reanchored && first_pts > timing.start_pts {
-                        reanchored = true;
-                        timing.start_pts = first_pts;
-                        let Some(new_target) = decoder.frame_pts_for_timing(local_frame, timing)
-                        else {
-                            return Ok(SeekOutcome::FallbackSequential);
-                        };
-                        target_pts = new_target;
-                        stop_threshold = target_pts.saturating_sub(half_frame);
-                        seek_pts = target_pts;
-                        prev_landed_pts = None;
-                        continue;
-                    }
                     return Ok(SeekOutcome::FallbackSequential);
                 }
                 prev_landed_pts = Some(first_pts);
@@ -701,11 +739,17 @@ impl DecodeInputs {
                     .post_seek_packets()
                     .and_then(|info| info.first_dts)
                     .map(|dts| dts.saturating_sub(1))
-                    .filter(|&step| step < seek_pts);
-                seek_pts = dts_step.unwrap_or_else(|| {
-                    let delta = (first_pts - target_pts).max(timing.frame_ticks.max(1) * 4);
+                    .filter(|&step| step < seek_pts && step != ffi::AV_NOPTS_VALUE);
+                let next_seek_pts = dts_step.unwrap_or_else(|| {
+                    let delta = first_pts
+                        .saturating_sub(target_pts)
+                        .max(timing.frame_ticks.max(1).saturating_mul(4));
                     seek_pts.saturating_sub(delta)
                 });
+                if next_seek_pts == ffi::AV_NOPTS_VALUE || next_seek_pts >= seek_pts {
+                    return Ok(SeekOutcome::FallbackSequential);
+                }
+                seek_pts = next_seek_pts;
                 continue;
             }
 
@@ -741,16 +785,60 @@ mod locate_tests {
 
     #[test]
     fn locates_frames_across_segments_and_empty_chapters() {
-        assert_eq!(locate_segment_in_chain(&[], 1, 0), (0, 0));
-        assert_eq!(locate_segment_in_chain(&[], 1, 17), (0, 17));
-        assert_eq!(locate_segment_in_chain(&[30, 24], 2, 0), (0, 0));
-        assert_eq!(locate_segment_in_chain(&[30, 24], 2, 29), (0, 29));
-        assert_eq!(locate_segment_in_chain(&[30, 24], 2, 30), (1, 0));
-        assert_eq!(locate_segment_in_chain(&[30, 24], 2, 53), (1, 23));
-        assert_eq!(locate_segment_in_chain(&[30, 24], 2, 54), (1, 24));
-        assert_eq!(locate_segment_in_chain(&[30, 24], 3, 54), (2, 0));
-        assert_eq!(locate_segment_in_chain(&[30, 24], 3, 61), (2, 7));
-        assert_eq!(locate_segment_in_chain(&[10, 0, 5], 3, 10), (2, 0));
-        assert_eq!(locate_segment_in_chain(&[10, 0, 5], 3, 15), (2, 5));
+        assert_eq!(locate_segment_in_chain(&[], 0, &[], 1, 0), Some((0, 0)));
+        assert_eq!(locate_segment_in_chain(&[], 0, &[], 1, 17), Some((0, 17)));
+        // Exact indexed counts allow direct cross-segment jumps before sequential observation.
+        let indexed = [Some(30), Some(24), Some(10)];
+        assert_eq!(
+            locate_segment_in_chain(&[], 0, &indexed, 3, 0),
+            Some((0, 0))
+        );
+        assert_eq!(
+            locate_segment_in_chain(&[], 0, &indexed, 3, 29),
+            Some((0, 29))
+        );
+        assert_eq!(
+            locate_segment_in_chain(&[], 0, &indexed, 3, 30),
+            Some((1, 0))
+        );
+        assert_eq!(
+            locate_segment_in_chain(&[], 0, &indexed, 3, 53),
+            Some((1, 23))
+        );
+        assert_eq!(
+            locate_segment_in_chain(&[], 0, &indexed, 3, 54),
+            Some((2, 0))
+        );
+        assert_eq!(
+            locate_segment_in_chain(&[], 0, &indexed, 3, 61),
+            Some((2, 7))
+        );
+        // Empty chapter handled cleanly.
+        assert_eq!(
+            locate_segment_in_chain(&[10, 0, 5], 15, &[], 3, 10),
+            Some((2, 0))
+        );
+        assert_eq!(
+            locate_segment_in_chain(&[10, 0, 5], 15, &[], 3, 15),
+            Some((2, 5))
+        );
+        // Non-indexed preceding segment refuses unverified cross-segment jump until observed.
+        assert_eq!(locate_segment_in_chain(&[], 0, &[None, None], 2, 10), None);
+        // Observed progress inside segment 0 allows backward seek inside segment 0, not beyond.
+        assert_eq!(
+            locate_segment_in_chain(&[], 20, &[None, None], 2, 10),
+            Some((0, 10))
+        );
+        assert_eq!(locate_segment_in_chain(&[], 20, &[None, None], 2, 20), None);
+        // Once segment 0 is completed in observed_segments, segment 1 is directly locatable.
+        assert_eq!(
+            locate_segment_in_chain(&[30], 35, &[None, None], 2, 45),
+            Some((1, 15))
+        );
+        // Observed counts take precedence over indexed counts and combine with later indexed segments.
+        assert_eq!(
+            locate_segment_in_chain(&[28], 28, &[None, Some(24), None], 3, 55),
+            Some((2, 3))
+        );
     }
 }

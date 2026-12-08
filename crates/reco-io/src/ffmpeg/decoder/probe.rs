@@ -24,9 +24,54 @@ pub(super) fn stream_color(stream: &ffmpeg::Stream<'_>) -> (bool, ColorMetadata)
 /// Container metadata for chain compatibility checks, without decoding frames.
 pub(crate) struct RecordingMetadata {
     pub frames: Option<u64>,
+    /// Exact frame count when the container exposes a complete, strictly
+    /// monotonic, non-discarding per-frame `AVIndexEntry` table.
+    pub exact_frames: Option<u64>,
     pub size: (u32, u32),
     pub rate: Option<ffmpeg::Rational>,
     pub rotation: i32,
+}
+
+/// Exact frame count when `stream` provides a complete, strictly monotonic,
+/// non-discarding per-frame `AVIndexEntry` table (e.g. MP4/MOV/AVI without
+/// edit-list trim or partial fragmented `moov` counts).
+pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Option<u64> {
+    let nb_frames = stream.frames();
+    if nb_frames <= 0 {
+        return None;
+    }
+    // SAFETY: `stream` borrows a live `AVStream` owned by its input context.
+    unsafe {
+        let st_ptr = stream.as_ptr().cast_mut();
+        if st_ptr.is_null() {
+            return None;
+        }
+        let count = ffi::avformat_index_get_entries_count(st_ptr);
+        if count <= 0 || i64::from(count) != nb_frames {
+            return None;
+        }
+        let mut saw_keyframe = false;
+        let mut prev_ts: Option<i64> = None;
+        for idx in 0..count {
+            let entry = ffi::avformat_index_get_entry(st_ptr, idx);
+            if entry.is_null() {
+                return None;
+            }
+            let entry = &*entry;
+            let flags = entry.flags();
+            if entry.timestamp == ffi::AV_NOPTS_VALUE || (flags & ffi::AVINDEX_DISCARD_FRAME) != 0 {
+                return None;
+            }
+            if prev_ts.is_some_and(|prev| entry.timestamp <= prev) {
+                return None;
+            }
+            prev_ts = Some(entry.timestamp);
+            if (flags & ffi::AVINDEX_KEYFRAME) != 0 {
+                saw_keyframe = true;
+            }
+        }
+        saw_keyframe.then_some(count as u64)
+    }
 }
 
 pub(super) fn stream_rotation(stream: &ffmpeg::Stream<'_>) -> i32 {
@@ -67,6 +112,7 @@ pub(super) fn recording_metadata_from_context(
     };
     Ok(RecordingMetadata {
         frames: video_frame_count(&stream, context.duration()),
+        exact_frames: stream_full_frame_index_count(&stream),
         size,
         rate: pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None),
         rotation: stream_rotation(&stream),

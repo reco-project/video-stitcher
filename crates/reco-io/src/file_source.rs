@@ -139,6 +139,7 @@ struct Probe {
     matrix: YuvMatrix,
     rotations: Vec<i32>,
     counts: Vec<Option<Vec<u64>>>,
+    exact_counts: Vec<Vec<Option<u64>>>,
     seekable: Vec<bool>,
     #[cfg(feature = "gpu")]
     pixel_format: reco_core::render::renderer::GpuPixelFormat,
@@ -227,11 +228,11 @@ impl Probe {
                     });
             }
         }
-        let (counts, reports) = probe_recordings_with_first(inputs, &first_segments);
-        for warning in reports.iter().flat_map(|report| &report.warnings) {
+        let probed = probe_recordings_with_first(inputs, &first_segments);
+        for warning in probed.reports.iter().flat_map(|report| &report.warnings) {
             log::warn!("{warning}");
         }
-        info.total_frames = frame_set_count(&counts, offset);
+        info.total_frames = frame_set_count(&probed.counts, offset);
         let (color, matrix) =
             ColorMetadata::reconcile(&colors).map_err(|reason| SourceError::Init {
                 path: first.first().display().to_string(),
@@ -244,7 +245,8 @@ impl Probe {
             color,
             matrix,
             rotations,
-            counts,
+            counts: probed.counts,
+            exact_counts: probed.exact_counts,
             seekable,
             #[cfg(feature = "gpu")]
             pixel_format,
@@ -370,7 +372,7 @@ impl FileSource {
                 offset,
                 backend,
                 &probe.seekable,
-                &probe.counts,
+                &probe.exact_counts,
                 &probe.info.camera_sizes,
                 &probe.rotations,
                 #[cfg(feature = "gpu")]

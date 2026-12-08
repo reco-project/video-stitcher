@@ -49,6 +49,7 @@ fn source(messages: Vec<Message<SourceFrame>>) -> FileSource {
             native_eligible: false,
             rotations: vec![0],
             counts: vec![],
+            exact_counts: vec![],
             seekable: vec![],
         },
         Backend::Host {
@@ -291,7 +292,7 @@ fn decode_inputs_discovers_non_seekable_stream_and_remembers_across_seeks() {
             software_decode: true,
         },
         &[true],
-        &[None],
+        &[],
         &[],
         &[],
         #[cfg(feature = "gpu")]
@@ -374,6 +375,35 @@ fn write_indexed_fixture(
     pts_for: impl Fn(usize) -> i64,
     index_offset: usize,
 ) {
+    write_indexed_fixture_with_muxer_opts(
+        path,
+        codec_name,
+        frames,
+        gop,
+        max_b_frames,
+        extra_opts,
+        &[],
+        enc_tb,
+        rate,
+        pts_for,
+        index_offset,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_indexed_fixture_with_muxer_opts(
+    path: &std::path::Path,
+    codec_name: &str,
+    frames: usize,
+    gop: u32,
+    max_b_frames: usize,
+    extra_opts: &[(&str, &str)],
+    muxer_opts: &[(&str, &str)],
+    enc_tb: (i32, i32),
+    rate: (i32, i32),
+    pts_for: impl Fn(usize) -> i64,
+    index_offset: usize,
+) {
     use ffmpeg_next as ffmpeg;
     crate::init();
     let (w, h) = (64u32, 64u32);
@@ -400,7 +430,15 @@ fn write_indexed_fixture(
     let mut encoder = encoder.open_with(options).unwrap();
     stream.set_parameters(&encoder);
     stream.set_time_base(enc_tb);
-    output.write_header().unwrap();
+    if muxer_opts.is_empty() {
+        output.write_header().unwrap();
+    } else {
+        let mut dict = ffmpeg::Dictionary::new();
+        for &(k, v) in muxer_opts {
+            dict.set(k, v);
+        }
+        output.write_header_with(dict).unwrap();
+    }
     let stream_tb = output.stream(0).unwrap().time_base();
 
     let drain = |encoder: &mut ffmpeg::encoder::video::Encoder,
@@ -775,4 +813,184 @@ fn direct_chained_seek_rejects_mismatched_segment_dimensions_and_recovers() {
     }
     source.seek(0).unwrap();
     assert!(source.next_frame().unwrap().is_some());
+}
+
+#[test]
+fn open_gop_h264_and_hevc_mkv_seek_matches_every_frame_ordinal() {
+    let dir = tempfile::tempdir().unwrap();
+    let h264 = dir.path().join("open_gop_h264.mkv");
+    let hevc = dir.path().join("open_gop_hevc.mkv");
+
+    write_indexed_fixture(
+        &h264,
+        "libx264",
+        48,
+        12,
+        3,
+        &[
+            ("crf", "10"),
+            ("x264-params", "b-adapt=0:scenecut=0:open-gop=1"),
+        ],
+        (1001, 30_000),
+        (30_000, 1001),
+        |i| i as i64,
+        0,
+    );
+    write_indexed_fixture(
+        &hevc,
+        "libx265",
+        48,
+        12,
+        3,
+        &[("crf", "12"), ("x265-params", "log-level=error:open-gop=1")],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+
+    for path in [&h264, &hevc] {
+        let targets = [37u64, 36, 35, 34, 25, 24, 23, 22, 13, 12, 11, 10, 47, 1, 0];
+        let mut source =
+            FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
+        for target in targets {
+            source.seek(target).unwrap();
+            let frame = source
+                .next_frame()
+                .unwrap()
+                .expect("missing open-GOP MKV frame");
+            assert_eq!(
+                decode_frame_index(&frame, 0),
+                target as usize,
+                "{} at target {target}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn chained_non_indexed_mkv_learns_segment_boundaries_and_preserves_exact_ordinals() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg0 = dir.path().join("seg0.mkv");
+    let seg1 = dir.path().join("seg1.mkv");
+    let opts = [
+        ("preset", "ultrafast"),
+        ("crf", "14"),
+        ("x264-params", "scenecut=0:bframes=0"),
+    ];
+    write_indexed_fixture(
+        &seg0,
+        "libx264",
+        90,
+        30,
+        0,
+        &opts,
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    write_indexed_fixture(
+        &seg1,
+        "libx264",
+        90,
+        30,
+        0,
+        &opts,
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        90,
+    );
+
+    let chain = FileInput::from_segments(vec![seg0, seg1]).unwrap();
+    let mut source = FileSource::open_host(&[chain], 0, true).unwrap();
+
+    // First unvisited seek into segment 1 cannot trust estimated MKV segment counts,
+    // so it walks sequentially and records segment 0's exact observed boundary.
+    source.seek(140).unwrap();
+    let frame = source.next_frame().unwrap().expect("missing seg1 frame");
+    assert_eq!(decode_frame_index(&frame, 0), 140);
+    let _ = source.inputs.take_seek_stats();
+
+    // Now that segment 0's exact boundary was observed, a subsequent seek into
+    // segment 1 jumps directly into segment 1 without falling back.
+    source.seek(165).unwrap();
+    let frame = source
+        .next_frame()
+        .unwrap()
+        .expect("missing seg1 frame 165");
+    assert_eq!(decode_frame_index(&frame, 0), 165);
+    let (decoded, fallbacks) = source.inputs.take_seek_stats();
+    assert_eq!(fallbacks, 0);
+    assert!(
+        decoded <= 40,
+        "second seek into observed MKV segment 1 decoded {decoded} frames"
+    );
+}
+
+#[test]
+fn fragmented_mp4_chain_does_not_misjump_on_partial_moov_nb_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg0 = dir.path().join("frag0.mp4");
+    let seg1 = dir.path().join("frag1.mp4");
+    let enc_opts = [
+        ("preset", "ultrafast"),
+        ("crf", "14"),
+        ("x264-params", "scenecut=0:bframes=0"),
+    ];
+    let mux_opts = [("movflags", "frag_keyframe+default_base_moof")];
+    write_indexed_fixture_with_muxer_opts(
+        &seg0,
+        "libx264",
+        90,
+        30,
+        0,
+        &enc_opts,
+        &mux_opts,
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    write_indexed_fixture_with_muxer_opts(
+        &seg1,
+        "libx264",
+        90,
+        30,
+        0,
+        &enc_opts,
+        &mux_opts,
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        90,
+    );
+
+    // Fragmented MP4 must not be misclassified as an exact full-file index when
+    // `st->nb_frames` only covers the first fragment.
+    let dec = VideoDecoder::open_software(&seg0).unwrap();
+    assert!(
+        dec.full_frame_index_count().is_none(),
+        "fragmented MP4 with partial moov nb_frames must not report exact index count"
+    );
+    drop(dec);
+
+    let chain = FileInput::from_segments(vec![seg0, seg1]).unwrap();
+    let mut source = FileSource::open_host(&[chain], 0, true).unwrap();
+
+    // Frame 45 is still in seg0 (actual length 90); partial moov nb_frames (30)
+    // must not mis-jump into seg1!
+    source.seek(45).unwrap();
+    let frame = source.next_frame().unwrap().expect("missing fMP4 frame 45");
+    assert_eq!(decode_frame_index(&frame, 0), 45);
+
+    // Frame 135 is in seg1 (local frame 45).
+    source.seek(135).unwrap();
+    let frame = source
+        .next_frame()
+        .unwrap()
+        .expect("missing fMP4 frame 135");
+    assert_eq!(decode_frame_index(&frame, 0), 135);
 }
