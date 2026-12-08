@@ -1684,6 +1684,9 @@ impl VideoDecoder {
         let Some(active) = self.active.as_mut() else {
             return Ok(false);
         };
+        if active.post_seek.first_pts.is_none() {
+            return Ok(false);
+        }
         let mut fed = 0usize;
         while !active.post_seek.saw_after_kf && !active.eof_sent {
             if fed >= MAX_EXTRA_PACKETS {

@@ -441,6 +441,15 @@ fn write_indexed_fixture_with_muxer_opts(
     }
     let stream_tb = output.stream(0).unwrap().time_base();
 
+    let default_pkt_dur = {
+        use ffmpeg::Rescale as _;
+        1_i64
+            .rescale(
+                ffmpeg::Rational(rate.1, rate.0),
+                ffmpeg::Rational(enc_tb.0, enc_tb.1),
+            )
+            .max(1)
+    };
     let drain = |encoder: &mut ffmpeg::encoder::video::Encoder,
                  output: &mut ffmpeg::format::context::Output| {
         loop {
@@ -448,6 +457,12 @@ fn write_indexed_fixture_with_muxer_opts(
             match encoder.receive_packet(&mut packet) {
                 Ok(()) => {
                     packet.set_stream(0);
+                    // Give the final sample a defined end when the encoder leaves
+                    // duration unset; otherwise FFmpeg 9's movenc writes an elst
+                    // duration ending at the last frame's PTS and drops it on read.
+                    if packet.duration() <= 0 {
+                        packet.set_duration(default_pkt_dur);
+                    }
                     packet.rescale_ts(enc_tb, stream_tb);
                     packet.write_interleaved(output).unwrap();
                 }
@@ -469,7 +484,19 @@ fn write_indexed_fixture_with_muxer_opts(
         }
         frame.data_mut(1).fill(128);
         frame.data_mut(2).fill(128);
-        frame.set_pts(Some(pts_for(i)));
+        let pts = pts_for(i);
+        let dur = if i + 1 < frames {
+            (pts_for(i + 1) - pts).max(1)
+        } else if i > 0 {
+            (pts - pts_for(i - 1)).max(1)
+        } else {
+            default_pkt_dur
+        };
+        frame.set_pts(Some(pts));
+        // SAFETY: `frame` owns a live AVFrame.
+        unsafe {
+            (*frame.as_mut_ptr()).duration = dur;
+        }
         encoder.send_frame(&frame).unwrap();
         drain(&mut encoder, &mut output);
     }
@@ -725,9 +752,18 @@ fn open_gop_h264_and_hevc_seek_matches_every_frame_ordinal() {
     );
 
     for path in [&h264, &hevc] {
+        // Verify Tier 1 indexed seeking is active (no elst-discarded frames).
+        assert_eq!(
+            VideoDecoder::open_software(path)
+                .unwrap()
+                .full_frame_index_count(),
+            Some(48),
+            "{}: expected full 48-frame index",
+            path.display()
+        );
         // Test every frame around keyframe/RASL boundaries via fresh unvisited seeks
-        // as well as backward seeks so short_forward never hides a seek bug.
-        let targets = [37u64, 36, 35, 34, 25, 24, 23, 22, 13, 12, 11, 10, 47, 1, 0];
+        // in strictly decreasing order so short_forward never hides a seek bug.
+        let targets = [47u64, 37, 36, 35, 34, 25, 24, 23, 22, 13, 12, 11, 10, 1, 0];
         let mut source =
             FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
         for target in targets {
@@ -852,7 +888,7 @@ fn open_gop_h264_and_hevc_mkv_seek_matches_every_frame_ordinal() {
     );
 
     for path in [&h264, &hevc] {
-        let targets = [37u64, 36, 35, 34, 25, 24, 23, 22, 13, 12, 11, 10, 47, 1, 0];
+        let targets = [47u64, 37, 36, 35, 34, 25, 24, 23, 22, 13, 12, 11, 10, 1, 0];
         let mut source =
             FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
         for target in targets {
