@@ -593,7 +593,7 @@ impl DecodeInputs {
         }
         let mut search_end = local_frame;
         let mut need_seek = false;
-        for _ in 0..MAX_SEEK_ATTEMPTS {
+        'attempt: for _ in 0..MAX_SEEK_ATTEMPTS {
             if stop.is_cancelled() {
                 return Ok(Some(SeekOutcome::FallbackSequential));
             }
@@ -638,6 +638,10 @@ impl DecodeInputs {
                 }
             }
 
+            if decoder.has_b_frames() && !decoder.feed_leading_packets()? {
+                return Ok(Some(SeekOutcome::FallbackSequential));
+            }
+
             let Some(post_seek) = decoder.post_seek_packets() else {
                 return Ok(Some(SeekOutcome::FallbackSequential));
             };
@@ -668,11 +672,11 @@ impl DecodeInputs {
                     return Ok(Some(SeekOutcome::FallbackSequential));
                 }
                 if !self.decode_next(decoder)? {
-                    return Ok(Some(if is_last_segment {
-                        SeekOutcome::Eof
-                    } else {
-                        SeekOutcome::FallbackSequential
-                    }));
+                    if actual_kf_idx > 0 {
+                        search_end = actual_kf_idx - 1;
+                        continue 'attempt;
+                    }
+                    return Ok(Some(SeekOutcome::FallbackSequential));
                 }
                 if decoder.segment_index() != segment {
                     return Ok(Some(SeekOutcome::FallbackSequential));
@@ -720,11 +724,7 @@ impl DecodeInputs {
                 return Ok(SeekOutcome::FallbackSequential);
             }
             if !self.decode_next(decoder)? {
-                return Ok(if is_last_segment {
-                    SeekOutcome::Eof
-                } else {
-                    SeekOutcome::FallbackSequential
-                });
+                return Ok(SeekOutcome::FallbackSequential);
             }
             if decoder.segment_index() != segment {
                 return Ok(SeekOutcome::FallbackSequential);

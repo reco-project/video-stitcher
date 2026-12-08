@@ -234,6 +234,7 @@ pub(crate) struct PostSeekPackets {
     pub(crate) first_dts: Option<i64>,
     pub(crate) first_pts: Option<i64>,
     pub(crate) leading_packets: u64,
+    pub(crate) saw_after_kf: bool,
     pub(crate) saw_missing_pts: bool,
     pub(crate) saw_discard: bool,
 }
@@ -260,11 +261,15 @@ impl PostSeekPackets {
         }
         if packet.is_key() {
             self.in_initial_gop = false;
+            self.saw_after_kf = true;
         }
         if self.in_initial_gop {
             match (self.first_pts, pkt_pts) {
                 (Some(kf_pts), Some(pts)) if pts < kf_pts => {
                     self.leading_packets = self.leading_packets.saturating_add(1);
+                }
+                (Some(kf_pts), Some(pts)) if pts > kf_pts => {
+                    self.saw_after_kf = true;
                 }
                 (_, None) => {
                     self.saw_missing_pts = true;
@@ -1664,6 +1669,60 @@ impl VideoDecoder {
 
     pub(crate) fn post_seek_packets(&self) -> Option<PostSeekPackets> {
         self.active.as_ref().map(|active| active.post_seek)
+    }
+
+    /// Feed packets into the decoder without overwriting `self.decoded_frame`
+    /// until the first post-keyframe packet (`pts > kf_pts`) or EOF has been
+    /// observed, so `post_seek.leading_packets` includes every open-GOP
+    /// leading packet regardless of decoder thread buffering depth.
+    ///
+    /// Returns `Ok(false)` if the decoder buffer fills (`EAGAIN`) or the bound
+    /// is reached before seeing a post-keyframe packet; callers must treat
+    /// `Ok(false)` as a signal to discard this decoder and fall back.
+    pub(crate) fn feed_leading_packets(&mut self) -> Result<bool, DecodeError> {
+        const MAX_EXTRA_PACKETS: usize = 32;
+        let Some(active) = self.active.as_mut() else {
+            return Ok(false);
+        };
+        let mut fed = 0usize;
+        while !active.post_seek.saw_after_kf && !active.eof_sent {
+            if fed >= MAX_EXTRA_PACKETS {
+                return Ok(false);
+            }
+            let mut packet = ffmpeg::Packet::empty();
+            match packet.read(&mut active.input) {
+                Ok(()) if packet.stream() == active.video_stream_index => {
+                    active.post_seek.record(&packet);
+                    match active.decoder.send_packet(&packet) {
+                        Ok(()) => fed += 1,
+                        Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
+                            return Ok(false);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Ok(()) => continue,
+                Err(ffmpeg::Error::Eof) => {
+                    match active.decoder.send_eof() {
+                        Ok(()) => active.eof_sent = true,
+                        Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
+                            return Ok(false);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                    break;
+                }
+                Err(error) => {
+                    if is_non_seekable_seek_error(error, true) {
+                        let msg = error.to_string();
+                        self.mark_non_seekable(&msg);
+                        return Err(DecodeError::NonSeekable(msg));
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok(active.post_seek.saw_after_kf || active.eof_sent)
     }
 
     pub(crate) fn has_b_frames(&self) -> bool {

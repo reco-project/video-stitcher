@@ -732,10 +732,12 @@ fn open_gop_h264_and_hevc_seek_matches_every_frame_ordinal() {
             FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
         for target in targets {
             source.seek(target).unwrap();
-            let frame = source
-                .next_frame()
-                .unwrap()
-                .expect("missing open-GOP frame");
+            let frame = source.next_frame().unwrap().unwrap_or_else(|| {
+                panic!(
+                    "missing open-GOP frame: {} at target {target}",
+                    path.display()
+                )
+            });
             assert_eq!(
                 decode_frame_index(&frame, 0),
                 target as usize,
