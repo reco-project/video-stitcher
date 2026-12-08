@@ -3,8 +3,8 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::platform::{Platform, WindowAdapter, WindowEvent};
+use slint::platform::WindowEvent;
+use slint::platform::software_renderer::MinimalSoftwareWindow;
 use slint::{ComponentHandle, Model, PhysicalSize};
 
 use super::RecoApp;
@@ -12,20 +12,33 @@ use super::RecoApp;
 #[path = "ui_tests/workflow.rs"]
 mod workflow;
 
-struct TestPlatform(Rc<MinimalSoftwareWindow>);
+fn workspace() -> (RecoApp, Rc<MinimalSoftwareWindow>) {
+    super::headless_workspace()
+}
 
-impl Platform for TestPlatform {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.0.clone())
+#[derive(Clone, Default)]
+struct Counter(Rc<Cell<usize>>);
+
+impl Counter {
+    fn get(&self) -> usize {
+        self.0.get()
+    }
+
+    fn bump(&self) {
+        self.0.set(self.0.get() + 1);
+    }
+
+    fn handler(&self) -> impl Fn() + 'static {
+        let count = self.clone();
+        move || count.bump()
     }
 }
 
-fn workspace() -> (RecoApp, Rc<MinimalSoftwareWindow>) {
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(TestPlatform(window.clone()))).unwrap();
-    let app = RecoApp::new().unwrap();
-    app.show().unwrap();
-    (app, window)
+fn write_ppm(path: &std::path::Path, pixels: &[slint::Rgb8Pixel], width: u32, height: u32) {
+    assert_eq!(pixels.len(), (width * height) as usize);
+    let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+    bytes.extend(pixels.iter().flat_map(|pixel| [pixel.r, pixel.g, pixel.b]));
+    std::fs::write(path, bytes).unwrap();
 }
 
 fn draw(window: &MinimalSoftwareWindow, width: u32, height: u32) -> Vec<slint::Rgb8Pixel> {
@@ -43,10 +56,7 @@ fn retain_screenshot(name: &str, pixels: &[slint::Rgb8Pixel], width: u32, height
     if let Some(dir) = std::env::var_os("RECO_GUI_TEST_ARTIFACT_DIR") {
         let path = std::path::Path::new(&dir).join(name).with_extension("ppm");
         assert!(!path.exists());
-        assert_eq!(pixels.len(), (width * height) as usize);
-        let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
-        bytes.extend(pixels.iter().flat_map(|pixel| [pixel.r, pixel.g, pixel.b]));
-        std::fs::write(path, bytes).unwrap();
+        write_ppm(&path, pixels, width, height);
     }
 }
 
@@ -95,7 +105,18 @@ fn workspace_keeps_preview_space_and_recovers_setup_after_clear() {
         "Adjust is disabled without footage"
     );
     app.set_files_loaded(true);
+    app.set_status_text(
+        format!(
+            "Export failed: {}",
+            "a long source or output path ".repeat(30)
+        )
+        .into(),
+    );
     draw(&window, 800, 600);
+    assert!(
+        app.get_preview_area_height() >= 350.0,
+        "long status text displaced the workspace"
+    );
     click(&app, 700.0, 86.0);
     assert_eq!(
         app.get_inspector_tab(),
@@ -120,9 +141,8 @@ fn dialogs_block_preview_shortcuts_and_escape_dismisses_without_playback() {
     let (app, window) = workspace();
     app.set_files_loaded(true);
     draw(&window, 800, 600);
-    let calls = Rc::new(Cell::new(0));
-    let count = calls.clone();
-    app.on_toggle_playback(move || count.set(count.get() + 1));
+    let calls = Counter::default();
+    app.on_toggle_playback(calls.handler());
     app.invoke_refocus();
     key(&app, " ");
     assert_eq!(calls.get(), 1);
@@ -173,9 +193,8 @@ fn dialogs_block_preview_shortcuts_and_escape_dismisses_without_playback() {
 fn export_waits_for_recording_and_calibration_to_stop() {
     let (app, window) = workspace();
     app.set_files_loaded(true);
-    let calls = Rc::new(Cell::new(0));
-    let count = calls.clone();
-    app.on_open_export_dialog(move || count.set(count.get() + 1));
+    let calls = Counter::default();
+    app.on_open_export_dialog(calls.handler());
     for (recording, calibrating) in [(true, false), (false, true), (false, false)] {
         app.set_recording(recording);
         app.set_calibrating(calibrating);
@@ -190,12 +209,10 @@ fn calibration_action_cancels_then_waits_for_the_worker() {
     let (app, window) = workspace();
     app.set_files_loaded(true);
     workflow::select_files(&app);
-    let starts = Rc::new(Cell::new(0));
-    let cancels = Rc::new(Cell::new(0));
-    let count = starts.clone();
-    app.on_auto_calibrate(move || count.set(count.get() + 1));
-    let count = cancels.clone();
-    app.on_cancel_calibration(move || count.set(count.get() + 1));
+    let starts = Counter::default();
+    let cancels = Counter::default();
+    app.on_auto_calibrate(starts.handler());
+    app.on_cancel_calibration(cancels.handler());
     draw(&window, 1280, 820);
     click(&app, 1060.0, 260.0);
     assert_eq!(starts.get(), 1);
@@ -270,11 +287,8 @@ fn error_toasts_are_visible_in_the_workspace_and_above_dialogs() {
             );
         }
     }
-}
 
-#[test]
-fn notifications_do_not_replace_the_workspace_status() {
-    let (app, _) = workspace();
+    // Syncing toasts must not clobber the workspace status text.
     app.set_status_text("Coverage ready".into());
     let mut toasts = super::toast::ToastManager::default();
     toasts.push(
@@ -328,27 +342,24 @@ fn field_setup_is_reachable_without_scrolling_and_gated_during_output() {
     app.set_files_loaded(true);
     workflow::select_files(&app);
     app.set_calibration_path("pitch.json".into());
-    let edits = Rc::new(Cell::new(0));
-    let count = edits.clone();
-    app.on_edit_field(move || count.set(count.get() + 1));
+    let edits = Counter::default();
+    app.on_edit_field(edits.handler());
     let pixels = draw(&window, 800, 600);
     retain_screenshot("field-setup", &pixels, 800, 600);
     click(&app, 625.0, 468.0);
     assert_eq!(edits.get(), 1);
-    app.set_network_active(true);
-    draw(&window, 800, 600);
-    click(&app, 625.0, 468.0);
-    assert_eq!(edits.get(), 1);
-    app.set_network_active(false);
-    app.set_recording(true);
-    draw(&window, 800, 600);
-    click(&app, 625.0, 468.0);
-    assert_eq!(edits.get(), 1);
-    app.set_recording(false);
-    app.set_export_in_progress(true);
-    draw(&window, 800, 600);
-    click(&app, 625.0, 468.0);
-    assert_eq!(edits.get(), 1);
+    for (network, recording, exporting) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        app.set_network_active(network);
+        app.set_recording(recording);
+        app.set_export_in_progress(exporting);
+        draw(&window, 800, 600);
+        click(&app, 625.0, 468.0);
+        assert_eq!(edits.get(), 1);
+    }
 }
 
 #[test]
@@ -476,11 +487,12 @@ fn real_footage_field_selection_drag_and_pan() {
         state.borrow_mut().displayed_view = Some((size.clone(), pose));
         super::field_editor::sync(&mut state.borrow_mut(), &app);
         let pixels = draw(&window, 1280, 820);
-        let mut ppm = b"P6\n1280 820\n255\n".to_vec();
-        for p in pixels {
-            ppm.extend_from_slice(&[p.r, p.g, p.b]);
-        }
-        std::fs::write(output.with_extension(format!("{name}.ppm")), ppm).unwrap();
+        write_ppm(
+            &output.with_extension(format!("{name}.ppm")),
+            &pixels,
+            1280,
+            820,
+        );
     }
     let start = screen(0.5, 0.5);
     let end = screen(0.55, 0.5);
@@ -530,12 +542,10 @@ fn dialog_tab_navigation_cannot_activate_background_controls() {
 #[test]
 fn dialog_actions_remain_reachable_without_scrolling() {
     let (app, window) = workspace();
-    let saves = Rc::new(Cell::new(0));
-    let count = saves.clone();
-    app.on_save_prefs(move || count.set(count.get() + 1));
-    let exports = Rc::new(Cell::new(0));
-    let count = exports.clone();
-    app.on_start_export(move || count.set(count.get() + 1));
+    let saves = Counter::default();
+    let exports = Counter::default();
+    app.on_save_prefs(saves.handler());
+    app.on_start_export(exports.handler());
     app.set_export_output_path("test.mp4".into());
     for (i, (width, height)) in [(1280, 820), (800, 600)].into_iter().enumerate() {
         draw(&window, width, height);
@@ -570,9 +580,9 @@ fn camera_slider_keeps_pointer_while_dragging_inside_the_scroller() {
     app.set_inspector_tab(1);
     app.set_fov(75.0);
     draw(&window, 1280, 820);
-    let changes = Rc::new(Cell::new(0));
+    let changes = Counter::default();
     let count = changes.clone();
-    app.on_changed_fov(move |_| count.set(count.get() + 1));
+    app.on_changed_fov(move |_| count.bump());
     let button = slint::platform::PointerEventButton::Left;
     let position = slint::LogicalPosition::new(1115.0, 178.0);
     app.window()
@@ -592,51 +602,6 @@ fn camera_slider_keeps_pointer_while_dragging_inside_the_scroller() {
     });
     assert!(changes.get() >= 12);
     assert!(app.get_fov() > 130.0);
-}
-
-#[test]
-fn timeline_seeks_once_on_release_and_keeps_exact_frame_endpoints() {
-    let (app, window) = workspace();
-    app.set_files_loaded(true);
-    app.set_total_frames(60);
-    app.set_current_frame(18);
-    let targets = Rc::new(std::cell::RefCell::new(Vec::new()));
-    let recorded = targets.clone();
-    app.on_seek_frame(move |frame| recorded.borrow_mut().push(frame));
-    draw(&window, 1280, 820);
-    app.set_current_frame(30);
-    draw(&window, 1280, 820);
-    assert!(
-        targets.borrow().is_empty(),
-        "playback must not echo as a seek"
-    );
-    let button = slint::platform::PointerEventButton::Left;
-    app.window().dispatch_event(WindowEvent::PointerPressed {
-        position: slint::LogicalPosition::new(500.0, 748.0),
-        button,
-    });
-    for x in [510.0, 530.0, 560.0] {
-        app.window().dispatch_event(WindowEvent::PointerMoved {
-            position: slint::LogicalPosition::new(x, 748.0),
-        });
-        draw(&window, 1280, 820);
-        assert!(
-            targets.borrow().is_empty(),
-            "drag must not seek until release"
-        );
-    }
-    app.window().dispatch_event(WindowEvent::PointerReleased {
-        position: slint::LogicalPosition::new(560.0, 748.0),
-        button,
-    });
-    assert_eq!(targets.borrow().len(), 1);
-    key(&app, slint::platform::Key::Home);
-    assert_eq!(*targets.borrow().last().unwrap(), 0);
-    key(&app, slint::platform::Key::RightArrow);
-    assert_eq!(*targets.borrow().last().unwrap(), 1);
-    key(&app, slint::platform::Key::End);
-    assert_eq!(*targets.borrow().last().unwrap(), 59);
-    assert_eq!(targets.borrow().len(), 4);
 }
 
 #[test]
@@ -689,6 +654,10 @@ fn timeline_slider_still_tracks_playback_after_pointer_and_keyboard_seeks() {
         position: slint::LogicalPosition::new(500.0, 748.0),
         button,
     });
+    app.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(510.0, 748.0),
+    });
+    draw(&window, width, height);
     app.window().dispatch_event(WindowEvent::PointerMoved {
         position: slint::LogicalPosition::new(530.0, 748.0),
     });
@@ -827,12 +796,11 @@ fn lens_preview_can_be_left_without_reopening_the_inspector() {
     app.set_files_loaded(true);
     app.set_inspector_open(false);
     app.set_lens_preview_active(true);
-    let pans = Rc::new(Cell::new(0));
+    let pans = Counter::default();
     let count = pans.clone();
-    app.on_pan(move |_, _| count.set(count.get() + 1));
-    let changes = Rc::new(Cell::new(0));
-    let count = changes.clone();
-    app.on_changed_lens_preview(move || count.set(count.get() + 1));
+    app.on_pan(move |_, _| count.bump());
+    let changes = Counter::default();
+    app.on_changed_lens_preview(changes.handler());
     draw(&window, 800, 600);
     app.invoke_refocus();
     key(&app, slint::platform::Key::RightArrow);
@@ -873,24 +841,6 @@ fn preference_combobox_is_modal_and_cancel_keeps_live_recording_settings() {
     assert!(!app.get_prefs_dialog_open());
     assert_eq!(app.get_recording_codec(), "h264");
     assert_eq!(app.get_recording_quality(), "balanced");
-}
-
-#[test]
-fn long_status_messages_do_not_collapse_the_preview() {
-    let (app, window) = workspace();
-    app.set_files_loaded(true);
-    app.set_status_text(
-        format!(
-            "Export failed: {}",
-            "a long source or output path ".repeat(30)
-        )
-        .into(),
-    );
-    draw(&window, 800, 600);
-    assert!(
-        app.get_preview_area_height() >= 350.0,
-        "status text displaced the workspace"
-    );
 }
 
 #[test]
@@ -987,9 +937,8 @@ fn network_form_edits_camera_rows_and_keeps_cancellation_visible() {
     );
     let pixels = draw(&window, 1280, 820);
     retain_screenshot("network-inputs-configured", &pixels, 1280, 820);
-    let cancelled = Rc::new(Cell::new(0));
-    let count = cancelled.clone();
-    app.on_cancel_network(move || count.set(count.get() + 1));
+    let cancelled = Counter::default();
+    app.on_cancel_network(cancelled.handler());
     app.set_network_opening(true);
     key(&app, slint::platform::Key::Escape);
     assert_eq!(cancelled.get(), 1);
@@ -1048,9 +997,8 @@ fn update_toolbar_button_replaces_auto_open_and_opens_release_on_click() {
         opened_ref.borrow_mut().push(url.to_string());
     });
 
-    let exports = Rc::new(Cell::new(0));
-    let export_count = exports.clone();
-    app.on_open_export_dialog(move || export_count.set(export_count.get() + 1));
+    let exports = Counter::default();
+    app.on_open_export_dialog(exports.handler());
 
     // Initial unavailable state: button hidden, callback is a no-op.
     assert!(!app.get_update_available());

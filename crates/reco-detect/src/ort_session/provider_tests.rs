@@ -256,7 +256,7 @@ fn missing_providers_reject_cuda_but_allow_host_inference() {
             .contains("CUDA input requires a registered")
     );
     host_inference(&model);
-    let mut detector = crate::CpuYoloDetector::from_file(&model).unwrap();
+    let mut detector = crate::CpuYoloDetector::with_config(&model, 0.10, Vec::new()).unwrap();
     let unsupported = DetectorFrame::CudaNv12(CudaNv12Frame {
         y_ptr: 0,
         uv_ptr: 0,
@@ -286,7 +286,7 @@ fn missing_providers_reject_cuda_but_allow_host_inference() {
     let model = dir.path().join("invalid-inference.onnx");
     std::fs::write(&model, invalid_inference).unwrap();
     assert!(create_ort_session(&model, vec![]).is_ok());
-    assert!(crate::CpuYoloDetector::from_file(&model).is_err());
+    assert!(crate::CpuYoloDetector::with_config(&model, 0.10, Vec::new()).is_err());
 }
 
 #[cfg(feature = "load-dynamic")]

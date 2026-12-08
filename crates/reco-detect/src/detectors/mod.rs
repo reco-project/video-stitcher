@@ -4,15 +4,15 @@
 //! Metal, native TensorRT). Shared postprocessing logic lives here.
 
 #[cfg(feature = "ort")]
-pub mod cpu;
+pub(crate) mod cpu;
 #[cfg(all(feature = "ort", target_os = "macos"))]
-pub mod metal;
+pub(crate) mod metal;
 #[cfg(feature = "ncnn")]
-pub mod ncnn;
+pub(crate) mod ncnn;
 #[cfg(all(feature = "ort", any(target_os = "linux", target_os = "windows")))]
-pub mod ort_gpu;
+pub(crate) mod ort_gpu;
 #[cfg(feature = "tensorrt-native")]
-pub mod trt;
+pub(crate) mod trt;
 
 #[cfg(all(
     test,
@@ -23,7 +23,9 @@ mod tensor_probe;
 
 use std::path::Path;
 
+#[cfg(any(feature = "ort", feature = "tensorrt-native", test))]
 use reco_core::detect::detector::Detection;
+#[cfg(any(feature = "ort", feature = "tensorrt-native", test))]
 use reco_core::geometry::CameraIndex;
 
 /// Parse YOLO end-to-end NMS output `[1, N, 6]` into detections.
@@ -32,8 +34,9 @@ use reco_core::geometry::CameraIndex;
 /// pixel coordinates. Coordinates are un-letterboxed and normalized to `[0, 1]`.
 ///
 /// This is the single shared implementation used by all detector backends.
+#[cfg(any(feature = "ort", feature = "tensorrt-native", test))]
 #[allow(clippy::too_many_arguments)]
-pub fn postprocess(
+pub(crate) fn postprocess(
     data: &[f32],
     n: usize,
     camera: CameraIndex,
@@ -117,6 +120,40 @@ pub fn postprocess(
 }
 
 #[cfg(feature = "ort")]
+pub(super) fn log_detections(
+    prefix: &str,
+    camera: CameraIndex,
+    detections: &[Detection],
+    labels: &[String],
+) {
+    if detections.is_empty() {
+        return;
+    }
+    log::debug!(
+        "{prefix}camera {:?}: {} detection(s) - {}",
+        camera,
+        detections.len(),
+        detections
+            .iter()
+            .map(|d| {
+                let name = labels
+                    .get(d.class_id as usize)
+                    .map(|s| s.as_str())
+                    .unwrap_or("?");
+                format!(
+                    "{}({:.0}%@{:.2},{:.2})",
+                    name,
+                    d.confidence * 100.0,
+                    d.center_x,
+                    d.center_y
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+}
+
+#[cfg(feature = "ort")]
 fn detection_count(shape: &[i64]) -> Result<usize, reco_core::detect::detector::DetectorError> {
     if let [1, rows, 6] = shape
         && let Ok(n) = usize::try_from(*rows)
@@ -183,257 +220,28 @@ mod tests {
         (MODEL_SIZE - (FRAME_H as f32 * scale()).round()) / 2.0
     }
 
-    #[test]
-    fn postprocess_valid_detection() {
-        let data = make_tensor(&[[300.0, 300.0, 340.0, 340.0, 0.85, 0.0]]);
-
-        let dets = postprocess(
+    fn run_postprocess(rows: &[[f32; 6]], camera: CameraIndex) -> Vec<Detection> {
+        let data = make_tensor(rows);
+        postprocess(
             &data,
-            1,
-            0,
+            rows.len(),
+            camera,
             0.10,
             scale(),
             pad_x(),
             pad_y(),
             FRAME_W,
             FRAME_H,
-        );
-
-        assert_eq!(dets.len(), 1);
-        let d = &dets[0];
-        assert_eq!(d.class_id, 0);
-        assert!((d.confidence - 0.85).abs() < 1e-6);
-        assert!(d.center_x >= 0.0 && d.center_x <= 1.0);
-        assert!(d.center_y >= 0.0 && d.center_y <= 1.0);
-        assert!(d.width > 0.0);
-        assert!(d.height > 0.0);
+        )
     }
 
     #[test]
-    fn postprocess_multiple_detections() {
-        let data = make_tensor(&[
-            [100.0, 200.0, 120.0, 220.0, 0.80, 0.0],
-            [400.0, 300.0, 500.0, 400.0, 0.70, 1.0],
-        ]);
-
-        let dets = postprocess(
-            &data,
-            2,
-            1,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-
-        assert_eq!(dets.len(), 2);
-        assert_eq!(dets[0].class_id, 0);
-        assert_eq!(dets[1].class_id, 1);
-    }
-
-    #[test]
-    fn postprocess_zero_detections() {
-        let data: Vec<f32> = vec![];
-
-        let dets = postprocess(
-            &data,
-            0,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-
-        assert!(dets.is_empty());
-    }
-
-    #[test]
-    fn postprocess_filters_low_confidence() {
-        let data = make_tensor(&[
-            [300.0, 300.0, 340.0, 340.0, 0.05, 0.0], // below threshold
-            [300.0, 300.0, 340.0, 340.0, 0.50, 0.0], // above threshold
-        ]);
-
-        let dets = postprocess(
-            &data,
-            2,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-
-        assert_eq!(dets.len(), 1);
-        assert!((dets[0].confidence - 0.50).abs() < 1e-6);
-    }
-
-    #[test]
-    fn postprocess_at_exact_threshold_passes() {
-        let data = make_tensor(&[[300.0, 300.0, 340.0, 340.0, 0.10, 0.0]]);
-
-        let dets = postprocess(
-            &data,
-            1,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-
-        assert_eq!(dets.len(), 1);
-    }
-
-    #[test]
-    fn postprocess_filters_out_of_bounds_detection() {
-        let data = make_tensor(&[[-500.0, -500.0, -400.0, -400.0, 0.90, 0.0]]);
-
-        let dets = postprocess(
-            &data,
-            1,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-
+    fn postprocess_maps_valid_rows_thresholds_and_bounds() {
+        // Empty input and truncated buffer guard.
+        assert!(run_postprocess(&[], 0).is_empty());
         assert!(
-            dets.is_empty(),
-            "out-of-bounds detection should be filtered"
-        );
-    }
-
-    #[test]
-    fn postprocess_empty_n_with_short_buffer() {
-        let data = vec![1.0, 2.0, 3.0];
-
-        let dets = postprocess(
-            &data,
-            0,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-        assert!(dets.is_empty());
-    }
-
-    #[test]
-    fn postprocess_preserves_class_id() {
-        let data = make_tensor(&[[300.0, 300.0, 340.0, 340.0, 0.90, 5.0]]);
-
-        let dets = postprocess(
-            &data,
-            1,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-
-        assert_eq!(dets.len(), 1);
-        assert_eq!(dets[0].class_id, 5);
-    }
-
-    #[test]
-    fn postprocess_center_maps_to_half() {
-        let cx = pad_x() + (FRAME_W as f32 * scale()) / 2.0;
-        let cy = pad_y() + (FRAME_H as f32 * scale()) / 2.0;
-        let half = 10.0;
-        let data = make_tensor(&[[cx - half, cy - half, cx + half, cy + half, 0.90, 0.0]]);
-
-        let dets = postprocess(
-            &data,
-            1,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-
-        assert_eq!(dets.len(), 1);
-        assert!(
-            (dets[0].center_x - 0.5).abs() < 0.02,
-            "center_x should be ~0.5, got {}",
-            dets[0].center_x
-        );
-        assert!(
-            (dets[0].center_y - 0.5).abs() < 0.02,
-            "center_y should be ~0.5, got {}",
-            dets[0].center_y
-        );
-    }
-
-    #[test]
-    fn postprocess_rejects_nan_confidence() {
-        // B-28 regression: NaN confidence must not pass the threshold check.
-        // `NaN < threshold` is false, so without an explicit is_finite guard
-        // the row would be kept and NaN would propagate into tracking.
-        let data = make_tensor(&[[300.0, 300.0, 340.0, 340.0, f32::NAN, 0.0]]);
-        let dets = postprocess(
-            &data,
-            1,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-        assert!(
-            dets.is_empty(),
-            "NaN confidence must be filtered, got {dets:?}"
-        );
-    }
-
-    #[test]
-    fn postprocess_rejects_infinite_confidence() {
-        let data = make_tensor(&[[300.0, 300.0, 340.0, 340.0, f32::INFINITY, 0.0]]);
-        let dets = postprocess(
-            &data,
-            1,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-        assert!(dets.is_empty());
-    }
-
-    #[test]
-    fn postprocess_rejects_nan_bbox_coords() {
-        for bad_idx in 0..4 {
-            let mut row = [300.0, 300.0, 340.0, 340.0, 0.80, 0.0];
-            row[bad_idx] = f32::NAN;
-            let data = make_tensor(&[row]);
-            let dets = postprocess(
-                &data,
+            postprocess(
+                &[1.0, 2.0, 3.0],
                 1,
                 0,
                 0.10,
@@ -442,77 +250,70 @@ mod tests {
                 pad_y(),
                 FRAME_W,
                 FRAME_H,
-            );
-            assert!(
-                dets.is_empty(),
-                "NaN at bbox index {bad_idx} must be filtered"
-            );
+            )
+            .is_empty()
+        );
+
+        // Multiple classes, threshold boundary (0.05 filtered, 0.10 kept), camera propagation.
+        let dets = run_postprocess(
+            &[
+                [300.0, 300.0, 340.0, 340.0, 0.05, 0.0],
+                [100.0, 200.0, 120.0, 220.0, 0.10, 0.0],
+                [400.0, 300.0, 500.0, 400.0, 0.70, 5.0],
+            ],
+            1,
+        );
+        assert_eq!(dets.len(), 2);
+        assert_eq!(dets[0].camera, 1);
+        assert_eq!(dets[0].class_id, 0);
+        assert!((dets[0].confidence - 0.10).abs() < 1e-6);
+        assert_eq!(dets[1].camera, 1);
+        assert_eq!(dets[1].class_id, 5);
+        assert!(dets[1].width > 0.0 && dets[1].height > 0.0);
+
+        // Frame center un-letterboxes to (0.5, 0.5).
+        let cx = pad_x() + (FRAME_W as f32 * scale()) / 2.0;
+        let cy = pad_y() + (FRAME_H as f32 * scale()) / 2.0;
+        let centered = run_postprocess(
+            &[[cx - 10.0, cy - 10.0, cx + 10.0, cy + 10.0, 0.90, 0.0]],
+            0,
+        );
+        assert_eq!(centered.len(), 1);
+        assert_eq!(centered[0].camera, 0);
+        assert!((centered[0].center_x - 0.5).abs() < 0.02);
+        assert!((centered[0].center_y - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn postprocess_rejects_malformed_and_out_of_bounds_rows() {
+        let cases: &[(&str, [f32; 6])] = &[
+            ("out of bounds", [-500.0, -500.0, -400.0, -400.0, 0.90, 0.0]),
+            // B-28 regression: NaN confidence must not pass `< threshold`.
+            (
+                "NaN confidence",
+                [300.0, 300.0, 340.0, 340.0, f32::NAN, 0.0],
+            ),
+            (
+                "infinite confidence",
+                [300.0, 300.0, 340.0, 340.0, f32::INFINITY, 0.0],
+            ),
+            ("NaN x1", [f32::NAN, 300.0, 340.0, 340.0, 0.80, 0.0]),
+            ("NaN y1", [300.0, f32::NAN, 340.0, 340.0, 0.80, 0.0]),
+            ("NaN x2", [300.0, 300.0, f32::NAN, 340.0, 0.80, 0.0]),
+            ("NaN y2", [300.0, 300.0, 340.0, f32::NAN, 0.80, 0.0]),
+            ("NaN class_id", [300.0, 300.0, 340.0, 340.0, 0.80, f32::NAN]),
+            (
+                "negative class_id",
+                [300.0, 300.0, 340.0, 340.0, 0.80, -1.0],
+            ),
+            (
+                "u16-saturating class_id",
+                [300.0, 300.0, 340.0, 340.0, 0.80, 1e9],
+            ),
+        ];
+        for &(label, row) in cases {
+            let dets = run_postprocess(&[row], 0);
+            assert!(dets.is_empty(), "{label} must be filtered, got {dets:?}");
         }
-    }
-
-    #[test]
-    fn postprocess_rejects_nan_class_id() {
-        let data = make_tensor(&[[300.0, 300.0, 340.0, 340.0, 0.80, f32::NAN]]);
-        let dets = postprocess(
-            &data,
-            1,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-        assert!(dets.is_empty());
-    }
-
-    #[test]
-    fn postprocess_rejects_out_of_range_class_id() {
-        // Class id that would saturate u16 on cast; reject rather than pretend.
-        let data = make_tensor(&[[300.0, 300.0, 340.0, 340.0, 0.80, 1e9]]);
-        let dets = postprocess(
-            &data,
-            1,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-        assert!(dets.is_empty());
-    }
-
-    #[test]
-    fn postprocess_preserves_camera_id() {
-        let data = make_tensor(&[[300.0, 300.0, 340.0, 340.0, 0.90, 0.0]]);
-
-        let dets_left = postprocess(
-            &data,
-            1,
-            0,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-        let dets_right = postprocess(
-            &data,
-            1,
-            1,
-            0.10,
-            scale(),
-            pad_x(),
-            pad_y(),
-            FRAME_W,
-            FRAME_H,
-        );
-
-        assert_eq!(dets_left[0].camera, 0);
-        assert_eq!(dets_right[0].camera, 1);
     }
 }

@@ -1,18 +1,16 @@
 //! Automatic camera control for reco.
 //!
-//! The intelligence layer. [`trackers`] turn noisy per-frame detections
+//! The intelligence layer. Internal trackers turn noisy per-frame detections
 //! into a clean [`WorldState`](reco_core::detect::tracker::WorldState) with
 //! stable identities and lifecycle flags; [`panners`] turn that world
 //! state into a virtual-camera [`WorldPose`](reco_core::geometry::WorldPose).
-//! Detector backends live in `reco-detect` and are re-exported at
-//! crate root for convenience but are not owned here.
+//! Detector backends live in `reco-detect` and are wired by [`setup_autocam`].
 //!
 //! # What this crate owns
 //!
-//! - [`trackers::BallTracker`] (stateful singleton) / [`trackers::ClassProvider`]
-//!   (stateless per-class projector) - the two shapes of
+//! - Stateful ball tracking and stateless per-class projection implementing
 //!   [`Tracker`](reco_core::detect::tracker::Tracker).
-//! - [`panners::FieldPanner`] / [`panners::SweepPanner`] /
+//! - Field panning, [`panners::SweepPanner`], and
 //!   [`panners::FilePanner`] - camera-motion policies implementing
 //!   [`Panner`](reco_core::detect::panner::Panner).
 //! - [`RoiFilter`] - one calibration-aware field policy for completed observations, before tracking.
@@ -46,26 +44,24 @@
 mod ncnn_tests;
 pub mod panners;
 mod roi_filter;
-pub mod trackers;
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+mod trackers;
 mod tracking_mode;
+#[cfg(feature = "detectors")]
+mod wgpu_detector;
 
-// Backend feature selection controls both setup and the available detector types.
 #[cfg(feature = "ort")]
-pub use reco_detect::CpuYoloDetector;
+use reco_detect::CpuYoloDetector;
 #[cfg(all(feature = "ort", target_os = "macos"))]
-pub use reco_detect::MetalYoloDetector;
-#[cfg(all(feature = "ort", any(target_os = "linux", target_os = "windows")))]
-pub use reco_detect::OrtGpuDetector;
+use reco_detect::MetalYoloDetector;
+#[cfg(all(feature = "ort", target_os = "linux"))]
+use reco_detect::OrtGpuDetector;
 #[cfg(feature = "tensorrt-native")]
-pub use reco_detect::TrtGpuDetector;
-#[cfg(feature = "detectors")]
-pub use reco_detect::{
-    AiProbeResult, DetectorBackendStatus, DetectorCapabilities, probe_capabilities,
-};
+use reco_detect::TrtGpuDetector;
 
-pub use roi_filter::{RoiAnchor, RoiFilter};
 #[cfg(feature = "detectors")]
-pub mod wgpu_detector;
+pub use reco_detect::{DetectorCapabilities, probe_capabilities};
+pub use roi_filter::{RoiAnchor, RoiFilter};
 pub use tracking_mode::TrackingMode;
 #[cfg(feature = "detectors")]
 pub use wgpu_detector::WgpuPreprocessingDetector;
@@ -84,15 +80,6 @@ pub fn validate_model_path(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Set up automatic camera control on any [`DetectionTarget`](reco_core::detect::DetectionTarget).
-///
-/// Configures the appropriate detector (CPU, GPU/CUDA, or Metal) based
-/// on the current platform and zero-copy mode, then attaches the
-/// tracker(s) and panner chain selected by [`TrackingMode`].
-///
-/// The shared post-inference filter reads the target's current calibration
-/// and rejects observations outside its field region before tracking.
-///
 /// Configuration for the autocam pipeline.
 ///
 /// All fields have sensible defaults. Only `model_path` is required.
@@ -345,14 +332,10 @@ fn attach_control(
             if let Some(person) = person {
                 target.set_player_tracker(Box::new(crate::trackers::ClassProvider::new(person)));
             }
-            let panner =
-                config
-                    .field_panner_config
-                    .clone()
-                    .unwrap_or(crate::panners::FieldPannerConfig {
-                        ball_weight: 0.20,
-                        ..Default::default()
-                    });
+            let panner = config
+                .field_panner_config
+                .clone()
+                .unwrap_or_else(crate::panners::FieldPannerConfig::broadcast);
             target.set_panner(Box::new(crate::panners::FieldPanner::with_config(
                 fps, panner,
             )));

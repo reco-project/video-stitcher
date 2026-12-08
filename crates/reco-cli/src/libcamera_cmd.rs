@@ -10,33 +10,29 @@ use std::sync::atomic::AtomicBool;
 
 use crate::helpers;
 
-/// Run live camera stitching via libcamera.
-///
-/// Captures frames from two RPi CSI cameras via `rpicam-vid`, stitches
-/// them into a panoramic view on the GPU, and encodes the result.
-/// Always uses YUV420P (I420) format from the RPi ISP.
 /// Configuration for libcamera live stitching.
-pub struct LibcameraRunConfig<'a> {
-    pub cam_config: reco_io::LibcameraConfig,
-    pub calibration: &'a str,
-    pub output: &'a str,
-    pub width: u32,
-    pub height: u32,
-    pub blend: Option<f32>,
-    pub encoder_name: Option<String>,
+pub(crate) struct LibcameraRunConfig<'a> {
+    pub(crate) cam_config: reco_io::LibcameraConfig,
+    pub(crate) calibration: &'a str,
+    pub(crate) output: &'a str,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) blend: Option<f32>,
+    pub(crate) encoder_name: Option<String>,
     /// Device identifier for the named encoder.
-    pub encoder_device: Option<String>,
-    pub codec: Option<&'a str>,
-    pub quality: &'a str,
-    pub window: reco_io::ProcessingWindow,
-    pub max_frames: Option<u64>,
-    pub model_path: Option<&'a str>,
-    pub detection_interval: u64,
-    pub quality_value: Option<u8>,
-    pub preset: Option<String>,
+    pub(crate) encoder_device: Option<String>,
+    pub(crate) codec: Option<&'a str>,
+    pub(crate) quality: &'a str,
+    pub(crate) window: reco_io::ProcessingWindow,
+    pub(crate) max_frames: Option<u64>,
+    pub(crate) model_path: Option<&'a str>,
+    pub(crate) detection_interval: u64,
+    pub(crate) quality_value: Option<u8>,
+    pub(crate) preset: Option<String>,
 }
 
-pub fn run_libcamera(
+/// Run live camera stitching via libcamera (`rpicam-vid`, YUV420P).
+pub(crate) fn run_libcamera(
     config: LibcameraRunConfig<'_>,
     interrupted: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {

@@ -14,7 +14,7 @@
 //!    [`MappedDetection::position`] is `None` (failed panorama
 //!    projection) are dropped.
 //! 3. **Player anchor** (optional) — if player anchors have been
-//!    supplied via [`BallTracker::set_players`] and non-empty, a
+//!    supplied via [`observe_world`](Tracker::observe_world) and non-empty, a
 //!    detection must be within `player_anchor_max_rad` of at least
 //!    one player in panorama yaw/pitch space to survive. When no
 //!    players have been supplied (no player provider attached, or a
@@ -43,32 +43,20 @@ use reco_core::detect::mapped_detection::MappedDetection;
 use reco_core::detect::tracker::{TrackState, TrackedEntity, Tracker};
 use reco_core::geometry::CameraIndex;
 
-use crate::trackers::filters::{CoastStatus, Coaster};
+use super::coaster::{CoastStatus, Coaster};
 
 /// Default angular gate on jumps between frames (radians).
-///
-/// ~20° — a ball can legitimately cross a significant chunk of the
-/// panorama in one detection interval when a long pass is in flight,
-/// especially at typical 5-frame tracker sample cadence. Tighter
-/// gates (Python POC used ~500 px in camera frame) caused frequent
-/// false losses during fast plays.
-pub const DEFAULT_MAX_JUMP_RAD: f32 = 0.35;
+const DEFAULT_MAX_JUMP_RAD: f32 = 0.35;
 
 /// Default coast budget in video frames, independent of the detection interval.
-pub const DEFAULT_COAST_FRAMES: u32 = 20;
+const DEFAULT_COAST_FRAMES: u32 = 20;
 
-/// Default player-anchor radius in radians (~11°). Equivalent to
-/// the POC's 250-500 px pixel threshold on a 3840-wide frame.
-pub const DEFAULT_PLAYER_ANCHOR_RAD: f32 = 0.20;
+/// Default player-anchor radius in radians (~11°).
+const DEFAULT_PLAYER_ANCHOR_RAD: f32 = 0.20;
 
 /// Singleton ball tracker emitting at most one
 /// [`TrackedEntity`] per frame.
-///
-/// Internal state is the last accepted measurement, a coaster, and
-/// the optional current-frame player anchors. Construct with
-/// [`BallTracker::new`], optionally tune via the `with_*` builders,
-/// and hand to the session as a `Box<dyn Tracker>`.
-pub struct BallTracker {
+pub(crate) struct BallTracker {
     class_id: u16,
     coaster: Coaster,
     last: Option<LastKnown>,
@@ -94,7 +82,7 @@ struct LastKnown {
 impl BallTracker {
     /// Build a new ball tracker tracking the given `class_id` with
     /// default parameters.
-    pub fn new(class_id: u16) -> Self {
+    pub(crate) fn new(class_id: u16) -> Self {
         Self {
             class_id,
             coaster: Coaster::new(DEFAULT_COAST_FRAMES),
@@ -107,42 +95,9 @@ impl BallTracker {
     }
 
     /// Override the per-frame max jump gate (radians).
-    ///
-    /// Detections whose panorama yaw/pitch is further than this from
-    /// the last accepted position are rejected. Cross-camera and
-    /// same-camera candidates use the same gate because the
-    /// underlying [`YawPitch`](reco_core::geometry::YawPitch)
-    /// yaw/pitch coordinate system is camera-agnostic.
-    pub fn with_max_jump_rad(mut self, rad: f32) -> Self {
+    pub(crate) fn with_max_jump_rad(mut self, rad: f32) -> Self {
         self.max_jump_rad = rad.max(0.0);
         self
-    }
-
-    /// Override the coast budget.
-    pub fn with_max_coast_frames(mut self, n: u32) -> Self {
-        self.coaster = Coaster::new(n);
-        self
-    }
-
-    /// Override the player-anchor radius (radians). Set to a large
-    /// value (e.g. `f32::INFINITY`) to effectively disable while
-    /// keeping the code path active.
-    pub fn with_player_anchor_rad(mut self, rad: f32) -> Self {
-        self.player_anchor_max_rad = rad.max(0.0);
-        self
-    }
-
-    /// Supply the current frame's player anchors in panorama yaw/pitch.
-    ///
-    /// Called each frame by [`observe_world`](Tracker::observe_world) from
-    /// the session's `WorldState`, after the player tracker has produced
-    /// its output for this frame. Each call replaces the previous anchors -
-    /// there is no accumulation. When no anchors are supplied, the
-    /// player-anchor filter short-circuits to "accept" (no rejection).
-    pub fn set_players(&mut self, players: &[TrackedEntity]) {
-        self.current_players.clear();
-        self.current_players
-            .extend(players.iter().map(|p| (p.yaw, p.pitch)));
     }
 
     /// Score a candidate detection against the last known position.
@@ -321,7 +276,6 @@ impl Tracker for BallTracker {
                     vec![]
                 }
             }
-            CoastStatus::Tracking => unreachable!("step_without_fresh never returns Tracking"),
         }
     }
 
@@ -329,26 +283,24 @@ impl Tracker for BallTracker {
         self.class_id
     }
 
-    /// Snapshot the current frame's players into the player-anchor
-    /// filter. The session runs the player tracker before the ball
-    /// tracker and hands the ball tracker a [`WorldState`] whose
-    /// `players` field is already populated for this frame.
-    ///
-    /// A player tracker that is not registered leaves `world.players`
-    /// empty, which `set_players` accepts — the downstream anchor
-    /// filter short-circuits to "accept" when no players are known,
-    /// preserving the Phase 2c behavior.
-    ///
-    /// [`WorldState`]: reco_core::detect::tracker::WorldState
     fn observe_world(&mut self, world: &reco_core::detect::tracker::WorldState) {
-        self.set_players(&world.players);
+        self.current_players.clear();
+        self.current_players
+            .extend(world.players.iter().map(|p| (p.yaw, p.pitch)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reco_core::detect::tracker::WorldState;
     use reco_core::geometry::YawPitch;
+
+    fn tracker_with_coast(coast_frames: u32) -> BallTracker {
+        let mut t = BallTracker::new(0);
+        t.coaster = Coaster::new(coast_frames);
+        t
+    }
 
     fn det(
         camera: CameraIndex,
@@ -371,7 +323,7 @@ mod tests {
     #[test]
     fn another_cameras_updates_cannot_renew_or_reacquire_a_held_ball() {
         for camera in [0, 1] {
-            let mut tracker = BallTracker::new(0).with_max_coast_frames(2);
+            let mut tracker = tracker_with_coast(2);
             let held = [det(camera, 0.2, 0.1, 0.8, 0.5, 0.5)];
             assert_eq!(
                 tracker.update(&held, &[camera], 0.0)[0].state,
@@ -398,7 +350,7 @@ mod tests {
 
     #[test]
     fn retained_measurements_do_not_reset_or_reacquire_a_track() {
-        let mut tracker = BallTracker::new(0).with_max_coast_frames(2);
+        let mut tracker = tracker_with_coast(2);
         let detections = [det(0, 0.2, 0.1, 0.8, 0.5, 0.5)];
         assert_eq!(
             tracker.update(&detections, &[0, 1], 0.0)[0].state,
@@ -423,7 +375,7 @@ mod tests {
     #[test]
     fn loss_budget_is_independent_of_detection_interval() {
         for interval in [1, 3, 5, 30] {
-            let mut tracker = BallTracker::new(0).with_max_coast_frames(4);
+            let mut tracker = tracker_with_coast(4);
             let detections = [det(0, 0.2, 0.1, 0.8, 0.5, 0.5)];
             tracker.update(&detections, &[0, 1], 0.0);
             let mut cached = detections.as_slice();
@@ -451,17 +403,22 @@ mod tests {
     }
 
     #[test]
-    fn empty_detections_produce_nothing() {
-        let mut t = BallTracker::new(0);
-        let out = t.update(&[], &[0, 1], 0.0);
-        assert!(out.is_empty());
-    }
+    fn input_filtering_and_initial_acquisition() {
+        let mut t = BallTracker::new(32);
+        // Empty input produces nothing.
+        assert!(t.update(&[], &[0, 1], 0.0).is_empty());
 
-    #[test]
-    fn first_detection_emits_tracking() {
-        let mut t = BallTracker::new(0);
-        let d = det(0, 0.2, 0.1, 0.8, 0.5, 0.5);
-        let out = t.update(&[d], &[0, 1], 0.0);
+        // Missing position and wrong class are ignored.
+        let mut no_pos = det(0, 0.2, 0.1, 0.8, 0.5, 0.5);
+        no_pos.class_id = 32;
+        no_pos.position = None;
+        let wrong_class = det(0, 0.2, 0.1, 0.8, 0.5, 0.5);
+        assert!(t.update(&[no_pos, wrong_class], &[0, 1], 0.0).is_empty());
+
+        // Valid detection of the configured class acquires tracking state with exact fields.
+        let mut valid = det(0, 0.2, 0.1, 0.8, 0.5, 0.5);
+        valid.class_id = 32;
+        let out = t.update(&[valid], &[0, 1], 16.6);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].state, TrackState::Tracking);
         assert_eq!(out[0].yaw, 0.2);
@@ -470,66 +427,24 @@ mod tests {
     }
 
     #[test]
-    fn non_matching_class_id_ignored() {
-        let mut t = BallTracker::new(32); // sports ball
-        let d = det(0, 0.2, 0.1, 0.8, 0.5, 0.5);
-        // d has class_id=0, tracker wants 32 — should be ignored.
-        let out = t.update(&[d], &[0, 1], 0.0);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn missing_position_ignored() {
-        let mut t = BallTracker::new(0);
-        let mut d = det(0, 0.2, 0.1, 0.8, 0.5, 0.5);
-        d.position = None;
-        let out = t.update(&[d], &[0, 1], 0.0);
-        assert!(out.is_empty());
-    }
-
-    #[test]
     fn coast_then_reacquire() {
-        let mut t = BallTracker::new(0).with_max_coast_frames(3);
-        // Frame 1: acquire.
+        let mut t = tracker_with_coast(3);
         let d1 = det(0, 0.2, 0.1, 0.8, 0.5, 0.5);
-        let out1 = t.update(&[d1], &[0, 1], 0.0);
-        assert_eq!(out1[0].state, TrackState::Tracking);
-        // Frames 2-3: no detection, coasting.
-        let out2 = t.update(&[], &[0, 1], 16.6);
-        assert_eq!(out2[0].state, TrackState::Coasting);
-        let out3 = t.update(&[], &[0, 1], 33.3);
-        assert_eq!(out3[0].state, TrackState::Coasting);
-        // Frame 4: reacquire — state back to Tracking.
+        assert_eq!(t.update(&[d1], &[0, 1], 0.0)[0].state, TrackState::Tracking);
+        assert_eq!(t.update(&[], &[0, 1], 16.6)[0].state, TrackState::Coasting);
+        assert_eq!(t.update(&[], &[0, 1], 33.3)[0].state, TrackState::Coasting);
         let d4 = det(0, 0.21, 0.11, 0.7, 0.51, 0.51);
-        let out4 = t.update(&[d4], &[0, 1], 50.0);
-        assert_eq!(out4[0].state, TrackState::Tracking);
-    }
-
-    #[test]
-    fn coast_then_lost() {
-        let mut t = BallTracker::new(0).with_max_coast_frames(2);
-        let d = det(0, 0.2, 0.1, 0.8, 0.5, 0.5);
-        t.update(&[d], &[0, 1], 0.0);
-        t.update(&[], &[0, 1], 16.6); // coast 1
-        t.update(&[], &[0, 1], 33.3); // coast 2
-        let out = t.update(&[], &[0, 1], 50.0);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].state, TrackState::Lost);
-        // One more — already lost, nothing to emit.
-        let out2 = t.update(&[], &[0, 1], 66.6);
-        assert!(out2.is_empty());
+        assert_eq!(
+            t.update(&[d4], &[0, 1], 50.0)[0].state,
+            TrackState::Tracking
+        );
     }
 
     #[test]
     fn max_jump_rejects_implausible_detection() {
         let mut t = BallTracker::new(0).with_max_jump_rad(0.1);
-        // Acquire at yaw=0.
-        let d1 = det(0, 0.0, 0.0, 0.9, 0.5, 0.5);
-        t.update(&[d1], &[0, 1], 0.0);
-        // Big jump to yaw=1.0 — exceeds 0.1 gate.
-        let d2 = det(0, 1.0, 0.0, 0.9, 0.5, 0.5);
-        let out = t.update(&[d2], &[0, 1], 16.6);
-        // No fresh accepted — tracker coasts on the last known.
+        t.update(&[det(0, 0.0, 0.0, 0.9, 0.5, 0.5)], &[0, 1], 0.0);
+        let out = t.update(&[det(0, 1.0, 0.0, 0.9, 0.5, 0.5)], &[0, 1], 16.6);
         assert_eq!(out[0].state, TrackState::Coasting);
         assert_eq!(out[0].yaw, 0.0);
     }
@@ -537,61 +452,18 @@ mod tests {
     #[test]
     fn cross_camera_handoff_tracks() {
         let mut t = BallTracker::new(0).with_max_jump_rad(0.3);
-        // Acquire on left at yaw=0.15.
-        let d1 = det(0, 0.15, 0.0, 0.8, 0.9, 0.5);
-        let out1 = t.update(&[d1], &[0, 1], 0.0);
+        let out1 = t.update(&[det(0, 0.15, 0.0, 0.8, 0.9, 0.5)], &[0, 1], 0.0);
         assert_eq!(out1[0].origin, 0);
-        // Next frame: right camera reports the same ball at close yaw.
-        // Even though pixel coords are totally different (ball now at
-        // left edge of right frame), the panorama yaw distance (0.05)
-        // is within max_jump — tracker must switch cameras.
-        let d2 = det(1, 0.20, 0.0, 0.75, 0.05, 0.5);
-        let out2 = t.update(&[d2], &[0, 1], 16.6);
+        let out2 = t.update(&[det(1, 0.20, 0.0, 0.75, 0.05, 0.5)], &[0, 1], 16.6);
         assert_eq!(out2[0].state, TrackState::Tracking);
         assert_eq!(out2[0].origin, 1);
     }
 
     #[test]
-    fn player_anchor_rejects_far_ball_when_players_present() {
-        let mut t = BallTracker::new(0).with_player_anchor_rad(0.1);
-        // Inject one player at yaw=1.0.
-        let player = TrackedEntity {
-            id: 1,
-            class_id: 0,
-            yaw: 1.0,
-            pitch: 0.0,
-            confidence: 0.9,
-            state: TrackState::Tracking,
-            age_frames: 5,
-            origin: 1,
-        };
-        t.set_players(&[player]);
-        // Ball at yaw=0.2 is 0.8 rad from player — rejected.
-        let d = det(0, 0.2, 0.0, 0.9, 0.5, 0.5);
-        let out = t.update(&[d], &[0, 1], 0.0);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn player_anchor_no_op_when_no_players_set() {
-        let mut t = BallTracker::new(0).with_player_anchor_rad(0.1);
-        // No set_players() call — filter should not reject.
-        let d = det(0, 0.2, 0.0, 0.9, 0.5, 0.5);
-        let out = t.update(&[d], &[0, 1], 0.0);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].state, TrackState::Tracking);
-    }
-
-    #[test]
-    fn class_id_accessor() {
-        let t = BallTracker::new(32);
-        assert_eq!(t.class_id(), 32);
-    }
-
-    #[test]
-    fn observe_world_populates_player_anchors() {
-        use reco_core::detect::tracker::WorldState;
-        let mut t = BallTracker::new(0).with_player_anchor_rad(0.1);
+    fn observe_world_player_anchors_gate_and_reset() {
+        let mut t = BallTracker::new(0);
+        let far_ball = det(0, 0.2, 0.0, 0.9, 0.5, 0.5);
+        let near_ball = det(0, 0.95, 0.0, 0.9, 0.5, 0.5);
         let player = TrackedEntity {
             id: 7,
             class_id: 0,
@@ -602,50 +474,42 @@ mod tests {
             age_frames: 3,
             origin: 1,
         };
-        let world = WorldState {
+
+        // With players present, far ball (> 0.20 rad) is rejected while near ball passes.
+        t.observe_world(&WorldState {
             ball: None,
             players: vec![player],
-        };
-        t.observe_world(&world);
-        // A ball far from the (only) player must be rejected by the
-        // anchor filter — proves observe_world propagated players.
-        let d = det(0, 0.2, 0.0, 0.9, 0.5, 0.5);
-        let out = t.update(&[d], &[0, 1], 0.0);
-        assert!(out.is_empty(), "observe_world did not populate anchors");
-    }
+        });
+        assert!(t.update(&[far_ball], &[0, 1], 0.0).is_empty());
+        let accepted = t.update(&[near_ball], &[0, 1], 16.6);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].state, TrackState::Tracking);
 
-    #[test]
-    fn observe_world_empty_players_leaves_filter_as_noop() {
-        use reco_core::detect::tracker::WorldState;
-        let mut t = BallTracker::new(0).with_player_anchor_rad(0.1);
-        // Pre-seed with anchors, then observe an empty world: set_players
-        // replaces (does not accumulate), so the filter becomes a no-op.
-        let player = TrackedEntity {
-            id: 1,
-            class_id: 0,
-            yaw: 1.0,
-            pitch: 0.0,
-            confidence: 0.9,
-            state: TrackState::Tracking,
-            age_frames: 1,
-            origin: 1,
-        };
-        t.set_players(&[player]);
-        t.observe_world(&WorldState::default());
-        let d = det(0, 0.2, 0.0, 0.9, 0.5, 0.5);
-        let out = t.update(&[d], &[0, 1], 0.0);
+        // Observing an empty world replaces anchors so the filter becomes a no-op again.
+        let mut fresh = BallTracker::new(0);
+        fresh.observe_world(&WorldState {
+            ball: None,
+            players: vec![TrackedEntity {
+                id: 1,
+                class_id: 0,
+                yaw: 1.0,
+                pitch: 0.0,
+                confidence: 0.9,
+                state: TrackState::Tracking,
+                age_frames: 1,
+                origin: 1,
+            }],
+        });
+        fresh.observe_world(&WorldState::default());
+        let out = fresh.update(&[far_ball], &[0, 1], 0.0);
         assert_eq!(out.len(), 1, "empty world should reset anchors");
+        assert_eq!(out[0].state, TrackState::Tracking);
     }
 
     #[test]
     fn prefers_closer_candidate_over_higher_confidence() {
         let mut t = BallTracker::new(0).with_max_jump_rad(1.0);
-        // Acquire at yaw=0.0.
-        let d0 = det(0, 0.0, 0.0, 0.9, 0.5, 0.5);
-        t.update(&[d0], &[0, 1], 0.0);
-        // Two candidates: one high-conf far (0.4 rad), one low-conf close (0.05 rad).
-        // Score balances proximity against confidence (0.1-rad weight);
-        // the close candidate wins because proximity dominates.
+        t.update(&[det(0, 0.0, 0.0, 0.9, 0.5, 0.5)], &[0, 1], 0.0);
         let far = det(0, 0.40, 0.0, 0.95, 0.5, 0.5);
         let near = det(0, 0.05, 0.0, 0.55, 0.5, 0.5);
         let out = t.update(&[far, near], &[0, 1], 16.6);

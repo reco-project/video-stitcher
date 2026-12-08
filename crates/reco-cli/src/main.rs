@@ -929,8 +929,6 @@ fn main() -> anyhow::Result<()> {
                 return camera::run_live_calibrate(
                     cam_config,
                     &calibration,
-                    capture_width,
-                    capture_height,
                     calibrate_frames,
                     left_lens_profile.as_deref(),
                     right_lens_profile.as_deref(),
@@ -941,7 +939,6 @@ fn main() -> anyhow::Result<()> {
             camera::run_camera(
                 camera::CameraRunConfig {
                     cam_config,
-                    capture_fps,
                     calibration: &calibration,
                     output: &output,
                     width,
@@ -1054,42 +1051,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stitch_rejects_unknown_tracking_modes_before_startup() {
-        let args = [
-            "reco",
-            "stitch",
-            "left.mp4",
-            "right.mp4",
-            "-c",
-            "match.json",
-            "--tracking",
+    fn tracking_mode_rejects_unknown_values_before_startup() {
+        let commands: &[&[&str]] = &[
+            &[
+                "reco",
+                "stitch",
+                "left.mp4",
+                "right.mp4",
+                "-c",
+                "match.json",
+                "--tracking",
+            ],
+            #[cfg(feature = "gstreamer")]
+            &[
+                "reco",
+                "camera",
+                "--left-device",
+                "0",
+                "--right-device",
+                "1",
+                "-c",
+                "match.json",
+                "-o",
+                "out.mp4",
+                "--tracking",
+            ],
         ];
-        for mode in ["field", "ball", "sweep"] {
-            assert!(Cli::try_parse_from(args.into_iter().chain([mode])).is_ok());
+        for &args in commands {
+            for mode in ["field", "ball", "sweep"] {
+                assert!(Cli::try_parse_from(args.iter().copied().chain([mode])).is_ok());
+            }
+            assert!(Cli::try_parse_from(args.iter().copied().chain(["bal"])).is_err());
         }
-        assert!(Cli::try_parse_from(args.into_iter().chain(["bal"])).is_err());
-    }
-
-    #[cfg(feature = "gstreamer")]
-    #[test]
-    fn camera_rejects_unknown_tracking_modes_before_startup() {
-        let args = [
-            "reco",
-            "camera",
-            "--left-device",
-            "0",
-            "--right-device",
-            "1",
-            "-c",
-            "match.json",
-            "-o",
-            "out.mp4",
-            "--tracking",
-        ];
-        for mode in ["field", "ball", "sweep"] {
-            assert!(Cli::try_parse_from(args.into_iter().chain([mode])).is_ok());
-        }
-        assert!(Cli::try_parse_from(args.into_iter().chain(["bal"])).is_err());
     }
 
     #[test]
@@ -1188,40 +1181,39 @@ mod tests {
         assert_eq!(panorama_vertical_fov, Some(110.0));
     }
 
-    #[cfg(feature = "gstreamer")]
+    #[cfg(any(feature = "gstreamer", feature = "libcamera"))]
     #[test]
-    fn camera_rejects_zero_capture_fps_before_startup() {
-        let args = [
-            "reco",
-            "camera",
-            "--left-device",
-            "0",
-            "--right-device",
-            "1",
-            "-c",
-            "match.json",
-            "-o",
-            "out.mp4",
-            "--capture-fps",
+    fn capture_commands_reject_zero_capture_fps_before_startup() {
+        let commands: &[&[&str]] = &[
+            #[cfg(feature = "gstreamer")]
+            &[
+                "reco",
+                "camera",
+                "--left-device",
+                "0",
+                "--right-device",
+                "1",
+                "-c",
+                "match.json",
+                "-o",
+                "out.mp4",
+                "--capture-fps",
+            ],
+            #[cfg(feature = "libcamera")]
+            &[
+                "reco",
+                "libcamera",
+                "-c",
+                "match.json",
+                "-o",
+                "out.mp4",
+                "--capture-fps",
+            ],
         ];
-        assert!(Cli::try_parse_from(args.into_iter().chain(["0"])).is_err());
-        assert!(Cli::try_parse_from(args.into_iter().chain(["1"])).is_ok());
-    }
-
-    #[cfg(feature = "libcamera")]
-    #[test]
-    fn libcamera_rejects_zero_capture_fps_before_startup() {
-        let args = [
-            "reco",
-            "libcamera",
-            "-c",
-            "match.json",
-            "-o",
-            "out.mp4",
-            "--capture-fps",
-        ];
-        assert!(Cli::try_parse_from(args.into_iter().chain(["0"])).is_err());
-        assert!(Cli::try_parse_from(args.into_iter().chain(["1"])).is_ok());
+        for &args in commands {
+            assert!(Cli::try_parse_from(args.iter().copied().chain(["0"])).is_err());
+            assert!(Cli::try_parse_from(args.iter().copied().chain(["1"])).is_ok());
+        }
     }
 
     #[test]

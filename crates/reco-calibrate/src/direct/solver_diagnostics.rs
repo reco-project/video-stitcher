@@ -11,7 +11,7 @@ fn number(value: &Value) -> Result<f64, String> {
 }
 
 // Diagnostic adapter; not part of the native calibration call path.
-pub fn solve(
+pub(super) fn solve(
     request: &Value,
     stage: &Stage,
     pool: &rayon::ThreadPool,
@@ -54,7 +54,7 @@ pub fn solve(
     Ok(output)
 }
 
-pub(crate) fn encode_solution(r: &Solution) -> Value {
+fn encode_solution(r: &Solution) -> Value {
     json!({
         "x":r.x,"cost":r.cost,"status":r.status,"success":r.success,"iterations":r.iterations,
         "seconds":r.elapsed.as_secs_f64(),"calibration":r.calibration,"margin":r.margin,
@@ -64,7 +64,7 @@ pub(crate) fn encode_solution(r: &Solution) -> Value {
     })
 }
 
-pub fn inspect(
+pub(super) fn inspect(
     request: &Value,
     stage: &Stage,
     pool: &rayon::ThreadPool,

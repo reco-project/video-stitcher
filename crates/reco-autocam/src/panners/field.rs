@@ -28,11 +28,15 @@
 //! emits a log line so an operator can reconstruct the camera's
 //! decisions from the log alone.
 
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 use reco_core::detect::panner::{PanContext, Panner};
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 use reco_core::detect::tracker::{TrackState, TrackedEntity, WorldState};
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 use reco_core::geometry::WorldPose;
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 const LOG_INTERVAL: u64 = 30;
 
 /// How the panner chooses what to frame each frame.
@@ -254,7 +258,7 @@ pub const PRESET_NAMES: &[&str] = &["broadcast", "action", "frame_all"];
 
 impl FieldPannerConfig {
     /// Calm, anticipatory broadcast framing - the validated default.
-    pub fn broadcast() -> Self {
+    pub(crate) fn broadcast() -> Self {
         Self {
             ball_weight: 0.20,
             ..Self::default()
@@ -262,7 +266,7 @@ impl FieldPannerConfig {
     }
 
     /// Tighter, more reactive follow for highlight-style energy.
-    pub fn action() -> Self {
+    fn action() -> Self {
         Self {
             dead_zone_rad: 0.12,
             fov_tight: 20.0,
@@ -276,7 +280,7 @@ impl FieldPannerConfig {
     }
 
     /// Keep every player in frame (team framing).
-    pub fn frame_all() -> Self {
+    fn frame_all() -> Self {
         Self {
             framing: FramingMode::FrameAll,
             confidence_weighted: false,
@@ -298,17 +302,9 @@ impl FieldPannerConfig {
     }
 
     /// Clamp every field to its valid range, returning a corrected copy.
-    ///
-    /// Deserialized or struct-literal configs (a hand-written
-    /// `--panner-config` JSON, a consumer building the struct directly)
-    /// can carry out-of-range or inverted values. The most dangerous is an
-    /// inverted FOV range (`fov_tight > fov_wide`), which would make
-    /// `f32::clamp` panic on every frame in `target_fov`.
-    /// This also bounds the EMA factors, weights, and the reactivity
-    /// multiplier so a typo cannot send the camera unbounded. Logs a
-    /// warning naming the correction when it changes anything.
+    #[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
     #[must_use]
-    pub fn sanitized(mut self) -> Self {
+    fn sanitized(mut self) -> Self {
         let before = self.clone();
         // FOV range: ordered and strictly positive.
         let lo = self.fov_tight.min(self.fov_wide).max(1.0);
@@ -343,6 +339,7 @@ impl FieldPannerConfig {
 }
 
 /// Intermediate cluster descriptor produced by the pipeline.
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 struct Cluster {
     yaw: f32,
     pitch: f32,
@@ -352,7 +349,8 @@ struct Cluster {
 
 /// Field-aware panner that follows the densest group of tracked
 /// players, with optional ball blending and dynamic FOV.
-pub struct FieldPanner {
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
+pub(crate) struct FieldPanner {
     config: FieldPannerConfig,
     yaw: f32,
     pitch: f32,
@@ -378,6 +376,7 @@ pub struct FieldPanner {
     last_debug: Option<FieldPannerDebug>,
 }
 
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 struct FieldPannerDebug {
     cluster_yaw: f32,
     cluster_pitch: f32,
@@ -391,12 +390,9 @@ struct FieldPannerDebug {
     fov_target: f32,
 }
 
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 impl FieldPanner {
-    pub fn new(fps: f32) -> Self {
-        Self::with_config(fps, FieldPannerConfig::default())
-    }
-
-    pub fn with_config(fps: f32, config: FieldPannerConfig) -> Self {
+    pub(crate) fn with_config(fps: f32, config: FieldPannerConfig) -> Self {
         let fps = fps.clamp(1.0, 1000.0);
         let config = config.sanitized();
         let current_fov = config.fov_default;
@@ -423,31 +419,31 @@ impl FieldPanner {
         }
     }
 
-    pub fn with_ball_weight(mut self, weight: f32) -> Self {
-        self.config.ball_weight = weight.clamp(0.0, 1.0);
-        self
-    }
-
-    pub fn with_fov_range(mut self, tight: f32, wide: f32) -> Self {
-        // Order defensively so an inverted range can't panic target_fov.
-        self.config.fov_tight = tight.min(wide).max(1.0);
-        self.config.fov_wide = tight.max(wide).max(self.config.fov_tight);
-        self
-    }
-
-    pub fn with_cluster_alpha(mut self, alpha: f32) -> Self {
-        self.config.cluster_alpha = alpha.clamp(0.001, 1.0);
-        self
+    /// Confidence-weighted (or geometric when `confidence_weighted` is off) mean.
+    fn weighted_mean(&self, points: &[(f32, f32, f32)]) -> Option<(f32, f32)> {
+        let mut sum_yaw = 0.0_f32;
+        let mut sum_pitch = 0.0_f32;
+        let mut total_w = 0.0_f32;
+        for &(yaw, pitch, conf) in points {
+            let w = if self.config.confidence_weighted {
+                conf
+            } else {
+                1.0
+            };
+            sum_yaw += yaw * w;
+            sum_pitch += pitch * w;
+            total_w += w;
+        }
+        if total_w <= 0.0 {
+            return None;
+        }
+        let cy = sum_yaw / total_w;
+        let cp = sum_pitch / total_w;
+        (cy.is_finite() && cp.is_finite()).then_some((cy, cp))
     }
 
     /// Convert live tracked players to `(yaw, pitch, confidence)`
     /// tuples for the clustering pipeline.
-    ///
-    /// Lost entities are dropped — a tracker may report them for one
-    /// final frame so consumers can observe the transition, but they
-    /// have no meaningful centroid contribution. Class filtering and
-    /// cross-camera handling are the provider's job; the panner just
-    /// consumes the points.
     fn to_points(&self, players: &[TrackedEntity]) -> Vec<(f32, f32, f32)> {
         players
             .iter()
@@ -458,40 +454,17 @@ impl FieldPanner {
 
     /// Trimmed robust centroid: keep the densest `keep_fraction` of
     /// the players, drop the rest as outliers (goalkeeper, subs).
-    ///
-    /// Take the confidence-weighted mean, measure each player's
-    /// distance to it, and return the closest `keep_fraction` as the
-    /// inlier set - one pass, one knob. The downstream centroid EMA in
-    /// [`smooth_centroid`](Self::smooth_centroid) absorbs the small
-    /// step when a boundary player flips in or out, so the hard trim
-    /// does not teleport the camera.
     fn cluster_and_trim(&self, points: &[(f32, f32, f32)]) -> Vec<(f32, f32, f32)> {
         if points.len() < self.config.min_cluster {
             return Vec::new();
         }
-        // Trim reference: confidence-weighted mean, or a plain geometric
-        // mean when `confidence_weighted` is off (weight every player 1).
-        let weight = |c: f32| {
-            if self.config.confidence_weighted {
-                c
-            } else {
-                1.0
-            }
+        let Some((cy, cp)) = self.weighted_mean(points) else {
+            return Vec::new();
         };
-        let total_w: f32 = points.iter().map(|(_, _, c)| weight(*c)).sum();
-        if total_w <= 0.0 {
-            return Vec::new();
-        }
-        let cy: f32 = points.iter().map(|(y, _, c)| y * weight(*c)).sum::<f32>() / total_w;
-        let cp: f32 = points.iter().map(|(_, p, c)| p * weight(*c)).sum::<f32>() / total_w;
-        if !cy.is_finite() || !cp.is_finite() {
-            return Vec::new();
-        }
 
         // Keep the closest `keep_fraction` of players, but never fewer
         // than `min_cluster`.
-        let keep_fraction = self.config.keep_fraction.clamp(0.0, 1.0);
-        let keep_count = ((points.len() as f32 * keep_fraction).round() as usize)
+        let keep_count = ((points.len() as f32 * self.config.keep_fraction).round() as usize)
             .clamp(self.config.min_cluster, points.len());
 
         let dist_sq = |&(y, p, _): &(f32, f32, f32)| (y - cy).powi(2) + (p - cp).powi(2);
@@ -555,30 +528,9 @@ impl FieldPanner {
     /// Cluster centroid (confidence-weighted unless the config opts out)
     /// followed by EMA smoothing.
     fn smooth_centroid(&mut self, core: &[(f32, f32, f32)]) -> (f32, f32) {
-        let weight = |c: f32| {
-            if self.config.confidence_weighted {
-                c
-            } else {
-                1.0
-            }
+        let Some((raw_yaw, raw_pitch)) = self.weighted_mean(core) else {
+            return (self.ema_yaw, self.ema_pitch);
         };
-        let mut sum_yaw = 0.0_f32;
-        let mut sum_pitch = 0.0_f32;
-        let mut total_weight = 0.0_f32;
-        for &(yaw, pitch, conf) in core {
-            let w = weight(conf);
-            sum_yaw += yaw * w;
-            sum_pitch += pitch * w;
-            total_weight += w;
-        }
-        if total_weight <= 0.0 {
-            return (self.ema_yaw, self.ema_pitch);
-        }
-        let raw_yaw = sum_yaw / total_weight;
-        let raw_pitch = sum_pitch / total_weight;
-        if !raw_yaw.is_finite() || !raw_pitch.is_finite() {
-            return (self.ema_yaw, self.ema_pitch);
-        }
         self.ema_step(raw_yaw, raw_pitch)
     }
 
@@ -669,23 +621,11 @@ impl FieldPanner {
         match self.config.framing {
             FramingMode::Action => {
                 let core = self.select_core(&points);
-                if !core.is_empty() {
-                    let weight = |c: f32| {
-                        if self.config.confidence_weighted {
-                            c
-                        } else {
-                            1.0
-                        }
-                    };
-                    let total: f32 = core.iter().map(|(_, _, c)| weight(*c)).sum();
-                    if total > 0.0 {
-                        let cy = core.iter().map(|(y, _, c)| y * weight(*c)).sum::<f32>() / total;
-                        let cp = core.iter().map(|(_, p, c)| p * weight(*c)).sum::<f32>() / total;
-                        return Some((
-                            cy * (1.0 + self.config.edge_push),
-                            cp + self.config.pitch_bias,
-                        ));
-                    }
+                if let Some((cy, cp)) = self.weighted_mean(&core) {
+                    return Some((
+                        cy * (1.0 + self.config.edge_push),
+                        cp + self.config.pitch_bias,
+                    ));
                 }
             }
             FramingMode::FrameAll => {
@@ -707,6 +647,7 @@ impl FieldPanner {
 /// Axis-aligned bounding box of the finite points: returns
 /// `(center_yaw, center_pitch, half_yaw_extent, half_pitch_extent)`,
 /// or `None` if no point has finite coordinates.
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 fn bbox(points: &[(f32, f32, f32)]) -> Option<(f32, f32, f32, f32)> {
     let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
     let (mut min_p, mut max_p) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -731,6 +672,7 @@ fn bbox(points: &[(f32, f32, f32)]) -> Option<(f32, f32, f32, f32)> {
     }
 }
 
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 impl FieldPanner {
     /// Dynamic FOV: player spread + distance + edge + velocity biases,
     /// then widened if needed to keep the ball in frame.
@@ -774,12 +716,7 @@ impl FieldPanner {
     }
 }
 
-impl Default for FieldPanner {
-    fn default() -> Self {
-        Self::new(30.0)
-    }
-}
-
+#[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 impl Panner for FieldPanner {
     fn decide(&mut self, world: &WorldState, ctx: &PanContext<'_>) -> WorldPose {
         // No buffer: empty future, so the reactive (non-lookahead)
@@ -1297,6 +1234,19 @@ mod tests {
         }
     }
 
+    fn run(
+        p: &mut FieldPanner,
+        w: &WorldState,
+        cal: &reco_core::calibration::Calibration,
+        frames: u64,
+    ) -> WorldPose {
+        let mut out = p.decide(w, &ctx(0, cal));
+        for i in 1..frames {
+            out = p.decide(w, &ctx(i, cal));
+        }
+        out
+    }
+
     fn tight_world() -> WorldState {
         WorldState {
             ball: None,
@@ -1312,8 +1262,6 @@ mod tests {
 
     #[test]
     fn follows_player_centroid() {
-        // dead_zone off: this asserts the exact converged aim, which the
-        // default dead-zone would (by design) stop short of.
         let mut p = FieldPanner::with_config(
             30.0,
             FieldPannerConfig {
@@ -1321,16 +1269,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let cal = cal();
-        let w = tight_world();
-        // Per-frame delta clamp (0.015 rad) means the pose needs many
-        // frames to converge on the target. Run until it settles.
-        let mut out = p.decide(&w, &ctx(0, &cal));
-        for i in 1..200 {
-            out = p.decide(&w, &ctx(i, &cal));
-        }
-        // Trimmed centroid on 5 evenly-spaced players at 0.28..0.44
-        // (keep 80% = 4) converges near the mean 0.36. Edge push 15%.
+        let out = run(&mut p, &tight_world(), &cal(), 200);
+        // Mean 0.36 with 15% edge push -> ~0.414.
         assert!(
             (out.yaw - 0.414).abs() < 0.03,
             "expected ~0.414, got {}",
@@ -1340,46 +1280,17 @@ mod tests {
 
     #[test]
     fn no_cluster_holds_position() {
-        let mut p = FieldPanner::new(30.0);
+        let mut p = FieldPanner::with_config(30.0, FieldPannerConfig::default());
         let cal = cal();
-        // Seed a pose then send an empty world — must not move.
         p.yaw = 0.3;
         p.pitch = 0.05;
-        let out = p.decide(
-            &WorldState {
-                ball: None,
-                players: vec![],
-            },
-            &ctx(0, &cal),
-        );
+        let out = p.decide(&WorldState::default(), &ctx(0, &cal));
         assert!((out.yaw - 0.3).abs() < 1e-6);
         assert!((out.pitch - 0.05).abs() < 1e-6);
     }
 
     #[test]
-    fn trim_excludes_goalkeeper_outlier() {
-        let mut p = FieldPanner::new(30.0);
-        let cal = cal();
-        let w = WorldState {
-            ball: None,
-            players: vec![
-                player(0.30, 0.0, 1),
-                player(0.34, 0.0, 2),
-                player(0.38, 0.0, 3),
-                player(0.42, 0.0, 4),
-                player(2.0, 0.0, 99), // goalkeeper far away
-            ],
-        };
-        let out = p.decide(&w, &ctx(0, &cal));
-        assert!(
-            out.yaw < 1.0,
-            "goalkeeper must not drag centroid: yaw={}",
-            out.yaw
-        );
-    }
-
-    #[test]
-    fn keep_fraction_trims_farthest_players() {
+    fn trimmed_mean_trims_outliers_and_respects_min_cluster() {
         let p = FieldPanner::with_config(
             30.0,
             FieldPannerConfig {
@@ -1387,26 +1298,20 @@ mod tests {
                 ..Default::default()
             },
         );
-        // 3 tight players + 2 far outliers. keep 60% of 5 = 3.
-        let points = vec![
+        let kept = p.cluster_and_trim(&[
             (0.30, 0.0, 1.0),
             (0.32, 0.0, 1.0),
             (0.34, 0.0, 1.0),
             (1.50, 0.0, 1.0),
             (1.60, 0.0, 1.0),
-        ];
-        let kept = p.cluster_and_trim(&points);
+        ]);
         assert_eq!(kept.len(), 3, "keep 0.6 of 5 = 3");
         assert!(
             kept.iter().all(|&(y, _, _)| y < 0.5),
-            "the tight trio survives, outliers dropped: {kept:?}"
+            "outliers dropped: {kept:?}"
         );
-    }
 
-    #[test]
-    fn keep_fraction_respects_min_cluster_floor() {
-        // A tiny keep_fraction still keeps at least min_cluster players.
-        let p = FieldPanner::with_config(
+        let floored = FieldPanner::with_config(
             30.0,
             FieldPannerConfig {
                 keep_fraction: 0.01,
@@ -1414,22 +1319,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        let points = vec![
+        let kept = floored.cluster_and_trim(&[
             (0.00, 0.0, 1.0),
             (0.10, 0.0, 1.0),
             (0.20, 0.0, 1.0),
             (5.00, 0.0, 1.0),
-        ];
-        let kept = p.cluster_and_trim(&points);
+        ]);
         assert_eq!(kept.len(), 2, "min_cluster floors the keep count");
     }
 
     #[test]
     fn ball_only_follows_ball_without_cluster() {
-        // No players (no cluster) but a ball is present: FieldPanner
-        // follows the ball directly instead of holding. This is what
-        // lets one panner serve ball-centric modes too.
-        // ball_weight 0.5 > 0; dead-zone off to assert exact convergence.
         let mut p = FieldPanner::with_config(
             30.0,
             FieldPannerConfig {
@@ -1437,31 +1337,18 @@ mod tests {
                 ..Default::default()
             },
         );
-        let cal = cal();
         let w = WorldState {
             ball: Some(ball(0.5, 0.1)),
             players: vec![],
         };
-        let mut out = p.decide(&w, &ctx(0, &cal));
-        for i in 1..300 {
-            out = p.decide(&w, &ctx(i, &cal));
-        }
-        assert!(
-            (out.yaw - 0.5).abs() < 0.05,
-            "ball-only should converge near ball yaw 0.5, got {}",
-            out.yaw
-        );
-        assert!(
-            (out.pitch - 0.1).abs() < 0.05,
-            "ball-only should converge near ball pitch 0.1, got {}",
-            out.pitch
-        );
+        let out = run(&mut p, &w, &cal(), 300);
+        assert!((out.yaw - 0.5).abs() < 0.05, "got {}", out.yaw);
+        assert!((out.pitch - 0.1).abs() < 0.05, "got {}", out.pitch);
     }
 
     #[test]
     fn lookahead_lead_aims_ahead_of_current() {
         let cal = cal();
-        // Current cluster centered at yaw 0; the action is heading to 0.5.
         let cur = WorldState {
             ball: None,
             players: vec![
@@ -1478,9 +1365,6 @@ mod tests {
                 player(0.50, 0.0, 3),
             ],
         };
-        // Isolate the lead: reactivity 1.0 (no damping boost) and
-        // dead_zone 0.0 (so the lead isn't masked by the hold). Run a
-        // few frames so the EMA-smoothed lead builds and moves the aim.
         let cfg = FieldPannerConfig {
             lookahead_reactivity: 1.0,
             lead_gain: 1.0,
@@ -1499,7 +1383,7 @@ mod tests {
         }
         assert!(
             out_la.yaw > out_no.yaw,
-            "lead should push the aim toward the future cluster: no-lead {} vs lead {}",
+            "lead should push aim toward future cluster: no-lead {} vs lead {}",
             out_no.yaw,
             out_la.yaw
         );
@@ -1507,15 +1391,16 @@ mod tests {
 
     #[test]
     fn ball_blend_pulls_toward_ball() {
-        let mut p = FieldPanner::new(30.0).with_ball_weight(0.3);
-        let cal = cal();
+        let mut p = FieldPanner::with_config(
+            30.0,
+            FieldPannerConfig {
+                ball_weight: 0.3,
+                ..Default::default()
+            },
+        );
         let mut w = tight_world();
         w.ball = Some(ball(0.80, 0.0));
-        let mut out = p.decide(&w, &ctx(0, &cal));
-        for i in 1..200 {
-            out = p.decide(&w, &ctx(i, &cal));
-        }
-        // Ball at 0.80 pulls toward it, but not all the way.
+        let out = run(&mut p, &w, &cal(), 200);
         assert!(out.yaw > 0.414, "ball should pull yaw up, got {}", out.yaw);
         assert!(out.yaw < 0.80, "ball should not dominate, got {}", out.yaw);
     }
@@ -1530,17 +1415,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        let cal = cal();
         let mut w = tight_world();
         let mut lost = ball(0.80, 0.0);
         lost.state = TrackState::Lost;
         w.ball = Some(lost);
-        let mut out = p.decide(&w, &ctx(0, &cal));
-        for i in 1..200 {
-            out = p.decide(&w, &ctx(i, &cal));
-        }
-        // Lost ball must not pull the centroid — output should match
-        // pure-cluster output for the same players.
+        let out = run(&mut p, &w, &cal(), 200);
         assert!(
             (out.yaw - 0.414).abs() < 0.03,
             "lost ball must not pull, got {}",
@@ -1550,107 +1429,61 @@ mod tests {
 
     #[test]
     fn lost_players_excluded() {
-        let mut p = FieldPanner::new(30.0);
-        let cal = cal();
-        // Four live players at tight cluster + one lost player far
-        // away. The lost one must be ignored so it can't drag the
-        // centroid off the cluster.
-        let mut lost = player(2.0, 0.0, 99);
-        lost.state = TrackState::Lost;
-        let w = WorldState {
-            ball: None,
-            players: vec![
-                player(0.28, 0.0, 1),
-                player(0.32, 0.0, 2),
-                player(0.36, 0.0, 3),
-                player(0.40, 0.0, 4),
-                lost,
-            ],
-        };
-        let out = p.decide(&w, &ctx(0, &cal));
-        assert!(
-            out.yaw < 1.0,
-            "lost player must not drag centroid: yaw={}",
-            out.yaw
+        let p = FieldPanner::with_config(30.0, FieldPannerConfig::default());
+        let mut lost_a = player(2.0, 0.0, 98);
+        lost_a.state = TrackState::Lost;
+        let mut lost_b = player(2.0, 0.0, 99);
+        lost_b.state = TrackState::Lost;
+        let live_and_lost = vec![player(0.30, 0.0, 1), lost_a, lost_b];
+        assert_eq!(p.to_points(&live_and_lost).len(), 1);
+        assert_eq!(
+            p.raw_target(&WorldState {
+                ball: None,
+                players: vec![lost_a, lost_b],
+            }),
+            None
         );
     }
 
     #[test]
-    fn fov_narrows_for_tight_cluster() {
-        let p = FieldPanner::new(30.0);
-        let tight = p.target_fov(0.05, 0.0, 0.0);
-        let wide = p.target_fov(0.40, 0.0, 0.0);
-        assert!(tight < wide, "tight={tight} wide={wide}");
-    }
-
-    #[test]
-    fn fov_tighter_when_far() {
-        let p = FieldPanner::new(30.0);
+    fn action_fov_responds_to_spread_and_distance() {
         let defaults = FieldPannerConfig::default();
-        let near = p.target_fov(0.20, defaults.pitch_near, 0.0);
-        let far = p.target_fov(0.20, defaults.pitch_far, 0.0);
-        assert!(far < near, "far={far} near={near}");
+        let p = FieldPanner::with_config(30.0, defaults.clone());
+        assert!(p.target_fov(0.05, 0.0, 0.0) < p.target_fov(0.40, 0.0, 0.0));
+        assert!(
+            p.target_fov(0.20, defaults.pitch_far, 0.0)
+                < p.target_fov(0.20, defaults.pitch_near, 0.0)
+        );
     }
 
     #[test]
-    fn fov_ema_does_not_latch_on_nan() {
-        let mut p = FieldPanner::new(30.0);
-        let cal = cal();
-        let baseline = p.current_fov;
-        let nan_players: Vec<TrackedEntity> =
-            (0..5).map(|i| player(f32::NAN, f32::NAN, i)).collect();
-        let w = WorldState {
-            ball: None,
-            players: nan_players,
-        };
-        p.decide(&w, &ctx(0, &cal));
-        assert!(p.current_fov.is_finite(), "FOV latched NaN");
-        assert!((p.current_fov - baseline).abs() < 1e-6);
-    }
-
-    #[test]
-    fn yaw_pitch_do_not_latch_on_nan() {
-        let mut p = FieldPanner::new(30.0);
+    fn nan_players_do_not_latch_pose_or_fov() {
+        let mut p = FieldPanner::with_config(30.0, FieldPannerConfig::default());
         let cal = cal();
         p.yaw = 0.3;
         p.pitch = 0.05;
-        let nan_players: Vec<TrackedEntity> =
-            (0..5).map(|i| player(f32::NAN, f32::NAN, i)).collect();
+        let baseline_fov = p.current_fov;
         let w = WorldState {
             ball: None,
-            players: nan_players,
+            players: (0..5).map(|i| player(f32::NAN, f32::NAN, i)).collect(),
         };
         p.decide(&w, &ctx(0, &cal));
-        assert!(p.yaw.is_finite());
-        assert!(p.pitch.is_finite());
-        assert!((p.yaw - 0.3).abs() < 1e-6);
-        assert!((p.pitch - 0.05).abs() < 1e-6);
-    }
-
-    #[test]
-    fn position_includes_fov() {
-        let mut p = FieldPanner::new(30.0);
-        let cal = cal();
-        let out = p.decide(&tight_world(), &ctx(0, &cal));
-        assert!(out.fov_degrees.is_finite() && out.fov_degrees > 0.0);
+        assert!(p.yaw.is_finite() && (p.yaw - 0.3).abs() < 1e-6);
+        assert!(p.pitch.is_finite() && (p.pitch - 0.05).abs() < 1e-6);
+        assert!(p.current_fov.is_finite() && (p.current_fov - baseline_fov).abs() < 1e-6);
     }
 
     fn frame_all_config() -> FieldPannerConfig {
         FieldPannerConfig {
             framing: FramingMode::FrameAll,
-            dead_zone_rad: 0.0, // let the aim converge exactly for the assert
+            dead_zone_rad: 0.0,
             ..Default::default()
         }
     }
 
     #[test]
     fn frame_all_aims_at_bbox_midpoint_not_mean() {
-        // Players bunched low + one high: midpoint of [0.0, 0.5] = 0.25,
-        // whereas the mean would sit at ~0.2. Frame-all must use the
-        // midpoint (and apply no edge-push), so the lone player isn't
-        // clipped.
         let mut p = FieldPanner::with_config(30.0, frame_all_config());
-        let cal = cal();
         let w = WorldState {
             ball: None,
             players: vec![
@@ -1659,13 +1492,10 @@ mod tests {
                 player(0.5, 0.0, 3),
             ],
         };
-        let mut out = p.decide(&w, &ctx(0, &cal));
-        for i in 1..400 {
-            out = p.decide(&w, &ctx(i, &cal));
-        }
+        let out = run(&mut p, &w, &cal(), 400);
         assert!(
             (out.yaw - 0.25).abs() < 0.02,
-            "frame-all should aim at the bbox midpoint 0.25, got {}",
+            "frame-all should aim at bbox midpoint 0.25, got {}",
             out.yaw
         );
     }
@@ -1673,25 +1503,18 @@ mod tests {
     #[test]
     fn frame_all_fov_grows_with_player_extent() {
         let p = FieldPanner::with_config(30.0, frame_all_config());
-        // spread is the half-extent; a wider squad needs a wider FOV.
-        let tight = p.target_fov(0.05, 0.0, 0.0);
-        let wide = p.target_fov(0.30, 0.0, 0.0);
-        assert!(tight < wide, "tight={tight} wide={wide}");
-        // The FOV must cover the full extent (2*spread) plus the margin.
+        assert!(p.target_fov(0.05, 0.0, 0.0) < p.target_fov(0.30, 0.0, 0.0));
         let half: f32 = 0.20;
         let got = p.target_fov(half, 0.0, 0.0);
         let needed = (2.0 * half).to_degrees() + 2.0 * p.config.frame_all_margin_deg;
         assert!(
             got >= needed - 1e-3 || (got - p.config.fov_wide).abs() < 1e-3,
-            "frame-all FOV {got} must cover extent+margin {needed} (or be clamped to fov_wide)"
+            "frame-all FOV {got} must cover extent+margin {needed} (or clamp to fov_wide)"
         );
     }
 
     #[test]
     fn confidence_weighting_can_be_disabled() {
-        // One low-confidence player near 0.0 and one high-confidence
-        // player at 0.4. Weighted, the aim leans toward the confident
-        // player; unweighted, it sits at the geometric mean.
         let cal = cal();
         let w = WorldState {
             ball: None,
@@ -1701,11 +1524,8 @@ mod tests {
             ],
         };
         let base = FieldPannerConfig {
-            // TrimmedMean: this exercises the centroid weighting with both
-            // players kept (they sit 0.4 apart, beyond the Density
-            // bandwidth, so Density would not co-cluster them).
             cluster_mode: ClusterMode::TrimmedMean,
-            keep_fraction: 1.0, // keep both so weighting is what differs
+            keep_fraction: 1.0,
             dead_zone_rad: 0.0,
             ball_weight: 0.0,
             ..Default::default()
@@ -1724,17 +1544,11 @@ mod tests {
                 ..base
             },
         );
-        let (mut ow, mut ou) = (
-            weighted.decide(&w, &ctx(0, &cal)),
-            unweighted.decide(&w, &ctx(0, &cal)),
-        );
-        for i in 1..400 {
-            ow = weighted.decide(&w, &ctx(i, &cal));
-            ou = unweighted.decide(&w, &ctx(i, &cal));
-        }
+        let ow = run(&mut weighted, &w, &cal, 400);
+        let ou = run(&mut unweighted, &w, &cal, 400);
         assert!(
             ow.yaw > ou.yaw,
-            "confidence weighting should pull toward the confident player: weighted {} vs unweighted {}",
+            "confidence weighting should pull toward confident player: weighted {} vs unweighted {}",
             ow.yaw,
             ou.yaw
         );
@@ -1742,17 +1556,16 @@ mod tests {
 
     #[test]
     fn lock_pitch_holds_tilt_but_pans_yaw() {
-        // Players sit at pitch 0.2; with lock_pitch the camera must
-        // converge to the locked tilt (0.0) while still tracking yaw.
-        let cal = cal();
-        let cfg = FieldPannerConfig {
-            lock_pitch: true,
-            locked_pitch_rad: 0.0,
-            dead_zone_rad: 0.0,
-            ball_weight: 0.0,
-            ..Default::default()
-        };
-        let mut p = FieldPanner::with_config(30.0, cfg);
+        let mut p = FieldPanner::with_config(
+            30.0,
+            FieldPannerConfig {
+                lock_pitch: true,
+                locked_pitch_rad: 0.0,
+                dead_zone_rad: 0.0,
+                ball_weight: 0.0,
+                ..Default::default()
+            },
+        );
         let w = WorldState {
             ball: None,
             players: vec![
@@ -1761,25 +1574,11 @@ mod tests {
                 player(0.38, 0.2, 3),
             ],
         };
-        let mut out = p.decide(&w, &ctx(0, &cal));
-        for i in 1..400 {
-            out = p.decide(&w, &ctx(i, &cal));
-        }
-        assert!(
-            out.pitch.abs() < 1e-3,
-            "lock_pitch should hold tilt at 0.0, got {}",
-            out.pitch
-        );
-        assert!(
-            out.yaw > 0.2,
-            "yaw should still track the cluster, got {}",
-            out.yaw
-        );
+        let out = run(&mut p, &w, &cal(), 400);
+        assert!(out.pitch.abs() < 1e-3, "got {}", out.pitch);
+        assert!(out.yaw > 0.2, "got {}", out.yaw);
     }
 
-    /// A dominant near group plus a smaller far block. TrimmedMean's
-    /// reference is the global mean, dragged toward the far block;
-    /// Density locks onto the near group and excludes the far block.
     fn bimodal_points() -> Vec<(f32, f32, f32)> {
         vec![
             (-0.05, 0.0, 1.0),
@@ -1795,7 +1594,7 @@ mod tests {
     }
 
     #[test]
-    fn density_selects_dominant_group_not_dragged_by_far_block() {
+    fn density_selects_dominant_group_and_keeps_tight_group_whole() {
         let p = FieldPanner::with_config(
             30.0,
             FieldPannerConfig {
@@ -1810,24 +1609,14 @@ mod tests {
             core.iter().all(|&(y, _, _)| y < 0.5),
             "far block excluded: {core:?}"
         );
-    }
 
-    #[test]
-    fn density_keeps_a_single_tight_group_whole() {
-        // Same input the trimmed-mean tests use; a tight group has every
-        // player as a neighbor, so Density returns all of them (matches
-        // the trim for the single-group case).
-        let p = FieldPanner::new(30.0); // default ClusterMode::Density
-        let pts: Vec<(f32, f32, f32)> =
+        let tight: Vec<(f32, f32, f32)> =
             (0..5).map(|i| (0.28 + 0.04 * i as f32, 0.0, 1.0)).collect();
-        assert_eq!(p.densest_cluster(&pts).len(), 5);
+        assert_eq!(p.densest_cluster(&tight).len(), 5);
     }
 
     #[test]
     fn density_default_aims_at_dominant_group() {
-        // End-to-end: the default panner (Density) converges on the near
-        // group at ~0.0, not dragged toward the far block at 1.4.
-        let cal = cal();
         let w = WorldState {
             ball: None,
             players: bimodal_points()
@@ -1844,13 +1633,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut out = p.decide(&w, &ctx(0, &cal));
-        for i in 1..300 {
-            out = p.decide(&w, &ctx(i, &cal));
-        }
+        let out = run(&mut p, &w, &cal(), 300);
         assert!(
             out.yaw.abs() < 0.15,
-            "density should aim at the dominant near group (~0.0), got {}",
+            "density should aim at dominant near group (~0.0), got {}",
             out.yaw
         );
     }

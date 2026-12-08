@@ -9,12 +9,9 @@
 //! - Code-generated documentation (`docs/generated/detectors.json` via
 //!   `RECO_UPDATE_DOCS=1`)
 
-use serde::Serialize;
-
 /// Inference runtime family backing a detector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DetectorRuntime {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetectorRuntime {
     /// ONNX Runtime execution provider (CPU, CUDA, TensorRT, DirectML, CoreML).
     OnnxRuntime,
     /// Direct NVIDIA TensorRT engine runtime without ONNX Runtime.
@@ -27,7 +24,7 @@ pub enum DetectorRuntime {
 
 impl DetectorRuntime {
     /// Human-readable runtime label for documentation and CLI output.
-    pub const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::OnnxRuntime => "ONNX Runtime",
             Self::TensorRtNative => "TensorRT (native)",
@@ -39,7 +36,7 @@ impl DetectorRuntime {
 
 /// ONNX Runtime execution provider identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OrtExecutionProvider {
+pub(crate) enum OrtExecutionProvider {
     /// NVIDIA TensorRT execution provider.
     TensorRt,
     /// NVIDIA CUDA execution provider.
@@ -54,35 +51,38 @@ pub enum OrtExecutionProvider {
 
 /// Declarative specification of one detection backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DetectorBackendSpec {
+pub(crate) struct DetectorBackendSpec {
     /// Stable identifier used in JSON catalogs and capability reports.
-    pub id: &'static str,
+    pub(crate) id: &'static str,
     /// Display name (matches ORT provider report names for ONNX Runtime EPs).
-    pub name: &'static str,
+    pub(crate) name: &'static str,
     /// Underlying inference runtime family.
-    pub runtime: DetectorRuntime,
+    pub(crate) runtime: DetectorRuntime,
     /// Corresponding ONNX Runtime execution provider, if this entry runs via ORT.
-    pub ort_ep: Option<OrtExecutionProvider>,
+    pub(crate) ort_ep: Option<OrtExecutionProvider>,
     /// Selection priority within its runtime family (lower runs first).
-    pub priority: u8,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) priority: u8,
     /// Target operating systems where this backend applies.
-    pub platforms: &'static [&'static str],
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) platforms: &'static [&'static str],
     /// Cargo feature that enables this backend in `reco-detect`.
-    pub cargo_feature: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) cargo_feature: &'static str,
     /// Whether inference executes on a GPU or hardware accelerator.
-    pub gpu_accelerated: bool,
+    pub(crate) gpu_accelerated: bool,
     /// Zero-copy GPU input residencies accepted directly by this backend
     /// (empty for host-memory inputs).
-    pub zero_copy_inputs: &'static [&'static str],
+    pub(crate) zero_copy_inputs: &'static [&'static str],
     /// Accepted model artifact formats (extensions or directory layout).
-    pub model_formats: &'static [&'static str],
+    pub(crate) model_formats: &'static [&'static str],
     /// Concise contract summary for docs and introspection.
-    pub summary: &'static str,
+    pub(crate) summary: &'static str,
 }
 
 impl DetectorBackendSpec {
     /// Whether this backend is compiled and active in the current build.
-    pub const fn is_compiled(&self) -> bool {
+    pub(crate) const fn is_compiled(&self) -> bool {
         match self.ort_ep {
             Some(OrtExecutionProvider::TensorRt) => cfg!(feature = "tensorrt"),
             Some(OrtExecutionProvider::Cuda) => cfg!(feature = "cuda"),
@@ -105,14 +105,15 @@ impl DetectorBackendSpec {
     }
 
     /// Whether this backend can consume CUDA device-memory input directly.
-    pub fn supports_cuda_input(&self) -> bool {
+    #[cfg(feature = "ort")]
+    pub(crate) fn supports_cuda_input(&self) -> bool {
         self.zero_copy_inputs.contains(&"cuda")
     }
 }
 
 /// Complete catalog of supported detection backends, ordered by registration
 /// priority within each runtime family.
-pub const ALL_DETECTOR_BACKENDS: &[DetectorBackendSpec] = &[
+pub(crate) const ALL_DETECTOR_BACKENDS: &[DetectorBackendSpec] = &[
     DetectorBackendSpec {
         id: "ort-tensorrt",
         name: "TensorRT",
@@ -220,7 +221,7 @@ pub const ALL_DETECTOR_BACKENDS: &[DetectorBackendSpec] = &[
 ];
 
 /// Return all detector backends compiled into the current binary, in catalog order.
-pub fn compiled_detector_backends() -> Vec<&'static DetectorBackendSpec> {
+pub(crate) fn compiled_detector_backends() -> Vec<&'static DetectorBackendSpec> {
     ALL_DETECTOR_BACKENDS
         .iter()
         .filter(|spec| spec.is_compiled())

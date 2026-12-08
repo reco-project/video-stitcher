@@ -86,7 +86,7 @@ fn get_p010_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
 /// `width` counts individual samples, including both components of interleaved UV. `src_pitch` is in bytes and must be even and at least `width * 2`. Dimensions must be positive and within [`reco_core::calibration::MAX_DIM`].
 ///
 /// `src` must reference a 16-bit-aligned device allocation covering all strided rows; `dst` must reference a separate device allocation of at least `width * height` bytes. Conversion finishes before returning, so the result can be used on another CUDA stream.
-pub fn p010_plane_to_nv12(
+pub(crate) fn p010_plane_to_nv12(
     src: CUdeviceptr,
     src_pitch: usize,
     dst: CUdeviceptr,
@@ -147,6 +147,7 @@ pub fn p010_plane_to_nv12(
 ///
 /// Grid: (ceil(width/16), ceil(height/16), 1)
 /// Block: (16, 16, 1)
+#[cfg(feature = "tensorrt-native")]
 const NORMALIZE_HWC_TO_CHW_PTX: &[u8] = b"
 .version 7.0
 .target sm_50
@@ -259,6 +260,7 @@ done:
 ///
 /// Each output pixel maps back to a nearest source sample; pixels outside
 /// the rounded content extent are written grey on every invocation.
+#[cfg(any(feature = "ort", test))]
 const NV12_TO_RGB_CHW_PTX: &[u8] = b"
 .version 7.0
 .target sm_50
@@ -284,14 +286,14 @@ const NV12_TO_RGB_CHW_PTX: &[u8] = b"
 )
 {
     .reg .u32 %ox, %oy, %dw, %dh, %px, %py, %sw, %sh, %ypitch, %uvpitch;
-    .reg .u32 %sx0, %sy0, %sx1, %sy1;
+    .reg .u32 %sx0, %sy0;
     .reg .u32 %tmp, %tmp2, %plane, %didx;
     .reg .u64 %yp, %uvp, %dp, %addr;
-    .reg .f32 %srcx, %srcy, %fx, %fy, %inv_scale;
-    .reg .f32 %one, %zero, %f255, %c128;
-    .reg .f32 %y00, %y10, %y01, %y11, %y_interp;
+    .reg .f32 %srcx, %srcy, %inv_scale;
+    .reg .f32 %zero, %f255, %c128;
+    .reg .f32 %y00;
     .reg .f32 %u_val, %v_val, %r, %g, %b;
-    .reg .f32 %t1, %t2, %t3, %t4;
+    .reg .f32 %t1, %t2;
     .reg .u16 %pix;
     .reg .pred %p, %q;
 
@@ -467,8 +469,10 @@ done:
 }
 \0";
 
+#[cfg(any(feature = "ort", test))]
 static NV12_KERNEL: OnceLock<Result<CudaKernel, CudaInteropError>> = OnceLock::new();
 
+#[cfg(any(feature = "ort", test))]
 fn get_nv12_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
     NV12_KERNEL
         .get_or_init(|| CudaKernel::from_ptx(NV12_TO_RGB_CHW_PTX, "nv12_to_rgb_chw"))
@@ -493,8 +497,9 @@ fn get_nv12_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
 /// with dimensions `(dst_w, dst_h)` and content region offset
 /// `(pad_x, pad_y)` at scale factor `scale`. The rounded content extent uses
 /// nearest sampling. Every padding pixel is written grey (114/255).
+#[cfg(any(feature = "ort", test))]
 #[allow(clippy::too_many_arguments)]
-pub fn nv12_to_rgb_chw(
+pub(crate) fn nv12_to_rgb_chw(
     y_ptr: CUdeviceptr,
     uv_ptr: CUdeviceptr,
     dst: CUdeviceptr,
@@ -561,8 +566,10 @@ pub fn nv12_to_rgb_chw(
 }
 
 /// Lazily loaded normalize+transpose kernel.
+#[cfg(feature = "tensorrt-native")]
 static KERNEL: OnceLock<Result<CudaKernel, CudaInteropError>> = OnceLock::new();
 
+#[cfg(feature = "tensorrt-native")]
 fn get_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
     KERNEL
         .get_or_init(|| CudaKernel::from_ptx(NORMALIZE_HWC_TO_CHW_PTX, "normalize_hwc_to_chw"))
@@ -584,7 +591,8 @@ fn get_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
 /// Both `src` and `dst` are CUDA device pointers:
 /// - `src`: packed RGB u8, `width * height * 3` bytes
 /// - `dst`: float32 CHW, `3 * width * height * 4` bytes
-pub fn normalize_hwc_to_chw(
+#[cfg(feature = "tensorrt-native")]
+pub(crate) fn normalize_hwc_to_chw(
     src: CUdeviceptr,
     dst: CUdeviceptr,
     width: u32,
@@ -623,6 +631,7 @@ pub fn normalize_hwc_to_chw(
 /// Identical to `normalize_hwc_to_chw` except the source pixel stride
 /// is 4 bytes (RGBA) instead of 3 (RGB). Alpha at offset +3 is ignored.
 /// Eliminates the need for a separate RGBA->RGB conversion step.
+#[cfg(any(feature = "tensorrt-native", test))]
 const NORMALIZE_RGBA_TO_CHW_PTX: &[u8] = b"
 .version 7.0
 .target sm_50
@@ -718,8 +727,10 @@ done:
 }
 \0";
 
+#[cfg(any(feature = "tensorrt-native", test))]
 static RGBA_KERNEL: OnceLock<Result<CudaKernel, CudaInteropError>> = OnceLock::new();
 
+#[cfg(any(feature = "tensorrt-native", test))]
 fn get_rgba_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
     RGBA_KERNEL
         .get_or_init(|| CudaKernel::from_ptx(NORMALIZE_RGBA_TO_CHW_PTX, "normalize_rgba_to_chw"))
@@ -742,7 +753,8 @@ fn get_rgba_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
 /// - `dst`: float32 CHW, `3 * width * height * 4` bytes
 ///
 /// Dimensions must be positive and within [`reco_core::calibration::MAX_DIM`]. Source and destination must refer to separate valid device allocations. Conversion completes before returning.
-pub fn normalize_rgba_to_chw(
+#[cfg(any(feature = "tensorrt-native", test))]
+pub(crate) fn normalize_rgba_to_chw(
     src: CUdeviceptr,
     src_pitch: usize,
     dst: CUdeviceptr,

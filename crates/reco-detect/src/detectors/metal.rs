@@ -143,7 +143,7 @@ impl InferenceBackend {
             Self::CoreMlNative(coreml) => {
                 reco_core::profile_scope!("coreml_native_inference");
                 coreml
-                    .predict(tensor_data.as_mut_ptr(), tensor_data.len())
+                    .predict(tensor_data.as_mut_ptr())
                     .map_err(|e| failed(e.to_string()))
             }
             Self::OrtSession {
@@ -227,31 +227,7 @@ impl Detector for MetalYoloDetector {
             height,
         );
 
-        if !detections.is_empty() {
-            log::debug!(
-                "Metal camera {:?}: {} detection(s) - {}",
-                camera,
-                detections.len(),
-                detections
-                    .iter()
-                    .map(|d| {
-                        let name = self
-                            .labels
-                            .get(d.class_id as usize)
-                            .map(|s| s.as_str())
-                            .unwrap_or("?");
-                        format!(
-                            "{}({:.0}%@{:.2},{:.2})",
-                            name,
-                            d.confidence * 100.0,
-                            d.center_x,
-                            d.center_y
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
+        super::log_detections("Metal ", camera, &detections, &self.labels);
 
         // Periodic texture cache flush.
         self.frame_counter += 1;

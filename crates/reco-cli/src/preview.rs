@@ -87,19 +87,19 @@ impl RecordingClock {
 }
 
 /// Configuration for the interactive preview window.
-pub struct PreviewConfig<'a> {
-    pub inputs: &'a [String],
-    pub calibration_path: &'a str,
-    pub width: u32,
-    pub height: u32,
-    pub sync_offset: Option<i64>,
+pub(crate) struct PreviewConfig<'a> {
+    pub(crate) inputs: &'a [String],
+    pub(crate) calibration_path: &'a str,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) sync_offset: Option<i64>,
     /// Overrides the calibration's saved seam blend when set.
-    pub blend_width: Option<f32>,
-    pub rig_tilt_degrees: f32,
+    pub(crate) blend_width: Option<f32>,
+    pub(crate) rig_tilt_degrees: f32,
 }
 
 /// Run the interactive preview window.
-pub fn run_preview(
+pub(crate) fn run_preview(
     config: &PreviewConfig<'_>,
     interrupted: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {

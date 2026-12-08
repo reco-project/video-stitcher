@@ -19,7 +19,7 @@ use reco_core::interop::cuda::CUdeviceptr;
 
 /// Errors from NPP operations.
 #[derive(Debug, thiserror::Error)]
-pub enum NppError {
+pub(crate) enum NppError {
     /// NPP libraries not available (not installed).
     #[error("NPP not available: {0}")]
     NotAvailable(String),
@@ -38,25 +38,23 @@ pub enum NppError {
 /// 2D size for NPP operations.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct NppiSize {
-    /// Width in pixels.
-    pub width: i32,
-    /// Height in pixels.
-    pub height: i32,
+struct NppiSize {
+    width: i32,
+    height: i32,
 }
 
 /// Rectangle ROI for NPP operations.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct NppiRect {
+pub(crate) struct NppiRect {
     /// X offset.
-    pub x: i32,
+    pub(crate) x: i32,
     /// Y offset.
-    pub y: i32,
+    pub(crate) y: i32,
     /// Width in pixels.
-    pub width: i32,
+    pub(crate) width: i32,
     /// Height in pixels.
-    pub height: i32,
+    pub(crate) height: i32,
 }
 
 /// NPP interpolation mode: nearest neighbour.
@@ -149,7 +147,6 @@ const CUDA_STREAM_NON_BLOCKING: u32 = 1;
 
 type CudaSetDevice = unsafe extern "C" fn(i32) -> CudaError;
 type CudaStreamCreateWithFlags = unsafe extern "C" fn(*mut CudaStream, u32) -> CudaError;
-type CudaStreamDestroy = unsafe extern "C" fn(CudaStream) -> CudaError;
 
 // ── Dynamic loader ─────────────────────────────────────────────────
 
@@ -165,16 +162,11 @@ struct NppFunctions {
     _lib_cudart: Option<libloading::Library>,
 
     /// Preallocated stream context shared across all NPP calls.
-    /// Carries the non-default CUDA stream in `h_stream`. Built
+    /// Carries the non-default CUDA stream in `h_stream` (intentionally
+    /// leaked for the process lifetime inside the `OnceLock`). Built
     /// once at load time; cheap to copy (a few words) so each
     /// NPP call takes it by value with no synchronization.
     stream_ctx: NppStreamContext,
-
-    /// `cudaStreamDestroy` handle. Held only so the OnceLock's
-    /// drop path (which never runs in practice) could release the
-    /// stream cleanly. Present also as documentation that the
-    /// stream is intentionally leaked for the process lifetime.
-    _stream_destroy: Option<CudaStreamDestroy>,
 
     /// `nppiNV12ToRGB_8u_P2C3R_Ctx(pSrc, nSrcStep, pDst, nDstStep, oSizeROI, nppStreamCtx)`
     ///
@@ -294,15 +286,14 @@ impl NppFunctions {
                 .rev()
                 .find_map(|v| libloading::Library::new(format!("cudart64_{v}0.dll")).ok());
 
-            let (stream_ctx, stream_destroy) = create_npp_stream_ctx(lib_cudart.as_ref())
-                .unwrap_or_else(|reason| {
-                    log::warn!(
-                        "NPP: dedicated stream unavailable ({reason}); falling back to \
-                         default CUDA stream. NPP calls will serialize with NVDEC work \
-                         (pre-#186 behavior, issue #186 mitigation disabled for this run)."
-                    );
-                    (NppStreamContext::default(), None)
-                });
+            let stream_ctx = create_npp_stream_ctx(lib_cudart.as_ref()).unwrap_or_else(|reason| {
+                log::warn!(
+                    "NPP: dedicated stream unavailable ({reason}); falling back to \
+                     default CUDA stream. NPP calls will serialize with NVDEC work \
+                     (pre-#186 behavior, issue #186 mitigation disabled for this run)."
+                );
+                NppStreamContext::default()
+            });
 
             Ok(NppFunctions {
                 nppi_nv12_to_rgb: load_sym!(lib_nppicc, "nppiNV12ToRGB_8u_P2C3R_Ctx"),
@@ -313,27 +304,21 @@ impl NppFunctions {
                 _lib_nppig: lib_nppig,
                 _lib_cudart: lib_cudart,
                 stream_ctx,
-                _stream_destroy: stream_destroy,
             })
         }
     }
 }
 
-/// Build the NPP stream context + keep a destroy-fn handle. Returns
-/// `Err(reason)` on every failure path so the caller can log one
-/// unified warn line. Never panics.
+/// Build the NPP stream context. Returns `Err(reason)` on every failure path
+/// so the caller can log one unified warn line. Never panics.
 ///
 /// Uses the CUDA runtime API so the context is auto-initialized on
 /// the calling thread (the driver API requires an already-bound
 /// context, which isn't guaranteed at NPP load time — NPP's
 /// OnceLock init typically runs before any other CUDA code).
-///
-/// Borrows `lib_cudart` so the returned `stream_destroy` fn pointer
-/// stays valid as long as NppFunctions holds `_lib_cudart`. The fn
-/// pointer is Copy so we extract and return it by value.
 unsafe fn create_npp_stream_ctx(
     lib_cudart: Option<&libloading::Library>,
-) -> Result<(NppStreamContext, Option<CudaStreamDestroy>), String> {
+) -> Result<NppStreamContext, String> {
     let cudart = lib_cudart.ok_or_else(|| "libcudart not found".to_string())?;
 
     // SAFETY: libloading::Library::get is unsafe because dereferencing
@@ -351,11 +336,6 @@ unsafe fn create_npp_stream_ctx(
         cudart
             .get(b"cudaStreamCreateWithFlags\0")
             .map_err(|e| format!("cudaStreamCreateWithFlags: {e}"))?
-    };
-    let stream_destroy: libloading::Symbol<CudaStreamDestroy> = unsafe {
-        cudart
-            .get(b"cudaStreamDestroy\0")
-            .map_err(|e| format!("cudaStreamDestroy: {e}"))?
     };
 
     // Bind device 0 (same one reco-core's interop::cuda + zero-copy
@@ -399,7 +379,7 @@ unsafe fn create_npp_stream_ctx(
         n_stream_flags: 0,
         n_reserved0: 0,
     };
-    Ok((ctx, Some(*stream_destroy)))
+    Ok(ctx)
 }
 
 fn npp() -> Result<&'static NppFunctions, NppError> {
@@ -409,7 +389,6 @@ fn npp() -> Result<&'static NppFunctions, NppError> {
 }
 
 /// Stream used by NPP operations, for ordering native detector padding and normalization.
-#[cfg(feature = "tensorrt-native")]
 pub(crate) fn stream() -> Result<*mut std::ffi::c_void, NppError> {
     Ok(npp()?.stream_ctx.h_stream)
 }
@@ -429,7 +408,7 @@ fn check_npp(function: &'static str, status: i32) -> Result<(), NppError> {
 // ── Public API ─────────────────────────────────────────────────────
 
 /// Check whether NPP libraries are available on this system.
-pub fn is_npp_available() -> bool {
+pub(crate) fn is_npp_available() -> bool {
     npp().is_ok()
 }
 
@@ -444,7 +423,7 @@ pub fn is_npp_available() -> bool {
 /// `width * height * 3` bytes.
 ///
 /// Requires equal plane pitches because the NPP operation accepts one source stride.
-pub fn npp_nv12_to_rgb(
+pub(crate) fn npp_nv12_to_rgb(
     src_y: CUdeviceptr,
     y_pitch: usize,
     src_uv: CUdeviceptr,
@@ -490,7 +469,7 @@ pub fn npp_nv12_to_rgb(
 ///
 /// Both `src` and `dst` are CUDA device pointers. The source is resized
 /// into the destination ROI region, allowing letterbox placement.
-pub fn npp_resize_c3(
+pub(crate) fn npp_resize_c3(
     src: CUdeviceptr,
     src_w: u32,
     src_h: u32,
@@ -542,7 +521,7 @@ pub fn npp_resize_c3(
 ///
 /// Same as [`npp_resize_c3`] but for RGBA data. Used by the Bayer
 /// detection path to letterbox-resize RGBA before normalize_rgba_to_chw.
-pub fn npp_resize_c4(
+pub(crate) fn npp_resize_c4(
     src: CUdeviceptr,
     src_pitch: usize,
     (src_w, src_h): (u32, u32),
@@ -587,7 +566,7 @@ pub fn npp_resize_c4(
 }
 
 /// Mirror a packed RGB image by 180 degrees into a separate GPU buffer.
-pub fn npp_mirror_c3(
+pub(crate) fn npp_mirror_c3(
     src: CUdeviceptr,
     dst: CUdeviceptr,
     width: u32,

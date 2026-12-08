@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 pub use reco_core::source::Yuv420pFrame;
 
 /// Frame selection for video calibration; fitting uses one pair and verification uses the rest.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct CalibrationConfig {
     /// Number of synchronized pairs to sample, from 1 to 16.
     pub num_frames: usize,
@@ -36,7 +35,8 @@ impl Default for CalibrationConfig {
 
 impl CalibrationConfig {
     /// Reject invalid or unbounded sampling requests before I/O.
-    pub fn validate(&self) -> Result<(), crate::CalibrateError> {
+    #[cfg(feature = "io")]
+    pub(crate) fn validate(&self) -> Result<(), crate::CalibrateError> {
         if !(1..=16).contains(&self.num_frames)
             || [self.skip_start_secs, self.skip_end_secs]
                 .iter()
@@ -57,6 +57,19 @@ pub struct CalibrationProgress {
     pub step: CalibrationStep,
     /// Human-readable detail about the current operation.
     pub detail: String,
+}
+
+impl CalibrationProgress {
+    pub(crate) fn emit(
+        on_progress: &mut dyn FnMut(&Self),
+        step: CalibrationStep,
+        detail: impl Into<String>,
+    ) {
+        on_progress(&Self {
+            step,
+            detail: detail.into(),
+        });
+    }
 }
 
 /// Steps in the calibration pipeline.
@@ -115,7 +128,7 @@ pub struct LensProfileInfo {
 ///
 /// Returned by [`LensDatabase::search`](crate::lens_database::LensDatabase::search)
 /// for populating a picker/dropdown in the GUI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct LensProfileSummary {
     /// Camera brand and model (e.g. "GoPro HERO10").
     pub camera: String,

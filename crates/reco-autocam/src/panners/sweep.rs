@@ -54,7 +54,7 @@ impl SweepPanner {
     /// Enable sinusoidal zoom between `fov_min` and `fov_max` degrees
     /// over `cycle_secs`. Uses a different period than the yaw sweep
     /// so the zoom and pan don't synchronize.
-    pub fn with_zoom(mut self, fov_min: f32, fov_max: f32, cycle_secs: f32) -> Self {
+    pub(crate) fn with_zoom(mut self, fov_min: f32, fov_max: f32, cycle_secs: f32) -> Self {
         self.fov_min = fov_min;
         self.fov_max = fov_max;
         self.zoom_cycle_secs = cycle_secs.max(0.1);
@@ -62,7 +62,7 @@ impl SweepPanner {
     }
 
     /// Override the frame rate used to compute phase.
-    pub fn with_fps(mut self, fps: f32) -> Self {
+    pub(crate) fn with_fps(mut self, fps: f32) -> Self {
         self.fps = fps.max(1.0);
         self
     }
@@ -128,45 +128,29 @@ mod tests {
     }
 
     #[test]
-    fn zero_phase_at_origin() {
-        let mut p = SweepPanner::new(0.8, 10.0);
+    fn sinusoidal_yaw_bounds_and_fov_override() {
         let cal = test_cal();
-        let out = p.decide(&WorldState::default(), &ctx(0, &cal));
-        assert!(
-            out.yaw.abs() < 1e-6,
-            "yaw should be 0 at start: {}",
-            out.yaw
-        );
-    }
-
-    #[test]
-    fn quarter_cycle_reaches_range_peak() {
         let mut p = SweepPanner::new(0.8, 10.0);
-        let cal = test_cal();
-        // Quarter cycle at 30 fps * 2.5s = 75 frames.
-        let out = p.decide(&WorldState::default(), &ctx(75, &cal));
-        assert!(
-            (out.yaw - 0.8).abs() < 0.05,
-            "yaw should approach +range at quarter cycle: {}",
-            out.yaw
-        );
-    }
-
-    #[test]
-    fn stays_within_range() {
-        let mut p = SweepPanner::new(0.8, 10.0);
-        let cal = test_cal();
+        // Zero phase at origin, +range peak at quarter cycle (30 fps * 2.5s = 75), bounded over a full cycle.
+        assert!(p.decide(&WorldState::default(), &ctx(0, &cal)).yaw.abs() < 1e-6);
+        assert!((p.decide(&WorldState::default(), &ctx(75, &cal)).yaw - 0.8).abs() < 0.05);
         for i in 0..300 {
-            let out = p.decide(&WorldState::default(), &ctx(i, &cal));
-            assert!(out.yaw.abs() <= 0.8 + 1e-6);
+            assert!(p.decide(&WorldState::default(), &ctx(i, &cal)).yaw.abs() <= 0.8 + 1e-6);
         }
+
+        let mut fixed_fov = SweepPanner::new(0.8, 10.0).with_fov(42.0);
+        assert_eq!(
+            fixed_fov
+                .decide(&WorldState::default(), &ctx(0, &cal))
+                .fov_degrees,
+            42.0
+        );
     }
 
     #[test]
     fn ignores_world_state() {
         let mut p = SweepPanner::new(0.8, 10.0);
         let cal = test_cal();
-        // Seed with a fake ball far from origin — sweep must not react.
         let w = WorldState {
             ball: Some(reco_core::detect::tracker::TrackedEntity {
                 id: 0,
@@ -183,13 +167,5 @@ mod tests {
         let a = p.decide(&w, &ctx(0, &cal));
         let b = p.decide(&WorldState::default(), &ctx(0, &cal));
         assert!((a.yaw - b.yaw).abs() < 1e-6);
-    }
-
-    #[test]
-    fn fov_override_applied() {
-        let mut p = SweepPanner::new(0.8, 10.0).with_fov(42.0);
-        let cal = test_cal();
-        let out = p.decide(&WorldState::default(), &ctx(0, &cal));
-        assert_eq!(out.fov_degrees, 42.0);
     }
 }

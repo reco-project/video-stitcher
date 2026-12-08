@@ -39,21 +39,7 @@ impl Drop for Allocation {
 
 struct InputLayout {
     size: (u32, u32),
-    scale: f32,
-    pad_x: u32,
-    pad_y: u32,
-}
-
-impl InputLayout {
-    fn new(size: (u32, u32), input_size: u32) -> Self {
-        let scale = (input_size as f32 / size.0 as f32).min(input_size as f32 / size.1 as f32);
-        Self {
-            size,
-            scale,
-            pad_x: (input_size - (size.0 as f32 * scale).round() as u32) / 2,
-            pad_y: (input_size - (size.1 as f32 * scale).round() as u32) / 2,
-        }
-    }
+    letterbox: crate::letterbox::Letterbox,
 }
 
 /// YOLO detector that operates on GPU-resident NV12 frames via ORT.
@@ -124,8 +110,11 @@ impl OrtGpuDetector {
 
         let inputs = source_sizes
             .iter()
-            .map(|&size| InputLayout::new(size, input_size))
-            .collect();
+            .map(|&size| {
+                let letterbox = crate::letterbox::Letterbox::new(size, input_size)?;
+                Ok(InputLayout { size, letterbox })
+            })
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
 
         // Allocate GPU scratch buffers (checked arithmetic to prevent overflow).
         let tensor_size = (input_size as usize)
@@ -292,9 +281,9 @@ impl OrtGpuDetector {
                 height,
                 self.input_size,
                 self.input_size,
-                input.pad_x,
-                input.pad_y,
-                input.scale,
+                input.letterbox.pad_x,
+                input.letterbox.pad_y,
+                input.letterbox.scale,
                 rotation,
                 is_full_range,
             )
@@ -334,39 +323,15 @@ impl OrtGpuDetector {
             n,
             camera,
             self.confidence_threshold,
-            input.scale,
-            input.pad_x as f32,
-            input.pad_y as f32,
+            input.letterbox.scale,
+            input.letterbox.pad_x as f32,
+            input.letterbox.pad_y as f32,
             width,
             height,
         );
         drop(outputs);
 
-        if !detections.is_empty() {
-            log::debug!(
-                "GPU camera {:?}: {} detection(s) - {}",
-                camera,
-                detections.len(),
-                detections
-                    .iter()
-                    .map(|d| {
-                        let name = self
-                            .labels
-                            .get(d.class_id as usize)
-                            .map(|s| s.as_str())
-                            .unwrap_or("?");
-                        format!(
-                            "{}({:.0}%@{:.2},{:.2})",
-                            name,
-                            d.confidence * 100.0,
-                            d.center_x,
-                            d.center_y
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
+        super::log_detections("GPU ", camera, &detections, &self.labels);
 
         Ok(detections)
     }

@@ -24,22 +24,18 @@ use realfft::RealFftPlanner;
 
 /// Result of audio cross-correlation.
 #[derive(Debug, Clone, Copy)]
-pub struct SyncResult {
+pub(crate) struct SyncResult {
     /// Offset in seconds. Positive means the matching sound occurs later in the right recording
     /// (right needs to advance more to sync with left).
-    pub offset_secs: f64,
+    pub(crate) offset_secs: f64,
     /// Peak cross-correlation value (higher = more confident).
-    pub confidence: f64,
+    pub(crate) confidence: f64,
 }
 
 impl SyncResult {
-    /// Convert the offset to frames at the given fps.
-    pub fn offset_frames(&self, fps: f64) -> f64 {
-        self.offset_secs * fps
-    }
-
     /// Round the offset to the nearest frame.
-    pub fn offset_frames_rounded(&self, fps: f64) -> i64 {
+    #[cfg(feature = "io")]
+    pub(crate) fn offset_frames_rounded(&self, fps: f64) -> i64 {
         (self.offset_secs * fps).round() as i64
     }
 }
@@ -61,7 +57,7 @@ impl SyncResult {
 /// * `right_samples` - Mono PCM samples from the right camera
 /// * `sample_rate` - Sample rate in Hz (must be the same for both)
 /// * `chunk_secs` - Duration of correlation chunk (30.0 recommended)
-pub fn correlate(
+pub(crate) fn correlate(
     left_samples: &[i16],
     right_samples: &[i16],
     sample_rate: u32,
@@ -168,7 +164,7 @@ pub fn correlate(
 
 /// Errors from audio synchronization.
 #[derive(Debug, thiserror::Error)]
-pub enum SyncError {
+pub(crate) enum SyncError {
     /// One or both audio signals are empty.
     #[error("empty audio signal")]
     EmptyAudio,

@@ -364,7 +364,7 @@ impl Playback {
     }
 
     #[cfg(test)]
-    pub fn decoded_selection(&self) -> Option<&FrameSet> {
+    pub(crate) fn decoded_selection(&self) -> Option<&FrameSet> {
         self.decoded.as_ref()
     }
 
@@ -400,7 +400,6 @@ mod native_tests;
 mod tests {
     use super::*;
     use slint::ComponentHandle;
-    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use std::{cell::RefCell, rc::Rc};
 
     pub(super) fn finish_seek(playback: &mut Playback) {
@@ -577,19 +576,9 @@ mod tests {
         }
     }
 
-    struct HeadlessPlatform;
-    impl slint::platform::Platform for HeadlessPlatform {
-        fn create_window_adapter(
-            &self,
-        ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
-            Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
-        }
-    }
-
     #[test]
     fn end_of_playback_stops_ui_redraws_without_a_new_image() {
-        slint::platform::set_platform(Box::new(HeadlessPlatform)).unwrap();
-        let app = crate::RecoApp::new().unwrap();
+        let (app, _) = crate::headless_workspace();
         app.set_playing(true);
         let mut state = crate::AppState::new(crate::settings::GuiSettings::default());
         state.playback.state = PlayState::Finished;
@@ -606,8 +595,7 @@ mod tests {
     #[test]
     #[ignore = "requires RECO_PLAYBACK_TEST_VIDEO pointing to a short, multi-frame video"]
     fn decoded_eof_stops_ui_playback_and_preserves_the_last_image() {
-        slint::platform::set_platform(Box::new(HeadlessPlatform)).unwrap();
-        let app = crate::RecoApp::new().unwrap();
+        let (app, _) = crate::headless_workspace();
         let mut state = crate::AppState::new(crate::settings::GuiSettings::default());
         let path = std::path::PathBuf::from(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
         state
@@ -636,8 +624,7 @@ mod tests {
     #[test]
     #[ignore = "requires RECO_PLAYBACK_TEST_VIDEO pointing to a short, multi-frame video"]
     fn decoded_error_pauses_ui_playback_and_preserves_the_last_image() {
-        slint::platform::set_platform(Box::new(HeadlessPlatform)).unwrap();
-        let app = crate::RecoApp::new().unwrap();
+        let (app, _) = crate::headless_workspace();
         let mut state = crate::AppState::new(crate::settings::GuiSettings::default());
         let path = std::path::PathBuf::from(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
         let directory = tempfile::tempdir().unwrap();

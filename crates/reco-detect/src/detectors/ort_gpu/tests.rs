@@ -1,6 +1,7 @@
 //! Native tensor contents and per-camera coordinate mapping through actual inference.
 
 use super::*;
+use crate::letterbox::Letterbox;
 use reco_core::interop::cuda::cuda_memcpy_htod_2d;
 
 use crate::detectors::tensor_probe::MODEL;
@@ -45,20 +46,20 @@ fn upload(bytes: &[u8]) -> Allocation {
 
 #[test]
 fn integer_letterbox_placement_round_trips_source_coordinates() {
-    for size in [(6, 4), (4, 6), (128, 96), (192, 64)] {
-        let input = InputLayout::new(size, 16);
-        let x = |value| value * size.0 as f32 * input.scale + input.pad_x as f32;
-        let y = |value| value * size.1 as f32 * input.scale + input.pad_y as f32;
+    for (w, h) in [(6, 4), (4, 6), (128, 96), (192, 64)] {
+        let letterbox = Letterbox::new((w, h), 16).unwrap();
+        let x = |value| value * w as f32 * letterbox.scale + letterbox.pad_x as f32;
+        let y = |value| value * h as f32 * letterbox.scale + letterbox.pad_y as f32;
         let result = postprocess(
             &[x(0.3), y(0.5), x(0.5), y(0.7), 1.0, 0.0],
             1,
             0,
             0.1,
-            input.scale,
-            input.pad_x as f32,
-            input.pad_y as f32,
-            size.0,
-            size.1,
+            letterbox.scale,
+            letterbox.pad_x as f32,
+            letterbox.pad_y as f32,
+            w,
+            h,
         );
         assert_eq!(result.len(), 1);
         assert!((result[0].center_x - 0.4).abs() < 1e-6);
