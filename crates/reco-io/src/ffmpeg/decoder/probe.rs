@@ -24,9 +24,88 @@ pub(super) fn stream_color(stream: &ffmpeg::Stream<'_>) -> (bool, ColorMetadata)
 /// Container metadata for chain compatibility checks, without decoding frames.
 pub(crate) struct RecordingMetadata {
     pub frames: Option<u64>,
+    /// Exact frame count when the container exposes a complete, strictly
+    /// monotonic, non-discarding per-frame `AVIndexEntry` table.
+    pub exact_frames: Option<u64>,
     pub size: (u32, u32),
     pub rate: Option<ffmpeg::Rational>,
     pub rotation: i32,
+}
+
+/// Exact frame count when `stream` provides a complete, strictly monotonic,
+/// non-discarding per-frame `AVIndexEntry` table (e.g. MP4/MOV/AVI without
+/// edit-list trim or partial fragmented `moov`/`sidx` counts).
+pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Option<u64> {
+    let nb_frames = stream.frames();
+    if nb_frames <= 0 {
+        return None;
+    }
+    // SAFETY: `stream` borrows a live `AVStream` owned by its input context.
+    unsafe {
+        let st_ptr = stream.as_ptr().cast_mut();
+        if st_ptr.is_null() {
+            return None;
+        }
+        let count = ffi::avformat_index_get_entries_count(st_ptr);
+        if count <= 0 || i64::from(count) != nb_frames {
+            return None;
+        }
+        let mut first_ts: Option<i64> = None;
+        let mut prev_ts: Option<i64> = None;
+        let mut max_step: i64 = 0;
+        for idx in 0..count {
+            let entry = ffi::avformat_index_get_entry(st_ptr, idx);
+            if entry.is_null() {
+                return None;
+            }
+            let entry = &*entry;
+            let flags = entry.flags();
+            if entry.timestamp == ffi::AV_NOPTS_VALUE || (flags & ffi::AVINDEX_DISCARD_FRAME) != 0 {
+                return None;
+            }
+            if idx == 0 {
+                // Entry 0 must be a keyframe so ordinal 0 aligns with decoded frame 0.
+                if (flags & ffi::AVINDEX_KEYFRAME) == 0 {
+                    return None;
+                }
+                first_ts = Some(entry.timestamp);
+            } else if let Some(prev) = prev_ts {
+                if entry.timestamp <= prev {
+                    return None;
+                }
+                max_step = max_step.max(entry.timestamp.saturating_sub(prev));
+            }
+            prev_ts = Some(entry.timestamp);
+        }
+        // Reject partial indexes such as fragmented MP4 with `global_sidx`, where
+        // `moov` reports only the first fragment's `nb_frames` and index entries
+        // while `stream.duration()` spans the full movie.
+        let duration = stream.duration();
+        if duration > 0 {
+            let first = first_ts?;
+            let last = prev_ts?;
+            let margin = if count > 1 {
+                max_step.saturating_mul(2)
+            } else {
+                let rate =
+                    pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None)?;
+                let tb = stream.time_base();
+                if tb.0 <= 0 || tb.1 <= 0 {
+                    return None;
+                }
+                let one_frame = 1_i64.rescale(rate.invert(), tb);
+                if one_frame == i64::MIN {
+                    return None;
+                }
+                one_frame.max(1).saturating_mul(2)
+            };
+            let covered = last.checked_sub(first)?.saturating_add(margin);
+            if covered < duration {
+                return None;
+            }
+        }
+        Some(count as u64)
+    }
 }
 
 pub(super) fn stream_rotation(stream: &ffmpeg::Stream<'_>) -> i32 {
@@ -67,6 +146,7 @@ pub(super) fn recording_metadata_from_context(
     };
     Ok(RecordingMetadata {
         frames: video_frame_count(&stream, context.duration()),
+        exact_frames: stream_full_frame_index_count(&stream),
         size,
         rate: pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None),
         rotation: stream_rotation(&stream),

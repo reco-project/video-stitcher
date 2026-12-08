@@ -35,13 +35,21 @@ pub struct RecordingInspection {
 /// not resampled by the frame-pairing source. No warning certifies lens identity.
 #[cfg(feature = "ffmpeg")]
 pub fn inspect_recordings(inputs: &[crate::FileInput]) -> Vec<RecordingInspection> {
-    probe_recordings(inputs).1
+    probe_recordings(inputs).reports
+}
+
+/// Metadata collected across all segments of each camera input.
+#[cfg(feature = "ffmpeg")]
+pub(crate) struct ProbedRecordings {
+    /// Per-camera estimated segment frame counts (None if any segment count is unknown).
+    pub counts: Vec<Option<Vec<u64>>>,
+    /// Per-camera exact per-segment index frame counts (None for non-indexed segments).
+    pub exact_counts: Vec<Vec<Option<u64>>>,
+    pub reports: Vec<RecordingInspection>,
 }
 
 #[cfg(feature = "ffmpeg")]
-pub(crate) fn probe_recordings(
-    inputs: &[crate::FileInput],
-) -> (Vec<Option<Vec<u64>>>, Vec<RecordingInspection>) {
+pub(crate) fn probe_recordings(inputs: &[crate::FileInput]) -> ProbedRecordings {
     probe_recordings_with_first(inputs, &[])
 }
 
@@ -49,15 +57,17 @@ pub(crate) fn probe_recordings(
 pub(crate) fn probe_recordings_with_first(
     inputs: &[crate::FileInput],
     first_segments: &[Option<ffmpeg::decoder::RecordingMetadata>],
-) -> (Vec<Option<Vec<u64>>>, Vec<RecordingInspection>) {
+) -> ProbedRecordings {
     let mut warnings = Vec::new();
     let mut cameras = Vec::new();
+    let mut exact_counts = Vec::with_capacity(inputs.len());
     let counts = inputs
         .iter()
         .enumerate()
         .map(|(camera, input)| {
             let mut issues = RecordingInspection::default();
             let mut baseline = None;
+            let mut cam_exact = Vec::with_capacity(input.len());
             let counts = input
                 .segments()
                 .iter()
@@ -68,6 +78,7 @@ pub(crate) fn probe_recordings_with_first(
                     {
                         Ok(ffmpeg::decoder::RecordingMetadata {
                             frames: preprobed.frames,
+                            exact_frames: preprobed.exact_frames,
                             size: preprobed.size,
                             rate: preprobed.rate,
                             rotation: preprobed.rotation,
@@ -116,6 +127,7 @@ pub(crate) fn probe_recordings_with_first(
                                 issues.warnings.push(warning.clone());
                             }
                             issues.recording_warnings.push(warning);
+                            cam_exact.push(metadata.exact_frames);
                             metadata.frames
                         }
                         Err(error) => {
@@ -126,6 +138,7 @@ pub(crate) fn probe_recordings_with_first(
                             );
                             issues.warnings.push(warning.clone());
                             issues.recording_warnings.push(warning);
+                            cam_exact.push(None);
                             None
                         }
                     }
@@ -134,6 +147,7 @@ pub(crate) fn probe_recordings_with_first(
                 .collect::<Vec<_>>()
                 .into_iter()
                 .collect();
+            exact_counts.push(cam_exact);
             warnings.push(issues);
             cameras.push(baseline);
             counts
@@ -165,7 +179,11 @@ pub(crate) fn probe_recordings_with_first(
             }
         }
     }
-    (counts, warnings)
+    ProbedRecordings {
+        counts,
+        exact_counts,
+        reports: warnings,
+    }
 }
 
 #[cfg(feature = "ffmpeg")]
