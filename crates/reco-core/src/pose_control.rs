@@ -15,11 +15,7 @@ use crate::geometry::RenderPose;
 ///
 /// Pan deltas are render-space radians; FOV values are vertical degrees.
 /// Native key bindings and directional conventions belong to consumers.
-/// Serialization uses a flat `action` tag and `value` payload for numeric
-/// commands.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "action", content = "value", rename_all = "snake_case")]
-#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ControlIntent {
     /// Adjust yaw by a signed angle in radians.
     DeltaYawRad(f32),
@@ -215,7 +211,7 @@ impl PoseControl {
     }
 
     /// Set a finite requested FOV in degrees, bounded by configured zoom limits.
-    pub fn set_target_fov(&mut self, fov: f32) {
+    fn set_target_fov(&mut self, fov: f32) {
         self.set_target(RenderPose {
             fov_degrees: fov,
             ..self.target
@@ -395,7 +391,7 @@ mod tests {
         assert_eq!(control.target_pose(), rest);
 
         // Drag uses accepted (not pending) FOV and exact perspective tangent scale.
-        control.set_target_fov(30.0);
+        control.apply_intent(ControlIntent::SetFovDeg(30.0));
         let accepted_fov = control.current_fov_deg();
         assert_ne!(accepted_fov, control.target_pose().fov_degrees);
         control.apply_drag(100.0, 0.0, 600.0);
@@ -534,35 +530,7 @@ mod tests {
         let before = (control.current_pose(), control.target_pose());
         assert!(control.constrain(&mut degenerate).is_err());
         assert_eq!((control.current_pose(), control.target_pose()), before);
-    }
 
-    #[test]
-    fn control_intent_serializes_with_flat_action_tag() {
-        let variants = [
-            ControlIntent::DeltaYawRad(0.5),
-            ControlIntent::DeltaPitchRad(-0.2),
-            ControlIntent::DeltaFovDeg(-3.0),
-            ControlIntent::SetFovDeg(60.0),
-            ControlIntent::ZoomIn,
-            ControlIntent::ZoomOut,
-            ControlIntent::Reset,
-        ];
-        for intent in variants {
-            let value = serde_json::to_value(intent).unwrap();
-            assert!(value.get("action").is_some());
-            assert_eq!(
-                serde_json::from_value::<ControlIntent>(value).unwrap(),
-                intent
-            );
-        }
-        assert_eq!(
-            serde_json::to_value(ControlIntent::DeltaYawRad(0.5)).unwrap(),
-            serde_json::json!({"action": "delta_yaw_rad", "value": 0.5})
-        );
-        assert!(
-            serde_json::from_str::<ControlIntent>(r#"{"kind":"pose","data":{"action":"reset"}}"#)
-                .is_err()
-        );
         fn assert_send_clone<T: Send + Clone>() {}
         assert_send_clone::<PoseControl>();
         assert_send_clone::<ControlIntent>();
