@@ -1,208 +1,89 @@
 //! IMU telemetry extraction for calibration.
 //!
-//! Uses the [`telemetry_parser`] crate (MIT, by AdrianEddy) to extract
-//! IMU data from video files. Supports 30+ camera brands including
-//! GoPro, DJI, Insta360, Sony, Canon, and Blackmagic.
-//!
-//! ## What's available per camera
-//!
-//! | Camera | Raw Gyro | Raw Accel | Quaternions | Embedded Lens |
-//! |--------|----------|-----------|-------------|---------------|
-//! | GoPro  | Yes      | Yes       | Yes (CORI)  | No            |
-//! | DJI    | No (model-dependent) | No (model-dependent) | Yes | Yes |
-//! | Insta360 | Yes    | Yes       | No          | Unsupported model |
-//! | Sony   | Yes      | Yes       | No          | Unsupported mesh |
-//!
-//! ## Usage for calibration
-//!
-//! ```ignore
-//! use reco_calibrate::telemetry;
-//!
-//! let left = telemetry::extract("left.mp4")?;
-//! let right = telemetry::extract("right.mp4")?;
-//! let sync = telemetry::estimate_sync_offset(&left, &right);
-//! let (roll, pitch) = telemetry::differential_orientation(&left, &right);
-//! ```
+//! Uses the [`telemetry_parser`] crate to extract IMU data from video files
+//! for gyroscope temporal synchronization and gravity-based rig tilt/roll.
 
-use reco_core::calibration::Lens;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-/// Extracted telemetry data (gyro, accel, lens profile) from a video file.
+/// Extracted IMU telemetry data from a video file.
 #[derive(Debug, Clone)]
-pub struct TelemetryData {
+pub(crate) struct TelemetryData {
     /// Camera brand (e.g. "GoPro", "DJI").
-    pub camera_type: String,
-    /// Camera model if available.
-    pub camera_model: Option<String>,
+    pub(crate) camera_type: String,
     /// Gyroscope samples (angular velocity in rad/s, timestamped).
-    pub gyro: Vec<ImuSample>,
+    pub(crate) gyro: Vec<ImuSample>,
     /// Accelerometer samples (m/s^2, timestamped).
-    pub accel: Vec<ImuSample>,
-    /// Embedded KB4 lens profile, when available in a supported format.
-    pub lens_profile: Option<Lens>,
+    pub(crate) accel: Vec<ImuSample>,
     /// Orientation quaternions [w, x, y, z] (DJI, GoPro CORI).
-    /// Represents rotation from camera frame to gravity-aligned world frame.
-    pub quaternions: Vec<(f64, [f64; 4])>,
-    /// FOV mode detected from GPMF metadata (e.g. "Wide", "Narrow", "Linear").
-    ///
-    /// GoPro records this mode in the GPMF VFOV tag.
-    pub lens_info: Option<String>,
+    pub(crate) quaternions: Vec<(f64, [f64; 4])>,
 }
 
 /// A single 3-axis IMU sample with timestamp.
 #[derive(Debug, Clone, Copy)]
-pub struct ImuSample {
+pub(crate) struct ImuSample {
     /// Timestamp in seconds from video start.
-    pub t: f64,
+    pub(crate) t: f64,
     /// X-axis value.
-    pub x: f64,
+    pub(crate) x: f64,
     /// Y-axis value.
-    pub y: f64,
+    pub(crate) y: f64,
     /// Z-axis value.
-    pub z: f64,
+    pub(crate) z: f64,
 }
 
 impl ImuSample {
     /// Magnitude of the 3-axis vector.
-    pub fn magnitude(&self) -> f64 {
+    fn magnitude(&self) -> f64 {
         (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
     }
 }
 
-/// Camera metadata extracted via the fast `probe_only` path.
-pub struct CameraMetadata {
-    pub camera_type: String,
-    pub camera_model: Option<String>,
-    pub lens_profile: Option<Lens>,
-    pub lens_info: Option<String>,
-    /// Whether the camera records native gyroscope data (not derived
-    /// from quaternions). Cameras with native gyro (GoPro, Insta360,
-    /// Sony) produce reliable IMU sync; cameras without (DJI) produce
-    /// low-correlation derived signals that fail sync and have
-    /// inaccurate rig tilt. Used by the pipeline to skip the expensive
-    /// full telemetry parse when the data won't be useful.
-    pub has_native_gyro: bool,
-}
-
-/// Extract only camera metadata and lens profile (fast path).
-///
-/// Uses `probe_only` mode to skip full-file quaternion derivation.
-pub fn extract_metadata(path: &Path) -> Result<CameraMetadata, TelemetryError> {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
+fn open_input(
+    path: &Path,
+    options: telemetry_parser::InputOptions,
+) -> Result<telemetry_parser::Input, TelemetryError> {
     let filesize = std::fs::metadata(path)
         .map_err(|e| TelemetryError::Io(e.to_string()))?
         .len() as usize;
-
     let mut file = std::fs::File::open(path).map_err(|e| TelemetryError::Io(e.to_string()))?;
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    let options = telemetry_parser::InputOptions {
-        probe_only: true,
-        ..Default::default()
-    };
-    let input = telemetry_parser::Input::from_stream_with_options(
+    telemetry_parser::Input::from_stream_with_options(
         &mut file,
         filesize,
         path,
         |_| {},
-        cancel,
+        Arc::new(AtomicBool::new(false)),
         options,
     )
-    .map_err(|e| TelemetryError::Parse(e.to_string()))?;
+    .map_err(|e| TelemetryError::Parse(e.to_string()))
+}
 
-    let camera_type = input.camera_type();
-    let camera_model = input.camera_model().cloned();
-
-    // Check for native gyro by probing the IMU normalization path.
-    // Cameras with native gyro (GoPro, Insta360, Sony) return samples
-    // even in probe_only mode. DJI cameras return 0 because they only
-    // have quaternions that need full-file derivation.
+/// Fast probe for whether the camera records native gyroscope data (not derived
+/// from quaternions). Cameras with native gyro (GoPro, Insta360, Sony) produce
+/// reliable IMU sync; cameras without (DJI) produce low-correlation derived
+/// signals and fall back to audio sync.
+pub(crate) fn has_native_gyro(path: &Path) -> bool {
+    let options = telemetry_parser::InputOptions {
+        probe_only: true,
+        ..Default::default()
+    };
+    let Ok(input) = open_input(path, options) else {
+        return false;
+    };
     let raw_imu =
         telemetry_parser::util::normalized_imu_interpolated(&input, None).unwrap_or_default();
-    let has_native_gyro = raw_imu.iter().any(|s| s.gyro.is_some());
-
-    let mut lens_profile = None;
-    let mut lens_info = None;
-
-    if let Some(ref samples) = input.samples {
-        for sample in samples {
-            if let Some(ref tag_map) = sample.tag_map {
-                if lens_profile.is_none() {
-                    lens_profile = extract_lens_from_tags(tag_map);
-                }
-                if lens_info.is_none()
-                    && let Some(map) = tag_map.get(&telemetry_parser::tags_impl::GroupId::Default)
-                {
-                    use telemetry_parser::tags_impl::{GetWithType, TagId};
-                    if let Some(v) = map.get_t(TagId::Unknown(0x56464f56)) as Option<&String> {
-                        lens_info = Some(
-                            match v.as_str() {
-                                "X" => "Max",
-                                "W" => "Wide",
-                                "S" => "Super",
-                                "H" => "Hyper",
-                                "L" => "Linear",
-                                "N" => "Narrow",
-                                "M" => "Medium",
-                                other => other,
-                            }
-                            .to_string(),
-                        );
-                    }
-                }
-                if lens_profile.is_some() && lens_info.is_some() {
-                    break;
-                }
-            }
-        }
-    }
-
-    Ok(CameraMetadata {
-        camera_type,
-        camera_model,
-        lens_profile,
-        lens_info,
-        has_native_gyro,
-    })
+    raw_imu.iter().any(|s| s.gyro.is_some())
 }
 
 /// Extract telemetry data from a video file.
 ///
-/// Auto-detects the camera type and extracts all available IMU data
-/// using telemetry-parser's built-in normalization pipeline. This
-/// handles scaling (SCAL tags), unit conversion (rad/s to deg/s, g to
-/// m/s^2), orientation mapping (per-camera axis conventions), and
-/// timestamp interpolation for all supported cameras.
-///
-/// Returns an error if the file format is unsupported or contains no
-/// telemetry.
-pub fn extract(path: &Path) -> Result<TelemetryData, TelemetryError> {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
-    let filesize = std::fs::metadata(path)
-        .map_err(|e| TelemetryError::Io(e.to_string()))?
-        .len() as usize;
-
-    let mut file = std::fs::File::open(path).map_err(|e| TelemetryError::Io(e.to_string()))?;
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    let input = telemetry_parser::Input::from_stream(&mut file, filesize, path, |_| {}, cancel)
-        .map_err(|e| TelemetryError::Parse(e.to_string()))?;
-
+/// Auto-detects the camera type and extracts normalized IMU data
+/// (scaling, unit conversion, orientation mapping, timestamp interpolation).
+pub(crate) fn extract(path: &Path) -> Result<TelemetryData, TelemetryError> {
+    let input = open_input(path, telemetry_parser::InputOptions::default())?;
     let camera_type = input.camera_type();
-    let camera_model = input.camera_model().cloned();
 
-    // Use telemetry-parser's built-in normalization: handles SCAL scaling,
-    // unit conversion, per-camera orientation mapping, and timestamp
-    // interpolation across all camera types.
-    // Use None to let telemetry-parser apply the camera's native IMU
-    // orientation mapping (MTRX/ORIN/ORIO for GoPro, per-camera for others).
-    // This normalizes to the standard camera frame: Y=down, Z=forward, X=right.
-    // Previously we passed Some("XYZ") which overrode the mapping with identity,
-    // giving raw sensor axes that don't match any standard convention.
     let raw_imu =
         telemetry_parser::util::normalized_imu_interpolated(&input, None).unwrap_or_default();
 
@@ -210,9 +91,8 @@ pub fn extract(path: &Path) -> Result<TelemetryData, TelemetryError> {
     let mut accel = Vec::with_capacity(raw_imu.len());
 
     for sample in &raw_imu {
-        let t = sample.timestamp_ms / 1000.0; // ms to seconds
+        let t = sample.timestamp_ms / 1000.0;
         if let Some([x, y, z]) = sample.gyro {
-            // telemetry-parser outputs deg/s; convert to rad/s
             gyro.push(ImuSample {
                 t,
                 x: x.to_radians(),
@@ -225,65 +105,18 @@ pub fn extract(path: &Path) -> Result<TelemetryData, TelemetryError> {
         }
     }
 
-    // Extract embedded lens profile, FOV mode, and quaternions from raw tag data
-    let mut lens_profile = None;
-    let mut lens_info: Option<String> = None;
-    let mut quaternions: Vec<(f64, [f64; 4])> = Vec::new(); // (timestamp_s, [w, x, y, z])
-
+    let mut quaternions: Vec<(f64, [f64; 4])> = Vec::new();
     if let Some(ref samples) = input.samples {
         use telemetry_parser::tags_impl::{GetWithType, GroupId, TagId, TimeQuaternion};
 
         for sample in samples {
-            if let Some(ref tag_map) = sample.tag_map {
-                if lens_profile.is_none() {
-                    lens_profile = extract_lens_from_tags(tag_map);
-                }
-
-                // Extract GoPro FOV mode from GPMF tags (VFOV, ZFOV, PRJT)
-                if lens_info.is_none()
-                    && let Some(map) = tag_map.get(&GroupId::Default)
-                {
-                    // VFOV tag: primary FOV mode indicator
-                    if let Some(v) = map.get_t(TagId::Unknown(0x56464f56)) as Option<&String> {
-                        lens_info = Some(
-                            match v.as_str() {
-                                "X" => "Max",
-                                "W" => "Wide",
-                                "S" => "Super",
-                                "H" => "Hyper",
-                                "L" => "Linear",
-                                "N" => "Narrow",
-                                "M" => "Medium",
-                                other => other,
-                            }
-                            .to_string(),
-                        );
-                    }
-
-                    // ZFOV: actual FOV degrees - reclassify Linear < 80 as Narrow
-                    if let Some(&v) = map.get_t(TagId::Unknown(0x5a464f56)) as Option<&f32>
-                        && lens_info.as_deref() == Some("Linear")
-                        && v < 80.0
-                    {
-                        lens_info = Some("Narrow".to_string());
-                    }
-
-                    // PRJT: projection override (GPMW = Max Wide)
-                    if let Some(v) = map.get_t(TagId::Unknown(0x50524a54)) as Option<&String>
-                        && v.as_str() == "GPMW"
-                    {
-                        lens_info = Some("Max Wide".to_string());
-                    }
-                }
-
-                // Extract quaternions (DJI cameras provide fused orientation)
-                if let Some(arr) = tag_map
+            if let Some(ref tag_map) = sample.tag_map
+                && let Some(arr) = tag_map
                     .get(&GroupId::Quaternion)
                     .and_then(|map| map.get_t(TagId::Data) as Option<&Vec<TimeQuaternion<f64>>>)
-                {
-                    for v in arr {
-                        quaternions.push((v.t, [v.v.w, v.v.x, v.v.y, v.v.z]));
-                    }
+            {
+                for v in arr {
+                    quaternions.push((v.t, [v.v.w, v.v.x, v.v.y, v.v.z]));
                 }
             }
         }
@@ -301,20 +134,16 @@ pub fn extract(path: &Path) -> Result<TelemetryData, TelemetryError> {
         for i in 1..quaternions.len() {
             let dt = quaternions[i].0 - quaternions[i - 1].0;
             if dt <= 0.0 || dt > 1.0 {
-                continue; // skip bad timestamps
+                continue;
             }
 
             let [w0, x0, y0, z0] = quaternions[i - 1].1;
             let [w1, x1, y1, z1] = quaternions[i].1;
 
-            // q_delta = q1 * q0^-1 (conjugate for unit quaternion)
-            let _dw = w1 * w0 + x1 * x0 + y1 * y0 + z1 * z0;
             let dx = -w1 * x0 + x1 * w0 - y1 * z0 + z1 * y0;
             let dy = -w1 * y0 + x1 * z0 + y1 * w0 - z1 * x0;
             let dz = -w1 * z0 - x1 * y0 + y1 * x0 + z1 * w0;
 
-            // Convert to angular velocity: omega = 2 * vec(q_delta) / dt
-            // For small rotations, vec(q_delta) ≈ half the rotation vector
             let scale = 2.0 / dt;
             gyro.push(ImuSample {
                 t: (quaternions[i - 1].0 + quaternions[i].0) / 2.0,
@@ -327,28 +156,18 @@ pub fn extract(path: &Path) -> Result<TelemetryData, TelemetryError> {
     }
 
     log::info!(
-        "telemetry: {} {} - {} gyro, {} accel samples, {} quaternions, lens profile: {}, FOV: {}",
+        "telemetry: {} - {} gyro, {} accel samples, {} quaternions",
         camera_type,
-        camera_model.as_deref().unwrap_or("unknown"),
         gyro.len(),
         accel.len(),
         quaternions.len(),
-        if lens_profile.is_some() {
-            "embedded"
-        } else {
-            "none"
-        },
-        lens_info.as_deref().unwrap_or("unknown")
     );
 
     Ok(TelemetryData {
         camera_type,
-        camera_model,
         gyro,
         accel,
         quaternions,
-        lens_profile,
-        lens_info,
     })
 }
 
@@ -362,7 +181,7 @@ pub fn extract(path: &Path) -> Result<TelemetryData, TelemetryError> {
 /// started earlier).
 ///
 /// Returns `None` if either camera lacks gyro data.
-pub fn estimate_sync_offset(left: &TelemetryData, right: &TelemetryData) -> Option<f64> {
+pub(crate) fn estimate_sync_offset(left: &TelemetryData, right: &TelemetryData) -> Option<f64> {
     if left.gyro.len() < 100 || right.gyro.len() < 100 {
         log::warn!("insufficient gyro samples for sync estimation");
         return None;
@@ -443,7 +262,7 @@ pub fn estimate_sync_offset(left: &TelemetryData, right: &TelemetryData) -> Opti
 /// gravity when the rig is in its final position.
 ///
 /// Returns `None` if no accelerometer data is available.
-pub fn gravity_vector(data: &TelemetryData, skip_secs: f64) -> Option<[f64; 3]> {
+pub(crate) fn gravity_vector(data: &TelemetryData, skip_secs: f64) -> Option<[f64; 3]> {
     if data.accel.is_empty() {
         return None;
     }
@@ -485,64 +304,6 @@ pub fn gravity_vector(data: &TelemetryData, skip_secs: f64) -> Option<[f64; 3]> 
     Some(result)
 }
 
-/// Differential orientation between two cameras from gravity vectors.
-///
-/// Returns `(roll_diff, pitch_diff, tilt_diff)` in radians:
-/// - `roll_diff`: differential roll (seeds x_rz)
-/// - `pitch_diff`: differential pitch (seeds x_rx when > 2 deg)
-/// - `tilt_diff`: differential tilt with rig tilt removed (seeds z_rx).
-///   Computed by subtracting the average tilt (rig tilt) from each
-///   camera's individual tilt, then taking the left camera's residual.
-///
-/// Returns `None` if either camera lacks accelerometer data.
-pub fn differential_orientation(
-    left: &TelemetryData,
-    right: &TelemetryData,
-    skip_secs: f64,
-) -> Option<(f64, f64, f64)> {
-    let lg = gravity_vector(left, skip_secs)?;
-    let rg = gravity_vector(right, skip_secs)?;
-
-    // Normalized IMU convention (after telemetry-parser's MTRX mapping):
-    //   X = down (gravity), Y = forward (optical axis), Z = right
-    // This holds for GoPro (HERO5+) after ORIN/ORIO matrix application.
-    //
-    // Roll = rotation around Y (optical axis), measured as gravity's
-    //   lateral component: atan2(gz, gx). Zero when camera is upright.
-    //   Seeds x_rz (right camera roll relative to left).
-    let left_roll = lg[2].atan2(lg[0]);
-    let right_roll = rg[2].atan2(rg[0]);
-    let roll_diff = right_roll - left_roll;
-
-    // Pitch = rotation around Z (lateral axis), measured as gravity's
-    //   forward component: atan2(gy, gx). Zero when camera faces level.
-    //   Seeds x_rx (right camera pitch relative to left).
-    //   Note: stereo rigs have cameras facing opposite directions, so
-    //   the sign of gy is flipped between left and right cameras.
-    let left_pitch = lg[1].atan2(lg[0]);
-    let right_pitch = rg[1].atan2(rg[0]);
-    let pitch_diff = right_pitch - left_pitch;
-
-    // Tilt: each camera's roll from vertical (lateral lean).
-    // atan2(gz, gx) gives the roll from the gravity axis.
-    // z_rx captures the left camera's deviation from the rig average.
-    let left_tilt = lg[2].atan2(lg[0]);
-    let right_tilt = rg[2].atan2(rg[0]);
-    let rig_tilt_avg = (left_tilt + right_tilt) / 2.0;
-    let tilt_diff = left_tilt - rig_tilt_avg;
-
-    log::info!(
-        "differential orientation: roll={roll_diff:.4} rad ({:.1} deg), \
-         pitch={pitch_diff:.4} rad ({:.1} deg), \
-         tilt_diff={tilt_diff:.4} rad ({:.1} deg)",
-        roll_diff.to_degrees(),
-        pitch_diff.to_degrees(),
-        tilt_diff.to_degrees(),
-    );
-
-    Some((roll_diff, pitch_diff, tilt_diff))
-}
-
 /// Compute the rig tilt angle from the average gravity vector.
 ///
 /// The rig tilt is the angle between the gravity vector and the
@@ -552,7 +313,7 @@ pub fn differential_orientation(
 ///
 /// Returns the tilt angle in radians, or `None` if neither accelerometer
 /// nor quaternion data is available.
-pub fn rig_tilt(data: &TelemetryData, skip_secs: f64) -> Option<f64> {
+pub(crate) fn rig_tilt(data: &TelemetryData, skip_secs: f64) -> Option<f64> {
     // Try accelerometer first (direct gravity measurement)
     if let Some(g) = gravity_vector(data, skip_secs) {
         // In the normalized IMU frame: X=down, Y=forward (optical axis), Z=right.
@@ -632,79 +393,6 @@ fn rig_tilt_from_quaternions(data: &TelemetryData) -> Option<f64> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Extract a supported KB4 lens profile from a telemetry tag map.
-fn extract_lens_from_tags(tag_map: &telemetry_parser::tags_impl::GroupedTagMap) -> Option<Lens> {
-    use telemetry_parser::tags_impl::*;
-    let lens_map = tag_map.get(&GroupId::Lens)?;
-    let tag = lens_map.get(&TagId::Data)?;
-    if let TagValue::Json(ref json_val) = tag.value {
-        crate::lens_database::parse_gyroflow_lens(json_val.get())
-    } else {
-        None
-    }
-}
-
-#[cfg(test)]
-mod embedded_profile_tests {
-    use super::extract_lens_from_tags;
-    use reco_core::calibration::Lens;
-    use serde_json::json;
-    use telemetry_parser::tags_impl::{
-        GroupId, GroupedTagMap, TagDescription, TagId, TagValue, ValueType,
-    };
-
-    fn embedded_lens(profile: serde_json::Value) -> Option<Lens> {
-        let tag = TagDescription {
-            group: GroupId::Lens,
-            id: TagId::Data,
-            native_id: None,
-            description: "Lens profile".into(),
-            value: TagValue::Json(ValueType::new_parsed(
-                serde_json::Value::to_string,
-                profile,
-                vec![],
-            )),
-        };
-        let tags = GroupedTagMap::from([(GroupId::Lens, [(TagId::Data, tag)].into())]);
-        extract_lens_from_tags(&tags)
-    }
-
-    fn dji_profile(width: u32, height: u32) -> serde_json::Value {
-        json!({
-            "camera_brand": "DJI",
-            "camera_model": "OsmoAction4",
-            "calib_dimension": {"w": width, "h": height},
-            "fisheye_params": {
-                "camera_matrix": [[910.5, 0.0, f64::from(width)/2.0], [0.0, 908.25, f64::from(height)/2.0], [0.0, 0.0, 1.0]],
-                "distortion_coeffs": [0.15, 0.13, -0.09, 0.004]
-            }
-        })
-    }
-
-    #[test]
-    fn reads_the_pinned_telemetry_parsers_nested_dji_profile() {
-        for (width, height) in [(3840, 2880), (3840, 2160), (1920, 1080)] {
-            let lens = embedded_lens(dji_profile(width, height))
-                .expect("the telemetry parser emits a nested Gyroflow profile");
-            assert_eq!((lens.width, lens.height), (width, height));
-            assert_eq!((lens.fx, lens.fy), (910.5, 908.25));
-            assert_eq!(
-                (lens.cx, lens.cy),
-                (f64::from(width) / 2.0, f64::from(height) / 2.0)
-            );
-            assert_eq!(lens.distortion, [0.15, 0.13, -0.09, 0.004]);
-        }
-    }
-
-    #[test]
-    fn does_not_interpret_insta360s_six_coefficient_model_as_kb4() {
-        let mut profile = dji_profile(1920, 1920);
-        profile["distortion_model"] = json!("insta360");
-        profile["fisheye_params"]["distortion_coeffs"] = json!([0.1, 0.2, 0.3, 0.01, 0.02, 0.5]);
-        assert!(embedded_lens(profile).is_none());
-    }
-}
-
 /// Normalize a signal to zero mean, unit variance (for Pearson correlation).
 /// Returns empty vec if the signal has zero variance (constant).
 fn normalize_signal(signal: &[f64]) -> Vec<f64> {
@@ -756,7 +444,7 @@ fn resample_signal(signal: &[(f64, f64)], t_start: f64, rate: f64, n: usize) -> 
 
 /// Errors from telemetry extraction.
 #[derive(Debug, thiserror::Error)]
-pub enum TelemetryError {
+pub(crate) enum TelemetryError {
     /// File I/O error.
     #[error("telemetry I/O error: {0}")]
     Io(String),

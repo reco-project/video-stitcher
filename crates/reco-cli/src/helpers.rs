@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 /// Resolve a CLI tracking name without silently changing the requested strategy.
 #[cfg(feature = "autocam")]
-pub fn parse_tracking_mode(value: &str) -> anyhow::Result<reco_autocam::TrackingMode> {
+pub(crate) fn parse_tracking_mode(value: &str) -> anyhow::Result<reco_autocam::TrackingMode> {
     use reco_autocam::TrackingMode;
     match value {
         "field" => Ok(TrackingMode::Field),
@@ -48,16 +48,8 @@ mod tracking_tests {
 /// spread across the first 10-30 frames. Cumulative averages those
 /// in forever; recent tells you what the pipeline is actually doing
 /// right now.
-pub struct ProgressReporter {
-    /// Fallback start time, used only by [`Self::report`] callers
-    /// that don't supply the session's elapsed clock (camera /
-    /// libcamera capture paths). Anchored at [`Self::new`] (before
-    /// GPU init, so strictly pre-warmup); session-driven paths
-    /// should prefer [`Self::report_with_elapsed`].
-    #[allow(
-        dead_code,
-        reason = "only read by `report()`, which is gstreamer/libcamera-path-only under default features"
-    )]
+pub(crate) struct ProgressReporter {
+    #[cfg(feature = "gstreamer")]
     start: std::time::Instant,
     interval: u64,
     /// Last `(frame_count, elapsed)` checkpoint — used to compute
@@ -70,27 +62,13 @@ pub struct ProgressReporter {
 
 impl ProgressReporter {
     /// Create a reporter that prints every `interval` frames.
-    pub fn new(interval: u64) -> Self {
+    pub(crate) fn new(interval: u64) -> Self {
         Self {
+            #[cfg(feature = "gstreamer")]
             start: std::time::Instant::now(),
             interval,
             last_checkpoint: Cell::new(None),
         }
-    }
-
-    /// Report progress if frame_count is at the interval boundary.
-    ///
-    /// Uses the reporter's own wall clock (which starts at
-    /// [`Self::new`], so it includes any pre-session setup the
-    /// caller did). Prefer [`Self::report_with_elapsed`] when the
-    /// caller has access to the session's own clock — it measures
-    /// only the decode/render/encode loop and excludes GPU init.
-    #[allow(
-        dead_code,
-        reason = "used only by gstreamer/libcamera capture paths under their features"
-    )]
-    pub fn report(&self, frame_count: u64) {
-        self.report_with_elapsed(frame_count, self.start.elapsed());
     }
 
     /// Report progress using an externally-supplied elapsed time.
@@ -107,7 +85,7 @@ impl ProgressReporter {
     /// ```
     /// where the first rate is cumulative and the second is the
     /// recent-window rate since the last report.
-    pub fn report_with_elapsed(&self, frame_count: u64, elapsed: std::time::Duration) {
+    pub(crate) fn report_with_elapsed(&self, frame_count: u64, elapsed: std::time::Duration) {
         use std::io::Write;
         if frame_count == 0 || !frame_count.is_multiple_of(self.interval) {
             return;
@@ -140,7 +118,7 @@ impl ProgressReporter {
 
     /// Print the final summary line.
     #[cfg(feature = "gstreamer")]
-    pub fn finish(&self, frame_count: u64, output_path: &str) {
+    pub(crate) fn finish(&self, frame_count: u64, output_path: &str) {
         let elapsed = self.start.elapsed().as_secs_f64();
         let fps = frame_count as f64 / elapsed;
         println!(
@@ -152,7 +130,7 @@ impl ProgressReporter {
 /// Process a capture source with shared timing, lookahead and progress reporting.
 /// The caller owns capture shutdown and output finalization.
 #[cfg(feature = "gstreamer")]
-pub fn run_capture_source(
+pub(crate) fn run_capture_source(
     session: &mut reco_core::session::StitchSession,
     source: &mut dyn reco_core::source::FrameSource,
     frame_limit: u64,
@@ -172,7 +150,7 @@ pub fn run_capture_source(
 /// Prepare coverage, run capture, and finalize outputs while preserving the first error.
 /// Keep capture sources inside the callback so they stop before finalization.
 #[cfg(feature = "gstreamer")]
-pub fn run_capture<T>(
+pub(crate) fn run_capture<T>(
     session: &mut reco_core::session::StitchSession,
     capture: impl FnOnce(&mut reco_core::session::StitchSession) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {

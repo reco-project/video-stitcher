@@ -97,7 +97,7 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
 }
 
 /// Normalize a path string to its portable file basename (falling back to the raw string).
-pub(crate) fn path_basename(raw: &str) -> String {
+fn path_basename(raw: &str) -> String {
     Path::new(raw)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

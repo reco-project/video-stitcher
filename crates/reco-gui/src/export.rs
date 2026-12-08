@@ -4,7 +4,7 @@
 //! pumping progress back to the Slint UI via `invoke_from_event_loop`.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use reco_core::calibration::Calibration;
@@ -137,11 +137,6 @@ pub enum ExportOutcome {
 /// String fields (`tracking_mode`, `framing`, `cluster_mode`) carry the
 /// Slint combo values and are mapped to the reco-autocam enums inside
 /// [`run_export`].
-///
-/// In an AI-less build (`--no-default-features`, no detection backend) the
-/// tuning fields are only snapshotted and never read, so dead-code is allowed for
-/// that configuration alone.
-#[cfg_attr(not(feature = "autocam"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(Default))]
 pub struct AutocamUiConfig {
@@ -325,6 +320,8 @@ pub fn run_export(
     post_status("Opening encoder and decoders...".into());
 
     let progress_weak = app_weak.clone();
+    let total_frames = Arc::new(AtomicU64::new(0));
+    let progress_total = Arc::clone(&total_frames);
     let output_str = output.to_string_lossy();
     let format = reco_io::output::Container::for_output(&output_str);
     let autocam_active = autocam.enabled && fixed_pose.is_none();
@@ -337,7 +334,6 @@ pub fn run_export(
             fixed_pose,
             &cal,
             &autocam,
-            autocam_active,
         )
     });
 
@@ -361,12 +357,11 @@ pub fn run_export(
             } else {
                 0.0
             };
+            let total = progress_total.load(Ordering::Relaxed);
 
             let weak = progress_weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
-                    app.set_export_frames_done(frames as i32);
-                    let total = app.get_export_frames_total();
                     if total > 0 {
                         app.set_export_progress((frames as f32 / total as f32).min(1.0));
                     }
@@ -429,13 +424,8 @@ pub fn run_export(
 
     let telem_weak = app_weak.clone();
     job = job.on_session(move |session, source| {
-        let total = estimated_export_frames(&source.info(), window);
-        let weak = telem_weak.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
-                app.set_export_frames_total(total.unwrap_or(0).min(i32::MAX as u64) as i32);
-            }
-        });
+        let total = estimated_export_frames(&source.info(), window).unwrap_or(0);
+        total_frames.store(total, Ordering::Relaxed);
         let sink = ExportTelemetrySink { window: telem_weak };
         session.set_telemetry_sink(Box::new(sink), 30);
         Ok(())
@@ -575,7 +565,6 @@ fn should_embed_export_metadata(output: &str, container: reco_io::output::Contai
     !container.is_streaming() && (!output.contains("://") || output.starts_with("file://"))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_export_metadata_comment(
     codec_str: &str,
     quality_str: &str,
@@ -584,8 +573,8 @@ fn build_export_metadata_comment(
     fixed_pose: Option<reco_core::geometry::RenderPose>,
     cal: &Calibration,
     autocam: &AutocamUiConfig,
-    autocam_active: bool,
 ) -> String {
+    let autocam_active = autocam.enabled && fixed_pose.is_none();
     let size_mode = if fixed_pose.is_some() {
         "native"
     } else {
@@ -882,24 +871,7 @@ mod tests {
                 codec: "h264".into(),
                 quality: "fast".into(),
                 window: reco_io::ProcessingWindow::until(2.0).unwrap(),
-                autocam: AutocamUiConfig {
-                    enabled: false,
-                    model_path: String::new(),
-                    tracking_mode: "field".into(),
-                    detection_interval: 1,
-                    lookahead_secs: 0.0,
-                    preset: String::new(),
-                    framing: "action".into(),
-                    lock_pitch: false,
-                    cluster_mode: "density".into(),
-                    cluster_bandwidth_rad: 0.0,
-                    dead_zone_rad: 0.0,
-                    ball_weight: 0.0,
-                    fov_tight: 30.0,
-                    fov_wide: 90.0,
-                    fov_default: 60.0,
-                    frame_all_margin_deg: 0.0,
-                },
+                autocam: AutocamUiConfig::default(),
             },
             monitor.clone(),
             slint::Weak::default(),
@@ -1083,7 +1055,6 @@ mod tests {
             Some(native.pose),
             &cal,
             &autocam,
-            false,
         );
         let native_json: serde_json::Value = serde_json::from_str(&native_raw).expect("valid JSON");
         let export = &native_json["reco_export"];
@@ -1117,9 +1088,8 @@ mod tests {
         assert_eq!(export["autocam"]["lookahead_secs"], 0.0);
 
         // Fixed resolution export with autocam active records model and panner state.
-        let fixed_raw = build_export_metadata_comment(
-            "h264", "balanced", 1920, 1080, None, &cal, &autocam, true,
-        );
+        let fixed_raw =
+            build_export_metadata_comment("h264", "balanced", 1920, 1080, None, &cal, &autocam);
         let fixed_json: serde_json::Value = serde_json::from_str(&fixed_raw).expect("valid JSON");
         let fixed = &fixed_json["reco_export"];
         assert_eq!(fixed["resolution"], "1920x1080");

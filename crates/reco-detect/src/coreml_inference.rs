@@ -28,7 +28,7 @@ use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString, NSURL
 
 /// Error type for CoreML inference operations.
 #[derive(Debug)]
-pub enum CoreMlError {
+pub(crate) enum CoreMlError {
     /// Failed to load the MLModel from the compiled bundle.
     ModelLoad(String),
     /// Failed to create an MLMultiArray for input/output.
@@ -64,7 +64,7 @@ fn nserror_to_string(e: &Retained<NSError>) -> String {
 /// Loads a pre-compiled `.mlmodelc` bundle and runs inference using
 /// Apple's CoreML framework, which can dispatch to the Neural Engine
 /// for maximum performance on Apple Silicon.
-pub struct CoreMlModel {
+pub(crate) struct CoreMlModel {
     model: Retained<MLModel>,
     input_name: Retained<NSString>,
     output_name: Retained<NSString>,
@@ -85,7 +85,7 @@ impl CoreMlModel {
     /// (typically "images" and "output0" for YOLO models).
     ///
     /// `input_shape` is the NCHW shape, e.g. `[1, 3, 960, 960]`.
-    pub fn load(
+    pub(crate) fn load(
         model_path: impl AsRef<Path>,
         input_name: &str,
         output_name: &str,
@@ -143,11 +143,7 @@ impl CoreMlModel {
     ///
     /// Returns the output tensor data as a `Vec<f32>` and the number of
     /// detections (second dimension of the output shape).
-    pub fn predict(
-        &self,
-        tensor_ptr: *mut f32,
-        _tensor_len: usize,
-    ) -> Result<(usize, Vec<f32>), CoreMlError> {
+    pub(crate) fn predict(&self, tensor_ptr: *mut f32) -> Result<(usize, Vec<f32>), CoreMlError> {
         unsafe {
             // Wrap the Metal shared buffer as an MLMultiArray (zero-copy).
             let data_ptr = NonNull::new(tensor_ptr as *mut c_void)

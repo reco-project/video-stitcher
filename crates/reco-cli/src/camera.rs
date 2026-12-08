@@ -14,73 +14,65 @@ use reco_io::{GstreamerConfig, GstreamerPixelFormat, OpenedSource, SourceOpenOpt
 use crate::helpers;
 use crate::snapshot::SnapshotWriter;
 
-/// Run live camera stitching.
-///
-/// Captures frames from two cameras via GStreamer, stitches them into a
-/// panoramic view on the GPU, and encodes the result to `output`. Uses
-/// NV12 native capture on Jetson (Tegra) and I420 elsewhere.
-///
-/// When `model_path` is provided, sets up YOLO ball detection with
-/// EKF tracking and a ball-following panner for automatic panning.
 /// Configuration for live camera stitching.
-pub struct CameraRunConfig<'a> {
-    pub cam_config: GstreamerConfig,
-    pub calibration: &'a str,
-    pub output: &'a str,
-    pub width: u32,
-    pub height: u32,
-    pub blend: Option<f32>,
-    pub encoder_name: Option<String>,
+pub(crate) struct CameraRunConfig<'a> {
+    pub(crate) cam_config: GstreamerConfig,
+    pub(crate) calibration: &'a str,
+    pub(crate) output: &'a str,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) blend: Option<f32>,
+    pub(crate) encoder_name: Option<String>,
     /// Device identifier for the named encoder.
-    pub encoder_device: Option<String>,
-    pub codec: Option<&'a str>,
-    pub quality: &'a str,
-    pub end_time: Option<f64>,
-    pub max_frames: Option<u64>,
-    pub capture_fps: u32,
-    pub model_path: Option<&'a str>,
-    pub detection_interval: u64,
+    pub(crate) encoder_device: Option<String>,
+    pub(crate) codec: Option<&'a str>,
+    pub(crate) quality: &'a str,
+    pub(crate) end_time: Option<f64>,
+    pub(crate) max_frames: Option<u64>,
+    pub(crate) model_path: Option<&'a str>,
+    pub(crate) detection_interval: u64,
     /// Directory for periodic JPEG snapshots of the stitched output
     /// (live preview).
-    pub snapshot_dir: Option<&'a str>,
+    pub(crate) snapshot_dir: Option<&'a str>,
     /// Write a snapshot every N frames (only with `snapshot_dir`).
-    pub snapshot_interval: u64,
+    pub(crate) snapshot_interval: u64,
     /// Maximum future input for the panner, in seconds. Zero disables lookahead.
     /// Only effective with AI tracking (a model + non-sweep mode).
-    pub lookahead: f64,
+    pub(crate) lookahead: f64,
     /// Optional retained-image byte allowance for buffered capture.
-    pub lookahead_memory_bytes: Option<usize>,
-    pub quality_value: Option<u8>,
-    pub preset: Option<String>,
+    pub(crate) lookahead_memory_bytes: Option<usize>,
+    pub(crate) quality_value: Option<u8>,
+    pub(crate) preset: Option<String>,
     /// Output container (`mp4` / `fmp4` / `mkv`). None -> `mp4`.
     /// `mkv` recommended for live recording (crash-safe, streamable).
-    pub container: Option<&'a str>,
+    pub(crate) container: Option<&'a str>,
     /// Tracking panner: `ball`, `field`, `sweep`. Sweep mode
     /// bypasses detection entirely (no --model needed).
-    pub tracking: &'a str,
+    pub(crate) tracking: &'a str,
     /// Disable coverage-boundary clamp on the panner output.
     /// Useful in sweep mode to cover the full panorama width.
-    pub unconstrained: bool,
+    pub(crate) unconstrained: bool,
     /// Optional path for stacked-replay recording. Same replay
     /// feature as `StitchJob::with_replay_recording`.
-    pub replay_path: Option<&'a str>,
+    pub(crate) replay_path: Option<&'a str>,
     /// Optional downscaled replay tile dims `(width, height)`.
     /// GPU-pack path only; no-op when replay_path is None.
-    pub replay_scale: Option<(u32, u32)>,
+    pub(crate) replay_scale: Option<(u32, u32)>,
     /// RTMP stream URL for simultaneous file + stream output.
-    pub stream_url: Option<&'a str>,
+    pub(crate) stream_url: Option<&'a str>,
     /// Use NVMM zero-copy capture (DMA-buf + NvBufSurfTransform).
     /// Auto-enabled on Tegra when NvBufSurfTransform is available.
-    pub use_nvmm: bool,
+    pub(crate) use_nvmm: bool,
     /// Use V4L2 direct capture with raw Bayer + GPU demosaic.
-    pub v4l2_direct: bool,
+    pub(crate) v4l2_direct: bool,
     /// Sensor exposure in microseconds (V4L2 direct only).
-    pub exposure: u32,
+    pub(crate) exposure: u32,
     /// Sensor analog gain (V4L2 direct only).
-    pub sensor_gain: u32,
+    pub(crate) sensor_gain: u32,
 }
 
-pub fn run_camera(
+/// Run live camera stitching via GStreamer (NV12 on Tegra, I420 elsewhere).
+pub(crate) fn run_camera(
     config: CameraRunConfig<'_>,
     interrupted: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
@@ -97,7 +89,6 @@ pub fn run_camera(
         quality,
         end_time,
         max_frames,
-        capture_fps,
         model_path,
         detection_interval,
         snapshot_dir,
@@ -117,6 +108,7 @@ pub fn run_camera(
         exposure: _exposure,
         sensor_gain: _sensor_gain,
     } = config;
+    let capture_fps = cam_config.fps;
     #[cfg(feature = "autocam")]
     let tracking_mode = helpers::parse_tracking_mode(tracking)?;
     // Reject FFmpeg network URLs as output to prevent data exfiltration (#64).
@@ -238,7 +230,7 @@ pub fn run_camera(
     // renderer's internal plane textures (populated by
     // `queue.write_texture` on each frame), so replay works
     // regardless of whether the source is NV12 or I420.
-    let _replay_attached = if let Some(replay_path) = replay_path {
+    if let Some(replay_path) = replay_path {
         let (out_w, out_h, is_scaled) = if let Some((w, h)) = replay_scale {
             (w, h, true)
         } else if capture_width > 1920 {
@@ -288,10 +280,7 @@ pub fn run_camera(
         .map_err(|e| anyhow::anyhow!("open GPU replay recorder: {e}"))?;
         session.set_stacked_gpu_recorder(recorder);
         log::info!("GPU replay recording: {out_w}x{out_h} tiles, {atlas_w}x{atlas_h} atlas");
-        true
-    } else {
-        false
-    };
+    }
 
     reco_io::init();
     let out_quality: reco_io::output::Quality = quality.parse().map_err(anyhow::Error::msg)?;
@@ -387,7 +376,6 @@ pub fn run_camera(
                 use reco_io::v4l2::{V4l2CameraConfig, V4l2StereoCameraSource};
                 use std::sync::atomic::Ordering;
 
-                let start = std::time::Instant::now();
                 let mut frame_count = 0;
                 let make_v4l2_config = |device: String| V4l2CameraConfig {
                     device,
@@ -425,6 +413,7 @@ pub fn run_camera(
                     println!("Warmup complete, starting V4L2 Bayer capture...");
                 }
 
+                let start = std::time::Instant::now();
                 let progress = helpers::ProgressReporter::new(30);
 
                 while frame_count < frame_limit && !interrupted.load(Ordering::Relaxed) {
@@ -512,7 +501,7 @@ pub fn run_camera(
                         None,
                     )?;
                     frame_count += 1;
-                    progress.report(frame_count);
+                    progress.report_with_elapsed(frame_count, start.elapsed());
                 }
 
                 drop(source);
@@ -554,14 +543,14 @@ fn nv12_to_yuv(
     timestamp_us: i64,
     width: u32,
     height: u32,
-) -> reco_calibrate::types::Yuv420pFrame {
+) -> reco_calibrate::Yuv420pFrame {
     let mut u = Vec::with_capacity((width as usize / 2) * (height as usize / 2));
     let mut v = Vec::with_capacity(u.capacity());
     for pair in nv12.uv.chunks_exact(2) {
         u.push(pair[0]);
         v.push(pair[1]);
     }
-    reco_calibrate::types::Yuv420pFrame {
+    reco_calibrate::Yuv420pFrame {
         y: nv12.y.clone(),
         u,
         v,
@@ -583,10 +572,7 @@ impl reco_calibrate::live::LiveFramePairSource for Nv12CameraCalibSource {
     fn next_pair(
         &mut self,
         timeout: std::time::Duration,
-    ) -> Option<(
-        reco_calibrate::types::Yuv420pFrame,
-        reco_calibrate::types::Yuv420pFrame,
-    )> {
+    ) -> Option<(reco_calibrate::Yuv420pFrame, reco_calibrate::Yuv420pFrame)> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             if std::time::Instant::now() >= deadline {
@@ -624,11 +610,9 @@ impl reco_calibrate::live::LiveFramePairSource for Nv12CameraCalibSource {
 }
 
 /// Run live calibration from camera feeds.
-pub fn run_live_calibrate(
+pub(crate) fn run_live_calibrate(
     mut cam_config: GstreamerConfig,
     output_path: &str,
-    capture_width: u32,
-    capture_height: u32,
     num_pairs: usize,
     left_profile: Option<&str>,
     right_profile: Option<&str>,
@@ -636,6 +620,8 @@ pub fn run_live_calibrate(
 ) -> anyhow::Result<()> {
     use reco_core::calibration::Lens;
 
+    let capture_width = cam_config.width;
+    let capture_height = cam_config.height;
     eprintln!(
         "Live calibration: capturing {num_pairs} frame pairs at {capture_width}x{capture_height}",
     );

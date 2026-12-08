@@ -48,15 +48,6 @@ pub struct GuiSettings {
     #[serde(default)]
     pub ai_model_path: Option<PathBuf>,
 
-    /// Last window size, remembered across restarts. `None` means
-    /// "use Slint's preferred-width / preferred-height defaults".
-    #[serde(default)]
-    pub window_size: Option<(u32, u32)>,
-
-    /// Whether the window was maximized when last closed.
-    #[serde(default)]
-    pub window_maximized: bool,
-
     /// Recording codec preference (h264, hevc, av1).
     #[serde(default = "default_codec")]
     pub recording_codec: String,
@@ -116,8 +107,6 @@ impl Default for GuiSettings {
             default_quality: default_quality(),
             default_blend_width: default_blend_width(),
             ai_model_path: None,
-            window_size: None,
-            window_maximized: false,
             recording_codec: default_codec(),
             recording_quality: default_quality(),
             recording_folder: None,
@@ -131,7 +120,7 @@ impl Default for GuiSettings {
 
 /// Namespace used under the reco config directory. All reco-gui
 /// settings live at `<config>/reco/gui.json`.
-pub const NAMESPACE: &str = "gui";
+const NAMESPACE: &str = "gui";
 
 impl GuiSettings {
     /// Load settings from disk. Missing or malformed files fall back
@@ -175,22 +164,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_values_are_sensible() {
-        let s = GuiSettings::default();
-        assert_eq!(s.default_codec, "h264");
-        assert_eq!(s.default_quality, "balanced");
-        assert!((s.default_blend_width - 0.05).abs() < 1e-6);
-        assert!(s.recent_left.is_empty());
-    }
+    fn defaults_and_partial_json_roundtrip() {
+        let defaults = GuiSettings::default();
+        assert_eq!(defaults.default_codec, "h264");
+        assert_eq!(defaults.default_quality, "balanced");
+        assert!((defaults.default_blend_width - 0.05).abs() < 1e-6);
+        assert!(defaults.recent_left.is_empty());
 
-    #[test]
-    fn missing_fields_roundtrip_via_defaults() {
-        // Simulate loading an older-version settings JSON where new
-        // fields don't exist yet; the serde defaults should fill in.
-        let json = r#"{ "default_codec": "hevc" }"#;
-        let s: GuiSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(s.default_codec, "hevc");
-        assert_eq!(s.default_quality, "balanced");
-        assert!(s.recent_left.is_empty());
+        let from_empty: GuiSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty.default_codec, defaults.default_codec);
+        assert_eq!(from_empty.default_quality, defaults.default_quality);
+        assert!((from_empty.default_blend_width - defaults.default_blend_width).abs() < 1e-6);
+        assert!(from_empty.recent_left.is_empty());
+
+        let partial: GuiSettings = serde_json::from_str(r#"{ "default_codec": "hevc" }"#).unwrap();
+        assert_eq!(partial.default_codec, "hevc");
+        assert_eq!(partial.default_quality, "balanced");
+        assert!(partial.recent_left.is_empty());
     }
 }

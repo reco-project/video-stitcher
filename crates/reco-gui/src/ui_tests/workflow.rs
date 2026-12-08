@@ -75,9 +75,8 @@ fn setup_and_output_states_fit_small_and_normal_windows() {
 #[test]
 fn live_connection_is_reachable_and_does_not_interrupt_active_work() {
     let (app, window) = workspace();
-    let calls = Rc::new(Cell::new(0));
-    let count = calls.clone();
-    app.on_open_network(move || count.set(count.get() + 1));
+    let calls = Counter::default();
+    app.on_open_network(calls.handler());
     for (width, height) in [(720, 600), (1280, 820)] {
         for busy in 0..5 {
             app.set_export_in_progress(busy == 1);
@@ -99,15 +98,15 @@ fn corner_actions_stay_reachable_and_adjust_cannot_hide_them() {
     app.set_field_editing(true);
     app.set_field_corner_count(4);
     app.set_field_message("Drag corners to adjust. Drag elsewhere to pan; scroll to zoom.".into());
-    let applied = Rc::new(Cell::new(0));
-    let cancelled = Rc::new(Cell::new(0));
+    let applied = Counter::default();
+    let cancelled = Counter::default();
     let apply = applied.clone();
     let cancel = cancelled.clone();
     app.on_finish_field(move |accept| {
         if accept {
-            apply.set(apply.get() + 1);
+            apply.bump();
         } else {
-            cancel.set(cancel.get() + 1);
+            cancel.bump();
         }
     });
     for (width, height) in [(720, 600), (1280, 820)] {
@@ -152,9 +151,9 @@ fn selected_files_can_be_inspected_but_not_changed_during_active_work() {
     let (app, window) = workspace();
     select_files(&app);
     app.set_files_loaded(true);
-    let removals = Rc::new(Cell::new(0));
+    let removals = Counter::default();
     let calls = removals.clone();
-    app.on_remove_left_segment(move |_| calls.set(calls.get() + 1));
+    app.on_remove_left_segment(move |_| calls.bump());
     draw(&window, 720, 600);
     click(&app, 540.0, 182.0);
     let pixels = draw(&window, 720, 600);
@@ -183,9 +182,8 @@ fn live_workspace_opens_file_selection_without_discarding_the_connection() {
         ))
         .into(),
     );
-    let picks = Rc::new(Cell::new(0));
-    let calls = picks.clone();
-    app.on_pick_left_video(move || calls.set(calls.get() + 1));
+    let picks = Counter::default();
+    app.on_pick_left_video(picks.handler());
     draw(&window, 720, 600);
     click(&app, 470.0, 249.0);
     assert_eq!(picks.get(), 1);

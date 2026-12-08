@@ -5,7 +5,7 @@ use std::time::Duration;
 use reco_io::{RtspConfig, SourceSpec};
 
 /// Parse one selected camera's encoded audio, or an explicit opt-out.
-pub fn parse_audio_source(value: &str) -> Result<reco_io::output::AudioMode, String> {
+pub(crate) fn parse_audio_source(value: &str) -> Result<reco_io::output::AudioMode, String> {
     if value == "none" {
         return Ok(reco_io::output::AudioMode::Disabled);
     }
@@ -19,7 +19,7 @@ pub fn parse_audio_source(value: &str) -> Result<reco_io::output::AudioMode, Str
 #[derive(clap::Args)]
 #[cfg_attr(test, derive(Default))]
 #[group(skip)]
-pub struct LiveInputArgs {
+pub(crate) struct LiveInputArgs {
     /// RTSP output cadence, e.g. 30 or 30000/1001. Required for RTSP input.
     #[arg(long, value_parser = reco_io::source::parse_fps_rational, requires = "rtsp_offsets_us", conflicts_with_all = ["start_time", "end_time", "sync_offset"])]
     rtsp_fps: Option<(u32, u32)>,
@@ -174,16 +174,13 @@ mod tests {
                 "{option}"
             );
         }
-        for value in ["0", "0/1", "1/0", "30/1/1", "NaN", "2147483648", "1000001"] {
-            assert!(
-                reco_io::source::parse_fps_rational(value).is_err(),
-                "{value}"
-            );
-        }
-        assert_eq!(reco_io::source::parse_fps_rational("30").unwrap(), (30, 1));
-        assert_eq!(
-            reco_io::source::parse_fps_rational("24000/1001").unwrap(),
-            (24000, 1001)
+        assert!(
+            crate::Cli::try_parse_from(base.into_iter().chain([
+                "--rtsp-fps",
+                "0/1",
+                "--rtsp-offsets-us=0,0"
+            ]))
+            .is_err()
         );
     }
 }

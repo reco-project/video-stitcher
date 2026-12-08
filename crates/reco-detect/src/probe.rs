@@ -28,7 +28,7 @@ impl AiProbeResult {
 /// Summary of one detector backend compiled into the current binary.
 #[derive(Debug, Clone, Serialize)]
 pub struct DetectorBackendStatus {
-    /// Stable catalog identifier (matches [`DetectorBackendSpec::id`]).
+    /// Stable catalog identifier.
     pub id: &'static str,
     /// Display name.
     pub name: &'static str,
@@ -44,8 +44,8 @@ pub struct DetectorBackendStatus {
     pub summary: &'static str,
 }
 
-impl From<&'static DetectorBackendSpec> for DetectorBackendStatus {
-    fn from(spec: &'static DetectorBackendSpec) -> Self {
+impl DetectorBackendStatus {
+    fn from_spec(spec: &'static DetectorBackendSpec) -> Self {
         Self {
             id: spec.id,
             name: spec.name,
@@ -65,21 +65,6 @@ pub struct DetectorCapabilities {
     pub compiled_backends: Vec<DetectorBackendStatus>,
     /// Live ONNX Runtime execution provider probe (`None` when compiled without `ort`).
     pub ort_probe: Option<AiProbeResult>,
-}
-
-impl DetectorCapabilities {
-    /// Whether at least one usable detector backend is available on this host.
-    pub fn is_available(&self) -> bool {
-        let ort_ready = self
-            .ort_probe
-            .as_ref()
-            .is_some_and(AiProbeResult::is_available);
-        let non_ort_compiled = self
-            .compiled_backends
-            .iter()
-            .any(|b| b.runtime != crate::catalog::DetectorRuntime::OnnxRuntime.label());
-        ort_ready || non_ort_compiled
-    }
 }
 
 /// Probe ONNX Runtime execution provider registration without loading a model.
@@ -110,7 +95,7 @@ pub fn probe_execution_providers() -> AiProbeResult {
 pub fn probe_capabilities() -> DetectorCapabilities {
     let compiled_backends = compiled_detector_backends()
         .into_iter()
-        .map(DetectorBackendStatus::from)
+        .map(DetectorBackendStatus::from_spec)
         .collect();
     #[cfg(feature = "ort")]
     let ort_probe = Some(probe_execution_providers());
@@ -138,15 +123,6 @@ mod tests {
             assert!(!result.is_available());
             assert!(!result.errors.is_empty());
         }
-    }
-
-    #[test]
-    fn unavailable_when_empty() {
-        let result = AiProbeResult {
-            providers: vec![],
-            errors: vec!["ORT init: library not found".into()],
-        };
-        assert!(!result.is_available());
     }
 
     #[test]

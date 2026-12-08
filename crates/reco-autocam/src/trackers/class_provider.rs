@@ -13,13 +13,13 @@ use reco_core::detect::tracker::{TrackState, TrackedEntity, Tracker};
 /// The identity fields it cannot meaningfully fill (`id`, `age_frames`)
 /// are left at `0`; `origin` records the reporting camera for
 /// diagnostics only.
-pub struct ClassProvider {
+pub(crate) struct ClassProvider {
     class_id: u16,
 }
 
 impl ClassProvider {
     /// Build a provider for the given detection `class_id`.
-    pub fn new(class_id: u16) -> Self {
+    pub(crate) fn new(class_id: u16) -> Self {
         Self { class_id }
     }
 }
@@ -99,17 +99,22 @@ mod tests {
     }
 
     #[test]
-    fn emits_one_entity_per_in_class_detection() {
+    fn emits_in_class_positioned_detections_and_filters_others() {
         let mut t = ClassProvider::new(0);
+        let mut other = det(0, 0.3, 0.0, 0.9);
+        other.class_id = 5;
+        let mut no_pos = det(0, 0.4, 0.0, 0.9);
+        no_pos.position = None;
         let dets = vec![
             det(0, 0.0, 0.0, 0.9),
+            other,
+            no_pos,
             det(0, 0.5, 0.0, 0.8),
             det(1, -0.5, 0.0, 0.7),
         ];
         let out = t.update(&dets, &[0, 1], 0.0);
         assert_eq!(out.len(), 3);
         assert!(out.iter().all(|e| e.state == TrackState::Tracking));
-        // Positions and confidence pass straight through.
         assert!((out[0].yaw - 0.0).abs() < 1e-6 && (out[0].confidence - 0.9).abs() < 1e-6);
         assert!((out[2].yaw + 0.5).abs() < 1e-6 && out[2].origin == 1);
     }
@@ -131,36 +136,5 @@ mod tests {
             assert_eq!(y.state, TrackState::Coasting);
         }
         assert!(t.update(&[], &[0, 1], 33.4).is_empty());
-    }
-
-    #[test]
-    fn no_detections_means_no_entities() {
-        let mut t = ClassProvider::new(0);
-        assert!(t.update(&[], &[0, 1], 0.0).is_empty());
-    }
-
-    #[test]
-    fn only_configured_class_is_emitted() {
-        let mut t = ClassProvider::new(0);
-        let mut other = det(0, 0.3, 0.0, 0.9);
-        other.class_id = 5;
-        let out = t.update(&[other, det(0, 0.1, 0.0, 0.9)], &[0, 1], 0.0);
-        assert_eq!(out.len(), 1, "the class-5 detection is filtered out");
-        assert!((out[0].yaw - 0.1).abs() < 1e-6);
-    }
-
-    #[test]
-    fn detection_without_position_is_skipped() {
-        let mut t = ClassProvider::new(0);
-        let mut no_pos = det(0, 0.3, 0.0, 0.9);
-        no_pos.position = None;
-        let out = t.update(&[no_pos], &[0, 1], 0.0);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn class_id_accessor() {
-        let t = ClassProvider::new(7);
-        assert_eq!(t.class_id(), 7);
     }
 }

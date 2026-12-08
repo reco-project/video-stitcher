@@ -8,7 +8,7 @@
 /// the midpoint of each.
 ///
 /// Returns frame indices sorted in ascending order.
-pub fn select_frame_indices(
+pub(crate) fn select_frame_indices(
     total_frames: u64,
     fps: f64,
     num_samples: usize,
@@ -57,43 +57,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn select_frame_indices_basic() {
-        // No skip overrides -> falls back to 5%/95%
-        let indices = select_frame_indices(1000, 30.0, 5, 0.0, 0.0);
-        assert_eq!(indices.len(), 5);
-
-        for &idx in &indices {
-            assert!(idx >= 50, "index {idx} below 5% mark");
-            assert!(idx < 950, "index {idx} above 95% mark");
+    fn select_frame_indices_bounds_skips_and_edge_cases() {
+        for (total, fps, samples, skip_start, skip_end, min_idx, max_idx, expected_len) in [
+            (1000, 30.0, 5, 0.0, 0.0, 50, 950, Some(5)),
+            (1000, 30.0, 5, 10.0, 5.0, 300, 850, Some(5)),
+            (10, 30.0, 5, 0.0, 0.0, 0, 10, None),
+            (1, 30.0, 5, 0.0, 0.0, 0, 1, Some(1)),
+        ] {
+            let indices = select_frame_indices(total, fps, samples, skip_start, skip_end);
+            assert!(!indices.is_empty());
+            if let Some(len) = expected_len {
+                assert_eq!(indices.len(), len);
+            } else {
+                assert!(indices.len() <= samples);
+            }
+            assert!(indices.iter().all(|&i| i >= min_idx && i < max_idx));
+            assert!(indices.windows(2).all(|w| w[0] < w[1]));
         }
 
-        for w in indices.windows(2) {
-            assert!(w[0] < w[1], "indices not sorted: {} >= {}", w[0], w[1]);
+        for (total, fps, samples) in [(0, 30.0, 5), (100, 30.0, 0), (100, 0.0, 5)] {
+            assert!(select_frame_indices(total, fps, samples, 0.0, 0.0).is_empty());
         }
-    }
-
-    #[test]
-    fn select_frame_indices_with_skip() {
-        // 1000 frames at 30fps, skip first 10s (300 frames) and last 5s (150 frames)
-        let indices = select_frame_indices(1000, 30.0, 5, 10.0, 5.0);
-        assert_eq!(indices.len(), 5);
-
-        for &idx in &indices {
-            assert!(idx >= 300, "index {idx} should be after 10s skip");
-            assert!(idx < 850, "index {idx} should be before 5s end skip");
-        }
-    }
-
-    #[test]
-    fn select_frame_indices_short_video() {
-        let indices = select_frame_indices(10, 30.0, 5, 0.0, 0.0);
-        assert!(!indices.is_empty());
-        assert!(indices.len() <= 5);
-    }
-
-    #[test]
-    fn select_frame_indices_zero() {
-        assert!(select_frame_indices(0, 30.0, 5, 0.0, 0.0).is_empty());
-        assert!(select_frame_indices(100, 30.0, 0, 0.0, 0.0).is_empty());
     }
 }

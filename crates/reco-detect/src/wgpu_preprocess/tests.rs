@@ -51,25 +51,6 @@ fn plane(gpu: &GpuContext, size: (u32, u32), uv: bool) -> wgpu::TextureView {
 }
 
 #[test]
-fn odd_letterbox_padding_is_grey() {
-    let Some(gpu) = gpu() else { return };
-    let mut preprocess = WgpuPreprocessor::new(gpu.device(), 8).unwrap();
-    let y = plane(&gpu, (6, 4), false);
-    let uv = plane(&gpu, (3, 2), true);
-    let tensor = preprocess
-        .preprocess(gpu.device(), gpu.queue(), (&y, &uv), (6, 4), 0)
-        .unwrap();
-    // 6x4 scales to 8x5: one row above, two below, not six content rows.
-    for channel in 0..3 {
-        for row in [0, 6, 7] {
-            for col in 0..8 {
-                assert!((tensor[channel * 64 + row * 8 + col] - 114.0 / 255.0).abs() < 1e-6);
-            }
-        }
-    }
-}
-
-#[test]
 fn changing_shapes_rotation_and_bit_depth_match_pixels_and_reuse_storage() {
     let Some(gpu) = gpu() else { return };
     let mut preprocess = WgpuPreprocessor::new(gpu.device(), 8).unwrap();
@@ -162,7 +143,8 @@ fn changing_shapes_rotation_and_bit_depth_match_pixels_and_reuse_storage() {
                 let (px, py) = ((8 - cw) / 2, (8 - ch) / 2);
                 for oy in 0..8 {
                     for ox in 0..8 {
-                        let expected = if ox < px || ox >= px + cw || oy < py || oy >= py + ch {
+                        let is_pad = ox < px || ox >= px + cw || oy < py || oy >= py + ch;
+                        let expected = if is_pad {
                             [114.0 / 255.0; 3]
                         } else {
                             let mut x = (ox - px) as f32 / scale;
@@ -182,10 +164,11 @@ fn changing_shapes_rotation_and_bit_depth_match_pixels_and_reuse_storage() {
                                 (luma + 1.8556 * cb).clamp(0.0, 1.0),
                             ]
                         };
+                        let tol = if is_pad { 1e-6 } else { 0.008 };
                         for channel in 0..3 {
                             let actual = tensor[channel * 64 + oy * 8 + ox];
                             assert!(
-                                (actual - expected[channel]).abs() < 0.008,
+                                (actual - expected[channel]).abs() < tol,
                                 "{w}x{h} {bits}-bit rotation {rotation}, ({ox},{oy}) channel {channel}: {actual} != {}",
                                 expected[channel]
                             );

@@ -115,18 +115,6 @@ fn sync_from_audio(
     Ok(())
 }
 
-/// Emit a progress update for the given step.
-fn emit_progress(
-    on_progress: &mut dyn FnMut(&CalibrationProgress),
-    step: CalibrationStep,
-    detail: impl Into<String>,
-) {
-    on_progress(&CalibrationProgress {
-        step,
-        detail: detail.into(),
-    });
-}
-
 /// Calibrate two video files with a single function call.
 ///
 /// Handles the full workflow: video probing, optional supplied optics,
@@ -137,9 +125,7 @@ fn emit_progress(
 /// before each step and returns [`CalibrateVideosError::Cancelled`]
 /// if set.
 ///
-/// For advanced use cases (custom sync, debug output), use
-/// [`CalibrationPipeline`] directly. For live/in-memory frames
-/// (Jetson cameras, mobile streams), use
+/// For live/in-memory frames (Jetson cameras, mobile streams), use
 /// [`calibrate()`](crate::calibrate) directly.
 pub fn calibrate_videos(
     left_video: &Path,
@@ -155,7 +141,7 @@ pub fn calibrate_videos(
 
     // Probe video metadata
     check_interrupted(interrupted)?;
-    emit_progress(
+    CalibrationProgress::emit(
         on_progress,
         CalibrationStep::Probing,
         "Probing video metadata",
@@ -165,15 +151,11 @@ pub fn calibrate_videos(
     let fps = left_probe.fps;
     let left_info = VideoInfo {
         path: left_video.into(),
-        width: left_probe.width,
-        height: left_probe.height,
         fps: left_probe.fps,
         total_frames: left_probe.total_frames,
     };
     let right_info = VideoInfo {
         path: right_video.into(),
-        width: right_probe.width,
-        height: right_probe.height,
         fps: right_probe.fps,
         total_frames: right_probe.total_frames,
     };
@@ -183,7 +165,7 @@ pub fn calibrate_videos(
     pipeline.set_profiles(options.left_params, options.right_params);
 
     check_interrupted(interrupted)?;
-    emit_progress(
+    CalibrationProgress::emit(
         on_progress,
         CalibrationStep::AudioSync,
         "Synchronizing recordings",
@@ -211,7 +193,7 @@ pub fn calibrate_videos(
     if left_indices.is_empty() {
         return Err(CalibrateVideosError::NoFrames);
     }
-    emit_progress(
+    CalibrationProgress::emit(
         on_progress,
         CalibrationStep::ExtractingFrames,
         format!("Extracting {} frame pairs", left_indices.len()),
@@ -230,7 +212,7 @@ pub fn calibrate_videos(
     let frame_pairs: Vec<_> = left_frames.into_iter().zip(right_frames).collect();
 
     check_interrupted(interrupted)?;
-    emit_progress(
+    CalibrationProgress::emit(
         on_progress,
         CalibrationStep::Optimizing,
         "Fitting and verifying image alignment",

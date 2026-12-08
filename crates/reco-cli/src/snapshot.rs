@@ -33,7 +33,7 @@ struct SnapshotJob {
 /// Created once per camera session and attached via
 /// `StitchSession::add_sink`; the session finalizes it with the other
 /// sinks.
-pub struct SnapshotWriter {
+pub(crate) struct SnapshotWriter {
     /// Kept alive to prevent the background thread from exiting early.
     /// Dropped on finish to signal the thread to stop.
     tx: Option<mpsc::SyncSender<SnapshotJob>>,
@@ -48,7 +48,7 @@ impl SnapshotWriter {
     /// Create a limited-range BT.709 NV12 snapshot sink writing to `dir/snapshot.jpg`.
     ///
     /// The directory is created if it does not exist.
-    pub fn new(dir: &Path, interval: u64) -> std::io::Result<Self> {
+    pub(crate) fn new(dir: &Path, interval: u64) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
 
         let snapshot_path = dir.join("snapshot.jpg");
@@ -375,36 +375,33 @@ mod tests {
     }
 
     #[test]
-    fn failed_write_preserves_the_last_snapshot() {
+    fn failed_write_or_flush_preserves_the_last_snapshot() {
+        let job = SnapshotJob {
+            nv12_data: solid([0, 0, 0]),
+            width: 64,
+            height: 64,
+        };
+
+        // Write failure (temporary path is a directory).
         let dir = Directory::new();
         let snapshot = dir.0.join("snapshot.jpg");
         let temporary = dir.0.join(".snapshot.jpg.tmp");
         std::fs::write(&snapshot, b"previous snapshot").unwrap();
         std::fs::create_dir(&temporary).unwrap();
-        let job = SnapshotJob {
-            nv12_data: solid([0, 0, 0]),
-            width: 64,
-            height: 64,
-        };
         assert!(write_snapshot(&job, &snapshot, &temporary).is_err());
         assert_eq!(std::fs::read(&snapshot).unwrap(), b"previous snapshot");
-    }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn flush_failure_does_not_publish_a_partial_snapshot() {
-        let dir = Directory::new();
-        let snapshot = dir.0.join("snapshot.jpg");
-        let temporary = dir.0.join(".snapshot.jpg.tmp");
-        std::fs::write(&snapshot, b"previous snapshot").unwrap();
-        std::os::unix::fs::symlink("/dev/full", &temporary).unwrap();
-        let job = SnapshotJob {
-            nv12_data: solid([0, 0, 0]),
-            width: 64,
-            height: 64,
-        };
-        assert!(write_snapshot(&job, &snapshot, &temporary).is_err());
-        assert_eq!(std::fs::read(&snapshot).unwrap(), b"previous snapshot");
-        assert!(std::fs::symlink_metadata(&temporary).unwrap().is_symlink());
+        // Flush failure on Linux (/dev/full) must not publish a partial snapshot.
+        #[cfg(target_os = "linux")]
+        {
+            let dir = Directory::new();
+            let snapshot = dir.0.join("snapshot.jpg");
+            let temporary = dir.0.join(".snapshot.jpg.tmp");
+            std::fs::write(&snapshot, b"previous snapshot").unwrap();
+            std::os::unix::fs::symlink("/dev/full", &temporary).unwrap();
+            assert!(write_snapshot(&job, &snapshot, &temporary).is_err());
+            assert_eq!(std::fs::read(&snapshot).unwrap(), b"previous snapshot");
+            assert!(std::fs::symlink_metadata(&temporary).unwrap().is_symlink());
+        }
     }
 }

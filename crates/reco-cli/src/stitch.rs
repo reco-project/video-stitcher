@@ -12,13 +12,6 @@ use std::sync::atomic::AtomicBool;
 pub mod input;
 
 /// Arguments for the stitch subcommand, collected from CLI parsing.
-///
-/// `detection_interval`, `lookahead`, and `tracking_mode` are only
-/// consumed inside `#[cfg(feature = "autocam")]` blocks below, so
-/// `--no-default-features` builds see them as dead. Silence the lint
-/// here instead of per-field gating to keep the struct shape stable
-/// across features.
-#[allow(dead_code)]
 pub struct StitchArgs<'a> {
     /// Input videos, one per camera in projection order.
     pub inputs: &'a [String],

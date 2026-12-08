@@ -7,9 +7,10 @@
 
 #![deny(unsafe_code)]
 
-pub mod audio_sync;
+#[cfg(any(feature = "io", test))]
+mod audio_sync;
 mod direct;
-pub mod error;
+mod error;
 pub mod lens_database;
 /// Live calibration — drive the calibration pipeline from a live
 /// frame-pair source (V4L2, WebRTC, etc.). See the `live` module's
@@ -17,10 +18,13 @@ pub mod lens_database;
 /// not require the `io` feature — the source is a trait object supplied
 /// by the consumer, not a file.
 pub mod live;
-pub mod pipeline;
-pub mod sampling;
-pub mod telemetry;
-pub mod types;
+#[cfg(any(feature = "io", test))]
+mod pipeline;
+#[cfg(any(feature = "io", test))]
+mod sampling;
+#[cfg(any(feature = "io", test))]
+mod telemetry;
+mod types;
 #[cfg(feature = "io")]
 pub mod video;
 

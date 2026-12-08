@@ -134,7 +134,7 @@ impl ToastManager {
     /// Build a fresh Slint model reflecting current state. Cheap - we
     /// only call this when the list actually changed (see `expire` and
     /// the push/dismiss callers).
-    pub fn to_model(&self) -> ModelRc<Toast> {
+    fn to_model(&self) -> ModelRc<Toast> {
         let toasts: Vec<Toast> = self
             .entries
             .iter()
@@ -197,10 +197,9 @@ mod tests {
     #[test]
     fn expire_drops_past_ttl() {
         let mut m = ToastManager::default();
-        let _a = m.push_with_ttl(Severity::Info, "quick", "", Duration::from_millis(1));
+        let _a = m.push_with_ttl(Severity::Info, "quick", "", Duration::from_secs(1));
         let _b = m.push_with_ttl(Severity::Info, "slow", "", Duration::from_secs(60));
-        std::thread::sleep(Duration::from_millis(20));
-        let changed = m.expire(Instant::now());
+        let changed = m.expire(Instant::now() + Duration::from_secs(5));
         assert!(changed);
         assert_eq!(m.len(), 1);
     }

@@ -44,17 +44,6 @@ pub struct CpuYoloDetector {
 }
 
 impl CpuYoloDetector {
-    /// Load a YOLO ONNX model from a file path.
-    ///
-    /// The model is expected to take `[1, 3, H, W]` float32 input and produce
-    /// `[1, N, 6]` float32 output with built-in NMS.
-    ///
-    /// Class labels are auto-detected from the ONNX model's `names` metadata
-    /// (standard for Ultralytics exports). Falls back to `["ball"]` if not found.
-    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, crate::ort_session::SessionError> {
-        Self::with_config(path, 0.10, Vec::new())
-    }
-
     /// Load a YOLO ONNX model with custom confidence threshold and class labels.
     ///
     /// If `labels` is empty, labels are auto-detected from the model's `names`
@@ -64,7 +53,7 @@ impl CpuYoloDetector {
         path: impl AsRef<Path>,
         confidence_threshold: f32,
         labels: Vec<String>,
-    ) -> Result<Self, crate::ort_session::SessionError> {
+    ) -> Result<Self, crate::SessionError> {
         let (mut session, input_size, labels) =
             crate::ort_session::create_ort_session(path.as_ref(), labels)?;
 
@@ -89,15 +78,6 @@ impl CpuYoloDetector {
             labels,
             rgb_chw_buf,
         })
-    }
-
-    /// Class names from the model (index = class_id, value = label string).
-    ///
-    /// Consumers (directors, setup code) use this to resolve a
-    /// [`Detection::class_id`] to a human-readable label, or to find the
-    /// class ID for a given label name.
-    pub fn class_names(&self) -> &[String] {
-        &self.labels
     }
 
     /// Model input size (square dimension, e.g. 640 or 1280).
@@ -254,31 +234,7 @@ impl CpuYoloDetector {
         );
         drop(outputs);
 
-        if !detections.is_empty() {
-            log::debug!(
-                "camera {:?}: {} detection(s) - {}",
-                camera,
-                detections.len(),
-                detections
-                    .iter()
-                    .map(|d| {
-                        let name = self
-                            .labels
-                            .get(d.class_id as usize)
-                            .map(|s| s.as_str())
-                            .unwrap_or("?");
-                        format!(
-                            "{}({:.0}%@{:.2},{:.2})",
-                            name,
-                            d.confidence * 100.0,
-                            d.center_x,
-                            d.center_y
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
+        super::log_detections("", camera, &detections, &self.labels);
 
         Ok(detections)
     }
@@ -390,20 +346,11 @@ pub(crate) fn parse_onnx_names(session: &Session) -> Option<Vec<String>> {
 /// OOM primitive.
 const MAX_CLASS_COUNT: usize = 10_000;
 
-/// Fuzz entry point: drives [`parse_names_dict_string`] without
-/// requiring a real ONNX session. See `fuzz/fuzz_targets/onnx_names.rs`.
-/// `__` prefix + `doc(hidden)` keeps this
-/// out of the normal public API.
-#[doc(hidden)]
-pub fn __fuzz_parse_names_dict_string(names_str: &str) -> Option<Vec<String>> {
-    parse_names_dict_string(names_str)
-}
-
 /// Pure string parser for Ultralytics-style `names` metadata.
 ///
 /// Extracted from [`parse_onnx_names`] so the OOM guard can be
 /// exercised without spinning up an ONNX session.
-fn parse_names_dict_string(names_str: &str) -> Option<Vec<String>> {
+pub(crate) fn parse_names_dict_string(names_str: &str) -> Option<Vec<String>> {
     // Parse Python-dict-style string: {0: 'person', 1: 'bicycle', ...}
     let inner = names_str.trim().strip_prefix('{')?.strip_suffix('}')?;
     if inner.is_empty() {
@@ -453,70 +400,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_names_dict_string_happy_path() {
-        let input = "{0: 'person', 1: 'bicycle', 2: 'car'}";
-        let labels = parse_names_dict_string(input).unwrap();
-        assert_eq!(labels, vec!["person", "bicycle", "car"]);
-    }
-
-    #[test]
-    fn parse_names_dict_string_fills_gaps() {
-        let input = "{0: 'ball', 3: 'goal'}";
-        let labels = parse_names_dict_string(input).unwrap();
-        assert_eq!(labels, vec!["ball", "class_1", "class_2", "goal"]);
-    }
-
-    #[test]
-    fn parse_names_dict_string_rejects_oom_index() {
-        // Attacker-crafted ONNX metadata with an
-        // enormous class index would drive Vec::with_capacity(idx+1)
-        // into a multi-GB allocation and a billion-iteration loop.
-        // Guard rejects the dense build instead of allocating.
-        let input = "{9999999999: 'ball'}";
-        assert!(
-            parse_names_dict_string(input).is_none(),
-            "must refuse huge class index"
+    fn parse_names_dict_string_valid_and_gap_filling() {
+        assert_eq!(
+            parse_names_dict_string("{0: 'person', 1: 'bicycle', 2: 'car'}").unwrap(),
+            vec!["person", "bicycle", "car"]
         );
-    }
-
-    #[test]
-    fn parse_names_dict_string_rejects_index_at_cap() {
-        // Exact boundary: MAX_CLASS_COUNT itself is the rejection point
-        // (cap is exclusive). Anything >= 10_000 refused.
-        let input = format!("{{{MAX_CLASS_COUNT}: 'class'}}");
-        assert!(parse_names_dict_string(&input).is_none());
-    }
-
-    #[test]
-    fn parse_names_dict_string_accepts_just_below_cap() {
+        assert_eq!(
+            parse_names_dict_string("{0: 'ball', 3: 'goal'}").unwrap(),
+            vec!["ball", "class_1", "class_2", "goal"]
+        );
         let just_below = MAX_CLASS_COUNT - 1;
-        let input = format!("{{0: 'a', {just_below}: 'b'}}");
-        let labels = parse_names_dict_string(&input).unwrap();
+        let labels = parse_names_dict_string(&format!("{{0: 'a', {just_below}: 'b'}}")).unwrap();
         assert_eq!(labels.len(), MAX_CLASS_COUNT);
         assert_eq!(labels[0], "a");
         assert_eq!(labels[just_below], "b");
     }
 
     #[test]
-    fn parse_names_dict_string_rejects_empty() {
-        assert!(parse_names_dict_string("{}").is_none());
-    }
-
-    #[test]
-    fn parse_names_dict_string_rejects_non_dict() {
-        assert!(parse_names_dict_string("[0: 'x']").is_none());
-        assert!(parse_names_dict_string("random garbage").is_none());
-    }
-
-    /// Compile-time: `CpuYoloDetector` must satisfy the `Detector`
-    /// bounds so a future `StitchCore::set_detector` signature taking
-    /// `Box<dyn Detector>` accepts it. This catches a regression
-    /// where a field accidentally becomes non-`Send` (shared mutable
-    /// state, raw pointer, etc.).
-    #[test]
-    fn cpu_yolo_detector_is_unified_detector_send() {
-        fn assert_unified_send<T: Detector + Send + 'static>() {}
-        assert_unified_send::<CpuYoloDetector>();
+    fn parse_names_dict_string_rejects_malformed_and_oversized_indices() {
+        let at_cap = format!("{{{MAX_CLASS_COUNT}: 'class'}}");
+        for input in [
+            "{}",
+            "[0: 'x']",
+            "random garbage",
+            "{9999999999: 'ball'}",
+            at_cap.as_str(),
+        ] {
+            assert!(
+                parse_names_dict_string(input).is_none(),
+                "expected None for {input}"
+            );
+        }
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]

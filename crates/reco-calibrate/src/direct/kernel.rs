@@ -2,12 +2,12 @@
 
 use reco_core::calibration::Calibration;
 
-pub struct Pair {
-    pub target: Vec<f64>,
-    pub right: Vec<f64>,
+pub(crate) struct Pair {
+    pub(crate) target: Vec<f64>,
+    pub(crate) right: Vec<f64>,
 }
 
-pub struct Stage {
+pub(crate) struct Stage {
     width: usize,
     height: usize,
     samples: usize,
@@ -15,7 +15,7 @@ pub struct Stage {
     pairs: Vec<Pair>,
 }
 
-pub fn validate_layout(
+pub(crate) fn validate_layout(
     width: usize,
     height: usize,
     points: usize,
@@ -38,7 +38,7 @@ pub fn validate_layout(
 }
 
 impl Stage {
-    pub fn output_len(&self) -> usize {
+    pub(crate) fn output_len(&self) -> usize {
         self.points.len() * self.pairs.len()
     }
 
@@ -46,7 +46,7 @@ impl Stage {
         self.pairs.len()
     }
 
-    pub fn new(
+    pub(crate) fn new(
         width: usize,
         height: usize,
         samples: usize,
@@ -76,11 +76,15 @@ impl Stage {
     }
 
     #[cfg(test)]
-    pub fn residual(&self, cal: &Calibration, output: &mut Vec<f64>) -> Result<usize, String> {
+    pub(crate) fn residual(
+        &self,
+        cal: &Calibration,
+        output: &mut Vec<f64>,
+    ) -> Result<usize, String> {
         self.residual_checked(cal, output, || Ok(()))
     }
 
-    pub fn residual_checked(
+    pub(crate) fn residual_checked(
         &self,
         cal: &Calibration,
         output: &mut Vec<f64>,
@@ -282,45 +286,14 @@ mod tests {
 
     #[test]
     fn rejects_nonfinite_and_mismatched_data() {
-        assert!(
-            Stage::new(
-                2,
-                2,
-                2,
-                vec![[0.5, 0.5]; 2],
-                vec![Pair {
-                    target: vec![0.; 2],
-                    right: vec![f64::NAN; 4]
-                }]
-            )
-            .is_err()
-        );
-        assert!(
-            Stage::new(
-                2,
-                2,
-                2,
-                vec![[0.5, 0.5]; 2],
-                vec![Pair {
-                    target: vec![0.; 1],
-                    right: vec![0.; 4]
-                }]
-            )
-            .is_err()
-        );
-        assert!(
-            Stage::new(
-                2,
-                2,
-                2,
-                vec![[f64::NAN, 0.5]; 2],
-                vec![Pair {
-                    target: vec![0.; 2],
-                    right: vec![0.; 4]
-                }]
-            )
-            .is_err()
-        );
+        let cases = [
+            (vec![[0.5, 0.5]; 2], vec![0.; 2], vec![f64::NAN; 4]),
+            (vec![[0.5, 0.5]; 2], vec![0.; 1], vec![0.; 4]),
+            (vec![[f64::NAN, 0.5]; 2], vec![0.; 2], vec![0.; 4]),
+        ];
+        for (points, target, right) in cases {
+            assert!(Stage::new(2, 2, 2, points, vec![Pair { target, right }]).is_err());
+        }
     }
 
     #[test]

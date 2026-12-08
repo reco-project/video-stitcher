@@ -12,13 +12,6 @@ repository = "https://github.com/reco-project/video-stitcher"
 name = "reco"
 path = "src/main.rs"
 
-# Cross-export VRAM leak repro. Uses reco-autocam to drive the lookahead pool,
-# so it only builds when the `autocam` feature is on (skipped under
-# --no-default-features).
-[[example]]
-name = "vram_leak_repro"
-required-features = ["autocam"]
-
 [features]
 # Default gives autocam + ort (CPU) detection, matching
 # pre-refactor behavior. Jetson / custom builds opt out via
@@ -35,7 +28,7 @@ directml = ["ort", "reco-autocam/directml"]
 load-dynamic = ["ort", "reco-autocam/load-dynamic"]
 tensorrt-native = ["detectors", "reco-autocam/tensorrt-native"]
 ncnn = ["detectors", "reco-autocam/ncnn"]
-gstreamer = ["reco-io/gstreamer"]
+gstreamer = ["reco-io/gstreamer", "dep:image"]
 v4l2 = ["reco-io/v4l2"]
 libcamera = ["reco-io/libcamera"]
 rpi = ["reco-io/rpi"]
@@ -65,4 +58,4 @@ tracing-subscriber = { workspace = true }
 tracing-log = { workspace = true }
 tracing-chrome = { version = "0.7", optional = true }
 ctrlc = "3"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"], optional = true }

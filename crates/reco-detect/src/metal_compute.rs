@@ -21,7 +21,7 @@ use reco_core::interop::metal::{CVPixelBufferRef, MetalInteropError, MetalTextur
 
 /// Errors from Metal compute operations.
 #[derive(Debug, thiserror::Error)]
-pub enum MetalComputeError {
+pub(crate) enum MetalComputeError {
     /// Metal interop error (texture cache, device access).
     #[error("Metal interop: {0}")]
     Interop(#[from] MetalInteropError),
@@ -146,7 +146,7 @@ kernel void nv12_to_chw_tensor(
 ///
 /// Pre-allocates the compute pipeline state and output buffer.
 /// Reuse across cameras; only the model input dimension fixes the output allocation.
-pub struct MetalPreprocessPipeline {
+pub(crate) struct MetalPreprocessPipeline {
     queue: CommandQueue,
     pipeline_state: ComputePipelineState,
     texture_cache: MetalTextureCache,
@@ -165,7 +165,7 @@ impl MetalPreprocessPipeline {
     ///
     /// `input_size` is the YOLO model's square input dimension (e.g. 1280).
     /// `gpu` provides the Metal device via wgpu's HAL.
-    pub fn new(gpu: &GpuContext, input_size: u32) -> Result<Self, MetalComputeError> {
+    pub(crate) fn new(gpu: &GpuContext, input_size: u32) -> Result<Self, MetalComputeError> {
         use reco_core::wgpu::hal::api::Metal;
 
         // Extract the raw MTLDevice from wgpu. wgpu-hal 28's metal
@@ -245,7 +245,7 @@ impl MetalPreprocessPipeline {
     /// # Safety
     ///
     /// `cv_pixel_buffer` must be a valid, non-null `CVPixelBufferRef`.
-    pub unsafe fn preprocess(
+    pub(crate) unsafe fn preprocess(
         &mut self,
         cv_pixel_buffer: CVPixelBufferRef,
         size: (u32, u32),
@@ -344,7 +344,7 @@ impl MetalPreprocessPipeline {
     }
 
     /// Flush the texture cache to release stale entries.
-    pub fn flush_cache(&self) {
+    pub(crate) fn flush_cache(&self) {
         self.texture_cache.flush();
     }
 }

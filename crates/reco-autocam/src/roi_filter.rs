@@ -41,19 +41,12 @@ impl RoiAnchor {
 pub struct RoiFilter {
     cached: Option<(Calibration, Option<FieldBoundary>)>,
     class_anchors: HashMap<u16, RoiAnchor>,
-    default_anchor: RoiAnchor,
 }
 
 impl RoiFilter {
     /// Override the default bounding-box anchor for one class.
     pub fn with_class_anchor(mut self, class: u16, anchor: RoiAnchor) -> Self {
         self.class_anchors.insert(class, anchor);
-        self
-    }
-
-    /// Select the anchor used for classes without an explicit override.
-    pub fn with_default_anchor(mut self, anchor: RoiAnchor) -> Self {
-        self.default_anchor = anchor;
         self
     }
 
@@ -76,7 +69,7 @@ impl RoiFilter {
                 self.class_anchors
                     .get(&d.class_id)
                     .copied()
-                    .unwrap_or(self.default_anchor)
+                    .unwrap_or(RoiAnchor::Center)
                     .passes(d, boundary)
             });
         }

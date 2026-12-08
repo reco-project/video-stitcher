@@ -233,8 +233,6 @@ struct AppState {
     auto_export_base: Option<PathBuf>,
     /// Pending direct input and the last pose accepted by coverage.
     pose: PoseControl,
-    /// Last time we pushed a rendered frame to Slint.
-    last_render_at: Option<Instant>,
     /// A changed frame or control needs rendering even while playback is paused.
     preview_dirty: bool,
     /// Keep polling the first coverage build even when playback is paused.
@@ -259,14 +257,6 @@ struct AppState {
     /// settings namespace and saved on any change via the convenience
     /// `push_*` methods.
     user_settings: crate::settings::GuiSettings,
-    /// Last window size we persisted. Used to debounce resize saves -
-    /// we only write to disk when the current size actually differs
-    /// from the stored value.
-    last_persisted_window_size: Option<(u32, u32)>,
-    /// Last time we wrote window-size settings. Combined with the
-    /// debounce threshold below to avoid thrashing disk during a
-    /// drag-resize (Slint reports a new size every pixel).
-    last_window_size_save_at: Option<Instant>,
     /// Fit direct input through engine coverage. Disabling permits inspecting outside the stitched region during calibration. Bound to the Slint `use-constrained-look` checkbox.
     use_constrained_look: bool,
     /// When true, the preview shows a single camera through orthographic
@@ -585,7 +575,6 @@ impl AppState {
             #[cfg(feature = "automation")]
             auto_export_base: None,
             pose: preview_pose_control(None),
-            last_render_at: None,
             preview_dirty: false,
             coverage_pending: false,
             coverage_error_reported: false,
@@ -596,8 +585,6 @@ impl AppState {
             export_preview: None,
             cal_baseline: None,
             user_settings,
-            last_persisted_window_size: None,
-            last_window_size_save_at: None,
             use_constrained_look: true,
             lens_preview_active: false,
             lens_preview_side: "left".into(),
@@ -620,7 +607,6 @@ impl AppState {
         self.playback = Playback::new();
         self.bridge = None;
         self.pose = preview_pose_control(None);
-        self.last_render_at = None;
         self.preview_dirty = false;
         self.coverage_pending = false;
         self.coverage_error_reported = false;
@@ -1605,20 +1591,16 @@ fn set_lens_profile_props(
 ) {
     if let Some(info) = &left {
         app.set_lens_left_camera(info.camera.clone().into());
-        app.set_lens_left_lens(info.lens.clone().into());
         app.set_lens_left_source(profile_source_label(info).into());
     } else {
         app.set_lens_left_camera("Unknown".into());
-        app.set_lens_left_lens("".into());
         app.set_lens_left_source("Unknown".into());
     }
     if let Some(info) = &right {
         app.set_lens_right_camera(info.camera.clone().into());
-        app.set_lens_right_lens(info.lens.clone().into());
         app.set_lens_right_source(profile_source_label(info).into());
     } else {
         app.set_lens_right_camera("Unknown".into());
-        app.set_lens_right_lens("".into());
         app.set_lens_right_source("Unknown".into());
     }
 
@@ -2031,64 +2013,63 @@ fn main() -> anyhow::Result<()> {
     // Recent button in the file bar stays disabled.
     sync_recent_paths(&state.borrow().user_settings, &app);
 
-    // Restore last window size if the user resized before. Slint's
-    // `set_size` takes a `PhysicalSize`; we stored logical dimensions
-    // in settings but using them as physical is close enough at 1.0
-    // scale (the common case) - if the user moves to a HiDPI display
-    // the next resize will correct.
-    // Window size restore disabled - Slint's preferred size (1280x820)
-    // is a safe default across all displays. Users can maximize manually.
-
     network::bind(&app, &state);
 
     // ── File picker callbacks ──
 
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_pick_left_video(move || {
-        begin_file_dialog(
-            &state_ref,
-            &app_weak,
-            || {
-                let task = rfd::AsyncFileDialog::new()
-                    .set_title("Select left camera video(s)")
-                    .add_filter(
-                        "Video",
-                        &["mp4", "MP4", "mov", "MOV", "avi", "AVI", "mkv", "MKV"],
-                    )
-                    .pick_files();
-                async move { task.await.map(file_handles_to_paths) }
-            },
-            |mut paths, state_ref, app_weak| {
-                if paths.is_empty() {
-                    return;
-                }
-                paths.sort();
-                let input = {
-                    let s = state_ref.borrow();
-                    match &s.left_input {
-                        Some(existing) => {
-                            let mut next = existing.clone();
-                            next.extend_segments(paths);
-                            log::info!("Left: appended to {} total segments", next.len());
-                            next
-                        }
-                        None => {
-                            if paths.len() > 1 {
-                                log::info!(
-                                    "Left: {} segments selected, chaining sequentially",
-                                    paths.len()
-                                );
-                            }
-                            reco_io::FileInput::from_segments(paths).expect("non-empty paths")
-                        }
+    let pick_video = |left: bool| {
+        let app_weak = app.as_weak();
+        let state_ref = Rc::clone(&state);
+        move || {
+            let side = if left { "Left" } else { "Right" };
+            let title = if left {
+                "Select left camera video(s)"
+            } else {
+                "Select right camera video(s)"
+            };
+            begin_file_dialog(
+                &state_ref,
+                &app_weak,
+                move || {
+                    let task = rfd::AsyncFileDialog::new()
+                        .set_title(title)
+                        .add_filter(
+                            "Video",
+                            &["mp4", "MP4", "mov", "MOV", "avi", "AVI", "mkv", "MKV"],
+                        )
+                        .pick_files();
+                    async move { task.await.map(file_handles_to_paths) }
+                },
+                move |mut paths, state_ref, app_weak| {
+                    if paths.is_empty() {
+                        return;
                     }
-                };
-                let first = input.first().to_path_buf();
-                {
+                    paths.sort();
+                    let input = {
+                        let s = state_ref.borrow();
+                        let existing = if left { &s.left_input } else { &s.right_input };
+                        match existing {
+                            Some(existing) => {
+                                let mut next = existing.clone();
+                                next.extend_segments(paths);
+                                log::info!("{side}: appended to {} total segments", next.len());
+                                next
+                            }
+                            None => {
+                                if paths.len() > 1 {
+                                    log::info!(
+                                        "{side}: {} segments selected, chaining sequentially",
+                                        paths.len()
+                                    );
+                                }
+                                reco_io::FileInput::from_segments(paths).expect("non-empty paths")
+                            }
+                        }
+                    };
+                    let first = input.first().to_path_buf();
                     let mut s = state_ref.borrow_mut();
-                    let changed = s.left_path.as_ref() != Some(&first);
-                    if changed {
+                    let current_path = if left { &s.left_path } else { &s.right_path };
+                    if current_path.as_ref() != Some(&first) {
                         s.unload_pipeline();
                         if let Some(app) = app_weak.upgrade() {
                             app.set_files_loaded(false);
@@ -2098,90 +2079,32 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     if let Some(app) = app_weak.upgrade() {
-                        app.set_left_path(input_label(&input).into());
+                        if left {
+                            app.set_left_path(input_label(&input).into());
+                        } else {
+                            app.set_right_path(input_label(&input).into());
+                        }
                     }
-                    s.user_settings.push_left(first.clone());
+                    if left {
+                        s.user_settings.push_left(first.clone());
+                        s.left_input = Some(input);
+                        s.left_path = Some(first);
+                    } else {
+                        s.user_settings.push_right(first.clone());
+                        s.right_input = Some(input);
+                        s.right_path = Some(first);
+                    }
                     if let Some(app) = app_weak.upgrade() {
                         sync_recent_paths(&s.user_settings, &app);
                     }
-                    s.left_input = Some(input);
-                    s.left_path = Some(first);
                     drop(s);
                     try_init_and_update(state_ref, app_weak);
-                }
-            },
-        );
-    });
-
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_pick_right_video(move || {
-        begin_file_dialog(
-            &state_ref,
-            &app_weak,
-            || {
-                let task = rfd::AsyncFileDialog::new()
-                    .set_title("Select right camera video(s)")
-                    .add_filter(
-                        "Video",
-                        &["mp4", "MP4", "mov", "MOV", "avi", "AVI", "mkv", "MKV"],
-                    )
-                    .pick_files();
-                async move { task.await.map(file_handles_to_paths) }
-            },
-            |mut paths, state_ref, app_weak| {
-                if paths.is_empty() {
-                    return;
-                }
-                paths.sort();
-                let input = {
-                    let s = state_ref.borrow();
-                    match &s.right_input {
-                        Some(existing) => {
-                            let mut next = existing.clone();
-                            next.extend_segments(paths);
-                            log::info!("Right: appended to {} total segments", next.len());
-                            next
-                        }
-                        None => {
-                            if paths.len() > 1 {
-                                log::info!(
-                                    "Right: {} segments selected, chaining sequentially",
-                                    paths.len()
-                                );
-                            }
-                            reco_io::FileInput::from_segments(paths).expect("non-empty paths")
-                        }
-                    }
-                };
-                let first = input.first().to_path_buf();
-                {
-                    let mut s = state_ref.borrow_mut();
-                    let changed = s.right_path.as_ref() != Some(&first);
-                    if changed {
-                        s.unload_pipeline();
-                        if let Some(app) = app_weak.upgrade() {
-                            app.set_files_loaded(false);
-                            app.set_status_text(
-                                "File changed - re-calibrate or load calibration".into(),
-                            );
-                        }
-                    }
-                    if let Some(app) = app_weak.upgrade() {
-                        app.set_right_path(input_label(&input).into());
-                    }
-                    s.user_settings.push_right(first.clone());
-                    if let Some(app) = app_weak.upgrade() {
-                        sync_recent_paths(&s.user_settings, &app);
-                    }
-                    s.right_input = Some(input);
-                    s.right_path = Some(first);
-                    drop(s);
-                    try_init_and_update(state_ref, app_weak);
-                }
-            },
-        );
-    });
+                },
+            );
+        }
+    };
+    app.on_pick_left_video(pick_video(true));
+    app.on_pick_right_video(pick_video(false));
 
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
@@ -2208,60 +2131,47 @@ fn main() -> anyhow::Result<()> {
     // picking that file via the native dialog: update the MRU (so it
     // moves to front), push to the Slint label property, and try to
     // initialize if all three slots are now filled.
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_load_recent_left(move |entry| {
-        let path = PathBuf::from(entry.as_str());
-        let mut s = state_ref.borrow_mut();
-        let changed = s.left_path.as_ref() != Some(&path);
-        if changed {
-            s.unload_pipeline();
-            if let Some(app) = app_weak.upgrade() {
-                app.set_files_loaded(false);
-                app.set_status_text("File changed — re-calibrate or load calibration".into());
+    let load_recent_video = |left: bool| {
+        let app_weak = app.as_weak();
+        let state_ref = Rc::clone(&state);
+        move |entry: slint::SharedString| {
+            let path = PathBuf::from(entry.as_str());
+            let mut s = state_ref.borrow_mut();
+            let current_path = if left { &s.left_path } else { &s.right_path };
+            if current_path.as_ref() != Some(&path) {
+                s.unload_pipeline();
+                if let Some(app) = app_weak.upgrade() {
+                    app.set_files_loaded(false);
+                    app.set_status_text("File changed — re-calibrate or load calibration".into());
+                }
             }
-        }
-        if let Some(app) = app_weak.upgrade() {
-            app.set_left_path(display_name(&path).into());
-        }
-        s.user_settings.push_left(path.clone());
-        if let Some(app) = app_weak.upgrade() {
-            sync_recent_paths(&s.user_settings, &app);
-        }
-        // try_init and the segment list read left_input, not left_path -
-        // without it a recent pick never loads and the UI keeps saying
-        // "No video selected" (#328).
-        s.left_input = Some(reco_io::FileInput::single(path.clone()));
-        s.left_path = Some(path);
-        drop(s);
-        try_init_and_update(&state_ref, &app_weak);
-    });
-
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_load_recent_right(move |entry| {
-        let path = PathBuf::from(entry.as_str());
-        let mut s = state_ref.borrow_mut();
-        let changed = s.right_path.as_ref() != Some(&path);
-        if changed {
-            s.unload_pipeline();
             if let Some(app) = app_weak.upgrade() {
-                app.set_files_loaded(false);
-                app.set_status_text("File changed — re-calibrate or load calibration".into());
+                if left {
+                    app.set_left_path(display_name(&path).into());
+                } else {
+                    app.set_right_path(display_name(&path).into());
+                }
             }
+            // try_init and the segment list read *_input, not *_path (#328).
+            let input = Some(reco_io::FileInput::single(path.clone()));
+            if left {
+                s.user_settings.push_left(path.clone());
+                s.left_input = input;
+                s.left_path = Some(path);
+            } else {
+                s.user_settings.push_right(path.clone());
+                s.right_input = input;
+                s.right_path = Some(path);
+            }
+            if let Some(app) = app_weak.upgrade() {
+                sync_recent_paths(&s.user_settings, &app);
+            }
+            drop(s);
+            try_init_and_update(&state_ref, &app_weak);
         }
-        if let Some(app) = app_weak.upgrade() {
-            app.set_right_path(display_name(&path).into());
-        }
-        s.user_settings.push_right(path.clone());
-        if let Some(app) = app_weak.upgrade() {
-            sync_recent_paths(&s.user_settings, &app);
-        }
-        s.right_input = Some(reco_io::FileInput::single(path.clone()));
-        s.right_path = Some(path);
-        drop(s);
-        try_init_and_update(&state_ref, &app_weak);
-    });
+    };
+    app.on_load_recent_left(load_recent_video(true));
+    app.on_load_recent_right(load_recent_video(false));
 
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
@@ -2284,35 +2194,34 @@ fn main() -> anyhow::Result<()> {
 
     // ── File management callbacks (left panel) ──
 
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_clear_left(move || {
-        let mut s = state_ref.borrow_mut();
-        s.unload_pipeline();
-        s.left_path = None;
-        s.left_input = None;
-        if let Some(app) = app_weak.upgrade() {
-            app.set_left_path("".into());
-            app.set_files_loaded(false);
-            app.set_status_text("Left video cleared. Calibration preserved.".into());
-            sync_segments(&s, &app);
+    let clear_video = |left: bool| {
+        let app_weak = app.as_weak();
+        let state_ref = Rc::clone(&state);
+        move || {
+            let mut s = state_ref.borrow_mut();
+            s.unload_pipeline();
+            if left {
+                s.left_path = None;
+                s.left_input = None;
+            } else {
+                s.right_path = None;
+                s.right_input = None;
+            }
+            if let Some(app) = app_weak.upgrade() {
+                if left {
+                    app.set_left_path("".into());
+                    app.set_status_text("Left video cleared. Calibration preserved.".into());
+                } else {
+                    app.set_right_path("".into());
+                    app.set_status_text("Right video cleared. Calibration preserved.".into());
+                }
+                app.set_files_loaded(false);
+                sync_segments(&s, &app);
+            }
         }
-    });
-
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_clear_right(move || {
-        let mut s = state_ref.borrow_mut();
-        s.unload_pipeline();
-        s.right_path = None;
-        s.right_input = None;
-        if let Some(app) = app_weak.upgrade() {
-            app.set_right_path("".into());
-            app.set_files_loaded(false);
-            app.set_status_text("Right video cleared. Calibration preserved.".into());
-            sync_segments(&s, &app);
-        }
-    });
+    };
+    app.on_clear_left(clear_video(true));
+    app.on_clear_right(clear_video(false));
 
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
@@ -2334,45 +2243,42 @@ fn main() -> anyhow::Result<()> {
 
     field_editor::install(&app, &state);
 
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_remove_left_segment(move |idx| {
-        let mut s = state_ref.borrow_mut();
-        let removed =
-            idx >= 0 && reco_io::FileInput::remove_from_slot(&mut s.left_input, idx as usize);
-        if removed {
-            s.left_path = s.left_input.as_ref().map(|i| i.first().to_path_buf());
-            s.unload_pipeline();
-            if let Some(app) = app_weak.upgrade() {
-                let label = s.left_input.as_ref().map(input_label).unwrap_or_default();
-                app.set_left_path(label.into());
-                app.set_files_loaded(false);
-                sync_segments(&s, &app);
+    let remove_segment = |left: bool| {
+        let app_weak = app.as_weak();
+        let state_ref = Rc::clone(&state);
+        move |idx: i32| {
+            let mut s = state_ref.borrow_mut();
+            let slot = if left {
+                &mut s.left_input
+            } else {
+                &mut s.right_input
+            };
+            let removed = idx >= 0 && reco_io::FileInput::remove_from_slot(slot, idx as usize);
+            if removed {
+                let first = slot.as_ref().map(|i| i.first().to_path_buf());
+                let label = slot.as_ref().map(input_label).unwrap_or_default();
+                if left {
+                    s.left_path = first;
+                } else {
+                    s.right_path = first;
+                }
+                s.unload_pipeline();
+                if let Some(app) = app_weak.upgrade() {
+                    if left {
+                        app.set_left_path(label.into());
+                    } else {
+                        app.set_right_path(label.into());
+                    }
+                    app.set_files_loaded(false);
+                    sync_segments(&s, &app);
+                }
+                drop(s);
+                try_init_and_update(&state_ref, &app_weak);
             }
-            drop(s);
-            try_init_and_update(&state_ref, &app_weak);
         }
-    });
-
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_remove_right_segment(move |idx| {
-        let mut s = state_ref.borrow_mut();
-        let removed =
-            idx >= 0 && reco_io::FileInput::remove_from_slot(&mut s.right_input, idx as usize);
-        if removed {
-            s.right_path = s.right_input.as_ref().map(|i| i.first().to_path_buf());
-            s.unload_pipeline();
-            if let Some(app) = app_weak.upgrade() {
-                let label = s.right_input.as_ref().map(input_label).unwrap_or_default();
-                app.set_right_path(label.into());
-                app.set_files_loaded(false);
-                sync_segments(&s, &app);
-            }
-            drop(s);
-            try_init_and_update(&state_ref, &app_weak);
-        }
-    });
+    };
+    app.on_remove_left_segment(remove_segment(true));
+    app.on_remove_right_segment(remove_segment(false));
 
     // Let the drag handler return before probing the reordered recordings.
     let reorder = |left| {
@@ -2729,43 +2635,34 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_step_forward(move || {
-        let mut s = state_ref.borrow_mut();
-        if s.is_exporting() || s.playback.is_live() {
-            return;
+    let step_frame = |forward: bool| {
+        let app_weak = app.as_weak();
+        let state_ref = Rc::clone(&state);
+        move || {
+            let mut s = state_ref.borrow_mut();
+            if s.is_exporting() || s.playback.is_live() {
+                return;
+            }
+            if s.playback.state() == PlayState::Playing {
+                s.playback.toggle();
+            }
+            let current = s.playback.requested_frame();
+            let target = if forward {
+                current.saturating_add(1)
+            } else {
+                current.saturating_sub(1)
+            };
+            if let Err(e) = s.playback.seek_frame(target) {
+                let dir = if forward { "forward" } else { "backward" };
+                log::error!("Step {dir} error: {e}");
+            }
+            if let Some(app) = app_weak.upgrade() {
+                app.set_playing(false);
+            }
         }
-        if s.playback.state() == PlayState::Playing {
-            s.playback.toggle();
-        }
-        let target = s.playback.requested_frame().saturating_add(1);
-        if let Err(e) = s.playback.seek_frame(target) {
-            log::error!("Step forward error: {e}");
-        }
-        if let Some(app) = app_weak.upgrade() {
-            app.set_playing(false);
-        }
-    });
-
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_step_backward(move || {
-        let mut s = state_ref.borrow_mut();
-        if s.is_exporting() || s.playback.is_live() {
-            return;
-        }
-        if s.playback.state() == PlayState::Playing {
-            s.playback.toggle();
-        }
-        let target = s.playback.requested_frame().saturating_sub(1);
-        if let Err(e) = s.playback.seek_frame(target) {
-            log::error!("Step backward error: {e}");
-        }
-        if let Some(app) = app_weak.upgrade() {
-            app.set_playing(false);
-        }
-    });
+    };
+    app.on_step_forward(step_frame(true));
+    app.on_step_backward(step_frame(false));
 
     let state_ref = Rc::clone(&state);
     app.on_seek_frame(move |frame| {
@@ -3112,21 +3009,19 @@ fn main() -> anyhow::Result<()> {
                         summary.camera, summary.lens, summary.width, summary.height
                     ),
                 );
-                if let Some(app) = app_ref.as_ref() {
-                    if side_str != "right" {
-                        app.set_fix_left_optics(true);
-                        app.set_lens_left_camera(summary.camera.clone().into());
-                        app.set_lens_left_source("Picker".into());
-                    }
-                    if side_str != "left" {
-                        app.set_fix_right_optics(true);
-                        app.set_lens_right_camera(summary.camera.clone().into());
-                        app.set_lens_right_source("Picker".into());
-                    }
-                    s.sync_calibration_controls(app);
-                    app.set_lens_dirty(true);
-                    app.set_lens_info_available(true);
+                if side_str != "right" {
+                    app.set_fix_left_optics(true);
+                    app.set_lens_left_camera(summary.camera.clone().into());
+                    app.set_lens_left_source("Picker".into());
                 }
+                if side_str != "left" {
+                    app.set_fix_right_optics(true);
+                    app.set_lens_right_camera(summary.camera.clone().into());
+                    app.set_lens_right_source("Picker".into());
+                }
+                s.sync_calibration_controls(app);
+                app.set_lens_dirty(true);
+                app.set_lens_info_available(true);
             }
         }
     });
@@ -3157,22 +3052,20 @@ fn main() -> anyhow::Result<()> {
                     s.set_lens_profile_for_side("both", name.clone());
                     app.set_fix_left_optics(true);
                     app.set_fix_right_optics(true);
-                    if let Some(app) = app_weak.upgrade() {
-                        s.sync_calibration_controls(&app);
-                        app.set_lens_dirty(true);
-                        app.set_lens_picker_open(false);
-                        app.set_lens_left_camera(name.clone().into());
-                        app.set_lens_left_source("File".into());
-                        app.set_lens_right_camera(name.into());
-                        app.set_lens_right_source("File".into());
-                        app.set_lens_info_available(true);
-                        s.toasts.push(
-                            crate::toast::Severity::Info,
-                            "Lens profile loaded",
-                            path.display().to_string(),
-                        );
-                        crate::toast::sync_to_ui(&s.toasts, &app);
-                    }
+                    s.sync_calibration_controls(&app);
+                    app.set_lens_dirty(true);
+                    app.set_lens_picker_open(false);
+                    app.set_lens_left_camera(name.clone().into());
+                    app.set_lens_left_source("File".into());
+                    app.set_lens_right_camera(name.into());
+                    app.set_lens_right_source("File".into());
+                    app.set_lens_info_available(true);
+                    s.toasts.push(
+                        crate::toast::Severity::Info,
+                        "Lens profile loaded",
+                        path.display().to_string(),
+                    );
+                    crate::toast::sync_to_ui(&s.toasts, &app);
                 }
                 Err(e) => {
                     log::error!("Failed to load lens profile: {e}");
@@ -3610,8 +3503,6 @@ fn main() -> anyhow::Result<()> {
         app.set_export_in_progress(true);
         app.set_export_progress(0.0);
         export::reset_telemetry(&app);
-        app.set_export_frames_done(0);
-        app.set_export_frames_total(0);
         app.set_export_status_text("Initializing…".into());
         app.set_export_dialog_open(false);
 
@@ -3745,14 +3636,6 @@ fn main() -> anyhow::Result<()> {
             client.bug_report(&report);
         } else {
             telemetry_client::TelemetryClient::new(cid).bug_report(&report);
-        }
-
-        // Save contact for next time
-        if !contact_str.trim().is_empty() {
-            s.user_settings
-                .telemetry_client_id
-                .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
-            s.user_settings.save();
         }
 
         let _ = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(report));
@@ -4008,27 +3891,6 @@ fn main() -> anyhow::Result<()> {
             // Finalizing is now signaled explicitly by the export thread
             // via StitchJob::on_finalizing(), no timer heuristic needed.
 
-            // Persist window size, debounced (Tier 3d).
-            if let Some(app) = app_weak.upgrade() {
-                let size = app.window().size();
-                let cur = (size.width, size.height);
-                let maximized = app.window().is_maximized();
-                s.user_settings.window_maximized = maximized;
-                let last = s.last_persisted_window_size.unwrap_or((0, 0));
-                if cur != last {
-                    s.last_window_size_save_at = Some(Instant::now());
-                    s.last_persisted_window_size = Some(cur);
-                    if !maximized {
-                        s.user_settings.window_size = Some(cur);
-                    }
-                } else if let Some(since) = s.last_window_size_save_at
-                    && since.elapsed() > Duration::from_secs(2)
-                {
-                    s.user_settings.save();
-                    s.last_window_size_save_at = None;
-                }
-            }
-
             // Expire aged toasts (Tier 3a).
             if !s.toasts.is_empty()
                 && s.toasts.expire(Instant::now())
@@ -4155,14 +4017,11 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
         ));
         app.set_preview_frame(img);
         field_editor::sync(&mut s, &app);
-        s.last_render_at = Some(Instant::now());
         let fps = s.playback.fps();
         let total = s.playback.total_frames().unwrap_or(0);
         sync_frame_display(&app, s.playback.frame_index(), total, fps);
         // Show the accepted pose, including any geometric FOV cap.
         let current = s.pose.current_pose();
-        app.set_yaw(current.yaw);
-        app.set_pitch(current.pitch);
         app.set_fov(current.fov_degrees);
         return true;
     }
@@ -4714,4 +4573,25 @@ where
         };
         open_url(&url);
     });
+}
+
+#[cfg(test)]
+pub(crate) fn headless_workspace() -> (
+    RecoApp,
+    Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+) {
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    struct HeadlessPlatform(Rc<MinimalSoftwareWindow>);
+    impl slint::platform::Platform for HeadlessPlatform {
+        fn create_window_adapter(
+            &self,
+        ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(HeadlessPlatform(window.clone()))).unwrap();
+    let app = RecoApp::new().unwrap();
+    app.show().unwrap();
+    (app, window)
 }

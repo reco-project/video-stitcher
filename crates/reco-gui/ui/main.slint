@@ -110,8 +110,6 @@ export component RecoApp inherits Window {
     callback remove-field();
 
     // Camera view state (kept in sync with Rust AppState).
-    in-out property <float> yaw: 0.0;      // radians
-    in-out property <float> pitch: 0.0;    // radians
     in-out property <float> fov: 75.0;     // degrees
     in-out property <float> blend-width: 0.05;
     in-out property <float> seam-offset: 0.0;
@@ -156,7 +154,6 @@ export component RecoApp inherits Window {
     in-out property <string> export-codec: "h264";
     in-out property <[string]> available-codecs: ["h264", "hevc", "av1"];
     in-out property <string> export-quality: "balanced";
-    in-out property <float> export-blend-width: 0.05;
     in-out property <float> export-start-secs: 0.0;
     in-out property <float> export-end-secs: 0.0;
     in-out property <float> clip-duration-secs: 0.0;
@@ -190,8 +187,6 @@ export component RecoApp inherits Window {
     // Export progress (also used by the main status bar).
     in-out property <bool> export-in-progress: false;
     in-out property <float> export-progress: 0.0; // 0..1
-    in-out property <int> export-frames-done: 0;
-    in-out property <int> export-frames-total: 0;
     in-out property <string> export-status-text: "";
     in-out property <string> export-error-text: "";
 
@@ -211,10 +206,8 @@ export component RecoApp inherits Window {
 
     // Lens information from the latest fit or manual selection.
     in-out property <string> lens-left-camera: "";
-    in-out property <string> lens-left-lens: "";
     in-out property <string> lens-left-source: "";
     in-out property <string> lens-right-camera: "";
-    in-out property <string> lens-right-lens: "";
     in-out property <string> lens-right-source: "";
     in-out property <bool> lens-info-available: false;
 
@@ -358,7 +351,7 @@ export component RecoApp inherits Window {
     in-out property <bool> lens-picker-open: false;
     in-out property <string> lens-search-query: "";
     in-out property <[string]> lens-search-results: [];
-    in-out property <string> lens-pick-side: "both";
+    property <string> lens-pick-side: "both";
 
     // Lens preview mode (single-camera flat view).
     in-out property <bool> lens-preview-active: false;
@@ -399,7 +392,7 @@ export component RecoApp inherits Window {
     callback cancel-export();
     callback submit-bug-report(string, string, bool);
     in-out property <bool> bug-dialog-open: false;
-    in-out property <string> bug-user-contact: "";
+    property <string> bug-user-contact: "";
     callback show-in-folder(string);
     callback toggle-recording(string, string);
     callback pick-recording-folder();

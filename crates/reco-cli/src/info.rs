@@ -9,16 +9,16 @@ use serde::Serialize;
 
 /// GPU adapter and zero-copy interop capabilities.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct GpuInfo {
-    pub(crate) name: String,
-    pub(crate) backend: String,
-    pub(crate) driver: String,
-    pub(crate) max_texture_dimension_2d: u32,
-    pub(crate) unified_memory: bool,
-    pub(crate) supports_10bit: bool,
-    pub(crate) supports_cuda_zero_copy: bool,
-    pub(crate) supports_dmabuf_zero_copy: bool,
-    pub(crate) supports_zero_copy: bool,
+struct GpuInfo {
+    name: String,
+    backend: String,
+    driver: String,
+    max_texture_dimension_2d: u32,
+    unified_memory: bool,
+    supports_10bit: bool,
+    supports_cuda_zero_copy: bool,
+    supports_dmabuf_zero_copy: bool,
+    supports_zero_copy: bool,
 }
 
 impl GpuInfo {
@@ -40,23 +40,23 @@ impl GpuInfo {
 
 /// Complete capability report emitted by `reco info [--json]`.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct SystemInfo {
-    pub(crate) schema_version: u32,
-    pub(crate) version: &'static str,
-    pub(crate) platform: &'static str,
-    pub(crate) arch: &'static str,
-    pub(crate) gpu: Option<GpuInfo>,
+struct SystemInfo {
+    schema_version: u32,
+    version: &'static str,
+    platform: &'static str,
+    arch: &'static str,
+    gpu: Option<GpuInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) gpu_error: Option<String>,
-    pub(crate) io: IoCapabilities,
+    gpu_error: Option<String>,
+    io: IoCapabilities,
     #[cfg(feature = "detectors")]
-    pub(crate) detectors: Option<reco_autocam::DetectorCapabilities>,
+    detectors: Option<reco_autocam::DetectorCapabilities>,
     #[cfg(not(feature = "detectors"))]
-    pub(crate) detectors: Option<serde_json::Value>,
+    detectors: Option<serde_json::Value>,
 }
 
 /// Probe GPU, I/O, and detection capabilities without aborting on headless hosts.
-pub(crate) fn collect_info() -> SystemInfo {
+fn collect_info() -> SystemInfo {
     let (gpu_info, gpu_error, io) = match GpuContext::new_blocking() {
         Ok(gpu) => {
             let info = GpuInfo::from_context(&gpu);
@@ -84,7 +84,7 @@ pub(crate) fn collect_info() -> SystemInfo {
 }
 
 /// Format [`SystemInfo`] as human-readable terminal text.
-pub(crate) fn format_human(info: &SystemInfo) -> String {
+fn format_human(info: &SystemInfo) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,

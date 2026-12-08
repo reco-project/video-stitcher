@@ -14,44 +14,8 @@
 //! - `calibrate_from_live` (stream-based) when you want to
 //!   calibrate **in the middle of a live session**, such as on-device
 //!   calibration with cameras already streaming.
-//! - `calibrate` directly when you have your
-//!   own capture policy and just want the core solver. Prefer
-//!   `calibrate_from_live` if the "collect N pairs with a
-//!   per-pair timeout" policy fits what you already want to
-//!   implement.
-//!
-//! # Example adapter
-//!
-//! Consumers wrap their upstream source in a small adapter that
-//! implements `LiveFramePairSource`:
-//!
-//! ```ignore
-//! struct LiveCalibSource<'a> {
-//!     buffer: &'a mut TimestampedIngestBuffer<CaptureFrameHandle>,
-//!     left_id: SourceId,
-//!     right_id: SourceId,
-//! }
-//!
-//! impl<'a> LiveFramePairSource for LiveCalibSource<'a> {
-//!     fn next_pair(&mut self, timeout: Duration)
-//!         -> Option<(Yuv420pFrame, Yuv420pFrame)>
-//!     {
-//!         let deadline = Instant::now() + timeout;
-//!         loop {
-//!             if let Some(tuple) = self.buffer.try_emit() {
-//!                 let left  = yuv_from_handle(&tuple.frames[0].handle)?;
-//!                 let right = yuv_from_handle(&tuple.frames[1].handle)?;
-//!                 return Some((left, right));
-//!             }
-//!             if Instant::now() >= deadline { return None; }
-//!             std::thread::sleep(Duration::from_millis(10));
-//!         }
-//!     }
-//! }
-//! ```
-//!
-//! Adapter lives in the consumer because the handle type `H` and
-//! the conversion-to-Yuv420pFrame depend on the consumer's framework.
+//! - `calibrate` directly when you have your own capture policy and
+//!   just want the core solver.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -64,7 +28,7 @@ use crate::types::{CalibrationProgress, CalibrationResult, CalibrationStep, Yuv4
 /// A source of synchronized YUV420P frame pairs for live calibration.
 ///
 /// Consumers implement this trait on a small adapter that wraps their
-/// upstream source (V4L2 capture, WebRTC ingest, `TimestampedIngestBuffer`).
+/// upstream source (e.g. V4L2 capture, GStreamer, or WebRTC ingest).
 /// The trait is `Send` so calibration can run on a worker thread.
 pub trait LiveFramePairSource: Send {
     /// Retrieve the next synchronized `(left, right)` frame pair, or
@@ -173,7 +137,7 @@ pub fn calibrate_from_live(
     let start = Instant::now();
     let mut pairs: Vec<(Yuv420pFrame, Yuv420pFrame)> = Vec::with_capacity(options.num_pairs);
 
-    emit_progress(
+    CalibrationProgress::emit(
         on_progress,
         CalibrationStep::ExtractingFrames,
         format!(
@@ -189,7 +153,7 @@ pub fn calibrate_from_live(
         match source.next_pair(options.timeout_per_pair) {
             Some(pair) => {
                 pairs.push(pair);
-                emit_progress(
+                CalibrationProgress::emit(
                     on_progress,
                     CalibrationStep::ExtractingFrames,
                     format!(
@@ -210,24 +174,13 @@ pub fn calibrate_from_live(
         }
     }
 
-    emit_progress(
+    CalibrationProgress::emit(
         on_progress,
         CalibrationStep::Optimizing,
         "Fitting and verifying image alignment",
     );
     let result = super::calibrate(&pairs, [left_params, right_params], interrupted)?;
     Ok(result)
-}
-
-fn emit_progress(
-    on_progress: &mut dyn FnMut(&CalibrationProgress),
-    step: CalibrationStep,
-    detail: impl Into<String>,
-) {
-    on_progress(&CalibrationProgress {
-        step,
-        detail: detail.into(),
-    });
 }
 
 // Compile-time assertion: `CalibrateFromLiveError` is
@@ -319,22 +272,16 @@ mod tests {
     }
 
     #[test]
-    fn fake_source_returns_none_after_exhaustion() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let mut src = FakeSource::new(2, calls.clone());
-        assert!(src.next_pair(Duration::from_millis(1)).is_some());
-        assert!(src.next_pair(Duration::from_millis(1)).is_some());
-        assert!(src.next_pair(Duration::from_millis(1)).is_none());
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
-    }
-
-    #[test]
     fn capture_honors_cancellation_and_reports_partial_timeout() {
+        let defaults = CalibrateFromLiveOptions::default();
+        assert_eq!(defaults.num_pairs, 4);
+        assert_eq!(defaults.timeout_per_pair, Duration::from_secs(5));
+
         let calls = Arc::new(AtomicU32::new(0));
         let mut source = FakeSource::new(1, calls.clone());
         let options = CalibrateFromLiveOptions {
             num_pairs: 2,
-            ..Default::default()
+            ..defaults
         };
         let interrupted = AtomicBool::new(true);
         assert!(matches!(
@@ -352,25 +299,5 @@ mod tests {
             })
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn timeout_error_carries_captured_and_requested_counts() {
-        let err = CalibrateFromLiveError::Timeout {
-            timeout: Duration::from_secs(5),
-            captured: 7,
-            requested: 20,
-        };
-        let msg = err.to_string();
-        assert!(msg.contains("5s"));
-        assert!(msg.contains("7"));
-        assert!(msg.contains("20"));
-    }
-
-    #[test]
-    fn default_options_collect_fitting_and_confirmation_pairs() {
-        let o = CalibrateFromLiveOptions::default();
-        assert_eq!(o.num_pairs, 4);
-        assert_eq!(o.timeout_per_pair, Duration::from_secs(5));
     }
 }

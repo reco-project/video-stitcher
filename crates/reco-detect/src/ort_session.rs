@@ -76,7 +76,8 @@ fn ort_environment() -> Result<&'static ort::environment::Environment, String> {
 }
 
 /// `Ok` when the ONNX Runtime library loaded; `Err` with the reason otherwise.
-pub fn ort_runtime_available() -> Result<(), String> {
+#[cfg(test)]
+pub(crate) fn ort_runtime_available() -> Result<(), String> {
     ort_environment().map(|_| ())
 }
 
@@ -174,7 +175,7 @@ fn probe_ort_dylib() -> Result<(), String> {
 /// is unavailable. Creates the directory (with 0o700 permissions on Unix)
 /// if it does not already exist.
 #[cfg(any(feature = "tensorrt", feature = "coreml"))]
-pub fn reco_cache_dir(subdir: &str) -> PathBuf {
+fn reco_cache_dir(subdir: &str) -> PathBuf {
     let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
     let dir = base.join("reco").join(subdir);
 
@@ -207,7 +208,7 @@ pub fn reco_cache_dir(subdir: &str) -> PathBuf {
 /// Returns `(session, input_size, labels)` where `input_size` is extracted
 /// from the model's BCHW input shape and `labels` are auto-detected from
 /// the model's `names` metadata (or `fallback_labels` if provided).
-pub fn create_ort_session(
+pub(crate) fn create_ort_session(
     model_path: &Path,
     fallback_labels: Vec<String>,
 ) -> Result<(Session, u32, Vec<String>), SessionError> {
