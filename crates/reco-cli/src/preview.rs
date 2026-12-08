@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
-use reco_control::ControlIntent;
 use reco_core::core::PreviewFrame;
+use reco_core::pose_control::{ControlIntent, PoseControl, PoseControlConfig};
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::{SinkOptions, StitchSession};
 use reco_core::source::{FrameSource, SourceInfo};
@@ -170,7 +170,6 @@ pub fn run_preview(
         preview: None,
 
         pose: {
-            use reco_control::pose_control::{PoseControl, PoseControlConfig};
             use reco_core::geometry::RenderPose;
             PoseControl::new(PoseControlConfig {
                 wheel_fov_step_degrees: FOV_SCROLL_STEP,
@@ -229,7 +228,7 @@ struct App {
     /// Deferred window resize received while recording was active.
     pending_resize: Option<(u32, u32)>,
     /// Requested and accepted render-space pose, with no temporal smoothing.
-    pose: reco_control::pose_control::PoseControl,
+    pose: PoseControl,
     frame_count: u64,
     playing: bool,
     needs_redraw: bool,
@@ -1047,7 +1046,6 @@ mod tests {
 
     #[test]
     fn keyboard_pose_bindings_preserve_signs_and_zoom_steps() {
-        use reco_control::pose_control::{PoseControl, PoseControlConfig};
         use winit::keyboard::KeyCode;
         for (key, yaw, pitch, fov) in [
             (KeyCode::ArrowLeft, 0.05, 0.0, 75.0),

@@ -84,6 +84,7 @@ pub mod gpu;
 pub mod interop;
 pub mod lens;
 mod lookahead;
+pub mod pose_control;
 pub mod projection;
 pub mod render;
 pub mod session;

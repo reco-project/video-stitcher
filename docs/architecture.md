@@ -16,12 +16,11 @@ Dependencies flow strictly downward from consumers to the core engine. Every cra
 
 | Crate | Requires GPU | Role |
 | --- | --- | --- |
-| `reco-core` | No | Lens optics, projections, GPU/CPU stitching, lookahead memory budgets, GPU interop |
+| `reco-core` | No | Lens optics, projections, GPU/CPU stitching, pose control, lookahead memory budgets, GPU interop |
 | `reco-io` | No | FFmpeg decode/encode, encoder catalog, 10-bit HDR, audio sync, RTMP, live sources |
 | `reco-calibrate` | No | Direct stereo alignment, confirmation gate, IMU and audio clip sync |
 | `reco-detect` | No | Multi-backend YOLO inference and preprocessing |
 | `reco-autocam` | No | Virtual camera tracking modes and field ROI filtering |
-| `reco-control` | No | Interactive pan/tilt/zoom controller with coverage clamping |
 | `reco-cli` | No | Command-line tool for batch stitching, calibration, preview, and capture |
 | `reco-gui` | Yes | Slint desktop app with live preview, calibration, ROI editor, export, and RTMP |
 
@@ -44,7 +43,7 @@ Both apps share the same `StitchSession` pipeline for batch exports, interactive
 | Requires GPU | No (CPU fallback available) | Yes |
 | Calibration | Headless command | Interactive lens database, sliders, and review |
 | Field ROI | From calibration file | Interactive polygon editor |
-| Live capture | Feature-gated camera/libcamera/GoPro commands | Video files and RTSP streams |
+| Live capture | Feature-gated camera/libcamera commands | Video files and RTSP streams |
 | Preview recording | 8-bit NV12 | 8-bit NV12 |
 
 ## Platform & CI Verification

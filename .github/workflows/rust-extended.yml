@@ -82,14 +82,10 @@ jobs:
         run: |
           cargo clippy -p reco-io --all-targets --no-default-features -- -D warnings
           cargo clippy -p reco-io --all-targets --no-default-features --features ffmpeg,gstreamer,libcamera,v4l2,profiling -- -D warnings
-      - name: Clippy (reco-control CPU-only)
-        run: cargo clippy -p reco-control --all-targets --no-default-features -- -D warnings
       - name: Clippy (reco-autocam control-only)
         run: cargo clippy -p reco-autocam --all-targets --no-default-features --features profiling -- -D warnings
       - name: Clippy (reco-autocam detector adapters)
         run: cargo clippy -p reco-autocam --all-targets --no-default-features --features detectors -- -D warnings
-      - name: Clippy (reco-control device helper)
-        run: cargo clippy -p reco-control --all-targets --features gopro -- -D warnings
 
   # ===========================================================================
   # Stage 2 — Software-lavapipe GPU & workspace tests (parallel with CPU-only
@@ -180,16 +176,6 @@ jobs:
             echo "Host I/O unexpectedly enables wgpu" >&2
             exit 1
           fi
-      - name: Run tests (reco-control CPU-only)
-        run: |
-          cargo test -p reco-control --no-default-features
-          control_graph="$(cargo tree -p reco-control --no-default-features -e normal --prefix none)"
-          if [[ "$control_graph" == *"wgpu v"* || "$control_graph" == *"reqwest v"* ]]; then
-            echo "Viewport controls unexpectedly enable GPU or HTTP dependencies" >&2
-            exit 1
-          fi
-      - name: Run tests (reco-control device helper)
-        run: cargo test -p reco-control --features gopro
       - name: Run tests (reco-autocam control-only)
         run: |
           cargo test -p reco-autocam --no-default-features --features profiling
@@ -252,8 +238,8 @@ jobs:
           shared-key: doc
           save-if: ${{ github.event_name == 'push' }}
       - uses: ./.github/actions/linux-build-deps
-      - name: Build docs (profiling + gstreamer + load-dynamic + gopro)
-        run: cargo doc --workspace --no-deps --features profiling,gstreamer,load-dynamic,gopro
+      - name: Build docs (profiling + gstreamer + load-dynamic)
+        run: cargo doc --workspace --no-deps --features profiling,gstreamer,load-dynamic
         env:
           RUSTDOCFLAGS: "-D warnings"
       - name: Build docs (reco-io wgpu-free)
