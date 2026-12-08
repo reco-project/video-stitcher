@@ -34,7 +34,7 @@ pub(crate) struct RecordingMetadata {
 
 /// Exact frame count when `stream` provides a complete, strictly monotonic,
 /// non-discarding per-frame `AVIndexEntry` table (e.g. MP4/MOV/AVI without
-/// edit-list trim or partial fragmented `moov` counts).
+/// edit-list trim or partial fragmented `moov`/`sidx` counts).
 pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Option<u64> {
     let nb_frames = stream.frames();
     if nb_frames <= 0 {
@@ -50,8 +50,9 @@ pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Opti
         if count <= 0 || i64::from(count) != nb_frames {
             return None;
         }
-        let mut saw_keyframe = false;
+        let mut first_ts: Option<i64> = None;
         let mut prev_ts: Option<i64> = None;
+        let mut max_step: i64 = 0;
         for idx in 0..count {
             let entry = ffi::avformat_index_get_entry(st_ptr, idx);
             if entry.is_null() {
@@ -62,15 +63,48 @@ pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Opti
             if entry.timestamp == ffi::AV_NOPTS_VALUE || (flags & ffi::AVINDEX_DISCARD_FRAME) != 0 {
                 return None;
             }
-            if prev_ts.is_some_and(|prev| entry.timestamp <= prev) {
-                return None;
+            if idx == 0 {
+                // Entry 0 must be a keyframe so ordinal 0 aligns with decoded frame 0.
+                if (flags & ffi::AVINDEX_KEYFRAME) == 0 {
+                    return None;
+                }
+                first_ts = Some(entry.timestamp);
+            } else if let Some(prev) = prev_ts {
+                if entry.timestamp <= prev {
+                    return None;
+                }
+                max_step = max_step.max(entry.timestamp.saturating_sub(prev));
             }
             prev_ts = Some(entry.timestamp);
-            if (flags & ffi::AVINDEX_KEYFRAME) != 0 {
-                saw_keyframe = true;
+        }
+        // Reject partial indexes such as fragmented MP4 with `global_sidx`, where
+        // `moov` reports only the first fragment's `nb_frames` and index entries
+        // while `stream.duration()` spans the full movie.
+        let duration = stream.duration();
+        if duration > 0 {
+            let first = first_ts?;
+            let last = prev_ts?;
+            let margin = if count > 1 {
+                max_step.saturating_mul(2)
+            } else {
+                let rate =
+                    pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None)?;
+                let tb = stream.time_base();
+                if tb.0 <= 0 || tb.1 <= 0 {
+                    return None;
+                }
+                let one_frame = 1_i64.rescale(rate.invert(), tb);
+                if one_frame == i64::MIN {
+                    return None;
+                }
+                one_frame.max(1).saturating_mul(2)
+            };
+            let covered = last.checked_sub(first)?.saturating_add(margin);
+            if covered < duration {
+                return None;
             }
         }
-        saw_keyframe.then_some(count as u64)
+        Some(count as u64)
     }
 }
 

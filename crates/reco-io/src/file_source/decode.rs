@@ -602,7 +602,12 @@ impl DecodeInputs {
             };
             if kf_idx > 0 || need_seek {
                 *decoder_advanced = true;
-                decoder.seek_stream_pts(kf_dts)?;
+                if let Err(error) = decoder.seek_stream_pts(kf_dts) {
+                    if error.is_non_seekable() {
+                        return Err(error);
+                    }
+                    return Ok(Some(SeekOutcome::FallbackSequential));
+                }
             }
             need_seek = true;
 
@@ -712,10 +717,7 @@ impl DecodeInputs {
                 if error.is_non_seekable() {
                     return Err(error);
                 }
-                if seek_pts < timing.start_pts {
-                    return Ok(SeekOutcome::FallbackSequential);
-                }
-                return Err(error);
+                return Ok(SeekOutcome::FallbackSequential);
             }
             if !self.decode_next(decoder)? {
                 return Ok(if is_last_segment {
@@ -730,7 +732,11 @@ impl DecodeInputs {
             let Some(first_pts) = decoder.decoded_pts() else {
                 return Ok(SeekOutcome::FallbackSequential);
             };
-            if first_pts > target_pts {
+            let kf_pts_overshot = decoder
+                .post_seek_packets()
+                .and_then(|info| info.first_pts)
+                .is_some_and(|kp| kp > target_pts);
+            if first_pts > target_pts || kf_pts_overshot {
                 if prev_landed_pts == Some(first_pts) {
                     return Ok(SeekOutcome::FallbackSequential);
                 }

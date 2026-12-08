@@ -933,64 +933,82 @@ fn chained_non_indexed_mkv_learns_segment_boundaries_and_preserves_exact_ordinal
 #[test]
 fn fragmented_mp4_chain_does_not_misjump_on_partial_moov_nb_frames() {
     let dir = tempfile::tempdir().unwrap();
-    let seg0 = dir.path().join("frag0.mp4");
-    let seg1 = dir.path().join("frag1.mp4");
     let enc_opts = [
         ("preset", "ultrafast"),
         ("crf", "14"),
         ("x264-params", "scenecut=0:bframes=0"),
     ];
-    let mux_opts = [("movflags", "frag_keyframe+default_base_moof")];
-    write_indexed_fixture_with_muxer_opts(
-        &seg0,
-        "libx264",
-        90,
-        30,
-        0,
-        &enc_opts,
-        &mux_opts,
-        (1, 30),
-        (30, 1),
-        |i| i as i64,
-        0,
-    );
-    write_indexed_fixture_with_muxer_opts(
-        &seg1,
-        "libx264",
-        90,
-        30,
-        0,
-        &enc_opts,
-        &mux_opts,
-        (1, 30),
-        (30, 1),
-        |i| i as i64,
-        90,
-    );
+    for (tag, movflags) in [
+        ("frag", "frag_keyframe+default_base_moof"),
+        ("sidx", "frag_keyframe+default_base_moof+global_sidx"),
+    ] {
+        let seg0 = dir.path().join(format!("{tag}0.mp4"));
+        let seg1 = dir.path().join(format!("{tag}1.mp4"));
+        let mux_opts = [("movflags", movflags)];
+        write_indexed_fixture_with_muxer_opts(
+            &seg0,
+            "libx264",
+            90,
+            30,
+            0,
+            &enc_opts,
+            &mux_opts,
+            (1, 30),
+            (30, 1),
+            |i| i as i64,
+            0,
+        );
+        write_indexed_fixture_with_muxer_opts(
+            &seg1,
+            "libx264",
+            90,
+            30,
+            0,
+            &enc_opts,
+            &mux_opts,
+            (1, 30),
+            (30, 1),
+            |i| i as i64,
+            90,
+        );
 
-    // Fragmented MP4 must not be misclassified as an exact full-file index when
-    // `st->nb_frames` only covers the first fragment.
-    let dec = VideoDecoder::open_software(&seg0).unwrap();
-    assert!(
-        dec.full_frame_index_count().is_none(),
-        "fragmented MP4 with partial moov nb_frames must not report exact index count"
-    );
-    drop(dec);
+        // Fragmented MP4 must not be misclassified as an exact full-file index when
+        // `moov`/`sidx` only covers the first fragment.
+        let dec = VideoDecoder::open_software(&seg0).unwrap();
+        assert!(
+            dec.full_frame_index_count().is_none(),
+            "{tag}: fragmented MP4 with partial moov/sidx index must not report exact index count"
+        );
+        drop(dec);
 
-    let chain = FileInput::from_segments(vec![seg0, seg1]).unwrap();
-    let mut source = FileSource::open_host(&[chain], 0, true).unwrap();
+        // Single-file seek past the first fragment must not hit premature EOF.
+        let mut single =
+            FileSource::open_host(&[FileInput::single(seg0.clone())], 0, true).unwrap();
+        single.seek(45).unwrap();
+        let frame = single
+            .next_frame()
+            .unwrap()
+            .expect("missing single fMP4 frame 45");
+        assert_eq!(decode_frame_index(&frame, 0), 45, "{tag} single");
 
-    // Frame 45 is still in seg0 (actual length 90); partial moov nb_frames (30)
-    // must not mis-jump into seg1!
-    source.seek(45).unwrap();
-    let frame = source.next_frame().unwrap().expect("missing fMP4 frame 45");
-    assert_eq!(decode_frame_index(&frame, 0), 45);
+        // Chained seek: frame 45 is still in seg0 (actual length 90); partial
+        // `nb_frames` (30) must not mis-jump into seg1.
+        let chain = FileInput::from_segments(vec![seg0, seg1]).unwrap();
+        let mut source = FileSource::open_host(&[chain], 0, true).unwrap();
 
-    // Frame 135 is in seg1 (local frame 45).
-    source.seek(135).unwrap();
-    let frame = source
-        .next_frame()
-        .unwrap()
-        .expect("missing fMP4 frame 135");
-    assert_eq!(decode_frame_index(&frame, 0), 135);
+        source.seek(45).unwrap();
+        let frame = source
+            .next_frame()
+            .unwrap()
+            .expect("missing fMP4 chain frame 45");
+        assert_eq!(decode_frame_index(&frame, 0), 45, "{tag} chain 45");
+
+        // Frame 135 is in seg1 (local frame 45).
+        source.seek(135).unwrap();
+        let frame = source
+            .next_frame()
+            .unwrap()
+            .expect("missing fMP4 chain frame 135");
+        assert_eq!(decode_frame_index(&frame, 0), 135, "{tag} chain 135");
+    }
 }
