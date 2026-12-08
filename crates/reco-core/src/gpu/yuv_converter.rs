@@ -63,6 +63,12 @@ pub struct YuvConverter {
 }
 
 impl YuvConverter {
+    /// Fixed structural readback latency of the triple-buffered staging ring, in frames.
+    ///
+    /// The first two submissions warm the ring (`None` returned); each subsequent
+    /// submission returns the converted frame from two frames earlier.
+    pub const LATENCY_FRAMES: u32 = 2;
+
     /// Create a new NV12 converter for the given output dimensions.
     ///
     /// Dimensions must be nonzero, width divisible by four and height even. Image and buffer sizes must fit the device's texture, allocation and storage-binding limits.

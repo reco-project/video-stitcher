@@ -1742,7 +1742,7 @@ mod tests {
                 render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true)
                     .unwrap();
             let maps = cal.surface_maps(&viewport, pose);
-            let cmd = core.render_frame_set_at_pose(&images, pose).unwrap();
+            let (cmd, _, _) = core.render_frame_set_at_pose_timed(&images, pose).unwrap();
             let gpu = core.executor.gpu_mut().unwrap();
             assert!(gpu.convert_delivery(cmd, None).unwrap().is_none());
             let frame = gpu.flush_delivery().unwrap().unwrap();

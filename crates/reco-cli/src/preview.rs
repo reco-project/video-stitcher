@@ -565,8 +565,9 @@ impl App {
             },
         )
         .context("Create preview executor")?;
-        let session = StitchSession::with_executor(Executor::Gpu(Box::new(executor)))
+        let mut session = StitchSession::with_executor(Executor::Gpu(Box::new(executor)))
             .context("Create preview session")?;
+        session.set_nominal_fps(self.fps);
         let initial_world = reco_core::geometry::WorldPose {
             fov_degrees: self.pose.target_pose().fov_degrees,
             ..Default::default()

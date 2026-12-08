@@ -250,16 +250,24 @@ export component RecoApp inherits Window {
     // Telemetry panel state.
     in-out property <float> telem-fps-avg: 0.0;
     in-out property <float> telem-fps-recent: 0.0;
-    in-out property <float> telem-decode-ms: 0.0;
+    in-out property <float> telem-source-wait-ms: 0.0;
+    in-out property <float> telem-upload-ms: 0.0;
     in-out property <float> telem-stitch-ms: 0.0;
     in-out property <float> telem-readback-ms: 0.0;
     in-out property <float> telem-submit-ms: 0.0;
+    in-out property <float> telem-sink-wait-ms: 0.0;
     in-out property <float> telem-total-ms: 0.0;
     in-out property <float> telem-p99-ms: 0.0;
     in-out property <float> telem-detection-ms: 0.0;
     in-out property <float> telem-tracking-ms: 0.0;
     in-out property <float> telem-encode-ms: 0.0;
     in-out property <float> telem-backpressure-ms: 0.0;
+    in-out property <float> telem-delay-ms: 0.0;
+    in-out property <string> telem-bottleneck: "";
+    in-out property <string> telem-health-status: "";
+    in-out property <bool> telem-recording-unaffected: true;
+    in-out property <string> telem-sink-issue: "";
+    in-out property <int> telem-frames-dropped: 0;
     in-out property <int> telem-active-tracks: 0;
     in-out property <float> telem-ball-pct: 0.0;
     in-out property <float> telem-det-per-frame: 0.0;
@@ -1780,26 +1788,69 @@ export component RecoApp inherits Window {
                                         }
 
                                         Text {
-                                            text: "  Decode:   " + round(root.telem-decode-ms * 10) / 10 + " ms";
+                                            text: "  Source wait: " + round(root.telem-source-wait-ms * 10) / 10 + " ms";
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                        }
+
+                                        if root.telem-upload-ms > 0.05: Text {
+                                            text: "  Upload:      " + round(root.telem-upload-ms * 10) / 10 + " ms";
                                             color: Theme.text-muted;
                                             font-size: 12px;
                                         }
 
                                         Text {
-                                            text: "  Stitch:   " + round(root.telem-stitch-ms * 10) / 10 + " ms";
+                                            text: "  Stitch:      " + round(root.telem-stitch-ms * 10) / 10 + " ms";
                                             color: Theme.text-muted;
                                             font-size: 12px;
                                         }
 
                                         Text {
-                                            text: "  Readback: " + round(root.telem-readback-ms * 10) / 10 + " ms";
+                                            text: "  Readback:    " + round(root.telem-readback-ms * 10) / 10 + " ms";
                                             color: Theme.text-muted;
                                             font-size: 12px;
                                         }
 
                                         Text {
-                                            text: "  Submit:   " + round(root.telem-submit-ms * 10) / 10 + " ms";
+                                            text: "  Submit:      " + round(root.telem-submit-ms * 10) / 10 + " ms";
                                             color: Theme.text-muted;
+                                            font-size: 12px;
+                                        }
+
+                                        if root.telem-sink-wait-ms > 0: Text {
+                                            text: "  Sink wait:   " + round(root.telem-sink-wait-ms * 10) / 10 + " ms";
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                        }
+
+                                        if root.telem-bottleneck != "" && root.telem-bottleneck != "unknown": Text {
+                                            text: "Bottleneck: " + root.telem-bottleneck;
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                        }
+
+                                        if root.telem-delay-ms > 0: Text {
+                                            text: "Pipeline delay: " + round(root.telem-delay-ms) + " ms";
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                        }
+
+                                        if root.telem-health-status != "" && root.telem-health-status != "healthy": Text {
+                                            text: "Health: " + root.telem-health-status + (root.telem-recording-unaffected ? " (recording ok)" : " (recording affected)");
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                        }
+
+                                        if root.telem-sink-issue != "": Text {
+                                            text: "  " + root.telem-sink-issue;
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+
+                                        if root.telem-frames-dropped > 0: Text {
+                                            text: "Dropped: " + root.telem-frames-dropped;
+                                            color: Theme.text-secondary;
                                             font-size: 12px;
                                         }
 

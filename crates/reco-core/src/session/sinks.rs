@@ -18,8 +18,13 @@
 //!   warning while the others continue (a live stream dropping while
 //!   the recording carries on).
 
+use std::time::{Duration, Instant};
+
 use crate::sink::{DeliveryFormat, OutputFrame, OutputSink, SinkError, SinkInput};
-use crate::sink_thread::SinkThread;
+use crate::sink_thread::{SinkThread, SubmitTiming};
+use crate::telemetry::{
+    DurationRing, SinkDeliveryKind, SinkHealth, SinkPolicyKind, SinkTelemetry, TELEMETRY_WINDOW,
+};
 
 /// How the session hands frames to a sink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,11 +95,30 @@ pub(crate) struct AttachedSink {
     on_error: SinkErrorPolicy,
     /// Captured at attach time; threaded sinks move to their thread.
     name: String,
+    /// Last error observed on this sink (preserve failure across finish/telemetry).
+    last_error: Option<String>,
+}
+
+struct InlineSinkState {
+    sink: Box<dyn OutputSink>,
+    frames_submitted: u64,
+    frames_consumed: u64,
+    consume_window: DurationRing<TELEMETRY_WINDOW>,
+    finished: bool,
 }
 
 enum SinkRunner {
     Threaded(SinkThread),
-    Inline(Box<dyn OutputSink>),
+    Inline(Box<InlineSinkState>),
+}
+
+impl SinkErrorPolicy {
+    fn as_telemetry_kind(self) -> SinkPolicyKind {
+        match self {
+            Self::Abort => SinkPolicyKind::Abort,
+            Self::Detach => SinkPolicyKind::Detach,
+        }
+    }
 }
 
 impl AttachedSink {
@@ -112,37 +136,116 @@ impl AttachedSink {
             }
             SinkDelivery::Inline => {
                 log::info!("Sink '{name}': inline delivery on the render thread");
-                SinkRunner::Inline(sink)
+                SinkRunner::Inline(Box::new(InlineSinkState {
+                    sink,
+                    frames_submitted: 0,
+                    frames_consumed: 0,
+                    consume_window: DurationRing::new(),
+                    finished: false,
+                }))
             }
         };
         Self {
             runner,
             on_error: options.on_error,
             name,
+            last_error: None,
         }
     }
 
-    /// Thread counters for telemetry: (frames, avg consume ms,
-    /// backpressure stalls, backpressure ms). `None` for inline sinks.
-    pub(crate) fn thread_stats(&self) -> Option<(u64, f32, u64, f32)> {
+    /// Snapshot of this sink's telemetry and health.
+    pub(crate) fn telemetry(&self) -> SinkTelemetry {
+        let policy = self.on_error.as_telemetry_kind();
         match &self.runner {
-            SinkRunner::Threaded(t) => Some(t.stats()),
-            SinkRunner::Inline(_) => None,
+            SinkRunner::Threaded(t) => {
+                let mut snap = t.telemetry(&self.name, policy);
+                if snap.last_error.is_none()
+                    && let Some(err) = &self.last_error
+                {
+                    snap.last_error = Some(err.clone());
+                    snap.health = if policy == SinkPolicyKind::Detach {
+                        SinkHealth::Detached
+                    } else {
+                        SinkHealth::Failed
+                    };
+                }
+                snap
+            }
+            SinkRunner::Inline(state) => {
+                let frames_dropped = state.sink.dropped_frames();
+                let health = if self.last_error.is_some() {
+                    if policy == SinkPolicyKind::Detach {
+                        SinkHealth::Detached
+                    } else {
+                        SinkHealth::Failed
+                    }
+                } else if state.finished {
+                    SinkHealth::Finished
+                } else if frames_dropped > 0 {
+                    SinkHealth::Degraded
+                } else {
+                    SinkHealth::Healthy
+                };
+                SinkTelemetry {
+                    name: self.name.clone(),
+                    delivery: SinkDeliveryKind::Inline,
+                    error_policy: policy,
+                    health,
+                    frames_submitted: state.frames_submitted,
+                    frames_consumed: state.frames_consumed,
+                    frames_dropped,
+                    queue_depth: 0,
+                    queue_capacity: 0,
+                    avg_consume_ms: state.consume_window.avg_ms(),
+                    backpressure_stalls: 0,
+                    backpressure_ms: 0.0,
+                    backpressure_recent: false,
+                    last_error: self.last_error.clone(),
+                }
+            }
         }
     }
 
-    fn deliver(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
-        match &mut self.runner {
+    fn deliver(&mut self, frame: OutputFrame<'_>) -> Result<SubmitTiming, SinkError> {
+        let result = match &mut self.runner {
             SinkRunner::Threaded(t) => t.submit(frame),
-            SinkRunner::Inline(sink) => sink.consume(frame),
+            SinkRunner::Inline(state) => {
+                state.frames_submitted += 1;
+                let t0 = Instant::now();
+                let res = state.sink.consume(frame);
+                let elapsed = t0.elapsed();
+                if res.is_ok() {
+                    state.frames_consumed += 1;
+                    state.consume_window.push(elapsed);
+                }
+                res.map(|()| SubmitTiming {
+                    work: elapsed,
+                    wait: Duration::ZERO,
+                })
+            }
+        };
+        if let Err(err) = &result
+            && self.last_error.is_none()
+        {
+            self.last_error = Some(err.to_string());
         }
+        result
     }
 
     fn finish(&mut self) -> Result<(), SinkError> {
-        match &mut self.runner {
+        let result = match &mut self.runner {
             SinkRunner::Threaded(t) => t.finish(),
-            SinkRunner::Inline(sink) => sink.finish(),
+            SinkRunner::Inline(state) => {
+                state.finished = true;
+                state.sink.finish()
+            }
+        };
+        if let Err(err) = &result
+            && self.last_error.is_none()
+        {
+            self.last_error = Some(err.to_string());
         }
+        result
     }
 }
 
@@ -178,17 +281,24 @@ pub(crate) fn validate_sink_dims(
 
 /// Fan one packed frame out to every attached sink, in attach order.
 ///
+/// Returns disjoint active submit work and blocking backpressure wait summed across sinks.
 /// `pts_us` belongs to this image, not the current render submission.
-/// A sink error either propagates (Abort) or
-/// detaches that sink with a warning and keeps going (Detach).
+/// A sink error either propagates (Abort) or detaches that sink with a warning,
+/// preserving its final telemetry in `retired_sinks`, and keeps going (Detach).
 pub(crate) fn deliver_frame(
     sinks: &mut Vec<AttachedSink>,
+    retired_sinks: &mut Vec<SinkTelemetry>,
     frame: OutputFrame<'_>,
-) -> Result<(), SinkError> {
+) -> Result<SubmitTiming, SinkError> {
+    let mut total = SubmitTiming::default();
     let mut i = 0;
     while i < sinks.len() {
         match sinks[i].deliver(frame) {
-            Ok(()) => i += 1,
+            Ok(timing) => {
+                total.work += timing.work;
+                total.wait += timing.wait;
+                i += 1;
+            }
             Err(e) => match sinks[i].on_error {
                 SinkErrorPolicy::Abort => return Err(e),
                 SinkErrorPolicy::Detach => {
@@ -204,21 +314,27 @@ pub(crate) fn deliver_frame(
                             detached.name
                         );
                     }
+                    let mut snap = detached.telemetry();
+                    snap.health = SinkHealth::Detached;
+                    if snap.last_error.is_none() {
+                        snap.last_error = Some(e.to_string());
+                    }
+                    retired_sinks.push(snap);
                 }
             },
         }
     }
-    Ok(())
+    Ok(total)
 }
 
-/// Finish every sink in attach order.
+/// Finish every sink in attach order, capturing final telemetry in `retired_sinks`.
 ///
 /// All sinks get their `finish` call even when an earlier one fails,
 /// so every output file is finalized; the first Abort-policy error is
 /// returned afterwards, Detach-policy errors are logged.
 pub(crate) fn finish_all(
     sinks: &mut Vec<AttachedSink>,
-    mut record_stats: impl FnMut((u64, f32, u64, f32)),
+    retired_sinks: &mut Vec<SinkTelemetry>,
 ) -> Result<(), SinkError> {
     let mut first_abort: Option<SinkError> = None;
     for sink in sinks.iter_mut() {
@@ -236,9 +352,7 @@ pub(crate) fn finish_all(
                 }
             }
         }
-    }
-    for stats in sinks.iter().filter_map(AttachedSink::thread_stats) {
-        record_stats(stats);
+        retired_sinks.push(sink.telemetry());
     }
     sinks.clear();
     match first_abort {
@@ -343,10 +457,18 @@ mod tests {
             ),
         ];
 
+        let mut retired = Vec::new();
         for i in 0..5u8 {
-            deliver_frame(&mut sinks, frame(&[i; 16 * 16 * 3 / 2], i64::from(i))).unwrap();
+            deliver_frame(
+                &mut sinks,
+                &mut retired,
+                frame(&[i; 16 * 16 * 3 / 2], i64::from(i)),
+            )
+            .unwrap();
         }
-        finish_all(&mut sinks, |_| {}).unwrap();
+        finish_all(&mut sinks, &mut retired).unwrap();
+        assert_eq!(retired.len(), 2);
+        assert!(retired.iter().all(|s| s.health == SinkHealth::Finished));
 
         let (f1, f2) = (f1.lock().unwrap(), f2.lock().unwrap());
         assert_eq!(f1.len(), 5);
@@ -372,11 +494,21 @@ mod tests {
             ),
         ];
 
+        let mut retired = Vec::new();
         for i in 0..5u8 {
-            deliver_frame(&mut sinks, frame(&[i; 16 * 16 * 3 / 2], i64::from(i))).unwrap();
+            deliver_frame(
+                &mut sinks,
+                &mut retired,
+                frame(&[i; 16 * 16 * 3 / 2], i64::from(i)),
+            )
+            .unwrap();
         }
 
         assert_eq!(sinks.len(), 1, "failing sink was detached");
+        assert_eq!(retired.len(), 1, "detached sink telemetry was preserved");
+        assert_eq!(retired[0].name, "flaky");
+        assert_eq!(retired[0].health, SinkHealth::Detached);
+        assert!(retired[0].last_error.is_some());
         assert_eq!(f1.lock().unwrap().len(), 2, "flaky sink kept its 2 frames");
         assert_eq!(f2.lock().unwrap().len(), 5, "stable sink saw every frame");
         assert_eq!(
@@ -384,7 +516,7 @@ mod tests {
             1,
             "detached sink was finalized"
         );
-        finish_all(&mut sinks, |_| {}).unwrap();
+        finish_all(&mut sinks, &mut retired).unwrap();
         assert_eq!(done.load(Ordering::SeqCst), 2, "both sinks finished once");
     }
 
@@ -402,8 +534,10 @@ mod tests {
             },
         )];
 
-        let err = deliver_frame(&mut sinks, frame(&[0; 16 * 16 * 3 / 2], 0));
+        let mut retired = Vec::new();
+        let err = deliver_frame(&mut sinks, &mut retired, frame(&[0; 16 * 16 * 3 / 2], 0));
         assert!(err.is_err(), "abort-policy sink error must propagate");
+        assert_eq!(sinks[0].telemetry().health, SinkHealth::Failed);
     }
 
     #[test]
@@ -444,8 +578,12 @@ mod tests {
             ),
         ];
 
-        let result = finish_all(&mut sinks, |_| {});
+        let mut retired = Vec::new();
+        let result = finish_all(&mut sinks, &mut retired);
         assert!(result.is_err(), "abort-policy finish error propagates");
+        assert_eq!(retired.len(), 2);
+        assert_eq!(retired[0].health, SinkHealth::Failed);
+        assert_eq!(retired[1].health, SinkHealth::Finished);
         assert_eq!(
             done.load(Ordering::SeqCst),
             1,

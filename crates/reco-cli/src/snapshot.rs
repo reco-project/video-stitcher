@@ -13,6 +13,8 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
@@ -39,6 +41,7 @@ pub struct SnapshotWriter {
     /// Write a snapshot every `interval` frames.
     interval: u64,
     frame_count: u64,
+    dropped_frames: Arc<AtomicU64>,
 }
 
 impl SnapshotWriter {
@@ -56,15 +59,18 @@ impl SnapshotWriter {
         // snapshot, the new frame is silently dropped.
         let (tx, rx) = mpsc::sync_channel::<SnapshotJob>(1);
 
+        let dropped_frames = Arc::new(AtomicU64::new(0));
+        let worker_drops = Arc::clone(&dropped_frames);
         let handle = thread::Builder::new()
             .name("snapshot".into())
-            .spawn(move || encode_loop(rx, &snapshot_path, &tmp_path))?;
+            .spawn(move || encode_loop(rx, &snapshot_path, &tmp_path, &worker_drops))?;
 
         Ok(Self {
             tx: Some(tx),
             handle: Some(handle),
             interval: interval.max(1),
             frame_count: 0,
+            dropped_frames,
         })
     }
 
@@ -88,6 +94,10 @@ impl OutputSink for SnapshotWriter {
 
     fn wants(&self) -> SinkInput {
         SinkInput::CpuBytes(PixelFormat::Nv12)
+    }
+
+    fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
     }
 
     fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
@@ -124,7 +134,11 @@ impl OutputSink for SnapshotWriter {
         };
         // try_send: drop the frame if the channel is full.
         match tx.try_send(job) {
-            Ok(()) | Err(mpsc::TrySendError::Full(_)) => Ok(()),
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             Err(mpsc::TrySendError::Disconnected(_)) => Err(reject("snapshot worker stopped")),
         }
     }
@@ -144,9 +158,15 @@ impl Drop for SnapshotWriter {
 
 /// Background thread loop: receive NV12 frames, convert to RGB, encode
 /// JPEG, and write atomically.
-fn encode_loop(rx: mpsc::Receiver<SnapshotJob>, snapshot_path: &Path, tmp_path: &Path) {
+fn encode_loop(
+    rx: mpsc::Receiver<SnapshotJob>,
+    snapshot_path: &Path,
+    tmp_path: &Path,
+    dropped_frames: &AtomicU64,
+) {
     while let Ok(job) = rx.recv() {
         if let Err(e) = write_snapshot(&job, snapshot_path, tmp_path) {
+            dropped_frames.fetch_add(1, Ordering::Relaxed);
             log::warn!("snapshot write failed: {e}");
         }
     }
@@ -285,12 +305,14 @@ mod tests {
             handle: None,
             interval: 3,
             frame_count: 0,
+            dropped_frames: Arc::new(AtomicU64::new(0)),
         };
         let data = solid([50, 150, 40]);
         writer.consume(frame(&data)).unwrap(); // 0: accepted
         for _ in 0..6 {
             writer.consume(frame(&data)).unwrap(); // 3 and 6: full
         }
+        assert_eq!(writer.dropped_frames(), 2);
         assert_eq!(rx.try_recv().unwrap().nv12_data, data);
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         for _ in 0..2 {
@@ -312,6 +334,7 @@ mod tests {
             handle: None,
             interval: 1,
             frame_count: 0,
+            dropped_frames: Arc::new(AtomicU64::new(0)),
         };
         let data = solid([0, 0, 0]);
         for (width, height, format, len) in [
@@ -345,6 +368,7 @@ mod tests {
             handle: Some(thread::spawn(|| panic!("test worker failure"))),
             interval: 1,
             frame_count: 0,
+            dropped_frames: Arc::new(AtomicU64::new(0)),
         };
         assert!(matches!(writer.finish(), Err(SinkError::Finish { .. })));
         writer.finish().unwrap();

@@ -20,6 +20,8 @@ pub(crate) struct BufferedFrame {
     pub detections: Vec<MappedDetection>,
     pub elapsed_ms: f64,
     pub timing: crate::telemetry::FrameTiming,
+    pub capture_age_ms: Option<f32>,
+    pub repeated_source: bool,
     /// VRAM pool slot index (Some when GPU-resident, None for CPU frames).
     /// The pool slot is released after rendering.
     #[cfg(feature = "gpu")]
@@ -150,9 +152,11 @@ mod tests {
             elapsed_ms: 0.0,
             pts_us: None,
             timing: crate::telemetry::FrameTiming {
-                decode: Some(std::time::Duration::from_millis(3)),
+                source_wait: Some(std::time::Duration::from_millis(3)),
                 ..Default::default()
             },
+            capture_age_ms: None,
+            repeated_source: false,
             #[cfg(feature = "gpu")]
             vram_slot: None,
             retained_bytes: 0,

@@ -349,12 +349,43 @@ fn build_bug_report(state: &AppState, app_weak: &slint::Weak<RecoApp>) -> String
         let fps_avg = app.get_telem_fps_avg();
         let fps_recent = app.get_telem_fps_recent();
         let total_ms = app.get_telem_total_ms();
+        let p99_ms = app.get_telem_p99_ms();
         if fps_avg > 0.0 || total_ms > 0.0 {
+            let source_wait_ms = app.get_telem_source_wait_ms();
+            let upload_ms = app.get_telem_upload_ms();
+            let stitch_ms = app.get_telem_stitch_ms();
+            let readback_ms = app.get_telem_readback_ms();
+            let submit_ms = app.get_telem_submit_ms();
+            let sink_wait_ms = app.get_telem_sink_wait_ms();
+            let delay_ms = app.get_telem_delay_ms();
+            let bottleneck = app.get_telem_bottleneck();
+            let health = app.get_telem_health_status();
+            let recording_ok = app.get_telem_recording_unaffected();
+            let sink_issue = app.get_telem_sink_issue();
+            let dropped = app.get_telem_frames_dropped();
             report.push_str(&format!(
                 "\n## Last export performance\n\
-                 - FPS: {fps_avg:.0} avg / {fps_recent:.0} recent\n\
-                 - Frame time: {total_ms:.1} ms\n"
+                 - FPS: {fps_avg:.1} avg / {fps_recent:.1} recent\n\
+                 - Frame time: {total_ms:.1} ms avg / {p99_ms:.1} ms p99\n\
+                 - Stages: source_wait={source_wait_ms:.1}ms upload={upload_ms:.1}ms stitch={stitch_ms:.1}ms readback={readback_ms:.1}ms submit={submit_ms:.1}ms sink_wait={sink_wait_ms:.1}ms\n"
             ));
+            if !bottleneck.is_empty() && bottleneck.as_str() != "unknown" {
+                report.push_str(&format!("- Bottleneck: {bottleneck}\n"));
+            }
+            if delay_ms > 0.0 {
+                report.push_str(&format!("- Pipeline delay: {delay_ms:.1} ms\n"));
+            }
+            if !health.is_empty() {
+                report.push_str(&format!(
+                    "- Health: {health} (recording_unaffected={recording_ok})\n"
+                ));
+            }
+            if !sink_issue.is_empty() {
+                report.push_str(&format!("- Sink issue: {sink_issue}\n"));
+            }
+            if dropped > 0 {
+                report.push_str(&format!("- Frames dropped: {dropped}\n"));
+            }
         }
     }
 
@@ -1076,6 +1107,11 @@ impl AppState {
         let enc_name = encoder.encoder_name().to_owned();
 
         let bridge = self.bridge.as_mut().ok_or("No pipeline")?;
+        if fps_r.1 > 0 {
+            bridge
+                .session_mut()
+                .set_nominal_fps(f64::from(fps_r.0) / f64::from(fps_r.1));
+        }
         bridge
             .session_mut()
             .add_sink(
@@ -3573,8 +3609,7 @@ fn main() -> anyhow::Result<()> {
         app.set_export_error_text("".into());
         app.set_export_in_progress(true);
         app.set_export_progress(0.0);
-        app.set_telem_fps_avg(0.0);
-        app.set_telem_fps_recent(0.0);
+        export::reset_telemetry(&app);
         app.set_export_frames_done(0);
         app.set_export_frames_total(0);
         app.set_export_status_text("Initializing…".into());

@@ -413,6 +413,12 @@ impl GpuExecutor {
             None => Ok(None),
         }
     }
+
+    /// Drop any pending triple-buffered delivery frames and timestamps after a delivery failure
+    /// so a subsequent recording on the same session cannot inherit stale frames.
+    pub(crate) fn discard_delivery(&mut self) {
+        self.delivery = None;
+    }
 }
 
 fn delivery_frame<'a>(
