@@ -58,7 +58,7 @@ clap = { version = "4", features = ["derive"] }
 log = "0.4"
 anyhow = "1"
 serde_json = "1"
-pollster = "0.4"
+pollster = "1.0"
 winit = "0.30"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

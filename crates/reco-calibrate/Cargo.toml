@@ -38,5 +38,5 @@ io = ["dep:reco-io"]
 
 [dev-dependencies]
 approx = "0.5"
-pollster = "0.4"
+pollster = "1.0"
 reco-io = { path = "../reco-io" }
