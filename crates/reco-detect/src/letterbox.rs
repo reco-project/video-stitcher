@@ -2,6 +2,7 @@
 
 use reco_core::detect::detector::DetectorError;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Letterbox {
     pub scale: f32,
     pub width: u32,

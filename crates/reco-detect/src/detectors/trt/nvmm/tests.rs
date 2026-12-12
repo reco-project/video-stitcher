@@ -158,7 +158,7 @@ fn reuses_one_surface_with_clean_padding_and_thread_local_setup() {
     let pitch = prepared.pitch;
     let mut value = 200u8;
     for size in [(8, 4), (4, 8), (8, 4)] {
-        let layout = InputLayout::new(size, 16);
+        let layout = InputLayout::new(size, 16).unwrap();
         // The injected transform accepts an immutable byte as its source, not a native image.
         unsafe {
             prepared
@@ -166,14 +166,18 @@ fn reuses_one_surface_with_clean_padding_and_thread_local_setup() {
                 .unwrap();
         }
         let output = CudaBuffer::new(3 * 16 * 16 * 4).unwrap();
-        crate::cuda_kernels::normalize_rgba_to_chw(ptr, pitch, output.ptr(), 16, 16).unwrap();
+        crate::cuda_kernels::rgba_to_rgb_chw(ptr, pitch, output.ptr(), 16, 16, 16, 16, 0, 0, 1.0)
+            .unwrap();
         let stream = crate::detectors::trt::cuda::CudaStream::new().unwrap();
         let mut pixels = vec![0.0; 3 * 16 * 16];
         output.copy_to_host(&mut pixels, &stream).unwrap();
         for y in 0..16 {
             for x in 0..16 {
-                let inside = (layout.padding.0..layout.padding.0 + layout.resized.0).contains(&x)
-                    && (layout.padding.1..layout.padding.1 + layout.resized.1).contains(&y);
+                let inside = (layout.letterbox.pad_x
+                    ..layout.letterbox.pad_x + layout.letterbox.width)
+                    .contains(&x)
+                    && (layout.letterbox.pad_y..layout.letterbox.pad_y + layout.letterbox.height)
+                        .contains(&y);
                 let expected = if inside { value } else { 114 } as f32 / 255.0;
                 for channel in 0..3 {
                     assert!(
@@ -190,7 +194,10 @@ fn reuses_one_surface_with_clean_padding_and_thread_local_setup() {
         FAILURE.store(failure, Ordering::SeqCst);
         assert!(
             unsafe {
-                prepared.transform((&mut value as *mut u8).cast(), InputLayout::new((8, 4), 16))
+                prepared.transform(
+                    (&mut value as *mut u8).cast(),
+                    InputLayout::new((8, 4), 16).unwrap(),
+                )
             }
             .is_err()
         );
@@ -200,7 +207,10 @@ fn reuses_one_surface_with_clean_padding_and_thread_local_setup() {
         let mut value = 50u8;
         unsafe {
             prepared
-                .transform((&mut value as *mut u8).cast(), InputLayout::new((8, 4), 16))
+                .transform(
+                    (&mut value as *mut u8).cast(),
+                    InputLayout::new((8, 4), 16).unwrap(),
+                )
                 .unwrap();
         }
         drop(prepared);

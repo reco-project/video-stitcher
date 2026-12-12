@@ -17,7 +17,7 @@ tensorrt = ["ort", "ort/tensorrt", "dep:hmac-sha256"]
 coreml = ["ort", "ort/coreml"]
 directml = ["ort", "ort/directml"]
 load-dynamic = ["ort", "ort/load-dynamic", "dep:libloading"]
-tensorrt-native = []
+tensorrt-native = ["dep:libloading"]
 ncnn = []
 profiling = ["reco-core/profiling"]
 
@@ -44,12 +44,6 @@ bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
-
-# libloading: used by npp_interop (dynamically loads NPP libraries so
-# the compiled binary keeps running on machines without CUDA installed,
-# reporting NotAvailable instead of failing to start).
-[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
-libloading = "0.9"
 
 # ort_session registers the DirectML EP on Windows; without ort's
 # `directml` feature the registration silently falls back to the CPU

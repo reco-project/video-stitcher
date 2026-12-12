@@ -5,7 +5,7 @@ Detection backends behind `reco_core::detect::detector::Detector`.
 ## What it owns
 
 - **CpuYoloDetector** — ORT CPU execution provider, ONNX models with built-in NMS.
-- **OrtGpuDetector**: ORT with CUDA / TensorRT EP, CUDA-resident NV12/P010 input via the NVDEC zero-copy path. Preprocessing (NPP color conversion, NPP resize/padding, CUDA normalization) runs on the GPU.
+- **OrtGpuDetector**: ORT with CUDA / TensorRT EP, CUDA-resident NV12/P010 input via the NVDEC zero-copy path. Fused CUDA PTX preprocessing (P010/NV12 conversion, letterboxing, normalization) runs on the GPU.
 - **MetalYoloDetector** — ORT with CoreML EP, `CVPixelBuffer` zero-copy import, Metal compute preprocess.
 - **NcnnYoloDetector**: NCNN CPU backend for host-memory YUV420P/NV12 frames. One model handles different camera dimensions with aspect-preserving letterboxing. The model contract is documented on `NcnnYoloDetector::new`; [runtime tests](src/detectors/ncnn/tests.rs) cover placement, coordinate recovery and error paths.
 - **TrtGpuDetector**: native TensorRT `.engine` runtime. Accepts supported CUDA-resident frames or CPU frames uploaded to the GPU.

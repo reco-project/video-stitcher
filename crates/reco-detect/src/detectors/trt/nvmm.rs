@@ -243,10 +243,10 @@ impl NvmmPreprocessor {
         }
         cuda_ensure_context()?;
         let rect = NvBufSurfTransformRect {
-            top: layout.padding.1,
-            left: layout.padding.0,
-            width: layout.resized.0,
-            height: layout.resized.1,
+            top: layout.letterbox.pad_y,
+            left: layout.letterbox.pad_x,
+            width: layout.letterbox.width,
+            height: layout.letterbox.height,
         };
         if self.content.is_some_and(|previous| previous != rect) {
             self.fill_grey()?;

@@ -1,4 +1,4 @@
-//! Native TensorRT detection with NPP preprocessing.
+//! Native TensorRT detection with CUDA PTX preprocessing.
 //!
 //! Engines must expose static, linear FP32 tensors: `[1, 3, S, S]` input
 //! and `[1, N, 6]` end-to-end detection output. Internal engine precision
@@ -18,51 +18,27 @@ use reco_core::detect::detector::{
     ChromaPlanes, CudaNv12Frame, Detection, Detector, DetectorError, DetectorFrame,
 };
 use reco_core::geometry::CameraIndex;
-use reco_core::interop::cuda::{CUdeviceptr, cuda_ensure_context, cuda_memcpy_htod_2d};
+use reco_core::interop::cuda::{
+    CUdeviceptr, cuda_ensure_context, cuda_memcpy_htod_2d, is_cuda_available,
+};
 
 use self::cuda::{CudaBuffer, CudaStream};
 use self::engine::{ModelLayout, TrtContext, TrtEngine};
-use crate::{cuda_kernels, npp_interop as npp};
+use crate::{cuda_kernels, letterbox::Letterbox};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Copy)]
 struct InputLayout {
     size: (u32, u32),
-    scale: f32,
-    resized: (u32, u32),
-    padding: (u32, u32),
+    letterbox: Letterbox,
 }
 
 impl InputLayout {
-    fn new(size: (u32, u32), model_size: u32) -> Self {
-        let scale = (model_size as f32 / size.0 as f32).min(model_size as f32 / size.1 as f32);
-        let resized = (
-            (size.0 as f32 * scale).round().max(1.0) as u32,
-            (size.1 as f32 * scale).round().max(1.0) as u32,
-        );
-        Self {
-            size,
-            scale,
-            resized,
-            padding: ((model_size - resized.0) / 2, (model_size - resized.1) / 2),
-        }
+    fn new(size: (u32, u32), model_size: u32) -> Result<Self> {
+        let letterbox = Letterbox::new(size, model_size)?;
+        Ok(Self { size, letterbox })
     }
-
-    fn roi(self) -> npp::NppiRect {
-        npp::NppiRect {
-            x: self.padding.0 as i32,
-            y: self.padding.1 as i32,
-            width: self.resized.0 as i32,
-            height: self.resized.1 as i32,
-        }
-    }
-}
-
-struct Nv12Scratch {
-    rgb: CudaBuffer,
-    mirrored: CudaBuffer,
-    resized: CudaBuffer,
 }
 
 /// Native TensorRT detector with per-camera geometry and shared inference buffers.
@@ -79,11 +55,9 @@ pub struct TrtGpuDetector {
     model: ModelLayout,
     inputs: Vec<InputLayout>,
     max_pixels: usize,
-    nv12: Option<Nv12Scratch>,
     p010: Option<CudaBuffer>,
     upload_nv12: Option<CudaBuffer>,
     upload_rgba: Option<CudaBuffer>,
-    resized_rgba: Option<CudaBuffer>,
     #[cfg(target_os = "linux")]
     nvmm: Option<nvmm::NvmmPreprocessor>,
     confidence_threshold: f32,
@@ -112,11 +86,15 @@ fn max_pixels(sizes: &[(u32, u32)]) -> Result<usize> {
 
 fn validate_plane(ptr: CUdeviceptr, pitch: usize, row_bytes: usize, rows: u32) -> Result<()> {
     if ptr == 0
+        || rows == 0
         || pitch < row_bytes
         || pitch > i32::MAX as usize
         || pitch
             .checked_mul(rows as usize)
             .is_none_or(|bytes| bytes > u32::MAX as usize)
+        || ptr
+            .checked_add(pitch as u64 * u64::from(rows - 1) + row_bytes as u64)
+            .is_none()
     {
         return Err("invalid TensorRT input pointer or plane pitch".into());
     }
@@ -130,18 +108,10 @@ fn validate_nv12(size: (u32, u32)) -> Result<()> {
     Ok(())
 }
 
-// Always drain NPP, including partial submission failures, before normalization or reuse.
-fn npp_work(work: impl FnOnce(*mut c_void) -> Result<()>) -> Result<()> {
-    let stream = npp::stream()?;
-    let submitted = work(stream);
-    let completed = cuda::synchronize(stream);
-    submitted.and(completed)
-}
-
 impl TrtGpuDetector {
     /// Load a static end-to-end `.engine` detector for the declared camera sizes.
     ///
-    /// Returns `Ok(None)` if NPP is unavailable. Model bindings are validated before
+    /// Returns `Ok(None)` if the CUDA driver is unavailable. Model bindings are validated before
     /// inference buffers are allocated. Labels may be empty for numeric class IDs.
     pub fn try_new(
         engine_path: impl AsRef<Path>,
@@ -153,7 +123,7 @@ impl TrtGpuDetector {
         if !confidence_threshold.is_finite() || !(0.0..=1.0).contains(&confidence_threshold) {
             return Err("TensorRT confidence threshold must be between 0 and 1".into());
         }
-        if !npp::is_npp_available() {
+        if !is_cuda_available() {
             return Ok(None);
         }
         cuda_ensure_context()?;
@@ -162,7 +132,7 @@ impl TrtGpuDetector {
         let inputs = source_sizes
             .iter()
             .map(|&size| InputLayout::new(size, model.size))
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let mut detector = Self {
             stream: CudaStream::new()?,
             context: engine.into_context()?,
@@ -172,11 +142,9 @@ impl TrtGpuDetector {
             model,
             inputs,
             max_pixels,
-            nv12: None,
             p010: None,
             upload_nv12: None,
             upload_rgba: None,
-            resized_rgba: None,
             #[cfg(target_os = "linux")]
             nvmm: None,
             confidence_threshold,
@@ -241,17 +209,8 @@ impl TrtGpuDetector {
         if !matches!(frame.rotation, 0 | 180) {
             return Err("TensorRT NV12 rotation must be 0 or 180 degrees".into());
         }
-        if !frame.is_10bit && frame.y_pitch != frame.uv_pitch {
-            return Err("NPP NV12 conversion requires equal Y and UV pitches".into());
-        }
-        if self.nv12.is_none() {
-            self.nv12 = Some(Nv12Scratch {
-                rgb: CudaBuffer::new(self.max_pixels * 3)?,
-                mirrored: CudaBuffer::new(self.max_pixels * 3)?,
-                resized: CudaBuffer::new(self.model.input_bytes / size_of::<f32>())?,
-            });
-        }
-        let (y, uv, pitch) = if frame.is_10bit {
+        let (y, y_pitch, uv, uv_pitch) = if frame.is_10bit {
+            reco_core::profile_scope!("p010_to_nv12");
             if self.p010.is_none() {
                 self.p010 = Some(CudaBuffer::new(self.max_pixels * 3 / 2)?);
             }
@@ -259,77 +218,68 @@ impl TrtGpuDetector {
             let uv = y + self.max_pixels as u64;
             cuda_kernels::p010_plane_to_nv12(frame.y_ptr, frame.y_pitch, y, width, height)?;
             cuda_kernels::p010_plane_to_nv12(frame.uv_ptr, frame.uv_pitch, uv, width, height / 2)?;
-            (y, uv, width as usize)
+            (y, width, uv, width)
         } else {
-            (frame.y_ptr, frame.uv_ptr, frame.y_pitch)
+            (
+                frame.y_ptr,
+                frame.y_pitch as u32,
+                frame.uv_ptr,
+                frame.uv_pitch as u32,
+            )
         };
-        let scratch = self.nv12.as_ref().unwrap();
-        npp_work(|stream| {
-            scratch.resized.fill(114, stream)?;
-            npp::npp_nv12_to_rgb(y, pitch, uv, pitch, scratch.rgb.ptr(), width, height)?;
-            let rgb = if frame.rotation == 180 {
-                npp::npp_mirror_c3(scratch.rgb.ptr(), scratch.mirrored.ptr(), width, height)?;
-                scratch.mirrored.ptr()
-            } else {
-                scratch.rgb.ptr()
-            };
-            npp::npp_resize_c3(
-                rgb,
-                width,
-                height,
-                scratch.resized.ptr(),
-                self.model.size,
-                self.model.size,
-                layout.roi(),
-            )?;
-            Ok(())
-        })?;
-        cuda_kernels::normalize_hwc_to_chw(
-            scratch.resized.ptr(),
+        reco_core::profile_scope!("nv12_to_rgb_chw");
+        cuda_kernels::nv12_to_rgb_chw(
+            y,
+            uv,
             self.tensor.ptr(),
+            y_pitch,
+            uv_pitch,
+            width,
+            height,
             self.model.size,
             self.model.size,
+            layout.letterbox.pad_x,
+            layout.letterbox.pad_y,
+            layout.letterbox.scale,
+            frame.rotation,
+            frame.is_full_range,
         )?;
         Ok(())
     }
 
-    fn preprocess_rgba(
-        &mut self,
-        layout: InputLayout,
-        ptr: CUdeviceptr,
-        pitch: usize,
-    ) -> Result<()> {
+    fn preprocess_rgba(&self, layout: InputLayout, ptr: CUdeviceptr, pitch: usize) -> Result<()> {
         validate_plane(ptr, pitch, layout.size.0 as usize * 4, layout.size.1)?;
-        if self.resized_rgba.is_none() {
-            self.resized_rgba = Some(CudaBuffer::new(
-                self.model.size as usize * self.model.size as usize * 4,
-            )?);
-        }
-        let resized = self.resized_rgba.as_ref().unwrap();
-        npp_work(|stream| {
-            resized.fill(114, stream)?;
-            npp::npp_resize_c4(
-                ptr,
-                pitch,
-                layout.size,
-                resized.ptr(),
-                self.model.size,
-                self.model.size,
-                layout.roi(),
-            )?;
-            Ok(())
-        })?;
-        self.normalize_letterboxed(resized.ptr(), self.model.size as usize * 4)
+        reco_core::profile_scope!("rgba_to_rgb_chw");
+        cuda_kernels::rgba_to_rgb_chw(
+            ptr,
+            pitch,
+            self.tensor.ptr(),
+            layout.size.0,
+            layout.size.1,
+            self.model.size,
+            self.model.size,
+            layout.letterbox.pad_x,
+            layout.letterbox.pad_y,
+            layout.letterbox.scale,
+        )?;
+        Ok(())
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn normalize_letterboxed(&self, ptr: CUdeviceptr, pitch: usize) -> Result<()> {
         validate_plane(ptr, pitch, self.model.size as usize * 4, self.model.size)?;
-        cuda_kernels::normalize_rgba_to_chw(
+        reco_core::profile_scope!("rgba_to_rgb_chw");
+        cuda_kernels::rgba_to_rgb_chw(
             ptr,
             pitch,
             self.tensor.ptr(),
             self.model.size,
             self.model.size,
+            self.model.size,
+            self.model.size,
+            0,
+            0,
+            1.0,
         )?;
         Ok(())
     }
@@ -368,8 +318,7 @@ impl TrtGpuDetector {
                     width as usize,
                     height as usize / 2,
                 )?;
-                // Pageable uploads may return before DMA completes. NPP's nonblocking
-                // stream does not wait for this default-stream transfer implicitly.
+                // Ensure pageable DMA completes before kernel reads or returning on error.
                 cuda::synchronize(std::ptr::null_mut())?;
                 self.preprocess_nv12(
                     layout,
@@ -469,9 +418,9 @@ impl Detector for TrtGpuDetector {
                 self.model.output_elements / 6,
                 camera,
                 self.confidence_threshold,
-                layout.scale,
-                layout.padding.0 as f32,
-                layout.padding.1 as f32,
+                layout.letterbox.scale,
+                layout.letterbox.pad_x as f32,
+                layout.letterbox.pad_y as f32,
                 size.0,
                 size.1,
             ))

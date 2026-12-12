@@ -88,6 +88,9 @@ impl OrtGpuDetector {
             if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
                 return Err("NV12 frame dimensions must be positive and even".into());
             }
+            if width > reco_core::calibration::MAX_DIM || height > reco_core::calibration::MAX_DIM {
+                return Err("NV12 frame dimensions exceed supported maximum".into());
+            }
             let pixels = (width as usize)
                 .checked_mul(height as usize)
                 .ok_or("frame dimensions overflow")?;

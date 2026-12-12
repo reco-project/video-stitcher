@@ -96,9 +96,11 @@ fn invalid_dimensions_and_thresholds_fail_without_cuda_or_model() {
         assert!(error.to_string().contains("threshold"));
     }
     assert!(validate_plane(0, 8, 8, 4).is_err());
+    assert!(validate_plane(1, 8, 8, 0).is_err());
     assert!(validate_plane(1, 7, 8, 4).is_err());
     assert!(validate_plane(1, usize::MAX, 8, 4).is_err());
     assert!(validate_plane(1, i32::MAX as usize, 8, 4).is_err());
+    assert!(validate_plane(u64::MAX, 16, 8, 4).is_err());
     assert!(validate_plane(1, 16, 8, 4).is_ok());
     assert!(validate_nv12((3, 4)).is_err());
     assert!(validate_nv12((4, 3)).is_err());
@@ -106,25 +108,27 @@ fn invalid_dimensions_and_thresholds_fail_without_cuda_or_model() {
 
 #[test]
 fn integer_letterbox_mapping_matches_written_roi() {
-    for size in [(6, 4), (4, 6), (8, 4), (4, 8), (8192, 1)] {
-        let layout = InputLayout::new(size, 16);
-        assert!(layout.resized.0 > 0 && layout.resized.1 > 0);
-        let x = |v| v * size.0 as f32 * layout.scale + layout.padding.0 as f32;
-        let y = |v| v * size.1 as f32 * layout.scale + layout.padding.1 as f32;
+    for size in [(6, 4), (4, 6), (8, 4), (4, 8), (31, 1)] {
+        let layout = InputLayout::new(size, 16).unwrap();
+        assert!(layout.letterbox.width > 0 && layout.letterbox.height > 0);
+        let x = |v| v * size.0 as f32 * layout.letterbox.scale + layout.letterbox.pad_x as f32;
+        let y = |v| v * size.1 as f32 * layout.letterbox.scale + layout.letterbox.pad_y as f32;
         let detections = super::super::postprocess(
             &[x(0.3), y(0.5), x(0.5), y(0.7), 1.0, 0.0],
             1,
             0,
             0.1,
-            layout.scale,
-            layout.padding.0 as f32,
-            layout.padding.1 as f32,
+            layout.letterbox.scale,
+            layout.letterbox.pad_x as f32,
+            layout.letterbox.pad_y as f32,
             size.0,
             size.1,
         );
         assert!((detections[0].center_x - 0.4).abs() < 1e-4);
         assert!((detections[0].center_y - 0.6).abs() < 1e-4);
     }
+    assert!(InputLayout::new((8192, 1), 16).is_err());
+    assert!(InputLayout::new((8192, 2), 640).is_err());
 }
 
 fn upload(bytes: &[u8]) -> CudaBuffer {
@@ -168,13 +172,17 @@ fn check_output(
     assert_eq!(detections[0].camera, camera);
     assert!(
         (detections[0].center_x
-            - (7.5 - layout.padding.0 as f32) / layout.scale / layout.size.0 as f32)
+            - (7.5 - layout.letterbox.pad_x as f32)
+                / layout.letterbox.scale
+                / layout.size.0 as f32)
             .abs()
             < 1e-6
     );
     assert!(
         (detections[0].center_y
-            - (8.5 - layout.padding.1 as f32) / layout.scale / layout.size.1 as f32)
+            - (8.5 - layout.letterbox.pad_y as f32)
+                / layout.letterbox.scale
+                / layout.size.1 as f32)
             .abs()
             < 1e-6
     );
@@ -186,9 +194,17 @@ fn check_output(
 
 #[track_caller]
 fn close(a: &[f32], b: &[f32]) {
+    close_within(a, b, 1e-6);
+}
+
+#[track_caller]
+fn close_within(a: &[f32], b: &[f32], tolerance: f32) {
     assert_eq!(a.len(), b.len());
     for (index, (a, b)) in a.iter().zip(b).enumerate() {
-        assert!((a - b).abs() < 1e-6, "tensor[{index}]: {a} != {b}");
+        assert!(
+            (a - b).abs() < tolerance,
+            "tensor[{index}]: {a} != {b} (tol {tolerance})"
+        );
     }
 }
 
@@ -216,7 +232,7 @@ fn engine(dir: &Path, output_format: &str) -> std::path::PathBuf {
 }
 
 #[test]
-#[ignore = "requires NVIDIA CUDA, NPP, TensorRT and trtexec (or RECO_TRTEXEC)"]
+#[ignore = "requires NVIDIA CUDA, TensorRT and trtexec (or RECO_TRTEXEC)"]
 fn letterboxed_rgba_honors_allocation_pitch() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine(dir.path(), "fp32");
@@ -245,7 +261,7 @@ fn letterboxed_rgba_honors_allocation_pitch() {
 }
 
 #[test]
-#[ignore = "requires NVIDIA CUDA, NPP, TensorRT and trtexec (or RECO_TRTEXEC)"]
+#[ignore = "requires NVIDIA CUDA, TensorRT and trtexec (or RECO_TRTEXEC)"]
 fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
     let dir = tempfile::tempdir().unwrap();
     let incompatible = engine(dir.path(), "fp16");
@@ -279,8 +295,8 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
         // Independently construct the whole expected letterboxed tensor.
         let mut expected = vec![114.0 / 255.0; 3 * 16 * 16];
         for channel in 0..3 {
-            for y in layout.padding.1..layout.padding.1 + layout.resized.1 {
-                for x in layout.padding.0..layout.padding.0 + layout.resized.0 {
+            for y in layout.letterbox.pad_y..layout.letterbox.pad_y + layout.letterbox.height {
+                for x in layout.letterbox.pad_x..layout.letterbox.pad_x + layout.letterbox.width {
                     expected[channel * 256 + y as usize * 16 + x as usize] = value as f32 / 255.0;
                 }
             }
@@ -315,14 +331,15 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
             height,
         });
         let expected_nv12 = check_output(&mut detector, camera, &nv12);
-        let pitch = width as usize + 8;
-        let y_gpu = upload(&vec![value; pitch * height as usize]);
-        let uv_gpu = upload(&vec![128; pitch * height as usize / 2]);
+        let y_pitch = width as usize + 8;
+        let uv_pitch = width as usize + 16;
+        let y_gpu = upload(&vec![value; y_pitch * height as usize]);
+        let uv_gpu = upload(&vec![128; uv_pitch * height as usize / 2]);
         let mut frame = CudaNv12Frame {
             y_ptr: y_gpu.ptr(),
             uv_ptr: uv_gpu.ptr(),
-            y_pitch: pitch,
-            uv_pitch: pitch,
+            y_pitch,
+            uv_pitch,
             width,
             height,
             rotation: 0,
@@ -333,15 +350,14 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
             &check_output(&mut detector, camera, &DetectorFrame::CudaNv12(frame)),
             &expected_nv12,
         );
-        // P010 permits independent Y/UV pitches; each plane is converted to tight NV12.
-        let uv_pitch = pitch + 8;
-        let y16 = vec![u16::from(value) << 8; pitch * height as usize];
+        // P010 also permits independent Y/UV pitches; each plane converts to tight NV12.
+        let y16 = vec![u16::from(value) << 8; y_pitch * height as usize];
         let uv16 = vec![128u16 << 8; uv_pitch * height as usize / 2];
         let y16 = upload(bytemuck::cast_slice(&y16));
         let uv16 = upload(bytemuck::cast_slice(&uv16));
         frame.y_ptr = y16.ptr();
         frame.uv_ptr = uv16.ptr();
-        frame.y_pitch = pitch * 2;
+        frame.y_pitch = y_pitch * 2;
         frame.uv_pitch = uv_pitch * 2;
         frame.is_10bit = true;
         frame.rotation = 180;
@@ -350,15 +366,10 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
             &expected_nv12,
         );
         assert_eq!(detector.tensor.ptr(), inference_ptr);
-        let n = detector.nv12.as_ref().unwrap();
         let current = [
-            n.rgb.ptr(),
-            n.mirrored.ptr(),
-            n.resized.ptr(),
             detector.p010.as_ref().unwrap().ptr(),
             detector.upload_nv12.as_ref().unwrap().ptr(),
             detector.upload_rgba.as_ref().unwrap().ptr(),
-            detector.resized_rgba.as_ref().unwrap().ptr(),
         ];
         assert_eq!(*scratch_ptrs.get_or_insert(current), current);
     }
@@ -390,27 +401,62 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
     }
     close(&actual, &expected);
 
-    // Preserve native NPP colour conversion, independently of the ORT converter.
-    let y = [81; 32];
-    let uv = [90, 240].repeat(8);
-    let actual = check_output(
-        &mut detector,
-        0,
-        &DetectorFrame::Yuv(YuvView {
-            y: &y,
-            chroma: ChromaPlanes::Nv12 { uv: &uv },
-            width: 8,
-            height: 4,
-        }),
-    );
-    for (channel, value) in [208, 30, 3].into_iter().enumerate() {
-        for y in 4..12 {
-            for x in 0..16 {
-                expected[channel * 256 + y * 16 + x] = value as f32 / 255.0;
+    // Match shared BT.709 CUDA PTX color conversion across full and video range.
+    for (is_full_range, luma, cb, cr) in [(true, 81u8, 90u8, 240u8), (false, 64, 96, 160)] {
+        let y = [luma; 32];
+        let uv = [cb, cr].repeat(8);
+        let y_gpu = upload(&y);
+        let uv_gpu = upload(&uv);
+        let actual = check_output(
+            &mut detector,
+            0,
+            &DetectorFrame::CudaNv12(CudaNv12Frame {
+                y_ptr: y_gpu.ptr(),
+                uv_ptr: uv_gpu.ptr(),
+                y_pitch: 8,
+                uv_pitch: 8,
+                width: 8,
+                height: 4,
+                rotation: 0,
+                is_10bit: false,
+                is_full_range,
+            }),
+        );
+        if is_full_range {
+            let host = check_output(
+                &mut detector,
+                0,
+                &DetectorFrame::Yuv(YuvView {
+                    y: &y,
+                    chroma: ChromaPlanes::Nv12 { uv: &uv },
+                    width: 8,
+                    height: 4,
+                }),
+            );
+            close(&actual, &host);
+        }
+        let y_f = if is_full_range {
+            f32::from(luma)
+        } else {
+            (f32::from(luma) - 16.0) * 255.0 / 219.0
+        };
+        let gain = if is_full_range { 1.0 } else { 255.0 / 224.0 };
+        let u_f = (f32::from(cb) - 128.0) * gain;
+        let v_f = (f32::from(cr) - 128.0) * gain;
+        let rgb = [
+            (y_f + 1.5748 * v_f).clamp(0.0, 255.0) / 255.0,
+            (y_f - 0.1873 * u_f - 0.4681 * v_f).clamp(0.0, 255.0) / 255.0,
+            (y_f + 1.8556 * u_f).clamp(0.0, 255.0) / 255.0,
+        ];
+        for (channel, value) in rgb.into_iter().enumerate() {
+            for row in 4..12 {
+                for col in 0..16 {
+                    expected[channel * 256 + row * 16 + col] = value;
+                }
             }
         }
+        close_within(&actual, &expected, 2e-6);
     }
-    close(&actual, &expected);
 
     // Rotation must change source pixels without changing postprocess geometry.
     let y: Vec<u8> = (0..32).map(|v| 30 + v * 5).collect();
@@ -459,9 +505,7 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
         let data = tensor(&letterboxed);
         close(&data, &vec![200.0 / 255.0; 3 * 16 * 16]);
         assert!(
-            letterboxed.nv12.is_none()
-                && letterboxed.resized_rgba.is_none()
-                && letterboxed.p010.is_none()
+            letterboxed.p010.is_none()
                 && letterboxed.upload_nv12.is_none()
                 && letterboxed.upload_rgba.is_none()
         );
@@ -512,7 +556,7 @@ fn native_inference_preserves_layout_pixels_and_storage_across_cameras() {
             y_ptr: 1,
             uv_ptr: 1,
             y_pitch: 8,
-            uv_pitch: 16,
+            uv_pitch: 7,
             width: 8,
             height: 4,
             rotation: 0,

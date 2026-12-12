@@ -28,6 +28,14 @@ fn invalid_source_dimensions_fail_before_model_or_cuda_initialization() {
             "{error}"
         );
     }
+    let over_max = reco_core::calibration::MAX_DIM + 2;
+    for sizes in [vec![(over_max, 2)], vec![(2, over_max)]] {
+        let error = OrtGpuDetector::try_new("nonexistent.onnx", &sizes, 0.1, Vec::new(), false)
+            .err()
+            .expect("oversized dimensions must fail")
+            .to_string();
+        assert!(error.contains("supported maximum"), "{error}");
+    }
 }
 
 fn upload(bytes: &[u8]) -> Allocation {

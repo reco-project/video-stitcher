@@ -1,11 +1,46 @@
 //! CUDA kernels for GPU-side image preprocessing.
 //!
-//! P010 conversion, NV12 letterboxing and HWC-to-CHW normalization for detector input. Embedded PTX avoids a build-time CUDA SDK dependency.
+//! P010 conversion, NV12/RGBA letterboxing and CHW normalization for detector input. Embedded PTX avoids a build-time CUDA SDK dependency.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use reco_core::interop::cuda::{CUdeviceptr, CudaInteropError, CudaKernel};
+
+const CUDA_ERROR_INVALID_VALUE: i32 = 1;
+
+fn letterbox_content(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    pad_x: u32,
+    pad_y: u32,
+    scale: f32,
+) -> Option<(u32, u32)> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let content_w_f = (src_w as f32 * scale).round();
+    let content_h_f = (src_h as f32 * scale).round();
+    if !content_w_f.is_finite()
+        || !content_h_f.is_finite()
+        || content_w_f < 1.0
+        || content_h_f < 1.0
+        || content_w_f > dst_w as f32
+        || content_h_f > dst_h as f32
+    {
+        return None;
+    }
+    let content_w = content_w_f as u32;
+    let content_h = content_h_f as u32;
+    if pad_x.checked_add(content_w).is_none_or(|end| end > dst_w)
+        || pad_y.checked_add(content_h).is_none_or(|end| end > dst_h)
+    {
+        return None;
+    }
+    Some((content_w, content_h))
+}
 
 /// Convert a strided P010 plane into tightly packed bytes by retaining each sample's high byte.
 const P010_TO_NV12_PTX: &[u8] = b"
@@ -93,7 +128,6 @@ pub(crate) fn p010_plane_to_nv12(
     width: u32,
     height: u32,
 ) -> Result<(), CudaInteropError> {
-    const CUDA_ERROR_INVALID_VALUE: i32 = 1;
     if width == 0
         || height == 0
         || width > reco_core::calibration::MAX_DIM
@@ -138,129 +172,15 @@ pub(crate) fn p010_plane_to_nv12(
     Ok(())
 }
 
-/// PTX source for the normalize + HWC-to-CHW transpose kernel.
-///
-/// This kernel reads packed RGB u8 pixels (HWC layout) and writes
-/// float32 values in CHW layout, dividing by 255.0 for \[0,1\] normalization.
-///
-/// Parameters: src (u8*), dst (f32*), width (u32), height (u32)
-///
-/// Grid: (ceil(width/16), ceil(height/16), 1)
-/// Block: (16, 16, 1)
-#[cfg(feature = "tensorrt-native")]
-const NORMALIZE_HWC_TO_CHW_PTX: &[u8] = b"
-.version 7.0
-.target sm_50
-.address_size 64
-
-.visible .entry normalize_hwc_to_chw(
-    .param .u64 src,
-    .param .u64 dst,
-    .param .u32 width,
-    .param .u32 height
-)
-{
-    .reg .u32 %x, %y, %w, %h, %hw, %src_idx, %dst_plane, %dst_idx;
-    .reg .u64 %src_ptr, %dst_ptr, %addr;
-    .reg .u32 %tmp, %tmp2;
-    .reg .u16 %pixel;
-    .reg .f32 %val, %scale;
-    .reg .pred %p;
-
-    // x = blockIdx.x * blockDim.x + threadIdx.x
-    mov.u32 %tmp, %ctaid.x;
-    mov.u32 %tmp2, %ntid.x;
-    mul.lo.u32 %x, %tmp, %tmp2;
-    mov.u32 %tmp, %tid.x;
-    add.u32 %x, %x, %tmp;
-
-    // y = blockIdx.y * blockDim.y + threadIdx.y
-    mov.u32 %tmp, %ctaid.y;
-    mov.u32 %tmp2, %ntid.y;
-    mul.lo.u32 %y, %tmp, %tmp2;
-    mov.u32 %tmp, %tid.y;
-    add.u32 %y, %y, %tmp;
-
-    // bounds check
-    ld.param.u32 %w, [width];
-    ld.param.u32 %h, [height];
-    setp.ge.u32 %p, %x, %w;
-    @%p bra done;
-    setp.ge.u32 %p, %y, %h;
-    @%p bra done;
-
-    // hw = width * height (plane stride)
-    mul.lo.u32 %hw, %w, %h;
-
-    // src_idx = (y * width + x) * 3
-    mul.lo.u32 %src_idx, %y, %w;
-    add.u32 %src_idx, %src_idx, %x;
-    mul.lo.u32 %src_idx, %src_idx, 3;
-
-    // dst_idx = y * width + x
-    mul.lo.u32 %dst_idx, %y, %w;
-    add.u32 %dst_idx, %dst_idx, %x;
-
-    ld.param.u64 %src_ptr, [src];
-    ld.param.u64 %dst_ptr, [dst];
-    mov.f32 %scale, 0f3B808081;  // 1.0/255.0
-
-    // R channel -> plane 0
-    cvt.u64.u32 %addr, %src_idx;
-    add.u64 %addr, %src_ptr, %addr;
-    ld.global.u8 %pixel, [%addr];
-    cvt.rn.f32.u16 %val, %pixel;
-    mul.f32 %val, %val, %scale;
-    cvt.u64.u32 %addr, %dst_idx;
-    shl.b64 %addr, %addr, 2;  // * sizeof(f32)
-    add.u64 %addr, %dst_ptr, %addr;
-    st.global.f32 [%addr], %val;
-
-    // G channel -> plane 1
-    cvt.u64.u32 %addr, %src_idx;
-    add.u64 %addr, %src_ptr, %addr;
-    add.u64 %addr, %addr, 1;
-    ld.global.u8 %pixel, [%addr];
-    cvt.rn.f32.u16 %val, %pixel;
-    mul.f32 %val, %val, %scale;
-    // dst offset = (hw + dst_idx) * 4
-    add.u32 %tmp, %hw, %dst_idx;
-    cvt.u64.u32 %addr, %tmp;
-    shl.b64 %addr, %addr, 2;
-    add.u64 %addr, %dst_ptr, %addr;
-    st.global.f32 [%addr], %val;
-
-    // B channel -> plane 2
-    cvt.u64.u32 %addr, %src_idx;
-    add.u64 %addr, %src_ptr, %addr;
-    add.u64 %addr, %addr, 2;
-    ld.global.u8 %pixel, [%addr];
-    cvt.rn.f32.u16 %val, %pixel;
-    mul.f32 %val, %val, %scale;
-    // dst offset = (2*hw + dst_idx) * 4
-    add.u32 %tmp, %hw, %hw;
-    add.u32 %tmp, %tmp, %dst_idx;
-    cvt.u64.u32 %addr, %tmp;
-    shl.b64 %addr, %addr, 2;
-    add.u64 %addr, %dst_ptr, %addr;
-    st.global.f32 [%addr], %val;
-
-done:
-    ret;
-}
-\0";
-
 /// PTX for combined NV12 -> float32 RGB CHW conversion.
 ///
 /// Reads NV12 Y + interleaved UV planes, converts to RGB using
 /// BT.709 coefficients with explicit source range (including `yuvj420p`
 /// / `color_range=pc` output), normalizes to [0,1], and writes planar
-/// CHW float32 directly. Replaces the NPP NV12-to-RGB (which uses
-/// BT.601 video-range) + separate normalize kernel pipeline.
+/// CHW float32 directly.
 ///
 /// Each output pixel maps back to a nearest source sample; pixels outside
 /// the rounded content extent are written grey on every invocation.
-#[cfg(any(feature = "ort", test))]
 const NV12_TO_RGB_CHW_PTX: &[u8] = b"
 .version 7.0
 .target sm_50
@@ -469,10 +389,8 @@ done:
 }
 \0";
 
-#[cfg(any(feature = "ort", test))]
 static NV12_KERNEL: OnceLock<Result<CudaKernel, CudaInteropError>> = OnceLock::new();
 
-#[cfg(any(feature = "ort", test))]
 fn get_nv12_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
     NV12_KERNEL
         .get_or_init(|| CudaKernel::from_ptx(NV12_TO_RGB_CHW_PTX, "nv12_to_rgb_chw"))
@@ -497,7 +415,10 @@ fn get_nv12_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
 /// with dimensions `(dst_w, dst_h)` and content region offset
 /// `(pad_x, pad_y)` at scale factor `scale`. The rounded content extent uses
 /// nearest sampling. Every padding pixel is written grey (114/255).
-#[cfg(any(feature = "ort", test))]
+///
+/// Source dimensions must be positive, even, and within [`reco_core::calibration::MAX_DIM`].
+/// Destination dimensions must be positive and within [`reco_core::calibration::MAX_DIM`].
+/// Conversion completes before returning.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn nv12_to_rgb_chw(
     y_ptr: CUdeviceptr,
@@ -515,6 +436,43 @@ pub(crate) fn nv12_to_rgb_chw(
     rotation: i32,
     full_range: bool,
 ) -> Result<(), CudaInteropError> {
+    let invalid = || CudaInteropError::CudaError {
+        function: "nv12_to_rgb_chw",
+        code: CUDA_ERROR_INVALID_VALUE,
+    };
+    if src_w == 0
+        || src_h == 0
+        || !src_w.is_multiple_of(2)
+        || !src_h.is_multiple_of(2)
+        || src_w > reco_core::calibration::MAX_DIM
+        || src_h > reco_core::calibration::MAX_DIM
+        || dst_w == 0
+        || dst_h == 0
+        || dst_w > reco_core::calibration::MAX_DIM
+        || dst_h > reco_core::calibration::MAX_DIM
+        || y_ptr == 0
+        || uv_ptr == 0
+        || dst == 0
+        || !dst.is_multiple_of(4)
+        || y_pitch < src_w
+        || uv_pitch < src_w
+        || y_pitch.checked_mul(src_h).is_none()
+        || uv_pitch.checked_mul(src_h / 2).is_none()
+        || y_ptr
+            .checked_add(u64::from(y_pitch) * u64::from(src_h - 1) + u64::from(src_w))
+            .is_none()
+        || uv_ptr
+            .checked_add(u64::from(uv_pitch) * u64::from(src_h / 2 - 1) + u64::from(src_w))
+            .is_none()
+        || dst
+            .checked_add(u64::from(dst_w) * u64::from(dst_h) * 12)
+            .is_none()
+    {
+        return Err(invalid());
+    }
+    let (mut cw_val, mut ch_val) =
+        letterbox_content(src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale).ok_or_else(invalid)?;
+
     reco_core::interop::cuda::cuda_ensure_context()?;
     let kernel = get_nv12_kernel()?;
 
@@ -532,12 +490,10 @@ pub(crate) fn nv12_to_rgb_chw(
     let mut dh_val = dst_h;
     let mut px_val = pad_x;
     let mut py_val = pad_y;
-    let mut cw_val = (src_w as f32 * scale).round() as u32;
-    let mut ch_val = (src_h as f32 * scale).round() as u32;
     let mut sc_val = scale;
     let mut flip_val: u32 = if rotation == 180 { 1 } else { 0 };
-
     let mut full_range_val = u32::from(full_range);
+
     let mut args: [*mut c_void; 16] = [
         (&mut y_val as *mut u64).cast(),
         (&mut uv_val as *mut u64).cast(),
@@ -557,6 +513,7 @@ pub(crate) fn nv12_to_rgb_chw(
         (&mut full_range_val as *mut u32).cast(),
     ];
 
+    // SAFETY: Argument types/order match the PTX entry point and validated extents bound all memory accesses.
     unsafe {
         kernel.launch(grid, block, 0, &mut args)?;
     }
@@ -565,162 +522,157 @@ pub(crate) fn nv12_to_rgb_chw(
     Ok(())
 }
 
-/// Lazily loaded normalize+transpose kernel.
-#[cfg(feature = "tensorrt-native")]
-static KERNEL: OnceLock<Result<CudaKernel, CudaInteropError>> = OnceLock::new();
+// ── Fused RGBA letterbox + normalize kernel ───────────────────────
 
-#[cfg(feature = "tensorrt-native")]
-fn get_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
-    KERNEL
-        .get_or_init(|| CudaKernel::from_ptx(NORMALIZE_HWC_TO_CHW_PTX, "normalize_hwc_to_chw"))
-        .as_ref()
-        .map_err(|e| CudaInteropError::CudaError {
-            function: "normalize_hwc_to_chw_load",
-            code: match e {
-                CudaInteropError::CudaError { code, .. } => *code,
-                _ => -1,
-            },
-        })
-}
-
-/// Convert packed RGB u8 (HWC) to float32 (CHW) with \[0,1\] normalization.
+/// PTX for fused RGBA u8 (4-channel HWC) -> float32 RGB (3-channel CHW)
+/// letterbox resize and normalization.
 ///
-/// This is the final preprocessing step before YOLO inference: takes the
-/// NPP-produced RGB u8 buffer and produces a `[1, 3, H, W]` float32 tensor.
-///
-/// Both `src` and `dst` are CUDA device pointers:
-/// - `src`: packed RGB u8, `width * height * 3` bytes
-/// - `dst`: float32 CHW, `3 * width * height * 4` bytes
-#[cfg(feature = "tensorrt-native")]
-pub(crate) fn normalize_hwc_to_chw(
-    src: CUdeviceptr,
-    dst: CUdeviceptr,
-    width: u32,
-    height: u32,
-) -> Result<(), CudaInteropError> {
-    reco_core::interop::cuda::cuda_ensure_context()?;
-    let kernel = get_kernel()?;
-
-    let block = (16u32, 16u32, 1u32);
-    let grid = (width.div_ceil(block.0), height.div_ceil(block.1), 1u32);
-
-    let mut src_val = src;
-    let mut dst_val = dst;
-    let mut w_val = width;
-    let mut h_val = height;
-
-    let mut args: [*mut c_void; 4] = [
-        (&mut src_val as *mut u64).cast(),
-        (&mut dst_val as *mut u64).cast(),
-        (&mut w_val as *mut u32).cast(),
-        (&mut h_val as *mut u32).cast(),
-    ];
-
-    unsafe {
-        kernel.launch(grid, block, 0, &mut args)?;
-    }
-
-    reco_core::interop::cuda::cuda_synchronize()?;
-    Ok(())
-}
-
-// ── RGBA normalize kernel ─────────────────────────────────────────
-
-/// PTX for RGBA u8 (4-channel) -> float32 CHW (3-channel) normalize.
-///
-/// Identical to `normalize_hwc_to_chw` except the source pixel stride
-/// is 4 bytes (RGBA) instead of 3 (RGB). Alpha at offset +3 is ignored.
-/// Eliminates the need for a separate RGBA->RGB conversion step.
+/// Each output pixel maps back to a nearest RGBA source sample (alpha at
+/// offset +3 ignored), scales RGB by `1.0/255.0`, and writes planar CHW
+/// float32 directly. Pixels outside the rounded content extent are written
+/// grey (`114.0/255.0`) on every invocation. When `(src_w, src_h) == (dst_w, dst_h)`,
+/// `(pad_x, pad_y) == (0, 0)`, and `scale == 1.0`, every pixel maps 1:1 for
+/// already-letterboxed inputs.
 #[cfg(any(feature = "tensorrt-native", test))]
-const NORMALIZE_RGBA_TO_CHW_PTX: &[u8] = b"
+const RGBA_TO_RGB_CHW_PTX: &[u8] = b"
 .version 7.0
 .target sm_50
 .address_size 64
 
-.visible .entry normalize_rgba_to_chw(
+.visible .entry rgba_to_rgb_chw(
     .param .u64 src,
     .param .u64 dst,
-    .param .u32 pitch,
-    .param .u32 width,
-    .param .u32 height
+    .param .u32 src_pitch,
+    .param .u32 src_w,
+    .param .u32 src_h,
+    .param .u32 dst_w,
+    .param .u32 dst_h,
+    .param .u32 pad_x,
+    .param .u32 pad_y,
+    .param .u32 content_w,
+    .param .u32 content_h,
+    .param .f32 scale
 )
 {
-    .reg .u32 %x, %y, %w, %h, %hw, %pitch, %dst_idx;
+    .reg .u32 %ox, %oy, %dw, %dh, %px, %py, %sw, %sh, %pitch;
+    .reg .u32 %sx0, %sy0;
+    .reg .u32 %tmp, %tmp2, %plane, %didx;
     .reg .u64 %src_ptr, %dst_ptr, %addr, %src_idx, %column;
-    .reg .u32 %tmp, %tmp2;
-    .reg .u16 %pixel;
-    .reg .f32 %val, %scale;
+    .reg .f32 %srcx, %srcy, %inv_scale, %norm;
+    .reg .f32 %r, %g, %b;
+    .reg .u16 %pix;
     .reg .pred %p;
 
+    // thread coords
     mov.u32 %tmp, %ctaid.x;
     mov.u32 %tmp2, %ntid.x;
-    mul.lo.u32 %x, %tmp, %tmp2;
+    mul.lo.u32 %ox, %tmp, %tmp2;
     mov.u32 %tmp, %tid.x;
-    add.u32 %x, %x, %tmp;
+    add.u32 %ox, %ox, %tmp;
+
     mov.u32 %tmp, %ctaid.y;
     mov.u32 %tmp2, %ntid.y;
-    mul.lo.u32 %y, %tmp, %tmp2;
+    mul.lo.u32 %oy, %tmp, %tmp2;
     mov.u32 %tmp, %tid.y;
-    add.u32 %y, %y, %tmp;
+    add.u32 %oy, %oy, %tmp;
 
-    ld.param.u32 %w, [width];
-    ld.param.u32 %h, [height];
-    setp.ge.u32 %p, %x, %w;
+    ld.param.u32 %dw, [dst_w];
+    ld.param.u32 %dh, [dst_h];
+    setp.ge.u32 %p, %ox, %dw;
     @%p bra done;
-    setp.ge.u32 %p, %y, %h;
+    setp.ge.u32 %p, %oy, %dh;
     @%p bra done;
 
-    mul.lo.u32 %hw, %w, %h;
+    ld.param.u32 %px, [pad_x];
+    ld.param.u32 %py, [pad_y];
 
-    ld.param.u32 %pitch, [pitch];
-    mul.wide.u32 %src_idx, %y, %pitch;
-    mul.wide.u32 %column, %x, 4;
-    add.u64 %src_idx, %src_idx, %column;
+    mov.f32 %r, 0f3EE4E4E5;  // 114.0/255.0
+    mov.f32 %g, %r;
+    mov.f32 %b, %r;
 
-    mul.lo.u32 %dst_idx, %y, %w;
-    add.u32 %dst_idx, %dst_idx, %x;
+    // check if this pixel is in the content region
+    setp.lt.u32 %p, %ox, %px;
+    @%p bra write_pixel;
+    setp.lt.u32 %p, %oy, %py;
+    @%p bra write_pixel;
+    ld.param.u32 %tmp, [content_w];
+    add.u32 %tmp, %tmp, %px;
+    setp.ge.u32 %p, %ox, %tmp;
+    @%p bra write_pixel;
+    ld.param.u32 %tmp, [content_h];
+    add.u32 %tmp, %tmp, %py;
+    setp.ge.u32 %p, %oy, %tmp;
+    @%p bra write_pixel;
 
+    ld.param.u32 %sw, [src_w];
+    ld.param.u32 %sh, [src_h];
+    ld.param.f32 %inv_scale, [scale];
+
+    // map to source coordinates using nearest sampling
+    sub.u32 %tmp, %ox, %px;
+    cvt.rn.f32.u32 %srcx, %tmp;
+    div.rn.f32 %srcx, %srcx, %inv_scale;
+    cvt.rzi.u32.f32 %sx0, %srcx;
+    sub.u32 %tmp2, %sw, 1;
+    min.u32 %sx0, %sx0, %tmp2;
+
+    sub.u32 %tmp, %oy, %py;
+    cvt.rn.f32.u32 %srcy, %tmp;
+    div.rn.f32 %srcy, %srcy, %inv_scale;
+    cvt.rzi.u32.f32 %sy0, %srcy;
+    sub.u32 %tmp2, %sh, 1;
+    min.u32 %sy0, %sy0, %tmp2;
+
+    // read pitched RGBA pixel (alpha at +3 ignored)
     ld.param.u64 %src_ptr, [src];
+    ld.param.u32 %pitch, [src_pitch];
+    mul.wide.u32 %src_idx, %sy0, %pitch;
+    mul.wide.u32 %column, %sx0, 4;
+    add.u64 %src_idx, %src_idx, %column;
+    add.u64 %addr, %src_ptr, %src_idx;
+
+    mov.f32 %norm, 0f3B808081;  // 1.0/255.0
+
+    ld.global.u8 %pix, [%addr];
+    cvt.rn.f32.u16 %r, %pix;
+    mul.f32 %r, %r, %norm;
+
+    ld.global.u8 %pix, [%addr+1];
+    cvt.rn.f32.u16 %g, %pix;
+    mul.f32 %g, %g, %norm;
+
+    ld.global.u8 %pix, [%addr+2];
+    cvt.rn.f32.u16 %b, %pix;
+    mul.f32 %b, %b, %norm;
+
+write_pixel:
+    // write CHW planar output
+    mul.lo.u32 %plane, %dw, %dh;
+    mul.lo.u32 %didx, %oy, %dw;
+    add.u32 %didx, %didx, %ox;
+
     ld.param.u64 %dst_ptr, [dst];
-    mov.f32 %scale, 0f3B808081;
 
     // R -> plane 0
-    mov.u64 %addr, %src_idx;
-    add.u64 %addr, %src_ptr, %addr;
-    ld.global.u8 %pixel, [%addr];
-    cvt.rn.f32.u16 %val, %pixel;
-    mul.f32 %val, %val, %scale;
-    cvt.u64.u32 %addr, %dst_idx;
+    cvt.u64.u32 %addr, %didx;
     shl.b64 %addr, %addr, 2;
     add.u64 %addr, %dst_ptr, %addr;
-    st.global.f32 [%addr], %val;
+    st.global.f32 [%addr], %r;
 
     // G -> plane 1
-    mov.u64 %addr, %src_idx;
-    add.u64 %addr, %src_ptr, %addr;
-    add.u64 %addr, %addr, 1;
-    ld.global.u8 %pixel, [%addr];
-    cvt.rn.f32.u16 %val, %pixel;
-    mul.f32 %val, %val, %scale;
-    add.u32 %tmp, %hw, %dst_idx;
+    add.u32 %tmp, %plane, %didx;
     cvt.u64.u32 %addr, %tmp;
     shl.b64 %addr, %addr, 2;
     add.u64 %addr, %dst_ptr, %addr;
-    st.global.f32 [%addr], %val;
+    st.global.f32 [%addr], %g;
 
-    // B -> plane 2 (alpha at +3 ignored)
-    mov.u64 %addr, %src_idx;
-    add.u64 %addr, %src_ptr, %addr;
-    add.u64 %addr, %addr, 2;
-    ld.global.u8 %pixel, [%addr];
-    cvt.rn.f32.u16 %val, %pixel;
-    mul.f32 %val, %val, %scale;
-    add.u32 %tmp, %hw, %hw;
-    add.u32 %tmp, %tmp, %dst_idx;
+    // B -> plane 2
+    add.u32 %tmp, %plane, %plane;
+    add.u32 %tmp, %tmp, %didx;
     cvt.u64.u32 %addr, %tmp;
     shl.b64 %addr, %addr, 2;
     add.u64 %addr, %dst_ptr, %addr;
-    st.global.f32 [%addr], %val;
+    st.global.f32 [%addr], %b;
 
 done:
     ret;
@@ -733,10 +685,10 @@ static RGBA_KERNEL: OnceLock<Result<CudaKernel, CudaInteropError>> = OnceLock::n
 #[cfg(any(feature = "tensorrt-native", test))]
 fn get_rgba_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
     RGBA_KERNEL
-        .get_or_init(|| CudaKernel::from_ptx(NORMALIZE_RGBA_TO_CHW_PTX, "normalize_rgba_to_chw"))
+        .get_or_init(|| CudaKernel::from_ptx(RGBA_TO_RGB_CHW_PTX, "rgba_to_rgb_chw"))
         .as_ref()
         .map_err(|e| CudaInteropError::CudaError {
-            function: "normalize_rgba_to_chw_load",
+            function: "rgba_to_rgb_chw_load",
             code: match e {
                 CudaInteropError::CudaError { code, .. } => *code,
                 _ => -1,
@@ -744,62 +696,96 @@ fn get_rgba_kernel() -> Result<&'static CudaKernel, CudaInteropError> {
         })
 }
 
-/// Convert pitched RGBA u8 (4-channel HWC) to float32 RGB (3-channel CHW).
+/// Combined pitched RGBA u8 (4-channel HWC) -> float32 RGB (3-channel CHW)
+/// conversion with letterbox placement and \[0, 1\] normalization.
 ///
-/// Alpha channel is ignored. No intermediate RGB buffer needed -
-/// single kernel replaces the NPP RGBA->RGB copy + normalize pipeline.
-/// - `src`: RGBA u8, at least `src_pitch * (height - 1) + width * 4` bytes
-/// - `src_pitch`: row stride in bytes, at least `width * 4` and at most `u32::MAX`
-/// - `dst`: float32 CHW, `3 * width * height * 4` bytes
+/// Alpha channel is ignored. Every padding pixel outside the rounded content
+/// region is written grey (`114.0/255.0`). Pass `(src_w, src_h) == (dst_w, dst_h)`,
+/// `(pad_x, pad_y) == (0, 0)`, and `scale == 1.0` to normalize an already-letterboxed
+/// surface directly into `dst` without intermediate buffers.
+/// - `src`: RGBA u8, at least `src_pitch * (src_h - 1) + src_w * 4` bytes
+/// - `src_pitch`: row stride in bytes, at least `src_w * 4` and at most `u32::MAX`
+/// - `dst`: float32 CHW, `3 * dst_w * dst_h * 4` bytes
 ///
-/// Dimensions must be positive and within [`reco_core::calibration::MAX_DIM`]. Source and destination must refer to separate valid device allocations. Conversion completes before returning.
+/// Dimensions must be positive and within [`reco_core::calibration::MAX_DIM`].
+/// Source and destination must refer to separate valid device allocations.
+/// Conversion completes before returning.
 #[cfg(any(feature = "tensorrt-native", test))]
-pub(crate) fn normalize_rgba_to_chw(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rgba_to_rgb_chw(
     src: CUdeviceptr,
     src_pitch: usize,
     dst: CUdeviceptr,
-    width: u32,
-    height: u32,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    pad_x: u32,
+    pad_y: u32,
+    scale: f32,
 ) -> Result<(), CudaInteropError> {
-    if width == 0
-        || height == 0
-        || width > reco_core::calibration::MAX_DIM
-        || height > reco_core::calibration::MAX_DIM
+    let invalid = || CudaInteropError::CudaError {
+        function: "rgba_to_rgb_chw",
+        code: CUDA_ERROR_INVALID_VALUE,
+    };
+    if src_w == 0
+        || src_h == 0
+        || src_w > reco_core::calibration::MAX_DIM
+        || src_h > reco_core::calibration::MAX_DIM
+        || dst_w == 0
+        || dst_h == 0
+        || dst_w > reco_core::calibration::MAX_DIM
+        || dst_h > reco_core::calibration::MAX_DIM
         || src == 0
         || dst == 0
         || !dst.is_multiple_of(4)
         || src_pitch > u32::MAX as usize
-        || src_pitch < width as usize * 4
+        || src_pitch < src_w as usize * 4
         || src
-            .checked_add(src_pitch as u64 * (height - 1) as u64 + width as u64 * 4)
+            .checked_add(src_pitch as u64 * u64::from(src_h - 1) + u64::from(src_w) * 4)
             .is_none()
-        || dst.checked_add(width as u64 * height as u64 * 12).is_none()
+        || dst
+            .checked_add(u64::from(dst_w) * u64::from(dst_h) * 12)
+            .is_none()
     {
-        return Err(CudaInteropError::CudaError {
-            function: "normalize_rgba_to_chw",
-            code: 1,
-        });
+        return Err(invalid());
     }
+    let (mut cw_val, mut ch_val) =
+        letterbox_content(src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale).ok_or_else(invalid)?;
+
     reco_core::interop::cuda::cuda_ensure_context()?;
     let kernel = get_rgba_kernel()?;
 
     let block = (16u32, 16u32, 1u32);
-    let grid = (width.div_ceil(block.0), height.div_ceil(block.1), 1u32);
+    let grid = (dst_w.div_ceil(block.0), dst_h.div_ceil(block.1), 1u32);
 
     let mut src_val = src;
     let mut dst_val = dst;
     let mut pitch_val = src_pitch as u32;
-    let mut w_val = width;
-    let mut h_val = height;
+    let mut sw_val = src_w;
+    let mut sh_val = src_h;
+    let mut dw_val = dst_w;
+    let mut dh_val = dst_h;
+    let mut px_val = pad_x;
+    let mut py_val = pad_y;
+    let mut sc_val = scale;
 
-    let mut args: [*mut c_void; 5] = [
+    let mut args: [*mut c_void; 12] = [
         (&mut src_val as *mut u64).cast(),
         (&mut dst_val as *mut u64).cast(),
         (&mut pitch_val as *mut u32).cast(),
-        (&mut w_val as *mut u32).cast(),
-        (&mut h_val as *mut u32).cast(),
+        (&mut sw_val as *mut u32).cast(),
+        (&mut sh_val as *mut u32).cast(),
+        (&mut dw_val as *mut u32).cast(),
+        (&mut dh_val as *mut u32).cast(),
+        (&mut px_val as *mut u32).cast(),
+        (&mut py_val as *mut u32).cast(),
+        (&mut cw_val as *mut u32).cast(),
+        (&mut ch_val as *mut u32).cast(),
+        (&mut sc_val as *mut f32).cast(),
     ];
 
+    // SAFETY: Argument types/order match the PTX entry point and validated extents bound all memory accesses.
     unsafe {
         kernel.launch(grid, block, 0, &mut args)?;
     }
