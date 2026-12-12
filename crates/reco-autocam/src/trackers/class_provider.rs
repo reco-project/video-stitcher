@@ -54,6 +54,8 @@ impl Tracker for ClassProvider {
             .collect()
     }
 
+    fn reset(&mut self) {}
+
     fn class_id(&self) -> u16 {
         self.class_id
     }

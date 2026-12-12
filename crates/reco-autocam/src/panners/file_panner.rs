@@ -69,4 +69,54 @@ impl Panner for FilePanner {
         }
         self.last
     }
+
+    fn reset(&mut self) {
+        let Self { poses: _, last } = self;
+        *last = WorldPose::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reco_core::calibration::{Calibration, Framing, Lens};
+    use reco_core::projection::Cylinder;
+
+    #[test]
+    fn reset_clears_held_pose_and_preserves_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("poses.csv");
+        std::fs::write(
+            &path,
+            "frame,yaw,pitch,fov\n0,0.4,-0.1,45.0\n2,-0.3,0.05,50.0\n",
+        )
+        .unwrap();
+
+        let cal = Calibration::new(
+            vec![Lens::flat(64, 36)],
+            Cylinder::default(),
+            Framing::default(),
+        );
+        let ctx = |frame_index| PanContext {
+            frame_index,
+            timestamp_ms: frame_index as f64 * 33.3,
+            previous_pose: WorldPose::default(),
+            calibration: &cal,
+        };
+
+        let mut panner = FilePanner::from_csv(&path).unwrap();
+        let first = panner.decide(&WorldState::default(), &ctx(0));
+        assert!((first.yaw - 0.4).abs() < 1e-6);
+
+        panner.reset();
+        // Missing frame falls back to default rather than stale pre-reset pose.
+        assert_eq!(
+            panner.decide(&WorldState::default(), &ctx(1)),
+            WorldPose::default()
+        );
+        // Loaded schedule remains intact.
+        let scheduled = panner.decide(&WorldState::default(), &ctx(2));
+        assert!((scheduled.yaw + 0.3).abs() < 1e-6);
+        assert!((scheduled.fov_degrees - 50.0).abs() < 1e-6);
+    }
 }

@@ -56,6 +56,8 @@ impl Panner for WindowPanner {
             ..Default::default()
         }
     }
+
+    fn reset(&mut self) {}
 }
 
 fn replay(length: u64, depth: usize) -> Vec<WorldPose> {

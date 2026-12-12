@@ -60,6 +60,7 @@ impl Tracker for FreshnessProbe {
     fn class_id(&self) -> u16 {
         1
     }
+    fn reset(&mut self) {}
     fn update(&mut self, _: &[MappedDetection], fresh: &[usize], _: f64) -> Vec<TrackedEntity> {
         self.0.lock().unwrap().push(fresh.to_vec());
         Vec::new()
@@ -378,6 +379,7 @@ impl Tracker for ObservationProbe {
     fn class_id(&self) -> u16 {
         1
     }
+    fn reset(&mut self) {}
     fn update(
         &mut self,
         detections: &[MappedDetection],

@@ -28,6 +28,7 @@ impl Panner for UnexpectedPanner {
     fn decide(&mut self, _: &WorldState, _: &PanContext<'_>) -> WorldPose {
         panic!("explicit-pose rendering must not advance the panner")
     }
+    fn reset(&mut self) {}
 }
 
 fn attach(core: &mut StitchCore) {

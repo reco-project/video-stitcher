@@ -288,6 +288,8 @@ impl Tracker for MockTracker {
         }]
     }
 
+    fn reset(&mut self) {}
+
     fn class_id(&self) -> u16 {
         self.class_id
     }
@@ -302,6 +304,7 @@ impl Panner for MockPanner {
     fn decide(&mut self, _world: &WorldState, _ctx: &PanContext<'_>) -> WorldPose {
         self.position
     }
+    fn reset(&mut self) {}
 }
 
 // ─── MockEncoder ───────────────────────────────────────────────────────
@@ -363,6 +366,7 @@ impl Panner for RecordingPanner {
             ..Default::default()
         }
     }
+    fn reset(&mut self) {}
 }
 
 // ─── NaN Panner ────────────────────────────────────────────────────────
@@ -378,6 +382,7 @@ impl Panner for NanPanner {
             ..Default::default()
         }
     }
+    fn reset(&mut self) {}
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────

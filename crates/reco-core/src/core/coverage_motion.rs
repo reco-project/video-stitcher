@@ -28,7 +28,7 @@ impl StitchCore {
 
     /// Prepare coverage for the accepted calibration and viewport, returning its vertical FOV cap.
     ///
-    /// Optional warm-up: pose constraints and tracking call this lazily. Repeated calls preserve the controller and motion state, and cache preparation failures until geometry or viewport aspect changes. Strict geometry edits and viewport resizes rebuild an existing controller; preview edits invalidate it. No-op and blend-only edits preserve it.
+    /// Optional warm-up: pose constraints and tracking call this lazily. Repeated calls preserve the controller and motion state, and cache preparation failures until geometry or viewport aspect changes. Strict calibration edits refresh coverage whenever a controller is already prepared or constrained look is active without a fixed pose; viewport resizes rebuild an existing controller; preview edits invalidate it. No-op, provenance-only, and (without a detection filter) `CameraRig` blend-width and seam-bias edits preserve it.
     pub fn prepare_coverage(&mut self) -> Result<f32, StitchCoreError> {
         let size = self.executor.viewport_size();
         if let Some(controller) = &self.coverage_motion

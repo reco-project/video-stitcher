@@ -38,6 +38,7 @@ impl Tracker for Ball {
     fn class_id(&self) -> u16 {
         1
     }
+    fn reset(&mut self) {}
     fn update(&mut self, _: &[MappedDetection], _: &[usize], _: f64) -> Vec<TrackedEntity> {
         let start = Instant::now();
         std::thread::sleep(Duration::from_millis(1));
@@ -63,6 +64,7 @@ impl Panner for Hold {
         *self.0.lock().unwrap() += start.elapsed();
         ctx.previous_pose
     }
+    fn reset(&mut self) {}
 }
 
 struct Snapshots(Arc<Mutex<Vec<TelemetrySnapshot>>>);

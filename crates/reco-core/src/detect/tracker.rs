@@ -177,6 +177,14 @@ pub trait Tracker: Send {
         timestamp_ms: f64,
     ) -> Vec<TrackedEntity>;
 
+    /// Clear calibration-dependent tracking state (held positions, coasting
+    /// budgets, anchors, and tracklets) while preserving configuration such as
+    /// [`class_id`](Self::class_id) and tuning thresholds.
+    ///
+    /// Called by [`StitchCore`](crate::core::StitchCore) when a live
+    /// calibration update changes geometry or filter-sensitive parameters.
+    fn reset(&mut self);
+
     /// The detection class this tracker cares about. Used by a
     /// class splitter in the session loop to route detections
     /// without cloning; trackers must also self-filter by class.
@@ -201,6 +209,7 @@ mod tests {
         ) -> Vec<TrackedEntity> {
             self.emit.clone()
         }
+        fn reset(&mut self) {}
         fn class_id(&self) -> u16 {
             self.class_id
         }

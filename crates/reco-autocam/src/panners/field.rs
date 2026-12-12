@@ -959,6 +959,45 @@ impl Panner for FieldPanner {
         }
     }
 
+    fn reset(&mut self) {
+        let Self {
+            config,
+            yaw,
+            pitch,
+            current_fov,
+            ema_yaw,
+            ema_pitch,
+            ema_initialized,
+            velocity_yaw,
+            velocity_pitch,
+            max_velocity: _,
+            ball_presence,
+            last_ball_yaw,
+            last_ball_pitch,
+            lead_yaw,
+            lead_pitch,
+            frame_index,
+            lookahead_active,
+            last_debug,
+        } = self;
+        *yaw = 0.0;
+        *pitch = 0.0;
+        *current_fov = config.fov_default;
+        *ema_yaw = 0.0;
+        *ema_pitch = 0.0;
+        *ema_initialized = false;
+        *velocity_yaw = 0.0;
+        *velocity_pitch = 0.0;
+        *ball_presence = 0.0;
+        *last_ball_yaw = 0.0;
+        *last_ball_pitch = 0.0;
+        *lead_yaw = 0.0;
+        *lead_pitch = 0.0;
+        *frame_index = 0;
+        *lookahead_active = false;
+        *last_debug = None;
+    }
+
     fn debug_event(
         &self,
         frame_index: u64,
@@ -1629,6 +1668,252 @@ mod tests {
             out.yaw.abs() < 0.15,
             "density should aim at dominant near group (~0.0), got {}",
             out.yaw
+        );
+    }
+
+    #[test]
+    fn reset_restores_initial_state_and_preserves_config() {
+        let cfg = FieldPannerConfig {
+            dead_zone_rad: 0.0,
+            ball_weight: 0.5,
+            fov_default: 42.0,
+            ..Default::default()
+        };
+        let cal = cal();
+        let mut p = FieldPanner::with_config(30.0, cfg.clone());
+        let active_world = WorldState {
+            ball: Some(ball(0.45, 0.12)),
+            players: vec![player(0.40, 0.10, 1), player(0.48, 0.10, 2)],
+        };
+        let future_world = WorldState {
+            ball: Some(ball(0.75, 0.15)),
+            players: vec![player(0.70, 0.15, 1), player(0.78, 0.15, 2)],
+        };
+        for i in 0..40 {
+            let _ = p.decide_with_lookahead(
+                &active_world,
+                std::slice::from_ref(&future_world),
+                &ctx(i, &cal),
+            );
+        }
+        assert!(p.debug_event(40).is_some());
+        assert!(p.yaw.abs() > 0.05);
+        assert!(p.ball_presence > 0.5);
+        assert!(p.lookahead_active);
+
+        p.reset();
+        assert!(p.debug_event(0).is_none());
+
+        // Post-reset output must match a freshly constructed panner with the same config.
+        let mut fresh = FieldPanner::with_config(30.0, cfg);
+        let empty = WorldState::default();
+        assert_eq!(
+            p.decide(&empty, &ctx(0, &cal)),
+            fresh.decide(&empty, &ctx(0, &cal))
+        );
+
+        let new_world = WorldState {
+            ball: None,
+            players: vec![player(-0.5, -0.05, 1), player(-0.46, -0.05, 2)],
+        };
+        for i in 1..10 {
+            assert_eq!(
+                p.decide(&new_world, &ctx(i, &cal)),
+                fresh.decide(&new_world, &ctx(i, &cal)),
+                "mismatch at frame {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_game_calibration_hotswap_resets_autocam_and_reacquires_under_new_geometry() {
+        use crate::roi_filter::{RoiAnchor, RoiFilter};
+        use crate::trackers::{BallTracker, ClassProvider};
+        use reco_core::calibration::FieldRoi;
+        use reco_core::core::StitchCore;
+        use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
+        use reco_core::detect::pipeline_event::{PipelineEvent, PipelineEventSink};
+        use reco_core::projection::SourcePoint;
+        use reco_core::render::viewport::ViewportSize;
+        use reco_core::source::{FrameSet, Yuv420pData};
+        use reco_core::stitch::{CpuExecutor, Executor};
+        use std::sync::{Arc, Mutex};
+
+        struct BothCameraDetector;
+        impl Detector for BothCameraDetector {
+            fn name(&self) -> &'static str {
+                "both-camera"
+            }
+            fn detect(
+                &mut self,
+                camera: usize,
+                _: &DetectorFrame<'_>,
+            ) -> Result<Vec<Detection>, DetectorError> {
+                Ok(vec![
+                    // Player (class 0) and ball (class 32) at each camera center.
+                    Detection {
+                        camera,
+                        class_id: 0,
+                        confidence: 0.9,
+                        center_x: 0.5,
+                        center_y: 0.5,
+                        width: 0.08,
+                        height: 0.12,
+                    },
+                    Detection {
+                        camera,
+                        class_id: 32,
+                        confidence: 0.9,
+                        center_x: 0.5,
+                        center_y: 0.5,
+                        width: 0.04,
+                        height: 0.04,
+                    },
+                ])
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordedEvents {
+            worlds: Vec<WorldState>,
+            poses: Vec<WorldPose>,
+        }
+        struct EventRecorder(Arc<Mutex<RecordedEvents>>);
+        impl PipelineEventSink for EventRecorder {
+            fn emit(&mut self, event: PipelineEvent) {
+                let mut rec = self.0.lock().unwrap();
+                match event {
+                    PipelineEvent::WorldState { players, ball, .. } => {
+                        rec.worlds.push(WorldState { ball, players });
+                    }
+                    PipelineEvent::PanDecision { pose, .. } => rec.poses.push(pose),
+                    _ => {}
+                }
+            }
+        }
+
+        let roi_on_camera = |camera: usize| FieldRoi {
+            corners: [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]
+                .map(|position| SourcePoint { camera, position }),
+        };
+        let mut cal1 = cal();
+        cal1.field_roi = Some(roi_on_camera(0));
+        cal1.validate().unwrap();
+
+        let (w, h) = (64, 36);
+        let executor = CpuExecutor::new(
+            cal1.clone(),
+            ViewportSize {
+                width: w,
+                height: h,
+            },
+            vec![(w, h); 2],
+            false,
+        )
+        .unwrap();
+        let mut core = StitchCore::new(Executor::Cpu(Box::new(executor))).unwrap();
+        let events = Arc::new(Mutex::new(RecordedEvents::default()));
+        core.set_event_sink(Box::new(EventRecorder(events.clone())));
+        core.set_detector(Box::new(BothCameraDetector));
+        core.set_detection_filter(Some(Box::new(
+            RoiFilter::default().with_class_anchor(0, RoiAnchor::Bottom),
+        )));
+        // Tight max_jump_rad so an un-reset ball tracker would reject the post-swap target.
+        core.set_ball_tracker(Box::new(BallTracker::new(32).with_max_jump_rad(0.1)));
+        core.set_player_tracker(Box::new(ClassProvider::new(0)));
+        core.set_panner(Box::new(FieldPanner::with_config(
+            30.0,
+            FieldPannerConfig {
+                min_cluster: 1,
+                dead_zone_rad: 0.0,
+                ball_weight: 0.5,
+                fov_default: 40.0,
+                ..Default::default()
+            },
+        )));
+
+        let plane = Yuv420pData {
+            size: (w, h),
+            y: vec![128; (w * h) as usize],
+            u: vec![128; (w * h / 4) as usize],
+            v: vec![128; (w * h / 4) as usize],
+        };
+        let frames = FrameSet::Yuv420p(vec![plane.clone().into(), plane.into()]);
+
+        // Phase 1: track camera 0 under cal1 so trackers, panner, ROI cache, and coverage are warm.
+        for _ in 0..10 {
+            core.submit_frame(&frames, 1.0 / 30.0).unwrap();
+        }
+        assert!(
+            core.last_detections().iter().all(|d| d.camera == 0),
+            "cal1 ROI must keep only camera 0 detections"
+        );
+        let cam0_yaw_before = core.last_detections()[0].position.unwrap().yaw;
+        {
+            let rec = events.lock().unwrap();
+            let last_world = rec.worlds.last().unwrap();
+            let last_ball = last_world.ball.expect("ball tracked under cal1");
+            assert_eq!(last_ball.origin, 0);
+            assert_eq!(last_ball.age_frames, 10);
+            assert!(
+                rec.poses.last().unwrap().yaw.signum() == cam0_yaw_before.signum(),
+                "panner should have moved toward camera 0 before swap"
+            );
+        }
+
+        // Phase 2: hot-swap mid-game to cal2 with shifted framing and ROI moved to camera 1.
+        let mut cal2 = cal1.clone();
+        cal2.framing.yaw += 0.35;
+        cal2.field_roi = Some(roi_on_camera(1));
+        core.update_calibration(cal2).unwrap();
+        assert!(core.last_detections().is_empty());
+
+        // On a skipped-detection tick right after swap, trackers emit nothing (no stale coasting)
+        // and the panner returns its reset default pose.
+        core.set_detection_interval(100);
+        core.submit_frame(&frames, 1.0 / 30.0).unwrap();
+        {
+            let rec = events.lock().unwrap();
+            let world = rec.worlds.last().unwrap();
+            assert!(world.ball.is_none());
+            assert!(world.players.is_empty());
+            assert_eq!(
+                *rec.poses.last().unwrap(),
+                WorldPose {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    fov_degrees: 40.0,
+                }
+            );
+        }
+
+        // Phase 3: run detection + tracking + panning under cal2.
+        core.set_detection_interval(1);
+        core.submit_frame(&frames, 1.0 / 30.0).unwrap();
+        assert!(
+            !core.last_detections().is_empty()
+                && core.last_detections().iter().all(|d| d.camera == 1),
+            "cal2 ROI must reject camera 0 and accept camera 1 detections"
+        );
+        let cam1_yaw_after = core.last_detections()[0].position.unwrap().yaw;
+        assert!(
+            (cam1_yaw_after - cam0_yaw_before).abs() > 0.2,
+            "fixture must jump beyond ball tracker's max_jump_rad"
+        );
+        let rec = events.lock().unwrap();
+        let world = rec.worlds.last().unwrap();
+        let reacquired_ball = world.ball.expect("ball reacquired immediately after reset");
+        assert_eq!(reacquired_ball.origin, 1);
+        assert_eq!(reacquired_ball.state, TrackState::Tracking);
+        assert_eq!(reacquired_ball.age_frames, 1);
+        assert!((reacquired_ball.yaw - cam1_yaw_after).abs() < 1e-6);
+        assert_eq!(world.players.len(), 1);
+        assert_eq!(world.players[0].origin, 1);
+        let pose_after = *rec.poses.last().unwrap();
+        assert!(
+            pose_after.yaw.abs() > 0.0 && pose_after.yaw.signum() == cam1_yaw_after.signum(),
+            "reset panner should chase cal2 target immediately (target={cam1_yaw_after}, got={})",
+            pose_after.yaw
         );
     }
 }

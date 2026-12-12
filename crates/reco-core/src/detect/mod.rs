@@ -11,6 +11,11 @@ pub mod pipeline_event;
 pub mod tracker;
 
 /// Post-inference image-support policy, independent of detector backend and frame residency.
+///
+/// Filtering decisions must depend only on calibration parameters
+/// ([`Calibration::same_parameters`](crate::calibration::Calibration::same_parameters)),
+/// not save provenance (`metadata`/`archive`), because provenance-only calibration
+/// updates preserve cached detections and do not call [`Self::reset`].
 pub trait DetectionFilter: Send {
     /// Retain accepted observations before source-to-world mapping, using the current validated document.
     fn retain(
@@ -18,6 +23,12 @@ pub trait DetectionFilter: Send {
         calibration: &crate::calibration::Calibration,
         detections: &mut Vec<detector::Detection>,
     ) -> Result<(), crate::calibration::CalibrationError>;
+
+    /// Clear any cached calibration-derived state while preserving filter configuration.
+    ///
+    /// Called by [`StitchCore`](crate::core::StitchCore) when a live calibration
+    /// update changes calibration parameters.
+    fn reset(&mut self);
 }
 
 /// Shared interface for types that accept detection/tracking/panning
