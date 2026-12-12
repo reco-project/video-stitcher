@@ -157,6 +157,7 @@ fn full_circle_lookahead_follows_both_directions_across_the_yaw_seam() {
                 fov_degrees: 60.0,
             }
         }
+        fn reset(&mut self) {}
     }
     for direction in [-1.0, 1.0] {
         for depth in [0, 1, 4] {
@@ -736,6 +737,8 @@ impl Panner for FutureProbe {
             ..Default::default()
         }
     }
+
+    fn reset(&mut self) {}
 }
 
 #[test]
@@ -881,6 +884,7 @@ impl Tracker for ProbeTracker {
     fn class_id(&self) -> u16 {
         1
     }
+    fn reset(&mut self) {}
     fn update(
         &mut self,
         detections: &[MappedDetection],

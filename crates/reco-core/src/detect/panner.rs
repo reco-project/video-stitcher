@@ -37,7 +37,11 @@ pub struct PanContext<'a> {
     pub previous_pose: WorldPose,
     /// Shared calibration for source-to-world mapping and coverage queries.
     /// Borrowed for the duration of the [`decide`](Panner::decide)
-    /// call; panners must not retain it.
+    /// call; panners must not retain it. Decisions must not depend on save
+    /// provenance (`metadata`/`archive`), and panners must not cache
+    /// `CameraRig` blend-width or seam-bias state across calls because those
+    /// edits preserve panner state (without an attached detection filter) and
+    /// do not invoke [`Panner::reset`].
     pub calibration: &'a Calibration,
 }
 
@@ -75,6 +79,14 @@ pub trait Panner: Send {
         let _ = future;
         self.decide(world, ctx)
     }
+
+    /// Clear calibration-dependent motion and world-coordinate state (aim,
+    /// smoothing filters, velocity, target memory, and debug snapshots) while
+    /// preserving configuration.
+    ///
+    /// Called by [`StitchCore`](crate::core::StitchCore) when a live
+    /// calibration update changes geometry or filter-sensitive parameters.
+    fn reset(&mut self);
 
     /// Optional debug snapshot from the last `decide()` call.
     fn debug_event(&self, _frame_index: u64) -> Option<PipelineEvent> {
@@ -233,6 +245,7 @@ mod tests {
                 None => WorldPose::default(),
             }
         }
+        fn reset(&mut self) {}
     }
 
     #[test]

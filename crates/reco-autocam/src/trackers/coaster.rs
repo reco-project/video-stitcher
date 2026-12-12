@@ -57,6 +57,17 @@ impl Coaster {
     pub(crate) fn frames_coasting(&self) -> u32 {
         self.frames_coasting
     }
+
+    /// Clear coasting history while preserving the configured coast budget.
+    pub(crate) fn reset(&mut self) {
+        let Self {
+            max_coast_frames: _,
+            frames_coasting,
+            ever_tracked,
+        } = self;
+        *frames_coasting = 0;
+        *ever_tracked = false;
+    }
 }
 
 #[cfg(test)]

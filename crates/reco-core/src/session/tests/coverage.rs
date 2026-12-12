@@ -82,6 +82,7 @@ impl Panner for Steps {
             fov_degrees: 100.0,
         }
     }
+    fn reset(&mut self) {}
 }
 
 #[test]

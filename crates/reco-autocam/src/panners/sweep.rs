@@ -88,6 +88,8 @@ impl Panner for SweepPanner {
             fov_degrees: fov,
         }
     }
+
+    fn reset(&mut self) {}
 }
 
 #[cfg(test)]

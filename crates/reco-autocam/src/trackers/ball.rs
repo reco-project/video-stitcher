@@ -279,6 +279,22 @@ impl Tracker for BallTracker {
         }
     }
 
+    fn reset(&mut self) {
+        let Self {
+            class_id: _,
+            coaster,
+            last,
+            max_jump_rad: _,
+            player_anchor_max_rad: _,
+            current_players,
+            age_frames,
+        } = self;
+        coaster.reset();
+        *last = None;
+        current_players.clear();
+        *age_frames = 0;
+    }
+
     fn class_id(&self) -> u16 {
         self.class_id
     }
@@ -519,5 +535,50 @@ mod tests {
             "expected near, got {}",
             out[0].yaw
         );
+    }
+
+    #[test]
+    fn reset_clears_track_coast_and_anchors_while_preserving_config() {
+        let mut t = BallTracker::new(32).with_max_jump_rad(0.1);
+        t.coaster = Coaster::new(3);
+        let mut d0 = det(0, 0.0, 0.0, 0.9, 0.5, 0.5);
+        d0.class_id = 32;
+        let player = TrackedEntity {
+            id: 1,
+            class_id: 0,
+            yaw: 0.0,
+            pitch: 0.0,
+            confidence: 0.9,
+            state: TrackState::Tracking,
+            age_frames: 1,
+            origin: 0,
+        };
+        t.observe_world(&WorldState {
+            ball: None,
+            players: vec![player],
+        });
+        assert_eq!(t.update(&[d0], &[0], 0.0)[0].age_frames, 1);
+        assert_eq!(t.update(&[], &[0], 33.3)[0].state, TrackState::Coasting);
+
+        t.reset();
+        // Reset clears held state and coasting without emitting stale Coasting/Lost.
+        assert!(t.update(&[], &[0], 66.6).is_empty());
+
+        // Far detection (> max_jump_rad and far from old player anchor) reacquires immediately.
+        let mut shifted = det(1, 1.0, 0.2, 0.85, 0.5, 0.5);
+        shifted.class_id = 32;
+        let reacquired = t.update(&[shifted], &[1], 100.0);
+        assert_eq!(reacquired.len(), 1);
+        assert_eq!(reacquired[0].state, TrackState::Tracking);
+        assert_eq!(reacquired[0].age_frames, 1);
+        assert_eq!(reacquired[0].origin, 1);
+        assert_eq!(t.class_id(), 32);
+
+        // Configured max_jump_rad still applies after reset.
+        let mut jump = det(1, 1.5, 0.2, 0.9, 0.5, 0.5);
+        jump.class_id = 32;
+        let gated = t.update(&[jump], &[1], 133.3);
+        assert_eq!(gated[0].state, TrackState::Coasting);
+        assert!((gated[0].yaw - 1.0).abs() < 1e-6);
     }
 }

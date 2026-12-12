@@ -1301,6 +1301,7 @@ mod tests {
                 }
                 Ok(())
             }
+            fn reset(&mut self) {}
         }
         let mut core = cpu_engine(16, 16);
         core.set_detector(Box::new(Boxes));
@@ -1383,6 +1384,7 @@ mod tests {
                     fov_degrees: 52.0,
                 }
             }
+            fn reset(&mut self) {}
         }
         let mut core = cpu_engine(64, 36);
         assert_eq!(core.request_current_pose(), WorldPose::default());
@@ -1464,6 +1466,7 @@ mod tests {
             fn class_id(&self) -> u16 {
                 0
             }
+            fn reset(&mut self) {}
             fn update(
                 &mut self,
                 detections: &[MappedDetection],
