@@ -22,6 +22,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/reco-project/video-stitcher"
 
 [workspace.dependencies]
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 tracing = "0.1"
 # tracing-subscriber + env-filter: structured log output with RUST_LOG-
 # style filtering, feature-gated JSON emit for diagnostic bundles.
@@ -30,6 +31,18 @@ tracing = "0.1"
 # working while we migrate incrementally. Registered once per binary.
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "tracing-log"] }
 tracing-log = "0.2"
+
+# Keep `file:line` panic backtraces for workspace crates without emitting
+# hundreds of MiB of full DWARF type/variable tables per dev/test binary.
+# Inherited by `[profile.test]`; override with `CARGO_PROFILE_DEV_DEBUG=2`
+# when full debugger inspection is needed.
+[profile.dev]
+debug = "line-tables-only"
+
+# Third-party crates do not need DWARF sections in local dev/test builds
+# (their symbols still appear in backtraces). Inherited by `[profile.test]`.
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 strip = true

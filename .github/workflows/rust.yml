@@ -109,8 +109,6 @@ jobs:
     name: Test
     needs: changes
     runs-on: ubuntu-latest
-    env:
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - uses: dtolnay/rust-toolchain@1.92.0
@@ -118,7 +116,6 @@ jobs:
         with:
           prefix-key: v1-rust
           shared-key: test-fast
-          env-vars: CARGO_PROFILE_TEST_DEBUG
           save-if: ${{ github.event_name == 'push' }}
       - uses: ./.github/actions/linux-build-deps
         with:
