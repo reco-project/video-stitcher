@@ -50,7 +50,7 @@ pollster = "1.0"
 # tracing-log bridges legacy `log::*` calls to the tracing pipeline.
 log = "0.4"
 anyhow = "1"
-arboard = "3"
+arboard = { version = "3", default-features = false }
 open = "5"
 ureq = "3"
 uuid = { version = "1", features = ["v4"] }

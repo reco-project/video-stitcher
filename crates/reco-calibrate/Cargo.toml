@@ -14,7 +14,7 @@ basin = { version = "=1.15.1", default-features = false }
 image = { version = "0.25", default-features = false }
 telemetry-parser = { git = "https://github.com/AdrianEddy/telemetry-parser.git", rev = "2f4218b", optional = true }
 log = "0.4"
-nalgebra = "0.35"
+nalgebra = { workspace = true }
 rayon = "1.12"
 ciborium = "0.2"
 flate2 = "1"

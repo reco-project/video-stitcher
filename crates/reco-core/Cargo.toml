@@ -24,18 +24,13 @@ gpu = [
     "dep:windows",
     "dep:metal",
     "dep:foreign-types",
-    "dep:objc2",
-    "dep:objc2-metal",
-    "dep:objc2-foundation",
-    "dep:objc2-core-ml",
-    "dep:block2",
 ]
 profiling = ["tracing"]
 
 [dependencies]
 wgpu = { version = "28", features = ["vulkan-portability"], optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
-nalgebra = "0.35"
+nalgebra = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
@@ -66,28 +61,10 @@ windows = { version = "0.62", optional = true, features = [
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 # The `metal` crate (0.33) is wgpu-hal 28's Metal backend dependency.
-# We use it directly for interop with VideoToolbox and compute shaders.
-# When wgpu moves back to objc2-metal (likely 29+), this dep goes
-# away and metal_interop.rs / metal_compute.rs revert to the
-# objc2-metal API. The old code is preserved in git history at
-# commit 62d62c8 (pre-wgpu-28 spike HEAD).
+# Used directly by `interop::metal` for VideoToolbox texture import and
+# `gpu` for Metal memory queries.
 metal = { version = "0.33", optional = true }
 foreign-types = { version = "0.5", optional = true }
-# Kept for reco-detect's CoreML path (still on objc2-core-ml 0.3).
-# When metal_compute / metal_interop drop objc2-metal, these two
-# may also become unnecessary if no other module uses them.
-objc2 = { version = "0.6", optional = true }
-objc2-metal = { version = "0.3", optional = true }
-objc2-foundation = { version = "0.3", optional = true, features = ["NSObject"] }
-objc2-core-ml = { version = "0.3", optional = true, features = [
-    "MLModel", "MLMultiArray", "MLFeatureValue", "MLFeatureProvider",
-    "MLDictionaryFeatureProvider", "MLModelConfiguration",
-    "block2",
-] }
-block2 = { version = "0.6", optional = true }
 
 [dev-dependencies]
-approx = "0.5"
-env_logger = "0.11"
-libc = "0.2"
 tempfile = "3"

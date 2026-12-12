@@ -12,6 +12,8 @@ Thank you for your interest in contributing! This document covers the process fo
 
 ## Development
 
+Dev and test builds use `[profile.dev]` in [Cargo.toml](Cargo.toml) (`debug = "line-tables-only"` for workspace crates and `debug = false` for dependencies) to keep `target/debug` compact and linking fast while preserving `file:line` panic backtraces. Set `CARGO_PROFILE_DEV_DEBUG=2` when you need full debug info for workspace crates in a debugger.
+
 ### Before submitting
 
 ```bash
