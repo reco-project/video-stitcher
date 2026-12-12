@@ -88,6 +88,9 @@ impl LensDatabase {
             }
         }
 
+        // Append curated Reco built-in profiles absent from the bundled Gyroflow CBOR.
+        db.profiles.extend(builtin_reco_profiles());
+
         log::info!("lens database: {} profiles (embedded)", db.profiles.len());
         db
     }
@@ -163,6 +166,28 @@ impl LensDatabase {
     }
 }
 
+/// Curated Reco built-in KB4 lens profiles absent from the bundled Gyroflow database.
+fn builtin_reco_profiles() -> Vec<ProfileEntry> {
+    let action6_wide = Lens::fisheye(
+        3840,
+        2160,
+        1504.0,
+        1504.0,
+        1920.0,
+        1080.0,
+        [0.1620, 0.3168, -0.5161, 0.2558],
+    );
+    vec![ProfileEntry {
+        brand: "DJI".to_string(),
+        model: "Osmo Action 6".to_string(),
+        lens_model: "Wide".to_string(),
+        camera_setting: String::new(),
+        width: action6_wide.width,
+        height: action6_wide.height,
+        params: action6_wide,
+    }]
+}
+
 /// Format "Brand Model" with title case from the lowercase internal storage.
 fn format_camera_name(brand: &str, model: &str) -> String {
     let mut name = String::with_capacity(brand.len() + 1 + model.len());
@@ -202,7 +227,7 @@ fn format_lens_name(lens_model: &str, camera_setting: &str) -> String {
 /// Load a camera profile from a JSON file.
 ///
 /// Accepts multiple formats:
-/// - v1 uniforms: `{fx, fy, cx, cy, d: [k1..k4], width, height}`
+/// - Reco lens JSON: `{fx, fy, cx, cy, distortion: [k1..k4], width, height}` (or legacy `d: [k1..k4]`)
 /// - Gyroflow KB4: `{camera_matrix: {fx,fy,cx,cy}, distortion_coeffs: [...], resolution: {w,h}}`
 /// - Gyroflow with fisheye_params wrapper
 ///
@@ -218,19 +243,13 @@ pub fn load_from_json(json_str: &str, source: &str) -> Result<Lens, LensLoadErro
     let v: serde_json::Value = serde_json::from_str(json_str)
         .map_err(|e| LensLoadError::Parse(format!("{source}: {e}")))?;
 
-    // Flat lens format (fx/fy/cx/cy + distortion). This branch is the
-    // designated adapter for the legacy wire shape too: old profile files
-    // named the distortion array `d`, so rename that one key here rather
-    // than carrying a serde alias on the Lens schema itself.
-    if v.get("fx").is_some() && (v.get("distortion").is_some() || v.get("d").is_some()) {
-        let mut v = v;
-        if let Some(obj) = v.as_object_mut()
-            && let Some(d) = obj.remove("d")
-        {
-            obj.entry("distortion").or_insert(d);
-        }
-        return serde_json::from_value::<Lens>(v)
-            .map_err(|e| LensLoadError::Parse(format!("{source}: {e}")));
+    // Flat Reco lens format (`{width, height, fx, fy, cx, cy, distortion}`).
+    if v.get("fx").is_some() && v.get("distortion").is_some() {
+        let lens = serde_json::from_value::<Lens>(v)
+            .map_err(|e| LensLoadError::Parse(format!("{source}: {e}")))?;
+        lens.validate()
+            .map_err(|e| LensLoadError::Parse(format!("{source}: {e}")))?;
+        return Ok(lens);
     }
 
     if let Some(lens) = parse_gyroflow_lens(&v) {
@@ -335,7 +354,7 @@ pub(crate) fn parse_gyroflow_lens(v: &serde_json::Value) -> Option<Lens> {
     } else {
         return None;
     };
-    if fx <= 0.0 || fy <= 0.0 {
+    if fx < 1e-6 || fy < 1e-6 {
         return None;
     }
 
@@ -440,20 +459,20 @@ mod tests {
     }
 
     #[test]
-    fn flat_profile_loads_current_and_legacy_key() {
-        // Current shape names the array `distortion`; legacy profile files
-        // named it `d`. Both must load through the flat branch (the GUI
-        // lens picker and `reco camera live-calibrate` feed files here).
+    fn flat_profile_loads_valid_and_rejects_legacy_or_invalid() {
         let current = r#"{"width":3840,"height":2160,"fx":1796.3,"fy":1797.2,
                           "cx":1919.4,"cy":1063.2,"distortion":[0.03,0.07,-0.07,0.03]}"#;
+        let lens = load_from_json(current, "current").expect("valid flat profile must load");
+        assert_eq!(lens.width, 3840);
+        assert!((lens.distortion[0] - 0.03).abs() < 1e-12);
+
         let legacy = r#"{"width":3840,"height":2160,"fx":1796.3,"fy":1797.2,
                          "cx":1919.4,"cy":1063.2,"d":[0.03,0.07,-0.07,0.03]}"#;
-        for (label, json) in [("current", current), ("legacy", legacy)] {
-            let lens = load_from_json(json, label)
-                .unwrap_or_else(|e| panic!("{label} flat profile must load: {e}"));
-            assert_eq!(lens.width, 3840, "{label}");
-            assert!((lens.distortion[0] - 0.03).abs() < 1e-12, "{label}");
-        }
+        assert!(load_from_json(legacy, "legacy").is_err());
+
+        let invalid = r#"{"width":0,"height":2160,"fx":1796.3,"fy":1797.2,
+                          "cx":1919.4,"cy":1063.2,"distortion":[0.0,0.0,0.0,0.0]}"#;
+        assert!(load_from_json(invalid, "invalid").is_err());
     }
 
     #[test]
@@ -516,5 +535,20 @@ mod tests {
             assert!(p.fx > 0.0);
             assert!(p.fy > 0.0);
         }
+    }
+
+    #[test]
+    fn builtin_action6_wide_profile_is_searchable_and_valid() {
+        let db = LensDatabase::embedded();
+        let results = db.search("dji action 6 wide", 3840, 2160);
+        let summary = results
+            .iter()
+            .find(|s| s.camera == "DJI Osmo Action 6" && s.lens == "Wide")
+            .expect("expected built-in DJI Osmo Action 6 Wide profile");
+        assert_eq!((summary.width, summary.height), (3840, 2160));
+        let lens = db
+            .load_by_summary(summary)
+            .expect("summary must resolve to built-in Lens");
+        lens.validate().expect("built-in lens must pass validation");
     }
 }

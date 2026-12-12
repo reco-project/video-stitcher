@@ -1,20 +1,19 @@
 //! GPU compositing for calibrated projections.
 //!
 //! Source textures, sampling, colour conversion and output targets are shared.
-//! L-shape draws two fisheye-corrected planes; cylinder uses a single fullscreen inverse map.
+//! `CameraRig` composites N calibrated KB4 cameras on S² via weighted angular Voronoi
+//! blending; mono spherical surfaces (`Panini`, `Equirectangular`, `Cylinder`) use a
+//! single fullscreen inverse map.
 
-use crate::calibration::{Calibration, Lens};
-use crate::geometry::{
-    FAR_PLANE, NEAR_PLANE, RenderPose, matrix4_to_columns, opengl_to_wgpu_matrix, view_matrix,
-};
+use crate::calibration::{Calibration, Lens, Projection};
+use crate::geometry::{RenderPose, matrix4_to_columns};
 use crate::gpu::GpuContext;
-use crate::projection::l_shape::PlaneScene;
+use crate::projection::SphericalMap;
 
 use bytemuck::{Pod, Zeroable};
-use nalgebra::{Matrix4, Perspective3};
+use nalgebra::Matrix4;
 use std::sync::OnceLock;
 use thiserror::Error;
-use wgpu::util::DeviceExt;
 
 // ---- Constants ----
 
@@ -58,9 +57,9 @@ fn fs_blit(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-// ---- GPU-side structs ----
+// ---- GPU-side structs (retained for standalone lens/preview and lens/undistort) ----
 
-/// Uniform buffer layout (must match `Uniforms` in fisheye.wgsl exactly).
+/// Uniform buffer layout for standalone single-lens undistort tools (`fisheye.wgsl`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub(crate) struct GpuUniforms {
@@ -73,75 +72,25 @@ pub(crate) struct GpuUniforms {
     pub(crate) lens_preview: [f32; 4],
 }
 
-/// Vertex with 3D position and UV coordinates.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub(crate) struct Vertex {
-    position: [f32; 3],
-    uv: [f32; 2],
-}
-
-impl Vertex {
-    pub(crate) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<Vertex>() as u64,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &[
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 0,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 12,
-                shader_location: 1,
-            },
-        ],
-    };
-}
-
-/// Generate unit-square vertices; model transforms supply each plane's size and placement.
-///
-/// The quad lies in the XY plane, centered at origin. The model matrix
-/// positions and rotates it to match the v1 Three.js `PlaneGeometry`.
-fn quad_vertices() -> [Vertex; 6] {
-    let hw = 0.5; // half width
-    let hh = 0.5; // half height
-    [
-        Vertex {
-            position: [-hw, -hh, 0.0],
-            uv: [0.0, 1.0],
-        },
-        Vertex {
-            position: [hw, -hh, 0.0],
-            uv: [1.0, 1.0],
-        },
-        Vertex {
-            position: [hw, hh, 0.0],
-            uv: [1.0, 0.0],
-        },
-        Vertex {
-            position: [-hw, -hh, 0.0],
-            uv: [0.0, 1.0],
-        },
-        Vertex {
-            position: [hw, hh, 0.0],
-            uv: [1.0, 0.0],
-        },
-        Vertex {
-            position: [-hw, hh, 0.0],
-            uv: [0.0, 0.0],
-        },
-    ]
-}
-
 // ---- Renderer ----
 
-struct CameraResources {
-    uniform_buffer: wgpu::Buffer,
-    uniform_bind_group: wgpu::BindGroup,
+struct StreamResources {
     size: (u32, u32),
     uploaded: OnceLock<PlaneTextures>,
+}
+
+struct CachedRigGpu {
+    cameras: Vec<crate::projection::RigCamera>,
+    lenses: Vec<crate::calibration::Lens>,
+    framing: crate::calibration::Framing,
+    cam_count: usize,
+    cams:
+        [crate::projection::camera_rig::RigCamGpu; crate::projection::camera_rig::MAX_GPU_CAMERAS],
+}
+
+struct UniformSlot {
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
 }
 
 struct PlaneTextures {
@@ -220,11 +169,6 @@ impl GpuPixelFormat {
     }
 }
 
-struct VideoPipelines {
-    main: wgpu::RenderPipeline,
-    right_uncovered: Option<wgpu::RenderPipeline>,
-}
-
 pub(crate) fn video_compilation_options(
     extended: bool,
 ) -> wgpu::PipelineCompilationOptions<'static> {
@@ -238,20 +182,23 @@ pub(crate) fn video_compilation_options(
     }
 }
 
-/// The GPU renderer for panoramic stitching.
+/// The GPU renderer for spherical stitching (`S²` Input × Output).
 ///
-/// Holds all wgpu resources: pipelines, textures, bind groups, and buffers.
-/// Created once per pipeline and reused for every frame.
+/// Holds all wgpu resources: fullscreen pipeline, textures, bind groups, and buffers.
+/// Created once per pipeline and reused for every frame. Zero mesh/vertex buffers and
+/// zero multi-pass `DstAlpha` trickery.
 pub(crate) struct Renderer {
-    video: VideoPipelines,
-    extended_video: OnceLock<VideoPipelines>,
+    video_pipeline: wgpu::RenderPipeline,
+    extended_pipeline: OnceLock<wgpu::RenderPipeline>,
     video_program: crate::render::GpuProgram,
     video_shader: wgpu::ShaderModule,
     video_layout: wgpu::PipelineLayout,
-    /// Planes-only helper: restores opaque alpha (1.0) across the full target.
-    opaque_alpha_pipeline: Option<wgpu::RenderPipeline>,
-    vertex_buffer: Option<wgpu::Buffer>,
-    cameras: Vec<CameraResources>,
+    streams: Vec<StreamResources>,
+    stream_layout: crate::source::StreamLayout,
+    uniform_slots: Vec<UniformSlot>,
+    /// Cached GPU camera descriptors keyed by `(CameraRig, lenses, framing)` to avoid
+    /// recomputing `CameraRig::prepare` and KB4 inverse bounds every frame.
+    rig_cache: std::sync::Mutex<Option<CachedRigGpu>>,
     /// Caller-owned previews do not allocate an unused internal output texture.
     render_target: OnceLock<(wgpu::Texture, wgpu::TextureView)>,
     /// Lazily compiled fullscreen copy pass for presenting `render_target` to a
@@ -262,7 +209,7 @@ pub(crate) struct Renderer {
     output_format: wgpu::TextureFormat,
     output_width: u32,
     output_height: u32,
-    /// Input pixel format (YUV420P or NV12).
+    /// Input pixel format (YUV420P, NV12, or RGBA).
     input_format: InputFormat,
     color: super::color::YuvColor,
     /// Stored for creating bind groups from external textures (zero-copy).
@@ -271,14 +218,16 @@ pub(crate) struct Renderer {
     sampler: wgpu::Sampler,
     /// Device handle for creating bind groups (Arc-based, cheap to clone).
     device: wgpu::Device,
-    /// WGSL `VideoSampling.orientation` code per camera `[left, right]`
+    /// WGSL `VideoSampling.orientation` code per input stream
     /// (`0=0°`, `1=180°`, `2=90°`, `3=270°`).
     /// Set by the GPU zero-copy path when the source video carries rotation metadata;
     /// host decoders apply rotation before upload.
-    orientations: [u32; 2],
+    orientations: Vec<u32>,
     /// Draw a thin debug line at the exact rendered seam position. Pure
     /// visualization toggle, not persisted in Calibration.
     show_seam_line: bool,
+    /// Optional fixed output chart (`Panini` or `Equirectangular`) overriding per-frame `Perspective(pose)`.
+    output_chart_override: Option<SphericalMap>,
 }
 
 impl Renderer {
@@ -312,31 +261,15 @@ impl Renderer {
         program: &crate::render::GpuProgram,
         output_width: u32,
         output_height: u32,
-        source_sizes: &[(u32, u32)],
+        stream_layout: crate::source::StreamLayout,
         output_format: wgpu::TextureFormat,
         input_format: InputFormat,
     ) -> Self {
-        debug_assert!(
-            program.pass != super::GpuPass::Planes || super::has_alpha_channel(output_format),
-            "planar GPU compositing requires a 4-channel color render target format with an alpha channel, got {output_format:?}"
-        );
         let device = &gpu.device;
 
-        // Shader: compiled from the projection's GPU program descriptor -
-        // the render pipeline builds exactly what the projection declares.
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("projection_composite"),
             source: wgpu::ShaderSource::Wgsl(program.wgsl.into()),
-        });
-
-        // Vertex buffer (quad for both planes — same shape, different model matrices)
-        let vertices = quad_vertices();
-        let vertex_buffer = (program.pass == super::GpuPass::Planes).then(|| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("quad_vertices"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            })
         });
 
         let texture_layout = video_texture_layout(device);
@@ -355,14 +288,13 @@ impl Renderer {
             }],
         });
 
-        // Pipeline layout
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("stitch_pipeline_layout"),
             bind_group_layouts: &[&texture_layout, &uniform_layout],
             immediate_size: 0,
         });
 
-        let video = Self::create_video_pipelines(
+        let video_pipeline = Self::create_video_pipeline(
             device,
             program,
             &shader,
@@ -370,81 +302,42 @@ impl Renderer {
             output_format,
             false,
         );
-        let opaque_alpha_pipeline = if program.pass == super::GpuPass::Planes {
-            let empty_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("stitch_opaque_alpha_layout"),
-                bind_group_layouts: &[],
-                immediate_size: 0,
-            });
-            let opaque_alpha = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("stitch_opaque_alpha_pipeline"),
-                layout: Some(&empty_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_opaque_alpha"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_opaque_alpha"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: output_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALPHA,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-
-            Some(opaque_alpha)
-        } else {
-            None
-        };
 
         let sampler = video_sampler(device);
 
-        let (camera_count, uniform_size) = match program.pass {
-            super::GpuPass::Planes => (2, std::mem::size_of::<GpuUniforms>()),
-            super::GpuPass::Panorama => (
-                2,
-                std::mem::size_of::<crate::projection::panorama::PanoramaUniforms>(),
+        let (uniform_size, slot_count) = match program.pass {
+            super::GpuPass::CameraRig => (
+                std::mem::size_of::<crate::projection::camera_rig::CameraRigUniforms>(),
+                crate::projection::camera_rig::MAX_GPU_CAMERAS,
             ),
-            super::GpuPass::Cylinder => (
+            super::GpuPass::MonoSurface => (
+                std::mem::size_of::<crate::projection::spherical_map::MonoSurfaceUniforms>(),
                 1,
-                std::mem::size_of::<crate::projection::cylinder::CylinderUniforms>(),
             ),
         };
-        let cameras = (0..camera_count)
-            .map(|camera| {
-                Self::create_camera_resources(
-                    device,
-                    &uniform_layout,
-                    source_sizes[camera],
-                    uniform_size as u64,
-                )
+        let streams = stream_layout
+            .stream_sizes
+            .iter()
+            .map(|&size| StreamResources {
+                size,
+                uploaded: OnceLock::new(),
             })
             .collect();
+        let uniform_slots = (0..slot_count)
+            .map(|_| Self::create_uniform_slot(device, &uniform_layout, uniform_size as u64))
+            .collect();
+        let orientations = vec![0; stream_layout.stream_sizes.len()];
 
         Self {
-            video,
-            extended_video: OnceLock::new(),
+            video_pipeline,
+            extended_pipeline: OnceLock::new(),
             video_program: *program,
             video_shader: shader,
             video_layout: pipeline_layout,
-            opaque_alpha_pipeline,
-            vertex_buffer,
-            cameras,
+            streams,
+            stream_layout,
+            uniform_slots,
+            rig_cache: std::sync::Mutex::new(None),
             render_target: OnceLock::new(),
             blit_pipeline: OnceLock::new(),
             blit_bind_group: OnceLock::new(),
@@ -456,32 +349,28 @@ impl Renderer {
             texture_layout,
             sampler,
             device: device.clone(),
-            orientations: [0, 0],
+            orientations,
             show_seam_line: false,
+            output_chart_override: None,
         }
     }
 
-    fn create_video_pipelines(
+    fn create_video_pipeline(
         device: &wgpu::Device,
         program: &crate::render::GpuProgram,
         shader: &wgpu::ShaderModule,
         pipeline_layout: &wgpu::PipelineLayout,
         output_format: wgpu::TextureFormat,
         extended: bool,
-    ) -> VideoPipelines {
-        // Render pipeline with alpha blending for seam transition
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("stitch_render_pipeline"),
             layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
                 module: shader,
                 entry_point: Some(program.vs_entry),
                 compilation_options: Default::default(),
-                buffers: if program.pass == super::GpuPass::Planes {
-                    &[Vertex::LAYOUT]
-                } else {
-                    &[]
-                },
+                buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
@@ -496,74 +385,22 @@ impl Renderer {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None, // Both sides visible
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
-        });
-
-        let right_uncovered = if program.pass == super::GpuPass::Planes {
-            let right_uncovered = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("stitch_right_uncovered_pipeline"),
-                layout: Some(pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: shader,
-                    entry_point: Some(program.vs_entry),
-                    compilation_options: Default::default(),
-                    buffers: &[Vertex::LAYOUT],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some("fs_right_uncovered"),
-                    compilation_options: video_compilation_options(extended),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: output_format,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                                dst_factor: wgpu::BlendFactor::DstAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::Zero,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::COLOR,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-
-            Some(right_uncovered)
-        } else {
-            None
-        };
-        VideoPipelines {
-            main: pipeline,
-            right_uncovered,
-        }
+        })
     }
 
-    fn video_pipelines(&self, extended: bool) -> &VideoPipelines {
+    fn video_pipeline(&self, extended: bool) -> &wgpu::RenderPipeline {
         if !extended {
-            return &self.video;
+            return &self.video_pipeline;
         }
-        self.extended_video.get_or_init(|| {
-            Self::create_video_pipelines(
+        self.extended_pipeline.get_or_init(|| {
+            Self::create_video_pipeline(
                 &self.device,
                 &self.video_program,
                 &self.video_shader,
@@ -574,12 +411,11 @@ impl Renderer {
         })
     }
 
-    fn create_camera_resources(
+    fn create_uniform_slot(
         device: &wgpu::Device,
         uniform_layout: &wgpu::BindGroupLayout,
-        size: (u32, u32),
         uniform_size: u64,
-    ) -> CameraResources {
+    ) -> UniformSlot {
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera_uniforms"),
             size: uniform_size,
@@ -596,19 +432,17 @@ impl Renderer {
             }],
         });
 
-        CameraResources {
+        UniformSlot {
             uniform_buffer,
             uniform_bind_group,
-            size,
-            uploaded: OnceLock::new(),
         }
     }
 
-    fn upload_textures(&self, camera: usize) -> &PlaneTextures {
-        let camera = &self.cameras[camera];
-        camera.uploaded.get_or_init(|| {
+    fn upload_textures(&self, stream: usize) -> &PlaneTextures {
+        let stream = &self.streams[stream];
+        stream.uploaded.get_or_init(|| {
             use wgpu::TextureFormat::{R8Unorm, Rg8Unorm, Rgba8Unorm};
-            let (width, height) = camera.size;
+            let (width, height) = stream.size;
             let texture = |width, height, format| video_plane(&self.device, width, height, format);
             let [y_texture, u_texture, v_texture] = match self.input_format {
                 InputFormat::Yuv420p => [
@@ -706,17 +540,54 @@ impl Renderer {
     /// for the GPU zero-copy sampling path.
     ///
     /// Uses the same `VideoSampling` orientation codes as interactive preview.
-    /// Host decoders rotate CPU frames before upload, so host sources keep `[0, 0]`.
-    pub fn set_camera_rotations(&mut self, rotations: [i32; 2]) -> Result<(), String> {
-        let left = rotation_to_orientation(rotations[0])?;
-        let right = rotation_to_orientation(rotations[1])?;
-        self.orientations = [left, right];
+    /// Host decoders rotate CPU frames before upload, so host sources keep all zeros.
+    pub fn set_camera_rotations(&mut self, rotations: &[i32]) -> Result<(), String> {
+        let mut codes = Vec::with_capacity(rotations.len());
+        for &deg in rotations {
+            codes.push(rotation_to_orientation(deg)?);
+        }
+        for (cam, binding) in self.stream_layout.cameras.iter().enumerate() {
+            if let Some(rect) = binding.rect {
+                let orient = codes.get(binding.stream).copied().unwrap_or(0);
+                if (orient == 2 || orient == 3)
+                    && let Some(&(w, h)) = self.stream_layout.stream_sizes.get(binding.stream)
+                    && w != h
+                {
+                    let subsampled =
+                        matches!(self.input_format, InputFormat::Yuv420p | InputFormat::Nv12);
+                    rect.validate((h, w), subsampled).map_err(|e| {
+                        format!(
+                            "camera {cam} tile incompatible with rotated stream {} ({h}x{w}): {e}",
+                            binding.stream
+                        )
+                    })?;
+                }
+            }
+        }
+        for (i, slot) in self.orientations.iter_mut().enumerate() {
+            *slot = codes.get(i).copied().unwrap_or(0);
+        }
         Ok(())
     }
 
     /// Toggle the seam debug overlay line drawn by the fragment shader.
     pub fn set_show_seam_line(&mut self, show: bool) {
         self.show_seam_line = show;
+    }
+
+    /// Override the output projection chart (`Panini` or `Equirectangular`) for all
+    /// subsequent render passes, or pass `None` to return to per-frame `Perspective(pose)`.
+    pub fn set_output_chart_override(&mut self, chart: Option<SphericalMap>) -> Result<(), String> {
+        if let Some(c) = chart {
+            c.validate().map_err(|e| e.to_string())?;
+        }
+        self.output_chart_override = chart;
+        Ok(())
+    }
+
+    /// Active output chart override, if any.
+    pub(crate) fn output_chart_override(&self) -> Option<SphericalMap> {
+        self.output_chart_override
     }
 
     /// Set full-range YUV mode for the shader.
@@ -732,22 +603,12 @@ impl Renderer {
         self.color = color;
     }
 
-    /// Create fresh `TextureView`s for the left plane's Y/U/V
-    /// textures. Needed by [`crate::gpu::yuv_stack_packer::YuvStackPacker`]
-    /// when replay recording is enabled: the packer samples the same
-    /// uploaded source data the stitch shader reads, producing a
-    /// tiled atlas in parallel with the panorama render.
-    ///
-    /// For NV12 inputs the returned `U` view is the interleaved UV
-    /// texture (Rg8Unorm) and the `V` view is the 1×1 dummy; the
-    /// packer's NV12 kernel ignores the V binding.
     pub(crate) fn left_plane_views(
         &self,
     ) -> (wgpu::TextureView, wgpu::TextureView, wgpu::TextureView) {
         Self::plane_views(self.upload_textures(0))
     }
 
-    /// Right-side counterpart to [`Self::left_plane_views`].
     pub(crate) fn right_plane_views(
         &self,
     ) -> (wgpu::TextureView, wgpu::TextureView, wgpu::TextureView) {
@@ -770,126 +631,139 @@ impl Renderer {
         )
     }
 
-    /// Input format the renderer was built for. Surfaced so the
-    /// stacked-video packer can pick the right shader variant
-    /// (YUV420P vs NV12) at session setup.
     pub(crate) fn input_format(&self) -> InputFormat {
         self.input_format
     }
 
-    /// Encode the shared stitch render pass: projection, uniforms, and draw calls.
+    /// Encode the unified single-pass `S²` render pass for any calibrated input surface
+    /// and any [`SphericalMap`] (`Perspective`, `Panini`, `Equirectangular`, `Cylinder`).
     ///
     /// Returns the command encoder with the render pass already recorded.
     /// Callers handle submission, presentation copy/blit, or readback as needed.
-    #[allow(clippy::too_many_arguments)]
-    fn encode_draw_bound<'a>(
+    fn encode_draw_chart_bound<'a>(
         &self,
         gpu: &GpuContext,
-        scene: Option<&PlaneScene>,
         calibration: &Calibration,
-        pose: RenderPose,
+        chart: SphericalMap,
         target_view: Option<&wgpu::TextureView>,
         camera: impl Fn(usize) -> (&'a wgpu::BindGroup, VideoSampling),
     ) -> wgpu::CommandEncoder {
-        let blend_width = calibration.projection.blend_width();
-        let aspect = self.output_width as f32 / self.output_height as f32;
+        let aspect = f64::from(self.output_width) / f64::from(self.output_height);
         let target_view = target_view.unwrap_or_else(|| &self.output_target().1);
-        if let Some(scene) = scene {
-            let projection = opengl_to_wgpu_matrix()
-                * Perspective3::new(
-                    aspect,
-                    pose.render_fov().to_radians(),
-                    NEAR_PLANE,
-                    FAR_PLANE,
-                )
-                .to_homogeneous();
-            let view = view_matrix(
-                &scene.camera,
-                pose.yaw,
-                pose.pitch,
-                calibration.framing.tilt as f32,
-                calibration.framing.roll as f32,
-            );
-
-            let left_mvp = projection * view * scene.models[0];
-            let mut left_uniforms = build_gpu_uniforms(
-                &left_mvp,
-                &calibration.lenses[0],
-                false,
-                blend_width,
-                camera(0).1,
-            );
-            left_uniforms.lens_preview[0] = calibration.lenses[0].correction;
-
-            let right_mvp = projection * view * scene.models[1];
-            let mut right_uniforms = build_gpu_uniforms(
-                &right_mvp,
-                &calibration.lenses[1],
-                true,
-                blend_width,
-                camera(1).1,
-            );
-            right_uniforms.lens_preview[0] = calibration.lenses[1].correction;
-            right_uniforms.lens_preview[2] = calibration.projection.seam_offset();
-            right_uniforms.lens_preview[3] = if self.show_seam_line { 1.0 } else { 0.0 };
-
-            gpu.queue.write_buffer(
-                &self.cameras[0].uniform_buffer,
-                0,
-                bytemuck::bytes_of(&left_uniforms),
-            );
-            gpu.queue.write_buffer(
-                &self.cameras[1].uniform_buffer,
-                0,
-                bytemuck::bytes_of(&right_uniforms),
-            );
-        } else if let crate::calibration::Projection::Panorama(panorama) = &calibration.projection {
-            let uniforms = panorama.gpu_uniforms(
-                &calibration.lenses,
-                &calibration.framing,
-                std::array::from_fn(|i| camera(i).1.flags(i as u32)),
-                self.show_seam_line,
-            );
-            for (camera, uniform) in self.cameras.iter().zip(&uniforms) {
-                gpu.queue
-                    .write_buffer(&camera.uniform_buffer, 0, bytemuck::bytes_of(uniform));
+        let draw_count = if chart.validate().is_err() {
+            0
+        } else {
+            let displayed_size = |stream_idx: usize, ori: u32| -> (u32, u32) {
+                let (w, h) = self
+                    .stream_layout
+                    .stream_sizes
+                    .get(stream_idx)
+                    .copied()
+                    .unwrap_or((1, 1));
+                if ori == 2 || ori == 3 { (h, w) } else { (w, h) }
+            };
+            match &calibration.projection {
+                Projection::CameraRig(rig) => {
+                    let (cam_count, cams_gpu) = {
+                        let mut guard = self
+                            .rig_cache
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        let hit = guard.as_ref().is_some_and(|c| {
+                            c.cameras == rig.cameras
+                                && c.lenses == calibration.lenses
+                                && c.framing == calibration.framing
+                        });
+                        if !hit {
+                            let (cam_count, cams) =
+                                rig.build_rig_cams_gpu(&calibration.lenses, &calibration.framing);
+                            *guard = Some(CachedRigGpu {
+                                cameras: rig.cameras.clone(),
+                                lenses: calibration.lenses.clone(),
+                                framing: calibration.framing,
+                                cam_count,
+                                cams,
+                            });
+                        }
+                        let c = guard.as_ref().expect("populated above");
+                        (c.cam_count, c.cams)
+                    };
+                    let n = cam_count.min(self.uniform_slots.len());
+                    let chart_u = chart.gpu_uniforms(aspect);
+                    for (i, slot) in self.uniform_slots.iter().take(n).enumerate() {
+                        let binding = self.stream_layout.cameras.get(i).copied().unwrap_or(
+                            crate::source::CameraBinding {
+                                stream: i.min(self.streams.len() - 1),
+                                rect: None,
+                            },
+                        );
+                        let s = binding.stream.min(self.streams.len() - 1);
+                        let sampling = camera(s).1;
+                        let disp = displayed_size(s, sampling.orientation);
+                        let (uv_xform, uv_clamp) = binding.gpu_uv_transform(disp);
+                        let uniform = crate::projection::camera_rig::CameraRigUniforms::for_camera(
+                            chart_u,
+                            i,
+                            n,
+                            rig.blend_width_rad,
+                            self.show_seam_line,
+                            sampling.flags(i as u32),
+                            uv_xform,
+                            uv_clamp,
+                            cams_gpu,
+                        );
+                        gpu.queue.write_buffer(
+                            &slot.uniform_buffer,
+                            0,
+                            bytemuck::bytes_of(&uniform),
+                        );
+                    }
+                    n
+                }
+                Projection::Panini(_)
+                | Projection::Equirectangular(_)
+                | Projection::Cylinder(_) => {
+                    let in_map = calibration
+                        .projection
+                        .mono_map()
+                        .expect("non-rig projection is mono");
+                    let binding = self.stream_layout.cameras.first().copied().unwrap_or(
+                        crate::source::CameraBinding {
+                            stream: 0,
+                            rect: None,
+                        },
+                    );
+                    let s = binding.stream.min(self.streams.len() - 1);
+                    let sampling = camera(s).1;
+                    let disp = displayed_size(s, sampling.orientation);
+                    let (uv_xform, uv_clamp) = binding.gpu_uv_transform(disp);
+                    let u = in_map.mono_gpu_uniforms(
+                        &calibration.framing,
+                        chart,
+                        aspect,
+                        [1.0, 1.0, 1.0, 0.0],
+                        [0.0; 4],
+                        sampling.flags(0),
+                        uv_xform,
+                        uv_clamp,
+                    );
+                    gpu.queue.write_buffer(
+                        &self.uniform_slots[0].uniform_buffer,
+                        0,
+                        bytemuck::bytes_of(&u),
+                    );
+                    1
+                }
             }
-        } else if let crate::calibration::Projection::Cylinder(cylinder) = &calibration.projection {
-            let uniforms = cylinder.gpu_uniforms(
-                &calibration.framing,
-                f64::from(calibration.lenses[0].height),
-                aspect,
-                pose,
-                camera(0).1.flags(0),
-            );
-            gpu.queue.write_buffer(
-                &self.cameras[0].uniform_buffer,
-                0,
-                bytemuck::bytes_of(&uniforms),
-            );
-        }
+        };
+
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("stitch_frame"),
             });
 
-        let pipelines =
-            self.video_pipelines((0..self.cameras.len()).any(|i| camera(i).1.extended()));
-        let planes_blend_pipelines = if scene.is_some() {
-            pipelines
-                .right_uncovered
-                .as_ref()
-                .zip(self.opaque_alpha_pipeline.as_ref())
-        } else {
-            None
-        };
-        let clear_color = if planes_blend_pipelines.is_some() {
-            wgpu::Color::TRANSPARENT
-        } else {
-            wgpu::Color::BLACK
-        };
-
+        let pipeline = self.video_pipeline((0..self.streams.len()).any(|i| camera(i).1.extended()));
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stitch_pass"),
@@ -897,7 +771,7 @@ impl Renderer {
                     view: target_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -907,55 +781,12 @@ impl Renderer {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-
-            let bind_camera = |pass: &mut wgpu::RenderPass<'_>, i: usize| {
-                pass.set_bind_group(0, camera(i).0, &[]);
-                pass.set_bind_group(1, &self.cameras[i].uniform_bind_group, &[]);
-            };
-
-            if let Some((right_uncovered_pipeline, opaque_alpha_pipeline)) = planes_blend_pipelines
-            {
-                let vertices = self
-                    .vertex_buffer
-                    .as_ref()
-                    .expect("GpuPass::Planes always has a vertex buffer");
-                pass.set_vertex_buffer(0, vertices.slice(..));
-
-                // Draw 1: Left camera (base). Covered pixels become (L, 1.0);
-                // uncovered pixels stay (0, 0, 0, 0).
-                pass.set_pipeline(&pipelines.main);
-                bind_camera(&mut pass, 0);
-                pass.draw(0..6, 0..1);
-
-                // Draw 2: Right camera uncovered fill inside the fade band.
-                // Where dst.a == 0.0, writes R without modifying dst.a; where
-                // dst.a == 1.0, keeps L untouched. Rgb10a2Unorm represents
-                // both coverage values exactly in two alpha bits.
-                pass.set_pipeline(right_uncovered_pipeline);
-                bind_camera(&mut pass, 1);
-                pass.draw(0..6, 0..1);
-
-                // Draw 3: Right camera standard smoothstep blend. Its weight
-                // comes from fragment alpha before attachment quantization.
-                // Over left-covered pixels (L): a * R + (1 - a) * L.
-                // Over right-only fade-band pixels (R): a * R + (1 - a) * R = R.
-                // Outside fade band (a = 1): R.
-                pass.set_pipeline(&pipelines.main);
-                pass.draw(0..6, 0..1);
-
-                // Draw 4: Restore dst.a = 1.0 across the full target without
-                // touching RGB so covered and uncovered pixels stay opaque.
-                pass.set_pipeline(opaque_alpha_pipeline);
+            pass.set_pipeline(pipeline);
+            for i in 0..draw_count {
+                let stream_idx = self.stream_layout.camera_stream(i);
+                pass.set_bind_group(0, camera(stream_idx).0, &[]);
+                pass.set_bind_group(1, &self.uniform_slots[i].uniform_bind_group, &[]);
                 pass.draw(0..3, 0..1);
-            } else {
-                pass.set_pipeline(&pipelines.main);
-                if let Some(vertices) = &self.vertex_buffer {
-                    pass.set_vertex_buffer(0, vertices.slice(..));
-                }
-                for i in 0..self.cameras.len() {
-                    bind_camera(&mut pass, i);
-                    pass.draw(0..if self.vertex_buffer.is_some() { 6 } else { 3 }, 0..1);
-                }
             }
         }
 
@@ -963,17 +794,15 @@ impl Renderer {
     }
 
     /// Encode one stitch render pass and finalize the command buffer.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_bound<'a>(
+    pub(crate) fn draw_chart_bound<'a>(
         &self,
         gpu: &GpuContext,
-        scene: Option<&PlaneScene>,
         calibration: &Calibration,
-        pose: RenderPose,
+        chart: SphericalMap,
         target_view: Option<&wgpu::TextureView>,
         camera: impl Fn(usize) -> (&'a wgpu::BindGroup, VideoSampling),
     ) -> wgpu::CommandBuffer {
-        self.encode_draw_bound(gpu, scene, calibration, pose, target_view, camera)
+        self.encode_draw_chart_bound(gpu, calibration, chart, target_view, camera)
             .finish()
     }
 
@@ -984,17 +813,15 @@ impl Renderer {
     /// are attached: `YuvConverter` then samples `render_target` directly in the
     /// same queue submission without re-running the stitch shader or rebuilding
     /// per-frame descriptor sets.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_bound_and_present<'a>(
+    pub(crate) fn draw_chart_bound_and_present<'a>(
         &self,
         gpu: &GpuContext,
-        scene: Option<&PlaneScene>,
         calibration: &Calibration,
-        pose: RenderPose,
+        chart: SphericalMap,
         present_view: &wgpu::TextureView,
         camera: impl Fn(usize) -> (&'a wgpu::BindGroup, VideoSampling),
     ) -> wgpu::CommandBuffer {
-        let mut encoder = self.encode_draw_bound(gpu, scene, calibration, pose, None, camera);
+        let mut encoder = self.encode_draw_chart_bound(gpu, calibration, chart, None, camera);
         let (render_target, _) = self.output_target();
         let dst = present_view.texture();
         if dst.format() == render_target.format()
@@ -1127,23 +954,39 @@ impl Renderer {
     pub fn render_to_target(
         &self,
         gpu: &GpuContext,
-        scene: Option<&PlaneScene>,
         calibration: &Calibration,
         pose: RenderPose,
     ) -> wgpu::CommandBuffer {
-        self.draw_batch(gpu, scene, calibration, pose, None, self.color)
+        self.draw_batch(gpu, calibration, pose, None, self.color)
     }
 
     pub(crate) fn draw_batch(
         &self,
         gpu: &GpuContext,
-        scene: Option<&PlaneScene>,
         calibration: &Calibration,
         pose: RenderPose,
         groups: Option<&[wgpu::BindGroup]>,
         color: super::color::YuvColor,
     ) -> wgpu::CommandBuffer {
-        self.draw_bound(gpu, scene, calibration, pose, None, |i| {
+        self.draw_chart_batch(
+            gpu,
+            calibration,
+            self.output_chart_override
+                .unwrap_or(SphericalMap::Perspective(pose)),
+            groups,
+            color,
+        )
+    }
+
+    pub(crate) fn draw_chart_batch(
+        &self,
+        gpu: &GpuContext,
+        calibration: &Calibration,
+        chart: SphericalMap,
+        groups: Option<&[wgpu::BindGroup]>,
+        color: super::color::YuvColor,
+    ) -> wgpu::CommandBuffer {
+        self.draw_chart_bound(gpu, calibration, chart, None, |i| {
             let group = groups.map_or_else(
                 || &self.upload_textures(i).texture_bind_group,
                 |groups| &groups[i],
@@ -1152,7 +995,7 @@ impl Renderer {
                 group,
                 VideoSampling {
                     format: self.input_format,
-                    orientation: self.orientations[i],
+                    orientation: self.orientations.get(i).copied().unwrap_or(0),
                     color,
                 },
             )
@@ -1164,9 +1007,6 @@ impl Renderer {
     }
 
     /// Access the internal render target texture.
-    ///
-    /// Used by [`YuvConverter`](crate::gpu::yuv_converter::YuvConverter) to read
-    /// the RGBA output without an intermediate CPU copy.
     pub fn render_target(&self) -> &wgpu::Texture {
         &self.output_target().0
     }
@@ -1207,95 +1047,6 @@ impl Renderer {
             let view = texture.create_view(&Default::default());
             (texture, view)
         })
-    }
-
-    /// Test-only isolated single-camera GPU draw (cleared to transparent,
-    /// `blend_width = 0.0`) so oracle tests can compare combined compositing
-    /// directly against actual hardware left-only and right-only rasterization.
-    #[cfg(test)]
-    pub(crate) fn render_isolated_camera_to_target(
-        &self,
-        gpu: &GpuContext,
-        scene: &PlaneScene,
-        calibration: &Calibration,
-        pose: RenderPose,
-        camera: usize,
-    ) -> wgpu::CommandBuffer {
-        let aspect = self.output_width as f32 / self.output_height as f32;
-        let projection = opengl_to_wgpu_matrix()
-            * Perspective3::new(
-                aspect,
-                pose.render_fov().to_radians(),
-                NEAR_PLANE,
-                FAR_PLANE,
-            )
-            .to_homogeneous();
-        let view = view_matrix(
-            &scene.camera,
-            pose.yaw,
-            pose.pitch,
-            calibration.framing.tilt as f32,
-            calibration.framing.roll as f32,
-        );
-        let mvp = projection * view * scene.models[camera];
-        let mut uniforms = build_gpu_uniforms(
-            &mvp,
-            &calibration.lenses[camera],
-            false,
-            0.0,
-            VideoSampling {
-                format: self.input_format,
-                orientation: self.orientations[camera],
-                color: self.color,
-            },
-        );
-        uniforms.lens_preview[0] = calibration.lenses[camera].correction;
-        gpu.queue.write_buffer(
-            &self.cameras[camera].uniform_buffer,
-            0,
-            bytemuck::bytes_of(&uniforms),
-        );
-
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("isolated_camera_to_target"),
-            });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("isolated_camera_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.output_target().1,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
-            let vertices = self
-                .vertex_buffer
-                .as_ref()
-                .expect("GpuPass::Planes always has a vertex buffer");
-            let plane = &self.cameras[camera];
-            pass.set_pipeline(
-                &self
-                    .video_pipelines(
-                        self.input_format != InputFormat::Rgba && self.color.flags() != 0,
-                    )
-                    .main,
-            );
-            pass.set_vertex_buffer(0, vertices.slice(..));
-            pass.set_bind_group(0, &self.upload_textures(camera).texture_bind_group, &[]);
-            pass.set_bind_group(1, &plane.uniform_bind_group, &[]);
-            pass.draw(0..6, 0..1);
-        }
-        encoder.finish()
     }
 }
 
@@ -1562,13 +1313,13 @@ mod tests {
         use crate::stitch::test_support::{calib, gpu_or_skip};
         let Some(gpu) = gpu_or_skip() else { return };
         let calibration = calib(64, 32);
-        let program = calibration.projection.geometry().gpu_program().unwrap();
+        let program = calibration.projection.gpu_program().unwrap();
         let mut renderer = Renderer::new(
             &gpu,
             &program,
             80,
             48,
-            &[(64, 32); 2],
+            crate::source::StreamLayout::separate(vec![(64, 32); 2]),
             wgpu::TextureFormat::Rgba8Unorm,
             InputFormat::Nv12,
         );
@@ -1602,12 +1353,16 @@ mod tests {
     fn uniforms_are_normalized() {
         assert_eq!(std::mem::size_of::<GpuUniforms>(), 160);
         assert_eq!(
-            std::mem::size_of::<crate::projection::panorama::PanoramaUniforms>(),
-            240
+            std::mem::size_of::<crate::projection::spherical_map::GpuSphericalMap>(),
+            96
         );
         assert_eq!(
-            std::mem::size_of::<crate::projection::cylinder::CylinderUniforms>(),
-            80
+            std::mem::size_of::<crate::projection::camera_rig::CameraRigUniforms>(),
+            656
+        );
+        assert_eq!(
+            std::mem::size_of::<crate::projection::spherical_map::MonoSurfaceUniforms>(),
+            320
         );
         let camera = Lens::fisheye(
             3840,

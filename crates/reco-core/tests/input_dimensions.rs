@@ -4,7 +4,6 @@ use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::core::StitchCore;
 use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
 use reco_core::geometry::RenderPose;
-use reco_core::projection::LShape;
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::StitchSession;
 use reco_core::source::{
@@ -16,18 +15,9 @@ use std::sync::{Arc, Mutex, atomic::AtomicBool};
 fn calibration() -> Calibration {
     Calibration::new(
         vec![Lens::flat(64, 32); 2],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            x_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.08,
-            seam_offset: 0.0,
-        },
+        reco_core::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -167,7 +157,7 @@ struct Source {
 impl FrameSource for Source {
     fn info(&self) -> SourceInfo {
         SourceInfo {
-            camera_sizes: self.sizes.clone(),
+            layout: reco_core::source::StreamLayout::separate(self.sizes.clone()),
             fps: 30.0,
             fps_rational: Some((30, 1)),
             total_frames: Some(6),
@@ -275,13 +265,9 @@ fn replay_rejects_unsupported_layout_at_attachment() {
     }
     let mono = Calibration::new(
         vec![Lens::flat(64, 32)],
-        reco_core::projection::Cylinder {
-            radius: 20.0,
-            arc_deg: 180.0,
-            surface_height: None,
-        },
+        reco_core::projection::Cylinder::symmetric_deg(180.0, 90.0),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },

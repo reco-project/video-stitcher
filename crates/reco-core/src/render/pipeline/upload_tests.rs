@@ -4,32 +4,22 @@ use super::*;
 use crate::{
     calibration::{Framing, Lens},
     gpu::rgba_readback::RgbaReadback,
-    projection::LShape,
     source::FrameSet,
 };
 
 fn pipeline(gpu: &GpuContext, format: InputFormat) -> StitchPipeline {
     let calibration = Calibration::new(
         vec![Lens::flat(64, 32); 2],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            x_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.05,
-            seam_offset: 0.0,
-        },
+        crate::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
     );
     StitchPipeline::with_gpu(
         gpu.clone(),
-        &calibration.projection.geometry().gpu_program().unwrap(),
+        &calibration.projection.gpu_program().unwrap(),
         calibration,
         ViewportSize {
             width: 64,
@@ -106,14 +96,20 @@ fn repeated_host_frames_remain_correct_after_mutation_and_borrowed_uploads() {
             let pose = RenderPose::default();
             let left = cameras[0].as_planes();
             let right = cameras[1].as_planes();
-            let commands = pipeline.render_nv12(&[left, right], pose).unwrap();
+            let commands = pipeline
+                .render_chart_nv12(&[left, right], SphericalMap::Perspective(pose))
+                .unwrap();
             assert!(pipeline.uploaded.iter().all(Option::is_none));
             assert_ne!(pixels(&pipeline, commands), original);
             assert_eq!(pipeline.upload_frame_set(&input).unwrap(), 2);
             assert_eq!(render(&mut pipeline, &input), original);
 
             let invalid = Nv12Planes { uv: &[], ..right };
-            assert!(pipeline.render_nv12(&[left, invalid], pose).is_err());
+            assert!(
+                pipeline
+                    .render_chart_nv12(&[left, invalid], SphericalMap::Perspective(pose))
+                    .is_err()
+            );
             assert_eq!(
                 render(&mut pipeline, &input),
                 original,
@@ -206,7 +202,10 @@ fn sampled_nv12_and_p010_match_independent_color_vectors() {
             let uv = [cb, cr].repeat(32 * 16);
             let input = Nv12Planes { y: &y, uv: &uv };
             let commands = pipeline
-                .render_nv12(&[input; 2], RenderPose::default())
+                .render_chart_nv12(
+                    &[input; 2],
+                    SphericalMap::Perspective(RenderPose::default()),
+                )
                 .unwrap();
             assert_center(&pixels(&pipeline, commands), rgb);
         }

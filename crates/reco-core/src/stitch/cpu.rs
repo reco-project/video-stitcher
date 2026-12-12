@@ -1,16 +1,17 @@
 //! Float CPU gather and composite.
 //!
-//! The gather loop ([`stitch_with`]) uses calibrated [`SurfaceMap`](super::SurfaceMap)s and pixel-format sampling closures. Geometry and compositing are shared by L-shape and cylinder inputs; only plane validation and sampling differ between NV12 and YUV420P.
-//! CPU/GPU agreement is exercised in the executor tests, and `tests/calibrated_mapping.rs` compares external compositing with this path for both projections.
+//! Direct per-pixel spherical gather for both [`CameraRig`](crate::projection::CameraRig)
+//! and mono [`SphericalMap`](crate::projection::SphericalMap) inputs against any output
+//! `SphericalMap` (`Perspective`, `Panini`, `Equirectangular`, `Cylinder`).
 
 use crate::calibration::Calibration;
 use crate::geometry::RenderPose;
+use crate::projection::SphericalMap;
 use crate::render::color::{YuvColor, YuvToRgb};
 use crate::render::planes::{Nv12Planes, Yuv420pPlanes};
 use crate::render::viewport::ViewportSize;
 
 use super::executor::StitchError;
-use super::{BlendRule, SurfaceMap};
 
 /// Reject degenerate source dimensions that would underflow chroma indexing.
 fn check_source_dims(cw: u32, ch: u32) -> Result<(), StitchError> {
@@ -39,15 +40,39 @@ fn check_plane(plane: &[u8], expected: usize) -> Result<(), StitchError> {
 /// Returns an error for invalid dimensions, a camera-count mismatch or incorrectly sized planes.
 pub(crate) fn stitch_rgba(
     planes: &[Nv12Planes<'_>],
-    sizes: &[(u32, u32)],
+    layout: &crate::source::StreamLayout,
     calib: &Calibration,
     viewport_size: &ViewportSize,
     pose: RenderPose,
     color: YuvColor,
 ) -> Result<Vec<u8>, StitchError> {
-    check_camera_count(calib, planes.len())?;
-    check_camera_count(calib, sizes.len())?;
-    for (p, &(cw, ch)) in planes.iter().zip(sizes) {
+    stitch_chart_rgba(
+        planes,
+        layout,
+        calib,
+        viewport_size,
+        SphericalMap::Perspective(pose),
+        color,
+    )
+}
+
+/// Render one tightly packed NV12 frame per physical stream through any [`SphericalMap`].
+pub(crate) fn stitch_chart_rgba(
+    planes: &[Nv12Planes<'_>],
+    layout: &crate::source::StreamLayout,
+    calib: &Calibration,
+    viewport_size: &ViewportSize,
+    chart: SphericalMap,
+    color: YuvColor,
+) -> Result<Vec<u8>, StitchError> {
+    chart
+        .validate()
+        .map_err(|e| StitchError::InvalidConfig(e.to_string()))?;
+    layout
+        .validate(calib.projection.camera_count(), true)
+        .map_err(StitchError::InvalidConfig)?;
+    check_stream_count(layout, planes.len())?;
+    for (p, &(cw, ch)) in planes.iter().zip(&layout.stream_sizes) {
         check_source_dims(cw, ch)?;
         let (w, h) = (cw as usize, ch as usize);
         check_plane(p.y, w * h)?;
@@ -59,26 +84,56 @@ pub(crate) fn stitch_rgba(
     });
     let samplers: Vec<_> = planes
         .iter()
-        .zip(sizes)
+        .zip(&layout.stream_sizes)
         .map(|(p, &(cw, ch))| move |u, v| sample_nv12(p, cw, ch, u, v, conversion))
         .collect();
-    Ok(stitch_with(calib, viewport_size, pose, sizes, &samplers))
+    Ok(stitch_with_chart(
+        calib,
+        viewport_size,
+        chart,
+        layout,
+        &samplers,
+    ))
 }
 
-/// Render one tightly packed YUV420P frame per calibrated camera into opaque RGBA on the CPU.
+/// Render one tightly packed YUV420P frame per physical stream into opaque RGBA on the CPU.
 ///
 /// Identical to [`stitch_rgba`] except for separate Y, U and V planes.
 pub(crate) fn stitch_rgba_yuv420p(
     planes: &[Yuv420pPlanes<'_>],
-    sizes: &[(u32, u32)],
+    layout: &crate::source::StreamLayout,
     calib: &Calibration,
     viewport_size: &ViewportSize,
     pose: RenderPose,
     color: YuvColor,
 ) -> Result<Vec<u8>, StitchError> {
-    check_camera_count(calib, planes.len())?;
-    check_camera_count(calib, sizes.len())?;
-    for (p, &(cw, ch)) in planes.iter().zip(sizes) {
+    stitch_chart_rgba_yuv420p(
+        planes,
+        layout,
+        calib,
+        viewport_size,
+        SphericalMap::Perspective(pose),
+        color,
+    )
+}
+
+/// Render one tightly packed YUV420P frame per physical stream through any [`SphericalMap`].
+pub(crate) fn stitch_chart_rgba_yuv420p(
+    planes: &[Yuv420pPlanes<'_>],
+    layout: &crate::source::StreamLayout,
+    calib: &Calibration,
+    viewport_size: &ViewportSize,
+    chart: SphericalMap,
+    color: YuvColor,
+) -> Result<Vec<u8>, StitchError> {
+    chart
+        .validate()
+        .map_err(|e| StitchError::InvalidConfig(e.to_string()))?;
+    layout
+        .validate(calib.projection.camera_count(), true)
+        .map_err(StitchError::InvalidConfig)?;
+    check_stream_count(layout, planes.len())?;
+    for (p, &(cw, ch)) in planes.iter().zip(&layout.stream_sizes) {
         check_source_dims(cw, ch)?;
         let (w, h) = (cw as usize, ch as usize);
         let chroma = (w / 2) * (h / 2);
@@ -92,51 +147,167 @@ pub(crate) fn stitch_rgba_yuv420p(
     });
     let samplers: Vec<_> = planes
         .iter()
-        .zip(sizes)
+        .zip(&layout.stream_sizes)
         .map(|(p, &(cw, ch))| move |u, v| sample_yuv420p(p, cw, ch, u, v, conversion))
         .collect();
-    Ok(stitch_with(calib, viewport_size, pose, sizes, &samplers))
+    Ok(stitch_with_chart(
+        calib,
+        viewport_size,
+        chart,
+        layout,
+        &samplers,
+    ))
 }
 
-/// The supplied frame count must match the camera count the
-/// projection consumes; a mismatch would silently sample the wrong camera.
-fn check_camera_count(calib: &Calibration, planes: usize) -> Result<(), StitchError> {
-    let projection = calib.projection.geometry();
-    if planes != projection.camera_count() {
+/// The supplied frame count must match the physical stream count declared by `layout`.
+fn check_stream_count(
+    layout: &crate::source::StreamLayout,
+    planes: usize,
+) -> Result<(), StitchError> {
+    let expected = layout.stream_count();
+    if planes != expected {
         return Err(StitchError::InvalidConfig(format!(
-            "projection '{}' consumes {} camera(s) but {planes} frame(s) were supplied",
-            projection.name(),
-            projection.camera_count(),
+            "stream layout expects {expected} physical stream(s) but {planes} frame(s) were supplied",
         )));
     }
     Ok(())
 }
 
-/// Format-agnostic gather and composite driven by the projection.
-///
-/// The surface list comes from [`Calibration::surface_maps`] - this is the
-/// L1 dispatch made real. `samplers[i]` maps a normalised camera UV to
-/// sRGB-domain RGB for source frame `i`; the loop itself knows nothing
-/// about the pixel format.
-fn stitch_with(
+/// Format-agnostic gather driven by any output [`SphericalMap`].
+fn stitch_with_chart(
     calib: &Calibration,
     viewport_size: &ViewportSize,
-    pose: RenderPose,
-    sizes: &[(u32, u32)],
+    chart: SphericalMap,
+    layout: &crate::source::StreamLayout,
     samplers: &[impl Fn(f64, f64) -> [f64; 3]],
 ) -> Vec<u8> {
-    let surfaces = calib.surface_maps(viewport_size, pose);
-    let sampler_refs: Vec<&dyn Fn(f64, f64) -> [f64; 3]> = samplers
+    if let crate::calibration::Projection::CameraRig(rig) = &calib.projection {
+        return stitch_camera_rig_rgba(rig, calib, viewport_size, chart, layout, samplers);
+    }
+    let in_map = calib
+        .projection
+        .mono_map()
+        .expect("non-rig projection is mono");
+    stitch_mono_rgba(in_map, calib, viewport_size, chart, layout, samplers)
+}
+
+/// Direct `PreparedMap` + `PreparedRig` gather path for `CameraRig` calibrations.
+///
+/// Evaluates `ndc_to_ray` and `PreparedRig::eval_ray` once per output pixel (instead of
+/// per-camera × 3 derivative probes) and projects only the active camera(s) for RGSS
+/// footprint derivatives.
+fn stitch_camera_rig_rgba(
+    rig: &crate::projection::CameraRig,
+    calib: &Calibration,
+    viewport_size: &ViewportSize,
+    chart: SphericalMap,
+    layout: &crate::source::StreamLayout,
+    samplers: &[impl Fn(f64, f64) -> [f64; 3]],
+) -> Vec<u8> {
+    let out_w = viewport_size.width;
+    let out_h = viewport_size.height;
+    let mut out = vec![0u8; (out_w * out_h * 4) as usize];
+    let Some(prep_chart) = chart.prepare(f64::from(out_w) / f64::from(out_h)) else {
+        for chunk in out.chunks_exact_mut(4) {
+            chunk[3] = 255;
+        }
+        return out;
+    };
+    let prep_rig = rig.prepare(&calib.lenses, &calib.framing);
+    let cam_clamps: Vec<[f64; 4]> = layout
+        .cameras
         .iter()
-        .map(|s| s as &dyn Fn(f64, f64) -> [f64; 3])
+        .map(|binding| binding.uv_clamp_f64(layout.stream_sizes[binding.stream]))
         .collect();
-    composite_rgba(
-        &surfaces,
-        sizes,
-        &sampler_refs,
-        viewport_size.width,
-        viewport_size.height,
-    )
+
+    let dx_ndc = 2.0 / f64::from(out_w);
+    let dy_ndc = -2.0 / f64::from(out_h);
+
+    let sample_cam = |s: crate::projection::camera_rig::RigSample, ndc: [f64; 2]| -> [f64; 3] {
+        let binding = layout.cameras[s.camera];
+        let disp_size = layout.stream_sizes[binding.stream];
+        let uv0 = binding.map_uv(s.uv[0], s.uv[1], disp_size);
+        let probe = |step: [f64; 2]| -> (f64, f64) {
+            let uv_p = prep_chart
+                .ndc_to_ray([ndc[0] + step[0], ndc[1] + step[1]])
+                .and_then(|r| prep_rig.project_camera(s.camera, r))
+                .map(|uv| binding.map_uv(uv[0], uv[1], disp_size));
+            let (du, dv) = if let Some(p) = uv_p {
+                (p[0] - uv0[0], p[1] - uv0[1])
+            } else if let Some(m) = prep_chart
+                .ndc_to_ray([ndc[0] - step[0], ndc[1] - step[1]])
+                .and_then(|r| prep_rig.project_camera(s.camera, r))
+                .map(|uv| binding.map_uv(uv[0], uv[1], disp_size))
+            {
+                (uv0[0] - m[0], uv0[1] - m[1])
+            } else {
+                return (0.0, 0.0);
+            };
+            (du * 4.0, dv * 4.0)
+        };
+        let (du_dx, dv_dx) = probe([0.25 * dx_ndc, 0.0]);
+        let (du_dy, dv_dy) = probe([0.0, 0.25 * dy_ndc]);
+        let (cam_w, cam_h) = disp_size;
+        let (w, h) = (f64::from(cam_w), f64::from(cam_h));
+        let dx_sq = (du_dx * w).powi(2) + (dv_dx * h).powi(2);
+        let dy_sq = (du_dy * w).powi(2) + (dv_dy * h).powi(2);
+        let footprint_sq = dx_sq.max(dy_sq);
+        let sampler = &samplers[binding.stream];
+        if !footprint_sq.is_finite() || footprint_sq <= RGSS_MIN_SQ {
+            return sampler(uv0[0], uv0[1]);
+        }
+        let inv_span = 1.0 / (RGSS_FULL_SQ - RGSS_MIN_SQ);
+        let spread_x = ((dx_sq - RGSS_MIN_SQ) * inv_span).clamp(0.0, 1.0);
+        let spread_y = ((dy_sq - RGSS_MIN_SQ) * inv_span).clamp(0.0, 1.0);
+        let (sdu_dx, sdv_dx) = (du_dx * spread_x, dv_dx * spread_x);
+        let (sdu_dy, sdv_dy) = (du_dy * spread_y, dv_dy * spread_y);
+        let uv_clamp = cam_clamps[s.camera];
+        let mut accum = [0.0f64; 3];
+        let mut weight = 0.0f64;
+        for (ox, oy) in RGSS_OFFSETS {
+            let tu = uv0[0] + ox * sdu_dx + oy * sdu_dy;
+            let tv = uv0[1] + ox * sdv_dx + oy * sdv_dy;
+            if tu >= uv_clamp[0] && tu <= uv_clamp[2] && tv >= uv_clamp[1] && tv <= uv_clamp[3] {
+                let c = sampler(tu, tv);
+                accum[0] += c[0];
+                accum[1] += c[1];
+                accum[2] += c[2];
+                weight += 1.0;
+            }
+        }
+        if weight > 0.0 {
+            let inv = 1.0 / weight;
+            [accum[0] * inv, accum[1] * inv, accum[2] * inv]
+        } else {
+            sampler(uv0[0], uv0[1])
+        }
+    };
+
+    for py in 0..out_h {
+        for px in 0..out_w {
+            let ndc = viewport_size.pixel_ndc(px, py);
+            let rgb = match prep_chart.ndc_to_ray(ndc).map(|ray| prep_rig.eval_ray(ray)) {
+                Some(crate::projection::camera_rig::RigEval::Single(s)) => sample_cam(s, ndc),
+                Some(crate::projection::camera_rig::RigEval::Blend { samples, count }) => {
+                    let mut acc = [0.0; 3];
+                    for &s in &samples[..count] {
+                        let c = sample_cam(s, ndc);
+                        acc[0] += c[0] * s.weight;
+                        acc[1] += c[1] * s.weight;
+                        acc[2] += c[2] * s.weight;
+                    }
+                    acc
+                }
+                _ => [0.0; 3],
+            };
+            let i = ((py * out_w + px) * 4) as usize;
+            out[i] = to_u8(rgb[0]);
+            out[i + 1] = to_u8(rgb[1]);
+            out[i + 2] = to_u8(rgb[2]);
+            out[i + 3] = 255;
+        }
+    }
+    out
 }
 
 /// Squared minification range in source texels per output pixel (`1.35^2..2.0^2`).
@@ -153,137 +324,161 @@ const RGSS_OFFSETS: [(f64, f64); 4] = [
     (0.375, 0.125),
 ];
 
-/// Adaptive anisotropic 4-tap RGSS matching `video_sampling.wgsl`'s `sample_video_aa`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn sample_surface_aa(
-    map: &dyn SurfaceMap,
-    sample: &dyn Fn(f64, f64) -> [f64; 3],
-    center: crate::stitch::SurfaceUv,
-    ndc: [f64; 2],
-    dx_ndc: f64,
-    dy_ndc: f64,
-    (cam_w, cam_h): (u32, u32),
-) -> [f64; 3] {
-    // Quarter-pixel probes stay strictly inside the pixel cell [px, px+1] x [py, py+1].
-    let deriv = |step: [f64; 2]| -> (f64, f64) {
-        let (du, dv) = if let Some(p) = map.sample_uv([ndc[0] + step[0], ndc[1] + step[1]]) {
-            (p.u - center.u, p.v - center.v)
-        } else if let Some(m) = map.sample_uv([ndc[0] - step[0], ndc[1] - step[1]]) {
-            (center.u - m.u, center.v - m.v)
-        } else {
-            return (0.0, 0.0);
-        };
-        // Unwrap 360-degree cylinder seam jumps across 0/1.
-        let du = if du.abs() > 0.5 { du - du.round() } else { du };
-        (du * 4.0, dv * 4.0)
-    };
-    let (du_dx, dv_dx) = deriv([0.25 * dx_ndc, 0.0]);
-    let (du_dy, dv_dy) = deriv([0.0, 0.25 * dy_ndc]);
-    let (w, h) = (f64::from(cam_w), f64::from(cam_h));
-    let dx_sq = (du_dx * w).powi(2) + (dv_dx * h).powi(2);
-    let dy_sq = (du_dy * w).powi(2) + (dv_dy * h).powi(2);
-    let footprint_sq = dx_sq.max(dy_sq);
-    if !footprint_sq.is_finite() || footprint_sq <= RGSS_MIN_SQ {
-        return sample(center.u, center.v);
-    }
-
-    let inv_span = 1.0 / (RGSS_FULL_SQ - RGSS_MIN_SQ);
-    let spread_x = ((dx_sq - RGSS_MIN_SQ) * inv_span).clamp(0.0, 1.0);
-    let spread_y = ((dy_sq - RGSS_MIN_SQ) * inv_span).clamp(0.0, 1.0);
-    let (sdu_dx, sdv_dx) = (du_dx * spread_x, dv_dx * spread_x);
-    let (sdu_dy, sdv_dy) = (du_dy * spread_y, dv_dy * spread_y);
-
-    let mut accum = [0.0f64; 3];
-    let mut weight = 0.0f64;
-    for (ox, oy) in RGSS_OFFSETS {
-        let tu = center.u + ox * sdu_dx + oy * sdu_dy;
-        let tv = center.v + ox * sdv_dx + oy * sdv_dy;
-        if (0.0..=1.0).contains(&tu) && (0.0..=1.0).contains(&tv) {
-            let c = sample(tu, tv);
-            accum[0] += c[0];
-            accum[1] += c[1];
-            accum[2] += c[2];
-            weight += 1.0;
-        }
-    }
-    if weight > 0.0 {
-        let inv = 1.0 / weight;
-        [accum[0] * inv, accum[1] * inv, accum[2] * inv]
-    } else {
-        sample(center.u, center.v)
-    }
-}
-
-/// Composite an ordered surface list into an opaque RGBA buffer.
-///
-/// Surface `i` samples source `i` through `samplers[i]`. Surfaces apply in
-/// order: the first covered surface lays the base, later ones blend over it
-/// per their [`BlendRule`]. This is the projection-agnostic core the
-/// N-surface projections (mono cylinder next) drive.
-fn composite_rgba(
-    surfaces: &[(Box<dyn SurfaceMap>, BlendRule)],
-    sizes: &[(u32, u32)],
-    samplers: &[&dyn Fn(f64, f64) -> [f64; 3]],
-    out_w: u32,
-    out_h: u32,
+/// Direct `PreparedMap` gather path for mono [`SphericalMap`] calibrations
+/// (`Panini`, `Equirectangular`, `Cylinder`), matching `mono_surface.wgsl`.
+fn stitch_mono_rgba(
+    in_map: SphericalMap,
+    calib: &Calibration,
+    viewport_size: &ViewportSize,
+    out_map: SphericalMap,
+    layout: &crate::source::StreamLayout,
+    samplers: &[impl Fn(f64, f64) -> [f64; 3]],
 ) -> Vec<u8> {
-    // A real assert (not debug): a length mismatch would make the zip
-    // silently truncate in release and composite a wrong image with no
-    // error. Once per frame, so the check is free next to the per-pixel
-    // work.
-    assert_eq!(
-        surfaces.len(),
-        samplers.len(),
-        "projection emitted {} surfaces but the kernel supplied {} samplers",
-        surfaces.len(),
-        samplers.len()
-    );
-    assert_eq!(
-        surfaces.len(),
-        sizes.len(),
-        "projection emitted {} surfaces but the kernel supplied {} sizes",
-        surfaces.len(),
-        sizes.len()
-    );
+    let out_w = viewport_size.width;
+    let out_h = viewport_size.height;
     let mut out = vec![0u8; (out_w * out_h * 4) as usize];
-    let viewport_size = ViewportSize {
-        width: out_w,
-        height: out_h,
+    let (Some(prep_out), Some(prep_in)) = (
+        out_map.prepare(f64::from(out_w) / f64::from(out_h)),
+        in_map.prepare(1.0),
+    ) else {
+        for chunk in out.chunks_exact_mut(4) {
+            chunk[3] = 255;
+        }
+        return out;
     };
+    let r_w2s = crate::projection::camera_rig::framing_world_to_rig(&calib.framing);
+    let binding = layout.cameras[0];
+    let disp_size = layout.stream_sizes[binding.stream];
+    let sampler = &samplers[binding.stream];
+    let (u_scale, v_scale) = binding.uv_scale_f64(disp_size);
+    let uv_clamp = binding.uv_clamp_f64(disp_size);
+    let wraps_360 = prep_in.wraps_360();
+    let full_width_wrap = wraps_360 && u_scale >= 1.0 - 1e-6;
+    let (w, h) = (f64::from(disp_size.0), f64::from(disp_size.1));
     let dx_ndc = 2.0 / f64::from(out_w);
     let dy_ndc = -2.0 / f64::from(out_h);
+    let eval_local = |ndc: [f64; 2]| -> Option<[f64; 2]> {
+        let ray_w = prep_out.ndc_to_ray(ndc)?;
+        prep_in.ray_to_uv(r_w2s * ray_w)
+    };
+
     for py in 0..out_h {
         for px in 0..out_w {
-            let mut rgb = [0.0f64; 3];
-            let mut covered = false;
             let ndc = viewport_size.pixel_ndc(px, py);
-            for (((map, rule), &size), &sample) in surfaces.iter().zip(sizes).zip(samplers) {
-                if let Some(s) = map.sample_uv(ndc) {
-                    if !covered {
-                        rgb = sample_surface_aa(map.as_ref(), sample, s, ndc, dx_ndc, dy_ndc, size);
-                        covered = true;
+            let rgb = if let Some(center) = eval_local(ndc) {
+                let local_center = [
+                    if wraps_360 {
+                        center[0].rem_euclid(1.0)
                     } else {
-                        let alpha = rule.alpha(s.edge);
-                        if alpha > 0.0 {
-                            let src = sample_surface_aa(
-                                map.as_ref(),
-                                sample,
-                                s,
-                                ndc,
-                                dx_ndc,
-                                dy_ndc,
-                                size,
-                            );
-                            rgb = [
-                                rgb[0] + (src[0] - rgb[0]) * alpha,
-                                rgb[1] + (src[1] - rgb[1]) * alpha,
-                                rgb[2] + (src[2] - rgb[2]) * alpha,
-                            ];
+                        center[0]
+                    },
+                    center[1],
+                ];
+                let mapped_clamped = binding.map_uv(local_center[0], local_center[1], disp_size);
+                let mapped_center = if full_width_wrap {
+                    [local_center[0], mapped_clamped[1]]
+                } else {
+                    mapped_clamped
+                };
+                // Compute derivatives in tile-local coordinates when `wraps_360` is true so
+                // sub-width packed 360° tiles unwrap cleanly across longitude ±π, then scale
+                // by `uv_scale` for footprint measurement.
+                let deriv = |step: [f64; 2]| -> (f64, f64) {
+                    let (du, dv) = if let Some(p) = eval_local([ndc[0] + step[0], ndc[1] + step[1]])
+                    {
+                        if wraps_360 {
+                            let mut du = p[0] - center[0];
+                            if du.abs() > 0.5 {
+                                du -= du.round();
+                            }
+                            (du, p[1] - center[1])
+                        } else {
+                            let mp = binding.map_uv(p[0], p[1], disp_size);
+                            (mp[0] - mapped_center[0], mp[1] - mapped_center[1])
+                        }
+                    } else if let Some(m) = eval_local([ndc[0] - step[0], ndc[1] - step[1]]) {
+                        if wraps_360 {
+                            let mut du = center[0] - m[0];
+                            if du.abs() > 0.5 {
+                                du -= du.round();
+                            }
+                            (du, center[1] - m[1])
+                        } else {
+                            let mm = binding.map_uv(m[0], m[1], disp_size);
+                            (mapped_center[0] - mm[0], mapped_center[1] - mm[1])
+                        }
+                    } else {
+                        return (0.0, 0.0);
+                    };
+                    (du * 4.0, dv * 4.0)
+                };
+                let (du_dx, dv_dx) = deriv([0.25 * dx_ndc, 0.0]);
+                let (du_dy, dv_dy) = deriv([0.0, 0.25 * dy_ndc]);
+                let (du_dx_stream, dv_dx_stream) = if wraps_360 {
+                    (du_dx * u_scale, dv_dx * v_scale)
+                } else {
+                    (du_dx, dv_dx)
+                };
+                let (du_dy_stream, dv_dy_stream) = if wraps_360 {
+                    (du_dy * u_scale, dv_dy * v_scale)
+                } else {
+                    (du_dy, dv_dy)
+                };
+                let dx_sq = (du_dx_stream * w).powi(2) + (dv_dx_stream * h).powi(2);
+                let dy_sq = (du_dy_stream * w).powi(2) + (dv_dy_stream * h).powi(2);
+                let footprint_sq = dx_sq.max(dy_sq);
+                if !footprint_sq.is_finite() || footprint_sq <= RGSS_MIN_SQ {
+                    sampler(mapped_center[0], mapped_center[1])
+                } else {
+                    let inv_span = 1.0 / (RGSS_FULL_SQ - RGSS_MIN_SQ);
+                    let spread_x = ((dx_sq - RGSS_MIN_SQ) * inv_span).clamp(0.0, 1.0);
+                    let spread_y = ((dy_sq - RGSS_MIN_SQ) * inv_span).clamp(0.0, 1.0);
+                    let (sdu_dx, sdv_dx) = (du_dx * spread_x, dv_dx * spread_x);
+                    let (sdu_dy, sdv_dy) = (du_dy * spread_y, dv_dy * spread_y);
+                    let (mut accum, mut weight) = ([0.0f64; 3], 0.0f64);
+                    for (ox, oy) in RGSS_OFFSETS {
+                        if wraps_360 {
+                            let local_u =
+                                (local_center[0] + ox * sdu_dx + oy * sdu_dy).rem_euclid(1.0);
+                            let tv = mapped_center[1] + (ox * sdv_dx + oy * sdv_dy) * v_scale;
+                            if tv >= uv_clamp[1] && tv <= uv_clamp[3] {
+                                let tu = if full_width_wrap {
+                                    local_u
+                                } else {
+                                    binding.map_uv(local_u, local_center[1], disp_size)[0]
+                                };
+                                let c = sampler(tu, tv);
+                                accum[0] += c[0];
+                                accum[1] += c[1];
+                                accum[2] += c[2];
+                                weight += 1.0;
+                            }
+                        } else {
+                            let raw_u = mapped_center[0] + ox * sdu_dx + oy * sdu_dy;
+                            let tv = mapped_center[1] + ox * sdv_dx + oy * sdv_dy;
+                            if raw_u >= uv_clamp[0]
+                                && raw_u <= uv_clamp[2]
+                                && tv >= uv_clamp[1]
+                                && tv <= uv_clamp[3]
+                            {
+                                let c = sampler(raw_u, tv);
+                                accum[0] += c[0];
+                                accum[1] += c[1];
+                                accum[2] += c[2];
+                                weight += 1.0;
+                            }
                         }
                     }
+                    if weight > 0.0 {
+                        let inv = 1.0 / weight;
+                        [accum[0] * inv, accum[1] * inv, accum[2] * inv]
+                    } else {
+                        sampler(mapped_center[0], mapped_center[1])
+                    }
                 }
-            }
+            } else {
+                [0.0; 3]
+            };
             let i = ((py * out_w + px) * 4) as usize;
             out[i] = to_u8(rgb[0]);
             out[i + 1] = to_u8(rgb[1]);
@@ -388,14 +583,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn smoothstep_endpoints_and_midpoint() {
-        use crate::stitch::smoothstep;
-        assert_eq!(smoothstep(0.0, 1.0, -1.0), 0.0);
-        assert_eq!(smoothstep(0.0, 1.0, 2.0), 1.0);
-        assert!((smoothstep(0.0, 1.0, 0.5) - 0.5).abs() < 1e-12);
-    }
-
-    #[test]
     fn to_u8_rounds_and_clamps() {
         assert_eq!(to_u8(0.0), 0);
         assert_eq!(to_u8(1.0), 255);
@@ -447,99 +634,74 @@ mod tests {
         }
     }
 
-    struct FixedSurface {
-        samples: Vec<Option<crate::stitch::SurfaceUv>>,
-        width: u32,
-    }
-
-    impl SurfaceMap for FixedSurface {
-        fn sample_uv(&self, [ndc_x, _]: [f64; 2]) -> Option<crate::stitch::SurfaceUv> {
-            let px = (((ndc_x + 1.0) * 0.5) * f64::from(self.width)).floor() as usize;
-            self.samples[px]
-        }
-
-        fn covers_ndc(&self, _min: [f64; 2], _max: [f64; 2], _rotation_bound: f64) -> bool {
-            false
-        }
-    }
-
     #[test]
-    fn composite_rgba_preserves_single_source_and_blends_overlap() {
-        use crate::stitch::SurfaceUv;
+    fn stacked_frame_packed_camera_rig_renders_both_tiles_without_bleed() {
+        use crate::calibration::{Calibration, Framing, Lens};
+        use crate::geometry::RenderPose;
+        use crate::projection::{CameraRig, SphericalMap};
+        use crate::render::viewport::ViewportSize;
+        use crate::source::StreamLayout;
 
-        let uv = |edge| {
-            Some(SurfaceUv {
-                u: 0.5,
-                v: 0.5,
-                edge,
-            })
+        let lens = Lens::fisheye(64, 64, 40.0, 40.0, 32.0, 32.0, [0.0; 4]);
+        let rig = CameraRig::dual_yaw(70.0_f64.to_radians(), 0.02);
+        let cal = Calibration::new(vec![lens.clone(), lens], rig, Framing::default());
+        cal.validate().unwrap();
+        let layout = StreamLayout::stacked_grid(64, 64, 2, 1, 2).unwrap();
+
+        // Single 64x128 NV12 stream: top half (Cam 0) bright red-ish luma/chroma, bottom half (Cam 1) dark blue-ish.
+        let mut y = vec![0u8; 64 * 128];
+        for row in 0..64 {
+            for col in 0..64 {
+                y[row * 64 + col] = 220;
+            }
+        }
+        for row in 64..128 {
+            for col in 0..64 {
+                y[row * 64 + col] = 40;
+            }
+        }
+        let mut uv = vec![128u8; 64 * 64];
+        for row in 0..32 {
+            for col in 0..32 {
+                uv[row * 64 + col * 2] = 90;
+                uv[row * 64 + col * 2 + 1] = 220;
+            }
+        }
+        for row in 32..64 {
+            for col in 0..32 {
+                uv[row * 64 + col * 2] = 220;
+                uv[row * 64 + col * 2 + 1] = 90;
+            }
+        }
+
+        let frames = [Nv12Planes { y: &y, uv: &uv }];
+        let viewport = ViewportSize {
+            width: 64,
+            height: 32,
         };
-        // 8 pixels covering every state:
-        // 0: neither valid -> uncovered black
-        // 1: left-only -> full left
-        // 2: right-only, edge < 0 (nominal alpha = 0) -> full right
-        // 3: right-only, edge = 0 (nominal alpha = 0) -> full right
-        // 4: right-only, edge = 0.1 (nominal alpha = 0.5) -> full right
-        // 5: both valid, edge = 0.0 (alpha = 0) -> full left
-        // 6: both valid, edge = 0.1 (alpha = 0.5) -> 50/50 blend
-        // 7: both valid, edge = 0.2 (alpha = 1.0) -> full right
-        let left = FixedSurface {
-            width: 8,
-            samples: vec![None, uv(0.5), None, None, None, uv(0.5), uv(0.5), uv(0.5)],
+        let rgba = stitch_chart_rgba(
+            &frames,
+            &layout,
+            &cal,
+            &viewport,
+            SphericalMap::Perspective(RenderPose {
+                yaw: 0.0,
+                pitch: 0.0,
+                fov_degrees: 50.0,
+            }),
+            YuvColor::default(),
+        )
+        .expect("stacked 1-stream 2-cam stitch must succeed");
+
+        let px = |x: usize, row: usize| {
+            let i = (row * 64 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
         };
-        let right = FixedSurface {
-            width: 8,
-            samples: vec![
-                None,
-                None,
-                uv(-0.1),
-                uv(0.0),
-                uv(0.1),
-                uv(0.0),
-                uv(0.1),
-                uv(0.2),
-            ],
-        };
-        let surfaces: Vec<(Box<dyn SurfaceMap>, BlendRule)> = vec![
-            (Box::new(left), BlendRule::Opaque),
-            (
-                Box::new(right),
-                BlendRule::Smoothstep {
-                    width: 0.2,
-                    offset: 0.0,
-                },
-            ),
-        ];
-        let left_sampler = |_: f64, _: f64| [0.2, 0.4, 0.8];
-        let right_sampler = |_: f64, _: f64| [1.0, 0.6, 0.0];
-        let samplers: Vec<&dyn Fn(f64, f64) -> [f64; 3]> = vec![&left_sampler, &right_sampler];
-
-        let out = composite_rgba(&surfaces, &[(8, 8); 2], &samplers, 8, 1);
-        let px = |i: usize| [out[i * 4], out[i * 4 + 1], out[i * 4 + 2], out[i * 4 + 3]];
-
-        let left_rgb = [to_u8(0.2), to_u8(0.4), to_u8(0.8), 255];
-        let right_rgb = [to_u8(1.0), to_u8(0.6), to_u8(0.0), 255];
-        let mid_rgb = [to_u8(0.6), to_u8(0.5), to_u8(0.4), 255];
-
-        assert_eq!(px(0), [0, 0, 0, 255], "neither valid must stay uncovered");
-        assert_eq!(px(1), left_rgb, "left-only must be opaque left");
-        assert_eq!(
-            px(2),
-            right_rgb,
-            "right-only with edge < 0 must be opaque right"
-        );
-        assert_eq!(
-            px(3),
-            right_rgb,
-            "right-only with edge = 0 must be opaque right"
-        );
-        assert_eq!(
-            px(4),
-            right_rgb,
-            "right-only with fractional weight must be opaque right"
-        );
-        assert_eq!(px(5), left_rgb, "both valid at alpha=0 must stay left");
-        assert_eq!(px(6), mid_rgb, "both valid at alpha=0.5 must blend 50/50");
-        assert_eq!(px(7), right_rgb, "both valid at alpha=1 must be right");
+        let left_px = px(8, 16);
+        let right_px = px(55, 16);
+        // Left side samples top tile (bright red-ish: high R, lower B).
+        assert!(left_px[0] > 200 && left_px[2] < 180, "left={left_px:?}");
+        // Right side samples bottom tile (dark blue-ish: low R, higher B).
+        assert!(right_px[2] > 120 && right_px[0] < 60, "right={right_px:?}");
     }
 }

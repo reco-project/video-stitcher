@@ -108,22 +108,16 @@ impl NativeDelivery {
         let _ = (color, rotations);
         match spec.backend {
             #[cfg(target_os = "linux")]
-            DecodeBackend::Cuda => cuda::allocate(
-                gpu,
-                sizes,
-                pixel_format,
-                color,
-                [rotations[0], rotations.get(1).copied().unwrap_or(0)],
-            )
-            .inspect_err(|error| log::info!("CUDA shared textures unavailable: {error}"))
-            .ok()
-            .map(|pools| Self {
-                spec,
-                kind: DeliveryKind::Cuda {
-                    pools,
-                    format: pixel_format,
-                },
-            }),
+            DecodeBackend::Cuda => cuda::allocate(gpu, sizes, pixel_format, color, rotations)
+                .inspect_err(|error| log::info!("CUDA shared textures unavailable: {error}"))
+                .ok()
+                .map(|pools| Self {
+                    spec,
+                    kind: DeliveryKind::Cuda {
+                        pools,
+                        format: pixel_format,
+                    },
+                }),
             #[cfg(target_os = "linux")]
             DecodeBackend::Vaapi => {
                 if !gpu.supports_dmabuf_zero_copy() {
@@ -168,7 +162,7 @@ impl NativeDelivery {
         sizes: &[(u32, u32)],
         pixel_format: GpuPixelFormat,
         color: YuvColor,
-        rotations: [i32; 2],
+        rotations: &[i32],
     ) -> Result<Self, String> {
         let spec = rtsp_zero_copy_path(backend)
             .ok_or_else(|| format!("RTSP zero-copy is unavailable for {backend}"))?;

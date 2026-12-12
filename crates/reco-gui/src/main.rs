@@ -235,8 +235,6 @@ struct AppState {
     pose: PoseControl,
     /// A changed frame or control needs rendering even while playback is paused.
     preview_dirty: bool,
-    /// Keep polling the first coverage build even when playback is paused.
-    coverage_pending: bool,
     coverage_error_reported: bool,
     /// Interrupt flag for a running export. Set to true when the user
     /// clicks Cancel; StitchJob checks it between frames and aborts.
@@ -576,7 +574,6 @@ impl AppState {
             auto_export_base: None,
             pose: preview_pose_control(None),
             preview_dirty: false,
-            coverage_pending: false,
             coverage_error_reported: false,
             export_interrupted: Arc::new(AtomicBool::new(false)),
             export_thread: None,
@@ -608,7 +605,6 @@ impl AppState {
         self.bridge = None;
         self.pose = preview_pose_control(None);
         self.preview_dirty = false;
-        self.coverage_pending = false;
         self.coverage_error_reported = false;
     }
 
@@ -710,9 +706,13 @@ impl AppState {
             PREVIEW_HEIGHT_DEFAULT,
         )
         .map_err(|e| format!("GPU init error: {e}"))?;
-        bridge
-            .engine_mut()
-            .set_show_seam_line(self.show_seam_line && cal.projection.l_shape().is_some());
+        bridge.engine_mut().set_show_seam_line(
+            self.show_seam_line
+                && cal
+                    .projection
+                    .camera_rig()
+                    .is_some_and(|r| r.cameras.len() >= 2),
+        );
         Ok(bridge)
     }
 
@@ -827,25 +827,44 @@ impl AppState {
         let Some(cal) = self.editor_calibration() else {
             return;
         };
-        if let Some(layout) = cal.projection.l_shape() {
-            app.set_cal_intersect(layout.intersect as f32);
-            app.set_cal_x_ty(layout.x_ty as f32);
+        if let Some(rig) = cal.projection.camera_rig()
+            && let Some(sep) = rig.dual_yaw_separation_rad()
+        {
+            app.set_cal_intersect((sep as f32).to_degrees());
+            app.set_cal_x_ty((rig.cameras[1].axis_pitch_rad() as f32).to_degrees());
         }
-        app.set_cal_camera_axis_offset(cal.framing.axis_offset as f32);
+        app.set_cal_camera_axis_offset((cal.framing.yaw as f32).to_degrees());
         app.set_rig_tilt((cal.framing.tilt as f32).to_degrees());
         app.set_rig_roll((cal.framing.roll as f32).to_degrees());
         app.set_blend_width(cal.projection.blend_width());
         app.set_seam_offset(cal.projection.seam_offset());
         app.set_lens_correction_amount(cal.lenses[0].correction);
         app.set_sync_offset(cal.sync_offset as i32);
-        let is_l_shape = cal.projection.l_shape().is_some();
-        app.set_is_l_shape(is_l_shape);
-        if !is_l_shape {
+        let has_seam = cal.projection.has_seam();
+        let stream_count = cal.projection.camera_count();
+        let has_lens = cal.projection.camera_rig().is_some();
+        let has_two_cam_rig = cal
+            .projection
+            .camera_rig()
+            .is_some_and(|r| r.cameras.len() == 2);
+        let lens_preview_available = supports_lens_preview(cal);
+        app.set_has_seam(has_seam);
+        app.set_stream_count(stream_count as i32);
+        app.set_has_lens(has_lens);
+        app.set_has_two_cam_rig(has_two_cam_rig);
+        app.set_lens_preview_available(lens_preview_available);
+        if !has_seam {
             app.set_show_seam_line(false);
         }
-        if cal.projection.camera_count() == 1 {
+        if !has_two_cam_rig {
             app.set_lens_selected_camera("left".into());
+            app.set_lens_preview_side("left".into());
+        }
+        if !lens_preview_available {
             app.set_lens_preview_active(false);
+            app.set_lens_preview_side("left".into());
+        }
+        if !(stream_count == 2 && has_two_cam_rig) {
             app.set_export_replay_enabled(false);
         }
         set_lens_sliders(app, &cal.lenses);
@@ -907,7 +926,7 @@ impl AppState {
         Ok(())
     }
 
-    /// Select only the inputs consumed by the calibration.
+    /// Select only the physical input streams consumed by the calibration.
     fn selected_inputs(&self, cal: &Calibration) -> Option<Vec<reco_io::FileInput>> {
         match cal.projection.camera_count() {
             1 => Some(vec![self.left_input.clone()?]),
@@ -932,6 +951,12 @@ impl AppState {
     fn load_calibration(&mut self, path: PathBuf) -> Result<bool, String> {
         let cal =
             Calibration::from_file(&path).map_err(|e| format!("Calibration load error: {e}"))?;
+        if cal.projection.camera_count() > 2 {
+            return Err(format!(
+                "This calibration uses {} cameras, which the desktop GUI does not support yet (max 2). Use the `reco stitch` CLI instead.",
+                cal.projection.camera_count()
+            ));
+        }
         let loaded_profile_ids = parse_lens_profile_ids(
             cal.metadata
                 .as_ref()
@@ -943,11 +968,13 @@ impl AppState {
             self.init_with_calibration(cal)?;
         } else {
             self.unload_pipeline();
-            if cal.projection.camera_count() == 1 {
+            if !supports_lens_preview(&cal) {
                 self.lens_preview_active = false;
                 self.lens_preview_side = "left".into();
+            } else if cal.projection.camera_count() == 1 {
+                self.lens_preview_side = "left".into();
             }
-            if cal.projection.l_shape().is_none() {
+            if !cal.projection.has_seam() {
                 self.show_seam_line = false;
             }
             self.cal_baseline = Some(cal.clone());
@@ -971,14 +998,18 @@ impl AppState {
         if self.playback.is_live() {
             let sizes = self.playback.source_sizes().unwrap().to_vec();
             if sizes.len() != cal.projection.camera_count() {
-                return Err("Disconnect live inputs before changing the camera count.".into());
+                return Err(
+                    "Disconnect live inputs before changing the input stream count.".into(),
+                );
             }
             let bridge = self.build_bridge(cal, sizes)?;
-            if cal.projection.camera_count() == 1 {
+            if !supports_lens_preview(cal) {
                 self.lens_preview_active = false;
                 self.lens_preview_side = "left".into();
+            } else if cal.projection.camera_count() == 1 {
+                self.lens_preview_side = "left".into();
             }
-            if cal.projection.l_shape().is_none() {
+            if !cal.projection.has_seam() {
                 self.show_seam_line = false;
             }
             self.bridge = Some(bridge);
@@ -1021,11 +1052,13 @@ impl AppState {
 
         self.cancel_calibration();
         let _ = self.stop_recording();
-        if cal.projection.camera_count() == 1 {
+        if !supports_lens_preview(cal) {
             self.lens_preview_active = false;
             self.lens_preview_side = "left".into();
+        } else if cal.projection.camera_count() == 1 {
+            self.lens_preview_side = "left".into();
         }
-        if cal.projection.l_shape().is_none() {
+        if !cal.projection.has_seam() {
             self.show_seam_line = false;
         }
         self.playback = playback;
@@ -1190,7 +1223,12 @@ impl AppState {
         if self.lens_preview_active {
             let bridge = self.bridge.as_mut()?;
             let cal = bridge.engine().calibration();
-            let camera = usize::from(self.lens_preview_side == "right");
+            if !supports_lens_preview(cal) {
+                return None;
+            }
+            let camera = usize::from(
+                self.lens_preview_side == "right" && cal.projection.camera_count() >= 2,
+            );
             let size = *bridge.engine().source_sizes().get(camera)?;
             let params = cal.lenses.get(camera)?.clone();
             return match bridge.render_lens_preview(frame, camera, size, &params) {
@@ -1408,15 +1446,11 @@ impl AppState {
     /// Accept the render-space input through the engine, discarding blocked deltas.
     fn clamp_targets(&mut self) -> bool {
         let Some(bridge) = self.bridge.as_mut() else {
-            self.coverage_pending = false;
             return false;
         };
         let renderer = bridge.engine_mut();
         renderer.set_constrained_look(self.use_constrained_look);
-        let result = self.pose.constrain_preview(renderer);
-        self.coverage_pending = result.is_ok()
-            && self.use_constrained_look
-            && renderer.coverage_max_fov_degrees().is_none();
+        let result = self.pose.constrain(renderer);
         if let Err(error) = result {
             if !self.coverage_error_reported {
                 log::error!("Cannot fit preview: {error}");
@@ -1525,6 +1559,14 @@ fn file_handle_to_path(handle: rfd::FileHandle) -> PathBuf {
 
 fn file_handles_to_paths(handles: Vec<rfd::FileHandle>) -> Vec<PathBuf> {
     handles.into_iter().map(file_handle_to_path).collect()
+}
+
+/// Lens preview renders a single camera stream flat; it is available for 1- or 2-camera
+/// `CameraRig` calibrations whose physical streams map 1:1 to logical cameras (not stacked atlases).
+fn supports_lens_preview(cal: &Calibration) -> bool {
+    cal.projection
+        .camera_rig()
+        .is_some_and(|r| r.cameras.len() <= 2)
 }
 
 /// Seed the Slint lens-tune sliders and their display ranges from a
@@ -2710,8 +2752,8 @@ fn main() -> anyhow::Result<()> {
             return;
         };
         state_ref.borrow_mut().edit_calibration(&app, |cal| {
-            if let Some(layout) = cal.projection.l_shape_mut() {
-                layout.blend_width = v;
+            if let Some(rig) = cal.projection.camera_rig_mut() {
+                rig.blend_width_rad = v;
             }
         });
     });
@@ -2727,8 +2769,11 @@ fn main() -> anyhow::Result<()> {
             reco_core::projection::SEAM_OFFSET_RANGE,
         );
         state_ref.borrow_mut().edit_calibration(&app, |cal| {
-            if let Some(layout) = cal.projection.l_shape_mut() {
-                layout.seam_offset = v;
+            if let Some(rig) = cal.projection.camera_rig_mut()
+                && rig.cameras.len() == 2
+            {
+                rig.cameras[0].seam_bias_rad = f64::from(v);
+                rig.cameras[1].seam_bias_rad = 0.0;
             }
         });
     });
@@ -2788,37 +2833,44 @@ fn main() -> anyhow::Result<()> {
 
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
-    app.on_changed_cal_intersect(move |v| {
+    app.on_changed_cal_intersect(move |deg| {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
         state_ref.borrow_mut().edit_calibration(&app, |cal| {
-            if let Some(layout) = cal.projection.l_shape_mut() {
-                layout.intersect = v as f64;
+            if let Some(rig) = cal.projection.camera_rig_mut()
+                && let Some(cur_sep) = rig.dual_yaw_separation_rad()
+            {
+                let d_sep = f64::from(deg).to_radians() - cur_sep;
+                rig.cameras[0].apply_so3_delta(0.0, -0.5 * d_sep, 0.0);
+                rig.cameras[1].apply_so3_delta(0.0, 0.5 * d_sep, 0.0);
             }
         });
     });
 
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
-    app.on_changed_cal_camera_axis_offset(move |v| {
+    app.on_changed_cal_camera_axis_offset(move |deg| {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
         state_ref.borrow_mut().edit_calibration(&app, |cal| {
-            cal.framing.axis_offset = v as f64;
+            cal.framing.yaw = f64::from(deg).to_radians();
         });
     });
 
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
-    app.on_changed_cal_x_ty(move |v| {
+    app.on_changed_cal_x_ty(move |deg| {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
         state_ref.borrow_mut().edit_calibration(&app, |cal| {
-            if let Some(layout) = cal.projection.l_shape_mut() {
-                layout.x_ty = v as f64;
+            if let Some(rig) = cal.projection.camera_rig_mut()
+                && rig.cameras.len() >= 2
+            {
+                let d_pitch = f64::from(deg).to_radians() - rig.cameras[1].axis_pitch_rad();
+                rig.cameras[1].apply_so3_delta(d_pitch, 0.0, 0.0);
             }
         });
     });
@@ -3114,6 +3166,19 @@ fn main() -> anyhow::Result<()> {
             return;
         };
         let mut s = state_ref.borrow_mut();
+        if app.get_lens_preview_active()
+            && !s.calibration.as_ref().is_some_and(supports_lens_preview)
+        {
+            app.set_lens_preview_active(false);
+            s.lens_preview_active = false;
+            s.toasts.push(
+                crate::toast::Severity::Info,
+                "Lens preview unavailable",
+                "Single-camera lens preview requires a 1- or 2-camera rig with separate streams.",
+            );
+            crate::toast::sync_to_ui(&s.toasts, &app);
+            return;
+        }
         if s.is_recording() && app.get_lens_preview_active() {
             app.set_lens_preview_active(false);
             s.toasts.push(
@@ -3187,7 +3252,10 @@ fn main() -> anyhow::Result<()> {
                 .into(),
             );
             app.set_export_quality(s.user_settings.default_quality.clone().into());
-            let count = s.calibration.as_ref().map_or(0, |cal| cal.lenses.len());
+            let count = s
+                .calibration
+                .as_ref()
+                .map_or(0, |cal| cal.projection.camera_count());
             let choices: Vec<slint::SharedString> = std::iter::once("No source audio".into())
                 .chain((1..=count).map(|index| format!("Camera {index}").into()))
                 .collect();
@@ -3207,7 +3275,11 @@ fn main() -> anyhow::Result<()> {
             if app.get_export_end_secs() == 0.0 {
                 app.set_export_end_secs(clip_secs);
             }
-            match s.calibration.as_ref().map(|cal| cal.native_panorama(None)) {
+            match s
+                .calibration
+                .as_ref()
+                .map(|cal| cal.fit_map(reco_core::projection::FitMapRequest::Perspective, None))
+            {
                 Some(Ok(native)) => {
                     app.set_export_native_available(true);
                     app.set_export_native_width(native.width as i32);
@@ -3392,19 +3464,22 @@ fn main() -> anyhow::Result<()> {
         let output = PathBuf::from(output_str);
         let native_panorama = app.get_export_native_panorama();
         let (width, height, fixed_pose) = if native_panorama {
-            match cal.native_panorama(None) {
+            match cal.fit_map(reco_core::projection::FitMapRequest::Perspective, None) {
                 Ok(native) => {
+                    let pose = native
+                        .perspective_pose()
+                        .expect("perspective fit yields RenderPose");
                     app.set_export_width(native.width as i32);
                     app.set_export_height(native.height as i32);
                     log::info!(
                         "GUI native panorama export: {}x{} (yaw={:.2} deg, pitch={:.2} deg, vfov={:.2} deg)",
                         native.width,
                         native.height,
-                        native.pose.yaw.to_degrees(),
-                        native.pose.pitch.to_degrees(),
-                        native.pose.fov_degrees,
+                        pose.yaw.to_degrees(),
+                        pose.pitch.to_degrees(),
+                        pose.fov_degrees,
                     );
-                    (native.width, native.height, Some(native.pose))
+                    (native.width, native.height, Some(pose))
                 }
                 Err(error) => {
                     app.set_export_error_text(error.to_string().into());
@@ -3906,7 +3981,7 @@ fn main() -> anyhow::Result<()> {
             // nudge Slint to keep redrawing so BeforeRendering fires
             // even if nothing marked the window dirty yet.
             if let Some(app) = app_weak.upgrade()
-                && (app.get_playing() || s.preview_dirty || s.coverage_pending)
+                && (app.get_playing() || s.preview_dirty)
             {
                 app.window().request_redraw();
             }
@@ -3956,20 +4031,6 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
     }
 
     let camera_changed = s.resolve_camera();
-    if let Some(app) = app_weak.upgrade() {
-        const PREPARING: &str = "Updating coverage… preview may show black edges";
-        if s.coverage_pending {
-            if app.get_status_text() != PREPARING {
-                app.set_status_text(PREPARING.into());
-            }
-        } else if app.get_status_text() == PREPARING {
-            app.set_status_text(if s.coverage_error_reported {
-                "Coverage unavailable; preview remains unconstrained".into()
-            } else {
-                "Coverage ready".into()
-            });
-        }
-    }
     let video_advanced = match s.playback.tick() {
         Ok(advanced) => advanced,
         Err(e) => {

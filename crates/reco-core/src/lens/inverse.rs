@@ -82,8 +82,55 @@ fn polynomial_roots(coefficients: &[f64], lower: f64, upper: f64) -> Option<Root
     Some(roots)
 }
 
+/// First off-axis angle `θ ∈ [0, max_limit]` where `dθ_d/dθ <= min_deriv`,
+/// found algebraically by isolating roots of the quartic radial derivative in `θ²`.
+///
+/// Returns `None` if coefficients are non-finite or `min_deriv >= 1.0`.
+pub(crate) fn first_derivative_cutoff(
+    distortion: &[f64; 4],
+    correction: f64,
+    min_deriv: f64,
+    max_limit: f64,
+) -> Option<f64> {
+    let coefficients = distortion.map(|k| k * correction);
+    if !correction.is_finite()
+        || !min_deriv.is_finite()
+        || !max_limit.is_finite()
+        || max_limit <= 0.0
+        || min_deriv >= 1.0
+        || coefficients.iter().any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    if coefficients.iter().all(|&k| k == 0.0) {
+        return Some(max_limit);
+    }
+    let c0 = 1.0 - min_deriv;
+    let scale = coefficients
+        .iter()
+        .map(|v| v.abs())
+        .fold(c0.abs().max(1.0), f64::max);
+    let roots = polynomial_roots(
+        &[
+            c0 / scale,
+            3.0 * (coefficients[0] / scale),
+            5.0 * (coefficients[1] / scale),
+            7.0 * (coefficients[2] / scale),
+            9.0 * (coefficients[3] / scale),
+        ],
+        0.0,
+        max_limit * max_limit,
+    )?;
+    Some(if roots.len == 0 {
+        max_limit
+    } else {
+        roots.values[0].sqrt().min(max_limit)
+    })
+}
+
 /// Solve only the increasing branch connected to the optical axis, before its first stationary point.
-pub(super) fn theta(radius: f64, distortion: &[f64; 4], correction: f64) -> Option<f64> {
+#[cfg(test)]
+pub(crate) fn theta(radius: f64, distortion: &[f64; 4], correction: f64) -> Option<f64> {
     if radius == 0.0 && distortion.iter().all(|k| (k * correction).is_finite()) {
         return Some(0.0);
     }
@@ -91,6 +138,7 @@ pub(super) fn theta(radius: f64, distortion: &[f64; 4], correction: f64) -> Opti
 }
 
 /// A prepared central branch, reused across source correspondence queries.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Inverse {
     coefficients: [f64; 4],
     upper: f64,
@@ -98,38 +146,29 @@ pub(crate) struct Inverse {
 }
 
 impl Inverse {
+    #[cfg(test)]
     pub(crate) fn new(distortion: &[f64; 4], correction: f64) -> Option<Self> {
-        let coefficients = distortion.map(|k| k * correction);
-        if coefficients.iter().any(|v| !v.is_finite()) {
+        Self::with_bounds(
+            distortion,
+            correction,
+            0.0,
+            std::f64::consts::FRAC_PI_2 - f64::EPSILON,
+        )
+    }
+
+    /// Build a central-branch KB4 inverse bounded to `[0, upper]` where `dθ_d/dθ > min_deriv`
+    /// and `upper <= max_limit`.
+    pub(crate) fn with_bounds(
+        distortion: &[f64; 4],
+        correction: f64,
+        min_deriv: f64,
+        max_limit: f64,
+    ) -> Option<Self> {
+        if !min_deriv.is_finite() || min_deriv < 0.0 {
             return None;
         }
-        if coefficients.iter().all(|&k| k == 0.0) {
-            let upper = std::f64::consts::FRAC_PI_2 - f64::EPSILON;
-            return Some(Self {
-                coefficients,
-                upper,
-                max_radius: upper,
-            });
-        }
-        let end = std::f64::consts::FRAC_PI_2 - f64::EPSILON;
-        let scale = coefficients.iter().map(|v| v.abs()).fold(1.0, f64::max);
-        // The radial derivative is a quartic in theta squared. Its first zero bounds the central branch.
-        let stationary = polynomial_roots(
-            &[
-                1.0 / scale,
-                3.0 * (coefficients[0] / scale),
-                5.0 * (coefficients[1] / scale),
-                7.0 * (coefficients[2] / scale),
-                9.0 * (coefficients[3] / scale),
-            ],
-            0.0,
-            end * end,
-        )?;
-        let upper = if stationary.len == 0 {
-            end
-        } else {
-            stationary.values[0].sqrt().min(end)
-        };
+        let coefficients = distortion.map(|k| k * correction);
+        let upper = first_derivative_cutoff(distortion, correction, min_deriv, max_limit)?;
         let max_radius = super::kb4::theta_d(upper, &coefficients);
         if !max_radius.is_finite() || max_radius <= 0.0 {
             return None;
@@ -139,6 +178,10 @@ impl Inverse {
             upper,
             max_radius,
         })
+    }
+
+    pub(crate) fn upper(&self) -> f64 {
+        self.upper
     }
 
     pub(crate) fn theta(&self, radius: f64) -> Option<f64> {
@@ -152,9 +195,13 @@ impl Inverse {
         let mut upper = self.upper;
         let mut lower = 0.0;
         let mut theta = radius.min(upper * 0.5);
-        for _ in 0..48 {
+        let res_tol = 1e-13 * radius;
+        let bracket_tol = 1e-13 * self.upper;
+        let mut prev_abs_err = f64::INFINITY;
+        for _ in 0..64 {
             let residual = super::kb4::theta_d(theta, &coefficients) - radius;
-            if residual.abs() <= 1e-10 {
+            let abs_err = residual.abs();
+            if abs_err <= res_tol || (upper - lower) <= bracket_tol {
                 return Some(theta);
             }
             if residual < 0.0 {
@@ -162,15 +209,22 @@ impl Inverse {
             } else {
                 upper = theta;
             }
+            let mid = (lower + upper) * 0.5;
             let derivative = super::kb4::theta_d_prime(theta, &coefficients);
-            let next = theta - residual / derivative;
+            let next = if derivative.is_finite() && derivative > 0.0 && abs_err < 0.5 * prev_abs_err
+            {
+                theta - residual / derivative
+            } else {
+                mid
+            };
             theta = if next > lower && next < upper {
                 next
             } else {
-                (lower + upper) * 0.5
+                mid
             };
+            prev_abs_err = abs_err;
         }
-        None
+        Some((lower + upper) * 0.5)
     }
 }
 
@@ -188,17 +242,8 @@ pub(super) fn sensor_margin(lens: &crate::calibration::Lens) -> Option<f64> {
     {
         return None;
     }
-    let end = std::f64::consts::FRAC_PI_2 - 1e-6;
-    let roots = polynomial_roots(
-        &[0.99, 3.0 * d[0], 5.0 * d[1], 7.0 * d[2], 9.0 * d[3]],
-        0.0,
-        end * end,
-    )?;
-    let limit = if roots.len == 0 {
-        end
-    } else {
-        roots.values[0].sqrt()
-    };
+    let end = crate::projection::camera_rig::RIG_MAX_THETA_LIMIT;
+    let limit = first_derivative_cutoff(&lens.distortion, f64::from(lens.correction), 0.01, end)?;
     let capacity = super::kb4::theta_d(limit, &d);
     let corner = (lens.cx.max(f64::from(lens.width) - lens.cx) / lens.fx)
         .hypot(lens.cy.max(f64::from(lens.height) - lens.cy) / lens.fy);
@@ -254,6 +299,39 @@ mod tests {
         for coefficient in [-1e300, -1.0, 0.0, 1.0, 1e300] {
             assert_eq!(theta(0.0, &[coefficient; 4], 1.0), Some(0.0));
         }
+        assert!(Inverse::with_bounds(&[0.0; 4], 1.0, -0.01, 1.0).is_none());
+    }
+
+    #[test]
+    fn wide_angle_inverse_converges_across_full_domain_and_tiny_upper() {
+        // GoPro HERO10 KB4 profile up to π - 0.02 (large max_radius ~ 774).
+        let d = [0.0342, 0.0677, -0.0741, 0.0299];
+        let inv = Inverse::with_bounds(&d, 1.0, 0.01, std::f64::consts::PI - 0.02)
+            .expect("valid wide-angle inverse");
+        for i in 1..=2000 {
+            let r = inv.max_radius * (i as f64 / 2000.0);
+            let th = inv.theta(r).unwrap_or_else(|| {
+                panic!(
+                    "inverse failed at step {i}/2000 (r={r}, max_r={})",
+                    inv.max_radius
+                )
+            });
+            let r_back = super::super::kb4::theta_d(th, &inv.coefficients);
+            assert!(
+                (r_back - r).abs() <= 1e-10 * r.max(1.0),
+                "step {i}: r={r}, r_back={r_back}"
+            );
+        }
+
+        // Extreme negative k1 yields tiny upper; solver must still converge to upper (not 0.5*upper).
+        let tiny = Inverse::with_bounds(&[-1e30, 0.0, 0.0, 0.0], 1.0, 0.01, 1.0)
+            .expect("tiny-upper inverse");
+        let th_max = tiny.theta(tiny.max_radius).expect("max_radius must invert");
+        assert!(
+            ((th_max - tiny.upper) / tiny.upper).abs() < 1e-10,
+            "tiny upper convergence error: got {th_max}, expected {}",
+            tiny.upper
+        );
     }
 
     fn with_roots(roots: &[f64]) -> Vec<f64> {

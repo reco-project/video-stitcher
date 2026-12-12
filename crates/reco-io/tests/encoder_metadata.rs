@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use reco_core::calibration::{Calibration, Framing, Lens};
-use reco_core::projection::LShape;
+use reco_core::projection::CameraRig;
 use reco_core::source::{FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo, Yuv420pData};
 use reco_io::StitchJob;
 use reco_io::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
@@ -21,7 +21,7 @@ struct ConstantSource {
 impl FrameSource for ConstantSource {
     fn info(&self) -> SourceInfo {
         SourceInfo {
-            camera_sizes: vec![self.size, self.size],
+            layout: reco_core::source::StreamLayout::separate(vec![self.size, self.size]),
             fps: 30.0,
             fps_rational: Some((30, 1)),
             total_frames: Some(self.frames as u64),
@@ -85,18 +85,9 @@ fn stereo_calibration() -> Calibration {
     );
     Calibration::new(
         vec![lens.clone(), lens],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            x_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.05,
-            seam_offset: -0.02,
-        },
+        CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },

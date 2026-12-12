@@ -10,13 +10,13 @@ Download a prebuilt release or build from source (`cargo build --release -p reco
 
 Open the right **Workspace** inspector (`Setup` tab) to load sources:
 
-- **Video files** — Add one or more segments to **Left camera** and **Right camera** (or a single **Panorama** clip when a `Cylinder` calibration is loaded). Segments can be reordered or removed, and recent clips and calibrations are available from **Recent files…**.
+- **Video files** — Add one or more segments to **Left camera** and **Right camera** (or a single input clip for a mono panorama or single-stream rig calibration). Segments can be reordered or removed, and recent clips and calibrations are available from **Recent files…**.
 - **Live RTSP** — Load a saved rig calibration first, then open **Connect live…**. Enter per-camera `rtsp://` URLs (masked and kept in memory only — never written to disk or logs), measured timestamp offsets in microseconds (`0` if cameras share a clock), and output FPS (e.g., `30` or `30000/1001`). Live mode disables timeline seeking, manual frame sync editing, field ROI editing, and quick recording.
 
 ## Calibration & Lens Profiles
 
 - **Auto Calibrate** — In `Setup`, click **Auto Calibrate** (or **Re-calibrate**) on a stereo pair. Leave **Sync offset** blank for automatic IMU/audio sync, or enter an explicit frame offset. Expand **Calibration options** to keep supplied lenses fixed, choose frame count (`2`, `4`, `6`, or `8`), or skip trailing seconds. If verification returns `NeedsReview`, you can preview the candidate before saving.
-- **Adjust tab** — Fine-tune seam blend, seam position, optional seam-line overlay, rig tilt/roll, sync offset (file mode), and projection geometry (`intersect`, `axis_offset`, `x_ty`) live in the viewport.
+- **Adjust tab** — Fine-tune seam blend, seam offset, optional seam-line overlay, rig yaw/tilt/roll, sync offset (file mode), and rig geometry (yaw separation, right camera pitch) live in the viewport.
 - **Lens profiles** — Under **Lens**, open **Browse profiles…** to search 4,200+ embedded Gyroflow KB4 profiles (ranked by resolution and aspect ratio) and apply to Left, Right, or Both, or **Load from file…** for custom Reco/Gyroflow JSON files. Toggle **Lens preview (single camera)** to inspect each camera flat before stitching.
 - **Saving** — Click **Save calibration** in the top bar whenever changes are pending. Calibrations are saved atomically with up to 32 archived snapshots inside the JSON file.
 

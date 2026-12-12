@@ -77,6 +77,7 @@ pub(crate) mod kb4 {
     }
 
     /// Forward scale blended between equidistant (zero-polynomial) and full KB4 by `correction` in `[0, 1]`. Matches the shader's `mix(theta, theta_d, correction)` in `fisheye.wgsl`; zero correction still applies `atan(r) / r`, not the identity mapping.
+    #[cfg(test)]
     #[inline]
     pub fn kb4_forward_scale_with_correction(r: f64, d: &[f64; 4], correction: f64) -> f64 {
         if r < 1e-10 {
@@ -89,6 +90,7 @@ pub(crate) mod kb4 {
 }
 
 /// Inverse KB4 fisheye: distorted camera pixel `[0,1]` to extended plane UV.
+#[cfg(all(test, feature = "gpu"))]
 pub(crate) fn inverse_fisheye(dist_x: f64, dist_y: f64, params: &Lens) -> Option<(f64, f64)> {
     let w = params.width as f64;
     let h = params.height as f64;

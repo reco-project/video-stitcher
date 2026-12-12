@@ -681,7 +681,7 @@ mod tests {
                         vec![Lens::flat(64, 36)],
                         Cylinder::default(),
                         Framing {
-                            axis_offset: 0.0,
+                            yaw: 0.0,
                             tilt: 0.0,
                             roll: 0.0,
                         },
@@ -751,7 +751,7 @@ mod tests {
         use reco_io::ProcessingWindow;
 
         let mut info = reco_core::source::SourceInfo {
-            camera_sizes: vec![(128, 96); 2],
+            layout: reco_core::source::StreamLayout::separate(vec![(128, 96); 2]),
             fps: 30000.0 / 1001.0,
             fps_rational: Some((30000, 1001)),
             total_frames: Some(48),
@@ -804,12 +804,9 @@ mod tests {
         let expected_frames = (source.fps().unwrap() * 2.0).round() as u64;
         let cal = Calibration::new(
             vec![Lens::flat(source.width(), source.height())],
-            Cylinder {
-                surface_height: Some(2400.0),
-                ..Default::default()
-            },
+            Cylinder::default(),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -919,7 +916,7 @@ mod tests {
     #[test]
     fn native_panorama_export_request_skips_autocam_and_preflights_h264_dimensions() {
         use reco_core::calibration::{Calibration, Framing, Lens};
-        use reco_core::projection::LShape;
+        use reco_core::projection::CameraRig;
 
         let lens = Lens::fisheye(
             3840,
@@ -932,23 +929,20 @@ mod tests {
         );
         let cal = Calibration::new(
             vec![lens.clone(), lens],
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
+            {
+                let mut r = CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05);
+                r.cameras[0].seam_bias_rad = 0.0;
+                r
             },
             Framing {
-                axis_offset: 0.25,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
         );
-        let native = cal.native_panorama(None).unwrap();
+        let native = cal
+            .fit_map(reco_core::projection::FitMapRequest::Perspective, None)
+            .unwrap();
         assert!(native.width > 4096);
 
         let dir = tempfile::tempdir().unwrap();
@@ -968,7 +962,7 @@ mod tests {
                 events_path: None,
                 width: native.width,
                 height: native.height,
-                fixed_pose: Some(native.pose),
+                fixed_pose: native.perspective_pose(),
                 codec: "h264".into(),
                 quality: "fast".into(),
                 window: reco_io::ProcessingWindow::full(),
@@ -997,7 +991,7 @@ mod tests {
     #[test]
     fn export_metadata_snapshot_captures_native_panorama_seam_and_autocam_state() {
         use reco_core::calibration::{Calibration, Framing, Lens};
-        use reco_core::projection::LShape;
+        use reco_core::projection::CameraRig;
 
         let lens = Lens::fisheye(
             3840,
@@ -1010,23 +1004,20 @@ mod tests {
         );
         let cal = Calibration::new(
             vec![lens.clone(), lens],
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.075,
-                seam_offset: -0.05,
+            {
+                let mut r = CameraRig::dual_yaw(60.0_f64.to_radians(), 0.075);
+                r.cameras[0].seam_bias_rad = -0.05;
+                r
             },
             Framing {
-                axis_offset: 0.25,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
         );
-        let native = cal.native_panorama(None).unwrap();
+        let native = cal
+            .fit_map(reco_core::projection::FitMapRequest::Perspective, None)
+            .unwrap();
         let autocam = AutocamUiConfig {
             enabled: true,
             model_path: "models/player.onnx".into(),
@@ -1047,12 +1038,13 @@ mod tests {
         };
 
         // Native panorama export disables autocam even if stale UI fields are populated.
+        let native_pose = native.perspective_pose().unwrap();
         let native_raw = build_export_metadata_comment(
             "hevc",
             "high",
             native.width,
             native.height,
-            Some(native.pose),
+            Some(native_pose),
             &cal,
             &autocam,
         );
@@ -1067,16 +1059,16 @@ mod tests {
         );
         assert_eq!(export["size_mode"], "native");
         assert!(
-            (export["fixed_pose"]["yaw"].as_f64().unwrap() - f64::from(native.pose.yaw)).abs()
+            (export["fixed_pose"]["yaw"].as_f64().unwrap() - f64::from(native_pose.yaw)).abs()
                 < 1e-6
         );
         assert!(
-            (export["fixed_pose"]["pitch"].as_f64().unwrap() - f64::from(native.pose.pitch)).abs()
+            (export["fixed_pose"]["pitch"].as_f64().unwrap() - f64::from(native_pose.pitch)).abs()
                 < 1e-6
         );
         assert!(
             (export["fixed_pose"]["fov_degrees"].as_f64().unwrap()
-                - f64::from(native.pose.fov_degrees))
+                - f64::from(native_pose.fov_degrees))
             .abs()
                 < 1e-6
         );

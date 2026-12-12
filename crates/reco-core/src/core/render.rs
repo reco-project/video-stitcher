@@ -268,7 +268,7 @@ impl super::StitchCore {
         &mut self,
         frames: crate::source::FrameSet,
         color: crate::render::color::YuvColor,
-        rotations: [i32; 2],
+        rotations: &[i32],
     ) -> Result<super::PreviewFrame, StitchCoreError> {
         let gpu = self
             .executor

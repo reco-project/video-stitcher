@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::geometry::RenderPose;
 use reco_core::gpu::GpuContext;
-use reco_core::projection::{Cylinder, LShape};
 use reco_core::render::renderer::{GpuPixelFormat, InputFormat};
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::{SinkOptions, StitchSession};
@@ -69,7 +68,7 @@ fn caller_owned_outputs_preserve_each_image_without_intermediate_waits() {
             let target = output_texture(&gpu, 128, 72);
             let frame = direct
                 .core_mut()
-                .prepare_preview_frame(FrameSet::Nv12(images), Default::default(), [0; 2])
+                .prepare_preview_frame(FrameSet::Nv12(images), Default::default(), &[0; 2])
                 .unwrap();
             last_submission = Some(
                 direct
@@ -126,7 +125,7 @@ fn caller_owned_output_composes_with_conversion_before_target_reuse() {
                 .unwrap();
             let frame = direct
                 .core_mut()
-                .prepare_preview_frame(FrameSet::Nv12(data), Default::default(), [0; 2])
+                .prepare_preview_frame(FrameSet::Nv12(data), Default::default(), &[0; 2])
                 .unwrap();
             direct
                 .core_mut()
@@ -166,7 +165,7 @@ fn caller_target_rejection_preserves_subsequent_host_rendering() {
     let (y, _) = views(&gpu, &data, GpuPixelFormat::Nv12);
     let host = session
         .core_mut()
-        .prepare_preview_frame(FrameSet::Nv12(vec![data; 2]), Default::default(), [0; 2])
+        .prepare_preview_frame(FrameSet::Nv12(vec![data; 2]), Default::default(), &[0; 2])
         .unwrap();
     for invalid in [output_texture(&gpu, 64, 72), output_texture(&gpu, 128, 64)] {
         let view = invalid.create_view(&Default::default());
@@ -295,33 +294,20 @@ impl OutputSink for Capture {
 fn calibration(count: usize) -> Calibration {
     let lenses = vec![Lens::flat(64, 32); count];
     let framing = Framing {
-        axis_offset: 0.25,
+        yaw: 0.0,
         tilt: 0.0,
         roll: 0.0,
     };
     if count == 1 {
         Calibration::new(
             lenses,
-            Cylinder {
-                radius: 20.0,
-                arc_deg: 180.0,
-                surface_height: None,
-            },
+            reco_core::projection::Cylinder::symmetric_deg(180.0, 90.0),
             framing,
         )
     } else {
         Calibration::new(
             lenses,
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.08,
-                seam_offset: 0.0,
-            },
+            reco_core::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
             framing,
         )
     }

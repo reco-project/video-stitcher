@@ -14,7 +14,7 @@ pub(crate) fn allocate(
     sizes: &[(u32, u32)],
     format: GpuPixelFormat,
     color: YuvColor,
-    rotations: [i32; 2],
+    rotations: &[i32],
 ) -> Result<Vec<CudaSlotPool>, CudaInteropError> {
     // NVIDIA driver workaround for R16Unorm: see issue #134.
     let _warmup = if format == GpuPixelFormat::P010 {
@@ -27,8 +27,16 @@ pub(crate) fn allocate(
     };
     sizes
         .iter()
-        .zip(rotations)
-        .map(|(&size, rotation)| CudaSlotPool::new(gpu, size, format, color, rotation))
+        .enumerate()
+        .map(|(i, &size)| {
+            CudaSlotPool::new(
+                gpu,
+                size,
+                format,
+                color,
+                rotations.get(i).copied().unwrap_or(0),
+            )
+        })
         .collect()
 }
 

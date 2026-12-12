@@ -77,12 +77,14 @@ fn spatial_refinement_is_bounded_and_never_uses_samples_as_proof() {
 fn narrow_cylinder_fit_matches_perspective_limit_and_keeps_orientation() {
     let cal = Calibration::new(
         vec![Lens::flat(3840, 2160)],
-        Cylinder {
-            arc_deg: 30.0,
-            ..Default::default()
+        crate::projection::Cylinder {
+            lon_min: -15.0_f64.to_radians(),
+            lon_max: 15.0_f64.to_radians(),
+            v_min: -0.45,
+            v_max: 0.45,
         },
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -127,13 +129,9 @@ fn overflowing_cylinder_bounds_are_not_a_certificate() {
     };
     let cal = Calibration::new(
         vec![Lens::flat(3840, 2160)],
-        Cylinder {
-            radius: 1e308,
-            surface_height: Some(1e308),
-            arc_deg: 360.0,
-        },
+        crate::projection::Cylinder::symmetric_deg(360.0, 90.0),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -173,10 +171,9 @@ fn continuous_certificates_never_accept_missing_pixels() {
         }
         cal.framing.tilt = (random() - 0.5) * 0.8;
         cal.framing.roll = (random() - 0.5) * 0.8;
-        let topo = cal.projection.l_shape_mut().unwrap();
-        topo.x_rx = (random() - 0.5) * 0.2;
-        topo.z_rz = (random() - 0.5) * 0.2;
-        topo.x_ty = (random() - 0.5) * 0.08;
+        let topo = cal.projection.camera_rig_mut().unwrap();
+        topo.cameras[0].rotation[0] = (random() - 0.5) * 0.2;
+        topo.cameras[1].rotation[2] = (random() - 0.5) * 0.2;
         let pose = RenderPose {
             yaw: ((random() - 0.5) * 3.0) as f32,
             pitch: ((random() - 0.5) * 0.8) as f32,
@@ -210,8 +207,7 @@ fn extreme_lenses_and_placements_cannot_invent_support() {
     let mut accepted = 0;
     for i in 0..2400 {
         let mut cal = stereo();
-        cal.framing.axis_offset =
-            [0.001, 0.006, 0.012, 0.02, 0.1, 0.25, 0.6, 1.0, 3.0, 6.0][i % 10];
+        cal.framing.yaw = (random() - 0.5) * 3.0;
         cal.framing.tilt = (random() - 0.5) * 3.0;
         cal.framing.roll = (random() - 0.5) * 3.0;
         for lens in &mut cal.lenses {
@@ -227,13 +223,10 @@ fn extreme_lenses_and_placements_cannot_invent_support() {
             ];
             lens.correction = [0.0, 0.4, 1.0][i % 3];
         }
-        let topo = cal.projection.l_shape_mut().unwrap();
-        topo.intersect = random();
-        topo.x_rx = (random() - 0.5) * 2.0;
-        topo.x_rz = (random() - 0.5) * 2.0;
-        topo.z_rx = (random() - 0.5) * 2.0;
-        topo.z_rz = (random() - 0.5) * 2.0;
-        topo.x_ty = (random() - 0.5) * 0.6;
+        let rig = cal.projection.camera_rig_mut().unwrap();
+        let sep = (30.0 + random() * 80.0).to_radians();
+        rig.cameras[0].rotation = [(random() - 0.5) * 0.6, -0.5 * sep, (random() - 0.5) * 0.6];
+        rig.cameras[1].rotation = [(random() - 0.5) * 0.6, 0.5 * sep, (random() - 0.5) * 0.6];
         cal.validate().unwrap();
         let pose = RenderPose {
             yaw: ((random() - 0.5) * 6.0) as f32,
@@ -305,12 +298,9 @@ fn swept_certificates_contain_intermediate_rendered_views() {
     for arc_deg in [30.0, 180.0, 270.0, 360.0] {
         cases.push(Calibration::new(
             vec![Lens::flat(3840, 2160)],
-            Cylinder {
-                arc_deg,
-                ..Default::default()
-            },
+            crate::projection::Cylinder::symmetric_deg(arc_deg, 90.0),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -363,12 +353,14 @@ fn swept_certificates_contain_intermediate_rendered_views() {
 fn four_corners_and_center_do_not_prove_cylinder_support() {
     let cal = Calibration::new(
         vec![Lens::flat(3840, 2160)],
-        Cylinder {
-            arc_deg: 360.0,
-            ..Default::default()
+        crate::projection::Cylinder {
+            lon_min: -std::f64::consts::PI,
+            lon_max: std::f64::consts::PI,
+            v_min: -0.55,
+            v_max: 0.55,
         },
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -398,12 +390,9 @@ fn certified_rectangles_match_all_pixel_oracle() {
     for arc_deg in [30.0, 180.0, 270.0, 360.0] {
         cases.push(Calibration::new(
             vec![Lens::flat(3840, 2160)],
-            Cylinder {
-                arc_deg,
-                ..Default::default()
-            },
+            crate::projection::Cylinder::symmetric_deg(arc_deg, 90.0),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -431,7 +420,7 @@ fn certified_rectangles_match_all_pixel_oracle() {
                                 result,
                                 missing == 0,
                                 "{} tilt={tilt} roll={roll} {size:?} {pose:?} missing={missing}, work={work}",
-                                cal.projection.geometry().name()
+                                cal.projection.name()
                             );
                             checked += 1;
                         }
@@ -464,4 +453,84 @@ fn coverage_check_work_at_output_resolution() {
             assert!(result);
         }
     }
+}
+
+#[test]
+fn outline_detects_narrow_exterior_notches_between_corners() {
+    use crate::stitch::SurfaceUv;
+    for x in [-0.73123, 0.12345, 0.67891] {
+        for width in [1e-2, 1e-5, 1e-8] {
+            struct Notch(f64, f64);
+            impl SurfaceMap for Notch {
+                fn sample_uv(&self, p: [f64; 2]) -> Option<SurfaceUv> {
+                    (p[1] < 0.8 || (p[0] - self.0).abs() > self.1).then_some(SurfaceUv {
+                        u: 0.5,
+                        v: 0.5,
+                        edge: 0.5,
+                    })
+                }
+                fn covers_ndc(&self, lo: [f64; 2], hi: [f64; 2], _: f64) -> bool {
+                    hi[1] < 0.8 || hi[0] < self.0 - self.1 || lo[0] > self.0 + self.1
+                }
+            }
+            let maps: Vec<(Box<dyn SurfaceMap>, BlendRule)> =
+                vec![(Box::new(Notch(x, width)), BlendRule::Opaque)];
+            assert!(!certify_outline_covered(
+                &maps, [-1.0; 2], [1.0; 2], 0.0, 2048
+            ));
+            assert!(!certify_outline_covered(&maps, [-1.0; 2], [1.0; 2], 0.0, 1));
+        }
+    }
+}
+
+#[test]
+fn certify_pose_rect_agrees_with_exhaustive_pixels_and_rejects_polar_holes() {
+    let cylinder = Calibration::new(
+        vec![Lens::flat(3840, 2000)],
+        crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
+        Framing::default(),
+    );
+    let mut checked = 0;
+    for mut cal in [stereo(), cylinder] {
+        for (tilt, roll) in [(0.0, 0.0), (0.25, -0.3), (-0.3, 0.4)] {
+            cal.framing.tilt = tilt;
+            cal.framing.roll = roll;
+            let input = super::super::PreparedInput::new(&cal);
+            for (width, height) in [(160, 90), (90, 160), (160, 40)] {
+                let size = ViewportSize { width, height };
+                let aspect = f64::from(width) / f64::from(height);
+                for i in 0..40 {
+                    let pose = RenderPose {
+                        yaw: -0.9 + (i * 23 % 40) as f32 * 0.045,
+                        pitch: -0.4 + (i * 13 % 40) as f32 * 0.02,
+                        fov_degrees: 20.0 + (i % 5) as f32 * 10.0,
+                    };
+                    if !certify_pose_rect(&input, aspect, pose, 512) {
+                        continue;
+                    }
+                    let maps = cal.surface_maps(&size, pose);
+                    assert_eq!(exhaustive(&maps, &size), 0, "{pose:?}");
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 100);
+
+    // Interior polar hole inside a 360° cylinder whose 4 edges and center [0,0] are all covered.
+    let cyl360 = Calibration::new(
+        vec![Lens::flat(3840, 2160)],
+        crate::projection::Cylinder::symmetric_deg(360.0, 140.0),
+        Framing::default(),
+    );
+    let input = super::super::PreparedInput::new(&cyl360);
+    let polar_pose = RenderPose {
+        yaw: 0.0,
+        pitch: 68.0_f32.to_radians(),
+        fov_degrees: 90.0,
+    };
+    assert!(
+        !certify_pose_rect(&input, 160.0 / 90.0, polar_pose, 512),
+        "must reject enclosed north-pole hole inside viewport"
+    );
 }

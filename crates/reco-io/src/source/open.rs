@@ -119,6 +119,8 @@ enum OpenedSourceInner {
     #[cfg(feature = "ffmpeg")]
     Files(Box<crate::FileSource>),
     #[cfg(feature = "ffmpeg")]
+    Stacked(Box<crate::stacked_video::source::StackedSource>),
+    #[cfg(feature = "ffmpeg")]
     Rtsp(Box<crate::rtsp::RtspSource>),
     #[cfg(feature = "gstreamer")]
     GstreamerI420(Box<crate::gstreamer::camera::GstreamerCameraSource>),
@@ -150,7 +152,7 @@ impl OpenedSource {
     pub fn kind(&self) -> SourceKind {
         match &self.inner {
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Files(_) => SourceKind::Files,
+            OpenedSourceInner::Files(_) | OpenedSourceInner::Stacked(_) => SourceKind::Files,
             #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Rtsp(_) => SourceKind::Rtsp,
             #[cfg(feature = "gstreamer")]
@@ -175,7 +177,11 @@ impl OpenedSource {
 
     /// Whether [`FrameSource::seek`] is supported on this source.
     pub fn is_seekable(&self) -> bool {
-        matches!(self.kind(), SourceKind::Files)
+        match &self.inner {
+            #[cfg(feature = "ffmpeg")]
+            OpenedSourceInner::Files(_) | OpenedSourceInner::Stacked(_) => true,
+            _ => false,
+        }
     }
 
     /// Human-readable description of the active decode / capture path.
@@ -183,6 +189,8 @@ impl OpenedSource {
         match &self.inner {
             #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Files(source) => source.decode_mode(),
+            #[cfg(feature = "ffmpeg")]
+            OpenedSourceInner::Stacked(source) => source.decode_mode(),
             #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Rtsp(source) => source.decode_mode(),
             #[cfg(feature = "gstreamer")]
@@ -205,6 +213,8 @@ impl OpenedSource {
         match &mut self.inner {
             #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Files(source) => source.defer_cleanup(cleanup),
+            #[cfg(feature = "ffmpeg")]
+            OpenedSourceInner::Stacked(source) => source.defer_cleanup(cleanup),
             #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Rtsp(source) => source.defer_cleanup(cleanup),
             #[cfg(feature = "gstreamer")]
@@ -237,6 +247,8 @@ impl OpenedSource {
             #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Files(source) => source,
             #[cfg(feature = "ffmpeg")]
+            OpenedSourceInner::Stacked(source) => source,
+            #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Rtsp(source) => source,
             #[cfg(feature = "gstreamer")]
             OpenedSourceInner::GstreamerI420(source) => source,
@@ -255,6 +267,7 @@ impl OpenedSource {
     pub fn color_metadata(&self) -> crate::ffmpeg::ColorMetadata {
         match &self.inner {
             OpenedSourceInner::Files(source) => source.color_metadata(),
+            OpenedSourceInner::Stacked(source) => source.color_metadata(),
             OpenedSourceInner::Rtsp(source) => source.color_metadata(),
             _ => crate::ffmpeg::ColorMetadata::default(),
         }
@@ -274,6 +287,8 @@ impl OpenedSource {
             #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Files(source) => source.as_ref(),
             #[cfg(feature = "ffmpeg")]
+            OpenedSourceInner::Stacked(source) => source.as_ref(),
+            #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Rtsp(source) => source.as_ref(),
             #[cfg(feature = "gstreamer")]
             OpenedSourceInner::GstreamerI420(source) => source.as_ref(),
@@ -291,6 +306,8 @@ impl OpenedSource {
         match &mut self.inner {
             #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Files(source) => source.as_mut(),
+            #[cfg(feature = "ffmpeg")]
+            OpenedSourceInner::Stacked(source) => source.as_mut(),
             #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Rtsp(source) => source.as_mut(),
             #[cfg(feature = "gstreamer")]
@@ -345,12 +362,8 @@ impl FrameSource for OpenedSource {
         self.as_frame_source().yuv_color()
     }
 
-    fn left_rotation(&self) -> i32 {
-        self.as_frame_source().left_rotation()
-    }
-
-    fn right_rotation(&self) -> i32 {
-        self.as_frame_source().right_rotation()
+    fn camera_rotations(&self) -> Vec<i32> {
+        self.as_frame_source().camera_rotations()
     }
 
     fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
@@ -384,6 +397,12 @@ pub(super) fn open_spec(
             inputs,
             sync_offset,
         } => open_files(inputs, *sync_offset, options),
+        SourceSpec::StackedFile {
+            path,
+            rows,
+            cols,
+            camera_count,
+        } => open_stacked_file(path, *rows, *cols, *camera_count, options),
         SourceSpec::Rtsp { inputs, config } => open_rtsp(inputs, *config, options),
         SourceSpec::Gstreamer(config) => open_gstreamer(config, options),
         SourceSpec::Libcamera(config) => open_libcamera(config, options),
@@ -425,6 +444,74 @@ fn open_files(
     Err(SourceError::Init {
         path: "file source".into(),
         reason: "file decoding requires Cargo feature `ffmpeg`".into(),
+    })
+}
+
+#[cfg(feature = "ffmpeg")]
+fn open_stacked_file(
+    path: &std::path::Path,
+    rows: u32,
+    cols: u32,
+    camera_count: usize,
+    options: SourceOpenOptions<'_>,
+) -> Result<OpenedSource, SourceError> {
+    reco_core::source::validate_input_path(path)?;
+    #[cfg(feature = "gpu")]
+    let mut source = if let Some(gpu) = options
+        .gpu
+        .filter(|_| options.zero_copy && !options.software_decode)
+    {
+        crate::stacked_video::source::StackedSource::open_grid_gpu(
+            rows,
+            cols,
+            camera_count,
+            path,
+            gpu,
+        )
+    } else {
+        crate::stacked_video::source::StackedSource::open_grid(
+            rows,
+            cols,
+            camera_count,
+            path,
+            options.software_decode,
+        )
+    }
+    .map_err(|err| SourceError::Init {
+        path: path.display().to_string(),
+        reason: err.to_string(),
+    })?;
+    #[cfg(not(feature = "gpu"))]
+    let mut source = crate::stacked_video::source::StackedSource::open_grid(
+        rows,
+        cols,
+        camera_count,
+        path,
+        options.software_decode,
+    )
+    .map_err(|err| SourceError::Init {
+        path: path.display().to_string(),
+        reason: err.to_string(),
+    })?;
+    if let Some(cleanup) = options.cleanup {
+        source.defer_cleanup(cleanup);
+    }
+    Ok(OpenedSource {
+        inner: OpenedSourceInner::Stacked(Box::new(source)),
+    })
+}
+
+#[cfg(not(feature = "ffmpeg"))]
+fn open_stacked_file(
+    path: &std::path::Path,
+    _rows: u32,
+    _cols: u32,
+    _camera_count: usize,
+    _options: SourceOpenOptions<'_>,
+) -> Result<OpenedSource, SourceError> {
+    Err(SourceError::Init {
+        path: path.display().to_string(),
+        reason: "stacked file decoding requires Cargo feature `ffmpeg`".into(),
     })
 }
 

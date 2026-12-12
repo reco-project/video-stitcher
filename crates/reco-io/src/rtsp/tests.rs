@@ -134,7 +134,7 @@ fn actual_rtsp_decode_preserves_cadence_and_cancels() {
     let peer = Peer::video(30, None);
     let interrupted = Arc::new(AtomicBool::new(false));
     let mut source = RtspSource::open(vec![input(&peer)], config(), interrupted.clone()).unwrap();
-    assert_eq!(source.info().camera_sizes, [(64, 32)]);
+    assert_eq!(source.info().stream_sizes(), [(64, 32)]);
     assert_eq!(source.info().fps_rational, Some((10, 1)));
     assert!(!source.is_gpu_resident());
     let mut last = None;

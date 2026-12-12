@@ -39,7 +39,7 @@ impl Backend {
         NativeDelivery::select_file(
             gpu,
             probe.backend,
-            &probe.info.camera_sizes,
+            probe.info.stream_sizes(),
             probe.pixel_format,
             color,
             &probe.rotations,
@@ -245,7 +245,7 @@ impl DecodeInputs {
         backend: Backend,
         probe_seekable: &[bool],
         exact_counts: &[Vec<Option<u64>>],
-        camera_sizes: &[(u32, u32)],
+        stream_sizes: &[(u32, u32)],
         rotations: &[i32],
         #[cfg(feature = "gpu")] pixel_format: Option<reco_core::render::renderer::GpuPixelFormat>,
     ) -> Self {
@@ -264,7 +264,7 @@ impl DecodeInputs {
                     Input {
                         path: path.clone(),
                         offset: camera_offset(inputs.len(), camera, offset),
-                        expected_size: camera_sizes.get(camera).copied(),
+                        expected_size: stream_sizes.get(camera).copied(),
                         expected_rotation: rotations.get(camera).copied().unwrap_or(0),
                         #[cfg(feature = "gpu")]
                         expected_pixel_format: pixel_format,

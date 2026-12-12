@@ -2,31 +2,8 @@
 
 use super::*;
 use crate::calibration::{Calibration, Framing, Lens};
-use crate::projection::Cylinder;
 use crate::render::viewport::ViewportSize;
 use crate::stitch::{CpuExecutor, Executor};
-
-fn config() -> MapConfig {
-    MapConfig::default()
-}
-
-// Liveness guard for unoptimized CI, not a coverage construction performance budget.
-fn wait_for_coverage(core: &mut StitchCore) -> Result<f32, StitchCoreError> {
-    let started = std::time::Instant::now();
-    loop {
-        match core.prepare_coverage_preview()? {
-            Some(cap) => return Ok(cap),
-            None => {
-                assert!(
-                    started.elapsed() < std::time::Duration::from_secs(120),
-                    "coverage worker did not complete for {:?}",
-                    core.output_dims()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
-    }
-}
 
 #[test]
 fn render_pose_round_trip_preserves_world_direction_and_fov() {
@@ -58,13 +35,9 @@ fn render_pose_round_trip_preserves_world_direction_and_fov() {
 fn core() -> StitchCore {
     let cal = Calibration::new(
         vec![Lens::flat(3840, 2000)],
-        Cylinder {
-            radius: 1000.0,
-            arc_deg: 180.0,
-            ..Default::default()
-        },
+        crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -328,18 +301,11 @@ fn executor_resize_cannot_reuse_a_stale_motion_map() {
     core.advance_pose(request, 0, 1.0 / 30.0).unwrap();
     core.executor.resize(90, 160).unwrap();
     let actual = core.advance_pose(request, 1, 1.0 / 30.0).unwrap();
-    let mut rebuilt =
-        Controller::new(core.calibration(), core.executor.viewport_size(), config()).unwrap();
+    let mut rebuilt = Controller::new(core.calibration(), core.executor.viewport_size()).unwrap();
     assert_eq!(
         actual,
         rebuilt
-            .advance(
-                core.calibration(),
-                core.executor.viewport_size(),
-                request,
-                1,
-                1.0 / 30.0,
-            )
+            .advance(core.calibration(), request, 1, 1.0 / 30.0)
             .unwrap()
     );
     assert_eq!(core.resize(160, 90), Some((160, 90)));
@@ -360,7 +326,6 @@ fn same_aspect_resize_preserves_the_map_and_motion() {
     core.resize_preview(320, 180).unwrap();
     assert_eq!(core.current_pose(), initial);
     assert_eq!(core.coverage_max_fov_degrees(), cap);
-    assert!(core.pending_coverage.is_none());
     let next = core
         .advance_pose(
             WorldPose {
@@ -376,16 +341,17 @@ fn same_aspect_resize_preserves_the_map_and_motion() {
 }
 
 #[test]
-fn preview_resize_rejects_superseded_dimensions_and_calibration() {
+fn preview_resize_invalidates_and_rebuilds_for_current_dimensions_and_calibration() {
     let mut core = core();
     core.prepare_coverage().unwrap();
     core.resize_preview(90, 160).unwrap();
     assert_eq!(core.output_dims(), (90, 160));
-    assert!(core.prepare_coverage_preview().unwrap().is_none());
+    assert!(core.coverage_max_fov_degrees().is_none());
+    assert!(core.prepare_coverage().is_ok());
     core.edit_calibration(|cal| cal.framing.roll = 0.08)
         .unwrap();
     core.resize_preview(200, 200).unwrap();
-    wait_for_coverage(&mut core).unwrap();
+    assert!(core.prepare_coverage().is_ok());
     assert_eq!(core.output_dims(), (200, 200));
     let mut expected = self::core();
     expected
@@ -486,45 +452,34 @@ fn renderable_fov_endpoints_are_accepted() {
 }
 
 #[test]
-fn first_preview_preparation_publishes_only_a_complete_map() {
+fn first_preview_preparation_publishes_synchronously() {
     let mut core = core();
     assert!(core.coverage_motion.is_none());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    let cap = loop {
-        if let Some(cap) = core.prepare_coverage_preview().unwrap() {
-            break cap;
-        }
-        assert!(core.coverage_motion.is_none());
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    };
-    assert_eq!(core.prepare_coverage_preview().unwrap(), Some(cap));
+    let cap = core.prepare_coverage().unwrap();
     assert_eq!(core.prepare_coverage().unwrap(), cap);
 }
 
 #[test]
-fn failed_preview_resize_is_cached_and_a_valid_request_can_follow() {
+fn failed_preview_resize_caches_error_until_aspect_or_geometry_changes() {
     let mut core = core();
     core.prepare_coverage().unwrap();
     core.resize_preview(100_000, 1).unwrap();
-    let error = wait_for_coverage(&mut core).unwrap_err().to_string();
+    let error = core.prepare_coverage().unwrap_err().to_string();
     assert!(
         error.contains("no connected coverage"),
         "unexpected preparation failure: {error}"
     );
     assert_eq!(core.output_dims(), (100_000, 1));
-    assert!(core.pending_coverage.is_some());
-    assert_eq!(
-        core.prepare_coverage_preview().unwrap_err().to_string(),
-        error
-    );
+    assert!(core.coverage_error.is_some());
+    assert_eq!(core.prepare_coverage().unwrap_err().to_string(), error);
     core.resize_preview(200, 200).unwrap();
-    wait_for_coverage(&mut core).unwrap();
+    assert!(core.coverage_error.is_none());
+    assert!(core.prepare_coverage().is_ok());
     assert_eq!(core.output_dims(), (200, 200));
 }
 
 #[test]
-fn combined_preview_edits_accept_input_until_current_coverage_is_ready() {
+fn combined_preview_edits_immediately_constrain_with_zero_black_edges() {
     let mut core = core();
     core.prepare_coverage().unwrap();
     let outside = RenderPose {
@@ -532,6 +487,7 @@ fn combined_preview_edits_accept_input_until_current_coverage_is_ready() {
         pitch: 0.7,
         fov_degrees: 120.0,
     };
+    let mut fitted = outside;
     for i in 0..24 {
         let mut cal = core.calibration().clone();
         cal.framing.roll = f64::from(i) * 0.005;
@@ -539,24 +495,12 @@ fn combined_preview_edits_accept_input_until_current_coverage_is_ready() {
         core.resize_preview(160 + i, 100 + i % 3).unwrap();
         assert_eq!(core.calibration(), &cal);
         assert_eq!(core.output_dims(), (160 + i, 100 + i % 3));
-        assert_eq!(
-            core.constrain_preview_pose(outside, outside).unwrap(),
-            outside
-        );
         assert_eq!(core.coverage_max_fov_degrees(), None);
+        fitted = core.constrain_render_pose(outside, outside).unwrap();
+        assert_ne!(fitted, outside);
+        assert_border_supported(&core, fitted);
+        assert!(core.coverage_max_fov_degrees().is_some());
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    let fitted = loop {
-        let pose = core.constrain_preview_pose(outside, outside).unwrap();
-        if core.coverage_max_fov_degrees().is_some() {
-            break pose;
-        }
-        assert_eq!(pose, outside);
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    };
-    assert_ne!(fitted, outside);
-    assert_border_supported(&core, fitted);
     let mut expected = self::core();
     expected
         .update_calibration(core.calibration().clone())
@@ -567,7 +511,7 @@ fn combined_preview_edits_accept_input_until_current_coverage_is_ready() {
         core.coverage_max_fov_degrees(),
         Some(expected.prepare_coverage().unwrap())
     );
-    assert_eq!(core.constrain_preview_pose(fitted, fitted).unwrap(), fitted);
+    assert_eq!(core.constrain_render_pose(fitted, fitted).unwrap(), fitted);
 }
 
 #[test]
@@ -579,13 +523,8 @@ fn strict_resolution_after_preview_edit_never_returns_uncovered_input() {
         pitch: 0.6,
         fov_degrees: 100.0,
     };
-    assert_eq!(
-        core.constrain_preview_pose(outside, outside).unwrap(),
-        outside
-    );
     let fitted = core.constrain_render_pose(outside, outside).unwrap();
     assert_border_supported(&core, fitted);
-    assert!(core.pending_coverage.is_none());
     let mut cal = core.calibration().clone();
     cal.framing.roll = 0.1;
     core.update_calibration_preview(cal).unwrap();
@@ -597,4 +536,43 @@ fn strict_resolution_after_preview_edit_never_returns_uncovered_input() {
     };
     let tracked = core.advance_pose(request, 0, 1.0 / 30.0).unwrap();
     assert_border_supported(&core, tracked);
+}
+
+#[test]
+fn cached_coverage_failure_clears_after_successful_resize() {
+    use crate::projection::Cylinder;
+    use crate::source::StreamLayout;
+
+    // 3° HFOV × 20° VFOV cylinder: at 1920x540 (aspect ~3.56), even MIN_FOV=1° needs
+    // ~3.56° HFOV so coverage preparation fails; at 1920x1080 (aspect ~1.78), it succeeds.
+    let cal = Calibration::new(
+        vec![Lens::flat(1920, 1080)],
+        Cylinder::symmetric_deg(3.0, 20.0),
+        Framing::default(),
+    );
+    let executor = Executor::Cpu(Box::new(
+        CpuExecutor::new(
+            cal,
+            ViewportSize {
+                width: 1920,
+                height: 540,
+            },
+            StreamLayout::separate(vec![(1920, 1080)]),
+            false,
+        )
+        .unwrap(),
+    ));
+    let mut core = StitchCore::new(executor).unwrap();
+    assert!(core.prepare_coverage().is_err());
+    assert!(core.coverage_error.is_some());
+
+    assert_eq!(core.resize(1920, 1080), Some((1920, 1080)));
+    assert!(
+        core.coverage_error.is_none(),
+        "successful aspect-changing resize must clear cached coverage error"
+    );
+    let cap = core
+        .prepare_coverage()
+        .expect("coverage preparation must succeed after resizing to 1920x1080");
+    assert!(cap >= 1.0);
 }

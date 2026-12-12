@@ -22,7 +22,7 @@ struct Capture {
 impl FrameSource for Capture {
     fn info(&self) -> SourceInfo {
         SourceInfo {
-            camera_sizes: vec![(64, 32)],
+            layout: reco_core::source::StreamLayout::separate(vec![(64, 32)]),
             fps: 30.0,
             fps_rational: Some((30, 1)),
             total_frames: None,

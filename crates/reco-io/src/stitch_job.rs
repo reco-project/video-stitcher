@@ -89,6 +89,8 @@ pub struct StitchJob {
     /// Draw a debug line at the exact seam position. Pure visualization,
     /// not calibration state - always defaults off.
     show_seam_line: bool,
+    /// Optional fixed output chart (`Panini` / `Equirectangular`) overriding dynamic `Perspective`.
+    output_chart: Option<reco_core::projection::SphericalMap>,
 
     // Callbacks
     on_progress: Option<ProgressCallback>,
@@ -160,12 +162,12 @@ impl JobSource {
     fn camera_count(&self) -> usize {
         match self {
             Self::Spec(spec) => spec.camera_count(),
-            Self::Supplied(source) => source.info().camera_sizes.len(),
+            Self::Supplied(source) => source.info().camera_count(),
         }
     }
 
-    fn is_file(&self) -> bool {
-        matches!(self, Self::Spec(spec) if spec.is_file())
+    fn supports_frame_sync(&self) -> bool {
+        matches!(self, Self::Spec(SourceSpec::Files { inputs, .. }) if inputs.len() == 2)
     }
 
     fn spec_sync_offset(&self) -> Option<i64> {
@@ -196,6 +198,18 @@ impl JobSource {
                     .map_err(|err| StitchError::Other(err.to_string()))?;
                 match spec {
                     SourceSpec::Files { .. } => {}
+                    SourceSpec::StackedFile { .. } => {
+                        if offset.is_some() {
+                            return Err(StitchError::Other(
+                                "stacked video sources are already synchronized; frame sync offsets are unavailable".into(),
+                            ));
+                        }
+                        if matches!(audio, AudioMode::CopyFrom(camera) if *camera > 0) {
+                            return Err(StitchError::Other(
+                                "stacked video has a single physical stream; use audio source 0 or disable audio".into(),
+                            ));
+                        }
+                    }
                     SourceSpec::Rtsp { .. } => {
                         if !window.is_full() || offset.is_some() {
                             return Err(StitchError::Other(
@@ -257,7 +271,7 @@ impl JobSource {
     ) -> Result<OpenedSource, StitchError> {
         match self {
             Self::Spec(spec) => {
-                let spec = if spec.is_file() {
+                let spec = if matches!(spec, SourceSpec::Files { .. }) {
                     spec.with_sync_offset(sync_offset)
                         .map_err(|err| StitchError::Other(err.to_string()))?
                 } else {
@@ -365,7 +379,9 @@ impl StitchJob {
         output: impl AsRef<Path>,
     ) -> Self {
         let default_audio = match &source {
-            SourceSpec::Files { .. } | SourceSpec::Rtsp { .. } => AudioMode::default(),
+            SourceSpec::Files { .. } | SourceSpec::StackedFile { .. } | SourceSpec::Rtsp { .. } => {
+                AudioMode::default()
+            }
             _ => AudioMode::Disabled,
         };
         Self::new_inner(
@@ -383,7 +399,9 @@ impl StitchJob {
         output: impl AsRef<Path>,
     ) -> Self {
         let default_audio = match &source {
-            SourceSpec::Files { .. } | SourceSpec::Rtsp { .. } => AudioMode::default(),
+            SourceSpec::Files { .. } | SourceSpec::StackedFile { .. } | SourceSpec::Rtsp { .. } => {
+                AudioMode::default()
+            }
             _ => AudioMode::Disabled,
         };
         Self::new_inner(
@@ -441,6 +459,7 @@ impl StitchJob {
             blend_width: None,
             seam_offset: None,
             show_seam_line: false,
+            output_chart: None,
             on_progress: None,
             on_finalizing: None,
             on_stream_ready: None,
@@ -494,9 +513,10 @@ impl StitchJob {
     }
 
     /// Lock rendering to a fixed virtual-camera pose (for example, a precomputed
-    /// [`reco_core::projection::NativePanorama::pose`]).
+    /// [`reco_core::projection::FittedMap::perspective_pose`]).
     pub fn fixed_pose(mut self, pose: reco_core::geometry::RenderPose) -> Self {
         self.fixed_pose = Some(pose);
+        self.native_panorama = None;
         self
     }
 
@@ -571,16 +591,15 @@ impl StitchJob {
         self
     }
 
-    /// Override the calibration's saved seam blend width (0.0 - 1.0).
+    /// Override the calibration's saved angular Voronoi seam blend half-width (radians, `0.0..=0.5`).
     /// When not called, the calibration document's value is used.
     pub fn blend_width(mut self, blend: f32) -> Self {
         self.blend_width = Some(blend);
         self
     }
 
-    /// Override the calibration's saved manual seam-position nudge in extended
-    /// plane UV units (same space as `blend_width`). When not called, the
-    /// calibration document's value is used.
+    /// Override the calibration's saved angular Voronoi seam bias (radians, `-0.5..=0.5`)
+    /// for 2-camera rigs. When not called, the calibration document's value is used.
     pub fn seam_offset(mut self, offset: f32) -> Self {
         self.seam_offset = Some(offset);
         self
@@ -591,6 +610,13 @@ impl StitchJob {
     /// blend math itself. Off by default.
     pub fn show_seam_line(mut self, show: bool) -> Self {
         self.show_seam_line = show;
+        self
+    }
+
+    /// Override the output projection chart (`Panini` or `Equirectangular`) for
+    /// every rendered frame of this job.
+    pub fn output_chart(mut self, chart: reco_core::projection::SphericalMap) -> Self {
+        self.output_chart = Some(chart);
         self
     }
 
@@ -843,15 +869,22 @@ impl StitchJob {
                 reco_core::calibration::Calibration::from_file(path)
                     .map_err(|e| StitchError::Calibration(format!("{e}")))?
             }
-            CalibrationSource::Memory(cal) => *cal,
+            CalibrationSource::Memory(cal) => {
+                cal.validate()
+                    .map_err(|e| StitchError::Calibration(format!("{e}")))?;
+                *cal
+            }
         };
         self.source
             .validate_options(self.window, self.sync_offset, &self.audio)?;
-        let effective_sync = self
-            .sync_offset
-            .or_else(|| self.source.spec_sync_offset())
-            .unwrap_or(cal.sync_offset);
-        if self.source.is_file()
+        let effective_sync = if self.source.supports_frame_sync() {
+            self.sync_offset
+                .or_else(|| self.source.spec_sync_offset())
+                .unwrap_or(cal.sync_offset)
+        } else {
+            0
+        };
+        if self.source.supports_frame_sync()
             && self.sync_offset.is_none()
             && self.source.spec_sync_offset().is_none()
             && cal.sync_offset != 0
@@ -859,30 +892,58 @@ impl StitchJob {
             log::info!("Sync offset: {} frames (from calibration)", effective_sync);
         }
 
-        // Input arity must match the calibration's projection before any
-        // decoder spins up. The projection decides the camera count -
-        // never the number of inputs handed in.
+        // Input arity must match the calibration's logical camera count before any
+        // decoder spins up (StackedSource declares `layout.camera_count() == N`).
         let camera_count = cal.projection.camera_count();
         if self.source.camera_count() != camera_count {
             return Err(StitchError::Other(format!(
-                "this calibration's projection consumes {camera_count} camera input(s), \
+                "this calibration's projection consumes {camera_count} camera(s), \
                  but {} were given",
                 self.source.camera_count()
             )));
         }
+        if let Some(blend) = self.blend_width
+            && (!blend.is_finite() || !(0.0..=0.5).contains(&blend))
+        {
+            return Err(StitchError::Calibration(format!(
+                "blend_width must be finite and in [0.0, 0.5], got {blend}"
+            )));
+        }
+        if let Some(offset) = self.seam_offset {
+            let limit = reco_core::projection::SEAM_OFFSET_RANGE;
+            if !offset.is_finite() || !(-limit..=limit).contains(&offset) {
+                return Err(StitchError::Calibration(format!(
+                    "seam_offset must be finite and in [{}, {}], got {offset}",
+                    -limit, limit
+                )));
+            }
+        }
+        if let Some(chart) = self.output_chart {
+            chart
+                .validate()
+                .map_err(|e| StitchError::Calibration(e.to_string()))?;
+            if self.native_panorama.is_some() || self.fixed_pose.is_some() {
+                return Err(StitchError::Other(
+                    "output_chart cannot be combined with native_panorama or fixed_pose".into(),
+                ));
+            }
+        }
         let (out_w, out_h, resolved_fixed_pose) = if let Some(max_width) = self.native_panorama {
             let native = cal
-                .native_panorama(max_width)
+                .fit_map(reco_core::projection::FitMapRequest::Perspective, max_width)
                 .map_err(|e| StitchError::Calibration(e.to_string()))?;
+            let pose = native
+                .perspective_pose()
+                .expect("perspective fit yields RenderPose");
             log::info!(
                 "Native panorama: {}x{} (yaw={:.2} deg, pitch={:.2} deg, vfov={:.2} deg)",
                 native.width,
                 native.height,
-                native.pose.yaw.to_degrees(),
-                native.pose.pitch.to_degrees(),
-                native.pose.fov_degrees,
+                pose.yaw.to_degrees(),
+                pose.pitch.to_degrees(),
+                pose.fov_degrees,
             );
-            (native.width, native.height, Some(native.pose))
+            (native.width, native.height, Some(pose))
         } else {
             let (w, h) = self.resolution.unwrap_or((1920, 1080));
             if self.resolution.is_none() {
@@ -994,66 +1055,67 @@ impl StitchJob {
         let resolved_window = self.window.resolve(fps)?;
 
         if self.replay_recording.is_some()
-            && info.camera_sizes.windows(2).any(|pair| pair[0] != pair[1])
+            && (info.layout.is_packed()
+                || info
+                    .stream_sizes()
+                    .windows(2)
+                    .any(|pair| pair[0] != pair[1]))
         {
             return Err(StitchError::Other(
-                "stacked replay requires equal camera dimensions".into(),
+                "stacked replay requires separate equal camera dimensions".into(),
             ));
         }
         let decode_mode = opened.decode_mode().to_string();
 
         // Build session. Seam settings live on the calibration; explicit job
         // overrides replace them, otherwise the saved values render as-is.
-        // Seamless topologies (the mono cylinder) have no seam to configure.
+        // Seamless topologies (mono surfaces and 1-cam rigs) have no seam to configure.
         match (self.blend_width, &mut cal.projection) {
-            (
-                Some(blend),
-                reco_core::calibration::Projection::LShape(projection)
-                | reco_core::calibration::Projection::Panorama(reco_core::projection::Panorama {
-                    rig: projection,
-                    ..
-                }),
-            ) => {
+            (Some(blend), reco_core::calibration::Projection::CameraRig(rig))
+                if rig.cameras.len() >= 2 =>
+            {
                 log::info!(
                     "seam blend: overriding calibration value {} with {blend}",
-                    projection.blend_width
+                    rig.blend_width_rad
                 );
-                projection.blend_width = blend;
+                rig.blend_width_rad = blend;
             }
-            (Some(blend), reco_core::calibration::Projection::Cylinder(_)) => {
+            (Some(blend), _) => {
                 log::warn!("seam blend override {blend} ignored: this projection has no seam");
             }
-            (None, _) => {
-                log::info!(
-                    "seam blend: using calibration value {}",
-                    cal.projection.blend_width()
-                );
+            (None, proj) if proj.has_seam() => {
+                log::info!("seam blend: using calibration value {}", proj.blend_width());
             }
+            (None, _) => {}
         }
         match (self.seam_offset, &mut cal.projection) {
-            (
-                Some(offset),
-                reco_core::calibration::Projection::LShape(projection)
-                | reco_core::calibration::Projection::Panorama(reco_core::projection::Panorama {
-                    rig: projection,
-                    ..
-                }),
-            ) => {
-                log::info!(
-                    "seam offset: overriding calibration value {} with {offset}",
-                    projection.seam_offset
-                );
-                projection.seam_offset = offset;
+            (Some(offset), reco_core::calibration::Projection::CameraRig(rig))
+                if rig.cameras.len() == 2 =>
+            {
+                let prev = (rig.cameras[0].seam_bias_rad - rig.cameras[1].seam_bias_rad) as f32;
+                log::info!("seam offset: overriding calibration value {prev} with {offset}");
+                rig.cameras[0].seam_bias_rad = f64::from(offset);
+                rig.cameras[1].seam_bias_rad = 0.0;
             }
-            (Some(offset), reco_core::calibration::Projection::Cylinder(_)) => {
+            (Some(offset), reco_core::calibration::Projection::CameraRig(rig))
+                if rig.cameras.len() > 2 =>
+            {
+                log::warn!(
+                    "scalar seam offset override {offset} ignored for {}-camera rig; \
+                     set per-camera seam_bias_rad in calibration JSON",
+                    rig.cameras.len()
+                );
+            }
+            (Some(offset), _) => {
                 log::warn!("seam offset override {offset} ignored: this projection has no seam");
             }
-            (None, _) => {
+            (None, proj) if proj.has_seam() => {
                 log::info!(
                     "seam offset: using calibration value {}",
-                    cal.projection.seam_offset()
+                    proj.seam_offset()
                 );
             }
+            (None, _) => {}
         }
         let viewport_size = ViewportSize {
             width: out_w,
@@ -1063,7 +1125,7 @@ impl StitchJob {
             let executor = reco_core::stitch::CpuExecutor::new(
                 cal,
                 viewport_size.clone(),
-                info.camera_sizes.clone(),
+                info.layout.clone(),
                 false,
             )
             .map_err(|e| StitchError::Other(format!("CPU executor: {e}")))?;
@@ -1082,7 +1144,7 @@ impl StitchJob {
                 let session_config = reco_core::session::types::SessionConfig {
                     calibration: cal,
                     viewport_size,
-                    source_sizes: info.camera_sizes.clone(),
+                    stream_layout: info.layout.clone(),
                     output_format: match bit_depth {
                         BitDepth::Eight => reco_core::gpu::OutputFormat::Rgba8Unorm,
                         BitDepth::Ten => reco_core::gpu::OutputFormat::Rgb10a2Unorm,
@@ -1104,6 +1166,9 @@ impl StitchJob {
         };
 
         session.set_show_seam_line(self.show_seam_line);
+        if let Some(chart) = self.output_chart {
+            session.set_output_chart_override(Some(chart))?;
+        }
         if let Some(pose) = resolved_fixed_pose {
             session.set_fixed_pose(Some(pose));
         }
@@ -1283,6 +1348,15 @@ impl StitchJob {
 
             // Replay starts after skipped frames, on the same output window.
             let replay_encoder = if let Some(cfg) = self.replay_recording.take() {
+                if session.core().calibration().projection.camera_count() != 2
+                    || info.layout.is_packed()
+                    || !matches!(info.stream_sizes(), [left, right] if left == right)
+                {
+                    return Err(StitchError::Other(
+                        "stacked replay requires two cameras with separate equal-sized streams"
+                            .into(),
+                    ));
+                }
                 // Pack-path selection. GPU-resident sources (NVDEC
                 // zero-copy, future Metal / Jetson ISP) send frames
                 // through `submit_render_output`; the session's
@@ -1301,13 +1375,12 @@ impl StitchJob {
                         // per-tile dims after downscale; the layout stays
                         // sized by the source tile dims (layout.capacity
                         // is N, atlas h = output.height * rows).
-                        let (out_w, out_h) = cfg
-                            .scale
-                            .unwrap_or((info.camera_sizes[0].0, info.camera_sizes[0].1));
+                        let first_stream = info.stream_sizes()[0];
+                        let (out_w, out_h) = cfg.scale.unwrap_or(first_stream);
                         use reco_core::gpu::yuv_stack_packer::{OutputTileSize, StackGridLayout};
 
                         let layout = StackGridLayout::vstack(out_w, out_h, 2).ok_or_else(|| {
-                            let (source_w, source_h) = info.camera_sizes[0];
+                            let (source_w, source_h) = first_stream;
                             StitchError::Other(format!(
                                 "GPU stacked replay: replay tile dims {out_w}x{out_h} are not YUV420P-aligned \
                                  (width must be divisible by 4, height must be even). Source: {source_w}x{source_h}",
@@ -1342,7 +1415,7 @@ impl StitchJob {
                         let scale_note = if cfg.scale.is_some() {
                             format!(
                                 " [A19 downscale: source {}x{} -> tile {}x{}]",
-                                info.camera_sizes[0].0, info.camera_sizes[0].1, out_w, out_h
+                                first_stream.0, first_stream.1, out_w, out_h
                             )
                         } else {
                             String::new()
@@ -1359,20 +1432,21 @@ impl StitchJob {
                         None
                     }
                     _ => {
+                        let first_stream = info.stream_sizes()[0];
                         if cfg.scale.is_some() {
                             log::warn!(
                                 "reco-io: --replay-scale requested on a CPU-resident source, but the \
                              CPU ReplayRecordingSource decorator doesn't support downscale today. \
                              Recording at source dims {}x{} instead. Use a GPU-resident source \
                              (zero-copy NVDEC) or disable --replay-scale.",
-                                info.camera_sizes[0].0,
-                                info.camera_sizes[0].1,
+                                first_stream.0,
+                                first_stream.1,
                             );
                         }
                         log::info!(
                             "reco-io: replay pack path = CPU (source CPU-resident; ReplayRecordingSource decorator, tile {}x{}, N=2) -> {}",
-                            info.camera_sizes[0].0,
-                            info.camera_sizes[0].1,
+                            first_stream.0,
+                            first_stream.1,
                             cfg.path.display(),
                         );
                         Some(
@@ -1532,7 +1606,7 @@ mod tests {
         impl FrameSource for FixedRateSource {
             fn info(&self) -> SourceInfo {
                 SourceInfo {
-                    camera_sizes: vec![(64, 32)],
+                    layout: reco_core::source::StreamLayout::separate(vec![(64, 32)]),
                     fps: 30.0,
                     fps_rational: Some((30, 1)),
                     total_frames: Some(30),
@@ -1555,7 +1629,7 @@ mod tests {
             vec![Lens::flat(64, 32)],
             Cylinder::default(),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -1668,18 +1742,9 @@ mod tests {
         };
         let cal = reco_core::calibration::Calibration::new(
             vec![cam(), cam()],
-            reco_core::projection::LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
-            },
+            reco_core::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
             reco_core::calibration::Framing {
-                axis_offset: 0.25,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -1693,7 +1758,7 @@ mod tests {
         let err = job.run(&interrupted).expect_err("1 input vs 2 cameras");
         let msg = err.to_string();
         assert!(
-            msg.contains("consumes 2 camera input(s), but 1 were given"),
+            msg.contains("consumes 2 camera(s), but 1 were given"),
             "expected the typed arity error, got: {msg}"
         );
     }
@@ -1710,18 +1775,9 @@ mod tests {
         );
         reco_core::calibration::Calibration::new(
             vec![lens.clone(), lens],
-            reco_core::projection::LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
-            },
+            reco_core::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
             reco_core::calibration::Framing {
-                axis_offset: 0.25,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -1794,7 +1850,7 @@ mod tests {
         impl FrameSource for BrightSource {
             fn info(&self) -> SourceInfo {
                 SourceInfo {
-                    camera_sizes: vec![self.size, self.size],
+                    layout: reco_core::source::StreamLayout::separate(vec![self.size, self.size]),
                     fps: 30.0,
                     fps_rational: Some((30, 1)),
                     total_frames: Some(self.frames as u64),
@@ -1821,7 +1877,9 @@ mod tests {
         }
 
         let cal = stereo_4k_calibration();
-        let native = cal.native_panorama(None).unwrap();
+        let native = cal
+            .fit_map(reco_core::projection::FitMapRequest::Perspective, None)
+            .unwrap();
         assert!(native.width > 4096, "expected native width > 4096");
 
         let dir = tempfile::tempdir().unwrap();
@@ -1878,7 +1936,7 @@ mod tests {
         impl FrameSource for BrightSource {
             fn info(&self) -> SourceInfo {
                 SourceInfo {
-                    camera_sizes: vec![self.size, self.size],
+                    layout: reco_core::source::StreamLayout::separate(vec![self.size, self.size]),
                     fps: 30.0,
                     fps_rational: Some((30, 1)),
                     total_frames: Some(self.frames as u64),
@@ -1907,7 +1965,12 @@ mod tests {
         let cal = stereo_4k_calibration();
         // Use max_width=4200 (> 4096 H.264 limit) to verify >4K HEVC native
         // panorama encoding end-to-end quickly on software x265.
-        let expected = cal.native_panorama(Some(4200)).unwrap();
+        let expected = cal
+            .fit_map(
+                reco_core::projection::FitMapRequest::Perspective,
+                Some(4200),
+            )
+            .unwrap();
         assert!(expected.width > 4096);
         assert_eq!(expected.width % 2, 0);
         assert_eq!(expected.height % 2, 0);
@@ -1976,7 +2039,7 @@ mod tests {
         impl FrameSource for SolidSource {
             fn info(&self) -> SourceInfo {
                 SourceInfo {
-                    camera_sizes: vec![self.size, self.size],
+                    layout: reco_core::source::StreamLayout::separate(vec![self.size, self.size]),
                     fps: 30.0,
                     fps_rational: Some((30, 1)),
                     total_frames: Some(self.frames as u64),

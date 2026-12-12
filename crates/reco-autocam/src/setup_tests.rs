@@ -97,7 +97,7 @@ fn loaded_detector_drives_tracking_and_roi_without_another_model_load() {
                 vec![reco_core::calibration::Lens::flat(1920, 1080)],
                 reco_core::projection::Cylinder::default(),
                 reco_core::calibration::Framing {
-                    axis_offset: 0.0,
+                    yaw: 0.0,
                     tilt: 0.0,
                     roll: 0.0,
                 },

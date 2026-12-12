@@ -90,13 +90,18 @@ impl ReplayRecordingSource {
         config: StackedEncoderConfig,
     ) -> Result<StackedEncoder, StackedEncodeError> {
         let info = inner.info();
-        let [first, _] = info.camera_sizes.as_slice() else {
+        if info.layout.is_packed() {
+            return Err(StackedEncodeError::Encode(EncodeError::InvalidConfig(
+                "stacked replay requires separate unstacked camera streams".into(),
+            )));
+        }
+        let [first, _] = info.stream_sizes() else {
             return Err(StackedEncodeError::Encode(EncodeError::InvalidConfig(
                 "stacked replay requires two cameras".into(),
             )));
         };
         let first = *first;
-        for (index, &(got_w, got_h)) in info.camera_sizes.iter().enumerate() {
+        for (index, &(got_w, got_h)) in info.stream_sizes().iter().enumerate() {
             if (got_w, got_h) != first {
                 return Err(StackError::TileDimensionMismatch {
                     index,
@@ -260,12 +265,8 @@ impl FrameSource for ReplayRecordingSource {
         self.inner.gpu_pixel_format()
     }
 
-    fn left_rotation(&self) -> i32 {
-        self.inner.left_rotation()
-    }
-
-    fn right_rotation(&self) -> i32 {
-        self.inner.right_rotation()
+    fn camera_rotations(&self) -> Vec<i32> {
+        self.inner.camera_rotations()
     }
 }
 
@@ -648,13 +649,13 @@ mod source_contract_tests {
     struct PollingSource {
         polls: usize,
         full_range: bool,
-        camera_sizes: Vec<(u32, u32)>,
+        stream_sizes: Vec<(u32, u32)>,
     }
 
     impl FrameSource for PollingSource {
         fn info(&self) -> SourceInfo {
             SourceInfo {
-                camera_sizes: self.camera_sizes.clone(),
+                layout: reco_core::source::StreamLayout::separate(self.stream_sizes.clone()),
                 fps: 30.0,
                 fps_rational: Some((30, 1)),
                 total_frames: None,
@@ -688,7 +689,7 @@ mod source_contract_tests {
                 inner: Box::new(PollingSource {
                     polls: 0,
                     full_range,
-                    camera_sizes: vec![(2, 2); 2],
+                    stream_sizes: vec![(2, 2); 2],
                 }),
                 encoder: None,
                 warned_non_yuv420p: false,
@@ -713,7 +714,7 @@ mod source_contract_tests {
             let source = PollingSource {
                 polls: 0,
                 full_range: false,
-                camera_sizes: vec![(128, 96); count],
+                stream_sizes: vec![(128, 96); count],
             };
             let result = ReplayRecordingSource::wrap(
                 Box::new(source),
@@ -737,7 +738,7 @@ mod source_contract_tests {
         let source = PollingSource {
             polls: 0,
             full_range: false,
-            camera_sizes: vec![(128, 96), (256, 192)],
+            stream_sizes: vec![(128, 96), (256, 192)],
         };
         let result =
             ReplayRecordingSource::wrap(Box::new(source), &path, StackedEncoderConfig::default());

@@ -628,7 +628,6 @@ mod tests {
     #[test]
     fn session_add_sink_rejects_mismatched_expected_dims_at_attach_time() {
         use crate::calibration::{Calibration, Framing, Lens};
-        use crate::projection::Cylinder;
         use crate::render::viewport::ViewportSize;
         use crate::session::{SessionError, StitchSession};
         use crate::stitch::{CpuExecutor, Executor};
@@ -654,9 +653,9 @@ mod tests {
 
         let cal = Calibration::new(
             vec![Lens::flat(320, 180)],
-            Cylinder::default(),
+            crate::projection::Cylinder::default(),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },

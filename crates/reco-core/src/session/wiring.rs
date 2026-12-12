@@ -136,6 +136,15 @@ impl StitchSession {
         self.core.set_fixed_pose(pose);
     }
 
+    /// Override the rendered output projection (`Panini` / `Equirectangular`) for
+    /// all frames in this session, or `None` for per-frame `Perspective(pose)`.
+    pub fn set_output_chart_override(
+        &mut self,
+        chart: Option<crate::projection::SphericalMap>,
+    ) -> Result<(), SessionError> {
+        Ok(self.core.set_output_chart_override(chart)?)
+    }
+
     /// Attach a stacked-video replay recorder.
     ///
     /// Forwards to `StitchCore::set_stacked_recorder` on the
@@ -154,8 +163,8 @@ impl StitchSession {
     /// let recorder = reco_io::stacked_video::replay::session_recorder(
     ///     "replay.mkv",
     ///     reco_io::stacked_video::encoder::StackedEncoderConfig::default(),
-    ///     info.camera_sizes[0].0,
-    ///     info.camera_sizes[0].1,
+    ///     info.stream_sizes()[0].0,
+    ///     info.stream_sizes()[0].1,
     /// )?;
     /// session.set_stacked_recorder(recorder)?;
     /// ```

@@ -21,7 +21,7 @@ fn opening_discovers_late_video_without_rebasing_early_audio() {
         None,
     )
     .unwrap();
-    assert_eq!(source.info().camera_sizes, [(64, 32)]);
+    assert_eq!(source.info().stream_sizes(), [(64, 32)]);
     let first = source.next_frame().unwrap().unwrap();
     assert_eq!(first.pts_us, Some(0));
     let capture = first.capture.unwrap().times_us[0];

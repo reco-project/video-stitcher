@@ -397,7 +397,7 @@ fn real_footage_field_selection_drag_and_pan() {
     let executor = CpuExecutor::new(
         cal.clone(),
         size.clone(),
-        cameras.iter().map(|c| c.size).collect(),
+        cameras.iter().map(|c| c.size).collect::<Vec<_>>(),
         false,
     )
     .unwrap();
@@ -415,7 +415,15 @@ fn real_footage_field_selection_drag_and_pan() {
     let (app, window) = workspace();
     app.set_files_loaded(true);
     app.set_preview_frame(render(pose));
-    app.set_is_l_shape(cal.projection.l_shape().is_some());
+    app.set_has_seam(cal.projection.has_seam());
+    app.set_stream_count(cal.projection.camera_count() as i32);
+    app.set_has_lens(cal.projection.camera_rig().is_some());
+    app.set_has_two_cam_rig(
+        cal.projection
+            .camera_rig()
+            .is_some_and(|r| r.cameras.len() == 2),
+    );
+    app.set_lens_preview_available(super::supports_lens_preview(&cal));
     app.set_calibration_path(super::display_name(&calibration_path).into());
     app.set_left_path(super::display_name(inputs[0].first()).into());
     if let Some(right) = inputs.get(1) {
@@ -1095,7 +1103,10 @@ fn update_toolbar_button_replaces_auto_open_and_opens_release_on_click() {
 fn adjust_seam_controls_fit_small_and_normal_windows() {
     let (app, window) = workspace();
     app.set_files_loaded(true);
-    app.set_is_l_shape(true);
+    app.set_has_seam(true);
+    app.set_stream_count(2);
+    app.set_has_lens(true);
+    app.set_has_two_cam_rig(true);
     app.set_inspector_open(true);
     app.set_inspector_tab(1);
     app.set_blend_width(0.08);

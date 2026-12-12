@@ -33,8 +33,8 @@ pub struct GpuExecutorConfig {
     pub calibration: Calibration,
     /// Output viewport dimensions.
     pub viewport_size: ViewportSize,
-    /// Fixed decoded `(width, height)` for each camera in projection order.
-    pub source_sizes: Vec<(u32, u32)>,
+    /// Physical-stream-to-logical-camera sampling layout.
+    pub stream_layout: crate::source::StreamLayout,
     /// Input pixel format.
     pub input_format: InputFormat,
     /// GPU render-target format. `Rgba8Unorm` suits every compositor
@@ -42,13 +42,9 @@ pub struct GpuExecutorConfig {
     /// for consumers that prefer to swizzle on upload instead of on
     /// readback. `Rgb10a2Unorm` selects P010 delivery and requires even viewport dimensions.
     ///
-    /// Planar (L-shape) GPU compositing tracks base-surface coverage in
-    /// destination alpha and requires a 4-channel color format with an alpha
-    /// channel (such as `Rgba8Unorm`, `Bgra8Unorm`, `Rgb10a2Unorm`, or
-    /// `Rgba16Float`). Alpha-free formats (such as `R8Unorm`, `Rg8Unorm`, or
-    /// `Rg11b10Ufloat`) are rejected at construction with
-    /// [`StitchError::Pipeline`] wrapping
-    /// [`PipelineError::InvalidConfig`](crate::render::pipeline::PipelineError::InvalidConfig).
+    /// S² additive premultiplied blending (`One + One`) writes opaque alpha `1.0`
+    /// and expects a standard 4-channel color render target such as
+    /// `Rgba8Unorm`, `Bgra8Unorm`, `Rgb10a2Unorm`, or `Rgba16Float`.
     pub output_format: wgpu::TextureFormat,
     /// Whether source YUV uses full-range (JPEG) quantization.
     pub full_range: bool,
@@ -59,7 +55,7 @@ impl GpuExecutorConfig {
     /// (1080p viewport, `Rgba8Unorm` output, limited-range YUV).
     pub fn new(
         calibration: Calibration,
-        source_sizes: Vec<(u32, u32)>,
+        stream_layout: impl Into<crate::source::StreamLayout>,
         input_format: InputFormat,
     ) -> Self {
         Self {
@@ -68,7 +64,7 @@ impl GpuExecutorConfig {
                 width: 1920,
                 height: 1080,
             },
-            source_sizes,
+            stream_layout: stream_layout.into(),
             input_format,
             output_format: wgpu::TextureFormat::Rgba8Unorm,
             full_range: false,
@@ -109,7 +105,7 @@ impl GpuExecutor {
     /// pull an async runtime into non-test code; callers create it via
     /// [`GpuContext::new`].
     pub fn new(gpu: GpuContext, config: GpuExecutorConfig) -> Result<Self, StitchError> {
-        let projection = config.calibration.projection.geometry();
+        let projection = &config.calibration.projection;
         // Fail fast on CPU-only projections: binding a placeholder
         // program would render garbage frames instead of an error.
         let Some(program) = projection.gpu_program() else {
@@ -137,13 +133,13 @@ impl GpuExecutor {
         } else {
             DeliveryFormat::Nv12
         };
-        // Calibration validation happens once, inside with_gpu.
+        // Calibration and stream-size validation happen once, inside with_gpu.
         let mut pipeline = StitchPipeline::with_gpu(
             gpu,
             &program,
             config.calibration,
             config.viewport_size,
-            config.source_sizes,
+            config.stream_layout,
             config.output_format,
             config.input_format,
         )?;
@@ -163,7 +159,7 @@ impl GpuExecutor {
         &mut self,
         frames: crate::source::FrameSet,
         color: crate::render::color::YuvColor,
-        rotations: [i32; 2],
+        rotations: &[i32],
     ) -> Result<crate::render::preview::PreviewFrame, crate::render::pipeline::PipelineError> {
         self.preview.prepare(
             self.pipeline.gpu(),
@@ -414,6 +410,38 @@ impl GpuExecutor {
         }
     }
 
+    /// Render one NV12 frame set through any [`SphericalMap`](crate::projection::SphericalMap)
+    /// and synchronously read back RGBA bytes.
+    pub(crate) fn stitch_chart_nv12(
+        &mut self,
+        planes: &[Nv12Planes<'_>],
+        chart: crate::projection::SphericalMap,
+    ) -> Result<Vec<u8>, StitchError> {
+        chart
+            .validate()
+            .map_err(|e| StitchError::InvalidConfig(e.to_string()))?;
+        if self.pipeline.input_format() != InputFormat::Nv12 {
+            return Err(StitchError::InvalidConfig(format!(
+                "stitch_chart_nv12() consumes NV12 planes but the executor was built \
+                 for {:?} input",
+                self.pipeline.input_format()
+            )));
+        }
+        let dims = self.output_dims();
+        if self.sync_readback.is_none() {
+            let ring = RgbaReadback::new(self.pipeline.gpu(), dims.0, dims.1)?;
+            self.sync_readback = Some(ring);
+        }
+        let cmd = self.pipeline.render_chart_nv12(planes, chart)?;
+        let tex = self.pipeline.render_target();
+        let ring = self.sync_readback.as_mut().expect("created above");
+        ring.readback(self.pipeline.gpu(), tex, cmd)?;
+        let frame = ring
+            .flush_pending(self.pipeline.gpu())?
+            .expect("flush_pending yields the just-submitted frame");
+        Ok(frame.to_vec())
+    }
+
     /// Drop any pending triple-buffered delivery frames and timestamps after a delivery failure
     /// so a subsequent recording on the same session cannot inherit stale frames.
     pub(crate) fn discard_delivery(&mut self) {
@@ -444,33 +472,11 @@ impl StitchExecutor for GpuExecutor {
         planes: &[Nv12Planes<'_>],
         pose: RenderPose,
     ) -> Result<Vec<u8>, StitchError> {
-        // The synchronous contract is NV12-specific; the underlying
-        // upload only debug-asserts the format, so guard it here with
-        // a typed error instead of corrupting textures in release.
-        if self.pipeline.input_format() != InputFormat::Nv12 {
-            return Err(StitchError::InvalidConfig(format!(
-                "stitch() consumes NV12 planes but the executor was built \
-                 for {:?} input",
-                self.pipeline.input_format()
-            )));
-        }
-        // (Re)create the private ring on first use or after a resize.
-        let dims = self.output_dims();
-        if self.sync_readback.is_none() {
-            let ring = RgbaReadback::new(self.pipeline.gpu(), dims.0, dims.1)?;
-            self.sync_readback = Some(ring);
-        }
-        // Record the frame, submit it via the readback, then drain it
-        // synchronously: one render in, this frame's RGBA out.
-        let cmd = self.pipeline.render_nv12(planes, pose)?;
-        let tex = self.pipeline.render_target();
-        let ring = self.sync_readback.as_mut().expect("created above");
-        ring.readback(self.pipeline.gpu(), tex, cmd)?;
-        // A frame was just submitted, so flush_pending always drains it.
-        let frame = ring
-            .flush_pending(self.pipeline.gpu())?
-            .expect("flush_pending yields the just-submitted frame");
-        Ok(frame.to_vec())
+        let chart = self
+            .pipeline
+            .output_chart_override()
+            .unwrap_or(crate::projection::SphericalMap::Perspective(pose));
+        self.stitch_chart_nv12(planes, chart)
     }
 
     fn output_dims(&self) -> (u32, u32) {

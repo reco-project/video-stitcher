@@ -35,7 +35,7 @@ reco stitch left.mp4 right.mp4 -c match.json -o recording.mkv --container mkv \
 
 ## `reco calibrate`
 
-Compute and verify camera alignment from overlapping footage, outputting a Schema v2 calibration JSON.
+Compute and verify camera alignment from overlapping footage, outputting a Schema v3 calibration JSON.
 
 ```bash
 # Auto-sync via IMU or audio and verify on held-out frames
@@ -73,7 +73,7 @@ reco preview "left_1.mp4;left_2.mp4" "right_1.mp4;right_2.mp4" -c match.json \
 | Scroll wheel or `+` / `-` | Zoom FOV in / out (`1°`–`150°`) |
 | `C` | Toggle coverage boundary clamping |
 | `R` | Start / stop preview MP4 recording (`reco_recording_<timestamp>.mp4`) |
-| `1`–`0`, `B` | Live-tune calibration (`intersect`, `axis_offset`, `x_ty`, focal scale, `k1`, blend width) |
+| `1`–`0`, `B` | Live-tune calibration (yaw separation, framing yaw, right camera pitch, focal scale, `k1`, blend width) |
 | `S` | Save adjusted calibration to `calibration_adjusted.json` |
 | `Q` / `Esc` | Finalize active recording and quit |
 

@@ -34,9 +34,12 @@ impl super::StitchCore {
         &mut self,
         recorder: Box<dyn StackedReplayRecorder>,
     ) -> Result<(), StitchCoreError> {
-        if !matches!(self.source_sizes(), [left, right] if left == right) {
+        if self.calibration().projection.camera_count() != 2
+            || self.stream_layout().is_packed()
+            || !matches!(self.source_sizes(), [left, right] if left == right)
+        {
             return Err(StitchCoreError::Config(
-                "stacked replay requires two cameras with equal dimensions".into(),
+                "stacked replay requires two separate equal-sized camera streams".into(),
             ));
         }
         if self.stacked_recorder.is_some() {
@@ -99,19 +102,12 @@ impl super::StitchCore {
         let Some(gpu) = self.executor.gpu() else {
             return Err(StitchCoreError::RequiresGpu);
         };
-        if gpu.pipeline.calibration().projection.camera_count() != 2 {
-            return Err(StitchCoreError::Config(
-                "GPU stacked replay requires two cameras".into(),
-            ));
-        }
-        if gpu
-            .pipeline
-            .source_sizes()
-            .windows(2)
-            .any(|pair| pair[0] != pair[1])
+        if gpu.pipeline.calibration().projection.camera_count() != 2
+            || gpu.pipeline.stream_layout().is_packed()
+            || !matches!(gpu.pipeline.source_sizes(), [left, right] if left == right)
         {
             return Err(StitchCoreError::Config(
-                "GPU stacked replay requires equal camera dimensions".into(),
+                "GPU stacked replay requires two separate equal-sized camera streams".into(),
             ));
         }
         let source_format = match gpu.pipeline.input_format() {

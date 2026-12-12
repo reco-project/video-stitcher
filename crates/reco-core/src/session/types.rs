@@ -66,8 +66,8 @@ pub struct SessionConfig {
     pub calibration: Calibration,
     /// Output viewport dimensions.
     pub viewport_size: ViewportSize,
-    /// Fixed decoded `(width, height)` for each camera in projection order.
-    pub source_sizes: Vec<(u32, u32)>,
+    /// Physical-stream-to-logical-camera sampling layout.
+    pub stream_layout: crate::source::StreamLayout,
     /// GPU render target. [`OutputFormat::Rgb10a2Unorm`] selects P010 delivery
     /// and requires even dimensions. Other targets retain NV12 delivery.
     pub output_format: OutputFormat,
@@ -171,13 +171,13 @@ const _: fn() = || {
 
 /// Builder for constructing a [`StitchSession`](super::StitchSession) with sensible defaults.
 ///
-/// Required fields: `calibration` and `input_dimensions`. Everything else
+/// Required fields: `calibration` and `stream_layout`. Everything else
 /// has defaults or is optional.
 ///
 /// ```rust,ignore
 /// let session = StitchSession::builder()
 ///     .calibration(cal)
-///     .source_sizes(vec![(1920, 1080); 2])
+///     .stream_layout(vec![(1920, 1080); 2])
 ///     .viewport_size(viewport)
 ///     .gpu(gpu)
 ///     .build()?;
@@ -186,7 +186,7 @@ const _: fn() = || {
 pub struct StitchSessionBuilder {
     pub(super) calibration: Option<Calibration>,
     pub(super) viewport_size: Option<ViewportSize>,
-    pub(super) source_sizes: Option<Vec<(u32, u32)>>,
+    pub(super) stream_layout: Option<crate::source::StreamLayout>,
     pub(super) output_format: OutputFormat,
     pub(super) input_format: InputFormat,
     pub(super) gpu: Option<GpuContext>,
@@ -209,9 +209,11 @@ impl StitchSessionBuilder {
         self
     }
 
-    /// Set fixed decoded sizes in projection order (required).
-    pub fn source_sizes(mut self, sizes: Vec<(u32, u32)>) -> Self {
-        self.source_sizes = Some(sizes);
+    /// Set the physical-stream-to-logical-camera layout (required).
+    /// Accepts either `Vec<(u32, u32)>` (1:1 separate streams) or an explicit
+    /// [`StreamLayout`](crate::source::StreamLayout).
+    pub fn stream_layout(mut self, layout: impl Into<crate::source::StreamLayout>) -> Self {
+        self.stream_layout = Some(layout.into());
         self
     }
 
@@ -274,8 +276,8 @@ impl StitchSessionBuilder {
         let calibration = self.calibration.ok_or_else(|| {
             SessionError::Config("StitchSessionBuilder: calibration is required".into())
         })?;
-        let source_sizes = self.source_sizes.ok_or_else(|| {
-            SessionError::Config("StitchSessionBuilder: source_sizes is required".into())
+        let stream_layout = self.stream_layout.ok_or_else(|| {
+            SessionError::Config("StitchSessionBuilder: stream_layout is required".into())
         })?;
 
         let viewport_size = self.viewport_size.unwrap_or(ViewportSize {
@@ -291,7 +293,7 @@ impl StitchSessionBuilder {
         let config = SessionConfig {
             calibration,
             viewport_size,
-            source_sizes,
+            stream_layout,
             output_format: self.output_format,
             input_format: self.input_format,
         };

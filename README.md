@@ -104,7 +104,7 @@ reco-core        GPU stitching engine (wgpu), shared pose control. No I/O, no do
 reco-io          FFmpeg decode/encode, GStreamer cameras, StitchJob API, stacked-video pack/unpack.
 reco-detect      Inference backends: ORT (CPU/CUDA/CoreML), NCNN, native TensorRT.
 reco-autocam     Panners (field, ball, sweep), ROI filters.
-reco-calibrate   Direct pixel alignment, stereo optimization, lens database, live-calibration source trait.
+reco-calibrate   Direct pixel alignment, stereo optimization, lens database, luma-only calibration API.
 reco-cli         Terminal consumer: stitch / calibrate / preview / camera / info.
 reco-gui         Slint desktop consumer with wgpu preview + export UI.
 ```

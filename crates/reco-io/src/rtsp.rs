@@ -91,7 +91,7 @@ pub struct RtspSource {
     selector: Selector<Image>,
     #[cfg(all(feature = "gpu", target_os = "linux"))]
     native: Option<crate::zero_copy::NativeDelivery>,
-    rotations: [i32; 2],
+    rotations: Vec<i32>,
     media_origin_us: i64,
     wall_shift_us: i64,
     slot: Option<i64>,
@@ -210,7 +210,7 @@ impl RtspSource {
             start: Instant::now(),
             config,
             info: SourceInfo {
-                camera_sizes: Vec::new(),
+                layout: reco_core::source::StreamLayout::separate(Vec::new()),
                 fps: f64::from(config.fps.0) / f64::from(config.fps.1),
                 fps_rational: Some((config.fps.0 as i32, config.fps.1 as i32)),
                 total_frames: None,
@@ -221,7 +221,7 @@ impl RtspSource {
             selector,
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             native: None,
-            rotations: [0; 2],
+            rotations: Vec::new(),
             media_origin_us: 0,
             wall_shift_us: 0,
             slot: None,
@@ -307,10 +307,10 @@ impl RtspSource {
         (source.color_metadata, source.matrix) =
             crate::ffmpeg::ColorMetadata::reconcile(&camera_colors)
                 .map_err(|reason| invalid(&reason))?;
-        source.info.camera_sizes = metadata.iter().map(|info| info.size).collect();
-        for (rotation, info) in source.rotations.iter_mut().zip(&metadata) {
-            *rotation = info.rotation;
-        }
+        source.info.layout = reco_core::source::StreamLayout::separate(
+            metadata.iter().map(|info| info.size).collect(),
+        );
+        source.rotations = metadata.iter().map(|info| info.rotation).collect();
         #[cfg(all(feature = "gpu", target_os = "linux"))]
         let delivery = source.shared.lock().delivery;
         #[cfg(all(feature = "gpu", target_os = "linux"))]
@@ -319,14 +319,14 @@ impl RtspSource {
                 crate::zero_copy::NativeDelivery::select_rtsp(
                     gpu.unwrap(),
                     crate::ffmpeg::decoder::DecodeBackend::Cuda,
-                    &source.info.camera_sizes,
+                    source.info.stream_sizes(),
                     format,
                     reco_core::render::color::YuvColor {
                         matrix: source.matrix,
                         full_range: source.full_range,
                         ..Default::default()
                     },
-                    source.rotations,
+                    &source.rotations,
                 )
                 .map_err(read_error)?,
             );
@@ -619,11 +619,8 @@ impl FrameSource for RtspSource {
         }
         reco_core::render::renderer::GpuPixelFormat::Nv12
     }
-    fn left_rotation(&self) -> i32 {
-        self.rotations[0]
-    }
-    fn right_rotation(&self) -> i32 {
-        self.rotations[1]
+    fn camera_rotations(&self) -> Vec<i32> {
+        self.rotations.clone()
     }
     fn yuv_matrix(&self) -> reco_core::render::color::YuvMatrix {
         self.matrix

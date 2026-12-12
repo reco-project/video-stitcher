@@ -4,12 +4,12 @@ use super::matching::Image;
 use super::solver::Control;
 use image::{ImageBuffer, Luma, imageops};
 
-const ANALYSIS_SIDE: u32 = 960;
+pub(crate) const ANALYSIS_SIDE: u32 = 960;
 
 pub(crate) fn valid_dimensions(width: u32, height: u32) -> bool {
     (64..=8192).contains(&width)
         && (64..=8192).contains(&height)
-        && u64::from(width) * u64::from(height) <= 16_000_000
+        && u64::from(width) * u64::from(height) <= 40_000_000
 }
 
 /// Copy a tightly packed luma plane into a bounded fitting image without changing its field of view.
@@ -106,6 +106,8 @@ mod tests {
         };
         assert!(matches!(prepare(&[], 64, 64, &control), Err(e) if e == "calibration cancelled"));
         cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(valid_dimensions(7680, 4320));
+        assert!(valid_dimensions(8192, 4320));
         for dims in [
             [0, 0],
             [63, 64],

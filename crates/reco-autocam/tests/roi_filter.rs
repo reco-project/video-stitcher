@@ -10,7 +10,7 @@ fn calibration() -> Calibration {
         vec![Lens::flat(1920, 1080)],
         Cylinder::default(),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },

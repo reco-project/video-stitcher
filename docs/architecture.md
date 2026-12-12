@@ -6,7 +6,7 @@ Reco turns two overlapping camera feeds (or a pre-stitched panorama) into a smoo
 
 1. **Ingest** — Reads single or chained video files, RTSP streams, or live cameras (GStreamer, Jetson NVMM, Raspberry Pi libcamera). Where supported, hardware decoders hand frames straight to the GPU without a CPU copy.
 2. **Calibrate** — Aligns the camera pair using the Kannala-Brandt (KB4) fisheye model, direct pixel alignment, and a held-out confirmation check, plus IMU or audio timing sync.
-3. **Stitch** — Undistorts, projects (`LShape`, `Cylinder`, or fixed `Panorama`), and blends both feeds on the GPU (`wgpu`: Vulkan, DX12, Metal, or OpenGL) with an `f64` CPU fallback that matches within 1–2 LSB.
+3. **Stitch** — Projects source feeds onto the gravity-leveled unit sphere S² (`CameraRig` with SO(3) KB4 optics + weighted angular Voronoi blending, or pre-stitched `Panini`/`Equirectangular`/`Cylinder` surfaces) and renders to any `SphericalMap` (`Perspective`, `Panini`, `Equirectangular`, `Cylinder`) on the GPU (`wgpu`: Vulkan, DX12, Metal, or OpenGL) with an `f64` CPU fallback that matches within 1–2 LSB.
 4. **Track** — Runs optional YOLO detection and virtual-camera framing (`Field`, `Ball`, or `Sweep`) with lookahead buffering.
 5. **Deliver** — Fans frames out to one or more outputs: local files (MP4, fragmented MP4, MOV, MKV, FLV) and an optional live RTMP/RTMPS stream.
 
@@ -28,7 +28,7 @@ Minimum supported Rust version is **1.92**. Prebuilt release bundles ship FFmpeg
 
 ## Key System Boundaries
 
-- **Calibration format** — Strict Schema v2 validation rejects unknown fields and oversized dimensions before opening media. Fixed `Panorama` projections render full-field output without virtual-camera coverage clamping or auto-calibration.
+- **Calibration format** — Strict Schema v3 validation rejects unknown fields and oversized dimensions before opening media. Fixed `SphericalMap` (`Panini` / `Equirectangular` / `Cylinder`) exports render full-field output without virtual-camera coverage clamping or auto-panning.
 - **Rotation** — Both batch exports and interactive preview support all 90° camera-mount rotations (`0°`, `90°`, `180°`, `270°`) through unified `VideoSampling` shader orientation.
 - **Memory safety** — Buffered lookahead computes strict budgets against discrete VRAM, Apple Silicon unified memory, and Linux cgroup limits, failing cleanly instead of running out of memory.
 - **Color & encoding** — Nonlinear color passthrough and hardware-first encoding; see [Encoding & Color](./encoding.md).

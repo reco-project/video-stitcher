@@ -414,7 +414,7 @@ fn gpu_p010_session_preserves_format_and_timestamps_through_resize_and_finish() 
     let builder = || {
         StitchSession::builder()
             .calibration(test_calibration())
-            .source_sizes(vec![(W, H); 2])
+            .stream_layout(vec![(W, H); 2])
             .gpu(gpu.clone())
             .output_format(OutputFormat::Rgb10a2Unorm)
     };

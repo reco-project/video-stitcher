@@ -2,7 +2,7 @@
 
 use super::*;
 use reco_core::calibration::{Framing, Lens};
-use reco_core::projection::LShape;
+use reco_core::projection::CameraRig;
 use slint::Model;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 
@@ -115,18 +115,13 @@ impl slint::platform::Platform for HeadlessPlatform {
 fn calibration() -> Calibration {
     Calibration::new(
         vec![Lens::fisheye(64, 36, 32.0, 32.0, 32.0, 18.0, [0.0; 4]); 2],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            x_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.05,
-            seam_offset: 0.0,
+        {
+            let mut r = CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05);
+            r.cameras[0].seam_bias_rad = 0.0;
+            r
         },
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -218,7 +213,7 @@ fn inputs_follow_calibration_without_duplicating_mono_frames() {
         vec![Lens::flat(64, 36)],
         reco_core::projection::Cylinder::default(),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -278,7 +273,7 @@ fn accepted_calibration_edits_and_resets_remain_unsaved_until_persisted() {
         |cal| cal.framing.roll = 0.1,
         |cal| cal.lenses[0].fx *= 1.1,
         |cal| cal.sync_offset = 1,
-        |cal| cal.projection.l_shape_mut().unwrap().blend_width = 0.1,
+        |cal| cal.projection.camera_rig_mut().unwrap().blend_width_rad = 0.1,
     ];
     for edit in edits {
         let mut state = AppState::new(Default::default());
@@ -851,9 +846,9 @@ fn explicit_candidate_preview_does_not_save_until_requested() {
 fn exercise_editor(state: &mut AppState, app: &RecoApp) {
     let accepted = serde_json::to_value(state.calibration.as_ref().unwrap()).unwrap();
     let was_dirty = app.get_cal_dirty();
-    app.set_cal_camera_axis_offset(0.0);
-    assert!(!state.edit_calibration(app, |cal| cal.framing.axis_offset = 0.0));
-    assert_eq!(app.get_cal_camera_axis_offset(), 0.25);
+    app.set_cal_camera_axis_offset(f32::NAN);
+    assert!(!state.edit_calibration(app, |cal| cal.framing.yaw = f64::NAN));
+    assert_eq!(app.get_cal_camera_axis_offset(), 0.0);
     assert_eq!(app.get_cal_dirty(), was_dirty);
     assert_eq!(
         serde_json::to_value(state.calibration.as_ref().unwrap()).unwrap(),
@@ -913,19 +908,13 @@ fn exercise_editor(state: &mut AppState, app: &RecoApp) {
 }
 
 fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while state
+    state
         .bridge
         .as_mut()
         .unwrap()
         .engine_mut()
-        .prepare_coverage_preview()
-        .unwrap()
-        .is_none()
-    {
-        assert!(Instant::now() < deadline, "coverage preparation timed out");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+        .prepare_coverage()
+        .unwrap();
     state.use_constrained_look = false;
     state.lens_preview_active = false;
     state.reset_view();
@@ -974,7 +963,6 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
     }
     assert!(state.is_recording());
     assert!(state.clamp_targets());
-    assert!(state.coverage_pending);
     assert!(
         state
             .bridge
@@ -982,12 +970,12 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
             .unwrap()
             .engine()
             .coverage_max_fov_degrees()
-            .is_none()
+            .is_some()
     );
     state.use_constrained_look = false;
     assert!(state.edit_calibration(app, |cal| cal.framing.roll = -0.09));
     assert_eq!(state.calibration.as_ref().unwrap().framing.tilt, 0.12);
-    assert!(!state.edit_calibration(app, |cal| cal.framing.axis_offset = 0.0));
+    assert!(!state.edit_calibration(app, |cal| cal.framing.yaw = f64::NAN));
     assert_eq!(state.calibration.as_ref().unwrap().framing.roll, -0.09);
     state.apply_pan(30.0, -10.0, 640.0, 360.0);
     let world = state
@@ -1035,20 +1023,12 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
     assert_eq!(app.get_lens_left_cx(), 1e9_f32);
     assert_eq!(app.get_status_text(), "Calibration updated");
     state.use_constrained_look = true;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        assert!(
-            state.clamp_targets(),
-            "coverage failure must not freeze editing"
-        );
-        if state.coverage_error_reported {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    assert!(
+        state.clamp_targets(),
+        "coverage failure must not freeze editing"
+    );
+    assert!(state.coverage_error_reported);
     assert_eq!(state.calibration.as_ref(), Some(&edited));
-    assert!(!state.coverage_pending);
     assert!(state.is_recording());
     let before = state.pose.current_pose();
     state.apply_pan(20.0, 10.0, 640.0, 360.0);
@@ -1065,18 +1045,26 @@ fn editor_rolls_back_invalid_controls_and_keeps_preview_and_document_together() 
         vec![Lens::flat(64, 36)],
         reco_core::projection::Cylinder::default(),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
     ));
     state.sync_calibration_controls(&app);
-    assert!(!app.get_is_l_shape());
+    assert!(!app.get_has_seam());
+    assert_eq!(app.get_stream_count(), 1);
+    assert!(!app.get_has_lens());
+    assert!(!app.get_has_two_cam_rig());
+    assert!(!app.get_lens_preview_available());
     assert!(state.edit_calibration(&app, |cal| cal.framing.roll = 0.1));
     assert_eq!(state.calibration.as_ref().unwrap().lenses.len(), 1);
     state.calibration = Some(calibration());
     state.sync_calibration_controls(&app);
-    assert!(app.get_is_l_shape());
+    assert!(app.get_has_seam());
+    assert_eq!(app.get_stream_count(), 2);
+    assert!(app.get_has_lens());
+    assert!(app.get_has_two_cam_rig());
+    assert!(app.get_lens_preview_available());
     exercise_editor(&mut state, &app);
 
     let gpu = match GpuContext::new_blocking() {
@@ -1141,7 +1129,7 @@ fn seam_offset_edits_persist_and_reset_while_show_seam_line_stays_transient() {
 
     // Valid seam_offset edit updates state, UI, and dirty flag.
     assert!(state.edit_calibration(&app, |cal| {
-        cal.projection.l_shape_mut().unwrap().seam_offset = -0.125;
+        cal.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = -0.125;
     }));
     assert_eq!(
         state.calibration.as_ref().unwrap().projection.seam_offset(),
@@ -1152,7 +1140,7 @@ fn seam_offset_edits_persist_and_reset_while_show_seam_line_stays_transient() {
 
     // Out-of-range seam_offset edit is rejected and rolled back cleanly.
     assert!(!state.edit_calibration(&app, |cal| {
-        cal.projection.l_shape_mut().unwrap().seam_offset = 0.9;
+        cal.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = 9.0;
     }));
     assert_eq!(
         state.calibration.as_ref().unwrap().projection.seam_offset(),
@@ -1177,36 +1165,89 @@ fn seam_offset_edits_persist_and_reset_while_show_seam_line_stays_transient() {
     }));
     assert_eq!(app.get_seam_offset(), 0.0);
 
-    // Switching to stereo Panorama (no L-shape seam controls) clears show_seam_line.
-    let mut pano_cal = base.clone();
-    pano_cal.projection =
-        reco_core::calibration::Projection::Panorama(reco_core::projection::Panorama {
-            rig: base.projection.l_shape().unwrap().clone(),
-            arc_deg: 120.0,
-            vertical_fov_deg: 60.0,
-        });
+    // Switching to mono Panini (no seam controls) clears show_seam_line.
+    let pano_cal = reco_core::calibration::Calibration::new(
+        vec![base.lenses[0].clone()],
+        reco_core::projection::Panini::default(),
+        base.framing,
+    );
     let pano_path = dir.path().join("panorama.json");
     pano_cal.to_file(&pano_path).unwrap();
     state.set_show_seam_line(true);
     app.set_show_seam_line(true);
     state.load_calibration(pano_path).unwrap();
     state.sync_calibration_controls(&app);
-    assert!(!app.get_is_l_shape());
+    assert!(!app.get_has_seam());
+    assert_eq!(app.get_stream_count(), 1);
+    assert!(!app.get_has_lens());
     assert!(!state.show_seam_line);
     assert!(!app.get_show_seam_line());
 
-    // Switching to mono Cylinder clears L-shape seam controls and debug overlay.
+    // 2-camera rig exposes seam + lens controls, uses 2 inputs, and enables lens preview.
+    let dual_rig = reco_core::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05);
+    state.calibration = Some(Calibration::new(
+        vec![base.lenses[0].clone(), base.lenses[1].clone()],
+        dual_rig,
+        base.framing,
+    ));
+    state.sync_calibration_controls(&app);
+    assert!(app.get_has_seam());
+    assert_eq!(app.get_stream_count(), 2);
+    assert!(app.get_has_lens());
+    assert!(app.get_has_two_cam_rig());
+    assert!(app.get_lens_preview_available());
+
+    // 1-camera CameraRig shows Lens (Left-only) + lens preview, no seam.
+    state.calibration = Some(Calibration::new(
+        vec![base.lenses[0].clone()],
+        reco_core::projection::CameraRig::single(),
+        base.framing,
+    ));
+    state.sync_calibration_controls(&app);
+    assert!(!app.get_has_seam());
+    assert_eq!(app.get_stream_count(), 1);
+    assert!(app.get_has_lens());
+    assert!(!app.get_has_two_cam_rig());
+    assert!(app.get_lens_preview_available());
+
+    // 3-stream CameraRig is rejected cleanly on load_calibration.
+    let three_rig = reco_core::projection::CameraRig {
+        cameras: vec![
+            reco_core::projection::RigCamera {
+                rotation: reco_core::projection::RigCamera::rodrigues_from_angles(0.0, -0.7, 0.0),
+                ..Default::default()
+            },
+            reco_core::projection::RigCamera {
+                rotation: reco_core::projection::RigCamera::rodrigues_from_angles(0.0, 0.0, 0.0),
+                ..Default::default()
+            },
+            reco_core::projection::RigCamera {
+                rotation: reco_core::projection::RigCamera::rodrigues_from_angles(0.0, 0.7, 0.0),
+                ..Default::default()
+            },
+        ],
+        blend_width_rad: 0.05,
+    };
+    let three_cal = Calibration::new(vec![base.lenses[0].clone(); 3], three_rig, base.framing);
+    let three_path = dir.path().join("three_stream.json");
+    three_cal.to_file(&three_path).unwrap();
+    let err = state.load_calibration(three_path).unwrap_err();
+    assert!(err.contains("3 cameras"), "unexpected error: {err}");
+
+    // Switching to mono Cylinder clears seam controls and debug overlay.
     state.calibration = Some(Calibration::new(
         vec![Lens::flat(64, 36)],
         reco_core::projection::Cylinder::default(),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
     ));
     state.sync_calibration_controls(&app);
-    assert!(!app.get_is_l_shape());
+    assert!(!app.get_has_seam());
+    assert_eq!(app.get_stream_count(), 1);
+    assert!(!app.get_has_lens());
     assert_eq!(app.get_seam_offset(), 0.0);
     assert!(!app.get_show_seam_line());
 }

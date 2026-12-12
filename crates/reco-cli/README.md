@@ -7,7 +7,7 @@ Command-line tools for calibration, stitching and preview.
 | Command | Purpose |
 |---|---|
 | `reco stitch` | Batch: stitch two files to a panoramic output, optionally with AI tracking + replay |
-| `reco calibrate` | Compute L-shape placement from two videos, write `match.json` |
+| `reco calibrate` | Compute S² `CameraRig` alignment from two overlapping videos, write `match.json` |
 | `reco preview` | Interactive GPU preview (winit window) with keyboard pan/zoom |
 | `reco camera` | Live stitching from two GStreamer sources (Jetson CSI, V4L2) |
 | `reco info` | Report GPU backend + capabilities, supported formats |

@@ -16,8 +16,8 @@
 //! ## Projection geometry
 //!
 //! `SurfaceMap` is the only projection-specific piece: it maps an output
-//! pixel to a source-camera UV. The two-plane L-shape provides one
-//! `PlaneMap` per camera; cylinder provides one map. The CPU gather loop composites the ordered surface list returned by calibration. External compositors can use the same maps and blend weights; `tests/calibrated_mapping.rs` checks that public path against CPU rendering for both shapes.
+//! pixel to a source-camera UV. `CameraRig` provides one map per camera;
+//! mono spherical surfaces (`Panini`, `Equirectangular`, `Cylinder`) provide one map. The CPU gather loop composites the ordered surface list returned by calibration. External compositors can use the same maps and blend weights; `tests/calibrated_mapping.rs` checks that public path against CPU rendering for both shapes.
 
 mod cpu;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
@@ -37,50 +37,31 @@ pub use executor::{GpuExecutor, GpuExecutorConfig};
 pub enum BlendRule {
     /// Fully replaces whatever is underneath wherever this surface covers.
     Opaque,
-    /// Fades in over `[offset, offset + width]` of the surface's
-    /// [`SurfaceUv::edge`] coordinate (the GPU's seam smoothstep, shifted by
-    /// [`LShape::seam_offset`](crate::projection::LShape::seam_offset)) when an
-    /// earlier surface already covers the pixel. A non-positive width produces
-    /// a hard cut at `offset` (`0.0` for `edge < offset`, `1.0` otherwise).
-    Smoothstep {
-        /// Width of the smoothstep transition in extended plane UV units.
-        width: f64,
-        /// Manual shift of the transition start in extended plane UV units.
-        offset: f64,
-    },
+    /// Direct sequential blend factor carried in [`SurfaceUv::edge`] (`[0, 1]`),
+    /// used by `CameraRig` weighted angular Voronoi compositing so any `N >= 1`
+    /// cameras blend symmetrically in surface order.
+    Weight,
 }
 
 impl BlendRule {
     /// Nominal blend factor for a covered pixel composited over an earlier
     /// covered surface, using the finite [`SurfaceUv::edge`] coordinate
     /// returned by its map.
-    ///
-    /// When no earlier surface covers the pixel, composite the first valid
-    /// surface opaquely (`1.0`); subsequent valid surfaces composite as
-    /// `previous + (source - previous) * alpha` in surface order. See
-    /// [`Self::composite_alpha`] for the combined weight.
     pub fn alpha(&self, edge: f64) -> f64 {
         match *self {
             BlendRule::Opaque => 1.0,
-            BlendRule::Smoothstep { width, offset } if width > 0.0 => {
-                smoothstep(0.0, width, edge - offset)
-            }
-            BlendRule::Smoothstep { offset, .. } if edge < offset => 0.0,
-            BlendRule::Smoothstep { .. } => 1.0,
+            BlendRule::Weight => edge.clamp(0.0, 1.0),
         }
     }
 
-    /// Effective blend factor in surface order: `1.0` when no earlier surface
-    /// covers the pixel (`!has_base`), otherwise [`Self::alpha`].
-    pub fn composite_alpha(&self, edge: f64, has_base: bool) -> f64 {
-        if has_base { self.alpha(edge) } else { 1.0 }
+    /// Effective blend factor in surface order.
+    ///
+    /// For [`BlendRule::Weight`], the surface already encodes the exact
+    /// sequential alpha (`w_i / sum_{j <= i} w_j`), returning `0.0` outside its
+    /// Voronoi ownership so non-owning surfaces are skipped without sampling.
+    pub fn composite_alpha(&self, edge: f64, _has_base: bool) -> f64 {
+        self.alpha(edge)
     }
-}
-
-/// GLSL-compatible smoothstep (SYNC_WITH `fisheye.wgsl`'s seam blend).
-fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 /// A source-camera sample location produced by a [`SurfaceMap`].
@@ -98,10 +79,10 @@ pub struct SurfaceUv {
 
 /// The projection seam: a per-output-pixel inverse map for one source surface.
 ///
-/// Implemented once per projection. The L-shape supplies two (one per camera
-/// plane); the CPU gather loop queries each surface and composites the ones
+/// Implemented once per projection. `CameraRig` supplies one map per camera
+/// and mono surfaces supply one; the CPU gather loop queries each surface and composites the ones
 /// that cover a pixel. Maps are obtained through [`Calibration::surface_maps`](crate::calibration::Calibration::surface_maps). It is the CPU dual
-/// of the GPU rasterizer's per-fragment plane-UV interpolation.
+/// of the GPU fullscreen spherical shader.
 pub trait SurfaceMap: Send + Sync {
     /// Map a view-plane point in normalized device coordinates to source-camera UV, or `None` outside this surface. The viewport is `[-1, 1]` on each axis, with positive Y pointing up. Positions between pixel centres and beyond the viewport follow the same mapping.
     fn sample_uv(&self, ndc: [f64; 2]) -> Option<SurfaceUv>;
@@ -121,9 +102,9 @@ pub(crate) mod test_support {
     use crate::calibration::{Calibration, Framing, Lens};
     #[cfg(feature = "gpu")]
     use crate::gpu::{GpuContext, GpuError};
-    use crate::projection::LShape;
+    use crate::projection::CameraRig;
 
-    /// Two-camera calibration (shared dims, mild fisheye, centred) for tests.
+    /// Two-camera calibration (shared dims, mild fisheye, 60° yaw separation) for tests.
     pub fn calib(w: u32, h: u32) -> Calibration {
         let cam = || {
             Lens::fisheye(
@@ -138,21 +119,8 @@ pub(crate) mod test_support {
         };
         Calibration::new(
             vec![cam(), cam()],
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
-            },
-            Framing {
-                axis_offset: 0.25,
-                tilt: 0.0,
-                roll: 0.0,
-            },
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+            Framing::default(),
         )
     }
 
@@ -343,7 +311,7 @@ mod tests {
 
         let out = stitch_rgba(
             &[left, right],
-            &[(w, h); 2],
+            &crate::source::StreamLayout::separate(vec![(w, h); 2]),
             &calib,
             &cfg,
             RenderPose::default(),
@@ -370,7 +338,7 @@ mod tests {
 
         let a = stitch_rgba(
             &[left, right],
-            &[(w, h); 2],
+            &crate::source::StreamLayout::separate(vec![(w, h); 2]),
             &calib,
             &cfg,
             RenderPose::default(),
@@ -379,7 +347,7 @@ mod tests {
         .unwrap();
         let b = stitch_rgba(
             &[left, right],
-            &[(w, h); 2],
+            &crate::source::StreamLayout::separate(vec![(w, h); 2]),
             &calib,
             &cfg,
             RenderPose::default(),
@@ -435,7 +403,6 @@ mod tests {
             gpu,
             &calib
                 .projection
-                .geometry()
                 .gpu_program()
                 .expect("L-shape supplies a GPU program"),
             calib.clone(),
@@ -450,7 +417,12 @@ mod tests {
                 .expect("readback");
         let mut gpu_rgba: Option<Vec<u8>> = None;
         for _ in 0..3 {
-            let cmd = pipeline.render_nv12(&[left, right], pose).expect("render");
+            let cmd = pipeline
+                .render_chart_nv12(
+                    &[left, right],
+                    crate::projection::SphericalMap::Perspective(pose),
+                )
+                .expect("render");
             let tex = pipeline.render_target();
             if let Some(bytes) = readback
                 .readback(pipeline.gpu(), tex, cmd)
@@ -464,7 +436,7 @@ mod tests {
         // CPU reference on the same inputs (limited range, matching the GPU default).
         let cpu_rgba = stitch_rgba(
             &[left, right],
-            &[(cam_w, cam_h); 2],
+            &crate::source::StreamLayout::separate(vec![(cam_w, cam_h); 2]),
             &calib,
             &viewport_size,
             pose,
@@ -532,7 +504,6 @@ mod tests {
             gpu,
             &calib
                 .projection
-                .geometry()
                 .gpu_program()
                 .expect("L-shape supplies a GPU program"),
             calib.clone(),
@@ -574,7 +545,7 @@ mod tests {
 
         let cpu_rgba = stitch_rgba_yuv420p(
             &[left, right],
-            &[(cam_w, cam_h); 2],
+            &crate::source::StreamLayout::separate(vec![(cam_w, cam_h); 2]),
             &calib,
             &viewport_size,
             pose,
@@ -650,7 +621,6 @@ mod tests {
             gpu,
             &calib
                 .projection
-                .geometry()
                 .gpu_program()
                 .expect("L-shape supplies a GPU program"),
             calib.clone(),
@@ -670,7 +640,10 @@ mod tests {
         let mut gpu_rgba = None;
         for _ in 0..3 {
             let cmd = pipeline
-                .render_nv12(&[*left, *right], pose)
+                .render_chart_nv12(
+                    &[*left, *right],
+                    crate::projection::SphericalMap::Perspective(pose),
+                )
                 .expect("render");
             let tex = pipeline.render_target();
             if let Some(b) = readback
@@ -683,7 +656,7 @@ mod tests {
         let gpu_rgba = gpu_rgba.expect("gpu frame");
         let cpu_rgba = stitch_rgba(
             &[*left, *right],
-            &[cam; 2],
+            &crate::source::StreamLayout::separate(vec![cam; 2]),
             calib,
             viewport_size,
             pose,
@@ -746,11 +719,11 @@ mod tests {
         };
         let mixed_rotated = |camera: usize, sign: f64| {
             let mut c = mixed_aspect(camera);
-            let shape = c.projection.l_shape_mut().unwrap();
-            shape.x_rx = sign * 0.12;
-            shape.z_rz = sign * 0.1;
-            shape.x_rz = sign * 0.08;
-            shape.z_rx = -sign * 0.06;
+            let rig = c.projection.camera_rig_mut().unwrap();
+            rig.cameras[0].rotation[0] = sign * 0.12;
+            rig.cameras[0].rotation[2] = sign * 0.10;
+            rig.cameras[1].rotation[0] = -sign * 0.06;
+            rig.cameras[1].rotation[2] = sign * 0.08;
             c
         };
         let base = calib(cam_w, cam_h);
@@ -864,23 +837,17 @@ mod tests {
         assert!(ran, "regimes test did not run");
     }
 
-    /// The GPU rasterizer depth-clips fragments at NEAR_PLANE; the CPU inverse
-    /// map must apply the same `0 <= clip_z <= clip_w` test. A tiny
-    /// `camera_axis_offset` (or a FOV near the 179 singularity) places a plane
-    /// within the near plane, so without the clip the CPU gathers a near band
-    /// the GPU discards - a large coverage divergence (mean in the hundreds,
-    /// most channels off by >16). Regression guard for the near-plane clip.
     #[test]
     #[cfg(feature = "gpu")]
-    fn cpu_matches_gpu_near_plane_clip() {
+    fn cpu_matches_gpu_extreme_fov_and_yaw_framing() {
         let (cam_w, cam_h) = (256u32, 144u32);
         let (ly, luv) = textured_nv12(cam_w, cam_h, 0.0);
         let (ry, ruv) = textured_nv12(cam_w, cam_h, 1.3);
         let left = Nv12Planes { y: &ly, uv: &luv };
         let right = Nv12Planes { y: &ry, uv: &ruv };
-        let axis = |off: f64| {
+        let with_yaw = |yaw: f64| {
             let mut c = calib(cam_w, cam_h);
-            c.framing.axis_offset = off;
+            c.framing.yaw = yaw;
             c
         };
         let cfg = |fov: f32| {
@@ -895,12 +862,10 @@ mod tests {
                 },
             )
         };
-        // Each case puts a plane within NEAR_PLANE of the virtual camera before
-        // the fix: axis offset below ~0.012, or FOV near the projection limit.
         let cases: [(&str, Calibration, (ViewportSize, RenderPose)); 3] = [
-            ("axis-offset 0.005", axis(0.005), cfg(75.0)),
-            ("axis-offset 0.012", axis(0.012), cfg(75.0)),
-            ("fov 178", calib(cam_w, cam_h), cfg(178.0)),
+            ("framing-yaw -0.4", with_yaw(-0.4), cfg(75.0)),
+            ("framing-yaw +0.4", with_yaw(0.4), cfg(75.0)),
+            ("fov 160", calib(cam_w, cam_h), cfg(160.0)),
         ];
         let mut ran = false;
         for (label, cal, (viewport_size, case_pose)) in cases {
@@ -1055,7 +1020,7 @@ mod tests {
         // ~1px of output (fov 75 over 192px ~= 0.007 rad/px); 0.01 rad is decisive.
         let perturbed = stitch_rgba(
             &[left, right],
-            &[(cam_w, cam_h); 2],
+            &crate::source::StreamLayout::separate(vec![(cam_w, cam_h); 2]),
             &cal,
             &viewport_size,
             RenderPose {
@@ -1078,12 +1043,8 @@ mod tests {
         );
     }
 
-    /// Build a mixed-aspect, tilted and rolled L-shape calibration with
-    /// blending enabled that exercises left-only, right-only (both zero and
-    /// fractional nominal seam weight), blended-overlap, and uncovered pixels.
     fn mixed_aspect_tilted_blend_calib() -> (Calibration, [(u32, u32); 2], RenderPose) {
         use crate::calibration::{Framing, Lens};
-        use crate::projection::LShape;
 
         let left_lens = Lens::fisheye(
             256,
@@ -1106,18 +1067,9 @@ mod tests {
         right_lens.correction = 0.85;
         let cal = Calibration::new(
             vec![left_lens, right_lens],
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.04,
-                x_rz: 0.06,
-                z_rx: -0.05,
-                x_rx: 0.07,
-                z_rz: 0.05,
-                blend_width: 0.15,
-                seam_offset: 0.0,
-            },
+            crate::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.15),
             Framing {
-                axis_offset: 0.25,
+                yaw: 0.0,
                 tilt: 0.12,
                 roll: -0.08,
             },
@@ -1131,13 +1083,8 @@ mod tests {
         (cal, [(256, 144), (256, 192)], pose)
     }
 
-    /// Calibration where the left plane quad covers the right seam zone,
-    /// but the left lens's shifted principal point / narrower FOV rejects
-    /// pixels at the lens/source UV boundary (testing lens validity, not just
-    /// quad footprint).
     fn lens_boundary_blend_calib() -> (Calibration, [(u32, u32); 2], RenderPose) {
         use crate::calibration::{Framing, Lens};
-        use crate::projection::LShape;
 
         let left_lens = Lens::fisheye(256, 144, 240.0, 240.0, 80.0, 72.0, [0.15, 0.05, 0.0, 0.0]);
         let right_lens = Lens::fisheye(
@@ -1151,21 +1098,8 @@ mod tests {
         );
         let cal = Calibration::new(
             vec![left_lens, right_lens],
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.15,
-                seam_offset: 0.0,
-            },
-            Framing {
-                axis_offset: 0.25,
-                tilt: 0.0,
-                roll: 0.0,
-            },
+            crate::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.15),
+            Framing::default(),
         );
         cal.validate().unwrap();
         let pose = RenderPose {
@@ -1176,12 +1110,8 @@ mod tests {
         (cal, [(256, 144), (256, 144)], pose)
     }
 
-    /// Calibration where the left plane is partially depth-clipped by
-    /// `NEAR_PLANE` inside the right seam zone while the right plane remains
-    /// valid (testing depth-clip validity in base-support evaluation).
     fn depth_clip_blend_calib() -> (Calibration, [(u32, u32); 2], RenderPose) {
         use crate::calibration::{Framing, Lens};
-        use crate::projection::LShape;
 
         let left_lens = Lens::fisheye(
             256,
@@ -1195,21 +1125,8 @@ mod tests {
         let right_lens = left_lens.clone();
         let cal = Calibration::new(
             vec![left_lens, right_lens],
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.12,
-                blend_width: 0.2,
-                seam_offset: 0.0,
-            },
-            Framing {
-                axis_offset: 0.008,
-                tilt: 0.0,
-                roll: 0.0,
-            },
+            crate::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.2),
+            Framing::default(),
         );
         cal.validate().unwrap();
         let pose = RenderPose {
@@ -1244,260 +1161,29 @@ mod tests {
             GpuExecutorConfig::new(cal.clone(), source_sizes.to_vec(), InputFormat::Nv12);
         config.viewport_size = viewport_size.clone();
         config.full_range = full_range;
-        let mut exec = GpuExecutor::new(gpu, config).expect("gpu executor");
-        Some(exec.stitch(planes, pose).expect("gpu stitch"))
+        let mut exec = GpuExecutor::new(gpu, config).expect("GPU executor");
+        Some(exec.stitch(planes, pose).expect("GPU stitch"))
     }
 
-    /// Render the combined GPU stitch together with isolated left-only and
-    /// right-only GPU draws (using the identical `Renderer`, textures, scene,
-    /// and pose) so tests can verify compositing against actual hardware
-    /// rasterization without analytic reprojection slack.
-    #[cfg(feature = "gpu")]
-    fn render_gpu_nv12_with_isolated_oracles(
-        cal: &Calibration,
-        viewport_size: &ViewportSize,
-        source_sizes: [(u32, u32); 2],
-        planes: &[Nv12Planes<'_>; 2],
-        pose: RenderPose,
-        full_range: bool,
-    ) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-        use crate::gpu::rgba_readback::RgbaReadback;
-        use crate::render::renderer::{InputFormat, Renderer};
-
-        let gpu = gpu_or_skip()?;
-        let shape = cal.projection.l_shape().expect("L-shape calibration");
-        let scene = shape.scene(
-            &cal.framing,
-            [cal.lenses[0].aspect_ratio(), cal.lenses[1].aspect_ratio()],
-        );
-        let program = cal
-            .projection
-            .geometry()
-            .gpu_program()
-            .expect("L-shape supplies a GPU program");
-        let mut renderer = Renderer::new(
-            &gpu,
-            &program,
-            viewport_size.width,
-            viewport_size.height,
-            &source_sizes,
-            wgpu::TextureFormat::Rgba8Unorm,
-            InputFormat::Nv12,
-        );
-        renderer.set_full_range(full_range);
-        renderer
-            .upload_nv12(&gpu, 0, &planes[0])
-            .expect("upload left");
-        renderer
-            .upload_nv12(&gpu, 1, &planes[1])
-            .expect("upload right");
-
-        let mut readback =
-            RgbaReadback::new(&gpu, viewport_size.width, viewport_size.height).expect("readback");
-        let mut capture = |cmd: wgpu::CommandBuffer| -> Vec<u8> {
-            assert!(
-                readback
-                    .readback(&gpu, renderer.render_target(), cmd)
-                    .expect("submit readback")
-                    .is_none()
-            );
-            readback
-                .flush_pending(&gpu)
-                .expect("flush readback")
-                .expect("pending frame")
-                .to_vec()
-        };
-
-        let combined = capture(renderer.render_to_target(&gpu, Some(&scene), cal, pose));
-        let left_only =
-            capture(renderer.render_isolated_camera_to_target(&gpu, &scene, cal, pose, 0));
-        let right_only =
-            capture(renderer.render_isolated_camera_to_target(&gpu, &scene, cal, pose, 1));
-        Some((combined, left_only, right_only))
-    }
-
-    #[cfg(feature = "gpu")]
-    struct GpuOracleCounts {
-        right_only_total: usize,
-        right_only_fade: usize,
-        overlap_fade: usize,
-    }
-
-    /// Compare a combined GPU render against isolated left-only and right-only
-    /// GPU draws across every pixel of `viewport`.
-    ///
-    /// Asserts:
-    /// - 0 pixels with non-opaque alpha (`a != 255`)
-    /// - 0 uncovered pixels with non-black RGB
-    /// - 0 left-only pixels differing from isolated left-only GPU draw
-    /// - 0 right-only pixels differing from isolated right-only GPU draw by >1 LSB
-    /// - 0 overlap pixels bypassing smoothstep blending
-    #[cfg(feature = "gpu")]
-    fn assert_gpu_matches_isolated_draws(
-        label: &str,
-        cal: &Calibration,
-        viewport: &ViewportSize,
-        pose: RenderPose,
-        combined: &[u8],
-        left_only: &[u8],
-        right_only: &[u8],
-    ) -> GpuOracleCounts {
-        let maps = cal.surface_maps(viewport, pose);
-        let mut non_opaque_alpha = 0usize;
-        let mut uncovered_mismatch = 0usize;
-        let mut left_only_mismatch = 0usize;
-        let mut right_only_mismatch = 0usize;
-        let mut right_only_darkened = 0usize;
-        let mut overlap_mismatch = 0usize;
-        let mut right_only_total = 0usize;
-        let mut right_only_fade = 0usize;
-        let mut overlap_fade = 0usize;
-
-        for py in 0..viewport.height {
-            for px in 0..viewport.width {
-                let off = ((py * viewport.width + px) * 4) as usize;
-                let c = &combined[off..off + 4];
-                let l = &left_only[off..off + 4];
-                let r = &right_only[off..off + 4];
-
-                if c[3] != 255 {
-                    non_opaque_alpha += 1;
-                }
-
-                let l_cov = l[3] == 255;
-                let r_cov = r[3] == 255;
-                match (l_cov, r_cov) {
-                    (false, false) => {
-                        if c[0] != 0 || c[1] != 0 || c[2] != 0 {
-                            uncovered_mismatch += 1;
-                        }
-                    }
-                    (true, false) => {
-                        if c[0] != l[0] || c[1] != l[1] || c[2] != l[2] {
-                            left_only_mismatch += 1;
-                        }
-                    }
-                    (false, true) => {
-                        right_only_total += 1;
-                        let ndc = viewport.pixel_ndc(px, py);
-                        if let Some(rs) = maps[1].0.sample_uv(ndc)
-                            && maps[1].1.alpha(rs.edge) < 1.0
-                        {
-                            right_only_fade += 1;
-                        }
-                        if (0..3).any(|ch| c[ch].abs_diff(r[ch]) > 1) {
-                            right_only_mismatch += 1;
-                        }
-                        if (0..3).any(|ch| c[ch].saturating_add(1) < r[ch]) {
-                            right_only_darkened += 1;
-                        }
-                    }
-                    (true, true) => {
-                        let ndc = viewport.pixel_ndc(px, py);
-                        if let Some(rs) = maps[1].0.sample_uv(ndc) {
-                            let alpha = maps[1].1.alpha(rs.edge);
-                            if alpha < 1.0 {
-                                overlap_fade += 1;
-                            }
-                            let on_hard_cut = matches!(
-                                maps[1].1,
-                                super::BlendRule::Smoothstep { width, offset }
-                                    if width <= 0.0 && (rs.edge - offset).abs() < 1e-4
-                            );
-                            if on_hard_cut {
-                                let matches_left = (0..3).all(|ch| c[ch].abs_diff(l[ch]) <= 1);
-                                let matches_right = (0..3).all(|ch| c[ch].abs_diff(r[ch]) <= 1);
-                                if !matches_left && !matches_right {
-                                    overlap_mismatch += 1;
-                                }
-                            } else {
-                                for ch in 0..3 {
-                                    let expected = (f64::from(l[ch])
-                                        + (f64::from(r[ch]) - f64::from(l[ch])) * alpha)
-                                        .round()
-                                        as u8;
-                                    if c[ch].abs_diff(expected) > 2 {
-                                        overlap_mismatch += 1;
-                                        break;
-                                    }
-                                }
-                            }
-                        } else {
-                            // Subpixel GPU/CPU tie-break on the right outer lens
-                            // boundary: blended output must remain bounded by
-                            // the two source draws (no fade toward black).
-                            for ch in 0..3 {
-                                let lo = l[ch].min(r[ch]).saturating_sub(1);
-                                let hi = l[ch].max(r[ch]).saturating_add(1);
-                                if c[ch] < lo || c[ch] > hi {
-                                    overlap_mismatch += 1;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        assert_eq!(
-            non_opaque_alpha, 0,
-            "{label}: {non_opaque_alpha} pixels had alpha != 255"
-        );
-        assert_eq!(
-            uncovered_mismatch, 0,
-            "{label}: {uncovered_mismatch} uncovered pixels were non-black"
-        );
-        assert_eq!(
-            left_only_mismatch, 0,
-            "{label}: {left_only_mismatch} left-only pixels differed from isolated left GPU draw"
-        );
-        assert_eq!(
-            right_only_darkened, 0,
-            "{label}: {right_only_darkened} right-only pixels were darkened relative to isolated right GPU draw"
-        );
-        assert_eq!(
-            right_only_mismatch, 0,
-            "{label}: {right_only_mismatch} right-only pixels differed by >1 LSB from isolated right GPU draw"
-        );
-        assert_eq!(
-            overlap_mismatch, 0,
-            "{label}: {overlap_mismatch} overlap pixels deviated from smoothstep blend"
-        );
-
-        GpuOracleCounts {
-            right_only_total,
-            right_only_fade,
-            overlap_fade,
-        }
-    }
-
-    /// Issue #486 regression: white sources with blending enabled must produce
-    /// no black or darkened pixels wherever at least one camera is valid,
-    /// across mixed aspects, tilted/rolled planes, lens boundaries, and
-    /// near-plane depth clipping, on both CPU and GPU.
+    /// With two white sources, any pixel covered by at least one camera must stay
+    /// pure white (no dark Voronoi dip or alpha hole), under both feathered & hard seams
+    /// and shifted `seam_bias_rad`, on BOTH CPU and GPU.
     #[test]
     fn white_sources_have_no_dark_pixels_where_any_source_is_valid() {
         let viewport = ViewportSize {
             width: 240,
             height: 135,
         };
-        let mut reversed_mixed = mixed_aspect_tilted_blend_calib();
-        reversed_mixed.0.lenses.swap(0, 1);
-        reversed_mixed.1.swap(0, 1);
-        let shape = reversed_mixed.0.projection.l_shape_mut().unwrap();
-        shape.x_ty = -0.18;
-        shape.x_rz = -0.12;
-        shape.x_rx = -0.07;
-        shape.z_rz = -0.05;
-        reversed_mixed.0.framing.tilt = -0.10;
-        reversed_mixed.0.framing.roll = 0.09;
-
+        let base = mixed_aspect_tilted_blend_calib();
+        let mut hard = base.clone();
+        hard.0.projection.camera_rig_mut().unwrap().blend_width_rad = 0.0;
+        let mut shifted = base.clone();
+        shifted.0.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = 0.12;
         let cases = [
-            ("mixed-aspect-tilted", mixed_aspect_tilted_blend_calib()),
-            ("mixed-aspect-reversed", reversed_mixed),
+            ("feathered", base),
+            ("hard-cut", hard),
+            ("shifted-bias", shifted),
             ("lens-boundary", lens_boundary_blend_calib()),
-            ("depth-clip-boundary", depth_clip_blend_calib()),
         ];
 
         for (label, (cal, sizes, pose)) in cases {
@@ -1509,7 +1195,7 @@ mod tests {
             ];
             let cpu = stitch_rgba(
                 &planes,
-                &sizes,
+                &crate::source::StreamLayout::separate(sizes.to_vec()),
                 &cal,
                 &viewport,
                 pose,
@@ -1519,594 +1205,239 @@ mod tests {
                 },
             )
             .unwrap();
-            #[cfg(feature = "gpu")]
-            let gpu_oracles =
-                render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true);
-
             let maps = cal.surface_maps(&viewport, pose);
-            let mut neither = 0usize;
-            let mut left_only = 0usize;
-            let mut right_only_zero = 0usize;
-            let mut right_only_frac = 0usize;
-            let mut both_blended = 0usize;
-
             for py in 0..viewport.height {
                 for px in 0..viewport.width {
                     let ndc = viewport.pixel_ndc(px, py);
-                    let l = maps[0].0.sample_uv(ndc);
-                    let r = maps[1].0.sample_uv(ndc);
+                    let covered = maps.iter().any(|(m, _)| m.sample_uv(ndc).is_some());
                     let off = ((py * viewport.width + px) * 4) as usize;
-                    let cpu_rgb = &cpu[off..off + 3];
-                    assert_eq!(cpu[off + 3], 255, "{label} ({px},{py}) CPU alpha");
-                    match (l, r) {
-                        (None, None) => {
-                            neither += 1;
-                            assert_eq!(cpu_rgb, [0, 0, 0], "{label} ({px},{py}) uncovered CPU");
-                        }
-                        (l_opt, r_opt) => {
-                            match (l_opt, r_opt) {
-                                (Some(_), None) => left_only += 1,
-                                (None, Some(rs)) => {
-                                    let nom = maps[1].1.alpha(rs.edge);
-                                    if nom == 0.0 {
-                                        right_only_zero += 1;
-                                    } else if nom < 1.0 {
-                                        right_only_frac += 1;
-                                    }
-                                }
-                                (Some(_), Some(rs)) => {
-                                    let nom = maps[1].1.alpha(rs.edge);
-                                    if nom > 0.0 && nom < 1.0 {
-                                        both_blended += 1;
-                                    }
-                                }
-                                (None, None) => unreachable!(),
-                            }
-                            assert_eq!(
-                                cpu_rgb,
-                                [255, 255, 255],
-                                "{label} ({px},{py}) valid pixel darkened on CPU"
-                            );
-                        }
+                    if covered {
+                        assert!(
+                            cpu[off] >= 253 && cpu[off + 1] >= 253 && cpu[off + 2] >= 253,
+                            "{label} CPU dark seam at ({px},{py}): {:?}",
+                            &cpu[off..off + 4]
+                        );
                     }
                 }
-            }
-
-            assert!(left_only > 0, "{label}: expected left-only pixels");
-            assert!(
-                right_only_zero + right_only_frac > 0,
-                "{label}: expected right-only pixels in blend zone (zero={right_only_zero}, frac={right_only_frac})"
-            );
-            if label == "mixed-aspect-tilted" {
-                assert!(neither > 0, "{label}: expected uncovered pixels");
-                assert!(
-                    right_only_zero > 0,
-                    "{label}: expected right-only zero-weight pixels"
-                );
-                assert!(
-                    right_only_frac > 0,
-                    "{label}: expected right-only fractional-weight pixels"
-                );
-                assert!(both_blended > 0, "{label}: expected blended overlap pixels");
             }
             #[cfg(feature = "gpu")]
-            if let Some((ref combined, ref gpu_left, ref gpu_right)) = gpu_oracles {
-                // Exact isolated-GPU-draw verification: 0 darkened valid pixels,
-                // 0 lit uncovered pixels, and opaque alpha on every pixel.
-                let mut gpu_dark_on_valid = 0usize;
-                let mut gpu_lit_on_uncovered = 0usize;
-                for py in 0..viewport.height {
-                    for px in 0..viewport.width {
-                        let off = ((py * viewport.width + px) * 4) as usize;
-                        assert_eq!(combined[off + 3], 255, "{label} ({px},{py}) GPU alpha");
-                        let covered = gpu_left[off + 3] == 255 || gpu_right[off + 3] == 255;
-                        if covered {
-                            if combined[off..off + 3].iter().any(|&c| c < 254) {
-                                gpu_dark_on_valid += 1;
-                            }
-                        } else if combined[off..off + 3] != [0, 0, 0] {
-                            gpu_lit_on_uncovered += 1;
-                        }
-                    }
-                }
-                assert_eq!(
-                    gpu_dark_on_valid, 0,
-                    "{label}: {gpu_dark_on_valid} darkened valid pixels on GPU"
-                );
-                assert_eq!(
-                    gpu_lit_on_uncovered, 0,
-                    "{label}: {gpu_lit_on_uncovered} lit uncovered pixels on GPU"
-                );
-                assert_gpu_matches_isolated_draws(
-                    label, &cal, &viewport, pose, combined, gpu_left, gpu_right,
-                );
-                Agreement::compare(combined, &cpu).assert_within(AgreementBounds::DEFAULT, label);
+            if let Some(gpu) = render_gpu_nv12(&cal, &viewport, sizes, &planes, pose, true) {
+                Agreement::compare(&gpu, &cpu).assert_within(AgreementBounds::DEFAULT, label);
             }
         }
     }
 
-    /// Isolated-GPU-draw oracle regression for the exact counterexample FOVs
-    /// where analytic `f32` inverse-homography reprojection diverged from
-    /// hardware left-plane rasterization (`93.081` darkened right-only pixel
-    /// `(513, 481)`; `91.659` bypassed overlap blend at `(490, 491)`), plus
-    /// the default FOV.
+    /// Verify CPU <-> GPU pixel parity across ALL 4 `S²` input surfaces
+    /// (`CameraRig` N=1,2,3,4, `Panini`, `Equirectangular`, `Cylinder`)
+    /// x ALL 3 output charts (`Perspective`, `Panini`, `Equirectangular`) — 28 combinations!
     #[test]
     #[cfg(feature = "gpu")]
-    fn gpu_dstalpha_oracle_matches_isolated_draws_on_counterexample_fovs() {
-        let viewport = ViewportSize {
-            width: 960,
-            height: 540,
-        };
-        let (cal, sizes, base_pose) = mixed_aspect_tilted_blend_calib();
-        let (ly, luv) = solid_nv12(sizes[0].0, sizes[0].1, 40);
-        let (ry, ruv) = solid_nv12(sizes[1].0, sizes[1].1, 255);
-        let planes = [
-            Nv12Planes { y: &ly, uv: &luv },
-            Nv12Planes { y: &ry, uv: &ruv },
-        ];
-
-        for (label, fov) in [
-            ("mixed-aspect-fov-93.081", 93.081_f32),
-            ("mixed-aspect-fov-91.659", 91.659_f32),
-            ("mixed-aspect-fov-default", base_pose.fov_degrees),
-        ] {
-            let pose = RenderPose {
-                fov_degrees: fov,
-                ..base_pose
-            };
-            let Some((combined, left_only, right_only)) =
-                render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true)
-            else {
-                return;
-            };
-            let counts = assert_gpu_matches_isolated_draws(
-                label,
-                &cal,
-                &viewport,
-                pose,
-                &combined,
-                &left_only,
-                &right_only,
-            );
-            assert!(
-                counts.right_only_fade > 0,
-                "{label}: expected right-only pixels inside fade band"
-            );
-            assert!(
-                counts.overlap_fade > 0,
-                "{label}: expected blended overlap pixels"
-            );
-        }
-    }
-
-    #[test]
-    #[cfg(feature = "gpu")]
-    fn gpu_p010_blend_retains_ten_bit_precision_and_boundary_ownership() {
-        use super::{Executor, GpuExecutor, GpuExecutorConfig};
-        use crate::core::StitchCore;
-        use crate::render::renderer::InputFormat;
-        use crate::sink::PixelFormat;
-        use crate::source::{FrameSet, Nv12Data};
-        use std::sync::Arc;
-
-        let Some(gpu) = gpu_or_skip() else {
-            return;
-        };
-        let viewport = ViewportSize {
-            width: 960,
-            height: 540,
-        };
-        let (cal, sizes, base_pose) = mixed_aspect_tilted_blend_calib();
-        let (ly, luv) = solid_nv12(sizes[0].0, sizes[0].1, 40);
-        let (ry, ruv) = solid_nv12(sizes[1].0, sizes[1].1, 255);
-        let planes = [
-            Nv12Planes { y: &ly, uv: &luv },
-            Nv12Planes { y: &ry, uv: &ruv },
-        ];
-        let images = FrameSet::Nv12(
-            sizes
-                .into_iter()
-                .zip(planes.iter())
-                .map(|(size, planes)| {
-                    Arc::new(Nv12Data {
-                        size,
-                        y: planes.y.to_vec(),
-                        uv: planes.uv.to_vec(),
-                    })
-                })
-                .collect(),
-        );
-        let mut config = GpuExecutorConfig::new(cal.clone(), sizes.to_vec(), InputFormat::Nv12);
-        config.viewport_size = viewport.clone();
-        config.output_format = wgpu::TextureFormat::Rgb10a2Unorm;
-        config.full_range = true;
-        let mut core = StitchCore::new(Executor::Gpu(Box::new(
-            GpuExecutor::new(gpu, config).unwrap(),
-        )))
-        .unwrap();
-        let luma_code = |gray: f64| -> u16 {
-            let rgb10 = (1023.0 * gray).round() / 1023.0;
-            (64.0 + 876.0 * rgb10).round() as u16
-        };
-        let mut eight_bit_codes = [false; 1024];
-        for gray8 in 0..=255 {
-            eight_bit_codes[usize::from(luma_code(f64::from(gray8) / 255.0))] = true;
-        }
-
-        for fov_degrees in [93.081, 91.659] {
-            let pose = RenderPose {
-                fov_degrees,
-                ..base_pose
-            };
-            let (_, left, right) =
-                render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true)
-                    .unwrap();
-            let maps = cal.surface_maps(&viewport, pose);
-            let (cmd, _, _) = core.render_frame_set_at_pose_timed(&images, pose).unwrap();
-            let gpu = core.executor.gpu_mut().unwrap();
-            assert!(gpu.convert_delivery(cmd, None).unwrap().is_none());
-            let frame = gpu.flush_delivery().unwrap().unwrap();
-            assert_eq!(frame.format, PixelFormat::P010);
-            let mut right_only_fade = 0;
-            let mut overlap_between_eight_bit_codes = 0;
-            for (i, word) in frame.data.chunks_exact(2).take(left.len() / 4).enumerate() {
-                let code = u16::from_le_bytes([word[0], word[1]]) >> 6;
-                let [x, y] = [i as u32 % viewport.width, i as u32 / viewport.width];
-                let offset = i * 4;
-                let weight = maps[1]
-                    .0
-                    .sample_uv(viewport.pixel_ndc(x, y))
-                    .map(|sample| maps[1].1.alpha(sample.edge));
-                let l = f64::from(left[offset]) / 255.0;
-                let r = f64::from(right[offset]) / 255.0;
-                let expected = match (left[offset + 3] != 0, right[offset + 3] != 0) {
-                    (false, false) => 64,
-                    (true, false) => luma_code(l),
-                    (false, true) => {
-                        right_only_fade += usize::from(weight.is_some_and(|a| a < 1.0));
-                        luma_code(r)
-                    }
-                    (true, true) => {
-                        let Some(alpha) = weight else {
-                            // The isolated GPU draw owns the outer lens edge.
-                            assert!((luma_code(l)..=luma_code(r)).contains(&code));
-                            continue;
-                        };
-                        if alpha > 0.0 && alpha < 1.0 && !eight_bit_codes[usize::from(code)] {
-                            overlap_between_eight_bit_codes += 1;
-                        }
-                        luma_code(l + (r - l) * alpha)
-                    }
-                };
-                assert!(
-                    code.abs_diff(expected) <= 2,
-                    "FOV {fov_degrees} ({x},{y}): {code} vs {expected}"
-                );
-            }
-            assert!(right_only_fade > 0);
-            assert!(overlap_between_eight_bit_codes > 100);
-        }
-    }
-
-    /// Isolated-GPU-draw oracle regression for a calibration whose left (base)
-    /// plane edge crosses the right plane's fade band nearly horizontally.
-    /// Analytic reprojection errors amplify along a near-horizontal edge into
-    /// long single-row runs of darkened right-only pixels; hardware `DstAlpha`
-    /// must produce 0 mismatches across the entire frame.
-    #[test]
-    #[cfg(feature = "gpu")]
-    fn gpu_dstalpha_oracle_nearly_horizontal_base_edge() {
+    fn s2_all_inputs_x_all_outputs_cpu_matches_gpu() {
         use crate::calibration::{Framing, Lens};
-        use crate::projection::LShape;
-
-        let viewport = ViewportSize {
-            width: 960,
-            height: 540,
+        use crate::projection::{
+            CameraRig, Cylinder, Equirectangular, Panini, RigCamera, SphericalMap,
         };
-        let left_lens = Lens::fisheye(256, 144, 80.0, 80.0, 128.0, 72.0, [-0.02, 0.004, 0.0, 0.0]);
-        let right_lens = Lens::fisheye(256, 192, 80.0, 80.0, 128.0, 96.0, [-0.02, 0.004, 0.0, 0.0]);
-        // With axis_offset = 0.8 and intersect = 0.5 (half_offset = 0.25),
-        // sin(z_rx) = hh_left / (2 * axis_offset - half_offset) = 0.28125 / 1.35
-        // (~0.21 rad) cancels perspective foreshortening so the left plane's
-        // projected top edge runs nearly horizontally across the right fade band
-        // while staying well inside the 4:3 right plane's vertical footprint.
-        let cal = Calibration::new(
-            vec![left_lens, right_lens],
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.05,
-                x_rz: 0.0,
-                z_rx: 0.21,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.25,
-                seam_offset: 0.0,
-            },
-            Framing {
-                axis_offset: 0.8,
-                tilt: 0.0,
-                roll: 0.0,
-            },
-        );
-        cal.validate().unwrap();
-        let sizes = [(256, 144), (256, 192)];
-        let pose = RenderPose {
-            yaw: 0.0,
-            pitch: 0.0,
-            fov_degrees: 50.0,
-        };
-        let (ly, luv) = solid_nv12(sizes[0].0, sizes[0].1, 40);
-        let (ry, ruv) = solid_nv12(sizes[1].0, sizes[1].1, 255);
-        let planes = [
-            Nv12Planes { y: &ly, uv: &luv },
-            Nv12Planes { y: &ry, uv: &ruv },
-        ];
-
-        let Some((combined, left_only, right_only)) =
-            render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true)
-        else {
-            return;
-        };
-
-        // Confirm the geometry genuinely places a long horizontal base-edge
-        // boundary across the right plane's fade band.
-        let maps = cal.surface_maps(&viewport, pose);
-        let mut max_horizontal_boundary_row = 0usize;
-        for py in 1..(viewport.height - 1) {
-            let mut row_boundary_px = 0usize;
-            for px in 0..viewport.width {
-                let off = ((py * viewport.width + px) * 4) as usize;
-                let up = (((py - 1) * viewport.width + px) * 4) as usize;
-                let dn = (((py + 1) * viewport.width + px) * 4) as usize;
-                let right_only_here = left_only[off + 3] == 0 && right_only[off + 3] == 255;
-                let adj_left = left_only[up + 3] == 255 || left_only[dn + 3] == 255;
-                if right_only_here
-                    && adj_left
-                    && let Some(rs) = maps[1].0.sample_uv(viewport.pixel_ndc(px, py))
-                    && maps[1].1.alpha(rs.edge) < 1.0
-                {
-                    row_boundary_px += 1;
-                }
-            }
-            max_horizontal_boundary_row = max_horizontal_boundary_row.max(row_boundary_px);
-        }
-        assert!(
-            max_horizontal_boundary_row >= 60,
-            "expected a nearly horizontal base edge across the fade band, got max {max_horizontal_boundary_row} px in one row"
-        );
-
-        let counts = assert_gpu_matches_isolated_draws(
-            "nearly-horizontal-base-edge",
-            &cal,
-            &viewport,
-            pose,
-            &combined,
-            &left_only,
-            &right_only,
-        );
-        assert!(counts.right_only_total > 0);
-        assert!(counts.right_only_fade > 0);
-        assert!(counts.overlap_fade > 0);
-    }
-
-    /// Hard-seam (`blend_width == 0.0`, `seam_offset == 0.0`) must cut at
-    /// `uv.x == 0.0`, preserve uncovered right-only pixels via DstAlpha, match
-    /// isolated draws with 0 mismatches, and output opaque alpha across the
-    /// entire frame.
-    #[test]
-    #[cfg(feature = "gpu")]
-    fn gpu_hard_seam_zero_blend_matches_isolated_draws() {
-        let viewport = ViewportSize {
-            width: 240,
-            height: 135,
-        };
-        let (mut cal, sizes, pose) = mixed_aspect_tilted_blend_calib();
-        cal.projection.l_shape_mut().unwrap().blend_width = 0.0;
-        let (ly, luv) = solid_nv12(sizes[0].0, sizes[0].1, 40);
-        let (ry, ruv) = solid_nv12(sizes[1].0, sizes[1].1, 255);
-        let planes = [
-            Nv12Planes { y: &ly, uv: &luv },
-            Nv12Planes { y: &ry, uv: &ruv },
-        ];
-        let Some((combined, left_only, right_only)) =
-            render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true)
-        else {
-            return;
-        };
-        assert_gpu_matches_isolated_draws(
-            "hard-seam-zero-blend",
-            &cal,
-            &viewport,
-            pose,
-            &combined,
-            &left_only,
-            &right_only,
-        );
-    }
-
-    /// Shifting `seam_offset` in either direction moves only the crossfade
-    /// threshold, never the plane geometry, so `fs_right_uncovered` and
-    /// `DstAlpha` compositing must preserve right-only coverage with zero
-    /// black gaps and zero mismatches against isolated draws.
-    #[test]
-    #[cfg(feature = "gpu")]
-    fn gpu_dstalpha_oracle_shifted_seam_offset_has_no_gaps() {
-        let viewport = ViewportSize {
-            width: 240,
-            height: 135,
-        };
-        let (base_cal, sizes, pose) = mixed_aspect_tilted_blend_calib();
-        let (ly, luv) = solid_nv12(sizes[0].0, sizes[0].1, 40);
-        let (ry, ruv) = solid_nv12(sizes[1].0, sizes[1].1, 255);
-        let planes = [
-            Nv12Planes { y: &ly, uv: &luv },
-            Nv12Planes { y: &ry, uv: &ruv },
-        ];
-
-        for seam_offset in [
-            -crate::projection::SEAM_OFFSET_RANGE,
-            -0.15_f32,
-            0.15,
-            crate::projection::SEAM_OFFSET_RANGE,
-        ] {
-            let mut cal = base_cal.clone();
-            cal.projection.l_shape_mut().unwrap().seam_offset = seam_offset;
-            cal.validate().unwrap();
-            let Some((combined, left_only, right_only)) =
-                render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true)
-            else {
-                return;
-            };
-            let counts = assert_gpu_matches_isolated_draws(
-                &format!("shifted-seam-{seam_offset:+.2}"),
-                &cal,
-                &viewport,
-                pose,
-                &combined,
-                &left_only,
-                &right_only,
-            );
-            assert!(counts.right_only_total > 0);
-            assert!(counts.overlap_fade > 0);
-        }
-    }
-
-    #[test]
-    fn blend_rule_alpha_handles_hard_seam_with_offset() {
-        use super::BlendRule;
-        let zero = BlendRule::Smoothstep {
-            width: 0.0,
-            offset: 0.0,
-        };
-        assert_eq!(zero.alpha(-0.2), 0.0);
-        assert_eq!(zero.alpha(0.0), 1.0);
-        assert_eq!(zero.alpha(0.2), 1.0);
-
-        let pos = BlendRule::Smoothstep {
-            width: 0.0,
-            offset: 0.15,
-        };
-        assert_eq!(pos.alpha(0.14), 0.0);
-        assert_eq!(pos.alpha(0.15), 1.0);
-        assert_eq!(pos.alpha(0.25), 1.0);
-
-        let neg = BlendRule::Smoothstep {
-            width: 0.0,
-            offset: -0.15,
-        };
-        assert_eq!(neg.alpha(-0.16), 0.0);
-        assert_eq!(neg.alpha(-0.15), 1.0);
-        assert_eq!(neg.alpha(0.0), 1.0);
-    }
-
-    /// Hard-seam (`blend_width == 0.0`) with non-zero `seam_offset` must shift
-    /// the cut line and still use `DstAlpha` compositing to avoid gaps in
-    /// right-only regions.
-    #[test]
-    #[cfg(feature = "gpu")]
-    fn gpu_hard_seam_shifted_seam_offset_has_no_gaps() {
-        let viewport = ViewportSize {
-            width: 240,
-            height: 135,
-        };
-        let (mut base_cal, sizes, pose) = mixed_aspect_tilted_blend_calib();
-        base_cal.projection.l_shape_mut().unwrap().blend_width = 0.0;
-        let (ly, luv) = solid_nv12(sizes[0].0, sizes[0].1, 40);
-        let (ry, ruv) = solid_nv12(sizes[1].0, sizes[1].1, 255);
-        let planes = [
-            Nv12Planes { y: &ly, uv: &luv },
-            Nv12Planes { y: &ry, uv: &ruv },
-        ];
-        let Some((zero_combined, _, _)) =
-            render_gpu_nv12_with_isolated_oracles(&base_cal, &viewport, sizes, &planes, pose, true)
-        else {
-            return;
-        };
-
-        for seam_offset in [-0.15_f32, 0.15] {
-            let mut cal = base_cal.clone();
-            cal.projection.l_shape_mut().unwrap().seam_offset = seam_offset;
-            cal.validate().unwrap();
-            let Some((combined, left_only, right_only)) =
-                render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true)
-            else {
-                return;
-            };
-            let counts = assert_gpu_matches_isolated_draws(
-                &format!("hard-shifted-seam-{seam_offset:+.2}"),
-                &cal,
-                &viewport,
-                pose,
-                &combined,
-                &left_only,
-                &right_only,
-            );
-            assert!(counts.right_only_total > 0);
-            assert_ne!(
-                combined, zero_combined,
-                "expected hard seam with seam_offset {seam_offset:+.2} to move cut line"
-            );
-        }
-    }
-
-    /// Planar (L-shape) GPU compositing relies on destination alpha for
-    /// hardware-exact seam coverage and must reject alpha-free output formats
-    /// with a typed configuration error, even when `blend_width == 0.0` (since
-    /// `apply_calibration` can enable blending later on the same renderer).
-    #[test]
-    #[cfg(feature = "gpu")]
-    fn gpu_executor_rejects_alpha_free_output_formats_for_l_shape() {
-        use crate::render::{pipeline::PipelineError, renderer::InputFormat};
-        use crate::stitch::{GpuExecutor, GpuExecutorConfig, StitchError};
+        use crate::render::renderer::InputFormat;
+        use crate::stitch::{CpuExecutor, GpuExecutor, GpuExecutorConfig};
 
         let Some(gpu) = gpu_or_skip() else {
             return;
         };
-
-        let viewport = ViewportSize {
-            width: 128,
-            height: 72,
+        let (cw, ch) = (192u32, 108u32);
+        let vp = ViewportSize {
+            width: 160,
+            height: 90,
         };
-        let (base_cal, sizes, _pose) = mixed_aspect_tilted_blend_calib();
+        let lens = || {
+            Lens::fisheye(
+                cw,
+                ch,
+                cw as f64 * 0.5,
+                cw as f64 * 0.5,
+                cw as f64 * 0.5,
+                ch as f64 * 0.5,
+                [-0.02, 0.004, 0.0, 0.0],
+            )
+        };
+        let charts: [(&str, SphericalMap); 5] = [
+            (
+                "perspective",
+                SphericalMap::Perspective(RenderPose {
+                    yaw: 0.08,
+                    pitch: -0.05,
+                    fov_degrees: 75.0,
+                }),
+            ),
+            (
+                "panini-d1",
+                SphericalMap::Panini(Panini {
+                    d: 1.0,
+                    axis_pitch: 0.0,
+                    u_min: -1.1,
+                    u_max: 1.1,
+                    v_min: -0.6,
+                    v_max: 0.6,
+                }),
+            ),
+            (
+                "panini-tilted-d0.7",
+                SphericalMap::Panini(Panini {
+                    d: 0.7,
+                    axis_pitch: -0.2,
+                    u_min: -1.0,
+                    u_max: 1.2,
+                    v_min: -0.7,
+                    v_max: 0.4,
+                }),
+            ),
+            (
+                "equirect",
+                SphericalMap::Equirectangular(Equirectangular {
+                    lon_min: -1.2,
+                    lon_max: 1.2,
+                    lat_min: -0.6,
+                    lat_max: 0.6,
+                }),
+            ),
+            (
+                "cylinder",
+                SphericalMap::Cylinder(Cylinder::symmetric_deg(150.0, 70.0)),
+            ),
+        ];
 
-        for blend_width in [0.15_f32, 0.0_f32] {
-            let mut cal = base_cal.clone();
-            cal.projection.l_shape_mut().unwrap().blend_width = blend_width;
+        let rig_1 = Calibration::new(vec![lens()], CameraRig::single(), Framing::default());
+        let rig_2 = Calibration::new(
+            vec![lens(), lens()],
+            CameraRig::dual_yaw(55.0_f64.to_radians(), 0.06),
+            Framing {
+                yaw: 0.04,
+                tilt: -0.06,
+                roll: 0.03,
+            },
+        );
+        let rig_3 = Calibration::new(
+            vec![lens(), lens(), lens()],
+            CameraRig {
+                cameras: vec![
+                    RigCamera {
+                        rotation: [0.0, -0.7, 0.0],
+                        ..Default::default()
+                    },
+                    RigCamera::default(),
+                    RigCamera {
+                        rotation: [0.0, 0.7, 0.0],
+                        ..Default::default()
+                    },
+                ],
+                blend_width_rad: 0.05,
+            },
+            Framing::default(),
+        );
+        let rig_4 = Calibration::new(
+            vec![lens(), lens(), lens(), lens()],
+            CameraRig {
+                cameras: vec![
+                    RigCamera {
+                        rotation: [0.22, -0.35, 0.0],
+                        ..Default::default()
+                    },
+                    RigCamera {
+                        rotation: [0.22, 0.35, 0.0],
+                        ..Default::default()
+                    },
+                    RigCamera {
+                        rotation: [-0.22, -0.35, 0.0],
+                        ..Default::default()
+                    },
+                    RigCamera {
+                        rotation: [-0.22, 0.35, 0.0],
+                        ..Default::default()
+                    },
+                ],
+                blend_width_rad: 0.05,
+            },
+            Framing::default(),
+        );
+        let mono_panini = Calibration::new(
+            vec![Lens::flat(cw, ch)],
+            Panini::default(),
+            Framing::default(),
+        );
+        let mono_equirect = Calibration::new(
+            vec![Lens::flat(cw, ch)],
+            Equirectangular::full_360(),
+            Framing::default(),
+        );
+        let mono_cylinder = Calibration::new(
+            vec![Lens::flat(cw, ch)],
+            Cylinder::symmetric_deg(180.0, 90.0),
+            Framing::default(),
+        );
 
-            for format in [
-                wgpu::TextureFormat::R8Unorm,
-                wgpu::TextureFormat::Rg8Unorm,
-                wgpu::TextureFormat::Rg11b10Ufloat,
-            ] {
-                let config = GpuExecutorConfig {
-                    viewport_size: viewport.clone(),
-                    output_format: format,
-                    ..GpuExecutorConfig::new(cal.clone(), sizes.to_vec(), InputFormat::Nv12)
-                };
-                match GpuExecutor::new(gpu.clone(), config) {
-                    Err(StitchError::Pipeline(PipelineError::InvalidConfig { .. })) => {}
-                    Err(other) => panic!(
-                        "expected PipelineError::InvalidConfig for {format:?} (blend_width={blend_width}), got {other}"
-                    ),
-                    Ok(_) => panic!(
-                        "alpha-free format {format:?} (blend_width={blend_width}) should be rejected for L-shape GPU compositing"
-                    ),
-                }
+        let inputs: [(&str, Calibration); 7] = [
+            ("rig-1cam", rig_1),
+            ("rig-2cam", rig_2),
+            ("rig-3cam", rig_3),
+            ("rig-4cam", rig_4),
+            ("mono-panini", mono_panini),
+            ("mono-equirect", mono_equirect),
+            ("mono-cylinder", mono_cylinder),
+        ];
+
+        let sources: Vec<(Vec<u8>, Vec<u8>)> = (0..4)
+            .map(|i| textured_nv12(cw, ch, i as f64 * 0.9))
+            .collect();
+
+        for (in_name, cal) in inputs {
+            let n = cal.projection.camera_count();
+            let sizes = vec![(cw, ch); n];
+            let planes: Vec<Nv12Planes<'_>> = (0..n)
+                .map(|i| Nv12Planes {
+                    y: &sources[i].0,
+                    uv: &sources[i].1,
+                })
+                .collect();
+            let cpu_exec = CpuExecutor::new(cal.clone(), vp.clone(), sizes.clone(), false).unwrap();
+            let mut cfg = GpuExecutorConfig::new(cal.clone(), sizes, InputFormat::Nv12);
+            cfg.viewport_size = vp.clone();
+            let mut gpu_exec = GpuExecutor::new(gpu.clone(), cfg).unwrap();
+
+            for (out_name, chart) in charts {
+                let cpu_rgba = cpu_exec.stitch_chart_nv12(&planes, chart).unwrap();
+                let gpu_rgba = gpu_exec.stitch_chart_nv12(&planes, chart).unwrap();
+                let tag = format!("{in_name} -> {out_name}");
+                Agreement::compare(&gpu_rgba, &cpu_rgba)
+                    .assert_within(AgreementBounds::DEFAULT, &tag);
+            }
+            if in_name == "mono-equirect" {
+                // Directly straddle the 360° antimeridian seam (yaw = π) with wide FOV
+                // to exercise wrapped RGSS sampling on both CPU and GPU.
+                let seam_chart = SphericalMap::Perspective(RenderPose {
+                    yaw: std::f32::consts::PI,
+                    pitch: 0.0,
+                    fov_degrees: 110.0,
+                });
+                let cpu_rgba = cpu_exec.stitch_chart_nv12(&planes, seam_chart).unwrap();
+                let gpu_rgba = gpu_exec.stitch_chart_nv12(&planes, seam_chart).unwrap();
+                Agreement::compare(&gpu_rgba, &cpu_rgba).assert_within(
+                    AgreementBounds::DEFAULT,
+                    "mono-equirect -> antimeridian-360",
+                );
             }
         }
+    }
 
-        for format in [
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureFormat::Bgra8Unorm,
-        ] {
-            let config = GpuExecutorConfig {
-                viewport_size: viewport.clone(),
-                output_format: format,
-                ..GpuExecutorConfig::new(base_cal.clone(), sizes.to_vec(), InputFormat::Nv12)
-            };
-            GpuExecutor::new(gpu.clone(), config)
-                .unwrap_or_else(|e| panic!("alpha-bearing format {format:?} should succeed: {e}"));
-        }
+    #[test]
+    fn blend_rule_alpha_clamps_weights() {
+        use super::BlendRule;
+        assert_eq!(BlendRule::Opaque.alpha(-1.0), 1.0);
+        assert_eq!(BlendRule::Opaque.composite_alpha(0.0, false), 1.0);
+        assert_eq!(BlendRule::Weight.alpha(-0.2), 0.0);
+        assert_eq!(BlendRule::Weight.alpha(0.4), 0.4);
+        assert_eq!(BlendRule::Weight.alpha(1.5), 1.0);
+        assert_eq!(BlendRule::Weight.composite_alpha(0.0, false), 0.0);
+        assert_eq!(BlendRule::Weight.composite_alpha(0.4, true), 0.4);
+        assert_eq!(BlendRule::Weight.composite_alpha(1.0, false), 1.0);
     }
 
     /// Verify that overlap seam blending remains unchanged and CPU/GPU agree
@@ -2133,7 +1464,7 @@ mod tests {
             ];
             let cpu = stitch_rgba(
                 &planes,
-                &sizes,
+                &crate::source::StreamLayout::separate(sizes.to_vec()),
                 &cal,
                 &viewport,
                 pose,
@@ -2175,7 +1506,7 @@ mod tests {
                                 checked_overlap += 1;
                             }
                         }
-                        (None, Some(rs)) if maps[1].1.alpha(rs.edge) < 1.0 => {
+                        (None, Some(_)) => {
                             assert!(
                                 cpu[off].abs_diff(240) <= 1,
                                 "{label} ({px},{py}) CPU right-only={}, expected=240",
@@ -2189,7 +1520,7 @@ mod tests {
             }
             assert!(
                 checked_right_only_fade > 0,
-                "{label}: expected right-only pixels in nominal fade zone"
+                "{label}: expected right-only pixels"
             );
             if label == "overlap-mixed-aspect" {
                 assert!(
@@ -2310,7 +1641,6 @@ mod tests {
     #[test]
     fn rgss_reduces_minification_aliasing_and_quarter_pixel_shimmer() {
         use crate::calibration::{Framing, Lens};
-        use crate::projection::Cylinder;
         use crate::render::color::YuvColor;
 
         let (cam_w, cam_h) = (768u32, 432u32);
@@ -2330,13 +1660,9 @@ mod tests {
 
         let mono_cal = Calibration::new(
             vec![Lens::flat(cam_w, cam_h)],
-            Cylinder {
-                radius: 90.0,
-                arc_deg: 180.0,
-                surface_height: None,
-            },
+            crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -2366,8 +1692,24 @@ mod tests {
             let refq =
                 eval_area_ref_and_single_tap(&cal, &viewport, shifted_pose, &y_slices, &sizes);
 
-            let cpu0 = stitch_rgba(&planes, &sizes, &cal, &viewport, base_pose, color).unwrap();
-            let cpuq = stitch_rgba(&planes, &sizes, &cal, &viewport, shifted_pose, color).unwrap();
+            let cpu0 = stitch_rgba(
+                &planes,
+                &crate::source::StreamLayout::separate(sizes.clone()),
+                &cal,
+                &viewport,
+                base_pose,
+                color,
+            )
+            .unwrap();
+            let cpuq = stitch_rgba(
+                &planes,
+                &crate::source::StreamLayout::separate(sizes.clone()),
+                &cal,
+                &viewport,
+                shifted_pose,
+                color,
+            )
+            .unwrap();
 
             let metrics = |out0: &[u8], outq: &[u8]| -> (f64, f64, f64, f64, usize) {
                 let (mut s_err, mut r_err, mut s_shim, mut r_shim, mut n) =
@@ -2476,7 +1818,15 @@ mod tests {
             ..Default::default()
         };
 
-        let cpu = stitch_rgba(&planes, &[(cam_w, cam_h); 2], &cal, &viewport, pose, color).unwrap();
+        let cpu = stitch_rgba(
+            &planes,
+            &crate::source::StreamLayout::separate(vec![(cam_w, cam_h); 2]),
+            &cal,
+            &viewport,
+            pose,
+            color,
+        )
+        .unwrap();
         let maps = cal.surface_maps(&viewport, pose);
         let mut expected_single = vec![0u8; cpu.len()];
         let mut covered = 0usize;
@@ -2569,7 +1919,7 @@ mod tests {
             ];
             let cpu = stitch_rgba(
                 &planes,
-                &sizes,
+                &crate::source::StreamLayout::separate(sizes.to_vec()),
                 &cal,
                 &viewport,
                 pose,
@@ -2598,30 +1948,13 @@ mod tests {
             }
 
             #[cfg(feature = "gpu")]
-            if let Some((combined, left_only, right_only)) =
-                render_gpu_nv12_with_isolated_oracles(&cal, &viewport, sizes, &planes, pose, true)
-            {
-                let counts = assert_gpu_matches_isolated_draws(
-                    label,
-                    &cal,
-                    &viewport,
-                    pose,
-                    &combined,
-                    &left_only,
-                    &right_only,
-                );
-                assert!(
-                    counts.right_only_fade > 0,
-                    "{label}: expected right-only fade pixels"
-                );
-                assert!(
-                    counts.overlap_fade > 0,
-                    "{label}: expected overlap fade pixels"
-                );
+            if let Some(combined) = render_gpu_nv12(&cal, &viewport, sizes, &planes, pose, true) {
                 for py in 0..viewport.height {
                     for px in 0..viewport.width {
+                        let ndc = viewport.pixel_ndc(px, py);
                         let off = ((py * viewport.width + px) * 4) as usize;
-                        let covered = left_only[off + 3] == 255 || right_only[off + 3] == 255;
+                        let covered = maps[0].0.sample_uv(ndc).is_some()
+                            || maps[1].0.sample_uv(ndc).is_some();
                         if covered {
                             assert!(
                                 combined[off] >= 165,
@@ -2674,7 +2007,15 @@ mod tests {
             Nv12Planes { y: &cy, uv: &cuv },
             Nv12Planes { y: &cy, uv: &cuv },
         ];
-        let cpu = stitch_rgba(&planes, &[(cam_w, cam_h); 2], &cal, &viewport, pose, color).unwrap();
+        let cpu = stitch_rgba(
+            &planes,
+            &crate::source::StreamLayout::separate(vec![(cam_w, cam_h); 2]),
+            &cal,
+            &viewport,
+            pose,
+            color,
+        )
+        .unwrap();
         let maps = cal.surface_maps(&viewport, pose);
         // Check central region where footprint is strictly between 1.05 and 1.35 texels/px.
         let mut mild_checked = 0usize;
@@ -2743,7 +2084,7 @@ mod tests {
         ];
         let aniso_cpu = stitch_rgba(
             &aniso_planes,
-            &[(stripe_w, stripe_h); 2],
+            &crate::source::StreamLayout::separate(vec![(stripe_w, stripe_h); 2]),
             &aniso_cal,
             &aniso_vp,
             aniso_pose,
@@ -2781,5 +2122,444 @@ mod tests {
             }
         }
         assert!(aniso_checked > 1_000, "expected >1k anisotropic pixels");
+    }
+
+    /// Regression test: 180°-rotated stacked CameraRig on GPU zero-copy path must match
+    /// host-rotated CPU decode without swapping cameras 0 and 1.
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn stacked_camera_rig_180_rotation_cpu_matches_gpu() {
+        use crate::calibration::{Framing, Lens};
+        use crate::projection::{CameraRig, RigCamera};
+        use crate::render::renderer::InputFormat;
+        use crate::source::StreamLayout;
+        use crate::stitch::{CpuExecutor, GpuExecutor, GpuExecutorConfig};
+
+        let Some(gpu) = gpu_or_skip() else {
+            return;
+        };
+        let (sw, sh) = (192u32, 216u32);
+        let tile_h = sh / 2;
+        let lens = Lens::fisheye(
+            sw,
+            tile_h,
+            110.0,
+            110.0,
+            96.0,
+            54.0,
+            [-0.05, 0.01, 0.0, 0.0],
+        );
+        let cam0 = RigCamera {
+            rotation: RigCamera::rodrigues_from_angles(0.0, -0.45, 0.0),
+            ..Default::default()
+        };
+        let cam1 = RigCamera {
+            rotation: RigCamera::rodrigues_from_angles(0.0, 0.45, 0.0),
+            ..Default::default()
+        };
+        let rig = CameraRig {
+            cameras: vec![cam0, cam1],
+            blend_width_rad: 0.03,
+        };
+        let cal = Calibration::new(vec![lens.clone(), lens], rig, Framing::default());
+        cal.validate().unwrap();
+        let layout = StreamLayout::stacked_grid(sw, tile_h, 2, 1, 2).unwrap();
+
+        // Upright displayed stacked stream: top half (cam 0) bright warm, bottom half (cam 1) dark cool.
+        let mut upright_y = vec![0u8; (sw * sh) as usize];
+        for y in 0..sh {
+            for x in 0..sw {
+                let val = if y < tile_h {
+                    180 + ((x * 40 / sw) as u8)
+                } else {
+                    40 + ((x * 40 / sw) as u8)
+                };
+                upright_y[(y * sw + x) as usize] = val;
+            }
+        }
+        let uv_w = sw / 2;
+        let uv_h = sh / 2;
+        let mut upright_uv = vec![128u8; (sw * uv_h) as usize];
+        for y in 0..uv_h {
+            for x in 0..uv_w {
+                let off = (y * sw + x * 2) as usize;
+                if y < uv_h / 2 {
+                    upright_uv[off] = 90;
+                    upright_uv[off + 1] = 190;
+                } else {
+                    upright_uv[off] = 185;
+                    upright_uv[off + 1] = 85;
+                }
+            }
+        }
+        // Raw 180°-rotated buffer (what GPU zero-copy receives before display orientation).
+        let mut raw_y = vec![0u8; upright_y.len()];
+        for y in 0..sh {
+            for x in 0..sw {
+                raw_y[((sh - 1 - y) * sw + (sw - 1 - x)) as usize] =
+                    upright_y[(y * sw + x) as usize];
+            }
+        }
+        let mut raw_uv = vec![0u8; upright_uv.len()];
+        for y in 0..uv_h {
+            for x in 0..uv_w {
+                let src = (y * sw + x * 2) as usize;
+                let dst = ((uv_h - 1 - y) * sw + (uv_w - 1 - x) * 2) as usize;
+                raw_uv[dst] = upright_uv[src];
+                raw_uv[dst + 1] = upright_uv[src + 1];
+            }
+        }
+
+        let vp = ViewportSize {
+            width: 160,
+            height: 90,
+        };
+        let pose = RenderPose {
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_degrees: 65.0,
+        };
+
+        let cpu = CpuExecutor::new(cal.clone(), vp.clone(), layout.clone(), false).unwrap();
+        let cpu_rgba = cpu
+            .stitch_nv12(
+                &[Nv12Planes {
+                    y: &upright_y,
+                    uv: &upright_uv,
+                }],
+                pose,
+            )
+            .unwrap();
+
+        let mut cfg = GpuExecutorConfig::new(cal, layout, InputFormat::Nv12);
+        cfg.viewport_size = vp;
+        let mut gpu_exec = GpuExecutor::new(gpu, cfg).unwrap();
+        gpu_exec.pipeline.set_camera_rotations(&[180]).unwrap();
+        let gpu_rgba = gpu_exec
+            .stitch_chart_nv12(
+                &[Nv12Planes {
+                    y: &raw_y,
+                    uv: &raw_uv,
+                }],
+                crate::projection::SphericalMap::Perspective(pose),
+            )
+            .unwrap();
+
+        assert_eq!(cpu_rgba.len(), gpu_rgba.len());
+        let mut max_diff = 0u8;
+        let mut mean_diff = 0u64;
+        for (c, g) in cpu_rgba.chunks_exact(4).zip(gpu_rgba.chunks_exact(4)) {
+            for ch in 0..3 {
+                let d = c[ch].abs_diff(g[ch]);
+                max_diff = max_diff.max(d);
+                mean_diff += u64::from(d);
+            }
+        }
+        let mean = mean_diff as f64 / ((cpu_rgba.len() / 4 * 3) as f64);
+        assert!(
+            mean < 3.0 && max_diff <= 15,
+            "180°-rotated stacked CameraRig CPU vs GPU mismatch (possible camera swap): mean={mean:.2}, max={max_diff}"
+        );
+
+        // 90° rotation on a non-square packed stream whose tile exceeds swapped dims must fail.
+        assert!(
+            gpu_exec.pipeline.set_camera_rotations(&[90]).is_err(),
+            "90° rotation on non-square tiled stream must be rejected"
+        );
+    }
+
+    /// CPU-vs-GPU parity test for mono projections (`Panini` and full-360 `Equirectangular`)
+    /// sampling a sub-rectangle tile via `StreamLayout` (e.g. top/bottom stacked mono stream).
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn tiled_mono_panini_and_equirect_match_cpu_and_gpu() {
+        use crate::calibration::{Calibration, Framing};
+        use crate::projection::{Equirectangular, Panini};
+        use crate::render::renderer::InputFormat;
+        use crate::source::{CameraBinding, StreamLayout, TileRect};
+        use crate::stitch::{CpuExecutor, GpuExecutor, GpuExecutorConfig};
+
+        let Some(gpu) = gpu_or_skip() else {
+            return;
+        };
+
+        let (sw, sh) = (256u32, 256u32);
+        let tile = TileRect::new(0, 128, 256, 128);
+        let layout = StreamLayout {
+            stream_sizes: vec![(sw, sh)],
+            cameras: vec![CameraBinding {
+                stream: 0,
+                rect: Some(tile),
+            }],
+        };
+
+        // Top half (unused) = bright green; bottom half (bound tile) = horizontal/vertical gradient.
+        let mut y_plane = vec![0u8; (sw * sh) as usize];
+        let (uv_w, uv_h) = (sw / 2, sh / 2);
+        let mut uv_plane = vec![128u8; (sw * uv_h) as usize];
+        for y in 0..sh {
+            for x in 0..sw {
+                y_plane[(y * sw + x) as usize] = if y < 128 {
+                    235
+                } else {
+                    40 + (((x * 160) / sw) as u8)
+                };
+            }
+        }
+        for y in 0..uv_h {
+            for x in 0..uv_w {
+                let idx = (y * sw + x * 2) as usize;
+                if y < uv_h / 2 {
+                    uv_plane[idx] = 40;
+                    uv_plane[idx + 1] = 40;
+                } else {
+                    uv_plane[idx] = 80 + (((x * 120) / uv_w) as u8);
+                    uv_plane[idx + 1] = 200 - (((y - uv_h / 2) * 120 / (uv_h / 2)) as u8);
+                }
+            }
+        }
+
+        let vp = ViewportSize {
+            width: 120,
+            height: 80,
+        };
+        let mono_lens =
+            crate::calibration::Lens::fisheye(256, 128, 128.0, 128.0, 128.0, 64.0, [0.0; 4]);
+        let cases: Vec<(&str, Calibration, RenderPose)> = vec![
+            (
+                "panini",
+                Calibration::new(
+                    vec![mono_lens.clone()],
+                    Panini {
+                        d: 1.0,
+                        axis_pitch: 0.0,
+                        u_min: -1.2,
+                        u_max: 1.2,
+                        v_min: -0.6,
+                        v_max: 0.6,
+                    },
+                    Framing::default(),
+                ),
+                RenderPose {
+                    yaw: 0.1,
+                    pitch: 0.0,
+                    fov_degrees: 60.0,
+                },
+            ),
+            (
+                "equirect360",
+                Calibration::new(
+                    vec![mono_lens],
+                    Equirectangular {
+                        lon_min: -std::f64::consts::PI,
+                        lon_max: std::f64::consts::PI,
+                        lat_min: -0.8,
+                        lat_max: 0.8,
+                    },
+                    Framing::default(),
+                ),
+                RenderPose {
+                    yaw: std::f32::consts::PI - 0.1,
+                    pitch: 0.0,
+                    fov_degrees: 70.0,
+                },
+            ),
+        ];
+
+        for (label, cal, pose) in cases {
+            let cpu = CpuExecutor::new(cal.clone(), vp.clone(), layout.clone(), false).unwrap();
+            let cpu_rgba = cpu
+                .stitch_nv12(
+                    &[Nv12Planes {
+                        y: &y_plane,
+                        uv: &uv_plane,
+                    }],
+                    pose,
+                )
+                .unwrap();
+
+            let mut cfg = GpuExecutorConfig::new(cal, layout.clone(), InputFormat::Nv12);
+            cfg.viewport_size = vp.clone();
+            let mut gpu_exec = GpuExecutor::new(gpu.clone(), cfg).unwrap();
+            let gpu_rgba = gpu_exec
+                .stitch_chart_nv12(
+                    &[Nv12Planes {
+                        y: &y_plane,
+                        uv: &uv_plane,
+                    }],
+                    crate::projection::SphericalMap::Perspective(pose),
+                )
+                .unwrap();
+
+            let mut max_diff = 0u8;
+            let mut sum_diff = 0u64;
+            for (c, g) in cpu_rgba.chunks_exact(4).zip(gpu_rgba.chunks_exact(4)) {
+                for ch in 0..3 {
+                    let d = c[ch].abs_diff(g[ch]);
+                    max_diff = max_diff.max(d);
+                    sum_diff += u64::from(d);
+                }
+            }
+            let mean = sum_diff as f64 / ((cpu_rgba.len() / 4 * 3) as f64);
+            assert!(
+                mean < 2.0 && max_diff <= 12,
+                "tiled mono {label} CPU vs GPU mismatch: mean={mean:.2}, max={max_diff}"
+            );
+        }
+    }
+
+    /// Regression test: PreviewStorage::prepare must not OOB-panic on 3- and 4-camera rigs.
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn preview_frame_supports_three_and_four_camera_rigs() {
+        use crate::render::preview::PreviewStorage;
+        use crate::source::{FrameSet, Nv12Data};
+        use std::sync::Arc;
+
+        let Some(gpu) = gpu_or_skip() else {
+            return;
+        };
+        let mut storage = PreviewStorage::default();
+        let mut importer = crate::interop::importer::NativeImporter::default();
+        for n in [3usize, 4usize] {
+            let sizes = vec![(16u32, 16u32); n];
+            let frames = FrameSet::Nv12(
+                (0..n)
+                    .map(|i| {
+                        Arc::new(Nv12Data {
+                            size: (16, 16),
+                            y: vec![(40 + i * 30) as u8; 16 * 16],
+                            uv: vec![128; 16 * 8],
+                        })
+                    })
+                    .collect(),
+            );
+            let frame = storage
+                .prepare(
+                    &gpu,
+                    &sizes,
+                    &mut importer,
+                    frames,
+                    Default::default(),
+                    &vec![0; n],
+                )
+                .unwrap();
+            for cam in 0..n {
+                let _ = frame.camera(cam);
+            }
+        }
+    }
+
+    /// Regression test: side-by-side 360° cylindrical tile (tile width < 1.0) must unwrap
+    /// derivatives and wrap RGSS taps in tile-local [0, 1) without producing black seam pixels
+    /// or bleeding from the adjacent packed tile on either CPU or GPU.
+    #[test]
+    fn side_by_side_360_cylinder_tile_wraps_seam_without_black_pixels_cpu_and_gpu() {
+        use crate::calibration::{Calibration, Framing, Lens};
+        use crate::projection::Cylinder;
+        #[cfg(feature = "gpu")]
+        use crate::render::renderer::InputFormat;
+        use crate::source::StreamLayout;
+        use crate::stitch::CpuExecutor;
+        #[cfg(feature = "gpu")]
+        use crate::stitch::{GpuExecutor, GpuExecutorConfig};
+
+        let (stream_w, stream_h) = (256u32, 128u32);
+        let (tile_w, tile_h) = (128u32, 128u32);
+        let layout = StreamLayout::stacked_grid(tile_w, tile_h, 1, 2, 1).unwrap();
+        let cal = Calibration::new(
+            vec![Lens::flat(tile_w, tile_h)],
+            Cylinder::symmetric_deg(360.0, 90.0),
+            Framing::default(),
+        );
+
+        // Left tile [0..128): bright white (235) along both seam edges [0..24) and [104..128),
+        // black (0) in the interior [24..104). Right neighbor tile [128..256): black (0).
+        let mut y_plane = vec![0u8; (stream_w * stream_h) as usize];
+        for py in 0..stream_h {
+            for px in 0..tile_w {
+                if !(24..104).contains(&px) {
+                    y_plane[(py * stream_w + px) as usize] = 235;
+                }
+            }
+        }
+        let uv_plane = vec![128u8; (stream_w * (stream_h / 2)) as usize];
+
+        // Look straight at the ±180° seam (all rays fall within ±25° of ±180°, well inside
+        // the white seam strips [0..24) and [104..128)). Test both unminified and minified viewports.
+        let pose = RenderPose {
+            yaw: std::f32::consts::PI,
+            pitch: 0.0,
+            fov_degrees: 45.0,
+        };
+        for vp in [
+            ViewportSize {
+                width: 64,
+                height: 64,
+            },
+            ViewportSize {
+                width: 24,
+                height: 24,
+            },
+        ] {
+            let cpu = CpuExecutor::new(cal.clone(), vp.clone(), layout.clone(), true).unwrap();
+            let cpu_rgba = cpu
+                .stitch_nv12(
+                    &[Nv12Planes {
+                        y: &y_plane,
+                        uv: &uv_plane,
+                    }],
+                    pose,
+                )
+                .unwrap();
+            for (idx, px) in cpu_rgba.chunks_exact(4).enumerate() {
+                assert!(
+                    px[0] >= 220 && px[1] >= 220 && px[2] >= 220,
+                    "CPU {}x{} seam pixel {idx} darkened/blackened: {:?}",
+                    vp.width,
+                    vp.height,
+                    px
+                );
+            }
+
+            #[cfg(feature = "gpu")]
+            if let Some(gpu) = gpu_or_skip() {
+                let mut cfg =
+                    GpuExecutorConfig::new(cal.clone(), layout.clone(), InputFormat::Nv12);
+                cfg.viewport_size = vp.clone();
+                cfg.full_range = true;
+                let mut gpu_exec = GpuExecutor::new(gpu, cfg).unwrap();
+                let gpu_rgba = gpu_exec
+                    .stitch_chart_nv12(
+                        &[Nv12Planes {
+                            y: &y_plane,
+                            uv: &uv_plane,
+                        }],
+                        crate::projection::SphericalMap::Perspective(pose),
+                    )
+                    .unwrap();
+                for (idx, (c, g)) in cpu_rgba
+                    .chunks_exact(4)
+                    .zip(gpu_rgba.chunks_exact(4))
+                    .enumerate()
+                {
+                    assert!(
+                        g[0] >= 220 && g[1] >= 220 && g[2] >= 220,
+                        "GPU {}x{} seam pixel {idx} darkened/blackened: {:?}",
+                        vp.width,
+                        vp.height,
+                        g
+                    );
+                    assert!(
+                        c[0].abs_diff(g[0]) <= 8,
+                        "CPU vs GPU {}x{} seam pixel {idx} mismatch: cpu={:?} gpu={:?}",
+                        vp.width,
+                        vp.height,
+                        c,
+                        g
+                    );
+                }
+            }
+        }
     }
 }

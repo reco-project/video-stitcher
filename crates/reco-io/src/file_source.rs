@@ -182,8 +182,9 @@ impl Probe {
         let mut seekable = Vec::with_capacity(inputs.len());
         seekable.push(decoder.is_seekable());
         let fps_rational = decoder.frame_rate().map(|rate| (rate.0, rate.1));
+        let mut sizes = vec![(decoder.width(), decoder.height())];
         let mut info = SourceInfo {
-            camera_sizes: vec![(decoder.width(), decoder.height())],
+            layout: reco_core::source::StreamLayout::separate(sizes.clone()),
             fps: fps_rational.map_or(0.0, |(num, den)| f64::from(num) / f64::from(den)),
             fps_rational,
             total_frames: None,
@@ -214,7 +215,8 @@ impl Probe {
             merge_frame_rate(&mut info, decoder.frame_rate(), input.first())?;
             first_segments.push(decoder.recording_metadata().ok());
             seekable.push(decoder.is_seekable());
-            info.camera_sizes.push((decoder.width(), decoder.height()));
+            sizes.push((decoder.width(), decoder.height()));
+            info.layout = reco_core::source::StreamLayout::separate(sizes.clone());
             rotations.push(decoder.rotation());
             colors.push(decoder.color_metadata());
             #[cfg(feature = "gpu")]
@@ -362,7 +364,7 @@ impl FileSource {
         log::info!(
             "FileSource: {} ({:?})",
             backend.mode(),
-            probe.info.camera_sizes
+            probe.info.stream_sizes()
         );
         Self {
             stream: None,
@@ -373,7 +375,7 @@ impl FileSource {
                 backend,
                 &probe.seekable,
                 &probe.exact_counts,
-                &probe.info.camera_sizes,
+                probe.info.stream_sizes(),
                 &probe.rotations,
                 #[cfg(feature = "gpu")]
                 Some(probe.pixel_format),
@@ -383,6 +385,11 @@ impl FileSource {
             target: 0,
             terminal: None,
         }
+    }
+
+    /// Whether every underlying input stream supports container seeking.
+    pub(crate) fn is_seekable(&self) -> bool {
+        self.probe.seekable.iter().all(|&s| s)
     }
 
     /// The decode backend selected during input probing.
@@ -527,12 +534,8 @@ impl FrameSource for FileSource {
         self.probe.full_range
     }
 
-    fn left_rotation(&self) -> i32 {
-        self.rotation(0)
-    }
-
-    fn right_rotation(&self) -> i32 {
-        self.rotation(1)
+    fn camera_rotations(&self) -> Vec<i32> {
+        self.probe.rotations.clone()
     }
 
     fn start_decoding(&mut self) {

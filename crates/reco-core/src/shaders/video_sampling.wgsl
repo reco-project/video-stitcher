@@ -43,15 +43,18 @@ override extended_video_color: bool = false;
 ///   2 = RGBA: t_y is an `Rgba8Unorm` texture holding packed RGB
 ///       (source already sRGB-domain, skip YUV conversion).
 ///
+fn orient_uv(uv: vec2<f32>, rot_flag: u32) -> vec2<f32> {
+    switch rot_flag {
+        case 1u: { return vec2<f32>(1.0 - uv.x, 1.0 - uv.y); }
+        case 2u: { return vec2<f32>(uv.y, 1.0 - uv.x); }
+        case 3u: { return vec2<f32>(1.0 - uv.y, uv.x); }
+        default: { return uv; }
+    }
+}
+
 fn sample_video(uv: vec2<f32>, flags: vec4<u32>) -> vec4<f32> {
     // Native display rotation, mapped back from displayed to stored UVs.
-    var sample_uv = uv;
-    switch flags.z {
-        case 1u: { sample_uv = vec2<f32>(1.0 - uv.x, 1.0 - uv.y); }
-        case 2u: { sample_uv = vec2<f32>(uv.y, 1.0 - uv.x); }
-        case 3u: { sample_uv = vec2<f32>(1.0 - uv.y, uv.x); }
-        default: {}
-    }
+    let sample_uv = orient_uv(uv, flags.z);
 
     // RGBA packed path: sample the full RGB triple in one fetch
     // and return without YUV conversion. The upload side is responsible
@@ -104,18 +107,14 @@ const RGSS_MIN_SQ: f32 = 1.8225;
 const RGSS_FULL_SQ: f32 = 4.0;
 
 /// Sample the input planes with adaptive anisotropic 4-tap rotated-grid
-/// supersampling (RGSS) when the warp minifies the source. At 1:1, magnified,
-/// or mildly minified sampling (`<= 1.35` texels/px on both axes) this takes a
-/// single bilinear fetch with zero extra overhead or blurring.
-///
-/// `ddx` and `ddy` must be computed by the caller in uniform control flow.
-/// Only taps inside the valid `[0, 1]^2` source domain are averaged so lens
-/// and plane edges never bleed invalid border samples.
-fn sample_video_aa(
+/// supersampling (RGSS), strictly clipping taps to `uv_clamp = [u_min, v_min, u_max, v_max]`
+/// so frame-packed tiles and sensor borders never bleed across boundaries.
+fn sample_video_aa_clamped(
     uv: vec2<f32>,
     ddx: vec2<f32>,
     ddy: vec2<f32>,
     flags: vec4<u32>,
+    uv_clamp: vec4<f32>,
 ) -> vec4<f32> {
     let raw_dims = vec2<f32>(textureDimensions(t_y));
     let tex_size = select(raw_dims, raw_dims.yx, flags.z == 2u || flags.z == 3u);
@@ -138,22 +137,22 @@ fn sample_video_aa(
     var weight = 0.0;
 
     let t0 = uv + (-0.375) * sddx + (-0.125) * sddy;
-    if all(t0 >= vec2<f32>(0.0)) && all(t0 <= vec2<f32>(1.0)) {
+    if all(t0 >= uv_clamp.xy) && all(t0 <= uv_clamp.zw) {
         accum += sample_video(t0, flags).rgb;
         weight += 1.0;
     }
     let t1 = uv + 0.125 * sddx + (-0.375) * sddy;
-    if all(t1 >= vec2<f32>(0.0)) && all(t1 <= vec2<f32>(1.0)) {
+    if all(t1 >= uv_clamp.xy) && all(t1 <= uv_clamp.zw) {
         accum += sample_video(t1, flags).rgb;
         weight += 1.0;
     }
     let t2 = uv + (-0.125) * sddx + 0.375 * sddy;
-    if all(t2 >= vec2<f32>(0.0)) && all(t2 <= vec2<f32>(1.0)) {
+    if all(t2 >= uv_clamp.xy) && all(t2 <= uv_clamp.zw) {
         accum += sample_video(t2, flags).rgb;
         weight += 1.0;
     }
     let t3 = uv + 0.375 * sddx + 0.125 * sddy;
-    if all(t3 >= vec2<f32>(0.0)) && all(t3 <= vec2<f32>(1.0)) {
+    if all(t3 >= uv_clamp.xy) && all(t3 <= uv_clamp.zw) {
         accum += sample_video(t3, flags).rgb;
         weight += 1.0;
     }
@@ -162,6 +161,87 @@ fn sample_video_aa(
         return vec4<f32>(accum / weight, 1.0);
     }
     return sample_video(uv, flags);
+}
+
+/// Sample a horizontally 360-degree wrapping spherical tile with adaptive RGSS.
+///
+/// Unwraps derivatives and wraps horizontal RGSS taps in tile-local `[0, 1)` BEFORE
+/// applying `uv_xform` and clamping to `uv_clamp`, so packed/side-by-side 360° tiles
+/// wrap seamlessly across longitude ±π without bleeding into neighboring tiles.
+fn sample_video_aa_wrapped(
+    local_uv: vec2<f32>,
+    ddx_local: vec2<f32>,
+    ddy_local: vec2<f32>,
+    flags: vec4<u32>,
+    uv_xform: vec4<f32>,
+    uv_clamp: vec4<f32>,
+    full_width_wrap: bool,
+) -> vec4<f32> {
+    let raw_dims = vec2<f32>(textureDimensions(t_y));
+    let tex_size = select(raw_dims, raw_dims.yx, flags.z == 2u || flags.z == 3u);
+    let dx_px = (ddx_local * uv_xform.xy) * tex_size;
+    let dy_px = (ddy_local * uv_xform.xy) * tex_size;
+    let dx_sq = dot(dx_px, dx_px);
+    let dy_sq = dot(dy_px, dy_px);
+    let footprint_sq = max(dx_sq, dy_sq);
+    let center_u_loc = fract(local_uv.x);
+    let center_clamped = clamp(
+        vec2<f32>(center_u_loc, local_uv.y) * uv_xform.xy + uv_xform.zw,
+        uv_clamp.xy,
+        uv_clamp.zw,
+    );
+    let center_uv = select(
+        center_clamped,
+        vec2<f32>(center_u_loc, center_clamped.y),
+        full_width_wrap,
+    );
+    if !(footprint_sq > RGSS_MIN_SQ) {
+        return sample_video(center_uv, flags);
+    }
+
+    let inv_span = 1.0 / (RGSS_FULL_SQ - RGSS_MIN_SQ);
+    let spread_x = clamp((dx_sq - RGSS_MIN_SQ) * inv_span, 0.0, 1.0);
+    let spread_y = clamp((dy_sq - RGSS_MIN_SQ) * inv_span, 0.0, 1.0);
+    let sddx = ddx_local * spread_x;
+    let sddy = ddy_local * spread_y;
+
+    var accum = vec3<f32>(0.0);
+    var weight = 0.0;
+
+    let offsets = array<vec2<f32>, 4>(
+        vec2<f32>(-0.375, -0.125),
+        vec2<f32>(0.125, -0.375),
+        vec2<f32>(-0.125, 0.375),
+        vec2<f32>(0.375, 0.125),
+    );
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        let t_loc = vec2<f32>(center_u_loc, local_uv.y) + offsets[k].x * sddx + offsets[k].y * sddy;
+        let tv = t_loc.y * uv_xform.y + uv_xform.w;
+        if tv >= uv_clamp.y && tv <= uv_clamp.w {
+            let u_loc = fract(t_loc.x);
+            let tu = select(
+                clamp(u_loc * uv_xform.x + uv_xform.z, uv_clamp.x, uv_clamp.z),
+                u_loc,
+                full_width_wrap,
+            );
+            accum += sample_video(vec2<f32>(tu, tv), flags).rgb;
+            weight += 1.0;
+        }
+    }
+
+    if weight > 0.0 {
+        return vec4<f32>(accum / weight, 1.0);
+    }
+    return sample_video(center_uv, flags);
+}
+
+fn sample_video_aa(
+    uv: vec2<f32>,
+    ddx: vec2<f32>,
+    ddy: vec2<f32>,
+    flags: vec4<u32>,
+) -> vec4<f32> {
+    return sample_video_aa_clamped(uv, ddx, ddy, flags, vec4<f32>(0.0, 0.0, 1.0, 1.0));
 }
 
 // flags.w: full range in bit 0, matrix in bits 1-2, P010 in bit 3.

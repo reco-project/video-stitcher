@@ -7,7 +7,7 @@ use gstreamer_app::AppSrc;
 use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
 use reco_core::geometry::CameraIndex;
-use reco_core::projection::LShape;
+use reco_core::projection::CameraRig;
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::{SinkOptions, StitchSession};
 use reco_core::sink::{OutputFrame, OutputSink, SinkError, SinkInput};
@@ -41,7 +41,7 @@ fn capture<T: Send + Sync + 'static>(
         HostCapture {
             pair,
             info: SourceInfo {
-                camera_sizes: vec![(W, H); 2],
+                layout: reco_core::source::StreamLayout::separate(vec![(W, H); 2]),
                 fps: 30.0,
                 fps_rational: Some((30, 1)),
                 total_frames: None,
@@ -152,18 +152,9 @@ fn session() -> StitchSession {
     let lens = Lens::fisheye(W, H, 32.0, 32.0, 32.0, 16.0, [0.0; 4]);
     let calibration = Calibration::new(
         vec![lens.clone(), lens],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            x_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.0,
-            seam_offset: 0.0,
-        },
+        CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },

@@ -59,6 +59,7 @@ pub(crate) fn matrix4_to_columns(m: &Matrix4<f32>) -> [[f32; 4]; 4] {
 ///
 /// nalgebra's `Perspective3` uses OpenGL conventions. wgpu expects
 /// clip space Z in [0, 1], so we apply this correction.
+#[cfg(any(feature = "gpu", test))]
 #[rustfmt::skip]
 pub(crate) fn opengl_to_wgpu_matrix() -> Matrix4<f32> {
     Matrix4::new(

@@ -340,12 +340,9 @@ impl Playback {
     pub fn prepare_preview(&mut self, engine: &mut StitchCore) -> Result<(), StitchCoreError> {
         if let Some(decoded) = self.decoded.take() {
             let (color, rotations) = self.source.as_ref().map_or(Default::default(), |source| {
-                (
-                    source.yuv_color(),
-                    [source.left_rotation(), source.right_rotation()],
-                )
+                (source.yuv_color(), source.camera_rotations())
             });
-            match engine.prepare_preview_frame(decoded, color, rotations) {
+            match engine.prepare_preview_frame(decoded, color, &rotations) {
                 Ok(prepared) => self.preview = Some((prepared, self.frame_index)),
                 Err(error) => {
                     if let Some((_, index)) = &self.preview {
@@ -389,7 +386,7 @@ impl Playback {
     }
 
     pub fn source_sizes(&self) -> Option<&[(u32, u32)]> {
-        self.info.as_ref().map(|i| i.camera_sizes.as_slice())
+        self.info.as_ref().map(|i| i.stream_sizes())
     }
 }
 

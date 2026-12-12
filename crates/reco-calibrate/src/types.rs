@@ -7,10 +7,50 @@ use std::path::PathBuf;
 use reco_core::calibration::Calibration;
 use serde::{Deserialize, Serialize};
 
-/// Re-export the canonical YUV frame type from reco-core.
+/// Tightly packed 8-bit luma plane for direct image calibration.
 ///
-/// Tightly packed YUV420P shared by calibration and source consumers.
-pub use reco_core::source::Yuv420pFrame;
+/// Calibration operates exclusively on luma (`Y`); callers with NV12, YUV420P,
+/// or grayscale buffers can pass the Y plane directly without allocating or
+/// deinterleaving chroma planes.
+#[derive(Debug, Clone)]
+pub struct LumaFrame {
+    /// Tightly packed 8-bit luminance samples (`width * height` bytes).
+    pub y: Vec<u8>,
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Presentation or capture timestamp in microseconds.
+    pub timestamp_us: i64,
+}
+
+impl LumaFrame {
+    /// Validate dimensions and buffer length (`y.len() == width * height`).
+    pub fn validate(&self) -> Result<(), crate::CalibrateError> {
+        let expected_u64 = u64::from(self.width) * u64::from(self.height);
+        if self.width == 0 || self.height == 0 || self.y.len() as u64 != expected_u64 {
+            return Err(crate::CalibrateError::Alignment(format!(
+                "invalid luma plane: {}x{} requires {} bytes, got {}",
+                self.width,
+                self.height,
+                expected_u64,
+                self.y.len(),
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl From<reco_core::source::Yuv420pFrame> for LumaFrame {
+    fn from(frame: reco_core::source::Yuv420pFrame) -> Self {
+        Self {
+            y: frame.y,
+            width: frame.width,
+            height: frame.height,
+            timestamp_us: frame.timestamp_us,
+        }
+    }
+}
 
 /// Frame selection for video calibration; fitting uses one pair and verification uses the rest.
 #[derive(Debug, Clone)]
@@ -59,6 +99,7 @@ pub struct CalibrationProgress {
     pub detail: String,
 }
 
+#[cfg(feature = "io")]
 impl CalibrationProgress {
     pub(crate) fn emit(
         on_progress: &mut dyn FnMut(&Self),
@@ -103,7 +144,7 @@ impl std::fmt::Display for CalibrationStep {
 pub enum ProfileSource {
     /// Estimated from overlap for this calibration, not a reusable physical lens profile.
     Estimated,
-    /// Explicitly supplied by the caller and held fixed during fitting.
+    /// Explicitly supplied by the caller (with optional bounded `fx`/`k1`/`cy` trim when both profiles are supplied).
     Supplied,
 }
 

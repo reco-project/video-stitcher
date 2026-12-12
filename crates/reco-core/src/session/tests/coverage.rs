@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::detect::pipeline_event::{PipelineEvent, PipelineEventSink};
-use crate::projection::coverage::controller::{Controller, MapConfig};
+use crate::projection::coverage::controller::Controller;
 use crate::stitch::{CpuExecutor, Executor};
 
 struct Events(Arc<Mutex<Vec<PipelineEvent>>>);
@@ -93,8 +93,7 @@ fn coverage_runs_once_after_immediate_or_lookahead_decisions() {
         width: W,
         height: H,
     };
-    let config = MapConfig::default();
-    let mut expected = Controller::new(&cal, &size, config).unwrap();
+    let mut expected = Controller::new(&cal, &size).unwrap();
     let mut cached_coverage: Option<Controller> = None;
     for (gpu, lookahead) in [(false, 0), (false, 8), (true, 0), (true, 8)] {
         let executor = Executor::Cpu(Box::new(
@@ -190,7 +189,7 @@ fn coverage_runs_once_after_immediate_or_lookahead_decisions() {
             assert_eq!(
                 *actual,
                 expected
-                    .advance(&cal, &size, *request, index as u64, 1.0 / 30.0)
+                    .advance(&cal, *request, index as u64, 1.0 / 30.0)
                     .unwrap()
             );
             assert_eq!(actual.fov_degrees, request.fov_degrees.min(expected.cap()));

@@ -30,13 +30,9 @@ fn sweep_needs_no_model_or_detector_and_uses_source_fps() {
     for fps in [24.0, 30.0, 60.0] {
         let calibration = Calibration::new(
             vec![Lens::flat(16, 8)],
-            Cylinder {
-                radius: 20.0,
-                arc_deg: 180.0,
-                surface_height: None,
-            },
+            Cylinder::symmetric_deg(180.0, 90.0),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
