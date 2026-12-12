@@ -94,14 +94,11 @@ pub struct StitchSession {
     #[cfg(feature = "gpu")]
     pub(crate) current_vram_slot: Option<usize>,
 
-    /// Camera rotation from stream metadata, populated by
+    /// Per-stream camera rotations from stream metadata, populated by
     /// [`configure_from_source`](Self::configure_from_source).
-    /// Used to tell the GPU detector to flip frames during preprocessing.
+    /// Used to tell the GPU detector to orient frames during preprocessing.
     #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
-    pub(crate) left_rotation: i32,
-    /// Right camera rotation from stream metadata.
-    #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
-    pub(crate) right_rotation: i32,
+    pub(crate) camera_rotations: Vec<i32>,
     delivery_color: crate::render::color::YuvColor,
     /// GPU pixel format (NV12 or P010) for D3D11VA staging pool creation.
     #[cfg(feature = "gpu")]
@@ -115,7 +112,7 @@ impl StitchSession {
         StitchSessionBuilder {
             calibration: None,
             viewport_size: None,
-            source_sizes: None,
+            stream_layout: None,
             output_format: OutputFormat::Rgba8Unorm,
             input_format: InputFormat::Yuv420p,
             gpu: None,
@@ -150,7 +147,7 @@ impl StitchSession {
             GpuExecutorConfig {
                 calibration: config.calibration,
                 viewport_size: config.viewport_size,
-                source_sizes: config.source_sizes,
+                stream_layout: config.stream_layout,
                 input_format: config.input_format,
                 output_format: config.output_format.into(),
                 full_range: false,
@@ -197,9 +194,7 @@ impl StitchSession {
             #[cfg(feature = "gpu")]
             current_vram_slot: None,
             #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
-            left_rotation: 0,
-            #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
-            right_rotation: 0,
+            camera_rotations: Vec::new(),
             delivery_color: Default::default(),
             #[cfg(feature = "gpu")]
             gpu_pixel_format: crate::render::renderer::GpuPixelFormat::Nv12,

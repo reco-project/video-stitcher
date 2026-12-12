@@ -447,10 +447,8 @@ impl NativeFrameSet {
 /// - Jetson ISP / NVDEC host NV12: `Nv12`
 /// - Zero-copy GPU-resident frames (CUDA/Vulkan, NVMM, Metal, D3D11VA): `Native`
 ///
-/// Every variant carries one entry per camera; the stitch boundary
-/// rejects a length that does not match the projection's camera count
-/// (`check_camera_count` in `stitch::cpu`, mirrored by the submit
-/// dispatch and session validation).
+/// Every variant carries one entry per physical stream; the stitch
+/// boundary rejects a length that does not match `StreamLayout::stream_count()`.
 #[non_exhaustive]
 pub enum FrameSet {
     /// Shared CPU-resident YUV420P images (3 planes per camera).
@@ -572,7 +570,7 @@ pub struct SourceFrame {
 /// Times are listed in projection order and must be nonnegative and nondecreasing for each camera across frames. An unchanged time identifies the same immutable image; new images require later times. For bounded reuse the assessment instant must advance with source media time even when all images repeat, not with processing elapsed time. A source run cannot change timing availability or its age policy.
 #[derive(Clone, Debug)]
 pub struct CaptureTiming {
-    /// Original capture times, one per calibration camera.
+    /// Original capture times, one per physical input stream.
     pub times_us: Vec<i64>,
     /// Source-clock instant at which this set's capture ages are assessed.
     pub at_us: i64,
@@ -611,11 +609,318 @@ impl SourceFrame {
     }
 }
 
+/// Sub-rectangle inside a physical video stream (in displayed stream pixels).
+///
+/// Separating `tile` (even-aligned for 4:2:0 NV12 chroma and H.264/HEVC CTUs)
+/// from `content` allows optional replicated gutters so bilinear/RGSS sampling
+/// never bleeds across packed tile borders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileRect {
+    /// Aligned tile `[x, y, width, height]` in displayed stream pixels.
+    pub tile: [u32; 4],
+    /// Active image `[x, y, width, height]` inside `tile`.
+    pub content: [u32; 4],
+}
+
+impl TileRect {
+    /// Construct a gutter-free tile rectangle where `content == tile`.
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        let r = [x, y, width, height];
+        Self {
+            tile: r,
+            content: r,
+        }
+    }
+
+    /// Validate alignment, nesting, and containment within `stream_size`.
+    pub fn validate(&self, stream_size: (u32, u32), subsampled: bool) -> Result<(), String> {
+        let [tx, ty, tw, th] = self.tile;
+        let [cx, cy, cw, ch] = self.content;
+        if tw == 0 || th == 0 || cw == 0 || ch == 0 {
+            return Err("tile and content dimensions must be non-zero".into());
+        }
+        if subsampled {
+            for (name, val) in [("x", tx), ("y", ty), ("width", tw), ("height", th)] {
+                if !val.is_multiple_of(2) {
+                    return Err(format!(
+                        "subsampled tile.{name} ({val}) must be even for 4:2:0 chroma alignment"
+                    ));
+                }
+            }
+        }
+        if cx < tx
+            || cy < ty
+            || u64::from(cx) + u64::from(cw) > u64::from(tx) + u64::from(tw)
+            || u64::from(cy) + u64::from(ch) > u64::from(ty) + u64::from(th)
+        {
+            return Err(format!(
+                "content {:?} falls outside tile {:?}",
+                self.content, self.tile
+            ));
+        }
+        let (sw, sh) = stream_size;
+        if u64::from(tx) + u64::from(tw) > u64::from(sw)
+            || u64::from(ty) + u64::from(th) > u64::from(sh)
+        {
+            return Err(format!(
+                "tile {:?} exceeds stream dimensions {sw}x{sh}",
+                self.tile
+            ));
+        }
+        Ok(())
+    }
+
+    /// Safe sampling clamp `[u_min, v_min, u_max, v_max]` in displayed stream UV,
+    /// inset by `min(1.0, 0.5 * dim)` luma pixels so 4:2:0 NV12 chroma (±0.5 chroma texel)
+    /// and bilinear taps never bleed across adjacent tiles.
+    #[inline]
+    pub(crate) fn uv_clamp_f64(&self, disp_size: (u32, u32)) -> [f64; 4] {
+        let sw = f64::from(disp_size.0.max(1));
+        let sh = f64::from(disp_size.1.max(1));
+        let [cx, cy, cw, ch] = self.content;
+        let inset_x = 1.0_f64.min(0.5 * f64::from(cw));
+        let inset_y = 1.0_f64.min(0.5 * f64::from(ch));
+        let u_min = (f64::from(cx) + inset_x) / sw;
+        let v_min = (f64::from(cy) + inset_y) / sh;
+        let u_max = ((f64::from(cx) + f64::from(cw) - inset_x) / sw).max(u_min);
+        let v_max = ((f64::from(cy) + f64::from(ch) - inset_y) / sh).max(v_min);
+        [u_min, v_min, u_max, v_max]
+    }
+
+    /// Map camera-local normalized `[u, v] ∈ [0, 1]²` into displayed stream UV,
+    /// clamped to [`Self::uv_clamp_f64`].
+    #[inline]
+    pub(crate) fn map_uv(&self, u: f64, v: f64, disp_size: (u32, u32)) -> [f64; 2] {
+        let sw = f64::from(disp_size.0.max(1));
+        let sh = f64::from(disp_size.1.max(1));
+        let [cx, cy, cw, ch] = self.content;
+        let [u_min, v_min, u_max, v_max] = self.uv_clamp_f64(disp_size);
+        let mapped_u = (f64::from(cx) + u * f64::from(cw)) / sw;
+        let mapped_v = (f64::from(cy) + v * f64::from(ch)) / sh;
+        [mapped_u.clamp(u_min, u_max), mapped_v.clamp(v_min, v_max)]
+    }
+
+    /// Compute GPU `[u_scale, v_scale, u_offset, v_offset]` and `[u_min, v_min, u_max, v_max]`
+    /// in displayed stream UV coordinates.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_uv_transform(&self, disp_size: (u32, u32)) -> ([f32; 4], [f32; 4]) {
+        let sw = f64::from(disp_size.0.max(1));
+        let sh = f64::from(disp_size.1.max(1));
+        let [cx, cy, cw, ch] = self.content;
+        let scale_off = [
+            (f64::from(cw) / sw) as f32,
+            (f64::from(ch) / sh) as f32,
+            (f64::from(cx) / sw) as f32,
+            (f64::from(cy) / sh) as f32,
+        ];
+        let [u_min, v_min, u_max, v_max] = self.uv_clamp_f64(disp_size);
+        let clamp = [u_min as f32, v_min as f32, u_max as f32, v_max as f32];
+        (scale_off, clamp)
+    }
+}
+
+/// Maps one logical calibration camera `i` to a physical stream and optional sub-rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameraBinding {
+    /// Physical stream index inside [`FrameSet`] (`0..stream_sizes.len()`).
+    pub stream: usize,
+    /// Optional tile rectangle in displayed stream pixels (`None` = full stream).
+    pub rect: Option<TileRect>,
+}
+
+impl CameraBinding {
+    /// Safe sampling clamp `[u_min, v_min, u_max, v_max]` in displayed stream UV.
+    #[inline]
+    pub(crate) fn uv_clamp_f64(&self, disp_size: (u32, u32)) -> [f64; 4] {
+        match self.rect {
+            Some(rect) => rect.uv_clamp_f64(disp_size),
+            None => [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+
+    /// UV scale `(u_scale, v_scale)` mapping camera-local `[0, 1]²` to displayed stream UV.
+    #[inline]
+    pub(crate) fn uv_scale_f64(&self, disp_size: (u32, u32)) -> (f64, f64) {
+        match self.rect {
+            Some(rect) => (
+                f64::from(rect.content[2]) / f64::from(disp_size.0.max(1)),
+                f64::from(rect.content[3]) / f64::from(disp_size.1.max(1)),
+            ),
+            None => (1.0, 1.0),
+        }
+    }
+
+    /// Map camera-local normalized `[u, v] ∈ [0, 1]²` into displayed stream UV.
+    #[inline]
+    pub(crate) fn map_uv(&self, u: f64, v: f64, disp_size: (u32, u32)) -> [f64; 2] {
+        match self.rect {
+            Some(rect) => rect.map_uv(u, v, disp_size),
+            None => [u, v],
+        }
+    }
+
+    /// Compute GPU `(uv_xform, uv_clamp)` in displayed stream UV coordinates.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_uv_transform(&self, disp_size: (u32, u32)) -> ([f32; 4], [f32; 4]) {
+        match self.rect {
+            Some(rect) => rect.gpu_uv_transform(disp_size),
+            None => ([1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]),
+        }
+    }
+}
+
+/// Physical-stream-to-logical-camera sampling layout.
+///
+/// Owned by [`FrameSource`] and stitch executors — never stored in [`crate::calibration::Calibration`]
+/// so the same optical rig calibration works identically across separate files, live cameras,
+/// and single-stream stacked replay files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamLayout {
+    /// Physical decoded `(width, height)` for each stream in [`FrameSet`] order.
+    pub stream_sizes: Vec<(u32, u32)>,
+    /// One binding per logical camera in projection order (`cameras.len() == calibration.camera_count()`).
+    pub cameras: Vec<CameraBinding>,
+}
+
+impl StreamLayout {
+    /// Default 1:1 unstacked layout (`S == N`, each camera owns its full stream).
+    pub fn separate(stream_sizes: Vec<(u32, u32)>) -> Self {
+        let cameras = (0..stream_sizes.len())
+            .map(|stream| CameraBinding { stream, rect: None })
+            .collect();
+        Self {
+            stream_sizes,
+            cameras,
+        }
+    }
+
+    /// Single-stream row-major stacked grid layout (`S == 1`, `cameras <= rows * cols`).
+    pub fn stacked_grid(
+        tile_w: u32,
+        tile_h: u32,
+        rows: u32,
+        cols: u32,
+        camera_count: usize,
+    ) -> Result<Self, String> {
+        if tile_w == 0 || tile_h == 0 {
+            return Err(format!(
+                "stacked_grid tile dimensions must be non-zero, got {tile_w}x{tile_h}"
+            ));
+        }
+        let capacity = rows.checked_mul(cols).ok_or("grid dimensions overflow")? as usize;
+        if camera_count == 0 || camera_count > capacity {
+            return Err(format!(
+                "stacked_grid camera_count {camera_count} out of range 1..={capacity}"
+            ));
+        }
+        let packed_w = tile_w
+            .checked_mul(cols)
+            .ok_or("stacked_grid packed width overflow")?;
+        let packed_h = tile_h
+            .checked_mul(rows)
+            .ok_or("stacked_grid packed height overflow")?;
+        let mut cameras = Vec::with_capacity(camera_count);
+        for idx in 0..camera_count {
+            let r = (idx as u32) / cols;
+            let c = (idx as u32) % cols;
+            cameras.push(CameraBinding {
+                stream: 0,
+                rect: Some(TileRect::new(c * tile_w, r * tile_h, tile_w, tile_h)),
+            });
+        }
+        Ok(Self {
+            stream_sizes: vec![(packed_w, packed_h)],
+            cameras,
+        })
+    }
+
+    /// Number of physical streams delivered per [`FrameSet`].
+    pub fn stream_count(&self) -> usize {
+        self.stream_sizes.len()
+    }
+
+    /// Number of logical cameras sampled from those streams.
+    pub fn camera_count(&self) -> usize {
+        self.cameras.len()
+    }
+
+    /// Whether the layout deviates from a 1:1 identity separate-stream mapping
+    /// (shared/packed streams, sub-rectangle tiles, or non-identity stream order).
+    pub fn is_packed(&self) -> bool {
+        self.stream_sizes.len() != self.cameras.len()
+            || self
+                .cameras
+                .iter()
+                .enumerate()
+                .any(|(cam, b)| b.stream != cam || b.rect.is_some())
+    }
+
+    /// Physical stream index bound to logical camera `cam` (clamped if out of range).
+    pub fn camera_stream(&self, cam: usize) -> usize {
+        self.cameras
+            .get(cam)
+            .map_or(cam, |b| b.stream)
+            .min(self.stream_sizes.len().saturating_sub(1))
+    }
+
+    /// Validate stream dimensions, camera count, stream indices, and tile bounds.
+    pub fn validate(&self, expected_cameras: usize, subsampled: bool) -> Result<(), String> {
+        if self.cameras.len() != expected_cameras || expected_cameras == 0 {
+            return Err(format!(
+                "expected {expected_cameras} camera binding(s), got {}",
+                self.cameras.len()
+            ));
+        }
+        if self.stream_sizes.is_empty() {
+            return Err("stream layout must declare at least one physical stream".into());
+        }
+        for &(width, height) in &self.stream_sizes {
+            if width == 0
+                || height == 0
+                || (subsampled && (!width.is_multiple_of(2) || !height.is_multiple_of(2)))
+                || width > crate::calibration::MAX_DIM
+                || height > crate::calibration::MAX_DIM
+            {
+                return Err(format!(
+                    "invalid stream dimensions {width}x{height} (subsampled={subsampled})"
+                ));
+            }
+        }
+        let mut used = vec![false; self.stream_sizes.len()];
+        for (cam, binding) in self.cameras.iter().enumerate() {
+            let Some(&stream_size) = self.stream_sizes.get(binding.stream) else {
+                return Err(format!(
+                    "camera {cam} references stream {}, but only {} stream(s) exist",
+                    binding.stream,
+                    self.stream_sizes.len()
+                ));
+            };
+            used[binding.stream] = true;
+            if let Some(rect) = binding.rect {
+                rect.validate(stream_size, subsampled)
+                    .map_err(|e| format!("camera {cam} {e}"))?;
+            }
+        }
+        if let Some((unused, _)) = used.iter().enumerate().find(|(_, u)| !**u) {
+            return Err(format!(
+                "physical stream {unused} is not referenced by any camera binding"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl From<Vec<(u32, u32)>> for StreamLayout {
+    fn from(stream_sizes: Vec<(u32, u32)>) -> Self {
+        Self::separate(stream_sizes)
+    }
+}
+
 /// Metadata about the frame source.
 #[derive(Debug, Clone)]
 pub struct SourceInfo {
-    /// Fixed decoded `(width, height)` for each camera, in projection order.
-    pub camera_sizes: Vec<(u32, u32)>,
+    /// Physical-stream-to-logical-camera sampling layout.
+    pub layout: StreamLayout,
     /// Frames per second (may be approximate for live sources), or zero if unknown.
     pub fps: f64,
     /// Exact frame rate as a rational number (numerator, denominator).
@@ -627,31 +932,21 @@ pub struct SourceInfo {
     pub total_frames: Option<u64>,
 }
 
-/// Validate fixed input extents against a projection's camera count and subsampling.
-pub(crate) fn validate_camera_sizes(
-    sizes: &[(u32, u32)],
-    cameras: usize,
-    subsampled: bool,
-) -> Result<(), String> {
-    if sizes.len() != cameras || sizes.is_empty() {
-        return Err(format!(
-            "expected {cameras} input sizes, got {}",
-            sizes.len()
-        ));
+impl SourceInfo {
+    /// Physical stream dimensions `(width, height)` delivered per [`FrameSet`].
+    pub fn stream_sizes(&self) -> &[(u32, u32)] {
+        &self.layout.stream_sizes
     }
-    for &(width, height) in sizes {
-        if width == 0
-            || height == 0
-            || (subsampled && (!width.is_multiple_of(2) || !height.is_multiple_of(2)))
-            || width > crate::calibration::MAX_DIM
-            || height > crate::calibration::MAX_DIM
-        {
-            return Err(format!(
-                "invalid input dimensions {width}x{height} (subsampled={subsampled})"
-            ));
-        }
+
+    /// Number of physical streams delivered per [`FrameSet`].
+    pub fn stream_count(&self) -> usize {
+        self.layout.stream_count()
     }
-    Ok(())
+
+    /// Number of logical cameras represented by this source.
+    pub fn camera_count(&self) -> usize {
+        self.layout.camera_count()
+    }
 }
 
 /// Trait for frame sources.
@@ -754,22 +1049,13 @@ pub trait FrameSource: Send {
         }
     }
 
-    /// Left camera rotation from stream metadata (degrees: 0, 90, 180, 270).
+    /// Per-stream clockwise camera rotation from stream metadata (degrees: 0, 90, 180, 270).
     ///
     /// The session applies rotation automatically: the CPU path handles it
-    /// via buffer reversal in the decoder, while the GPU zero-copy path
-    /// uses a shader UV flip.
-    ///
-    /// Pair-shaped on purpose for now: the session consumes rotation
-    /// for GPU-resident sources only, which are two-camera; the
-    /// accessors go per-camera when the FrameSource seam does.
-    fn left_rotation(&self) -> i32 {
-        0
-    }
-
-    /// Right camera rotation from stream metadata (degrees: 0, 90, 180, 270).
-    fn right_rotation(&self) -> i32 {
-        0
+    /// via buffer rotation in the decoder, while the GPU zero-copy path
+    /// uses a shader UV orientation transform.
+    fn camera_rotations(&self) -> Vec<i32> {
+        vec![0; self.info().stream_count()]
     }
 
     /// Seek to a specific frame number.
@@ -884,5 +1170,82 @@ mod tests {
             }) => {}
             other => panic!("expected Empty, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stream_layout_stacked_grid_validates_and_clamps_uvs() {
+        let layout = StreamLayout::stacked_grid(1920, 1080, 2, 1, 2).unwrap();
+        assert_eq!(layout.stream_count(), 1);
+        assert_eq!(layout.camera_count(), 2);
+        assert!(layout.is_packed());
+        assert_eq!(layout.stream_sizes, vec![(1920, 2160)]);
+        assert!(layout.validate(2, true).is_ok());
+        assert!(layout.validate(1, true).is_err());
+
+        let uv_top = layout.cameras[0].map_uv(0.5, 0.5, (1920, 2160));
+        let uv_bot = layout.cameras[1].map_uv(0.5, 0.5, (1920, 2160));
+        assert!(uv_top[1] > 0.0 && uv_top[1] < 0.5);
+        assert!(uv_bot[1] > 0.5 && uv_bot[1] < 1.0);
+
+        assert!(StreamLayout::stacked_grid(0, 1080, 2, 1, 2).is_err());
+        assert!(StreamLayout::stacked_grid(1920, 0, 2, 1, 2).is_err());
+
+        // Swapped stream binding counts as non-identity / packed.
+        let swapped = StreamLayout {
+            stream_sizes: vec![(64, 64), (64, 64)],
+            cameras: vec![
+                CameraBinding {
+                    stream: 1,
+                    rect: None,
+                },
+                CameraBinding {
+                    stream: 0,
+                    rect: None,
+                },
+            ],
+        };
+        assert!(swapped.is_packed());
+
+        // 1-px content rect clamps strictly to pixel center (cx + 0.5)/sw without spilling onto borders.
+        let tiny = TileRect {
+            tile: [0, 0, 2, 2],
+            content: [1, 1, 1, 1],
+        };
+        assert!(tiny.validate((4, 4), true).is_ok());
+        let uv_lo = tiny.map_uv(0.0, 0.0, (4, 4));
+        let uv_hi = tiny.map_uv(1.0, 1.0, (4, 4));
+        assert!((uv_lo[0] - 1.5 / 4.0).abs() < 1e-12);
+        assert!((uv_hi[0] - 1.5 / 4.0).abs() < 1e-12);
+        #[cfg(feature = "gpu")]
+        {
+            let (_, clamp) = tiny.gpu_uv_transform((4, 4));
+            assert!((clamp[0] - 1.5 / 4.0).abs() < 1e-6);
+            assert!((clamp[2] - 1.5 / 4.0).abs() < 1e-6);
+        }
+
+        // Out-of-bounds stream index and unused physical stream must both fail validation.
+        let oob = StreamLayout {
+            stream_sizes: vec![(64, 64)],
+            cameras: vec![
+                CameraBinding {
+                    stream: 0,
+                    rect: None,
+                },
+                CameraBinding {
+                    stream: 1,
+                    rect: None,
+                },
+            ],
+        };
+        assert!(oob.validate(2, true).is_err());
+
+        let unused = StreamLayout {
+            stream_sizes: vec![(64, 64), (64, 64)],
+            cameras: vec![CameraBinding {
+                stream: 0,
+                rect: None,
+            }],
+        };
+        assert!(unused.validate(1, true).is_err());
     }
 }

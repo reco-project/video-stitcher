@@ -2,7 +2,6 @@
 
 use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::geometry::{RenderPose, WorldPose};
-use reco_core::projection::{Cylinder, LShape};
 use reco_core::render::planes::Nv12Planes;
 use reco_core::render::viewport::ViewportSize;
 use reco_core::stitch::{BlendRule, CpuExecutor};
@@ -28,34 +27,21 @@ fn calibrated_pose_conversion_needs_no_engine() {
 fn calibrations() -> [Calibration; 2] {
     let lens = Lens::flat(64, 32);
     let framing = Framing {
-        axis_offset: 0.25,
+        yaw: 0.0,
         tilt: 0.12,
         roll: -0.08,
     };
     [
         Calibration::new(
             vec![lens.clone(), lens.clone()],
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.2,
-                seam_offset: 0.0,
-            },
+            reco_core::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
             framing,
         ),
         Calibration::new(
             vec![lens],
-            Cylinder {
-                radius: 20.0,
-                arc_deg: 180.0,
-                surface_height: None,
-            },
+            reco_core::projection::Cylinder::symmetric_deg(180.0, 90.0),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.12,
                 roll: -0.08,
             },
@@ -149,18 +135,9 @@ fn external_compositor_preserves_right_only_boundary_pixels() {
     let right_lens = Lens::fisheye(128, 96, 60.0, 60.0, 62.0, 46.0, [-0.02, 0.004, 0.0, 0.0]);
     let cal = Calibration::new(
         vec![left_lens, right_lens],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.04,
-            x_rz: 0.06,
-            z_rx: -0.05,
-            x_rx: 0.07,
-            z_rz: 0.05,
-            blend_width: 0.15,
-            seam_offset: 0.0,
-        },
+        reco_core::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.12,
             roll: -0.08,
         },
@@ -202,7 +179,7 @@ fn external_compositor_preserves_right_only_boundary_pixels() {
                 let nominal = maps[1].1.alpha(sample.edge);
                 if nominal == 0.0 {
                     right_only_zero += 1;
-                } else if nominal < 1.0 {
+                } else if (nominal - 1.0).abs() < 1e-6 {
                     right_only_frac += 1;
                 }
                 assert_eq!(maps[1].1.composite_alpha(sample.edge, false), 1.0);
@@ -213,29 +190,34 @@ fn external_compositor_preserves_right_only_boundary_pixels() {
                 }
             }
             let mut value = 0.0;
-            let mut supported = false;
+            let mut weight_sum = 0.0;
             for (map, blend) in &maps {
                 if let Some(sample) = map.sample_uv(ndc) {
-                    let alpha = blend.composite_alpha(sample.edge, supported);
-                    value += (1.0 - value) * alpha;
-                    supported = true;
+                    let w = blend.alpha(sample.edge);
+                    value += w;
+                    weight_sum += w;
                 }
             }
-            let expected = if supported { 255u8 } else { 0u8 };
-            assert_eq!((value * 255.0).round() as u8, expected);
+            let expected = if weight_sum > 0.0 { 255u8 } else { 0u8 };
+            let out_v = if weight_sum > 0.0 {
+                (value / weight_sum * 255.0).round() as u8
+            } else {
+                0
+            };
+            assert_eq!(out_v, expected);
             let offset = ((y * size.width + x) * 4) as usize;
             for channel in &rendered[offset..offset + 3] {
                 assert_eq!(*channel, expected, "pixel ({x}, {y}) mismatch");
             }
         }
     }
-    assert!(
-        right_only_zero > 0,
-        "expected right-only zero-weight pixels"
+    assert_eq!(
+        right_only_zero, 0,
+        "symmetric Voronoi rig must never assign zero weight to sole-covering camera"
     );
     assert!(
         right_only_frac > 0,
-        "expected right-only fractional-weight pixels"
+        "expected right-only full-weight pixels"
     );
     assert!(both_blended > 0, "expected blended overlap pixels");
 }
@@ -243,39 +225,16 @@ fn external_compositor_preserves_right_only_boundary_pixels() {
 #[test]
 fn public_blend_weights_cover_seam_endpoints() {
     assert_eq!(BlendRule::Opaque.alpha(-1.0), 1.0);
-    let hard_zero = BlendRule::Smoothstep {
-        width: 0.0,
-        offset: 0.0,
-    };
-    assert_eq!(hard_zero.alpha(-1.0), 0.0);
-    assert_eq!(hard_zero.alpha(0.0), 1.0);
-    assert_eq!(hard_zero.alpha(1.0), 1.0);
-    let blend = BlendRule::Smoothstep {
-        width: 0.2,
-        offset: 0.0,
-    };
-    assert_eq!(blend.alpha(-0.1), 0.0);
-    assert_eq!(blend.alpha(0.0), 0.0);
-    assert_eq!(blend.alpha(0.1), 0.5);
-    assert_eq!(blend.alpha(0.2), 1.0);
-    assert_eq!(blend.alpha(0.3), 1.0);
-    let shifted_pos = BlendRule::Smoothstep {
-        width: 0.2,
-        offset: 0.1,
-    };
-    assert_eq!(shifted_pos.alpha(0.1), 0.0);
-    assert!((shifted_pos.alpha(0.2) - 0.5).abs() < 1e-12);
-    assert_eq!(shifted_pos.alpha(0.3), 1.0);
-    let shifted_neg = BlendRule::Smoothstep {
-        width: 0.2,
-        offset: -0.1,
-    };
-    assert_eq!(shifted_neg.alpha(-0.1), 0.0);
-    assert!((shifted_neg.alpha(0.0) - 0.5).abs() < 1e-12);
-    assert_eq!(shifted_neg.alpha(0.1), 1.0);
-    for edge in [-0.1, 0.0, 0.1, 0.2, 0.3] {
-        assert_eq!(blend.composite_alpha(edge, false), 1.0);
-        assert_eq!(blend.composite_alpha(edge, true), blend.alpha(edge));
+    assert_eq!(BlendRule::Opaque.composite_alpha(0.0, false), 1.0);
+    assert_eq!(BlendRule::Opaque.composite_alpha(0.0, true), 1.0);
+    assert_eq!(BlendRule::Weight.alpha(-0.1), 0.0);
+    assert_eq!(BlendRule::Weight.alpha(0.0), 0.0);
+    assert_eq!(BlendRule::Weight.alpha(0.5), 0.5);
+    assert_eq!(BlendRule::Weight.alpha(1.0), 1.0);
+    assert_eq!(BlendRule::Weight.alpha(1.5), 1.0);
+    for edge in [0.0, 0.25, 0.5, 1.0] {
+        assert_eq!(BlendRule::Weight.composite_alpha(edge, false), edge);
+        assert_eq!(BlendRule::Weight.composite_alpha(edge, true), edge);
     }
 }
 
@@ -349,11 +308,11 @@ fn mixed_aspect_maps_round_trip_and_certify_only_covered_regions() {
     for heights in [[96, 64], [64, 96]] {
         let mut cal = calibrations()[0].clone();
         let sign = if heights[0] > heights[1] { 1.0 } else { -1.0 };
-        let shape = cal.projection.l_shape_mut().unwrap();
-        shape.x_rx = sign * 0.12;
-        shape.z_rz = sign * 0.1;
-        shape.x_rz = sign * 0.08;
-        shape.z_rx = -sign * 0.06;
+        let rig = cal.projection.camera_rig_mut().unwrap();
+        rig.cameras[0].rotation[0] = sign * 0.12;
+        rig.cameras[0].rotation[2] = sign * 0.10;
+        rig.cameras[1].rotation[0] = -sign * 0.06;
+        rig.cameras[1].rotation[2] = sign * 0.08;
         cal.lenses = heights
             .map(|height| {
                 Lens::fisheye(

@@ -94,24 +94,15 @@ impl Panner for SweepPanner {
 mod tests {
     use super::*;
     use reco_core::calibration::{Calibration, Framing, Lens};
-    use reco_core::projection::LShape;
+    use reco_core::projection::CameraRig;
 
     fn test_cal() -> Calibration {
         let cam = || Lens::fisheye(1920, 1080, 900.0, 900.0, 960.0, 540.0, [0.0; 4]);
         Calibration::new(
             vec![cam(), cam()],
-            LShape {
-                intersect: 0.54,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
-            },
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
             Framing {
-                axis_offset: 0.24,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },

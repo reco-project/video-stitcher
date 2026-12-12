@@ -12,7 +12,7 @@ description = "Stereo camera calibration from pixel overlap"
 reco-core = { path = "../reco-core" }
 basin = { version = "=1.15.1", default-features = false }
 image = { version = "0.25", default-features = false }
-telemetry-parser = { git = "https://github.com/AdrianEddy/telemetry-parser.git", rev = "2f4218b" }
+telemetry-parser = { git = "https://github.com/AdrianEddy/telemetry-parser.git", rev = "2f4218b", optional = true }
 log = "0.4"
 nalgebra = "0.35"
 rayon = "1.12"
@@ -26,4 +26,4 @@ reco-io = { path = "../reco-io", optional = true }
 
 [features]
 profiling = ["reco-core/profiling"]
-io = ["dep:reco-io"]
+io = ["dep:reco-io", "dep:telemetry-parser"]

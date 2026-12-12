@@ -108,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_l_shape_forward_preserves_origin_facing_basis() {
+    fn explicit_camera_forward_preserves_origin_facing_basis() {
         for offset in [0.01, 0.2398, 0.5, 2.0] {
             let camera = VirtualCamera::new(&[offset, 0.0, offset], &[-offset, 0.0, -offset]);
             let forward = (Point3::origin() - camera.eye).normalize();

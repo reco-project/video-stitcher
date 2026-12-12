@@ -205,7 +205,13 @@ impl<T: Send + Sync + 'static> HostCapture<T> {
         Ok(Self {
             pair,
             info: SourceInfo {
-                camera_sizes: vec![(config.width, config.height); 2],
+                layout: reco_core::source::StreamLayout::separate(vec![
+                    (
+                        config.width,
+                        config.height
+                    );
+                    2
+                ]),
                 fps: config.fps as f64,
                 fps_rational: Some((config.fps as i32, 1)),
                 total_frames: None,
@@ -360,7 +366,7 @@ mod tests {
             )
             .unwrap(),
             info: SourceInfo {
-                camera_sizes: vec![(64, 32); 2],
+                layout: reco_core::source::StreamLayout::separate(vec![(64, 32); 2]),
                 fps: 30.0,
                 fps_rational: None,
                 total_frames: None,

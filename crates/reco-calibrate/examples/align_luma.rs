@@ -1,6 +1,6 @@
 //! Run native calibration on tightly packed luma fixtures without a GPU or decoder.
 
-use reco_calibrate::Yuv420pFrame;
+use reco_calibrate::LumaFrame;
 use std::sync::atomic::AtomicBool;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,12 +23,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if width > 8192 || height > 8192 {
                 return Err("oversized fixture".into());
             }
-            Ok(Yuv420pFrame {
+            Ok(LumaFrame {
                 width,
                 height,
                 y: std::fs::read(&args[0])?,
-                u: vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
-                v: vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
                 timestamp_us: i as i64 * 1_000_000,
             })
         };

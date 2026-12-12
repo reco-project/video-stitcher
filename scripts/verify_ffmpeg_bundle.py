@@ -127,8 +127,8 @@ def verify(directory: Path):
             calibration.write_text(json.dumps({
                 "lenses": [{"width": 192, "height": 108, "fx": 192.0, "fy": 108.0,
                             "cx": 96.0, "cy": 54.0, "distortion": [0.0] * 4, "correction": 0.0}],
-                "projection": {"type": "cylinder", "radius": 48.0},
-                "framing": {"axis_offset": 0.0},
+                "projection": {"type": "cylinder"},
+                "framing": {},
             }))
             rendered = Path(scratch) / "rendered.mp4"
             run(reco, "stitch", str(input_video), "-c", str(calibration), "-o", str(rendered),

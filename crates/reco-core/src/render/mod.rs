@@ -14,16 +14,14 @@ pub(crate) mod preview;
 pub mod renderer;
 pub mod viewport;
 
-/// Projection-specific geometry and uniforms for a GPU composite.
+/// Projection-specific uniform & draw layout for a fullscreen GPU composite.
 #[cfg(feature = "gpu")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuPass {
-    /// Two projected fisheye-corrected planes.
-    Planes,
-    /// One fullscreen ray-to-cylinder inverse map.
-    Cylinder,
-    /// Two fullscreen ray-to-plane maps on a fixed cylindrical output chart.
-    Panorama,
+    /// `N in [1..4]` concentric `SO(3)` cameras composited via weighted Voronoi.
+    CameraRig,
+    /// Single fullscreen mono spherical input (`Panini`, `Equirectangular`, `Cylinder`).
+    MonoSurface,
 }
 
 /// Shader and draw configuration supplied by a projection.
@@ -55,20 +53,6 @@ pub fn strip_srgb(format: wgpu::TextureFormat) -> wgpu::TextureFormat {
         wgpu::TextureFormat::Bgra8UnormSrgb => wgpu::TextureFormat::Bgra8Unorm,
         other => other,
     }
-}
-
-/// Whether a render-target texture format has a dedicated alpha channel.
-///
-/// Planar (L-shape) GPU compositing tracks left-plane coverage in destination
-/// alpha (`DstAlpha` / `OneMinusDstAlpha`). Alpha-free formats make graphics
-/// APIs substitute `1.0` for missing destination alpha, breaking uncovered
-/// right-plane preservation across the seam.
-#[cfg(feature = "gpu")]
-pub(crate) fn has_alpha_channel(format: wgpu::TextureFormat) -> bool {
-    format.has_color_aspect()
-        && !format.is_compressed()
-        && !format.is_multi_planar_format()
-        && format.components() == 4
 }
 
 #[cfg(all(test, feature = "gpu"))]

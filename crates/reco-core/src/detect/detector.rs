@@ -7,7 +7,7 @@
 //!
 //! ## Why Raw Frames?
 //!
-//! The stitched panorama is an L-shaped 3D projection, not a flat image.
+//! The stitched panorama is a spherical (S²) projection, not a flat image.
 //! Object detection models (YOLO, etc.) work on standard 2D images, so
 //! they must run on the original camera frames before stitching.
 //! The slight wide-angle distortion is negligible for detection accuracy.

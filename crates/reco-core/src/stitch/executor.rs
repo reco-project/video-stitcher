@@ -8,7 +8,7 @@
 //! [`GpuExecutor`], reached through [`crate::core::StitchCore`], which owns
 //! one executor as its render substrate.
 //!
-//! - [`CpuExecutor`] reads the document's [`ProjectionGeometry`] and drives the pure-Rust gather.
+//! - [`CpuExecutor`] reads the document's projection and drives the pure-Rust gather.
 //! - [`GpuExecutor`] owns the wgpu `StitchPipeline` (there is no other
 //!   owner) plus a private blocking-readback ring for the synchronous
 //!   contract.
@@ -17,9 +17,9 @@
 //! [`CpuExecutor`] is unconditional - it is the render path for
 //! wgpu-free builds.
 
-use crate::calibration::Calibration;
+use crate::calibration::{Calibration, Projection};
 use crate::geometry::RenderPose;
-use crate::projection::ProjectionGeometry;
+use crate::projection::SphericalMap;
 use crate::render::planes::Nv12Planes;
 use crate::render::viewport::ViewportSize;
 
@@ -155,23 +155,27 @@ impl Executor {
         }
     }
 
-    /// The projection in effect: a borrow of the calibration
-    /// document's projection on either arm.
-    pub(crate) fn geometry(&self) -> &dyn ProjectionGeometry {
+    /// The projection in effect on either arm.
+    pub(crate) fn projection(&self) -> &Projection {
         match self {
-            Executor::Cpu(c) => c.geometry(),
+            Executor::Cpu(c) => &c.calib.projection,
             #[cfg(feature = "gpu")]
-            Executor::Gpu(g) => g.pipeline.geometry(),
+            Executor::Gpu(g) => g.pipeline.projection(),
         }
     }
 
-    /// Source frame dimensions `(width, height)` per camera.
-    pub fn source_sizes(&self) -> &[(u32, u32)] {
+    /// Physical-stream-to-logical-camera layout configured on this executor.
+    pub fn stream_layout(&self) -> &crate::source::StreamLayout {
         match self {
-            Executor::Cpu(c) => &c.source_sizes,
+            Executor::Cpu(c) => &c.stream_layout,
             #[cfg(feature = "gpu")]
-            Executor::Gpu(g) => g.pipeline.source_sizes(),
+            Executor::Gpu(g) => g.pipeline.stream_layout(),
         }
+    }
+
+    /// Physical stream frame dimensions `(width, height)`.
+    pub fn source_sizes(&self) -> &[(u32, u32)] {
+        &self.stream_layout().stream_sizes
     }
 
     /// Resize the output viewport. Returns the accepted `(width,
@@ -215,17 +219,17 @@ impl Executor {
     ///
     /// GPU sampling only: host decoders apply rotation before CPU extraction,
     /// so the CPU executor validates the angles and ignores non-zero values.
-    pub fn set_camera_rotations(&mut self, rotations: [i32; 2]) -> Result<(), StitchError> {
+    pub fn set_camera_rotations(&mut self, rotations: &[i32]) -> Result<(), StitchError> {
         match self {
             Executor::Cpu(_) => {
-                for deg in rotations {
+                for &deg in rotations {
                     if !matches!(deg.rem_euclid(360), 0 | 90 | 180 | 270) {
                         return Err(StitchError::InvalidConfig(format!(
                             "unsupported camera rotation {deg}°"
                         )));
                     }
                 }
-                if rotations != [0, 0] {
+                if rotations.iter().any(|&deg| deg.rem_euclid(360) != 0) {
                     log::warn!(
                         "set_camera_rotations({rotations:?}) ignored on the CPU executor - \
                          host sources rotate frames at decode"
@@ -250,6 +254,22 @@ impl Executor {
             }
             #[cfg(feature = "gpu")]
             Executor::Gpu(g) => g.pipeline.set_show_seam_line(show),
+        }
+    }
+
+    /// Override the output projection chart (`Panini` / `Equirectangular`) across
+    /// both CPU and GPU executors, or pass `None` to render `Perspective(pose)`.
+    pub fn set_output_chart_override(
+        &mut self,
+        chart: Option<SphericalMap>,
+    ) -> Result<(), StitchError> {
+        match self {
+            Executor::Cpu(c) => c.set_output_chart_override(chart),
+            #[cfg(feature = "gpu")]
+            Executor::Gpu(g) => g
+                .pipeline
+                .set_output_chart_override(chart)
+                .map_err(StitchError::from),
         }
     }
 
@@ -541,9 +561,9 @@ mod tests {
             (0.0, 0.15),
         ] {
             let mut shifted = base_calib.clone();
-            let shape = shifted.projection.l_shape_mut().unwrap();
-            shape.blend_width = blend_width;
-            shape.seam_offset = offset;
+            let rig = shifted.projection.camera_rig_mut().unwrap();
+            rig.blend_width_rad = blend_width;
+            rig.cameras[0].seam_bias_rad = f64::from(offset);
             shifted.validate().unwrap();
 
             cpu.apply_calibration(shifted.clone());
@@ -554,21 +574,22 @@ mod tests {
 
             Agreement::compare(&gpu_rgba, &cpu_rgba).assert_within(
                 AgreementBounds::DEFAULT,
-                &format!("blend={blend_width:.2} seam_offset={offset:+.2} cpu-vs-gpu"),
+                &format!("blend={blend_width:.2} seam_bias={offset:+.2} cpu-vs-gpu"),
             );
             assert_ne!(
                 gpu_rgba, zero_gpu,
-                "expected blend={blend_width:.2} seam_offset={offset:+.2} to shift the seam"
+                "expected blend={blend_width:.2} seam_bias={offset:+.2} to shift the seam"
             );
         }
 
-        // Hard seam (blend_width == 0.0) must be continuous at seam_offset == 0.0
-        // (no jump between 0.0 and +1e-4).
         let mut hard_zero = base_calib.clone();
-        hard_zero.projection.l_shape_mut().unwrap().blend_width = 0.0;
-        hard_zero.projection.l_shape_mut().unwrap().seam_offset = 0.0;
+        {
+            let rig = hard_zero.projection.camera_rig_mut().unwrap();
+            rig.blend_width_rad = 0.0;
+            rig.cameras[0].seam_bias_rad = 0.0;
+        }
         let mut hard_eps = hard_zero.clone();
-        hard_eps.projection.l_shape_mut().unwrap().seam_offset = 1e-4;
+        hard_eps.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = 1e-4;
         cpu.apply_calibration(hard_zero.clone());
         gpu.apply_calibration(hard_zero);
         let hard_zero_cpu = cpu.stitch(&[left, right], pose).expect("cpu hard 0");
@@ -582,10 +603,8 @@ mod tests {
         Agreement::compare(&hard_zero_gpu, &hard_eps_gpu)
             .assert_within(AgreementBounds::DEFAULT, "gpu hard-seam continuity at 0");
 
-        // Enabling the GPU-only seam debug line paints red highlight pixels
-        // without corrupting normal rendering once toggled back off.
         let mut cal = base_calib;
-        cal.projection.l_shape_mut().unwrap().seam_offset = 0.05;
+        cal.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = 0.05;
         cpu.apply_calibration(cal.clone());
         gpu.apply_calibration(cal);
         let cpu_rgba = cpu.stitch(&[left, right], pose).expect("cpu stitch");
@@ -617,13 +636,9 @@ mod tests {
         let (w, h) = (192, 108);
         let cylinder = Calibration::new(
             vec![Lens::flat(w, h)],
-            crate::projection::Cylinder {
-                radius: 90.0,
-                arc_deg: 180.0,
-                surface_height: None,
-            },
+            crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.2,
                 roll: -0.15,
             },
@@ -672,7 +687,7 @@ mod tests {
                 })
                 .unwrap();
                 let prepared = executor
-                    .prepare_preview_frame(preview_inputs, Default::default(), [0; 2])
+                    .prepare_preview_frame(preview_inputs, Default::default(), &[0; 2])
                     .unwrap();
                 for (width, height) in [(80, 48), (48, 80)] {
                     executor.pipeline.resize(width, height).unwrap();
@@ -769,7 +784,7 @@ mod tests {
                             .prepare_preview_frame(
                                 FrameSet::Nv12(vec![]),
                                 Default::default(),
-                                [0; 2]
+                                &[0; 2]
                             )
                             .is_err()
                     );
@@ -787,7 +802,7 @@ mod tests {
                     );
                     assert!(
                         executor
-                            .prepare_preview_frame(short, Default::default(), [0; 2])
+                            .prepare_preview_frame(short, Default::default(), &[0; 2])
                             .is_err()
                     );
                 }
@@ -851,18 +866,14 @@ mod tests {
             y: &white_y,
             uv: &white_uv,
         };
-        for (out_w, out_h, surface_height) in [(80, 48, None), (48, 80, Some(80.0))] {
+        for (out_w, out_h, vfov_deg) in [(80, 48, 90.0), (48, 80, 70.0)] {
             for arc in [90.0, 180.0, 270.0, 360.0] {
                 for full_range in [false, true] {
                     let cal = Calibration::new(
                         vec![Lens::flat(w, h)],
-                        crate::projection::Cylinder {
-                            radius: 90.0,
-                            arc_deg: arc,
-                            surface_height,
-                        },
+                        crate::projection::Cylinder::symmetric_deg(arc, vfov_deg),
                         Framing {
-                            axis_offset: 0.0,
+                            yaw: 0.0,
                             tilt: 0.21,
                             roll: -0.15,
                         },

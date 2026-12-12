@@ -72,7 +72,7 @@ fn export_collisions_leave_inputs_intact() {
         vec![Lens::flat(64, 36)],
         Cylinder::default(),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -113,25 +113,16 @@ fn export_collisions_leave_inputs_intact() {
 #[ignore = "requires a display, a GPU, and RECO_PLAYBACK_TEST_VIDEO pointing to a short video"]
 fn preview_startup_reports_open_and_first_frame_failures() {
     use reco_core::calibration::{Calibration, Framing, Lens};
-    use reco_core::projection::LShape;
+    use reco_core::projection::CameraRig;
 
     let directory = std::env::temp_dir().join(format!("reco-cli-preview-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     let calibration = directory.join("calibration.json");
     Calibration::new(
         vec![Lens::fisheye(128, 96, 64.0, 64.0, 64.0, 48.0, [0.0; 4]); 2],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.0,
-            x_rx: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.05,
-            seam_offset: 0.0,
-        },
+        CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },

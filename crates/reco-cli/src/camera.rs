@@ -118,18 +118,18 @@ pub(crate) fn run_camera(
     );
 
     let mut cal = reco_core::calibration::Calibration::from_file(Path::new(calibration))?;
-    match (blend, cal.projection.l_shape_mut()) {
-        (Some(b), Some(projection)) => {
+    if let Some(b) = blend {
+        if cal.projection.has_seam()
+            && let Some(rig) = cal.projection.camera_rig_mut()
+        {
             eprintln!(
                 "Seam blend: --blend {b} overrides the calibration's {}",
-                projection.blend_width
+                rig.blend_width_rad
             );
-            projection.blend_width = b;
-        }
-        (Some(b), None) => {
+            rig.blend_width_rad = b;
+        } else {
             eprintln!("Seam blend: --blend {b} ignored - this projection has no seam");
         }
-        (None, _) => {}
     }
 
     let viewport_size = ViewportSize { width, height };
@@ -151,7 +151,13 @@ pub(crate) fn run_camera(
     let session_config = reco_core::session::types::SessionConfig {
         calibration: cal,
         viewport_size,
-        source_sizes: vec![(capture_width, capture_height); 2],
+        stream_layout: reco_core::source::StreamLayout::separate(vec![
+            (
+                capture_width,
+                capture_height
+            );
+            2
+        ]),
         output_format: reco_core::gpu::OutputFormat::Rgba8Unorm,
         input_format,
     };
@@ -538,75 +544,77 @@ pub(crate) fn run_camera(
     Ok(())
 }
 
-fn nv12_to_yuv(
-    nv12: &reco_core::source::Nv12Data,
-    timestamp_us: i64,
-    width: u32,
-    height: u32,
-) -> reco_calibrate::Yuv420pFrame {
-    let mut u = Vec::with_capacity((width as usize / 2) * (height as usize / 2));
-    let mut v = Vec::with_capacity(u.capacity());
-    for pair in nv12.uv.chunks_exact(2) {
-        u.push(pair[0]);
-        v.push(pair[1]);
-    }
-    reco_calibrate::Yuv420pFrame {
-        y: nv12.y.clone(),
-        u,
-        v,
-        width,
-        height,
-        timestamp_us,
-    }
-}
-
-struct Nv12CameraCalibSource {
-    source: OpenedSource,
+/// Capture `num_pairs` synchronized luma pairs directly from a live NV12 stereo source.
+fn capture_live_luma_pairs(
+    source: &mut OpenedSource,
     width: u32,
     height: u32,
     fps: u32,
-    frame_count: u32,
-}
-
-impl reco_calibrate::live::LiveFramePairSource for Nv12CameraCalibSource {
-    fn next_pair(
-        &mut self,
-        timeout: std::time::Duration,
-    ) -> Option<(reco_calibrate::Yuv420pFrame, reco_calibrate::Yuv420pFrame)> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if std::time::Instant::now() >= deadline {
-                return None;
-            }
-            match reco_core::source::FrameSource::next_frame(&mut self.source) {
-                Ok(Some(frame)) => {
-                    let reco_core::source::FrameSet::Nv12(images) = frame.images else {
-                        return None;
-                    };
-                    let capture = frame.capture?;
-                    let [left, right] = images.as_slice() else {
-                        return None;
-                    };
-                    let [left_time, right_time] = capture.times_us.as_slice() else {
-                        return None;
-                    };
-                    self.frame_count += 1;
-                    if self.frame_count < self.fps && self.frame_count > 1 {
-                        continue;
-                    }
-                    return Some((
-                        nv12_to_yuv(left, *left_time, self.width, self.height),
-                        nv12_to_yuv(right, *right_time, self.width, self.height),
-                    ));
+    num_pairs: usize,
+    timeout_per_pair: std::time::Duration,
+    interrupted: &AtomicBool,
+) -> anyhow::Result<Vec<(reco_calibrate::LumaFrame, reco_calibrate::LumaFrame)>> {
+    if !(1..=16).contains(&num_pairs) {
+        anyhow::bail!("live calibration requires 1..=16 frame pairs, got {num_pairs}");
+    }
+    let mut pairs = Vec::with_capacity(num_pairs);
+    let mut frame_count = 0_u32;
+    let mut pair_deadline = std::time::Instant::now() + timeout_per_pair;
+    while pairs.len() < num_pairs {
+        if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+            anyhow::bail!("calibration cancelled");
+        }
+        if std::time::Instant::now() >= pair_deadline {
+            anyhow::bail!(
+                "camera capture timed out after receiving {}/{num_pairs} frame pairs",
+                pairs.len()
+            );
+        }
+        match reco_core::source::FrameSource::next_frame(source)? {
+            Some(frame) => {
+                let reco_core::source::FrameSet::Nv12(images) = frame.images else {
+                    anyhow::bail!("expected NV12 frames from live camera source");
+                };
+                let capture = frame.capture.ok_or_else(|| {
+                    anyhow::anyhow!("missing capture timestamps from live source")
+                })?;
+                let [left, right] = images.as_slice() else {
+                    anyhow::bail!("expected stereo frame pair from live source");
+                };
+                let [left_time, right_time] = capture.times_us.as_slice() else {
+                    anyhow::bail!("expected stereo capture timestamps from live source");
+                };
+                frame_count += 1;
+                if frame_count < fps && frame_count > 1 {
+                    continue;
                 }
-                Ok(None) => return None,
-                Err(e) => {
-                    log::error!("camera capture error: {e}");
-                    return None;
-                }
+                pairs.push((
+                    reco_calibrate::LumaFrame {
+                        y: left.y.clone(),
+                        width,
+                        height,
+                        timestamp_us: *left_time,
+                    },
+                    reco_calibrate::LumaFrame {
+                        y: right.y.clone(),
+                        width,
+                        height,
+                        timestamp_us: *right_time,
+                    },
+                ));
+                eprintln!(
+                    "  [ExtractingFrames] Captured frame pair {}/{num_pairs}",
+                    pairs.len()
+                );
+                pair_deadline = std::time::Instant::now() + timeout_per_pair;
             }
+            None => anyhow::bail!(
+                "camera stream ended after {}/{num_pairs} frame pairs",
+                pairs.len()
+            ),
         }
     }
+    Ok(pairs)
 }
 
 /// Run live calibration from camera feeds.
@@ -636,37 +644,29 @@ pub(crate) fn run_live_calibrate(
 
     cam_config.pixel_format = GstreamerPixelFormat::Nv12;
     let fps = cam_config.fps;
-    let source = SourceSpec::gstreamer(cam_config)
+    let mut source = SourceSpec::gstreamer(cam_config)
         .open(SourceOpenOptions::batch().with_interrupted(interrupted.clone()))?;
     eprintln!("Cameras open, warming up ISP...");
 
-    let mut calib_source = Nv12CameraCalibSource {
-        source,
-        width: capture_width,
-        height: capture_height,
+    let pairs_result = capture_live_luma_pairs(
+        &mut source,
+        capture_width,
+        capture_height,
         fps,
-        frame_count: 0,
-    };
-
-    let options = reco_calibrate::live::CalibrateFromLiveOptions {
         num_pairs,
-        timeout_per_pair: std::time::Duration::from_secs(10),
-    };
-
-    let result = reco_calibrate::live::calibrate_from_live(
-        &mut calib_source,
-        left_params.as_ref(),
-        right_params.as_ref(),
-        &options,
-        &mut |progress| {
-            eprintln!("  [{}] {}", progress.step, progress.detail);
-        },
+        std::time::Duration::from_secs(10),
         interrupted,
     );
-
-    let stopped = calib_source.source.stop();
-    let result = result?;
+    let stopped = source.stop();
+    let pairs = pairs_result?;
     stopped?;
+
+    eprintln!("  [Optimizing] Fitting and verifying image alignment");
+    let result = reco_calibrate::calibrate(
+        &pairs,
+        [left_params.as_ref(), right_params.as_ref()],
+        interrupted,
+    )?;
 
     eprintln!("Calibration complete: {} matches", result.total_matches,);
 

@@ -551,7 +551,7 @@ impl StitchSession {
         &mut self,
         frames: FrameSet,
         color: crate::render::color::YuvColor,
-        rotations: [i32; 2],
+        rotations: &[i32],
     ) -> Result<crate::core::PreviewFrame, SessionError> {
         Ok(self.core.prepare_preview_frame(frames, color, rotations)?)
     }

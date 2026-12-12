@@ -5,7 +5,6 @@ use crate::calibration::{Calibration, Framing, Lens};
 use crate::geometry::RenderPose;
 use crate::gpu::rgba_readback::RgbaReadback;
 use crate::lens::preview::LensPreviewRenderer;
-use crate::projection::Cylinder;
 use crate::render::color::{YuvMatrix, yuv_to_rgb};
 use crate::render::viewport::ViewportSize;
 use crate::session::{SinkDelivery, SinkErrorPolicy, SinkOptions, StitchSession};
@@ -19,13 +18,9 @@ const SIZE: (u32, u32) = (64, 48);
 fn engine(gpu: &GpuContext) -> StitchSession {
     let calibration = Calibration::new(
         vec![Lens::flat(SIZE.0, SIZE.1)],
-        Cylinder {
-            radius: 1.0,
-            arc_deg: 180.0,
-            surface_height: None,
-        },
+        crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -182,11 +177,11 @@ fn host_layouts_share_panorama_lens_and_recording_color() {
                         .into(),
                     ]),
                     color,
-                    [0; 2],
+                    &[0; 2],
                 )
                 .unwrap();
             let interleaved = core
-                .prepare_preview_frame(FrameSet::Nv12(vec![image.into()]), color, [0; 2])
+                .prepare_preview_frame(FrameSet::Nv12(vec![image.into()]), color, &[0; 2])
                 .unwrap();
             let planar_panorama = panorama(&core, &planar, pose);
             assert_center_color(&planar_panorama, expected);
@@ -221,7 +216,7 @@ fn failed_candidate_preserves_display_and_slots_reuse_after_release() {
         core.prepare_preview_frame(
             FrameSet::Nv12(vec![nv12([y, 128, 128]).into()]),
             Default::default(),
-            [0; 2],
+            &[0; 2],
         )
     };
     let displayed = prepare(&mut core, 75).unwrap();
@@ -244,7 +239,7 @@ fn failed_candidate_preserves_display_and_slots_reuse_after_release() {
         ],
     ] {
         assert!(
-            core.prepare_preview_frame(FrameSet::Nv12(invalid), Default::default(), [0; 2])
+            core.prepare_preview_frame(FrameSet::Nv12(invalid), Default::default(), &[0; 2])
                 .is_err()
         );
         assert_eq!(panorama(&core, &displayed, pose), before);
@@ -270,7 +265,7 @@ fn paused_host_redraw_releases_source_and_leaves_planes_untouched() {
     let image = Arc::new(nv12([120, 110, 145]));
     let source = Arc::downgrade(&image);
     let frame = core
-        .prepare_preview_frame(FrameSet::Nv12(vec![image]), Default::default(), [0; 2])
+        .prepare_preview_frame(FrameSet::Nv12(vec![image]), Default::default(), &[0; 2])
         .unwrap();
     assert!(source.upgrade().is_none());
     assert_eq!(transfers(&core), 2);
@@ -380,13 +375,13 @@ fn cuda_preview_recycles_leases_while_paused_and_preserves_nv12_p010_pixels() {
             let mut core = engine(&gpu);
             let mut reference = engine(&gpu);
             let host = reference
-                .prepare_preview_frame(FrameSet::Nv12(vec![upright.into()]), source_color, [0; 2])
+                .prepare_preview_frame(FrameSet::Nv12(vec![upright.into()]), source_color, &[0; 2])
                 .unwrap();
             let preview = core
                 .prepare_preview_frame(
                     FrameSet::Native(crate::source::NativeFrameSet::Cuda(vec![lease])),
                     Default::default(),
-                    [0; 2],
+                    &[0; 2],
                 )
                 .unwrap();
 

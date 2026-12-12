@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use reco_core::calibration::{Calibration, Framing, Lens};
-use reco_core::projection::LShape;
+use reco_core::projection::CameraRig;
 use reco_io::ffmpeg::decoder::VideoDecoder;
 use reco_io::output::AudioMode;
 use reco_io::{ProcessingWindow, StitchJob};
@@ -49,18 +49,9 @@ fn calibration(offset: i64) -> Calibration {
     let lens = Lens::fisheye(64, 64, 32.0, 32.0, 32.0, 32.0, [0.0; 4]);
     let mut cal = Calibration::new(
         vec![lens.clone(), lens],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            x_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.05,
-            seam_offset: 0.0,
-        },
+        CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -307,5 +298,67 @@ fn audio_origin_follows_rounded_start_frame_not_raw_start_time() {
     assert!(
         (measured_hz - 1400.0).abs() < 40.0,
         "expected frame-aligned 1400 Hz at output origin, measured {measured_hz:.1} Hz"
+    );
+}
+
+#[test]
+fn stacked_source_ignores_saved_calibration_sync_offset_for_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let stacked = dir.path().join("packed_5s_10fps.mp4");
+
+    // 5s 10 fps vstack (64x128 = two 64x64 tiles) with per-second stepped audio tones.
+    let output_gen = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("color=c=gray:s=64x128:r=10:d=5")
+        .args(["-f", "lavfi", "-i"])
+        .arg("aevalsrc=0.5*sin(2*PI*(400+200*floor(t))*t):s=48000:d=5")
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-y",
+        ])
+        .arg(&stacked)
+        .output()
+        .expect("ffmpeg stacked fixture encoder");
+    assert!(
+        output_gen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output_gen.stderr)
+    );
+
+    let out = dir.path().join("stitched_packed.mp4");
+    // Calibration carries sync_offset = -10 (-1.0s at 10 fps); packed video is already synced
+    // so neither video nor audio may be trimmed by calibration.sync_offset.
+    let result = StitchJob::with_calibration(
+        reco_io::SourceSpec::stacked_file(&stacked, 2, 1, 2).unwrap(),
+        calibration(-10),
+        &out,
+    )
+    .cpu()
+    .resolution(64, 64)
+    .audio(AudioMode::CopyFrom(0))
+    .encoder_name("libx264")
+    .preset("ultrafast")
+    .on_session(|session, _| {
+        session.core_mut().set_constrained_look(false);
+        Ok(())
+    })
+    .run(&Arc::new(AtomicBool::new(false)))
+    .unwrap();
+
+    assert_eq!(result.frames_processed, 50, "expected full 5.0s video");
+    let measured_hz = tone_hz(&out);
+    assert!(
+        (measured_hz - 400.0).abs() < 20.0,
+        "packed audio was shifted by calibration sync_offset: expected 400 Hz, got {measured_hz:.1} Hz"
+    );
+    let audio_dur = audio_end_secs(&out);
+    assert!(
+        (audio_dur - 5.0).abs() < 0.08,
+        "packed audio was trimmed by calibration sync_offset: expected ~5.0s, got {audio_dur:.3}s"
     );
 }

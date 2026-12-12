@@ -125,7 +125,7 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
     let pixels = Arc::new(Mutex::new(Vec::new()));
     let mut session = StitchSession::builder()
         .calibration(test_calibration())
-        .source_sizes(vec![(W, H); 2])
+        .stream_layout(vec![(W, H); 2])
         .input_format(crate::render::renderer::InputFormat::Nv12)
         .viewport_size(ViewportSize {
             width: W,

@@ -1,174 +1,67 @@
-//! Audio-based temporal synchronization.
+//! Audio-based temporal synchronization via bandpass GCC-PHAT-β and clock-drift estimation.
 //!
-//! Uses FFT cross-correlation to find the time offset between two
-//! audio signals recorded simultaneously by different cameras. Works
-//! for any camera type as long as both capture ambient sound.
-//!
-//! ## API
-//!
-//! The core function [`correlate`] takes raw PCM samples - it does no
-//! file I/O. The app (CLI, GUI, etc.) is responsible for extracting
-//! audio from video files using whatever decoder it has.
-//!
-//! ```ignore
-//! // App extracts audio (via reco-io, gstreamer, system API, etc.)
-//! let left_samples: Vec<i16> = my_decoder.extract_audio(left_video)?;
-//! let right_samples: Vec<i16> = my_decoder.extract_audio(right_video)?;
-//!
-//! // Crate does the math
-//! let result = audio_sync::correlate(&left_samples, &right_samples, 44100, 30.0)?;
-//! let sync_frames = result.offset_frames(fps);
-//! ```
+//! Computes sub-sample audio time offsets between two recordings using a 300–5000 Hz
+//! frequency-domain bandpass filter, GCC-PHAT-β (`β = 0.8`) spectral weighting,
+//! parabolic peak interpolation, and overlap-split consistency verification.
 
 use realfft::RealFftPlanner;
 
-/// Result of audio cross-correlation.
+/// Spectral whitening exponent for GCC-PHAT-β (`0.0` = plain xcorr, `1.0` = pure PHAT).
+const PHAT_BETA: f64 = 0.8;
+const BANDPASS_LO_HZ: f64 = 300.0;
+const BANDPASS_HI_HZ: f64 = 5000.0;
+/// Minimum peak-to-sidelobe ratio (in background standard deviations) to accept a match.
+const MIN_PSR: f64 = 6.0;
+/// Maximum allowed ratio of second-highest peak outside the ±15 ms guard band.
+/// Rejects periodic camera-sensor / electrical combs (e.g. 30 Hz / 1 s ticks).
+const MAX_COMPETING_RATIO: f64 = 0.65;
+
+/// Result of a single-window audio offset estimation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SyncResult {
-    /// Offset in seconds. Positive means the matching sound occurs later in the right recording
-    /// (right needs to advance more to sync with left).
+    /// Offset in seconds. Positive means matching audio occurs later in the right recording.
     pub(crate) offset_secs: f64,
-    /// Peak cross-correlation value (higher = more confident).
+    /// Peak-to-sidelobe ratio (in sigma above background noise floor).
     pub(crate) confidence: f64,
 }
 
-impl SyncResult {
-    /// Round the offset to the nearest frame.
+/// Linear clock model `offset(t) = offset_0 + drift_ppm * 1e-6 * t` fit across multiple probes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClockSyncEstimate {
+    /// Time offset at `t = 0` in seconds (positive = matching sound occurs later in right recording).
+    pub(crate) offset_0_secs: f64,
+    /// Relative clock drift in parts per million (`(offset(t2) - offset(t1)) / (t2 - t1) * 1e6`).
+    pub(crate) drift_ppm: f64,
+    /// Minimum confidence (PSR) across contributing probes.
+    pub(crate) confidence: f64,
+}
+
+impl ClockSyncEstimate {
+    /// Round `offset_0_secs` to the nearest video frame.
     #[cfg(feature = "io")]
     pub(crate) fn offset_frames_rounded(&self, fps: f64) -> i64 {
-        (self.offset_secs * fps).round() as i64
+        (self.offset_0_secs * fps).round() as i64
     }
 }
 
-/// Find the temporal offset between two audio recordings using
-/// FFT cross-correlation.
-///
-/// Takes raw mono PCM samples from both cameras at the same sample
-/// rate. Returns the offset in seconds with sub-frame precision.
-///
-/// Uses a chunk from the middle of the left recording as a template
-/// and correlates it against the full right recording. The chunk
-/// approach handles recordings of different lengths and avoids
-/// startup noise.
-///
-/// # Arguments
-///
-/// * `left_samples` - Mono PCM samples from the left camera
-/// * `right_samples` - Mono PCM samples from the right camera
-/// * `sample_rate` - Sample rate in Hz (must be the same for both)
-/// * `chunk_secs` - Duration of correlation chunk (30.0 recommended)
-pub(crate) fn correlate(
-    left_samples: &[i16],
-    right_samples: &[i16],
-    sample_rate: u32,
-    chunk_secs: f64,
-) -> Result<SyncResult, SyncError> {
-    if left_samples.is_empty() || right_samples.is_empty() {
-        return Err(SyncError::EmptyAudio);
-    }
-
-    if sample_rate == 0 || !chunk_secs.is_finite() || chunk_secs <= 0.0 {
-        return Err(SyncError::EmptyAudio);
-    }
-    let sr = sample_rate as f64;
-
-    // Use shorter clip's length to bound the chunk
-    let shorter_len = left_samples.len().min(right_samples.len());
-    let chunk_samples = ((chunk_secs * sr) as usize).min(shorter_len);
-
-    // Take a chunk from the middle of the left recording
-    let mid = left_samples.len() / 2;
-    let tpl_start = mid.saturating_sub(chunk_samples / 2);
-    let tpl_end = (tpl_start + chunk_samples).min(left_samples.len());
-
-    let mut template: Vec<f64> = left_samples[tpl_start..tpl_end]
-        .iter()
-        .map(|&s| s as f64)
-        .collect();
-    let mut signal: Vec<f64> = right_samples.iter().map(|&s| s as f64).collect();
-
-    // Normalize both
-    if !normalize(&mut template) || !normalize(&mut signal) {
-        return Err(SyncError::NoSignal);
-    }
-
-    log::info!(
-        "audio sync: correlating {:.1}s template against {:.1}s signal at {}Hz",
-        template.len() as f64 / sr,
-        signal.len() as f64 / sr,
-        sample_rate,
-    );
-
-    let corr = fft_cross_correlate(&signal, &template)?;
-
-    // Find peak
-    let (peak_idx, peak_val) = corr
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-        .unwrap_or((0, &0.0));
-
-    // A maximum exists even for unrelated noise. Require correlation above
-    // the multiple-lag noise floor, plus a distinct peak outside the same
-    // 10 ms acoustic transient. Do not invent an offset for repeating audio.
-    let noise_floor = (2.0 * (corr.len() as f64).ln() * template.len() as f64).sqrt();
-    let competing_peak = corr
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| i.abs_diff(peak_idx) > (sample_rate as usize / 100).max(1))
-        .map(|(_, &v)| v)
-        .fold(0.0, f64::max);
-    if *peak_val <= noise_floor || competing_peak >= 0.9 * peak_val {
-        return Err(SyncError::Ambiguous);
-    }
-
-    // Offset calculation:
-    // Template is reversed in fft_cross_correlate (convolution with reversed template = correlation).
-    // Peak at index P means right[P - (template_len-1)] aligns with left[tpl_start].
-    let match_in_right = peak_idx as i64 - (template.len() as i64 - 1);
-    // Independent portions should identify the same delay. A loud transient
-    // or a coincidental noise peak can otherwise dominate the whole template.
-    let split = template.len() / 2;
-    if split == 0 {
-        return Err(SyncError::NoSignal);
-    }
-    for (start, part) in [(0, &template[..split]), (split, &template[split..])] {
-        let mut part = part.to_vec();
-        if !normalize(&mut part) {
-            return Err(SyncError::Ambiguous);
-        }
-        let correlation = fft_cross_correlate(&signal, &part)?;
-        let (peak, _) = correlation
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap();
-        let lag = peak as i64 - (part.len() - 1) as i64 - start as i64;
-        if lag.abs_diff(match_in_right) > (sample_rate as u64 / 100).max(1) {
-            return Err(SyncError::Ambiguous);
-        }
-    }
-    let offset_samples = match_in_right - tpl_start as i64;
-    let offset_secs = offset_samples as f64 / sr;
-
-    log::info!(
-        "audio sync: offset = {offset_secs:.4}s (confidence={:.0})",
-        peak_val,
-    );
-
-    Ok(SyncResult {
-        offset_secs,
-        confidence: *peak_val,
-    })
+/// One time-stamped audio sync probe used for drift fitting.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DriftProbe {
+    /// Center time of the probe window in the left recording (seconds).
+    pub(crate) time_secs: f64,
+    /// Measured offset at `time_secs` (seconds).
+    pub(crate) offset_secs: f64,
+    /// Peak-to-sidelobe ratio (sigma).
+    pub(crate) confidence: f64,
 }
 
 /// Errors from audio synchronization.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SyncError {
-    /// One or both audio signals are empty.
+    /// One or both audio signals are empty or sample rate is invalid.
     #[error("empty audio signal")]
     EmptyAudio,
-    /// A constant signal has no temporal information.
+    /// A constant or near-silent signal has no temporal information.
     #[error("audio has no varying signal for synchronization")]
     NoSignal,
     /// Cross-correlation does not identify a distinct shared event.
@@ -179,9 +72,181 @@ pub(crate) enum SyncError {
     FftError(String),
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
+/// Estimate sub-sample temporal offset between two mono PCM buffers using
+/// 300–5000 Hz bandpass GCC-PHAT-β (`β = 0.8`) and parabolic peak interpolation.
+///
+/// Positive `offset_secs` means the matching sound occurs later in `right` than in `left`.
+pub(crate) fn estimate_audio_offset(
+    left: &[f32],
+    right: &[f32],
+    sample_rate: u32,
+) -> Result<SyncResult, SyncError> {
+    if left.is_empty() || right.is_empty() || sample_rate == 0 {
+        return Err(SyncError::EmptyAudio);
+    }
+    let sr = f64::from(sample_rate);
+    let mut left_f: Vec<f64> = left.iter().map(|&s| f64::from(s)).collect();
+    let mut right_f: Vec<f64> = right.iter().map(|&s| f64::from(s)).collect();
+    if !normalize(&mut left_f) || !normalize(&mut right_f) {
+        return Err(SyncError::NoSignal);
+    }
+
+    // Smoothly cap minimum overlap at half the shorter clip (up to 1.0 s) so short
+    // clips near 1.0 s always retain a wide background lag window for PSR estimation.
+    let min_len = left_f.len().min(right_f.len());
+    let min_overlap = (min_len / 2).min(sample_rate as usize).max(1);
+    let (best_lag, delta, psr, peak_val, competing) =
+        gcc_phat_peak(&left_f, &right_f, sr, min_overlap)?;
+    if psr < MIN_PSR || competing >= MAX_COMPETING_RATIO * peak_val {
+        return Err(SyncError::Ambiguous);
+    }
+
+    // Split the actual overlapping region into two halves and verify both independently
+    // agree within ±15 ms so a single transient or periodic signal cannot pass.
+    let guard = ((sr * 0.015).ceil() as usize).max(1);
+    let min_split_half = (sample_rate as usize / 4).max(2 * guard + 32);
+    let (ov_l0, ov_r0, ov_len) = overlap_slice(left_f.len(), right_f.len(), best_lag);
+    if ov_len >= 2 * min_split_half {
+        let half = ov_len / 2;
+        let tol = (sample_rate as u64 * 15 / 1000).max(1);
+        for h in 0..2 {
+            let l_sub = &left_f[ov_l0 + h * half..ov_l0 + (h + 1) * half];
+            let r_sub = &right_f[ov_r0 + h * half..ov_r0 + (h + 1) * half];
+            let mut l_norm = l_sub.to_vec();
+            let mut r_norm = r_sub.to_vec();
+            if !normalize(&mut l_norm) || !normalize(&mut r_norm) {
+                return Err(SyncError::Ambiguous);
+            }
+            let (sub_lag, _, sub_psr, _, _) = gcc_phat_peak(&l_norm, &r_norm, sr, 1)?;
+            if sub_psr < 3.5 || sub_lag.unsigned_abs() > tol {
+                return Err(SyncError::Ambiguous);
+            }
+        }
+    }
+
+    let offset_secs = (best_lag as f64 + delta) / sr;
+    log::info!("audio sync (GCC-PHAT-β): offset={offset_secs:.4}s (PSR={psr:.1}σ)");
+    Ok(SyncResult {
+        offset_secs,
+        confidence: psr,
+    })
+}
+
+/// Convenience wrapper converting `i16` PCM slices to `f32` and estimating offset.
+#[cfg(feature = "io")]
+pub(crate) fn estimate_audio_offset_i16(
+    left: &[i16],
+    right: &[i16],
+    sample_rate: u32,
+) -> Result<SyncResult, SyncError> {
+    let lf: Vec<f32> = left.iter().map(|&s| f32::from(s) / 32768.0).collect();
+    let rf: Vec<f32> = right.iter().map(|&s| f32::from(s) / 32768.0).collect();
+    estimate_audio_offset(&lf, &rf, sample_rate)
+}
+
+/// Fit `offset(t) = offset_0 + drift_ppm * 1e-6 * t` across 1–3 time-separated probes.
+///
+/// With 3 probes, rejects a lone outlier if the remaining pair is mutually consistent;
+/// otherwise fits ordinary least squares and checks residual collinearity (`<= 0.05 s`).
+pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
+    if probes.is_empty() {
+        return Err(SyncError::Ambiguous);
+    }
+    if probes.len() == 1 {
+        return Ok(ClockSyncEstimate {
+            offset_0_secs: probes[0].offset_secs,
+            drift_ppm: 0.0,
+            confidence: probes[0].confidence,
+        });
+    }
+    if probes.len() == 2 {
+        return fit_two_probes(probes[0], probes[1]);
+    }
+    // 3+ probes: OLS fit first.
+    let n = probes.len() as f64;
+    let mean_t = probes.iter().map(|p| p.time_secs).sum::<f64>() / n;
+    let mean_o = probes.iter().map(|p| p.offset_secs).sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for p in probes {
+        let dt = p.time_secs - mean_t;
+        num += dt * (p.offset_secs - mean_o);
+        den += dt * dt;
+    }
+    let slope = if den > 1e-9 { num / den } else { 0.0 };
+    let offset_0 = mean_o - slope * mean_t;
+    let max_resid = probes
+        .iter()
+        .map(|p| (p.offset_secs - (offset_0 + slope * p.time_secs)).abs())
+        .fold(0.0_f64, f64::max);
+    if max_resid <= 0.05 && slope.abs() * 1e6 <= 500.0 {
+        let min_conf = probes
+            .iter()
+            .map(|p| p.confidence)
+            .fold(f64::INFINITY, f64::min);
+        return Ok(ClockSyncEstimate {
+            offset_0_secs: offset_0,
+            drift_ppm: slope * 1e6,
+            confidence: min_conf,
+        });
+    }
+    // Try dropping one outlier probe and taking the highest-confidence consistent pair.
+    let mut best_pair: Option<ClockSyncEstimate> = None;
+    for i in 0..probes.len() {
+        for j in (i + 1)..probes.len() {
+            if let Ok(est) = fit_two_probes(probes[i], probes[j])
+                && est.drift_ppm.abs() <= 500.0
+                && best_pair.is_none_or(|b| est.confidence > b.confidence)
+            {
+                best_pair = Some(est);
+            }
+        }
+    }
+    best_pair.ok_or(SyncError::Ambiguous)
+}
+
+fn fit_two_probes(a: DriftProbe, b: DriftProbe) -> Result<ClockSyncEstimate, SyncError> {
+    const JITTER_FLOOR_SECS: f64 = 0.025;
+    const MAX_DRIFT_PPM: f64 = 500.0;
+    const MIN_DRIFT_BASELINE_SECS: f64 = 60.0;
+
+    let dt = b.time_secs - a.time_secs;
+    let diff = b.offset_secs - a.offset_secs;
+    // Allow container seek/packet jitter plus plausible crystal drift (500 ppm).
+    let max_allowed = JITTER_FLOOR_SECS + MAX_DRIFT_PPM * 1e-6 * dt.abs();
+    if diff.abs() > max_allowed {
+        return Err(SyncError::Ambiguous);
+    }
+    let confidence = a.confidence.min(b.confidence);
+    // Avoid extrapolating noisy slope back to t = 0 over short baselines.
+    if dt.abs() < MIN_DRIFT_BASELINE_SECS {
+        return Ok(ClockSyncEstimate {
+            offset_0_secs: 0.5 * (a.offset_secs + b.offset_secs),
+            drift_ppm: 0.0,
+            confidence,
+        });
+    }
+    let slope = (diff / dt).clamp(-MAX_DRIFT_PPM * 1e-6, MAX_DRIFT_PPM * 1e-6);
+    let offset_0 = a.offset_secs - slope * a.time_secs;
+    Ok(ClockSyncEstimate {
+        offset_0_secs: offset_0,
+        drift_ppm: slope * 1e6,
+        confidence,
+    })
+}
+
+fn overlap_slice(left_len: usize, right_len: usize, lag: i64) -> (usize, usize, usize) {
+    if lag >= 0 {
+        let r0 = (lag as usize).min(right_len);
+        let len = left_len.min(right_len.saturating_sub(r0));
+        (0, r0, len)
+    } else {
+        let l0 = lag.unsigned_abs() as usize;
+        let l0 = l0.min(left_len);
+        let len = right_len.min(left_len.saturating_sub(l0));
+        (l0, 0, len)
+    }
+}
 
 fn normalize(v: &mut [f64]) -> bool {
     let n = v.len() as f64;
@@ -195,102 +260,319 @@ fn normalize(v: &mut [f64]) -> bool {
     }
 }
 
-/// FFT-based cross-correlation (convolution with reversed template).
-fn fft_cross_correlate(signal: &[f64], template: &[f64]) -> Result<Vec<f64>, SyncError> {
-    // Checked addition to prevent overflow on 32-bit targets
-    let n = signal
+/// Apply a 10% Tukey cosine taper to suppress rectangular window-edge leakage
+/// under PHAT spectral whitening (which otherwise creates an artificial `lag = 0`
+/// peak on strictly periodic signals).
+fn apply_tukey_taper(buf: &mut [f64]) {
+    let n = buf.len();
+    let edge = (n / 20).max(1);
+    if n < 2 * edge {
+        return;
+    }
+    let scale = std::f64::consts::PI / edge as f64;
+    for i in 0..edge {
+        let w = 0.5 * (1.0 - (scale * i as f64).cos());
+        buf[i] *= w;
+        buf[n - 1 - i] *= w;
+    }
+}
+
+/// Bandpass GCC-PHAT-β cross-correlation returning `(best_lag, sub_sample_delta, psr, peak, competing)`.
+fn gcc_phat_peak(
+    left: &[f64],
+    right: &[f64],
+    sr: f64,
+    min_overlap: usize,
+) -> Result<(i64, f64, f64, f64, f64), SyncError> {
+    let min_len = left
         .len()
-        .checked_add(template.len())
+        .checked_add(right.len())
         .and_then(|v| v.checked_sub(1))
-        .ok_or_else(|| SyncError::FftError("signal + template length overflow".to_string()))?;
-    let fft_len = n.next_power_of_two();
+        .ok_or_else(|| SyncError::FftError("signal length overflow".into()))?;
+    let fft_len = min_len.next_power_of_two().max(8);
 
     let mut planner = RealFftPlanner::<f64>::new();
     let fft = planner.plan_fft_forward(fft_len);
     let ifft = planner.plan_fft_inverse(fft_len);
 
-    // Signal (zero-padded)
-    let mut sig_buf = vec![0.0f64; fft_len];
-    sig_buf[..signal.len()].copy_from_slice(signal);
-    let mut sig_spec = fft.make_output_vec();
-    fft.process(&mut sig_buf, &mut sig_spec)
+    let mut l_buf = vec![0.0_f64; fft_len];
+    l_buf[..left.len()].copy_from_slice(left);
+    apply_tukey_taper(&mut l_buf[..left.len()]);
+    let mut l_spec = fft.make_output_vec();
+    fft.process(&mut l_buf, &mut l_spec)
         .map_err(|e| SyncError::FftError(e.to_string()))?;
 
-    // Template REVERSED (time-reversal converts convolution to correlation)
-    let mut tpl_buf = vec![0.0f64; fft_len];
-    for (i, &v) in template.iter().rev().enumerate() {
-        tpl_buf[i] = v;
+    let mut r_buf = vec![0.0_f64; fft_len];
+    r_buf[..right.len()].copy_from_slice(right);
+    apply_tukey_taper(&mut r_buf[..right.len()]);
+    let mut r_spec = fft.make_output_vec();
+    fft.process(&mut r_buf, &mut r_spec)
+        .map_err(|e| SyncError::FftError(e.to_string()))?;
+
+    // Frequency bandpass: 300–5000 Hz for real audio (>= 12 kHz); proportional band for tiny test SRs.
+    let (f_lo, f_hi) = if sr >= 12_000.0 {
+        (BANDPASS_LO_HZ, BANDPASS_HI_HZ.min(0.45 * sr))
+    } else {
+        (0.0, 0.5 * sr)
+    };
+    let bin_hz = sr / fft_len as f64;
+    let k_lo = if f_lo > 0.0 {
+        (f_lo / bin_hz).ceil() as usize
+    } else {
+        1
+    };
+    let k_hi = ((f_hi / bin_hz).floor() as usize).min(l_spec.len().saturating_sub(1));
+
+    // Cross-power spectrum G = R * conj(L), weighted by GCC-PHAT-beta within [k_lo..=k_hi].
+    let mut max_mag = 0.0_f64;
+    for k in k_lo..=k_hi {
+        let (rr, ri) = (r_spec[k].re, r_spec[k].im);
+        let (lr, li) = (l_spec[k].re, l_spec[k].im);
+        let re = rr * lr + ri * li;
+        let im = ri * lr - rr * li;
+        r_spec[k].re = re;
+        r_spec[k].im = im;
+        let mag = re.hypot(im);
+        if mag > max_mag {
+            max_mag = mag;
+        }
     }
-    let mut tpl_spec = fft.make_output_vec();
-    fft.process(&mut tpl_buf, &mut tpl_spec)
-        .map_err(|e| SyncError::FftError(e.to_string()))?;
-
-    // Multiply spectra (convolution in frequency domain)
-    for (s, t) in sig_spec.iter_mut().zip(tpl_spec.iter()) {
-        let re = s.re * t.re - s.im * t.im;
-        let im = s.re * t.im + s.im * t.re;
-        s.re = re;
-        s.im = im;
+    if max_mag <= 1e-18 {
+        return Err(SyncError::NoSignal);
+    }
+    let eps = 0.01 * max_mag;
+    for (k, bin) in r_spec.iter_mut().enumerate() {
+        if k < k_lo || k > k_hi {
+            bin.re = 0.0;
+            bin.im = 0.0;
+        } else {
+            let mag = bin.re.hypot(bin.im);
+            let denom = (mag + eps).powf(PHAT_BETA);
+            bin.re /= denom;
+            bin.im /= denom;
+        }
     }
 
-    // Inverse FFT
-    let mut result = ifft.make_output_vec();
-    ifft.process(&mut sig_spec, &mut result)
+    let mut corr = ifft.make_output_vec();
+    ifft.process(&mut r_spec, &mut corr)
         .map_err(|e| SyncError::FftError(e.to_string()))?;
 
-    let scale = 1.0 / fft_len as f64;
-    result.iter_mut().for_each(|v| *v *= scale);
-    result.truncate(n);
-    Ok(result)
+    let min_ov = min_overlap.max(1).min(left.len().min(right.len())) as i64;
+    let lag_min = -(left.len() as i64 - min_ov);
+    let lag_max = right.len() as i64 - min_ov;
+    let idx_for = |lag: i64| -> usize { lag.rem_euclid(fft_len as i64) as usize };
+
+    let mut best_lag = 0_i64;
+    let mut peak_val = f64::NEG_INFINITY;
+    for lag in lag_min..=lag_max {
+        let v = corr[idx_for(lag)];
+        if v > peak_val {
+            peak_val = v;
+            best_lag = lag;
+        }
+    }
+    if !peak_val.is_finite() || peak_val <= 0.0 {
+        return Err(SyncError::Ambiguous);
+    }
+
+    // Parabolic sub-sample peak interpolation.
+    let p_idx = idx_for(best_lag);
+    let prev = corr[(p_idx + fft_len - 1) % fft_len];
+    let next = corr[(p_idx + 1) % fft_len];
+    let denom = prev - 2.0 * peak_val + next;
+    let delta = if denom < -1e-15 {
+        (0.5 * (prev - next) / denom).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+
+    // Background statistics and competing peak outside ±15 ms guard band.
+    let guard = ((sr * 0.015).ceil() as u64).max(1);
+    let mut sum = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    let mut count = 0usize;
+    let mut competing = 0.0_f64;
+    for lag in lag_min..=lag_max {
+        if lag.abs_diff(best_lag) <= guard {
+            continue;
+        }
+        let v = corr[idx_for(lag)];
+        sum += v;
+        sum_sq += v * v;
+        count += 1;
+        if v > competing {
+            competing = v;
+        }
+    }
+    if count <= 1 {
+        return Err(SyncError::Ambiguous);
+    }
+    let mean = sum / count as f64;
+    let var = (sum_sq / count as f64 - mean * mean).max(0.0);
+    let psr = (peak_val - mean) / var.sqrt().max(1e-12);
+
+    Ok((best_lag, delta, psr, peak_val, competing))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn unrelated_and_periodic_audio_do_not_supply_an_offset() {
-        let noise = |mut x: u32| -> Vec<i16> {
-            (0..8192)
-                .map(|_| {
-                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-                    (x >> 16) as i16
-                })
-                .collect()
-        };
-        let left = noise(1);
-        assert!(matches!(
-            correlate(&left, &noise(19), 1000, 3.0),
-            Err(SyncError::Ambiguous)
-        ));
-        let periodic: Vec<_> = left[..100].iter().copied().cycle().take(8192).collect();
-        assert!(matches!(
-            correlate(&periodic, &periodic, 1000, 3.0),
-            Err(SyncError::Ambiguous)
-        ));
-        let mut delayed = vec![0; 250];
-        delayed.extend(&left);
-        assert!((correlate(&left, &delayed, 1000, 3.0).unwrap().offset_secs - 0.25).abs() < 1e-6);
+    fn prng_audio(len: usize, mut seed: u32) -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 16) as i16) as f32 / 32768.0
+            })
+            .collect()
     }
 
     #[test]
-    fn constant_audio_on_either_camera_cannot_establish_timing() {
-        let varying = [0, 2, -4, 7, 1, -3, 8, -1];
-        for level in [0, 1234] {
-            let constant = [level; 8];
-            for (left, right) in [
-                (&constant, &varying),
-                (&varying, &constant),
-                (&constant, &constant),
-            ] {
-                assert!(matches!(
-                    correlate(left, right, 8, 1.0),
-                    Err(SyncError::NoSignal)
-                ));
-            }
+    fn gcc_phat_recovers_positive_negative_and_subsample_offsets() {
+        let sr = 16_000_u32;
+        let left = prng_audio(sr as usize * 3, 1);
+
+        // Positive lag: right lags left by +0.25 s (4000 samples).
+        let mut right_pos = vec![0.0_f32; 4000];
+        right_pos.extend_from_slice(&left[..left.len() - 4000]);
+        let res = estimate_audio_offset(&left, &right_pos, sr).unwrap();
+        assert!((res.offset_secs - 0.25).abs() < 1e-3, "got {:?}", res);
+        assert!(res.confidence >= MIN_PSR);
+
+        // Negative lag: right leads left by -0.18 s (2880 samples).
+        let mut right_neg = left[2880..].to_vec();
+        right_neg.resize(left.len(), 0.0);
+        let res = estimate_audio_offset(&left, &right_neg, sr).unwrap();
+        assert!((res.offset_secs - (-0.18)).abs() < 1e-3, "got {:?}", res);
+    }
+
+    #[test]
+    fn unrelated_periodic_and_constant_audio_are_rejected() {
+        let sr = 16_000_u32;
+        let left = prng_audio(sr as usize * 2, 7);
+        assert!(matches!(
+            estimate_audio_offset(&left, &prng_audio(sr as usize * 2, 99), sr),
+            Err(SyncError::Ambiguous)
+        ));
+        let periodic: Vec<f32> = left[..400]
+            .iter()
+            .copied()
+            .cycle()
+            .take(left.len())
+            .collect();
+        assert!(matches!(
+            estimate_audio_offset(&periodic, &periodic, sr),
+            Err(SyncError::Ambiguous)
+        ));
+        let flat = vec![0.25_f32; 1024];
+        assert!(matches!(
+            estimate_audio_offset(&flat, &left[..1024], sr),
+            Err(SyncError::NoSignal)
+        ));
+
+        // Periodic camera-frame-rate electrical comb (30 Hz harmonics + slight noise)
+        // produces competing peaks every 1/30 s that must be rejected.
+        let comb_len = sr as usize * 3;
+        let comb_period = sr as usize / 30;
+        let noise_l = prng_audio(comb_len, 11);
+        let noise_r = prng_audio(comb_len, 22);
+        let make_comb = |phase: usize, noise: &[f32]| -> Vec<f32> {
+            (0..comb_len)
+                .map(|i| {
+                    let tick = if (i + phase) % comb_period < 4 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    tick + 0.05 * noise[i]
+                })
+                .collect()
+        };
+        assert!(matches!(
+            estimate_audio_offset(&make_comb(0, &noise_l), &make_comb(137, &noise_r), sr),
+            Err(SyncError::Ambiguous)
+        ));
+    }
+
+    #[test]
+    fn clock_drift_fit_recovers_offset_and_ppm_and_rejects_outlier() {
+        // True offset(t) = 0.400 + 25e-6 * t (25 ppm crystal drift).
+        let p1 = DriftProbe {
+            time_secs: 200.0,
+            offset_secs: 0.405,
+            confidence: 40.0,
+        };
+        let p2 = DriftProbe {
+            time_secs: 1000.0,
+            offset_secs: 0.425,
+            confidence: 45.0,
+        };
+        let est = fit_clock_drift(&[p1, p2]).unwrap();
+        assert!((est.offset_0_secs - 0.400).abs() < 1e-6);
+        assert!((est.drift_ppm - 25.0).abs() < 1e-3);
+
+        // Third outlier probe at midpoint is rejected cleanly in favor of the agreeing pair.
+        let outlier = DriftProbe {
+            time_secs: 600.0,
+            offset_secs: 3.9,
+            confidence: 12.0,
+        };
+        let est3 = fit_clock_drift(&[p1, outlier, p2]).unwrap();
+        assert!((est3.offset_0_secs - 0.400).abs() < 1e-6);
+        assert!((est3.drift_ppm - 25.0).abs() < 1e-3);
+
+        // Short-baseline probes within seek-jitter floor average cleanly with zero drift.
+        let s1 = DriftProbe {
+            time_secs: 15.0,
+            offset_secs: 0.500,
+            confidence: 40.0,
+        };
+        let s2 = DriftProbe {
+            time_secs: 35.0,
+            offset_secs: 0.512,
+            confidence: 45.0,
+        };
+        let est_short = fit_clock_drift(&[s1, s2]).unwrap();
+        assert!((est_short.offset_0_secs - 0.506).abs() < 1e-6);
+        assert_eq!(est_short.drift_ppm, 0.0);
+
+        // Conflicting equal-time probes are rejected.
+        let bad_same = DriftProbe {
+            time_secs: 15.0,
+            offset_secs: 1.500,
+            confidence: 40.0,
+        };
+        assert!(matches!(
+            fit_clock_drift(&[s1, bad_same]),
+            Err(SyncError::Ambiguous)
+        ));
+    }
+
+    #[test]
+    fn audio_sync_has_no_one_second_discontinuity() {
+        let sr = 16_000_u32;
+        for len in [15_000_usize, 16_000, 16_100, 18_000] {
+            let sig = prng_audio(len, 42);
+            let res = estimate_audio_offset(&sig, &sig, sr)
+                .unwrap_or_else(|e| panic!("length {len} failed: {e}"));
+            assert!(
+                res.offset_secs.abs() < 1e-3,
+                "length {len} offset={}",
+                res.offset_secs
+            );
+            assert!(res.confidence >= MIN_PSR);
+
+            // Also verify a nonzero shift (+0.125s = 2000 samples) across the 1.0s boundary.
+            let shift = 2000usize;
+            let mut shifted = vec![0.0_f32; shift];
+            shifted.extend_from_slice(&sig[..len - shift]);
+            let res_shift = estimate_audio_offset(&sig, &shifted, sr)
+                .unwrap_or_else(|e| panic!("shifted length {len} failed: {e}"));
+            assert!(
+                (res_shift.offset_secs - 0.125).abs() < 1e-3,
+                "shifted length {len} offset={}",
+                res_shift.offset_secs
+            );
         }
-        let result = correlate(&varying, &varying, 8, 1.0).unwrap();
-        assert_eq!(result.offset_secs, 0.0);
-        assert!(result.confidence.is_finite() && result.confidence > 0.0);
     }
 }

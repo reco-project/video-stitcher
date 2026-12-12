@@ -161,7 +161,7 @@ fn chained_recordings_warn_on_later_settings_before_playback_reaches_them() {
 fn independent_input_dimensions_survive_decode_and_cpu_render() {
     use reco_core::calibration::{Calibration, Framing, Lens};
     use reco_core::geometry::RenderPose;
-    use reco_core::projection::LShape;
+    use reco_core::projection::CameraRig;
     use reco_core::render::viewport::ViewportSize;
     use reco_core::stitch::CpuExecutor;
     let dir = tempfile::tempdir().unwrap();
@@ -175,21 +175,12 @@ fn independent_input_dimensions_survive_decode_and_cpu_render() {
         let inputs = order.map(|i| FileInput::single(paths[i].clone()));
         let expected = order.map(|i| sizes[i]);
         let mut source = FileSource::open_host(&inputs, 0, true).unwrap();
-        assert_eq!(source.info().camera_sizes, expected);
+        assert_eq!(source.info().stream_sizes(), expected);
         let cal = Calibration::new(
             vec![Lens::flat(128, 96); 2],
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
-            },
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
             Framing {
-                axis_offset: 0.25,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -227,7 +218,7 @@ fn independent_input_dimensions_survive_decode_and_cpu_render() {
 fn mixed_native_inputs_preserve_pixels_detection_order_and_lookahead() {
     use reco_core::calibration::{Calibration, Framing, Lens};
     use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
-    use reco_core::projection::LShape;
+    use reco_core::projection::CameraRig;
     use reco_core::render::{renderer::InputFormat, viewport::ViewportSize};
     use reco_core::session::{SinkOptions, StitchSession};
     use reco_core::sink::{OutputFrame, OutputSink, SinkError, SinkInput};
@@ -310,21 +301,12 @@ fn mixed_native_inputs_preserve_pixels_detection_order_and_lookahead() {
                 reco_io::FileSource::open_host(&inputs, 0, true).unwrap()
             };
             assert_eq!(source.is_gpu_resident(), native);
-            assert_eq!(source.info().camera_sizes, source_sizes);
+            assert_eq!(source.info().stream_sizes(), source_sizes);
             let cal = Calibration::new(
                 vec![Lens::flat(128, 96); 2],
-                LShape {
-                    intersect: 0.5,
-                    x_ty: 0.0,
-                    x_rz: 0.0,
-                    z_rx: 0.0,
-                    x_rx: 0.0,
-                    z_rz: 0.0,
-                    blend_width: 0.05,
-                    seam_offset: 0.0,
-                },
+                CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
                 Framing {
-                    axis_offset: 0.25,
+                    yaw: 0.0,
                     tilt: 0.0,
                     roll: 0.0,
                 },
@@ -518,12 +500,9 @@ fn cuda_mono_session_preserves_pixels_order_and_buffered_tail() {
             );
             let cal = Calibration::new(
                 vec![Lens::flat(width, height)],
-                Cylinder {
-                    radius: f64::from(width),
-                    ..Default::default()
-                },
+                Cylinder::default(),
                 Framing {
-                    axis_offset: 0.0,
+                    yaw: 0.0,
                     tilt: 0.0,
                     roll: 0.0,
                 },
@@ -655,7 +634,7 @@ fn cuda_mono_session_preserves_pixels_order_and_buffered_tail() {
 #[ignore = "requires Linux VA-API hardware decode and Vulkan DMA-BUF modifier import"]
 fn vaapi_zero_copy_preserves_pixels_immediate_and_lookahead() {
     use reco_core::calibration::{Calibration, Framing, Lens};
-    use reco_core::projection::{Cylinder, LShape};
+    use reco_core::projection::{CameraRig, Cylinder};
     use reco_core::render::renderer::InputFormat;
     use reco_core::session::{SinkOptions, StitchSession};
     use reco_core::sink::{OutputFrame, OutputSink, SinkError, SinkInput};
@@ -714,32 +693,20 @@ fn vaapi_zero_copy_preserves_pixels_immediate_and_lookahead() {
                 assert_eq!(source.decode_mode(), "VAAPI zero-copy (DRM/Vulkan)");
             }
             let framing = Framing {
-                axis_offset: if cameras == 1 { 0.0 } else { 1.0 },
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             };
             let cal = if cameras == 1 {
                 Calibration::new(
                     vec![Lens::flat(WIDTH, HEIGHT)],
-                    Cylinder {
-                        radius: f64::from(WIDTH),
-                        ..Default::default()
-                    },
+                    Cylinder::default(),
                     framing,
                 )
             } else {
                 Calibration::new(
                     vec![Lens::flat(WIDTH, HEIGHT); 2],
-                    LShape {
-                        intersect: 0.5,
-                        x_ty: 0.0,
-                        x_rx: 0.0,
-                        x_rz: 0.0,
-                        z_rx: 0.0,
-                        z_rz: 0.0,
-                        blend_width: 0.05,
-                        seam_offset: 0.0,
-                    },
+                    CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
                     framing,
                 )
             };
@@ -825,7 +792,7 @@ fn native_sources_preserve_unknown_rates_and_reject_mismatches() {
 
 fn assert_source_rates(native: bool) {
     use reco_core::calibration::{Calibration, Framing, Lens};
-    use reco_core::projection::{Cylinder, LShape};
+    use reco_core::projection::{CameraRig, Cylinder};
     use std::sync::{Arc, atomic::AtomicBool};
 
     let dir = tempfile::tempdir().unwrap();
@@ -862,7 +829,7 @@ fn assert_source_rates(native: bool) {
 
         let lenses = vec![Lens::flat(WIDTH, HEIGHT); inputs.len()];
         let framing = Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         };
@@ -871,16 +838,7 @@ fn assert_source_rates(native: bool) {
         } else {
             Calibration::new(
                 lenses,
-                LShape {
-                    intersect: 0.5,
-                    x_ty: 0.0,
-                    x_rz: 0.0,
-                    z_rx: 0.0,
-                    x_rx: 0.0,
-                    z_rz: 0.0,
-                    blend_width: 0.05,
-                    seam_offset: 0.0,
-                },
+                CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
                 framing,
             )
         };
@@ -1011,18 +969,9 @@ fn job_setup_and_completion_are_explicit() {
             reco_core::calibration::Lens::fisheye(WIDTH, HEIGHT, 64.0, 64.0, 64.0, 48.0, [0.0; 4]);
         let cal = reco_core::calibration::Calibration::new(
             vec![lens.clone(), lens],
-            reco_core::projection::LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
-            },
+            reco_core::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
             reco_core::calibration::Framing {
-                axis_offset: 0.25,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -1159,12 +1108,9 @@ fn host_file_job_preserves_pixels_timing_and_lookahead_tail() {
         let output = dir.path().join(format!("output-{software}.mp4"));
         let calibration = Calibration::new(
             vec![Lens::flat(WIDTH, HEIGHT)],
-            Cylinder {
-                radius: 32.0,
-                ..Default::default()
-            },
+            Cylinder::symmetric_deg(180.0, 120.0),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -1285,7 +1231,7 @@ fn check_failed_job_teardown(case: &'static str, expected: &'static str) {
     impl FrameSource for TeardownProbe {
         fn info(&self) -> SourceInfo {
             SourceInfo {
-                camera_sizes: vec![(WIDTH, HEIGHT)],
+                layout: reco_core::source::StreamLayout::separate(vec![(WIDTH, HEIGHT)]),
                 fps: 30.0,
                 fps_rational: Some((30, 1)),
                 total_frames: None,
@@ -1343,12 +1289,9 @@ fn check_failed_job_teardown(case: &'static str, expected: &'static str) {
     let sink = FailingFinish(events.clone());
     let calibration = Calibration::new(
         vec![Lens::flat(WIDTH, HEIGHT)],
-        Cylinder {
-            radius: 32.0,
-            ..Default::default()
-        },
+        Cylinder::default(),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -1455,12 +1398,9 @@ fn failed_job_finalizes_its_rendered_prefix(software: bool) {
                 .join(format!("prefix-{lookahead}-{fail_finish}.mp4"));
             let calibration = Calibration::new(
                 vec![Lens::flat(WIDTH, HEIGHT)],
-                Cylinder {
-                    radius: 32.0,
-                    ..Default::default()
-                },
+                Cylinder::default(),
                 Framing {
-                    axis_offset: 0.0,
+                    yaw: 0.0,
                     tilt: 0.0,
                     roll: 0.0,
                 },
@@ -1729,18 +1669,9 @@ fn missing_segment_fails_color_preflight() {
         reco_core::calibration::Lens::fisheye(WIDTH, HEIGHT, 64.0, 64.0, 64.0, 48.0, [0.0; 4]);
     let calibration = reco_core::calibration::Calibration::new(
         vec![lens.clone(), lens],
-        reco_core::projection::LShape {
-            intersect: 0.5,
-            x_ty: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            x_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.05,
-            seam_offset: 0.0,
-        },
+        reco_core::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         reco_core::calibration::Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -1987,13 +1918,9 @@ fn incompatible_detector_releases_native_decode_workers() {
             assert!(source.is_gpu_resident());
             let calibration = Calibration::new(
                 vec![Lens::flat(WIDTH, HEIGHT)],
-                Cylinder {
-                    radius: 1.0,
-                    arc_deg: 180.0,
-                    surface_height: Some(1.5),
-                },
+                Cylinder::symmetric_deg(180.0, 90.0),
                 Framing {
-                    axis_offset: 0.0,
+                    yaw: 0.0,
                     tilt: 0.0,
                     roll: 0.0,
                 },
@@ -2001,7 +1928,7 @@ fn incompatible_detector_releases_native_decode_workers() {
             let mut session = StitchSession::builder()
                 .gpu(gpu.clone())
                 .calibration(calibration)
-                .source_sizes(vec![(WIDTH, HEIGHT)])
+                .stream_layout(vec![(WIDTH, HEIGHT)])
                 .input_format(InputFormat::Nv12)
                 .viewport_size(ViewportSize {
                     width: 64,
@@ -2544,7 +2471,7 @@ fn chained_segments_survive_parameter_changes_apostrophes_and_direct_seeks() {
 fn cuda_chained_zero_copy_survives_dpb_growth_parameter_changes_and_seeks() {
     use reco_core::calibration::{Calibration, Framing, Lens};
     use reco_core::interop::cuda::{cuda_ensure_context, cuda_memcpy_dtoh};
-    use reco_core::projection::LShape;
+    use reco_core::projection::CameraRig;
     use std::sync::{Arc, atomic::AtomicBool};
 
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
@@ -2688,18 +2615,9 @@ fn cuda_chained_zero_copy_survives_dpb_growth_parameter_changes_and_seeks() {
     // 3. Full StitchJob GPU zero-copy chained export produces every frame across all segments.
     let calibration = Calibration::new(
         vec![Lens::flat(w, h); 2],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            x_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.05,
-            seam_offset: 0.0,
-        },
+        CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },

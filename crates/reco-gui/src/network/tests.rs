@@ -26,12 +26,9 @@ fn app() -> RecoApp {
 fn calibration() -> Calibration {
     Calibration::new(
         vec![Lens::flat(64, 32)],
-        Cylinder {
-            surface_height: Some(2400.0),
-            ..Default::default()
-        },
+        Cylinder::default(),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },

@@ -34,7 +34,7 @@ fn source(messages: Vec<Message<SourceFrame>>) -> FileSource {
         0,
         Probe {
             info: SourceInfo {
-                camera_sizes: vec![(2, 2); 2],
+                layout: reco_core::source::StreamLayout::separate(vec![(2, 2); 2]),
                 fps: 30.0,
                 fps_rational: Some((30, 1)),
                 total_frames: None,

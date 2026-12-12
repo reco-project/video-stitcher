@@ -162,13 +162,9 @@ fn full_circle_lookahead_follows_both_directions_across_the_yaw_seam() {
         for depth in [0, 1, 4] {
             let cal = Calibration::new(
                 vec![Lens::flat(W, H)],
-                crate::projection::Cylinder {
-                    arc_deg: 360.0,
-                    radius: 64.0,
-                    surface_height: None,
-                },
+                crate::projection::Cylinder::symmetric_deg(360.0, 90.0),
                 Framing {
-                    axis_offset: 0.0,
+                    yaw: 0.0,
                     tilt: 0.0,
                     roll: 0.0,
                 },
@@ -660,7 +656,7 @@ fn cpu_session_receives_future_states_for_both_projections_and_formats() {
                         vec![Lens::flat(W, H)],
                         crate::projection::Cylinder::default(),
                         Framing {
-                            axis_offset: 0.0,
+                            yaw: 0.0,
                             tilt: 0.0,
                             roll: 0.0,
                         },
@@ -755,12 +751,9 @@ fn cylinder_gpu_session_receives_future_states_and_drains_both_formats() {
         for depth in [0, 2, 10] {
             let cal = Calibration::new(
                 vec![Lens::flat(W, H)],
-                crate::projection::Cylinder {
-                    radius: 64.0,
-                    ..Default::default()
-                },
+                crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
                 Framing {
-                    axis_offset: 0.0,
+                    yaw: 0.0,
                     tilt: 0.0,
                     roll: 0.0,
                 },
@@ -934,7 +927,7 @@ struct Source {
 impl FrameSource for Source {
     fn info(&self) -> SourceInfo {
         SourceInfo {
-            camera_sizes: vec![(W, H); self.cameras],
+            layout: crate::source::StreamLayout::separate(vec![(W, H); self.cameras]),
             fps: 30.0,
             fps_rational: Some((30, 1)),
             total_frames: Some(6),
@@ -980,12 +973,9 @@ fn cpu_detection_matches_push_and_session_for_both_projections() {
         let cal = if cameras == 1 {
             Calibration::new(
                 vec![Lens::flat(W, H)],
-                crate::projection::Cylinder {
-                    radius: 64.0,
-                    ..Default::default()
-                },
+                crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
                 Framing {
-                    axis_offset: 0.0,
+                    yaw: 0.0,
                     tilt: 0.13,
                     roll: -0.09,
                 },

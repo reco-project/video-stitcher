@@ -14,7 +14,7 @@ Reco is structured as modular Rust crates (`edition = "2024"`, MSRV **1.92**). M
 
 ### Calibration & Geometry
 
-- **`Calibration`** (`reco_core::calibration`) — Schema v2 document (`from_file`, `to_file`, `save_with_archive`, `validate`, `map_source_point`). Splits into `lenses: Vec<Lens>`, `projection: Projection` (`LShape`, `Cylinder`, `Panorama`), `framing: Framing` (`axis_offset`, `tilt`, `roll`), plus optional `sync_offset`, `field_roi`, `metadata`, and `archive` (up to 32 snapshots). Unknown fields are rejected.
+- **`Calibration`** (`reco_core::calibration`) — Schema v3 document (`from_file`, `to_file`, `save_with_archive`, `validate`, `map_source_point`). Splits into `lenses: Vec<Lens>`, `projection: Projection` (`CameraRig`, `Panini`, `Equirectangular`, `Cylinder`), `framing: Framing` (`yaw`, `tilt`, `roll`), plus optional `sync_offset`, `field_roi`, `metadata`, and `archive` (up to 32 snapshots). Unknown fields are rejected.
 - **`WorldPose` / `RenderPose`** (`reco_core::geometry`) — Camera orientation and field of view (`yaw`, `pitch`, `fov_degrees`). Output dimensions live separately in `ViewportSize { width, height }` (`reco_core::render::viewport`).
 
 ### GPU Context & Executors
@@ -72,7 +72,7 @@ let telemetry = session.telemetry_snapshot();
 `StitchCore` wraps an `Executor` for direct frame submission and interactive control:
 
 - **Preview rendering (GPU):** `prepare_preview_frame` stages host or native zero-copy frames (CUDA, Metal, D3D11, DMA-BUF / NVMM) via `NativeImporter` into a 2-slot preview buffer; `render_to_view(&TextureView)` draws straight to a swapchain or UI texture.
-- **Pose & live edits:** `advance_pose`, `constrain_render_pose`, `constrain_preview_pose`, `set_camera_rotations([i32; 2])`, `resize` / `resize_preview`, and `update_calibration` / `update_calibration_preview`.
+- **Pose & live edits:** `advance_pose`, `constrain_render_pose`, `set_camera_rotations([i32; 2])`, `resize` / `resize_preview`, and `update_calibration` / `update_calibration_preview`.
 
 ### Detection & Tracking Traits
 

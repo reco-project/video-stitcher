@@ -93,8 +93,8 @@ impl Default for RenderPose {
 }
 
 /// Which camera produced a frame or detection: the index into
-/// `calibration.lenses`, in projection order (the L-shape's camera 0
-/// is the X-Z plane, camera 1 the X-Y plane).
+/// `calibration.lenses`, in projection order (for a 2-camera `CameraRig`,
+/// camera 0 is left and camera 1 is right).
 ///
 /// A plain index, not an enum: the calibration document is the
 /// authority on how many cameras exist, and serialized forms (the

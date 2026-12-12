@@ -116,10 +116,10 @@ fn resize_preview_rejected_while_sinks_attached_and_allowed_after_finish_sinks()
 fn set_camera_rotations_validates_four_way_angles() {
     let mut session = build_cpu_session();
     for valid in [[0, 0], [90, 270], [180, 180], [-90, 360]] {
-        session.core_mut().set_camera_rotations(valid).unwrap();
+        session.core_mut().set_camera_rotations(&valid).unwrap();
     }
-    assert!(session.core_mut().set_camera_rotations([45, 0]).is_err());
-    assert!(session.core_mut().set_camera_rotations([0, 135]).is_err());
+    assert!(session.core_mut().set_camera_rotations(&[45, 0]).is_err());
+    assert!(session.core_mut().set_camera_rotations(&[0, 135]).is_err());
 }
 
 #[cfg(feature = "gpu")]
@@ -224,7 +224,7 @@ fn present_preview_frame_copy_and_blit_match_render_to_view_and_preserve_pts() {
 
     // Baseline render_to_view with no sinks attached.
     let first_prepared = session
-        .prepare_preview_frame(luma_frame(48), YuvColor::default(), [0, 0])
+        .prepare_preview_frame(luma_frame(48), YuvColor::default(), &[0, 0])
         .unwrap();
     let baseline_tex = make_target(wgpu::TextureFormat::Rgba8Unorm, true);
     let baseline_view = baseline_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -262,7 +262,7 @@ fn present_preview_frame_copy_and_blit_match_render_to_view_and_preserve_pts() {
     let mut _previous = Some(first_prepared);
     for (&pts, &y) in times[1..].iter().zip(&lumas[1..]) {
         let next = session
-            .prepare_preview_frame(luma_frame(y), YuvColor::default(), [0, 0])
+            .prepare_preview_frame(luma_frame(y), YuvColor::default(), &[0, 0])
             .unwrap();
         session
             .present_preview_frame(&next, pose, &copy_view, Some(pts))
@@ -301,7 +301,7 @@ fn present_preview_frame_copy_and_blit_match_render_to_view_and_preserve_pts() {
     let blit_tex = make_target(wgpu::TextureFormat::Rgba8Unorm, false);
     let blit_view = blit_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let first_again = session
-        .prepare_preview_frame(luma_frame(48), YuvColor::default(), [0, 0])
+        .prepare_preview_frame(luma_frame(48), YuvColor::default(), &[0, 0])
         .unwrap();
     session
         .present_preview_frame(&first_again, pose, &blit_view, Some(500_000))
@@ -375,7 +375,7 @@ fn gpu_four_way_batch_rotations_produce_distinct_outputs() {
     for angle in [0, 90, 180, 270] {
         session
             .core_mut()
-            .set_camera_rotations([angle, angle])
+            .set_camera_rotations(&[angle, angle])
             .unwrap();
         let captured = Arc::new(Mutex::new(Vec::new()));
         session
@@ -426,7 +426,7 @@ fn wgpu_nv12_detection_rejects_quarter_turn_rotations() {
 
     let mut session = build_test_session(None, None, 1).unwrap();
     session.set_detector(Box::new(WgpuNv12StubDetector));
-    session.left_rotation = 90;
+    session.camera_rotations = vec![90, 0];
     let err = session.run_wgpu_nv12_detection(&[], &[]).unwrap_err();
     assert!(
         matches!(err, SessionError::Config(_)),

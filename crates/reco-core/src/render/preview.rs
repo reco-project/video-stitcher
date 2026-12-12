@@ -36,7 +36,7 @@ use crate::interop::d3d11::D3d11StagingPool;
 pub struct PreviewFrame {
     device: wgpu::Device,
     slot: Arc<Slot>,
-    sampling: [VideoSampling; 2],
+    sampling: Vec<VideoSampling>,
 }
 
 impl PreviewFrame {
@@ -175,7 +175,7 @@ impl PreviewStorage {
         #[allow(unused_variables)] importer: &mut crate::interop::importer::NativeImporter,
         frames: FrameSet,
         color: YuvColor,
-        _rotations: [i32; 2],
+        rotations: &[i32],
     ) -> Result<PreviewFrame, PipelineError> {
         if sizes.iter().any(|&(w, h)| w % 2 != 0 || h % 2 != 0) {
             return Err(invalid("preview requires even camera dimensions"));
@@ -189,7 +189,15 @@ impl PreviewStorage {
             })
             .ok_or_else(|| invalid("both preview frame slots are in use"))?;
 
-        let mut sampling = [video_sampling(InputFormat::Nv12, GpuPixelFormat::Nv12, color, 0)?; 2];
+        let mut sampling =
+            vec![video_sampling(InputFormat::Nv12, GpuPixelFormat::Nv12, color, 0)?; sizes.len()];
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows"
+        )))]
+        let _ = rotations;
         frames.validate_host_images(sizes).map_err(invalid)?;
         let slot = match frames {
             FrameSet::Yuv420p(images) => {
@@ -284,7 +292,7 @@ impl PreviewStorage {
                                 full_range,
                                 ..color
                             },
-                            _rotations[i],
+                            rotations.get(i).copied().unwrap_or(0),
                         )?;
                     }
                     let imported = importer
@@ -312,8 +320,12 @@ impl PreviewStorage {
                         GpuPixelFormat::Nv12
                     };
                     for i in 0..images.len() {
-                        sampling[i] =
-                            video_sampling(InputFormat::Nv12, format, color, _rotations[i])?;
+                        sampling[i] = video_sampling(
+                            InputFormat::Nv12,
+                            format,
+                            color,
+                            rotations.get(i).copied().unwrap_or(0),
+                        )?;
                     }
                     self.stage_d3d11(index, gpu, sizes, &images, format)?
                 }
@@ -342,8 +354,12 @@ impl PreviewStorage {
                                 "camera {i} DMA-BUF image format or size does not match"
                             )));
                         }
-                        sampling[i] =
-                            video_sampling(InputFormat::Nv12, format, color, _rotations[i])?;
+                        sampling[i] = video_sampling(
+                            InputFormat::Nv12,
+                            format,
+                            color,
+                            rotations.get(i).copied().unwrap_or(0),
+                        )?;
                     }
                     if all_nvmm {
                         let imported = importer
@@ -399,7 +415,7 @@ impl PreviewStorage {
     ) -> Arc<Slot> {
         let layout = Layout::Owned(format, depth);
         match &self.slots[index] {
-            Some(slot) if slot.layout == layout => Arc::clone(slot),
+            Some(slot) if slot.layout == layout && slot.sizes == sizes => Arc::clone(slot),
             _ => Arc::new(Slot::owned(gpu, sizes, layout, format, depth)),
         }
     }

@@ -13,11 +13,13 @@ pub(super) fn same_geometry(current: &Calibration, updated: &Calibration) -> boo
     // Newly added fields conservatively require invalidation too.
     let mut geometry = updated.clone();
     if let (Some(old), Some(new)) = (
-        current.projection.l_shape(),
-        geometry.projection.l_shape_mut(),
+        current.projection.camera_rig(),
+        geometry.projection.camera_rig_mut(),
     ) {
-        new.blend_width = old.blend_width;
-        new.seam_offset = old.seam_offset;
+        new.blend_width_rad = old.blend_width_rad;
+        for (o, n) in old.cameras.iter().zip(new.cameras.iter_mut()) {
+            n.seam_bias_rad = o.seam_bias_rad;
+        }
     }
     current.same_parameters(&geometry)
 }
@@ -37,7 +39,7 @@ impl StitchCore {
 
     /// Apply an edited calibration without changing input layout or projection kind.
     ///
-    /// Invalid documents and changed image dimensions or projection kind are rejected without changing the accepted state. With a tracker or panner attached, only no-op edits and, without a detection filter, L-shape blend-width and seam-offset edits are accepted. Filters can use blending to select camera ownership. These preserve coverage and cached detections; other accepted edits refresh coverage and clear detections. Backend geometry is refreshed on every changed document. See this module's CPU/GPU regression tests.
+    /// Invalid documents and changed image dimensions or projection kind are rejected without changing the accepted state. With a tracker or panner attached, only no-op edits and, without a detection filter, `CameraRig` blend-width and seam-bias edits are accepted. Filters can use blending to select camera ownership. These preserve coverage and cached detections; other accepted edits refresh coverage and clear detections. Backend geometry is refreshed on every changed document. See this module's CPU/GPU regression tests.
     pub fn update_calibration(&mut self, calibration: Calibration) -> Result<(), StitchCoreError> {
         let tracking_unchanged = self.validate_calibration_update(&calibration)?;
         if self.calibration() == &calibration {
@@ -48,7 +50,7 @@ impl StitchCore {
         } else {
             self.coverage_motion
                 .as_ref()
-                .map(|controller| controller.rebuild(&calibration, self.executor.viewport_size()))
+                .map(|_| Controller::new(&calibration, self.executor.viewport_size()))
                 .transpose()
                 .map_err(StitchCoreError::Config)?
         };
@@ -56,9 +58,9 @@ impl StitchCore {
         Ok(())
     }
 
-    /// Apply validated preview geometry immediately without waiting for coverage.
+    /// Apply validated preview geometry immediately without eagerly rebuilding coverage.
     ///
-    /// Geometry changes invalidate coverage; use [`Self::prepare_coverage_preview`] to rebuild asynchronously. A valid document can have no usable coverage: that preparation error does not roll back the edited document. Invalid documents and edits incompatible with attached tracking are rejected without mutation. Offline export and automatic tracking should use [`Self::update_calibration`].
+    /// Geometry changes invalidate coverage; the next pose constraint or [`Self::prepare_coverage`] rebuilds it synchronously in a few milliseconds. A valid document can have no usable coverage: that preparation error does not roll back the edited document. Invalid documents and edits incompatible with attached tracking are rejected without mutation. Offline export and automatic tracking should use [`Self::update_calibration`].
     pub fn update_calibration_preview(
         &mut self,
         calibration: Calibration,
@@ -85,6 +87,7 @@ impl StitchCore {
         }
         if std::mem::discriminant(&current.projection)
             != std::mem::discriminant(&calibration.projection)
+            || current.projection.camera_count() != calibration.projection.camera_count()
             || current.lenses.len() != calibration.lenses.len()
             || current
                 .lenses
@@ -93,7 +96,7 @@ impl StitchCore {
                 .any(|(old, new)| (old.width, old.height) != (new.width, new.height))
         {
             return Err(StitchCoreError::CalibrationRequiresRebuild(
-                "projection kind or calibration image dimensions changed",
+                "projection kind, camera count, or calibration image dimensions changed",
             ));
         }
         let tracking_unchanged = same_geometry(current, calibration)
@@ -119,6 +122,9 @@ impl StitchCore {
         self.executor.apply_calibration(calibration);
         if let Some(controller) = rebuilt {
             self.coverage_motion = Some(controller);
+            self.coverage_error = None;
+        } else if !tracking_unchanged {
+            self.coverage_error = None;
         }
         if !tracking_unchanged {
             self.clear_detection_cache();
@@ -134,7 +140,6 @@ mod tests {
     use crate::detect::panner::{PanContext, Panner};
     use crate::detect::tracker::{TrackedEntity, Tracker, WorldState};
     use crate::geometry::RenderPose;
-    use crate::projection::Cylinder;
     use crate::render::planes::Nv12Planes;
     use crate::render::viewport::ViewportSize;
     use crate::stitch::test_support::{calib, nv12};
@@ -155,25 +160,19 @@ mod tests {
         assert_eq!(core.calibration(), &first);
         assert_eq!(core.coverage_max_fov_degrees(), None);
         assert_ne!(render(&mut core), original_pixels);
-        assert!(core.prepare_coverage_preview().unwrap().is_none());
+        assert!(core.prepare_coverage().is_ok());
 
         let mut latest = original.clone();
         latest.framing.roll -= 0.04;
         latest.lenses[0].correction = 0.8;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         core.update_calibration_preview(latest.clone()).unwrap();
-        while core.prepare_coverage_preview().unwrap().is_none() {
-            assert!(std::time::Instant::now() < deadline);
-            assert_eq!(core.calibration(), &latest);
-            assert_eq!(core.coverage_max_fov_degrees(), None);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        assert_eq!(core.calibration(), &latest);
+        assert_eq!(core.coverage_max_fov_degrees(), None);
+        let cap = core.prepare_coverage().unwrap();
         assert_eq!(core.calibration(), &latest);
         let mut fresh = cpu(latest.clone());
-        assert_eq!(
-            core.coverage_max_fov_degrees(),
-            Some(fresh.prepare_coverage().unwrap())
-        );
+        assert_eq!(cap, fresh.prepare_coverage().unwrap());
+        assert_eq!(core.coverage_max_fov_degrees(), Some(cap));
         assert_eq!(render(&mut core), render(&mut fresh));
         let accepted_pixels = render(&mut core);
         let mut invalid = latest;
@@ -251,9 +250,9 @@ mod tests {
         let mut draft = calibration.clone();
         draft.schema_version = u32::MAX;
         drafts.push(draft);
-        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut draft = calibration.clone();
-            draft.framing.axis_offset = invalid;
+            draft.framing.yaw = invalid;
             drafts.push(draft);
         }
         let mut draft = calibration.clone();
@@ -279,8 +278,8 @@ mod tests {
         resized.lenses[0].width *= 2;
         let mono = Calibration::new(
             vec![Lens::flat(WIDTH, HEIGHT)],
-            Cylinder::default(),
-            calibration.framing.clone(),
+            crate::projection::Cylinder::default(),
+            calibration.framing,
         );
         for draft in [resized, mono] {
             draft.validate().unwrap();
@@ -293,21 +292,8 @@ mod tests {
         }
     }
 
-    fn accepted_matches_fresh(
-        make: impl Fn(Calibration) -> StitchCore,
-        calibration: Calibration,
-        map_config: Option<crate::projection::coverage::controller::MapConfig>,
-    ) {
+    fn accepted_matches_fresh(make: impl Fn(Calibration) -> StitchCore, calibration: Calibration) {
         let mut core = make(calibration);
-        if let Some(config) = &map_config {
-            let controller = Controller::new(
-                core.calibration(),
-                core.executor.viewport_size(),
-                config.clone(),
-            )
-            .unwrap();
-            core.coverage_motion = Some(controller);
-        }
         // Exercise repeated edits, including correction and projection-specific geometry.
         for step in 0..4 {
             let mut draft = core.calibration().clone();
@@ -326,25 +312,22 @@ mod tests {
                     }
                 }
                 _ => match &mut draft.projection {
-                    Projection::LShape(layout) => {
-                        layout.intersect = 0.45;
-                        layout.blend_width = 0.1;
-                        draft.framing.axis_offset = 0.3;
+                    Projection::CameraRig(rig) => {
+                        rig.cameras[0].rotation[1] -= 0.04;
+                        rig.blend_width_rad = 0.1;
+                        draft.framing.yaw = 0.05;
                     }
-                    Projection::Cylinder(cylinder) => cylinder.arc_deg = 240.0,
-                    Projection::Panorama(panorama) => panorama.arc_deg = 240.0,
+                    Projection::Panini(p) => p.d = 0.8,
+                    Projection::Equirectangular(e) => {
+                        e.lon_min = -1.2;
+                        e.lon_max = 1.2;
+                    }
+                    Projection::Cylinder(c) => {
+                        *c = crate::projection::Cylinder::symmetric_deg(240.0, 90.0);
+                    }
                 },
             }
             let mut fresh = make(draft.clone());
-            if let Some(config) = &map_config {
-                let controller = Controller::new(
-                    fresh.calibration(),
-                    fresh.executor.viewport_size(),
-                    config.clone(),
-                )
-                .unwrap();
-                fresh.coverage_motion = Some(controller);
-            }
             core.last_detections.push(detection());
             if step % 2 == 0 {
                 core.edit_calibration(|cal| *cal = draft).unwrap();
@@ -372,13 +355,6 @@ mod tests {
                 assert_eq!((actual.yaw, actual.pitch), (expected.yaw, expected.pitch));
             }
             assert_eq!(render(&mut core), render(&mut fresh));
-        }
-    }
-
-    fn fast_map_config() -> crate::projection::coverage::controller::MapConfig {
-        crate::projection::coverage::controller::MapConfig {
-            cells: [64, 32],
-            ..Default::default()
         }
     }
 
@@ -429,7 +405,7 @@ mod tests {
             core.edit_calibration(|_| {}).unwrap();
             for blend_width in [0.0, 0.15, 0.5] {
                 core.edit_calibration(|cal| {
-                    cal.projection.l_shape_mut().unwrap().blend_width = blend_width;
+                    cal.projection.camera_rig_mut().unwrap().blend_width_rad = blend_width;
                 })
                 .unwrap();
                 assert_eq!(core.last_detections.len(), 1);
@@ -453,27 +429,19 @@ mod tests {
 
     #[test]
     fn cpu_live_edits_match_fresh_engines() {
-        // Primary stereo fixture exercises the production default 512x256 coverage map.
-        accepted_matches_fresh(cpu, calib(WIDTH, HEIGHT), None);
-        // Secondary rescaled and cylinder fixtures verify live-edit rebuild and render
-        // parity with a coarser grid to avoid 24 redundant full-resolution map builds.
-        let fast = Some(fast_map_config());
+        accepted_matches_fresh(cpu, calib(WIDTH, HEIGHT));
         for camera in 0..2 {
             let mut mixed = calib(WIDTH, HEIGHT);
             mixed.lenses[camera] = mixed.lenses[camera].rescaled(WIDTH, HEIGHT * 2).unwrap();
-            accepted_matches_fresh(cpu, mixed, fast.clone());
+            accepted_matches_fresh(cpu, mixed);
         }
         accepted_matches_fresh(
             cpu,
             Calibration::new(
                 vec![Lens::flat(WIDTH, HEIGHT)],
-                Cylinder {
-                    radius: 32.0,
-                    ..Default::default()
-                },
+                crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
                 calib(WIDTH, HEIGHT).framing,
             ),
-            fast,
         );
     }
 
@@ -504,32 +472,23 @@ mod tests {
             StitchCore::new(Executor::Gpu(Box::new(executor))).unwrap()
         };
         rejection_preserves_state(make);
-        // Coverage maps are executor-independent CPU geometry (exercised at 512x256
-        // in cpu_live_edits_match_fresh_engines, rejection_preserves_state, and
-        // blend_edits_preserve_tracking), so use the coarser grid for the GPU edit
-        // parity matrix while keeping every rebuild, pose, and pixel assertion intact.
-        let fast = Some(fast_map_config());
-        accepted_matches_fresh(make, calib(WIDTH, HEIGHT), fast.clone());
+        accepted_matches_fresh(make, calib(WIDTH, HEIGHT));
         for camera in 0..2 {
             let mut mixed = calib(WIDTH, HEIGHT);
             mixed.lenses[camera] = mixed.lenses[camera].rescaled(WIDTH, HEIGHT * 2).unwrap();
-            accepted_matches_fresh(make, mixed, fast.clone());
+            accepted_matches_fresh(make, mixed);
         }
         accepted_matches_fresh(
             make,
             Calibration::new(
                 vec![Lens::flat(WIDTH, HEIGHT)],
-                crate::projection::Cylinder {
-                    radius: 64.0,
-                    ..Default::default()
-                },
+                crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
                 crate::calibration::Framing {
-                    axis_offset: 0.0,
+                    yaw: 0.0,
                     tilt: 0.0,
                     roll: 0.0,
                 },
             ),
-            fast,
         );
         blend_edits_preserve_tracking(make);
     }
@@ -570,7 +529,7 @@ mod tests {
                 |cal| cal.framing.tilt = 0.2,
                 |cal| cal.lenses[0].fx += 1.0,
                 |cal| cal.lenses[0].correction = 0.5,
-                |cal| cal.projection.l_shape_mut().unwrap().intersect = 0.3,
+                |cal| cal.projection.camera_rig_mut().unwrap().cameras[0].rotation[1] = -0.7,
                 |cal| cal.sync_offset = 1,
                 |cal| {
                     cal.field_roi = Some(crate::calibration::FieldRoi {
@@ -586,7 +545,7 @@ mod tests {
             for edit in edits {
                 assert!(matches!(
                     core.edit_calibration(|cal| {
-                        cal.projection.l_shape_mut().unwrap().blend_width = 0.2;
+                        cal.projection.camera_rig_mut().unwrap().blend_width_rad = 0.2;
                         edit(cal);
                     }),
                     Err(StitchCoreError::CalibrationRequiresRebuild(_))
@@ -613,12 +572,14 @@ mod tests {
         core.set_panner(Box::new(NoopControl));
         let original = core.calibration().clone();
         assert!(matches!(
-            core.edit_calibration(|c| c.projection.l_shape_mut().unwrap().blend_width += 0.1),
+            core.edit_calibration(
+                |c| c.projection.camera_rig_mut().unwrap().blend_width_rad += 0.1
+            ),
             Err(StitchCoreError::CalibrationRequiresRebuild(_))
         ));
         assert_eq!(core.calibration(), &original);
         core.set_detection_filter(None);
-        core.edit_calibration(|c| c.projection.l_shape_mut().unwrap().blend_width += 0.1)
+        core.edit_calibration(|c| c.projection.camera_rig_mut().unwrap().blend_width_rad += 0.1)
             .unwrap();
     }
 
@@ -626,7 +587,7 @@ mod tests {
     fn cylinder_noop_preserves_tracking_but_geometry_edits_require_reconstruction() {
         let mut core = cpu(Calibration::new(
             vec![Lens::flat(WIDTH, HEIGHT)],
-            Cylinder::default(),
+            crate::projection::Cylinder::default(),
             calib(WIDTH, HEIGHT).framing,
         ));
         core.set_panner(Box::new(NoopControl));
@@ -639,7 +600,7 @@ mod tests {
                 let Projection::Cylinder(cylinder) = &mut cal.projection else {
                     unreachable!()
                 };
-                cylinder.arc_deg = 240.0;
+                *cylinder = crate::projection::Cylinder::symmetric_deg(240.0, 90.0);
             }),
             Err(StitchCoreError::CalibrationRequiresRebuild(_))
         ));
@@ -676,7 +637,7 @@ mod tests {
 
         let before = render(&mut core);
         core.edit_calibration(|cal| {
-            cal.projection.l_shape_mut().unwrap().seam_offset = 0.15;
+            cal.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = 0.15;
         })
         .unwrap();
 

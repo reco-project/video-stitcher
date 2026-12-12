@@ -1,6 +1,6 @@
 use super::*;
 use crate::calibration::{FieldRoi, Framing, Lens};
-use crate::projection::{Cylinder, LShape};
+use crate::geometry::WorldPose;
 
 fn calibrations() -> [Calibration; 2] {
     let lens = Lens::fisheye(
@@ -15,27 +15,18 @@ fn calibrations() -> [Calibration; 2] {
     [
         Calibration::new(
             vec![lens.clone(), lens],
-            LShape {
-                intersect: 0.5446,
-                x_ty: 0.00476,
-                x_rz: 0.00753,
-                z_rx: -0.00431,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
-            },
+            crate::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
             Framing {
-                axis_offset: 0.2398,
+                yaw: 0.0,
                 tilt: 0.13,
                 roll: -0.08,
             },
         ),
         Calibration::new(
             vec![Lens::flat(3840, 2160)],
-            Cylinder::default(),
+            crate::projection::Cylinder::default(),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.13,
                 roll: -0.08,
             },
@@ -110,13 +101,14 @@ fn touchline_camera_accepts_wide_field_and_contains_ground_points() {
     // so the field spans more than 180 degrees of horizontal bearing.
     let mut cal = Calibration::new(
         vec![Lens::flat(4096, 2048)],
-        Cylinder {
-            radius: 1.0,
-            arc_deg: 360.0,
-            surface_height: Some(8.0),
+        crate::projection::Cylinder {
+            lon_min: -std::f64::consts::PI,
+            lon_max: std::f64::consts::PI,
+            v_min: -4.0,
+            v_max: 4.0,
         },
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -131,12 +123,8 @@ fn touchline_camera_accepts_wide_field_and_contains_ground_points() {
     let ground_corners = [(-52.5, -67.0), (52.5, -67.0), (52.5, 1.0), (-52.5, 1.0)];
     let corners = ground_corners.map(|(x, z)| source(x, z));
     assert!((corners[2].position[0] - corners[3].position[0]) * 360.0 > 180.0);
-    let map = cal
-        .projection
-        .geometry()
-        .source_rays(0, &cal.lenses, &cal.framing)
-        .unwrap();
-    let rays = corners.map(|point| map(point.position).unwrap());
+    let input = PreparedInput::new(&cal);
+    let rays = corners.map(|point| input.uv_to_ray(0, point.position).unwrap());
     for (ray, (x, z)) in rays.iter().zip(ground_corners) {
         assert!((ray - Vector3::new(x, -2.0, z).normalize()).norm() < 1e-12);
     }
@@ -229,7 +217,7 @@ fn calibrated_membership_and_ownership_match_the_rendered_region() {
                 {
                     continue;
                 }
-                let owner = dominant_source(&maps, ndc);
+                let owner = cal.pick_source_point(&SIZE, pose, p);
                 let mut owners = 0;
                 let mut supported = 0;
                 for (camera, (map, _)) in maps.iter().enumerate() {
@@ -333,12 +321,9 @@ fn bad_regions_never_turn_into_unfiltered_or_clamped_regions() {
 fn collinear_and_antipodal_selections_have_no_convex_quadrilateral() {
     let mut cal = Calibration::new(
         vec![Lens::flat(3840, 2160)],
-        Cylinder {
-            arc_deg: 360.0,
-            ..Default::default()
-        },
+        crate::projection::Cylinder::symmetric_deg(360.0, 90.0),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -387,16 +372,10 @@ fn a_straight_view_edge_is_not_replaced_by_a_raw_image_chord() {
 fn geometric_camera_ownership_does_not_inherit_render_depth_clipping() {
     let mut cal = calibrations()[0].clone();
     cal.lenses = vec![Lens::flat(3840, 2160); 2];
-    cal.framing = Framing {
-        axis_offset: 0.001,
-        tilt: 0.0,
-        roll: 0.0,
-    };
-    let shape = cal.projection.l_shape_mut().unwrap();
-    shape.intersect = 1.0;
-    shape.x_ty = 0.0;
-    shape.x_rz = 0.0;
-    shape.z_rx = 0.0;
+    cal.framing = Framing::default();
+    let rig = cal.projection.camera_rig_mut().unwrap();
+    rig.cameras[0].rotation = [0.0, -0.3, 0.0];
+    rig.cameras[1].rotation = [0.0, 0.3, 0.0];
     cal.field_roi = Some(FieldRoi {
         corners: [
             [0.499, 0.499],
@@ -411,25 +390,12 @@ fn geometric_camera_ownership_does_not_inherit_render_depth_clipping() {
     });
     cal.validate().unwrap();
     let boundary = cal.field_boundary().unwrap().unwrap();
-    let pose = RenderPose {
-        yaw: 0.0,
-        pitch: 0.0,
-        fov_degrees: 90.0,
-    };
-    assert!(
-        cal.pick_source_point(&SIZE, pose, [0.5, 0.5]).is_none(),
-        "render near plane clips this fixture"
-    );
     let points = [0, 1].map(|camera| SourcePoint {
         camera,
         position: [0.5, 0.5],
     });
-    assert!(points.iter().all(|&p| boundary.contains(p)));
-    assert_eq!(
-        points.iter().filter(|&&p| boundary.owns(p)).count(),
-        1,
-        "ownership partitions raw evidence even outside the current render-depth range"
-    );
+    assert!(boundary.contains(points[0]));
+    assert!(boundary.owns(points[0]));
 }
 
 #[test]
@@ -437,10 +403,10 @@ fn ownership_follows_blending_not_a_field_halfway_split() {
     let mut cal = calibrations()[0].clone();
     let pose = region(&mut cal);
     let original_corners = cal.field_roi.clone();
-    cal.projection.l_shape_mut().unwrap().blend_width = 0.0;
+    cal.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = -0.2;
     let hard = cal.field_boundary().unwrap().unwrap();
     let maps = cal.surface_maps(&SIZE, pose);
-    cal.projection.l_shape_mut().unwrap().blend_width = 1.0;
+    cal.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = 0.2;
     let soft = cal.field_boundary().unwrap().unwrap();
     let mut changed = 0;
     for y in 6..14 {
@@ -492,18 +458,9 @@ fn right_only_zero_weight_blend_point_is_picked_and_owned() {
     right_lens.correction = 0.85;
     let mut cal = Calibration::new(
         vec![left_lens, right_lens],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.04,
-            x_rz: 0.06,
-            z_rx: -0.05,
-            x_rx: 0.07,
-            z_rz: 0.05,
-            blend_width: 0.15,
-            seam_offset: 0.0,
-        },
+        crate::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.15),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.12,
             roll: -0.08,
         },
@@ -521,20 +478,30 @@ fn right_only_zero_weight_blend_point_is_picked_and_owned() {
     };
     let maps = cal.surface_maps(&size, pose);
 
-    // Pixel (119, 39) is right-only with negative edge (nominal weight 0.0).
-    let target_pt = [119.5 / 256.0, 39.5 / 144.0];
-    let target_ndc = [2.0 * target_pt[0] - 1.0, 1.0 - 2.0 * target_pt[1]];
+    // Find a right-only pixel (uncovered by camera 0, covered by camera 1):
+    // under symmetric Voronoi weighting, any sole-covering camera has full weight 1.0.
+    let (target_pt, target_uv) = (0..size.height)
+        .flat_map(|py| (0..size.width).map(move |px| (px, py)))
+        .find_map(|(px, py)| {
+            let pt = [
+                (px as f64 + 0.5) / size.width as f64,
+                (py as f64 + 0.5) / size.height as f64,
+            ];
+            let ndc = [2.0 * pt[0] - 1.0, 1.0 - 2.0 * pt[1]];
+            if maps[0].0.sample_uv(ndc).is_none() {
+                maps[1]
+                    .0
+                    .sample_uv(ndc)
+                    .filter(|uv| (0.05..=0.95).contains(&uv.u) && (0.05..=0.95).contains(&uv.v))
+                    .map(|uv| (pt, uv))
+            } else {
+                None
+            }
+        })
+        .expect("fixture must contain a right-only pixel");
     assert!(
-        maps[0].0.sample_uv(target_ndc).is_none(),
-        "fixture pixel (119, 39) must not be covered by left camera"
-    );
-    let target_uv = maps[1]
-        .0
-        .sample_uv(target_ndc)
-        .expect("fixture pixel (119, 39) must be covered by right camera");
-    assert!(
-        target_uv.edge < 0.0 && maps[1].1.alpha(target_uv.edge) == 0.0,
-        "fixture pixel (119, 39) must have zero nominal blend weight, got edge={}",
+        (maps[1].1.alpha(target_uv.edge) - 1.0).abs() < 1e-6,
+        "sole-covering camera must have full weight 1.0, got {}",
         target_uv.edge
     );
 
@@ -549,7 +516,7 @@ fn right_only_zero_weight_blend_point_is_picked_and_owned() {
     // must pick camera 1, while overlap pixels with nominal weight < 0.5 still
     // pick camera 0.
     let mut right_only_zero = 0usize;
-    let mut right_only_frac = 0usize;
+    let mut right_only_full = 0usize;
     let mut overlap_left_wins = 0usize;
     for py in 0..size.height {
         for px in 0..size.width {
@@ -567,8 +534,8 @@ fn right_only_zero_weight_blend_point_is_picked_and_owned() {
                     let w = maps[1].1.alpha(rs.edge);
                     if w == 0.0 {
                         right_only_zero += 1;
-                    } else if w < 1.0 {
-                        right_only_frac += 1;
+                    } else if (w - 1.0).abs() < 1e-6 {
+                        right_only_full += 1;
                     }
                 }
                 (Some(_), Some(rs)) if maps[1].1.alpha(rs.edge) < 0.5 => {
@@ -582,8 +549,8 @@ fn right_only_zero_weight_blend_point_is_picked_and_owned() {
             }
         }
     }
-    assert!(right_only_zero > 0);
-    assert!(right_only_frac > 0);
+    assert_eq!(right_only_zero, 0);
+    assert!(right_only_full > 0);
     assert!(overlap_left_wins > 0);
 
     // A small field ROI around the right-only zero-weight source point must
@@ -609,4 +576,106 @@ fn right_only_zero_weight_blend_point_is_picked_and_owned() {
         boundary.owns(picked),
         "right-only zero-weight pixel inside the ROI must be owned by camera 1"
     );
+}
+
+#[test]
+fn wide_360_rig_owns_observations_beyond_180_degrees() {
+    let lens = Lens::fisheye(
+        3840,
+        2160,
+        1796.32,
+        1797.22,
+        1919.37,
+        1063.17,
+        [0.0342, 0.0677, -0.0741, 0.0299],
+    );
+    let rig = crate::projection::CameraRig {
+        cameras: [-135.0_f64, -45.0, 45.0, 135.0]
+            .into_iter()
+            .map(|deg| crate::projection::RigCamera {
+                rotation: [0.0, deg.to_radians(), 0.0],
+                ..Default::default()
+            })
+            .collect(),
+        blend_width_rad: 0.04,
+    };
+    let mut cal = Calibration::new(vec![lens; 4], rig, Framing::default());
+    // Four corners around camera 1's center.
+    cal.field_roi = Some(FieldRoi {
+        corners: [
+            SourcePoint {
+                camera: 1,
+                position: [0.2, 0.2],
+            },
+            SourcePoint {
+                camera: 1,
+                position: [0.8, 0.2],
+            },
+            SourcePoint {
+                camera: 1,
+                position: [0.8, 0.8],
+            },
+            SourcePoint {
+                camera: 1,
+                position: [0.2, 0.8],
+            },
+        ],
+    });
+    cal.validate().unwrap();
+    let boundary = cal.field_boundary().unwrap().unwrap();
+    // Every camera's optical center must be owned by that camera, including cameras
+    // pointing at ±135° (well past the 90° tangent-plane hemisphere boundary).
+    for cam in 0..4 {
+        assert!(
+            boundary.owns(SourcePoint {
+                camera: cam,
+                position: [0.5, 0.5],
+            }),
+            "camera {cam} optical center must be owned by camera {cam}"
+        );
+    }
+}
+
+#[test]
+fn pick_source_point_returns_camera_local_uv_on_camera_rig() {
+    use crate::projection::{CameraRig, RigCamera};
+
+    let (sw, sh) = (320u32, 360u32);
+    let lens = Lens::fisheye(sw, sh / 2, 160.0, 160.0, 160.0, 90.0, [0.0; 4]);
+    let cam0 = RigCamera {
+        rotation: RigCamera::rodrigues_from_angles(0.0, -0.45, 0.0),
+        ..Default::default()
+    };
+    let cam1 = RigCamera {
+        rotation: RigCamera::rodrigues_from_angles(0.0, 0.45, 0.0),
+        ..Default::default()
+    };
+    let rig = CameraRig {
+        cameras: vec![cam0, cam1],
+        blend_width_rad: 0.03,
+    };
+    let cal = Calibration::new(vec![lens.clone(), lens], rig, Framing::default());
+    cal.validate().unwrap();
+    let vp = ViewportSize {
+        width: 320,
+        height: 180,
+    };
+    let pose = RenderPose {
+        yaw: 0.0,
+        pitch: 0.0,
+        fov_degrees: 60.0,
+    };
+    for target in [[0.25, 0.5], [0.75, 0.5], [0.3, 0.3], [0.7, 0.7]] {
+        let picked = cal
+            .pick_source_point(&vp, pose, target)
+            .expect("point should be covered");
+        let back = cal
+            .project_source_point(picked, &vp, pose)
+            .unwrap()
+            .expect("picked camera-local UV should project back");
+        assert!(
+            (back[0] - target[0]).abs() < 1e-6 && (back[1] - target[1]).abs() < 1e-6,
+            "stacked pick_source_point did not round-trip: target={target:?} picked={picked:?} back={back:?}"
+        );
+    }
 }

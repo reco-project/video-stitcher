@@ -61,7 +61,11 @@ export component RecoApp inherits Window {
     in-out property <string> network-message;
     in-out property <string> left-path: "";
     in-out property <string> right-path: "";
-    in-out property <bool> is-l-shape: true;
+    in-out property <bool> has-seam: true;
+    in-out property <int> stream-count: 2;
+    in-out property <bool> has-lens: true;
+    in-out property <bool> has-two-cam-rig: true;
+    in-out property <bool> lens-preview-available: true;
     in-out property <string> calibration-path: "";
     in-out property <string> status-text: "Open video files or connect live cameras to begin";
     in-out property <float> progress: 0.0;
@@ -666,12 +670,12 @@ export component RecoApp inherits Window {
                     border-radius: 12px;
 
                     if !root.files-loaded: VerticalLayout {
-                        property <bool> can-calibrate: root.has-both-videos && root.is-l-shape;
+                        property <bool> can-calibrate: root.has-both-videos && root.stream-count >= 2;
                         padding: 32px;
                         alignment: center;
                         spacing: 16px;
                         Text {
-                            text: root.calibrating ? "Aligning your cameras" : root.network-active ? "Live preview is stopped" : parent.can-calibrate ? "Align your cameras" : root.left-path != "" && root.is-l-shape ? "Add the right camera" : "Your cameras.\nOne view.";
+                            text: root.calibrating ? "Aligning your cameras" : root.network-active ? "Live preview is stopped" : parent.can-calibrate ? "Align your cameras" : root.left-path != "" && root.stream-count >= 2 ? "Add the right camera" : "Your cameras.\nOne view.";
                             color: #edf3f5;
                             font-size: root.width > 1000px ? 34px : 26px;
                             font-weight: 600;
@@ -679,7 +683,7 @@ export component RecoApp inherits Window {
                         }
 
                         Text {
-                            text: root.calibrating ? root.calibration-step : root.network-active ? "Reconnect the selected RTSP cameras to preview again." : parent.can-calibrate ? "Auto-calibrate these videos or load a saved calibration." : root.left-path != "" && root.is-l-shape ? "Then align the two views or load a saved calibration.\nFor a single panorama, load its cylindrical calibration." : "Open video files, or connect live cameras\nusing a saved rig calibration.";
+                            text: root.calibrating ? root.calibration-step : root.network-active ? "Reconnect the selected RTSP cameras to preview again." : parent.can-calibrate ? "Auto-calibrate these videos or load a saved calibration." : root.left-path != "" && root.stream-count >= 2 ? "Then align the two views or load a saved calibration.\nFor a single-stream panorama or rig, load its calibration." : "Open video files, or connect live cameras\nusing a saved rig calibration.";
                             color: #a6b8c4;
                             font-size: 14px;
                             horizontal-alignment: center;
@@ -690,14 +694,14 @@ export component RecoApp inherits Window {
                             alignment: center;
                             spacing: 10px;
                             Button {
-                                text: root.calibrating ? "Cancel calibration" : root.network-active ? "Reconnect…" : root.has-both-videos && root.is-l-shape ? "Auto-calibrate" : root.left-path != "" && root.is-l-shape ? "Add right video" : "Open video…";
+                                text: root.calibrating ? "Cancel calibration" : root.network-active ? "Reconnect…" : root.has-both-videos && root.stream-count >= 2 ? "Auto-calibrate" : root.left-path != "" && root.stream-count >= 2 ? "Add right video" : "Open video…";
                                 primary: true;
                                 enabled: root.calibrating ? root.calibration-step != "Stopping…" : !root.setup-locked;
                                 clicked => {
                                     if root.calibrating { root.cancel-calibration(); }
                                     else if root.network-active { root.open-network(); }
-                                    else if root.has-both-videos && root.is-l-shape { root.auto-calibrate(); }
-                                    else if root.left-path != "" && root.is-l-shape { root.pick-right-video(); }
+                                    else if root.has-both-videos && root.stream-count >= 2 { root.auto-calibrate(); }
+                                    else if root.left-path != "" && root.stream-count >= 2 { root.pick-right-video(); }
                                     else { root.pick-left-video(); }
                                 }
                             }
@@ -849,7 +853,7 @@ export component RecoApp inherits Window {
                                 }
                             }
 
-                            Button {
+                            if root.has-two-cam-rig: Button {
                                 text: "Right";
                                 selected: root.lens-preview-side == "right";
                                 quiet: true;
@@ -938,7 +942,7 @@ export component RecoApp inherits Window {
                         if !root.network-active: VerticalLayout {
                             spacing: 10px;
                             source-details := SectionHeader {
-                                title: root.is-l-shape ? "Video files · two cameras" : "Video file · panorama";
+                                title: root.stream-count >= 2 ? "Video files · two streams" : "Video file · single stream";
                                 expanded: !root.files-loaded;
                             }
                             if source-details.expanded: VerticalLayout {
@@ -948,7 +952,7 @@ export component RecoApp inherits Window {
                         HorizontalLayout {
                                     spacing: 6px;
                                     Text {
-                                        text: root.is-l-shape ? "Left camera" : "Panorama";
+                                        text: root.stream-count >= 2 ? "Left camera" : (root.has-lens ? "Input video" : "Panorama");
                                         color: Theme.accent;
                                         font-size: 12px;
                                         font-weight: 600;
@@ -991,7 +995,7 @@ export component RecoApp inherits Window {
                                 }
 
                                 // Right video section
-                        if root.is-l-shape: HorizontalLayout {
+                        if root.stream-count >= 2: HorizontalLayout {
                                     spacing: 6px;
                                     Text {
                                         text: "Right camera";
@@ -1019,13 +1023,13 @@ export component RecoApp inherits Window {
                                     }
                                 }
 
-                                if root.is-l-shape && root.right-segments.length == 0: Text {
+                                if root.stream-count >= 2 && root.right-segments.length == 0: Text {
                                     text: "No video selected";
                                     color: Theme.text-muted;
                                     font-size: 12px;
                                 }
 
-                                if root.is-l-shape: SegmentList {
+                                if root.stream-count >= 2: SegmentList {
                                     segments: root.right-segments;
                                     enabled: !root.setup-locked;
                                     remove(i) => {
@@ -1053,7 +1057,7 @@ export component RecoApp inherits Window {
 
                                 HorizontalLayout {
                                     spacing: 4px;
-                                    if root.has-both-videos && root.is-l-shape: Button {
+                                    if root.has-both-videos && root.stream-count >= 2: Button {
                                         text: root.calibrating ? (root.calibration-step == "Stopping…" ? "Stopping…" : "Cancel calibration") : (root.files-loaded ? "Re-calibrate" : "Auto Calibrate");
                                         enabled: !root.export-in-progress && !root.recording && (!root.calibrating || root.calibration-step != "Stopping…");
                                         horizontal-stretch: 1;
@@ -1081,7 +1085,7 @@ export component RecoApp inherits Window {
                                     wrap: word-wrap;
                                 }
 
-                                if root.has-both-videos && root.is-l-shape: VerticalLayout {
+                                if root.has-both-videos && root.stream-count >= 2: VerticalLayout {
                                     spacing: 6px;
 
                                     LineEdit {
@@ -1253,29 +1257,31 @@ export component RecoApp inherits Window {
                                     font-weight: 600;
                                 }
 
-                                if root.files-loaded && root.is-l-shape: LabeledSlider {
+                                if root.files-loaded && root.has-seam: LabeledSlider {
                                     label: "Seam blend";
                                     minimum: 0;
-                                    maximum: 0.3;
+                                    maximum: 0.5;
                                     value <=> root.blend-width;
+                                    suffix: " rad";
                                     decimals: 2;
                                     changed(v) => {
                                         root.changed-blend-width(v);
                                     }
                                 }
 
-                                if root.files-loaded && root.is-l-shape: LabeledSlider {
+                                if root.files-loaded && root.has-two-cam-rig: LabeledSlider {
                                     label: "Seam position";
-                                    minimum: -0.3;
-                                    maximum: 0.3;
+                                    minimum: -0.785;
+                                    maximum: 0.785;
                                     value <=> root.seam-offset;
+                                    suffix: " rad";
                                     decimals: 3;
                                     changed(v) => {
                                         root.changed-seam-offset(v);
                                     }
                                 }
 
-                                if root.files-loaded && root.is-l-shape: CheckBox {
+                                if root.files-loaded && root.has-seam: CheckBox {
                                     text: "Show seam line";
                                     checked <=> root.show-seam-line;
                                     toggled => {
@@ -1285,8 +1291,8 @@ export component RecoApp inherits Window {
 
                                 if root.files-loaded: LabeledSlider {
                                     label: "Rig tilt";
-                                    minimum: -30;
-                                    maximum: 30;
+                                    minimum: -90;
+                                    maximum: 90;
                                     value <=> root.rig-tilt;
                                     suffix: "°";
                                     decimals: 1;
@@ -1297,8 +1303,8 @@ export component RecoApp inherits Window {
 
                                 if root.files-loaded: LabeledSlider {
                                     label: "Rig roll";
-                                    minimum: -15;
-                                    maximum: 15;
+                                    minimum: -180;
+                                    maximum: 180;
                                     value <=> root.rig-roll;
                                     suffix: "°";
                                     decimals: 1;
@@ -1307,7 +1313,7 @@ export component RecoApp inherits Window {
                                     }
                                 }
 
-                                if root.files-loaded && root.is-l-shape && !root.network-active: HorizontalLayout {
+                                if root.files-loaded && root.stream-count >= 2 && !root.network-active: HorizontalLayout {
                                     spacing: 4px;
                                     Text {
                                         text: "Sync offset";
@@ -1342,7 +1348,7 @@ export component RecoApp inherits Window {
                                 }
 
                                 // ── Lens (collapsible: info always, sliders on demand) ──
-                    if root.is-l-shape: VerticalLayout {
+                    if root.has-lens: VerticalLayout {
                                     spacing: 8px;
                                     lens-section := SectionHeader {
                                         title: root.lens-info-available ? "Lens - " + root.lens-left-camera : "Lens";
@@ -1375,7 +1381,7 @@ export component RecoApp inherits Window {
                                                 }
                                             }
 
-                                            HorizontalLayout {
+                                            if root.has-two-cam-rig: HorizontalLayout {
                                                 spacing: 4px;
                                                 Text {
                                                     text: "R";
@@ -1423,7 +1429,7 @@ export component RecoApp inherits Window {
                                             }
                                         }
 
-                                        CheckBox {
+                                        if root.lens-preview-available: CheckBox {
                                             text: "Lens preview (single camera)";
                                             checked <=> root.lens-preview-active;
                                             toggled => {
@@ -1450,7 +1456,7 @@ export component RecoApp inherits Window {
                                                     }
                                                 }
 
-                                                Button {
+                                                if root.has-two-cam-rig: Button {
                                                     text: "Right";
                                                     primary: root.lens-selected-camera == "right";
                                                     clicked => {
@@ -1458,7 +1464,7 @@ export component RecoApp inherits Window {
                                                     }
                                                 }
 
-                                                Button {
+                                                if root.has-two-cam-rig: Button {
                                                     text: "Both";
                                                     primary: root.lens-selected-camera == "both";
                                                     clicked => {
@@ -1669,34 +1675,37 @@ export component RecoApp inherits Window {
                                 if cal-section.expanded: VerticalLayout {
                                     spacing: 8px;
 
-                                    if root.is-l-shape: LabeledSlider {
-                                        label: "Plane intersection";
-                                        minimum: -1.0;
-                                        maximum: 1.0;
+                                    if root.has-two-cam-rig: LabeledSlider {
+                                        label: "Yaw separation";
+                                        minimum: 0.0;
+                                        maximum: 180.0;
                                         value <=> root.cal-intersect;
-                                        decimals: 3;
+                                        suffix: "°";
+                                        decimals: 1;
                                         changed(v) => {
                                             root.changed-cal-intersect(v);
                                         }
                                     }
 
                                     LabeledSlider {
-                                        label: "Camera axis offset";
-                                        minimum: -0.6;
-                                        maximum: 0.6;
+                                        label: "Framing yaw";
+                                        minimum: -180.0;
+                                        maximum: 180.0;
                                         value <=> root.cal-camera-axis-offset;
-                                        decimals: 3;
+                                        suffix: "°";
+                                        decimals: 1;
                                         changed(v) => {
                                             root.changed-cal-camera-axis-offset(v);
                                         }
                                     }
 
-                                    if root.is-l-shape: LabeledSlider {
-                                        label: "Left plane Y offset";
-                                        minimum: -0.1;
-                                        maximum: 0.1;
+                                    if root.has-two-cam-rig: LabeledSlider {
+                                        label: "Right camera pitch";
+                                        minimum: -90.0;
+                                        maximum: 90.0;
                                         value <=> root.cal-x-ty;
-                                        decimals: 3;
+                                        suffix: "°";
+                                        decimals: 1;
                                         changed(v) => {
                                             root.changed-cal-x-ty(v);
                                         }
@@ -2472,14 +2481,14 @@ export component RecoApp inherits Window {
                                 }
 
                                 Text {
-                                    text: "Default seam blend (" + round(root.prefs-default-blend-width * 100) / 100 + ")";
+                                    text: "Default seam blend (" + round(root.prefs-default-blend-width * 100) / 100 + " rad)";
                                     color: Theme.text-body;
                                     font-size: 12px;
                                 }
 
                                 Slider {
                                     minimum: 0;
-                                    maximum: 0.3;
+                                    maximum: 0.5;
                                     value <=> root.prefs-default-blend-width;
                                 }
 
@@ -3056,7 +3065,7 @@ export component RecoApp inherits Window {
                                     font-size: 12px;
                                 }
 
-                                if root.is-l-shape: CheckBox {
+                                if root.stream-count == 2 && root.has-two-cam-rig: CheckBox {
                                     text: "Record replay (stacked raw input for re-stitching)";
                                     checked <=> root.export-replay-enabled;
                                 }

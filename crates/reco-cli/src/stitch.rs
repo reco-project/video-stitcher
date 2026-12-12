@@ -11,10 +11,37 @@ use std::sync::atomic::AtomicBool;
 
 pub mod input;
 
+/// Typed CLI selector for `--output-projection`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum OutputProjection {
+    /// Standard rectilinear perspective view (supports AI autocam / trajectory panning).
+    Perspective,
+    /// Generalized Panini wide-angle panorama (straight verticals, natural perspective).
+    Panini,
+    /// Equirectangular longitude/latitude panorama (up to 360°).
+    Equirectangular,
+    /// Cylindrical panorama (`lon × tan(lat)`).
+    Cylinder,
+}
+
+impl OutputProjection {
+    /// Canonical lowercase name for export metadata and diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Perspective => "perspective",
+            Self::Panini => "panini",
+            Self::Equirectangular => "equirectangular",
+            Self::Cylinder => "cylinder",
+        }
+    }
+}
+
 /// Arguments for the stitch subcommand, collected from CLI parsing.
 pub struct StitchArgs<'a> {
-    /// Input videos, one per camera in projection order.
+    /// Input videos, one per camera in projection order (or one frame-packed file with `input_layout`).
     pub inputs: &'a [String],
+    /// Optional frame-packed grid layout (`vstack`, `hstack`, or `ROWSxCOLS`) for single-file stacked rigs.
+    pub input_layout: Option<input::InputLayout>,
     /// Explicit live input cadence and synchronization controls.
     pub live_input: input::LiveInputArgs,
     pub audio_source: reco_io::output::AudioMode,
@@ -30,6 +57,10 @@ pub struct StitchArgs<'a> {
     pub blend: Option<f32>,
     pub seam_offset: Option<f32>,
     pub show_seam_line: bool,
+    /// Output projection map (`None` = default Perspective, or Panini when `--panorama-arc` is set).
+    pub output_projection: Option<OutputProjection>,
+    /// Optional Generalized Panini compression factor `d ∈ [0.0, 2.0]` (defaults to `1.0` when Panini is active).
+    pub panini_d: Option<f64>,
     pub panorama_arc: Option<f64>,
     pub panorama_vertical_fov: Option<f64>,
     pub window: reco_io::ProcessingWindow,
@@ -74,6 +105,8 @@ pub struct StitchArgs<'a> {
     pub panner_preset: Option<&'a str>,
 }
 
+const MAX_OUTPUT_DIM: u32 = 8192;
+
 /// Validate size/tracking option combinations before touching calibration or media files.
 fn validate_size_args(args: &StitchArgs<'_>) -> anyhow::Result<()> {
     if args.max_width.is_some() && !args.native_size {
@@ -83,6 +116,39 @@ fn validate_size_args(args: &StitchArgs<'_>) -> anyhow::Result<()> {
         anyhow::ensure!(
             max_w >= 2,
             "--max-width must be at least 2 pixels, got {max_w}"
+        );
+    }
+    if args.panorama_arc.is_some() != args.panorama_vertical_fov.is_some() {
+        anyhow::bail!("--panorama-arc and --panorama-vertical-fov must be provided together");
+    }
+    if args.output_projection == Some(OutputProjection::Perspective) && args.panorama_arc.is_some()
+    {
+        anyhow::bail!(
+            "--output-projection perspective cannot be combined with --panorama-arc / --panorama-vertical-fov"
+        );
+    }
+    if args.input_layout.is_some() && args.sync_offset.is_some() {
+        anyhow::bail!(
+            "--input-layout cannot be combined with --sync-offset (packed frames are already synchronized)"
+        );
+    }
+    let effective_chart_kind = match args.output_projection {
+        Some(kind) => kind,
+        None if args.panorama_arc.is_some() => OutputProjection::Panini,
+        None => OutputProjection::Perspective,
+    };
+    if args.panini_d.is_some() && effective_chart_kind != OutputProjection::Panini {
+        anyhow::bail!(
+            "--panini-d requires a Panini output chart (pass --output-projection panini or --panorama-arc)"
+        );
+    }
+    let has_fixed_chart = effective_chart_kind != OutputProjection::Perspective;
+    if has_fixed_chart {
+        anyhow::ensure!(
+            args.model_path.is_none()
+                && args.trajectory_path.is_none()
+                && args.tracking_mode != "sweep",
+            "fixed panorama output does not support --model, --trajectory, or --tracking sweep"
         );
     }
     if args.native_size {
@@ -101,15 +167,67 @@ fn validate_size_args(args: &StitchArgs<'_>) -> anyhow::Result<()> {
             "--size native uses a fixed panorama pose and cannot be combined with --model, --trajectory, or --tracking sweep"
         );
     } else {
-        const MAX_DIM: u32 = 8192;
-        let width = args.width.unwrap_or(1920);
-        let height = args.height.unwrap_or(1080);
-        anyhow::ensure!(
-            width > 0 && width <= MAX_DIM && height > 0 && height <= MAX_DIM,
-            "Output dimensions {width}x{height} out of range: width and height must be 1..={MAX_DIM}",
-        );
+        if let Some(w) = args.width {
+            anyhow::ensure!(
+                (1..=MAX_OUTPUT_DIM).contains(&w),
+                "Output width {w} out of range: must be 1..={MAX_OUTPUT_DIM}",
+            );
+        }
+        if let Some(h) = args.height {
+            anyhow::ensure!(
+                (1..=MAX_OUTPUT_DIM).contains(&h),
+                "Output height {h} out of range: must be 1..={MAX_OUTPUT_DIM}",
+            );
+        }
     }
     Ok(())
+}
+
+/// Resolve final `(width, height)` for perspective, fitted native, or fixed chart outputs.
+fn resolve_output_dimensions(
+    args: &StitchArgs<'_>,
+    resolved_output_chart: Option<reco_core::projection::SphericalMap>,
+    fitted_chart_size: Option<(u32, u32)>,
+    resolved_native: Option<reco_core::projection::FittedMap>,
+) -> anyhow::Result<(u32, u32)> {
+    let (w, h) = match (resolved_output_chart, fitted_chart_size, resolved_native) {
+        (Some(_), Some((w, h)), _) if args.width.is_none() && args.height.is_none() => (w, h),
+        (Some(chart), _, _) => {
+            let natural = chart.natural_aspect();
+            match (args.width, args.height) {
+                (Some(w), Some(h)) => (w, h),
+                (Some(w), None) => {
+                    let w = (w & !1).max(2);
+                    let h = (((f64::from(w) / natural).round() as u32) & !1).max(2);
+                    (w, h)
+                }
+                (None, Some(h)) => {
+                    let h = (h & !1).max(2);
+                    let w = (((f64::from(h) * natural).round() as u32) & !3).max(4);
+                    (w, h)
+                }
+                (None, None) => {
+                    let mut w = args.max_width.unwrap_or(3840).clamp(64, MAX_OUTPUT_DIM) & !3;
+                    let mut h = (((f64::from(w) / natural).round() as u32).max(64)) & !3;
+                    if h > MAX_OUTPUT_DIM {
+                        h = MAX_OUTPUT_DIM & !3;
+                        w = (((f64::from(h) * natural).round() as u32).clamp(64, MAX_OUTPUT_DIM))
+                            & !3;
+                    }
+                    (w, h)
+                }
+            }
+        }
+        (_, _, Some(native)) => (native.width, native.height),
+        _ => (args.width.unwrap_or(1920), args.height.unwrap_or(1080)),
+    };
+    if !args.native_size {
+        anyhow::ensure!(
+            (1..=MAX_OUTPUT_DIM).contains(&w) && (1..=MAX_OUTPUT_DIM).contains(&h),
+            "Resolved output dimensions {w}x{h} out of range: width and height must be 1..={MAX_OUTPUT_DIM}",
+        );
+    }
+    Ok((w, h))
 }
 
 /// Run the stitch subcommand.
@@ -133,26 +251,19 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     let mut last_stream_status = None;
 
     // Load and validate the accepted calibration.
-    let mut cal = reco_core::calibration::Calibration::from_file(Path::new(args.calibration))?;
-    if let (Some(arc_deg), Some(vertical_fov_deg)) = (args.panorama_arc, args.panorama_vertical_fov)
-    {
-        let rig = cal
-            .projection
-            .l_shape()
-            .ok_or_else(|| anyhow::anyhow!("--panorama-arc requires an L-shape calibration"))?
-            .clone();
-        cal.projection = reco_core::projection::Panorama {
-            rig,
-            arc_deg,
-            vertical_fov_deg,
-        }
-        .into();
-        cal.validate()?;
+    let cal = reco_core::calibration::Calibration::from_file(Path::new(args.calibration))?;
+    let (resolved_output_chart, fitted_chart_size) = resolve_output_chart(&args, &cal)?;
+    if let (Some(chart), Some((w, h))) = (resolved_output_chart, fitted_chart_size) {
+        let name = match chart {
+            reco_core::projection::SphericalMap::Panini(_) => "Native Panini",
+            reco_core::projection::SphericalMap::Equirectangular(_) => "Native Equirectangular",
+            reco_core::projection::SphericalMap::Cylinder(_) => "Native Cylinder",
+            reco_core::projection::SphericalMap::Perspective(_) => "Native perspective",
+        };
+        println!("{name}: {w}x{h}");
+        log::info!("{name}: {w}x{h} ({chart:?})");
     }
-    if matches!(
-        cal.projection,
-        reco_core::calibration::Projection::Panorama(_)
-    ) {
+    if resolved_output_chart.is_some() {
         anyhow::ensure!(
             args.model_path.is_none()
                 && args.trajectory_path.is_none()
@@ -160,35 +271,51 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             "fixed panorama output does not support autocam or trajectory pan/zoom"
         );
     }
-    let resolved_native = if args.native_size {
-        let native = cal.native_panorama(args.max_width)?;
+    let resolved_native = if args.native_size && resolved_output_chart.is_none() {
+        let native = cal.fit_map(
+            reco_core::projection::FitMapRequest::Perspective,
+            args.max_width,
+        )?;
+        let pose = native
+            .perspective_pose()
+            .expect("perspective fit yields pose");
         println!(
             "Native panorama: {}x{} (yaw={:.2} deg, pitch={:.2} deg, vfov={:.2} deg)",
             native.width,
             native.height,
-            native.pose.yaw.to_degrees(),
-            native.pose.pitch.to_degrees(),
-            native.pose.fov_degrees,
+            pose.yaw.to_degrees(),
+            pose.pitch.to_degrees(),
+            pose.fov_degrees,
         );
         log::info!(
             "Native panorama: {}x{} (yaw={:.2} deg, pitch={:.2} deg, vfov={:.2} deg)",
             native.width,
             native.height,
-            native.pose.yaw.to_degrees(),
-            native.pose.pitch.to_degrees(),
-            native.pose.fov_degrees,
+            pose.yaw.to_degrees(),
+            pose.pitch.to_degrees(),
+            pose.fov_degrees,
         );
         Some(native)
     } else {
         None
     };
-    let (out_width, out_height) = match resolved_native {
-        Some(native) => (native.width, native.height),
-        None => (args.width.unwrap_or(1920), args.height.unwrap_or(1080)),
-    };
-    let metadata_comment =
-        build_export_metadata_comment(&args, &cal, resolved_native, out_width, out_height);
-    let mut job = args.live_input.job(args.inputs, cal, args.output)?;
+    let (out_width, out_height) = resolve_output_dimensions(
+        &args,
+        resolved_output_chart,
+        fitted_chart_size,
+        resolved_native,
+    )?;
+    let metadata_comment = build_export_metadata_comment(
+        &args,
+        &cal,
+        resolved_native,
+        resolved_output_chart,
+        out_width,
+        out_height,
+    );
+    let mut job = args
+        .live_input
+        .job(args.inputs, args.input_layout, cal, args.output)?;
     for path in [
         Some(args.calibration),
         args.model_path,
@@ -222,8 +349,15 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             progress.report_with_elapsed(p.frames_completed, p.elapsed);
         });
 
+    if let Some(chart) = resolved_output_chart {
+        job = job.output_chart(chart);
+    }
     if let Some(native) = resolved_native {
-        job = job.fixed_pose(native.pose);
+        job = job.fixed_pose(
+            native
+                .perspective_pose()
+                .expect("perspective fit yields pose"),
+        );
     }
 
     if let Some(url) = args.stream_url {
@@ -454,29 +588,25 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
 fn build_export_metadata_comment(
     args: &StitchArgs<'_>,
     cal: &reco_core::calibration::Calibration,
-    resolved_native: Option<reco_core::projection::NativePanorama>,
+    resolved_native: Option<reco_core::projection::FittedMap>,
+    resolved_output_chart: Option<reco_core::projection::SphericalMap>,
     out_width: u32,
     out_height: u32,
 ) -> String {
-    let size_mode = if resolved_native.is_some() {
-        "native"
+    let size_mode = if args.native_size { "native" } else { "fixed" };
+    let fixed_pose = resolved_native.and_then(|native| native.perspective_pose());
+    let blend_width = if cal.projection.has_seam() {
+        args.blend.unwrap_or_else(|| cal.projection.blend_width())
     } else {
-        "fixed"
+        0.0
     };
-    let fixed_pose = resolved_native.map(|native| native.pose);
-    let blend_width = match &cal.projection {
-        reco_core::calibration::Projection::Cylinder(_) => 0.0,
-        projection => args.blend.unwrap_or_else(|| projection.blend_width()),
+    let seam_offset = if cal.projection.has_seam() {
+        args.seam_offset
+            .unwrap_or_else(|| cal.projection.seam_offset())
+    } else {
+        0.0
     };
-    let seam_offset = match &cal.projection {
-        reco_core::calibration::Projection::Cylinder(_) => 0.0,
-        projection => args.seam_offset.unwrap_or_else(|| projection.seam_offset()),
-    };
-    let is_fixed_panorama = resolved_native.is_some()
-        || matches!(
-            cal.projection,
-            reco_core::calibration::Projection::Panorama(_)
-        );
+    let is_fixed_panorama = resolved_native.is_some() || resolved_output_chart.is_some();
     let autocam_enabled = !is_fixed_panorama
         && args.trajectory_path.is_none()
         && (args.model_path.is_some() || args.tracking_mode == "sweep");
@@ -490,6 +620,15 @@ fn build_export_metadata_comment(
         0.0
     };
 
+    let effective_projection = match resolved_output_chart {
+        Some(reco_core::projection::SphericalMap::Panini(_)) => "panini",
+        Some(reco_core::projection::SphericalMap::Equirectangular(_)) => "equirectangular",
+        Some(reco_core::projection::SphericalMap::Cylinder(_)) => "cylinder",
+        Some(reco_core::projection::SphericalMap::Perspective(_)) | None => args
+            .output_projection
+            .map_or("perspective", OutputProjection::as_str),
+    };
+
     serde_json::json!({
         "reco_export": {
             "codec": args.codec,
@@ -497,6 +636,8 @@ fn build_export_metadata_comment(
             "quality_value": args.quality_value,
             "resolution": format!("{out_width}x{out_height}"),
             "size_mode": size_mode,
+            "output_projection": effective_projection,
+            "output_chart": resolved_output_chart,
             "fixed_pose": fixed_pose,
             "blend_width": blend_width,
             "seam_offset": seam_offset,
@@ -548,6 +689,125 @@ fn report_result(result: &reco_io::StitchResult, output: &str) -> anyhow::Result
     Ok(())
 }
 
+type ResolvedChart = (
+    Option<reco_core::projection::SphericalMap>,
+    Option<(u32, u32)>,
+);
+
+fn resolve_output_chart(
+    args: &StitchArgs<'_>,
+    cal: &reco_core::calibration::Calibration,
+) -> anyhow::Result<ResolvedChart> {
+    let mut fitted_chart_size: Option<(u32, u32)> = None;
+    let panini_d = args
+        .panini_d
+        .unwrap_or(reco_core::projection::DEFAULT_PANINI_D);
+    let resolved_output_chart: Option<reco_core::projection::SphericalMap> = match args
+        .output_projection
+    {
+        Some(OutputProjection::Perspective) => {
+            anyhow::ensure!(
+                args.panorama_arc.is_none() && args.panorama_vertical_fov.is_none(),
+                "--output-projection perspective cannot be combined with --panorama-arc / --panorama-vertical-fov"
+            );
+            anyhow::ensure!(
+                args.panini_d.is_none(),
+                "--panini-d requires a Panini output chart"
+            );
+            None
+        }
+        None => {
+            if let (Some(arc_deg), Some(vertical_fov_deg)) =
+                (args.panorama_arc, args.panorama_vertical_fov)
+            {
+                let chart =
+                    reco_core::projection::Panini::symmetric(panini_d, arc_deg, vertical_fov_deg)
+                        .map_err(|e| anyhow::anyhow!("invalid Panini chart: {e}"))?;
+                Some(reco_core::projection::SphericalMap::Panini(chart))
+            } else {
+                anyhow::ensure!(
+                    args.panini_d.is_none(),
+                    "--panini-d requires a Panini output chart (pass --output-projection panini or --panorama-arc)"
+                );
+                None
+            }
+        }
+        Some(OutputProjection::Panini) => {
+            if args.native_size && args.panorama_arc.is_none() {
+                let fit = cal.fit_map(
+                    reco_core::projection::FitMapRequest::Panini {
+                        d: panini_d,
+                        axis_pitch: 0.0,
+                    },
+                    args.max_width,
+                )?;
+                fitted_chart_size = Some((fit.width, fit.height));
+                Some(fit.map)
+            } else {
+                let hfov_deg = args.panorama_arc.unwrap_or(150.0);
+                let vfov_deg = args.panorama_vertical_fov.unwrap_or(75.0);
+                let chart = reco_core::projection::Panini::symmetric(panini_d, hfov_deg, vfov_deg)
+                    .map_err(|e| anyhow::anyhow!("invalid Panini chart: {e}"))?;
+                Some(reco_core::projection::SphericalMap::Panini(chart))
+            }
+        }
+        Some(OutputProjection::Equirectangular) => {
+            anyhow::ensure!(
+                args.panini_d.is_none(),
+                "--panini-d cannot be combined with --output-projection equirectangular"
+            );
+            if args.native_size && args.panorama_arc.is_none() {
+                let fit = cal.fit_map(
+                    reco_core::projection::FitMapRequest::Equirectangular,
+                    args.max_width,
+                )?;
+                fitted_chart_size = Some((fit.width, fit.height));
+                Some(fit.map)
+            } else {
+                let hfov_deg = args.panorama_arc.unwrap_or(180.0);
+                let vfov_deg = args.panorama_vertical_fov.unwrap_or(hfov_deg * 0.5);
+                let chart = reco_core::projection::Equirectangular {
+                    lon_min: -(hfov_deg * 0.5).to_radians(),
+                    lon_max: (hfov_deg * 0.5).to_radians(),
+                    lat_min: -(vfov_deg * 0.5).to_radians(),
+                    lat_max: (vfov_deg * 0.5).to_radians(),
+                };
+                chart
+                    .validate()
+                    .map_err(|e| anyhow::anyhow!("invalid Equirectangular chart: {e}"))?;
+                Some(reco_core::projection::SphericalMap::Equirectangular(chart))
+            }
+        }
+        Some(OutputProjection::Cylinder) => {
+            anyhow::ensure!(
+                args.panini_d.is_none(),
+                "--panini-d cannot be combined with --output-projection cylinder"
+            );
+            if args.native_size && args.panorama_arc.is_none() {
+                let fit = cal.fit_map(
+                    reco_core::projection::FitMapRequest::Cylinder,
+                    args.max_width,
+                )?;
+                fitted_chart_size = Some((fit.width, fit.height));
+                Some(fit.map)
+            } else {
+                let hfov_deg = args.panorama_arc.unwrap_or(180.0);
+                let vfov_deg = args.panorama_vertical_fov.unwrap_or(75.0);
+                anyhow::ensure!(
+                    vfov_deg.is_finite() && vfov_deg > 0.0 && vfov_deg < 180.0,
+                    "invalid --panorama-vertical-fov ({vfov_deg}): cylindrical vertical FOV must be finite and strictly between 0 and 180 degrees"
+                );
+                let chart = reco_core::projection::Cylinder::symmetric_deg(hfov_deg, vfov_deg);
+                chart
+                    .validate()
+                    .map_err(|e| anyhow::anyhow!("invalid Cylinder chart: {e}"))?;
+                Some(reco_core::projection::SphericalMap::Cylinder(chart))
+            }
+        }
+    };
+    Ok((resolved_output_chart, fitted_chart_size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,6 +838,7 @@ mod tests {
     fn base_stitch_args<'a>(inputs: &'a [String]) -> StitchArgs<'a> {
         StitchArgs {
             inputs,
+            input_layout: None,
             live_input: Default::default(),
             audio_source: reco_io::output::AudioMode::Disabled,
             calibration: "missing-cal.json",
@@ -590,6 +851,8 @@ mod tests {
             blend: None,
             seam_offset: None,
             show_seam_line: false,
+            output_projection: None,
+            panini_d: None,
             panorama_arc: None,
             panorama_vertical_fov: None,
             window: reco_io::ProcessingWindow::full(),
@@ -623,7 +886,7 @@ mod tests {
         seam_offset: f32,
     ) -> reco_core::calibration::Calibration {
         use reco_core::calibration::{Calibration, Framing, Lens};
-        use reco_core::projection::LShape;
+        use reco_core::projection::CameraRig;
 
         let lens = Lens::fisheye(
             3840,
@@ -636,18 +899,13 @@ mod tests {
         );
         Calibration::new(
             vec![lens.clone(), lens],
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width,
-                seam_offset,
+            {
+                let mut r = CameraRig::dual_yaw(60.0_f64.to_radians(), blend_width);
+                r.cameras[0].seam_bias_rad = f64::from(seam_offset);
+                r
             },
             Framing {
-                axis_offset: 0.25,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -658,7 +916,12 @@ mod tests {
     fn export_metadata_snapshot_captures_native_panorama_and_resolved_seam_values() {
         let inputs = vec!["left.mp4".to_string(), "right.mp4".to_string()];
         let cal = stereo_lshape_calibration(0.08, -0.125);
-        let native = cal.native_panorama(Some(4200)).unwrap();
+        let native = cal
+            .fit_map(
+                reco_core::projection::FitMapRequest::Perspective,
+                Some(4200),
+            )
+            .unwrap();
 
         let mut args = base_stitch_args(&inputs);
         args.native_size = true;
@@ -669,8 +932,14 @@ mod tests {
         // Default CLI lookahead must still resolve to 0.0 when autocam is disabled.
         args.lookahead = 0.75;
 
-        let raw =
-            build_export_metadata_comment(&args, &cal, Some(native), native.width, native.height);
+        let raw = build_export_metadata_comment(
+            &args,
+            &cal,
+            Some(native),
+            None,
+            native.width,
+            native.height,
+        );
         let json: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
         let export = &json["reco_export"];
 
@@ -682,17 +951,18 @@ mod tests {
             format!("{}x{}", native.width, native.height)
         );
         assert_eq!(export["size_mode"], "native");
+        let native_pose = native.perspective_pose().unwrap();
         assert!(
-            (export["fixed_pose"]["yaw"].as_f64().unwrap() - f64::from(native.pose.yaw)).abs()
+            (export["fixed_pose"]["yaw"].as_f64().unwrap() - f64::from(native_pose.yaw)).abs()
                 < 1e-6
         );
         assert!(
-            (export["fixed_pose"]["pitch"].as_f64().unwrap() - f64::from(native.pose.pitch)).abs()
+            (export["fixed_pose"]["pitch"].as_f64().unwrap() - f64::from(native_pose.pitch)).abs()
                 < 1e-6
         );
         assert!(
             (export["fixed_pose"]["fov_degrees"].as_f64().unwrap()
-                - f64::from(native.pose.fov_degrees))
+                - f64::from(native_pose.fov_degrees))
             .abs()
                 < 1e-6
         );
@@ -706,8 +976,14 @@ mod tests {
         // Explicit CLI overrides for blend and seam_offset take precedence over calibration values.
         args.blend = Some(0.15);
         args.seam_offset = Some(0.2);
-        let overridden_raw =
-            build_export_metadata_comment(&args, &cal, Some(native), native.width, native.height);
+        let overridden_raw = build_export_metadata_comment(
+            &args,
+            &cal,
+            Some(native),
+            None,
+            native.width,
+            native.height,
+        );
         let overridden: serde_json::Value = serde_json::from_str(&overridden_raw).unwrap();
         assert!((overridden["reco_export"]["blend_width"].as_f64().unwrap() - 0.15).abs() < 1e-6);
         assert!((overridden["reco_export"]["seam_offset"].as_f64().unwrap() - 0.2).abs() < 1e-6);
@@ -731,7 +1007,7 @@ mod tests {
         args.panner_preset = Some("soccer");
         args.panner_config_path = Some("panner.json");
 
-        let raw = build_export_metadata_comment(&args, &cal, None, 1920, 1080);
+        let raw = build_export_metadata_comment(&args, &cal, None, None, 1920, 1080);
         let json: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
         let export = &json["reco_export"];
 
@@ -751,14 +1027,14 @@ mod tests {
             vec![Lens::flat(1920, 1080)],
             Cylinder::default(),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
         );
         args.blend = Some(0.2);
         args.seam_offset = Some(0.1);
-        let cyl_raw = build_export_metadata_comment(&args, &cylinder, None, 1920, 1080);
+        let cyl_raw = build_export_metadata_comment(&args, &cylinder, None, None, 1920, 1080);
         let cyl_json: serde_json::Value = serde_json::from_str(&cyl_raw).unwrap();
         assert_eq!(cyl_json["reco_export"]["blend_width"], 0.0);
         assert_eq!(cyl_json["reco_export"]["seam_offset"], 0.0);
@@ -808,5 +1084,568 @@ mod tests {
         valid_native.native_size = true;
         valid_native.max_width = Some(5760);
         assert!(validate_size_args(&valid_native).is_ok());
+    }
+
+    #[test]
+    fn output_projection_resolution_and_metadata_match_effective_chart() {
+        use reco_core::projection::SphericalMap;
+
+        let inputs = vec!["left.mp4".to_string(), "right.mp4".to_string()];
+        let cal = stereo_lshape_calibration(0.05, 0.0);
+
+        // Equirectangular with --panorama-arc > 180 uses exact cropped longitude/latitude bounds.
+        let mut equi_wide = base_stitch_args(&inputs);
+        equi_wide.output_projection = Some(OutputProjection::Equirectangular);
+        equi_wide.panorama_arc = Some(220.0);
+        equi_wide.panorama_vertical_fov = Some(100.0);
+        assert!(validate_size_args(&equi_wide).is_ok());
+        let (chart, size) = resolve_output_chart(&equi_wide, &cal).unwrap();
+        assert!(size.is_none());
+        match chart {
+            Some(m @ SphericalMap::Equirectangular(e)) => {
+                assert!((e.lon_max - e.lon_min - 220.0_f64.to_radians()).abs() < 1e-9);
+                assert!((m.natural_aspect() - 2.2).abs() < 1e-9);
+            }
+            other => panic!("expected Equirectangular chart, got {other:?}"),
+        }
+
+        // --size native --output-projection panini routes through fit_map with fitted dimensions
+        // and records size_mode = "native" in export metadata.
+        let mut native_panini = base_stitch_args(&inputs);
+        native_panini.native_size = true;
+        native_panini.max_width = Some(1600);
+        native_panini.output_projection = Some(OutputProjection::Panini);
+        assert!(validate_size_args(&native_panini).is_ok());
+        let (chart, size) = resolve_output_chart(&native_panini, &cal).unwrap();
+        assert!(matches!(chart, Some(SphericalMap::Panini(_))));
+        let (w, h) = size.expect("native panini must provide fitted dimensions");
+        assert!(w <= 1600 && h > 0);
+        let raw_native = build_export_metadata_comment(&native_panini, &cal, None, chart, w, h);
+        let json_native: serde_json::Value = serde_json::from_str(&raw_native).unwrap();
+        assert_eq!(json_native["reco_export"]["size_mode"], "native");
+
+        // Single --width on a panini chart aligns odd width and derives height from natural_aspect().
+        let mut width_only = base_stitch_args(&inputs);
+        width_only.output_projection = Some(OutputProjection::Panini);
+        width_only.width = Some(2001);
+        assert!(validate_size_args(&width_only).is_ok());
+        let (chart_w, _) = resolve_output_chart(&width_only, &cal).unwrap();
+        let (rw, rh) = resolve_output_dimensions(&width_only, chart_w, None, None).unwrap();
+        assert_eq!(rw, 2000);
+        assert!(rh > 0 && rh % 2 == 0 && rh != 1080);
+
+        // Tall chart default dimensions fit inside MAX_OUTPUT_DIM x MAX_OUTPUT_DIM.
+        let mut tall = base_stitch_args(&inputs);
+        tall.output_projection = Some(OutputProjection::Equirectangular);
+        tall.panorama_arc = Some(40.0);
+        tall.panorama_vertical_fov = Some(160.0);
+        assert!(validate_size_args(&tall).is_ok());
+        let (chart_t, _) = resolve_output_chart(&tall, &cal).unwrap();
+        let (tw, th) = resolve_output_dimensions(&tall, chart_t, None, None).unwrap();
+        assert!(tw <= MAX_OUTPUT_DIM && th <= MAX_OUTPUT_DIM && tw >= 64 && th >= 64);
+
+        // --size native --output-projection equirectangular routes through fit_map.
+        let mut native_equi = base_stitch_args(&inputs);
+        native_equi.native_size = true;
+        native_equi.max_width = Some(1600);
+        native_equi.output_projection = Some(OutputProjection::Equirectangular);
+        assert!(validate_size_args(&native_equi).is_ok());
+        let (chart, size) = resolve_output_chart(&native_equi, &cal).unwrap();
+        assert!(matches!(chart, Some(SphericalMap::Equirectangular(_))));
+        let (w, h) = size.expect("native equirectangular must provide fitted dimensions");
+        assert!(w <= 1600 && h > 0);
+
+        // --size native --output-projection cylinder passes validation AND routes through fit_map(Cylinder).
+        let mut native_cyl = base_stitch_args(&inputs);
+        native_cyl.native_size = true;
+        native_cyl.max_width = Some(1600);
+        native_cyl.output_projection = Some(OutputProjection::Cylinder);
+        assert!(validate_size_args(&native_cyl).is_ok());
+        let (chart, size) = resolve_output_chart(&native_cyl, &cal).unwrap();
+        assert!(matches!(chart, Some(SphericalMap::Cylinder(_))));
+        let (w, h) = size.expect("native cylinder must provide fitted dimensions");
+        assert!(w <= 1600 && h > 0);
+
+        // Fixed --output-projection cylinder with explicit arc passes validation cleanly.
+        let mut fixed_cyl = base_stitch_args(&inputs);
+        fixed_cyl.output_projection = Some(OutputProjection::Cylinder);
+        fixed_cyl.panorama_arc = Some(180.0);
+        fixed_cyl.panorama_vertical_fov = Some(75.0);
+        assert!(validate_size_args(&fixed_cyl).is_ok());
+        let (chart, size) = resolve_output_chart(&fixed_cyl, &cal).unwrap();
+        assert!(size.is_none());
+        assert!(matches!(chart, Some(SphericalMap::Cylinder(_))));
+
+        // Omitted output_projection promoted to Panini via --panorama-arc + --panorama-vertical-fov
+        // must record "panini" as output_projection in export metadata.
+        let mut promoted = base_stitch_args(&inputs);
+        promoted.panorama_arc = Some(150.0);
+        promoted.panorama_vertical_fov = Some(70.0);
+        assert!(validate_size_args(&promoted).is_ok());
+        let (chart, _) = resolve_output_chart(&promoted, &cal).unwrap();
+        assert!(matches!(chart, Some(SphericalMap::Panini(_))));
+        let raw = build_export_metadata_comment(&promoted, &cal, None, chart, 1920, 1080);
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["reco_export"]["output_projection"], "panini");
+        assert_eq!(json["reco_export"]["size_mode"], "fixed");
+
+        // Explicit --output-projection perspective + --panorama-arc is rejected.
+        let mut persp_arc = base_stitch_args(&inputs);
+        persp_arc.output_projection = Some(OutputProjection::Perspective);
+        persp_arc.panorama_arc = Some(150.0);
+        persp_arc.panorama_vertical_fov = Some(70.0);
+        assert!(validate_size_args(&persp_arc).is_err());
+        assert!(resolve_output_chart(&persp_arc, &cal).is_err());
+
+        // Explicit --panini-d with non-Panini effective chart is rejected.
+        let mut d_persp = base_stitch_args(&inputs);
+        d_persp.panini_d = Some(1.5);
+        assert!(validate_size_args(&d_persp).is_err());
+        let mut d_equi = base_stitch_args(&inputs);
+        d_equi.output_projection = Some(OutputProjection::Equirectangular);
+        d_equi.panini_d = Some(1.5);
+        assert!(validate_size_args(&d_equi).is_err());
+        assert!(resolve_output_chart(&d_equi, &cal).is_err());
+        let mut d_cyl = base_stitch_args(&inputs);
+        d_cyl.output_projection = Some(OutputProjection::Cylinder);
+        d_cyl.panini_d = Some(1.5);
+        assert!(validate_size_args(&d_cyl).is_err());
+        assert!(resolve_output_chart(&d_cyl, &cal).is_err());
+    }
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("reco-cli-{label}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create test temp dir");
+            Self(path)
+        }
+
+        fn join(&self, name: &str) -> std::path::PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_synthetic_video(path: &Path, width: u32, height: u32, frames: usize, luma: u8) {
+        use reco_io::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
+        use reco_io::output::Codec;
+
+        let config = EncoderConfig {
+            software_only: true,
+            codec: Some(Codec::H264),
+            ..Default::default()
+        };
+        let mut enc =
+            VideoEncoder::new(path, width, height, (30, 1).into(), &config).expect("open encoder");
+        let rgba = vec![luma; (width * height * 4) as usize];
+        for _ in 0..frames {
+            enc.write_frame(&rgba, None).expect("write frame");
+        }
+        enc.finish().expect("finish encoder");
+    }
+
+    fn small_stereo_calibration() -> reco_core::calibration::Calibration {
+        use reco_core::calibration::{Calibration, Framing, Lens};
+        use reco_core::projection::CameraRig;
+
+        let lens = Lens::fisheye(128, 96, 64.0, 64.0, 64.0, 48.0, [-0.02, 0.004, 0.0, 0.0]);
+        Calibration::new(
+            vec![lens.clone(), lens],
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+            Framing {
+                yaw: 0.0,
+                tilt: 0.0,
+                roll: 0.0,
+            },
+        )
+    }
+
+    fn run_parsed_stitch_cli(argv: &[&str]) -> anyhow::Result<()> {
+        use clap::Parser;
+        let parsed = crate::Cli::try_parse_from(argv)?;
+        let crate::Commands::Stitch {
+            inputs,
+            input_layout,
+            live_input,
+            audio_source,
+            calibration,
+            output,
+            stream_url,
+            size,
+            max_width,
+            width,
+            height,
+            start_time,
+            end_time,
+            max_frames,
+            encoder,
+            encoder_device,
+            codec,
+            quality,
+            blend,
+            seam_offset,
+            show_seam_line,
+            output_projection,
+            panini_d,
+            panorama_arc,
+            panorama_vertical_fov,
+            sync_offset,
+            model,
+            detection_interval,
+            lookahead,
+            lookahead_memory_bytes,
+            tracking,
+            quality_value,
+            preset,
+            container,
+            replay,
+            replay_scale,
+            no_zero_copy,
+            cpu,
+            events,
+            trajectory,
+            panner_config,
+            panner_preset,
+        } = parsed.command
+        else {
+            panic!("expected Stitch subcommand");
+        };
+        let window = reco_io::ProcessingWindow::from_bounds(start_time, end_time)?;
+        run_stitch(
+            StitchArgs {
+                inputs: &inputs,
+                input_layout,
+                live_input,
+                audio_source,
+                calibration: &calibration,
+                output: &output,
+                stream_url,
+                native_size: matches!(size, Some(crate::OutputSize::Native)),
+                max_width,
+                width,
+                height,
+                blend,
+                seam_offset,
+                show_seam_line,
+                output_projection,
+                panini_d,
+                panorama_arc,
+                panorama_vertical_fov,
+                window,
+                max_frames,
+                encoder_name: encoder,
+                encoder_device,
+                codec: codec.as_deref(),
+                quality: &quality,
+                sync_offset,
+                model_path: model.as_deref(),
+                detection_interval,
+                lookahead,
+                lookahead_memory_bytes,
+                tracking_mode: &tracking,
+                quality_value,
+                preset,
+                container: container.as_deref(),
+                replay_path: replay.as_deref(),
+                replay_scale,
+                no_zero_copy,
+                cpu,
+                events_path: events.as_deref(),
+                trajectory_path: trajectory.as_deref(),
+                panner_config_path: panner_config.as_deref(),
+                panner_preset: panner_preset.as_deref(),
+            },
+            &Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    #[test]
+    fn cli_cylinder_output_native_and_explicit_arc_run_end_to_end() {
+        let dir = TestDir::new("cyl-out");
+        let left = dir.join("left.mp4");
+        let right = dir.join("right.mp4");
+        let cal_path = dir.join("cal.json");
+        let out_native = dir.join("out_native.mp4");
+        let out_arc = dir.join("out_arc.mp4");
+
+        write_synthetic_video(&left, 128, 96, 3, 180);
+        write_synthetic_video(&right, 128, 96, 3, 200);
+        small_stereo_calibration().to_file(&cal_path).unwrap();
+
+        let left_s = left.to_str().unwrap();
+        let right_s = right.to_str().unwrap();
+        let cal_s = cal_path.to_str().unwrap();
+        let out_native_s = out_native.to_str().unwrap();
+        let out_arc_s = out_arc.to_str().unwrap();
+
+        // 1. --output-projection cylinder --size native
+        run_parsed_stitch_cli(&[
+            "reco",
+            "stitch",
+            left_s,
+            right_s,
+            "-c",
+            cal_s,
+            "-o",
+            out_native_s,
+            "--output-projection",
+            "cylinder",
+            "--size",
+            "native",
+            "--cpu",
+            "--audio-source",
+            "none",
+        ])
+        .expect("--output-projection cylinder --size native must succeed");
+        let dec = reco_io::ffmpeg::decoder::VideoDecoder::open_software(&out_native).unwrap();
+        assert!(dec.width() > 0 && dec.height() > 0);
+
+        // 2. --output-projection cylinder --panorama-arc 180 --panorama-vertical-fov 75
+        run_parsed_stitch_cli(&[
+            "reco",
+            "stitch",
+            left_s,
+            right_s,
+            "-c",
+            cal_s,
+            "-o",
+            out_arc_s,
+            "--output-projection",
+            "cylinder",
+            "--panorama-arc",
+            "180",
+            "--panorama-vertical-fov",
+            "75",
+            "--width",
+            "256",
+            "--height",
+            "128",
+            "--cpu",
+            "--audio-source",
+            "none",
+        ])
+        .expect("--output-projection cylinder --panorama-arc 180 --panorama-vertical-fov 75 must succeed");
+        let dec = reco_io::ffmpeg::decoder::VideoDecoder::open_software(&out_arc).unwrap();
+        assert_eq!((dec.width(), dec.height()), (256, 128));
+    }
+
+    #[test]
+    fn cli_stacked_input_layout_and_replay_roundtrip_run_end_to_end() {
+        let dir = TestDir::new("stacked-cli");
+        let left = dir.join("left.mp4");
+        let right = dir.join("right.mp4");
+        let cal_path = dir.join("cal.json");
+        let first_out = dir.join("first.mp4");
+        let replay_path = dir.join("replay.mkv");
+        let replayed_out = dir.join("replayed.mp4");
+        let hstack_in = dir.join("hstack.mp4");
+        let hstack_out = dir.join("hstack_out.mp4");
+
+        write_synthetic_video(&left, 128, 96, 3, 170);
+        write_synthetic_video(&right, 128, 96, 3, 210);
+        small_stereo_calibration().to_file(&cal_path).unwrap();
+
+        let left_s = left.to_str().unwrap();
+        let right_s = right.to_str().unwrap();
+        let cal_s = cal_path.to_str().unwrap();
+        let first_out_s = first_out.to_str().unwrap();
+        let replay_s = replay_path.to_str().unwrap();
+        let replayed_out_s = replayed_out.to_str().unwrap();
+
+        // Step 1: Record a stacked replay file alongside a normal stereo stitch.
+        run_parsed_stitch_cli(&[
+            "reco",
+            "stitch",
+            left_s,
+            right_s,
+            "-c",
+            cal_s,
+            "-o",
+            first_out_s,
+            "--replay",
+            replay_s,
+            "--width",
+            "160",
+            "--height",
+            "96",
+            "--cpu",
+            "--audio-source",
+            "none",
+        ])
+        .expect("stereo stitch with --replay must succeed");
+        assert!(replay_path.exists());
+
+        // Step 2: Re-ingest that stacked replay file via CLI `--input-layout vstack`
+        // (leaving default --audio-source 0 active to verify silent/no-audio packed files work).
+        run_parsed_stitch_cli(&[
+            "reco",
+            "stitch",
+            replay_s,
+            "-c",
+            cal_s,
+            "-o",
+            replayed_out_s,
+            "--input-layout",
+            "vstack",
+            "--width",
+            "160",
+            "--height",
+            "96",
+            "--cpu",
+        ])
+        .expect("stacked replay ingestion via --input-layout vstack must succeed");
+        let dec = reco_io::ffmpeg::decoder::VideoDecoder::open_software(&replayed_out).unwrap();
+        assert_eq!((dec.width(), dec.height()), (160, 96));
+
+        // Step 3: Side-by-side 2-camera packed file via `--input-layout hstack`.
+        write_synthetic_video(&hstack_in, 256, 96, 3, 190);
+        run_parsed_stitch_cli(&[
+            "reco",
+            "stitch",
+            hstack_in.to_str().unwrap(),
+            "-c",
+            cal_s,
+            "-o",
+            hstack_out.to_str().unwrap(),
+            "--input-layout",
+            "hstack",
+            "--width",
+            "160",
+            "--height",
+            "96",
+            "--cpu",
+            "--audio-source",
+            "none",
+        ])
+        .expect("side-by-side packed ingestion via --input-layout hstack must succeed");
+        let dec = reco_io::ffmpeg::decoder::VideoDecoder::open_software(&hstack_out).unwrap();
+        assert_eq!((dec.width(), dec.height()), (160, 96));
+    }
+
+    #[test]
+    fn cylindrical_vertical_fov_rejects_out_of_range_and_non_finite_values() {
+        let inputs = vec!["left.mp4".to_string(), "right.mp4".to_string()];
+        let cal = small_stereo_calibration();
+
+        for bad_vfov in [
+            0.0,
+            -10.0,
+            180.0,
+            435.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut args = base_stitch_args(&inputs);
+            args.output_projection = Some(OutputProjection::Cylinder);
+            args.panorama_arc = Some(180.0);
+            args.panorama_vertical_fov = Some(bad_vfov);
+            let err = resolve_output_chart(&args, &cal)
+                .err()
+                .unwrap_or_else(|| panic!("cylindrical vfov={bad_vfov} must be rejected"));
+            assert!(
+                err.to_string().contains("--panorama-vertical-fov"),
+                "unexpected error for vfov={bad_vfov}: {err}"
+            );
+        }
+
+        // Valid values in (0, 180) must still succeed.
+        for good_vfov in [1.0, 75.0, 179.0] {
+            let mut args = base_stitch_args(&inputs);
+            args.output_projection = Some(OutputProjection::Cylinder);
+            args.panorama_arc = Some(180.0);
+            args.panorama_vertical_fov = Some(good_vfov);
+            let (chart, _) = resolve_output_chart(&args, &cal)
+                .unwrap_or_else(|e| panic!("cylindrical vfov={good_vfov} should succeed: {e}"));
+            assert!(matches!(
+                chart,
+                Some(reco_core::projection::SphericalMap::Cylinder(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn cli_stacked_start_time_exports_exact_inter_gop_frame() {
+        use reco_core::source::Yuv420pFrame;
+        use reco_io::output::{Container, Quality, QualityPreset};
+        use reco_io::stacked_video::{
+            GridLayout,
+            encoder::{StackedEncoder, StackedEncoderConfig},
+        };
+
+        let dir = TestDir::new("stacked-start-time");
+        let stacked_path = dir.join("gop30_10fps.mp4");
+        let cal_path = dir.join("cal.json");
+        let out_path = dir.join("frame17.mp4");
+
+        // 40 frames @ 10 fps with GOP 30; each frame `i` has distinct luma `32 + 4 * i`.
+        let layout = GridLayout::vstack(128, 96, 2).unwrap();
+        let mut cfg = StackedEncoderConfig::default();
+        cfg.inner.encoder_name = Some("libx264".into());
+        cfg.inner.container = Container::Mp4;
+        cfg.inner.quality = Quality::Preset(QualityPreset::Fast);
+        cfg.inner.gop_size = Some(30);
+        cfg.fps = Some((10, 1));
+        let mut enc = StackedEncoder::new(layout, &stacked_path, cfg).unwrap();
+        for i in 0..40usize {
+            let y_val = (32 + 4 * i) as u8;
+            let tile = Yuv420pFrame {
+                y: vec![y_val; 128 * 96],
+                u: vec![128; 64 * 48],
+                v: vec![128; 64 * 48],
+                width: 128,
+                height: 96,
+                timestamp_us: (i as i64) * 100_000,
+            };
+            enc.push_all(&[&tile, &tile]).unwrap();
+        }
+        enc.finish().unwrap();
+        drop(enc);
+
+        small_stereo_calibration().to_file(&cal_path).unwrap();
+
+        // --start-time 1.7 @ 10 fps -> exact frame 17 (expected luma ~100, NOT frame 0 ~32).
+        run_parsed_stitch_cli(&[
+            "reco",
+            "stitch",
+            stacked_path.to_str().unwrap(),
+            "-c",
+            cal_path.to_str().unwrap(),
+            "-o",
+            out_path.to_str().unwrap(),
+            "--input-layout",
+            "vstack",
+            "--start-time",
+            "1.7",
+            "--max-frames",
+            "1",
+            "--width",
+            "160",
+            "--height",
+            "96",
+            "--cpu",
+            "--audio-source",
+            "none",
+        ])
+        .expect("--input-layout vstack --start-time 1.7 must succeed");
+
+        let mut dec = reco_io::ffmpeg::decoder::VideoDecoder::open_software(&out_path).unwrap();
+        let frame = dec.next_frame().unwrap().expect("exported frame 17");
+        let y_mean = frame.y.iter().map(|&b| f64::from(b)).sum::<f64>() / frame.y.len() as f64;
+        assert!(
+            (y_mean - 100.0).abs() <= 6.0,
+            "--start-time 1.7 on 10fps GOP-30 stacked video exported wrong frame (y_mean={y_mean:.1}, expected ~100 for frame 17, not ~32 for frame 0)"
+        );
     }
 }

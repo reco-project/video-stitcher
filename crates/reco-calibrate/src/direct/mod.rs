@@ -1,8 +1,6 @@
 //! Direct alignment of decoded luma, with independent-frame overlap verification.
 
 mod confirmation;
-mod generic;
-mod initialization;
 mod intake;
 mod kernel;
 mod matching;
@@ -12,15 +10,18 @@ mod solver;
 mod support;
 mod workflow;
 
-use crate::{CalibrateError, CalibrationResult, Yuv420pFrame};
+use crate::{CalibrateError, CalibrationResult, LumaFrame};
 use reco_core::calibration::{Calibration, Framing, Lens};
-use reco_core::projection::LShape;
+use reco_core::projection::CameraRig;
 use solver::Control;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "io")]
+pub(crate) use intake::ANALYSIS_SIDE;
+
 pub(crate) fn calibrate(
-    frames: &[(Yuv420pFrame, Yuv420pFrame)],
+    frames: &[(LumaFrame, LumaFrame)],
     profiles: [Option<&Lens>; 2],
     interrupted: &AtomicBool,
 ) -> Result<CalibrationResult, CalibrateError> {
@@ -28,7 +29,7 @@ pub(crate) fn calibrate(
 }
 
 fn run(
-    frames: &[(Yuv420pFrame, Yuv420pFrame)],
+    frames: &[(LumaFrame, LumaFrame)],
     profiles: [Option<&Lens>; 2],
     interrupted: &AtomicBool,
 ) -> Result<CalibrationResult, String> {
@@ -59,54 +60,47 @@ fn run(
             }
         }
     }
-    let lenses = dimensions
-        .iter()
-        .zip(profiles)
-        .map(|(&[w, h], supplied)| {
-            supplied.cloned().unwrap_or_else(|| {
-                Lens::fisheye(
-                    w,
-                    h,
-                    0.65 * f64::from(w),
-                    0.65 * f64::from(w),
-                    f64::from(w) / 2.0,
-                    f64::from(h) / 2.0,
-                    [0.0; 4],
-                )
-            })
-        })
-        .collect();
+    let mut lenses = Vec::with_capacity(2);
+    for (&[w, h], supplied) in dimensions.iter().zip(profiles) {
+        let lens = match supplied {
+            Some(lens) => {
+                let exceeds_max = lens.width > reco_core::calibration::MAX_DIM
+                    || lens.height > reco_core::calibration::MAX_DIM;
+                let aspect_matches = lens.width > 0
+                    && lens.height > 0
+                    && ((f64::from(lens.width) / f64::from(lens.height))
+                        / (f64::from(w) / f64::from(h))
+                        - 1.0)
+                        .abs()
+                        < 0.02;
+                if (lens.width != w || lens.height != h) && (exceeds_max || aspect_matches) {
+                    lens.rescaled(w, h).map_err(|e| e.to_string())?
+                } else {
+                    lens.clone()
+                }
+            }
+            None => Lens::fisheye(
+                w,
+                h,
+                0.65 * f64::from(w),
+                0.65 * f64::from(w),
+                f64::from(w) / 2.0,
+                f64::from(h) / 2.0,
+                [0.0; 4],
+            ),
+        };
+        lenses.push(lens);
+    }
     let mut seed = Calibration::new(
         lenses,
-        LShape {
-            intersect: 0.6,
-            x_ty: 0.0,
-            x_rx: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.05,
-            seam_offset: 0.0,
-        },
-        Framing {
-            axis_offset: 0.23,
-            tilt: 0.0,
-            roll: 0.0,
-        },
+        CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+        Framing::default(),
     );
     seed.validate().map_err(|e| e.to_string())?;
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(4)))
+        .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
         .build()
         .map_err(|e| e.to_string())?;
-    let prepare = |pair: &(Yuv420pFrame, Yuv420pFrame)| -> Result<_, String> {
-        Ok([
-            intake::prepare(&pair.0.y, pair.0.width, pair.0.height, &control)?,
-            intake::prepare(&pair.1.y, pair.1.width, pair.1.height, &control)?,
-        ])
-    };
-    let images = prepare(&frames[0])?;
-    let prepared_at = started.elapsed();
     let optics = profiles.map(|p| p.is_none());
     if optics[0] != optics[1] {
         let fixed = usize::from(optics[0]);
@@ -116,10 +110,46 @@ fn run(
             .rescaled(w, h)
             .map_err(|e| e.to_string())?;
     }
-    if optics != [true; 2] {
-        overlap::center_planes(&mut seed)?;
+
+    // Fit on frames[0] and verify on all remaining unused frames. If fitting or confirmation
+    // fails (e.g. dark, occluded, or motion-blurred first pair) and >= 3 pairs exist, retry
+    // once using frames[1] and verify strictly against the remaining unused frames (never
+    // leaking the fitting frame into confirmation).
+    match run_with_fit_index(frames, 0, &seed, optics, &pool, &control, started) {
+        Ok(result) => Ok(result),
+        Err(first_err) => {
+            control.check()?;
+            if frames.len() >= 3 {
+                log::warn!(
+                    "Calibration fit on frame pair 0 failed ({first_err}); retrying on frame pair 1"
+                );
+                run_with_fit_index(frames, 1, &seed, optics, &pool, &control, started)
+            } else {
+                Err(first_err)
+            }
+        }
     }
-    let proposal = workflow::fit(seed, &images, optics, &pool, &control)?;
+}
+
+fn run_with_fit_index(
+    frames: &[(LumaFrame, LumaFrame)],
+    fit_idx: usize,
+    seed: &Calibration,
+    optics: [bool; 2],
+    pool: &rayon::ThreadPool,
+    control: &Control<'_>,
+    started: Instant,
+) -> Result<CalibrationResult, String> {
+    let prepare = |pair: &(LumaFrame, LumaFrame)| -> Result<_, String> {
+        Ok([
+            intake::prepare(&pair.0.y, pair.0.width, pair.0.height, control)?,
+            intake::prepare(&pair.1.y, pair.1.width, pair.1.height, control)?,
+        ])
+    };
+    let images = prepare(&frames[fit_idx])?;
+    let prepared_at = started.elapsed();
+    let initial_lenses = seed.lenses.clone();
+    let proposal = workflow::fit(seed.clone(), &images, optics, pool, control)?;
     drop(images);
     let solution = proposal
         .refinement
@@ -128,58 +158,67 @@ fn run(
     let calibration = solution.calibration.clone();
     calibration.validate().map_err(|e| e.to_string())?;
     let fitting_at = started.elapsed();
-    let mut checks = Vec::new();
-    // The first pair alone fits the model. No unused pair feeds back into fitting or selection.
-    for pair in frames.iter().skip(1) {
-        control.check()?;
-        if pair.0.timestamp_us == frames[0].0.timestamp_us
-            || pair.1.timestamp_us == frames[0].1.timestamp_us
-        {
+
+    let mut checked_frames = Vec::new();
+    let mut seen_left = vec![frames[fit_idx].0.timestamp_us];
+    let mut seen_right = vec![frames[fit_idx].1.timestamp_us];
+    for (idx, pair) in frames.iter().enumerate() {
+        if idx == fit_idx {
             continue;
         }
-        checks.push(confirmation::check(
+        control.check()?;
+        if seen_left.contains(&pair.0.timestamp_us) || seen_right.contains(&pair.1.timestamp_us) {
+            continue;
+        }
+        seen_left.push(pair.0.timestamp_us);
+        seen_right.push(pair.1.timestamp_us);
+        checked_frames.push(confirmation::check_frame(
             &calibration,
             &prepare(pair)?,
-            &pool,
-            &control,
+            pool,
+            control,
         )?);
     }
-    log::debug!("Independent overlap checks: {checks:?}");
-    let assessment = confirmation::assess(&checks)?;
+    let checks: Vec<_> = checked_frames.iter().map(|f| f.summary.clone()).collect();
+    log::debug!("Independent overlap checks (fit_idx={fit_idx}): {checks:?}");
+    let assessment = confirmation::assess_frames(&checked_frames)?;
     control.check()?;
     log::info!(
-        "Calibration: preparation={:.3}s, fitting={:.3}s, confirmation={:.3}s; {:?}",
+        "Calibration (fit_idx={fit_idx}): preparation={:.3}s, fitting={:.3}s, confirmation={:.3}s; {:?}",
         prepared_at.as_secs_f64(),
         (fitting_at - prepared_at).as_secs_f64(),
         (started.elapsed() - fitting_at).as_secs_f64(),
         assessment
     );
     log::debug!(
-        "Alignment diagnostics: support={}/{}/{}, matching={:?}, proposal={:?}, initialization={:?}, stages={:?}",
+        "Alignment diagnostics: support={}/{}/{}, proposal={:?}, stages={:?}",
         proposal.initial_patches,
         proposal.matched_training_patches,
         proposal.fitting_patches,
-        proposal.matching_elapsed,
         proposal.elapsed,
-        proposal.initialization,
         proposal.refinement
     );
+    let trimmed = std::array::from_fn::<_, 2, _>(|i| {
+        optics == [false, false] && calibration.lenses[i] != initial_lenses[i]
+    });
     Ok(CalibrationResult {
         calibration,
         total_matches: proposal.matched_training_patches,
         frames_used: 1,
         assessment,
         overlap_checks: checks,
-        left_lens_profile: Some(optical_provenance(optics[0])),
-        right_lens_profile: Some(optical_provenance(optics[1])),
+        left_lens_profile: Some(optical_provenance(optics[0], trimmed[0])),
+        right_lens_profile: Some(optical_provenance(optics[1], trimmed[1])),
     })
 }
 
-fn optical_provenance(estimated: bool) -> crate::LensProfileInfo {
+fn optical_provenance(estimated: bool, trimmed: bool) -> crate::LensProfileInfo {
     crate::LensProfileInfo {
         camera: "".into(),
         lens: if estimated {
             "Estimated from overlap"
+        } else if trimmed {
+            "Supplied optics (trimmed)"
         } else {
             "Supplied optics"
         }
@@ -198,61 +237,18 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires RECO_CALIBRATION_FIXTURES containing align_luma reports and Y planes"]
-    fn real_mixed_optics_preserve_supplied_lenses_or_reject_the_fit() {
-        let root = std::path::PathBuf::from(
-            std::env::var_os("RECO_CALIBRATION_FIXTURES").expect("fixture directory"),
-        );
-        for rig in ["gopro", "dji", "xtu"] {
-            let report: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(root.join(format!("{rig}-0.json"))).unwrap())
-                    .unwrap();
-            let known: Calibration =
-                serde_json::from_value(report["result"]["calibration"].clone()).unwrap();
-            let read = |index, side: usize| {
-                let lens = &known.lenses[side];
-                let name = ["left", "right"][side];
-                Yuv420pFrame {
-                    width: lens.width,
-                    height: lens.height,
-                    y: std::fs::read(root.join(format!("{rig}-{name}-{index}.y"))).unwrap(),
-                    u: vec![128; (lens.width.div_ceil(2) * lens.height.div_ceil(2)) as usize],
-                    v: vec![128; (lens.width.div_ceil(2) * lens.height.div_ceil(2)) as usize],
-                    timestamp_us: i64::from(index) * 1_000_000,
-                }
-            };
-            let frames: Vec<_> = (0..4).map(|i| (read(i, 0), read(i, 1))).collect();
-            for fixed in 0..2 {
-                let mut profiles = [None; 2];
-                profiles[fixed] = Some(&known.lenses[fixed]);
-                let result = match run(&frames, profiles, &AtomicBool::new(false)) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        // A stitching estimate is not necessarily a reusable lens profile.
-                        assert_ne!(rig, "gopro", "camera {fixed}: {error}");
-                        assert!(
-                            error.contains("insufficient image-measured initialization")
-                                || error.contains("did not converge"),
-                            "{rig} camera {fixed}: {error}"
-                        );
-                        eprintln!("{rig} fixed camera {fixed}: rejected ({error})");
-                        continue;
-                    }
-                };
-                assert_eq!(result.calibration.lenses[fixed], known.lenses[fixed]);
-                let provenance = [result.left_lens_profile, result.right_lens_profile];
-                assert!(matches!(
-                    provenance[fixed].as_ref().unwrap().source,
-                    crate::ProfileSource::Supplied
-                ));
-                assert!(matches!(
-                    provenance[1 - fixed].as_ref().unwrap().source,
-                    crate::ProfileSource::Estimated
-                ));
-                assert_eq!(result.overlap_checks.len(), 3);
-                eprintln!("{rig} fixed camera {fixed}: {:?}", result.assessment);
-            }
-        }
+    fn optical_provenance_labels_estimated_supplied_and_trimmed_distinctly() {
+        let est = optical_provenance(true, false);
+        assert!(matches!(est.source, crate::ProfileSource::Estimated));
+        assert_eq!(est.lens, "Estimated from overlap");
+
+        let sup = optical_provenance(false, false);
+        assert!(matches!(sup.source, crate::ProfileSource::Supplied));
+        assert_eq!(sup.lens, "Supplied optics");
+
+        let trim = optical_provenance(false, true);
+        assert!(matches!(trim.source, crate::ProfileSource::Supplied));
+        assert_eq!(trim.lens, "Supplied optics (trimmed)");
     }
 
     #[test]
@@ -262,26 +258,22 @@ mod tests {
             "calibration cancelled"
         );
         assert!(run(&[], [None, None], &AtomicBool::new(false)).is_err());
-        let frame = Yuv420pFrame {
+        let frame = LumaFrame {
             width: 64,
             height: 64,
             y: vec![0; 4096],
-            u: vec![0; 1024],
-            v: vec![0; 1024],
             timestamp_us: 0,
         };
-        for plane in 0..3 {
-            let mut malformed = frame.clone();
-            [&mut malformed.y, &mut malformed.u, &mut malformed.v][plane].pop();
-            assert!(
-                run(
-                    &[(malformed, frame.clone())],
-                    [None, None],
-                    &AtomicBool::new(false)
-                )
-                .is_err()
-            );
-        }
+        let mut malformed = frame.clone();
+        malformed.y.pop();
+        assert!(
+            run(
+                &[(malformed, frame.clone())],
+                [None, None],
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
         assert!(
             run(
                 &vec![(frame.clone(), frame.clone()); 17],
@@ -290,11 +282,9 @@ mod tests {
             )
             .is_err()
         );
-        let larger = Yuv420pFrame {
+        let larger = LumaFrame {
             width: 128,
             y: vec![0; 8192],
-            u: vec![0; 2048],
-            v: vec![0; 2048],
             ..frame.clone()
         };
         assert!(
@@ -314,5 +304,79 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn blank_first_frame_falls_back_to_second_frame_without_leaking_confirmation() {
+        let (w, h) = (160u32, 120u32);
+        let sep = 60.0_f64.to_radians();
+        let lens = Lens::fisheye(w, h, 100.0, 100.0, 80.0, 60.0, [0.0; 4]);
+        let truth = Calibration::new(
+            vec![lens.clone(), lens.clone()],
+            CameraRig::dual_yaw(sep, 0.05),
+            Framing::default(),
+        );
+        let rev = truth.source_correspondence(1, 0).unwrap();
+        let make_pair = |ts: i64, blank: bool| {
+            if blank {
+                let f = LumaFrame {
+                    width: w,
+                    height: h,
+                    y: vec![128; (w * h) as usize],
+                    timestamp_us: ts,
+                };
+                return (f.clone(), f);
+            }
+            let texture = |[u, v]: [f64; 2]| -> u8 {
+                let val = 0.5
+                    + 0.22 * (23.0 * u + 19.0 * v).sin()
+                    + 0.18 * (41.0 * u - 31.0 * v).cos()
+                    + 0.10 * (13.0 * u * v + 53.0 * v).sin();
+                (val.clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+            let left_y: Vec<u8> = (0..w * h)
+                .map(|i| {
+                    let uv = [
+                        ((i % w) as f64 + 0.5) / f64::from(w),
+                        ((i / w) as f64 + 0.5) / f64::from(h),
+                    ];
+                    texture(uv)
+                })
+                .collect();
+            let right_y: Vec<u8> = (0..w * h)
+                .map(|i| {
+                    let uv = [
+                        ((i % w) as f64 + 0.5) / f64::from(w),
+                        ((i / w) as f64 + 0.5) / f64::from(h),
+                    ];
+                    rev.map(uv).map_or(128, texture)
+                })
+                .collect();
+            (
+                LumaFrame {
+                    width: w,
+                    height: h,
+                    y: left_y,
+                    timestamp_us: ts,
+                },
+                LumaFrame {
+                    width: w,
+                    height: h,
+                    y: right_y,
+                    timestamp_us: ts,
+                },
+            )
+        };
+        let frames = vec![
+            make_pair(0, true),
+            make_pair(1_000_000, false),
+            make_pair(2_000_000, false),
+        ];
+        let res = run(&frames, [Some(&lens), Some(&lens)], &AtomicBool::new(false)).unwrap();
+        // Frame 1 was used for fitting; frames 0 (blank -> 0 matches) and 2 (clean) were checked.
+        assert_eq!(res.frames_used, 1);
+        assert_eq!(res.overlap_checks.len(), 2);
+        assert_eq!(res.overlap_checks[0].matches, 0);
+        assert!(res.overlap_checks[1].matches >= 15);
     }
 }

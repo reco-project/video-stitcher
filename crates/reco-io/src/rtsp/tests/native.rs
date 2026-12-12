@@ -63,7 +63,7 @@ fn retained_rtsp_images_survive_pairing_reuse_and_source_destruction() {
     )
     .unwrap();
     assert!(source.is_gpu_resident());
-    assert_eq!(source.info().camera_sizes, [(128, 96); 2]);
+    assert_eq!(source.info().stream_sizes(), [(128, 96); 2]);
     let retained = match &source.shared.lock().inputs[0].images.front().unwrap().image {
         Image::Cuda(frame) => frame.clone(),
         _ => panic!("native owner required"),

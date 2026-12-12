@@ -27,9 +27,8 @@ struct Uniforms {
     flags: vec4<u32>,
     // lens_preview.x: 0.0 = equidistant, 1.0 = full KB4, negative = raw bypass
     // lens_preview.y: split_view (> 0.5 = left half uncorrected, right half corrected)
-    // lens_preview.z: seam_offset (LShape::seam_offset) - shifts only the alpha
-    //   crossfade threshold in extended plane UV units, never plane geometry.
-    // lens_preview.w: show_seam_line (> 0.5 = draw debug line at edge_dist == 0)
+    // lens_preview.z: unused by single-lens undistort preview (reserved, 0.0)
+    // lens_preview.w: unused by single-lens undistort preview (reserved, 0.0)
     lens_preview: vec4<f32>,
 };
 
@@ -90,7 +89,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Compute derivatives in uniform control flow before any bounds rejection.
     let ddx = dpdx(distorted_uv);
     let ddy = dpdy(distorted_uv);
-    let seam_half_width = max(0.0015, fwidth(uv.x) * 0.75);
 
     // Bounds check — v2 uses separate textures (no stacking)
     if !(distorted_uv.x >= 0.0 && distorted_uv.x <= 1.0 &&
@@ -104,79 +102,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Apply YUV-space color transfer
     color = apply_color_transfer(color, u.color_scale.xyz, u.color_offset_blend.xyz);
 
-    // Compute alpha for seam blending (right plane fades in at left edge).
-    // seam_offset (lens_preview.z) shifts only this crossfade threshold within
-    // guaranteed coverage, never the plane geometry itself.
-    var alpha = 1.0;
-    let blend_width = u.color_offset_blend.w;
-    let seam_offset = u.lens_preview.z;
-    let edge_dist = uv.x - seam_offset;
-    if u.flags.x == 1u && edge_dist < blend_width {
-        if blend_width > 0.0 {
-            alpha = smoothstep(0.0, blend_width, edge_dist);
-        } else {
-            alpha = 0.0;
-        }
-    }
-
-    // Seam debug line: thin highlight at the exact seam position (offset
-    // included), reusing `edge_dist` from the alpha computation above so the
-    // line can never disagree with where the blend sits.
-    if u.flags.x == 1u && u.lens_preview.w > 0.5 && abs(edge_dist) < seam_half_width {
-        return vec4<f32>(1.0, 0.15, 0.15, 1.0);
-    }
-
     // Split-view separator line (1px white at the midpoint)
     if u.lens_preview.y > 0.5 && abs(uv.x - 0.5) < 0.001 {
-        return vec4<f32>(1.0, 1.0, 1.0, alpha);
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
 
-    return vec4<f32>(color, alpha);
-}
-
-// Uncovered-pixel fill for the right plane inside its fade band.
-// Blended with OneMinusDstAlpha / DstAlpha and ColorWrites::COLOR so pixels
-// without left-base coverage (dst.a == 0) take the right color while
-// left-covered pixels (dst.a == 1) stay untouched, without altering dst.a.
-@fragment
-fn fs_right_uncovered(in: VertexOutput) -> @location(0) vec4<f32> {
-    let uv = in.uv * 2.0 - vec2<f32>(0.5);
-    let distorted_uv = lens_uv(uv, u.intrinsics, u.dist, u.lens_preview.x);
-    // Compute derivatives in uniform control flow before any discard.
-    let ddx = dpdx(distorted_uv);
-    let ddy = dpdy(distorted_uv);
-    let blend_width = u.color_offset_blend.w;
-    let seam_offset = u.lens_preview.z;
-    let edge_dist = uv.x - seam_offset;
-    if !(edge_dist < blend_width) {
-        discard;
-    }
-    if !(distorted_uv.x >= 0.0 && distorted_uv.x <= 1.0 &&
-         distorted_uv.y >= 0.0 && distorted_uv.y <= 1.0) {
-        discard;
-    }
-    let tex_color = sample_video_aa(distorted_uv, ddx, ddy, u.flags);
-    let color = apply_color_transfer(
-        tex_color.rgb,
-        u.color_scale.xyz,
-        u.color_offset_blend.xyz,
-    );
     return vec4<f32>(color, 1.0);
-}
-
-// Fullscreen triangle to restore opaque output alpha (1.0) after DstAlpha
-// compositing without touching RGB (paired with ColorWrites::ALPHA).
-@vertex
-fn vs_opaque_alpha(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
-    let positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    return vec4<f32>(positions[idx], 0.0, 1.0);
-}
-
-@fragment
-fn fs_opaque_alpha() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
 }

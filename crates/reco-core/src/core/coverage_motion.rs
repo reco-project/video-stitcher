@@ -2,27 +2,13 @@
 
 use super::{StitchCore, StitchCoreError};
 use crate::geometry::{RenderPose, WorldPose};
-use crate::projection::coverage::controller::{Controller, MapConfig};
+use crate::projection::coverage::controller::Controller;
+use crate::render::viewport::ViewportSize;
 
 impl StitchCore {
-    /// Resolve direct preview input without waiting for coverage construction.
-    ///
-    /// While coverage is being prepared, returns validated input unchanged, permitting black edges. Once ready, fits the current pose through coverage. Does not change the user's constrained-look setting or advance the tracking clock. Interactive recording follows this behavior; offline export and automatic tracking use strict pose resolution instead.
-    pub fn constrain_preview_pose(
-        &mut self,
-        previous: RenderPose,
-        requested: RenderPose,
-    ) -> Result<RenderPose, StitchCoreError> {
-        validate_interactive_poses(previous, requested)?;
-        if !self.constrained_look || self.prepare_coverage_preview()?.is_none() {
-            return Ok(requested);
-        }
-        self.constrain_render_pose(previous, requested)
-    }
-
     /// Constrain direct manipulation without advancing the tracking clock or adding inertia.
     ///
-    /// Both arguments and the result are render-space poses, directly usable by render-at-pose methods. Feed the accepted result back into the input control so blocked movement does not accumulate. Yaw requests use the nearest periodic equivalent to the previous pose. Movement follows a supported segment and slides at contact; zoom may move the view inward to fit. A previous pose invalidated by geometry changes or re-enabling constraints is fitted anew. Disabled constraints return the request unchanged. The derived coverage map is built on first use.
+    /// Both arguments and the result are render-space poses, directly usable by render-at-pose methods. Feed the accepted result back into the input control so blocked movement does not accumulate. Yaw requests use the nearest periodic equivalent to the previous pose. Movement follows a supported segment and slides at contact; zoom may move the view inward to fit. A previous pose invalidated by geometry changes or re-enabling constraints is fitted anew. Disabled constraints return the request unchanged. The derived coverage controller is built on first use.
     pub fn constrain_render_pose(
         &mut self,
         previous: RenderPose,
@@ -34,7 +20,7 @@ impl StitchCore {
         }
         self.prepare_coverage()?;
         self.coverage_motion
-            .as_mut()
+            .as_ref()
             .expect("prepared coverage")
             .constrain(previous, requested)
             .map_err(StitchCoreError::Config)
@@ -42,30 +28,58 @@ impl StitchCore {
 
     /// Prepare coverage for the accepted calibration and viewport, returning its vertical FOV cap.
     ///
-    /// Optional warm-up: strict pose constraints call this lazily. Repeated calls preserve the map and motion state. A failed construction leaves the accepted geometry unchanged. Strict geometry edits and viewport resizes rebuild an existing map; preview edits invalidate it. No-op and blend-only edits preserve it.
+    /// Optional warm-up: pose constraints and tracking call this lazily. Repeated calls preserve the controller and motion state, and cache preparation failures until geometry or viewport aspect changes. Strict geometry edits and viewport resizes rebuild an existing controller; preview edits invalidate it. No-op and blend-only edits preserve it.
     pub fn prepare_coverage(&mut self) -> Result<f32, StitchCoreError> {
-        // Strict consumers own synchronous readiness, not a pending preview job.
-        self.pending_coverage = None;
-        if let Some(controller) = &self.coverage_motion {
-            if controller.matches_viewport(self.executor.viewport_size()) {
-                return Ok(controller.cap());
-            }
-            let rebuilt = controller
-                .rebuild(self.calibration(), self.executor.viewport_size())
-                .map_err(StitchCoreError::Config)?;
-            let cap = rebuilt.cap();
-            self.coverage_motion = Some(rebuilt);
-            return Ok(cap);
+        let size = self.executor.viewport_size();
+        if let Some(controller) = &self.coverage_motion
+            && controller.matches_viewport(size)
+        {
+            return Ok(controller.cap());
         }
-        let controller = Controller::new(
-            self.calibration(),
-            self.executor.viewport_size(),
-            MapConfig::default(),
-        )
-        .map_err(StitchCoreError::Config)?;
-        let cap = controller.cap();
-        self.coverage_motion = Some(controller);
-        Ok(cap)
+        if let Some(error) = &self.coverage_error {
+            return Err(StitchCoreError::Config(error.clone()));
+        }
+        match Controller::new(self.calibration(), size) {
+            Ok(controller) => {
+                let cap = controller.cap();
+                self.coverage_motion = Some(controller);
+                self.coverage_error = None;
+                Ok(cap)
+            }
+            Err(error) => {
+                self.coverage_motion = None;
+                self.coverage_error = Some(error.clone());
+                Err(StitchCoreError::Config(error))
+            }
+        }
+    }
+
+    /// Apply preview dimensions immediately, invalidating coverage when the aspect changes.
+    ///
+    /// Coverage is rebuilt lazily on the next pose constraint or [`Self::prepare_coverage`]
+    /// call. Same-aspect resizes preserve coverage and motion. Internal output and readback storage
+    /// are recreated when next used. Recording consumers must retain their encoder dimensions.
+    pub fn resize_preview(&mut self, width: u32, height: u32) -> Result<(), StitchCoreError> {
+        let size = ViewportSize { width, height };
+        size.validate()
+            .map_err(|e| StitchCoreError::Config(e.to_string()))?;
+        if (width, height) == self.output_dims() && self.executor.viewport_size() == &size {
+            return Ok(());
+        }
+        let prev = self.executor.viewport_size();
+        let aspect_changed = u64::from(prev.width) * u64::from(size.height)
+            != u64::from(size.width) * u64::from(prev.height);
+        self.apply_resize(width, height, None)
+            .ok_or_else(|| StitchCoreError::Config("viewport resize rejected".into()))?;
+        if aspect_changed {
+            self.invalidate_preview_coverage();
+        }
+        Ok(())
+    }
+
+    pub(super) fn invalidate_preview_coverage(&mut self) {
+        self.coverage_motion = None;
+        self.coverage_error = None;
     }
 
     /// Resolve one world-space request into a render-space pose over one output frame.
@@ -106,13 +120,7 @@ impl StitchCore {
             self.coverage_motion
                 .as_mut()
                 .expect("prepared coverage")
-                .advance(
-                    self.executor.calibration(),
-                    self.executor.viewport_size(),
-                    requested,
-                    index,
-                    frame_seconds,
-                )
+                .advance(self.executor.calibration(), requested, index, frame_seconds)
                 .map_err(StitchCoreError::Config)?
         };
         if let Some(sink) = self.event_sink.as_deref_mut() {

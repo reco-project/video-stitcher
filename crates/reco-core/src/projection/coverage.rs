@@ -1,15 +1,13 @@
 //! Continuous source support and constrained presentation motion.
 
-mod boundary;
 pub(crate) mod controller;
-mod motion;
 pub(crate) mod native;
 #[cfg(test)]
 mod rendering;
-mod roof;
 
 #[cfg(test)]
-use super::{Cylinder, LShape};
+use super::CameraRig;
+use super::{PreparedInput, SphericalMap};
 #[cfg(test)]
 use crate::calibration::{Framing, Lens};
 use crate::{
@@ -95,116 +93,32 @@ fn certify_rect(
     rotation: f64,
     budget: usize,
 ) -> Certificate {
-    certify_regions(surfaces, &[(min, max)], rotation, budget)
-}
-
-trait SurfaceQuery {
-    fn covers_ndc(&self, min: [f64; 2], max: [f64; 2], rotation_bound: f64) -> bool;
-    fn sample_uv_some(&self, ndc: [f64; 2]) -> bool;
-}
-
-impl<S: SurfaceMap> SurfaceQuery for S {
-    #[inline]
-    fn covers_ndc(&self, min: [f64; 2], max: [f64; 2], rotation_bound: f64) -> bool {
-        SurfaceMap::covers_ndc(self, min, max, rotation_bound)
-    }
-    #[inline]
-    fn sample_uv_some(&self, ndc: [f64; 2]) -> bool {
-        SurfaceMap::sample_uv(self, ndc).is_some()
-    }
-}
-
-impl SurfaceQuery for (Box<dyn SurfaceMap>, BlendRule) {
-    #[inline]
-    fn covers_ndc(&self, min: [f64; 2], max: [f64; 2], rotation_bound: f64) -> bool {
-        self.0.covers_ndc(min, max, rotation_bound)
-    }
-    #[inline]
-    fn sample_uv_some(&self, ndc: [f64; 2]) -> bool {
-        self.0.sample_uv(ndc).is_some()
-    }
-}
-
-fn certify_regions(
-    surfaces: &[(Box<dyn SurfaceMap>, BlendRule)],
-    regions: &[([f64; 2], [f64; 2])],
-    rotation: f64,
-    budget: usize,
-) -> Certificate {
-    certify_regions_with(surfaces, regions, rotation, budget)
-}
-
-fn certify_regions_with<S: SurfaceQuery>(
-    surfaces: &[S],
-    regions: &[([f64; 2], [f64; 2])],
-    rotation: f64,
-    budget: usize,
-) -> Certificate {
     if budget == 0
-        || regions.is_empty()
         || !rotation.is_finite()
         || !(0.0..=std::f64::consts::PI).contains(&rotation)
-        || regions.iter().any(|(min, max)| {
-            (0..2).any(|i| !min[i].is_finite() || !max[i].is_finite() || min[i] > max[i])
-        })
+        || (0..2).any(|i| !min[i].is_finite() || !max[i].is_finite() || min[i] > max[i])
     {
         return Certificate::Unknown;
     }
-    let is_uncovered = |p: [f64; 2]| surfaces.iter().all(|s| !s.sample_uv_some(p));
-    // Fast-fail on uncovered region endpoints before subdividing any side.
-    if regions.len() > 1 {
-        for &(min, max) in regions {
-            if is_uncovered(min) || (max != min && is_uncovered(max)) {
-                return Certificate::Uncovered;
-            }
-        }
-    }
-    let mut inline_stack = [([0.0; 2], [0.0; 2], 0_u32); 64];
-    let mut inline_len = 0_usize;
-    let mut overflow_stack = Vec::new();
-    let use_inline = regions.len() <= 20;
-    if use_inline {
-        for &(min, max) in regions {
-            inline_stack[inline_len] = (min, max, 0);
-            inline_len += 1;
-        }
-    } else {
-        overflow_stack.extend(regions.iter().map(|&(min, max)| (min, max, 0_u32)));
-    }
+    let is_uncovered = |p: [f64; 2]| surfaces.iter().all(|(s, _)| s.sample_uv(p).is_none());
+    let mut stack = [([0.0; 2], [0.0; 2], 0_u32); 96];
+    stack[0] = (min, max, 0);
+    let mut len = 1_usize;
     let mut work = 0;
-    while let Some((lo, hi, depth)) = if use_inline {
-        if inline_len == 0 {
-            None
-        } else {
-            inline_len -= 1;
-            Some(inline_stack[inline_len])
-        }
-    } else {
-        overflow_stack.pop()
-    } {
+    while len > 0 {
+        len -= 1;
+        let (lo, hi, depth) = stack[len];
         if work == budget {
             return Certificate::Unknown;
         }
         work += 1;
-        if surfaces.iter().any(|s| s.covers_ndc(lo, hi, rotation)) {
+        if surfaces.iter().any(|(s, _)| s.covers_ndc(lo, hi, rotation)) {
             continue;
         }
         let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
-        let is_segment = lo[0] == hi[0] || lo[1] == hi[1];
-        if is_segment {
-            // For a 1D segment, depth > 0 children already had both endpoints
-            // verified by their parent (and multi-region calls pre-checked depth 0).
-            let check_ends = depth == 0 && regions.len() == 1;
-            if is_uncovered(mid)
-                || (check_ends && (is_uncovered(lo) || (hi != lo && is_uncovered(hi))))
-            {
+        for p in [lo, hi, [lo[0], hi[1]], [hi[0], lo[1]], mid] {
+            if is_uncovered(p) {
                 return Certificate::Uncovered;
-            }
-        } else {
-            for p in [lo, hi, [lo[0], hi[1]], [hi[0], lo[1]], mid] {
-                if is_uncovered(p) {
-                    return Certificate::Uncovered;
-                }
             }
         }
         if depth >= 40 {
@@ -216,27 +130,20 @@ fn certify_regions_with<S: SurfaceQuery>(
         end[axis] = middle;
         let mut start = lo;
         start[axis] = middle;
-        if use_inline {
-            inline_stack[inline_len] = (start, hi, depth + 1);
-            inline_stack[inline_len + 1] = (lo, end, depth + 1);
-            inline_len += 2;
-        } else {
-            overflow_stack.push((start, hi, depth + 1));
-            overflow_stack.push((lo, end, depth + 1));
-        }
+        stack[len] = (start, hi, depth + 1);
+        stack[len + 1] = (lo, end, depth + 1);
+        len += 2;
     }
     Certificate::Covered
 }
 
 /// Certify whether the 4-segment rectangular outline `[lo, hi]` is covered.
 ///
-/// Checks the 4 unique corners once with `sample_uv_some` up front, then runs
-/// a stack-allocated DFS over the 4 boundary segments calling
-/// `covers_ndc(a, b, rotation)` on each segment and probing each subdivision
-/// midpoint with `sample_uv_some` to fail fast on uncovered regions without
-/// re-probing shared child endpoints.
-fn certify_outline_covered<S: SurfaceQuery>(
-    surfaces: &[S],
+/// Checks the 4 unique corners once up front, then runs a stack-allocated DFS over
+/// the 4 boundary segments calling `covers_ndc(a, b, rotation)` on each segment and
+/// probing each subdivision midpoint to fail fast on uncovered regions.
+fn certify_outline_covered(
+    surfaces: &[(Box<dyn SurfaceMap>, BlendRule)],
     lo: [f64; 2],
     hi: [f64; 2],
     rotation: f64,
@@ -249,7 +156,7 @@ fn certify_outline_covered<S: SurfaceQuery>(
     {
         return false;
     }
-    let is_uncovered = |p: [f64; 2]| surfaces.iter().all(|s| !s.sample_uv_some(p));
+    let is_uncovered = |p: [f64; 2]| surfaces.iter().all(|(s, _)| s.sample_uv(p).is_none());
     for c in [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]] {
         if is_uncovered(c) {
             return false;
@@ -269,14 +176,11 @@ fn certify_outline_covered<S: SurfaceQuery>(
             return false;
         }
         work += 1;
-        if surfaces.iter().any(|s| s.covers_ndc(a, b, rotation)) {
+        if surfaces.iter().any(|(s, _)| s.covers_ndc(a, b, rotation)) {
             continue;
         }
         let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-        if is_uncovered(mid) {
-            return false;
-        }
-        if depth >= 40 {
+        if is_uncovered(mid) || depth >= 40 {
             return false;
         }
         let axis = usize::from(b[1] - a[1] > b[0] - a[0]);
@@ -287,6 +191,154 @@ fn certify_outline_covered<S: SurfaceQuery>(
         start[axis] = middle;
         stack[len] = (start, b, depth + 1);
         stack[len + 1] = (a, end, depth + 1);
+        len += 2;
+    }
+    true
+}
+
+/// Zero-allocation exact 2D certification of a perspective viewport `[-1, 1]^2`
+/// against a precomputed [`PreparedInput`].
+///
+/// - For `CameraRig`, runs exact 2D interval DFS over `[-1, 1]^2`, catching both
+///   exterior boundaries and multi-camera interior junction gaps.
+/// - For mono [`SphericalMap`] surfaces (`Cylinder`, `Equirectangular`, `Panini`),
+///   every uncovered complement component contains a surface pole `(0, ±1, 0)` or
+///   antipode `(0, 0, +1)`. By the Jordan curve theorem on `S²`, exact 1D interval
+///   certification of all 4 viewport edges plus O(1) checks of viewport center and
+///   those 3 singular surface rays is both mathematically exact (zero interior-hole
+///   false positives) and O(N) instead of O(N²) along wide cylinder horizons.
+fn certify_pose_rect(input: &PreparedInput, aspect: f64, pose: RenderPose, budget: usize) -> bool {
+    if budget == 0
+        || !aspect.is_finite()
+        || aspect <= 0.0
+        || !pose.yaw.is_finite()
+        || !pose.pitch.is_finite()
+        || pose.pitch.abs() > std::f32::consts::FRAC_PI_2
+        || !pose.fov_degrees.is_finite()
+        || !(1.0..=178.0).contains(&pose.fov_degrees)
+    {
+        return false;
+    }
+    let chart = SphericalMap::Perspective(pose);
+    let Some(prepared) = chart.prepare(aspect) else {
+        return false;
+    };
+    let sample_any = |ndc: [f64; 2]| -> bool {
+        prepared
+            .ndc_to_ray(ndc)
+            .is_some_and(|ray_w| input.covers_ray(ray_w))
+    };
+
+    if let PreparedInput::Mono {
+        r_world_to_surface, ..
+    } = input
+    {
+        // Fast O(1) full-rectangle certificate when the entire viewport fits in one box.
+        if let Some(ray_box) = chart.ndc_rect_ray_interval([-1.0, -1.0], [1.0, 1.0], aspect)
+            && input.covers_ray_interval(ray_box)
+        {
+            return true;
+        }
+        // Reject enclosed interior polar/antipodal holes (e.g. 360° cylinder north pole).
+        let (right, up, forward) =
+            SphericalMap::perspective_basis(f64::from(pose.yaw), f64::from(pose.pitch));
+        let tan_v = (f64::from(pose.fov_degrees) * 0.5).to_radians().tan();
+        let tan_h = tan_v * aspect;
+        let r_s2w = r_world_to_surface.transpose();
+        for s_ray in [
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+            nalgebra::Vector3::new(0.0, -1.0, 0.0),
+            nalgebra::Vector3::new(0.0, 0.0, 1.0),
+        ] {
+            let ray_w = r_s2w * s_ray;
+            let z = ray_w.dot(&forward);
+            let inside = z > 1e-9
+                && ray_w.dot(&right).abs() <= z * tan_h
+                && ray_w.dot(&up).abs() <= z * tan_v;
+            if inside && !input.covers_ray(ray_w) {
+                return false;
+            }
+        }
+        for pt in [
+            [0.0, 0.0],
+            [-1.0, -1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+        ] {
+            if !sample_any(pt) {
+                return false;
+            }
+        }
+        let mut stack = [([0.0; 2], [0.0; 2], 0_u32); 64];
+        stack[0] = ([-1.0, -1.0], [1.0, -1.0], 0);
+        stack[1] = ([1.0, -1.0], [1.0, 1.0], 0);
+        stack[2] = ([-1.0, 1.0], [1.0, 1.0], 0);
+        stack[3] = ([-1.0, -1.0], [-1.0, 1.0], 0);
+        let mut len = 4_usize;
+        let mut work = 0_usize;
+        while len > 0 {
+            len -= 1;
+            let (a, b, depth) = stack[len];
+            if work == budget {
+                return false;
+            }
+            work += 1;
+            if let Some(ray_box) = chart.ndc_rect_ray_interval(a, b, aspect)
+                && input.covers_ray_interval(ray_box)
+            {
+                continue;
+            }
+            let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+            if !sample_any(mid) || depth >= 40 {
+                return false;
+            }
+            let axis = usize::from(b[1] - a[1] > b[0] - a[0]);
+            let middle = (a[axis] + b[axis]) * 0.5;
+            let mut end = b;
+            end[axis] = middle;
+            let mut start = a;
+            start[axis] = middle;
+            stack[len] = (start, b, depth + 1);
+            stack[len + 1] = (a, end, depth + 1);
+            len += 2;
+        }
+        return true;
+    }
+
+    let mut stack = [([0.0; 2], [0.0; 2], 0_u32); 96];
+    stack[0] = ([-1.0, -1.0], [1.0, 1.0], 0);
+    let mut len = 1_usize;
+    let mut work = 0_usize;
+    while len > 0 {
+        len -= 1;
+        let (lo, hi, depth) = stack[len];
+        if work == budget {
+            return false;
+        }
+        work += 1;
+        if let Some(ray_box) = chart.ndc_rect_ray_interval(lo, hi, aspect)
+            && input.covers_ray_interval(ray_box)
+        {
+            continue;
+        }
+        let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+        for p in [lo, hi, [lo[0], hi[1]], [hi[0], lo[1]], mid] {
+            if !sample_any(p) {
+                return false;
+            }
+        }
+        if depth >= 40 {
+            return false;
+        }
+        let axis = usize::from(hi[1] - lo[1] > hi[0] - lo[0]);
+        let middle = (lo[axis] + hi[axis]) * 0.5;
+        let mut end = hi;
+        end[axis] = middle;
+        let mut start = lo;
+        start[axis] = middle;
+        stack[len] = (start, hi, depth + 1);
+        stack[len + 1] = (lo, end, depth + 1);
         len += 2;
     }
     true
@@ -309,6 +361,7 @@ fn valid_query(cal: &Calibration, size: &ViewportSize, pose: RenderPose) -> bool
         && (1.0..=179.0).contains(&pose.fov_degrees)
 }
 
+#[cfg(test)]
 fn interpolate(a: RenderPose, b: RenderPose, t: f32) -> RenderPose {
     RenderPose {
         yaw: a.yaw + (b.yaw - a.yaw) * t,
@@ -342,7 +395,7 @@ fn certify_orientation_enclosure(
     rectangles: usize,
 ) -> Certificate {
     let rotation = rotation + 2e-6;
-    let aspect = f64::from(size.aspect_ratio());
+    let aspect = f64::from(size.width) / f64::from(size.height);
     let v = (f64::from(mid.fov_degrees).to_radians() * 0.5).tan();
     let h = v * aspect;
     let e = 2.0 * (rotation * 0.5).sin() * (1.0 + h * h + v * v).sqrt();
@@ -352,8 +405,6 @@ fn certify_orientation_enclosure(
     let x = (h + e) / (h * (1.0 - e)) * (1.0 + 1e-6);
     let y = (v + e) / (v * (1.0 - e)) * (1.0 + 1e-6);
     let maps = cal.surface_maps(size, mid);
-    // Temporal subdivision cannot compensate for an insufficient spatial
-    // budget, even when both endpoints are the same covered pose.
     certify_rect(&maps, [-x, -y], [x, y], rotation, rectangles)
 }
 
@@ -400,21 +451,8 @@ fn stereo() -> Calibration {
     );
     Calibration::new(
         vec![l.clone(), l],
-        LShape {
-            intersect: 0.5446,
-            x_ty: 0.00476,
-            x_rz: 0.00753,
-            z_rx: -0.00431,
-            x_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.0,
-            seam_offset: 0.0,
-        },
-        Framing {
-            axis_offset: 0.2398,
-            tilt: 0.0,
-            roll: 0.0,
-        },
+        CameraRig::dual_yaw(75.0_f64.to_radians(), 0.0),
+        Framing::default(),
     )
 }
 

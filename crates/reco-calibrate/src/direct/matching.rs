@@ -10,7 +10,7 @@ use reco_core::{calibration::Calibration, projection::SourceCorrespondence};
 pub(crate) struct Image<T = f64> {
     width: usize,
     height: usize,
-    values: Vec<T>,
+    values: std::sync::Arc<Vec<T>>,
 }
 
 impl<T: Copy + Into<f64>> Image<T> {
@@ -22,8 +22,8 @@ impl<T: Copy + Into<f64>> Image<T> {
         &self.values
     }
 
-    pub(crate) fn into_values(self) -> Vec<T> {
-        self.values
+    pub(crate) fn values_arc(&self) -> std::sync::Arc<Vec<T>> {
+        std::sync::Arc::clone(&self.values)
     }
 
     pub(crate) fn valid_layout(width: usize, height: usize) -> bool {
@@ -49,7 +49,7 @@ impl<T: Copy + Into<f64>> Image<T> {
         Ok(Self {
             width,
             height,
-            values,
+            values: std::sync::Arc::new(values),
         })
     }
 
@@ -289,7 +289,7 @@ fn map_patch<T>(
         .collect()
 }
 
-pub(crate) fn measure<T: Copy + Into<f64> + Sync>(
+pub(crate) fn measure<T: Copy + Into<f64> + Send + Sync>(
     calibration: &Calibration,
     images: &[Image<T>; 2],
     patches: &[Vec<[f64; 2]>],

@@ -469,7 +469,7 @@ fn hdr_hlg_and_pq_bt2020_metadata_roundtrips_for_h264_and_hevc() {
 fn stitch_job_exports_bt2020_pixels_and_rejects_mixed_hdr_sdr() {
     use ffmpeg_next::color::{Primaries, Space, TransferCharacteristic};
     use reco_core::calibration::{Calibration, Framing, Lens};
-    use reco_core::projection::LShape;
+    use reco_core::projection::CameraRig;
     use reco_io::StitchJob;
     use reco_io::ffmpeg::ColorMetadata;
     use std::sync::Arc;
@@ -508,18 +508,9 @@ fn stitch_job_exports_bt2020_pixels_and_rejects_mixed_hdr_sdr() {
         let lens = Lens::fisheye(64, 64, 32.0, 32.0, 32.0, 32.0, [0.0; 4]);
         Calibration::new(
             vec![lens.clone(), lens],
-            LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
-            },
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
             Framing {
-                axis_offset: 0.25,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },

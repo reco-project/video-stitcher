@@ -152,7 +152,7 @@ impl super::StitchCore {
     ///
     /// Temporary inference errors are warned-and-dropped. Unsupported frame kinds return a configuration error identifying the detector, camera and supplied input. Successful measurements from other cameras are retained, including when this call returns an error. See `unsupported_detector_input_is_reported_in_immediate_and_lookahead_sessions`.
     ///
-    /// `capture_times_us` is empty for unidentified images, or contains one nonnegative capture time per calibration camera. An already successfully analysed image is not inferred again; failed inference can be retried. Replacing the detector or invalidating calibration clears this history.
+    /// `capture_times_us` is empty for unidentified images, or contains one nonnegative capture time per physical input stream. An already successfully analysed image is not inferred again; failed inference can be retried. Replacing the detector or invalidating calibration clears this history.
     ///
     /// Invalid camera indices, timestamp shape or regressing capture times return an error before inference. See `capture_identity_handles_retry_empty_results_and_invalidation`.
     pub fn run_detection_frames(
@@ -160,8 +160,15 @@ impl super::StitchCore {
         frames: &[(CameraIndex, DetectorFrame<'_>)],
         capture_times_us: &[i64],
     ) -> Result<(), super::StitchCoreError> {
+        let layout = self.stream_layout();
         let count = self.calibration().projection.camera_count();
-        if (!capture_times_us.is_empty() && capture_times_us.len() != count)
+        let stream_count = layout.stream_count();
+        if self.detector.is_some() && layout.is_packed() {
+            return Err(super::StitchCoreError::Config(
+                "object detection is not supported on frame-packed (stacked) streams".into(),
+            ));
+        }
+        if (!capture_times_us.is_empty() && capture_times_us.len() != stream_count)
             || capture_times_us.iter().any(|&time| time < 0)
             || frames.iter().any(|(camera, _)| *camera >= count)
         {
@@ -169,9 +176,13 @@ impl super::StitchCore {
                 "detection cameras and capture times must match the calibration".into(),
             ));
         }
+        let camera_capture_time = |camera: usize| -> Option<i64> {
+            let stream = layout.camera_stream(camera);
+            capture_times_us.get(stream).copied()
+        };
         for (camera, _) in frames {
-            if let (Some(&time), Some(Some(last))) = (
-                capture_times_us.get(*camera),
+            if let (Some(time), Some(Some(last))) = (
+                camera_capture_time(*camera),
                 self.detected_capture_times.get(*camera),
             ) && time < *last
             {
@@ -180,6 +191,7 @@ impl super::StitchCore {
                 ));
             }
         }
+        let camera_streams: Vec<usize> = (0..count).map(|cam| layout.camera_stream(cam)).collect();
         let Some(ref mut detector) = self.detector else {
             return Ok(());
         };
@@ -187,7 +199,7 @@ impl super::StitchCore {
         let mut out = Vec::new();
         let mut unsupported_input = None;
         for (camera, frame) in frames {
-            let capture_time = capture_times_us.get(*camera).copied();
+            let capture_time = capture_times_us.get(camera_streams[*camera]).copied();
             if capture_time.is_some() && self.detected_capture_times[*camera] == capture_time {
                 continue;
             }
@@ -250,7 +262,7 @@ impl super::StitchCore {
             return Ok(());
         };
         capture
-            .validate(self.calibration().projection.camera_count())
+            .validate(self.stream_layout().stream_count())
             .map_err(super::StitchCoreError::Config)?;
         let Some(max_age) = capture.max_age_us else {
             return Ok(());
@@ -286,6 +298,11 @@ impl super::StitchCore {
         capture_times_us: &[i64],
     ) -> Result<(), super::StitchCoreError> {
         use crate::source::FrameSet;
+        if self.detector.is_some() && self.stream_layout().is_packed() {
+            return Err(super::StitchCoreError::Config(
+                "object detection is not supported on frame-packed (stacked) streams".into(),
+            ));
+        }
         frame
             .validate_host_images(self.source_sizes())
             .map_err(super::StitchCoreError::Config)?;

@@ -39,6 +39,11 @@ impl StitchSession {
         if !due {
             return Ok(false);
         }
+        if self.core.stream_layout().is_packed() {
+            return Err(SessionError::Config(
+                "object detection is not supported on frame-packed (stacked) streams".into(),
+            ));
+        }
         use crate::source::NativeFrameSet;
         match native {
             #[cfg(target_os = "linux")]
@@ -139,14 +144,14 @@ impl StitchSession {
     ) -> Result<(), SessionError> {
         crate::profile_scope!("detect_wgpu_nv12");
         let sizes = self.core.source_sizes();
-        let rotations = [self.left_rotation, self.right_rotation];
-        if rotations
+        if self
+            .camera_rotations
             .iter()
             .any(|&rotation| !matches!(rotation.rem_euclid(360), 0 | 180))
         {
             return Err(SessionError::Config(format!(
-                "GPU WgpuNv12 detection only supports 0° and 180° camera rotations (got left={}°, right={}°)",
-                self.left_rotation, self.right_rotation
+                "GPU WgpuNv12 detection only supports 0° and 180° camera rotations (got {:?}°)",
+                self.camera_rotations
             )));
         }
         let frames: Vec<_> = views
@@ -160,7 +165,12 @@ impl StitchSession {
                         uv_view,
                         width: sizes[camera].0,
                         height: sizes[camera].1,
-                        rotation: rotations.get(camera).copied().unwrap_or(0).rem_euclid(360),
+                        rotation: self
+                            .camera_rotations
+                            .get(camera)
+                            .copied()
+                            .unwrap_or(0)
+                            .rem_euclid(360),
                     },
                 )
             })

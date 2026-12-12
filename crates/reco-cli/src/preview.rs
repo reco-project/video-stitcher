@@ -89,6 +89,7 @@ impl RecordingClock {
 /// Configuration for the interactive preview window.
 pub(crate) struct PreviewConfig<'a> {
     pub(crate) inputs: &'a [String],
+    pub(crate) input_layout: Option<crate::stitch::input::InputLayout>,
     pub(crate) calibration_path: &'a str,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -105,6 +106,7 @@ pub(crate) fn run_preview(
 ) -> anyhow::Result<()> {
     let PreviewConfig {
         inputs,
+        input_layout,
         calibration_path,
         width,
         height,
@@ -122,22 +124,36 @@ pub(crate) fn run_preview(
     // Blend lives on the calibration document; --blend is an explicit
     // override, otherwise the saved value is used (and hotkey edits
     // mutate the document directly - no shadow copy).
+    let expected_inputs = if input_layout.is_some() {
+        1
+    } else {
+        cal.projection.camera_count()
+    };
     anyhow::ensure!(
-        inputs.len() == cal.projection.camera_count(),
-        "calibration requires {} inputs, got {}",
-        cal.projection.camera_count(),
+        inputs.len() == expected_inputs,
+        "calibration requires {} input(s), got {}",
+        expected_inputs,
         inputs.len()
     );
+    if input_layout.is_some() && sync_offset.is_some() {
+        anyhow::bail!(
+            "--input-layout cannot be combined with --sync-offset (packed frames are already synchronized)"
+        );
+    }
     if let Some(b) = blend_width {
-        let l_shape = cal
+        anyhow::ensure!(
+            cal.projection.has_seam(),
+            "--blend requires a multi-camera rig projection with a seam"
+        );
+        let rig = cal
             .projection
-            .l_shape_mut()
-            .ok_or_else(|| anyhow::anyhow!("--blend requires a projection with a seam"))?;
+            .camera_rig_mut()
+            .ok_or_else(|| anyhow::anyhow!("--blend requires a multi-camera rig projection"))?;
         eprintln!(
             "Seam blend: --blend {b} overrides the calibration's {}",
-            l_shape.blend_width
+            rig.blend_width_rad
         );
-        l_shape.blend_width = b;
+        rig.blend_width_rad = b;
     }
 
     // Use calibration's sync offset unless the user explicitly overrode it
@@ -150,7 +166,16 @@ pub(crate) fn run_preview(
         (cal.framing.tilt as f32).to_degrees()
     };
 
-    let spec = reco_io::SourceSpec::parse_inputs(inputs)?.with_sync_offset(effective_sync)?;
+    let spec = crate::stitch::input::build_file_or_stacked_spec(
+        inputs,
+        input_layout,
+        cal.projection.camera_count(),
+    )?;
+    let spec = if input_layout.is_none() {
+        spec.with_sync_offset(effective_sync)?
+    } else {
+        spec
+    };
     let event_loop = EventLoop::new()?;
     let rig_roll = cal.framing.roll as f32;
 
@@ -429,11 +454,7 @@ impl App {
         };
         self.preview = Some(
             session
-                .prepare_preview_frame(
-                    frame.images,
-                    source.yuv_color(),
-                    [source.left_rotation(), source.right_rotation()],
-                )
+                .prepare_preview_frame(frame.images, source.yuv_color(), &source.camera_rotations())
                 .context("Preview preparation failed")?,
         );
         self.frame_count += 1;
@@ -464,7 +485,7 @@ impl App {
     fn apply_camera(&mut self) {
         if let Some(session) = &mut self.session {
             session.core_mut().set_constrained_look(self.clamp_enabled);
-            match self.pose.constrain_preview(session.core_mut()) {
+            match self.pose.constrain(session.core_mut()) {
                 Ok(()) => self.coverage_error_reported = false,
                 Err(error) => {
                     if !self.coverage_error_reported {
@@ -558,7 +579,7 @@ impl App {
             GpuExecutorConfig {
                 calibration: self.cal.clone(),
                 viewport_size,
-                source_sizes: info.camera_sizes.clone(),
+                stream_layout: info.layout.clone(),
                 input_format: reco_core::render::renderer::InputFormat::Yuv420p,
                 output_format: render_format,
                 full_range: false,
@@ -589,14 +610,21 @@ impl App {
         );
         println!(
             "Preview ready: {}x{} input, {}x{} window, {gpu_name}, {surface_format:?}, {mode}",
-            info.camera_sizes[0].0, info.camera_sizes[0].1, self.width, self.height,
+            info.stream_sizes()[0].0,
+            info.stream_sizes()[0].1,
+            self.width,
+            self.height,
         );
         println!("Controls: Space = play/pause, N = next, P = skip 30, Q = quit");
         println!("          R = toggle recording, [/] = seek -/+ 5s, Home = restart");
         println!("          Arrows/drag = pan, +/-/scroll = zoom");
-        println!("          3/4 = axis offset, C = toggle clamping, S = save calibration");
-        if self.cal.projection.l_shape().is_some() {
-            println!("          1/2 = intersect, 5/6 = vertical align, B = cycle blend width");
+        println!("          3/4 = yaw framing, C = toggle clamping, S = save calibration");
+        if self.cal.projection.has_seam() {
+            println!(
+                "          1/2 = camera separation, 5/6 = relative pitch, B = cycle blend width"
+            );
+        }
+        if self.cal.projection.camera_rig().is_some() {
             println!("          7/8 = focal length, 9/0 = k1 distortion (barrel/pincushion)");
         }
 
@@ -699,30 +727,36 @@ impl ApplicationHandler for App {
                             ) => {
                                 self.edit_calibration(|cal| {
                                     if key == KeyCode::Digit3 {
-                                        cal.framing.axis_offset += 0.005;
+                                        cal.framing.yaw += 0.01;
                                         return;
                                     }
                                     if key == KeyCode::Digit4 {
-                                        cal.framing.axis_offset -= 0.005;
+                                        cal.framing.yaw -= 0.01;
                                         return;
                                     }
-                                    let Some(layout) = cal.projection.l_shape_mut() else {
+                                    let Some(rig) = cal.projection.camera_rig_mut() else {
                                         return;
                                     };
                                     match key {
-                                        KeyCode::Digit1 => {
-                                            layout.intersect = (layout.intersect + 0.01).min(1.0)
+                                        KeyCode::Digit1 if rig.cameras.len() >= 2 => {
+                                            rig.cameras[0].apply_so3_delta(0.0, -0.005, 0.0);
+                                            rig.cameras[1].apply_so3_delta(0.0, 0.005, 0.0);
                                         }
-                                        KeyCode::Digit2 => {
-                                            layout.intersect = (layout.intersect - 0.01).max(0.0)
+                                        KeyCode::Digit2 if rig.cameras.len() >= 2 => {
+                                            rig.cameras[0].apply_so3_delta(0.0, 0.005, 0.0);
+                                            rig.cameras[1].apply_so3_delta(0.0, -0.005, 0.0);
                                         }
-                                        KeyCode::Digit5 => layout.x_ty += 0.005,
-                                        KeyCode::Digit6 => layout.x_ty -= 0.005,
-                                        KeyCode::KeyB => {
-                                            layout.blend_width = if layout.blend_width >= 0.19 {
+                                        KeyCode::Digit5 if rig.cameras.len() >= 2 => {
+                                            rig.cameras[1].apply_so3_delta(0.005, 0.0, 0.0);
+                                        }
+                                        KeyCode::Digit6 if rig.cameras.len() >= 2 => {
+                                            rig.cameras[1].apply_so3_delta(-0.005, 0.0, 0.0);
+                                        }
+                                        KeyCode::KeyB if rig.cameras.len() >= 2 => {
+                                            rig.blend_width_rad = if rig.blend_width_rad >= 0.19 {
                                                 0.0
                                             } else {
-                                                layout.blend_width + 0.05
+                                                rig.blend_width_rad + 0.05
                                             };
                                         }
                                         KeyCode::Digit7 | KeyCode::Digit8 => {
@@ -743,12 +777,12 @@ impl ApplicationHandler for App {
                                                 lens.distortion[0] += delta;
                                             }
                                         }
-                                        _ => unreachable!(),
+                                        _ => {}
                                     }
                                 });
                                 println!(
-                                    "projection: {:?}, camera_axis_offset: {:.4}",
-                                    self.cal.projection, self.cal.framing.axis_offset,
+                                    "projection: {:?}, framing: {:?}",
+                                    self.cal.projection, self.cal.framing,
                                 );
                             }
                             PhysicalKey::Code(KeyCode::KeyC) if !event.repeat => {
@@ -939,17 +973,17 @@ impl ApplicationHandler for App {
             self.needs_redraw = true;
         }
 
-        let mut resizing = false;
+        let mut needs_clamp = false;
         if !self.is_recording()
             && let Some(session) = &mut self.session
         {
             let before = session.core().output_dims();
             match session.resize_preview(self.width, self.height) {
                 Ok(()) => {
-                    resizing =
-                        self.clamp_enabled && session.core().coverage_max_fov_degrees().is_none();
                     if session.core().output_dims() != before {
                         self.needs_redraw = true;
+                        needs_clamp = self.clamp_enabled
+                            && session.core().coverage_max_fov_degrees().is_none();
                     }
                 }
                 Err(error) => {
@@ -960,21 +994,16 @@ impl ApplicationHandler for App {
             }
         }
 
-        if resizing {
+        if needs_clamp {
             let before = self.pose.current_pose();
             self.apply_camera();
             self.needs_redraw |= self.pose.current_pose() != before;
-            resizing = !self.coverage_error_reported;
         }
 
         if self.playing {
             self.advance_playback();
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 self.last_frame_time + self.frame_duration,
-            ));
-        } else if resizing {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + std::time::Duration::from_millis(16),
             ));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -1026,7 +1055,7 @@ mod tests {
     #[test]
     fn preview_timing_rejects_unknown_fps() {
         let mut info = SourceInfo {
-            camera_sizes: vec![(64, 64)],
+            layout: reco_core::source::StreamLayout::separate(vec![(64, 64)]),
             fps: 0.0,
             fps_rational: None,
             total_frames: None,

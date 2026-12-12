@@ -129,7 +129,7 @@ fn mixed_extents_keep_one_staging_device_across_seek_generations() {
     for pair in [[first.clone(), other.clone()], [other, first]] {
         let mut source = FileSource::open(&pair, &gpu, 0).unwrap();
         assert!(source.is_gpu_resident());
-        let sizes = source.info().camera_sizes;
+        let sizes = source.info().stream_sizes().to_vec();
         assert_ne!(sizes[0], sizes[1]);
         let mut staging =
             D3d11StagingPool::new(&gpu, &sizes, 2, source.gpu_pixel_format()).unwrap();

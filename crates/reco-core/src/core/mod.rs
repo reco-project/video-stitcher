@@ -13,9 +13,10 @@
 //!
 //! `StitchCore` composes the foundation traits:
 //!
-//! - The internal `ProjectionGeometry` trait - camera-geometry contract,
-//!   implemented directly by the calibration projection's parameter
-//!   structs ([`LShape`](crate::projection::LShape),
+//! - [`Projection`](crate::calibration::Projection) and [`SphericalMap`](crate::projection::SphericalMap)
+//!   unify multi-camera rigs and mono surfaces ([`CameraRig`](crate::projection::CameraRig),
+//!   [`Panini`](crate::projection::Panini),
+//!   [`Equirectangular`](crate::projection::Equirectangular),
 //!   [`Cylinder`](crate::projection::Cylinder)). The executor reads it
 //!   through the document; the engine reads it back for coverage
 //!   construction.
@@ -37,7 +38,6 @@ mod pose;
 mod render;
 pub mod replay_buffer;
 mod replay_management;
-mod resize;
 #[cfg(test)]
 mod submission_tests;
 pub mod types;
@@ -73,7 +73,7 @@ use self::types::{StackedReplayRecorder, StitchCoreError};
 ///   (and, on the GPU arm, the wgpu pipeline).
 /// - An `RgbaReadback` triple-buffered staging ring for CPU delivery
 ///   (GPU executors only; the CPU path returns owned bytes).
-/// - A lazily derived coverage map shared by manual input and automatic motion.
+/// - A lazily derived coverage controller shared by manual input and automatic motion.
 /// - Optional [`Tracker`]s and an optional [`Panner`] that together
 ///   drive the viewport pose, plus a pipeline-stage chain.
 /// - An optional [`ReplayBuffer`].
@@ -99,7 +99,7 @@ pub struct StitchCore {
     pub(crate) output_height: u32,
 
     pub(crate) coverage_motion: Option<crate::projection::coverage::controller::Controller>,
-    pending_coverage: Option<resize::PendingCoverage>,
+    pub(crate) coverage_error: Option<String>,
 
     /// Per-class trackers that feed a shared [`WorldState`](crate::detect::tracker::WorldState)
     /// consumed by [`StitchCore::panner`]. Slot-based on purpose:
@@ -181,10 +181,7 @@ impl StitchCore {
             StitchExecutor::name(&executor)
         );
 
-        let constrained_look = !matches!(
-            executor.calibration().projection,
-            crate::calibration::Projection::Panorama(_)
-        );
+        let constrained_look = true;
         Ok(Self {
             #[cfg(feature = "gpu")]
             stacked_gpu_recorder: None,
@@ -195,7 +192,7 @@ impl StitchCore {
             output_width,
             output_height,
             coverage_motion: None,
-            pending_coverage: None,
+            coverage_error: None,
             ball_tracker: None,
             player_tracker: None,
             panner: None,
@@ -377,7 +374,7 @@ impl StitchCore {
     /// (frames in flight in the old ring are dropped) and the executor's
     /// packed delivery discards pending images and their timestamps together.
     /// Configured coverage motion is rebuilt before the resize is accepted. A failed
-    /// map rebuild returns `None` without changing the viewport or motion state.
+    /// coverage rebuild returns `None` without changing the viewport or motion state.
     pub fn resize(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
         if width == 0 || height == 0 {
             return None;
@@ -398,8 +395,8 @@ impl StitchCore {
                 !controller
                     .matches_viewport(&crate::render::viewport::ViewportSize { width, height })
             })
-            .map(|controller| {
-                controller.rebuild(
+            .map(|_| {
+                crate::projection::coverage::controller::Controller::new(
                     self.calibration(),
                     &crate::render::viewport::ViewportSize { width, height },
                 )
@@ -421,10 +418,16 @@ impl StitchCore {
         height: u32,
         rebuilt: Option<crate::projection::coverage::controller::Controller>,
     ) -> Option<(u32, u32)> {
+        let prev = self.executor.viewport_size().clone();
+        let aspect_changed =
+            u64::from(prev.width) * u64::from(height) != u64::from(width) * u64::from(prev.height);
         let accepted = self.executor.resize(width, height);
         if accepted.is_some() {
             if let Some(controller) = rebuilt {
                 self.coverage_motion = Some(controller);
+                self.coverage_error = None;
+            } else if aspect_changed {
+                self.coverage_error = None;
             }
             self.output_width = width;
             self.output_height = height;
@@ -449,7 +452,7 @@ impl StitchCore {
 
     /// Configure clockwise source camera rotations (`0`, `90`, `180`, `270` degrees)
     /// applied at GPU sample time (for rotated mounts). CPU sources rotate buffers at decode.
-    pub fn set_camera_rotations(&mut self, rotations: [i32; 2]) -> Result<(), StitchCoreError> {
+    pub fn set_camera_rotations(&mut self, rotations: &[i32]) -> Result<(), StitchCoreError> {
         self.executor.set_camera_rotations(rotations)?;
         Ok(())
     }
@@ -459,7 +462,28 @@ impl StitchCore {
         self.executor.set_show_seam_line(show);
     }
 
-    /// Connected coverage FOV cap, or `None` before the map has been prepared.
+    /// Override the output chart (`Panini` / `Equirectangular`) on all rendered frames,
+    /// or `None` to return to dynamic `Perspective(pose)`.
+    ///
+    /// Validates `chart` before applying and automatically disables perspective
+    /// `constrained_look` when setting an explicit output chart override so wide-chart
+    /// Panini/Equirectangular exports do not require perspective coverage construction.
+    pub fn set_output_chart_override(
+        &mut self,
+        chart: Option<crate::projection::SphericalMap>,
+    ) -> Result<(), StitchCoreError> {
+        if let Some(c) = chart {
+            c.validate()
+                .map_err(|e| StitchCoreError::Config(e.to_string()))?;
+        }
+        self.executor.set_output_chart_override(chart)?;
+        if chart.is_some() {
+            self.set_constrained_look(false);
+        }
+        Ok(())
+    }
+
+    /// Connected coverage FOV cap, or `None` before coverage has been prepared.
     pub fn coverage_max_fov_degrees(&self) -> Option<f32> {
         self.coverage_motion.as_ref().map(|c| c.cap())
     }
@@ -481,7 +505,7 @@ impl StitchCore {
     ///
     /// Applies to [`Self::advance_pose`], panner-driven push submits and session
     /// presentation. Disabling it bypasses coverage but retains world-to-render
-    /// orientation. Changing the flag resets the motion clock, not the map.
+    /// orientation. Changing the flag resets the motion clock, not the controller.
     /// Explicit render-at-pose methods consume an already-resolved render pose.
     ///
     pub fn set_constrained_look(&mut self, enabled: bool) {
@@ -511,7 +535,7 @@ impl StitchCore {
     /// When set, [`Self::advance_pose`] returns this exact pose on every frame without
     /// running coverage clamping or world-to-render conversion, and disables
     /// `constrained_look` so static exports (such as native panorama) do not build
-    /// a panning coverage roof.
+    /// a panning coverage controller.
     pub fn set_fixed_pose(&mut self, pose: Option<RenderPose>) {
         if pose.is_some() {
             self.set_constrained_look(false);
@@ -521,14 +545,13 @@ impl StitchCore {
 
     /// Short name of the active projection (for logs + UI labels).
     pub fn projection_name(&self) -> &'static str {
-        self.executor.geometry().name()
+        self.executor.projection().name()
     }
 
-    /// Camera count the active projection consumes (one submitted frame
-    /// per camera plane). For today's stereo L-shape this is `2`; a
-    /// mono projection exposes `1`.
+    /// Camera count the active projection consumes. For a stereo `CameraRig`
+    /// this is `2` (or `N` for multi-camera rigs); a mono projection exposes `1`.
     pub fn camera_count(&self) -> usize {
-        self.executor.geometry().camera_count()
+        self.executor.projection().camera_count()
     }
 
     // -----------------------------------------------------------------
@@ -568,7 +591,12 @@ impl StitchCore {
         (self.output_width, self.output_height)
     }
 
-    /// Source frame dimensions `(width, height)` per camera.
+    /// Physical-stream-to-logical-camera sampling layout configured on the executor.
+    pub fn stream_layout(&self) -> &crate::source::StreamLayout {
+        self.executor.stream_layout()
+    }
+
+    /// Physical stream frame dimensions `(width, height)`.
     pub fn source_sizes(&self) -> &[(u32, u32)] {
         self.executor.source_sizes()
     }
@@ -814,7 +842,7 @@ mod tests {
 
         assert_eq!(core.output_dims(), (w, h));
         assert_eq!(core.camera_count(), 2);
-        assert_eq!(core.projection_name(), "l-shape-stereo-2camera");
+        assert_eq!(core.projection_name(), "camera-rig-2camera");
         assert!(
             core.prepare_coverage().is_ok(),
             "coverage builds without a GPU"
@@ -822,7 +850,11 @@ mod tests {
         assert!(core.coverage_max_fov_degrees().is_some());
 
         let mut calibration = core.calibration().clone();
-        calibration.projection.l_shape_mut().unwrap().blend_width = 0.1;
+        calibration
+            .projection
+            .camera_rig_mut()
+            .unwrap()
+            .blend_width_rad = 0.1;
         calibration.framing.tilt = 0.2;
         core.update_calibration(calibration).unwrap();
         assert!((core.calibration().projection.blend_width() - 0.1).abs() < 1e-6);
@@ -1153,7 +1185,7 @@ mod tests {
         };
         let mut resized = create(80, 48);
         let frame = resized
-            .prepare_preview_frame(frames(), Default::default(), [0; 2])
+            .prepare_preview_frame(frames(), Default::default(), &[0; 2])
             .unwrap();
         for (width, height) in [(80, 48), (81, 49), (48, 80), (256, 144), (80, 48)] {
             resized.resize_preview(width, height).unwrap();

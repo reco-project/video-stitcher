@@ -1,8 +1,7 @@
 //! Direct render-space viewport pose control shared by interactive consumers.
 //!
 //! Consumers supply pixel drags, wheel ticks, or [`ControlIntent`] commands to
-//! update a pending render-space target. Call [`PoseControl::constrain`] (or
-//! [`PoseControl::constrain_preview`] for non-blocking preview) before
+//! update a pending render-space target. Call [`PoseControl::constrain`] before
 //! rendering to accept the target through [`StitchCore`] coverage. Successful
 //! acceptance replaces both pending and accepted poses so blocked motion does
 //! not accumulate when releasing or reversing a drag. Automatic tracking and
@@ -228,15 +227,6 @@ impl PoseControl {
         Ok(())
     }
 
-    /// Accept interactive input, including preview recording, allowing black
-    /// edges while core prepares coverage. Offline export and automatic
-    /// tracking require strict coverage resolution via [`Self::constrain`].
-    pub fn constrain_preview(&mut self, core: &mut StitchCore) -> Result<(), StitchCoreError> {
-        let accepted = core.constrain_preview_pose(self.current, self.target)?;
-        self.set_pose(accepted);
-        Ok(())
-    }
-
     /// Replace current and target after a coordinate-frame change.
     ///
     /// Accepts finite poses with FOV in `[1, 179]`, including coverage results
@@ -282,16 +272,8 @@ mod tests {
     fn cpu_core(arc_deg: f64) -> StitchCore {
         let cal = Calibration::new(
             vec![Lens::flat(64, 32)],
-            Cylinder {
-                radius: 20.0,
-                arc_deg,
-                surface_height: None,
-            },
-            Framing {
-                axis_offset: 0.0,
-                tilt: 0.0,
-                roll: 0.0,
-            },
+            Cylinder::symmetric_deg(arc_deg, 90.0),
+            Framing::default(),
         );
         let source_sizes = vec![(64, 32); cal.projection.camera_count()];
         let executor = CpuExecutor::new(
@@ -512,14 +494,14 @@ mod tests {
         control.constrain(&mut constrained).unwrap();
         assert!(control.current_pose().yaw < accepted.yaw);
 
-        // Preview acceptance updates both current and target poses.
+        // Unconstrained acceptance updates both current and target poses.
         let preview_target = RenderPose {
             yaw: 0.1,
             pitch: -0.05,
             fov_degrees: 50.0,
         };
         control.set_target(preview_target);
-        control.constrain_preview(&mut unconstrained).unwrap();
+        control.constrain(&mut unconstrained).unwrap();
         assert_eq!(control.current_pose(), preview_target);
         assert_eq!(control.target_pose(), preview_target);
 

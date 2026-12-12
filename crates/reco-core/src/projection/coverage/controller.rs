@@ -1,124 +1,85 @@
-//! Fixed-timestep presentation control over a calibration-derived coverage map.
-use super::*;
-use crate::geometry::WorldPose;
+//! Direct real-time coverage controller backed by exact 2D interval certification.
 
-/// Internal construction precision and angular chart. Coverage certifies the viewport exterior, not enclosed source holes or blending.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct MapConfig {
-    /// Render-space yaw chart, in radians.
-    pub yaw: [f32; 2],
-    /// Render-space pitch chart, in radians.
-    pub pitch: [f32; 2],
-    /// Number of chart cells along yaw and pitch.
-    pub cells: [usize; 2],
-    /// Minimum and maximum vertical FOV represented by the map, in degrees.
-    pub fov: [f32; 2],
-    /// Required connected viewport-centre yaw travel, in render-space radians. By default, use the span of mapped input-camera centres when available.
-    pub required_yaw: Option<[f32; 2]>,
-    /// Map construction precision in vertical FOV degrees.
-    pub tolerance: f32,
-}
+use super::certify_pose_rect;
+use crate::{
+    calibration::Calibration,
+    geometry::{RenderPose, WorldPose},
+    projection::{PreparedInput, SphericalMap},
+    render::viewport::ViewportSize,
+};
+use nalgebra::Vector3;
 
-impl Default for MapConfig {
-    fn default() -> Self {
-        Self {
-            yaw: [-std::f32::consts::PI, std::f32::consts::PI],
-            pitch: [-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2],
-            cells: [512, 256],
-            fov: [1.0, 178.0],
-            required_yaw: None,
-            tolerance: 0.05,
-        }
-    }
-}
+const MIN_FOV: f32 = 1.0;
+const MAX_FOV: f32 = 178.0;
+/// Maximum horizontal half-tangent (`tan(179.5° / 2)`), rejecting singular
+/// near-180° perspective viewports (e.g. `100_000 x 1`).
+const MAX_HORIZONTAL_HALF_TAN: f64 = 229.181_66;
+const CERTIFY_BUDGET: usize = 512;
 
-#[cfg(test)]
-mod tests;
+const RATE: f32 = 0.9;
+const ACCEL: f32 = 0.6;
+const ZOOM_RATE: f32 = 30.0;
+const MAX_ORTHO_RATIO: f32 = 0.35;
+const CAP_MARGIN_DEG: f32 = 0.02;
+const MAX_FRAME_SECONDS: f32 = 1.0e6;
+const MAX_PITCH: f32 = std::f32::consts::FRAC_PI_2;
 
+/// Direct real-time coverage controller.
+///
+/// Certifies perspective viewports on demand using exact 2D interval bounds over a
+/// precomputed [`PreparedInput`] rather than prebuilding a 2D coverage grid.
+#[derive(Clone)]
 pub(crate) struct Controller {
-    config: MapConfig,
+    input: PreparedInput,
     size: ViewportSize,
-    roof: roof::Roof,
+    aspect: f64,
     cap: f32,
+    anchor: [f32; 2],
     state: Option<(RenderPose, [f32; 2], u64)>,
-    route: Option<motion::Route>,
+    /// Committed long-way yaw detour direction (`-1` or `+1`) when the shortest
+    /// wrapped arc crosses an uncovered gap; `0` when tracking directly.
+    detour_yaw_sign: i8,
 }
 
 impl Controller {
-    pub(crate) fn new(
-        calibration: &Calibration,
-        size: &ViewportSize,
-        config: MapConfig,
-    ) -> Result<Self, String> {
-        Self::new_cancellable(calibration, size, config, None)
-    }
-
-    pub(crate) fn new_cancellable(
-        calibration: &Calibration,
-        size: &ViewportSize,
-        config: MapConfig,
-        cancelled: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<Self, String> {
-        if matches!(
-            calibration.projection,
-            crate::calibration::Projection::Panorama(_)
-        ) {
-            return Err(
-                "fixed panorama output does not support perspective coverage constraints".into(),
-            );
-        }
+    /// Build a coverage controller for `calibration` and `size`, computing the
+    /// connected vertical FOV cap and an interior certified anchor.
+    pub(crate) fn new(calibration: &Calibration, size: &ViewportSize) -> Result<Self, String> {
         let started = std::time::Instant::now();
-        let roof = roof::Roof::build_cancellable(
-            calibration,
-            size,
-            roof::Grid {
-                yaw: config.yaw,
-                pitch: config.pitch,
-                columns: config.cells[0],
-                rows: config.cells[1],
-            },
-            config.fov,
-            config.tolerance,
-            cancelled,
-        )
-        .ok_or("invalid coverage map configuration")?;
-        let span = config
-            .required_yaw
-            .or_else(|| mapped_camera_span(calibration));
-        let cap = roof
-            .connected_cap(span, 1e-6)
-            .ok_or("no connected coverage at the supported angular precision")?;
+        calibration
+            .validate()
+            .map_err(|e| format!("invalid calibration for coverage: {e}"))?;
+        size.validate()
+            .map_err(|e| format!("invalid viewport size for coverage: {e}"))?;
+        // Use the conservative upper bound of f32 and f64 aspect ratios (~1e-7 apart) so
+        // every certified pose stays inside both `surface_maps` (`f32`) and CPU/GPU renderers (`f64`).
+        let aspect =
+            f64::from(size.aspect_ratio()).max(f64::from(size.width) / f64::from(size.height));
+        let input = PreparedInput::new(calibration);
+        let (cap, anchor) = compute_cap_and_anchor(calibration, &input, aspect)?;
         log::info!(
             "Coverage motion: connected FOV cap {cap:.3} degrees, initialized in {:?}",
             started.elapsed()
         );
         Ok(Self {
-            config,
+            input,
             size: size.clone(),
-            roof,
+            aspect,
             cap,
+            anchor,
             state: None,
-            route: None,
+            detour_yaw_sign: 0,
         })
-    }
-
-    pub(crate) fn rebuild(
-        &self,
-        calibration: &Calibration,
-        size: &ViewportSize,
-    ) -> Result<Self, String> {
-        Self::new(calibration, size, self.config.clone())
     }
 
     pub(crate) fn reset(&mut self) {
         self.state = None;
-        if let Some(route) = &mut self.route {
-            route.reset();
-        }
+        self.detour_yaw_sign = 0;
     }
 
     pub(crate) fn matches_viewport(&self, size: &ViewportSize) -> bool {
-        self.size.aspect_ratio() == size.aspect_ratio()
+        u64::from(self.size.width) * u64::from(size.height)
+            == u64::from(size.width) * u64::from(self.size.height)
     }
 
     #[cfg(test)]
@@ -129,12 +90,9 @@ impl Controller {
     #[cfg(test)]
     pub(crate) fn clone_reset(&self) -> Self {
         Self {
-            config: self.config.clone(),
-            size: self.size.clone(),
-            roof: self.roof.clone(),
-            cap: self.cap,
             state: None,
-            route: None,
+            detour_yaw_sign: 0,
+            ..self.clone()
         }
     }
 
@@ -142,46 +100,210 @@ impl Controller {
         self.cap
     }
 
+    #[inline]
+    fn is_covered(&self, pose: RenderPose) -> bool {
+        is_covered_input(&self.input, self.aspect, pose)
+    }
+
+    /// Constrain direct interactive manipulation with bounded tangent wall-slide
+    /// and local inward zoom-out push.
     pub(crate) fn constrain(
-        &mut self,
+        &self,
         previous: RenderPose,
         mut requested: RenderPose,
     ) -> Result<RenderPose, String> {
-        requested.fov_degrees = requested.fov_degrees.clamp(self.config.fov[0], self.cap);
-        let previous = if self.roof.contains(previous) {
+        requested.fov_degrees = requested.fov_degrees.clamp(MIN_FOV, self.cap);
+        requested.pitch = requested.pitch.clamp(-MAX_PITCH, MAX_PITCH);
+        let prev_covered = self.is_covered(previous);
+        if prev_covered {
+            requested.yaw = previous.yaw + wrap_angle(requested.yaw - previous.yaw);
+        }
+        if self.is_covered(requested) {
+            return Ok(requested);
+        }
+
+        let anchor = if prev_covered {
             previous
         } else {
-            self.roof
-                .supported_vertices(requested.fov_degrees)
-                .map(|(_, p)| self.roof.near_yaw(p, requested.yaw))
-                .min_by(|a, b| {
-                    let cost = |p: &RenderPose| {
-                        (f64::from(p.yaw) - f64::from(requested.yaw))
-                            .hypot(f64::from(p.pitch) - f64::from(requested.pitch))
-                    };
-                    cost(a).total_cmp(&cost(b))
-                })
-                .ok_or("no supported interactive coverage pose")?
+            let fitted = self.find_nearest_covered(requested)?;
+            if wrap_angle(previous.yaw - requested.yaw).abs() < 1e-6
+                && (previous.pitch.clamp(-MAX_PITCH, MAX_PITCH) - requested.pitch).abs() < 1e-6
+                && (previous.fov_degrees.clamp(MIN_FOV, self.cap) - requested.fov_degrees).abs()
+                    < 1e-4
+            {
+                return Ok(fitted);
+            }
+            fitted
         };
-        Ok(self.roof.constrain(previous, requested))
+        requested.yaw = anchor.yaw + wrap_angle(requested.yaw - anchor.yaw);
+
+        // Case 1: pan, tilt, or zoom-in.
+        if requested.fov_degrees <= anchor.fov_degrees + 1e-4 {
+            let contact = self.bisect_segment(anchor, requested, 16);
+            let rem_y = requested.yaw - contact.yaw;
+            let rem_p = requested.pitch - contact.pitch;
+            if rem_y.hypot(rem_p) < 1e-5 {
+                return Ok(contact);
+            }
+            return Ok(self.tangent_slide(contact, rem_y, rem_p, MAX_ORTHO_RATIO));
+        }
+
+        // Case 2: zooming out near a boundary. Move toward requested orientation at the
+        // current FOV first, then nudge inward along the nearest ridge direction.
+        let cur = self.bisect_segment(
+            anchor,
+            RenderPose {
+                fov_degrees: anchor.fov_degrees,
+                ..requested
+            },
+            12,
+        );
+        let try_full = RenderPose {
+            fov_degrees: requested.fov_degrees,
+            ..cur
+        };
+        if self.is_covered(try_full) {
+            return Ok(try_full);
+        }
+
+        let f_here = bisect_max_fov(
+            &self.input,
+            self.aspect,
+            cur.yaw,
+            cur.pitch,
+            cur.fov_degrees,
+            requested.fov_degrees,
+            10,
+        );
+        let aspect_scale = (0.6 * self.aspect.max(1.0) as f32).clamp(0.85, 2.0);
+        let max_shift =
+            ((requested.fov_degrees - anchor.fov_degrees).to_radians() * aspect_scale).max(0.025);
+        // Probe 16 compass directions (22.5° spacing) plus the vector toward `self.anchor`
+        // at multiple scales so zoom-out follows narrow curved coverage ridges without
+        // overshooting razor-thin bands near `self.cap`.
+        let mut dirs = [[0.0_f32; 2]; 17];
+        for (k, slot) in dirs.iter_mut().take(16).enumerate() {
+            let (s, c) = (k as f32 * (std::f32::consts::TAU / 16.0)).sin_cos();
+            *slot = [c, s];
+        }
+        let to_anchor = [
+            wrap_angle(self.anchor[0] - cur.yaw),
+            self.anchor[1] - cur.pitch,
+        ];
+        let to_anchor_len = to_anchor[0].hypot(to_anchor[1]);
+        let dir_count = if to_anchor_len > 1e-4 {
+            dirs[16] = [to_anchor[0] / to_anchor_len, to_anchor[1] / to_anchor_len];
+            17
+        } else {
+            16
+        };
+
+        let mut best_fit: Option<(f32, RenderPose)> = None;
+        let mut best_gain: Option<(f32, RenderPose)> = None;
+        for &[dir_y, dir_p] in &dirs[..dir_count] {
+            let mut fit_hi: Option<f32> = None;
+            for scale in [1.0_f32, 0.35, 0.12] {
+                let s = max_shift * scale;
+                let cand = RenderPose {
+                    yaw: cur.yaw + dir_y * s,
+                    pitch: (cur.pitch + dir_p * s).clamp(-MAX_PITCH, MAX_PITCH),
+                    fov_degrees: requested.fov_degrees,
+                };
+                if self.is_covered(cand) {
+                    fit_hi = Some(s);
+                    break;
+                }
+            }
+            if let Some(mut hi) = fit_hi {
+                let mut lo = 0.0_f32;
+                for _ in 0..10 {
+                    let mid = 0.5 * (lo + hi);
+                    let cand = RenderPose {
+                        yaw: cur.yaw + dir_y * mid,
+                        pitch: (cur.pitch + dir_p * mid).clamp(-MAX_PITCH, MAX_PITCH),
+                        fov_degrees: requested.fov_degrees,
+                    };
+                    if self.is_covered(cand) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                if best_fit.is_none_or(|(d, _)| hi < d) {
+                    best_fit = Some((
+                        hi,
+                        RenderPose {
+                            yaw: cur.yaw + dir_y * hi,
+                            pitch: (cur.pitch + dir_p * hi).clamp(-MAX_PITCH, MAX_PITCH),
+                            fov_degrees: requested.fov_degrees,
+                        },
+                    ));
+                }
+            } else if best_fit.is_none() {
+                for scale in [1.0_f32, 0.35, 0.12] {
+                    let s = max_shift * scale;
+                    let cand_pos = RenderPose {
+                        yaw: cur.yaw + dir_y * s,
+                        pitch: (cur.pitch + dir_p * s).clamp(-MAX_PITCH, MAX_PITCH),
+                        fov_degrees: cur.fov_degrees,
+                    };
+                    let stepped = if self.is_covered(cand_pos) {
+                        cand_pos
+                    } else {
+                        self.bisect_segment(cur, cand_pos, 6)
+                    };
+                    let f_step = bisect_max_fov(
+                        &self.input,
+                        self.aspect,
+                        stepped.yaw,
+                        stepped.pitch,
+                        cur.fov_degrees,
+                        requested.fov_degrees,
+                        8,
+                    );
+                    if f_step > f_here + 1e-3 && best_gain.is_none_or(|(bf, _)| f_step > bf) {
+                        best_gain = Some((
+                            f_step,
+                            RenderPose {
+                                fov_degrees: f_step,
+                                ..stepped
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((_, pose)) = best_fit {
+            return Ok(pose);
+        }
+        if let Some((_, pose)) = best_gain {
+            return Ok(pose);
+        }
+
+        Ok(RenderPose {
+            fov_degrees: f_here,
+            ..cur
+        })
     }
 
+    /// Advance fixed-timestep autocam motion with rate/acceleration bounds and
+    /// boundary-steered inductive kinematic braking.
     pub(crate) fn advance(
         &mut self,
         calibration: &Calibration,
-        size: &ViewportSize,
         requested: WorldPose,
         index: u64,
         frame_seconds: f32,
     ) -> Result<RenderPose, String> {
         if !frame_seconds.is_finite()
             || frame_seconds <= 0.0
+            || frame_seconds > MAX_FRAME_SECONDS
             || !requested.yaw.is_finite()
             || !requested.pitch.is_finite()
             || !requested.fov_degrees.is_finite()
-            || requested.fov_degrees < self.config.fov[0]
+            || !(MIN_FOV..=179.0).contains(&requested.fov_degrees)
         {
-            return Err("invalid coverage request or FOV below map minimum".into());
+            return Err("invalid coverage request or frame duration".into());
         }
         if let Some((pose, _, previous_index)) = self.state {
             if index == previous_index {
@@ -191,68 +313,1334 @@ impl Controller {
                 return Err("coverage presentation clock is discontinuous".into());
             }
         }
-        let target = calibration
-            .virtual_camera()
-            .yaw_pitch_to_direction(requested.yaw, requested.pitch);
-        let fov = requested.fov_degrees.min(self.cap);
-        let route = self
-            .route
-            .get_or_insert_with(|| motion::Route::new(calibration, &self.roof));
-        let (pose, velocity) = match self.state {
-            None => (
-                motion::initial(calibration, size, &target, fov, &self.roof, route)
-                    .ok_or("no supported initial coverage pose")?,
-                [0.0; 2],
-            ),
-            Some((previous, velocity, _)) => {
-                let next = motion::solve_motion(
-                    calibration,
-                    size,
-                    motion::MotionWindow {
-                        previous,
-                        velocity,
-                        dt: frame_seconds,
-                    },
-                    &target,
-                    fov,
-                    &self.roof,
-                    route,
-                )
-                .ok_or("no admissible coverage motion step")?;
-                log::trace!(
-                    "coverage motion queries={} objective={:?}",
-                    next.support_queries,
-                    next.objective
-                );
-                (next.pose, next.velocity)
+
+        let mut target = calibration.world_to_render_pose(requested);
+        target.fov_degrees = target.fov_degrees.clamp(MIN_FOV, self.cap);
+        target.pitch = target.pitch.clamp(-MAX_PITCH, MAX_PITCH);
+
+        let (prev, vel) = match self.state {
+            None => {
+                let init = if self.is_covered(target) {
+                    target
+                } else {
+                    self.find_nearest_covered(target)?
+                };
+                self.state = Some((init, [0.0; 2], index));
+                return Ok(init);
+            }
+            Some((prev, vel, _)) => (prev, vel),
+        };
+
+        let dt = frame_seconds;
+        let max_dfov = ZOOM_RATE * dt;
+        let next_fov =
+            (target.fov_degrees - prev.fov_degrees).clamp(-max_dfov, max_dfov) + prev.fov_degrees;
+        // Plan translation at `base_fov <= prev.fov_degrees` so a requested zoom-out near a
+        // boundary can never deadlock panning or force emergency braking; zoom-out is then
+        // resolved independently along the chosen step.
+        let base_fov = next_fov.min(prev.fov_degrees);
+
+        let dy = self.choose_yaw_delta(prev, target.yaw, target.pitch, base_fov);
+        let dp = target.pitch - prev.pitch;
+        let dist_target = dy.hypot(dp);
+        let goal_dir = if dist_target > 1e-5 {
+            [dy / dist_target, dp / dist_target]
+        } else {
+            [0.0; 2]
+        };
+        let desired_vel = if dist_target < 1e-6 {
+            [0.0; 2]
+        } else {
+            // Single-frame capture cap `dist_target / dt` prevents undamped 4-frame limit cycles.
+            let v_mag = (2.0 * ACCEL * dist_target)
+                .sqrt()
+                .min(RATE)
+                .min(dist_target / dt);
+            [v_mag * goal_dir[0], v_mag * goal_dir[1]]
+        };
+
+        let max_dv = ACCEL * dt;
+        let next_vel = clamp_accel_and_rate(vel, desired_vel, max_dv, RATE);
+
+        let cur_spd = vel[0].hypot(vel[1]);
+        let v_brake = if cur_spd > max_dv {
+            let s = (cur_spd - max_dv) / cur_spd;
+            [vel[0] * s, vel[1] * s]
+        } else {
+            [0.0; 2]
+        };
+
+        let chosen_vel = if self.braking_safe(prev, next_vel, base_fov, dt) {
+            next_vel
+        } else {
+            let mut best_steered: Option<(f32, [f32; 2])> = None;
+            for deg in [-75.0_f32, -55.0, -35.0, -18.0, 18.0, 35.0, 55.0, 75.0] {
+                let (s, c) = deg.to_radians().sin_cos();
+                let rotated = [
+                    desired_vel[0] * c - desired_vel[1] * s,
+                    desired_vel[0] * s + desired_vel[1] * c,
+                ];
+                let cand = clamp_accel_and_rate(vel, rotated, max_dv, RATE);
+                let progress = cand[0] * goal_dir[0] + cand[1] * goal_dir[1];
+                if progress > 0.0
+                    && best_steered.is_none_or(|(bp, _)| progress > bp)
+                    && self.braking_safe(prev, cand, base_fov, dt)
+                {
+                    best_steered = Some((progress, cand));
+                }
+            }
+            if let Some((_, v_steered)) = best_steered {
+                v_steered
+            } else if self.braking_safe(prev, v_brake, base_fov, dt) {
+                let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+                for _ in 0..8 {
+                    let mid = 0.5 * (lo + hi);
+                    let v_mid = [
+                        v_brake[0] + (next_vel[0] - v_brake[0]) * mid,
+                        v_brake[1] + (next_vel[1] - v_brake[1]) * mid,
+                    ];
+                    if self.braking_safe(prev, v_mid, base_fov, dt) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                [
+                    v_brake[0] + (next_vel[0] - v_brake[0]) * lo,
+                    v_brake[1] + (next_vel[1] - v_brake[1]) * lo,
+                ]
+            } else {
+                v_brake
             }
         };
-        self.state = Some((pose, velocity, index));
-        Ok(pose)
+
+        let chosen_fov = if next_fov <= base_fov {
+            base_fov
+        } else if self.braking_safe(prev, chosen_vel, next_fov, dt) {
+            next_fov
+        } else {
+            let (mut lo, mut hi) = (base_fov, next_fov);
+            for _ in 0..6 {
+                let mid = 0.5 * (lo + hi);
+                if self.braking_safe(prev, chosen_vel, mid, dt) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+
+        let proposed = RenderPose {
+            yaw: prev.yaw + chosen_vel[0] * dt,
+            pitch: (prev.pitch + chosen_vel[1] * dt).clamp(-MAX_PITCH, MAX_PITCH),
+            fov_degrees: chosen_fov,
+        };
+        let actual = if self.is_covered(proposed) {
+            proposed
+        } else {
+            self.bisect_segment(prev, proposed, 14)
+        };
+        let actual_vel = {
+            let vx = (f64::from(actual.yaw) - f64::from(prev.yaw)) / f64::from(dt);
+            let vy = (f64::from(actual.pitch) - f64::from(prev.pitch)) / f64::from(dt);
+            if vx.is_finite() && vy.is_finite() {
+                [vx as f32, vy as f32]
+            } else {
+                [0.0; 2]
+            }
+        };
+        self.state = Some((actual, actual_vel, index));
+        Ok(actual)
+    }
+
+    #[inline]
+    fn horizontal_fov_rad(&self, vfov_deg: f32) -> f64 {
+        let half_v = f64::from(vfov_deg.clamp(MIN_FOV, MAX_FOV)).to_radians() * 0.5;
+        2.0 * (half_v.tan() * self.aspect).atan()
+    }
+
+    /// Choose the reachable angular yaw delta from `prev` toward `target_yaw`.
+    ///
+    /// Takes the shortest wrapped arc whenever it stays inside covered space (including
+    /// full-360° wrap across `±π`). On wide partial panoramas whose shortest arc crosses
+    /// an uncovered gap, routes the covered way around and retains that detour direction
+    /// until the shortest arc aligns or is safely past the antipode with hysteresis.
+    fn choose_yaw_delta(
+        &mut self,
+        prev: RenderPose,
+        target_yaw: f32,
+        target_pitch: f32,
+        fov: f32,
+    ) -> f32 {
+        let dy_short = wrap_angle(target_yaw - prev.yaw);
+        if dy_short.abs() < 1e-5 {
+            self.detour_yaw_sign = 0;
+            return dy_short;
+        }
+        let short_sign = dy_short.signum() as i8;
+        let short_ok = self.arc_is_passable(prev, dy_short, target_pitch, fov);
+        if short_ok {
+            if self.detour_yaw_sign != 0 && short_sign != self.detour_yaw_sign {
+                // Retain a committed opposite-direction detour unless the direct arc is
+                // clearly shorter than the antipode AND stays passable with FOV hysteresis.
+                let dy_alt = dy_short - dy_short.signum() * std::f32::consts::TAU;
+                let margin_fov = (fov * 1.05).min(self.cap);
+                let clearly_clear = dy_short.abs() <= std::f32::consts::PI - 0.25
+                    && self.arc_is_passable(prev, dy_short, target_pitch, margin_fov);
+                if !clearly_clear && self.arc_is_passable(prev, dy_alt, target_pitch, fov) {
+                    return dy_alt;
+                }
+            }
+            self.detour_yaw_sign = 0;
+            return dy_short;
+        }
+        let dy_alt = dy_short - dy_short.signum() * std::f32::consts::TAU;
+        if self.arc_is_passable(prev, dy_alt, target_pitch, fov) {
+            self.detour_yaw_sign = dy_alt.signum() as i8;
+            return dy_alt;
+        }
+        self.detour_yaw_sign = 0;
+        dy_short
+    }
+
+    /// Check whether a yaw arc `prev.yaw -> prev.yaw + dy` avoids uncovered longitude gaps.
+    ///
+    /// Sample spacing is bounded strictly below the viewport's horizontal FOV (`<= 0.65 * hfov`)
+    /// so consecutive certified viewports overlap horizontally and cannot step over narrow gaps.
+    fn arc_is_passable(&self, prev: RenderPose, dy: f32, target_pitch: f32, fov: f32) -> bool {
+        let hfov = self.horizontal_fov_rad(fov);
+        let min_arc = (hfov * 0.25).min(0.02) as f32;
+        if dy.abs() < min_arc {
+            return true;
+        }
+        let longitude_covered = |t: f32| -> bool {
+            let yaw = prev.yaw + dy * t;
+            let pitch = (prev.pitch + (target_pitch - prev.pitch) * t).clamp(-MAX_PITCH, MAX_PITCH);
+            self.is_covered(RenderPose {
+                yaw,
+                pitch,
+                fov_degrees: fov,
+            }) || self.is_covered(RenderPose {
+                yaw,
+                pitch: self.anchor[1],
+                fov_degrees: fov,
+            }) || self.is_covered(RenderPose {
+                yaw,
+                pitch: 0.0,
+                fov_degrees: fov,
+            })
+        };
+        let max_step = (hfov * 0.65).clamp(1e-3, 0.14);
+        let steps = ((f64::from(dy.abs()) / max_step).ceil() as usize).max(4);
+        // Fast coarse rejection at midpoint / quarters / eighths before dense sweep.
+        for denom in [2usize, 4, 8] {
+            if denom > steps {
+                break;
+            }
+            for num in (1..denom).step_by(2) {
+                if !longitude_covered(num as f32 / denom as f32) {
+                    return false;
+                }
+            }
+        }
+        for k in 1..steps {
+            let t = k as f32 / steps as f32;
+            if !longitude_covered(t) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn braking_safe(&self, prev: RenderPose, cand_v: [f32; 2], fov: f32, dt: f32) -> bool {
+        let dt_f = f64::from(dt);
+        let vx = f64::from(cand_v[0]);
+        let vy = f64::from(cand_v[1]);
+        let step_len = (vx * dt_f).hypot(vy * dt_f);
+        if !step_len.is_finite() {
+            return false;
+        }
+        let max_step = (self.horizontal_fov_rad(fov) * 0.65).clamp(2e-3, 0.04);
+        if step_len > max_step {
+            let segs = ((step_len / max_step).ceil() as usize).clamp(2, 64);
+            for k in 1..segs {
+                let t = k as f64 / segs as f64;
+                let p_mid = RenderPose {
+                    yaw: (f64::from(prev.yaw) + vx * dt_f * t) as f32,
+                    pitch: (f64::from(prev.pitch) + vy * dt_f * t) as f32,
+                    fov_degrees: fov,
+                };
+                if !self.is_covered(p_mid) {
+                    return false;
+                }
+            }
+        }
+        let p = RenderPose {
+            yaw: (f64::from(prev.yaw) + vx * dt_f) as f32,
+            pitch: (f64::from(prev.pitch) + vy * dt_f) as f32,
+            fov_degrees: fov,
+        };
+        if !self.is_covered(p) {
+            return false;
+        }
+        let spd = vx.hypot(vy);
+        if spd < 1e-6 {
+            return true;
+        }
+        let (ux, uy) = (vx / spd, vy / spd);
+        let a = f64::from(ACCEL);
+        // Exact discrete stopping distance: sum_{k=1}^{m} (spd - k*a*dt)*dt where m = floor(spd/(a*dt)).
+        // Factored form avoids overflow/cancellation even for tiny `dt`.
+        let m = (spd / (a * dt_f)).floor();
+        let total_d = (m * dt_f * (spd - 0.5 * a * dt_f * (m + 1.0))).max(0.0);
+        if !total_d.is_finite() {
+            return false;
+        }
+        if total_d <= 1e-6 {
+            return true;
+        }
+        // Check endpoint first to fail fast, then cover the braking ray at sub-hfov spacing.
+        let samples = ((total_d / max_step).ceil() as usize).clamp(4, 128);
+        for k in (1..=samples).rev() {
+            let d = total_d * (k as f64 / samples as f64);
+            let q = RenderPose {
+                yaw: (f64::from(p.yaw) + ux * d) as f32,
+                pitch: (f64::from(p.pitch) + uy * d) as f32,
+                fov_degrees: fov,
+            };
+            if !self.is_covered(q) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn bisect_segment(&self, a: RenderPose, b: RenderPose, iters: usize) -> RenderPose {
+        if self.is_covered(b) {
+            return b;
+        }
+        let (ay, ap, af) = (
+            f64::from(a.yaw),
+            f64::from(a.pitch),
+            f64::from(a.fov_degrees),
+        );
+        let (dy, dp, df) = (
+            f64::from(b.yaw) - ay,
+            f64::from(b.pitch) - ap,
+            f64::from(b.fov_degrees) - af,
+        );
+        if !dy.is_finite() || !dp.is_finite() || !df.is_finite() {
+            return a;
+        }
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        for _ in 0..iters {
+            let mid = 0.5 * (lo + hi);
+            let cand = RenderPose {
+                yaw: (ay + dy * mid) as f32,
+                pitch: (ap + dp * mid) as f32,
+                fov_degrees: (af + df * mid) as f32,
+            };
+            if self.is_covered(cand) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        RenderPose {
+            yaw: (ay + dy * lo) as f32,
+            pitch: (ap + dp * lo) as f32,
+            fov_degrees: (af + df * lo) as f32,
+        }
+    }
+
+    fn tangent_slide(
+        &self,
+        contact: RenderPose,
+        rem_y: f32,
+        rem_p: f32,
+        max_ortho_ratio: f32,
+    ) -> RenderPose {
+        let eps = 0.004_f32;
+        let (mut nx, mut ny) = (0.0_f32, 0.0_f32);
+        for k in 0..8 {
+            let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+            let (s, c) = ang.sin_cos();
+            if self.is_covered(RenderPose {
+                yaw: contact.yaw + c * eps,
+                pitch: (contact.pitch + s * eps).clamp(-MAX_PITCH, MAX_PITCH),
+                fov_degrees: contact.fov_degrees,
+            }) {
+                nx += c;
+                ny += s;
+            }
+        }
+        let n_len = nx.hypot(ny);
+        if n_len < 1e-4 {
+            return contact;
+        }
+        nx /= n_len;
+        ny /= n_len;
+        let (tx, ty) = (-ny, nx);
+        let proj = rem_y * tx + rem_p * ty;
+        let (mut slide_y, mut slide_p) = (tx * proj, ty * proj);
+
+        // Clamp unwanted orthogonal slide when pushing predominantly along one axis.
+        let rem_norm = rem_y.hypot(rem_p).max(1e-6);
+        let (req_ux, req_uy) = (rem_y / rem_norm, rem_p / rem_norm);
+        let para = slide_y * req_ux + slide_p * req_uy;
+        let perp_x = slide_y - para * req_ux;
+        let perp_y = slide_p - para * req_uy;
+        let perp_norm = perp_x.hypot(perp_y);
+        let max_perp = para.abs() * max_ortho_ratio;
+        if perp_norm > max_perp && perp_norm > 1e-6 {
+            let s = max_perp / perp_norm;
+            slide_y = para * req_ux + perp_x * s;
+            slide_p = para * req_uy + perp_y * s;
+        }
+
+        let cand = RenderPose {
+            yaw: contact.yaw + slide_y + nx * 1e-4,
+            pitch: (contact.pitch + slide_p + ny * 1e-4).clamp(-MAX_PITCH, MAX_PITCH),
+            fov_degrees: contact.fov_degrees,
+        };
+        self.bisect_segment(contact, cand, 10)
+    }
+
+    fn find_nearest_covered(&self, req: RenderPose) -> Result<RenderPose, String> {
+        let fov = req.fov_degrees.clamp(MIN_FOV, self.cap);
+        let req_pitch = req.pitch.clamp(-MAX_PITCH, MAX_PITCH);
+        let mut best: Option<(f32, RenderPose)> = None;
+        let mut consider = |yaw: f32, pitch: f32| {
+            let p = RenderPose {
+                yaw: req.yaw + wrap_angle(yaw - req.yaw),
+                pitch: pitch.clamp(-MAX_PITCH, MAX_PITCH),
+                fov_degrees: fov,
+            };
+            let d = wrap_angle(p.yaw - req.yaw).hypot(p.pitch - req_pitch);
+            if best.is_some_and(|(bd, _)| d >= bd) {
+                return;
+            }
+            if self.is_covered(p) {
+                best = Some((d, p));
+            }
+        };
+
+        // 1. Always-valid interior anchor.
+        consider(self.anchor[0], self.anchor[1]);
+        // 2. Local grid centered on the requested yaw so 360° surfaces and outer stereo cameras
+        //    snap directly to the nearest boundary without jumping toward `self.anchor`.
+        for iy in -4..=4 {
+            let yaw = req.yaw + iy as f32 * 0.22;
+            consider(yaw, req_pitch);
+            consider(yaw, self.anchor[1]);
+            for ip in -6..=6 {
+                consider(yaw, ip as f32 * 0.22);
+            }
+        }
+        // 3. Full 2π ring plus anchor neighborhood as global fallback.
+        for k in 0..12 {
+            let yaw = self.anchor[0] + k as f32 * (std::f32::consts::TAU / 12.0);
+            consider(yaw, self.anchor[1]);
+            consider(yaw, 0.0);
+        }
+
+        let (_, seed) = best.ok_or("no supported coverage pose")?;
+        let target = RenderPose {
+            yaw: seed.yaw + wrap_angle(req.yaw - seed.yaw),
+            pitch: req_pitch,
+            fov_degrees: fov,
+        };
+        Ok(self.bisect_segment(seed, target, 16))
     }
 }
 
-fn mapped_camera_span(calibration: &Calibration) -> Option<[f32; 2]> {
-    let projection = calibration.projection.geometry();
-    if projection.camera_count() < 2 {
-        return None;
+#[inline]
+fn is_covered_input(input: &PreparedInput, aspect: f64, pose: RenderPose) -> bool {
+    if !pose.fov_degrees.is_finite()
+        || !(MIN_FOV..=MAX_FOV).contains(&pose.fov_degrees)
+        || !pose.pitch.is_finite()
+        || pose.pitch.abs() > MAX_PITCH
+    {
+        return false;
     }
-    let camera = calibration.virtual_camera();
-    let mut span = [f32::INFINITY, f32::NEG_INFINITY];
-    for index in 0..projection.camera_count() {
-        let mapped = calibration.map_source_point(index, [0.5, 0.5]).ok()?;
-        let (yaw, _) = crate::geometry::world_to_render_angles(
-            &camera,
-            mapped.yaw,
-            mapped.pitch,
-            calibration.framing.tilt as f32,
-            calibration.framing.roll as f32,
-        );
-        if !yaw.is_finite() {
-            return None;
+    let h_tan = (f64::from(pose.fov_degrees).to_radians() * 0.5).tan() * aspect;
+    if !h_tan.is_finite() || h_tan > MAX_HORIZONTAL_HALF_TAN {
+        return false;
+    }
+    certify_pose_rect(input, aspect, pose, CERTIFY_BUDGET)
+}
+
+fn clamp_accel_and_rate(vel: [f32; 2], desired: [f32; 2], max_dv: f32, rate: f32) -> [f32; 2] {
+    let dvx = desired[0] - vel[0];
+    let dvy = desired[1] - vel[1];
+    let dv_norm = dvx.hypot(dvy);
+    let mut out = if dv_norm > max_dv && dv_norm > 1e-12 {
+        [
+            vel[0] + dvx * (max_dv / dv_norm),
+            vel[1] + dvy * (max_dv / dv_norm),
+        ]
+    } else {
+        desired
+    };
+    let speed = out[0].hypot(out[1]);
+    if speed > rate {
+        out[0] *= rate / speed;
+        out[1] *= rate / speed;
+    }
+    out
+}
+
+#[inline]
+fn wrap_angle(a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    let x = (f64::from(a) + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+        - std::f64::consts::PI;
+    x as f32
+}
+
+fn bisect_max_fov(
+    input: &PreparedInput,
+    aspect: f64,
+    yaw: f32,
+    pitch: f32,
+    mut lo: f32,
+    mut hi: f32,
+    iters: usize,
+) -> f32 {
+    if !is_covered_input(
+        input,
+        aspect,
+        RenderPose {
+            yaw,
+            pitch,
+            fov_degrees: lo,
+        },
+    ) {
+        return 0.0;
+    }
+    if is_covered_input(
+        input,
+        aspect,
+        RenderPose {
+            yaw,
+            pitch,
+            fov_degrees: hi,
+        },
+    ) {
+        return hi;
+    }
+    for _ in 0..iters {
+        let mid = 0.5 * (lo + hi);
+        if is_covered_input(
+            input,
+            aspect,
+            RenderPose {
+                yaw,
+                pitch,
+                fov_degrees: mid,
+            },
+        ) {
+            lo = mid;
+        } else {
+            hi = mid;
         }
-        span[0] = span[0].min(yaw);
-        span[1] = span[1].max(yaw);
     }
-    (span[0] < span[1]).then_some(span)
+    lo
+}
+
+fn best_pitch_at_yaw(
+    input: &PreparedInput,
+    aspect: f64,
+    yaw: f32,
+    seed_pitch: f32,
+    hi_fov: f32,
+    full_sweep: bool,
+) -> (f32, f32) {
+    let mut best_p = seed_pitch.clamp(-1.48, 1.48);
+    let mut best_f = bisect_max_fov(input, aspect, yaw, best_p, MIN_FOV, hi_fov, 10);
+    let half_span = if full_sweep { 8_i32 } else { 3_i32 };
+    for ip in -half_span..=half_span {
+        if ip == 0 {
+            continue;
+        }
+        let p = (seed_pitch + ip as f32 * 0.08).clamp(-1.45, 1.45);
+        let f = bisect_max_fov(input, aspect, yaw, p, MIN_FOV, hi_fov, 8);
+        if f > best_f {
+            best_f = f;
+            best_p = p;
+        }
+    }
+    if best_f < MIN_FOV {
+        for ip in -6..=6 {
+            let p = ip as f32 * 0.22;
+            let f = bisect_max_fov(input, aspect, yaw, p, MIN_FOV, hi_fov, 8);
+            if f > best_f {
+                best_f = f;
+                best_p = p;
+            }
+        }
+    }
+    if best_f < MIN_FOV {
+        return (best_p, 0.0);
+    }
+    let mut step = 0.04_f32;
+    for _ in 0..5 {
+        for dir in [-1.0_f32, 1.0] {
+            let p = (best_p + dir * step).clamp(-1.48, 1.48);
+            let f = bisect_max_fov(input, aspect, yaw, p, MIN_FOV, hi_fov, 10);
+            if f > best_f {
+                best_f = f;
+                best_p = p;
+            }
+        }
+        step *= 0.5;
+    }
+    let refined = bisect_max_fov(input, aspect, yaw, best_p, MIN_FOV, hi_fov, 12);
+    (best_p, refined)
+}
+
+fn slerp_unit(a: Vector3<f64>, b: Vector3<f64>, t: f64) -> Vector3<f64> {
+    let dot = a.dot(&b).clamp(-1.0, 1.0);
+    let omega = dot.acos();
+    if omega < 1e-6 {
+        return (a * (1.0 - t) + b * t).normalize();
+    }
+    let sin_o = omega.sin();
+    if sin_o.abs() < 1e-6 {
+        // Antipodal cameras: pick a deterministic orthogonal pole-avoiding axis.
+        let ortho = if a.y.abs() < 0.9 {
+            Vector3::new(0.0, 1.0, 0.0).cross(&a).normalize()
+        } else {
+            Vector3::new(1.0, 0.0, 0.0).cross(&a).normalize()
+        };
+        let ang = std::f64::consts::PI * t;
+        return (a * ang.cos() + ortho * ang.sin()).normalize();
+    }
+    ((a * ((1.0 - t) * omega).sin() + b * (t * omega).sin()) / sin_o).normalize()
+}
+
+/// Prim's minimum spanning tree over unit camera-center rays on `S²`,
+/// invariant to framing rotations, `> 180°` spans, 360° rings, and vertical stacks.
+fn camera_mst_edges(rays: &[Vector3<f64>]) -> Vec<(usize, usize)> {
+    let n = rays.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut in_tree = vec![false; n];
+    in_tree[0] = true;
+    let mut edges = Vec::with_capacity(n - 1);
+    for _ in 1..n {
+        let mut best: Option<(f64, usize, usize)> = None;
+        for i in 0..n {
+            if !in_tree[i] {
+                continue;
+            }
+            for j in 0..n {
+                if in_tree[j] {
+                    continue;
+                }
+                let angle = rays[i].dot(&rays[j]).clamp(-1.0, 1.0).acos();
+                if best.is_none_or(|(ba, _, _)| angle < ba) {
+                    best = Some((angle, i, j));
+                }
+            }
+        }
+        if let Some((_, i, j)) = best {
+            in_tree[j] = true;
+            edges.push((i, j));
+        }
+    }
+    edges
+}
+
+fn compute_cap_and_anchor(
+    calibration: &Calibration,
+    input: &PreparedInput,
+    aspect: f64,
+) -> Result<(f32, [f32; 2]), String> {
+    let vcam = calibration.virtual_camera();
+    let count = calibration.projection.camera_count();
+
+    // Multi-camera rigs: enforce connected coverage across the S² minimum spanning tree
+    // connecting all camera optical centers.
+    if count >= 2 {
+        let mut rays: Vec<Vector3<f64>> = Vec::with_capacity(count);
+        for index in 0..count {
+            let Some(ray) = input.uv_to_ray(index, [0.5, 0.5]) else {
+                return Err("no connected coverage at the supported angular precision".into());
+            };
+            let norm = ray.norm();
+            if !norm.is_finite() || norm <= 1e-9 {
+                return Err("no connected coverage at the supported angular precision".into());
+            }
+            rays.push(ray / norm);
+        }
+        let edges = camera_mst_edges(&rays);
+        // Spacing strictly smaller than the narrowest viewport angular width at MIN_FOV
+        // so sub-degree disconnected gaps between cameras cannot be straddled.
+        let min_step_rad =
+            (0.85 * f64::from(MIN_FOV).to_radians() * aspect.min(1.0)).clamp(0.008, 0.04);
+        let mut cap = MAX_FOV;
+        let mut best_anchor = (0.0_f32, [0.0_f32; 2]);
+
+        for (i, j) in edges {
+            let arc = rays[i].dot(&rays[j]).clamp(-1.0, 1.0).acos();
+            let yp_i = vcam.direction_to_yaw_pitch(&rays[i].cast::<f32>());
+            let yp_j = vcam.direction_to_yaw_pitch(&rays[j].cast::<f32>());
+            let predominantly_vertical =
+                (yp_i.pitch - yp_j.pitch).abs() > wrap_angle(yp_i.yaw - yp_j.yaw).abs();
+            // Optimize pitch/FOV on 17 spine keyframes, then verify dense intermediate steps
+            // (<= min_step_rad) in O(1) per step so sub-degree gaps cannot hide.
+            const KEYFRAMES: usize = 17;
+            let mut spine = [(0.0_f32, 0.0_f32); KEYFRAMES];
+            let mut prev_pitch: Option<f32> = None;
+            for (k, slot) in spine.iter_mut().enumerate() {
+                let t = k as f64 / (KEYFRAMES - 1) as f64;
+                let ray = slerp_unit(rays[i], rays[j], t);
+                let yp = vcam.direction_to_yaw_pitch(&ray.cast::<f32>());
+                if !yp.yaw.is_finite() || !yp.pitch.is_finite() {
+                    return Err("no connected coverage at the supported angular precision".into());
+                }
+                let (pitch, fov) = if predominantly_vertical {
+                    // Do not sweep pitch along a vertical camera stack (that would jump back onto
+                    // one camera instead of verifying the bridge between them).
+                    let f = bisect_max_fov(input, aspect, yp.yaw, yp.pitch, MIN_FOV, MAX_FOV, 12);
+                    (yp.pitch, f)
+                } else {
+                    let seed_p = prev_pitch.unwrap_or(yp.pitch);
+                    let full_sweep = k == 0 || k + 1 == KEYFRAMES || k % 4 == 0;
+                    best_pitch_at_yaw(input, aspect, yp.yaw, seed_p, MAX_FOV, full_sweep)
+                };
+                if fov < MIN_FOV {
+                    return Err("no connected coverage at the supported angular precision".into());
+                }
+                *slot = (yp.yaw, pitch);
+                prev_pitch = Some(pitch);
+                cap = cap.min(fov);
+                if fov > best_anchor.0 {
+                    best_anchor = (fov, [yp.yaw, pitch]);
+                }
+            }
+            let total_dense = ((arc / min_step_rad).ceil() as usize).clamp(KEYFRAMES - 1, 128);
+            let substeps = total_dense.div_ceil(KEYFRAMES - 1).max(2);
+            for pair in spine.windows(2) {
+                let dy = wrap_angle(pair[1].0 - pair[0].0);
+                let dp = pair[1].1 - pair[0].1;
+                for s in 1..substeps {
+                    let u = s as f32 / substeps as f32;
+                    let y = pair[0].0 + dy * u;
+                    let p = pair[0].1 + dp * u;
+                    if is_covered_input(
+                        input,
+                        aspect,
+                        RenderPose {
+                            yaw: y,
+                            pitch: p,
+                            fov_degrees: cap,
+                        },
+                    ) {
+                        continue;
+                    }
+                    let mut sub_f = bisect_max_fov(input, aspect, y, p, MIN_FOV, cap, 10);
+                    if sub_f < MIN_FOV && !predominantly_vertical {
+                        let (_, f) = best_pitch_at_yaw(input, aspect, y, p, cap, false);
+                        sub_f = f;
+                    }
+                    if sub_f < MIN_FOV {
+                        return Err(
+                            "no connected coverage at the supported angular precision".into()
+                        );
+                    }
+                    cap = cap.min(sub_f);
+                }
+            }
+        }
+        let final_cap = (cap - CAP_MARGIN_DEG).max(MIN_FOV);
+        if !is_covered_input(
+            input,
+            aspect,
+            RenderPose {
+                yaw: best_anchor.1[0],
+                pitch: best_anchor.1[1],
+                fov_degrees: final_cap,
+            },
+        ) {
+            return Err("no connected coverage at the supported angular precision".into());
+        }
+        return Ok((final_cap, best_anchor.1));
+    }
+
+    // Mono surface (or single-camera rig): locate peak interior FOV.
+    let mut seeds: Vec<[f32; 2]> = Vec::with_capacity(20);
+    let mut v_samples = vec![0.25_f64, 0.5, 0.75];
+    if let PreparedInput::Mono {
+        raw: SphericalMap::Cylinder(c),
+        ..
+    } = input
+    {
+        // Tangent-coordinate cylinders can be strongly asymmetric in `v = tan(lat)`:
+        // seed at the true angular midpoint `(atan(v_min) + atan(v_max)) / 2`.
+        let lat_mid = 0.5 * (c.v_min.atan() + c.v_max.atan());
+        let v_mid = lat_mid.tan();
+        let span = c.v_max - c.v_min;
+        if span > 1e-9 {
+            let norm_v = ((c.v_max - v_mid) / span).clamp(0.05, 0.95);
+            v_samples.push(norm_v);
+        }
+    }
+    for &v in &v_samples {
+        for i in [1, 3, 5, 7, 9] {
+            if let Some(ray) = input.uv_to_ray(0, [i as f64 / 10.0, v]) {
+                let yp = vcam.direction_to_yaw_pitch(&ray.cast::<f32>());
+                if yp.yaw.is_finite() && yp.pitch.is_finite() {
+                    seeds.push([yp.yaw, yp.pitch]);
+                }
+            }
+        }
+    }
+    seeds.push([0.0, 0.0]);
+
+    let mut best_f = 0.0_f32;
+    let mut best_pos = [0.0_f32; 2];
+    for [y, p] in seeds {
+        let f = bisect_max_fov(input, aspect, y, p, MIN_FOV, MAX_FOV, 10);
+        if f > best_f {
+            best_f = f;
+            best_pos = [y, p];
+        }
+    }
+    if best_f < MIN_FOV {
+        for iy in -6..=6 {
+            let y = iy as f32 * (std::f32::consts::PI / 6.5);
+            for ip in -4..=4 {
+                let p = ip as f32 * 0.3;
+                let f = bisect_max_fov(input, aspect, y, p, MIN_FOV, MAX_FOV, 8);
+                if f > best_f {
+                    best_f = f;
+                    best_pos = [y, p];
+                }
+            }
+        }
+    }
+    if best_f < MIN_FOV {
+        return Err("no connected coverage at the supported angular precision".into());
+    }
+
+    let mut step = 0.16_f32;
+    for _ in 0..7 {
+        for [dy, dp] in [[step, 0.0], [-step, 0.0], [0.0, step], [0.0, -step]] {
+            let cand = [best_pos[0] + dy, (best_pos[1] + dp).clamp(-1.48, 1.48)];
+            let f = bisect_max_fov(input, aspect, cand[0], cand[1], MIN_FOV, MAX_FOV, 12);
+            if f > best_f {
+                best_f = f;
+                best_pos = cand;
+            }
+        }
+        step *= 0.5;
+    }
+    let refined = bisect_max_fov(
+        input,
+        aspect,
+        best_pos[0],
+        best_pos[1],
+        MIN_FOV,
+        MAX_FOV,
+        14,
+    );
+    let final_cap = (refined - CAP_MARGIN_DEG).max(MIN_FOV);
+    if !is_covered_input(
+        input,
+        aspect,
+        RenderPose {
+            yaw: best_pos[0],
+            pitch: best_pos[1],
+            fov_degrees: final_cap,
+        },
+    ) {
+        return Err("no connected coverage at the supported angular precision".into());
+    }
+    Ok((final_cap, best_pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calibration::{Framing, Lens};
+    use crate::projection::coverage::{exhaustive, stereo};
+    use crate::projection::{CameraRig, RigCamera};
+
+    fn hd() -> ViewportSize {
+        ViewportSize {
+            width: 160,
+            height: 90,
+        }
+    }
+
+    fn assert_zero_black(cal: &Calibration, size: &ViewportSize, pose: RenderPose) {
+        let maps = cal.surface_maps(size, pose);
+        assert_eq!(exhaustive(&maps, size), 0, "black pixels at {pose:?}");
+    }
+
+    #[test]
+    fn tilted_stereo_wall_slide_and_edge_zoom_keep_zero_black_and_low_drift() {
+        let mut cal = stereo();
+        cal.framing.tilt = 20.0_f64.to_radians();
+        cal.framing.roll = 2.0_f64.to_radians();
+        let size = hd();
+        let ctrl = Controller::new(&cal, &size).unwrap();
+        assert!(ctrl.cap() > 35.0, "cap={}", ctrl.cap());
+
+        // Start inside the tilted band and push pure-right past the side wall.
+        let mut p = ctrl
+            .constrain(
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: -0.32,
+                    fov_degrees: 35.0,
+                },
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: -0.32,
+                    fov_degrees: 35.0,
+                },
+            )
+            .unwrap();
+        let initial_pitch = p.pitch;
+        for _ in 0..80 {
+            let req = RenderPose {
+                yaw: p.yaw + 0.025,
+                pitch: p.pitch,
+                fov_degrees: 35.0,
+            };
+            p = ctrl.constrain(p, req).unwrap();
+            assert_zero_black(&cal, &size, p);
+            assert_eq!(ctrl.constrain(p, p).unwrap(), p);
+        }
+        assert!(
+            (p.pitch - initial_pitch).abs() < 0.08,
+            "pure-right wall push drifted pitch excessively: {:.3} -> {:.3}",
+            initial_pitch,
+            p.pitch
+        );
+
+        // Zoom out smoothly from the wall up to cap.
+        let cap = ctrl.cap();
+        for _ in 0..40 {
+            let req = RenderPose {
+                fov_degrees: (p.fov_degrees + 1.0).min(cap),
+                ..p
+            };
+            p = ctrl.constrain(p, req).unwrap();
+            assert_zero_black(&cal, &size, p);
+        }
+        assert!(
+            (p.fov_degrees - cap).abs() < 0.5,
+            "fov={} cap={cap}",
+            p.fov_degrees
+        );
+    }
+
+    #[test]
+    fn steered_braking_traverses_tilted_stereo_and_obeys_kinematics() {
+        let mut cal = stereo();
+        cal.framing.tilt = 20.0_f64.to_radians();
+        cal.framing.roll = 2.0_f64.to_radians();
+        let size = hd();
+        let mut ctrl = Controller::new(&cal, &size).unwrap();
+        let dt = 1.0 / 30.0_f32;
+        let fov = ctrl.cap().min(45.0);
+        let mut prev = ctrl
+            .advance(
+                &cal,
+                WorldPose {
+                    yaw: -0.9,
+                    pitch: -0.35,
+                    fov_degrees: fov,
+                },
+                0,
+                dt,
+            )
+            .unwrap();
+        assert_zero_black(&cal, &size, prev);
+        let mut min_yaw = prev.yaw;
+        let mut max_yaw = prev.yaw;
+        for i in 1..=240_u64 {
+            let target_yaw = if i <= 120 { 0.9 } else { -0.9 };
+            let next = ctrl
+                .advance(
+                    &cal,
+                    WorldPose {
+                        yaw: target_yaw,
+                        pitch: -0.35,
+                        fov_degrees: fov,
+                    },
+                    i,
+                    dt,
+                )
+                .unwrap();
+            let step = wrap_angle(next.yaw - prev.yaw).hypot(next.pitch - prev.pitch);
+            assert!(step <= RATE * dt + 1e-5, "step={step} at frame {i}");
+            assert_zero_black(&cal, &size, next);
+            min_yaw = min_yaw.min(next.yaw);
+            max_yaw = max_yaw.max(next.yaw);
+            prev = next;
+        }
+        assert!(
+            max_yaw > 0.65 && min_yaw < -0.65,
+            "range=[{min_yaw}, {max_yaw}]"
+        );
+    }
+
+    #[test]
+    fn boundary_pan_inward_with_zoom_out_never_deadlocks() {
+        let cal = stereo();
+        let size = hd();
+        let mut ctrl = Controller::new(&cal, &size).unwrap();
+        let dt = 1.0 / 30.0_f32;
+        // Start parked right against the far-right wall at fov=40°.
+        let start = ctrl
+            .advance(
+                &cal,
+                WorldPose {
+                    yaw: 1.5,
+                    pitch: 0.0,
+                    fov_degrees: 40.0,
+                },
+                0,
+                dt,
+            )
+            .unwrap();
+        let target = WorldPose {
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_degrees: ctrl.cap(),
+        };
+        let mut cur = start;
+        for i in 1..=90_u64 {
+            cur = ctrl.advance(&cal, target, i, dt).unwrap();
+            assert_zero_black(&cal, &size, cur);
+        }
+        assert!(
+            cur.yaw.abs() < 0.15 && (cur.fov_degrees - ctrl.cap()).abs() < 0.5,
+            "pan+zoom stalled: start={start:?} end={cur:?} cap={}",
+            ctrl.cap()
+        );
+    }
+
+    #[test]
+    fn stationary_target_converges_without_limit_cycle() {
+        let cal = stereo();
+        let size = hd();
+        for dt in [1.0 / 30.0_f32, 0.5] {
+            let mut ctrl = Controller::new(&cal, &size).unwrap();
+            ctrl.advance(
+                &cal,
+                WorldPose {
+                    yaw: -0.2,
+                    pitch: 0.0,
+                    fov_degrees: 40.0,
+                },
+                0,
+                dt,
+            )
+            .unwrap();
+            let goal = WorldPose {
+                yaw: 0.1,
+                pitch: 0.05,
+                fov_degrees: 40.0,
+            };
+            let mut cur = RenderPose::default();
+            for i in 1..=120_u64 {
+                cur = ctrl.advance(&cal, goal, i, dt).unwrap();
+            }
+            assert!(
+                (cur.yaw - goal.yaw).hypot(cur.pitch - goal.pitch) < 1e-4,
+                "dt={dt}: failed to settle at {goal:?}, got {cur:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_360_cylinder_wraps_recovers_locally_and_handles_huge_yaw() {
+        let cal = Calibration::new(
+            vec![Lens::flat(3840, 2160)],
+            crate::projection::Cylinder::symmetric_deg(360.0, 90.0),
+            Framing::default(),
+        );
+        let size = hd();
+        let ctrl = Controller::new(&cal, &size).unwrap();
+
+        // Seamless wrap across +pi.
+        let mut p = RenderPose {
+            yaw: 3.05,
+            pitch: 0.0,
+            fov_degrees: 50.0,
+        };
+        for _ in 0..20 {
+            let req = RenderPose {
+                yaw: p.yaw + 0.05,
+                pitch: 0.0,
+                fov_degrees: 50.0,
+            };
+            let next = ctrl.constrain(p, req).unwrap();
+            assert!((next.yaw - req.yaw).abs() < 1e-4, "{p:?} -> {next:?}");
+            assert_zero_black(&cal, &size, next);
+            p = next;
+        }
+        assert!(p.yaw > std::f32::consts::PI);
+
+        // Uncovered recovery at yaw=2.5 rad must stay at yaw=2.5 (not jump to anchor=0).
+        let far_out = RenderPose {
+            yaw: 2.5,
+            pitch: 0.9,
+            fov_degrees: 50.0,
+        };
+        let recovered = ctrl.constrain(far_out, far_out).unwrap();
+        assert!(
+            wrap_angle(recovered.yaw - 2.5).abs() < 0.15,
+            "jumped away from requested yaw: {recovered:?}"
+        );
+        assert_zero_black(&cal, &size, recovered);
+
+        // Huge finite yaw must never hang wrap_angle.
+        let huge = RenderPose {
+            yaw: 1.0e20_f32,
+            pitch: 0.0,
+            fov_degrees: 50.0,
+        };
+        let ok = ctrl.constrain(huge, huge).unwrap();
+        assert!(ok.yaw.is_finite());
+    }
+
+    #[test]
+    fn wide_three_cam_rig_and_asymmetric_cylinder_compute_true_cap() {
+        // 3-camera >180° rig spanning [-110°, 0°, +110°] (220° total): must NOT flip to backside.
+        let lens = stereo().lenses[0].clone();
+        let rig = CameraRig {
+            cameras: vec![
+                RigCamera {
+                    rotation: [0.0, -110.0_f64.to_radians(), 0.0],
+                    seam_bias_rad: 0.0,
+                },
+                RigCamera {
+                    rotation: [0.0, 0.0, 0.0],
+                    seam_bias_rad: 0.0,
+                },
+                RigCamera {
+                    rotation: [0.0, 110.0_f64.to_radians(), 0.0],
+                    seam_bias_rad: 0.0,
+                },
+            ],
+            blend_width_rad: 0.1,
+        };
+        let wide3 = Calibration::new(
+            vec![lens.clone(), lens.clone(), lens],
+            rig,
+            Framing::default(),
+        );
+        let ctrl3 = Controller::new(&wide3, &hd()).unwrap();
+        assert!(ctrl3.cap() > 25.0, "3-cam 220° cap={}", ctrl3.cap());
+
+        // Asymmetric tangent-coordinate cylinder: lat in [0°, 78.7°] -> peak vertical FOV ~78°.
+        let asym = Calibration::new(
+            vec![Lens::flat(3840, 2160)],
+            crate::projection::Cylinder {
+                lon_min: -1.5,
+                lon_max: 1.5,
+                v_min: 0.0,
+                v_max: 5.0,
+            },
+            Framing::default(),
+        );
+        let ctrl_asym = Controller::new(&asym, &hd()).unwrap();
+        assert!(
+            ctrl_asym.cap() > 70.0,
+            "asymmetric cylinder underestimated cap={}",
+            ctrl_asym.cap()
+        );
+    }
+
+    #[test]
+    fn disconnected_cameras_and_singular_aspect_are_rejected() {
+        let mut disconnected = stereo();
+        let rig = disconnected.projection.camera_rig_mut().unwrap();
+        rig.cameras[0].rotation = [0.0, -1.4, 0.0];
+        rig.cameras[1].rotation = [0.0, 1.4, 0.0];
+        assert!(Controller::new(&disconnected, &hd()).is_err());
+
+        // Vertically stacked disconnected cameras at same yaw must also be rejected.
+        let mut v_disconnected = stereo();
+        let vrig = v_disconnected.projection.camera_rig_mut().unwrap();
+        vrig.cameras[0].rotation = [-1.2, 0.0, 0.0];
+        vrig.cameras[1].rotation = [1.2, 0.0, 0.0];
+        assert!(Controller::new(&v_disconnected, &hd()).is_err());
+
+        let cyl = Calibration::new(
+            vec![Lens::flat(3840, 2000)],
+            crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
+            Framing::default(),
+        );
+        let singular = ViewportSize {
+            width: 100_000,
+            height: 1,
+        };
+        assert!(Controller::new(&cyl, &singular).is_err());
+    }
+
+    #[test]
+    fn partial_270_cylinder_routes_around_gap_while_full_360_wraps_shortest() {
+        let vp = hd(); // 1920x1080
+        let dt = 1.0_f32 / 30.0;
+
+        // 1. 270° partial cylinder: requesting -100° from +100° at 20° VFOV must route
+        //    through 0° (covered arc) rather than stalling against the gap boundary at +117.6°.
+        let partial = Calibration::new(
+            vec![Lens::flat(3840, 1080)],
+            crate::projection::Cylinder::symmetric_deg(270.0, 90.0),
+            Framing::default(),
+        );
+        let mut ctrl = Controller::new(&partial, &vp).unwrap();
+        let start = WorldPose {
+            yaw: 100.0_f32.to_radians(),
+            pitch: 0.0,
+            fov_degrees: 20.0,
+        };
+        let goal = WorldPose {
+            yaw: (-100.0_f32).to_radians(),
+            pitch: 0.0,
+            fov_degrees: 20.0,
+        };
+        let p0 = ctrl.advance(&partial, start, 0, dt).unwrap();
+        assert!((p0.yaw - start.yaw).abs() < 1e-3);
+        let mut crossed_zero = false;
+        let mut prev_yaw = p0.yaw;
+        for frame in 1..=240 {
+            let p = ctrl.advance(&partial, goal, frame, dt).unwrap();
+            assert!(ctrl.is_covered(p), "frame {frame} uncovered: {p:?}");
+            assert!(
+                p.yaw <= start.yaw + 1e-4,
+                "frame {frame} moved toward gap boundary: {} > {}",
+                p.yaw.to_degrees(),
+                start.yaw.to_degrees()
+            );
+            if prev_yaw > 0.0 && p.yaw <= 0.0 {
+                crossed_zero = true;
+            }
+            prev_yaw = p.yaw;
+        }
+        assert!(crossed_zero, "270° cylinder must route through 0°");
+        assert!(
+            wrap_angle(prev_yaw - goal.yaw).abs() < 0.01,
+            "270° cylinder stalled before reaching -100°: final yaw={:.3}°",
+            prev_yaw.to_degrees()
+        );
+
+        // 2. Full 360° cylinder: requesting -100° from +100° must still take the shortest
+        //    160° wrapped path through +180° (positive yaw progression).
+        let full = Calibration::new(
+            vec![Lens::flat(3840, 1080)],
+            crate::projection::Cylinder::symmetric_deg(360.0, 90.0),
+            Framing::default(),
+        );
+        let mut ctrl360 = Controller::new(&full, &vp).unwrap();
+        let p0 = ctrl360.advance(&full, start, 0, dt).unwrap();
+        let mut prev_yaw = p0.yaw;
+        for frame in 1..=200 {
+            let p = ctrl360.advance(&full, goal, frame, dt).unwrap();
+            assert!(ctrl360.is_covered(p), "360° frame {frame} uncovered");
+            assert!(
+                p.yaw >= start.yaw - 1e-4,
+                "360° cylinder moved away from shortest wrap path: {} < {}",
+                p.yaw.to_degrees(),
+                start.yaw.to_degrees()
+            );
+            prev_yaw = p.yaw;
+        }
+        assert!(
+            prev_yaw > std::f32::consts::PI,
+            "360° cylinder should have wrapped past +180°, final yaw={:.3}°",
+            prev_yaw.to_degrees()
+        );
+        assert!(
+            wrap_angle(prev_yaw - goal.yaw).abs() < 0.01,
+            "360° cylinder did not reach -100°: final yaw={:.3}°",
+            prev_yaw.to_degrees()
+        );
+    }
+
+    #[test]
+    fn narrow_1deg_gap_359_cylinder_routes_monotonically_without_stall_or_reversal() {
+        let vp = hd(); // 1920x1080 (16:9)
+        let dt = 1.0_f32 / 30.0;
+        let cyl = Calibration::new(
+            vec![Lens::flat(3840, 1080)],
+            crate::projection::Cylinder::symmetric_deg(359.0, 90.0),
+            Framing::default(),
+        );
+
+        for vfov in [1.0_f32, 3.0_f32] {
+            let mut ctrl = Controller::new(&cyl, &vp).unwrap();
+            let start = WorldPose {
+                yaw: 160.0_f32.to_radians(),
+                pitch: 0.0,
+                fov_degrees: vfov,
+            };
+            let goal = WorldPose {
+                yaw: (-90.0_f32).to_radians(),
+                pitch: 0.0,
+                fov_degrees: vfov,
+            };
+            let p0 = ctrl.advance(&cyl, start, 0, dt).unwrap();
+            assert!((p0.yaw - start.yaw).abs() < 1e-3);
+
+            let mut prev_yaw = p0.yaw;
+            let mut prev_dir = 0i8;
+            let mut reversal_log = Vec::new();
+            let mut crossed_zero = false;
+            let mut reached_goal_zone = false;
+            for frame in 1..=450 {
+                let p = ctrl.advance(&cyl, goal, frame, dt).unwrap();
+                assert!(ctrl.is_covered(p), "vfov={vfov}° frame {frame} uncovered");
+                if wrap_angle(p.yaw - goal.yaw).abs() < 2.0_f32.to_radians() {
+                    reached_goal_zone = true;
+                }
+                let dy = p.yaw - prev_yaw;
+                if !reached_goal_zone && dy.abs() > 1e-5 {
+                    let dir = if dy > 0.0 { 1 } else { -1 };
+                    if prev_dir != 0 && dir != prev_dir {
+                        reversal_log.push((frame, prev_yaw.to_degrees(), p.yaw.to_degrees()));
+                    }
+                    prev_dir = dir;
+                }
+                assert!(
+                    p.yaw <= start.yaw + 1e-4,
+                    "vfov={vfov}° frame {frame} moved into 1° gap: {:.3}° > {:.3}°",
+                    p.yaw.to_degrees(),
+                    start.yaw.to_degrees()
+                );
+                if prev_yaw > 0.0 && p.yaw <= 0.0 {
+                    crossed_zero = true;
+                }
+                prev_yaw = p.yaw;
+            }
+            assert!(
+                crossed_zero,
+                "vfov={vfov}° 359° cylinder must route through 0° (final yaw={:.3}°)",
+                prev_yaw.to_degrees()
+            );
+            assert!(
+                reversal_log.is_empty(),
+                "vfov={vfov}° 359° cylinder reversed routing direction {} times before reaching goal: {reversal_log:?}",
+                reversal_log.len()
+            );
+            assert!(
+                wrap_angle(prev_yaw - goal.yaw).abs() < 0.01,
+                "vfov={vfov}° 359° cylinder stalled before -90°: final yaw={:.3}°",
+                prev_yaw.to_degrees()
+            );
+        }
+    }
 }

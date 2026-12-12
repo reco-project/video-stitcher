@@ -268,13 +268,9 @@ fn gpu_stitch_delivers_main10_without_losing_adjacent_luma_codes() {
     }
     let calibration = Calibration::new(
         vec![Lens::flat(WIDTH, HEIGHT)],
-        Cylinder {
-            radius: 20.0,
-            arc_deg: 180.0,
-            surface_height: None,
-        },
+        Cylinder::symmetric_deg(180.0, 90.0),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -290,7 +286,7 @@ fn gpu_stitch_delivers_main10_without_losing_adjacent_luma_codes() {
     let mut session = StitchSession::builder()
         .gpu(gpu.clone())
         .calibration(calibration)
-        .source_sizes(vec![(WIDTH, HEIGHT)])
+        .stream_layout(vec![(WIDTH, HEIGHT)])
         .viewport_size(ViewportSize {
             width: WIDTH,
             height: HEIGHT,

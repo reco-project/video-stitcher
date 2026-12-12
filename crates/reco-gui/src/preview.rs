@@ -70,7 +70,7 @@ impl PreviewBridge {
             GpuExecutorConfig {
                 calibration,
                 viewport_size,
-                source_sizes,
+                stream_layout: reco_core::source::StreamLayout::separate(source_sizes),
                 input_format: reco_core::render::renderer::InputFormat::Yuv420p,
                 output_format: texture_format,
                 full_range: false,
@@ -172,7 +172,7 @@ impl PreviewBridge {
         (self.viewport_width, self.viewport_height)
     }
 
-    /// Apply preview dimensions immediately; coverage is prepared independently.
+    /// Apply preview dimensions immediately; coverage rebuilds on next pose constraint when aspect changes.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), SessionError> {
         self.session.resize_preview(width, height)?;
         self.viewport_width = width;

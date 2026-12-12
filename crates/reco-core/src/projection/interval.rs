@@ -43,10 +43,6 @@ impl Interval {
         self.lo >= lo && self.hi <= hi
     }
 
-    pub fn abs_max(self) -> f64 {
-        self.lo.abs().max(self.hi.abs())
-    }
-
     pub fn finite(self) -> bool {
         self.lo.is_finite() && self.hi.is_finite()
     }
@@ -68,6 +64,52 @@ impl Interval {
 
     pub fn shift(self, c: f64) -> Self {
         Self::new(self.lo + c, self.hi + c)
+    }
+
+    /// Monotone increasing arctangent over a finite interval.
+    pub fn atan(self) -> Self {
+        if !self.finite() {
+            return Self::new(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+        }
+        Self::new(self.lo.atan(), self.hi.atan())
+    }
+
+    /// Monotone increasing arcsine clamped to `[-1, 1]`, with output clamped to `[-π/2, π/2]`
+    /// so pole certification (`lat.inside(-FRAC_PI_2, FRAC_PI_2)`) succeeds at the exact poles.
+    pub fn asin(self) -> Self {
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let raw = Self::new(
+            self.lo.clamp(-1.0, 1.0).asin(),
+            self.hi.clamp(-1.0, 1.0).asin(),
+        );
+        Self {
+            lo: raw.lo.max(-half_pi),
+            hi: raw.hi.min(half_pi),
+        }
+    }
+
+    /// Conservative `atan2(y, x)` covering all four quadrants away from `(0, 0)`.
+    /// Returns `None` if the box contains the origin or straddles the `-X` branch cut.
+    pub fn atan2(y: Self, x: Self) -> Option<Self> {
+        if !x.finite() || !y.finite() {
+            return None;
+        }
+        if x.lo > 0.0 {
+            return Some((y / x).atan());
+        }
+        // Reject boxes crossing the negative X axis branch cut (x <= 0 and y spans 0).
+        if x.lo <= 0.0 && y.lo <= 0.0 && y.hi >= 0.0 {
+            return None;
+        }
+        let corners = [
+            y.lo.atan2(x.lo),
+            y.lo.atan2(x.hi),
+            y.hi.atan2(x.lo),
+            y.hi.atan2(x.hi),
+        ];
+        let lo = corners.into_iter().fold(f64::INFINITY, f64::min);
+        let hi = corners.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        Some(Self::new(lo, hi))
     }
 }
 

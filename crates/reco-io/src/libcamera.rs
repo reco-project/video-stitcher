@@ -247,7 +247,13 @@ impl LibcameraCameraSource {
         let mut source = Self {
             cameras: Vec::with_capacity(2),
             info: SourceInfo {
-                camera_sizes: vec![(config.width, config.height); 2],
+                layout: reco_core::source::StreamLayout::separate(vec![
+                    (
+                        config.width,
+                        config.height
+                    );
+                    2
+                ]),
                 fps: config.fps as f64,
                 fps_rational: Some((config.fps as i32, 1)),
                 total_frames: None,
@@ -427,18 +433,9 @@ mod tests {
         let lens = Lens::fisheye(4, 2, 2.0, 2.0, 2.0, 1.0, [0.0; 4]);
         let calibration = Calibration::new(
             vec![lens.clone(), lens],
-            reco_core::projection::LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.0,
-                seam_offset: 0.0,
-            },
+            reco_core::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
             Framing {
-                axis_offset: 0.25,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },

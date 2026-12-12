@@ -38,6 +38,23 @@ pub enum CalibrationIoError {
     /// No audio found in the video file.
     #[error("no audio in {0}")]
     NoAudio(String),
+
+    /// Requested downscale limit is too small for calibration analysis.
+    #[error("calibration downscale max_side ({0}) must be at least 64")]
+    InvalidMaxSide(u32),
+}
+
+/// Tightly packed 8-bit luma plane extracted from a decoded video frame.
+#[derive(Debug, Clone)]
+pub struct LumaImage {
+    /// Tightly packed row-major 8-bit luma samples (`width * height` bytes).
+    pub y: Vec<u8>,
+    /// Frame width in pixels (at source resolution or downscaled to fit `max_side`).
+    pub width: u32,
+    /// Frame height in pixels (at source resolution or downscaled to fit `max_side`).
+    pub height: u32,
+    /// Presentation timestamp in microseconds.
+    pub timestamp_us: i64,
 }
 
 /// Video metadata needed for calibration frame selection.
@@ -95,6 +112,137 @@ pub fn extract_frames(
     video_path: &Path,
     frame_indices: &[u64],
 ) -> Result<Vec<Yuv420pFrame>, CalibrationIoError> {
+    extract_selected(video_path, frame_indices, Ok)
+}
+
+/// Extract tightly packed 8-bit luma frames at specific frame indices,
+/// downscaling frames whose larger dimension exceeds `max_side` during
+/// extraction using FFmpeg `swscale` area averaging.
+///
+/// This bounds memory and resize work for high-resolution (e.g. 8K+) sources
+/// while preserving aspect ratio, timestamps, and exact half-frame-interval
+/// index matching semantics (including single-pass sequential fallback for
+/// non-seekable streams). Frames already within `max_side` are returned
+/// unscaled without copying their luma plane.
+pub fn extract_luma_frames(
+    video_path: &Path,
+    frame_indices: &[u64],
+    max_side: u32,
+) -> Result<Vec<LumaImage>, CalibrationIoError> {
+    if max_side < 64 {
+        return Err(CalibrationIoError::InvalidMaxSide(max_side));
+    }
+    let mut scaler = LumaDownscaler::default();
+    extract_selected(video_path, frame_indices, |yuv| scaler.scale(yuv, max_side))
+}
+
+/// Compute aspect-preserving target dimensions bounded by `max_side`.
+fn scaled_luma_dimensions(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    let largest = width.max(height);
+    if largest <= max_side {
+        return (width, height);
+    }
+    let largest64 = u64::from(largest);
+    let max64 = u64::from(max_side);
+    let dst_w = ((u64::from(width) * max64 + largest64 / 2) / largest64).max(1) as u32;
+    let dst_h = ((u64::from(height) * max64 + largest64 / 2) / largest64).max(1) as u32;
+    (dst_w, dst_h)
+}
+
+#[derive(Default)]
+struct LumaDownscaler {
+    key: Option<(u32, u32, u32, u32)>,
+    ctx: Option<ffmpeg_next::software::scaling::Context>,
+}
+
+impl LumaDownscaler {
+    fn scale(&mut self, yuv: Yuv420pFrame, max_side: u32) -> Result<LumaImage, CalibrationIoError> {
+        let (src_w, src_h) = (yuv.width, yuv.height);
+        let (dst_w, dst_h) = scaled_luma_dimensions(src_w, src_h, max_side);
+        if (dst_w, dst_h) == (src_w, src_h) {
+            return Ok(LumaImage {
+                y: yuv.y,
+                width: src_w,
+                height: src_h,
+                timestamp_us: yuv.timestamp_us,
+            });
+        }
+
+        let key = (src_w, src_h, dst_w, dst_h);
+        if self.key != Some(key) {
+            let ctx = ffmpeg_next::software::scaling::Context::get(
+                ffmpeg_next::format::Pixel::GRAY8,
+                src_w,
+                src_h,
+                ffmpeg_next::format::Pixel::GRAY8,
+                dst_w,
+                dst_h,
+                ffmpeg_next::software::scaling::Flags::AREA,
+            )
+            .map_err(|e| {
+                CalibrationIoError::Decode(DecodeError::ConversionError(format!(
+                    "create luma scaler {src_w}x{src_h} -> {dst_w}x{dst_h}: {e}"
+                )))
+            })?;
+            self.ctx = Some(ctx);
+            self.key = Some(key);
+        }
+
+        let expected_src = src_w as usize * src_h as usize;
+        if yuv.y.len() < expected_src {
+            return Err(CalibrationIoError::Decode(DecodeError::ConversionError(
+                format!(
+                    "truncated luma plane: got {} bytes for {src_w}x{src_h}",
+                    yuv.y.len()
+                ),
+            )));
+        }
+
+        let mut src_frame =
+            ffmpeg_next::frame::Video::new(ffmpeg_next::format::Pixel::GRAY8, src_w, src_h);
+        let src_stride = src_frame.stride(0);
+        let src_data = src_frame.data_mut(0);
+        for row in 0..src_h as usize {
+            let src_start = row * src_w as usize;
+            let dst_start = row * src_stride;
+            src_data[dst_start..dst_start + src_w as usize]
+                .copy_from_slice(&yuv.y[src_start..src_start + src_w as usize]);
+        }
+
+        let mut dst_frame =
+            ffmpeg_next::frame::Video::new(ffmpeg_next::format::Pixel::GRAY8, dst_w, dst_h);
+        self.ctx
+            .as_mut()
+            .expect("scaler initialized above")
+            .run(&src_frame, &mut dst_frame)
+            .map_err(|e| {
+                CalibrationIoError::Decode(DecodeError::ConversionError(format!(
+                    "downscale luma {src_w}x{src_h} -> {dst_w}x{dst_h}: {e}"
+                )))
+            })?;
+
+        let dst_stride = dst_frame.stride(0);
+        let dst_data = dst_frame.data(0);
+        let mut y = Vec::with_capacity(dst_w as usize * dst_h as usize);
+        for row in 0..dst_h as usize {
+            let start = row * dst_stride;
+            y.extend_from_slice(&dst_data[start..start + dst_w as usize]);
+        }
+
+        Ok(LumaImage {
+            y,
+            width: dst_w,
+            height: dst_h,
+            timestamp_us: yuv.timestamp_us,
+        })
+    }
+}
+
+fn extract_selected<T: Clone>(
+    video_path: &Path,
+    frame_indices: &[u64],
+    mut map_frame: impl FnMut(Yuv420pFrame) -> Result<T, CalibrationIoError>,
+) -> Result<Vec<T>, CalibrationIoError> {
     let mut decoder = VideoDecoder::open(video_path)?;
     let fps = decoder.fps().ok_or(CalibrationIoError::UnknownFrameRate)?;
     if frame_indices.is_empty() {
@@ -105,7 +253,7 @@ pub fn extract_frames(
             "Calibration frame extraction: {} is not seekable; stepping sequentially",
             video_path.display()
         );
-        return extract_frames_sequential(&mut decoder, fps, frame_indices);
+        return extract_frames_sequential(&mut decoder, fps, frame_indices, &mut map_frame);
     }
 
     let mut frames = Vec::with_capacity(frame_indices.len());
@@ -120,7 +268,7 @@ pub fn extract_frames(
             let frame_time = yuv.timestamp_us as f64 / 1_000_000.0;
             if frame_time >= target_secs - half_frame {
                 if frame_time <= target_secs + half_frame {
-                    selected = Some(yuv);
+                    selected = Some(map_frame(yuv)?);
                 }
                 break;
             }
@@ -132,11 +280,11 @@ pub fn extract_frames(
         if !decoder.is_seekable() && pos + 1 < frame_indices.len() {
             let remaining = &frame_indices[pos + 1..];
             let tail = if remaining.iter().all(|&idx| idx > target_idx) {
-                extract_frames_sequential(&mut decoder, fps, remaining)?
+                extract_frames_sequential(&mut decoder, fps, remaining, &mut map_frame)?
             } else {
                 drop(decoder);
                 let mut fresh = VideoDecoder::open(video_path)?;
-                extract_frames_sequential(&mut fresh, fps, remaining)?
+                extract_frames_sequential(&mut fresh, fps, remaining, &mut map_frame)?
             };
             frames.extend(tail);
             break;
@@ -149,17 +297,18 @@ pub fn extract_frames(
 /// Collect every requested index in a single sequential pass over `decoder`,
 /// preserving requested order, duplicate indices, and exact half-frame-interval
 /// matching semantics.
-fn extract_frames_sequential(
+fn extract_frames_sequential<T: Clone>(
     decoder: &mut VideoDecoder,
     fps: f64,
     frame_indices: &[u64],
-) -> Result<Vec<Yuv420pFrame>, CalibrationIoError> {
+    map_frame: &mut impl FnMut(Yuv420pFrame) -> Result<T, CalibrationIoError>,
+) -> Result<Vec<T>, CalibrationIoError> {
     let mut targets = frame_indices.to_vec();
     targets.sort_unstable();
     targets.dedup();
 
     let half_frame = 0.5 / fps;
-    let mut found: Vec<Option<Yuv420pFrame>> = vec![None; targets.len()];
+    let mut found: Vec<Option<T>> = vec![None; targets.len()];
     let mut next_target = 0usize;
 
     while next_target < targets.len() {
@@ -177,19 +326,23 @@ fn extract_frames_sequential(
             }
         }
 
+        let mut mapped: Option<T> = None;
         while next_target < targets.len() {
             let target_secs = targets[next_target] as f64 / fps;
             if frame_time < target_secs - half_frame {
                 break;
             }
             if frame_time <= target_secs + half_frame {
-                found[next_target] = Some(yuv.clone());
+                if mapped.is_none() {
+                    mapped = Some(map_frame(yuv.clone())?);
+                }
+                found[next_target] = mapped.clone();
             }
             next_target += 1;
         }
     }
 
-    let mut by_index: std::collections::HashMap<u64, Yuv420pFrame> = targets
+    let mut by_index: std::collections::HashMap<u64, T> = targets
         .into_iter()
         .zip(found)
         .filter_map(|(idx, frame)| frame.map(|f| (idx, f)))
@@ -217,24 +370,56 @@ fn extract_frames_sequential(
 }
 
 /// FFmpeg protocol prefixes that must be rejected when passing paths to the
-/// CLI. These could trigger network requests or read from arbitrary sources.
+/// decoder. These could trigger network requests or read from arbitrary sources.
 const FORBIDDEN_PATH_PREFIXES: &[&str] = &["http://", "https://", "concat:", "pipe:", "data:"];
 
-/// Extract mono PCM audio samples from a video file.
+/// Decoded mono PCM audio window anchored to the video stream's timeline.
+#[derive(Debug, Clone)]
+pub struct AudioWindow {
+    /// Mono 16-bit signed PCM samples at the requested sample rate.
+    pub samples: Vec<i16>,
+    /// Presentation timestamp of `samples[0]` in seconds relative to video frame 0
+    /// (`audio_pts - video_start_pts`). Preserves nonzero audio/video track start
+    /// offsets and exact packet-boundary seek positions.
+    pub start_secs: f64,
+}
+
+fn stream_start_secs(stream: &ffmpeg_next::Stream<'_>) -> f64 {
+    let start = stream.start_time();
+    let tb = stream.time_base();
+    if start == ffmpeg_next::ffi::AV_NOPTS_VALUE || tb.0 <= 0 || tb.1 <= 0 {
+        0.0
+    } else {
+        start as f64 * f64::from(tb)
+    }
+}
+
+/// Extract a mono PCM audio window from a video file covering video-timeline
+/// `[start_secs, start_secs + duration_secs)` at `sample_rate` Hz.
 ///
-/// Uses the `ffmpeg` CLI to extract up to 60 seconds of mono audio
-/// at the given sample rate. Returns signed 16-bit PCM samples.
-///
-/// Caps extraction at 60 seconds since that is more than enough for
-/// cross-correlation sync detection, and avoids slow HDD reads on
-/// long recordings.
-///
-/// This is the I/O complement to
-/// [`CalibrationPipeline::audio_sync()`](https://docs.rs/reco-calibrate).
-pub fn extract_audio_pcm(
+/// Decodes in-process via FFmpeg and returns both the PCM samples and the exact
+/// video-relative presentation timestamp (`AudioWindow::start_secs`) of sample 0,
+/// accounting for nonzero audio-track and video-track start PTS.
+pub fn extract_audio_window(
     video_path: &Path,
+    start_secs: f64,
+    duration_secs: f64,
     sample_rate: u32,
-) -> Result<Vec<i16>, CalibrationIoError> {
+) -> Result<AudioWindow, CalibrationIoError> {
+    use ffmpeg_next as ffmpeg;
+    use ffmpeg_next::format::Sample;
+    use ffmpeg_next::format::sample::Type;
+
+    if !start_secs.is_finite()
+        || start_secs < 0.0
+        || !duration_secs.is_finite()
+        || duration_secs <= 0.0
+        || sample_rate == 0
+    {
+        return Err(CalibrationIoError::AudioExtraction(
+            "invalid audio extraction window or sample rate".into(),
+        ));
+    }
     let path_str = video_path
         .to_str()
         .ok_or_else(|| CalibrationIoError::AudioExtraction("non-UTF8 path".into()))?;
@@ -249,46 +434,349 @@ pub fn extract_audio_pcm(
         }
     }
 
-    let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.args([
-        "-i",
-        path_str,
-        "-t",
-        "60",
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        &sample_rate.to_string(),
-        "-f",
-        "s16le",
-        "-",
-    ])
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null());
+    crate::init();
 
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let mut ictx = ffmpeg::format::input(video_path)
+        .map_err(|e| CalibrationIoError::AudioExtraction(format!("open input: {e}")))?;
+
+    let video_start_secs = ictx
+        .streams()
+        .best(ffmpeg::media::Type::Video)
+        .map(|s| stream_start_secs(&s))
+        .unwrap_or(0.0);
+
+    let (audio_index, audio_tb, audio_start_secs, codec_params) = {
+        let stream = ictx
+            .streams()
+            .best(ffmpeg::media::Type::Audio)
+            .ok_or_else(|| CalibrationIoError::NoAudio(video_path.display().to_string()))?;
+        (
+            stream.index(),
+            stream.time_base(),
+            stream_start_secs(&stream),
+            stream.parameters(),
+        )
+    };
+
+    let mut decoder = ffmpeg::codec::context::Context::from_parameters(codec_params)
+        .and_then(|ctx| ctx.decoder().audio())
+        .map_err(|e| CalibrationIoError::AudioExtraction(format!("open audio decoder: {e}")))?;
+
+    let window_start_pts = video_start_secs + start_secs;
+    let window_end_pts = window_start_pts + duration_secs;
+
+    // Hybrid seek: fast container seek 0.25s before target when seeking past the start,
+    // then sample-accurate trim on decoded PTS.
+    const SEEK_PREROLL_SECS: f64 = 0.25;
+    if start_secs > SEEK_PREROLL_SECS {
+        let seek_secs = (window_start_pts - SEEK_PREROLL_SECS).max(0.0);
+        let seek_ts = (seek_secs * f64::from(ffmpeg::ffi::AV_TIME_BASE)).round() as i64;
+        let _ = ictx.seek(seek_ts, ..seek_ts);
     }
 
-    let output = cmd
-        .output()
-        .map_err(|e| CalibrationIoError::AudioExtraction(format!("failed to run ffmpeg: {e}")))?;
+    let sr_f64 = f64::from(sample_rate);
+    let max_samples = ((duration_secs * sr_f64).ceil() as usize).max(1);
+    let mut samples: Vec<i16> = Vec::with_capacity(max_samples.min(1_048_576));
+    let mut actual_start_secs: Option<f64> = None;
 
-    if !output.status.success() {
-        return Err(CalibrationIoError::AudioExtraction(format!(
-            "ffmpeg exited with {}",
-            output.status
-        )));
+    let mut resampler: Option<ffmpeg::software::resampling::Context> = None;
+    let mut cursor_pts_secs: Option<f64> = None;
+    let mut expected_input_pts_secs: Option<f64> = None;
+    let mut done = false;
+
+    const GAP_TOLERANCE_SECS: f64 = 0.020;
+
+    let new_output_frame = |nb_samples: usize| -> ffmpeg::frame::Audio {
+        let mut frame = ffmpeg::frame::Audio::new(
+            Sample::I16(Type::Packed),
+            nb_samples.max(1),
+            ffmpeg::ChannelLayout::MONO,
+        );
+        frame.set_rate(sample_rate);
+        frame
+    };
+
+    let append_resampled = |chunk: &[i16],
+                            cursor_pts: &mut f64,
+                            samples: &mut Vec<i16>,
+                            actual_start: &mut Option<f64>|
+     -> bool {
+        if chunk.is_empty() {
+            return false;
+        }
+        let chunk_start_video = *cursor_pts - video_start_secs;
+        let chunk_end_video = chunk_start_video + chunk.len() as f64 / sr_f64;
+        *cursor_pts += chunk.len() as f64 / sr_f64;
+
+        if chunk_end_video <= start_secs {
+            return false;
+        }
+        let skip = if chunk_start_video < start_secs {
+            ((start_secs - chunk_start_video) * sr_f64).ceil().max(0.0) as usize
+        } else {
+            0
+        };
+        if skip >= chunk.len() {
+            return false;
+        }
+        let first_video_secs = chunk_start_video + skip as f64 / sr_f64;
+        if first_video_secs >= start_secs + duration_secs {
+            return true;
+        }
+        let remaining_by_time = (((start_secs + duration_secs) - first_video_secs) * sr_f64)
+            .ceil()
+            .max(0.0) as usize;
+        let remaining_by_cap = max_samples.saturating_sub(samples.len());
+        let take = (chunk.len() - skip)
+            .min(remaining_by_time)
+            .min(remaining_by_cap);
+        if take > 0 {
+            if actual_start.is_none() {
+                *actual_start = Some(first_video_secs);
+            }
+            samples.extend_from_slice(&chunk[skip..skip + take]);
+        }
+        samples.len() >= max_samples || chunk_end_video >= start_secs + duration_secs
+    };
+
+    let flush_resampler = |resampler: &mut Option<ffmpeg::software::resampling::Context>,
+                           cursor_pts_secs: &mut Option<f64>,
+                           samples: &mut Vec<i16>,
+                           actual_start_secs: &mut Option<f64>|
+     -> Result<bool, CalibrationIoError> {
+        let (Some(swr), Some(mut cursor_val)) = (resampler.as_mut(), *cursor_pts_secs) else {
+            return Ok(false);
+        };
+        loop {
+            let flush_cap = swr.delay().map_or(0, |d| d.output.max(0) as usize).max(256);
+            let mut tail = new_output_frame(flush_cap);
+            let delay = swr.flush(&mut tail).map_err(|e| {
+                CalibrationIoError::AudioExtraction(format!("drain audio resampler: {e}"))
+            })?;
+            let tn = tail.samples();
+            if tn == 0 {
+                break;
+            }
+            let pcm = &tail.plane::<i16>(0)[..tn];
+            let finished = append_resampled(pcm, &mut cursor_val, samples, actual_start_secs);
+            *cursor_pts_secs = Some(cursor_val);
+            if finished {
+                return Ok(true);
+            }
+            if delay.is_none() {
+                break;
+            }
+        }
+        Ok(false)
+    };
+
+    let mut decoded = ffmpeg::frame::Audio::empty();
+    let process_decoded = |decoded: &mut ffmpeg::frame::Audio,
+                           resampler: &mut Option<ffmpeg::software::resampling::Context>,
+                           cursor_pts_secs: &mut Option<f64>,
+                           expected_input_pts_secs: &mut Option<f64>,
+                           samples: &mut Vec<i16>,
+                           actual_start_secs: &mut Option<f64>|
+     -> Result<bool, CalibrationIoError> {
+        let src_rate = decoded.rate();
+        if src_rate == 0 || decoded.samples() == 0 {
+            return Ok(false);
+        }
+        let frame_dur_secs = decoded.samples() as f64 / f64::from(src_rate);
+        let src_layout = if decoded.channel_layout().is_empty() {
+            let fallback = ffmpeg::ChannelLayout::default(decoded.channels() as i32);
+            decoded.set_channel_layout(fallback);
+            fallback
+        } else {
+            decoded.channel_layout()
+        };
+        let frame_pts = decoded
+            .pts()
+            .or_else(|| decoded.timestamp())
+            .filter(|&p| p != ffmpeg::ffi::AV_NOPTS_VALUE && audio_tb.0 > 0 && audio_tb.1 > 0)
+            .map(|p| p as f64 * f64::from(audio_tb));
+
+        let mut overlap_trim_samples = 0usize;
+        match (*expected_input_pts_secs, frame_pts) {
+            (None, Some(pts)) => {
+                *expected_input_pts_secs = Some(pts);
+                *cursor_pts_secs = Some(pts);
+            }
+            (None, None) => {
+                *expected_input_pts_secs = Some(audio_start_secs);
+                *cursor_pts_secs = Some(audio_start_secs);
+            }
+            (Some(expected), Some(pts)) if pts - expected > GAP_TOLERANCE_SECS => {
+                // Internal forward PTS gap: flush pre-gap FIR tail, then pad missing
+                // duration with silence so emitted samples remain locked to real PTS.
+                if flush_resampler(resampler, cursor_pts_secs, samples, actual_start_secs)? {
+                    return Ok(true);
+                }
+                *resampler = None;
+                let mut cursor_val = cursor_pts_secs.unwrap_or(expected);
+                if pts > cursor_val {
+                    if samples.is_empty() {
+                        cursor_val = pts;
+                    } else {
+                        const ZEROS: [i16; 4096] = [0; 4096];
+                        let mut remaining = ((pts - cursor_val) * sr_f64).round().max(0.0) as usize;
+                        while remaining > 0 {
+                            let n = remaining.min(ZEROS.len());
+                            let finished = append_resampled(
+                                &ZEROS[..n],
+                                &mut cursor_val,
+                                samples,
+                                actual_start_secs,
+                            );
+                            remaining -= n;
+                            if finished {
+                                *cursor_pts_secs = Some(cursor_val);
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    *cursor_pts_secs = Some(cursor_val);
+                }
+                *expected_input_pts_secs = Some(pts);
+            }
+            (Some(expected), Some(pts)) if expected - pts > GAP_TOLERANCE_SECS => {
+                // Backward / overlapping packet: drop fully redundant frames or trim
+                // the overlapping leading samples so timestamps stay monotonic.
+                if pts + frame_dur_secs <= expected + 1e-6 {
+                    return Ok(false);
+                }
+                if flush_resampler(resampler, cursor_pts_secs, samples, actual_start_secs)? {
+                    return Ok(true);
+                }
+                *resampler = None;
+                let cursor_val = cursor_pts_secs.unwrap_or(expected);
+                overlap_trim_samples = ((cursor_val - pts).max(0.0) * sr_f64).round() as usize;
+                *expected_input_pts_secs = Some(pts);
+            }
+            (Some(_), _) => {}
+        }
+
+        let need_new = resampler.as_ref().is_none_or(|swr| {
+            swr.input().format != decoded.format()
+                || swr.input().channel_layout != src_layout
+                || swr.input().rate != src_rate
+        });
+        if need_new {
+            if resampler.is_some()
+                && flush_resampler(resampler, cursor_pts_secs, samples, actual_start_secs)?
+            {
+                return Ok(true);
+            }
+            *resampler = Some(
+                ffmpeg::software::resampling::Context::get(
+                    decoded.format(),
+                    src_layout,
+                    src_rate,
+                    Sample::I16(Type::Packed),
+                    ffmpeg::ChannelLayout::MONO,
+                    sample_rate,
+                )
+                .map_err(|e| {
+                    CalibrationIoError::AudioExtraction(format!("init audio resampler: {e}"))
+                })?,
+            );
+        }
+
+        let mut cursor_val = cursor_pts_secs.unwrap_or(audio_start_secs);
+        let swr = resampler.as_mut().expect("initialized above");
+        let queued = swr.delay().map_or(0, |d| d.output.max(0) as usize);
+        let scaled = ((decoded.samples() as u64) * u64::from(sample_rate))
+            .div_ceil(u64::from(src_rate)) as usize;
+        let out_cap = queued.saturating_add(scaled).saturating_add(64);
+        let mut out = new_output_frame(out_cap);
+        let mut delay = swr.run(decoded, &mut out).map_err(|e| {
+            CalibrationIoError::AudioExtraction(format!("resample audio frame: {e}"))
+        })?;
+        *expected_input_pts_secs =
+            Some(expected_input_pts_secs.unwrap_or(audio_start_secs) + frame_dur_secs);
+
+        let n = out.samples();
+        if n > 0 {
+            let pcm = &out.plane::<i16>(0)[..n];
+            let trim = overlap_trim_samples.min(pcm.len());
+            overlap_trim_samples -= trim;
+            if append_resampled(&pcm[trim..], &mut cursor_val, samples, actual_start_secs) {
+                *cursor_pts_secs = Some(cursor_val);
+                return Ok(true);
+            }
+        }
+        // Drain any excess buffered output (e.g., high-ratio upsampling).
+        while delay.is_some_and(|d| d.output >= sample_rate as i64 / 20) {
+            let drain_cap = delay.map_or(256, |d| d.output.max(256) as usize);
+            let mut extra = new_output_frame(drain_cap);
+            delay = swr.flush(&mut extra).map_err(|e| {
+                CalibrationIoError::AudioExtraction(format!("drain audio resampler: {e}"))
+            })?;
+            let en = extra.samples();
+            if en == 0 {
+                break;
+            }
+            let pcm = &extra.plane::<i16>(0)[..en];
+            let trim = overlap_trim_samples.min(pcm.len());
+            overlap_trim_samples -= trim;
+            if append_resampled(&pcm[trim..], &mut cursor_val, samples, actual_start_secs) {
+                *cursor_pts_secs = Some(cursor_val);
+                return Ok(true);
+            }
+        }
+        *cursor_pts_secs = Some(cursor_val);
+        Ok(cursor_val >= window_end_pts)
+    };
+
+    for (stream, packet) in ictx.packets() {
+        if stream.index() != audio_index {
+            continue;
+        }
+        if decoder.send_packet(&packet).is_err() {
+            continue;
+        }
+        while decoder.receive_frame(&mut decoded).is_ok() {
+            if process_decoded(
+                &mut decoded,
+                &mut resampler,
+                &mut cursor_pts_secs,
+                &mut expected_input_pts_secs,
+                &mut samples,
+                &mut actual_start_secs,
+            )? {
+                done = true;
+                break;
+            }
+        }
+        if done {
+            break;
+        }
     }
 
-    let samples: Vec<i16> = output
-        .stdout
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
-        .collect();
+    if !done {
+        let _ = decoder.send_eof();
+        while decoder.receive_frame(&mut decoded).is_ok() {
+            if process_decoded(
+                &mut decoded,
+                &mut resampler,
+                &mut cursor_pts_secs,
+                &mut expected_input_pts_secs,
+                &mut samples,
+                &mut actual_start_secs,
+            )? {
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            let _ = flush_resampler(
+                &mut resampler,
+                &mut cursor_pts_secs,
+                &mut samples,
+                &mut actual_start_secs,
+            )?;
+        }
+    }
 
     if samples.is_empty() {
         return Err(CalibrationIoError::NoAudio(
@@ -296,5 +784,8 @@ pub fn extract_audio_pcm(
         ));
     }
 
-    Ok(samples)
+    Ok(AudioWindow {
+        samples,
+        start_secs: actual_start_secs.unwrap_or(start_secs),
+    })
 }

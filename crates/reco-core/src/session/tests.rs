@@ -27,7 +27,6 @@ use crate::detect::panner::{PanContext, Panner};
 use crate::detect::tracker::{TrackState, TrackedEntity, Tracker, WorldState};
 use crate::geometry::CameraIndex;
 use crate::geometry::WorldPose;
-use crate::projection::LShape;
 use crate::render::viewport::ViewportSize;
 use crate::sink::{OutputFrame, OutputSink, SinkError, SinkInput};
 use crate::source::{FrameSet, FrameSource, SourceError, SourceInfo, Yuv420pData};
@@ -43,18 +42,9 @@ fn test_calibration() -> Calibration {
     let cam = || Lens::fisheye(W, H, 32.0, 32.0, 32.0, 32.0, [0.0; 4]);
     Calibration::new(
         vec![cam(), cam()],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            x_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.05,
-            seam_offset: 0.0,
-        },
+        crate::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -92,7 +82,7 @@ impl MockSource {
 impl FrameSource for MockSource {
     fn info(&self) -> SourceInfo {
         SourceInfo {
-            camera_sizes: vec![(W, H); 2],
+            layout: crate::source::StreamLayout::separate(vec![(W, H); 2]),
             fps: 30.0,
             fps_rational: Some((30, 1)),
             total_frames: None,
@@ -157,11 +147,8 @@ fn reused_session_replaces_source_rotation_without_double_flipping_host_frames()
         fn is_gpu_resident(&self) -> bool {
             self.native
         }
-        fn left_rotation(&self) -> i32 {
-            self.rotation
-        }
-        fn right_rotation(&self) -> i32 {
-            self.rotation
+        fn camera_rotations(&self) -> Vec<i32> {
+            vec![self.rotation, self.rotation]
         }
     }
     fn image(session: &mut StitchSession) -> Vec<u8> {
@@ -204,8 +191,12 @@ fn reused_session_replaces_source_rotation_without_double_flipping_host_frames()
         );
         #[cfg(target_os = "windows")]
         assert_eq!(
-            (session.left_rotation, session.right_rotation),
-            if native { (rotation, rotation) } else { (0, 0) }
+            session.camera_rotations.as_slice(),
+            if native {
+                &[rotation, rotation][..]
+            } else {
+                &[0, 0][..]
+            }
         );
     }
 }
@@ -402,7 +393,7 @@ fn build_test_session(
 ) -> Result<StitchSession, SessionError> {
     let mut builder = StitchSession::builder()
         .calibration(test_calibration())
-        .source_sizes(vec![(W, H); 2])
+        .stream_layout(vec![(W, H); 2])
         .viewport_size(ViewportSize {
             width: 64,
             height: 64,
@@ -1349,7 +1340,7 @@ fn cpu_session_rejects_gpu_resident_frames() {
     impl FrameSource for ResidentSource {
         fn info(&self) -> SourceInfo {
             SourceInfo {
-                camera_sizes: vec![(W, H); 2],
+                layout: crate::source::StreamLayout::separate(vec![(W, H); 2]),
                 fps: 30.0,
                 fps_rational: Some((30, 1)),
                 total_frames: None,
@@ -1387,7 +1378,7 @@ fn mono_cylinder_session_runs_end_to_end_without_gpu() {
     impl FrameSource for MonoSource {
         fn info(&self) -> SourceInfo {
             SourceInfo {
-                camera_sizes: vec![(W, H)],
+                layout: crate::source::StreamLayout::separate(vec![(W, H)]),
                 fps: 30.0,
                 fps_rational: Some((30, 1)),
                 total_frames: None,
@@ -1417,12 +1408,9 @@ fn mono_cylinder_session_runs_end_to_end_without_gpu() {
     const FRAMES: u64 = 4;
     let cal = Calibration::new(
         vec![crate::calibration::Lens::flat(W, H)],
-        crate::projection::Cylinder {
-            radius: f64::from(W),
-            ..Default::default()
-        },
+        crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -1463,5 +1451,151 @@ fn mono_cylinder_session_runs_end_to_end_without_gpu() {
         encoded.load(Ordering::SeqCst),
         FRAMES,
         "every mono frame reached the sink"
+    );
+}
+
+#[test]
+fn stacked_camera_rig_session_runs_and_rejects_detection_and_invalid_chart() {
+    use crate::calibration::{Calibration, Framing, Lens};
+    use crate::projection::{CameraRig, Panini, RigCamera, SphericalMap};
+    use crate::source::{CaptureTiming, SourceFrame, StreamLayout, Yuv420pData};
+
+    let (sw, sh) = (64u32, 64u32);
+    let lens = Lens::fisheye(sw, sh / 2, 40.0, 40.0, 32.0, 16.0, [0.0; 4]);
+    let cam0 = RigCamera {
+        rotation: RigCamera::rodrigues_from_angles(0.0, -0.4, 0.0),
+        ..Default::default()
+    };
+    let cam1 = RigCamera {
+        rotation: RigCamera::rodrigues_from_angles(0.0, 0.4, 0.0),
+        ..Default::default()
+    };
+    let cal = Calibration::new(
+        vec![lens.clone(), lens],
+        CameraRig {
+            cameras: vec![cam0, cam1],
+            blend_width_rad: 0.03,
+        },
+        Framing::default(),
+    );
+    cal.validate().unwrap();
+    assert_eq!(cal.projection.camera_count(), 2);
+    let stacked_layout = StreamLayout::stacked_grid(sw, sh / 2, 2, 1, 2).unwrap();
+    assert_eq!(stacked_layout.stream_count(), 1);
+    assert!(stacked_layout.is_packed());
+
+    struct StackedSource {
+        remaining: u64,
+        pts: i64,
+        layout: StreamLayout,
+    }
+    impl FrameSource for StackedSource {
+        fn info(&self) -> SourceInfo {
+            SourceInfo {
+                layout: self.layout.clone(),
+                fps: 30.0,
+                fps_rational: Some((30, 1)),
+                total_frames: Some(self.remaining),
+            }
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            if self.remaining == 0 {
+                return Ok(None);
+            }
+            self.remaining -= 1;
+            let pts = self.pts;
+            self.pts += 33_333;
+            Ok(Some(SourceFrame {
+                images: FrameSet::Yuv420p(vec![Arc::new(Yuv420pData {
+                    size: (64, 64),
+                    y: vec![120; 64 * 64],
+                    u: vec![128; 32 * 32],
+                    v: vec![128; 32 * 32],
+                })]),
+                pts_us: Some(pts),
+                capture: Some(CaptureTiming {
+                    times_us: vec![pts],
+                    at_us: pts,
+                    max_age_us: Some(100_000),
+                }),
+            }))
+        }
+    }
+
+    let make_session = || {
+        let executor = crate::stitch::CpuExecutor::new(
+            cal.clone(),
+            ViewportSize {
+                width: 64,
+                height: 64,
+            },
+            stacked_layout.clone(),
+            false,
+        )
+        .unwrap();
+        StitchSession::with_executor(crate::stitch::Executor::Cpu(Box::new(executor))).unwrap()
+    };
+
+    // 1. Stacked CameraRig runs cleanly without detector and delivers all frames.
+    let mut session = make_session();
+    // Invalid chart override is rejected upfront.
+    let bad_chart = SphericalMap::Panini(Panini {
+        d: 9.0,
+        axis_pitch: 0.0,
+        u_min: -1.0,
+        u_max: 1.0,
+        v_min: -1.0,
+        v_max: 1.0,
+    });
+    assert!(session.set_output_chart_override(Some(bad_chart)).is_err());
+
+    let encoded = Arc::new(AtomicU64::new(0));
+    session
+        .add_sink(
+            Box::new(MockEncoder::new(Arc::clone(&encoded))),
+            crate::session::SinkOptions::threaded(2),
+        )
+        .unwrap();
+    let res = session
+        .run(
+            &mut StackedSource {
+                remaining: 3,
+                pts: 0,
+                layout: stacked_layout.clone(),
+            },
+            u64::MAX,
+            &AtomicBool::new(false),
+            None,
+        )
+        .expect("stacked CameraRig session should run without frame-0 failure");
+    session.finish().unwrap();
+    assert_eq!(res.frames_processed, 3);
+    assert_eq!(encoded.load(Ordering::SeqCst), 3);
+
+    // 2. Attaching a detector on a stacked CameraRig returns a typed Config error.
+    let mut det_session = make_session();
+    det_session.set_detector(Box::new(MockDetector {
+        detections: vec![],
+        call_count: Arc::new(AtomicU64::new(0)),
+    }));
+    let err = det_session
+        .run(
+            &mut StackedSource {
+                remaining: 1,
+                pts: 0,
+                layout: stacked_layout,
+            },
+            u64::MAX,
+            &AtomicBool::new(false),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SessionError::Core(crate::core::types::StitchCoreError::Config(_))
+                | SessionError::Config(_)
+        ),
+        "expected Config error for detector on stacked CameraRig, got {err:?}"
     );
 }

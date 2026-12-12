@@ -394,7 +394,7 @@ mod tests {
                                 .into(),
                             ]),
                             Default::default(),
-                            [0; 2],
+                            &[0; 2],
                         )
                         .unwrap();
                     let output = preview.render(&frame, 0, &lens).unwrap();
@@ -457,7 +457,7 @@ mod tests {
                     &mut importer,
                     FrameSet::Yuv420p(vec![image.clone()]),
                     color,
-                    [0; 2],
+                    &[0; 2],
                 )
                 .unwrap();
             preview.render(&frame, 0, &lens).unwrap();

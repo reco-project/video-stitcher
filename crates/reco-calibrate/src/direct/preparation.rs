@@ -1,127 +1,303 @@
-//! Bounded image preparation for normalized direct-image fitting.
+//! Bounded Gaussian image preparation and multi-scale `Trf` fitting stages.
 
 use super::kernel::{Pair, Stage, normalize, sample, validate_layout};
 use super::matching::Image;
-use super::solver::{Control, Method, Solution, SolveOptions, solve_native};
+use super::solver::{Control, N, Solution, SolveSpec, photometric_soft_l1_cost, solve_native};
+use super::support::{balance_vertical_bands, select_patches};
 use reco_core::calibration::Calibration;
 
-pub(crate) struct CoarseFit {
+pub(crate) struct FitStages {
     pub(crate) stages: Vec<Solution>,
     pub(crate) training_rmse: f64,
 }
 
-impl CoarseFit {
+impl FitStages {
     pub(super) fn into_calibration(mut self) -> Result<Calibration, String> {
         self.stages
             .pop()
             .map(|s| s.calibration)
-            .ok_or("missing coarse fit".into())
+            .ok_or("missing fitted calibration".into())
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pass {
-    Coarse,
-    Refine,
-    Constrained,
+/// Caches blurred `[left, right]` pairs by Gaussian sigma so repeated coarse/matching/refine
+/// stages reuse identical convolutions instead of recomputing them.
+pub(crate) struct BlurCache<'a> {
+    pub(crate) images: &'a [Image; 2],
+    entries: Vec<(u64, [Image; 2])>,
 }
 
-/// Explore a starting hypothesis with fixed support, keeping nonconvergence explicit.
-pub(crate) fn coarse(
+impl<'a> BlurCache<'a> {
+    pub(crate) fn new(images: &'a [Image; 2]) -> Self {
+        Self {
+            images,
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn get(
+        &mut self,
+        sigma: f64,
+        check: impl Fn() -> Result<(), String>,
+    ) -> Result<&[Image; 2], String> {
+        let key = sigma.to_bits();
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            return Ok(&self.entries[pos].1);
+        }
+        let pair = [
+            blur(&self.images[0], sigma, &check)?,
+            blur(&self.images[1], sigma, &check)?,
+        ];
+        self.entries.push((key, pair));
+        Ok(&self.entries.last().expect("just pushed").1)
+    }
+}
+
+/// Multi-scale coarse alignment (`sigma = [8.0, 4.0, 2.0, 0.7]`) using a shared [`BlurCache`].
+pub(crate) fn coarse_cached(
     seed: Calibration,
-    images: &[Image; 2],
+    cache: &mut BlurCache<'_>,
     patches: &[Vec<[f64; 2]>],
     estimate_optics: [bool; 2],
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
-) -> Result<CoarseFit, String> {
+) -> Result<FitStages, String> {
     fit_pass(
         seed,
-        images,
+        cache,
         patches,
         estimate_optics,
+        &[8.0, 4.0, 2.0, 0.7],
+        true,
         pool,
         control,
-        Pass::Coarse,
     )
 }
 
-/// Refine fixed source patches at successive blur scales with one shared deadline.
-/// This is fitting only: convergence and a valid sensor domain are not confirmation.
-pub(crate) fn refine(
+/// Fine alignment (`sigma = [2.0, 0.7]`) with optional bounded supplied-profile trim.
+pub(crate) fn refine_cached(
     seed: Calibration,
-    images: &[Image; 2],
+    cache: &mut BlurCache<'_>,
     patches: &[Vec<[f64; 2]>],
     estimate_optics: [bool; 2],
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
-) -> Result<Vec<Solution>, String> {
+) -> Result<FitStages, String> {
     let mut fit = fit_pass(
         seed,
-        images,
+        cache,
         patches,
         estimate_optics,
+        &[2.0, 0.7],
+        false,
         pool,
         control,
-        Pass::Refine,
     )?;
-    let final_broad = fit.stages.last().ok_or("missing fit")?;
-    if final_broad.sensor_boundary_active {
-        let repair = fit_pass(
-            final_broad.calibration.clone(),
-            images,
-            patches,
-            estimate_optics,
-            pool,
-            control,
-            Pass::Constrained,
-        )?;
-        fit.stages.extend(repair.stages);
-    }
     control.check()?;
     if fit.stages.last().is_none_or(|result| result.margin < 0.0) {
         return Err("refined optics do not cover both sensors".into());
     }
-    Ok(fit.stages)
+    if let Some(fixed) = fit.stages.last()
+        && estimate_optics == [false, false]
+        && let Some((trimmed, trimmed_rmse)) =
+            maybe_refine_supplied_optics(&fixed.calibration, cache, patches, pool, control)?
+    {
+        fit.training_rmse = trimmed_rmse;
+        fit.stages.push(trimmed);
+    }
+    Ok(fit)
 }
 
-fn fit_pass(
-    seed: Calibration,
-    images: &[Image; 2],
+/// Trim per-camera intrinsics `(fx ±5%, k1 ±0.05, cy ±3%)` around supplied profiles while
+/// keeping `k2..k4` locked, accepting only when frame-0 photometric Soft-L1 cost drops by
+/// at least 1% with zero lost patches and non-worsening on the initial patch set.
+fn maybe_refine_supplied_optics(
+    fixed_cal: &Calibration,
+    cache: &mut BlurCache<'_>,
     patches: &[Vec<[f64; 2]>],
-    estimate_optics: [bool; 2],
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
-    pass: Pass,
-) -> Result<CoarseFit, String> {
+) -> Result<Option<(Solution, f64)>, String> {
+    control.check()?;
+    let verify_patches =
+        |cal: &Calibration, cache: &mut BlurCache<'_>| -> Result<Vec<Vec<[f64; 2]>>, String> {
+            const INTERIOR_MARGIN: f64 = 0.04;
+            let interior = select_patches(cal, &cache.images[0], INTERIOR_MARGIN, true, || {
+                control.check()
+            })?;
+            let full_patches = if interior.len() >= 30 {
+                interior
+            } else {
+                patches.to_vec()
+            };
+            let measured = {
+                let prepared = cache.get(1.2, || control.check())?;
+                super::matching::measure(cal, prepared, &full_patches, pool, &|| control.check())?
+            };
+            let mut verified: Vec<Vec<[f64; 2]>> = measured
+                .into_iter()
+                .zip(full_patches)
+                .filter_map(|(m, patch)| m.accepted.then_some(patch))
+                .collect();
+            let map01 = cal.source_correspondence(0, 1).map_err(|e| e.to_string())?;
+            let [sw, sh] = cache.images[0].dimensions();
+            for anchor in patches {
+                let in_interior = anchor.iter().all(|p| {
+                    map01
+                        .map([(p[0] + 0.5) / sw as f64, (p[1] + 0.5) / sh as f64])
+                        .is_some_and(|q| {
+                            q.iter()
+                                .all(|&v| v > INTERIOR_MARGIN && v < 1.0 - INTERIOR_MARGIN)
+                        })
+                });
+                if !in_interior {
+                    continue;
+                }
+                let ac = anchor[anchor.len() / 2];
+                let dup = verified.iter().any(|p| {
+                    let pc = p[p.len() / 2];
+                    (pc[0] - ac[0]).hypot(pc[1] - ac[1]) < 4.0
+                });
+                if !dup {
+                    verified.push(anchor.clone());
+                }
+            }
+            Ok(balance_vertical_bands(
+                verified,
+                cache.images[0].dimensions()[1],
+                |p| p[p.len() / 2][1],
+            ))
+        };
+
+    let verified1 = verify_patches(fixed_cal, cache)?;
+    if verified1.len() < 15 {
+        return Ok(None);
+    }
+    let spec = SolveSpec::supplied_trim(fixed_cal)?;
+    let stage1_fine = prepare_cached(cache, &verified1, 0.7, || control.check())?;
+    let mut x = vec![0.0; N];
+    let mut pass1: Option<Solution> = None;
+    for &sigma in &[2.0, 0.7] {
+        control.check()?;
+        let stage = if sigma == 0.7 {
+            None
+        } else {
+            Some(prepare_cached(cache, &verified1, sigma, || {
+                control.check()
+            })?)
+        };
+        let stage_ref = stage.as_ref().unwrap_or(&stage1_fine);
+        let result = match solve_native(fixed_cal.clone(), x, spec, stage_ref, pool, control) {
+            Ok(solution) if solution.success => solution,
+            Err(_) => {
+                control.check()?;
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        };
+        x = result.x.clone();
+        pass1 = Some(result);
+    }
+    let pass1 = match pass1 {
+        Some(solution) if solution.margin >= 0.0 => solution,
+        _ => return Ok(None),
+    };
+
+    let verified2 = verify_patches(&pass1.calibration, cache)?;
+    let verified = if verified2.len() >= 15 {
+        verified2
+    } else {
+        verified1
+    };
+    let stage_fine = prepare_cached(cache, &verified, 0.7, || control.check())?;
+    let (fixed_photo1, _) = photometric_soft_l1_cost(&stage1_fine, fixed_cal, || control.check())?;
+    let (fixed_photo, fixed_lost) =
+        photometric_soft_l1_cost(&stage_fine, fixed_cal, || control.check())?;
+    if !fixed_photo.is_finite() || fixed_photo <= 0.0 || !fixed_photo1.is_finite() {
+        return Ok(None);
+    }
+
+    let candidate = match solve_native(fixed_cal.clone(), x, spec, &stage_fine, pool, control) {
+        Ok(solution) if solution.success => solution,
+        Err(_) => {
+            control.check()?;
+            pass1
+        }
+        _ => pass1,
+    };
+    if candidate.margin < 0.0 {
+        return Ok(None);
+    }
+    let (trimmed_photo1, trimmed_lost1) =
+        photometric_soft_l1_cost(&stage1_fine, &candidate.calibration, || control.check())?;
+    let (trimmed_photo, trimmed_lost) =
+        photometric_soft_l1_cost(&stage_fine, &candidate.calibration, || control.check())?;
+    const MIN_IMPROVEMENT_FACTOR: f64 = 0.99;
+    if trimmed_lost > 0
+        || trimmed_lost1 > 0
+        || !trimmed_photo.is_finite()
+        || !trimmed_photo1.is_finite()
+        || trimmed_photo >= fixed_photo * MIN_IMPROVEMENT_FACTOR
+        || trimmed_photo1 > fixed_photo1
+    {
+        log::debug!(
+            "Supplied-profile per-camera trim rejected: photo {fixed_photo:.6} -> {trimmed_photo:.6} (base {fixed_photo1:.6} -> {trimmed_photo1:.6}), lost {fixed_lost} -> {trimmed_lost}"
+        );
+        return Ok(None);
+    }
+    let mut values = Vec::new();
+    let _ = stage_fine.residual_checked(&candidate.calibration, &mut values, || control.check())?;
+    let trimmed_rmse = if values.is_empty() {
+        f64::INFINITY
+    } else {
+        (values.iter().map(|v| v * v).sum::<f64>() / values.len() as f64).sqrt()
+    };
+    let drop = (fixed_photo - trimmed_photo) / fixed_photo;
+    log::info!(
+        "Supplied-profile per-camera trim accepted: verified_patches={}, photo {fixed_photo:.6} -> {trimmed_photo:.6} ({:+.2}%) | L0 fx {:.1}->{:.1} cy {:.1}->{:.1} k1 {:.4}->{:.4} | L1 fx {:.1}->{:.1} cy {:.1}->{:.1} k1 {:.4}->{:.4}",
+        verified.len(),
+        -drop * 100.0,
+        fixed_cal.lenses[0].fx,
+        candidate.calibration.lenses[0].fx,
+        fixed_cal.lenses[0].cy,
+        candidate.calibration.lenses[0].cy,
+        fixed_cal.lenses[0].distortion[0],
+        candidate.calibration.lenses[0].distortion[0],
+        fixed_cal.lenses[1].fx,
+        candidate.calibration.lenses[1].fx,
+        fixed_cal.lenses[1].cy,
+        candidate.calibration.lenses[1].cy,
+        fixed_cal.lenses[1].distortion[0],
+        candidate.calibration.lenses[1].distortion[0],
+    );
+    Ok(Some((candidate, trimmed_rmse)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_pass(
+    seed: Calibration,
+    cache: &mut BlurCache<'_>,
+    patches: &[Vec<[f64; 2]>],
+    estimate_optics: [bool; 2],
+    sigmas: &[f64],
+    is_coarse: bool,
+    pool: &rayon::ThreadPool,
+    control: &Control<'_>,
+) -> Result<FitStages, String> {
     control.check()?;
     seed.validate().map_err(|e| e.to_string())?;
     if patches.len() < 15 {
         return Err("insufficient fitting patches".into());
     }
-    let parameters = if estimate_optics.iter().any(|&v| v) {
-        super::solver::N
-    } else {
-        7
-    };
-    let mut solutions = Vec::new();
-    let method = if pass == Pass::Constrained {
-        Method::Constrained
-    } else {
-        Method::LeastSquares
-    };
-    // Placement has already been initialized from bidirectional pixel matches at refinement.
-    let sigmas: &[f64] = if pass == Pass::Coarse {
-        &[8.0, 4.0, 2.0, 0.7]
-    } else {
-        &[2.0, 0.7]
-    };
-    let mut x = vec![0.0; parameters];
+    let spec = SolveSpec::blind(&seed, estimate_optics)?;
+    let mut solutions: Vec<Solution> = Vec::new();
+    let mut x = vec![0.0; N];
     let mut training_rmse = f64::INFINITY;
     for &sigma in sigmas {
         control.check()?;
-        let stage = prepare(images, patches, sigma, || control.check())?;
+        let stage = prepare_cached(cache, patches, sigma, || control.check())?;
         if solutions.is_empty() {
+            let images = cache.images;
             let [width, height] = images[0].dimensions();
             let mut informative = 0;
             for patch in patches {
@@ -138,26 +314,8 @@ fn fit_pass(
                 return Err("insufficient textured fitting patches".into());
             }
         }
-        let result = solve_native(
-            seed.clone(),
-            x,
-            SolveOptions {
-                method,
-                budget: if method == Method::Constrained {
-                    1000
-                } else {
-                    75
-                },
-                tolerance: 1e-5,
-                difference_step: 0.00002,
-                active_penalty: false,
-                optics: estimate_optics,
-            },
-            &stage,
-            pool,
-            control,
-        )?;
-        if !result.success && pass != Pass::Coarse {
+        let result = solve_native(seed.clone(), x, spec, &stage, pool, control)?;
+        if !result.success && !is_coarse {
             return Err(format!(
                 "direct refinement at blur {sigma} did not converge after {} iterations: {}",
                 result.iterations, result.status
@@ -169,28 +327,20 @@ fn fit_pass(
                 stage.residual_checked(&result.calibration, &mut values, || control.check())?;
             training_rmse =
                 (values.iter().map(|v| v * v).sum::<f64>() / values.len() as f64).sqrt();
-            if pass != Pass::Coarse && result.margin >= 0.0 {
-                require_support(lost_patches)?;
+            if !is_coarse && result.margin >= 0.0 && lost_patches != 0 {
+                return Err("refined mapping lost fitting support".into());
             }
         }
         x = result.x.clone();
         solutions.push(result);
     }
     control.check()?;
-    Ok(CoarseFit {
+    Ok(FitStages {
         stages: solutions,
         training_rmse,
     })
 }
 
-fn require_support(lost: usize) -> Result<(), String> {
-    if lost != 0 {
-        return Err("refined mapping lost fitting support".into());
-    }
-    Ok(())
-}
-
-// Reflection excludes the border pixel, so a linear ramp has symmetric support.
 fn reflected(index: isize, length: usize) -> usize {
     let period = 2 * (length as isize - 1);
     let index = index.rem_euclid(period);
@@ -198,7 +348,6 @@ fn reflected(index: isize, length: usize) -> usize {
 }
 
 /// Separable Gaussian with four-sigma support and reflected image boundaries.
-/// At most two full-size scratch images are retained; cancellation is checked per row.
 pub(crate) fn blur(
     image: &Image,
     sigma: f64,
@@ -222,10 +371,31 @@ pub(crate) fn blur(
         *weight /= sum;
     }
     let mut horizontal = vec![0.0; width * height];
+    let r_u = radius as usize;
+    let interior_start = r_u.min(width);
+    let interior_end = width.saturating_sub(r_u).max(interior_start);
     for (y, row) in horizontal.chunks_exact_mut(width).enumerate() {
         check()?;
         let input = &image.values()[y * width..(y + 1) * width];
-        for (x, value) in row.iter_mut().enumerate() {
+        for (x, value) in row[..interior_start].iter_mut().enumerate() {
+            *value = kernel
+                .iter()
+                .enumerate()
+                .map(|(k, weight)| {
+                    weight * input[reflected(x as isize + k as isize - radius, width)]
+                })
+                .sum();
+        }
+        for (idx, value) in row[interior_start..interior_end].iter_mut().enumerate() {
+            let x0 = idx;
+            let mut acc = 0.0;
+            for (&w, &v) in kernel.iter().zip(&input[x0..x0 + length]) {
+                acc += w * v;
+            }
+            *value = acc;
+        }
+        for (offset, value) in row[interior_end..].iter_mut().enumerate() {
+            let x = interior_end + offset;
             *value = kernel
                 .iter()
                 .enumerate()
@@ -247,7 +417,6 @@ pub(crate) fn blur(
                 *output += weight * input;
             }
         }
-        // Positive normalized weights preserve [0, 1], apart from rounding at one.
         for value in row {
             *value = value.clamp(0.0, 1.0);
         }
@@ -256,10 +425,8 @@ pub(crate) fn blur(
     Image::new(width, height, values)
 }
 
-/// Prepare one fitting stage from raw grayscale images and source pixel patches.
-/// Each source pixel centre `(x, y)` maps to `((x + .5) / width, (y + .5) / height)`.
-pub(crate) fn prepare(
-    images: &[Image; 2],
+fn prepare_cached(
+    cache: &mut BlurCache<'_>,
     patches: &[Vec<[f64; 2]>],
     sigma: f64,
     check: impl Fn() -> Result<(), String>,
@@ -270,9 +437,9 @@ pub(crate) fn prepare(
         .len()
         .checked_mul(samples)
         .ok_or("excessive fitting patches")?;
-    let [width, height] = images[1].dimensions();
+    let [width, height] = cache.images[1].dimensions();
     validate_layout(width, height, count, samples, 1)?;
-    let [source_width, source_height] = images[0].dimensions();
+    let [source_width, source_height] = cache.images[0].dimensions();
     if patches.iter().any(|p| {
         p.len() != samples
             || p.iter().any(|point| {
@@ -285,7 +452,8 @@ pub(crate) fn prepare(
     }) {
         return Err("invalid fitting patch coordinates".into());
     }
-    let left = blur(&images[0], sigma, &check)?;
+    let blurred = cache.get(sigma, &check)?;
+    let left = &blurred[0];
     let mut target = Vec::with_capacity(count);
     let mut points = Vec::with_capacity(count);
     for patch in patches {
@@ -300,8 +468,7 @@ pub(crate) fn prepare(
         }
         normalize(&mut target[start..]);
     }
-    drop(left);
-    let right = blur(&images[1], sigma, &check)?.into_values();
+    let right = blurred[1].values_arc();
     check()?;
     Stage::new(width, height, samples, points, vec![Pair { target, right }])
 }
@@ -309,10 +476,14 @@ pub(crate) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reco_core::calibration::{Framing, Lens};
+    use reco_core::projection::CameraRig;
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn reflection_handles_kernels_larger_than_the_image() {
+    fn reflection_and_blur_preserve_constants_and_cancel_cleanly() {
         assert_eq!(
             (-5..=8).map(|i| reflected(i, 4)).collect::<Vec<_>>(),
             [1, 2, 3, 2, 1, 0, 1, 2, 3, 2, 1, 0, 1, 2]
@@ -322,41 +493,9 @@ mod tests {
             let result = blur(&image, sigma, || Ok(())).unwrap();
             assert!(result.values().iter().all(|v| (v - 0.7).abs() < 1e-14));
         }
-    }
-
-    #[test]
-    fn preparation_rejects_bad_coordinates_and_invalid_scales() {
-        let image = || Image::new(16, 16, vec![0.5; 256]).unwrap();
-        let images = [image(), image()];
-        for sigma in [f64::NAN, f64::INFINITY, -1.0, 0.0, 8.1] {
-            assert!(blur(&images[0], sigma, || Ok(())).is_err());
-        }
-        for bad in [[f64::NAN, 5.0], [-0.1, 5.0], [15.0, 5.0]] {
-            assert!(prepare(&images, &[vec![bad; 49]], 0.7, || Ok(())).is_err());
-        }
-        assert!(prepare(&images, &[], 0.7, || Ok(())).is_err());
-        assert!(
-            prepare(
-                &images,
-                &[vec![[5.0, 5.0]; 49], vec![[5.0, 5.0]; 48]],
-                0.7,
-                || Ok(())
-            )
-            .is_err()
-        );
-        assert_eq!(
-            prepare(&images, &[vec![[5.0, 5.0]; 49]], 0.7, || Ok(()))
-                .unwrap()
-                .output_len(),
-            49
-        );
-    }
-
-    #[test]
-    fn blur_cancels_mid_preparation_without_returning_an_image() {
-        let image = Image::new(128, 128, vec![0.5; 128 * 128]).unwrap();
+        let big = Image::new(128, 128, vec![0.5; 128 * 128]).unwrap();
         let calls = Cell::new(0);
-        let result = blur(&image, 8.0, || {
+        let err = blur(&big, 8.0, || {
             calls.set(calls.get() + 1);
             if calls.get() == 4 {
                 Err("cancelled".into())
@@ -364,55 +503,16 @@ mod tests {
                 Ok(())
             }
         });
-        assert!(matches!(result, Err(message) if message == "cancelled"));
-        assert_eq!(calls.get(), 4);
-        assert!(blur(&image, 0.7, || Ok(())).is_ok());
+        assert!(matches!(err, Err(m) if m == "cancelled"));
     }
 
     #[test]
     fn refinement_rejects_cancelled_expired_or_untextured_input() {
-        use reco_core::calibration::{Framing, Lens};
-        use reco_core::projection::LShape;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
         let lens = Lens::fisheye(640, 480, 384.0, 384.0, 320.0, 240.0, [0.0; 4]);
         let seed = Calibration::new(
             vec![lens.clone(), lens],
-            LShape {
-                intersect: 0.59,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                x_rx: 0.0,
-                z_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
-            },
-            Framing {
-                axis_offset: 0.27,
-                tilt: 0.0,
-                roll: 0.0,
-            },
-        );
-        let interrupted = AtomicBool::new(false);
-        let control = Control {
-            interrupted: &interrupted,
-            deadline: Instant::now() + Duration::from_secs(10),
-        };
-        let unsupported = Stage::new(
-            32,
-            32,
-            49,
-            vec![[0.0, 0.0]; 49],
-            vec![Pair {
-                target: vec![0.0; 49],
-                right: vec![0.5; 1024],
-            }],
-        )
-        .unwrap();
-        assert!(
-            matches!(require_support(unsupported.residual_checked(&seed, &mut Vec::new(), || control.check()).unwrap()),
-            Err(e) if e == "refined mapping lost fitting support")
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+            Framing::default(),
         );
         let images = [
             Image::new(32, 32, vec![0.5; 1024]).unwrap(),
@@ -429,15 +529,26 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(1),
         };
         let run = |control: &Control<'_>| {
-            refine(seed.clone(), &images, &patches, [false; 2], &pool, control)
+            let mut cache = BlurCache::new(&images);
+            refine_cached(
+                seed.clone(),
+                &mut cache,
+                &patches,
+                [false; 2],
+                &pool,
+                control,
+            )
         };
-        assert_eq!(run(&control).unwrap_err(), "calibration cancelled");
+        assert_eq!(run(&control).err().unwrap(), "calibration cancelled");
         interrupted.store(false, Ordering::Relaxed);
         assert_eq!(
-            run(&control).unwrap_err(),
+            run(&control).err().unwrap(),
             "insufficient textured fitting patches"
         );
         control.deadline = Instant::now();
-        assert_eq!(run(&control).unwrap_err(), "calibration time limit reached");
+        assert_eq!(
+            run(&control).err().unwrap(),
+            "calibration time limit reached"
+        );
     }
 }

@@ -229,12 +229,9 @@ mod tests {
     pub(super) fn session_with_format(gpu: bool, nv12: bool) -> StitchSession {
         let calibration = Calibration::new(
             vec![Lens::flat(64, 32)],
-            Cylinder {
-                radius: 32.0,
-                ..Default::default()
-            },
+            Cylinder::default(),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.0,
                 roll: 0.0,
             },
@@ -246,7 +243,7 @@ mod tests {
         if gpu {
             StitchSession::builder()
                 .calibration(calibration)
-                .source_sizes(vec![(64, 32)])
+                .stream_layout(vec![(64, 32)])
                 .viewport_size(size)
                 .input_format(if nv12 {
                     reco_core::render::renderer::InputFormat::Nv12
@@ -354,12 +351,7 @@ mod tests {
     fn unusable_coverage_finalizes_outputs_without_opening_capture() {
         let mut session = session(false);
         let mut calibration = session.core().calibration().clone();
-        calibration.projection = Cylinder {
-            radius: 32.0,
-            surface_height: Some(0.001),
-            ..Default::default()
-        }
-        .into();
+        calibration.projection = Cylinder::default().into();
         session.core_mut().update_calibration(calibration).unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         session

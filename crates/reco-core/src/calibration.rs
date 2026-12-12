@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::projection::{self, ProjectionGeometry};
+use crate::projection;
 
 /// Maximum allowed dimension (width or height) in pixels.
 ///
@@ -24,7 +24,7 @@ use crate::projection::{self, ProjectionGeometry};
 pub const MAX_DIM: u32 = 8192;
 
 /// Current calibration document schema version.
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
@@ -235,11 +235,9 @@ fn validate_lens(lens: &Lens, index: usize) -> Result<(), CalibrationError> {
     Ok(())
 }
 
-/// Validate the projection-independent framing parameters. Rules a
-/// projection imposes on the framing (the L-shape's minimum axis offset)
-/// live in that projection's own validate.
+/// Validate world-leveling framing angles (`yaw`, `tilt`, `roll`).
 fn validate_framing(f: &Framing) -> Result<(), CalibrationError> {
-    expect_finite("framing.axis_offset", f.axis_offset)?;
+    expect_finite("framing.yaw", f.yaw)?;
     expect_finite("framing.tilt", f.tilt)?;
     expect_finite("framing.roll", f.roll)?;
     Ok(())
@@ -339,13 +337,8 @@ impl Lens {
     }
 
     /// A distortion-free source: a pre-stitched flat panorama frame.
-    /// Only the dimensions are load-bearing (cylinder sampling never
-    /// undistorts); the intrinsics are centered identity values.
-    ///
-    /// The programmatic route to a mono lens - consumers building a
-    /// cylinder [`Calibration`] in code use this; JSON documents spell
-    /// the fields out. Exercised by the mono session and projection
-    /// tests.
+    /// Only the dimensions are load-bearing (mono spherical inputs never
+    /// undistort); the intrinsics are centered identity values.
     pub fn flat(width: u32, height: u32) -> Self {
         Self {
             width,
@@ -371,112 +364,149 @@ impl Lens {
     }
 }
 
-/// Scene geometry parameters: which shape the sources are painted on.
+/// Input surface geometry on `S²`: how source stream(s) map onto the unit sphere.
 ///
-/// Serialized with a mandatory `type` tag (`"l-shape"`, `"cylinder"`, or `"panorama"`).
-/// Each variant stores the shape-specific parameters and supplies its geometry implementation. The virtual camera is derived from this projection and [`Framing`].
+/// Orthogonal to the runtime [`SphericalMap`](projection::SphericalMap) output chart:
+/// any input surface renders cleanly through `Perspective`, `Panini`,
+/// `Equirectangular`, or `Cylinder`.
+/// Serialized with a mandatory `type` tag (`"camera-rig"`, `"panini"`,
+/// `"equirectangular"`, or `"cylinder"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Projection {
-    /// Two fisheye cameras on perpendicular planes (the stereo rig).
-    LShape(projection::LShape),
-    /// One pre-stitched panorama painted on the inside of a cylinder.
+    /// `N >= 1` concentric calibrated cameras with 3D `SO(3)` rotations and weighted Voronoi seams.
+    CameraRig(projection::CameraRig),
+    /// Single pre-stitched Generalized Panini master (`#554` Reco round-trip).
+    Panini(projection::Panini),
+    /// Single pre-stitched 180°/360° Equirectangular spherical stream (`sv3d`).
+    Equirectangular(projection::Equirectangular),
+    /// Single pre-stitched Cylindrical panoramic stream (untagged 180°/360° cameras).
     Cylinder(projection::Cylinder),
-    /// Fixed cylindrical panorama gathered directly from a calibrated stereo rig.
-    Panorama(projection::Panorama),
 }
 
 impl Projection {
-    /// L-shape parameters, when this is the L-shape projection.
-    pub fn l_shape(&self) -> Option<&projection::LShape> {
+    /// `CameraRig` parameters, when this is a camera-rig projection.
+    pub fn camera_rig(&self) -> Option<&projection::CameraRig> {
         match self {
-            Projection::LShape(t) => Some(t),
-            Projection::Cylinder(_) | Projection::Panorama(_) => None,
+            Projection::CameraRig(r) => Some(r),
+            _ => None,
         }
     }
 
-    /// Mutable [`Self::l_shape`].
-    pub fn l_shape_mut(&mut self) -> Option<&mut projection::LShape> {
+    /// Mutable [`Self::camera_rig`].
+    pub fn camera_rig_mut(&mut self) -> Option<&mut projection::CameraRig> {
         match self {
-            Projection::LShape(t) => Some(t),
-            Projection::Cylinder(_) | Projection::Panorama(_) => None,
+            Projection::CameraRig(r) => Some(r),
+            _ => None,
         }
     }
 
-    /// Cylinder parameters, when this is the cylinder projection.
-    pub fn cylinder(&self) -> Option<&projection::Cylinder> {
+    /// Return the underlying [`SphericalMap`](projection::SphericalMap) for mono inputs,
+    /// or `None` for multi-camera [`CameraRig`](projection::CameraRig).
+    pub(crate) fn mono_map(&self) -> Option<projection::SphericalMap> {
         match self {
-            Projection::LShape(_) | Projection::Panorama(_) => None,
-            Projection::Cylinder(t) => Some(t),
+            Projection::CameraRig(_) => None,
+            Projection::Panini(p) => Some(projection::SphericalMap::Panini(*p)),
+            Projection::Equirectangular(e) => Some(projection::SphericalMap::Equirectangular(*e)),
+            Projection::Cylinder(c) => Some(projection::SphericalMap::Cylinder(*c)),
         }
     }
 
-    /// Borrow the selected shape's geometry implementation without copying its parameters.
-    pub(crate) fn geometry(&self) -> &dyn ProjectionGeometry {
+    /// Short human-readable projection name for logs and error reports.
+    pub(crate) fn name(&self) -> &'static str {
         match self {
-            Projection::LShape(t) => t,
-            Projection::Cylinder(t) => t,
-            Projection::Panorama(t) => t,
+            Projection::CameraRig(r) => r.name(),
+            Projection::Panini(_) => "panini",
+            Projection::Equirectangular(_) => "equirectangular",
+            Projection::Cylinder(_) => "cylinder",
         }
     }
 
-    /// Number of source cameras this projection consumes.
+    /// Number of logical source cameras this projection consumes.
     pub fn camera_count(&self) -> usize {
-        self.geometry().camera_count()
+        match self {
+            Projection::CameraRig(r) => r.cameras.len(),
+            Projection::Panini(_) | Projection::Equirectangular(_) | Projection::Cylinder(_) => 1,
+        }
     }
 
-    /// Seam blend width. The cylinder has a single surface and no seam,
-    /// so it reports `0.0`.
+    /// The GPU program this projection composites with, or `None` when unsupported on GPU.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_program(&self) -> Option<crate::render::GpuProgram> {
+        match self {
+            Projection::CameraRig(r) => r.gpu_program(),
+            Projection::Panini(_) | Projection::Equirectangular(_) | Projection::Cylinder(_) => {
+                Some(projection::spherical_map::mono_gpu_program())
+            }
+        }
+    }
+
+    /// Whether this projection has an inter-camera seam (`CameraRig` with `>= 2` cameras).
+    pub fn has_seam(&self) -> bool {
+        matches!(self, Projection::CameraRig(r) if r.cameras.len() >= 2)
+    }
+
+    /// Angular seam blend width in radians (`0.0` when [`Self::has_seam`] is false).
     pub fn blend_width(&self) -> f32 {
         match self {
-            Projection::LShape(t) => t.blend_width,
-            Projection::Cylinder(_) => 0.0,
-            Projection::Panorama(t) => t.rig.blend_width,
+            Projection::CameraRig(r) if r.cameras.len() >= 2 => r.blend_width_rad,
+            _ => 0.0,
         }
     }
 
-    /// Manual seam-position offset in extended plane UV units. The cylinder
-    /// has a single surface and no seam, so it reports `0.0`.
+    /// Scalar seam bias offset in radians for a 2-camera rig
+    /// (`cameras[0].seam_bias_rad - cameras[1].seam_bias_rad`), or `0.0` for
+    /// single-camera, mono, or 3+-camera rigs.
     pub fn seam_offset(&self) -> f32 {
         match self {
-            Projection::LShape(t) => t.seam_offset,
-            Projection::Cylinder(_) => 0.0,
-            Projection::Panorama(t) => t.rig.seam_offset,
+            Projection::CameraRig(r) if r.cameras.len() == 2 => {
+                (r.cameras[0].seam_bias_rad - r.cameras[1].seam_bias_rad) as f32
+            }
+            _ => 0.0,
         }
     }
 }
 
-impl From<projection::LShape> for Projection {
-    fn from(t: projection::LShape) -> Self {
-        Projection::LShape(t)
+impl From<projection::CameraRig> for Projection {
+    fn from(r: projection::CameraRig) -> Self {
+        Projection::CameraRig(r)
     }
 }
 
-impl From<projection::Panorama> for Projection {
-    fn from(t: projection::Panorama) -> Self {
-        Self::Panorama(t)
+impl From<projection::Panini> for Projection {
+    fn from(p: projection::Panini) -> Self {
+        Projection::Panini(p)
+    }
+}
+
+impl From<projection::Equirectangular> for Projection {
+    fn from(e: projection::Equirectangular) -> Self {
+        Projection::Equirectangular(e)
     }
 }
 
 impl From<projection::Cylinder> for Projection {
-    fn from(t: projection::Cylinder) -> Self {
-        Projection::Cylinder(t)
+    fn from(c: projection::Cylinder) -> Self {
+        Projection::Cylinder(c)
     }
 }
 
-/// The virtual camera's calibrated coordinate frame: the axis/orientation that
-/// panning evolves *within*. Pan (yaw/pitch) and output framing (fov/size) are
-/// runtime state and are deliberately NOT stored here.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Gravity-leveling and midfield-centering orientation of the input surface on `S²`.
+///
+/// Folded into the orthonormal world-to-rig rotation `R_world2rig` so the world
+/// frame (`+X` right, `+Y` up, `-Z` forward) stays level, plumb, and centered on
+/// midfield for every output chart (`Perspective`, `Panini`, `Equirectangular`).
+/// Runtime pan/tilt/zoom poses are NOT stored here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Framing {
-    /// Virtual-camera distance from the origin along X and Z; the camera sits
-    /// at `[axis_offset, 0, axis_offset]`.
-    pub axis_offset: f64,
-    /// Rig tilt in radians (forward lean), straightens vertical lines at edges.
+    /// Horizontal recentering around world `+Y` in radians (places midfield on `-Z`).
+    #[serde(default)]
+    pub yaw: f64,
+    /// Rig pitch/tilt in radians (levels the horizon, straightening verticals).
     #[serde(default)]
     pub tilt: f64,
-    /// Rig roll in radians (lateral lean).
+    /// Rig roll in radians (removes lateral horizon lean).
     #[serde(default)]
     pub roll: f64,
 }
@@ -575,7 +605,7 @@ impl ArchivedCalibration {
             schema_version: *schema_version,
             lenses: lenses.clone(),
             projection: projection.clone(),
-            framing: framing.clone(),
+            framing: *framing,
             sync_offset: *sync_offset,
             field_roi: field_roi.clone(),
         }
@@ -593,7 +623,7 @@ pub struct Calibration {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     /// Per-source optical models, one per camera (index 0 = left, 1 = right for
-    /// the L-shape). `Vec` so N-camera rigs need no shape change.
+    /// a two-camera rig). `Vec` so N-camera rigs need no shape change.
     pub lenses: Vec<Lens>,
     /// Source projection model and its shape-specific parameters.
     pub projection: Projection,
@@ -680,6 +710,20 @@ impl Calibration {
                 size: json.len() as u64,
                 max: MAX_CALIBRATION_FILE_SIZE,
             });
+        }
+
+        #[derive(Deserialize)]
+        struct SchemaHeader {
+            #[serde(default)]
+            schema_version: Option<u32>,
+        }
+        let header: SchemaHeader = serde_json::from_str(&json)?;
+        if let Some(found) = header.schema_version
+            && found != SCHEMA_VERSION
+        {
+            return Err(CalibrationLoadError::Invalid(
+                CalibrationError::UnsupportedSchemaVersion { found },
+            ));
         }
 
         let cal: Self = serde_json::from_str(&json)?;
@@ -777,7 +821,7 @@ impl Calibration {
         // panicking out-of-bounds downstream.
         if self.lenses.len() != self.projection.camera_count() {
             return Err(CalibrationError::LensCountMismatch {
-                projection: self.projection.geometry().name(),
+                projection: self.projection.name(),
                 expected: self.projection.camera_count(),
                 found: self.lenses.len(),
             });
@@ -788,9 +832,10 @@ impl Calibration {
         // Each projection validates its own parameters (and its
         // requirements on the shared framing).
         match &self.projection {
-            Projection::LShape(t) => t.validate(&self.framing)?,
-            Projection::Cylinder(t) => t.validate()?,
-            Projection::Panorama(t) => t.validate(&self.framing)?,
+            Projection::CameraRig(r) => r.validate(self.lenses.len())?,
+            Projection::Panini(p) => p.validate()?,
+            Projection::Equirectangular(e) => e.validate()?,
+            Projection::Cylinder(c) => c.validate()?,
         }
         validate_framing(&self.framing)?;
         self.field_boundary()?;
@@ -958,25 +1003,62 @@ mod tests {
     fn projection_document_round_trips() {
         let calibration: Calibration = serde_json::from_str(sample_json()).unwrap();
         let value = serde_json::to_value(&calibration).unwrap();
-        assert_eq!(value["projection"]["type"], "l-shape");
+        assert_eq!(value["projection"]["type"], "camera-rig");
         let decoded: Calibration = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, calibration);
     }
 
     #[test]
-    fn cylinder_document_round_trips_nondefault_parameters() {
-        let value = serde_json::json!({"type": "cylinder", "radius": 1357.0, "arc_deg": 245.0, "surface_height": 997.0});
-        let projection: Projection = serde_json::from_value(value.clone()).unwrap();
-        let cylinder = projection.cylinder().unwrap();
-        assert_eq!(cylinder.radius, 1357.0);
-        assert_eq!(cylinder.arc_deg, 245.0);
-        assert_eq!(cylinder.surface_height, Some(997.0));
-        assert_eq!(serde_json::to_value(projection).unwrap(), value);
+    fn mono_surfaces_round_trip_nondefault_parameters() {
+        let cyl_val = serde_json::json!({
+            "type": "cylinder",
+            "lon_min": -2.0,
+            "lon_max": 2.0,
+            "v_min": -0.8,
+            "v_max": 0.9
+        });
+        let cyl: Projection = serde_json::from_value(cyl_val.clone()).unwrap();
+        let Projection::Cylinder(c) = cyl else {
+            panic!("expected Cylinder projection");
+        };
+        assert!((c.lon_min + 2.0).abs() < 1e-12);
+        assert!((c.v_max - 0.9).abs() < 1e-12);
+        assert_eq!(serde_json::to_value(cyl).unwrap(), cyl_val);
+
+        let pan_val = serde_json::json!({
+            "type": "panini",
+            "d": 1.0,
+            "axis_pitch": -0.15,
+            "u_min": -1.5,
+            "u_max": 1.5,
+            "v_min": -0.7,
+            "v_max": 0.5
+        });
+        let pan: Projection = serde_json::from_value(pan_val.clone()).unwrap();
+        let Projection::Panini(p) = pan else {
+            panic!("expected Panini projection");
+        };
+        assert_eq!(p.d, 1.0);
+        assert_eq!(serde_json::to_value(pan).unwrap(), pan_val);
+
+        let eq_val = serde_json::json!({
+            "type": "equirectangular",
+            "lon_min": -std::f64::consts::FRAC_PI_2,
+            "lon_max": std::f64::consts::FRAC_PI_2,
+            "lat_min": -0.7,
+            "lat_max": 0.7
+        });
+        let eq: Projection = serde_json::from_value(eq_val.clone()).unwrap();
+        let Projection::Equirectangular(e) = eq else {
+            panic!("expected Equirectangular projection");
+        };
+        assert!((e.lat_max - 0.7).abs() < 1e-12);
+        assert_eq!(serde_json::to_value(eq).unwrap(), eq_val);
     }
 
     #[test]
     fn cylinder_rejects_unknown_keys_instead_of_defaulting() {
-        for key in ["focal_length", "sweep_deg", "video_height", "raduis"] {
+        for key in ["focal_length", "sweep_deg", "video_height", "radius"] {
             let mut value = serde_json::json!({"type": "cylinder"});
             value[key] = serde_json::json!(997.0);
             let err = serde_json::from_value::<Projection>(value).unwrap_err();
@@ -985,8 +1067,8 @@ mod tests {
         let default: Projection =
             serde_json::from_value(serde_json::json!({"type": "cylinder"})).unwrap();
         assert_eq!(
-            default.cylinder().unwrap(),
-            &projection::Cylinder::default()
+            default,
+            Projection::Cylinder(projection::Cylinder::default())
         );
     }
 
@@ -1013,8 +1095,8 @@ mod tests {
         let path = dir.path().join("calibration.json");
         for (object, field, misspelled) in [
             ("/lenses/0", "correction", "corection"),
-            ("/projection", "blend_width", "blend_wdith"),
-            ("/projection", "seam_offset", "seam_ofset"),
+            ("/projection", "blend_width_rad", "blend_wdith"),
+            ("/projection/cameras/0", "rotation", "rotaton"),
             ("/framing", "roll", "rol"),
             ("/field_roi", "corners", "coners"),
         ] {
@@ -1050,7 +1132,7 @@ mod tests {
             ("schema_version", "0"),
             ("correction", "0"),
             ("type", "\"cylinder\""),
-            ("intersect", "0"),
+            ("blend_width_rad", "0"),
             ("roll", "0"),
             ("corners", corners.as_str()),
         ] {
@@ -1071,7 +1153,7 @@ mod tests {
 
     #[test]
     fn unsupported_schema_is_rejected_without_file_loading() {
-        for version in [0, 1, SCHEMA_VERSION + 1, u32::MAX] {
+        for version in [0, 1, 2, SCHEMA_VERSION + 1, u32::MAX] {
             let mut calibration = valid_cal();
             calibration.schema_version = version;
             assert!(matches!(
@@ -1097,7 +1179,7 @@ mod tests {
     #[test]
     fn older_schema_version_is_rejected() {
         let mut cal = valid_cal();
-        cal.schema_version = 1;
+        cal.schema_version = 2;
         let path =
             std::env::temp_dir().join(format!("reco-old-schema-{}.json", std::process::id()));
         std::fs::write(&path, cal.to_json_pretty()).unwrap();
@@ -1105,7 +1187,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert!(matches!(
             err,
-            CalibrationLoadError::Invalid(CalibrationError::UnsupportedSchemaVersion { found: 1 })
+            CalibrationLoadError::Invalid(CalibrationError::UnsupportedSchemaVersion { found: 2 })
         ));
         assert!(!err.to_string().contains("newer"));
     }
@@ -1154,7 +1236,7 @@ mod tests {
 
     fn sample_json() -> &'static str {
         r#"{
-            "schema_version": 2,
+            "schema_version": 3,
             "lenses": [
                 { "width": 3840, "height": 2160,
                   "fx": 1796.32, "fy": 1797.22, "cx": 1919.37, "cy": 1063.17,
@@ -1163,10 +1245,15 @@ mod tests {
                   "fx": 1796.32, "fy": 1797.22, "cx": 1919.37, "cy": 1063.17,
                   "distortion": [0.0342, 0.0677, -0.0741, 0.0299], "correction": 1.0 }
             ],
-            "projection": { "type": "l-shape",
-                          "intersect": 0.5446, "x_ty": 0.00476, "x_rz": 0.00753,
-                          "z_rx": -0.00431, "blend_width": 0.05 },
-            "framing": { "axis_offset": 0.2398, "tilt": 0.0, "roll": 0.0 }
+            "projection": {
+                "type": "camera-rig",
+                "cameras": [
+                    { "rotation": [0.0, -0.5236, 0.0] },
+                    { "rotation": [0.0, 0.5236, 0.0] }
+                ],
+                "blend_width_rad": 0.05
+            },
+            "framing": { "yaw": 0.02, "tilt": 0.0, "roll": 0.0 }
         }"#
     }
 
@@ -1176,20 +1263,18 @@ mod tests {
         assert_eq!(cal.lenses.len(), 2);
         assert_eq!(cal.lenses[0].width, 3840);
         assert_eq!(cal.lenses[0].distortion.len(), 4);
-        assert!((cal.framing.axis_offset - 0.2398).abs() < 1e-4);
-        assert!((cal.projection.l_shape().unwrap().intersect - 0.5446).abs() < 1e-4);
+        assert!((cal.framing.yaw - 0.02).abs() < 1e-6);
+        assert!((cal.projection.camera_rig().unwrap().blend_width_rad - 0.05).abs() < 1e-6);
         assert!(cal.field_roi.is_none());
         cal.validate().unwrap();
     }
 
     #[test]
     fn json_round_trips() {
-        // Set every serde-defaulted field to a NON-default value so the
-        // round-trip actually catches a dropped or renamed field (a
-        // default-valued field survives even if serialization drops it).
         let mut cal = valid_cal();
         cal.lenses[0].correction = 0.0;
-        cal.projection.l_shape_mut().unwrap().blend_width = 0.123;
+        cal.projection.camera_rig_mut().unwrap().blend_width_rad = 0.123;
+        cal.framing.yaw = -0.07;
         cal.framing.tilt = 0.3;
         cal.framing.roll = -0.12;
         cal.sync_offset = 67;
@@ -1198,14 +1283,8 @@ mod tests {
         let back: Calibration = serde_json::from_str(&json).unwrap();
         assert_eq!(back.lenses.len(), cal.lenses.len());
         assert!((back.lenses[0].correction - 0.0).abs() < 1e-6);
-        assert!((back.projection.l_shape().unwrap().blend_width - 0.123).abs() < 1e-6);
-        assert!(
-            (back.projection.l_shape().unwrap().intersect
-                - cal.projection.l_shape().unwrap().intersect)
-                .abs()
-                < 1e-9
-        );
-        assert!((back.framing.axis_offset - cal.framing.axis_offset).abs() < 1e-9);
+        assert!((back.projection.camera_rig().unwrap().blend_width_rad - 0.123).abs() < 1e-6);
+        assert!((back.framing.yaw + 0.07).abs() < 1e-9);
         assert!((back.framing.tilt - 0.3).abs() < 1e-9);
         assert!((back.framing.roll + 0.12).abs() < 1e-9);
         assert_eq!(back.sync_offset, 67);
@@ -1214,7 +1293,6 @@ mod tests {
     #[test]
     fn field_roi_round_trips_exactly() {
         let mut cal: Calibration = serde_json::from_str(sample_json()).unwrap();
-        // The default JSON parser rounds this coordinate to the adjacent f64.
         let left = 1.0 / 11.0;
         cal.field_roi = Some(FieldRoi {
             corners: [[left, 0.3], [0.7, 0.3], [0.7, 0.7], [left, 0.7]].map(|position| {
@@ -1243,21 +1321,11 @@ mod tests {
         Calibration {
             schema_version: SCHEMA_VERSION,
             lenses: vec![lens(), lens()],
-            projection: Projection::LShape(projection::LShape {
-                intersect: 0.5,
-                x_ty: 0.0,
-                x_rz: 0.0,
-                z_rx: 0.0,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
-            }),
-            framing: Framing {
-                axis_offset: 0.25,
-                tilt: 0.0,
-                roll: 0.0,
-            },
+            projection: Projection::CameraRig(crate::projection::CameraRig::dual_yaw(
+                60.0_f64.to_radians(),
+                0.05,
+            )),
+            framing: Framing::default(),
             sync_offset: 0,
             field_roi: None,
             metadata: None,
@@ -1272,11 +1340,9 @@ mod tests {
 
     #[test]
     fn untagged_projection_document_is_rejected() {
-        // The `type` tag is mandatory: a projection object without it
-        // must fail to parse rather than silently default to L-shape.
         let mut v: serde_json::Value = serde_json::from_str(&valid_cal().to_json_pretty()).unwrap();
         let topo = v["projection"].as_object_mut().unwrap();
-        assert_eq!(topo.remove("type").unwrap(), "l-shape");
+        assert_eq!(topo.remove("type").unwrap(), "camera-rig");
         assert!(serde_json::from_value::<Calibration>(v).is_err());
     }
 
@@ -1285,11 +1351,7 @@ mod tests {
         let cal = Calibration::new(
             vec![Lens::flat(3840, 1080)],
             projection::Cylinder::default(),
-            Framing {
-                axis_offset: 0.0,
-                tilt: 0.0,
-                roll: 0.0,
-            },
+            Framing::default(),
         );
         cal.validate().unwrap();
         let json = cal.to_json_pretty();
@@ -1298,9 +1360,10 @@ mod tests {
             "tagged serialization: {json}"
         );
         let back: Calibration = serde_json::from_str(&json).unwrap();
-        let t = back.projection.cylinder().expect("cylinder round-trip");
-        assert!((t.radius - 2400.0).abs() < 1e-9);
-        assert!((t.arc_deg - 180.0).abs() < 1e-9);
+        let Projection::Cylinder(t) = back.projection else {
+            panic!("cylinder round-trip");
+        };
+        assert!(((t.lon_max - t.lon_min).to_degrees() - 180.0).abs() < 1e-9);
         back.validate().unwrap();
     }
 
@@ -1326,27 +1389,13 @@ mod tests {
         let bad = |f: fn(&mut projection::Cylinder)| {
             let mut t = projection::Cylinder::default();
             f(&mut t);
-            let cal = Calibration::new(
-                vec![Lens::flat(3840, 1080)],
-                t,
-                Framing {
-                    axis_offset: 0.0,
-                    tilt: 0.0,
-                    roll: 0.0,
-                },
-            );
+            let cal = Calibration::new(vec![Lens::flat(3840, 1080)], t, Framing::default());
             cal.validate()
         };
-        assert!(bad(|t| t.radius = 0.0).is_err());
-        assert!(bad(|t| t.surface_height = Some(f64::NAN)).is_err());
-
-        // The messages must state the documented (0, 360] sweep bounds
-        // and the validation epsilon, not float internals like
-        // MIN_POSITIVE.
-        let msg = bad(|t| t.arc_deg = 361.0).unwrap_err().to_string();
-        assert!(msg.contains("[0, 360]"), "{msg}");
-        let msg = bad(|t| t.arc_deg = 0.0).unwrap_err().to_string();
-        assert!(msg.contains("> 0.000001,"), "{msg}");
+        assert!(bad(|t| t.lon_min = t.lon_max).is_err());
+        assert!(bad(|t| t.v_max = f64::NAN).is_err());
+        assert!(bad(|t| t.lon_max = 4.0).is_err());
+        assert!(bad(|t| t.v_min = t.v_max).is_err());
     }
 
     #[test]
@@ -1390,22 +1439,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_axis_offset_too_small() {
+    fn rejects_nonfinite_framing_yaw() {
         let mut c = valid_cal();
-        c.framing.axis_offset = 0.0;
+        c.framing.yaw = f64::NAN;
         assert!(matches!(
             c.validate(),
-            Err(CalibrationError::ValueTooSmall { ref field, .. }) if field == "framing.axis_offset"
+            Err(CalibrationError::NonFiniteFloat { ref field, .. }) if field == "framing.yaw"
         ));
     }
 
     #[test]
-    fn rejects_intersect_out_of_range() {
+    fn rejects_blend_width_out_of_range() {
         let mut c = valid_cal();
-        c.projection.l_shape_mut().unwrap().intersect = 1.5;
+        c.projection.camera_rig_mut().unwrap().blend_width_rad = -0.1;
         assert!(matches!(
             c.validate(),
-            Err(CalibrationError::OutOfRange { ref field, .. }) if field == "projection.intersect"
+            Err(CalibrationError::OutOfRange { .. })
         ));
     }
 
@@ -1427,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_three_lenses() {
+    fn rejects_three_lenses_for_two_camera_rig() {
         let mut c = valid_cal();
         let extra = c.lenses[0].clone();
         c.lenses.push(extra);
@@ -1452,20 +1501,58 @@ mod tests {
 
     #[test]
     fn stray_legacy_key_gives_clear_error() {
-        // A hand-migrated file keeping old camelCase keys must not load
-        // with the seam alignment silently zeroed.
-        let mut cal = valid_cal();
-        cal.projection.l_shape_mut().unwrap().x_ty = 0.0048;
+        let cal = valid_cal();
         let mut v: serde_json::Value = serde_json::from_str(&cal.to_json_pretty()).unwrap();
-        let topo = v["projection"].as_object_mut().unwrap();
-        topo.remove("x_ty");
-        topo.insert("xTy".into(), serde_json::json!(0.0048));
+        let proj = v["projection"].as_object_mut().unwrap();
+        proj.insert("xTy".into(), serde_json::json!(0.0048));
         let path = std::env::temp_dir().join(format!("reco_stray_{}.json", std::process::id()));
         std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
         let err = Calibration::from_file(&path).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert!(matches!(err, CalibrationLoadError::Parse(_)));
         assert!(err.to_string().contains("unknown field `xTy`"), "{err}");
+    }
+
+    #[test]
+    fn real_v2_and_future_v4_return_unsupported_schema_version() {
+        let v2_json = r#"{
+            "schema_version": 2,
+            "lenses": [],
+            "projection": { "type": "l-shape", "intersect": 0.0, "x_ty": 0.004 },
+            "framing": { "axis_offset": 0.0, "tilt": 0.0, "roll": 0.0 }
+        }"#;
+        let path_v2 = std::env::temp_dir().join(format!("reco_v2_{}.json", std::process::id()));
+        std::fs::write(&path_v2, v2_json).unwrap();
+        let err_v2 = Calibration::from_file(&path_v2).unwrap_err();
+        let _ = std::fs::remove_file(&path_v2);
+        assert!(
+            matches!(
+                err_v2,
+                CalibrationLoadError::Invalid(CalibrationError::UnsupportedSchemaVersion {
+                    found: 2
+                })
+            ),
+            "expected UnsupportedSchemaVersion(2), got {err_v2:?}"
+        );
+
+        let v4_json = r#"{
+            "schema_version": 4,
+            "future_unknown_field": true,
+            "projection": { "type": "future-surface" }
+        }"#;
+        let path_v4 = std::env::temp_dir().join(format!("reco_v4_{}.json", std::process::id()));
+        std::fs::write(&path_v4, v4_json).unwrap();
+        let err_v4 = Calibration::from_file(&path_v4).unwrap_err();
+        let _ = std::fs::remove_file(&path_v4);
+        assert!(
+            matches!(
+                err_v4,
+                CalibrationLoadError::Invalid(CalibrationError::UnsupportedSchemaVersion {
+                    found: 4
+                })
+            ),
+            "expected UnsupportedSchemaVersion(4), got {err_v4:?}"
+        );
     }
 
     #[test]
@@ -1619,7 +1706,7 @@ mod tests {
 
         let mut v3 = valid_cal();
         v3.framing.roll = 0.03;
-        v3.projection.l_shape_mut().unwrap().blend_width = 0.12;
+        v3.projection.camera_rig_mut().unwrap().blend_width_rad = 0.12;
         let meta3 = CalibrationMetadata {
             saved_at: "2026-05-03T12:00:00Z".into(),
             software_version: "0.5.4".into(),
@@ -1669,7 +1756,11 @@ mod tests {
         assert_eq!(loaded.archive[2].metadata, Some(meta3));
         assert_eq!(loaded.archive[2].framing.roll, 0.03);
         assert_eq!(
-            loaded.archive[2].projection.l_shape().unwrap().blend_width,
+            loaded.archive[2]
+                .projection
+                .camera_rig()
+                .unwrap()
+                .blend_width_rad,
             0.12
         );
 
@@ -1788,12 +1879,9 @@ mod tests {
 
         let mut v1 = valid_cal();
         v1.lenses[0].correction = 0.25;
-        v1.projection.l_shape_mut().unwrap().x_ty = 0.0123;
-        v1.projection.l_shape_mut().unwrap().x_rz = -0.0045;
-        v1.projection.l_shape_mut().unwrap().z_rx = 0.0067;
-        v1.projection.l_shape_mut().unwrap().x_rx = -0.0012;
-        v1.projection.l_shape_mut().unwrap().z_rz = 0.0089;
-        v1.projection.l_shape_mut().unwrap().blend_width = 0.11;
+        v1.projection.camera_rig_mut().unwrap().cameras[0].rotation = [0.0123, -0.5, -0.0045];
+        v1.projection.camera_rig_mut().unwrap().cameras[1].rotation = [0.0067, 0.5, 0.0089];
+        v1.projection.camera_rig_mut().unwrap().blend_width_rad = 0.11;
         v1.framing.tilt = 0.14;
         v1.framing.roll = -0.07;
         v1.sync_offset = -12;
@@ -1881,71 +1969,77 @@ mod tests {
     }
 
     #[test]
-    fn seam_offset_defaults_to_zero_when_omitted_from_json() {
-        let mut value = serde_json::to_value(valid_cal()).unwrap();
-        let proj = value["projection"].as_object_mut().unwrap();
-        assert!(proj.remove("seam_offset").is_some());
+    fn seam_bias_defaults_to_zero_when_omitted_from_json() {
+        let value = serde_json::to_value(valid_cal()).unwrap();
         let loaded: Calibration = serde_json::from_value(value).unwrap();
         assert_eq!(loaded.projection.seam_offset(), 0.0);
         loaded.validate().unwrap();
     }
 
     #[test]
-    fn seam_offset_validation_enforces_range_and_finiteness() {
-        use crate::projection::SEAM_OFFSET_RANGE;
+    fn seam_bias_validation_enforces_range_and_finiteness() {
+        use crate::projection::SEAM_BIAS_RANGE_RAD;
 
-        for valid in [-SEAM_OFFSET_RANGE, -0.12, 0.0, 0.15, SEAM_OFFSET_RANGE] {
+        for valid in [
+            *SEAM_BIAS_RANGE_RAD.start(),
+            -0.12,
+            0.0,
+            0.15,
+            *SEAM_BIAS_RANGE_RAD.end(),
+        ] {
             let mut cal = valid_cal();
-            cal.projection.l_shape_mut().unwrap().seam_offset = valid;
+            cal.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = valid;
             cal.validate()
-                .unwrap_or_else(|e| panic!("expected seam_offset {valid} valid: {e}"));
+                .unwrap_or_else(|e| panic!("expected seam_bias_rad {valid} valid: {e}"));
             let roundtrip: Calibration =
                 serde_json::from_str(&serde_json::to_string(&cal).unwrap()).unwrap();
-            assert_eq!(roundtrip.projection.seam_offset(), valid);
+            assert!((roundtrip.projection.seam_offset() - valid as f32).abs() < 1e-6);
         }
 
         for invalid in [
-            -SEAM_OFFSET_RANGE - 0.001,
-            SEAM_OFFSET_RANGE + 0.001,
-            -1.0,
-            1.0,
-            f32::NAN,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
+            *SEAM_BIAS_RANGE_RAD.start() - 0.01,
+            *SEAM_BIAS_RANGE_RAD.end() + 0.01,
+            -2.0,
+            2.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
         ] {
             let mut cal = valid_cal();
-            cal.projection.l_shape_mut().unwrap().seam_offset = invalid;
+            cal.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = invalid;
             let err = cal.validate().unwrap_err();
             assert!(
-                err.to_string().contains("seam_offset"),
-                "expected seam_offset error for {invalid}, got {err}"
+                err.to_string().contains("seam_bias_rad"),
+                "expected seam_bias_rad error for {invalid}, got {err}"
             );
         }
     }
 
     #[test]
-    fn seam_offset_participates_in_same_parameters_and_archive() {
+    fn seam_bias_participates_in_same_parameters_and_archive() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("seam_archive.json");
 
         let mut first = valid_cal();
-        first.projection.l_shape_mut().unwrap().seam_offset = -0.1;
+        first.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = -0.1;
         let saved_first = first
             .save_with_archive(&path, CalibrationMetadata::now(None, Vec::new()))
             .unwrap();
 
         let mut second = first.clone();
-        second.projection.l_shape_mut().unwrap().seam_offset = 0.15;
+        second.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = 0.15;
         assert!(!first.same_parameters(&second));
 
         let saved_second = second
             .save_with_archive(&path, CalibrationMetadata::now(None, Vec::new()))
             .unwrap();
-        assert_eq!(saved_second.projection.seam_offset(), 0.15);
+        assert!((saved_second.projection.seam_offset() - 0.15).abs() < 1e-6);
         assert_eq!(saved_second.archive.len(), 1);
-        assert_eq!(
-            saved_second.archive[0].projection.seam_offset(),
-            saved_first.projection.seam_offset()
+        assert!(
+            (saved_second.archive[0].projection.seam_offset()
+                - saved_first.projection.seam_offset())
+            .abs()
+                < 1e-6
         );
     }
 }

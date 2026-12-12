@@ -16,7 +16,8 @@ pub(crate) struct Args {
     right: String,
 
     /// Path to the left camera lens profile JSON.
-    /// Missing profiles are estimated from footage; supplied lenses stay fixed.
+    /// Missing profiles are estimated from footage; supplied profiles lock the lens
+    /// distortion tail (k2..k4) while trimming per-camera tolerances (fx, k1, cy).
     /// With only one supplied, estimates the other camera's optics.
     #[arg(long)]
     left_profile: Option<String>,
@@ -147,21 +148,25 @@ fn print_results(result: &reco_calibrate::CalibrationResult, output: &str, total
     eprintln!("  Frames used:     {}/{total_pairs}", result.frames_used);
     eprintln!("  Total matches:   {}", result.total_matches);
     eprintln!("  Assessment:      {:?}", result.assessment);
-    eprintln!("\nPlacement parameters:");
-    let l = result
+    eprintln!("\nPlacement parameters (S² CameraRig):");
+    let rig = result
         .calibration
         .projection
-        .l_shape()
-        .expect("stereo calibration always produces the L-shape projection");
+        .camera_rig()
+        .expect("stereo calibration produces a CameraRig projection");
     eprintln!(
-        "  cameraAxisOffset: {:.4}",
-        result.calibration.framing.axis_offset
+        "  framing: yaw={:.4}, tilt={:.4}, roll={:.4} rad",
+        result.calibration.framing.yaw,
+        result.calibration.framing.tilt,
+        result.calibration.framing.roll,
     );
-    eprintln!("  intersect:        {:.4}", l.intersect);
-    eprintln!("  xTy:              {:.6}", l.x_ty);
-    eprintln!("  xRz:              {:.6}", l.x_rz);
-    eprintln!("  zRx:              {:.6}", l.z_rx);
-    eprintln!("  zRz:              {:.6}", l.z_rz);
+    for (idx, cam) in rig.cameras.iter().enumerate() {
+        eprintln!(
+            "  camera[{idx}]: rot=[{:.5}, {:.5}, {:.5}] rad, seam_bias={:.4} rad",
+            cam.rotation[0], cam.rotation[1], cam.rotation[2], cam.seam_bias_rad,
+        );
+    }
+    eprintln!("  blend_width_rad: {:.4}", rig.blend_width_rad);
 
     for (i, check) in result.overlap_checks.iter().enumerate() {
         eprintln!(
@@ -179,7 +184,7 @@ mod tests {
     use super::*;
     use reco_calibrate::{CalibrationAssessment, CalibrationResult};
     use reco_core::calibration::{Calibration, CalibrationMetadata, Framing, Lens};
-    use reco_core::projection::LShape;
+    use reco_core::projection::CameraRig;
 
     #[test]
     fn explicit_zero_is_distinct_from_automatic_timing() {
@@ -221,18 +226,9 @@ mod tests {
         let mut result = CalibrationResult {
             calibration: Calibration::new(
                 vec![Lens::fisheye(64, 64, 40.0, 40.0, 32.0, 32.0, [0.0; 4]); 2],
-                LShape {
-                    intersect: 0.6,
-                    x_ty: 0.0,
-                    x_rx: 0.0,
-                    x_rz: 0.0,
-                    z_rx: 0.0,
-                    z_rz: 0.0,
-                    blend_width: 0.05,
-                    seam_offset: 0.0,
-                },
+                CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
                 Framing {
-                    axis_offset: 0.23,
+                    yaw: 0.0,
                     tilt: 0.0,
                     roll: 0.0,
                 },

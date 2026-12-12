@@ -13,7 +13,17 @@
           "long": null,
           "positional": true,
           "required": true,
-          "help": "Input videos, one per camera in projection order (two for L-shape or panorama calibrations, one pre-stitched panorama for the cylinder). Chain multi-segment recordings per input with `;` (e.g. `a1.mp4;a2.mp4 b1.mp4;b2.mp4`). RTSP inputs require --rtsp-fps and --rtsp-offsets-us",
+          "help": "Input videos, one per physical stream in projection order (e.g. two for dual-camera rigs, one with `--input-layout` for frame-packed rigs or `--replay` recordings, or one for mono Panini / Equirectangular / Cylinder panoramas). Chain multi-segment recordings per input with `;` (e.g. `a1.mp4;a2.mp4 b1.mp4;b2.mp4`). RTSP inputs require `--rtsp-fps` and `--rtsp-offsets-us`",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "input_layout",
+          "short": null,
+          "long": "--input-layout",
+          "positional": false,
+          "required": false,
+          "help": "Frame-packed tile layout for a single stacked input file: `vstack` (vertical stack, matches `--replay` and `ffmpeg vstack`), `hstack` (horizontal stack / side-by-side), or `ROWSxCOLS` (e.g. `2x1`, `1x2`, `2x2`, row-major camera order)",
           "defaults": [],
           "possible_values": []
         },
@@ -273,7 +283,7 @@
           "long": "--blend",
           "positional": false,
           "required": false,
-          "help": "Seam blend width (0.0–1.0). 0 = hard edge. Overrides the calibration's saved value; when omitted, the calibration decides",
+          "help": "Angular Voronoi seam blend width in radians (0.0–0.5). 0 = hard edge. Overrides the calibration's saved value; when omitted, the calibration decides",
           "defaults": [],
           "possible_values": []
         },
@@ -283,7 +293,7 @@
           "long": "--seam-offset",
           "positional": false,
           "required": false,
-          "help": "Manual nudge of the seam position in extended plane UV units (same space as `--blend`). `0.0` = calibration's geometric edge. Overrides the calibration's saved value; when omitted, the calibration decides",
+          "help": "Manual angular nudge of the Voronoi seam in radians (within ±π/4). `0.0` = calibration's geometric bisector. Overrides the calibration's saved value; when omitted, the calibration decides",
           "defaults": [],
           "possible_values": []
         },
@@ -303,12 +313,37 @@
           ]
         },
         {
+          "id": "output_projection",
+          "short": null,
+          "long": "--output-projection",
+          "positional": false,
+          "required": false,
+          "help": "Output projection map (`perspective`, `panini`, `equirectangular`, or `cylinder`). Defaults to `perspective`, or `panini` when `--panorama-arc` is specified",
+          "defaults": [],
+          "possible_values": [
+            "perspective",
+            "panini",
+            "equirectangular",
+            "cylinder"
+          ]
+        },
+        {
+          "id": "panini_d",
+          "short": null,
+          "long": "--panini-d",
+          "positional": false,
+          "required": false,
+          "help": "Generalized Panini compression factor `d` in `[0.0, 2.0]` (default: 1.0 when Panini is active)",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
           "id": "panorama_arc",
           "short": null,
           "long": "--panorama-arc",
           "positional": false,
           "required": false,
-          "help": "Export a fixed cylindrical panorama from an L-shape calibration (horizontal degrees)",
+          "help": "Fixed panorama horizontal extent in degrees (with `--output-projection panini|equirectangular|cylinder`, or paired with `--panorama-vertical-fov`)",
           "defaults": [],
           "possible_values": []
         },
@@ -318,7 +353,7 @@
           "long": "--panorama-vertical-fov",
           "positional": false,
           "required": false,
-          "help": "Panorama vertical extent in degrees; requires --panorama-arc",
+          "help": "Fixed panorama vertical extent in degrees; requires `--panorama-arc`",
           "defaults": [],
           "possible_values": []
         },
@@ -428,7 +463,7 @@
           "long": "--replay",
           "positional": false,
           "required": false,
-          "help": "Record pre-stitch source frames to this path as a stacked-video file for later replay or cloud upload",
+          "help": "Record pre-stitch source frames to this path as a vertically stacked (`vstack`) video file for later replay (`--input-layout vstack`) or cloud upload",
           "defaults": [],
           "possible_values": []
         },
@@ -524,7 +559,17 @@
           "long": null,
           "positional": true,
           "required": true,
-          "help": "Input videos in calibration order (one panorama or two cameras). Chain segments within an input with `;`, as for `stitch`",
+          "help": "Input videos in calibration order (one panorama, two cameras, or one frame-packed file with `--input-layout`). Chain segments within an input with `;`, as for `stitch`",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "input_layout",
+          "short": null,
+          "long": "--input-layout",
+          "positional": false,
+          "required": false,
+          "help": "Frame-packed tile layout for a single stacked input file (`vstack`, `hstack`, or `ROWSxCOLS`, row-major camera order)",
           "defaults": [],
           "possible_values": []
         },
@@ -578,7 +623,7 @@
           "long": "--blend",
           "positional": false,
           "required": false,
-          "help": "Seam blend width (0.0 = hard cut). Overrides the calibration's saved value; when omitted, the calibration decides",
+          "help": "Angular Voronoi seam blend width in radians (0.0–0.5). 0 = hard cut. Overrides the calibration's saved value; when omitted, the calibration decides",
           "defaults": [],
           "possible_values": []
         },
@@ -626,7 +671,7 @@
           "long": "--left-profile",
           "positional": false,
           "required": false,
-          "help": "Path to the left camera lens profile JSON. Missing profiles are estimated from footage; supplied lenses stay fixed. With only one supplied, estimates the other camera's optics",
+          "help": "Path to the left camera lens profile JSON. Missing profiles are estimated from footage; supplied profiles lock the lens distortion tail (k2..k4) while trimming per-camera tolerances (fx, k1, cy). With only one supplied, estimates the other camera's optics",
           "defaults": [],
           "possible_values": []
         },

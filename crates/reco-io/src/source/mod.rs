@@ -91,6 +91,12 @@ pub enum SourceSpecError {
         /// Human-readable reason.
         reason: &'static str,
     },
+    /// Stacked grid geometry or camera count was invalid.
+    #[error("invalid stacked layout: {reason}")]
+    InvalidStackedLayout {
+        /// Human-readable reason.
+        reason: &'static str,
+    },
 }
 
 /// One camera's local file recording: either a single file or sequential
@@ -445,6 +451,17 @@ pub enum SourceSpec {
         /// Stereo frame sync offset (camera 1 relative to camera 0); ignored for mono.
         sync_offset: i64,
     },
+    /// Single local frame-packed video file carrying `camera_count` tiles in a `rows x cols` grid.
+    StackedFile {
+        /// Path to the packed video file.
+        path: PathBuf,
+        /// Number of tile rows in the packed frame.
+        rows: u32,
+        /// Number of tile columns in the packed frame.
+        cols: u32,
+        /// Logical camera count (`1..=rows*cols`, row-major order).
+        camera_count: usize,
+    },
     /// One or more RTSP-over-TCP live camera streams.
     Rtsp {
         /// Ordered per-camera RTSP inputs.
@@ -487,6 +504,24 @@ impl SourceSpec {
             inputs,
             sync_offset: 0,
         })
+    }
+
+    /// Single frame-packed local file carrying `camera_count` tiles in a `rows x cols` grid.
+    pub fn stacked_file(
+        path: impl Into<PathBuf>,
+        rows: u32,
+        cols: u32,
+        camera_count: usize,
+    ) -> Result<Self, SourceSpecError> {
+        let path = path.into();
+        let spec = Self::StackedFile {
+            path,
+            rows,
+            cols,
+            camera_count,
+        };
+        spec.validate()?;
+        Ok(spec)
     }
 
     /// One or more RTSP-over-TCP camera streams.
@@ -573,7 +608,7 @@ impl SourceSpec {
     /// Backend family of this specification.
     pub fn kind(&self) -> SourceKind {
         match self {
-            Self::Files { .. } => SourceKind::Files,
+            Self::Files { .. } | Self::StackedFile { .. } => SourceKind::Files,
             Self::Rtsp { .. } => SourceKind::Rtsp,
             Self::Gstreamer(_) => SourceKind::Gstreamer,
             Self::Libcamera(_) => SourceKind::Libcamera,
@@ -584,6 +619,7 @@ impl SourceSpec {
     pub fn camera_count(&self) -> usize {
         match self {
             Self::Files { inputs, .. } => inputs.len(),
+            Self::StackedFile { camera_count, .. } => *camera_count,
             Self::Rtsp { inputs, .. } => inputs.len(),
             Self::Gstreamer(_) | Self::Libcamera(_) => 2,
         }
@@ -591,7 +627,7 @@ impl SourceSpec {
 
     /// Whether this specification describes local file recordings.
     pub fn is_file(&self) -> bool {
-        matches!(self, Self::Files { .. })
+        matches!(self, Self::Files { .. } | Self::StackedFile { .. })
     }
 
     /// Whether this specification describes a live camera or network stream.
@@ -610,6 +646,28 @@ impl SourceSpec {
                     if input.segments().is_empty() {
                         return Err(SourceSpecError::EmptyInput);
                     }
+                }
+                Ok(())
+            }
+            Self::StackedFile {
+                path,
+                rows,
+                cols,
+                camera_count,
+            } => {
+                if path.as_os_str().is_empty() {
+                    return Err(SourceSpecError::EmptyInput);
+                }
+                if *rows == 0 || *cols == 0 {
+                    return Err(SourceSpecError::InvalidStackedLayout {
+                        reason: "grid rows and cols must be positive",
+                    });
+                }
+                let capacity = (*rows as usize).saturating_mul(*cols as usize);
+                if *camera_count == 0 || *camera_count > capacity {
+                    return Err(SourceSpecError::InvalidStackedLayout {
+                        reason: "camera_count must be between 1 and rows * cols",
+                    });
                 }
                 Ok(())
             }
@@ -634,16 +692,23 @@ impl SourceSpec {
                 .iter()
                 .flat_map(|input| input.segments().iter().map(PathBuf::as_path))
                 .collect(),
+            Self::StackedFile { path, .. } => vec![path.as_path()],
             _ => Vec::new(),
         }
     }
 
     /// Ordered file paths for the selected audio camera on file-backed sources.
     pub fn audio_file_paths(&self, mode: &AudioMode) -> Option<Vec<PathBuf>> {
-        let (Self::Files { inputs, .. }, AudioMode::CopyFrom(camera)) = (self, mode) else {
+        let AudioMode::CopyFrom(camera) = mode else {
             return None;
         };
-        inputs.get(*camera).map(|input| input.segments().to_vec())
+        match self {
+            Self::Files { inputs, .. } => {
+                inputs.get(*camera).map(|input| input.segments().to_vec())
+            }
+            Self::StackedFile { path, .. } if *camera == 0 => Some(vec![path.clone()]),
+            _ => None,
+        }
     }
 
     /// Open this source using the requested delivery mode and backend options.

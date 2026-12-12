@@ -145,7 +145,7 @@ impl Detector for LumaProbe {
 #[ignore = "requires native Windows/Metal decode and RECO_DECODE_TEST_VIDEO/RECO_DECODE_TEST_VIDEO_OTHER, different-sized same-format fixtures with distinct luma per frame"]
 fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead() {
     use reco_core::calibration::{Calibration, Framing, Lens};
-    use reco_core::projection::LShape;
+    use reco_core::projection::CameraRig;
     use reco_core::render::{renderer::InputFormat, viewport::ViewportSize};
     use reco_core::stitch::{Executor, GpuExecutor, GpuExecutorConfig};
 
@@ -217,22 +217,13 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
                         })
                         .collect();
                     let framing = Framing {
-                        axis_offset: 0.25,
+                        yaw: 0.0,
                         tilt: 0.0,
                         roll: 0.0,
                     };
                     let calibration = Calibration::new(
                         lenses,
-                        LShape {
-                            intersect: 0.5,
-                            x_ty: 0.0,
-                            x_rx: 0.0,
-                            x_rz: 0.0,
-                            z_rx: 0.0,
-                            z_rz: 0.0,
-                            blend_width: 0.05,
-                            seam_offset: 0.0,
-                        },
+                        CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
                         framing,
                     );
                     let mut config = GpuExecutorConfig::new(

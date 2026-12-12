@@ -2,7 +2,6 @@
 use nalgebra::{Perspective3, Vector4};
 use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::geometry::{FAR_PLANE, NEAR_PLANE, RenderPose, view_matrix};
-use reco_core::projection::LShape;
 use reco_core::render::viewport::ViewportSize;
 
 struct CountAlloc;
@@ -37,18 +36,9 @@ fn source_mapping_recovers_rendered_rays_on_the_central_fisheye_branch() {
     );
     let mut cal = Calibration::new(
         vec![lens.clone(), lens],
-        LShape {
-            intersect: 0.54,
-            x_ty: 0.004,
-            x_rz: 0.01,
-            z_rx: -0.008,
-            x_rx: 0.014,
-            z_rz: -0.019,
-            blend_width: 0.0,
-            seam_offset: 0.0,
-        },
+        reco_core::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
-            axis_offset: 0.23,
+            yaw: 0.0,
             tilt: 0.17,
             roll: -0.11,
         },
@@ -82,13 +72,7 @@ fn source_mapping_recovers_rendered_rays_on_the_central_fisheye_branch() {
                         fov_degrees: fov,
                     };
                     let maps = cal.surface_maps(&viewport, pose);
-                    let view = view_matrix(
-                        &camera,
-                        yaw,
-                        pitch,
-                        cal.framing.tilt as f32,
-                        cal.framing.roll as f32,
-                    );
+                    let view = view_matrix(&camera, yaw, pitch, 0.0, 0.0);
                     let projection = Perspective3::new(
                         640.0 / 360.0,
                         pose.render_fov().to_radians(),

@@ -50,11 +50,7 @@ fn application_drop_cancels_export_and_drains_recording() {
     let cal = Calibration::new(
         vec![Lens::flat(64, 48)],
         Cylinder::default(),
-        Framing {
-            axis_offset: 0.0,
-            tilt: 0.0,
-            roll: 0.0,
-        },
+        Framing::default(),
     );
     let cpu = CpuExecutor::new(
         cal,

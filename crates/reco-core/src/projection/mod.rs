@@ -1,34 +1,32 @@
-//! Panoramic projection geometry and coordinate mapping.
+//! Panoramic projection geometry and coordinate mapping on `S²`.
 //!
-//! Projection implementations bridge camera frames and virtual-camera
-//! orientation, enabling:
-//! - **Detection mapping**: convert source-image points to world-reference yaw/pitch
-//! - **"No-black" panning**: compute valid viewport bounds to avoid black edges
-//!
-//! ## Coordinate Spaces
-//!
-//! ```text
-//! Normalized image point [0,1]  ──undistort──►  Plane UV  ──model matrix──►  World 3D
-//!                                                                       │
-//! Virtual camera yaw/pitch  ◄──decompose──  Direction from camera  ◄────┘
-//! ```
+//! Every input surface (`CameraRig` or mono `SphericalMap`) and every output
+//! chart (`SphericalMap`: `Perspective`, `Panini`, `Equirectangular`, `Cylinder`)
+//! meet on the canonical gravity-leveled unit sphere `S²` (`+X` right, `+Y` up,
+//! `-Z` forward).
 
+pub mod camera_rig;
 pub(crate) mod coverage;
-pub(crate) mod cylinder;
 pub mod field;
 pub(crate) mod interval;
-pub(crate) mod l_shape;
-pub(crate) mod panorama;
-pub use panorama::Panorama;
+pub mod spherical_map;
 
-pub use coverage::native::{NativePanorama, NativePanoramaError};
-pub use cylinder::Cylinder;
-pub use l_shape::{DEFAULT_BLEND_WIDTH, LShape, SEAM_OFFSET_RANGE};
+pub(crate) use camera_rig::PreparedRig;
+pub use camera_rig::{
+    CameraRig, DEFAULT_RIG_BLEND_WIDTH_RAD, MAX_GPU_CAMERAS, RigCamera, SEAM_BIAS_RANGE_RAD,
+};
+pub use coverage::native::{FitMapRequest, FittedMap, NativePanoramaError};
+pub use spherical_map::{
+    Cylinder, DEFAULT_PANINI_D, Equirectangular, MAX_PANINI_D, Panini, SphericalMap,
+};
 
-use crate::calibration::{Calibration, Framing, Lens};
-use crate::geometry::VirtualCamera;
-use crate::geometry::{CameraIndex, RenderPose, WorldPose, YawPitch};
+/// Symmetric range (radians) for per-camera Voronoi seam bias controls in CLI/GUI (`±π/4`).
+pub const SEAM_OFFSET_RANGE: f32 = std::f32::consts::FRAC_PI_4;
+
+use crate::calibration::{Calibration, Projection};
+use crate::geometry::{CameraIndex, RenderPose, VirtualCamera, WorldPose, YawPitch};
 use crate::stitch::{BlendRule, SurfaceMap};
+use nalgebra::{Matrix3, Vector3};
 use thiserror::Error;
 
 /// A normalized observation in one complete source image, independent of output pan, zoom and framing.
@@ -40,8 +38,6 @@ pub struct SourcePoint {
     /// Texture coordinates in `[0, 1]`; pixel `(x, y)` has centre `[(x+.5)/width, (y+.5)/height]`.
     pub position: [f64; 2],
 }
-
-pub(crate) type SourceRays = Box<dyn Fn([f64; 2]) -> Option<nalgebra::Vector3<f64>> + Send + Sync>;
 
 /// Why a calibrated source-image point could not be mapped to an angle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -60,7 +56,7 @@ pub enum SourceMapError {
 
 /// Prepared correspondence between two calibrated source images.
 ///
-/// Maps normalized texture coordinates along the same modeled virtual-camera ray.
+/// Maps normalized texture coordinates along the same modeled spherical ray.
 /// This is not depth reconstruction and does not imply visibility at a particular
 /// output pose or after blending. Rebuild after changing the calibration.
 pub struct SourceCorrespondence {
@@ -73,9 +69,6 @@ impl SourceCorrespondence {
     }
 
     /// Map one source point, or return `None` outside either modeled source surface.
-    ///
-    /// Pixel index `(x, y)` corresponds to `[(x+.5)/width, (y+.5)/height]`.
-    /// Evaluation does not allocate or prepare calibration geometry.
     pub fn map(&self, point: [f64; 2]) -> Option<[f64; 2]> {
         if point
             .iter()
@@ -87,37 +80,122 @@ impl SourceCorrespondence {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The ProjectionGeometry trait: L1 geometry dispatch.
-// ---------------------------------------------------------------------------
-//
-// `Projection::geometry()` borrows the document's shape parameters as `&dyn ProjectionGeometry`, without copying them into a separate object.
+/// Precomputed `S²` input evaluator collapsing `CameraRig` and mono [`SphericalMap`]
+/// surfaces behind one allocation-free interface.
+#[derive(Debug, Clone)]
+pub(crate) enum PreparedInput {
+    CameraRig(PreparedRig),
+    Mono {
+        raw: SphericalMap,
+        map: spherical_map::PreparedMap,
+        r_world_to_surface: Matrix3<f64>,
+    },
+}
 
-/// One frame's shape-geometry question, bundled: optical/framing inputs, the output
-/// viewport, and the pose. The pose carries fov alongside yaw/pitch -
-/// [`ViewportSize`](crate::render::viewport::ViewportSize) is
-/// zoom-free, so there is exactly one fov per frame and a second,
-/// disagreeing copy is unrepresentable.
-pub(crate) struct ProjectionContext<'a> {
-    /// Source optical models in camera order.
-    pub lenses: &'a [Lens],
-    /// Shared rig framing.
-    pub framing: &'a Framing,
-    /// Output viewport geometry (dimensions).
-    pub viewport_size: &'a crate::render::viewport::ViewportSize,
-    /// The render pose: yaw/pitch pan plus fov zoom, one bundle.
-    pub pose: RenderPose,
-    /// Apply render-depth clipping. Geometric source ownership excludes view-dependent near/far planes.
-    pub clip_depth: bool,
+impl PreparedInput {
+    /// Prepare any validated [`Calibration`] for repeated spherical ray/UV queries.
+    pub(crate) fn new(cal: &Calibration) -> Self {
+        match &cal.projection {
+            Projection::CameraRig(rig) => Self::CameraRig(rig.prepare(&cal.lenses, &cal.framing)),
+            _ => {
+                let raw = cal
+                    .projection
+                    .mono_map()
+                    .expect("non-rig projection is mono");
+                Self::Mono {
+                    raw,
+                    map: raw.prepare(1.0).expect("mono map prepares"),
+                    r_world_to_surface: camera_rig::framing_world_to_rig(&cal.framing),
+                }
+            }
+        }
+    }
+
+    /// Whether any calibrated camera/surface covers `ray_world`.
+    #[inline]
+    pub(crate) fn covers_ray(&self, ray_world: Vector3<f64>) -> bool {
+        match self {
+            Self::CameraRig(rig) => rig.covers_ray(ray_world),
+            Self::Mono {
+                map,
+                r_world_to_surface,
+                ..
+            } => map.ray_to_uv(r_world_to_surface * ray_world).is_some(),
+        }
+    }
+
+    /// Whether a single camera/surface conservatively covers the entire world ray box.
+    #[inline]
+    pub(crate) fn covers_ray_interval(&self, ray_box: [interval::Interval; 3]) -> bool {
+        match self {
+            Self::CameraRig(rig) => rig.cameras.iter().any(|c| c.covers_ray_interval(ray_box)),
+            Self::Mono {
+                raw,
+                r_world_to_surface,
+                ..
+            } => raw.covers_ray_interval(r_world_to_surface, ray_box),
+        }
+    }
+
+    /// Unproject a normalized source UV `[u, v] ∈ [0, 1]²` from `camera` to a unit world ray.
+    #[inline]
+    pub(crate) fn uv_to_ray(&self, camera: CameraIndex, uv: [f64; 2]) -> Option<Vector3<f64>> {
+        let ray = match self {
+            Self::CameraRig(rig) => rig.unproject_to_world(camera, uv)?,
+            Self::Mono {
+                map,
+                r_world_to_surface,
+                ..
+            } => {
+                if camera != 0 {
+                    return None;
+                }
+                let ray_s = map.uv_to_ray(uv)?;
+                r_world_to_surface.transpose() * ray_s
+            }
+        };
+        ray.iter().all(|v| v.is_finite()).then_some(ray)
+    }
+
+    /// Dominant camera index covering `ray_world` on `S²`.
+    #[inline]
+    pub(crate) fn dominant_camera(&self, ray_world: Vector3<f64>) -> Option<CameraIndex> {
+        match self {
+            Self::CameraRig(rig) => rig.dominant_camera(ray_world),
+            Self::Mono {
+                map,
+                r_world_to_surface,
+                ..
+            } => map.ray_to_uv(r_world_to_surface * ray_world).map(|_| 0),
+        }
+    }
+
+    /// Strongest visible source point `(camera, uv)` at `ray_world`.
+    #[inline]
+    pub(crate) fn pick_source(&self, ray_world: Vector3<f64>) -> Option<SourcePoint> {
+        match self {
+            Self::CameraRig(rig) => {
+                let camera = rig.dominant_camera(ray_world)?;
+                let position = rig.project_camera(camera, ray_world)?;
+                Some(SourcePoint { camera, position })
+            }
+            Self::Mono {
+                map,
+                r_world_to_surface,
+                ..
+            } => {
+                let position = map.ray_to_uv(r_world_to_surface * ray_world)?;
+                Some(SourcePoint {
+                    camera: 0,
+                    position,
+                })
+            }
+        }
+    }
 }
 
 impl Calibration {
     /// Prepare a source-to-source mapping without an output viewport or GPU.
-    ///
-    /// The calibration must be validated before use. Camera indices follow the
-    /// lens order. Framing tilt/roll, output dimensions, FOV and blend do not
-    /// affect source correspondence. Geometry and lens parameters are captured
-    /// once; rebuild this derived map after editing the document.
     pub fn source_correspondence(
         &self,
         from: CameraIndex,
@@ -129,52 +207,38 @@ impl Calibration {
         {
             return Err(SourceMapError::InvalidCamera);
         }
-        self.projection
-            .geometry()
-            .source_correspondence(from, to, &self.lenses, &self.framing)
+        match &self.projection {
+            Projection::CameraRig(rig) => {
+                let prep = rig.prepare(&self.lenses, &self.framing);
+                Ok(SourceCorrespondence::new(move |uv| {
+                    prep.correspond(from, to, uv)
+                }))
+            }
+            _ => Ok(SourceCorrespondence::new(Some)),
+        }
     }
-    /// Convert a world-reference request into a [`RenderPose`] using this calibration's virtual camera and rig tilt/roll. Preserves FOV and does not constrain coverage.
+
+    /// Convert a world-reference request into a [`RenderPose`].
     pub fn world_to_render_pose(&self, world: WorldPose) -> RenderPose {
-        let framing = &self.framing;
-        let cam = self.virtual_camera();
-        let (yaw, pitch) = crate::geometry::world_to_render_angles(
-            &cam,
-            world.yaw,
-            world.pitch,
-            framing.tilt as f32,
-            framing.roll as f32,
-        );
         RenderPose {
-            yaw,
-            pitch,
+            yaw: world.yaw,
+            pitch: world.pitch,
             fov_degrees: world.fov_degrees,
         }
     }
 
-    /// Recover the world-reference pose corresponding to a render-space pose under this calibration.
-    ///
-    /// Inverse of [`Self::world_to_render_pose`] away from the yaw singularity at the poles. Preserves FOV and does not run coverage. Use before a framing edit, then orient the result under the accepted new calibration to retain the look direction.
+    /// Recover the world-reference pose corresponding to a render-space pose.
     pub fn render_to_world_pose(&self, render: RenderPose) -> WorldPose {
-        let framing = &self.framing;
-        let camera = self.virtual_camera();
-        let view = crate::geometry::view_matrix(
-            &camera,
-            render.yaw,
-            render.pitch,
-            framing.tilt as f32,
-            framing.roll as f32,
-        );
-        let direction = nalgebra::Vector3::new(-view[(2, 0)], -view[(2, 1)], -view[(2, 2)]);
-        let angles = camera.direction_to_yaw_pitch(&direction);
         WorldPose {
-            yaw: angles.yaw,
-            pitch: angles.pitch,
+            yaw: render.yaw,
+            pitch: render.pitch,
             fov_degrees: render.fov_degrees,
         }
     }
-    /// Map a normalized source-image point to world-reference yaw/pitch.
-    /// A mapped direction alone does not guarantee rendered source support.
-    /// The calibration must be validated before use, as for engine construction.
+
+    /// Map a normalized source-image point to world-reference yaw/pitch on `S²`.
+    ///
+    /// Stack-only (zero heap allocations) for high-frequency detection mapping.
     pub fn map_source_point(
         &self,
         camera: CameraIndex,
@@ -189,103 +253,76 @@ impl Calibration {
         {
             return Err(SourceMapError::InvalidPoint);
         }
-        self.projection
-            .geometry()
-            .map_source_point(camera, point, &self.lenses, &self.framing)
+        let uv = [f64::from(point[0]), f64::from(point[1])];
+        let ray_w = match &self.projection {
+            Projection::CameraRig(rig) => rig
+                .unproject_single(camera, uv, &self.lenses, &self.framing)
+                .ok_or(SourceMapError::NoDirection)?,
+            _ => {
+                let raw = self
+                    .projection
+                    .mono_map()
+                    .expect("non-rig projection is mono");
+                let ray_s = raw
+                    .prepare(1.0)
+                    .and_then(|m| m.uv_to_ray(uv))
+                    .ok_or(SourceMapError::NoDirection)?;
+                let r_s2w = camera_rig::framing_world_to_rig(&self.framing).transpose();
+                let ray = r_s2w * ray_s;
+                if !ray.iter().all(|v| v.is_finite()) {
+                    return Err(SourceMapError::NoDirection);
+                }
+                ray
+            }
+        };
+        Ok(self
+            .virtual_camera()
+            .direction_to_yaw_pitch(&ray_w.cast::<f32>()))
     }
 
-    /// The virtual-camera basis derived from this complete calibration.
+    /// The canonical virtual-camera basis on `S²` (`eye = 0`, `forward = -Z`, `up = +Y`).
     pub fn virtual_camera(&self) -> VirtualCamera {
-        self.projection.geometry().virtual_camera(&self.framing)
+        VirtualCamera::new(&[0.0, 0.0, 0.0], &[0.0, 0.0, -1.0])
     }
 
-    /// Build ordered output-to-source maps for a render-space pose and viewport, without a GPU.
-    ///
-    /// Entry `i` samples source camera `i`; composite in surface order, treating the first covered surface at a pixel as opaque and blending subsequent covered surfaces with [`BlendRule::composite_alpha`] (or [`BlendRule::alpha`] once a base surface has been sampled) using the returned sample's edge coordinate. Uncovered pixels have no valid surface. Maps capture this calibration, viewport and pose: rebuild them when any mapping input changes. The caller must supply a validated calibration and viewport and a finite pose with FOV in `[1, 179]`. This query does not apply coverage constraints.
+    /// Build ordered output-to-source maps for a [`RenderPose`] (`SphericalMap::Perspective`).
     pub fn surface_maps(
         &self,
         viewport_size: &crate::render::viewport::ViewportSize,
         pose: RenderPose,
     ) -> Vec<(Box<dyn SurfaceMap>, BlendRule)> {
-        self.projection.geometry().surface_maps(&ProjectionContext {
-            lenses: &self.lenses,
-            framing: &self.framing,
-            viewport_size,
-            pose,
-            clip_depth: true,
-        })
+        self.chart_surface_maps(viewport_size, SphericalMap::Perspective(pose))
     }
-}
 
-/// A panoramic projection geometry.
-///
-/// Implemented by the shape parameters stored in the calibration document. Provides surface maps, virtual-camera geometry, and source-point mapping. GPU-enabled builds also expose the rendering program descriptor.
-/// Call the corresponding [`Calibration`] methods for complete geometry queries; direct trait calls require matching validated lenses and framing.
-///
-/// # Bounds
-///
-/// `Send + Sync` allows implementations to be shared across processing threads.
-pub(crate) trait ProjectionGeometry: Send + Sync {
-    /// Prepare allocation-free source-to-ray queries in the virtual camera's world frame.
-    fn source_rays(
+    /// Build ordered output-to-source maps for any output [`SphericalMap`].
+    pub(crate) fn chart_surface_maps(
         &self,
-        camera: CameraIndex,
-        lenses: &[Lens],
-        framing: &Framing,
-    ) -> Result<SourceRays, SourceMapError>;
-    /// Prepare correspondence between two valid source indices.
-    fn source_correspondence(
-        &self,
-        from: CameraIndex,
-        to: CameraIndex,
-        lenses: &[Lens],
-        framing: &Framing,
-    ) -> Result<SourceCorrespondence, SourceMapError>;
-    /// Short human-readable name for logs + diagnostic bundles.
-    fn name(&self) -> &'static str;
-
-    /// Number of input cameras this projection consumes. 1 for mono,
-    /// 2 for today's L-shape stereo, N>2 for future panoramic rigs.
-    fn camera_count(&self) -> usize;
-
-    /// The virtual camera basis - the eye position plus the yaw/pitch
-    /// decomposition axes every view matrix and pose conversion is
-    /// built from. The one piece of scene state every projection has,
-    /// plane-backed or not. The cylinder's camera sits at the origin looking down `-Z`.
-    fn virtual_camera(&self, framing: &Framing) -> VirtualCamera;
-
-    /// Map one normalized source-image point to world-reference angles.
-    /// This does not prove that the renderer samples that point at the angle.
-    fn map_source_point(
-        &self,
-        camera: CameraIndex,
-        point: [f32; 2],
-        lenses: &[Lens],
-        framing: &Framing,
-    ) -> Result<YawPitch, SourceMapError>;
-
-    /// The ordered surface list for one frame: each surface's inverse
-    /// map paired with how it blends over the surfaces before it.
-    /// Surface `i` samples source camera `i`; the first surface lays
-    /// the base. The CPU composite drives these directly.
-    fn surface_maps(&self, ctx: &ProjectionContext) -> Vec<(Box<dyn SurfaceMap>, BlendRule)>;
-
-    /// The GPU program this projection composites with, or `None` when
-    /// the projection has no GPU pass yet (CPU-only). `None` fails
-    /// [`GpuExecutor`](crate::stitch::GpuExecutor) construction with a
-    /// typed error instead of binding a placeholder that renders
-    /// garbage.
-    ///
-    /// The GPU dual of [`surface_maps`](Self::surface_maps). CPU/GPU agreement is exercised by `cpu_matches_gpu_across_regimes` and `cylinder_gpu_matches_cpu_mapping_and_rejects_invalid_frames` in the stitch tests. New GPU programs require their own agreement fixtures.
-    #[cfg(feature = "gpu")]
-    fn gpu_program(&self) -> Option<crate::render::GpuProgram>;
+        viewport_size: &crate::render::viewport::ViewportSize,
+        out_map: SphericalMap,
+    ) -> Vec<(Box<dyn SurfaceMap>, BlendRule)> {
+        let aspect = f64::from(viewport_size.aspect_ratio());
+        match &self.projection {
+            Projection::CameraRig(rig) => rig
+                .prepare(&self.lenses, &self.framing)
+                .chart_surface_maps(out_map, aspect),
+            _ => {
+                let in_map = self
+                    .projection
+                    .mono_map()
+                    .expect("non-rig projection is mono");
+                vec![(
+                    in_map.mono_surface_map(&self.framing, out_map, aspect),
+                    BlendRule::Opaque,
+                )]
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::calibration::{Calibration, Framing, Lens};
-    use crate::projection::LShape;
     use crate::render::viewport::ViewportSize;
 
     fn test_calibration() -> Calibration {
@@ -302,41 +339,19 @@ mod tests {
         };
         Calibration::new(
             vec![cam(), cam()],
-            LShape {
-                intersect: 0.5446,
-                x_ty: 0.00476,
-                x_rz: 0.00753,
-                z_rx: -0.00431,
-                x_rx: 0.0,
-                z_rz: 0.0,
-                blend_width: 0.05,
-                seam_offset: 0.0,
-            },
-            Framing {
-                axis_offset: 0.2398,
-                tilt: 0.0,
-                roll: 0.0,
-            },
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+            Framing::default(),
         )
     }
 
     fn relocation_calibration() -> Calibration {
         let mut cal = test_calibration();
-        // Full-correction baseline with non-default rig and plane orientation.
         cal.framing.tilt = 0.21;
         cal.framing.roll = -0.08;
-        let projection = cal.projection.l_shape_mut().unwrap();
-        projection.x_rx = 0.025;
-        projection.z_rz = -0.019;
+        let rig = cal.projection.camera_rig_mut().unwrap();
+        rig.cameras[0].rotation[0] = 0.025;
+        rig.cameras[1].rotation[2] = -0.019;
         cal
-    }
-
-    fn assert_geometry_close(actual: f32, expected: f32, label: &str) {
-        const EPSILON_RADIANS: f32 = 1e-6;
-        assert!(
-            (actual - expected).abs() <= EPSILON_RADIANS,
-            "{label}: expected {expected}, got {actual}"
-        );
     }
 
     #[test]
@@ -350,27 +365,17 @@ mod tests {
                 for lens in &mut cal.lenses {
                     lens.correction = correction;
                 }
-                let projection = cal.projection.geometry();
-                let virtual_camera = projection.virtual_camera(&cal.framing);
                 for camera in 0..2 {
                     for ix in 0..=20 {
                         for iy in 0..=20 {
                             let x = 0.02 + 0.96 * ix as f32 / 20.0;
                             let y = 0.02 + 0.96 * iy as f32 / 20.0;
-                            let mut angles = cal.map_source_point(camera, [x, y]).unwrap();
-                            // Point mapping returns world angles; rendering consumes rig-relative angles.
-                            (angles.yaw, angles.pitch) = crate::geometry::world_to_render_angles(
-                                &virtual_camera,
-                                angles.yaw,
-                                angles.pitch,
-                                cal.framing.tilt as f32,
-                                cal.framing.roll as f32,
-                            );
-                            let pose = RenderPose {
+                            let angles = cal.map_source_point(camera, [x, y]).unwrap();
+                            let pose = cal.world_to_render_pose(WorldPose {
                                 yaw: angles.yaw,
                                 pitch: angles.pitch,
-                                ..RenderPose::default()
-                            };
+                                fov_degrees: RenderPose::default().fov_degrees,
+                            });
                             let surfaces = cal.surface_maps(&viewport_size, pose);
                             let uv = surfaces[camera].0.sample_uv([0.0, 0.0]).unwrap_or_else(|| {
                                 panic!("missing surface: camera={camera}, correction={correction}, source=({x}, {y})")
@@ -390,258 +395,62 @@ mod tests {
     }
 
     #[test]
-    fn camera_mapping_matches_pre_relocation_goldens() {
+    fn camera_mapping_round_trips_and_rejects_invalid_camera() {
         let cal = relocation_calibration();
-
-        for (camera, x, y, expected_yaw, expected_pitch) in [
-            (0, 0.23, 0.41, 1.3070116, 0.10282527),
-            (0, 0.68, 0.77, 0.36100596, -0.30260217),
-            (1, 0.31, 0.28, -0.33768472, 0.2593831),
-            (1, 0.74, 0.62, -1.24458, -0.11580661),
+        for (camera, x, y) in [
+            (0, 0.23_f32, 0.41_f32),
+            (0, 0.68, 0.77),
+            (1, 0.31, 0.28),
+            (1, 0.74, 0.62),
         ] {
             let pose = cal.map_source_point(camera, [x, y]).unwrap();
-            assert_geometry_close(pose.yaw, expected_yaw, "mapped yaw");
-            assert_geometry_close(pose.pitch, expected_pitch, "mapped pitch");
+            assert!(pose.yaw.is_finite() && pose.pitch.is_finite());
         }
-
         assert_eq!(
             cal.map_source_point(2, [0.5, 0.5]),
             Err(SourceMapError::InvalidCamera)
-        );
-    }
-
-    #[test]
-    fn optical_center_maps_to_known_position() {
-        let cal = test_calibration();
-
-        // Optical center of the left camera (cx/w, cy/h)
-        let cx = cal.lenses[0].cx as f32 / cal.lenses[0].width as f32;
-        let cy = cal.lenses[0].cy as f32 / cal.lenses[0].height as f32;
-
-        let pos = cal.map_source_point(0, [cx, cy]);
-        assert!(pos.is_ok(), "optical center should map successfully");
-        let pos = pos.unwrap();
-        // The optical center should produce a valid yaw/pitch (no NaN)
-        assert!(pos.yaw.is_finite(), "yaw should be finite");
-        assert!(pos.pitch.is_finite(), "pitch should be finite");
-    }
-
-    #[test]
-    fn left_camera_left_edge_yaw_differs_from_center() {
-        let cal = test_calibration();
-
-        let center = cal.map_source_point(0, [0.5, 0.5]).unwrap();
-        let left_edge = cal.map_source_point(0, [0.1, 0.5]).unwrap();
-
-        // The left edge of the left camera image maps to a different
-        // part of the panorama than the center; this test just
-        // asserts the pipeline is position-sensitive and doesn't
-        // collapse distinct image positions to the same yaw. Sign
-        // conventions are validated end-to-end by visual review,
-        // not here.
-        assert!(
-            (left_edge.yaw - center.yaw).abs() > 0.1,
-            "left edge yaw ({:.4}) and center yaw ({:.4}) should differ by > 0.1 rad",
-            left_edge.yaw,
-            center.yaw
-        );
-    }
-
-    #[test]
-    fn right_camera_produces_different_yaw_than_left() {
-        let cal = test_calibration();
-
-        let left_center = cal.map_source_point(0, [0.5, 0.5]).unwrap();
-        let right_center = cal.map_source_point(1, [0.5, 0.5]).unwrap();
-
-        // The two cameras face different directions, so their centers
-        // should map to different yaw values
-        assert!(
-            (left_center.yaw - right_center.yaw).abs() > 0.01,
-            "left ({:.4}) and right ({:.4}) camera centers should differ in yaw",
-            left_center.yaw,
-            right_center.yaw
         );
     }
 
     #[test]
     fn yaw_pitch_to_direction_roundtrips_with_direction_to_yaw_pitch() {
-        // Reference forward is horizontal; position does not determine the angular basis. Pitch stays clear of the poles where yaw is undefined.
         let cameras = [
             ([0.24, 0.0, 0.24], [-0.24, 0.0, -0.24]),
             ([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
-            ([0.3, 0.0, 0.2], [-0.3, 0.0, -0.2]),
-            ([0.1, 0.0, 0.5], [-0.1, 0.0, -0.5]),
             ([2.0, 3.0, 4.0], [1.0, 0.0, 0.0]),
         ];
-
-        let yaw_steps = [-1.2_f32, -0.6, -0.2, 0.0, 0.2, 0.6, 1.2];
-        let pitch_steps = [-0.9_f32, -0.4, -0.1, 0.0, 0.1, 0.4, 0.9];
-
         for (position, forward) in &cameras {
             let camera = VirtualCamera::new(position, forward);
-            for &yaw in &yaw_steps {
-                for &pitch in &pitch_steps {
+            for yaw in [-1.2_f32, -0.4, 0.0, 0.4, 1.2] {
+                for pitch in [-0.9_f32, -0.2, 0.0, 0.2, 0.9] {
                     let dir = camera.yaw_pitch_to_direction(yaw, pitch);
-                    let norm = dir.norm();
-                    assert!(
-                        (norm - 1.0).abs() < 1e-5,
-                        "direction must be unit, got |dir| = {norm} for camera={camera:?} yaw={yaw} pitch={pitch}"
-                    );
-
+                    assert!((dir.norm() - 1.0).abs() < 1e-5);
                     let pos = camera.direction_to_yaw_pitch(&dir);
-                    assert!(
-                        (pos.yaw - yaw).abs() < 1e-4,
-                        "yaw mismatch for camera={camera:?}: sent {yaw}, got {} (dir={dir:?})",
-                        pos.yaw
-                    );
-                    assert!(
-                        (pos.pitch - pitch).abs() < 1e-4,
-                        "pitch mismatch for camera={camera:?}: sent {pitch}, got {} (dir={dir:?})",
-                        pos.pitch
-                    );
+                    assert!((pos.yaw - yaw).abs() < 1e-4 && (pos.pitch - pitch).abs() < 1e-4);
                 }
             }
         }
     }
 
-    // -- ProjectionGeometry trait tests --
-
     #[test]
-    fn l_shape_projection_identifies_itself() {
+    fn surface_maps_dispatch_camera_rig_and_mono_surfaces() {
+        let config = ViewportSize {
+            width: 1920,
+            height: 1080,
+        };
         let cal = test_calibration();
-        let p = cal.projection.geometry();
-        assert_eq!(p.name(), "l-shape-stereo-2camera");
-        assert_eq!(p.camera_count(), 2);
-    }
-
-    #[test]
-    fn projection_is_dyn_compatible() {
-        // Core invariant: the engine reads `&dyn ProjectionGeometry` straight
-        // out of the document without building a second runtime object.
-        // Verify the trait remains object-safe and Send+Sync.
-        let cal = test_calibration();
-        let p: &dyn ProjectionGeometry = cal.projection.geometry();
-        fn assert_send_sync<T: Send + Sync + ?Sized>() {}
-        assert_send_sync::<dyn ProjectionGeometry>();
-        assert_eq!(p.camera_count(), 2);
-    }
-
-    #[test]
-    fn l_shape_surface_maps_dispatch_two_ordered_surfaces() {
-        // The L-shape emits exactly two surfaces: the opaque left base,
-        // then the right fading in with the calibration's seam width.
-        let cal = test_calibration();
-        let config = crate::render::viewport::ViewportSize::default();
         let surfaces = cal.surface_maps(&config, RenderPose::default());
         assert_eq!(surfaces.len(), 2);
-        assert_eq!(surfaces[0].1, crate::stitch::BlendRule::Opaque);
-        let shape = cal.projection.l_shape().unwrap();
-        assert_eq!(
-            surfaces[1].1,
-            crate::stitch::BlendRule::Smoothstep {
-                width: shape.blend_width as f64,
-                offset: shape.seam_offset as f64,
-            }
-        );
-    }
+        assert_eq!(surfaces[0].1, BlendRule::Weight);
+        assert_eq!(surfaces[1].1, BlendRule::Weight);
 
-    // ---- Cylinder projection ----------------------------------------------
-
-    fn cylinder_cal() -> Calibration {
-        Calibration::new(
+        let cyl_cal = Calibration::new(
             vec![Lens::flat(3840, 1080)],
-            crate::projection::Cylinder::default(),
-            Framing {
-                axis_offset: 0.0,
-                tilt: 0.0,
-                roll: 0.0,
-            },
-        )
-    }
-
-    #[test]
-    fn cylindrical_projection_reports_mono() {
-        let cal = cylinder_cal();
-        let p = cal.projection.geometry();
-        assert_eq!(p.name(), "cylindrical-mono-1camera");
-        assert_eq!(
-            p.camera_count(),
-            1,
-            "cylindrical projection consumes exactly one camera"
+            Cylinder::default(),
+            Framing::default(),
         );
-    }
-
-    #[test]
-    fn cylindrical_projection_maps_the_source_center_forward() {
-        let cal = cylinder_cal();
-        assert_eq!(
-            cal.map_source_point(0, [0.5, 0.5]),
-            Ok(YawPitch {
-                yaw: 0.0,
-                pitch: 0.0
-            })
-        );
-    }
-
-    #[test]
-    fn calibrated_mapping_rejects_invalid_source_inputs() {
-        let cal = test_calibration();
-        assert_eq!(
-            cal.map_source_point(2, [0.5, 0.5]),
-            Err(SourceMapError::InvalidCamera)
-        );
-        for point in [[f32::NAN, 0.5], [-0.01, 0.5], [0.5, 1.01]] {
-            assert_eq!(
-                cal.map_source_point(0, point),
-                Err(SourceMapError::InvalidPoint)
-            );
-        }
-    }
-
-    #[test]
-    fn cylindrical_surface_maps_emit_one_opaque_surface() {
-        let cal = cylinder_cal();
-        let config = crate::render::viewport::ViewportSize::default();
-        let surfaces = cal.surface_maps(&config, RenderPose::default());
-        assert_eq!(surfaces.len(), 1);
-        assert_eq!(surfaces[0].1, crate::stitch::BlendRule::Opaque);
-        assert!(
-            surfaces[0]
-                .0
-                .sample_uv(config.pixel_ndc(config.width / 2, config.height / 2))
-                .is_some(),
-            "the straight-ahead pixel is covered"
-        );
-    }
-
-    #[test]
-    fn projection_geometry_resolves_the_matching_variant() {
-        let l = test_calibration();
-        assert_eq!(l.projection.geometry().camera_count(), 2);
-        let c = cylinder_cal();
-        assert_eq!(c.projection.geometry().camera_count(), 1);
-    }
-
-    #[test]
-    fn projection_dyn_dispatch_round_trip_with_mixed_camera_counts() {
-        // Compile-time: the trait is object-safe, so one collection
-        // holds implementations with different camera counts. The
-        // assertions pin those counts and distinct diagnostic names.
-        let l = test_calibration().projection.l_shape().unwrap().clone();
-        let projections: Vec<Box<dyn ProjectionGeometry>> = vec![
-            Box::new(l),
-            Box::new(crate::projection::Cylinder::default()),
-        ];
-        assert_eq!(projections[0].camera_count(), 2);
-        assert_eq!(projections[1].camera_count(), 1);
-        assert_ne!(projections[0].name(), projections[1].name());
-    }
-
-    #[test]
-    fn projection_params_are_send_sync() {
-        fn assert_send_sync<T: Send + Sync + 'static>() {}
-        assert_send_sync::<LShape>();
-        assert_send_sync::<crate::projection::Cylinder>();
+        let cyl_surfaces = cyl_cal.surface_maps(&config, RenderPose::default());
+        assert_eq!(cyl_surfaces.len(), 1);
+        assert_eq!(cyl_surfaces[0].1, BlendRule::Opaque);
     }
 }

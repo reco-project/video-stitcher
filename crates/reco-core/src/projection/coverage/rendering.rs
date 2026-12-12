@@ -96,7 +96,7 @@ fn fitted_random_lenses_and_placements_render_without_gpu_holes() {
     let mut checked = 0;
     for case in 0..120 {
         let mut cal = stereo();
-        cal.framing.axis_offset = [0.02, 0.08, 0.24, 0.8, 3.0][case % 5];
+        cal.framing.yaw = (random() - 0.5) * 0.4;
         cal.framing.tilt = (random() - 0.5) * 0.9;
         cal.framing.roll = (random() - 0.5) * 0.9;
         for lens in &mut cal.lenses {
@@ -110,9 +110,11 @@ fn fitted_random_lenses_and_placements_render_without_gpu_holes() {
                 (random() - 0.5) * 0.03,
             ];
         }
-        if let crate::calibration::Projection::LShape(layout) = &mut cal.projection {
-            layout.x_rx = (random() - 0.5) * 0.2;
-            layout.z_rz = (random() - 0.5) * 0.2;
+        if let crate::calibration::Projection::CameraRig(rig) = &mut cal.projection {
+            let sep = [45.0_f64, 55.0, 65.0, 75.0, 85.0][case % 5].to_radians();
+            rig.cameras[0].rotation =
+                [(random() - 0.5) * 0.15, -0.5 * sep, (random() - 0.5) * 0.15];
+            rig.cameras[1].rotation = [(random() - 0.5) * 0.15, 0.5 * sep, (random() - 0.5) * 0.15];
         }
         let size = if case % 2 == 0 {
             ViewportSize {
@@ -205,7 +207,7 @@ fn fitted_viewports_render_white_across_lens_correction_and_aspects() {
                     },
                 )
                 .unwrap();
-                let cam = cal.projection.geometry().virtual_camera(&cal.framing);
+                let cam = cal.virtual_camera();
                 for yaw in [-1.5, -0.8, 0.0, 0.8, 1.5] {
                     for pitch in [-0.15, 0.0, 0.15] {
                         let (yaw, pitch) = crate::geometry::world_to_render_angles(

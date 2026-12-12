@@ -23,5 +23,4 @@ pub use types::{CameraIndex, RenderPose, WorldPose, YawPitch};
 pub use virtual_camera::VirtualCamera;
 
 #[cfg(feature = "gpu")]
-pub(crate) use matrices::matrix4_to_columns;
-pub(crate) use matrices::opengl_to_wgpu_matrix;
+pub(crate) use matrices::{matrix4_to_columns, opengl_to_wgpu_matrix};

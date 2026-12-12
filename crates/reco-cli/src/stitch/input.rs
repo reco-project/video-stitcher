@@ -4,6 +4,105 @@ use std::time::Duration;
 
 use reco_io::{RtspConfig, SourceSpec};
 
+/// Frame-packed input layout for a single stacked video file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputLayout {
+    /// Vertical stack (`N` rows × `1` column, matching `--replay` and `ffmpeg vstack`).
+    VStack,
+    /// Horizontal stack (`1` row × `N` columns, matching `ffmpeg hstack`).
+    HStack,
+    /// Explicit row-major grid (`rows` × `cols`, where `rows * cols >= camera_count`).
+    Grid {
+        /// Number of tile rows.
+        rows: u32,
+        /// Number of tile columns.
+        cols: u32,
+    },
+}
+
+impl InputLayout {
+    /// Resolve `(rows, cols)` for a calibration with `camera_count` logical cameras.
+    pub(crate) fn resolve_grid(self, camera_count: usize) -> anyhow::Result<(u32, u32)> {
+        let count_u32 = u32::try_from(camera_count)
+            .map_err(|_| anyhow::anyhow!("camera count {camera_count} exceeds u32 range"))?;
+        anyhow::ensure!(
+            count_u32 >= 1,
+            "calibration must define at least 1 camera for --input-layout"
+        );
+        match self {
+            Self::VStack => Ok((count_u32, 1)),
+            Self::HStack => Ok((1, count_u32)),
+            Self::Grid { rows, cols } => {
+                let capacity = (rows as usize).saturating_mul(cols as usize);
+                anyhow::ensure!(
+                    capacity >= camera_count,
+                    "--input-layout {rows}x{cols} holds {capacity} tile(s), but calibration requires {camera_count} camera(s)"
+                );
+                Ok((rows, cols))
+            }
+        }
+    }
+}
+
+/// Parse `--input-layout`: `vstack`, `hstack`, or `ROWSxCOLS` (e.g. `2x1`, `1x2`, `2x2`).
+pub(crate) fn parse_input_layout(raw: &str) -> Result<InputLayout, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "vstack" => Ok(InputLayout::VStack),
+        "hstack" => Ok(InputLayout::HStack),
+        other => {
+            let (rows_s, cols_s) = other.split_once('x').ok_or_else(|| {
+                format!(
+                    "invalid --input-layout '{raw}': expected vstack, hstack, or ROWSxCOLS (e.g. 2x1, 1x2, 2x2)"
+                )
+            })?;
+            let rows: u32 = rows_s.parse().map_err(|_| {
+                format!("invalid row count in --input-layout '{raw}': expected positive integer")
+            })?;
+            let cols: u32 = cols_s.parse().map_err(|_| {
+                format!("invalid column count in --input-layout '{raw}': expected positive integer")
+            })?;
+            if rows == 0 || cols == 0 {
+                return Err(format!(
+                    "invalid --input-layout '{raw}': rows and cols must be at least 1"
+                ));
+            }
+            Ok(InputLayout::Grid { rows, cols })
+        }
+    }
+}
+
+/// Build a [`SourceSpec`] from CLI inputs and optional frame-packed layout.
+pub(crate) fn build_file_or_stacked_spec(
+    inputs: &[String],
+    input_layout: Option<InputLayout>,
+    camera_count: usize,
+) -> anyhow::Result<SourceSpec> {
+    let spec = SourceSpec::parse_inputs(inputs)?;
+    let Some(layout) = input_layout else {
+        return Ok(spec);
+    };
+    let SourceSpec::Files { inputs: files, .. } = spec else {
+        anyhow::bail!("--input-layout only supports local file inputs (not RTSP streams)");
+    };
+    anyhow::ensure!(
+        files.len() == 1,
+        "--input-layout expects a single frame-packed input file, got {}",
+        files.len()
+    );
+    anyhow::ensure!(
+        !files[0].is_chained(),
+        "--input-layout does not support ';'-chained multi-segment inputs"
+    );
+    let (rows, cols) = layout.resolve_grid(camera_count)?;
+    Ok(SourceSpec::stacked_file(
+        files[0].first().to_path_buf(),
+        rows,
+        cols,
+        camera_count,
+    )?)
+}
+
 /// Parse one selected camera's encoded audio, or an explicit opt-out.
 pub(crate) fn parse_audio_source(value: &str) -> Result<reco_io::output::AudioMode, String> {
     if value == "none" {
@@ -62,10 +161,15 @@ impl LiveInputArgs {
     pub(super) fn job(
         &self,
         inputs: &[String],
+        input_layout: Option<InputLayout>,
         calibration: reco_core::calibration::Calibration,
         output: &str,
     ) -> anyhow::Result<reco_io::StitchJob> {
-        let mut spec = SourceSpec::parse_inputs(inputs)?;
+        let mut spec = build_file_or_stacked_spec(
+            inputs,
+            input_layout,
+            calibration.projection.camera_count(),
+        )?;
         if spec.is_file() {
             anyhow::ensure!(self.rtsp_fps.is_none(), "RTSP options require RTSP inputs");
             return Ok(reco_io::StitchJob::with_calibration(
@@ -180,6 +284,76 @@ mod tests {
                 "0/1",
                 "--rtsp-offsets-us=0,0"
             ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn input_layout_parses_and_resolves_stacked_source_specs() {
+        assert_eq!(parse_input_layout("vstack").unwrap(), InputLayout::VStack);
+        assert_eq!(parse_input_layout("HSTACK").unwrap(), InputLayout::HStack);
+        assert_eq!(
+            parse_input_layout("2x2").unwrap(),
+            InputLayout::Grid { rows: 2, cols: 2 }
+        );
+        for bad in ["", "0x2", "2x0", "grid", "2x", "x2"] {
+            assert!(parse_input_layout(bad).is_err(), "{bad}");
+        }
+
+        assert_eq!(InputLayout::VStack.resolve_grid(2).unwrap(), (2, 1));
+        assert_eq!(InputLayout::HStack.resolve_grid(2).unwrap(), (1, 2));
+        assert_eq!(
+            InputLayout::Grid { rows: 2, cols: 2 }
+                .resolve_grid(3)
+                .unwrap(),
+            (2, 2)
+        );
+        assert!(
+            InputLayout::Grid { rows: 1, cols: 1 }
+                .resolve_grid(2)
+                .is_err()
+        );
+
+        let inputs = vec!["packed.mkv".to_string()];
+        let spec = build_file_or_stacked_spec(&inputs, Some(InputLayout::VStack), 2).unwrap();
+        assert_eq!(spec.camera_count(), 2);
+        assert!(spec.is_file());
+
+        // Reject multiple files, chained segments, and RTSP with --input-layout.
+        let two = vec!["a.mp4".to_string(), "b.mp4".to_string()];
+        assert!(build_file_or_stacked_spec(&two, Some(InputLayout::VStack), 2).is_err());
+        let chained = vec!["a.mp4;b.mp4".to_string()];
+        assert!(build_file_or_stacked_spec(&chained, Some(InputLayout::VStack), 2).is_err());
+        let rtsp = vec!["rtsp://127.0.0.1/live".to_string()];
+        assert!(build_file_or_stacked_spec(&rtsp, Some(InputLayout::VStack), 2).is_err());
+
+        // CLI rejects --input-layout combined with --sync-offset.
+        let parsed = crate::Cli::try_parse_from([
+            "reco",
+            "stitch",
+            "packed.mkv",
+            "-c",
+            "cal.json",
+            "--input-layout",
+            "vstack",
+        ])
+        .unwrap();
+        let crate::Commands::Stitch { input_layout, .. } = parsed.command else {
+            panic!("stitch");
+        };
+        assert_eq!(input_layout, Some(InputLayout::VStack));
+        assert!(
+            crate::Cli::try_parse_from([
+                "reco",
+                "stitch",
+                "packed.mkv",
+                "-c",
+                "cal.json",
+                "--input-layout",
+                "vstack",
+                "--sync-offset",
+                "0",
+            ])
             .is_err()
         );
     }

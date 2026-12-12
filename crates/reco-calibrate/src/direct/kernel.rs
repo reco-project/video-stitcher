@@ -1,10 +1,11 @@
 //! Native normalized-patch objective, using the prepared canonical core mapper.
 
 use reco_core::calibration::Calibration;
+use std::sync::Arc;
 
 pub(crate) struct Pair {
     pub(crate) target: Vec<f64>,
-    pub(crate) right: Vec<f64>,
+    pub(crate) right: Arc<Vec<f64>>,
 }
 
 pub(crate) struct Stage {
@@ -61,7 +62,10 @@ impl Stage {
             || pairs.iter().any(|p| {
                 p.target.len() != points.len()
                     || p.right.len() != width * height
-                    || p.target.iter().chain(&p.right).any(|x| !x.is_finite())
+                    || p.target
+                        .iter()
+                        .chain(p.right.iter())
+                        .any(|x| !x.is_finite())
             })
         {
             return Err("invalid objective data".into());
@@ -292,7 +296,19 @@ mod tests {
             (vec![[f64::NAN, 0.5]; 2], vec![0.; 2], vec![0.; 4]),
         ];
         for (points, target, right) in cases {
-            assert!(Stage::new(2, 2, 2, points, vec![Pair { target, right }]).is_err());
+            assert!(
+                Stage::new(
+                    2,
+                    2,
+                    2,
+                    points,
+                    vec![Pair {
+                        target,
+                        right: Arc::new(right),
+                    }]
+                )
+                .is_err()
+            );
         }
     }
 

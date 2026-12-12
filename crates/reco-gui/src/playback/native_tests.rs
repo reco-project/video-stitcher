@@ -57,14 +57,14 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
     let input = FileInput::single(path);
     let inputs = std::slice::from_ref(&input);
     let mut oracle = reco_io::FileSource::open_host(inputs, 0, true).unwrap();
-    let sizes = oracle.info().camera_sizes;
+    let sizes = oracle.info().stream_sizes().to_vec();
     let (width, height) = sizes[0];
     let lens = Lens::flat(width, height);
     let cal = Calibration::new(
         vec![lens.clone()],
         Cylinder::default(),
         Framing {
-            axis_offset: 0.0,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -124,7 +124,7 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
         .prepare_preview_frame(
             oracle.next_frame().unwrap().unwrap().images,
             oracle.yuv_color(),
-            [oracle.left_rotation(), oracle.right_rotation()],
+            &oracle.camera_rotations(),
         )
         .unwrap();
     let actual = recorded_pixels(&mut bridge, playback.preview().unwrap(), pose);

@@ -6,7 +6,7 @@ use crate::ffmpeg::{decoder::VideoDecoder, encoder::EncoderConfig};
 use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
 use reco_core::geometry::CameraIndex;
-use reco_core::projection::LShape;
+use reco_core::projection::CameraRig;
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::{SinkOptions, StitchSession};
 use reco_core::sink::{OutputFrame, OutputSink, SinkError, SinkInput};
@@ -78,18 +78,9 @@ pub(super) fn calibration() -> Calibration {
     let lens = Lens::fisheye(64, 32, 32.0, 32.0, 32.0, 16.0, [0.0; 4]);
     Calibration::new(
         vec![lens.clone(), lens],
-        LShape {
-            intersect: 0.5,
-            x_ty: 0.0,
-            x_rz: 0.0,
-            z_rx: 0.0,
-            x_rx: 0.0,
-            z_rz: 0.0,
-            blend_width: 0.0,
-            seam_offset: 0.0,
-        },
+        CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
-            axis_offset: 0.25,
+            yaw: 0.0,
             tilt: 0.0,
             roll: 0.0,
         },
@@ -230,7 +221,7 @@ fn run_job(gpu: bool) {
         .lookahead_memory_limit(1024 * 1024)
         .max_frames(12)
         .on_session(move |session, source| {
-            assert_eq!(source.info().camera_sizes, [(64, 32); 2]);
+            assert_eq!(source.info().stream_sizes(), [(64, 32); 2]);
             assert!(!source.is_gpu_resident());
             session.core_mut().set_constrained_look(false);
             session.set_detector(Box::new(Counter(observed)));

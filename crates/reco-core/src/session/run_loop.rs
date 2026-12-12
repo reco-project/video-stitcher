@@ -135,10 +135,10 @@ impl StitchSession {
                     .map_err(SessionError::Config)?
             }
         };
-        let expected = self.core.calibration().projection.camera_count();
+        let expected = self.core.stream_layout().stream_count();
         if cameras != expected {
             return Err(SessionError::Config(format!(
-                "expected {expected} source cameras, got {cameras}"
+                "expected {expected} source streams, got {cameras}"
             )));
         }
         Ok(())
@@ -159,20 +159,19 @@ impl StitchSession {
         // Apply rotation in the GPU shader ONLY for GPU-resident sources.
         // CPU sources already deliver upright host planes from the decoder,
         // so applying the shader rotation too would double-rotate them.
-        let (lr, rr) = if source.is_gpu_resident() {
-            (source.left_rotation(), source.right_rotation())
+        let rotations = if source.is_gpu_resident() {
+            source.camera_rotations()
         } else {
-            (0, 0)
+            vec![0; self.core.source_sizes().len()]
         };
-        self.core.set_camera_rotations([lr, rr])?;
-        if lr != 0 || rr != 0 {
-            log::info!("Rotation: GPU sample orientation left={lr}°, right={rr}°");
+        self.core.set_camera_rotations(&rotations)?;
+        if rotations.iter().any(|&r| r != 0) {
+            log::info!("Rotation: GPU sample orientations {rotations:?}°");
         }
         // WgpuNv12 detection (Linux VAAPI and Windows D3D11) consumes source orientation independently.
         #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
         {
-            self.left_rotation = lr;
-            self.right_rotation = rr;
+            self.camera_rotations = rotations;
         }
         Ok(())
     }
@@ -202,9 +201,9 @@ impl StitchSession {
         interrupted: &AtomicBool,
         mut on_progress: Option<ProgressCallback>,
     ) -> Result<super::types::RunResult, SessionError> {
-        if source.info().camera_sizes != self.core.source_sizes() {
+        if source.info().layout != *self.core.stream_layout() {
             return Err(SessionError::Config(
-                "source camera dimensions do not match the executor".into(),
+                "source stream layout does not match the executor".into(),
             ));
         }
         if source.is_gpu_resident() && matches!(self.core.executor, crate::stitch::Executor::Cpu(_))
@@ -498,7 +497,7 @@ impl StitchSession {
             let freshness = accept_capture_timing(
                 &mut previous_capture_times,
                 capture.as_ref(),
-                session.core.calibration().projection.camera_count(),
+                session.core.stream_layout().stream_count(),
             )?;
             session.validate_source_frame(&frame)?;
             let retained_bytes = frame.retained_image_bytes().map_err(SessionError::Config)?;
@@ -681,7 +680,7 @@ impl StitchSession {
             let freshness = accept_capture_timing(
                 &mut previous_capture_times,
                 capture.as_ref(),
-                self.core.calibration().projection.camera_count(),
+                self.core.stream_layout().stream_count(),
             )?;
             ctx.capture = capture;
             ctx.capture_age_ms = freshness.map(|(age, _)| age);

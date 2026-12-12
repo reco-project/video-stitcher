@@ -134,12 +134,21 @@ enum OutputSize {
 enum Commands {
     /// Stitch camera video files or RTSP feeds into a panoramic output.
     Stitch {
-        /// Input videos, one per camera in projection order (two for
-        /// L-shape or panorama calibrations, one pre-stitched panorama for the
-        /// cylinder). Chain multi-segment recordings per input with
-        /// `;` (e.g. `a1.mp4;a2.mp4 b1.mp4;b2.mp4`). RTSP inputs require --rtsp-fps and --rtsp-offsets-us.
+        /// Input videos, one per physical stream in projection order (e.g. two
+        /// for dual-camera rigs, one with `--input-layout` for frame-packed rigs
+        /// or `--replay` recordings, or one for mono Panini / Equirectangular /
+        /// Cylinder panoramas). Chain multi-segment recordings per input with `;`
+        /// (e.g. `a1.mp4;a2.mp4 b1.mp4;b2.mp4`). RTSP inputs require `--rtsp-fps`
+        /// and `--rtsp-offsets-us`.
         #[arg(required = true, num_args = 1..)]
         inputs: Vec<String>,
+
+        /// Frame-packed tile layout for a single stacked input file: `vstack`
+        /// (vertical stack, matches `--replay` and `ffmpeg vstack`), `hstack`
+        /// (horizontal stack / side-by-side), or `ROWSxCOLS` (e.g. `2x1`, `1x2`,
+        /// `2x2`, row-major camera order).
+        #[arg(long, value_name = "LAYOUT", value_parser = stitch::input::parse_input_layout, conflicts_with = "sync_offset")]
+        input_layout: Option<stitch::input::InputLayout>,
 
         #[command(flatten)]
         live_input: stitch::input::LiveInputArgs,
@@ -219,14 +228,14 @@ enum Commands {
         #[arg(long, default_value = "balanced")]
         quality: String,
 
-        /// Seam blend width (0.0–1.0). 0 = hard edge. Overrides the
-        /// calibration's saved value; when omitted, the calibration decides.
+        /// Angular Voronoi seam blend width in radians (0.0–0.5). 0 = hard edge.
+        /// Overrides the calibration's saved value; when omitted, the calibration decides.
         #[arg(long, value_parser = parse_blend)]
         blend: Option<f32>,
 
-        /// Manual nudge of the seam position in extended plane UV units (same
-        /// space as `--blend`). `0.0` = calibration's geometric edge. Overrides
-        /// the calibration's saved value; when omitted, the calibration decides.
+        /// Manual angular nudge of the Voronoi seam in radians (within ±π/4).
+        /// `0.0` = calibration's geometric bisector. Overrides the calibration's
+        /// saved value; when omitted, the calibration decides.
         #[arg(long, allow_hyphen_values = true, value_parser = parse_seam_offset)]
         seam_offset: Option<f32>,
 
@@ -236,11 +245,21 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         show_seam_line: bool,
 
-        /// Export a fixed cylindrical panorama from an L-shape calibration (horizontal degrees).
+        /// Output projection map (`perspective`, `panini`, `equirectangular`, or `cylinder`).
+        /// Defaults to `perspective`, or `panini` when `--panorama-arc` is specified.
+        #[arg(long, value_enum)]
+        output_projection: Option<stitch::OutputProjection>,
+
+        /// Generalized Panini compression factor `d` in `[0.0, 2.0]` (default: 1.0 when Panini is active).
+        #[arg(long, value_parser = parse_panini_d)]
+        panini_d: Option<f64>,
+
+        /// Fixed panorama horizontal extent in degrees (with `--output-projection panini|equirectangular|cylinder`,
+        /// or paired with `--panorama-vertical-fov`).
         #[arg(long, requires = "panorama_vertical_fov")]
         panorama_arc: Option<f64>,
 
-        /// Panorama vertical extent in degrees; requires --panorama-arc.
+        /// Fixed panorama vertical extent in degrees; requires `--panorama-arc`.
         #[arg(long, requires = "panorama_arc")]
         panorama_vertical_fov: Option<f64>,
 
@@ -297,8 +316,9 @@ enum Commands {
         #[arg(long)]
         container: Option<String>,
 
-        /// Record pre-stitch source frames to this path as a
-        /// stacked-video file for later replay or cloud upload.
+        /// Record pre-stitch source frames to this path as a vertically stacked
+        /// (`vstack`) video file for later replay (`--input-layout vstack`) or
+        /// cloud upload.
         #[arg(long)]
         replay: Option<String>,
 
@@ -348,10 +368,16 @@ enum Commands {
 
     /// Open an interactive preview window to debug the stitch.
     Preview {
-        /// Input videos in calibration order (one panorama or two cameras).
-        /// Chain segments within an input with `;`, as for `stitch`.
+        /// Input videos in calibration order (one panorama, two cameras, or one
+        /// frame-packed file with `--input-layout`). Chain segments within an
+        /// input with `;`, as for `stitch`.
         #[arg(required = true, num_args = 1..)]
         inputs: Vec<String>,
+
+        /// Frame-packed tile layout for a single stacked input file (`vstack`,
+        /// `hstack`, or `ROWSxCOLS`, row-major camera order).
+        #[arg(long, value_name = "LAYOUT", value_parser = stitch::input::parse_input_layout, conflicts_with = "sync_offset")]
+        input_layout: Option<stitch::input::InputLayout>,
 
         /// Path to the calibration JSON file.
         #[arg(short, long)]
@@ -371,8 +397,8 @@ enum Commands {
         #[arg(long, allow_hyphen_values = true)]
         sync_offset: Option<i64>,
 
-        /// Seam blend width (0.0 = hard cut). Overrides the calibration's
-        /// saved value; when omitted, the calibration decides.
+        /// Angular Voronoi seam blend width in radians (0.0–0.5). 0 = hard cut.
+        /// Overrides the calibration's saved value; when omitted, the calibration decides.
         #[arg(long, value_parser = parse_blend)]
         blend: Option<f32>,
 
@@ -437,8 +463,8 @@ enum Commands {
         #[arg(long, default_value = "fast")]
         quality: String,
 
-        /// Seam blend width (0.0-1.0). Overrides the calibration's saved
-        /// value; when omitted, the calibration decides.
+        /// Angular Voronoi seam blend width in radians (0.0–0.5). 0 = hard cut.
+        /// Overrides the calibration's saved value; when omitted, the calibration decides.
         #[arg(long, value_parser = parse_blend)]
         blend: Option<f32>,
 
@@ -616,8 +642,8 @@ enum Commands {
         #[arg(long, default_value = "fast")]
         quality: String,
 
-        /// Seam blend width (0.0-1.0). Overrides the calibration's saved
-        /// value; when omitted, the calibration decides.
+        /// Angular Voronoi seam blend width in radians (0.0–0.5). 0 = hard cut.
+        /// Overrides the calibration's saved value; when omitted, the calibration decides.
         #[arg(long, value_parser = parse_blend)]
         blend: Option<f32>,
 
@@ -658,13 +684,13 @@ enum Commands {
     },
 }
 
-/// Parse and validate blend width to [0.0, 1.0].
+/// Parse and validate blend width to [0.0, 0.5] radians.
 fn parse_blend(s: &str) -> Result<f32, String> {
     let v: f32 = s.parse().map_err(|e| format!("{e}"))?;
-    if (0.0..=1.0).contains(&v) {
+    if v.is_finite() && (0.0..=0.5).contains(&v) {
         Ok(v)
     } else {
-        Err(format!("{v} is not in 0.0..=1.0"))
+        Err(format!("{v} is not in 0.0..=0.5"))
     }
 }
 
@@ -686,6 +712,17 @@ fn parse_max_width(s: &str) -> Result<u32, String> {
         return Err(format!("--max-width must be at least 2, got {v}"));
     }
     Ok(v)
+}
+
+/// Parse and validate `--panini-d` in `[0.0, MAX_PANINI_D]`.
+fn parse_panini_d(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    let max_d = reco_core::projection::MAX_PANINI_D;
+    if v.is_finite() && (0.0..=max_d).contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("{v} is not in 0.0..={max_d}"))
+    }
 }
 
 /// Parse a `WIDTHxHEIGHT` string (e.g. `1280x720`, `854x480`) into
@@ -748,6 +785,7 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Stitch {
             inputs,
+            input_layout,
             live_input,
             audio_source,
             calibration,
@@ -767,6 +805,8 @@ fn main() -> anyhow::Result<()> {
             blend,
             seam_offset,
             show_seam_line,
+            output_projection,
+            panini_d,
             panorama_arc,
             panorama_vertical_fov,
             sync_offset,
@@ -791,6 +831,7 @@ fn main() -> anyhow::Result<()> {
             stitch::run_stitch(
                 stitch::StitchArgs {
                     inputs: &inputs,
+                    input_layout,
                     live_input,
                     audio_source,
                     calibration: &calibration,
@@ -803,6 +844,8 @@ fn main() -> anyhow::Result<()> {
                     blend,
                     seam_offset,
                     show_seam_line,
+                    output_projection,
+                    panini_d,
                     panorama_arc,
                     panorama_vertical_fov,
                     window,
@@ -835,6 +878,7 @@ fn main() -> anyhow::Result<()> {
 
         Commands::Preview {
             inputs,
+            input_layout,
             calibration,
             width,
             height,
@@ -852,6 +896,7 @@ fn main() -> anyhow::Result<()> {
             preview::run_preview(
                 &preview::PreviewConfig {
                     inputs: &inputs,
+                    input_layout,
                     calibration_path: &calibration,
                     width,
                     height,
@@ -1226,7 +1271,7 @@ mod tests {
             "-c",
             "match.json",
         ];
-        for bad in ["-0.31", "0.31", "NaN", "inf"] {
+        for bad in ["-0.80", "0.80", "NaN", "inf"] {
             assert!(
                 Cli::try_parse_from(base.into_iter().chain(["--seam-offset", bad])).is_err(),
                 "expected --seam-offset {bad} to fail"

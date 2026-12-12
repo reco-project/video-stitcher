@@ -277,7 +277,7 @@ mod tests {
             vec![Lens::flat(3840, 2160)],
             Cylinder::default(),
             Framing {
-                axis_offset: 0.0,
+                yaw: 0.0,
                 tilt: 0.1,
                 roll: -0.15,
             },

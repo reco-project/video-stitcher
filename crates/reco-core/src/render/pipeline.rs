@@ -14,7 +14,7 @@ use super::viewport::ViewportSize;
 use crate::calibration::Calibration;
 use crate::geometry::RenderPose;
 use crate::gpu::{GpuContext, GpuError};
-use crate::projection::l_shape::PlaneScene;
+use crate::projection::SphericalMap;
 use crate::source::{Nv12Data, Yuv420pData};
 use std::sync::{Arc, Weak};
 
@@ -42,10 +42,6 @@ pub enum PipelineError {
     #[error("render error: {0}")]
     Render(#[from] RenderError),
 
-    /// A stereo-plane entry point was used with a non-planar projection.
-    #[error("this entry point requires a stereo plane projection; use the frame-set render path")]
-    NoPlaneScene,
-
     /// Wrong FrameSet variant for this render method.
     #[error("unsupported frame variant: {reason}")]
     UnsupportedFrameVariant {
@@ -62,24 +58,18 @@ pub enum PipelineError {
 }
 
 /// The main stitching pipeline.
-///
-/// Owns the GPU context, scene geometry, and renderer. The
-/// [`GpuExecutor`](crate::stitch::GpuExecutor) is its sole owner;
-/// everything else reaches rendering through the engine.
 pub(crate) struct StitchPipeline {
     /// GPU device and queue.
     pub(crate) gpu: GpuContext,
-    /// Cached L-shape plane placement; fullscreen projections do not use it.
-    pub(crate) scene: Option<PlaneScene>,
     /// Calibration data (camera intrinsics + layout).
     pub(crate) calibration: Calibration,
     /// Output viewport configuration.
     pub(crate) viewport_size: ViewportSize,
     /// GPU renderer (textures, pipelines, bind groups).
     renderer: Renderer,
-    /// Input frame dimensions, in projection order.
-    source_sizes: Vec<(u32, u32)>,
-    /// Weak identity keeps allocations distinct without retaining decoded pixels. `Arc::make_mut` dissociates weak references, so edited images upload again.
+    /// Physical-stream-to-logical-camera sampling layout.
+    stream_layout: crate::source::StreamLayout,
+    /// Weak identity keeps allocations distinct without retaining decoded pixels.
     uploaded: Vec<Option<UploadedImage>>,
 }
 
@@ -90,40 +80,17 @@ enum UploadedImage {
 }
 
 impl StitchPipeline {
-    /// The L-shape's plane placement for the GPU uniforms, when the
-    /// projection has planes, including each calibrated image's proportions.
-    fn derive_plane_scene(calibration: &Calibration) -> Option<PlaneScene> {
-        calibration.projection.l_shape().map(|t| {
-            t.scene(
-                &calibration.framing,
-                [
-                    calibration.lenses[0].aspect_ratio(),
-                    calibration.lenses[1].aspect_ratio(),
-                ],
-            )
-        })
-    }
-
     /// Create a pipeline with an existing GPU context and custom output format.
-    ///
-    /// Used by the preview window which needs a specific surface format
-    /// and provides its own GPU context (selected with surface compatibility).
-    /// `Rgb10a2Unorm` retains 10-bit RGB for P010 delivery at four bytes per pixel.
     pub fn with_gpu(
         gpu: GpuContext,
         program: &crate::render::GpuProgram,
         calibration: Calibration,
         viewport_size: ViewportSize,
-        source_sizes: Vec<(u32, u32)>,
+        stream_layout: impl Into<crate::source::StreamLayout>,
         output_format: impl Into<wgpu::TextureFormat>,
         input_format: InputFormat,
     ) -> Result<Self, PipelineError> {
-        // Validate inputs before GPU resource creation. This is THE
-        // enforcement boundary for in-memory calibrations: every
-        // constructor (StitchCore, StitchSession, the preview bridge,
-        // StitchJob) funnels through here, so a wrong lens count or a
-        // NaN surfaces as a typed error instead of an index panic or a
-        // GPU hang further down.
+        let stream_layout = stream_layout.into();
         calibration.validate()?;
         if let Err(e) = viewport_size.validate() {
             return Err(PipelineError::InvalidConfig { reason: e });
@@ -134,38 +101,31 @@ impl StitchPipeline {
                 reason: format!("viewport exceeds the device texture dimension limit {limit}"),
             });
         }
-        crate::source::validate_camera_sizes(
-            &source_sizes,
-            calibration.lenses.len(),
-            input_format != InputFormat::Rgba,
-        )
-        .map_err(|reason| PipelineError::InvalidConfig { reason })?;
+        stream_layout
+            .validate(
+                calibration.projection.camera_count(),
+                input_format != InputFormat::Rgba,
+            )
+            .map_err(|reason| PipelineError::InvalidConfig { reason })?;
 
-        for (camera, &(width, height)) in source_sizes.iter().enumerate() {
+        for (stream, &(width, height)) in stream_layout.stream_sizes.iter().enumerate() {
             if width > limit || height > limit {
                 return Err(PipelineError::InvalidConfig {
                     reason: format!(
-                        "camera {camera} dimensions {width}x{height} exceed the device texture dimension limit {limit}"
+                        "stream {stream} dimensions {width}x{height} exceed the device texture dimension limit {limit}"
                     ),
                 });
             }
         }
 
         let output_format = output_format.into();
-        if program.pass == super::GpuPass::Planes && !super::has_alpha_channel(output_format) {
-            return Err(PipelineError::InvalidConfig {
-                reason: format!(
-                    "L-shape GPU compositing requires a 4-channel color render target format with an alpha channel, got {output_format:?}"
-                ),
-            });
-        }
-        let scene = Self::derive_plane_scene(&calibration);
+        let stream_count = stream_layout.stream_count();
         let renderer = Renderer::new(
             &gpu,
             program,
             viewport_size.width,
             viewport_size.height,
-            &source_sizes,
+            stream_layout.clone(),
             output_format,
             input_format,
         );
@@ -179,12 +139,11 @@ impl StitchPipeline {
 
         Ok(Self {
             gpu,
-            scene,
             calibration,
             viewport_size,
             renderer,
-            uploaded: vec![None; source_sizes.len()],
-            source_sizes,
+            uploaded: vec![None; stream_count],
+            stream_layout,
         })
     }
 
@@ -201,9 +160,9 @@ impl StitchPipeline {
         &self.calibration
     }
 
-    /// The projection in effect: a borrow of the document's projection.
-    pub(crate) fn geometry(&self) -> &dyn crate::projection::ProjectionGeometry {
-        self.calibration.projection.geometry()
+    /// Borrow the active projection.
+    pub(crate) fn projection(&self) -> &crate::calibration::Projection {
+        &self.calibration.projection
     }
 
     /// The current output viewport configuration.
@@ -211,9 +170,14 @@ impl StitchPipeline {
         &self.viewport_size
     }
 
-    /// Input `(width, height)` for each camera, in projection order.
+    /// Physical-stream-to-logical-camera layout configured on this pipeline.
+    pub fn stream_layout(&self) -> &crate::source::StreamLayout {
+        &self.stream_layout
+    }
+
+    /// Physical stream frame dimensions `(width, height)`.
     pub fn source_sizes(&self) -> &[(u32, u32)] {
-        &self.source_sizes
+        &self.stream_layout.stream_sizes
     }
 
     /// Input pixel format the pipeline was built for. Needed by the
@@ -261,8 +225,6 @@ impl StitchPipeline {
 
     /// Install a validated calibration with unchanged projection kind and image dimensions.
     pub(crate) fn apply_calibration(&mut self, calibration: Calibration) {
-        let scene = Self::derive_plane_scene(&calibration);
-        self.scene = scene;
         self.calibration = calibration;
     }
 
@@ -296,8 +258,10 @@ impl StitchPipeline {
     ) -> Result<wgpu::CommandBuffer, PipelineError> {
         self.check_inputs(cameras.len(), InputFormat::Nv12)?;
         // Validate every backing allocation before changing any camera binding.
-        for (camera, (&(y, uv), &(width, height))) in
-            cameras.iter().zip(&self.source_sizes).enumerate()
+        for (camera, (&(y, uv), &(width, height))) in cameras
+            .iter()
+            .zip(&self.stream_layout.stream_sizes)
+            .enumerate()
         {
             let (y, uv) = (y.texture(), uv.texture());
             use wgpu::TextureFormat as F;
@@ -434,11 +398,11 @@ impl StitchPipeline {
     }
 
     fn check_inputs(&self, count: usize, format: InputFormat) -> Result<(), PipelineError> {
-        let expected = self.calibration.projection.camera_count();
+        let expected = self.stream_layout.stream_count();
         if count != expected || format != self.input_format() {
             return Err(PipelineError::InvalidConfig {
                 reason: format!(
-                    "expected {expected} {:?} cameras, got {count} {format:?}",
+                    "expected {expected} {:?} input stream(s), got {count} {format:?}",
                     self.input_format()
                 ),
             });
@@ -446,17 +410,17 @@ impl StitchPipeline {
         Ok(())
     }
 
-    pub(crate) fn render_nv12(
+    pub(crate) fn render_chart_nv12(
         &mut self,
         cameras: &[Nv12Planes<'_>],
-        pose: RenderPose,
+        chart: SphericalMap,
     ) -> Result<wgpu::CommandBuffer, PipelineError> {
         self.check_inputs(cameras.len(), InputFormat::Nv12)?;
         self.uploaded.fill(None);
         for (camera, data) in cameras.iter().enumerate() {
             self.renderer.upload_nv12(&self.gpu, camera, data)?;
         }
-        self.render_to_target_gpu(pose)
+        self.render_chart_to_target_gpu(chart)
     }
 
     pub(crate) fn draw_preview(
@@ -465,18 +429,28 @@ impl StitchPipeline {
         pose: RenderPose,
         target: Option<&wgpu::TextureView>,
     ) -> Result<wgpu::CommandBuffer, PipelineError> {
-        frame.validate(self.gpu.device(), &self.source_sizes)?;
+        let chart = self
+            .renderer
+            .output_chart_override()
+            .unwrap_or(SphericalMap::Perspective(pose));
+        self.draw_chart_preview(frame, chart, target)
+    }
+
+    pub(crate) fn draw_chart_preview(
+        &self,
+        frame: &super::preview::PreviewFrame,
+        chart: SphericalMap,
+        target: Option<&wgpu::TextureView>,
+    ) -> Result<wgpu::CommandBuffer, PipelineError> {
+        frame.validate(self.gpu.device(), &self.stream_layout.stream_sizes)?;
         if let Some(view) = target {
             self.validate_target(view)?;
         }
-        Ok(self.renderer.draw_bound(
-            &self.gpu,
-            self.scene.as_ref(),
-            &self.calibration,
-            pose,
-            target,
-            |i| frame.camera(i),
-        ))
+        Ok(self
+            .renderer
+            .draw_chart_bound(&self.gpu, &self.calibration, chart, target, |i| {
+                frame.camera(i)
+            }))
     }
 
     pub(crate) fn draw_preview_and_present(
@@ -485,13 +459,16 @@ impl StitchPipeline {
         pose: RenderPose,
         present_view: &wgpu::TextureView,
     ) -> Result<wgpu::CommandBuffer, PipelineError> {
-        frame.validate(self.gpu.device(), &self.source_sizes)?;
+        frame.validate(self.gpu.device(), &self.stream_layout.stream_sizes)?;
         self.validate_target(present_view)?;
-        Ok(self.renderer.draw_bound_and_present(
+        let chart = self
+            .renderer
+            .output_chart_override()
+            .unwrap_or(SphericalMap::Perspective(pose));
+        Ok(self.renderer.draw_chart_bound_and_present(
             &self.gpu,
-            self.scene.as_ref(),
             &self.calibration,
-            pose,
+            chart,
             present_view,
             |i| frame.camera(i),
         ))
@@ -519,23 +496,19 @@ impl StitchPipeline {
     }
 
     /// Render from GPU-resident RGBA textures (e.g. Bayer demosaic output).
-    ///
-    /// Copies source textures into the input planes, then renders the
-    /// stitch to the internal target. Returns the complete command buffer.
-    /// The caller submits the demosaic encoder first, then this one.
-    /// Requires `InputFormat::Rgba`.
     pub fn render_from_gpu_rgba(
         &mut self,
         left_rgba: &wgpu::Texture,
         right_rgba: &wgpu::Texture,
         pose: RenderPose,
     ) -> Result<wgpu::CommandBuffer, PipelineError> {
-        if self.scene.is_none() {
-            return Err(PipelineError::NoPlaneScene);
+        if self.stream_layout.stream_count() != 2 {
+            return Err(PipelineError::InvalidConfig {
+                reason: "render_from_gpu_rgba requires a 2-stream projection".into(),
+            });
         }
         self.uploaded.fill(None);
 
-        // Copy demosaiced textures into stitch pipeline input planes
         let mut copy_encoder =
             self.gpu
                 .device
@@ -550,13 +523,9 @@ impl StitchPipeline {
             .queue
             .submit(std::iter::once(copy_encoder.finish()));
 
-        // Render stitch (reads from the just-populated input textures)
         self.render_to_target_gpu(pose)
     }
 
-    /// Render to the internal target without upload or readback (zero-copy path).
-    ///
-    /// Returns the render `CommandBuffer` without submitting. Samples the current camera bindings, which must already contain the input pixels.
     #[cfg_attr(
         feature = "profiling",
         tracing::instrument(skip_all, name = "render_to_target_gpu")
@@ -567,7 +536,20 @@ impl StitchPipeline {
     ) -> Result<wgpu::CommandBuffer, PipelineError> {
         Ok(self
             .renderer
-            .render_to_target(&self.gpu, self.scene.as_ref(), &self.calibration, pose))
+            .render_to_target(&self.gpu, &self.calibration, pose))
+    }
+
+    pub(crate) fn render_chart_to_target_gpu(
+        &self,
+        chart: SphericalMap,
+    ) -> Result<wgpu::CommandBuffer, PipelineError> {
+        Ok(self.renderer.draw_chart_batch(
+            &self.gpu,
+            &self.calibration,
+            chart,
+            None,
+            self.renderer.source_color(),
+        ))
     }
 
     fn draw_batch(
@@ -576,19 +558,13 @@ impl StitchPipeline {
         pose: RenderPose,
         color: super::color::YuvColor,
     ) -> wgpu::CommandBuffer {
-        self.renderer.draw_batch(
-            &self.gpu,
-            self.scene.as_ref(),
-            &self.calibration,
-            pose,
-            groups,
-            color,
-        )
+        self.renderer
+            .draw_batch(&self.gpu, &self.calibration, pose, groups, color)
     }
 
     /// Configure clockwise camera rotations in degrees (`0`, `90`, `180`, `270`)
     /// for GPU zero-copy sampling.
-    pub fn set_camera_rotations(&mut self, rotations: [i32; 2]) -> Result<(), PipelineError> {
+    pub fn set_camera_rotations(&mut self, rotations: &[i32]) -> Result<(), PipelineError> {
         self.renderer
             .set_camera_rotations(rotations)
             .map_err(|reason| PipelineError::InvalidConfig { reason })
@@ -597,6 +573,21 @@ impl StitchPipeline {
     /// Toggle the seam debug overlay line (GPU-only visualization aid).
     pub fn set_show_seam_line(&mut self, show: bool) {
         self.renderer.set_show_seam_line(show);
+    }
+
+    /// Override the output chart (`Panini` / `Equirectangular`) on all GPU render passes.
+    pub fn set_output_chart_override(
+        &mut self,
+        chart: Option<SphericalMap>,
+    ) -> Result<(), PipelineError> {
+        self.renderer
+            .set_output_chart_override(chart)
+            .map_err(|reason| PipelineError::InvalidConfig { reason })
+    }
+
+    /// Active output chart override, if any.
+    pub(crate) fn output_chart_override(&self) -> Option<SphericalMap> {
+        self.renderer.output_chart_override()
     }
 
     pub fn set_full_range(&mut self, full_range: bool) {
