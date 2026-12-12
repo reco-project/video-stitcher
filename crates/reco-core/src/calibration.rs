@@ -137,6 +137,183 @@ pub enum CalibrationError {
 /// Maximum realistic sync_offset in frames (~28 minutes at 60fps).
 const MAX_SYNC_OFFSET_FRAMES: i64 = 100_000;
 
+/// Maximum realistic inter-camera clock drift in parts per million (±1%).
+///
+/// Typical camera crystal drift is 10–100 ppm (`reco-calibrate` fits up to ±500 ppm),
+/// and nominal-rate rounding (e.g. 30 vs 30000/1001 fps) is ~1000 ppm. Capping at
+/// 10,000 ppm guarantees at most one slip per 100 frames (camera 1 step size strictly
+/// in `{0, 1, 2}`) while rejecting corrupted metadata.
+pub const MAX_SYNC_DRIFT_PPM: f64 = 10_000.0;
+
+/// Validated stereo frame-pairing schedule derived from a calibration's initial frame
+/// offset and relative clock drift.
+///
+/// Camera 0 (left) is the unslipped reference timeline; camera 1 (right) advances at
+/// `1 + drift_ppm / 1_000_000` frames per aligned output frame:
+/// - `left_start = max(0, -offset)`
+/// - `right_start = max(0, offset)`
+/// - `left_frame(n) = left_start + n`
+/// - `right_frame(n) = right_start + n + round(n * drift_ppm / 1_000_000)`
+///
+/// Positive `drift_ppm` means camera 1 runs faster than camera 0 and periodically drops
+/// a frame (`ΔR = 2`); negative `drift_ppm` means camera 1 runs slower and periodically
+/// repeats its current frame (`ΔR = 0`). Non-stereo camera counts (`!= 2`) ignore both
+/// offset and drift.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameSync {
+    offset: i64,
+    drift_ppm: f64,
+}
+
+// `FrameSync` constructors guarantee `drift_ppm` is finite (never NaN) and normalize `-0.0`
+// to `0.0`, so `PartialEq` is a strict equivalence relation.
+impl Eq for FrameSync {}
+
+impl Default for FrameSync {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl FrameSync {
+    /// Zero offset and zero clock drift (1:1 pairing from frame 0).
+    pub const ZERO: Self = Self {
+        offset: 0,
+        drift_ppm: 0.0,
+    };
+
+    /// Construct a constant-offset schedule with zero clock drift.
+    pub const fn with_offset(offset: i64) -> Self {
+        Self {
+            offset,
+            drift_ppm: 0.0,
+        }
+    }
+
+    /// Construct a validated stereo sync schedule with initial frame `offset` and
+    /// relative clock `drift_ppm` (camera 1 relative to camera 0).
+    pub fn new(offset: i64, drift_ppm: f64) -> Result<Self, CalibrationError> {
+        expect_finite("sync_drift_ppm", drift_ppm)?;
+        expect_in_range(
+            "sync_drift_ppm",
+            drift_ppm,
+            -MAX_SYNC_DRIFT_PPM,
+            MAX_SYNC_DRIFT_PPM,
+        )?;
+        Ok(Self {
+            offset,
+            drift_ppm: if drift_ppm == 0.0 { 0.0 } else { drift_ppm },
+        })
+    }
+
+    /// Initial stereo frame offset at aligned frame 0 (positive skips right leading frames).
+    pub const fn offset(&self) -> i64 {
+        self.offset
+    }
+
+    /// Relative clock drift in parts per million (camera 1 relative to camera 0).
+    pub const fn drift_ppm(&self) -> f64 {
+        self.drift_ppm
+    }
+
+    /// Leading frames discarded from camera 0 (left) before aligned frame 0.
+    pub const fn left_start(&self) -> u64 {
+        if self.offset < 0 {
+            self.offset.unsigned_abs()
+        } else {
+            0
+        }
+    }
+
+    /// Leading frames discarded from camera 1 (right) before aligned frame 0.
+    pub const fn right_start(&self) -> u64 {
+        if self.offset > 0 {
+            self.offset.unsigned_abs()
+        } else {
+            0
+        }
+    }
+
+    /// Cumulative integer frame slip applied to camera 1 at `aligned_frame`.
+    ///
+    /// Crosses ±0.5, ±1.5, ... frames (half away from zero). Positive slips advance
+    /// camera 1 (frame drops); negative slips hold camera 1 (frame repeats). Uses
+    /// exact `u128` fixed-point arithmetic (`10^-15` frame resolution) so the mapping
+    /// stays strictly monotonic across the entire `u64` domain.
+    pub fn slip_at(&self, aligned_frame: u64) -> i64 {
+        const SLIP_DENOM: u128 = 1_000_000_000_000_000;
+        const PPM_TO_SCALED: f64 = 1_000_000_000.0;
+
+        if self.drift_ppm == 0.0 || aligned_frame == 0 {
+            return 0;
+        }
+        let rate_scaled = (self.drift_ppm.abs() * PPM_TO_SCALED).round() as u128;
+        let mag = (u128::from(aligned_frame) * rate_scaled + SLIP_DENOM / 2) / SLIP_DENOM;
+        let mag = mag as i64;
+        if self.drift_ppm.is_sign_negative() {
+            -mag
+        } else {
+            mag
+        }
+    }
+
+    /// Zero-based raw frame index in `camera` paired with `aligned_frame`.
+    ///
+    /// For non-stereo layouts (`camera_count != 2`), returns `Some(aligned_frame)`.
+    /// Returns `None` if the resulting frame index exceeds `u64::MAX`.
+    pub fn camera_frame(
+        &self,
+        camera_count: usize,
+        camera: usize,
+        aligned_frame: u64,
+    ) -> Option<u64> {
+        if camera_count != 2 {
+            return Some(aligned_frame);
+        }
+        match camera {
+            0 => aligned_frame.checked_add(self.left_start()),
+            1 => {
+                let base = u128::from(aligned_frame) + u128::from(self.right_start());
+                let slip = self.slip_at(aligned_frame);
+                let raw = if slip >= 0 {
+                    base.checked_add(slip as u128)?
+                } else {
+                    base.checked_sub(u128::from(slip.unsigned_abs()))?
+                };
+                u64::try_from(raw).ok()
+            }
+            _ => Some(aligned_frame),
+        }
+    }
+
+    /// Exact number of aligned output frames available from two recordings of lengths
+    /// `left_total` and `right_total` (exact inverse of [`Self::camera_frame`]).
+    pub fn aligned_frame_count(&self, left_total: u64, right_total: u64) -> u64 {
+        let left_avail = left_total.saturating_sub(self.left_start());
+        let right_avail = right_total.saturating_sub(self.right_start());
+        if left_avail == 0 || right_avail == 0 {
+            return 0;
+        }
+        if self.drift_ppm == 0.0 {
+            return left_avail.min(right_avail);
+        }
+        let mut lo = 0u64;
+        let mut hi = left_avail;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self
+                .camera_frame(2, 1, mid)
+                .is_some_and(|frame| frame < right_total)
+            {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+}
+
 /// Reject a non-finite (NaN or infinite) float.
 pub(crate) fn expect_finite(field: &str, value: f64) -> Result<(), CalibrationError> {
     if !value.is_finite() {
@@ -582,6 +759,9 @@ pub struct ArchivedCalibration {
     /// Temporal sync offset in frames from the prior calibration.
     #[serde(default)]
     pub sync_offset: i64,
+    /// Relative inter-camera clock drift in parts per million from the prior calibration.
+    #[serde(default)]
+    pub sync_drift_ppm: f64,
     /// Optional four-corner detection region from the prior calibration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_roi: Option<FieldRoi>,
@@ -595,6 +775,7 @@ impl ArchivedCalibration {
             projection,
             framing,
             sync_offset,
+            sync_drift_ppm,
             field_roi,
             metadata,
             archive: _,
@@ -607,6 +788,7 @@ impl ArchivedCalibration {
             projection: projection.clone(),
             framing: *framing,
             sync_offset: *sync_offset,
+            sync_drift_ppm: *sync_drift_ppm,
             field_roi: field_roi.clone(),
         }
     }
@@ -629,9 +811,14 @@ pub struct Calibration {
     pub projection: Projection,
     /// The virtual camera's calibrated coordinate frame.
     pub framing: Framing,
-    /// Temporal sync offset in frames (positive = right video ahead), consumed by `reco-io` decode pairing.
+    /// Temporal sync offset in frames (positive = skip right leading frames), consumed by `reco-io` decode pairing.
     #[serde(default)]
     pub sync_offset: i64,
+    /// Relative inter-camera clock drift in parts per million (camera 1 relative to camera 0;
+    /// positive drops right frames, negative repeats right frames), consumed by `reco-io`
+    /// decode pairing and `reco-calibrate` frame sampling.
+    #[serde(default)]
+    pub sync_drift_ppm: f64,
     /// Optional four-corner detection region, interpreted through this calibration.
     #[serde(default)]
     pub field_roi: Option<FieldRoi>,
@@ -651,7 +838,7 @@ const MAX_CALIBRATION_FILE_SIZE: u64 = 1_048_576;
 
 impl Calibration {
     /// Assemble a calibration from its parts (current schema version, no sync
-    /// offset, no ROI, no metadata or archive).
+    /// offset or drift, no ROI, no metadata or archive).
     pub fn new(lenses: Vec<Lens>, projection: impl Into<Projection>, framing: Framing) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
@@ -659,15 +846,21 @@ impl Calibration {
             projection: projection.into(),
             framing,
             sync_offset: 0,
+            sync_drift_ppm: 0.0,
             field_roi: None,
             metadata: None,
             archive: Vec::new(),
         }
     }
 
+    /// Derive the validated stereo [`FrameSync`] schedule from `sync_offset` and `sync_drift_ppm`.
+    pub fn frame_sync(&self) -> Result<FrameSync, CalibrationError> {
+        FrameSync::new(self.sync_offset, self.sync_drift_ppm)
+    }
+
     /// Return `true` when `self` and `other` have identical calibration
     /// parameters (schema version, lenses, projection, framing, sync offset,
-    /// and field ROI), ignoring `metadata` and `archive`.
+    /// sync drift, and field ROI), ignoring `metadata` and `archive`.
     pub fn same_parameters(&self, other: &Self) -> bool {
         let Self {
             schema_version,
@@ -675,6 +868,7 @@ impl Calibration {
             projection,
             framing,
             sync_offset,
+            sync_drift_ppm,
             field_roi,
             metadata: _,
             archive: _,
@@ -684,6 +878,7 @@ impl Calibration {
             && *projection == other.projection
             && *framing == other.framing
             && *sync_offset == other.sync_offset
+            && *sync_drift_ppm == other.sync_drift_ppm
             && *field_roi == other.field_roi
     }
 
@@ -846,6 +1041,13 @@ impl Calibration {
                 max: MAX_SYNC_OFFSET_FRAMES,
             });
         }
+        expect_finite("sync_drift_ppm", self.sync_drift_ppm)?;
+        expect_in_range(
+            "sync_drift_ppm",
+            self.sync_drift_ppm,
+            -MAX_SYNC_DRIFT_PPM,
+            MAX_SYNC_DRIFT_PPM,
+        )?;
         Ok(())
     }
 }
@@ -1278,6 +1480,7 @@ mod tests {
         cal.framing.tilt = 0.3;
         cal.framing.roll = -0.12;
         cal.sync_offset = 67;
+        cal.sync_drift_ppm = -37.7;
 
         let json = cal.to_json_pretty();
         let back: Calibration = serde_json::from_str(&json).unwrap();
@@ -1288,6 +1491,7 @@ mod tests {
         assert!((back.framing.tilt - 0.3).abs() < 1e-9);
         assert!((back.framing.roll + 0.12).abs() < 1e-9);
         assert_eq!(back.sync_offset, 67);
+        assert!((back.sync_drift_ppm + 37.7).abs() < 1e-12);
     }
 
     #[test]
@@ -1327,6 +1531,7 @@ mod tests {
             )),
             framing: Framing::default(),
             sync_offset: 0,
+            sync_drift_ppm: 0.0,
             field_roi: None,
             metadata: None,
             archive: Vec::new(),
@@ -2041,5 +2246,130 @@ mod tests {
             .abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn sync_drift_ppm_defaults_validates_and_archives() {
+        let loaded: Calibration = serde_json::from_str(sample_json()).unwrap();
+        assert_eq!(loaded.sync_drift_ppm, 0.0);
+
+        for valid in [-MAX_SYNC_DRIFT_PPM, -37.7, 0.0, 42.5, MAX_SYNC_DRIFT_PPM] {
+            let mut cal = valid_cal();
+            cal.sync_drift_ppm = valid;
+            cal.validate().unwrap();
+            let sync = cal.frame_sync().unwrap();
+            assert_eq!(sync.drift_ppm(), valid);
+        }
+
+        for invalid in [
+            -MAX_SYNC_DRIFT_PPM - 0.1,
+            MAX_SYNC_DRIFT_PPM + 0.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut cal = valid_cal();
+            cal.sync_drift_ppm = invalid;
+            let err = cal.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("sync_drift_ppm"),
+                "expected sync_drift_ppm error for {invalid}, got {err}"
+            );
+            assert!(FrameSync::new(0, invalid).is_err());
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drift_archive.json");
+        let mut first = valid_cal();
+        first.sync_drift_ppm = -37.7;
+        first
+            .save_with_archive(&path, CalibrationMetadata::now(None, Vec::new()))
+            .unwrap();
+
+        let mut second = first.clone();
+        second.sync_drift_ppm = 12.5;
+        assert!(!first.same_parameters(&second));
+
+        let saved = second
+            .save_with_archive(&path, CalibrationMetadata::now(None, Vec::new()))
+            .unwrap();
+        assert_eq!(saved.sync_drift_ppm, 12.5);
+        assert_eq!(saved.archive.len(), 1);
+        assert_eq!(saved.archive[0].sync_drift_ppm, -37.7);
+    }
+
+    #[test]
+    fn frame_sync_slip_cadence_holds_45_minute_timeline_within_half_frame() {
+        // 45-minute half at 30 fps = 81,000 frames; issue #617 measured -37.7 ppm.
+        const FRAMES_45M: u64 = 45 * 60 * 30;
+        for (drift_ppm, offset, expected_step, expected_slips) in [
+            (-37.7, 12_i64, 0_u64, vec![13_263_u64, 39_788, 66_313]),
+            (37.7, -15_i64, 2_u64, vec![13_263_u64, 39_788, 66_313]),
+        ] {
+            let sync = FrameSync::new(offset, drift_ppm).unwrap();
+            let mut prev_r = sync.camera_frame(2, 1, 0).unwrap();
+            assert_eq!(sync.camera_frame(2, 0, 0), Some(sync.left_start()));
+            assert_eq!(prev_r, sync.right_start());
+            let mut slip_frames = Vec::new();
+            for n in 1..=FRAMES_45M {
+                let l = sync.camera_frame(2, 0, n).unwrap();
+                let r = sync.camera_frame(2, 1, n).unwrap();
+                assert_eq!(l, sync.left_start() + n);
+                let delta = r - prev_r;
+                assert!(
+                    delta <= 2,
+                    "drift {drift_ppm} ppm produced invalid step {delta} at n={n}"
+                );
+                if delta != 1 {
+                    assert_eq!(delta, expected_step, "unexpected slip direction at n={n}");
+                    slip_frames.push(n);
+                }
+                let ideal_r = sync.right_start() as f64 + n as f64 * (1.0 + drift_ppm * 1e-6);
+                assert!(
+                    (r as f64 - ideal_r).abs() <= 0.5 + 1e-9,
+                    "drift {drift_ppm} ppm exceeded half-frame bound at n={n}: r={r}, ideal={ideal_r}"
+                );
+                prev_r = r;
+            }
+            assert_eq!(slip_frames, expected_slips);
+            assert_eq!(
+                sync.slip_at(FRAMES_45M),
+                if drift_ppm < 0.0 { -3 } else { 3 }
+            );
+        }
+
+        // Exact half-frame tie boundaries at ±10,000 ppm (1 slip every 100 frames, first at n=50).
+        let fast = FrameSync::new(0, 10_000.0).unwrap();
+        assert_eq!(fast.camera_frame(2, 1, 49), Some(49));
+        assert_eq!(fast.camera_frame(2, 1, 50), Some(51));
+        assert_eq!(fast.camera_frame(2, 1, 150), Some(152));
+        assert_eq!(fast.aligned_frame_count(1000, 1000), 990);
+        assert_eq!(fast.camera_frame(2, 1, 989), Some(999));
+        assert_eq!(fast.camera_frame(2, 1, 990), Some(1000));
+
+        let slow = FrameSync::new(0, -10_000.0).unwrap();
+        assert_eq!(slow.camera_frame(2, 1, 49), Some(49));
+        assert_eq!(slow.camera_frame(2, 1, 50), Some(49));
+        assert_eq!(slow.camera_frame(2, 1, 51), Some(50));
+        assert_eq!(slow.aligned_frame_count(1000, 995), 1000);
+        assert_eq!(slow.aligned_frame_count(100, 50), 51);
+        assert_eq!(slow.camera_frame(2, 1, 50), Some(49));
+        assert_eq!(slow.camera_frame(2, 1, 51), Some(50));
+
+        // Non-stereo camera counts ignore offset and drift; extreme u64 indices stay monotonic
+        // and never spuriously overflow intermediate sums.
+        assert_eq!(fast.camera_frame(1, 0, 123), Some(123));
+        assert_eq!(fast.camera_frame(3, 1, 123), Some(123));
+        assert!(fast.aligned_frame_count(u64::MAX, u64::MAX) > 0);
+        let extreme = (1u64 << 60) + 128;
+        let r0 = slow.camera_frame(2, 1, extreme).unwrap();
+        let r1 = slow.camera_frame(2, 1, extreme + 1).unwrap();
+        assert!(
+            r1 >= r0 && r1 - r0 <= 1,
+            "non-monotonic at 2^60+128: {r0} -> {r1}"
+        );
+        let shifted_slow = FrameSync::new(2, -10_000.0).unwrap();
+        assert!(shifted_slow.camera_frame(2, 1, u64::MAX - 1).is_some());
+        assert_eq!(FrameSync::new(0, -0.0).unwrap().drift_ppm().to_bits(), 0);
     }
 }

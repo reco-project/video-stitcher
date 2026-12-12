@@ -179,14 +179,18 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
 
     for input in &inputs {
         assert!(
-            !FileSource::open(std::slice::from_ref(input), &gpu, 0)
+            !FileSource::open(std::slice::from_ref(input), &gpu, FrameSync::ZERO)
                 .unwrap()
                 .is_gpu_resident()
         );
     }
     #[cfg(target_os = "macos")]
     for pair in [inputs.clone(), vec![inputs[1].clone(), inputs[0].clone()]] {
-        assert!(!FileSource::open(&pair, &gpu, 0).unwrap().is_gpu_resident());
+        assert!(
+            !FileSource::open(&pair, &gpu, FrameSync::ZERO)
+                .unwrap()
+                .is_gpu_resident()
+        );
     }
     let orders = [
         [0, 0],
@@ -258,7 +262,8 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
                         cache: reco_core::interop::metal::MetalTextureCache::new(&gpu).unwrap(),
                     }));
 
-                    let mut source = FileSource::open(&selected, &gpu, offset).unwrap();
+                    let mut source =
+                        FileSource::open(&selected, &gpu, FrameSync::with_offset(offset)).unwrap();
                     assert!(source.is_gpu_resident());
                     let start = 3;
                     source.seek(start + 1).unwrap();

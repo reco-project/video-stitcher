@@ -648,6 +648,7 @@ mod tests {
             projection: cal.projection.clone(),
             framing: cal.framing,
             sync_offset: cal.sync_offset,
+            sync_drift_ppm: cal.sync_drift_ppm,
             field_roi: cal.field_roi.clone(),
         }
     }
@@ -657,12 +658,13 @@ mod tests {
         let mut core = cpu(calib(WIDTH, HEIGHT));
         core.prepare_coverage().unwrap();
         let (ball, player, panner, filter) = attach_counting_controls(&mut core);
-        let edits: [fn(&mut Calibration); 6] = [
+        let edits: [fn(&mut Calibration); 7] = [
             |cal| cal.framing.tilt = 0.2,
             |cal| cal.lenses[0].fx += 1.0,
             |cal| cal.lenses[0].correction = 0.5,
             |cal| cal.projection.camera_rig_mut().unwrap().cameras[0].rotation[1] = -0.7,
             |cal| cal.sync_offset = 1,
+            |cal| cal.sync_drift_ppm = -37.7,
             |cal| {
                 cal.field_roi = Some(crate::calibration::FieldRoi {
                     corners: [[0.3, 0.3], [0.7, 0.3], [0.7, 0.7], [0.3, 0.7]].map(|position| {

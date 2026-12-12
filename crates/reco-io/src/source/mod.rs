@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use reco_core::calibration::FrameSync;
 use reco_core::source::SourceError;
 
 use crate::output::AudioMode;
@@ -448,8 +449,10 @@ pub enum SourceSpec {
     Files {
         /// Ordered per-camera file inputs (in calibration projection order).
         inputs: Vec<FileInput>,
-        /// Stereo frame sync offset (camera 1 relative to camera 0); ignored for mono.
-        sync_offset: i64,
+        /// Optional explicit stereo frame sync schedule (initial offset and clock drift).
+        /// `None` uses [`FrameSync::ZERO`] on direct open and defers to calibration in
+        /// [`crate::StitchJob`]. Ignored for non-stereo inputs.
+        sync: Option<FrameSync>,
     },
     /// Single local frame-packed video file carrying `camera_count` tiles in a `rows x cols` grid.
     StackedFile {
@@ -480,7 +483,7 @@ impl SourceSpec {
     pub fn file(input: impl Into<FileInput>) -> Self {
         Self::Files {
             inputs: vec![input.into()],
-            sync_offset: 0,
+            sync: None,
         }
     }
 
@@ -488,7 +491,7 @@ impl SourceSpec {
     pub fn stereo_files(left: impl Into<FileInput>, right: impl Into<FileInput>) -> Self {
         Self::Files {
             inputs: vec![left.into(), right.into()],
-            sync_offset: 0,
+            sync: None,
         }
     }
 
@@ -500,10 +503,7 @@ impl SourceSpec {
         if inputs.is_empty() {
             return Err(SourceSpecError::EmptyInput);
         }
-        Ok(Self::Files {
-            inputs,
-            sync_offset: 0,
-        })
+        Ok(Self::Files { inputs, sync: None })
     }
 
     /// Single frame-packed local file carrying `camera_count` tiles in a `rows x cols` grid.
@@ -555,15 +555,16 @@ impl SourceSpec {
         parse::parse_inputs(raw)
     }
 
-    /// Attach a frame synchronization offset to a file-backed source.
-    pub fn with_sync_offset(self, sync_offset: i64) -> Result<Self, SourceSpecError> {
+    /// Attach an explicit stereo frame synchronization schedule (offset + clock drift)
+    /// to a file-backed source.
+    pub fn with_frame_sync(self, sync: FrameSync) -> Result<Self, SourceSpecError> {
         match self {
             Self::Files { inputs, .. } => Ok(Self::Files {
                 inputs,
-                sync_offset,
+                sync: Some(sync),
             }),
             _ => Err(SourceSpecError::IncompatibleOption {
-                option: "sync_offset",
+                option: "frame_sync",
                 expected: "file",
             }),
         }

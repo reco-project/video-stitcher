@@ -52,18 +52,31 @@ FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
 def load_calibration(cal_path):
-    """Load field corners and sync_offset from a calibration JSON."""
+    """Load field corners, sync_offset, and sync_drift_ppm from a calibration JSON."""
     if not cal_path:
-        return None, None, 0
+        return None, None, 0, 0.0
     try:
         with open(cal_path) as f:
             cal = json.load(f)
         corners = (cal.get("field_roi") or {}).get("corners", [])
         left, right = ([p["position"] for p in corners if p["camera"] == camera] or None for camera in (0, 1))
-        sync_offset = cal.get("sync_offset", 0)
-        return left, right, sync_offset
-    except (json.JSONDecodeError, FileNotFoundError, KeyError):
-        return None, None, 0
+        sync_offset = int(cal.get("sync_offset", 0))
+        sync_drift_ppm = float(cal.get("sync_drift_ppm", 0.0))
+        return left, right, sync_offset, sync_drift_ppm
+    except (json.JSONDecodeError, FileNotFoundError, KeyError, TypeError, ValueError):
+        return None, None, 0, 0.0
+
+
+def right_camera_frame(aligned_frame, sync_offset, sync_drift_ppm):
+    """Mirror reco_core::calibration::FrameSync::camera_frame(2, 1, aligned_frame)."""
+    right_start = sync_offset if sync_offset > 0 else 0
+    if sync_drift_ppm == 0.0 or aligned_frame == 0:
+        slip = 0
+    else:
+        rate_scaled = round(abs(sync_drift_ppm) * 1_000_000_000.0)
+        mag = (aligned_frame * rate_scaled + 500_000_000_000_000) // 1_000_000_000_000_000
+        slip = -mag if sync_drift_ppm < 0.0 else mag
+    return right_start + aligned_frame + slip
 
 
 def draw_roi(img, roi_points, h, w):
@@ -342,11 +355,11 @@ def export_mode(events_path, left_path, right_path, output_path, max_frames,
                 cal_path, hstack):
     """Export an annotated video (vstack by default, hstack with --hstack)."""
     frames, total = load_events(events_path)
-    roi_left, roi_right, sync_offset = load_calibration(cal_path)
+    roi_left, roi_right, sync_offset, sync_drift_ppm = load_calibration(cal_path)
     if roi_left is not None:
         print(f"ROI: left={len(roi_left)} pts, right={len(roi_right) if roi_right is not None else 0} pts")
-    if sync_offset != 0:
-        print(f"Sync offset: {sync_offset} frames (positive = skip right)")
+    if sync_offset != 0 or sync_drift_ppm != 0.0:
+        print(f"Sync: offset={sync_offset} frames, drift={sync_drift_ppm:+.2f} ppm")
 
     cap_l = cv2.VideoCapture(str(left_path))
     if not cap_l.isOpened():
@@ -361,8 +374,9 @@ def export_mode(events_path, left_path, right_path, output_path, max_frames,
             cap_r = None
 
     # Apply sync offset: skip frames on the appropriate camera
-    if sync_offset > 0 and cap_r:
-        cap_r.set(cv2.CAP_PROP_POS_FRAMES, sync_offset)
+    right_start = sync_offset if sync_offset > 0 else 0
+    if right_start > 0 and cap_r:
+        cap_r.set(cv2.CAP_PROP_POS_FRAMES, right_start)
     elif sync_offset < 0:
         cap_l.set(cv2.CAP_PROP_POS_FRAMES, abs(sync_offset))
 
@@ -390,6 +404,9 @@ def export_mode(events_path, left_path, right_path, output_path, max_frames,
     print(f"Output: {output_path} ({out_w}x{out_h})")
 
     frame_idx = 0
+    right_pos = None
+    next_right_raw = right_start
+    last_raw_r = None
     last_detections = []
     limit = max_frames if max_frames else total + 1
     while frame_idx <= min(total, limit - 1):
@@ -399,9 +416,16 @@ def export_mode(events_path, left_path, right_path, output_path, max_frames,
 
         raw_r = None
         if cap_r:
-            ret_r, raw_r = cap_r.read()
-            if not ret_r:
-                raw_r = None
+            want_r = right_camera_frame(frame_idx, sync_offset, sync_drift_ppm)
+            while right_pos is None or right_pos < want_r:
+                ret_r, frame_r = cap_r.read()
+                if not ret_r:
+                    last_raw_r = None
+                    break
+                last_raw_r = frame_r
+                right_pos = next_right_raw
+                next_right_raw += 1
+            raw_r = last_raw_r
 
         fd = frames[frame_idx]
         if fd["mapped_detections"]:
@@ -425,7 +449,7 @@ def export_mode(events_path, left_path, right_path, output_path, max_frames,
 def browse_mode(events_path, left_path, right_path, cal_path, hstack):
     """Interactive frame-by-frame browser."""
     frames, total = load_events(events_path)
-    roi_left, roi_right, sync_offset = load_calibration(cal_path)
+    roi_left, roi_right, sync_offset, sync_drift_ppm = load_calibration(cal_path)
 
     cap_l = cv2.VideoCapture(str(left_path))
     if not cap_l.isOpened():
@@ -463,7 +487,6 @@ def browse_mode(events_path, left_path, right_path, cal_path, hstack):
 
     # Compute per-camera frame offsets
     left_offset = abs(sync_offset) if sync_offset < 0 else 0
-    right_offset = sync_offset if sync_offset > 0 else 0
 
     def seek_and_draw(idx, last_detections):
         idx = max(0, min(idx, total))
@@ -474,7 +497,10 @@ def browse_mode(events_path, left_path, right_path, cal_path, hstack):
 
         raw_r = None
         if cap_r:
-            cap_r.set(cv2.CAP_PROP_POS_FRAMES, idx + right_offset)
+            cap_r.set(
+                cv2.CAP_PROP_POS_FRAMES,
+                right_camera_frame(idx, sync_offset, sync_drift_ppm),
+            )
             ret_r, raw_r = cap_r.read()
             if not ret_r:
                 raw_r = None

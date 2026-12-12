@@ -327,11 +327,12 @@ pub fn calibrate_videos(
         format!("Extracting {} frame pairs", left_indices.len()),
     );
     log::info!(
-        "extracting {} frames (fps: {fps:.1}, sync_offset: {})",
+        "extracting {} frames (fps: {fps:.1}, sync_offset: {}, sync_drift_ppm: {:+.2})",
         left_indices.len(),
         pipeline
             .sync_offset()
             .ok_or(CalibrateVideosError::TimingRequired)?,
+        pipeline.sync_drift_ppm(),
     );
 
     let left_frames = calibration_io::extract_luma_frames(

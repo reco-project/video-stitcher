@@ -11,7 +11,7 @@ use reco_core::calibration::Lens;
 #[cfg(feature = "io")]
 use std::sync::atomic::AtomicBool;
 
-#[cfg(feature = "io")]
+#[cfg(any(feature = "io", test))]
 use crate::audio_sync::ClockSyncEstimate;
 use crate::error::CalibrateError;
 use crate::sampling;
@@ -43,6 +43,7 @@ pub(crate) struct CalibrationPipeline {
     #[cfg(feature = "io")]
     right_params: Option<Lens>,
     sync_offset_frames: Option<i64>,
+    sync_drift_ppm: f64,
     /// Optional native-gyro offset computed during IMU extraction (audio-absent fallback).
     #[cfg(feature = "io")]
     gyro_sync_frames: Option<i64>,
@@ -76,6 +77,7 @@ impl CalibrationPipeline {
             #[cfg(feature = "io")]
             right_params: None,
             sync_offset_frames: None,
+            sync_drift_ppm: 0.0,
             #[cfg(feature = "io")]
             gyro_sync_frames: None,
             #[cfg(feature = "io")]
@@ -92,15 +94,22 @@ impl CalibrationPipeline {
         self.right_params = right;
     }
 
-    /// Set sync offset manually (in frames).
+    /// Set sync offset manually (in frames), clearing any measured clock drift.
     pub(crate) fn set_sync_offset(&mut self, frames: i64) {
         self.sync_offset_frames = Some(frames);
+        self.sync_drift_ppm = 0.0;
     }
 
     /// Current sync offset in frames.
     #[cfg(feature = "io")]
     pub(crate) fn sync_offset(&self) -> Option<i64> {
         self.sync_offset_frames
+    }
+
+    /// Current measured relative clock drift in parts per million.
+    #[cfg(feature = "io")]
+    pub(crate) fn sync_drift_ppm(&self) -> f64 {
+        self.sync_drift_ppm
     }
 
     /// Duration of the left recording in seconds.
@@ -183,42 +192,47 @@ impl CalibrationPipeline {
     pub(crate) fn apply_gyro_sync_fallback(&mut self) -> Option<i64> {
         let frames = self.gyro_sync_frames?;
         self.sync_offset_frames = Some(frames);
+        self.sync_drift_ppm = 0.0;
         Some(frames)
     }
 
     /// Record a multi-probe audio clock-sync estimate.
-    #[cfg(feature = "io")]
+    #[cfg(any(feature = "io", test))]
     pub(crate) fn apply_audio_sync(&mut self, est: ClockSyncEstimate) -> i64 {
         let frames = est.offset_frames_rounded(self.left_info.fps);
+        let drift_ppm = if est.drift_ppm == 0.0 {
+            0.0
+        } else {
+            est.drift_ppm
+        };
         log::info!(
-            "audio sync: offset_0={:.4}s ({frames} frames), drift={:+.1} ppm, confidence={:.1}σ",
+            "audio sync: offset_0={:.4}s ({frames} frames at overlap start), drift={:+.2} ppm, confidence={:.1}σ",
             est.offset_0_secs,
-            est.drift_ppm,
+            drift_ppm,
             est.confidence,
         );
-        if est.drift_ppm.abs() > 50.0 {
-            log::warn!(
-                "audio sync detected significant clock drift ({:+.1} ppm); long clips may drift by {:.1} frames/hour",
-                est.drift_ppm,
-                est.drift_ppm.abs() * 1e-6 * 3600.0 * self.left_info.fps
+        if drift_ppm.abs() > 50.0 {
+            log::info!(
+                "audio sync measured significant clock drift ({:+.1} ppm, ~{:.1} frames/hour); saved to calibration for drift-compensated stitching",
+                drift_ppm,
+                drift_ppm.abs() * 1e-6 * 3600.0 * self.left_info.fps
             );
         }
         self.sync_offset_frames = Some(frames);
+        self.sync_drift_ppm = drift_ppm;
         frames
     }
 
-    /// Compute frame indices for both cameras with sync offset applied.
+    /// Compute frame indices for both cameras with sync offset and clock-drift slip applied.
     pub(crate) fn frame_indices(&self) -> (Vec<u64>, Vec<u64>) {
         let Some(frames) = self.sync_offset_frames else {
             return (vec![], vec![]);
         };
-        let offset = frames.unsigned_abs();
-        let (left_start, right_start) = if frames < 0 { (offset, 0) } else { (0, offset) };
-        let total = self
-            .left_info
-            .total_frames
-            .saturating_sub(left_start)
-            .min(self.right_info.total_frames.saturating_sub(right_start));
+        let Ok(sync) = reco_core::calibration::FrameSync::new(frames, self.sync_drift_ppm) else {
+            return (vec![], vec![]);
+        };
+        let total =
+            sync.aligned_frame_count(self.left_info.total_frames, self.right_info.total_frames);
         let base_indices = sampling::select_frame_indices(
             total,
             self.left_info.fps,
@@ -229,7 +243,11 @@ impl CalibrationPipeline {
 
         base_indices
             .into_iter()
-            .map(|index| (index + left_start, index + right_start))
+            .filter_map(|index| {
+                let left = sync.camera_frame(2, 0, index)?;
+                let right = sync.camera_frame(2, 1, index)?;
+                Some((left, right))
+            })
             .unzip()
     }
 
@@ -293,6 +311,7 @@ impl CalibrationPipeline {
             }
         }
         result.calibration.sync_offset = offset;
+        result.calibration.sync_drift_ppm = self.sync_drift_ppm;
         result
             .calibration
             .validate()
@@ -382,6 +401,60 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn drift_compensated_sampling_applies_audio_drift_slip() {
+        let info = |total_frames| VideoInfo {
+            #[cfg(feature = "io")]
+            path: "unused.mp4".into(),
+            fps: 30.0,
+            total_frames,
+        };
+        let mut pipeline = CalibrationPipeline::new(
+            info(90_000),
+            info(90_000),
+            CalibrationConfig {
+                num_frames: 4,
+                skip_start_secs: 0.0,
+                skip_end_secs: 0.0,
+            },
+        )
+        .unwrap();
+        let est = ClockSyncEstimate {
+            offset_0_secs: 0.5,
+            drift_ppm: -37.7,
+            confidence: 35.0,
+        };
+        let frames = pipeline.apply_audio_sync(est);
+        assert_eq!(frames, 15);
+        assert!((pipeline.sync_drift_ppm + 37.7).abs() < 1e-12);
+
+        let sync = reco_core::calibration::FrameSync::new(frames, est.drift_ppm).unwrap();
+        let (left, right) = pipeline.frame_indices();
+        assert_eq!(left.len(), 4);
+        assert_eq!(right.len(), 4);
+        // Every sampled pair must match FrameSync's drift-slipped right frame, and later
+        // confirmation frames slip further from the initial +15 offset.
+        for (&l, &r) in left.iter().zip(&right) {
+            assert_eq!(
+                r as i64 - l as i64,
+                15 + sync.slip_at(l),
+                "calibration pair at l={l} must match drift-compensated FrameSync"
+            );
+        }
+        assert!(
+            (right[3] as i64 - left[3] as i64) < (right[0] as i64 - left[0] as i64),
+            "late confirmation pair must accumulate more negative drift slip than early pair"
+        );
+
+        // Manual offset override clears measured drift.
+        pipeline.set_sync_offset(7);
+        assert_eq!(pipeline.sync_drift_ppm, 0.0);
+        let (left, right) = pipeline.frame_indices();
+        for (l, r) in left.into_iter().zip(right) {
+            assert_eq!(r as i64 - l as i64, 7);
         }
     }
 }

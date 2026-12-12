@@ -4,6 +4,7 @@ use crate::ffmpeg::decoder::{
     DecodeBackend, SharedHwDevice, VideoDecoder, create_shared_hw_device,
 };
 use crate::{FileInput, FileSource};
+use reco_core::calibration::FrameSync;
 use reco_core::source::{FrameSet, FrameSource};
 
 fn input() -> FileInput {
@@ -65,7 +66,12 @@ fn d3d11_source_drain_eof_and_propagate_failure() {
     }
     assert!(total > 3);
     for offset in [-3_i64, 0, 3] {
-        let mut source = FileSource::open(&[input.clone(), input.clone()], &gpu, offset).unwrap();
+        let mut source = FileSource::open(
+            &[input.clone(), input.clone()],
+            &gpu,
+            FrameSync::with_offset(offset),
+        )
+        .unwrap();
         assert!(source.is_gpu_resident());
         let mut count = 0;
         while source.next_frame().unwrap().is_some() {
@@ -80,7 +86,8 @@ fn d3d11_source_drain_eof_and_propagate_failure() {
     let broken = FileInput::from_segments(vec![input.first().to_owned(), later.clone()]).unwrap();
     for (left, right) in [(&broken, &input), (&input, &broken)] {
         std::fs::copy(input.first(), &later).unwrap();
-        let mut source = FileSource::open(&[left.clone(), right.clone()], &gpu, 0).unwrap();
+        let mut source =
+            FileSource::open(&[left.clone(), right.clone()], &gpu, FrameSync::ZERO).unwrap();
         assert!(source.is_gpu_resident());
         std::fs::remove_file(&later).unwrap();
         assert!(source.next_frame().is_err());
@@ -95,8 +102,12 @@ fn d3d11_source_repeated_close_releases_current_and_queued_frames() {
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
     for offset in [-3_i64, 0, 3, i64::MIN, i64::MAX] {
         for _ in 0..3 {
-            let mut source =
-                FileSource::open(&[input.clone(), input.clone()], &gpu, offset).unwrap();
+            let mut source = FileSource::open(
+                &[input.clone(), input.clone()],
+                &gpu,
+                FrameSync::with_offset(offset),
+            )
+            .unwrap();
             assert!(source.is_gpu_resident());
             source.start_decoding();
             if offset.unsigned_abs() <= 3 {
@@ -127,7 +138,7 @@ fn mixed_extents_keep_one_staging_device_across_seek_generations() {
     );
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
     for pair in [[first.clone(), other.clone()], [other, first]] {
-        let mut source = FileSource::open(&pair, &gpu, 0).unwrap();
+        let mut source = FileSource::open(&pair, &gpu, FrameSync::ZERO).unwrap();
         assert!(source.is_gpu_resident());
         let sizes = source.info().stream_sizes().to_vec();
         assert_ne!(sizes[0], sizes[1]);

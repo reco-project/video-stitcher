@@ -8,6 +8,7 @@ use std::sync::{
 
 use crossbeam_channel::Sender;
 use ffmpeg_next::ffi;
+use reco_core::calibration::FrameSync;
 use reco_core::source::{FrameSet, SourceError, SourceFrame, Yuv420pData};
 
 use crate::FileInput;
@@ -107,17 +108,8 @@ impl Backend {
 
 type Stage<T> = fn(&Backend, &mut VideoDecoder, usize, &Cancel) -> Result<Option<T>, DecodeError>;
 
-pub(super) fn camera_offset(count: usize, camera: usize, offset: i64) -> u64 {
-    if count == 2 && camera == usize::from(offset > 0) {
-        offset.unsigned_abs()
-    } else {
-        0
-    }
-}
-
 struct Input {
     path: FileInput,
-    offset: u64,
     expected_size: Option<(u32, u32)>,
     expected_rotation: i32,
     #[cfg(feature = "gpu")]
@@ -154,13 +146,6 @@ impl Input {
             self.path.len(),
             frame,
         )
-    }
-
-    fn can_locate_target(&self, target: u64) -> bool {
-        target
-            .checked_add(self.offset)
-            .and_then(|frame| self.locate_segment(frame))
-            .is_some()
     }
 
     fn validate_segment_layout(&self, decoder: &VideoDecoder) -> Result<(), DecodeError> {
@@ -230,6 +215,7 @@ const MAX_SEEK_ATTEMPTS: usize = 8;
 
 pub(super) struct DecodeInputs {
     pub(super) backend: Backend,
+    sync: FrameSync,
     cameras: Vec<Input>,
     #[cfg(test)]
     decoded_frames: AtomicU64,
@@ -241,7 +227,7 @@ impl DecodeInputs {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         inputs: &[FileInput],
-        offset: i64,
+        sync: FrameSync,
         backend: Backend,
         probe_seekable: &[bool],
         exact_counts: &[Vec<Option<u64>>],
@@ -251,6 +237,7 @@ impl DecodeInputs {
     ) -> Self {
         Self {
             backend,
+            sync,
             cameras: inputs
                 .iter()
                 .enumerate()
@@ -263,7 +250,6 @@ impl DecodeInputs {
                     }
                     Input {
                         path: path.clone(),
-                        offset: camera_offset(inputs.len(), camera, offset),
                         expected_size: stream_sizes.get(camera).copied(),
                         expected_rotation: rotations.get(camera).copied().unwrap_or(0),
                         #[cfg(feature = "gpu")]
@@ -280,6 +266,13 @@ impl DecodeInputs {
             #[cfg(test)]
             sequential_fallbacks: AtomicU64::new(0),
         }
+    }
+
+    fn can_locate_target(&self, camera: usize, target: u64) -> bool {
+        self.sync
+            .camera_frame(self.cameras.len(), camera, target)
+            .and_then(|frame| self.cameras[camera].locate_segment(frame))
+            .is_some()
     }
 
     #[cfg(test)]
@@ -363,8 +356,8 @@ impl DecodeInputs {
         // redundant reopens, and chained inputs without known segment counts
         // discover exact segment boundaries first.
         let fast = target != 0
-            && self.cameras.iter().all(|camera| {
-                camera.seekable.load(Ordering::Acquire) && camera.can_locate_target(target)
+            && self.cameras.iter().enumerate().all(|(camera, input)| {
+                input.seekable.load(Ordering::Acquire) && self.can_locate_target(camera, target)
             });
         let mut cameras = Cameras::new(stop);
         for index in 0..self.cameras.len() {
@@ -390,10 +383,12 @@ impl DecodeInputs {
         stop: &Cancel,
         stage: Stage<T>,
     ) -> Result<(), DecodeError> {
+        let cam_count = self.cameras.len();
         let input = &self.cameras[index];
         let open = |start_segment| self.backend.open_decoder_at(&input.path, start_segment);
+        let target_raw = self.sync.camera_frame(cam_count, index, target);
         let (start_segment, local_frame) = if fast {
-            let frame = target + input.offset;
+            let frame = target_raw.expect("fast seek validated target_raw");
             input.locate_segment(frame).unwrap_or((0, frame))
         } else {
             (0, 0)
@@ -413,10 +408,9 @@ impl DecodeInputs {
         }
         let mut current_segment = start_segment;
         let mut segment_frame = 0u64;
-        let mut position = 0u64;
-        let mut offset = input.offset;
-        let mut discard = target;
-        let mut ready = false;
+        let mut next_raw = 0u64;
+        let mut decoded_pos: Option<u64> = None;
+        let mut aligned_frame = 0u64;
         let mut sequential = !fast;
         if fast {
             let can_seek = input.seekable.load(Ordering::Acquire) && decoder.is_seekable();
@@ -445,8 +439,10 @@ impl DecodeInputs {
             };
             match outcome {
                 SeekOutcome::Ready => {
-                    ready = true;
-                    offset = 0;
+                    let frame = target_raw.expect("fast seek validated target_raw");
+                    decoded_pos = Some(frame);
+                    next_raw = frame.saturating_add(1);
+                    aligned_frame = target;
                 }
                 SeekOutcome::Eof => return Ok(()),
                 SeekOutcome::FallbackSequential => {
@@ -464,38 +460,51 @@ impl DecodeInputs {
                     }
                     current_segment = 0;
                     segment_frame = 0;
-                    position = 0;
+                    next_raw = 0;
+                    decoded_pos = None;
                     sequential = true;
-                    // The other cameras already start at the target in this generation.
-                    offset += target;
+                    // The other cameras already start at `target` in this generation.
+                    aligned_frame = target;
                 }
             }
-            discard = 0;
         }
         while !stop.is_cancelled() {
-            if !ready && !self.decode_next(&mut decoder)? {
+            let Some(want_raw) = self.sync.camera_frame(cam_count, index, aligned_frame) else {
                 break;
-            }
-            ready = false;
-            if sequential {
-                let seg = decoder.segment_index();
-                if seg != current_segment {
-                    if seg > current_segment
-                        && input.observed_frames.load(Ordering::Relaxed) == position
-                    {
-                        let mut segments = input.observed_segments.lock().unwrap();
-                        if segments.len() == current_segment {
-                            segments.push(segment_frame);
-                            for _ in (current_segment + 1)..seg {
-                                segments.push(0);
+            };
+            while decoded_pos.is_none_or(|cur| cur < want_raw) {
+                if stop.is_cancelled() {
+                    return Ok(());
+                }
+                if !self.decode_next(&mut decoder)? {
+                    return Ok(());
+                }
+                if sequential {
+                    let seg = decoder.segment_index();
+                    if seg != current_segment {
+                        if seg > current_segment
+                            && input.observed_frames.load(Ordering::Relaxed) == next_raw
+                        {
+                            let mut segments = input.observed_segments.lock().unwrap();
+                            if segments.len() == current_segment {
+                                segments.push(segment_frame);
+                                for _ in (current_segment + 1)..seg {
+                                    segments.push(0);
+                                }
                             }
                         }
+                        current_segment = seg;
+                        segment_frame = 0;
                     }
-                    current_segment = seg;
-                    segment_frame = 0;
+                    if input.observed_frames.load(Ordering::Relaxed) == next_raw {
+                        input.observed_frames.store(next_raw + 1, Ordering::Release);
+                    }
                 }
+                decoded_pos = Some(next_raw);
+                next_raw = next_raw.saturating_add(1);
+                segment_frame = segment_frame.saturating_add(1);
             }
-            let frame = if offset > 0 || discard > 0 {
+            let frame = if aligned_frame < target {
                 None
             } else {
                 let Some(frame) = stage(&self.backend, &mut decoder, index, stop)? else {
@@ -503,19 +512,13 @@ impl DecodeInputs {
                 };
                 Some(frame)
             };
-            if sequential && input.observed_frames.load(Ordering::Relaxed) == position {
-                input.observed_frames.store(position + 1, Ordering::Release);
-            }
-            position = position.saturating_add(1);
-            segment_frame = segment_frame.saturating_add(1);
-            if offset > 0 {
-                offset -= 1;
-                continue;
-            }
-            discard = discard.saturating_sub(1);
             if tx.send(Ok(Some(frame))).is_err() {
                 break;
             }
+            let Some(next) = aligned_frame.checked_add(1) else {
+                break;
+            };
+            aligned_frame = next;
         }
         Ok(())
     }

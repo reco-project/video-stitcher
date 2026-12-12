@@ -2970,8 +2970,12 @@ mod tests {
             frame.y[0]
         );
         use reco_core::source::FrameSource;
-        let mut source =
-            crate::FileSource::open_host(&[crate::FileInput::single(path)], 0, true).unwrap();
+        let mut source = crate::FileSource::open_host(
+            &[crate::FileInput::single(path)],
+            reco_core::calibration::FrameSync::ZERO,
+            true,
+        )
+        .unwrap();
         assert!(source.is_full_range());
         let reco_core::source::FrameSet::Yuv420p(planes) =
             source.next_frame().unwrap().unwrap().images
@@ -3003,9 +3007,13 @@ mod tests {
         encoder.finish().unwrap();
         for paths in [[full.clone(), limited.clone()], [limited, full]] {
             let inputs = paths.map(crate::FileInput::single);
-            let error = crate::FileSource::open_host(&inputs, 0, true)
-                .err()
-                .expect("mixed range must fail");
+            let error = crate::FileSource::open_host(
+                &inputs,
+                reco_core::calibration::FrameSync::ZERO,
+                true,
+            )
+            .err()
+            .expect("mixed range must fail");
             assert!(error.to_string().contains("color ranges differ"));
         }
     }

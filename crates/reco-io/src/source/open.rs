@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use reco_core::calibration::FrameSync;
 use reco_core::source::{FrameSource, SourceError, SourceFrame, SourceInfo};
 
 use super::{SourceKind, SourceSpec};
@@ -273,6 +274,15 @@ impl OpenedSource {
         }
     }
 
+    /// Per-camera probed frame rate for audio window origin conversion on multi-camera files.
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn camera_fps(&self, camera: usize) -> Option<f64> {
+        match &self.inner {
+            OpenedSourceInner::Files(source) => source.camera_fps(camera),
+            _ => None,
+        }
+    }
+
     /// Live encoded audio stream captured alongside video (RTSP only).
     #[cfg(feature = "ffmpeg")]
     pub(crate) fn audio(&self) -> Option<crate::ffmpeg::live_audio::LiveAudio> {
@@ -393,10 +403,9 @@ pub(super) fn open_spec(
     })?;
 
     match spec {
-        SourceSpec::Files {
-            inputs,
-            sync_offset,
-        } => open_files(inputs, *sync_offset, options),
+        SourceSpec::Files { inputs, sync } => {
+            open_files(inputs, sync.unwrap_or(FrameSync::ZERO), options)
+        }
         SourceSpec::StackedFile {
             path,
             rows,
@@ -412,7 +421,7 @@ pub(super) fn open_spec(
 #[cfg(feature = "ffmpeg")]
 fn open_files(
     inputs: &[super::FileInput],
-    sync_offset: i64,
+    sync: FrameSync,
     options: SourceOpenOptions<'_>,
 ) -> Result<OpenedSource, SourceError> {
     #[cfg(feature = "gpu")]
@@ -420,12 +429,12 @@ fn open_files(
         .gpu
         .filter(|_| options.zero_copy && !options.software_decode)
     {
-        crate::FileSource::open(inputs, gpu, sync_offset)?
+        crate::FileSource::open(inputs, gpu, sync)?
     } else {
-        crate::FileSource::open_host(inputs, sync_offset, options.software_decode)?
+        crate::FileSource::open_host(inputs, sync, options.software_decode)?
     };
     #[cfg(not(feature = "gpu"))]
-    let mut source = crate::FileSource::open_host(inputs, sync_offset, options.software_decode)?;
+    let mut source = crate::FileSource::open_host(inputs, sync, options.software_decode)?;
 
     if let Some(cleanup) = options.cleanup {
         source.defer_cleanup(cleanup);
@@ -438,7 +447,7 @@ fn open_files(
 #[cfg(not(feature = "ffmpeg"))]
 fn open_files(
     _inputs: &[super::FileInput],
-    _sync_offset: i64,
+    _sync: FrameSync,
     _options: SourceOpenOptions<'_>,
 ) -> Result<OpenedSource, SourceError> {
     Err(SourceError::Init {

@@ -5,12 +5,24 @@ use super::*;
 #[test]
 fn segment_counts_form_the_same_total_and_keep_unknowns_unknown() {
     let counts = vec![Some(vec![10, 30, 20]), Some(vec![40, 30])];
-    assert_eq!(frame_set_count(&counts, 0), Some(60));
-    assert_eq!(frame_set_count(&counts, 20), Some(50));
-    assert_eq!(frame_set_count(&counts, -20), Some(40));
-    assert_eq!(frame_set_count(&[Some(vec![10]), None], 0), None);
-    assert_eq!(frame_set_count(&[Some(vec![u64::MAX, 1])], 0), None);
-    assert_eq!(frame_set_count(&[], 0), None);
+    assert_eq!(frame_set_count(&counts, FrameSync::ZERO), Some(60));
+    assert_eq!(
+        frame_set_count(&counts, FrameSync::with_offset(20)),
+        Some(50)
+    );
+    assert_eq!(
+        frame_set_count(&counts, FrameSync::with_offset(-20)),
+        Some(40)
+    );
+    assert_eq!(
+        frame_set_count(&[Some(vec![10]), None], FrameSync::ZERO),
+        None
+    );
+    assert_eq!(
+        frame_set_count(&[Some(vec![u64::MAX, 1])], FrameSync::ZERO),
+        None
+    );
+    assert_eq!(frame_set_count(&[], FrameSync::ZERO), None);
 }
 
 #[test]
@@ -31,7 +43,7 @@ fn source(messages: Vec<Message<SourceFrame>>) -> FileSource {
     }
     let mut source = FileSource::new(
         &[],
-        0,
+        FrameSync::ZERO,
         Probe {
             info: SourceInfo {
                 layout: reco_core::source::StreamLayout::separate(vec![(2, 2); 2]),
@@ -48,6 +60,7 @@ fn source(messages: Vec<Message<SourceFrame>>) -> FileSource {
             #[cfg(feature = "gpu")]
             native_eligible: false,
             rotations: vec![0],
+            camera_fps: vec![],
             counts: vec![],
             exact_counts: vec![],
             seekable: vec![],
@@ -215,7 +228,7 @@ fn non_seekable_file_source_seeks_forward_backward_and_with_start_time() {
 
     let inputs = [FileInput::single(left), FileInput::single(right)];
     // Positive sync offset discards 2 leading frames from camera 1.
-    let mut source = FileSource::open_host(&inputs, 2, true).unwrap();
+    let mut source = FileSource::open_host(&inputs, FrameSync::with_offset(2), true).unwrap();
     source.inputs.set_seekable(0, false);
 
     // Start-time seek before the first read.
@@ -287,7 +300,7 @@ fn decode_inputs_discovers_non_seekable_stream_and_remembers_across_seeks() {
     // non-seekability at runtime and remember it for all subsequent seeks.
     let inputs = Arc::new(DecodeInputs::new(
         &[FileInput::single(url)],
-        0,
+        FrameSync::ZERO,
         Backend::Host {
             software_decode: true,
         },
@@ -532,7 +545,8 @@ fn unvisited_forward_seek_uses_keyframe_seek_instead_of_linear_decode() {
 
     for path in [&mp4, &mkv] {
         let mut source =
-            FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
+            FileSource::open_host(&[FileInput::single(path.clone())], FrameSync::ZERO, true)
+                .unwrap();
         // Unvisited forward seek on a freshly opened file (never decoded frame 0).
         source.seek(375).unwrap();
         let frame = source.next_frame().unwrap().expect("missing frame 375");
@@ -649,7 +663,8 @@ fn vfr_jittered_and_nonzero_start_time_fast_seek_forward_and_backward() {
 
     for path in [&vfr_mp4, &vfr_mkv, &nonzero_mp4, &nonzero_mkv] {
         let mut source =
-            FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
+            FileSource::open_host(&[FileInput::single(path.clone())], FrameSync::ZERO, true)
+                .unwrap();
         for target in [375u64, 45, 395, 135] {
             source.seek(target).unwrap();
             let frame = source.next_frame().unwrap().expect("missing target frame");
@@ -701,7 +716,8 @@ fn unvisited_chained_segment_seek_jumps_directly_into_later_segment() {
         segs.push(path);
     }
     let chain = FileInput::from_segments(segs).unwrap();
-    let mut source = FileSource::open_host(&[chain.clone(), chain], 5, true).unwrap();
+    let mut source =
+        FileSource::open_host(&[chain.clone(), chain], FrameSync::with_offset(5), true).unwrap();
 
     // Unvisited seek directly into segment 2 (cam0 frame 310 -> seg2 local 70;
     // cam1 frame 315 -> seg2 local 75).
@@ -765,7 +781,8 @@ fn open_gop_h264_and_hevc_seek_matches_every_frame_ordinal() {
         // in strictly decreasing order so short_forward never hides a seek bug.
         let targets = [47u64, 37, 36, 35, 34, 25, 24, 23, 22, 13, 12, 11, 10, 1, 0];
         let mut source =
-            FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
+            FileSource::open_host(&[FileInput::single(path.clone())], FrameSync::ZERO, true)
+                .unwrap();
         for target in targets {
             source.seek(target).unwrap();
             let frame = source.next_frame().unwrap().unwrap_or_else(|| {
@@ -836,7 +853,7 @@ fn direct_chained_seek_rejects_mismatched_segment_dimensions_and_recovers() {
     }
 
     let chain = FileInput::from_segments(vec![seg0, seg1]).unwrap();
-    let mut source = FileSource::open_host(&[chain], 0, true).unwrap();
+    let mut source = FileSource::open_host(&[chain], FrameSync::ZERO, true).unwrap();
     for bad_target in [40u64, 60] {
         source.seek(bad_target).unwrap();
         let err = source
@@ -890,7 +907,8 @@ fn open_gop_h264_and_hevc_mkv_seek_matches_every_frame_ordinal() {
     for path in [&h264, &hevc] {
         let targets = [47u64, 37, 36, 35, 34, 25, 24, 23, 22, 13, 12, 11, 10, 1, 0];
         let mut source =
-            FileSource::open_host(&[FileInput::single(path.clone())], 0, true).unwrap();
+            FileSource::open_host(&[FileInput::single(path.clone())], FrameSync::ZERO, true)
+                .unwrap();
         for target in targets {
             source.seek(target).unwrap();
             let frame = source
@@ -943,7 +961,7 @@ fn chained_non_indexed_mkv_learns_segment_boundaries_and_preserves_exact_ordinal
     );
 
     let chain = FileInput::from_segments(vec![seg0, seg1]).unwrap();
-    let mut source = FileSource::open_host(&[chain], 0, true).unwrap();
+    let mut source = FileSource::open_host(&[chain], FrameSync::ZERO, true).unwrap();
 
     // First unvisited seek into segment 1 cannot trust estimated MKV segment counts,
     // so it walks sequentially and records segment 0's exact observed boundary.
@@ -1021,7 +1039,8 @@ fn fragmented_mp4_chain_does_not_misjump_on_partial_moov_nb_frames() {
 
         // Single-file seek past the first fragment must not hit premature EOF.
         let mut single =
-            FileSource::open_host(&[FileInput::single(seg0.clone())], 0, true).unwrap();
+            FileSource::open_host(&[FileInput::single(seg0.clone())], FrameSync::ZERO, true)
+                .unwrap();
         single.seek(45).unwrap();
         let frame = single
             .next_frame()
@@ -1032,7 +1051,7 @@ fn fragmented_mp4_chain_does_not_misjump_on_partial_moov_nb_frames() {
         // Chained seek: frame 45 is still in seg0 (actual length 90); partial
         // `nb_frames` (30) must not mis-jump into seg1.
         let chain = FileInput::from_segments(vec![seg0, seg1]).unwrap();
-        let mut source = FileSource::open_host(&[chain], 0, true).unwrap();
+        let mut source = FileSource::open_host(&[chain], FrameSync::ZERO, true).unwrap();
 
         source.seek(45).unwrap();
         let frame = source
@@ -1048,5 +1067,123 @@ fn fragmented_mp4_chain_does_not_misjump_on_partial_moov_nb_frames() {
             .unwrap()
             .expect("missing fMP4 chain frame 135");
         assert_eq!(decode_frame_index(&frame, 0), 135, "{tag} chain 135");
+    }
+}
+
+#[test]
+fn stereo_drift_slip_drops_repeats_and_seeks_consistently() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = [
+        ("preset", "ultrafast"),
+        ("crf", "14"),
+        ("x264-params", "scenecut=0:bframes=0"),
+    ];
+    let left = dir.path().join("left.mp4");
+    let right = dir.path().join("right.mp4");
+    const TOTAL: usize = 160;
+    write_indexed_fixture(
+        &left,
+        "libx264",
+        TOTAL,
+        30,
+        0,
+        &opts,
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    write_indexed_fixture(
+        &right,
+        "libx264",
+        TOTAL,
+        30,
+        0,
+        &opts,
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    let inputs = [FileInput::single(left), FileInput::single(right)];
+
+    // Positive drift (+10,000 ppm -> drops cam 1 at n=50, 150) and negative drift
+    // (-10,000 ppm -> repeats cam 1 at n=50, 150), with nonzero initial offsets.
+    for (offset, drift_ppm) in [(3_i64, 10_000.0_f64), (-4_i64, -10_000.0_f64)] {
+        let sync = FrameSync::new(offset, drift_ppm).unwrap();
+        let expected_total = sync.aligned_frame_count(TOTAL as u64, TOTAL as u64);
+        let mut source = FileSource::open_host(&inputs, sync, true).unwrap();
+        assert_eq!(source.total_frames(), Some(expected_total));
+
+        // 1. Full sequential drain verifies every frame pair and exact slip points.
+        let mut pairs = Vec::new();
+        while let Some(frame) = source.next_frame().unwrap() {
+            pairs.push((
+                decode_frame_index(&frame, 0) as u64,
+                decode_frame_index(&frame, 1) as u64,
+            ));
+        }
+        assert_eq!(pairs.len() as u64, expected_total);
+        for (n, &(l, r)) in pairs.iter().enumerate() {
+            let n = n as u64;
+            assert_eq!(
+                l,
+                sync.camera_frame(2, 0, n).unwrap(),
+                "drift={drift_ppm} n={n}"
+            );
+            assert_eq!(
+                r,
+                sync.camera_frame(2, 1, n).unwrap(),
+                "drift={drift_ppm} n={n}"
+            );
+        }
+        // Explicitly check the slip transition around n = 50.
+        let slip_delta = pairs[50].1 - pairs[49].1;
+        assert_eq!(
+            slip_delta,
+            if drift_ppm > 0.0 { 2 } else { 0 },
+            "drift={drift_ppm}: expected slip at n=50"
+        );
+
+        // 2. Fast seek before, directly on, and after slip boundaries + backward & short-forward seek.
+        for target in [49_u64, 50, 51, 149, 150, 48, 50] {
+            if target >= expected_total {
+                continue;
+            }
+            source.seek(target).unwrap();
+            for step in 0..3_u64 {
+                let n = target + step;
+                if n >= expected_total {
+                    break;
+                }
+                let frame = source.next_frame().unwrap().unwrap_or_else(|| {
+                    panic!("missing frame at drift={drift_ppm} target={target} step={step}")
+                });
+                assert_eq!(
+                    (
+                        decode_frame_index(&frame, 0) as u64,
+                        decode_frame_index(&frame, 1) as u64
+                    ),
+                    pairs[n as usize],
+                    "fast seek mismatch at drift={drift_ppm} target={target} n={n}"
+                );
+            }
+        }
+
+        // 3. Non-seekable sequential seek landing directly on slip frame n=50.
+        source.inputs.set_seekable(1, false);
+        source.seek(50).unwrap();
+        for step in 0..3_u64 {
+            let n = 50 + step;
+            let frame = source.next_frame().unwrap().expect("non-seekable frame");
+            assert_eq!(
+                (
+                    decode_frame_index(&frame, 0) as u64,
+                    decode_frame_index(&frame, 1) as u64
+                ),
+                pairs[n as usize],
+                "non-seekable seek mismatch at drift={drift_ppm} n={n}"
+            );
+        }
     }
 }

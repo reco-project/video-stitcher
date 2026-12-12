@@ -668,17 +668,22 @@ fn concat_rejects_incompatible_segment_color_before_decoding() {
         );
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &gpu {
-            let source_error = FileSource::open(std::slice::from_ref(&input), gpu, 0)
-                .err()
-                .expect("smart source open");
+            let source_error = FileSource::open(
+                std::slice::from_ref(&input),
+                gpu,
+                reco_core::calibration::FrameSync::ZERO,
+            )
+            .err()
+            .expect("smart source open");
             assert!(
                 source_error.to_string().contains(expected),
                 "{source_error}"
             );
         }
-        let source_error = FileSource::open_host(&[input], 0, true)
-            .err()
-            .expect("source open");
+        let source_error =
+            FileSource::open_host(&[input], reco_core::calibration::FrameSync::ZERO, true)
+                .err()
+                .expect("source open");
         assert!(
             source_error.to_string().contains(expected),
             "{source_error}"

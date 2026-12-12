@@ -12,6 +12,7 @@
 //!   frame seeking, deferred cleanup, and optional zero-copy GPU decode.
 use super::{GridLayout, StackError, unpack_yuv420p};
 use crate::{DecoderCleanup, FileInput, FileSource};
+use reco_core::calibration::FrameSync;
 use reco_core::source::{
     FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo, StreamLayout, Yuv420pFrame,
 };
@@ -79,7 +80,8 @@ impl StackedSource {
     /// the file - probably a shape change between writer and
     /// reader.
     pub fn open(layout: GridLayout, input_path: &Path) -> Result<Self, StackedDecodeError> {
-        let inner = FileSource::open_host(&[FileInput::single(input_path)], 0, false)?;
+        let inner =
+            FileSource::open_host(&[FileInput::single(input_path)], FrameSync::ZERO, false)?;
         let (file_w, file_h) = inner.info().stream_sizes()[0];
         if file_w != layout.packed_width() || file_h != layout.packed_height() {
             return Err(StackedDecodeError::LayoutMismatch {
@@ -106,7 +108,11 @@ impl StackedSource {
         input_path: &Path,
         software_decode: bool,
     ) -> Result<Self, StackedDecodeError> {
-        let inner = FileSource::open_host(&[FileInput::single(input_path)], 0, software_decode)?;
+        let inner = FileSource::open_host(
+            &[FileInput::single(input_path)],
+            FrameSync::ZERO,
+            software_decode,
+        )?;
         Self::from_file_source_grid(rows, cols, camera_count, inner)
     }
 
@@ -120,7 +126,7 @@ impl StackedSource {
         input_path: &Path,
         gpu: &reco_core::gpu::GpuContext,
     ) -> Result<Self, StackedDecodeError> {
-        let inner = FileSource::open(&[FileInput::single(input_path)], gpu, 0)?;
+        let inner = FileSource::open(&[FileInput::single(input_path)], gpu, FrameSync::ZERO)?;
         Self::from_file_source_grid(rows, cols, camera_count, inner)
     }
 

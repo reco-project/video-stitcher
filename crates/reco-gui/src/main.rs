@@ -1020,13 +1020,15 @@ impl AppState {
             .selected_inputs(cal)
             .ok_or("Select the calibration's video inputs")?;
 
-        let sync_offset = cal.sync_offset;
+        let sync = cal
+            .frame_sync()
+            .map_err(|e| format!("Invalid calibration sync: {e}"))?;
         let mut playback = Playback::new();
         playback
             .open(
                 &inputs,
                 self.shared_gpu.as_ref(),
-                sync_offset,
+                sync,
                 &self.decoder_cleanup,
             )
             .map_err(|e| format!("Video open error: {e}"))?;
@@ -1327,13 +1329,16 @@ impl AppState {
             .filter(|inputs| inputs.len() == 2)
             && let Some(bridge) = self.bridge.as_mut()
         {
+            let drift_ppm = self.calibration.as_ref().map_or(0.0, |c| c.sync_drift_ppm);
             let mut candidate = Playback::new();
             let result = (|| -> Result<(), String> {
+                let sync = reco_core::calibration::FrameSync::new(offset, drift_ppm)
+                    .map_err(|error| error.to_string())?;
                 candidate
                     .open(
                         &inputs,
                         self.shared_gpu.as_ref(),
-                        offset,
+                        sync,
                         &self.decoder_cleanup,
                     )
                     .map_err(|error| error.to_string())?;
@@ -1379,12 +1384,13 @@ impl AppState {
         let Some(bridge) = self.bridge.as_mut() else {
             return Ok(());
         };
+        let sync = cal.frame_sync().map_err(|error| error.to_string())?;
         let mut candidate = Playback::new();
         candidate
             .open(
                 &inputs,
                 self.shared_gpu.as_ref(),
-                cal.sync_offset,
+                sync,
                 &self.decoder_cleanup,
             )
             .map_err(|error| error.to_string())?;
