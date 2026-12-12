@@ -8,7 +8,7 @@
 //! ## Canonical preprocessing spec (all backends must match)
 //!
 //! - **Color**: BT.601 full-range YUV -> RGB (matches JPEG/OpenCV
-//!   training pipeline and NPP's `nppiNV12ToRGB`)
+//!   training pipeline)
 //! - **Resize**: bilinear interpolation
 //! - **Letterbox**: grey fill at `rgb(114, 114, 114)`, centered
 //! - **Normalize**: divide by 255.0 to `[0, 1]`
@@ -132,7 +132,7 @@ impl CpuYoloDetector {
                     let y_val = frame.y[(sy * frame.width + sx) as usize] as f32;
                     let (u_val, v_val) = chroma_sample(frame, sx, sy);
                     // BT.601 full-range YUV -> RGB (matches JPEG/OpenCV
-                    // training pipeline and NPP GPU path)
+                    // training pipeline)
                     let r = (y_val + 1.402 * (v_val - 128.0)).clamp(0.0, 255.0);
                     let g = (y_val - 0.344136 * (u_val - 128.0) - 0.714136 * (v_val - 128.0))
                         .clamp(0.0, 255.0);

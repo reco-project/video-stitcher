@@ -7,23 +7,94 @@ use reco_core::interop::cuda::{
 
 #[test]
 fn invalid_rgba_layouts_fail_before_cuda_initialization() {
-    for (src, pitch, dst, width, height) in [
-        (1, 4, 4, 0, 1),
-        (1, 4, 4, 1, 0),
-        (0, 4, 4, 1, 1),
-        (1, 4, 0, 1, 1),
-        (1, 4, 1, 1, 1),
-        (1, 3, 4, 1, 1),
-        (1, usize::MAX, 4, 1, 1),
-        (1, 4, 4, u32::MAX, 1),
-        (1, 4, 4, 1, u32::MAX),
-        (u64::MAX - 1, 4, 4, 1, 1),
-        (1, 4, u64::MAX - 3, 1, 1),
+    for (src, pitch, dst, src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale) in [
+        (1, 4, 4, 0, 1, 1, 1, 0, 0, 1.0),
+        (1, 4, 4, 1, 0, 1, 1, 0, 0, 1.0),
+        (1, 4, 4, 1, 1, 0, 1, 0, 0, 1.0),
+        (1, 4, 4, 1, 1, 1, 0, 0, 0, 1.0),
+        (0, 4, 4, 1, 1, 1, 1, 0, 0, 1.0),
+        (1, 4, 0, 1, 1, 1, 1, 0, 0, 1.0),
+        (1, 4, 1, 1, 1, 1, 1, 0, 0, 1.0),
+        (1, 3, 4, 1, 1, 1, 1, 0, 0, 1.0),
+        (1, usize::MAX, 4, 1, 1, 1, 1, 0, 0, 1.0),
+        (1, 4, 4, u32::MAX, 1, 1, 1, 0, 0, 1.0),
+        (1, 4, 4, 1, u32::MAX, 1, 1, 0, 0, 1.0),
+        (1, 4, 4, 1, 1, u32::MAX, 1, 0, 0, 1.0),
+        (1, 4, 4, 1, 1, 1, u32::MAX, 0, 0, 1.0),
+        (u64::MAX - 1, 4, 4, 1, 1, 1, 1, 0, 0, 1.0),
+        (1, 4, u64::MAX - 3, 1, 1, 1, 1, 0, 0, 1.0),
+        (1, 4, 4, 1, 1, 1, 1, 0, 0, 0.0),
+        (1, 4, 4, 1, 1, 1, 1, 0, 0, -1.0),
+        (1, 4, 4, 1, 1, 1, 1, 0, 0, f32::NAN),
+        (1, 4, 4, 1, 1, 1, 1, 0, 0, f32::INFINITY),
+        (1, 4, 4, 1, 1, 1, 1, 0, 0, 1e30),
+        (1, 8, 4, 2, 2, 2, 2, 1, 0, 1.0),
+        (1, 8, 4, 2, 2, 2, 2, 0, 1, 1.0),
+        (1, 8, 4, 2, 2, 2, 2, u32::MAX, 0, 1.0),
+        (1, 8, 4, 2, 2, 2, 2, 0, u32::MAX, 1.0),
+        (1, 8192 * 4, 4, 8192, 1, 16, 16, 0, 7, 16.0 / 8192.0),
     ] {
         assert!(matches!(
-            normalize_rgba_to_chw(src, pitch, dst, width, height),
+            rgba_to_rgb_chw(
+                src, pitch, dst, src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale
+            ),
             Err(CudaInteropError::CudaError {
-                function: "normalize_rgba_to_chw",
+                function: "rgba_to_rgb_chw",
+                code: 1
+            })
+        ));
+    }
+}
+
+#[test]
+fn invalid_nv12_layouts_fail_before_cuda_initialization() {
+    for (y_ptr, uv_ptr, dst, y_pitch, uv_pitch, src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale) in [
+        (1, 1, 4, 2, 2, 0, 2, 2, 2, 0, 0, 1.0),
+        (1, 1, 4, 2, 2, 2, 0, 2, 2, 0, 0, 1.0),
+        (1, 1, 4, 4, 4, 3, 2, 4, 4, 0, 0, 1.0),
+        (1, 1, 4, 4, 4, 2, 3, 4, 4, 0, 0, 1.0),
+        (1, 1, 4, 2, 2, 2, 2, 0, 2, 0, 0, 1.0),
+        (1, 1, 4, 2, 2, 2, 2, 2, 0, 0, 0, 1.0),
+        (0, 1, 4, 2, 2, 2, 2, 2, 2, 0, 0, 1.0),
+        (1, 0, 4, 2, 2, 2, 2, 2, 2, 0, 0, 1.0),
+        (1, 1, 0, 2, 2, 2, 2, 2, 2, 0, 0, 1.0),
+        (1, 1, 2, 2, 2, 2, 2, 2, 2, 0, 0, 1.0),
+        (1, 1, 4, 1, 2, 2, 2, 2, 2, 0, 0, 1.0),
+        (1, 1, 4, 2, 1, 2, 2, 2, 2, 0, 0, 1.0),
+        (1, 1, 4, u32::MAX, 2, 2, 2, 2, 2, 0, 0, 1.0),
+        (1, 1, 4, 2, u32::MAX, 2, 4, 4, 4, 0, 0, 1.0),
+        (u64::MAX, 1, 4, 2, 2, 2, 2, 2, 2, 0, 0, 1.0),
+        (1, u64::MAX, 4, 2, 2, 2, 2, 2, 2, 0, 0, 1.0),
+        (1, 1, u64::MAX - 3, 2, 2, 2, 2, 2, 2, 0, 0, 1.0),
+        (1, 1, 4, 2, 2, 2, 2, 2, 2, 0, 0, 0.0),
+        (1, 1, 4, 2, 2, 2, 2, 2, 2, 0, 0, -1.0),
+        (1, 1, 4, 2, 2, 2, 2, 2, 2, 0, 0, f32::NAN),
+        (1, 1, 4, 2, 2, 2, 2, 2, 2, 0, 0, 1e30),
+        (1, 1, 4, 2, 2, 2, 2, 2, 2, 1, 0, 1.0),
+        (1, 1, 4, 2, 2, 2, 2, 2, 2, 0, 1, 1.0),
+        (1, 1, 4, 2, 2, 2, 2, 2, 2, u32::MAX, 0, 1.0),
+        (
+            1,
+            1,
+            4,
+            8192,
+            8192,
+            8192,
+            2,
+            640,
+            640,
+            0,
+            319,
+            640.0 / 8192.0,
+        ),
+    ] {
+        assert!(matches!(
+            nv12_to_rgb_chw(
+                y_ptr, uv_ptr, dst, y_pitch, uv_pitch, src_w, src_h, dst_w, dst_h, pad_x, pad_y,
+                scale, 0, true,
+            ),
+            Err(CudaInteropError::CudaError {
+                function: "nv12_to_rgb_chw",
                 code: 1
             })
         ));
@@ -46,19 +117,26 @@ fn rgba_normalization_preserves_channels_stride_and_guards() {
                     for channel in 0..3 {
                         let value = (y * 7 + x * 3 + channel * 20) as u8;
                         rgba[1 + y * pitch + x * 4 + channel] = value;
-                        expected[channel * count + y * width as usize + x] = value as f32 / 255.0;
+                        expected[channel * count + y * width as usize + x] =
+                            f32::from(value) * (1.0f32 / 255.0);
                     }
+                    rgba[1 + y * pitch + x * 4 + 3] = (x ^ y) as u8;
                 }
             }
             let source = Buffer::bytes(&rgba);
             let output =
                 Buffer::bytes(bytemuck::cast_slice(&vec![-99.0f32; 3 * count + 2 * GUARD]));
-            normalize_rgba_to_chw(
+            rgba_to_rgb_chw(
                 source.0 + 1,
                 pitch,
                 output.0 + (GUARD * 4) as u64,
                 width,
                 height,
+                width,
+                height,
+                0,
+                0,
+                1.0,
             )
             .unwrap();
             let actual = output.floats(3 * count + 2 * GUARD);
@@ -73,10 +151,90 @@ fn rgba_normalization_preserves_channels_stride_and_guards() {
                 .zip(expected)
                 .enumerate()
             {
-                assert!(
-                    (actual - expected).abs() < 1e-6,
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
                     "{width}x{height}, pitch {pitch}, tensor[{index}]: {actual} != {expected}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires NVIDIA CUDA"]
+fn rgba_letterbox_preserves_nearest_sampling_stride_and_overwrites_padding() {
+    reco_core::interop::cuda::cuda_ensure_context().unwrap();
+    const DST: u32 = 16;
+    const GUARD: usize = 8;
+    const OUT_LEN: usize = (DST * DST * 3) as usize;
+    let output = Buffer::bytes(bytemuck::cast_slice(&vec![-99.0f32; OUT_LEN + 2 * GUARD]));
+    for (src_w, src_h) in [
+        (8, 4),
+        (4, 8),
+        (32, 16),
+        (16, 32),
+        (8, 8),
+        (6, 4),
+        (4, 6),
+        (31, 1),
+        (8, 4),
+    ] {
+        let pitch = src_w as usize * 4 + 17;
+        let mut rgba = vec![0x5A; 1 + pitch * src_h as usize];
+        for y in 0..src_h as usize {
+            for x in 0..src_w as usize {
+                let base = 1 + y * pitch + x * 4;
+                rgba[base] = (x.wrapping_mul(31) ^ y) as u8;
+                rgba[base + 1] = (y.wrapping_mul(63) + x) as u8;
+                rgba[base + 2] = (x + y).wrapping_mul(21) as u8;
+                rgba[base + 3] = 0xEE;
+            }
+        }
+        let source = Buffer::bytes(&rgba);
+        let scale = (DST as f32 / src_w as f32).min(DST as f32 / src_h as f32);
+        let content_w = (src_w as f32 * scale).round() as u32;
+        let content_h = (src_h as f32 * scale).round() as u32;
+        let pad_x = (DST - content_w) / 2;
+        let pad_y = (DST - content_h) / 2;
+        rgba_to_rgb_chw(
+            source.0 + 1,
+            pitch,
+            output.0 + (GUARD * 4) as u64,
+            src_w,
+            src_h,
+            DST,
+            DST,
+            pad_x,
+            pad_y,
+            scale,
+        )
+        .unwrap();
+        let raw = output.floats(OUT_LEN + 2 * GUARD);
+        assert!(raw[..GUARD].iter().all(|&v| v == -99.0));
+        assert!(raw[GUARD + OUT_LEN..].iter().all(|&v| v == -99.0));
+        let result = &raw[GUARD..GUARD + OUT_LEN];
+        for channel in 0..3 {
+            for oy in 0..DST {
+                for ox in 0..DST {
+                    let expected = if ox < pad_x
+                        || ox >= pad_x + content_w
+                        || oy < pad_y
+                        || oy >= pad_y + content_h
+                    {
+                        114.0 / 255.0
+                    } else {
+                        let sx = (((ox - pad_x) as f32 / scale) as u32).min(src_w - 1) as usize;
+                        let sy = (((oy - pad_y) as f32 / scale) as u32).min(src_h - 1) as usize;
+                        rgba[1 + sy * pitch + sx * 4 + channel] as f32 / 255.0
+                    };
+                    let actual =
+                        result[(channel * (DST * DST) as usize) + (oy * DST + ox) as usize];
+                    assert!(
+                        (actual - expected).abs() < 1e-6,
+                        "{src_w}x{src_h}, channel {channel}, ({ox},{oy}): {actual} != {expected}"
+                    );
+                }
             }
         }
     }

@@ -34,18 +34,12 @@ mod probe;
 //   - `reco_core::gpu::GpuContext` — used by `metal_compute`.
 //   - `reco_core::interop::metal::*` — shared Metal texture cache.
 //
-// CUDA kernels (normalize + HWC→CHW, P010→NV12) for GPU YOLO preprocess.
+// CUDA kernels (P010→NV12, NV12→RGB CHW, RGBA→RGB CHW) for GPU YOLO preprocess.
 #[cfg(all(
     any(target_os = "linux", target_os = "windows"),
     any(feature = "ort", feature = "tensorrt-native", test)
 ))]
 mod cuda_kernels;
-// NPP (NVIDIA Performance Primitives) color conversion + resize.
-#[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
-    feature = "tensorrt-native"
-))]
-mod npp_interop;
 // CoreML inference wrap (Apple Neural Engine / GPU / CPU).
 #[cfg(all(feature = "ort", target_os = "macos"))]
 mod coreml_inference;
