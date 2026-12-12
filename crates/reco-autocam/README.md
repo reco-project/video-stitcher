@@ -22,6 +22,6 @@ cargo build -p reco-autocam --no-default-features  # ROI, trackers and panners w
 cargo build -p reco-autocam --no-default-features --features tensorrt-native  # Jetson
 ```
 
-The `detectors` feature exposes GPU preprocessing adapters; inference backend features enable it automatically. `profiling` alone does not pull in detector or GPU dependencies. The isolated dependency graph is checked in `.github/workflows/rust.yml`.
+The `detectors` feature exposes GPU preprocessing adapters; inference backend features enable it automatically. `profiling` alone does not pull in detector or GPU dependencies. The isolated dependency graph is checked by `test-cpu-boundaries` in [`.github/workflows/rust-extended.yml`](../../.github/workflows/rust-extended.yml).
 
 Without any of `ort`, `tensorrt-native`, `ncnn`, detected tracking modes log a warning and return `Ok(false)` from `setup_autocam`. Sweep mode needs no model or detector and uses the supplied source FPS, exercised by `tests/setup.rs`.

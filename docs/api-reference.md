@@ -29,25 +29,34 @@ use reco_core::sink::{OutputFrame, OutputSink, SinkError, SinkInput};
 use reco_core::source::{FrameSet, FrameSource, SourceError, SourceInfo};
 ```
 
-- **`FrameSource`** (`reco_core::source`) — Pulls synchronized `FrameSet` variants (`Yuv420p`, `Nv12`, `Rgba`, plus platform-gated zero-copy `GpuResident`, `MetalResident`, `D3d11Resident`, `NvmmResident`, `CudaRgba`) and exposes `input_format()`, `yuv_color()`, rotations, and `seek()`.
-- **`OutputSink`** (`reco_core::sink`) — Consumes `OutputFrame<'_>` (`Nv12`, `P010`, or `Rgba8` as declared by `wants() -> SinkInput`) and implements `finish()`.
+- **`FrameSource`** (`reco_core::source`) — Pulls synchronized `FrameSet` variants (`Yuv420p`, `Nv12`, plus platform-gated `Native(NativeFrameSet)` carrying `Cuda`, `DmaBuf`, `Metal`, or `D3d11`) and exposes `input_format()`, `yuv_color()`, `camera_rotations()`, and `seek()`.
+- **`OutputSink`** (`reco_core::sink`) — Consumes `OutputFrame<'_>` carrying `PixelFormat` (`Nv12`, `P010`, or `Rgba8`, declared via `wants() -> SinkInput::CpuBytes(...)`) and implements `finish()`. `StitchSession::add_sink` delivers packed `Nv12` (8-bit) or `P010` (10-bit) frames and rejects `Rgba8` sinks at attach time (`validate_sink_input` in `crates/reco-core/src/session/sinks.rs`).
 
 ### `StitchSession` (Pull Pipeline)
 
 ```rust
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use reco_core::calibration::Calibration;
-use reco_core::gpu::GpuContext;
+use reco_core::gpu::{GpuContext, OutputFormat};
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::sinks::{SinkDelivery, SinkErrorPolicy, SinkOptions};
+use reco_core::session::types::SessionConfig;
 use reco_core::session::StitchSession;
+use reco_core::source::FrameSource;
 
 let gpu = GpuContext::new().await?;
-let calibration = Calibration::from_file("match.json")?;
+let calibration = Calibration::from_file(Path::new("match.json"))?;
 let mut session = StitchSession::with_gpu(
     gpu,
-    calibration,
-    ViewportSize { width: 1920, height: 1080 },
-    source,
+    SessionConfig {
+        calibration,
+        viewport_size: ViewportSize { width: 1920, height: 1080 },
+        stream_layout: source.info().layout,
+        // `Rgba8Unorm` selects 8-bit NV12 delivery; use `Rgb10a2Unorm` for 10-bit P010.
+        output_format: OutputFormat::Rgba8Unorm,
+        input_format: source.input_format(),
+    },
 )?;
 
 session.add_sink(
@@ -56,9 +65,11 @@ session.add_sink(
         delivery: SinkDelivery::Threaded { queue_depth: 2 },
         error_policy: SinkErrorPolicy::Abort,
     },
-);
+)?;
 
-let result = session.run()?;
+let interrupted = AtomicBool::new(false);
+let result = session.run(&mut source, u64::MAX, &interrupted, None)?;
+session.finish()?;
 let telemetry = session.telemetry_snapshot();
 ```
 
@@ -71,8 +82,8 @@ let telemetry = session.telemetry_snapshot();
 
 `StitchCore` wraps an `Executor` for direct frame submission and interactive control:
 
-- **Preview rendering (GPU):** `prepare_preview_frame` stages host or native zero-copy frames (CUDA, Metal, D3D11, DMA-BUF / NVMM) via `NativeImporter` into a 2-slot preview buffer; `render_to_view(&TextureView)` draws straight to a swapchain or UI texture.
-- **Pose & live edits:** `advance_pose`, `constrain_render_pose`, `set_camera_rotations([i32; 2])`, `resize` / `resize_preview`, and `update_calibration` / `update_calibration_preview`.
+- **Preview rendering (GPU):** `prepare_preview_frame` stages host or native zero-copy frames (CUDA, Metal, D3D11, DMA-BUF / NVMM) via `NativeImporter` into a 2-slot preview buffer; `render_to_view(&PreviewFrame, RenderPose, &TextureView)` draws straight to a swapchain or UI texture.
+- **Pose & live edits:** `advance_pose`, `constrain_render_pose`, `set_camera_rotations(&[i32])`, `resize` / `resize_preview`, and `update_calibration` / `update_calibration_preview`.
 
 ### Detection & Tracking Traits
 
@@ -80,8 +91,8 @@ let telemetry = session.telemetry_snapshot();
 
 ## Unified Sources & High-Level Job API (`reco-io`)
 
-- **`SourceSpec` / `OpenedSource`** (`reco_io::source`, re-exported at `reco_io`) — Single declarative specification for every input backend: files (`SourceSpec::files`, `FileInput`, `SourceSpec::parse_inputs`), RTSP (`SourceSpec::rtsp`, `RtspInput`, `RtspConfig`), GStreamer live cameras (`SourceSpec::gstreamer`, `GstreamerConfig`, `GstreamerPixelFormat`, behind `gstreamer`), and Raspberry Pi CSI cameras (`SourceSpec::libcamera`, `LibcameraConfig`, behind `libcamera`).
-- **`SourceSpec::open(SourceOpenOptions)`** — Opens any `SourceSpec` into an `OpenedSource` (which implements `FrameSource` and exposes `source_kind()`, `is_live()`, `total_frames()`, `into_source()`, and backend hooks), choosing interactive vs. batch mode (`SourceOpenOptions::interactive()` / `SourceOpenOptions::batch()`) with optional GPU zero-copy, cancellation token, and async decoder cleanup.
+- **`SourceSpec` / `OpenedSource`** (`reco_io::source`, re-exported at `reco_io`) — Single declarative specification for `FrameSource`-backed inputs: files (`SourceSpec::files`, `FileInput`, `SourceSpec::parse_inputs`), frame-packed stacked files (`SourceSpec::stacked_file` / `SourceSpec::StackedFile`), RTSP (`SourceSpec::rtsp`, `RtspInput`, `RtspConfig`), GStreamer live cameras (`SourceSpec::gstreamer`, `GstreamerConfig`, `GstreamerPixelFormat`), and Raspberry Pi CSI cameras (`SourceSpec::libcamera`, `LibcameraConfig`). The `SourceSpec` types and constructors compile unconditionally; opening a backend whose Cargo feature (`ffmpeg`, `gstreamer`, or `libcamera`) is disabled returns `SourceError::Init`. Direct Linux V4L2 raw Bayer capture uses the separate `reco_io::v4l2` API (`v4l2` feature).
+- **`SourceSpec::open(SourceOpenOptions)`** — Opens any `SourceSpec` into an `OpenedSource` (which implements `FrameSource` and exposes `kind()`, `is_live()`, `is_seekable()`, `decode_mode()`, `defer_cleanup()`, `stop()`, and `into_frame_source()`), choosing interactive vs. batch mode (`SourceOpenOptions::interactive()` / `SourceOpenOptions::batch()`) with optional GPU zero-copy, cancellation token, and async decoder cleanup.
 - **`StitchJob`** (`reco_io::StitchJob`) — For standard batch or live stitching without wiring `FrameSource` and encoders manually, call `reco_io::init()` and configure `StitchJob::new(source, calibration_path, output)` or `StitchJob::with_calibration(source, calibration, output)` with any `SourceSpec`, `ProcessingWindow`, encoder/container selection, audio passthrough, RTMP tee, and lookahead budgeting.
 
 ## Cargo Feature Flags

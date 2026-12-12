@@ -15,7 +15,7 @@ Slint 1.15 desktop consumer with wgpu 28 zero-copy preview.
 
 Slint on wgpu 28 drives its own render loop. The `BeforeRendering` notifier renders the preview on Slint's shared device, and the resulting texture is imported without CPU readback (`src/main.rs`, `src/preview.rs`). Display pacing depends on the windowing backend and presentation environment.
 
-Quick recording is a fixed-rate capture path, not an exact screen recording. Missing interactive frames can compress elapsed time. Use Export for source-timeline processing; the outstanding capture boundaries are described in [FRICTION.md](FRICTION.md).
+Quick recording captures the live interactive viewport through `StitchSession::present_preview_frame` with monotonic wall-clock `pts_us` timestamps (and a trailing hold frame on stop-after-pause) in a single stitch render pass. Use Export for frame-exact source-timeline processing and AI tracking; active consumer API friction is tracked in [FRICTION.md](FRICTION.md).
 
 `src/ui_tests.rs` exercises layout, visible notifications, dialog focus, keyboard shortcuts and corner letterboxing without a desktop session. `src/ui_tests/workflow.rs` covers file/live setup, active-work guards, corner actions and live output without file-trim controls at small and normal window sizes. `src/field_editor.rs` tests source-anchored edits, unsupported picks, Apply/Cancel and explicit save. `src/calibration_edit_tests.rs` checks document acceptance, background-result freshness, failed saves and preservation of unsaved edits through source changes and preview restoration. GPU lens-preview mapping is checked against rendered landmarks in `reco-core/src/lens/preview.rs`.
 

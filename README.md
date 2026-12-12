@@ -11,9 +11,9 @@ Stitch two camera feeds into a seamless panoramic sports view with AI-powered au
 
 - **GPU-first pipeline** - Real-time stitching via wgpu 28 (Vulkan / Metal / DX12)
 - **Zero-copy decode** - Supported batch and interactive file preview paths share native decode surfaces with the GPU.
-- **AI ball + player tracking** - YOLO detection on ONNX (CPU / CUDA / CoreML / NCNN) or native TensorRT `.engine`, with lookahead and density-peak player clustering
-- **Automatic calibration** - Direct image alignment with optional lens profiles, estimated optics, independent overlap checks and IMU / audio temporal sync
-- **Live production** - GStreamer camera ingest (Linux / Jetson CSI), push-based `StitchCore::submit_frame_*` for live streams, replay ring buffer, stacked-video pack/unpack
+- **AI ball + player tracking** - YOLO detection via ONNX Runtime (CPU / CUDA / TensorRT / CoreML / DirectML), native TensorRT `.engine`, native CoreML `.mlmodelc`, or NCNN, with lookahead and density-peak player clustering
+- **Automatic calibration** - Direct image alignment with optional lens profiles, estimated optics, independent overlap checks and audio / IMU temporal sync
+- **Live production** - GStreamer camera ingest (Linux / Jetson CSI), push-based `StitchCore::submit_frame` for live streams, replay ring buffer, stacked-video pack/unpack
 - **Cross-platform** - Linux / macOS / Windows desktop, NVIDIA Jetson Orin, cloud workers
 
 ## Quick start
@@ -22,7 +22,7 @@ Stitch two camera feeds into a seamless panoramic sports view with AI-powered au
 # Build the CLI
 cargo build --release -p reco-cli
 
-# Calibrate two cameras (pixel overlap and IMU/audio sync)
+# Calibrate two cameras (pixel overlap and audio/IMU sync)
 ./target/release/reco calibrate left.mp4 right.mp4 -o match.json
 
 # Stitch a panoramic video
@@ -43,7 +43,7 @@ cargo build --release -p reco-cli
 # Preview a pre-stitched panorama using a cylinder calibration
 ./target/release/reco preview panorama.mp4 -c cylinder.json
 
-# Live camera stitching (build reco-cli with --features gstreamer)
+# Live camera stitching (build reco-cli with --features gstreamer, plus --features tensorrt-native for .engine models)
 ./target/release/reco camera --left-device 0 --right-device 1 \
     -c match.json -o live.mkv --container mkv \
     --model yolo.engine --tracking field
@@ -63,7 +63,7 @@ RTSP input uses TCP. Compatible Linux CUDA/Vulkan jobs retain GPU images through
 
 Optional RTMP/RTMPS publishing requires FFmpeg 8+ for safe audio/video queue recovery; bundled builds include a suitable runtime. Recording continues if optional publishing fails, and the CLI reports stream state separately. H.264 video and selected AAC/MP3 source audio share compressed packets; without source audio the stream gets silent AAC, not microphone capture. Network output is paced; ordinary file exports remain unrestricted. The loopback workflow in `crates/reco-io/tests/streaming.rs` checks shared packets, A/V timing and pacing. The FIFO recovery regression is in `crates/reco-io/src/ffmpeg/output_io/tests/overflow.rs`. External-service authentication and playback are separate acceptance checks.
 
-In the GUI, load the rig calibration, then choose **Setup → Connect RTSP** and enter each camera's URL, timestamp offset and output frame rate. **Record / publish** uses the same processed-output job with optional source audio and RTMP/RTMPS publishing; file export also offers publishing. Preview pauses during output. **Stop and save** finalizes the live recording; reconnect explicitly to resume preview. Live input does not support seeking, file-frame sync offsets or quick recording. The GUI lifecycle tests in `crates/reco-gui/src/network/tests.rs` cover opening cancellation, stale results, polling and recorded audio; `crates/reco-gui/src/ui_tests.rs` covers form editing and publishing controls.
+In the GUI, load the rig calibration, then choose **Setup → Connect live…** and enter each camera's URL, timestamp offset and output frame rate. **Record / publish** uses the same processed-output job with optional source audio and RTMP/RTMPS publishing; file export also offers publishing. Preview pauses during output. **Stop and save** finalizes the live recording; reconnect explicitly to resume preview. Live input does not support seeking, file-frame sync offsets or quick recording. The GUI lifecycle tests in `crates/reco-gui/src/network/tests.rs` cover opening cancellation, stale results, polling and recorded audio; `crates/reco-gui/src/ui_tests.rs` covers form editing and publishing controls.
 
 ## Logging
 
@@ -101,17 +101,17 @@ Seven Rust crates. Strict dependency direction keeps the engine reusable as a li
 
 ```
 reco-core        GPU stitching engine (wgpu), shared pose control. No I/O, no domain logic.
-reco-io          FFmpeg decode/encode, GStreamer cameras, StitchJob API, stacked-video pack/unpack.
-reco-detect      Inference backends: ORT (CPU/CUDA/CoreML), NCNN, native TensorRT.
+reco-io          FFmpeg decode/encode, RTSP/RTMP, GStreamer/libcamera/V4L2, SourceSpec & StitchJob API, stacked-video pack/unpack.
+reco-detect      Inference backends: ORT (CPU/CUDA/TensorRT/CoreML/DirectML), native CoreML, NCNN, native TensorRT.
 reco-autocam     Panners (field, ball, sweep), ROI filters.
 reco-calibrate   Direct pixel alignment, stereo optimization, lens database, luma-only calibration API.
-reco-cli         Terminal consumer: stitch / calibrate / preview / camera / info.
+reco-cli         Terminal consumer: stitch / calibrate / preview / info (+ feature-gated camera / libcamera).
 reco-gui         Slint desktop consumer with wgpu preview + export UI.
 ```
 
-**Dependency direction:** `reco-cli` and `reco-gui` use `reco-autocam`, `reco-calibrate`, `reco-detect`, and `reco-io`, which depend on `reco-core`.
+**Dependency direction:** `reco-cli` and `reco-gui` sit at the top (`reco-cli` accesses `reco-detect` through `reco-autocam`), `reco-autocam` optionally uses `reco-detect`, `reco-calibrate` optionally uses `reco-io` (`io` feature), and every crate builds on `reco-core`.
 
-Push-based is the canonical ingestion path: consumers call `StitchCore::submit_frame` with a per-camera `FrameSet` each frame (interactive consumers use the `submit_frame_*_at_pose` variants). Batch file processing (`StitchSession::run`) is a thin pull-adapter on top.
+Push-based is the canonical ingestion path: consumers call `StitchCore::submit_frame` with a per-camera host `FrameSet` each frame, while interactive consumers use `StitchSession` (`prepare_preview_frame` / `present_preview_frame`) or `StitchCore::prepare_preview_frame` + `StitchCore::render_to_view`. Batch file processing (`StitchSession::run`) is a thin pull-adapter on top.
 
 ## Building
 
@@ -123,12 +123,12 @@ Prerequisites: Rust **1.92+** (workspace MSRV), FFmpeg development libraries, pk
 # Ubuntu / Debian (apt)
 sudo apt install libavcodec-dev libavformat-dev libavutil-dev \
     libswscale-dev libavdevice-dev libavfilter-dev libswresample-dev \
-    pkg-config clang
+    libfontconfig1-dev pkg-config clang libclang-dev
 
 # macOS (Homebrew)
 brew install ffmpeg pkg-config
 
-# Windows: FFmpeg 7.x binaries + LLVM/Clang, set FFMPEG_DIR env var
+# Windows: FFmpeg 7+ (8+ for dual-output RTMP) development binaries + LLVM/Clang, set FFMPEG_DIR env var
 
 # Build everything
 cargo build --release
@@ -146,7 +146,7 @@ Workspace feature flags exist only at real external, platform, or packaging depe
 | `libcamera` | `reco-io`, `reco-cli` | Raspberry Pi CSI camera capture via `rpicam-vid` |
 | `v4l2` | `reco-io`, `reco-cli` | Direct Linux V4L2 raw Bayer capture |
 | `rpi` | `reco-io`, `reco-cli` | Raspberry Pi FFmpeg hardware codec hooks |
-| `autocam` (default) / `detectors` | `reco-cli`, `reco-gui` / `reco-autocam` | Opt-out boundary separating pure CPU panning/tracking from `reco-detect` + `wgpu` |
+| `autocam` (default) / `detectors` | `reco-cli`, `reco-gui` / `reco-autocam`, `reco-cli` | Opt-out boundary separating pure CPU panning/tracking from `reco-detect` + `wgpu` |
 | `ort` (default) | `reco-detect`, `reco-autocam`, `reco-cli`, `reco-gui` | ONNX Runtime inference (CPU default) |
 | `cuda`, `tensorrt`, `coreml`, `directml` | `reco-detect`, `reco-autocam`, `reco-cli`, `reco-gui` | Hardware execution providers on top of `ort` |
 | `load-dynamic` | `reco-detect`, `reco-autocam`, `reco-cli`, `reco-gui` | Dynamically load `libonnxruntime` at runtime (desktop bundles) |

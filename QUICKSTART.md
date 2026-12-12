@@ -13,8 +13,8 @@ For AI tracking, select a compatible ONNX detector. For a release that includes 
 
 ## 2. Import & Calibrate
 
-- Click **Left Video** and select your left camera file(s)
-- Click **Right Video** and select your right camera file(s)
+- In the right **Workspace** panel (`Setup` tab), click **Add** next to **Left camera** and select your left camera file(s)
+- Click **Add** next to **Right camera** and select your right camera file(s)
 - Click **Auto Calibrate** and wait for it to finish
 
 Your stitched panorama should appear in the preview. Pan with mouse drag, zoom with scroll wheel.
@@ -23,24 +23,24 @@ Your stitched panorama should appear in the preview. Pan with mouse drag, zoom w
 
 If the image looks warped (curved lines that should be straight):
 
-- Open the right panel (button in the top bar)
-- Go to **Lens** > **Browse Profiles** and pick your camera model
-- Use **Lens Preview** to check that lines look straight
-- Click **Save Calibration** to write the updated calibration to disk (re-run **Auto Calibrate** if you also want to re-optimize alignment)
+- Open the right **Workspace** panel (button in the top bar) and switch to the **Adjust** tab
+- Expand **Lens** > **Browse profiles...** and pick your camera model (or click **Load from file...** inside the picker)
+- Toggle **Lens preview (single camera)** to check that lines look straight
+- Click **Save calibration** in the top bar to write the updated calibration to disk (re-run **Re-calibrate** if you also want to re-optimize alignment)
 
 ## 4. Set the Field Area
 
-Open the four-corner field editor in file preview. Place the four corners on the stitched image, check the outline, apply the region and save the calibration. The region limits tracking to the selected field.
+In the **Setup** tab (file mode), click **Set four corners** under **Tracking region**. Place the four corners on the stitched image, check the outline, apply the region and save the calibration. The region limits tracking to the selected field.
 
 ## 5. Export
 
-- Click **Export** in the top bar
+- Click **Export…** in the top bar
 - Pick resolution (1080p recommended) and output location
 - To enable AI tracking:
-  - Toggle **AI Tracking**
+  - Check **Enable** under **AI Tracking**
   - Select your ONNX model
-  - Set mode to **Field** and detection interval to **15**
-- Click **Start**
+  - Set tracking mode to **field** and detect every N frames to **15**
+- Click **Start export**
 
 ## 6. Debug AI Tracking (optional)
 
@@ -54,7 +54,7 @@ python3 scripts/visualize_detections.py export detections.jsonl left.mp4 right.m
     -c cal.json -o annotated.mp4
 ```
 
-This produces a side-by-side video with detection boxes, source-attached field corners, tracking state, and panner decisions overlaid.
+This produces a stacked annotated video (pass `--hstack` for side-by-side) with detection boxes, source-attached field corners, tracking state, and panner decisions overlaid.
 
 ## Tips
 

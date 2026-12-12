@@ -44,21 +44,21 @@ Where supported, hardware-decoded frames are imported directly as GPU textures w
 
 - **Live camera capture** — NVIDIA Jetson uses GStreamer NVMM DMA-BUF zero-copy into Vulkan (and direct NVMM handoff to native TensorRT); Raspberry Pi and generic Linux GStreamer, `libcamera`, and V4L2 capture paths use host memory.
 
-Pass `--no-zero-copy` on the CLI if you need host-memory frames (for example, when running CPU ONNX Runtime detection without TensorRT).
+Pass `--no-zero-copy` on the CLI if you need host-memory frames (for example, when running NCNN detection, 90°/270° rotated cameras under `wgpu` detection, or bypassing GPU zero-copy decode while keeping hardware decode).
 
 ## Lookahead Memory Budgets
 
-AI tracking lookahead buffers `N + 1` decoded frames ahead of the virtual camera so pans anticipate play smoothly. Rather than risking out-of-memory crashes on high-resolution or 10-bit footage, Reco enforces a hard admission budget before starting:
+AI tracking lookahead buffers `N + 1` decoded frames ahead of the virtual camera so pans anticipate play smoothly. Reco bounds retained lookahead image storage (tested in `crates/reco-core/src/lookahead.rs` and `crates/reco-core/src/session/tests/lookahead.rs`), covering retained frame payloads rather than total process memory or driver overhead:
 
-- **Discrete GPUs (Linux CUDA / Windows DXGI / Intel Mac):** Caps lookahead image memory at `70%` of total VRAM with a `512 MiB` free reserve.
-- **Unified memory (Apple Silicon):** Caps against host memory headroom (`min(25% total, 50% available, available - 2 GiB)`) to prevent macOS memory-compressor thrashing.
-- **Host-RAM lookahead:** Caps at `50%` of available RAM, respecting Linux cgroup memory limits.
+- **Discrete GPUs (Linux CUDA / Windows DXGI / Intel Mac):** Caps the native lookahead pool at `min(free - 512 MiB, 70% total)` VRAM when a VRAM query is available (falling back to allocation-time error handling if unavailable).
+- **Unified memory (Apple Silicon):** Caps against both Metal's working-set headroom (`min(free - 512 MiB, 70% working set)`) and host memory headroom (`min(25% total, 50% available, available - 2 GiB)`).
+- **Host-RAM lookahead:** Caps at `50%` of available RAM (respecting Linux cgroup memory limits) and charges retained frames as they enter the buffer (`crates/reco-io/src/lookahead.rs`, `crates/reco-core/src/session/run_loop.rs`).
 
-If the requested `--lookahead` exceeds the available budget, Reco fails fast and reports the maximum duration that fits in memory rather than silently shortening lookahead.
+When the retained-image allowance is exceeded, Reco fails with an error reporting the budget and maximum fitting frames rather than silently shortening lookahead.
 
 ## Telemetry & Profiling
 
-- **Always-on telemetry:** `TelemetryCollector` records per-frame timings (`decode`, `upload`, `stitch`, `readback`, `submit`, `detection`, `tracking`) in a zero-allocation 256-frame ring buffer without GPU sync points. In `reco-gui`, expand **Export diagnostics** in the `Adjust` tab to see live FPS, p99 frame time, stage breakdown, and encoder backpressure.
+- **Always-on telemetry:** `TelemetryCollector` records disjoint per-frame pipeline timings (`source_wait`, `upload`, `detection`, `tracking`, `stitch`, `readback`, `submit`, `sink_wait`) in a zero-allocation 256-frame ring buffer without GPU sync points; `StitchSession::telemetry_snapshot` combines those samples with per-sink worker statistics, fixed structural pipeline delay, bottleneck classification, and session health (`crates/reco-core/src/telemetry.rs`, `crates/reco-core/src/session/mod.rs`). In `reco-gui`, expand **Export diagnostics** in the `Adjust` tab to see live FPS, p99 frame time, stage breakdown, bottleneck, pipeline delay, health, and encoder backpressure.
 - **Perfetto / Chrome traces:** Build `reco-cli` with `--features profiling` to emit `reco-trace.json` via `tracing-chrome`, viewable in [Perfetto UI](https://ui.perfetto.dev) or `chrome://tracing`:
 
 ```bash

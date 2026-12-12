@@ -13,14 +13,14 @@ This directory is the single source of truth for Reco's technical and user docum
   - [`encoding.md`](./encoding.md) — Color passthrough, 10-bit HDR, live encoder/container catalogs (`<!-- generated:encoders -->`, `<!-- generated:containers -->`), audio, and RTMP
   - [`tracking.md`](./tracking.md) — Tracking modes, field ROI, and detection backends
   - [`performance.md`](./performance.md) — GPU backends, NV12/P010 triple buffering, zero-copy decode matrix, lookahead budgets, and profiling
-  - [`supported-cameras.md`](./supported-cameras.md) — Rig requirements, projections, KB4 lens profiles, and IMU/audio sync
+  - [`supported-cameras.md`](./supported-cameras.md) — Rig requirements, projections, KB4 lens profiles, and audio/IMU sync
   - [`api-reference.md`](./api-reference.md) — Rust crate entry points, traits, and Cargo features
 - **Code-generated catalogs (`docs/generated/*.json`):**
   - [`generated/encoders.json`](./generated/encoders.json) — Emitted from `ALL_ENCODERS` and `ContainerPolicy` in `reco-io`
   - [`generated/decode_paths.json`](./generated/decode_paths.json) — Emitted from `ALL_DECODE_PATHS` in `reco-io`
   - [`generated/detectors.json`](./generated/detectors.json) — Emitted from `ALL_DETECTOR_BACKENDS` in `reco-detect`
   - [`generated/cli.json`](./generated/cli.json) — Emitted from `Cli::command()` (`clap`) in `reco-cli`
-- **Assets (`docs/assets/`):** Optional SVG/PNG illustrations referenced via standard relative links (`![Caption](./assets/diagram.svg)`) so they render on both GitHub and the website.
+- **Assets (`docs/assets/`):** Optional SVG/PNG illustrations referenced via standard relative Markdown image links (for example, `![Caption](./assets/<diagram>.svg)`) so they render on both GitHub and the website.
 
 ## Authoring Principles
 
@@ -31,7 +31,7 @@ This directory is the single source of truth for Reco's technical and user docum
 
 ## Regenerating Catalogs
 
-`cargo test` checks that `docs/generated/*.json` matches the Rust source and fails if anything drifts. To update snapshots after changing encoders, containers, decode paths, detector backends, or CLI flags:
+`cargo test` checks that `docs/generated/*.json` matches the Rust source and fails if anything drifts (enforced on every PR by the `test` job in `.github/workflows/rust.yml`, which tests `reco-io`, `reco-detect`, and `reco-cli`). To update snapshots after changing encoders, containers, decode paths, detector backends, or CLI flags:
 
 ```bash
 RECO_UPDATE_DOCS=1 cargo test -p reco-io --lib exported_encoder_catalog_matches_docs_json
@@ -42,4 +42,4 @@ RECO_UPDATE_DOCS=1 cargo test -p reco-cli --bin reco exported_cli_reference_matc
 
 ## Periodic Review
 
-Catalog drift is caught on every PR by `cargo test`. Prose pages (`docs/*.md`) are reviewed periodically against merged commits and nightly end-to-end test results (tracked in [#559](https://github.com/reco-project/video-stitcher/issues/559)).
+Catalog drift is caught on every PR by the `test` job in `.github/workflows/rust.yml`. Prose pages (`docs/*.md`) are reviewed periodically against merged commits and CI / hardware test results (tracked in [#559](https://github.com/reco-project/video-stitcher/issues/559)).
