@@ -1874,9 +1874,8 @@ mod tests {
     }
 
     /// Issue #453 + PR #532: under heavy minification with high-frequency
-    /// textured sources, valid-tap RGSS preserves exact DstAlpha blend-boundary
-    /// ownership (0 darkened right-only pixels, 0 isolated-draw mismatches) and
-    /// never bleeds black border samples into covered lens/plane edges.
+    /// textured sources, valid-tap RGSS preserves blend-boundary ownership and
+    /// coverage, never bleeding black border samples into covered lens/plane edges.
     #[test]
     fn rgss_preserves_blend_boundaries_and_coverage_under_minification() {
         use crate::render::color::YuvColor;
@@ -1949,21 +1948,60 @@ mod tests {
 
             #[cfg(feature = "gpu")]
             if let Some(combined) = render_gpu_nv12(&cal, &viewport, sizes, &planes, pose, true) {
+                // WGSL / SPIR-V `atan2` inherits `atan`'s error bound (up to 4096 ULP;
+                // Mesa lavapipe's polynomial `atan2` differs from `f64` by ~1.5e-6 rad,
+                // shifting normalized UV by ~2.4e-6 on steep lenses). Pixels within
+                // `GPU_UV_BOUNDARY_EPS` (~0.005 output px, ~80x narrower than the RGSS
+                // tap reach) of `[0, 1]^2` are not guaranteed to classify identically
+                // between CPU `f64` and GPU `f32`, so they may discard cleanly to 0 or
+                // render bright (>= 165), but must never partially darken (1..165).
+                const GPU_UV_BOUNDARY_EPS: f64 = 1e-4;
+                let uv_margin = |s: super::SurfaceUv| s.u.min(1.0 - s.u).min(s.v).min(1.0 - s.v);
+                let mut checked_gpu_edges = 0usize;
+                let mut gpu_uncovered_black = 0usize;
+                let mut gpu_only_boundary = 0usize;
+
                 for py in 0..viewport.height {
                     for px in 0..viewport.width {
                         let ndc = viewport.pixel_ndc(px, py);
                         let off = ((py * viewport.width + px) * 4) as usize;
-                        let covered = maps[0].0.sample_uv(ndc).is_some()
-                            || maps[1].0.sample_uv(ndc).is_some();
-                        if covered {
+                        let px_r = combined[off];
+                        assert!(
+                            px_r == 0 || px_r >= 165,
+                            "{label} ({px},{py}) GPU pixel partially darkened to {px_r} (border bleed or weight sum < 1?)"
+                        );
+                        let m0 = maps[0].0.sample_uv(ndc);
+                        let m1 = maps[1].0.sample_uv(ndc);
+                        let best_margin = [m0, m1]
+                            .into_iter()
+                            .flatten()
+                            .map(uv_margin)
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        if best_margin >= GPU_UV_BOUNDARY_EPS {
                             assert!(
-                                combined[off] >= 165,
-                                "{label} ({px},{py}) GPU edge pixel darkened to {} (border bleed?)",
-                                combined[off]
+                                px_r >= 165,
+                                "{label} ({px},{py}) GPU edge pixel darkened to {px_r} (margin={best_margin:.3e})"
                             );
+                            if best_margin < 0.01 {
+                                checked_gpu_edges += 1;
+                            }
+                        } else if m0.is_none() && m1.is_none() {
+                            if px_r == 0 {
+                                gpu_uncovered_black += 1;
+                            } else {
+                                gpu_only_boundary += 1;
+                            }
                         }
                     }
                 }
+                assert!(
+                    checked_gpu_edges > 100,
+                    "{label}: expected >100 covered GPU edge pixels within RGSS tap reach, got {checked_gpu_edges}"
+                );
+                assert!(
+                    gpu_uncovered_black > 1000 && gpu_only_boundary <= 16,
+                    "{label}: unexpected GPU background coverage (black={gpu_uncovered_black}, gpu_only={gpu_only_boundary})"
+                );
             }
         }
     }
