@@ -20,7 +20,7 @@ Rate-controlled hardware encoders share one codec-level 1080p30 8-bit baseline (
 ## Delivery Modes, GOP & B-Frames
 
 - **Default GOP** — Offline exports default to a 2-second keyframe interval (`round(fps × 2)`) unless `--gop` / `gop_size` is explicitly configured.
-- **Offline B-frames (`bf=2`)** — Enabled automatically on non-fragmented local file exports (MP4, MOV, MKV) for H.264/HEVC NVENC, QuickSync, VideoToolbox, `libx264`, and `libx265` (option matrix covered by `crates/reco-io/src/ffmpeg/encoder/tests/spec_matrix.rs`; monotonic DTS and `DTS <= PTS` packet ordering covered by `b_frame_packets_maintain_monotonic_dts_and_dts_le_pts_across_containers` in `crates/reco-io/tests/encoder_timing.rs`). If a hardware driver rejects B-frames at open time, Reco retries the same encoder with `bf=0` before falling back to the next candidate (`crates/reco-io/src/ffmpeg/encoder.rs`).
+- **Offline B-frames (`bf=2`)** — Enabled automatically on non-fragmented local file exports (MP4, MOV, MKV) for H.264/HEVC NVENC, QuickSync, VideoToolbox, `libx264`, and `libx265` (option invariants covered by `crates/reco-io/src/ffmpeg/encoder/tests/catalog_invariants.rs`; monotonic DTS and `DTS <= PTS` packet ordering covered by `vfr_timing_invalid_pts_rejection_and_b_frame_dts_ordering` in `crates/reco-io/tests/encoder_pipeline.rs`). If a hardware driver rejects B-frames at open time, Reco retries the same encoder with `bf=0` before falling back to the next candidate (`crates/reco-io/src/ffmpeg/encoder.rs`).
 - **Zero-reorder paths (`bf=0`)** — Live RTMP/RTMPS streams, FLV, fragmented MP4 (`Mp4Fragmented`), and low-latency preview/replay recording enforce `bf=0` (`DTS == PTS`). VAAPI, AMF, MediaFoundation, V4L2 M2M, and MediaCodec also emit `bf=0` for driver stability.
 - **AV1 reordering** — AV1 encoders (`av1_nvenc`, `av1_qsv`, `av1_amf`, `av1_vaapi`, `libsvtav1`, `libaom-av1`) manage alt-ref / internal frame reordering natively (`codec-managed`, `bf` omitted).
 
@@ -48,7 +48,7 @@ Encoders are tried in hardware-first order within each codec.
 <!-- generated:containers -->
 
 - **Audio** — File and chained-clip exports pass through audio from one selected camera aligned to the output window (preserving sync across silent chapters). Live RTSP audio uses a bounded buffer.
-- **Dual-output RTMP / RTMPS** — Streams H.264 + AAC/MP3 alongside a local file recording (synthesizing silent AAC if no source audio is present). Requires FFmpeg 8+ and isolates network failures so a dropped stream never interrupts the local recording.
+- **Dual-output RTMP / RTMPS** — Streams H.264 + AAC/MP3 alongside a local file recording (synthesizing silent AAC if no source audio is present) through `reco_io::egress::PacketTee`, with bounded non-blocking queuing, keyframe-aligned overflow recovery, and reconnect isolation so a slow or dropped stream never blocks or aborts the local recording (covered by `crates/reco-io/src/egress/tests.rs`).
 
 ## Why Per-Frame ROI Encoding Is Not Enabled
 

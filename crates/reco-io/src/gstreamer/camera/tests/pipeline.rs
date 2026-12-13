@@ -1,8 +1,10 @@
 //! Camera/image identity through GStreamer capture, inference, lookahead, and encoding.
 
 use super::super::*;
-use crate::adapters::FfmpegFileEncoder;
-use crate::ffmpeg::{decoder::VideoDecoder, encoder::EncoderConfig};
+use crate::ffmpeg::{
+    decoder::VideoDecoder,
+    encoder::{EncoderConfig, VideoEncoder},
+};
 use gstreamer_app::AppSrc;
 use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
@@ -189,28 +191,38 @@ fn supplied_capture_uses_job_detection_lookahead_and_output() {
             let measurements = Measurements::default();
             let detected = measurements.clone();
             let (source, inputs) = test_source(nv12, None);
-            let result = crate::StitchJob::from_source(
-                ScriptedCapture {
+            let result = crate::run_stitch_job(
+                crate::StitchInput::supplied(ScriptedCapture {
                     source,
                     inputs,
                     index: 0,
-                },
-                calibration(),
+                }),
+                calibration().into(),
                 &path,
+                crate::StitchConfig {
+                    cpu_stitch: true,
+                    geometry: crate::OutputGeometry::Fixed {
+                        width: W,
+                        height: H,
+                        fixed_pose: None,
+                    },
+                    encoder_name: Some("libx264".into()),
+                    quality: crate::output::Quality::Value(100),
+                    lookahead_secs: lookahead,
+                    lookahead_memory_bytes: Some(1024 * 1024),
+                    ..Default::default()
+                },
+                crate::StitchHooks {
+                    on_session: Some(Box::new(move |session, _| {
+                        session.set_constrained_look(false);
+                        session.set_detector(Box::new(RecordingDetector(detected)));
+                        session.set_detection_interval(1);
+                        Ok(())
+                    })),
+                    ..Default::default()
+                },
+                &Arc::new(AtomicBool::new(false)),
             )
-            .cpu()
-            .resolution(W, H)
-            .encoder_name("libx264")
-            .quality(crate::output::Quality::Value(100))
-            .lookahead(lookahead)
-            .lookahead_memory_limit(1024 * 1024)
-            .on_session(move |session, _| {
-                session.set_constrained_look(false);
-                session.set_detector(Box::new(RecordingDetector(detected)));
-                session.set_detection_interval(1);
-                Ok(())
-            })
-            .run(&Arc::new(AtomicBool::new(false)))
             .unwrap();
             assert_eq!(result.frames_processed, TIMES.len() as u64);
             check_encoded(&path);
@@ -308,7 +320,7 @@ fn bounded_live_reuse_survives_inference_lookahead_and_encoding() {
                 session.set_lookahead(depth, usize::MAX);
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("reuse.mp4");
-                let encoder = FfmpegFileEncoder::new(
+                let encoder = VideoEncoder::open_rendered(
                     &path,
                     W,
                     H,

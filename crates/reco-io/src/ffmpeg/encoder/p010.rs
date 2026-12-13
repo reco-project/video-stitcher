@@ -4,23 +4,14 @@ use ffmpeg_next::{format::Pixel, frame::Video};
 
 pub(super) fn stage(input: &[u8], frame: &mut Video) {
     let row_bytes = frame.width() as usize * 2;
-    let (y, uv) = input.split_at(row_bytes * frame.height() as usize);
+    let h = frame.height() as usize;
+    let (y, uv) = input.split_at(row_bytes * h);
     match frame.format() {
         Pixel::P010LE => {
-            for (plane, source) in [(0, y), (1, uv)] {
-                let stride = frame.stride(plane);
-                let dst = frame.data_mut(plane);
-                if stride == row_bytes {
-                    dst[..source.len()].copy_from_slice(source);
-                } else {
-                    for (src, dst) in source
-                        .chunks_exact(row_bytes)
-                        .zip(dst.chunks_exact_mut(stride))
-                    {
-                        dst[..row_bytes].copy_from_slice(src);
-                    }
-                }
-            }
+            let y_stride = frame.stride(0);
+            let uv_stride = frame.stride(1);
+            super::copy_plane_strided(frame.data_mut(0), y_stride, y, row_bytes, h);
+            super::copy_plane_strided(frame.data_mut(1), uv_stride, uv, row_bytes, h / 2);
         }
         Pixel::YUV420P10LE => {
             // Planar 10-bit samples occupy the low bits of each LE word.
@@ -81,31 +72,24 @@ mod tests {
     }
 
     #[test]
-    fn stages_p010le_with_padded_strides() {
-        let mut frame = Video::new(Pixel::P010LE, 6, 2);
-        frame.data_mut(0).fill(0xab);
-        frame.data_mut(1).fill(0xab);
+    fn stages_p010le_and_planar_10bit_with_padded_strides() {
         let input = packed_input();
-        stage(&input, &mut frame);
-        check_plane(&frame, 0, 12, &input[..24]);
-        check_plane(&frame, 1, 12, &input[24..]);
-    }
+        let mut p010 = Video::new(Pixel::P010LE, 6, 2);
+        p010.data_mut(0).fill(0xab);
+        p010.data_mut(1).fill(0xab);
+        stage(&input, &mut p010);
+        check_plane(&p010, 0, 12, &input[..24]);
+        check_plane(&p010, 1, 12, &input[24..]);
 
-    #[test]
-    fn stages_planar_10bit_with_lsb_alignment_and_separate_chroma() {
-        let mut frame = Video::new(Pixel::YUV420P10LE, 6, 2);
+        let mut planar = Video::new(Pixel::YUV420P10LE, 6, 2);
         for plane in 0..3 {
-            frame.data_mut(plane).fill(0xab);
+            planar.data_mut(plane).fill(0xab);
         }
-        stage(&packed_input(), &mut frame);
-        let as_bytes = |samples: &[u16]| -> Vec<u8> {
-            samples
-                .iter()
-                .flat_map(|sample| sample.to_le_bytes())
-                .collect()
-        };
-        check_plane(&frame, 0, 12, &as_bytes(LUMA));
-        check_plane(&frame, 1, 6, &as_bytes(&[0, 64, 512]));
-        check_plane(&frame, 2, 6, &as_bytes(&[1023, 940, 511]));
+        stage(&input, &mut planar);
+        let as_bytes =
+            |samples: &[u16]| -> Vec<u8> { samples.iter().flat_map(|s| s.to_le_bytes()).collect() };
+        check_plane(&planar, 0, 12, &as_bytes(LUMA));
+        check_plane(&planar, 1, 6, &as_bytes(&[0, 64, 512]));
+        check_plane(&planar, 2, 6, &as_bytes(&[1023, 940, 511]));
     }
 }

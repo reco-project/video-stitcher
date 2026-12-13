@@ -22,7 +22,7 @@ def verify_media_features(run, ffmpeg):
             raise ValueError(f"missing protocol: {protocol}")
     for category, required in (
         ("demuxers", ("rtsp", "mov")),
-        ("muxers", ("fifo", "flv", "mp4")),
+        ("muxers", ("flv", "mp4")),
         ("decoders", ("h264", "aac")),
         ("encoders", ("libx264", "aac")),
     ):
@@ -140,11 +140,14 @@ def verify(directory: Path):
             print("Packaged CLI: 12 ordered CPU-rendered colour frames passed (8/255 channel tolerance).")
     print("Pinned runtime, protocol availability and 12-frame lossless round trip passed.")
     if io_tests.is_file():
-        case = "ffmpeg::output_io::tests::overflow::fifo_overflow_resumes_on_video_keyframes_with_audio"
-        listed = run(io_tests, case, "--exact", "--list").decode().splitlines()
-        if f"{case}: test" not in listed:
-            raise ValueError("the packaged Reco I/O recovery regression is missing")
-        print(run(io_tests, case, "--exact", "--ignored", "--test-threads=1").decode())
+        for case in (
+            "egress::tests::overflow_drops_non_keyframes_and_recovers_cleanly_on_next_keyframe",
+            "egress::tests::rtmp_validation_silent_audio_and_stalled_peer_isolation",
+        ):
+            listed = run(io_tests, case, "--exact", "--list").decode().splitlines()
+            if f"{case}: test" not in listed:
+                raise ValueError(f"the packaged Reco I/O egress regression is missing: {case}")
+            print(run(io_tests, case, "--exact", "--test-threads=1").decode())
     if detect_tests.is_file():
         case = "ort_session::provider_tests::required_host_session_runs_identity"
         if f"{case}: test" not in run(detect_tests, case, "--exact", "--list").decode().splitlines():

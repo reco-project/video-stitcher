@@ -5,11 +5,14 @@
 //! FFmpeg (files, network streams) and GStreamer (live cameras).
 //!
 //! Enable backends via feature flags:
-//! - `ffmpeg` (default): file decode/encode, RTSP video input, RTMP/RTMPS output, and stacked-video replay wrappers (protocol availability depends on the FFmpeg build).
+//! - `ffmpeg` (default): file decode/encode, RTSP video input, RTMP/RTMPS egress, and stacked-video replay wrappers (protocol availability depends on the FFmpeg build).
 //! - `gpu` (default): native texture sources, GPU stitching, and GPU atlas replay recording. FFmpeg hardware codecs remain available without this feature.
 //! - `gstreamer`: live camera capture (Jetson ISP, V4L2, etc.)
 //! - `rpi`: Raspberry Pi FFmpeg hardware codec hooks
 //! - `profiling`: tracing spans (forwards `reco-core/profiling`)
+
+#[cfg(feature = "ffmpeg")]
+pub mod egress;
 
 #[cfg(feature = "ffmpeg")]
 pub mod ffmpeg;
@@ -23,7 +26,6 @@ pub use decoder_cleanup::DecoderCleanup;
 #[cfg(feature = "gstreamer")]
 pub mod gstreamer;
 
-pub mod adapters;
 pub mod calibration_archive;
 pub mod capabilities;
 pub mod frame_sync;
@@ -53,7 +55,7 @@ mod zero_copy;
 pub mod stacked_video;
 
 #[cfg(feature = "ffmpeg")]
-pub use file_source::{FileSource, StackedGrid};
+pub use file_source::{FileSource, RecordingInspection, StackedGrid, inspect_recordings};
 
 pub use source::{
     FileInput, GstreamerConfig, GstreamerPixelFormat, OpenMode, OpenedSource, RtspConfig,
@@ -61,7 +63,10 @@ pub use source::{
 };
 
 #[cfg(feature = "ffmpeg")]
-pub use stitch_job::{StitchJob, StitchResult};
+pub use stitch_job::{
+    CalibrationInput, OutputGeometry, ReplayConfig, StitchConfig, StitchError, StitchHooks,
+    StitchInput, StitchResult, run_stitch_job,
+};
 
 pub use window::{ProcessingWindow, ProcessingWindowError, ResolvedWindow};
 

@@ -158,25 +158,16 @@ pub(crate) struct LiveInputArgs {
 }
 
 impl LiveInputArgs {
-    pub(super) fn job(
+    pub(super) fn source_spec(
         &self,
         inputs: &[String],
         input_layout: Option<InputLayout>,
-        calibration: reco_core::calibration::Calibration,
-        output: &str,
-    ) -> anyhow::Result<reco_io::StitchJob> {
-        let mut spec = build_file_or_stacked_spec(
-            inputs,
-            input_layout,
-            calibration.projection.camera_count(),
-        )?;
+        camera_count: usize,
+    ) -> anyhow::Result<SourceSpec> {
+        let mut spec = build_file_or_stacked_spec(inputs, input_layout, camera_count)?;
         if spec.is_file() {
             anyhow::ensure!(self.rtsp_fps.is_none(), "RTSP options require RTSP inputs");
-            return Ok(reco_io::StitchJob::with_calibration(
-                spec,
-                calibration,
-                output,
-            ));
+            return Ok(spec);
         }
 
         let fps = self.rtsp_fps.ok_or_else(|| {
@@ -214,11 +205,7 @@ impl LiveInputArgs {
             self.rtsp_max_age_ms,
             self.rtsp_queue
         );
-        Ok(reco_io::StitchJob::with_calibration(
-            spec,
-            calibration,
-            output,
-        ))
+        Ok(spec)
     }
 }
 

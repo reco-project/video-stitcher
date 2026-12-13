@@ -237,7 +237,7 @@ struct AppState {
     preview_dirty: bool,
     coverage_error_reported: bool,
     /// Interrupt flag for a running export. Set to true when the user
-    /// clicks Cancel; StitchJob checks it between frames and aborts.
+    /// clicks Cancel; the stitch job checks it between frames and aborts.
     export_interrupted: Arc<AtomicBool>,
     /// Join handle for the export worker. Held so the timer can see
     /// when the export finishes (via try_recv on export_rx).
@@ -1206,9 +1206,10 @@ impl AppState {
             low_latency: true,
             ..Default::default()
         };
-        let encoder =
-            reco_io::adapters::FfmpegFileEncoder::new(&path, rec_w, rec_h, fps_r, &config)
-                .map_err(|e| format!("Failed to start recording: {e}"))?;
+        let encoder = reco_io::ffmpeg::encoder::VideoEncoder::open_rendered(
+            &path, rec_w, rec_h, fps_r, &config,
+        )
+        .map_err(|e| format!("Failed to start recording: {e}"))?;
         let enc_name = encoder.encoder_name().to_owned();
 
         let bridge = self.bridge.as_mut().ok_or("No pipeline")?;
@@ -3345,7 +3346,7 @@ fn main() -> anyhow::Result<()> {
     //
     // "Open" populates default values from current state (blend width
     // from preview, output path blank so user must pick one). "Start"
-    // spawns a background thread running StitchJob; progress flows
+    // spawns a background thread running `reco_io::run_stitch_job`; progress flows
     // back via invoke_from_event_loop so Slint properties stay on the
     // UI thread. "Cancel" flips the AtomicBool the job polls.
 
@@ -4072,7 +4073,7 @@ fn main() -> anyhow::Result<()> {
             }
 
             // Finalizing is now signaled explicitly by the export thread
-            // via StitchJob::on_finalizing(), no timer heuristic needed.
+            // via StitchHooks::on_finalizing, no timer heuristic needed.
 
             // Expire aged toasts (Tier 3a).
             if !s.toasts.is_empty()

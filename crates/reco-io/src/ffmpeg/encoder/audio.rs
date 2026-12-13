@@ -1,19 +1,35 @@
-//! Encoded audio selection and timestamp mapping for shared output packets.
-use super::super::live_audio::{LiveAudio, TIME_BASE};
-use super::*;
+//! Encoded audio stream copy (multi-segment files or live RTSP) and timestamp mapping.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+use ffmpeg_next::{self as ffmpeg, Rational, codec, format};
+
+use super::super::live_audio::{LiveAudio, TIME_BASE as LIVE_AUDIO_TIME_BASE};
+use super::{EncodeError, EncoderConfig};
+
+pub(super) fn seconds_to_pts(secs: f64, time_base: Rational) -> i64 {
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0;
+    }
+    let ts = (secs * f64::from(ffmpeg::ffi::AV_TIME_BASE)).round() as i64;
+    // SAFETY: pure rational rescaling with valid time bases.
+    unsafe {
+        ffmpeg::sys::av_rescale_q(
+            ts,
+            Rational(1, ffmpeg::ffi::AV_TIME_BASE).into(),
+            time_base.into(),
+        )
+    }
+}
 
 pub(super) enum AudioPassthrough {
     File(Box<FileAudio>),
-    Live {
-        source: LiveAudio,
-        index: usize,
-        time_base: Rational,
-    },
+    Live(LiveAudio),
 }
 
 impl AudioPassthrough {
     pub(super) fn open(
-        octx: &mut format::context::Output,
         config: &EncoderConfig,
         live: Option<LiveAudio>,
     ) -> Result<Option<Self>, EncodeError> {
@@ -23,43 +39,41 @@ impl AudioPassthrough {
                     "select either live or file audio".into(),
                 ));
             }
-            let mut stream = octx.add_stream(ffmpeg::encoder::find(codec::Id::None))?;
-            stream.set_parameters(source.parameters.clone());
-            stream.set_time_base(TIME_BASE);
-            // SAFETY: this newly added stream owns writable parameters.
-            unsafe {
-                (*stream.parameters().as_mut_ptr()).codec_tag = 0;
-            }
-            return Ok(Some(Self::Live {
-                source,
-                index: stream.index(),
-                time_base: TIME_BASE,
-            }));
+            return Ok(Some(Self::Live(source)));
         }
         match &config.audio_source {
-            Some(paths) => Ok(FileAudio::open(octx, paths, config.audio_window)?
-                .map(|file| Self::File(Box::new(file)))),
+            Some(paths) => {
+                Ok(FileAudio::open(paths, config.audio_window)?
+                    .map(|file| Self::File(Box::new(file))))
+            }
             None => Ok(None),
         }
     }
 
-    pub(super) fn refresh_time_base(&mut self, octx: &format::context::Output) {
-        let (index, time_base) = match self {
-            Self::File(file) => (file.output_stream_index, &mut file.output_time_base),
-            Self::Live {
-                index, time_base, ..
-            } => (*index, time_base),
-        };
-        *time_base = octx
-            .stream(index)
-            .expect("audio stream we just added")
-            .time_base();
+    pub(super) fn parameters(&self) -> codec::Parameters {
+        match self {
+            // Deep-copy `AVStream::codecpar` so live egress threads never read it
+            // concurrently while libavformat's demuxer mutates stream fields in place.
+            Self::File(file) => file
+                .ictx
+                .stream(file.input_stream_index)
+                .expect("selected audio stream")
+                .parameters()
+                .clone(),
+            Self::Live(source) => source.parameters.clone(),
+        }
+    }
+
+    pub(super) fn set_time_base(&mut self, tb: Rational) {
+        if let Self::File(file) = self {
+            file.output_time_base = tb;
+        }
     }
 
     pub(super) fn time_base(&self) -> Rational {
         match self {
             Self::File(file) => file.output_time_base,
-            Self::Live { time_base, .. } => *time_base,
+            Self::Live(_) => LIVE_AUDIO_TIME_BASE,
         }
     }
 
@@ -69,50 +83,26 @@ impl AudioPassthrough {
     ) -> Result<Option<ffmpeg::Packet>, EncodeError> {
         match self {
             Self::File(file) => file.next_until(max_pts),
-            Self::Live {
-                source,
-                index,
-                time_base,
-            } => {
-                let Some(mut packet) = source
-                    .next_until(max_pts.rescale(*time_base, TIME_BASE))
-                    .map_err(EncodeError::InvalidConfig)?
-                else {
-                    return Ok(None);
-                };
-                packet.set_stream(*index);
-                packet.rescale_ts(TIME_BASE, *time_base);
-                Ok(Some(packet))
-            }
+            Self::Live(source) => source
+                .next_until(max_pts)
+                .map_err(EncodeError::InvalidConfig),
         }
     }
 }
 
-/// State for copying audio from one or more input files to the output.
-///
-/// Each chapter keeps its position on the video timeline, including chapters
-/// without audio. Packet times are translated only after the muxer fixes its time base.
+/// Multi-segment file audio stream copy preserving chapter positions on the video timeline.
 pub(super) struct FileAudio {
     ictx: format::context::Input,
-    /// Audio stream index in the current input file.
     input_stream_index: usize,
-    /// Audio stream index in the output file.
-    output_stream_index: usize,
-    /// Current input audio stream time base (for rescaling).
     input_time_base: Rational,
-    /// Output audio stream time base.
     output_time_base: Rational,
-    /// Source time window `[start, end)` for copied audio.
     window: crate::ProcessingWindow,
     exhausted: bool,
-    remaining_segments: std::collections::VecDeque<PathBuf>,
-    /// Offset of the current file's presentation origin on the combined timeline.
+    remaining_segments: VecDeque<PathBuf>,
     shift_secs: f64,
     chapter_start_secs: f64,
-    /// Next chapter's video start, in seconds from the start of the whole chain.
     next_start_secs: f64,
     chained: bool,
-    /// One already-mapped packet beyond the current video decode time.
     pending: Option<ffmpeg::Packet>,
 }
 
@@ -147,19 +137,15 @@ fn chapter_timing(ictx: &format::context::Input) -> Result<(f64, f64), EncodeErr
 }
 
 impl FileAudio {
-    /// Set up audio passthrough by adding an audio stream to the output context.
-    ///
-    /// Called before `write_header`. Returns `None` if no audio stream falls within `window`.
     fn open(
-        octx: &mut format::context::Output,
         sources: &[PathBuf],
         window: crate::ProcessingWindow,
-    ) -> Result<Option<FileAudio>, EncodeError> {
+    ) -> Result<Option<Self>, EncodeError> {
         let chained = sources.len() > 1;
-        let mut remaining_segments: std::collections::VecDeque<_> =
-            sources.iter().cloned().collect();
+        let mut remaining_segments: VecDeque<_> = sources.iter().cloned().collect();
         let mut next_start_secs = 0.0;
         let start_time_secs = window.start();
+
         let (source_path, mut ictx, shift_secs, chapter_start_secs) = loop {
             if window.end().is_some_and(|end| next_start_secs >= end) {
                 return Ok(None);
@@ -182,43 +168,27 @@ impl FileAudio {
                 break (path, ictx, shift, chapter_start_secs);
             }
         };
+
         let audio_stream = ictx
             .streams()
             .best(ffmpeg::media::Type::Audio)
             .expect("selected an audible chapter");
         let input_stream_index = audio_stream.index();
         let input_time_base = audio_stream.time_base();
-        let codec_params = audio_stream.parameters();
-
-        // Add an audio stream to the output with copied codec parameters.
-        let mut ost = octx.add_stream(ffmpeg::encoder::find(codec::Id::None))?;
-        ost.set_parameters(codec_params);
-        // SAFETY: set codec_tag to 0 so the muxer picks the right tag
-        // for the container format. codec_par is valid for the stream's lifetime.
-        unsafe {
-            (*ost.parameters().as_mut_ptr()).codec_tag = 0;
-        }
-
-        let output_stream_index = ost.index();
-        let output_time_base = ost.time_base();
 
         if start_time_secs > shift_secs {
             let seek_ts = ((start_time_secs - shift_secs) * f64::from(ffmpeg::ffi::AV_TIME_BASE))
                 .round() as i64;
             match ictx.seek(seek_ts, ..seek_ts) {
-                Ok(()) => {
-                    log::info!(
-                        "Audio passthrough: seeking {} to {start_time_secs:.3}s",
-                        source_path.display()
-                    );
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Audio passthrough seek to {start_time_secs:.3}s failed for {} ({e}); \
-                         falling back to packet filtering from the beginning",
-                        source_path.display()
-                    );
-                }
+                Ok(()) => log::info!(
+                    "Audio passthrough: seeking {} to {start_time_secs:.3}s",
+                    source_path.display()
+                ),
+                Err(e) => log::warn!(
+                    "Audio passthrough seek to {start_time_secs:.3}s failed for {} ({e}); \
+                     falling back to packet filtering from the beginning",
+                    source_path.display()
+                ),
             }
         }
 
@@ -231,12 +201,11 @@ impl FileAudio {
                 .unwrap_or(codec::Id::None),
         );
 
-        Ok(Some(FileAudio {
+        Ok(Some(Self {
             ictx,
             input_stream_index,
-            output_stream_index,
             input_time_base,
-            output_time_base,
+            output_time_base: input_time_base,
             window,
             exhausted: false,
             remaining_segments,
@@ -248,27 +217,23 @@ impl FileAudio {
         }))
     }
 
-    /// Open the next chained segment for audio copy, continuing the timeline.
-    ///
-    /// Skips segments with no audio stream and stops once chapters pass `window.end()`.
-    /// Returns `false` when none remain.
-    fn advance_segment(audio: &mut FileAudio) -> Result<bool, EncodeError> {
+    fn advance_segment(&mut self) -> Result<bool, EncodeError> {
         loop {
-            if audio
+            if self
                 .window
                 .end()
-                .is_some_and(|end| audio.next_start_secs >= end)
+                .is_some_and(|end| self.next_start_secs >= end)
             {
                 return Ok(false);
             }
-            let Some(next) = audio.remaining_segments.pop_front() else {
+            let Some(next) = self.remaining_segments.pop_front() else {
                 return Ok(false);
             };
             let ictx = format::input(&next)?;
             let (origin, duration) = chapter_timing(&ictx)?;
-            audio.chapter_start_secs = audio.next_start_secs;
-            audio.shift_secs = audio.next_start_secs - origin;
-            audio.next_start_secs += duration;
+            self.chapter_start_secs = self.next_start_secs;
+            self.shift_secs = self.next_start_secs - origin;
+            self.next_start_secs += duration;
             let Some(stream) = ictx.streams().best(ffmpeg::media::Type::Audio) else {
                 log::warn!(
                     "Chained audio: {} has no audio stream, skipping",
@@ -276,47 +241,42 @@ impl FileAudio {
                 );
                 continue;
             };
-            audio.input_stream_index = stream.index();
-            audio.input_time_base = stream.time_base();
-            audio.ictx = ictx;
+            self.input_stream_index = stream.index();
+            self.input_time_base = stream.time_base();
+            self.ictx = ictx;
             return Ok(true);
         }
     }
 
     fn next_until(&mut self, max_pts: i64) -> Result<Option<ffmpeg::Packet>, EncodeError> {
-        let audio = self;
-        if audio.exhausted {
+        if self.exhausted {
             return Ok(None);
         }
-        // Window bounds are expressed in the (fixed) output time base.
-        let start_pts = seconds_to_pts(audio.window.start(), audio.output_time_base);
-        let window_end_pts = audio
+        let start_pts = seconds_to_pts(self.window.start(), self.output_time_base);
+        let window_end_pts = self
             .window
             .end()
-            .map(|end| seconds_to_pts(end, audio.output_time_base) - start_pts);
+            .map(|end| seconds_to_pts(end, self.output_time_base) - start_pts);
 
         loop {
-            let packet = if let Some(packet) = audio.pending.take() {
+            let packet = if let Some(packet) = self.pending.take() {
                 packet
             } else {
                 let mut packet = ffmpeg::Packet::empty();
-                match packet.read(&mut audio.ictx) {
+                match packet.read(&mut self.ictx) {
                     Ok(()) => {
-                        if packet.stream() != audio.input_stream_index {
-                            continue; // skip video/subtitle packets
+                        if packet.stream() != self.input_stream_index {
+                            continue;
                         }
-                        packet.set_stream(audio.output_stream_index);
-                        packet.rescale_ts(audio.input_time_base, audio.output_time_base);
-
+                        packet.rescale_ts(self.input_time_base, self.output_time_base);
                         let shift =
-                            (audio.shift_secs / f64::from(audio.output_time_base)).round() as i64;
+                            (self.shift_secs / f64::from(self.output_time_base)).round() as i64;
                         let delta = shift - start_pts;
                         packet.set_pts(packet.pts().map(|ts| ts + delta));
                         packet.set_dts(packet.dts().map(|ts| ts + delta));
-                        // Skip pre-roll packets that would overlap the preceding chapter.
-                        if start_pts > 0 || audio.chapter_start_secs > 0.0 {
+                        if start_pts > 0 || self.chapter_start_secs > 0.0 {
                             let lower =
-                                seconds_to_pts(audio.chapter_start_secs, audio.output_time_base)
+                                seconds_to_pts(self.chapter_start_secs, self.output_time_base)
                                     .saturating_sub(start_pts)
                                     .max(0);
                             if packet
@@ -327,10 +287,9 @@ impl FileAudio {
                                 continue;
                             }
                         }
-                        // Audio can extend past its own chapter's video end.
-                        if audio.chained
+                        if self.chained
                             && packet.pts().is_some_and(|pts| {
-                                pts >= seconds_to_pts(audio.next_start_secs, audio.output_time_base)
+                                pts >= seconds_to_pts(self.next_start_secs, self.output_time_base)
                                     - start_pts
                             })
                         {
@@ -338,9 +297,8 @@ impl FileAudio {
                         }
                     }
                     Err(ffmpeg::Error::Eof) => {
-                        // Current segment done; continue with the next chained one.
-                        if !Self::advance_segment(audio)? {
-                            audio.exhausted = true;
+                        if !self.advance_segment()? {
+                            self.exhausted = true;
                             return Ok(None);
                         }
                         continue;
@@ -355,7 +313,7 @@ impl FileAudio {
                     .or_else(|| packet.dts())
                     .is_some_and(|pts| pts >= end_pts)
             {
-                audio.exhausted = true;
+                self.exhausted = true;
                 return Ok(None);
             }
             if packet
@@ -363,7 +321,7 @@ impl FileAudio {
                 .or_else(|| packet.dts())
                 .is_some_and(|pts| pts > max_pts)
             {
-                audio.pending = Some(packet);
+                self.pending = Some(packet);
                 return Ok(None);
             }
             return Ok(Some(packet));

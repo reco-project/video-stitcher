@@ -53,7 +53,7 @@ pub(crate) struct CameraRunConfig<'a> {
     /// Useful in sweep mode to cover the full panorama width.
     pub(crate) unconstrained: bool,
     /// Optional path for stacked-replay recording. Same replay
-    /// feature as `StitchJob::with_replay_recording`.
+    /// feature as `StitchConfig::replay`.
     pub(crate) replay_path: Option<&'a str>,
     /// Optional downscaled replay tile dims `(width, height)`.
     /// GPU-pack path only; no-op when replay_path is None.
@@ -305,7 +305,7 @@ pub(crate) fn run_camera(
             session.delivery_format()
         );
     }
-    let encoder = reco_io::adapters::FfmpegFileEncoder::new(
+    let encoder = reco_io::ffmpeg::encoder::VideoEncoder::open_rendered(
         Path::new(output),
         enc_w,
         enc_h,

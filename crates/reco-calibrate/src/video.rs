@@ -883,8 +883,7 @@ mod tests {
         use reco_core::calibration::{Calibration, Framing, Lens};
         use reco_core::projection::CameraRig;
         use reco_core::sink::{OutputFrame, OutputSink, PixelFormat};
-        use reco_io::adapters::FfmpegFileEncoder;
-        use reco_io::ffmpeg::encoder::EncoderConfig;
+        use reco_io::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
 
         reco_io::init();
         let dir = TestDir::new("progress-heartbeats");
@@ -925,7 +924,7 @@ mod tests {
             ..Default::default()
         };
         for (path, pixels) in [(&left_path, &left_nv12), (&right_path, &right_nv12)] {
-            let mut enc = FfmpegFileEncoder::new(path, w, h, (30, 1), &enc_cfg).unwrap();
+            let mut enc = VideoEncoder::open_rendered(path, w, h, (30, 1), &enc_cfg).unwrap();
             for _ in 0..30 {
                 enc.consume(OutputFrame {
                     data: pixels,

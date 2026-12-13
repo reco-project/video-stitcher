@@ -1,8 +1,10 @@
 //! RTSP source through session detection, lookahead, rendering, and encoded delivery.
 
 use super::*;
-use crate::adapters::FfmpegFileEncoder;
-use crate::ffmpeg::{decoder::VideoDecoder, encoder::EncoderConfig};
+use crate::ffmpeg::{
+    decoder::VideoDecoder,
+    encoder::{EncoderConfig, VideoEncoder},
+};
 use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
 use reco_core::geometry::CameraIndex;
@@ -52,7 +54,7 @@ impl Detector for Counter {
 
 type Frames = Arc<Mutex<Vec<(i64, Vec<u8>)>>>;
 struct Recording {
-    encoder: FfmpegFileEncoder,
+    encoder: VideoEncoder,
     frames: Frames,
 }
 impl OutputSink for Recording {
@@ -70,7 +72,7 @@ impl OutputSink for Recording {
         self.encoder.consume(frame)
     }
     fn finish(&mut self) -> Result<(), SinkError> {
-        self.encoder.finish()
+        OutputSink::finish(&mut self.encoder)
     }
 }
 
@@ -108,7 +110,7 @@ fn mapped_rtsp_images_survive_detection_lookahead_and_encoding() {
         session.set_detector(Box::new(Counter(calls.clone())));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rtsp.mp4");
-        let encoder = FfmpegFileEncoder::new(
+        let encoder = VideoEncoder::open_rendered(
             &path,
             64,
             32,
@@ -195,26 +197,38 @@ fn job_lookahead_file_only_guards_and_stall_finalization() {
         let path = dir.path().join("job.mp4");
         let calls = Arc::new(Mutex::new([0; 2]));
         let obs = calls.clone();
-        let result = crate::StitchJob::with_calibration(
-            crate::SourceSpec::rtsp(peers.iter().map(input).collect(), config()).unwrap(),
-            calibration(),
+        let result = crate::run_stitch_job(
+            crate::SourceSpec::rtsp(peers.iter().map(input).collect(), config())
+                .unwrap()
+                .into(),
+            calibration().into(),
             &path,
+            crate::StitchConfig {
+                cpu_stitch: true,
+                geometry: crate::OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
+                },
+                encoder_name: Some("libx264".into()),
+                lookahead_secs: lookahead,
+                lookahead_memory_bytes: Some(1024 * 1024),
+                max_frames: Some(12),
+                ..Default::default()
+            },
+            crate::StitchHooks {
+                on_session: Some(Box::new(move |s, src| {
+                    assert_eq!(src.info().stream_sizes(), [(64, 32); 2]);
+                    assert!(!src.is_gpu_resident());
+                    s.set_constrained_look(false);
+                    s.set_detector(Box::new(Counter(obs)));
+                    s.set_detection_interval(1);
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+            &Arc::default(),
         )
-        .cpu()
-        .resolution(64, 32)
-        .encoder_name("libx264")
-        .lookahead(lookahead)
-        .lookahead_memory_limit(1024 * 1024)
-        .max_frames(12)
-        .on_session(move |s, src| {
-            assert_eq!(src.info().stream_sizes(), [(64, 32); 2]);
-            assert!(!src.is_gpu_resident());
-            s.set_constrained_look(false);
-            s.set_detector(Box::new(Counter(obs)));
-            s.set_detection_interval(1);
-            Ok(())
-        })
-        .run(&Arc::default())
         .unwrap();
         assert_eq!(
             (result.frames_processed, result.decode_mode.as_str()),
@@ -235,47 +249,73 @@ fn job_lookahead_file_only_guards_and_stall_finalization() {
     let dir = tempfile::tempdir().unwrap();
     let keep = dir.path().join("keep.mp4");
     std::fs::write(&keep, b"existing").unwrap();
-    let make = || {
-        crate::StitchJob::with_calibration(
+    for cfg in [
+        crate::StitchConfig {
+            cpu_stitch: true,
+            window: crate::ProcessingWindow::from_start(1.0).unwrap(),
+            ..Default::default()
+        },
+        crate::StitchConfig {
+            cpu_stitch: true,
+            window: crate::ProcessingWindow::until(1.0).unwrap(),
+            ..Default::default()
+        },
+        crate::StitchConfig {
+            cpu_stitch: true,
+            sync_offset: Some(0),
+            ..Default::default()
+        },
+        crate::StitchConfig {
+            cpu_stitch: true,
+            audio: Some(crate::output::AudioMode::CopyFrom(2)),
+            ..Default::default()
+        },
+    ] {
+        let res = crate::run_stitch_job(
             crate::SourceSpec::rtsp(
                 vec![RtspInput::new("rtsp://127.0.0.1:1/unopened", 0); 2],
                 config(),
             )
-            .unwrap(),
-            calibration(),
+            .unwrap()
+            .into(),
+            calibration().into(),
             &keep,
-        )
-        .cpu()
-    };
-    for job in [
-        make().window(crate::ProcessingWindow::from_start(1.0).unwrap()),
-        make().window(crate::ProcessingWindow::until(1.0).unwrap()),
-        make().sync_offset(0),
-        make().audio(crate::output::AudioMode::CopyFrom(2)),
-    ] {
-        assert!(matches!(
-            job.run(&Arc::default()),
-            Err(crate::stitch_job::StitchError::Other(_))
-        ));
+            cfg,
+            crate::StitchHooks::default(),
+            &Arc::default(),
+        );
+        assert!(matches!(res, Err(crate::StitchError::Other(_))));
         assert_eq!(std::fs::read(&keep).unwrap(), b"existing");
     }
 
     // Stalled input errors while finalizing already-rendered prefix.
     let peers = [Peer::video(8, None), Peer::video(8, None)];
     let stalled = dir.path().join("stalled.mp4");
-    let res = crate::StitchJob::with_calibration(
-        crate::SourceSpec::rtsp(peers.iter().map(input).collect(), config()).unwrap(),
-        calibration(),
+    let res = crate::run_stitch_job(
+        crate::SourceSpec::rtsp(peers.iter().map(input).collect(), config())
+            .unwrap()
+            .into(),
+        calibration().into(),
         &stalled,
-    )
-    .cpu()
-    .resolution(64, 32)
-    .encoder_name("libx264")
-    .on_session(|s, _| {
-        s.set_constrained_look(false);
-        Ok(())
-    })
-    .run(&Arc::default());
+        crate::StitchConfig {
+            cpu_stitch: true,
+            geometry: crate::OutputGeometry::Fixed {
+                width: 64,
+                height: 32,
+                fixed_pose: None,
+            },
+            encoder_name: Some("libx264".into()),
+            ..Default::default()
+        },
+        crate::StitchHooks {
+            on_session: Some(Box::new(|s, _| {
+                s.set_constrained_look(false);
+                Ok(())
+            })),
+            ..Default::default()
+        },
+        &Arc::default(),
+    );
     assert!(res.is_err());
     let mut dec = VideoDecoder::open_software(&stalled).unwrap();
     let mut count = 0;

@@ -1,8 +1,7 @@
 //! Same-connection RTSP audio/video clock mapping and live audio muxing tests.
 
 use super::*;
-use crate::adapters::FfmpegFileEncoder;
-use crate::ffmpeg::encoder::EncoderConfig;
+use crate::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
 use crate::output::AudioMode;
 use ffmpeg_next::{self as ffmpeg, Rescale};
 use reco_core::render::viewport::ViewportSize;
@@ -97,7 +96,7 @@ fn selected_live_audio_survives_startup_trim_offsets_lookahead_and_job_modes() {
         let audio = src.audio().expect("AAC track");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live-audio.mp4");
-        let encoder = FfmpegFileEncoder::with_live_audio(
+        let encoder = VideoEncoder::open_rendered_with_audio(
             &path,
             64,
             32,
@@ -163,23 +162,33 @@ fn selected_live_audio_survives_startup_trim_offsets_lookahead_and_job_modes() {
         inputs[1].timestamp_offset_us = -7_000_000;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("job.mp4");
-        let res = crate::StitchJob::with_calibration(
-            crate::SourceSpec::rtsp(inputs, config()).unwrap(),
-            pipeline::calibration(),
+        let res = crate::run_stitch_job(
+            crate::SourceSpec::rtsp(inputs, config()).unwrap().into(),
+            pipeline::calibration().into(),
             &path,
+            crate::StitchConfig {
+                audio: Some(mode),
+                cpu_stitch: true,
+                geometry: crate::OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
+                },
+                encoder_name: Some("libx264".into()),
+                lookahead_secs: 0.3,
+                lookahead_memory_bytes: Some(1024 * 1024),
+                max_frames: Some(12),
+                ..Default::default()
+            },
+            crate::StitchHooks {
+                on_session: Some(Box::new(|s, _| {
+                    s.set_constrained_look(false);
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+            &Arc::default(),
         )
-        .audio(mode)
-        .cpu()
-        .resolution(64, 32)
-        .encoder_name("libx264")
-        .lookahead(0.3)
-        .lookahead_memory_limit(1024 * 1024)
-        .max_frames(12)
-        .on_session(|s, _| {
-            s.set_constrained_look(false);
-            Ok(())
-        })
-        .run(&Arc::default())
         .unwrap();
         assert_eq!(res.frames_processed, 12);
         let mut out = ffmpeg::format::input(&path).unwrap();

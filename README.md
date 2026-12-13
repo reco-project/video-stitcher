@@ -61,7 +61,7 @@ Stitched exports default to 8-bit H.264 for SDR and select 10-bit HEVC Main 10 f
 
 RTSP input uses TCP. Compatible Linux CUDA/Vulkan jobs retain GPU images through synchronization and lookahead; other configurations and interactive GUI preview use host-backed images. `--no-zero-copy` requests host delivery without disabling hardware decoding. Supply one measured media timestamp offset per input; `0,0` is only correct for an already shared timeline, not independently started cameras. `stitch --help` exposes bounded wait, skew, reuse age and timeout controls. Unexpected disconnects, clock resets and expired images fail visibly instead of reconnecting or reporting success. `--audio-source 0` (the default) copies available audio from the first input; select another zero-based input index or `none`. Live audio uses that camera's existing connection and the selected video timeline, with bounded buffering and no mixing or transcoding. The output container must support the source audio codec; RTMP copy requires AAC or MP3. The loopback tests in `crates/reco-io/src/rtsp/tests.rs` cover source boundaries and A/V phase through startup and lookahead; its CLI integration test uses `RECO_TEST_CLI` to select the binary.
 
-Optional RTMP/RTMPS publishing requires FFmpeg 8+ for safe audio/video queue recovery; bundled builds include a suitable runtime. Recording continues if optional publishing fails, and the CLI reports stream state separately. H.264 video and selected AAC/MP3 source audio share compressed packets; without source audio the stream gets silent AAC, not microphone capture. Network output is paced; ordinary file exports remain unrestricted. The loopback workflow in `crates/reco-io/tests/streaming.rs` checks shared packets, A/V timing and pacing. The FIFO recovery regression is in `crates/reco-io/src/ffmpeg/output_io/tests/overflow.rs`. External-service authentication and playback are separate acceptance checks.
+Optional RTMP/RTMPS publishing runs on an isolated `egress::PacketTee` worker with bounded keyframe-aligned queue recovery. Recording continues unaffected if optional publishing stalls, drops packets, or fails, and the CLI/GUI report stream state separately. H.264 video and selected AAC/MP3 source audio share compressed packets; without source audio the stream gets silent AAC, not microphone capture. Active network output is paced at media speed (stopping pacing immediately if optional publishing terminates); ordinary file exports remain unrestricted. Deterministic tests in `crates/reco-io/src/egress/tests.rs` cover local-recording isolation, keyframe overflow recovery, shared audio packets, pacing, and `rtmps://` TLS certificate verification. External-service authentication and playback are separate acceptance checks.
 
 In the GUI, load the rig calibration, then choose **Setup → Connect live…** and enter each camera's URL, timestamp offset and output frame rate. **Record / publish** uses the same processed-output job with optional source audio and RTMP/RTMPS publishing; file export also offers publishing. Preview pauses during output. **Stop and save** finalizes the live recording; reconnect explicitly to resume preview. Live input does not support seeking, file-frame sync offsets or quick recording. The GUI lifecycle tests in `crates/reco-gui/src/network/tests.rs` cover opening cancellation, stale results, polling and recorded audio; `crates/reco-gui/src/ui_tests.rs` covers form editing and publishing controls.
 
@@ -102,7 +102,7 @@ Eight Rust crates. Strict dependency direction keeps the engine reusable as a li
 ```
 reco-interop     OS/GPU hardware FFI (GpuContext, CUDA, Vulkan, DMA-BUF, Metal, D3D11).
 reco-core        GPU stitching engine (wgpu), shared pose control. No I/O, no domain logic.
-reco-io          FFmpeg decode/encode, RTSP/RTMP, GStreamer, SourceSpec & StitchJob API, stacked-video pack/unpack.
+reco-io          FFmpeg decode/encode, RTSP/RTMP egress, GStreamer, SourceSpec & StitchConfig/run_stitch_job API, stacked-video pack/unpack.
 reco-detect      Inference backends: ORT (CPU/CUDA/TensorRT/CoreML/DirectML), native CoreML, NCNN, native TensorRT.
 reco-autocam     Panners (field, ball, sweep), ROI filters.
 reco-calibrate   Direct pixel alignment, stereo optimization, lens database, luma-only calibration API.
@@ -129,7 +129,7 @@ sudo apt install libavcodec-dev libavformat-dev libavutil-dev \
 # macOS (Homebrew)
 brew install ffmpeg pkg-config
 
-# Windows: FFmpeg 7+ (8+ for dual-output RTMP) development binaries + LLVM/Clang, set FFMPEG_DIR env var
+# Windows: FFmpeg 7+ development binaries + LLVM/Clang, set FFMPEG_DIR env var
 
 # Build everything
 cargo build --release
@@ -142,7 +142,7 @@ Workspace feature flags exist only at real external, platform, or packaging depe
 | Feature | Crates | Purpose |
 |---|---|---|
 | `gpu` (default) | `reco-interop`, `reco-core`, `reco-io` | `wgpu` GPU stitching, native texture interop, GPU atlas replay; disable for wgpu-free / Android CPU builds |
-| `ffmpeg` (default) | `reco-io` | FFmpeg decode/encode, RTSP/RTMP, `StitchJob`, and stacked-video replay wrappers |
+| `ffmpeg` (default) | `reco-io` | FFmpeg decode/encode, RTSP/RTMP egress, `StitchConfig` / `run_stitch_job`, and stacked-video replay wrappers |
 | `gstreamer` | `reco-io`, `reco-cli` | GStreamer live camera ingest (Linux / Jetson CSI) and live JPEG snapshots |
 | `rpi` | `reco-io`, `reco-cli` | Raspberry Pi FFmpeg hardware codec hooks |
 | `autocam` (default) / `detectors` | `reco-cli`, `reco-gui` / `reco-autocam`, `reco-cli` | Opt-out boundary separating pure CPU panning/tracking from `reco-detect` + `wgpu` |

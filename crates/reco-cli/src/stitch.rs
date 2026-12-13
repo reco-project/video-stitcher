@@ -1,9 +1,8 @@
 //! Stitch subcommand: encode per-camera video files into a panoramic
 //! output.
 //!
-//! Uses `StitchJob` (Layer 3 API) for all cases, including autocam.
-//! The `on_session` callback wires up detection and direction when a
-//! YOLO model is provided.
+//! Uses [`reco_io::run_stitch_job`] + [`reco_io::StitchConfig`] for all cases,
+//! including autocam via `StitchHooks::on_session`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -245,7 +244,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     }
 
     let progress = crate::helpers::ProgressReporter::new(30);
-    let stream = Arc::new(std::sync::OnceLock::<reco_io::ffmpeg::encoder::StreamMonitor>::new());
+    let stream = Arc::new(std::sync::OnceLock::<reco_io::egress::StreamMonitor>::new());
     let stream_ready = stream.clone();
     let stream_progress = stream.clone();
     let mut last_stream_status = None;
@@ -313,10 +312,12 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         out_width,
         out_height,
     );
-    let mut job = args
-        .live_input
-        .job(args.inputs, args.input_layout, cal, args.output)?;
-    for path in [
+    let source_spec = args.live_input.source_spec(
+        args.inputs,
+        args.input_layout,
+        cal.projection.camera_count(),
+    )?;
+    let protected_inputs: Vec<std::path::PathBuf> = [
         Some(args.calibration),
         args.model_path,
         args.trajectory_path,
@@ -324,18 +325,237 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     ]
     .into_iter()
     .flatten()
-    {
-        job = job.protect_input(path);
-    }
-    job = job
-        .audio(args.audio_source)
-        .quality(args.quality.parse().map_err(anyhow::Error::msg)?)
-        .resolution(out_width, out_height)
-        .metadata_comment(metadata_comment)
-        .on_stream_ready(move |monitor| {
-            let _ = stream_ready.set(monitor);
+    .map(std::path::PathBuf::from)
+    .collect();
+
+    let quality = match args.quality_value {
+        Some(qv) => reco_io::output::Quality::Value(qv),
+        None => args.quality.parse().map_err(anyhow::Error::msg)?,
+    };
+    let codec = args
+        .codec
+        .map(str::parse)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let container = args
+        .container
+        .map(|c| {
+            c.parse::<reco_io::output::Container>()
+                .map_err(|e: String| anyhow::anyhow!("{e} (expected mp4, fmp4, mkv, mov, or flv)"))
         })
-        .on_progress(move |p: &reco_core::session::FrameProgress| {
+        .transpose()?;
+    let geometry = if let Some(chart) = resolved_output_chart {
+        reco_io::OutputGeometry::Chart {
+            width: out_width,
+            height: out_height,
+            chart,
+        }
+    } else {
+        reco_io::OutputGeometry::Fixed {
+            width: out_width,
+            height: out_height,
+            fixed_pose: resolved_native
+                .map(|n| n.perspective_pose().expect("perspective fit yields pose")),
+        }
+    };
+
+    let tracking_active = args.trajectory_path.is_none()
+        && args.model_path.is_some()
+        && args.tracking_mode != "sweep";
+    let lookahead_secs = if args.lookahead > 0.0 {
+        if tracking_active {
+            log::info!(
+                "Lookahead: {:.1}s buffer enabled (AI tracking active)",
+                args.lookahead
+            );
+            args.lookahead
+        } else {
+            log::debug!(
+                "Lookahead {:.1}s ignored: no tracking (needs --model with field or ball tracking); \
+                 a plain stitch needs none",
+                args.lookahead
+            );
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let replay = args.replay_path.map(|replay_path| {
+        let mut cfg = reco_io::ReplayConfig::new(replay_path);
+        if let Some((w, h)) = args.replay_scale {
+            cfg.scale = Some((w, h));
+            println!("Replay recording: {replay_path} (scaled to {w}x{h} per tile)");
+        } else {
+            println!("Replay recording: {replay_path}");
+        }
+        cfg
+    });
+    if args.replay_scale.is_some() && args.replay_path.is_none() {
+        log::warn!("--replay-scale specified without --replay; ignoring.");
+    }
+
+    let config = reco_io::StitchConfig {
+        codec,
+        quality,
+        container,
+        audio: Some(args.audio_source),
+        geometry,
+        encoder_name: args.encoder_name,
+        encoder_device: args.encoder_device,
+        preset: args.preset,
+        stream_url: args.stream_url,
+        metadata_comment: Some(metadata_comment),
+        window: args.window,
+        max_frames: args.max_frames,
+        sync_offset: args.sync_offset,
+        blend_width: args.blend,
+        seam_offset: args.seam_offset,
+        show_seam_line: args.show_seam_line,
+        force_cpu_decode: args.no_zero_copy,
+        cpu_stitch: args.cpu,
+        lookahead_secs,
+        lookahead_memory_bytes: args.lookahead_memory_bytes,
+        events_path: args.events_path.map(std::path::PathBuf::from),
+        replay,
+        protected_inputs,
+    };
+
+    #[cfg(not(feature = "autocam"))]
+    if args.model_path.is_some() || args.trajectory_path.is_some() || args.tracking_mode == "sweep"
+    {
+        anyhow::bail!("AI tracking is unavailable in this build");
+    }
+
+    let on_session: Option<reco_io::stitch_job::SessionHook> = {
+        #[cfg(feature = "autocam")]
+        {
+            if let Some(traj_path) = args.trajectory_path {
+                let traj_path = traj_path.to_owned();
+                Some(Box::new(move |session, _source| {
+                    match reco_autocam::panners::FilePanner::from_csv(std::path::Path::new(
+                        &traj_path,
+                    )) {
+                        Ok(panner) => {
+                            session.set_panner(Box::new(panner));
+                            log::info!("Tracking mode: precomputed trajectory from {traj_path}");
+                            Ok(())
+                        }
+                        Err(e) => Err(reco_io::StitchError::Other(format!(
+                            "Failed to load trajectory {traj_path}: {e}"
+                        ))),
+                    }
+                }))
+            } else if args.tracking_mode == "sweep" {
+                Some(Box::new(|session, _source| {
+                    let max_fov = session
+                        .prepare_coverage()
+                        .map_err(|error| reco_io::StitchError::Other(error.to_string()))?;
+                    let sweep_fov = (max_fov * 0.8).clamp(1.0, 50.0);
+                    let panner = Box::new(
+                        reco_autocam::panners::SweepPanner::new(0.8, 10.0).with_fov(sweep_fov),
+                    );
+                    session.set_panner(panner);
+                    log::info!("Tracking mode: sweep (debug, FOV={sweep_fov:.1} deg)");
+                    Ok(())
+                }))
+            } else if let Some(model_path) = args.model_path {
+                let model_path = model_path.to_owned();
+                let interval = args.detection_interval;
+                let panner_cfg: Option<reco_autocam::panners::FieldPannerConfig> = {
+                    use reco_autocam::panners::{FieldPannerConfig, PRESET_NAMES};
+                    let base = match args.panner_preset {
+                        Some(name) => {
+                            let c = FieldPannerConfig::from_preset_name(name).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "unknown --panner-preset '{name}' (expected: {})",
+                                    PRESET_NAMES.join(", ")
+                                )
+                            })?;
+                            log::info!("FieldPanner preset: {name}");
+                            Some(c)
+                        }
+                        None => None,
+                    };
+                    match args.panner_config_path {
+                        Some(p) => {
+                            let contents = std::fs::read_to_string(p)
+                                .map_err(|e| anyhow::anyhow!("reading panner config {p}: {e}"))?;
+                            let cfg = if let Some(b) = base {
+                                let mut v = serde_json::to_value(&b).expect("config serializes");
+                                let over: serde_json::Value = serde_json::from_str(&contents)
+                                    .map_err(|e| {
+                                        anyhow::anyhow!("parsing panner config {p}: {e}")
+                                    })?;
+                                if let (Some(bm), serde_json::Value::Object(om)) =
+                                    (v.as_object_mut(), over)
+                                {
+                                    bm.extend(om);
+                                }
+                                serde_json::from_value(v).map_err(|e| {
+                                    anyhow::anyhow!("applying panner config {p}: {e}")
+                                })?
+                            } else {
+                                serde_json::from_str(&contents).map_err(|e| {
+                                    anyhow::anyhow!("parsing panner config {p}: {e}")
+                                })?
+                            };
+                            log::info!("FieldPanner config loaded from {p}");
+                            Some(cfg)
+                        }
+                        None => base,
+                    }
+                };
+                Some(Box::new(move |session, source| {
+                    let info = source.info();
+                    let is_10bit = source.gpu_pixel_format()
+                        == reco_core::render::renderer::GpuPixelFormat::P010;
+                    let mut autocam_config = reco_autocam::AutocamConfig::new(&model_path)
+                        .with_tracking_mode(tracking_mode)
+                        .with_detection_interval(interval)
+                        .with_10bit(is_10bit);
+                    if tracking_mode == reco_autocam::TrackingMode::Ball {
+                        autocam_config.confidence_threshold = Some(0.25);
+                    }
+                    if let Some(ref cfg) = panner_cfg {
+                        autocam_config.field_panner_config = Some(cfg.clone());
+                    }
+                    match reco_autocam::setup_autocam(
+                        session,
+                        &autocam_config,
+                        info.fps as f32,
+                        source.is_gpu_resident(),
+                    ) {
+                        Ok(true) => println!("Autocam: tracking enabled"),
+                        Ok(false) => {
+                            let msg = "Tracking requested but detection cannot run in zero-copy mode. \
+                                       Build with --features tensorrt for GPU detection, \
+                                       or use host image delivery (--no-zero-copy).";
+                            return Err(reco_io::StitchError::Other(msg.into()));
+                        }
+                        Err(e) => {
+                            return Err(reco_io::StitchError::Other(format!(
+                                "Autocam setup failed: {e}"
+                            )));
+                        }
+                    }
+                    Ok(())
+                }))
+            } else {
+                None
+            }
+        }
+        #[cfg(not(feature = "autocam"))]
+        {
+            None
+        }
+    };
+
+    let hooks = reco_io::StitchHooks {
+        on_stream_ready: Some(Box::new(move |monitor| {
+            let _ = stream_ready.set(monitor);
+        })),
+        on_progress: Some(Box::new(move |p: &reco_core::session::FrameProgress| {
             if let Some(monitor) = stream_progress.get() {
                 let status = monitor.status();
                 if last_stream_status.as_ref() != Some(&status) {
@@ -343,240 +563,20 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
                     last_stream_status = Some(status);
                 }
             }
-            // Use the session's own elapsed clock so the reported
-            // rate excludes one-time GPU / encoder / ORT init and
-            // reflects only the decode → stitch → encode loop.
             progress.report_with_elapsed(p.frames_completed, p.elapsed);
-        });
+        })),
+        on_session,
+        ..Default::default()
+    };
 
-    if let Some(chart) = resolved_output_chart {
-        job = job.output_chart(chart);
-    }
-    if let Some(native) = resolved_native {
-        job = job.fixed_pose(
-            native
-                .perspective_pose()
-                .expect("perspective fit yields pose"),
-        );
-    }
-
-    if let Some(url) = args.stream_url {
-        job = job.stream_to(url);
-    }
-
-    if let Some(b) = args.blend {
-        job = job.blend_width(b);
-    }
-    if let Some(o) = args.seam_offset {
-        job = job.seam_offset(o);
-    }
-    if args.show_seam_line {
-        job = job.show_seam_line(true);
-    }
-    job = job.window(args.window);
-    if let Some(n) = args.max_frames {
-        job = job.max_frames(n);
-    }
-    if let Some(offset) = args.sync_offset {
-        job = job.sync_offset(offset);
-    }
-    if args.no_zero_copy {
-        job = job.force_cpu_decode();
-    }
-    if args.cpu {
-        job = job.cpu();
-    }
-    let tracking_active = args.trajectory_path.is_none()
-        && args.model_path.is_some()
-        && args.tracking_mode != "sweep";
-    if let Some(bytes) = args.lookahead_memory_bytes {
-        job = job.lookahead_memory_limit(bytes);
-    }
-    if args.lookahead > 0.0 {
-        if tracking_active {
-            job = job.lookahead(args.lookahead);
-            log::info!(
-                "Lookahead: {:.1}s buffer enabled (AI tracking active)",
-                args.lookahead
-            );
-        } else {
-            log::debug!(
-                "Lookahead {:.1}s ignored: no tracking (needs --model with field or ball tracking); \
-                 a plain stitch needs none",
-                args.lookahead
-            );
-        }
-    }
-    if let Some(path) = args.events_path {
-        job = job.events(path);
-    }
-    if let Some(ref enc) = args.encoder_name {
-        job = job.encoder_name(enc);
-    }
-    if let Some(codec) = args.codec {
-        job = job.codec(codec.parse().map_err(anyhow::Error::msg)?);
-    }
-    if let Some(ref device) = args.encoder_device {
-        job = job.encoder_device(device);
-    }
-    if let Some(qv) = args.quality_value {
-        job = job.quality(reco_io::output::Quality::Value(qv));
-    }
-    if let Some(ref preset) = args.preset {
-        job = job.preset(preset);
-    }
-    if let Some(container) = args.container {
-        let fmt: reco_io::output::Container = container
-            .parse()
-            .map_err(|e: String| anyhow::anyhow!("{e} (expected mp4, fmp4, mkv, mov, or flv)"))?;
-        job = job.container(fmt);
-    }
-
-    // Opt-in replay recording. The builder call is all the
-    // consumer needs - StitchJob owns the encoder lifecycle, the
-    // per-frame tap, and the finalize.
-    if let Some(replay_path) = args.replay_path {
-        job = job.with_replay_recording(replay_path);
-        if let Some((w, h)) = args.replay_scale {
-            job = job.with_replay_scale(w, h);
-            println!("Replay recording: {replay_path} (scaled to {w}x{h} per tile)");
-        } else {
-            println!("Replay recording: {replay_path}");
-        }
-    }
-    if args.replay_scale.is_some() && args.replay_path.is_none() {
-        log::warn!("--replay-scale specified without --replay; ignoring.");
-    }
-
-    // Precomputed trajectory file overrides all AI tracking.
-    #[cfg(feature = "autocam")]
-    if let Some(traj_path) = args.trajectory_path {
-        let traj_path = traj_path.to_owned();
-        job =
-            job.on_session(
-                move |session, _source| match reco_autocam::panners::FilePanner::from_csv(
-                    std::path::Path::new(&traj_path),
-                ) {
-                    Ok(panner) => {
-                        session.set_panner(Box::new(panner));
-                        log::info!("Tracking mode: precomputed trajectory from {traj_path}");
-                        Ok(())
-                    }
-                    Err(e) => Err(reco_io::stitch_job::StitchError::Other(format!(
-                        "Failed to load trajectory {traj_path}: {e}"
-                    ))),
-                },
-            );
-    }
-
-    // Sweep panner needs no model - attach it directly.
-    #[cfg(feature = "autocam")]
-    if args.trajectory_path.is_none() && args.tracking_mode == "sweep" {
-        job = job.on_session(|session, _source| {
-            let max_fov = session
-                .prepare_coverage()
-                .map_err(|error| reco_io::stitch_job::StitchError::Other(error.to_string()))?;
-            let sweep_fov = (max_fov * 0.8).clamp(1.0, 50.0);
-            let panner =
-                Box::new(reco_autocam::panners::SweepPanner::new(0.8, 10.0).with_fov(sweep_fov));
-            session.set_panner(panner);
-            log::info!("Tracking mode: sweep (debug, FOV={sweep_fov:.1} deg)");
-            Ok(())
-        });
-    }
-
-    // Wire up autocam via the on_session callback if a model is provided.
-    #[cfg(feature = "autocam")]
-    if args.trajectory_path.is_none()
-        && args.tracking_mode != "sweep"
-        && let Some(model_path) = args.model_path
-    {
-        let model_path = model_path.to_owned();
-        let interval = args.detection_interval;
-        // Resolve FieldPanner tuning up front so a bad preset/file fails
-        // before rendering. Preset is the base; --panner-config overlays.
-        let panner_cfg: Option<reco_autocam::panners::FieldPannerConfig> = {
-            use reco_autocam::panners::{FieldPannerConfig, PRESET_NAMES};
-            let base = match args.panner_preset {
-                Some(name) => {
-                    let c = FieldPannerConfig::from_preset_name(name).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "unknown --panner-preset '{name}' (expected: {})",
-                            PRESET_NAMES.join(", ")
-                        )
-                    })?;
-                    log::info!("FieldPanner preset: {name}");
-                    Some(c)
-                }
-                None => None,
-            };
-            match args.panner_config_path {
-                Some(p) => {
-                    let contents = std::fs::read_to_string(p)
-                        .map_err(|e| anyhow::anyhow!("reading panner config {p}: {e}"))?;
-                    let cfg = if let Some(b) = base {
-                        let mut v = serde_json::to_value(&b).expect("config serializes");
-                        let over: serde_json::Value = serde_json::from_str(&contents)
-                            .map_err(|e| anyhow::anyhow!("parsing panner config {p}: {e}"))?;
-                        if let (Some(bm), serde_json::Value::Object(om)) = (v.as_object_mut(), over)
-                        {
-                            bm.extend(om);
-                        }
-                        serde_json::from_value(v)
-                            .map_err(|e| anyhow::anyhow!("applying panner config {p}: {e}"))?
-                    } else {
-                        serde_json::from_str(&contents)
-                            .map_err(|e| anyhow::anyhow!("parsing panner config {p}: {e}"))?
-                    };
-                    log::info!("FieldPanner config loaded from {p}");
-                    Some(cfg)
-                }
-                None => base,
-            }
-        };
-        job = job.on_session(move |session, source| {
-            let info = source.info();
-            let is_10bit =
-                source.gpu_pixel_format() == reco_core::render::renderer::GpuPixelFormat::P010;
-            let mut autocam_config = reco_autocam::AutocamConfig::new(&model_path)
-                .with_tracking_mode(tracking_mode)
-                .with_detection_interval(interval)
-                .with_10bit(is_10bit);
-            if tracking_mode == reco_autocam::TrackingMode::Ball {
-                autocam_config.confidence_threshold = Some(0.25);
-            }
-            if let Some(ref cfg) = panner_cfg {
-                autocam_config.field_panner_config = Some(cfg.clone());
-            }
-            match reco_autocam::setup_autocam(
-                session,
-                &autocam_config,
-                info.fps as f32,
-                source.is_gpu_resident(),
-            ) {
-                Ok(true) => println!("Autocam: tracking enabled"),
-                Ok(false) => {
-                    let msg = "Tracking requested but detection cannot run in zero-copy mode. \
-                               Build with --features tensorrt for GPU detection, \
-                               or use host image delivery (--no-zero-copy).";
-                    return Err(reco_io::stitch_job::StitchError::Other(msg.into()));
-                }
-                Err(e) => {
-                    return Err(reco_io::stitch_job::StitchError::Other(format!(
-                        "Autocam setup failed: {e}"
-                    )));
-                }
-            }
-            Ok(())
-        });
-    }
-    #[cfg(not(feature = "autocam"))]
-    if args.model_path.is_some() || args.trajectory_path.is_some() || args.tracking_mode == "sweep"
-    {
-        anyhow::bail!("AI tracking is unavailable in this build");
-    }
-
-    let result = job.run(interrupted);
+    let result = reco_io::run_stitch_job(
+        source_spec.into(),
+        cal.into(),
+        args.output,
+        config,
+        hooks,
+        interrupted,
+    );
     if let Some(monitor) = stream.get() {
         eprintln!("Stream: {:?}", monitor.status());
     }

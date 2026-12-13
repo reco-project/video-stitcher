@@ -31,7 +31,7 @@ Instead of reading back full 32-bit RGBA frames over PCIe, `YuvConverter` runs a
 
 ## Async Sink Threads
 
-`Session` decouples rendering from encoding via `SinkDelivery::Threaded { queue_depth }` (default `queue_depth = 2` in `StitchJob`). Each sink runs on its own worker thread with a pre-allocated ring of `queue_depth + 1` recycled buffers.
+`Session` decouples rendering from encoding via `SinkDelivery::Threaded { queue_depth }` (default `queue_depth = 2` in `run_stitch_job`). Each sink runs on its own worker thread with a pre-allocated ring of `queue_depth + 1` recycled buffers.
 
 - If an encoder falls behind rendering, the bounded queue blocks the render thread and records stalls in `TelemetrySnapshot` (`backpressure_stalls`, `backpressure_ms`).
 - Non-blocking taps can use `SinkDelivery::Inline` to borrow readback slices without copying.

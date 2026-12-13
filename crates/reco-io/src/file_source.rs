@@ -7,7 +7,6 @@ use reco_core::calibration::FrameSync;
 use reco_core::render::color::YuvMatrix;
 use reco_core::source::{FrameSource, SourceError, SourceFrame, SourceInfo, StreamLayout};
 
-use crate::adapters::probe_recordings_with_first;
 use crate::decode_stream::{self, Message, Restartable};
 use crate::decoder_cleanup::DecoderTask;
 use crate::ffmpeg::{
@@ -566,4 +565,226 @@ impl FrameSource for FileSource {
             self.terminal = Some(Err(error));
         }
     }
+}
+
+/// Settings differences for one camera, relative to its first recording.
+#[derive(Default)]
+pub struct RecordingInspection {
+    /// Encoded dimensions of the first recording, if probing succeeded.
+    pub first_size: Option<(u32, u32)>,
+    /// Frame rate of the first recording as a numerator and denominator.
+    pub first_rate: Option<(i32, i32)>,
+    /// Human-readable inspection warnings, including cross-camera differences.
+    pub warnings: Vec<String>,
+    /// Diagnostic text for each recording, in input order. Empty entries have no reported issue.
+    pub recording_warnings: Vec<String>,
+    /// One flag per recording. Cross-camera differences mark the nonbaseline camera.
+    pub different: Vec<bool>,
+}
+
+/// Inspect every selected recording independently of decoder initialization.
+pub fn inspect_recordings(inputs: &[FileInput]) -> Vec<RecordingInspection> {
+    probe_recordings_with_first(inputs, &[]).reports
+}
+
+struct ProbedRecordings {
+    counts: Vec<Option<Vec<u64>>>,
+    exact_counts: Vec<Vec<Option<u64>>>,
+    chain_colors: Vec<Result<(bool, ColorMetadata), (std::path::PathBuf, String)>>,
+    reports: Vec<RecordingInspection>,
+}
+
+fn probe_recordings_with_first(
+    inputs: &[FileInput],
+    first_segments: &[Option<crate::ffmpeg::decoder::RecordingMetadata>],
+) -> ProbedRecordings {
+    let mut reports = Vec::with_capacity(inputs.len());
+    let mut cameras = Vec::with_capacity(inputs.len());
+    let mut exact_counts = Vec::with_capacity(inputs.len());
+    let mut chain_colors = Vec::with_capacity(inputs.len());
+
+    let counts = inputs
+        .iter()
+        .enumerate()
+        .map(|(camera, input)| {
+            let mut issues = RecordingInspection::default();
+            let mut baseline = None;
+            let mut cam_exact = Vec::with_capacity(input.len());
+            let mut cam_color: Option<
+                Result<(bool, ColorMetadata), (std::path::PathBuf, String)>,
+            > = None;
+            let first_path = input.first();
+
+            let seg_counts: Option<Vec<u64>> = input
+                .segments()
+                .iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    let metadata = if index == 0
+                        && let Some(Some(preprobed)) = first_segments.get(camera)
+                    {
+                        Ok(*preprobed)
+                    } else {
+                        crate::ffmpeg::decoder::probe_recording(path)
+                    };
+                    match metadata {
+                        Ok(m) => {
+                            if index == 0 {
+                                issues.first_size = Some(m.size);
+                                issues.first_rate = m.rate.map(|r| (r.0, r.1));
+                                cam_color = Some(Ok((m.full_range, m.color)));
+                            } else if let Some(Ok((ref full_range, ref mut color))) = cam_color {
+                                if m.full_range != *full_range {
+                                    cam_color = Some(Err((
+                                        path.clone(),
+                                        format!(
+                                            "chained segment {}: format conversion: segment color ranges differ ({} and {})",
+                                            path.display(),
+                                            first_path.display(),
+                                            path.display()
+                                        ),
+                                    )));
+                                } else {
+                                    match color.matches_description(m.color) {
+                                        Ok(true) => *color = color.or(m.color),
+                                        Ok(false) => {
+                                            cam_color = Some(Err((
+                                                path.clone(),
+                                                format!(
+                                                    "chained segment {}: format conversion: segment color metadata differ ({}: {color}; {}: {})",
+                                                    path.display(),
+                                                    first_path.display(),
+                                                    path.display(),
+                                                    m.color
+                                                ),
+                                            )));
+                                        }
+                                        Err(reason) => {
+                                            cam_color = Some(Err((
+                                                path.clone(),
+                                                format!(
+                                                    "chained segment {}: format conversion: {reason}",
+                                                    path.display()
+                                                ),
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                            let settings = (m.size, m.rate, m.rotation);
+                            let first = *baseline.get_or_insert(settings);
+                            issues.different.push(first != settings);
+                            let mut warning = String::new();
+                            if first != settings {
+                                let mut diffs = Vec::new();
+                                if first.0 != settings.0 {
+                                    diffs.push(format!(
+                                        "resolution {} × {} (expected {} × {})",
+                                        settings.0.0, settings.0.1, first.0.0, first.0.1
+                                    ));
+                                }
+                                if first.1 != settings.1 {
+                                    diffs.push(format!(
+                                        "frame rate {} (expected {})",
+                                        recording_rate(settings.1),
+                                        recording_rate(first.1)
+                                    ));
+                                }
+                                if first.2 != settings.2 {
+                                    diffs.push(format!(
+                                        "rotation {}° (expected {}°)",
+                                        settings.2, first.2
+                                    ));
+                                }
+                                warning = format!(
+                                    "{}: {}.",
+                                    path.file_name()
+                                        .unwrap_or(path.as_os_str())
+                                        .to_string_lossy(),
+                                    diffs.join("; ")
+                                );
+                                issues.warnings.push(warning.clone());
+                            }
+                            issues.recording_warnings.push(warning);
+                            cam_exact.push(m.exact_frames);
+                            m.frames
+                        }
+                        Err(error) => {
+                            if cam_color.as_ref().is_none_or(Result::is_ok) {
+                                cam_color = Some(Err((
+                                    path.clone(),
+                                    format!("chained segment {}: {error}", path.display()),
+                                )));
+                            }
+                            issues.different.push(true);
+                            let warning = format!(
+                                "{}: recording settings could not be checked: {error}",
+                                path.display()
+                            );
+                            issues.warnings.push(warning.clone());
+                            issues.recording_warnings.push(warning);
+                            cam_exact.push(None);
+                            None
+                        }
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect();
+            exact_counts.push(cam_exact);
+            chain_colors.push(cam_color.unwrap_or_else(|| Ok((false, ColorMetadata::default()))));
+            reports.push(issues);
+            cameras.push(baseline);
+            seg_counts
+        })
+        .collect();
+
+    if let Some(Some(first)) = cameras.first() {
+        for (index, settings) in cameras.iter().enumerate().skip(1) {
+            if let Some(settings) = settings {
+                let mut diffs = Vec::new();
+                if first.0 != settings.0 {
+                    diffs.push(format!(
+                        "Camera resolutions differ: {} × {} and {} × {}. Per-camera dimensions are supported; each camera needs its matching lens setup.",
+                        first.0.0, first.0.1, settings.0.0, settings.0.1
+                    ));
+                }
+                if let (Some(left), Some(right)) = (first.1, settings.1)
+                    && left != right
+                {
+                    diffs.push(format!(
+                        "Camera frame rates differ: {:.3} and {:.3} fps. Reco pairs frames without resampling. Different rates can drift; use the same frame rate.",
+                        f64::from(left.0) / f64::from(left.1),
+                        f64::from(right.0) / f64::from(right.1)
+                    ));
+                }
+                if !diffs.is_empty() {
+                    reports[index].different.fill(true);
+                    let joined = diffs.join("\n\n");
+                    for warning in &mut reports[index].recording_warnings {
+                        if !warning.is_empty() {
+                            warning.push_str("\n\n");
+                        }
+                        warning.push_str(&joined);
+                    }
+                }
+                reports[0].warnings.extend(diffs.clone());
+                reports[index].warnings.extend(diffs);
+            }
+        }
+    }
+
+    ProbedRecordings {
+        counts,
+        exact_counts,
+        chain_colors,
+        reports,
+    }
+}
+
+fn recording_rate(rate: Option<ffmpeg_next::Rational>) -> String {
+    rate.map_or_else(
+        || "unknown".into(),
+        |r| format!("{:.3} fps", f64::from(r.0) / f64::from(r.1)),
+    )
 }

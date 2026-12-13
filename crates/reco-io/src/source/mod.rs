@@ -407,7 +407,7 @@ pub enum SourceSpec {
         inputs: Vec<FileInput>,
         /// Optional explicit stereo frame sync schedule (initial offset and clock drift).
         /// `None` uses [`FrameSync::ZERO`] on direct open and defers to calibration in
-        /// `StitchJob`. Ignored for non-stereo inputs.
+        /// `run_stitch_job`. Ignored for non-stereo inputs.
         sync: Option<FrameSync>,
     },
     /// Single local frame-packed video file carrying `camera_count` tiles in a `rows x cols` grid.
