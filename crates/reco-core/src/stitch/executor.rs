@@ -25,7 +25,7 @@ use crate::render::viewport::ViewportSize;
 
 // The GPU arm's imports, gated as one block with the code they serve.
 #[cfg(feature = "gpu")]
-use crate::gpu::rgba_readback::RgbaReadbackError;
+use crate::gpu::GpuError;
 #[cfg(feature = "gpu")]
 use crate::render::pipeline::PipelineError;
 #[cfg(all(test, feature = "gpu"))]
@@ -44,7 +44,7 @@ pub enum StitchError {
     /// The GPU readback failed.
     #[cfg(feature = "gpu")]
     #[error("gpu readback: {0}")]
-    Readback(#[from] RgbaReadbackError),
+    Readback(#[from] GpuError),
     /// The projection is CPU-only: it has no GPU program to bind.
     #[cfg(feature = "gpu")]
     #[error("projection '{projection}' has no GPU program yet; construct the CPU executor instead")]
@@ -629,7 +629,6 @@ mod tests {
     #[test]
     #[cfg(feature = "gpu")]
     fn preview_view_matches_batch_target_for_each_projection_and_format() {
-        use crate::gpu::rgba_readback::RgbaReadback;
         use crate::source::{FrameSet, Nv12Data, Yuv420pData};
 
         let Some(gpu) = gpu_or_skip() else { return };
@@ -745,22 +744,18 @@ mod tests {
                             .pipeline
                             .draw_preview(&prepared, pose, Some(&view))
                             .unwrap();
-                        gpu.queue().submit(Some(draw));
-                        let empty = gpu
-                            .device
-                            .create_command_encoder(&Default::default())
-                            .finish();
-                        let mut readback = RgbaReadback::new(&gpu, width, height).unwrap();
-                        readback.readback(&gpu, &target, empty).unwrap();
-                        let preview = readback.flush_pending(&gpu).unwrap().unwrap().to_vec();
+                        let preview =
+                            crate::gpu::readback_rgba_sync(&gpu, &target, Some(draw)).unwrap();
                         let cmd = batch_executor
                             .pipeline
                             .render_frame_set(&frames, pose)
                             .unwrap();
-                        readback
-                            .readback(&gpu, batch_executor.pipeline.render_target(), cmd)
-                            .unwrap();
-                        let batch = readback.flush_pending(&gpu).unwrap().unwrap();
+                        let batch = crate::gpu::readback_rgba_sync(
+                            &gpu,
+                            batch_executor.pipeline.render_target(),
+                            Some(cmd),
+                        )
+                        .unwrap();
                         assert!(
                             preview == batch,
                             "cameras={count}, format={format:?}, {width}x{height}, yaw={yaw}"
@@ -770,10 +765,12 @@ mod tests {
                             .pipeline
                             .draw_preview(&prepared, pose, None)
                             .unwrap();
-                        readback
-                            .readback(&gpu, executor.pipeline.render_target(), cmd)
-                            .unwrap();
-                        let resized = readback.flush_pending(&gpu).unwrap().unwrap();
+                        let resized = crate::gpu::readback_rgba_sync(
+                            &gpu,
+                            executor.pipeline.render_target(),
+                            Some(cmd),
+                        )
+                        .unwrap();
                         assert_eq!(
                             preview, resized,
                             "resized internal target must match caller output"

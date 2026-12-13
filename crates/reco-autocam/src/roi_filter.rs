@@ -135,7 +135,12 @@ mod tests {
 
         // Provenance-only change must reuse the cached entry rather than rebuilding.
         let mut with_meta = cal.clone();
-        with_meta.metadata = Some(CalibrationMetadata::now(Some("p".into()), vec![]));
+        with_meta.metadata = Some(CalibrationMetadata {
+            saved_at: "2026-05-01T00:00:00Z".into(),
+            software_version: "0.5.4".into(),
+            lens_profile_id: Some("p".into()),
+            source_footage: vec![],
+        });
         let mut more = vec![make_box(0), make_box(1)];
         policy.retain(&with_meta, &mut more).unwrap();
         assert_eq!(more.len(), 1);

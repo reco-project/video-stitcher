@@ -3,8 +3,8 @@
 //! Live sports production is the primary use case, so the canonical
 //! API is push-based: consumers call `StitchCore::submit_frame`
 //! whenever a new frame set is ready, and the
-//! core owns the render substrate, readback, detection, pose
-//! resolution, coverage, and the replay ring buffer.
+//! core owns the render substrate, detection, pose
+//! resolution, and coverage.
 //!
 //! Batch file processing layers a thin pull-adapter on top
 //! (`StitchSession::run`, available with the `gpu` feature).
@@ -26,17 +26,15 @@
 //!
 //! ## Sub-modules
 //!
-//! - `types` - error types, config, render outcome, replay frame, recorder traits
-//! - `replay_buffer` - bounded-duration ring buffer for replay frames
+//! - `types` - error types and GPU recorder trait
 //! - `render` - submit and render-at-pose methods
-//! - `replay_management` - stacked replay recorder wiring (CPU + GPU paths)
+//! - `replay_management` - GPU stacked replay recorder wiring
 //! - `pose` - pose resolution, detection scheduling, panorama mapping
 
 mod calibration_update;
 mod coverage_motion;
 mod pose;
 mod render;
-pub mod replay_buffer;
 mod replay_management;
 #[cfg(test)]
 mod submission_tests;
@@ -45,7 +43,7 @@ pub mod types;
 #[cfg(feature = "gpu")]
 pub use crate::render::preview::PreviewFrame;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::calibration::Calibration;
 use crate::detect::detector::Detector;
@@ -54,15 +52,12 @@ use crate::detect::panner::Panner;
 use crate::detect::tracker::Tracker;
 use crate::geometry::{RenderPose, WorldPose};
 #[cfg(feature = "gpu")]
-use crate::gpu::rgba_readback::RgbaReadback;
-#[cfg(feature = "gpu")]
 use crate::gpu::yuv_stack_packer::YuvStackPacker;
 use crate::stitch::{Executor, StitchExecutor};
 
-use self::replay_buffer::ReplayBuffer;
 #[cfg(feature = "gpu")]
 use self::types::StackedReplayGpuRecorder;
-use self::types::{StackedReplayRecorder, StitchCoreError};
+use self::types::StitchCoreError;
 
 /// Canonical push-first stitching core.
 ///
@@ -71,12 +66,9 @@ use self::types::{StackedReplayRecorder, StitchCoreError};
 /// - An [`Executor`] (CPU or GPU) - the render substrate, which itself
 ///   owns the active calibration and its projection geometry
 ///   (and, on the GPU arm, the wgpu pipeline).
-/// - An `RgbaReadback` triple-buffered staging ring for CPU delivery
-///   (GPU executors only; the CPU path returns owned bytes).
 /// - A lazily derived coverage controller shared by manual input and automatic motion.
 /// - Optional [`Tracker`]s and an optional [`Panner`] that together
 ///   drive the viewport pose, plus a pipeline-stage chain.
-/// - An optional [`ReplayBuffer`].
 ///
 /// Detection is wired through [`Detector`]. Frame loops dispatch supported detector inputs, map results to world-reference angles, update trackers and request a world-space pose from the panner. Explicit render-at-pose methods render an already resolved pose without advancing that chain.
 pub struct StitchCore {
@@ -88,13 +80,9 @@ pub struct StitchCore {
     pub(crate) stacked_gpu_recorder: Option<Box<dyn StackedReplayGpuRecorder>>,
 
     pub(crate) executor: Executor,
-    /// Pipelined RGBA delivery ring, allocated on the first GPU push submission. Texture-only previews, NV12 delivery and CPU executors do not allocate it.
-    #[cfg(feature = "gpu")]
-    pub(crate) readback: Option<RgbaReadback>,
-    /// The last CPU-stitched frame - the synchronous dual of the GPU
-    /// staging ring. [`RenderOutcome::Rgba`](self::types::RenderOutcome)
-    /// borrows from it on the CPU arm; empty on GPU engines.
-    pub(crate) cpu_frame: Vec<u8>,
+    /// Last rendered RGBA frame returned by [`Self::submit_frame`] and
+    /// [`Self::submit_frame_at_pose`].
+    pub(crate) rgba_frame: Vec<u8>,
     pub(crate) output_width: u32,
     pub(crate) output_height: u32,
 
@@ -117,7 +105,7 @@ pub struct StitchCore {
 
     /// Structured observability sink for the detect -> track -> pan
     /// chain (see [`crate::detect::pipeline_event`]). Owned by the
-    /// engine so push consumers (`submit_frame_*`) and the pull
+    /// engine so push consumers (`submit_frame`) and the pull
     /// session trace through the same slot.
     pub(crate) event_sink: Option<Box<dyn crate::detect::pipeline_event::PipelineEventSink>>,
 
@@ -134,19 +122,10 @@ pub struct StitchCore {
     /// Capture time of each camera's last successfully analysed image.
     pub(crate) detected_capture_times: Vec<Option<i64>>,
 
-    pub(crate) replay: Option<ReplayBuffer>,
-
-    /// Optional stacked-video replay recorder attached via
-    /// [`Self::set_stacked_recorder`]. Runs before rendering stereo YUV420P submits (not RGBA - see [`StackedReplayRecorder`] docs).
-    /// Decouples reco-core from the actual encoder implementation
-    /// (lives in reco-io under `ffmpeg`) so mobile / wasm
-    /// builds that skip reco-io see no replay-recording code.
-    pub(crate) stacked_recorder: Option<Box<dyn StackedReplayRecorder>>,
-
     /// Optional GPU-pack packer attached via
     /// [`Self::enable_gpu_stacked_replay`]. Holds the compute
     /// pipelines and triple-buffered staging ring. `None` when the
-    /// session runs on a CPU-pack (or no replay) path.
+    /// session runs without GPU stacked replay.
     #[cfg(feature = "gpu")]
     pub(crate) stacked_packer: Option<YuvStackPacker>,
 
@@ -169,8 +148,7 @@ impl StitchCore {
     /// `GpuExecutorConfig` (with the `gpu` feature) /
     /// [`CpuExecutor::new`](crate::stitch::CpuExecutor::new)); the
     /// engine layers orchestration on top: detection, pose resolution,
-    /// coverage clamping, replay, and delivery. Enable the replay ring
-    /// after construction via [`Self::enable_replay_buffer`].
+    /// coverage clamping, and delivery.
     pub fn new(executor: Executor) -> Result<Self, StitchCoreError> {
         let (output_width, output_height) = {
             let viewport = executor.viewport_size();
@@ -186,9 +164,7 @@ impl StitchCore {
             #[cfg(feature = "gpu")]
             stacked_gpu_recorder: None,
             executor,
-            #[cfg(feature = "gpu")]
-            readback: None,
-            cpu_frame: Vec::new(),
+            rgba_frame: Vec::new(),
             output_width,
             output_height,
             coverage_motion: None,
@@ -204,8 +180,6 @@ impl StitchCore {
             last_detections: Vec::new(),
             fresh_cameras: Vec::new(),
             detected_capture_times: Vec::new(),
-            replay: None,
-            stacked_recorder: None,
             #[cfg(feature = "gpu")]
             stacked_packer: None,
             constrained_look,
@@ -370,11 +344,10 @@ impl StitchCore {
     /// or `None` when dimensions or coverage preparation are rejected.
     ///
     /// A resize is a stream discontinuity for the delivery machinery:
-    /// the GPU streaming readback ring is invalidated and recreated on use
-    /// (frames in flight in the old ring are dropped) and the executor's
-    /// packed delivery discards pending images and their timestamps together.
-    /// Configured coverage motion is rebuilt before the resize is accepted. A failed
-    /// coverage rebuild returns `None` without changing the viewport or motion state.
+    /// the executor's packed delivery discards pending images and their
+    /// timestamps together. Configured coverage motion is rebuilt before
+    /// the resize is accepted. A failed coverage rebuild returns `None`
+    /// without changing the viewport or motion state.
     pub fn resize(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
         if width == 0 || height == 0 {
             return None;
@@ -431,10 +404,6 @@ impl StitchCore {
             }
             self.output_width = width;
             self.output_height = height;
-            #[cfg(feature = "gpu")]
-            {
-                self.readback = None;
-            }
         }
         accepted
     }
@@ -555,33 +524,6 @@ impl StitchCore {
     }
 
     // -----------------------------------------------------------------
-    // Replay buffer
-    // -----------------------------------------------------------------
-
-    /// Enable (or reconfigure) the replay ring buffer.
-    ///
-    /// Passing `None` disables replay and drops any buffered frames,
-    /// freeing the allocation. Passing `Some(duration)` creates (or
-    /// resizes) the ring to retain at most `duration` of the most
-    /// recent rendered frames. The ring only grows as frames arrive;
-    /// no pre-allocation.
-    pub fn enable_replay_buffer(&mut self, duration: Option<Duration>) {
-        self.replay = duration.map(ReplayBuffer::new);
-    }
-
-    /// Borrow the replay buffer, if enabled.
-    pub fn replay_buffer(&self) -> Option<&ReplayBuffer> {
-        self.replay.as_ref()
-    }
-
-    /// Mutable borrow of the replay buffer. Consumers wire this to
-    /// "Clear replay" / "Save replay + reset" UI buttons which call
-    /// [`ReplayBuffer::clear`] or [`ReplayBuffer::take`] respectively.
-    pub fn replay_buffer_mut(&mut self) -> Option<&mut ReplayBuffer> {
-        self.replay.as_mut()
-    }
-
-    // -----------------------------------------------------------------
     // Introspection
     // -----------------------------------------------------------------
 
@@ -607,9 +549,9 @@ impl StitchCore {
     }
 
     /// The GPU context, for consumers that create auxiliary resources
-    /// on the engine's device (preview surfaces, demosaic kernels,
-    /// VRAM queries). Panics when the engine runs the CPU executor;
-    /// use [`DetectionTarget::gpu`](crate::detect::DetectionTarget::gpu)
+    /// on the engine's device (preview surfaces, VRAM queries). Panics
+    /// when the engine runs the CPU executor; use
+    /// [`DetectionTarget::gpu`](crate::detect::DetectionTarget::gpu)
     /// for executor-agnostic access.
     #[cfg(feature = "gpu")]
     pub fn gpu(&self) -> &crate::gpu::GpuContext {
@@ -651,8 +593,6 @@ impl crate::detect::DetectionTarget for StitchCore {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     #[test]
     fn detector_input_selection_ignores_display_name() {
         use crate::core::StitchCore;
@@ -695,126 +635,8 @@ mod tests {
         }
     }
 
-    use crate::core::replay_buffer::ReplayBuffer;
-    use crate::core::types::{RenderOutcome, ReplayFrame, StitchCoreError};
+    use crate::core::types::StitchCoreError;
     use crate::geometry::RenderPose;
-
-    /// Assert `ReplayBuffer` trims old frames as the newest ages past
-    /// `max_duration`. This is the core guarantee OBS A16 relies on:
-    /// the buffer never grows unboundedly during a long session.
-    #[test]
-    fn replay_buffer_trims_old_frames() {
-        let mut buf = ReplayBuffer::new(Duration::from_secs(2));
-        for i in 0..5 {
-            buf.push(ReplayFrame {
-                rgba: vec![i as u8; 4],
-                captured_at: Duration::from_millis(i as u64 * 1000),
-                pose: RenderPose::default(),
-            });
-        }
-        // Newest is at 4s; anything older than 2s should be evicted.
-        // Frames at 0s and 1s are older than (4s - 2s = 2s), so evicted.
-        // Frames at 2s, 3s, 4s remain.
-        assert_eq!(buf.len(), 3);
-        assert_eq!(buf.iter().next().unwrap().rgba[0], 2);
-        assert_eq!(buf.latest().unwrap().rgba[0], 4);
-    }
-
-    /// Replay trimming respects `max_duration` exactly: the boundary
-    /// is inclusive on the retain side.
-    #[test]
-    fn replay_buffer_boundary_inclusive() {
-        let mut buf = ReplayBuffer::new(Duration::from_millis(100));
-        buf.push(ReplayFrame {
-            rgba: vec![],
-            captured_at: Duration::from_millis(0),
-            pose: RenderPose::default(),
-        });
-        buf.push(ReplayFrame {
-            rgba: vec![],
-            captured_at: Duration::from_millis(100),
-            pose: RenderPose::default(),
-        });
-        // Newest - max_duration = 0, so frame at 0ms is exactly on the
-        // boundary and retained.
-        assert_eq!(buf.len(), 2);
-    }
-
-    /// An empty replay buffer answers `latest()` = None and is_empty.
-    #[test]
-    fn replay_buffer_empty_semantics() {
-        let buf = ReplayBuffer::new(Duration::from_secs(1));
-        assert!(buf.is_empty());
-        assert!(buf.latest().is_none());
-        assert!(buf.oldest().is_none());
-        assert_eq!(buf.len(), 0);
-        assert_eq!(buf.buffered_duration(), Duration::ZERO);
-        assert_eq!(buf.max_duration(), Duration::from_secs(1));
-    }
-
-    /// A16 "Clear replay" / "Save replay" UI wiring: `clear`,
-    /// `snapshot`, `take`, `buffered_duration`, `oldest`.
-    #[test]
-    fn replay_buffer_snapshot_and_take_preserve_ordering() {
-        let mut buf = ReplayBuffer::new(Duration::from_secs(10));
-        for i in 0..3u8 {
-            buf.push(ReplayFrame {
-                rgba: vec![i; 4],
-                captured_at: Duration::from_millis(i as u64 * 100),
-                pose: RenderPose::default(),
-            });
-        }
-        // snapshot returns oldest-to-newest, no consumption.
-        let snap = buf.snapshot();
-        assert_eq!(snap.len(), 3);
-        assert_eq!(snap[0].rgba[0], 0);
-        assert_eq!(snap[2].rgba[0], 2);
-        assert_eq!(buf.len(), 3, "snapshot does not drain");
-
-        // take drains and returns owned vec in same order.
-        let drained = buf.take();
-        assert_eq!(drained.len(), 3);
-        assert_eq!(drained[0].rgba[0], 0);
-        assert!(buf.is_empty(), "take empties the buffer");
-    }
-
-    #[test]
-    fn replay_buffer_clear_drops_frames_keeps_max_duration() {
-        let mut buf = ReplayBuffer::new(Duration::from_secs(5));
-        buf.push(ReplayFrame {
-            rgba: vec![0u8; 4],
-            captured_at: Duration::ZERO,
-            pose: RenderPose::default(),
-        });
-        assert!(!buf.is_empty());
-        buf.clear();
-        assert!(buf.is_empty());
-        assert_eq!(
-            buf.max_duration(),
-            Duration::from_secs(5),
-            "clear preserves the configured window"
-        );
-    }
-
-    #[test]
-    fn replay_buffer_duration_tracks_oldest_newest_spread() {
-        let mut buf = ReplayBuffer::new(Duration::from_secs(10));
-        buf.push(ReplayFrame {
-            rgba: vec![],
-            captured_at: Duration::from_millis(100),
-            pose: RenderPose::default(),
-        });
-        buf.push(ReplayFrame {
-            rgba: vec![],
-            captured_at: Duration::from_millis(850),
-            pose: RenderPose::default(),
-        });
-        assert_eq!(buf.buffered_duration(), Duration::from_millis(750));
-        assert_eq!(
-            buf.oldest().unwrap().captured_at,
-            Duration::from_millis(100)
-        );
-    }
 
     /// The SAME engine constructs over the CPU executor - pure-logic
     /// surfaces (coverage, clamp, live setters, introspection) work
@@ -884,26 +706,11 @@ mod tests {
             v: uv,
         };
         let frames = crate::source::FrameSet::Yuv420p(vec![cam.clone().into(), cam.into()]);
-        match core.submit_frame(&frames, 1.0 / 30.0) {
-            Ok(crate::core::types::RenderOutcome::Rgba(bytes)) => {
-                assert_eq!(bytes.len(), 48 * 26 * 4);
-            }
-            Ok(crate::core::types::RenderOutcome::Warmup) => {
-                panic!("CPU submit is synchronous - no warmup")
-            }
-            Err(e) => panic!("cpu submit failed: {e}"),
-        }
+        let bytes = core
+            .submit_frame(&frames, 1.0 / 30.0)
+            .expect("cpu submit failed");
+        assert_eq!(bytes.len(), 48 * 26 * 4);
         assert_eq!(core.frame_count(), 1);
-
-        // Genuinely GPU-only paths stay typed errors, not panics
-        // (the methods exist only when the gpu feature compiles them).
-        #[cfg(feature = "gpu")]
-        {
-            assert!(matches!(
-                core.flush().unwrap_err(),
-                StitchCoreError::RequiresGpu
-            ));
-        }
     }
 
     /// The FrameSet arity invariant: a set whose length does not match
@@ -937,11 +744,9 @@ mod tests {
             v: vec![128u8; (w * h / 4) as usize],
         };
         let mono_set = crate::source::FrameSet::Yuv420p(vec![cam.into()]);
-        // RenderOutcome borrows the core and is not Debug; unwrap by match.
-        let err = match core.submit_frame(&mono_set, 1.0 / 30.0) {
-            Ok(_) => panic!("a 1-camera set on a 2-camera projection must be rejected"),
-            Err(e) => e,
-        };
+        let err = core
+            .submit_frame(&mono_set, 1.0 / 30.0)
+            .expect_err("a 1-camera set on a 2-camera projection must be rejected");
         assert!(
             err.to_string().contains("2 camera(s) but 1 frame(s)"),
             "expected the camera-count mismatch error, got: {err}"
@@ -957,7 +762,6 @@ mod tests {
     #[cfg(feature = "gpu")]
     fn cpu_and_gpu_engines_agree_via_submit_nv12() {
         use crate::core::StitchCore;
-        use crate::core::types::RenderOutcome;
         use crate::render::renderer::InputFormat;
         use crate::render::viewport::ViewportSize;
         use crate::stitch::test_support::{Agreement, AgreementBounds, calib, gpu_or_skip, nv12};
@@ -1012,44 +816,25 @@ mod tests {
         .expect("gpu executor");
         let mut gpu_core = StitchCore::new(Executor::Gpu(Box::new(gpu_exec))).expect("gpu engine");
 
-        // CPU: synchronous - the first submit yields the frame.
-        let cpu_rgba = match cpu_core
+        let cpu_rgba = cpu_core
             .submit_frame(&frames, 1.0 / 30.0)
             .expect("cpu submit")
-        {
-            RenderOutcome::Rgba(bytes) => bytes.to_vec(),
-            RenderOutcome::Warmup => panic!("CPU submit is synchronous - no warmup"),
-        };
-
-        // GPU: triple-buffered - the ring yields the first frame by
-        // the third submit. Every submit renders the identical frame
-        // (same input, same resolved pose), so any yielded frame works.
-        let mut gpu_rgba = None;
-        for _ in 0..3 {
-            if let RenderOutcome::Rgba(bytes) = gpu_core
-                .submit_frame(&frames, 1.0 / 30.0)
-                .expect("gpu submit")
-            {
-                gpu_rgba = Some(bytes.to_vec());
-                break;
-            }
-        }
-        let gpu_rgba = gpu_rgba.expect("gpu produced a frame by the third submit");
+            .to_vec();
+        let gpu_rgba = gpu_core
+            .submit_frame(&frames, 1.0 / 30.0)
+            .expect("gpu submit")
+            .to_vec();
         assert_eq!(cpu_rgba.len(), gpu_rgba.len());
         Agreement::compare(&gpu_rgba, &cpu_rgba)
             .assert_within(AgreementBounds::DEFAULT, "engine cpu-vs-gpu submit_nv12");
     }
 
-    /// Resize is a delivery-machinery discontinuity: the streaming
-    /// readback ring must follow the new size, so a submit after a
-    /// resize yields frames at the resized dimensions. A ring left at
-    /// the construction size fails wgpu copy validation on the next
-    /// submit.
+    /// Resize updates output dimensions so a subsequent submit yields frames
+    /// at the resized dimensions.
     #[test]
     #[cfg(feature = "gpu")]
     fn resize_then_submit_yields_resized_frames() {
         use crate::core::StitchCore;
-        use crate::core::types::RenderOutcome;
         use crate::render::renderer::InputFormat;
         use crate::render::viewport::ViewportSize;
         use crate::stitch::test_support::{calib, gpu_or_skip, nv12};
@@ -1093,26 +878,13 @@ mod tests {
             .into(),
         ]);
 
-        assert!(core.readback.is_none());
-        assert!(core.flush().unwrap().is_none());
         core.set_constrained_look(false);
-        // Warm the ring at the original size, then resize.
-        let _ = core.submit_frame(&frames, 1.0 / 30.0).expect("submit");
-        assert!(core.readback.is_some());
+        let initial = core.submit_frame(&frames, 1.0 / 30.0).expect("submit");
+        assert_eq!(initial.len(), 160 * 90 * 4);
         for (width, height) in [(128, 72), (72, 128), (256, 144), (160, 90)] {
             assert_eq!(core.resize(width, height), Some((width, height)));
-            assert!(core.readback.is_none());
-            assert!(core.flush().unwrap().is_none());
-            let mut delivered = None;
-            for _ in 0..3 {
-                if let RenderOutcome::Rgba(bytes) =
-                    core.submit_frame(&frames, 1.0 / 30.0).expect("submit")
-                {
-                    delivered = Some(bytes.len());
-                    break;
-                }
-            }
-            assert_eq!(delivered, Some((width * height * 4) as usize));
+            let bytes = core.submit_frame(&frames, 1.0 / 30.0).expect("submit");
+            assert_eq!(bytes.len(), (width * height * 4) as usize);
         }
     }
 
@@ -1216,8 +988,6 @@ mod tests {
             for bytes in actual.iter() {
                 assert_eq!(bytes.len(), ((width & !3) * (height & !1) * 3 / 2) as usize);
             }
-            assert!(resized.core().readback.is_none());
-            assert!(fresh.core().readback.is_none());
         }
         resized.resize_preview(48, 80).unwrap();
         resized.resize_preview(80, 48).unwrap();
@@ -1243,18 +1013,6 @@ mod tests {
         assert_send_sync::<StitchCoreError>();
         fn assert_error<T: std::error::Error + 'static>() {}
         assert_error::<StitchCoreError>();
-    }
-
-    /// `RenderOutcome` is `Send` - needed so consumers that post
-    /// rendered frames onto worker channels (or mpsc splits) can
-    /// forward the enum without boxing it.
-    #[test]
-    fn render_outcome_warmup_constructs() {
-        let outcome: RenderOutcome<'_> = RenderOutcome::Warmup;
-        match outcome {
-            RenderOutcome::Warmup => {}
-            RenderOutcome::Rgba(_) => unreachable!("built a Warmup"),
-        }
     }
 
     #[test]
@@ -1401,7 +1159,20 @@ mod tests {
         assert_eq!(core.requested_world_pose, requested);
 
         core.set_constrained_look(false);
-        core.enable_replay_buffer(Some(std::time::Duration::from_secs(1)));
+        let poses = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct PoseCapture(std::sync::Arc<std::sync::Mutex<Vec<RenderPose>>>);
+        impl crate::detect::pipeline_event::PipelineEventSink for PoseCapture {
+            fn emit(&mut self, event: crate::detect::pipeline_event::PipelineEvent) {
+                if let crate::detect::pipeline_event::PipelineEvent::RenderPoseResolved {
+                    pose,
+                    ..
+                } = event
+                {
+                    self.0.lock().unwrap().push(pose);
+                }
+            }
+        }
+        core.set_event_sink(Box::new(PoseCapture(poses.clone())));
         let image = crate::source::Yuv420pData {
             size: (64, 36),
             y: vec![128; 64 * 36],
@@ -1410,7 +1181,7 @@ mod tests {
         };
         let frames = crate::source::FrameSet::Yuv420p(vec![image.clone().into(), image.into()]);
         core.submit_frame(&frames, 1.0 / 30.0).unwrap();
-        let presented = core.replay_buffer().unwrap().latest().unwrap().pose;
+        let presented = *poses.lock().unwrap().last().unwrap();
         assert_eq!(
             presented,
             core.calibration().world_to_render_pose(requested)

@@ -19,7 +19,7 @@ new adversarial inputs running against the same parsers.
 |---|---|---|
 | `calibration_json` | `serde_json::from_slice::<reco_core::calibration::Calibration>` + `.validate()` | B-10 sync_offset bounds, B-29 finite-float guards, serde depth bombs |
 | `onnx_names` | `reco_detect::__fuzz_parse_names_dict_string` | N-C1 OOM cap, parse-state invariants |
-| `input_path` | `reco_core::source::validate_input_path` | Path handling before FFmpeg gets to see it |
+| `input_path` | `reco_io::source::validate_input_path` | Path handling before FFmpeg gets to see it |
 
 ## Running locally
 

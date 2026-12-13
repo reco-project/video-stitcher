@@ -29,8 +29,6 @@ load-dynamic = ["ort", "reco-autocam/load-dynamic"]
 tensorrt-native = ["detectors", "reco-autocam/tensorrt-native"]
 ncnn = ["detectors", "reco-autocam/ncnn"]
 gstreamer = ["reco-io/gstreamer", "dep:image"]
-v4l2 = ["reco-io/v4l2"]
-libcamera = ["reco-io/libcamera"]
 rpi = ["reco-io/rpi"]
 profiling = ["reco-core/profiling", "reco-io/profiling", "reco-calibrate/profiling", "reco-autocam?/profiling", "tracing-chrome"]
 

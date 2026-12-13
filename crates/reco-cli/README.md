@@ -10,7 +10,6 @@ Command-line tools for calibration, stitching and preview.
 | `reco calibrate` | Compute S² `CameraRig` alignment from two overlapping videos, write `match.json` |
 | `reco preview` | Interactive GPU preview (winit window) with keyboard pan/zoom |
 | `reco camera` | Live stitching from two GStreamer sources (Jetson CSI, V4L2; requires `--features gstreamer`) |
-| `reco libcamera` | Live stitching from Raspberry Pi CSI cameras via `rpicam-vid` (requires `--features libcamera`) |
 | `reco info` | Report GPU backend + capabilities, decode paths, encoders, and AI detectors (`--json`) |
 
 ## Build

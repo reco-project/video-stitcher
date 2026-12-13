@@ -42,7 +42,7 @@ Where supported, hardware-decoded frames are imported directly as GPU textures w
 
 <!-- generated:decode_paths -->
 
-- **Live camera capture** — NVIDIA Jetson uses GStreamer NVMM DMA-BUF zero-copy into Vulkan (and direct NVMM handoff to native TensorRT); Raspberry Pi and generic Linux GStreamer, `libcamera`, and V4L2 capture paths use host memory.
+- **Live camera capture** — NVIDIA Jetson uses GStreamer NVMM DMA-BUF zero-copy into Vulkan (and direct NVMM handoff to native TensorRT); generic Linux GStreamer capture paths use host memory.
 
 Pass `--no-zero-copy` on the CLI if you need host-memory frames (for example, when running NCNN detection, 90°/270° rotated cameras under `wgpu` detection, or bypassing GPU zero-copy decode while keeping hardware decode).
 

@@ -18,7 +18,7 @@ Open the right **Workspace** inspector (`Setup` tab) to load sources:
 - **Auto Calibrate** — In `Setup`, click **Auto Calibrate** (or **Re-calibrate**) on a stereo pair. Leave **Sync offset** blank for automatic audio/IMU sync, or enter an explicit frame offset. Expand **Calibration options** to keep supplied lenses fixed, choose frame count (`2`, `4`, `6`, or `8`), or skip trailing seconds. If verification returns `NeedsReview`, you can preview the candidate before saving.
 - **Adjust tab** — Fine-tune **Seam blend**, **Seam position**, **Show seam line**, **Rig tilt** / **Rig roll**, **Sync offset** (file mode), and **Projection geometry** (**Yaw separation**, **Framing yaw**, **Right camera pitch**) live in the viewport.
 - **Lens profiles** — Under **Lens**, open **Browse profiles...** to search 9,700+ embedded Gyroflow KB4 profiles (plus curated built-in Reco profiles, ranked by resolution and aspect ratio) and apply to Left, Right, or Both, or click **Load from file...** inside the picker for custom Reco/Gyroflow JSON files. Toggle **Lens preview (single camera)** to inspect each camera flat before stitching.
-- **Saving** — Click **Save calibration** in the top bar whenever changes are pending. Calibrations are saved atomically with up to 32 archived snapshots inside the JSON file (`Calibration::save_with_archive` in `crates/reco-core/src/calibration.rs`).
+- **Saving** — Click **Save calibration** in the top bar whenever changes are pending. Calibrations are saved atomically with up to 32 archived snapshots inside the JSON file (`reco_io::calibration_archive::save_with_archive` in `crates/reco-io/src/calibration_archive.rs`).
 
 ## Field Tracking Region (ROI)
 

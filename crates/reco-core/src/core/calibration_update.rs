@@ -709,10 +709,12 @@ mod tests {
         // Provenance-only updates (metadata and archive) preserve active coverage motion
         // and tracking even with a detection filter attached.
         core.edit_calibration(|cal| {
-            cal.metadata = Some(crate::calibration::CalibrationMetadata::now(
-                Some("profile-1".into()),
-                vec!["left.mp4".into(), "right.mp4".into()],
-            ));
+            cal.metadata = Some(crate::calibration::CalibrationMetadata {
+                saved_at: "2026-05-01T00:00:00Z".into(),
+                software_version: "0.5.4".into(),
+                lens_profile_id: Some("profile-1".into()),
+                source_footage: vec!["left.mp4".into(), "right.mp4".into()],
+            });
         })
         .unwrap();
         assert_eq!(reset_counts(&[&ball, &player, &panner, &filter]), [0; 4]);

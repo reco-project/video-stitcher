@@ -69,8 +69,6 @@ pub use wgpu;
 
 // The `gpu` feature gates GPU rendering and platform interop. CPU rendering,
 // engine/session orchestration and source/detection/sink traits remain available.
-#[cfg(feature = "gpu")]
-pub mod bayer;
 pub mod calibration;
 /// Push-first `StitchCore` engine - the canonical entry point.
 /// See [`core::StitchCore`] for details. Engine orchestration is

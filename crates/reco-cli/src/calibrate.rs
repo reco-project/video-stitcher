@@ -83,7 +83,7 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
         ),
         other => other.into(),
     })?;
-    let metadata = reco_core::calibration::CalibrationMetadata::now(
+    let metadata = reco_io::calibration_archive::metadata_now(
         lens_profile_id(args.left_profile.as_deref(), args.right_profile.as_deref()),
         vec![path_basename(&args.left), path_basename(&args.right)],
     );
@@ -138,7 +138,7 @@ fn publish_result(
         );
     }
 
-    result.calibration.save_with_archive(output, metadata)?;
+    reco_io::calibration_archive::save_with_archive(&result.calibration, output, metadata)?;
     Ok(())
 }
 

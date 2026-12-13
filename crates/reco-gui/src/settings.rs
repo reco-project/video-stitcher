@@ -1,20 +1,191 @@
 //! GUI-specific persisted settings.
 //!
-//! Wraps `reco_io::settings` with a concrete `GuiSettings` struct that
-//! captures the subset of user-facing state worth remembering across
-//! sessions: recent file pairs, default export configuration, AI model
-//! path, last window size.
-//!
-//! The split is deliberate: reco-io owns the generic load/save/MRU
-//! machinery and doesn't know what a "codec" or "blend width" is,
-//! while this module owns the GUI's specific schema. If reco-cli ever
-//! wants its own persisted defaults it would define a separate
-//! `CliSettings` struct in its own crate and use the `"cli"` namespace.
+//! Persists `GuiSettings` as pretty-printed JSON at the platform's standard
+//! user-config directory under `reco/gui.json` (or `$RECO_CONFIG_DIR/gui.json`
+//! when overridden):
+//! - Linux: `$XDG_CONFIG_HOME/reco/gui.json` (default `~/.config/reco/`)
+//! - macOS: `~/Library/Application Support/reco/gui.json`
+//! - Windows: `%APPDATA%\reco\gui.json`
 
 use std::path::PathBuf;
 
-use reco_io::settings::RecentFiles;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+/// Errors from settings persistence.
+#[derive(Debug, Clone)]
+enum SettingsError {
+    /// Filesystem error reading, writing, or creating a settings file.
+    Io {
+        kind: std::io::ErrorKind,
+        message: String,
+    },
+    /// JSON (de)serialization error.
+    Serialize(String),
+    /// Namespace contained characters outside `[a-z0-9_-]`.
+    BadNamespace { namespace: String },
+    /// Could not resolve the platform config directory.
+    NoConfigDir,
+}
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io { message, .. } => write!(f, "settings I/O: {message}"),
+            Self::Serialize(msg) => write!(f, "settings serialize: {msg}"),
+            Self::BadNamespace { namespace } => {
+                write!(
+                    f,
+                    "invalid settings namespace {namespace:?}: must match [a-z0-9_-]+"
+                )
+            }
+            Self::NoConfigDir => write!(f, "cannot resolve config directory"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+impl From<std::io::Error> for SettingsError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io {
+            kind: e.kind(),
+            message: e.to_string(),
+        }
+    }
+}
+
+impl From<serde_json::Error> for SettingsError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Serialize(e.to_string())
+    }
+}
+
+fn config_dir() -> Result<PathBuf, SettingsError> {
+    if let Some(override_path) = std::env::var_os("RECO_CONFIG_DIR") {
+        return Ok(PathBuf::from(override_path));
+    }
+    let dirs = directories::ProjectDirs::from("", "", "reco").ok_or(SettingsError::NoConfigDir)?;
+    Ok(dirs.config_dir().to_path_buf())
+}
+
+fn validate_namespace(namespace: &str) -> Result<(), SettingsError> {
+    if namespace.is_empty()
+        || !namespace
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return Err(SettingsError::BadNamespace {
+            namespace: namespace.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn settings_path(namespace: &str) -> Result<PathBuf, SettingsError> {
+    validate_namespace(namespace)?;
+    let dir = config_dir()?;
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)?;
+    }
+    Ok(dir.join(format!("{namespace}.json")))
+}
+
+fn load_namespace<T: DeserializeOwned>(namespace: &str) -> Result<T, SettingsError> {
+    let path = settings_path(namespace)?;
+    let bytes = std::fs::read(&path)?;
+    let value = serde_json::from_slice(&bytes)?;
+    Ok(value)
+}
+
+fn load_or_default<T: DeserializeOwned + Default>(namespace: &str) -> T {
+    match load_namespace::<T>(namespace) {
+        Ok(v) => v,
+        Err(SettingsError::Io {
+            kind: std::io::ErrorKind::NotFound,
+            ..
+        }) => T::default(),
+        Err(e) => {
+            log::warn!("settings({namespace}): falling back to defaults after load error: {e}");
+            T::default()
+        }
+    }
+}
+
+fn save_namespace<T: Serialize>(namespace: &str, value: &T) -> Result<(), SettingsError> {
+    let path = settings_path(namespace)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
+
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Recently-used file paths, capped at a configurable length.
+///
+/// Ordered most-recent-first. [`push`](Self::push) deduplicates so a
+/// repeat entry moves to the front rather than piling up.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentFiles {
+    entries: Vec<PathBuf>,
+    #[serde(default = "default_max")]
+    max: usize,
+}
+
+fn default_max() -> usize {
+    8
+}
+
+impl Default for RecentFiles {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            max: default_max(),
+        }
+    }
+}
+
+impl RecentFiles {
+    /// Create a new MRU ring with the given capacity.
+    #[cfg(test)]
+    fn new(max: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max: max.max(1),
+        }
+    }
+
+    /// Insert a path at the front, deduplicating and trimming to capacity.
+    pub fn push(&mut self, path: PathBuf) {
+        self.entries.retain(|p| p != &path);
+        self.entries.insert(0, path);
+        if self.entries.len() > self.max {
+            self.entries.truncate(self.max);
+        }
+    }
+
+    /// Clear all entries.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Borrow the entries, most-recent-first.
+    pub fn entries(&self) -> &[PathBuf] {
+        &self.entries
+    }
+
+    /// Number of entries currently held.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the list is empty.
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
 
 /// Reco-gui's on-disk settings. Stored at `<config>/reco/gui.json`.
 ///
@@ -124,18 +295,15 @@ const NAMESPACE: &str = "gui";
 
 impl GuiSettings {
     /// Load settings from disk. Missing or malformed files fall back
-    /// to defaults per `reco_io::settings::load_or_default` (the
-    /// fallback is logged but never fatal - we never refuse to start
-    /// because a settings file went bad).
+    /// to defaults (logged, never fatal).
     pub fn load() -> Self {
-        reco_io::settings::load_or_default::<GuiSettings>(NAMESPACE)
+        load_or_default::<GuiSettings>(NAMESPACE)
     }
 
-    /// Persist settings atomically. Errors are logged and swallowed -
-    /// a failure to save preferences should never block user work
-    /// (worst case: the user has to re-pick defaults next session).
+    /// Persist settings atomically. Errors are logged and swallowed so a
+    /// failure to save preferences never blocks user work.
     pub fn save(&self) {
-        if let Err(e) = reco_io::settings::save(NAMESPACE, self) {
+        if let Err(e) = save_namespace(NAMESPACE, self) {
             log::warn!("failed to save GUI settings: {e}");
         }
     }
@@ -162,6 +330,41 @@ impl GuiSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
+
+    #[derive(Serialize, Deserialize, PartialEq, Debug, Default)]
+    struct DummySettings {
+        flag: bool,
+        count: u32,
+        name: String,
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ConfigDirOverride {
+        _dir: tempfile::TempDir,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ConfigDirOverride {
+        fn new() -> Self {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let dir = tempdir().unwrap();
+            // SAFETY: ENV_LOCK serializes all RECO_CONFIG_DIR mutations in tests.
+            unsafe { std::env::set_var("RECO_CONFIG_DIR", dir.path()) };
+            Self {
+                _dir: dir,
+                _guard: guard,
+            }
+        }
+    }
+
+    impl Drop for ConfigDirOverride {
+        fn drop(&mut self) {
+            // SAFETY: see ConfigDirOverride::new.
+            unsafe { std::env::remove_var("RECO_CONFIG_DIR") };
+        }
+    }
 
     #[test]
     fn defaults_and_partial_json_roundtrip() {
@@ -181,5 +384,74 @@ mod tests {
         assert_eq!(partial.default_codec, "hevc");
         assert_eq!(partial.default_quality, "balanced");
         assert!(partial.recent_left.is_empty());
+    }
+
+    #[test]
+    fn round_trip_save_load() {
+        let _guard = ConfigDirOverride::new();
+        let expected = DummySettings {
+            flag: true,
+            count: 42,
+            name: "test".into(),
+        };
+        save_namespace("round_trip_test", &expected).unwrap();
+        let loaded: DummySettings = load_namespace("round_trip_test").unwrap();
+        assert_eq!(expected, loaded);
+    }
+
+    #[test]
+    fn load_or_default_on_missing() {
+        let _guard = ConfigDirOverride::new();
+        let v: DummySettings = load_or_default("nonexistent_ns_xxxx");
+        assert_eq!(v, DummySettings::default());
+    }
+
+    #[test]
+    fn bad_namespace_rejected() {
+        assert!(matches!(
+            save_namespace("has space", &DummySettings::default()),
+            Err(SettingsError::BadNamespace { .. })
+        ));
+        assert!(matches!(
+            save_namespace("../etc", &DummySettings::default()),
+            Err(SettingsError::BadNamespace { .. })
+        ));
+        assert!(matches!(
+            save_namespace("UPPER", &DummySettings::default()),
+            Err(SettingsError::BadNamespace { .. })
+        ));
+        assert!(matches!(
+            save_namespace("", &DummySettings::default()),
+            Err(SettingsError::BadNamespace { .. })
+        ));
+    }
+
+    #[test]
+    fn recent_files_dedup_caps_and_clears() {
+        let mut mru = RecentFiles::new(3);
+        mru.push(PathBuf::from("/a"));
+        mru.push(PathBuf::from("/b"));
+        mru.push(PathBuf::from("/c"));
+        mru.push(PathBuf::from("/b"));
+        assert_eq!(
+            mru.entries(),
+            &[
+                PathBuf::from("/b"),
+                PathBuf::from("/c"),
+                PathBuf::from("/a"),
+            ]
+        );
+        assert_eq!(mru.len(), 3);
+        mru.push(PathBuf::from("/d"));
+        assert_eq!(
+            mru.entries(),
+            &[
+                PathBuf::from("/d"),
+                PathBuf::from("/b"),
+                PathBuf::from("/c"),
+            ]
+        );
+        mru.clear();
+        assert!(mru.is_empty());
     }
 }

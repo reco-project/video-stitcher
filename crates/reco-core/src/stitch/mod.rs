@@ -412,26 +412,15 @@ mod tests {
             InputFormat::Nv12,
         )
         .expect("pipeline");
-        let mut readback =
-            crate::gpu::rgba_readback::RgbaReadback::new(pipeline.gpu(), out_w, out_h)
+        let cmd = pipeline
+            .render_chart_nv12(
+                &[left, right],
+                crate::projection::SphericalMap::Perspective(pose),
+            )
+            .expect("render");
+        let gpu_rgba =
+            crate::gpu::readback_rgba_sync(pipeline.gpu(), pipeline.render_target(), Some(cmd))
                 .expect("readback");
-        let mut gpu_rgba: Option<Vec<u8>> = None;
-        for _ in 0..3 {
-            let cmd = pipeline
-                .render_chart_nv12(
-                    &[left, right],
-                    crate::projection::SphericalMap::Perspective(pose),
-                )
-                .expect("render");
-            let tex = pipeline.render_target();
-            if let Some(bytes) = readback
-                .readback(pipeline.gpu(), tex, cmd)
-                .expect("readback")
-            {
-                gpu_rgba = Some(bytes.to_vec());
-            }
-        }
-        let gpu_rgba = gpu_rgba.expect("gpu should produce a frame after 3 renders");
 
         // CPU reference on the same inputs (limited range, matching the GPU default).
         let cpu_rgba = stitch_rgba(
@@ -513,9 +502,6 @@ mod tests {
             InputFormat::Yuv420p,
         )
         .expect("pipeline");
-        let mut readback =
-            crate::gpu::rgba_readback::RgbaReadback::new(pipeline.gpu(), out_w, out_h)
-                .expect("readback");
         let frames = crate::source::FrameSet::Yuv420p(
             [left, right]
                 .iter()
@@ -530,18 +516,10 @@ mod tests {
                 })
                 .collect(),
         );
-        let mut gpu_rgba: Option<Vec<u8>> = None;
-        for _ in 0..3 {
-            let cmd = pipeline.render_frame_set(&frames, pose).expect("render");
-            let tex = pipeline.render_target();
-            if let Some(bytes) = readback
-                .readback(pipeline.gpu(), tex, cmd)
-                .expect("readback")
-            {
-                gpu_rgba = Some(bytes.to_vec());
-            }
-        }
-        let gpu_rgba = gpu_rgba.expect("gpu should produce a frame after 3 renders");
+        let cmd = pipeline.render_frame_set(&frames, pose).expect("render");
+        let gpu_rgba =
+            crate::gpu::readback_rgba_sync(pipeline.gpu(), pipeline.render_target(), Some(cmd))
+                .expect("readback");
 
         let cpu_rgba = stitch_rgba_yuv420p(
             &[left, right],
@@ -631,29 +609,15 @@ mod tests {
         )
         .expect("pipeline");
         pipeline.set_full_range(full_range);
-        let mut readback = crate::gpu::rgba_readback::RgbaReadback::new(
-            pipeline.gpu(),
-            viewport_size.width,
-            viewport_size.height,
-        )
-        .expect("readback");
-        let mut gpu_rgba = None;
-        for _ in 0..3 {
-            let cmd = pipeline
-                .render_chart_nv12(
-                    &[*left, *right],
-                    crate::projection::SphericalMap::Perspective(pose),
-                )
-                .expect("render");
-            let tex = pipeline.render_target();
-            if let Some(b) = readback
-                .readback(pipeline.gpu(), tex, cmd)
-                .expect("readback")
-            {
-                gpu_rgba = Some(b.to_vec());
-            }
-        }
-        let gpu_rgba = gpu_rgba.expect("gpu frame");
+        let cmd = pipeline
+            .render_chart_nv12(
+                &[*left, *right],
+                crate::projection::SphericalMap::Perspective(pose),
+            )
+            .expect("render");
+        let gpu_rgba =
+            crate::gpu::readback_rgba_sync(pipeline.gpu(), pipeline.render_target(), Some(cmd))
+                .expect("readback");
         let cpu_rgba = stitch_rgba(
             &[*left, *right],
             &crate::source::StreamLayout::separate(vec![cam; 2]),

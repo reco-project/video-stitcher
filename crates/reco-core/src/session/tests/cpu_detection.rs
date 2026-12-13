@@ -186,9 +186,20 @@ fn full_circle_lookahead_follows_both_directions_across_the_yaw_seam() {
             let mut session =
                 StitchSession::with_executor(Executor::Cpu(Box::new(executor))).unwrap();
             session.core_mut().set_constrained_look(false);
-            session
-                .core_mut()
-                .enable_replay_buffer(Some(std::time::Duration::from_secs(1)));
+            let poses = Arc::new(Mutex::new(Vec::new()));
+            struct PoseRecorder(Arc<Mutex<Vec<crate::geometry::RenderPose>>>);
+            impl crate::detect::pipeline_event::PipelineEventSink for PoseRecorder {
+                fn emit(&mut self, event: crate::detect::pipeline_event::PipelineEvent) {
+                    if let crate::detect::pipeline_event::PipelineEvent::RenderPoseResolved {
+                        pose,
+                        ..
+                    } = event
+                    {
+                        self.0.lock().unwrap().push(pose);
+                    }
+                }
+            }
+            session.set_event_sink(Box::new(PoseRecorder(poses.clone())));
             session.set_panner(Box::new(SeamPanner(direction)));
             session.set_lookahead(depth, usize::MAX);
             session
@@ -204,15 +215,14 @@ fn full_circle_lookahead_follows_both_directions_across_the_yaw_seam() {
                 )
                 .unwrap();
             session.finish().unwrap();
-            let replay = session.core().replay_buffer().unwrap();
-            assert_eq!(replay.len(), 2);
-            for frame in replay.iter() {
+            let poses = poses.lock().unwrap();
+            assert_eq!(poses.len(), 2);
+            for pose in poses.iter() {
                 assert!(
-                    frame.pose.yaw.cos() < -0.99,
-                    "direction={direction}, depth={depth}, pose={:?}",
-                    frame.pose
+                    pose.yaw.cos() < -0.99,
+                    "direction={direction}, depth={depth}, pose={pose:?}"
                 );
-                assert_eq!(frame.pose.fov_degrees, 60.0);
+                assert_eq!(pose.fov_degrees, 60.0);
             }
         }
     }
@@ -377,19 +387,6 @@ fn lookahead_budget_rejection_can_be_reconfigured_without_stale_accounting() {
 
 struct CapturedOutput(Arc<Mutex<Vec<Vec<u8>>>>);
 
-struct RawRecorder(Arc<AtomicU64>);
-impl crate::core::types::StackedReplayRecorder for RawRecorder {
-    fn record_yuv(
-        &mut self,
-        _: &crate::render::planes::Yuv420pPlanes<'_>,
-        _: &crate::render::planes::Yuv420pPlanes<'_>,
-        _: u32,
-        _: u32,
-    ) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 impl OutputSink for CapturedOutput {
     fn name(&self) -> &str {
         "captured-output"
@@ -437,7 +434,19 @@ impl FrameSource for LabelledSource {
 }
 
 #[test]
-fn cpu_buffered_output_preserves_order_manual_pose_replay_and_limits() {
+fn cpu_buffered_output_preserves_order_manual_pose_and_limits() {
+    struct PoseRecorder(Arc<Mutex<Vec<crate::geometry::RenderPose>>>);
+    impl crate::detect::pipeline_event::PipelineEventSink for PoseRecorder {
+        fn emit(&mut self, event: crate::detect::pipeline_event::PipelineEvent) {
+            if let crate::detect::pipeline_event::PipelineEvent::RenderPoseResolved {
+                pose, ..
+            } = event
+            {
+                self.0.lock().unwrap().push(pose);
+            }
+        }
+    }
+
     for nv12 in [false, true] {
         for full_range in [false, true] {
             for length in [0, 1, 2, 6] {
@@ -451,14 +460,9 @@ fn cpu_buffered_output_preserves_order_manual_pose_replay_and_limits() {
                             pitch: 0.125,
                             fov_degrees: 64.0,
                         };
-                        session
-                            .core_mut()
-                            .enable_replay_buffer(Some(std::time::Duration::from_secs(60)));
+                        let poses = Arc::new(Mutex::new(Vec::new()));
+                        session.set_event_sink(Box::new(PoseRecorder(poses.clone())));
                         session.set_lookahead(depth, usize::MAX);
-                        let raw_frames = Arc::new(AtomicU64::new(0));
-                        session
-                            .set_stacked_recorder(Box::new(RawRecorder(raw_frames.clone())))
-                            .unwrap();
                         let images = Arc::new(Mutex::new(Vec::new()));
                         session
                             .add_sink(
@@ -481,24 +485,14 @@ fn cpu_buffered_output_preserves_order_manual_pose_replay_and_limits() {
                         let count = u64::from(length).min(limit);
                         assert_eq!(result.frames_processed, count);
                         assert_eq!(session.core().frame_count(), count);
-                        assert_eq!(
-                            raw_frames.load(Ordering::Relaxed),
-                            if nv12 { 0 } else { count }
-                        );
-                        let replay = session.core().replay_buffer().unwrap();
-                        assert_eq!(replay.len(), count as usize);
+                        let resolved_poses = poses.lock().unwrap().clone();
+                        assert_eq!(resolved_poses.len(), count as usize);
                         let captured = images.lock().unwrap().clone();
                         assert_eq!(captured.len(), count as usize);
                         for pair in captured.windows(2) {
                             assert_ne!(pair[0], pair[1], "source labels must survive rendering");
                         }
-                        let snapshot = (
-                            captured,
-                            replay
-                                .iter()
-                                .map(|f| (f.rgba.clone(), f.pose))
-                                .collect::<Vec<_>>(),
-                        );
+                        let snapshot = (captured, resolved_poses);
                         if let Some(expected) = &baseline {
                             assert_eq!(&snapshot, expected, "depth {depth}");
                         } else {

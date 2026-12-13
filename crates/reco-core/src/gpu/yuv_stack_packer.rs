@@ -762,9 +762,7 @@ impl YuvStackPacker {
     /// Poll for the frame two submits ago. Returns `None` for the
     /// first two calls (warmup); otherwise returns the packed atlas.
     ///
-    /// Uses the same pattern as
-    /// [`crate::gpu::rgba_readback::RgbaReadback::readback`]: a
-    /// non-blocking `PollType::Poll` first (since the GPU work is
+    /// Uses a non-blocking `PollType::Poll` first (since the GPU work is
     /// 2 frames old and should already be done), falling back to
     /// `wait_indefinitely` + blocking `recv` if the poll didn't
     /// drain the map callback. The blocking path is rare on fast
@@ -802,8 +800,7 @@ impl YuvStackPacker {
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 // Map callback hasn't fired yet — block on the
                 // device until it does. Typical wait is
-                // microseconds on a real GPU; this is the same
-                // fallback RgbaReadback uses.
+                // microseconds on a real GPU.
                 gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
                 self.map_rx.recv().ok()?
             }

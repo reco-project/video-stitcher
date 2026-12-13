@@ -93,47 +93,6 @@ pub enum PipelineEvent {
 
     /// Resolved render-space pose before rendering. Does not establish that a frame was rendered, delivered or displayed.
     RenderPoseResolved { frame_index: u64, pose: RenderPose },
-
-    /// End-of-frame summary with per-stage timing.
-    FrameComplete {
-        frame_index: u64,
-        timestamp_ms: f64,
-        timing: FrameTimingMicros,
-        detection_count: u32,
-        active_tracks: u32,
-        ball_present: bool,
-    },
-}
-
-/// Compact per-stage timing in microseconds for JSONL serialization.
-#[derive(Debug, Clone, Copy, serde::Serialize)]
-pub struct FrameTimingMicros {
-    pub source_wait_us: Option<u32>,
-    pub upload_us: Option<u32>,
-    pub detection_us: Option<u32>,
-    pub tracking_us: Option<u32>,
-    pub stitch_us: Option<u32>,
-    pub readback_us: Option<u32>,
-    pub submit_us: Option<u32>,
-    pub sink_wait_us: Option<u32>,
-    pub total_us: u32,
-}
-
-impl From<&crate::telemetry::FrameTiming> for FrameTimingMicros {
-    fn from(t: &crate::telemetry::FrameTiming) -> Self {
-        let to_us = |d: Option<std::time::Duration>| d.map(|d| d.as_micros() as u32);
-        Self {
-            source_wait_us: to_us(t.source_wait),
-            upload_us: to_us(t.upload),
-            detection_us: to_us(t.detection),
-            tracking_us: to_us(t.tracking),
-            stitch_us: to_us(t.stitch),
-            readback_us: to_us(t.readback),
-            submit_us: to_us(t.submit),
-            sink_wait_us: to_us(t.sink_wait),
-            total_us: t.total.map_or(0, |d| d.as_micros() as u32),
-        }
-    }
 }
 
 impl PipelineEvent {
@@ -146,8 +105,7 @@ impl PipelineEvent {
             | PipelineEvent::WorldState { frame_index, .. }
             | PipelineEvent::PanDecision { frame_index, .. }
             | PipelineEvent::PannerDebug { frame_index, .. }
-            | PipelineEvent::RenderPoseResolved { frame_index, .. }
-            | PipelineEvent::FrameComplete { frame_index, .. } => *frame_index,
+            | PipelineEvent::RenderPoseResolved { frame_index, .. } => *frame_index,
         }
     }
 }
@@ -383,24 +341,6 @@ mod tests {
             PipelineEvent::RenderPoseResolved {
                 frame_index: 5,
                 pose: RenderPose::default(),
-            },
-            PipelineEvent::FrameComplete {
-                frame_index: 6,
-                timestamp_ms: 2.0,
-                timing: FrameTimingMicros {
-                    source_wait_us: Some(1000),
-                    upload_us: None,
-                    detection_us: None,
-                    tracking_us: Some(250),
-                    stitch_us: Some(500),
-                    readback_us: None,
-                    submit_us: Some(2000),
-                    sink_wait_us: Some(0),
-                    total_us: 5000,
-                },
-                detection_count: 0,
-                active_tracks: 0,
-                ball_present: false,
             },
         ];
         for (i, ev) in events.iter().enumerate() {

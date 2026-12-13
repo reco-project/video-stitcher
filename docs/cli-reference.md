@@ -100,7 +100,6 @@ Default builds (`--features autocam,ort`) include `stitch`, `calibrate`, `previe
 | `ort` *(default)* | CPU ONNX Runtime detection (`autocam`) |
 | `cuda`, `tensorrt`, `tensorrt-native` | NVIDIA GPU / TensorRT detection |
 | `coreml`, `directml`, `ncnn` | macOS CoreML, Windows DirectML, or lightweight NCNN CPU detection |
-| `gstreamer` | `reco camera` subcommand for live stereo GStreamer capture (`--live-calibrate`; `--v4l2-direct` additionally requires `--features v4l2`) |
-| `libcamera` | `reco libcamera` subcommand for Raspberry Pi CSI cameras via `rpicam-vid` |
-| `v4l2`, `rpi` | V4L2 and Raspberry Pi I/O backends in `reco-io` |
+| `gstreamer` | `reco camera` subcommand for live stereo GStreamer capture (`--live-calibrate`) |
+| `rpi` | Raspberry Pi FFmpeg SAND pixel-format extensions in `reco-io` |
 | `profiling` | Chrome/Perfetto trace export via `tracing-chrome` |

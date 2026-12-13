@@ -178,7 +178,7 @@ impl Probe {
                     reason: "a chained camera input requires at least one recording".into(),
                 });
             }
-            reco_core::source::validate_input_path(input.first())?;
+            crate::source::validate_input_path(input.first())?;
         }
 
         let open = |input: &FileInput| {

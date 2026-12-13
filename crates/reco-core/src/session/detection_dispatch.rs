@@ -1,7 +1,7 @@
 //! Detection entry points for [`StitchSession`].
 //!
 //! Each `detect_and_update_world_pose_*` variant wraps its residency's
-//! handles into per-camera [`DetectorFrame`]s and hands them to the
+//! handles into per-camera [`crate::detect::detector::DetectorFrame`]s and hands them to the
 //! engine ([`StitchCore::run_detection_frames`]), which owns the
 //! detector, the schedule, panorama mapping, and the tracker/panner
 //! chain. The session-side job is purely "wrap residency handles into
@@ -10,6 +10,15 @@
 
 use super::StitchSession;
 use crate::core::StitchCore;
+#[cfg(all(
+    feature = "gpu",
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows"
+    )
+))]
 use crate::detect::detector::DetectorFrame;
 use crate::session::types::SessionError;
 use crate::source::FrameSet;
@@ -280,80 +289,6 @@ impl StitchSession {
     /// Whether detection should run on the current frame.
     pub fn detection_due(&self) -> bool {
         self.core.detection_due(self.frame_count)
-    }
-
-    /// Run detection on CPU-resident RGBA frames.
-    pub fn detect_and_update_world_pose_rgba(
-        &mut self,
-        left_rgba: &[u8],
-        right_rgba: &[u8],
-        width: u32,
-        height: u32,
-        elapsed: std::time::Duration,
-    ) -> Result<(), SessionError> {
-        self.detect_and_update_world_pose_with(elapsed, |core| {
-            core.run_detection_frames(
-                &[
-                    (
-                        0,
-                        DetectorFrame::Rgba {
-                            data: left_rgba,
-                            width,
-                            height,
-                        },
-                    ),
-                    (
-                        1,
-                        DetectorFrame::Rgba {
-                            data: right_rgba,
-                            width,
-                            height,
-                        },
-                    ),
-                ],
-                &[],
-            )
-        })
-    }
-
-    /// Run detection on CUDA-resident RGBA frames (Bayer zero-copy).
-    #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn detect_and_update_world_pose_cuda_rgba(
-        &mut self,
-        left_ptr: crate::interop::cuda::CUdeviceptr,
-        left_pitch: usize,
-        right_ptr: crate::interop::cuda::CUdeviceptr,
-        right_pitch: usize,
-        width: u32,
-        height: u32,
-        elapsed: std::time::Duration,
-    ) -> Result<(), SessionError> {
-        self.detect_and_update_world_pose_with(elapsed, |core| {
-            core.run_detection_frames(
-                &[
-                    (
-                        0,
-                        DetectorFrame::CudaRgba {
-                            ptr: left_ptr,
-                            pitch: left_pitch,
-                            width,
-                            height,
-                        },
-                    ),
-                    (
-                        1,
-                        DetectorFrame::CudaRgba {
-                            ptr: right_ptr,
-                            pitch: right_pitch,
-                            width,
-                            height,
-                        },
-                    ),
-                ],
-                &[],
-            )
-        })
     }
 
     /// Update the requested world pose from cached detections and record tracking telemetry.

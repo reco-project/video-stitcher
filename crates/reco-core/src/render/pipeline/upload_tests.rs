@@ -3,7 +3,6 @@
 use super::*;
 use crate::{
     calibration::{Framing, Lens},
-    gpu::rgba_readback::RgbaReadback,
     source::FrameSet,
 };
 
@@ -62,12 +61,8 @@ fn frames(format: InputFormat, value: u8) -> FrameSet {
 }
 
 fn pixels(pipeline: &StitchPipeline, commands: wgpu::CommandBuffer) -> Vec<u8> {
-    let gpu = pipeline.gpu();
-    let mut readback = RgbaReadback::new(gpu, 64, 32).unwrap();
-    readback
-        .readback(gpu, pipeline.render_target(), commands)
-        .unwrap();
-    readback.flush_pending(gpu).unwrap().unwrap().to_vec()
+    crate::gpu::readback_rgba_sync(pipeline.gpu(), pipeline.render_target(), Some(commands))
+        .unwrap()
 }
 
 fn render(pipeline: &mut StitchPipeline, frames: &FrameSet) -> Vec<u8> {

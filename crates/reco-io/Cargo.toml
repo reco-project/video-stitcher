@@ -14,8 +14,6 @@ gpu = ["reco-core/gpu"]
 ffmpeg = ["dep:crossbeam-channel", "dep:same-file", "dep:ffmpeg-next"]
 rpi = ["ffmpeg", "ffmpeg-next/rpi"]
 gstreamer = ["dep:gstreamer", "dep:gstreamer-app"]
-libcamera = ["dep:libc"]
-v4l2 = ["dep:libc"]
 profiling = ["tracing", "reco-core/profiling"]
 
 [dependencies]
@@ -33,13 +31,10 @@ ffmpeg-next = { version = "9", default-features = false, features = ["codec", "f
 gstreamer = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", optional = true }
 
-# Serde + serde_json + directories are unconditional: `JsonlSink`
-# serializes events to JSON Lines, and `settings` persists per-consumer
-# preferences with zero native/system library dependencies.
+# Serde + serde_json are unconditional: `JsonlSink` serializes events to
+# JSON Lines with zero native/system library dependencies.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-directories = "6"
-libc = { version = "0.2", optional = true }
 sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 
 [dev-dependencies]

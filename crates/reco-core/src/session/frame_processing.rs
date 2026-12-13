@@ -286,11 +286,7 @@ impl StitchSession {
         let (width, height) = self.delivery_dims();
         let render_width = self.core.executor.viewport_size().width;
         let stitch_t0 = Instant::now();
-        let crate::core::types::RenderOutcome::Rgba(rgba) =
-            self.core.submit_frame_at_pose(frame, pose)?
-        else {
-            unreachable!("software rendering is synchronous");
-        };
+        let rgba = self.core.submit_frame_at_pose(frame, pose)?;
         let stitch = stitch_t0.elapsed();
         let convert_t0 = Instant::now();
         crate::render::nv12_cpu::rgba_to_nv12_with_color_into(
@@ -321,43 +317,6 @@ impl StitchSession {
             submit: submit_timing.work,
             sink_wait: submit_timing.wait,
         })
-    }
-
-    /// Process a frame from GPU-resident RGBA textures (e.g. Bayer demosaic output).
-    ///
-    /// Copies the RGBA textures into the stitch pipeline's input planes,
-    /// renders the stitch, converts to NV12, and delivers to the sinks.
-    /// This is the Bayer/GPU-RGBA equivalent of `render_frame` for
-    /// YUV/NV12 paths - session features (sink fan-out, replay recording,
-    /// frame counting) work automatically.
-    /// `pts_us` follows [`crate::sink::OutputFrame::pts_us`].
-    #[cfg(feature = "gpu")]
-    pub fn render_frame_gpu_rgba(
-        &mut self,
-        left_rgba: &wgpu::Texture,
-        right_rgba: &wgpu::Texture,
-        pose: RenderPose,
-        pts_us: Option<i64>,
-    ) -> Result<(), SessionError> {
-        let total_t0 = Instant::now();
-        let stitch_t0 = Instant::now();
-        let render_buf = self
-            .core
-            .render_gpu_rgba_at_pose(left_rgba, right_rgba, pose)?;
-        let stitch = stitch_t0.elapsed();
-        let delivery = self.submit_render_output(render_buf, pts_us)?;
-        self.core.pack_replay_from_pipeline();
-        self.record_direct_render(
-            RenderTiming {
-                upload: Duration::ZERO,
-                stitch,
-                readback: delivery.readback,
-                submit: delivery.submit,
-                sink_wait: delivery.sink_wait,
-            },
-            total_t0.elapsed(),
-        );
-        Ok(())
     }
 
     /// Render camera-ordered imported Y/UV views and deliver the output to sinks.

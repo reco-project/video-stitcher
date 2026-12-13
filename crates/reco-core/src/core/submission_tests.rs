@@ -34,7 +34,6 @@ impl Panner for UnexpectedPanner {
 fn attach(core: &mut StitchCore) {
     core.set_detector(Box::new(UnexpectedInference));
     core.set_panner(Box::new(UnexpectedPanner));
-    core.enable_replay_buffer(Some(std::time::Duration::from_secs(1)));
 }
 
 #[test]
@@ -82,7 +81,6 @@ fn explicit_cpu_yuv_does_not_run_ai() {
     }
     assert_eq!(core.frame_count(), 3);
     assert!(core.last_detections().is_empty());
-    assert_eq!(core.replay_buffer().unwrap().len(), 3);
 }
 
 fn stereo_images() -> FrameSet {
@@ -122,5 +120,4 @@ fn explicit_gpu_submit_does_not_run_ai() {
     }
     assert_eq!(core.frame_count(), 3);
     assert!(core.last_detections().is_empty());
-    assert_eq!(core.replay_buffer().unwrap().len(), 1);
 }

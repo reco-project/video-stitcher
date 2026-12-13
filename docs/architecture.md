@@ -4,7 +4,7 @@ Reco turns two overlapping camera feeds (or a pre-stitched panorama) into a smoo
 
 ## Pipeline
 
-1. **Ingest** — Reads single or chained video files, RTSP streams, or live cameras (GStreamer, Jetson NVMM, Raspberry Pi libcamera). Where supported, hardware decoders hand frames straight to the GPU without a CPU copy.
+1. **Ingest** — Reads single or chained video files, RTSP streams, or live cameras (GStreamer, Jetson NVMM). Where supported, hardware decoders hand frames straight to the GPU without a CPU copy.
 2. **Calibrate** — Aligns the camera pair using the Kannala-Brandt (KB4) fisheye model, direct pixel alignment, and a held-out confirmation check, plus IMU or audio timing sync.
 3. **Stitch** — Projects source feeds onto the gravity-leveled unit sphere S² (`CameraRig` with SO(3) KB4 optics + weighted angular Voronoi blending, or pre-stitched `Panini`/`Equirectangular`/`Cylinder` surfaces) and renders to any `SphericalMap` (`Perspective`, `Panini`, `Equirectangular`, `Cylinder`) on the GPU (`wgpu`: Vulkan, DX12, Metal, or OpenGL) with an `f64` CPU fallback checked against the GPU renderer by the agreement tests in `crates/reco-core/src/stitch/mod.rs` (run on software Vulkan lavapipe in `.github/workflows/rust-extended.yml` `test-gpu`).
 4. **Track** — Runs optional YOLO detection and virtual-camera framing (`Field`, `Ball`, or `Sweep`) with lookahead buffering.
@@ -43,7 +43,7 @@ Both apps share the same `StitchSession` pipeline for batch exports, interactive
 | Requires GPU | No (CPU fallback available) | Yes |
 | Calibration | Headless command | Interactive lens database, sliders, and review |
 | Field ROI | From calibration file | Interactive polygon editor |
-| Live capture | Feature-gated camera/libcamera commands | Video files and RTSP streams |
+| Live capture | Feature-gated `camera` command (`gstreamer`) | Video files and RTSP streams |
 | Preview recording | 8-bit NV12 | 8-bit NV12 |
 
 ## Platform & CI Verification
