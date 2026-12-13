@@ -7,8 +7,8 @@ mod cgroup;
 ///
 /// Host storage (including GPU upload paths) uses half the currently available
 /// RAM, limited by the process's visible Linux cgroup ancestors. Unresolved
-/// Linux hierarchies require an explicit allowance. This leaves room
-/// for decoders, output and inference but is not a process-memory guarantee.
+/// Linux hierarchies require an explicit allowance. This leaves room for
+/// decoders, output and inference but is not a process-memory guarantee.
 /// On macOS, available RAM is capped at total minus used memory to exclude
 /// active application memory that the OS could reclaim through compression.
 /// Unknown availability is an error, never an unlimited fallback. Explicit
@@ -24,7 +24,9 @@ pub fn image_budget(explicit_bytes: Option<usize>) -> Result<usize, String> {
     let available = macos_available_memory(available, system.total_memory(), system.used_memory());
     #[cfg(target_os = "linux")]
     let available = cgroup::available_memory(available).map_err(|error| {
-        format!("cannot resolve lookahead cgroup memory allowance: {error}; provide an explicit byte budget")
+        format!(
+            "cannot resolve lookahead cgroup memory allowance: {error}; provide an explicit byte budget"
+        )
     })?;
     let bytes = usize::try_from(available / 2).unwrap_or(usize::MAX);
     nonzero(bytes)
@@ -32,9 +34,9 @@ pub fn image_budget(explicit_bytes: Option<usize>) -> Result<usize, String> {
 
 #[cfg(any(target_os = "macos", test))]
 fn macos_available_memory(available: u64, total: u64, used: u64) -> u64 {
-    // Apple's pressure metric includes active anonymous pages. Image retention
-    // must not budget those as spare RAM; sysinfo's used count includes them,
-    // wired memory and compressed storage, while excluding reclaimable caches.
+    // Apple's pressure metric includes active anonymous pages; sysinfo's used
+    // count includes active anonymous, wired, and compressed storage while
+    // excluding reclaimable caches.
     available.min(total.saturating_sub(used))
 }
 
@@ -67,20 +69,22 @@ fn nonzero(bytes: usize) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn explicit_budget_does_not_probe_or_change_the_request() {
-        assert_eq!(image_budget(Some(123)).unwrap(), 123);
-        assert!(image_budget(Some(0)).is_err());
-    }
 
     #[test]
-    fn macos_budget_excludes_used_memory_without_increasing_availability() {
-        assert_eq!(macos_available_memory(8_000, 16_000, 14_000), 2_000);
-        assert_eq!(macos_available_memory(1_000, 16_000, 14_000), 1_000);
-        assert_eq!(macos_available_memory(0, 16_000, 14_000), 0);
-        assert_eq!(macos_available_memory(8_000, 16_000, 16_000), 0);
-        assert_eq!(macos_available_memory(8_000, 16_000, 17_000), 0);
-        assert_eq!(macos_available_memory(8_000, 0, 0), 0);
-        assert_eq!(macos_available_memory(u64::MAX, u64::MAX, 1), u64::MAX - 1);
+    fn explicit_budget_and_macos_cap() {
+        assert_eq!(image_budget(Some(123)).unwrap(), 123);
+        assert!(image_budget(Some(0)).is_err());
+        assert!(image_budget(None).unwrap() > 0);
+        for (avail, total, used, expected) in [
+            (8_000, 16_000, 14_000, 2_000),
+            (1_000, 16_000, 14_000, 1_000),
+            (0, 16_000, 14_000, 0),
+            (8_000, 16_000, 16_000, 0),
+            (8_000, 16_000, 17_000, 0),
+            (8_000, 0, 0, 0),
+            (u64::MAX, u64::MAX, 1, u64::MAX - 1),
+        ] {
+            assert_eq!(macos_available_memory(avail, total, used), expected);
+        }
     }
 }

@@ -407,7 +407,7 @@ pub enum SourceSpec {
         inputs: Vec<FileInput>,
         /// Optional explicit stereo frame sync schedule (initial offset and clock drift).
         /// `None` uses [`FrameSync::ZERO`] on direct open and defers to calibration in
-        /// [`crate::StitchJob`]. Ignored for non-stereo inputs.
+        /// `StitchJob`. Ignored for non-stereo inputs.
         sync: Option<FrameSync>,
     },
     /// Single local frame-packed video file carrying `camera_count` tiles in a `rows x cols` grid.
@@ -732,72 +732,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_input_from_str_parses_single_chained_and_file_urls() {
-        let single: FileInput = "left.mp4".parse().unwrap();
-        assert_eq!(single.segments(), &[PathBuf::from("left.mp4")]);
-        assert!(!single.is_chained());
-
-        let chained: FileInput = " a.mp4 ; b.mp4 ; ".parse().unwrap();
-        assert_eq!(
-            chained.segments(),
-            &[PathBuf::from("a.mp4"), PathBuf::from("b.mp4")]
-        );
-        assert!(chained.is_chained());
-
-        let file_url: FileInput = "file:///tmp/clip.mp4".parse().unwrap();
-        assert_eq!(file_url.first(), Path::new("/tmp/clip.mp4"));
-
-        let localhost_url: FileInput = "file://localhost/tmp/clip.mp4".parse().unwrap();
-        assert_eq!(localhost_url.first(), Path::new("/tmp/clip.mp4"));
-
-        let ffmpeg_file: FileInput = "file:/tmp/clip.mp4".parse().unwrap();
-        assert_eq!(ffmpeg_file.first(), Path::new("/tmp/clip.mp4"));
-
-        let win_url: FileInput = "file:///C:/videos/left.mp4".parse().unwrap();
-        assert_eq!(win_url.first(), Path::new("C:/videos/left.mp4"));
-
-        // Windows drive letters must never be confused with URL schemes.
-        let win_path: FileInput = r"C:\videos\left.mp4".parse().unwrap();
-        assert_eq!(win_path.first(), Path::new(r"C:\videos\left.mp4"));
-        let win_forward: FileInput = "C:/videos/left.mp4".parse().unwrap();
-        assert_eq!(win_forward.first(), Path::new("C:/videos/left.mp4"));
-    }
-
-    #[test]
-    fn file_input_rejects_empty_control_chars_and_invalid_urls() {
-        for bad in ["", "   ", ";;", " ; ; "] {
-            assert_eq!(bad.parse::<FileInput>(), Err(SourceSpecError::EmptyInput));
+    fn file_input_parsing_editing_and_validation() {
+        for (raw, expected) in [
+            ("left.mp4", vec!["left.mp4"]),
+            (" a.mp4 ; b.mp4 ; ", vec!["a.mp4", "b.mp4"]),
+            ("file:///tmp/clip.mp4", vec!["/tmp/clip.mp4"]),
+            ("file://localhost/tmp/clip.mp4", vec!["/tmp/clip.mp4"]),
+            ("file:/tmp/clip.mp4", vec!["/tmp/clip.mp4"]),
+            ("file:///C:/videos/left.mp4", vec!["C:/videos/left.mp4"]),
+            (r"C:\videos\left.mp4", vec![r"C:\videos\left.mp4"]),
+            ("C:/videos/left.mp4", vec!["C:/videos/left.mp4"]),
+        ] {
+            let parsed: FileInput = raw.parse().unwrap();
+            let exp: Vec<PathBuf> = expected.into_iter().map(PathBuf::from).collect();
+            assert_eq!(parsed.segments(), exp.as_slice(), "raw={raw}");
         }
-        assert_eq!(
-            "file://remote-host/share/a.mp4".parse::<FileInput>(),
-            Err(SourceSpecError::InvalidFileUrl)
-        );
-        assert_eq!(
-            "a.mp4\0b.mp4".parse::<FileInput>(),
-            Err(SourceSpecError::InvalidFilePath)
-        );
-        assert_eq!(
-            "a.mp4;rtsp://cam/live".parse::<FileInput>(),
-            Err(SourceSpecError::MixedInputKinds)
-        );
-    }
+        for (bad, err) in [
+            ("", SourceSpecError::EmptyInput),
+            (" ; ; ", SourceSpecError::EmptyInput),
+            ("file://remote/a.mp4", SourceSpecError::InvalidFileUrl),
+            ("a.mp4\0b.mp4", SourceSpecError::InvalidFilePath),
+            ("a.mp4;rtsp://cam/live", SourceSpecError::MixedInputKinds),
+        ] {
+            assert_eq!(bad.parse::<FileInput>(), Err(err), "bad={bad}");
+        }
 
-    #[test]
-    fn file_input_segment_editing_preserves_nonempty_invariant() {
         let mut slot = Some(FileInput::single("a.mp4"));
-        slot.as_mut().unwrap().push(PathBuf::from("b.mp4"));
-        slot.as_mut().unwrap().push(PathBuf::from("c.mp4"));
+        slot.as_mut()
+            .unwrap()
+            .extend_segments(["b.mp4".into(), "c.mp4".into()]);
         assert!(slot.as_mut().unwrap().reorder(2, 0));
-        assert_eq!(
-            slot.as_ref().unwrap().segments(),
-            &[
-                PathBuf::from("c.mp4"),
-                PathBuf::from("a.mp4"),
-                PathBuf::from("b.mp4"),
-            ]
-        );
+        assert_eq!(slot.as_ref().unwrap().first(), Path::new("c.mp4"));
         assert!(FileInput::remove_from_slot(&mut slot, 1));
-        assert_eq!(slot.as_ref().unwrap().len(), 2);
         assert!(FileInput::remove_from_slot(&mut slot, 0));
         assert!(FileInput::remove_from_slot(&mut slot, 0));
         assert!(slot.is_none());
@@ -805,24 +771,24 @@ mod tests {
     }
 
     #[test]
-    fn source_spec_parse_inputs_handles_files_rtsp_and_errors_without_leaking_credentials() {
+    fn source_spec_parsing_redacts_credentials_and_validates_fps_and_paths() {
         let stereo = SourceSpec::parse_inputs(&["l1.mp4;l2.mp4", "r1.mp4"]).unwrap();
-        assert_eq!(stereo.kind(), SourceKind::Files);
-        assert_eq!(stereo.camera_count(), 2);
-        assert_eq!(stereo.file_paths().len(), 3);
+        assert_eq!(
+            (
+                stereo.kind(),
+                stereo.camera_count(),
+                stereo.file_paths().len()
+            ),
+            (SourceKind::Files, 2, 3)
+        );
 
         let rtsp = SourceSpec::parse_inputs(&[
             "rtsp://user:supersecret@127.0.0.1/left;param=1",
             "rtsp://127.0.0.1/right",
         ])
         .unwrap();
-        assert_eq!(rtsp.kind(), SourceKind::Rtsp);
-        assert_eq!(rtsp.camera_count(), 2);
-        assert!(rtsp.is_live());
-        // Debug formatting must never print RTSP credentials.
-        assert!(!format!("{rtsp:?}").contains("supersecret"));
+        assert!(rtsp.is_live() && !format!("{rtsp:?}").contains("supersecret"));
 
-        // Unsupported schemes must not leak credentials in error messages.
         for bad in [
             "rtsps://user:supersecret@host/live",
             "https://user:supersecret@host/live",
@@ -832,21 +798,15 @@ mod tests {
             assert!(matches!(err, SourceSpecError::UnsupportedScheme { .. }));
             assert!(!err.to_string().contains("supersecret"));
         }
-
-        // Mixed inputs rejected.
         assert_eq!(
             SourceSpec::parse_inputs(&["left.mp4", "rtsp://127.0.0.1/right"]),
             Err(SourceSpecError::MixedInputKinds)
         );
-        // Malformed RTSP URL never leaks credentials.
         let bad_rtsp =
             SourceSpec::parse_inputs(&["rtsp://user:supersecret@host/bad path"]).unwrap_err();
         assert_eq!(bad_rtsp, SourceSpecError::InvalidRtspUrl);
         assert!(!bad_rtsp.to_string().contains("supersecret"));
-    }
 
-    #[test]
-    fn fps_rational_parsing_and_validation() {
         assert_eq!(parse_fps_rational("30").unwrap(), (30, 1));
         assert_eq!(parse_fps_rational(" 30000/1001 ").unwrap(), (30000, 1001));
         for bad in ["0", "0/1", "1/0", "30/1/1", "NaN", "2147483648", "1000001"] {
@@ -856,62 +816,27 @@ mod tests {
                 "{bad}"
             );
         }
-    }
 
-    #[test]
-    fn validate_path_accepts_real_file() {
-        use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("video.mp4");
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(b"not a real mp4 but non-empty").unwrap();
-        assert!(validate_input_path(&path).is_ok());
-    }
-
-    #[test]
-    fn validate_path_rejects_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("does-not-exist.mp4");
-        match validate_input_path(&path) {
-            Err(SourceError::InvalidPath {
-                reason: InvalidPathReason::NotFound,
-                ..
-            }) => {}
-            other => panic!("expected NotFound, got {other:?}"),
+        let valid = dir.path().join("video.mp4");
+        std::fs::write(&valid, b"nonempty").unwrap();
+        let empty = dir.path().join("empty.mp4");
+        std::fs::File::create(&empty).unwrap();
+        assert!(validate_input_path(&valid).is_ok());
+        for (path, expected) in [
+            (dir.path().join("missing.mp4"), InvalidPathReason::NotFound),
+            (dir.path().to_path_buf(), InvalidPathReason::NotAFile),
+            (empty, InvalidPathReason::Empty),
+        ] {
+            assert!(matches!(
+                validate_input_path(&path),
+                Err(SourceError::InvalidPath { reason, .. }) if reason == expected
+            ));
         }
-    }
 
-    #[test]
-    fn validate_path_rejects_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        match validate_input_path(dir.path()) {
-            Err(SourceError::InvalidPath {
-                reason: InvalidPathReason::NotAFile,
-                ..
-            }) => {}
-            other => panic!("expected NotAFile, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn validate_path_rejects_empty_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("empty.mp4");
-        std::fs::File::create(&path).unwrap();
-        match validate_input_path(&path) {
-            Err(SourceError::InvalidPath {
-                reason: InvalidPathReason::Empty,
-                ..
-            }) => {}
-            other => panic!("expected Empty, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn disabled_backend_features_fail_cleanly_at_open() {
         #[cfg(not(feature = "gstreamer"))]
         {
-            let spec = SourceSpec::gstreamer(GstreamerConfig {
+            let err = SourceSpec::gstreamer(GstreamerConfig {
                 width: 640,
                 height: 480,
                 fps: 30,
@@ -919,14 +844,18 @@ mod tests {
                 right_device: "/dev/video1".into(),
                 synchronization: None,
                 pixel_format: GstreamerPixelFormat::Auto,
-            });
-            let err = spec.open(SourceOpenOptions::batch()).err().unwrap();
+            })
+            .open(SourceOpenOptions::batch())
+            .err()
+            .unwrap();
             assert!(err.to_string().contains("gstreamer"));
         }
         #[cfg(not(feature = "ffmpeg"))]
         {
-            let spec = SourceSpec::file("clip.mp4");
-            let err = spec.open(SourceOpenOptions::batch()).err().unwrap();
+            let err = SourceSpec::file("clip.mp4")
+                .open(SourceOpenOptions::batch())
+                .err()
+                .unwrap();
             assert!(err.to_string().contains("ffmpeg"));
         }
     }

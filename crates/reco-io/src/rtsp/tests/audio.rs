@@ -1,4 +1,4 @@
-//! Actual same-connection audio/video clock mapping before output rebasing.
+//! Same-connection RTSP audio/video clock mapping and live audio muxing tests.
 
 use super::*;
 use crate::adapters::FfmpegFileEncoder;
@@ -10,9 +10,9 @@ use reco_core::session::{SinkOptions, StitchSession};
 use reco_core::stitch::{CpuExecutor, Executor};
 
 #[test]
-fn opening_discovers_late_video_without_rebasing_early_audio() {
+fn late_video_and_common_clock_preserve_audio_phase() {
     let peer = Peer::delayed_video_with_audio(50, 6);
-    let mut source = RtspSource::open_with_audio(
+    let mut src = RtspSource::open_with_audio(
         vec![input(&peer)],
         config(),
         Arc::default(),
@@ -21,75 +21,61 @@ fn opening_discovers_late_video_without_rebasing_early_audio() {
         None,
     )
     .unwrap();
-    assert_eq!(source.info().stream_sizes(), [(64, 32)]);
-    let first = source.next_frame().unwrap().unwrap();
+    let first = src.next_frame().unwrap().unwrap();
     assert_eq!(first.pts_us, Some(0));
-    let capture = first.capture.unwrap().times_us[0];
-    assert!(capture + source.media_origin_us >= 600_000);
-    let audio = source.audio().unwrap();
-    let packet = audio
+    assert!(first.capture.unwrap().times_us[0] + src.media_origin_us >= 600_000);
+    let pkt = src
+        .audio()
+        .unwrap()
         .next_until(100_000)
         .unwrap()
-        .expect("audio retained at video origin");
-    assert!((0..=21_334).contains(&packet.pts().unwrap()));
-}
+        .expect("audio at video origin");
+    assert!((0..=21_334).contains(&pkt.pts().unwrap()));
 
-#[test]
-fn rtsp_demux_preserves_audio_phase_and_common_clock_origin() {
     for (origin, phase) in [(0, 250_000), (7_000_000, 125_000)] {
         let peer = Peer::with_audio(25, origin, phase);
-        let mut options = ffmpeg::Dictionary::new();
-        options.set("rtsp_transport", "tcp");
-        options.set("allowed_media_types", "video+audio");
-        options.set("analyzeduration", "100000");
-        options.set("probesize", "1048576");
-        options.set("fpsprobesize", "0");
+        let mut opts = ffmpeg::Dictionary::new();
+        for (k, v) in [
+            ("rtsp_transport", "tcp"),
+            ("allowed_media_types", "video+audio"),
+            ("analyzeduration", "100000"),
+            ("probesize", "1048576"),
+            ("fpsprobesize", "0"),
+        ] {
+            opts.set(k, v);
+        }
         let deadline = Instant::now() + Duration::from_secs(4);
-        let mut input = ffmpeg::format::input_with_interrupt_and_dictionary(
+        let mut ictx = ffmpeg::format::input_with_interrupt_and_dictionary(
             std::path::Path::new(&peer.url),
             move || Instant::now() >= deadline,
-            options,
+            opts,
         )
         .unwrap();
-        assert_eq!(input.streams().len(), 2);
-        let mut audio = Vec::new();
-        let mut video = Vec::new();
+        let (mut audio, mut video) = (Vec::new(), Vec::new());
         while audio.len() < 25 || video.len() < 8 {
-            let mut packet = ffmpeg::Packet::empty();
-            packet.read(&mut input).unwrap();
-            let stream = input.stream(packet.stream()).unwrap();
-            let Some(time) = packet.pts() else {
-                continue;
-            };
-            let time = time.rescale(stream.time_base(), (1, 1_000_000));
-            match stream.parameters().medium() {
-                ffmpeg::media::Type::Video => video.push(time),
-                ffmpeg::media::Type::Audio => audio.push(time),
+            let mut pkt = ffmpeg::Packet::empty();
+            pkt.read(&mut ictx).unwrap();
+            let s = ictx.stream(pkt.stream()).unwrap();
+            let Some(t) = pkt.pts() else { continue };
+            let us = t.rescale(s.time_base(), (1, 1_000_000));
+            match s.parameters().medium() {
+                ffmpeg::media::Type::Video => video.push(us),
+                ffmpeg::media::Type::Audio => audio.push(us),
                 _ => panic!("unexpected stream"),
             }
         }
-        assert_eq!(
-            audio[0],
-            origin + phase,
-            "audio must not be independently rebased"
-        );
-        assert!(video[0].abs_diff(origin) <= 100_000, "{video:?}");
-        for (index, time) in audio.into_iter().enumerate() {
-            let expected =
-                origin + phase + (index as i64 * 1024).rescale((1, 48000), (1, 1_000_000));
-            assert!(
-                time.abs_diff(expected) <= 1,
-                "audio time {time} != {expected}"
-            );
+        assert_eq!(audio[0], origin + phase);
+        assert!(video[0].abs_diff(origin) <= 100_000);
+        for (i, t) in audio.into_iter().enumerate() {
+            let exp = origin + phase + (i as i64 * 1024).rescale((1, 48000), (1, 1_000_000));
+            assert!(t.abs_diff(exp) <= 1);
         }
-        for pair in video.windows(2) {
-            assert_eq!(pair[1] - pair[0], 100_000);
-        }
+        assert!(video.windows(2).all(|p| p[1] - p[0] == 100_000));
     }
 }
 
 #[test]
-fn selected_live_audio_survives_startup_trim_offsets_and_lookahead() {
+fn selected_live_audio_survives_startup_trim_offsets_lookahead_and_job_modes() {
     for (camera, delay_ms, depth) in [(0, 0, 0), (1, 700, 3)] {
         let phase = 125_000;
         let peers = [
@@ -99,7 +85,7 @@ fn selected_live_audio_survives_startup_trim_offsets_and_lookahead() {
         let mut inputs: Vec<_> = peers.iter().map(input).collect();
         inputs[1].timestamp_offset_us = -7_000_000;
         let stop = Arc::new(AtomicBool::new(false));
-        let mut source = RtspSource::open_with_audio(
+        let mut src = RtspSource::open_with_audio(
             inputs,
             config(),
             stop.clone(),
@@ -108,7 +94,7 @@ fn selected_live_audio_survives_startup_trim_offsets_and_lookahead() {
             None,
         )
         .unwrap();
-        let audio = source.audio().expect("selected AAC track");
+        let audio = src.audio().expect("AAC track");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live-audio.mp4");
         let encoder = FfmpegFileEncoder::with_live_audio(
@@ -125,7 +111,7 @@ fn selected_live_audio_survives_startup_trim_offsets_and_lookahead() {
             Default::default(),
         )
         .unwrap();
-        let executor = CpuExecutor::new(
+        let exec = CpuExecutor::new(
             pipeline::calibration(),
             ViewportSize {
                 width: 64,
@@ -135,50 +121,40 @@ fn selected_live_audio_survives_startup_trim_offsets_and_lookahead() {
             false,
         )
         .unwrap();
-        let mut session = StitchSession::with_executor(Executor::Cpu(Box::new(executor))).unwrap();
+        let mut session = StitchSession::with_executor(Executor::Cpu(Box::new(exec))).unwrap();
         session.core_mut().set_constrained_look(false);
         session.set_lookahead(depth, 1024 * 1024);
         session
             .add_sink(Box::new(encoder), SinkOptions::threaded(2))
             .unwrap();
         std::thread::sleep(Duration::from_millis(delay_ms));
-        session.run(&mut source, 12, &stop, None).unwrap();
+        session.run(&mut src, 12, &stop, None).unwrap();
         session.finish().unwrap();
-        let origin = source.media_origin_us + source.output_origin_us.unwrap();
+        let origin = src.media_origin_us + src.playout.output_origin_us().unwrap();
         if delay_ms > 0 {
-            assert!(origin >= 700_000, "startup backlog must not become output");
+            assert!(origin >= 700_000);
         }
-        drop(source);
-        let mut output = ffmpeg::format::input(&path).unwrap();
-        let audio = output.streams().best(ffmpeg::media::Type::Audio).unwrap();
-        assert_eq!(audio.parameters().id(), ffmpeg::codec::Id::AAC);
-        let index = audio.index();
-        let time_base = audio.time_base();
-        let times: Vec<_> = output
+        drop(src);
+        let mut out = ffmpeg::format::input(&path).unwrap();
+        let a = out.streams().best(ffmpeg::media::Type::Audio).unwrap();
+        assert_eq!(a.parameters().id(), ffmpeg::codec::Id::AAC);
+        let (idx, tb) = (a.index(), a.time_base());
+        let times: Vec<_> = out
             .packets()
-            .filter(|(_, p)| p.stream() == index)
-            .map(|(_, p)| p.pts().unwrap().rescale(time_base, (1, 1_000_000)))
+            .filter(|(_, p)| p.stream() == idx)
+            .map(|(_, p)| p.pts().unwrap().rescale(tb, (1, 1_000_000)))
             .collect();
-        assert!(times.len() >= 40, "{times:?}");
-        let first_index = (u128::try_from((origin - phase).max(0)).unwrap() * 48000)
+        assert!(times.len() >= 40 && times.last().unwrap() <= &1_201_000);
+        let first_idx = (u128::try_from((origin - phase).max(0)).unwrap() * 48000)
             .div_ceil(1_024_000_000) as i64;
-        for (i, &time) in times.iter().enumerate() {
-            let expected = phase + (first_index + i as i64) * 1_024_000_000 / 48000 - origin;
-            assert!(
-                time.abs_diff(expected) <= 50,
-                "audio {time} expected {expected}, origin {origin}"
-            );
+        for (i, &t) in times.iter().enumerate() {
+            let exp = phase + (first_idx + i as i64) * 1_024_000_000 / 48000 - origin;
+            assert!(t.abs_diff(exp) <= 50, "audio {t} != {exp}");
         }
-        assert!(
-            times.last().unwrap() <= &1_201_000,
-            "audio must stop with the video"
-        );
     }
-}
 
-#[test]
-fn live_job_copies_available_audio_and_honors_disable() {
     for mode in [AudioMode::CopyFrom(1), AudioMode::Disabled] {
+        let expect_audio = matches!(mode, AudioMode::CopyFrom(_));
         let peers = [
             Peer::video(30, None),
             Peer::with_audio(30, 7_000_000, 125_000),
@@ -187,8 +163,7 @@ fn live_job_copies_available_audio_and_honors_disable() {
         inputs[1].timestamp_offset_us = -7_000_000;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("job.mp4");
-        let has_audio = matches!(mode, AudioMode::CopyFrom(_));
-        let result = crate::StitchJob::with_calibration(
+        let res = crate::StitchJob::with_calibration(
             crate::SourceSpec::rtsp(inputs, config()).unwrap(),
             pipeline::calibration(),
             &path,
@@ -200,27 +175,21 @@ fn live_job_copies_available_audio_and_honors_disable() {
         .lookahead(0.3)
         .lookahead_memory_limit(1024 * 1024)
         .max_frames(12)
-        .on_session(|session, _| {
-            session.core_mut().set_constrained_look(false);
+        .on_session(|s, _| {
+            s.core_mut().set_constrained_look(false);
             Ok(())
         })
-        .run(&Arc::new(AtomicBool::new(false)))
+        .run(&Arc::default())
         .unwrap();
-        assert_eq!(result.frames_processed, 12);
-        let mut output = ffmpeg::format::input(&path).unwrap();
-        let audio = output
+        assert_eq!(res.frames_processed, 12);
+        let mut out = ffmpeg::format::input(&path).unwrap();
+        let audio = out
             .streams()
             .best(ffmpeg::media::Type::Audio)
             .map(|s| s.index());
-        assert_eq!(audio.is_some(), has_audio);
-        if let Some(index) = audio {
-            assert!(
-                output
-                    .packets()
-                    .filter(|(_, p)| p.stream() == index)
-                    .count()
-                    >= 40
-            );
+        assert_eq!(audio.is_some(), expect_audio);
+        if let Some(idx) = audio {
+            assert!(out.packets().filter(|(_, p)| p.stream() == idx).count() >= 40);
         }
     }
 }

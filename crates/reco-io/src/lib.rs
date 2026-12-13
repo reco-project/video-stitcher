@@ -31,6 +31,7 @@ pub mod frame_sync;
 /// writes each event as one JSON line. Wrap in `BackpressuredSink`
 /// to keep serialization off the render thread.
 pub mod jsonl_sink;
+mod live_sync;
 /// Application policy for retained lookahead images.
 pub mod lookahead;
 pub mod output;
@@ -49,11 +50,10 @@ pub mod stitch_job;
 #[cfg(all(feature = "ffmpeg", feature = "gpu"))]
 mod zero_copy;
 
-/// Pack N YUV420P camera tiles into one grid-layout frame and unpack them again. CPU primitives are unconditional; FFmpeg replay requires `ffmpeg`, and native GPU recording additionally requires `gpu`.
 pub mod stacked_video;
 
 #[cfg(feature = "ffmpeg")]
-pub use file_source::FileSource;
+pub use file_source::{FileSource, StackedGrid};
 
 pub use source::{
     FileInput, GstreamerConfig, GstreamerPixelFormat, OpenMode, OpenedSource, RtspConfig,

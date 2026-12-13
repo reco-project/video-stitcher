@@ -624,7 +624,7 @@ impl StitchJob {
     /// Record pre-stitch source frames to a stacked-video file at
     /// `path` while the job runs. The file is a grid-layout video
     /// (vertical stack for the default N=2 layout) that can be read
-    /// back via [`crate::stacked_video::source::StackedSource`] for
+    /// back via [`crate::SourceSpec::StackedFile`] for
     /// professional replay, web panorama generation, or cloud
     /// deployment.
     ///
@@ -911,7 +911,7 @@ impl StitchJob {
         }
 
         // Input arity must match the calibration's logical camera count before any
-        // decoder spins up (StackedSource declares `layout.camera_count() == N`).
+        // decoder spins up (SourceSpec::StackedFile declares `layout.camera_count() == N`).
         let camera_count = cal.projection.camera_count();
         if self.source.camera_count() != camera_count {
             return Err(StitchError::Other(format!(

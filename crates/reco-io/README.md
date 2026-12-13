@@ -10,9 +10,9 @@ Pluggable frame I/O backends + end-to-end orchestration for `reco-core`.
 - **GStreamer camera ingest** (`gstreamer` feature) — `nvarguscamerasrc` CSI pipelines for Jetson (including NVMM DMA-BUF), V4L2 for desktop cameras, dual-source NV12/I420 appsink.
 - **Raspberry Pi codecs** (`rpi` feature) — Raspberry Pi FFmpeg SAND pixel-format extensions.
 - **`StitchJob`** — one-call batch orchestrator: source, core, encoder, panner, replay, sinks. Consumed by reco-cli and reco-gui for file-to-file processing.
-- **Stacked-video** (CPU pack/unpack primitives unconditional; FFmpeg wrappers under `ffmpeg`, GPU atlas recorder under `ffmpeg` + `gpu`) - `GridLayout` + `pack_yuv420p` / `unpack_yuv420p`, `StackedEncoder`, `StackedSource` reader, `ReplayRecordingSource` decorator, `GpuAtlasRecorder` sink for GPU-resident replay.
+- **Stacked-video** (CPU pack/unpack primitives unconditional; FFmpeg wrappers under `ffmpeg`, GPU atlas recorder under `ffmpeg` + `gpu`) - `GridLayout` + `pack_yuv420p` / `unpack_yuv420p`, `StackedEncoder`, `FileSource::with_stacked_grid` / `SourceSpec::StackedFile`, `ReplayRecordingSource` decorator, `GpuAtlasRecorder` sink for GPU-resident replay.
 - **Calibration archive persistence** (unconditional) — atomic calibration saving with flat archive history and UTC timestamps (`calibration_archive` module).
-- **Capture selection**: `frame_sync::Selector` pairs timestamped image handles with explicit wait, skew and reuse limits. A caller can report a missing output slot and call `skip_pending` after its deadline without flushing future captures. Ordering, owner release and recovery are exercised in `src/frame_sync/tests.rs`; this does not change a source adapter's error policy.
+- **Capture selection**: `frame_sync::Selector` pairs timestamped image handles with explicit wait, skew and reuse limits. A caller can report a missing output slot and call `skip_pending` after its deadline without flushing future captures. Ordering, owner release and recovery are exercised in `src/live_sync.rs`; this does not change a source adapter's error policy.
 
 ## Dependencies
 

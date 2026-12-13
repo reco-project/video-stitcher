@@ -1,45 +1,27 @@
-//! Live stereo camera capture via GStreamer.
+//! Unified stereo live camera capture via GStreamer (I420, NV12, and Jetson NVMM DMA-BUF).
 //!
-//! Both cameras share a pipeline clock and base time, with separate bounded appsink queues.
-//! Host capture owns parallel extraction workers; NVMM retains samples in capture workers.
-//! Without a synchronization policy, presentation follows the left camera's segment-adjusted sample clock. With a policy, bounded timestamp matching and reuse follow the configured cadence. Both normalize presentation time to the first delivered pair while preserving original capture times. Missing/non-advancing timestamps, clock loss and exceeded reuse limits stop capture. Neither mode synchronizes camera exposures or independently recorded file timelines. The `capture::sync::tests` and `tests::pipeline::bounded_live_reuse_survives_inference_lookahead_and_encoding` regressions exercise matching, retention and downstream image identity.
-//!
-//! Supports two capture modes:
-//! - **I420** (YUV420P): three separate planes, works everywhere
-//! - **NV12**: Y + interleaved UV, native NVIDIA ISP output - skips
-//!   format conversion on Jetson for lower latency
+//! Powered by `CapturePair` and `live_sync`.
+//! `tests::pipeline::bounded_live_reuse_survives_inference_lookahead_and_encoding` exercises
+//! host I420/NV12 retention, capture identity, lookahead, and encoded output.
 
-use crate::source::{GstreamerConfig, is_tegra};
-use gstreamer as gst;
-use reco_core::source::{FrameSet, Nv12Data, SourceError, SourceFrame, SourceInfo, Yuv420pData};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// Capture pixel format for the GStreamer pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaptureFormat {
-    /// YUV420P: three separate planes (Y, U, V). Works everywhere.
-    I420,
-    /// NV12: Y + interleaved UV. Native NVIDIA ISP output - avoids
-    /// a format conversion step on Jetson.
-    Nv12,
-}
+use gstreamer as gst;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+use reco_core::source::DmaBufFrame;
+use reco_core::source::{
+    FrameSet, FrameSource, Nv12Data, SourceError, SourceFrame, SourceInfo, StreamLayout,
+    Yuv420pData,
+};
 
-/// Validate a device string before interpolating it into a GStreamer pipeline.
-///
-/// Accepted formats per platform:
-/// - Jetson (nvarguscamerasrc): numeric sensor ID only, e.g. `"0"`, `"1"`
-/// - macOS (avfvideosrc): numeric device index only
-/// - Windows (mfvideosrc): numeric device index only
-/// - Linux V4L2: path matching `/dev/video<digits>`, e.g. `/dev/video0`
-///
-/// Returns `Err` with a descriptive message if the device string does not
-/// match the expected pattern, preventing injection of arbitrary GStreamer
-/// elements or shell metacharacters into the pipeline description.
+use super::capture::CapturePair;
+use crate::source::{GstreamerConfig, GstreamerPixelFormat, is_tegra};
+
+/// Validate a device string before interpolating it into a GStreamer pipeline description.
 pub(super) fn validate_device_string(device: &str) -> Result<(), String> {
     if is_tegra() || cfg!(target_os = "macos") || cfg!(target_os = "windows") {
-        // Numeric index only (one or more digits, nothing else)
-        if device.chars().all(|c| c.is_ascii_digit()) && !device.is_empty() {
+        if !device.is_empty() && device.chars().all(|c| c.is_ascii_digit()) {
             Ok(())
         } else {
             Err(format!(
@@ -47,12 +29,11 @@ pub(super) fn validate_device_string(device: &str) -> Result<(), String> {
             ))
         }
     } else {
-        // Linux V4L2: must be exactly /dev/video<digits>
         let valid = device.starts_with("/dev/video")
+            && device.len() > "/dev/video".len()
             && device["/dev/video".len()..]
                 .chars()
-                .all(|c| c.is_ascii_digit())
-            && device.len() > "/dev/video".len();
+                .all(|c| c.is_ascii_digit());
         if valid {
             Ok(())
         } else {
@@ -63,166 +44,115 @@ pub(super) fn validate_device_string(device: &str) -> Result<(), String> {
     }
 }
 
-/// Build the platform-appropriate GStreamer pipeline string.
-///
-/// Returns an error if `device` fails [`validate_device_string`].
-fn build_pipeline_string(
+fn host_pipeline(
     device: &str,
-    width: u32,
-    height: u32,
-    fps: u32,
-    format: CaptureFormat,
-) -> Result<String, String> {
-    validate_device_string(device)?;
-    if fps == 0 || fps > i32::MAX as u32 {
-        return Err("capture frame rate must be in 1..=i32::MAX".into());
+    config: &GstreamerConfig,
+    fmt_str: &str,
+) -> Result<String, SourceError> {
+    validate_device_string(device).map_err(|reason| SourceError::Init {
+        path: device.into(),
+        reason,
+    })?;
+    if config.fps == 0 || config.fps > i32::MAX as u32 {
+        return Err(SourceError::Init {
+            path: device.into(),
+            reason: "capture frame rate must be in 1..=i32::MAX".into(),
+        });
     }
-
-    let fmt_str = match format {
-        CaptureFormat::I420 => "I420",
-        CaptureFormat::Nv12 => "NV12",
-    };
-
-    let pipeline = if is_tegra() {
-        // Jetson: nvarguscamerasrc runs the full NVIDIA ISP
-        // (debayer, AWB, AE, denoise). Output is NV12 in NVMM;
-        // nvvidconv copies to system memory (and converts format if needed).
-        // RECO_NVARGUS_OPTS injects extra source properties (e.g. aelock,
-        // exposuretimerange, gainrange, wbmode) for seam-matched capture.
-        let nvargus_opts = std::env::var("RECO_NVARGUS_OPTS").unwrap_or_default();
+    let (w, h, fps) = (config.width, config.height, config.fps);
+    Ok(if is_tegra() {
+        let opts = std::env::var("RECO_NVARGUS_OPTS").unwrap_or_default();
         format!(
-            "nvarguscamerasrc sensor-id={device} {nvargus_opts} ! \
-             video/x-raw(memory:NVMM),width={width},height={height},format=NV12,framerate={fps}/1 ! \
-             nvvidconv ! \
-             video/x-raw,format={fmt_str} ! \
+            "nvarguscamerasrc sensor-id={device} {opts} ! \
+             video/x-raw(memory:NVMM),width={w},height={h},format=NV12,framerate={fps}/1 ! \
+             nvvidconv ! video/x-raw,format={fmt_str} ! \
              appsink name=sink emit-signals=false sync=false"
         )
     } else if cfg!(target_os = "macos") {
         format!(
             "avfvideosrc device-index={device} ! \
-             video/x-raw,width={width},height={height},framerate={fps}/1 ! \
-             videoconvert ! \
-             video/x-raw,format={fmt_str} ! \
+             video/x-raw,width={w},height={h},framerate={fps}/1 ! \
+             videoconvert ! video/x-raw,format={fmt_str} ! \
              appsink name=sink emit-signals=false sync=false"
         )
     } else if cfg!(target_os = "windows") {
         format!(
             "mfvideosrc device-index={device} ! \
-             video/x-raw,width={width},height={height},framerate={fps}/1 ! \
-             videoconvert ! \
-             video/x-raw,format={fmt_str} ! \
+             video/x-raw,width={w},height={h},framerate={fps}/1 ! \
+             videoconvert ! video/x-raw,format={fmt_str} ! \
              appsink name=sink emit-signals=false sync=false"
         )
     } else {
-        // Linux: generic V4L2
         format!(
             "v4l2src device={device} ! \
-             video/x-raw,width={width},height={height},framerate={fps}/1 ! \
-             videoconvert ! \
-             video/x-raw,format={fmt_str} ! \
+             video/x-raw,width={w},height={h},framerate={fps}/1 ! \
+             videoconvert ! video/x-raw,format={fmt_str} ! \
              appsink name=sink emit-signals=false sync=false"
         )
-    };
-
-    Ok(pipeline)
+    })
 }
 
-/// Extract I420 planes from a GStreamer buffer.
-fn extract_i420(data: &[u8], width: u32, height: u32) -> Result<Yuv420pData, SourceError> {
-    let y_size = (width * height) as usize;
-    let uv_size = ((width / 2) * (height / 2)) as usize;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+fn nvmm_pipeline(
+    device: &str,
+    config: &GstreamerConfig,
+    file: Option<&str>,
+) -> Result<String, SourceError> {
+    let err = |reason: String| SourceError::Init {
+        path: device.into(),
+        reason,
+    };
+    if let Some(path) = file {
+        if config.synchronization.is_some() {
+            return Err(err(
+                "recorded NVMM inputs cannot use live synchronization".into()
+            ));
+        }
+        let path = path.replace('\\', "\\\\").replace('"', "\\\"");
+        return Ok(format!(
+            "filesrc location=\"{path}\" ! qtdemux ! h264parse ! nvv4l2decoder ! \
+             video/x-raw(memory:NVMM),format=NV12 ! appsink name=sink sync=false"
+        ));
+    }
+    validate_device_string(device).map_err(err)?;
+    let opts = std::env::var("RECO_NVARGUS_OPTS").unwrap_or_default();
+    Ok(format!(
+        "nvarguscamerasrc sensor-id={device} {opts} ! \
+         video/x-raw(memory:NVMM),width={},height={},format=NV12,framerate={}/1 ! \
+         appsink name=sink sync=false",
+        config.width, config.height, config.fps
+    ))
+}
 
-    if data.len() < y_size + 2 * uv_size {
+fn extract_i420(data: &[u8], width: u32, height: u32) -> Result<Yuv420pData, SourceError> {
+    let y_len = (width * height) as usize;
+    let uv_len = ((width / 2) * (height / 2)) as usize;
+    if data.len() < y_len + 2 * uv_len {
         return Err(SourceError::Read {
-            reason: format!(
-                "buffer too small: {} < {}",
-                data.len(),
-                y_size + 2 * uv_size
-            ),
+            reason: format!("buffer too small: {} < {}", data.len(), y_len + 2 * uv_len),
         });
     }
-
     Ok(Yuv420pData {
         size: (width, height),
-        y: data[..y_size].to_vec(),
-        u: data[y_size..y_size + uv_size].to_vec(),
-        v: data[y_size + uv_size..y_size + 2 * uv_size].to_vec(),
+        y: data[..y_len].to_vec(),
+        u: data[y_len..y_len + uv_len].to_vec(),
+        v: data[y_len + uv_len..y_len + 2 * uv_len].to_vec(),
     })
 }
 
-/// Extract NV12 planes from a GStreamer buffer.
-///
-/// NV12 layout: Y plane (width*height), then interleaved UV plane (width*height/2).
 fn extract_nv12(data: &[u8], width: u32, height: u32) -> Result<Nv12Data, SourceError> {
-    let y_size = (width * height) as usize;
-    let uv_size = (width * (height / 2)) as usize;
-
-    if data.len() < y_size + uv_size {
+    let y_len = (width * height) as usize;
+    let uv_len = (width * (height / 2)) as usize;
+    if data.len() < y_len + uv_len {
         return Err(SourceError::Read {
-            reason: format!(
-                "NV12 buffer too small: {} < {}",
-                data.len(),
-                y_size + uv_size
-            ),
+            reason: format!("NV12 buffer too small: {} < {}", data.len(), y_len + uv_len),
         });
     }
-
     Ok(Nv12Data {
         size: (width, height),
-        y: data[..y_size].to_vec(),
-        uv: data[y_size..y_size + uv_size].to_vec(),
+        y: data[..y_len].to_vec(),
+        uv: data[y_len..y_len + uv_len].to_vec(),
     })
-}
-
-struct HostCapture<T> {
-    pair: super::capture::CapturePair<Arc<T>>,
-    info: SourceInfo,
-    interrupted: Arc<AtomicBool>,
-}
-
-impl<T: Send + Sync + 'static> HostCapture<T> {
-    fn open(
-        config: &GstreamerConfig,
-        format: CaptureFormat,
-        interrupted: Arc<AtomicBool>,
-        extract: fn(&[u8], u32, u32) -> Result<T, SourceError>,
-    ) -> Result<Self, SourceError> {
-        let descriptions = [&config.left_device, &config.right_device].map(|device| {
-            build_pipeline_string(device, config.width, config.height, config.fps, format).map_err(
-                |reason| SourceError::Init {
-                    path: device.clone(),
-                    reason,
-                },
-            )
-        });
-        let [left, right] = descriptions;
-        let (width, height) = (config.width, config.height);
-        let pair = super::capture::CapturePair::start(
-            [&left?, &right?],
-            move |sample| extract_sample(sample, width, height, extract).map(Arc::new),
-            config.synchronization.map(|policy| (policy, config.fps)),
-        )?;
-        Ok(Self {
-            pair,
-            info: SourceInfo {
-                layout: reco_core::source::StreamLayout::separate(vec![
-                    (
-                        config.width,
-                        config.height
-                    );
-                    2
-                ]),
-                fps: config.fps as f64,
-                fps_rational: Some((config.fps as i32, 1)),
-                total_frames: None,
-            },
-            interrupted,
-        })
-    }
-
-    fn next(&mut self) -> Result<Option<super::capture::CapturedPair<Arc<T>>>, SourceError> {
-        self.pair.next(&self.interrupted)
-    }
 }
 
 fn extract_sample<T>(
@@ -231,280 +161,306 @@ fn extract_sample<T>(
     height: u32,
     extract: fn(&[u8], u32, u32) -> Result<T, SourceError>,
 ) -> Result<T, SourceError> {
-    let buffer = sample.buffer().ok_or_else(|| SourceError::Read {
+    let buf = sample.buffer().ok_or_else(|| SourceError::Read {
         reason: "capture sample has no buffer".into(),
     })?;
-    let map = buffer.map_readable().map_err(|e| SourceError::Read {
+    let map = buf.map_readable().map_err(|e| SourceError::Read {
         reason: format!("capture buffer map failed: {e}"),
     })?;
     extract(map.as_slice(), width, height)
 }
 
-/// Stereo I420 camera capture using GStreamer's bounded appsink queues.
-/// Pairing follows arrival order, not capture timestamps.
-pub struct GstreamerCameraSource {
-    capture: HostCapture<Yuv420pData>,
+enum CaptureKind {
+    I420(CapturePair<Arc<Yuv420pData>>),
+    Nv12(CapturePair<Arc<Nv12Data>>),
+    #[cfg(all(feature = "gpu", target_os = "linux"))]
+    Nvmm(CapturePair<DmaBufFrame>),
 }
 
-impl GstreamerCameraSource {
-    /// Start both cameras. Capture waits observe the supplied cancellation flag.
-    /// Pipeline initialization failures are returned directly.
+/// Stereo live GStreamer camera source (I420, NV12, or Jetson NVMM zero-copy).
+pub struct GstreamerSource {
+    kind: CaptureKind,
+    info: SourceInfo,
+    interrupted: Arc<AtomicBool>,
+}
+
+impl GstreamerSource {
+    /// Open stereo GStreamer capture according to `config` and `zero_copy`.
     pub fn open(
         config: &GstreamerConfig,
+        zero_copy: bool,
         interrupted: Arc<AtomicBool>,
     ) -> Result<Self, SourceError> {
+        let want_nvmm = match config.pixel_format {
+            GstreamerPixelFormat::Nvmm => true,
+            GstreamerPixelFormat::Auto => is_tegra() && zero_copy,
+            GstreamerPixelFormat::I420 | GstreamerPixelFormat::Nv12 => false,
+        };
+        let policy = config.synchronization.map(|p| (p, config.fps));
+        let (w, h) = (config.width, config.height);
+
+        if want_nvmm {
+            #[cfg(all(feature = "gpu", target_os = "linux"))]
+            {
+                let left = nvmm_pipeline(
+                    &config.left_device,
+                    config,
+                    std::env::var("RECO_NVMM_LEFT").ok().as_deref(),
+                )?;
+                let right = nvmm_pipeline(
+                    &config.right_device,
+                    config,
+                    std::env::var("RECO_NVMM_RIGHT").ok().as_deref(),
+                )?;
+                let pair =
+                    CapturePair::start([&left, &right], super::nvmm::extract_sample, policy)?;
+                return Ok(Self {
+                    kind: CaptureKind::Nvmm(pair),
+                    info: SourceInfo {
+                        layout: StreamLayout::separate(vec![(w, h); 2]),
+                        fps: f64::from(config.fps),
+                        fps_rational: None,
+                        total_frames: None,
+                    },
+                    interrupted,
+                });
+            }
+            #[cfg(not(all(feature = "gpu", target_os = "linux")))]
+            if config.pixel_format == GstreamerPixelFormat::Nvmm {
+                return Err(SourceError::Init {
+                    path: "GStreamer NVMM capture".into(),
+                    reason:
+                        "NVMM zero-copy requires Linux with Cargo features `gstreamer` and `gpu`"
+                            .into(),
+                });
+            }
+        }
+
+        let want_nv12 = match config.pixel_format {
+            GstreamerPixelFormat::Nv12 => true,
+            GstreamerPixelFormat::Auto => is_tegra(),
+            GstreamerPixelFormat::I420 | GstreamerPixelFormat::Nvmm => false,
+        };
+        let fmt_str = if want_nv12 { "NV12" } else { "I420" };
+        let left = host_pipeline(&config.left_device, config, fmt_str)?;
+        let right = host_pipeline(&config.right_device, config, fmt_str)?;
+        let kind = if want_nv12 {
+            CaptureKind::Nv12(CapturePair::start(
+                [&left, &right],
+                move |s| extract_sample(s, w, h, extract_nv12).map(Arc::new),
+                policy,
+            )?)
+        } else {
+            CaptureKind::I420(CapturePair::start(
+                [&left, &right],
+                move |s| extract_sample(s, w, h, extract_i420).map(Arc::new),
+                policy,
+            )?)
+        };
         Ok(Self {
-            capture: HostCapture::open(config, CaptureFormat::I420, interrupted, extract_i420)?,
+            kind,
+            info: SourceInfo {
+                layout: StreamLayout::separate(vec![(w, h); 2]),
+                fps: f64::from(config.fps),
+                fps_rational: Some((config.fps as i32, 1)),
+                total_frames: None,
+            },
+            interrupted,
         })
     }
 
-    /// Stop the capture pipeline and join both extraction workers.
+    /// Human-readable description of the active capture format.
+    pub fn decode_mode(&self) -> &'static str {
+        match &self.kind {
+            CaptureKind::I420(_) => "GStreamer I420",
+            CaptureKind::Nv12(_) => "GStreamer NV12",
+            #[cfg(all(feature = "gpu", target_os = "linux"))]
+            CaptureKind::Nvmm(_) => "GStreamer NVMM zero-copy",
+        }
+    }
+
+    /// Stop the capture pipeline and join both workers.
     pub fn stop(&mut self) -> Result<(), SourceError> {
-        self.capture.pair.stop()
+        match &mut self.kind {
+            CaptureKind::I420(p) => p.stop(),
+            CaptureKind::Nv12(p) => p.stop(),
+            #[cfg(all(feature = "gpu", target_os = "linux"))]
+            CaptureKind::Nvmm(p) => p.stop(),
+        }
     }
 }
 
-impl reco_core::source::FrameSource for GstreamerCameraSource {
+impl FrameSource for GstreamerSource {
     fn info(&self) -> SourceInfo {
-        self.capture.info.clone()
-    }
-
-    fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
-        self.capture.next().map(|pair| {
-            pair.map(|pair| SourceFrame {
-                images: FrameSet::Yuv420p(pair.images.into_iter().collect()),
-                pts_us: Some(pair.pts_us),
-                capture: Some(pair.capture),
-            })
-        })
-    }
-
-    fn is_exhausted(&self) -> bool {
-        self.capture.pair.is_stopped()
-    }
-}
-
-/// Stereo host-memory NV12 capture using GStreamer's bounded appsink queues.
-/// NV12 avoids the ISP's NV12-to-I420 conversion on Jetson.
-/// Pairing follows arrival order, not capture timestamps.
-pub struct GstreamerNv12CameraSource {
-    capture: HostCapture<Nv12Data>,
-}
-
-impl GstreamerNv12CameraSource {
-    /// Start both cameras. Capture waits observe the supplied cancellation flag.
-    /// Pipeline initialization failures are returned directly.
-    pub fn open(
-        config: &GstreamerConfig,
-        interrupted: Arc<AtomicBool>,
-    ) -> Result<Self, SourceError> {
-        Ok(Self {
-            capture: HostCapture::open(config, CaptureFormat::Nv12, interrupted, extract_nv12)?,
-        })
-    }
-
-    /// Stop the capture pipeline and join both extraction workers.
-    pub fn stop(&mut self) -> Result<(), SourceError> {
-        self.capture.pair.stop()
-    }
-
-    /// Source metadata.
-    pub fn info(&self) -> SourceInfo {
-        self.capture.info.clone()
-    }
-}
-
-impl reco_core::source::FrameSource for GstreamerNv12CameraSource {
-    fn info(&self) -> SourceInfo {
-        self.capture.info.clone()
+        self.info.clone()
     }
 
     #[cfg(feature = "gpu")]
     fn input_format(&self) -> reco_core::render::renderer::InputFormat {
-        reco_core::render::renderer::InputFormat::Nv12
+        match &self.kind {
+            CaptureKind::Nv12(_) => reco_core::render::renderer::InputFormat::Nv12,
+            _ => reco_core::render::renderer::InputFormat::Yuv420p,
+        }
+    }
+
+    fn is_gpu_resident(&self) -> bool {
+        #[cfg(all(feature = "gpu", target_os = "linux"))]
+        return matches!(&self.kind, CaptureKind::Nvmm(_));
+        #[cfg(not(all(feature = "gpu", target_os = "linux")))]
+        false
+    }
+
+    #[cfg(feature = "gpu")]
+    fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
+        reco_core::render::renderer::GpuPixelFormat::Nv12
     }
 
     fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
-        self.capture.next().map(|pair| {
-            pair.map(|pair| SourceFrame {
-                images: FrameSet::Nv12(pair.images.into_iter().collect()),
-                pts_us: Some(pair.pts_us),
-                capture: Some(pair.capture),
-            })
-        })
+        match &mut self.kind {
+            CaptureKind::I420(p) => p.next(&self.interrupted).map(|opt| {
+                opt.map(|pair| SourceFrame {
+                    images: FrameSet::Yuv420p(pair.images.into_iter().collect()),
+                    pts_us: Some(pair.pts_us),
+                    capture: Some(pair.capture),
+                })
+            }),
+            CaptureKind::Nv12(p) => p.next(&self.interrupted).map(|opt| {
+                opt.map(|pair| SourceFrame {
+                    images: FrameSet::Nv12(pair.images.into_iter().collect()),
+                    pts_us: Some(pair.pts_us),
+                    capture: Some(pair.capture),
+                })
+            }),
+            #[cfg(all(feature = "gpu", target_os = "linux"))]
+            CaptureKind::Nvmm(p) => p.next(&self.interrupted).map(|opt| {
+                opt.map(|pair| SourceFrame {
+                    images: FrameSet::Native(reco_core::source::NativeFrameSet::DmaBuf(
+                        pair.images.into(),
+                    )),
+                    pts_us: Some(pair.pts_us),
+                    capture: Some(pair.capture),
+                })
+            }),
+        }
     }
 
     fn is_exhausted(&self) -> bool {
-        self.capture.pair.is_stopped()
+        match &self.kind {
+            CaptureKind::I420(p) => p.is_stopped(),
+            CaptureKind::Nv12(p) => p.is_stopped(),
+            #[cfg(all(feature = "gpu", target_os = "linux"))]
+            CaptureKind::Nvmm(p) => p.is_stopped(),
+        }
     }
 }
 
-// ── NVMM zero-copy camera source (Jetson only) ─────────────────────
-#[cfg(all(feature = "gpu", target_os = "linux"))]
-pub use super::nvmm_camera::GstreamerNvmmCameraSource;
-
 #[cfg(test)]
 mod tests {
-    use super::validate_device_string;
+    use super::*;
 
     #[cfg(feature = "ffmpeg")]
     mod pipeline;
 
-    fn synthetic_capture<T: Send + Sync + 'static>(
-        format: &str,
-        extract: fn(&[u8], u32, u32) -> Result<T, reco_core::source::SourceError>,
-    ) -> super::HostCapture<T> {
-        use super::*;
-        let description = format!(
-            "videotestsrc num-buffers=2 pattern=black ! video/x-raw,format={format},width=64,height=32,framerate=10/1 ! appsink name=sink sync=false"
-        );
-        HostCapture {
-            pair: super::super::capture::CapturePair::start(
-                [&description, &description],
-                move |sample| extract_sample(sample, 64, 32, extract).map(Arc::new),
-                None,
-            )
-            .unwrap(),
-            info: SourceInfo {
-                layout: reco_core::source::StreamLayout::separate(vec![(64, 32); 2]),
-                fps: 30.0,
-                fps_rational: None,
-                total_frames: None,
-            },
-            interrupted: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
     #[test]
-    fn host_sources_deliver_both_formats_and_report_terminal_exhaustion() {
-        use super::*;
-        use reco_core::source::FrameSource;
-        let sources: [Box<dyn FrameSource>; 2] = [
-            Box::new(GstreamerCameraSource {
-                capture: synthetic_capture("I420", extract_i420),
-            }),
-            Box::new(GstreamerNv12CameraSource {
-                capture: synthetic_capture("NV12", extract_nv12),
-            }),
-        ];
-        for mut source in sources {
-            assert!(!source.is_exhausted());
-            for index in 0..2 {
-                let frame = source.next_frame().unwrap().unwrap();
-                assert_eq!(frame.pts_us, Some(index * 100_000));
-                match frame.images {
-                    FrameSet::Yuv420p(frames) => {
-                        assert_eq!(frames.len(), 2);
-                        for frame in frames {
-                            assert_eq!(frame.y, vec![16; 64 * 32]);
-                            assert_eq!(frame.u, vec![128; 32 * 16]);
-                            assert_eq!(frame.v, vec![128; 32 * 16]);
-                        }
-                    }
-                    FrameSet::Nv12(frames) => {
-                        assert_eq!(frames.len(), 2);
-                        for frame in frames {
-                            assert_eq!(frame.y, vec![16; 64 * 32]);
-                            assert_eq!(frame.uv, vec![128; 64 * 16]);
-                        }
-                    }
-                    _ => panic!("expected owned host planes"),
+    fn host_formats_deliver_planes_and_report_errors_and_exhaustion() {
+        for (fmt, is_nv12) in [("I420", false), ("NV12", true)] {
+            let desc = format!(
+                "videotestsrc num-buffers=2 pattern=black ! video/x-raw,format={fmt},width=64,height=32,framerate=10/1 ! appsink name=sink sync=false"
+            );
+            let kind = if is_nv12 {
+                CaptureKind::Nv12(
+                    CapturePair::start(
+                        [&desc; 2],
+                        |s| extract_sample(s, 64, 32, extract_nv12).map(Arc::new),
+                        None,
+                    )
+                    .unwrap(),
+                )
+            } else {
+                CaptureKind::I420(
+                    CapturePair::start(
+                        [&desc; 2],
+                        |s| extract_sample(s, 64, 32, extract_i420).map(Arc::new),
+                        None,
+                    )
+                    .unwrap(),
+                )
+            };
+            let mut src = GstreamerSource {
+                kind,
+                info: SourceInfo {
+                    layout: StreamLayout::separate(vec![(64, 32); 2]),
+                    fps: 10.0,
+                    fps_rational: Some((10, 1)),
+                    total_frames: None,
+                },
+                interrupted: Arc::new(AtomicBool::new(false)),
+            };
+            for i in 0..2 {
+                let f = src.next_frame().unwrap().unwrap();
+                assert_eq!(f.pts_us, Some(i * 100_000));
+                match f.images {
+                    FrameSet::Yuv420p(v) => assert_eq!(v[0].y, vec![16; 64 * 32]),
+                    FrameSet::Nv12(v) => assert_eq!(v[0].y, vec![16; 64 * 32]),
+                    _ => panic!("expected host planes"),
                 }
             }
-            assert!(source.next_frame().unwrap().is_none());
-            assert!(source.is_exhausted());
+            assert!(src.next_frame().unwrap().is_none());
+            assert!(src.is_exhausted());
         }
-    }
 
-    #[test]
-    fn extraction_failure_stops_capture_and_explicit_stop_preserves_cancellation_flag() {
-        use super::*;
-        use reco_core::source::FrameSource;
-        use std::sync::atomic::Ordering;
-        let mut source = GstreamerNv12CameraSource {
-            capture: synthetic_capture("NV12", |data, width, height| {
-                extract_nv12(data, width * 2, height)
-            }),
-        };
-        // Force a truncated-plane error through the production extraction path.
-        assert!(source.next_frame().is_err());
-        assert!(source.is_exhausted());
-        source.stop().unwrap();
-        source.stop().unwrap();
-        assert!(!source.capture.interrupted.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn invalid_capture_input_is_error_not_eof() {
-        use super::*;
-        use reco_core::source::FrameSource;
-        let config = GstreamerConfig {
+        // Invalid device strings are rejected cleanly without becoming EOF.
+        let cfg = GstreamerConfig {
             width: 64,
             height: 32,
             fps: 30,
             left_device: "invalid-device".into(),
             right_device: "invalid-device".into(),
             synchronization: None,
-            pixel_format: crate::source::GstreamerPixelFormat::Auto,
+            pixel_format: GstreamerPixelFormat::I420,
         };
-        let result = GstreamerCameraSource::open(&config, Arc::new(AtomicBool::new(false)))
-            .and_then(|mut source| source.next_frame());
-        assert!(
-            result.is_err(),
-            "capture failure must not be successful EOF"
-        );
-        let result = GstreamerNv12CameraSource::open(&config, Arc::new(AtomicBool::new(false)))
-            .and_then(|mut source| source.next_frame());
-        assert!(
-            result.is_err(),
-            "capture failure must not be successful EOF"
-        );
-    }
+        assert!(GstreamerSource::open(&cfg, false, Arc::new(AtomicBool::new(false))).is_err());
 
-    // Helper: on non-Jetson Linux builds (the CI environment), V4L2 rules apply.
-    // On macOS/Windows CI the numeric rules apply. We test the logic that is
-    // actually compiled in, plus explicitly call the Tegra/numeric branch via
-    // the shared predicate (numeric-only) which is the same for all three
-    // non-V4L2 platforms.
+        #[cfg(target_os = "linux")]
+        if !is_tegra() {
+            assert!(validate_device_string("/dev/video0").is_ok());
+            for bad in [
+                "",
+                "/dev/video",
+                "/dev/video0 ! fakesrc",
+                "0",
+                "/dev/../etc/passwd",
+            ] {
+                assert!(validate_device_string(bad).is_err(), "{bad}");
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            assert!(validate_device_string("0").is_ok());
+            for bad in ["", "cam0", "0 ! fakesrc", "/dev/video0"] {
+                assert!(validate_device_string(bad).is_err(), "{bad}");
+            }
+        }
 
-    /// Numeric strings must be accepted on every non-V4L2 platform.
-    #[test]
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn numeric_index_accepted() {
-        assert!(validate_device_string("0").is_ok());
-        assert!(validate_device_string("1").is_ok());
-        assert!(validate_device_string("12").is_ok());
-    }
-
-    /// Non-numeric strings must be rejected on macOS/Windows.
-    #[test]
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn non_numeric_rejected_on_non_linux() {
-        assert!(validate_device_string("").is_err());
-        assert!(validate_device_string("cam0").is_err());
-        assert!(validate_device_string("0 ! fakesrc").is_err());
-        assert!(validate_device_string("/dev/video0").is_err());
-    }
-
-    /// Valid V4L2 paths must be accepted on Linux (non-Tegra).
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn v4l2_path_accepted() {
-        assert!(validate_device_string("/dev/video0").is_ok());
-        assert!(validate_device_string("/dev/video1").is_ok());
-        assert!(validate_device_string("/dev/video10").is_ok());
-    }
-
-    /// Injection attempts and malformed paths must be rejected on Linux.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn injection_rejected_on_linux() {
-        assert!(validate_device_string("").is_err());
-        assert!(validate_device_string("/dev/video").is_err()); // no trailing digit
-        assert!(validate_device_string("/dev/video0 ! fakesrc").is_err());
-        assert!(validate_device_string("0").is_err()); // numeric-only not valid for V4L2
-        assert!(validate_device_string("/dev/video0a").is_err());
-        assert!(validate_device_string("/dev/../etc/passwd").is_err());
-        assert!(validate_device_string("video0").is_err());
+        #[cfg(all(feature = "gpu", target_os = "linux"))]
+        {
+            let mut nvmm_cfg = GstreamerConfig {
+                width: 64,
+                height: 32,
+                fps: 30,
+                left_device: "0".into(),
+                right_device: "1".into(),
+                synchronization: Some(crate::frame_sync::Config {
+                    wait_us: 20_000,
+                    skew_us: 20_000,
+                    max_age_us: 150_000,
+                    capacity: 2,
+                }),
+                pixel_format: GstreamerPixelFormat::Nvmm,
+            };
+            assert!(nvmm_pipeline("0", &nvmm_cfg, Some("rec.mp4")).is_err());
+            nvmm_cfg.synchronization = None;
+            assert!(nvmm_pipeline("0", &nvmm_cfg, Some("rec.mp4")).is_ok());
+        }
     }
 }

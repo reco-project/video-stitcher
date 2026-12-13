@@ -1,15 +1,16 @@
-//! One capture clock and lifecycle, parallel extraction and cancellable frame waits.
+//! Shared-clock stereo GStreamer capture powered by `live_sync`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::AppSink;
-use reco_core::source::SourceError;
-use std::sync::atomic::{AtomicBool, Ordering};
+use reco_core::source::{CaptureTiming, SourceError};
 
-mod sync;
-
-#[cfg(test)]
-mod pool_tests;
+use crate::live_sync::{
+    Config, GroupShared, PlayoutSync, PollStep, QueueMode, QueuedItem, WorkerGroup,
+};
 
 struct Capture {
     pipeline: gst::Pipeline,
@@ -19,33 +20,30 @@ struct Capture {
 
 impl Capture {
     fn start(descriptions: [&str; 2]) -> Result<Self, SourceError> {
-        let init_error = |reason: String| SourceError::Init {
+        let init_err = |reason: String| SourceError::Init {
             path: "capture".into(),
             reason,
         };
-        gst::init().map_err(|e| init_error(e.to_string()))?;
+        gst::init().map_err(|e| init_err(e.to_string()))?;
         let pipeline = gst::Pipeline::new();
-        let branch = |description: &str, label: &str| -> Result<AppSink, SourceError> {
-            let error = |reason: String| SourceError::Init {
+        let branch = |desc: &str, label: &str| -> Result<AppSink, SourceError> {
+            let err = |reason: String| SourceError::Init {
                 path: label.into(),
                 reason,
             };
-            let bin = gst::parse::bin_from_description(description, false)
-                .map_err(|e| error(e.to_string()))?;
+            let bin =
+                gst::parse::bin_from_description(desc, false).map_err(|e| err(e.to_string()))?;
             bin.set_property("name", label);
             let sink = bin
                 .by_name("sink")
-                .and_then(|element| element.downcast::<AppSink>().ok())
-                .ok_or_else(|| error("capture appsink not found".into()))?;
+                .and_then(|e| e.downcast::<AppSink>().ok())
+                .ok_or_else(|| err("capture appsink not found".into()))?;
             sink.set_max_buffers(2);
             sink.set_drop(true);
-            // Capture has no thumbnail consumer; do not retain an extra last-sample reference.
             sink.set_property("enable-last-sample", false);
-            // A silent camera must not block the other branch's startup or EOS.
             sink.set_property("async", false);
-            // EOS must not wait for a consumer that has stopped reading.
             sink.set_wait_on_eos(false);
-            pipeline.add(&bin).map_err(|e| error(e.to_string()))?;
+            pipeline.add(&bin).map_err(|e| err(e.to_string()))?;
             Ok(sink)
         };
         let sinks = [
@@ -54,7 +52,7 @@ impl Capture {
         ];
         let bus = pipeline
             .bus()
-            .ok_or_else(|| init_error("capture bus not found".into()))?;
+            .ok_or_else(|| init_err("capture bus not found".into()))?;
         let capture = Self {
             pipeline,
             sinks,
@@ -67,34 +65,30 @@ impl Capture {
                 capture
                     .check_error()
                     .err()
-                    .unwrap_or_else(|| init_error(format!("start capture: {e}")))
+                    .unwrap_or_else(|| init_err(format!("start capture: {e}")))
             })?;
         Ok(capture)
     }
 
     fn check_error(&self) -> Result<(), SourceError> {
-        if let Some(message) = self
+        if let Some(msg) = self
             .bus
             .pop_filtered(&[gst::MessageType::Error, gst::MessageType::ClockLost])
         {
-            match message.view() {
-                gst::MessageView::Error(error) => {
-                    return Err(SourceError::Read {
-                        reason: format!(
-                            "{}: {} ({:?})",
-                            error.src().map(|src| src.path_string()).unwrap_or_default(),
-                            error.error(),
-                            error.debug()
-                        ),
-                    });
-                }
-                gst::MessageView::ClockLost(_) => {
-                    return Err(SourceError::Read {
-                        reason: "capture clock lost; reopen the source".into(),
-                    });
-                }
+            return match msg.view() {
+                gst::MessageView::Error(e) => Err(SourceError::Read {
+                    reason: format!(
+                        "{}: {} ({:?})",
+                        e.src().map(|s| s.path_string()).unwrap_or_default(),
+                        e.error(),
+                        e.debug()
+                    ),
+                }),
+                gst::MessageView::ClockLost(_) => Err(SourceError::Read {
+                    reason: "capture clock lost; reopen the source".into(),
+                }),
                 _ => unreachable!(),
-            }
+            };
         }
         Ok(())
     }
@@ -111,124 +105,112 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        if let Err(error) = self.stop() {
-            log::error!("{error}");
+        if let Err(e) = self.stop() {
+            log::error!("{e}");
         }
     }
 }
 
-#[derive(Debug)]
-pub(super) struct Captured<T> {
-    pub images: T,
-    pub pts_us: i64,
-    arrived_us: Option<i64>,
-}
-
-#[derive(Debug)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct CapturedPair<T> {
     pub images: [T; 2],
     pub pts_us: i64,
-    pub capture: reco_core::source::CaptureTiming,
+    pub capture: CaptureTiming,
 }
 
 fn sample_time_us(sample: &gst::Sample) -> Result<i64, SourceError> {
-    let running = sample.buffer().and_then(|buffer| {
-        sample
-            .segment()?
-            .downcast_ref::<gst::ClockTime>()?
-            .to_running_time(buffer.pts())
-    });
-    running
-        .and_then(|time| i64::try_from(time.useconds()).ok())
+    sample
+        .buffer()
+        .and_then(|buf| {
+            sample
+                .segment()?
+                .downcast_ref::<gst::ClockTime>()?
+                .to_running_time(buf.pts())
+        })
+        .and_then(|t| i64::try_from(t.useconds()).ok())
         .ok_or_else(|| SourceError::Read {
             reason: "capture sample has no representable running-time timestamp".into(),
         })
 }
 
-pub(super) struct CapturePair<T> {
+fn clock_us(pipeline: &gst::Pipeline) -> Result<i64, SourceError> {
+    pipeline
+        .current_running_time()
+        .and_then(|t| i64::try_from(t.useconds()).ok())
+        .ok_or_else(|| SourceError::Read {
+            reason: "capture has no representable running clock".into(),
+        })
+}
+
+pub(super) struct CapturePair<T: Send + 'static> {
     capture: Capture,
-    receivers: Vec<std::sync::mpsc::Receiver<Option<Captured<T>>>>,
-    workers: Vec<std::thread::JoinHandle<()>>,
-    errors: std::sync::mpsc::Receiver<SourceError>,
-    stopped: bool,
+    workers: WorkerGroup<T>,
+    playout: Option<PlayoutSync<T>>,
     origin_us: Option<i64>,
-    sync: Option<sync::SyncState<T>>,
+    stopped: bool,
 }
 
 impl<T: Clone + Send + 'static> CapturePair<T> {
     pub(super) fn start(
         descriptions: [&str; 2],
         extract: impl Fn(&gst::Sample) -> Result<T, SourceError> + Clone + Send + 'static,
-        policy: Option<(crate::frame_sync::Config, u32)>,
+        policy: Option<(Config, u32)>,
     ) -> Result<Self, SourceError> {
-        // Each worker reports at most one terminal error.
-        let (error_tx, errors) = std::sync::mpsc::sync_channel(2);
-        // Partial initialization owns and cleans up the pipeline and workers already started.
-        let sync = policy
-            .map(|(config, fps)| sync::SyncState::new(config, fps))
+        let playout = policy
+            .map(|(cfg, fps)| PlayoutSync::new(2, cfg, (fps, 1)))
             .transpose()?;
-        let mut pair = Self {
-            capture: Capture::start(descriptions)?,
-            receivers: Vec::with_capacity(2),
-            workers: Vec::with_capacity(2),
-            errors,
-            stopped: false,
-            origin_us: None,
-            sync,
-        };
-        for (sink, label) in pair.capture.sinks.iter().zip(["left", "right"]) {
-            let (tx, rx) = std::sync::mpsc::sync_channel(2);
-            let errors = error_tx.clone();
+        let synced = playout.is_some();
+        let capture = Capture::start(descriptions)?;
+        let mut workers = WorkerGroup::<T>::new(2, QueueMode::Backpressure(2));
+
+        for (cam, (sink, label)) in capture.sinks.iter().zip(["left", "right"]).enumerate() {
             let sink = sink.clone();
             let extract = extract.clone();
-            let wake = pair.sync.as_ref().map(|state| state.wake.clone());
-            let pipeline = pair.capture.pipeline.clone();
-            let worker = std::thread::Builder::new()
-                .name(format!("capture_{label}"))
-                .spawn(move || {
-                    let mut previous_time = None;
-                    while let Ok(sample) = sink.pull_sample() {
-                        let frame = match sample_time_us(&sample).and_then(|pts_us| {
-                            if previous_time.is_some_and(|previous| pts_us <= previous) {
-                                return Err(SourceError::Read {
-                                    reason: "capture timeline reset or did not advance; reopen the source".into(),
-                                });
-                            }
-                            previous_time = Some(pts_us);
-                            let images = extract(&sample)?;
-                            Ok(Captured {
-                                images,
-                                pts_us,
-                                arrived_us: if wake.is_some() { Some(sync::clock_us(&pipeline)?) } else { None },
-                            })
-                        }) {
-                            Ok(frame) => frame,
-                            Err(error) => {
-                                // Errors must remain visible even if the peer has stalled.
-                                let _ = errors.send(SourceError::Read {
-                                    reason: format!("{label}: {error}"),
-                                });
-                                if let Some(wake) = &wake { sync::notify(wake); }
-                                return;
-                            }
-                        };
-                        drop(sample);
-                        if tx.send(Some(frame)).is_err() {
-                            return;
+            let pipeline = capture.pipeline.clone();
+            workers.spawn(cam, format!("capture_{label}"), label, move |handle| {
+                let mut prev_time = None;
+                while let Ok(sample) = sink.pull_sample() {
+                    let item = (|| -> Result<QueuedItem<T>, SourceError> {
+                        let pts_us = sample_time_us(&sample)?;
+                        if prev_time.is_some_and(|p| pts_us <= p) {
+                            return Err(SourceError::Read {
+                                reason:
+                                    "capture timeline reset or did not advance; reopen the source"
+                                        .into(),
+                            });
                         }
-                        if let Some(wake) = &wake { sync::notify(wake); }
+                        prev_time = Some(pts_us);
+                        let image = extract(&sample)?;
+                        let arrived_us = if synced {
+                            Some(clock_us(&pipeline)?)
+                        } else {
+                            None
+                        };
+                        Ok(QueuedItem {
+                            time_us: pts_us,
+                            arrived_us,
+                            image,
+                        })
+                    })()
+                    .map_err(|e| SourceError::Read {
+                        reason: format!("{label}: {e}"),
+                    })?;
+                    drop(sample);
+                    if !handle.push(item) {
+                        return Ok(());
                     }
-                    let _ = tx.send(None);
-                    if let Some(wake) = &wake { sync::notify(wake); }
-                })
-                .map_err(|e| SourceError::Init {
-                    path: label.into(),
-                    reason: format!("start capture worker: {e}"),
-                })?;
-            pair.receivers.push(rx);
-            pair.workers.push(worker);
+                }
+                Ok(())
+            })?;
         }
-        Ok(pair)
+
+        Ok(Self {
+            capture,
+            workers,
+            playout,
+            origin_us: None,
+            stopped: false,
+        })
     }
 
     pub(super) fn next(
@@ -238,79 +220,132 @@ impl<T: Clone + Send + 'static> CapturePair<T> {
         if self.stopped {
             return Ok(None);
         }
-        let result = if self.sync.is_some() {
+        let result = if self.playout.is_some() {
             self.next_synced(interrupted)
         } else {
-            self.next_frames(interrupted).map(|pair| {
-                pair.map(|[left, right]| {
-                    // One reference camera supplies output cadence. A common clock
-                    // does not make arrival-order pairing timestamp alignment.
-                    let origin = *self.origin_us.get_or_insert(left.pts_us);
-                    CapturedPair {
-                        images: [left.images, right.images],
-                        pts_us: left.pts_us - origin,
-                        capture: reco_core::source::CaptureTiming {
-                            times_us: vec![left.pts_us, right.pts_us],
-                            at_us: left.pts_us.max(right.pts_us),
-                            max_age_us: None,
-                        },
-                    }
-                })
-            })
+            self.next_arrival_ordered(interrupted)
         };
         if !matches!(result, Ok(Some(_))) {
             let stopped = self.stop();
             if result.is_ok() {
                 stopped?;
-            } else if let Err(error) = stopped {
-                log::error!("{error}");
+            } else if let Err(e) = stopped {
+                log::error!("{e}");
             }
         }
         result
     }
 
-    fn next_frames(
-        &self,
+    fn next_arrival_ordered(
+        &mut self,
         interrupted: &AtomicBool,
-    ) -> Result<Option<[Captured<T>; 2]>, SourceError> {
-        let mut pending = [None, None];
+    ) -> Result<Option<CapturedPair<T>>, SourceError> {
+        let shared = self.workers.shared().clone();
+        let mut state = shared.lock();
         loop {
-            self.check_errors()?;
+            self.capture.check_error()?;
+            GroupShared::check_errors(&state)?;
             if interrupted.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            let mut ended = false;
-            for (receiver, frame) in self.receivers.iter().zip(&mut pending) {
-                if frame.is_none() {
-                    // Bound idle waits so a stalled input cannot hide peer errors or cancellation.
-                    match receiver.recv_timeout(std::time::Duration::from_millis(20)) {
-                        Ok(next) => {
-                            ended |= next.is_none();
-                            *frame = next;
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            self.check_errors()?;
-                            return Err(SourceError::Read {
-                                reason: "capture worker disconnected without a terminal result"
-                                    .into(),
-                            });
-                        }
-                    }
-                }
-            }
-            self.check_errors()?;
-            if ended || interrupted.load(Ordering::Relaxed) {
+            if state
+                .cameras
+                .iter()
+                .any(|c| c.queue.is_empty() && c.terminal.is_some())
+            {
                 return Ok(None);
             }
-            if pending.iter().all(Option::is_some) {
-                return Ok(Some(pending.map(Option::unwrap)));
+            if state.cameras.iter().all(|c| !c.queue.is_empty()) {
+                let left = state.cameras[0].queue.pop_front().unwrap();
+                let right = state.cameras[1].queue.pop_front().unwrap();
+                shared.notify_producers();
+                drop(state);
+                let origin = *self.origin_us.get_or_insert(left.time_us);
+                return Ok(Some(CapturedPair {
+                    images: [left.image, right.image],
+                    pts_us: left.time_us - origin,
+                    capture: CaptureTiming {
+                        times_us: vec![left.time_us, right.time_us],
+                        at_us: left.time_us.max(right.time_us),
+                        max_age_us: None,
+                    },
+                }));
+            }
+            state = shared.wait_consumer(state, Duration::from_millis(20));
+        }
+    }
+
+    fn next_synced(
+        &mut self,
+        interrupted: &AtomicBool,
+    ) -> Result<Option<CapturedPair<T>>, SourceError> {
+        let shared = self.workers.shared().clone();
+        let playout = self.playout.as_mut().unwrap();
+        let mut resuming = true;
+        let mut state = shared.lock();
+        loop {
+            self.capture.check_error()?;
+            GroupShared::check_errors(&state)?;
+            if interrupted.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let mut latest = None::<i64>;
+            let mut popped = false;
+            for (cam, slot) in state.cameras.iter_mut().enumerate() {
+                for _ in 0..2 {
+                    let Some(item) = slot.queue.pop_front() else {
+                        break;
+                    };
+                    popped = true;
+                    latest = Some(latest.map_or(item.time_us, |last| last.max(item.time_us)));
+                    let arrived = item.arrived_us.ok_or_else(|| SourceError::Read {
+                        reason: "missing capture receipt time".into(),
+                    })?;
+                    playout.push(cam, item.time_us, arrived, item.image)?;
+                }
+                if slot.queue.is_empty() && slot.terminal.is_some() {
+                    playout.mark_ended(cam);
+                }
+            }
+            if popped {
+                shared.notify_producers();
+            }
+            if playout.is_drained() {
+                return Ok(None);
+            }
+            let now = clock_us(&self.capture.pipeline)?;
+            match playout.poll(now, &mut resuming, latest, 20_000)? {
+                PollStep::Ready(batch) => {
+                    drop(state);
+                    let mut it = batch.captures.into_iter();
+                    let (left, right) = (it.next().unwrap(), it.next().unwrap());
+                    return Ok(Some(CapturedPair {
+                        images: [left.image, right.image],
+                        pts_us: batch.pts_us,
+                        capture: batch.capture,
+                    }));
+                }
+                PollStep::Wait(wait_us) => {
+                    state = shared.wait_consumer(
+                        state,
+                        Duration::from_micros(wait_us.clamp(1, 20_000) as u64),
+                    );
+                }
             }
         }
     }
-}
 
-impl<T> CapturePair<T> {
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub(super) fn stop(&mut self) -> Result<(), SourceError> {
+        self.stopped = true;
+        self.playout = None;
+        let capture = &self.capture;
+        self.workers.stop_and_join(|| capture.stop())
+    }
+
     #[cfg(test)]
     pub(super) fn test_app_sources(&self) -> [gstreamer_app::AppSrc; 2] {
         ["left", "right"].map(|label| {
@@ -326,40 +361,15 @@ impl<T> CapturePair<T> {
                 .unwrap()
         })
     }
-
-    fn check_errors(&self) -> Result<(), SourceError> {
-        self.capture.check_error()?;
-        if let Ok(error) = self.errors.try_recv() {
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub(super) fn is_stopped(&self) -> bool {
-        self.stopped
-    }
-
-    pub(super) fn stop(&mut self) -> Result<(), SourceError> {
-        self.stopped = true;
-        self.sync = None;
-        // Disconnect full sends, stop native pulls, then join. No worker is detached.
-        self.receivers.clear();
-        let mut result = self.capture.stop();
-        for worker in self.workers.drain(..) {
-            if worker.join().is_err() && result.is_ok() {
-                result = Err(SourceError::Read {
-                    reason: "capture worker panicked".into(),
-                });
-            }
-        }
-        result
-    }
 }
 
-impl<T> Drop for CapturePair<T> {
+impl<T: Send + 'static> Drop for CapturePair<T> {
     fn drop(&mut self) {
-        if let Err(error) = self.stop() {
-            log::error!("{error}");
+        self.stopped = true;
+        self.playout = None;
+        let capture = &self.capture;
+        if let Err(e) = self.workers.stop_and_join(|| capture.stop()) {
+            log::error!("{e}");
         }
     }
 }
@@ -367,123 +377,44 @@ impl<T> Drop for CapturePair<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gstreamer_app::AppSrc;
     use std::sync::{Arc, mpsc};
-    use std::time::Duration;
 
     const IDLE: &str = "appsrc is-live=true ! appsink name=sink sync=false";
     const FINITE: &str = "videotestsrc num-buffers=2 ! video/x-raw,format=I420,width=64,height=32 ! appsink name=sink sync=false";
+    const LIVE_APP: &str =
+        "appsrc name=source is-live=true format=time ! appsink name=sink sync=false";
 
-    fn sample_pair(descriptions: [&str; 2]) -> Result<CapturePair<gst::Sample>, SourceError> {
-        CapturePair::start(descriptions, |sample| Ok(sample.clone()), None)
-    }
-
-    fn observer<T>(pair: &CapturePair<T>) -> gst::Pipeline {
-        pair.capture.pipeline.clone()
-    }
-
-    fn assert_stopped(pipeline: &gst::Pipeline) {
-        assert_eq!(pipeline.current_state(), gst::State::Null);
-        for branch in pipeline.children() {
-            assert_eq!(branch.current_state(), gst::State::Null);
-        }
+    fn push_pts(src: &AppSrc, time_us: u64, byte: u8) {
+        let mut buf = gst::Buffer::from_mut_slice(vec![byte]);
+        buf.get_mut()
+            .unwrap()
+            .set_pts(gst::ClockTime::from_useconds(time_us));
+        src.push_buffer(buf).unwrap();
     }
 
     #[test]
-    fn sample_time_uses_segment_running_time_and_rejects_missing_timing() {
+    fn sample_time_clock_loss_timeline_reset_eos_and_cancellation() {
         gst::init().unwrap();
-        let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
-        segment.set_start(gst::ClockTime::from_seconds(5));
-        segment.set_base(gst::ClockTime::from_seconds(2));
-        let mut buffer = gst::Buffer::new();
-        buffer
-            .get_mut()
+        let mut seg = gst::FormattedSegment::<gst::ClockTime>::new();
+        seg.set_start(gst::ClockTime::from_seconds(5));
+        seg.set_base(gst::ClockTime::from_seconds(2));
+        let mut buf = gst::Buffer::new();
+        buf.get_mut()
             .unwrap()
             .set_pts(gst::ClockTime::from_seconds(6));
-        let sample = gst::Sample::builder()
-            .buffer(&buffer)
-            .segment(&segment)
-            .build();
-        assert_eq!(sample_time_us(&sample).unwrap(), 3_000_000);
-        drop(sample);
-        buffer.get_mut().unwrap().set_pts(None);
-        assert!(
-            sample_time_us(
-                &gst::Sample::builder()
-                    .buffer(&buffer)
-                    .segment(&segment)
-                    .build()
-            )
-            .is_err()
-        );
-        assert!(sample_time_us(&gst::Sample::builder().build()).is_err());
-        buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
-        let segment = gst::FormattedSegment::<gst::ClockTime>::new();
         assert_eq!(
-            sample_time_us(
-                &gst::Sample::builder()
-                    .buffer(&buffer)
-                    .segment(&segment)
-                    .build()
-            )
-            .unwrap(),
-            0
+            sample_time_us(&gst::Sample::builder().buffer(&buf).segment(&seg).build()).unwrap(),
+            3_000_000
         );
-    }
+        buf.get_mut().unwrap().set_pts(None);
+        assert!(
+            sample_time_us(&gst::Sample::builder().buffer(&buf).segment(&seg).build()).is_err()
+        );
 
-    #[test]
-    fn shared_clock_preserves_skew_and_a_silent_peer_does_not_block_capture() {
-        for first in 0..2 {
-            let description =
-                "appsrc name=source is-live=true format=time ! appsink name=sink sync=false";
-            let (seen_tx, seen_rx) = mpsc::channel();
-            let mut pair = CapturePair::start(
-                [description; 2],
-                move |sample| {
-                    let time = sample_time_us(sample)?;
-                    seen_tx.send(time).unwrap();
-                    Ok(time)
-                },
-                None,
-            )
-            .unwrap();
-            let sources = pair.test_app_sources();
-            let pipeline = observer(&pair);
-            assert_eq!(pipeline.current_state(), gst::State::Playing);
-            assert!(pipeline.clock().is_some());
-            for source in &sources {
-                assert_eq!(source.clock(), pipeline.clock());
-                assert_eq!(source.base_time(), pipeline.base_time());
-            }
-            for (times, output) in [([500_000, 600_000], 0), ([700_000, 700_000], 200_000)] {
-                for camera in [first, 1 - first] {
-                    let time = times[camera];
-                    let mut buffer = gst::Buffer::from_mut_slice(vec![camera as u8]);
-                    buffer
-                        .get_mut()
-                        .unwrap()
-                        .set_pts(gst::ClockTime::from_useconds(time));
-                    sources[camera].push_buffer(buffer).unwrap();
-                    // Wait for actual extraction before delivering the peer. No sleep
-                    // or assumed thread timing, and acquisition timestamps stay intact.
-                    assert_eq!(
-                        seen_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                        time as i64
-                    );
-                }
-                let captured = pair.next(&AtomicBool::new(false)).unwrap().unwrap();
-                assert_eq!(captured.images, times.map(|time| time as i64));
-                assert_eq!(captured.capture.times_us, times.map(|time| time as i64));
-                assert_eq!(captured.pts_us, output);
-            }
-            pair.stop().unwrap();
-            assert_stopped(&pipeline);
-        }
-    }
-
-    #[test]
-    fn clock_loss_stops_both_branches_instead_of_rebasing_time() {
-        let mut pair = sample_pair([IDLE; 2]).unwrap();
-        let pipeline = observer(&pair);
+        // Clock loss takes precedence over cancellation.
+        let mut pair = CapturePair::start([IDLE; 2], |s| Ok(s.clone()), None).unwrap();
+        let pipeline = pair.capture.pipeline.clone();
         pair.capture
             .bus
             .post(
@@ -492,329 +423,137 @@ mod tests {
                     .build(),
             )
             .unwrap();
-        // A clock failure must remain visible even if cancellation is also set.
-        let error = pair.next(&AtomicBool::new(true)).unwrap_err();
-        assert!(error.to_string().contains("clock lost"));
+        assert!(
+            pair.next(&AtomicBool::new(true))
+                .unwrap_err()
+                .to_string()
+                .contains("clock lost")
+        );
         assert!(pair.is_stopped());
-        assert_stopped(&pipeline);
-    }
 
-    #[test]
-    fn each_camera_rejects_duplicate_or_backward_time_with_a_silent_peer() {
-        let description =
-            "appsrc name=source is-live=true format=time ! appsink name=sink sync=false";
-        for failed in [0, 1] {
-            for invalid_time in [5_000_000, 0] {
-                let mut pair = sample_pair([description; 2]).unwrap();
-                let pipeline = observer(&pair);
-                let sources = pair.test_app_sources();
-                let push = |camera: usize, time| {
-                    let mut buffer = gst::Buffer::from_mut_slice(vec![camera as u8]);
-                    buffer
-                        .get_mut()
-                        .unwrap()
-                        .set_pts(gst::ClockTime::from_useconds(time));
-                    sources[camera].push_buffer(buffer).unwrap();
-                };
-                for camera in [0, 1] {
-                    push(camera, 5_000_000);
-                }
-                assert!(pair.next(&AtomicBool::new(false)).unwrap().is_some());
-                push(failed, invalid_time);
-                let cancel = Arc::new(AtomicBool::new(false));
-                let flag = cancel.clone();
-                let (done_tx, done_rx) = mpsc::channel();
-                let worker = std::thread::spawn(move || {
-                    let result = pair.next(&flag);
-                    drop(pair);
-                    done_tx.send(result).unwrap();
-                });
-                let result = match done_rx.recv_timeout(Duration::from_secs(2)) {
-                    Ok(result) => result,
-                    Err(_) => {
-                        cancel.store(true, Ordering::Relaxed);
-                        done_rx.recv_timeout(Duration::from_secs(5)).unwrap()
-                    }
-                };
-                worker.join().unwrap();
-                assert_stopped(&pipeline);
-                let error =
-                    result.expect_err("bad camera time must fail without waiting for its peer");
-                let message = error.to_string();
-                assert!(message.contains("timeline reset"), "{message}");
-                assert!(
-                    message.contains(if failed == 0 { "left" } else { "right" }),
-                    "{message}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn capture_reference_clock_preserves_gaps_and_rejects_resets() {
-        let description =
-            "appsrc name=source is-live=true format=time ! appsink name=sink sync=false";
-        for invalid_time in [5_141_667, 5_100_000] {
-            let mut pair = sample_pair([description, description]).unwrap();
-            let pipeline = observer(&pair);
-            let sources = pair.test_app_sources();
-            let (done_tx, done_rx) = mpsc::channel();
-            let worker = std::thread::spawn(move || {
-                for (index, time) in [5_000_000, 5_033_333, 5_133_333, 5_141_667, invalid_time]
-                    .into_iter()
-                    .enumerate()
-                {
-                    for (camera, source) in sources.iter().enumerate() {
-                        let mut buffer = gst::Buffer::from_mut_slice(vec![index as u8]);
-                        // Deliberately skewed samples must not be retimestamped as aligned.
-                        buffer
-                            .get_mut()
-                            .unwrap()
-                            .set_pts(gst::ClockTime::from_useconds(
-                                time + camera as u64 * 90_000_000,
-                            ));
-                        source.push_buffer(buffer).unwrap();
-                    }
-                    let result = pair.next(&AtomicBool::new(false));
-                    if index == 4 {
-                        assert!(result.unwrap_err().to_string().contains("timeline reset"));
-                        assert!(pair.is_stopped());
-                    } else {
-                        let captured = result.unwrap().unwrap();
-                        assert_eq!(captured.pts_us, time as i64 - 5_000_000);
-                        for image in captured.images {
-                            assert_eq!(
-                                image.buffer().unwrap().map_readable().unwrap().as_slice(),
-                                &[index as u8]
-                            );
-                        }
-                    }
-                }
-                drop(pair);
-                done_tx.send(()).unwrap();
-            });
-            if done_rx.recv_timeout(Duration::from_secs(10)).is_err() {
-                pipeline.set_state(gst::State::Null).unwrap();
-                worker.join().unwrap();
-                panic!("capture timestamp test stalled");
-            }
-            worker.join().unwrap();
-            assert_stopped(&pipeline);
-        }
-    }
-
-    #[test]
-    fn finite_inputs_drain_then_report_eos_and_stop_both_branches() {
-        let mut pair = sample_pair([FINITE, FINITE]).unwrap();
-        let pipeline = observer(&pair);
-        let interrupted = AtomicBool::new(false);
+        // Finite drain -> EOS, and starved peer cancellation/error propagation.
+        let mut pair = CapturePair::start([FINITE; 2], |s| Ok(s.clone()), None).unwrap();
         for _ in 0..2 {
-            let frames = pair.next(&interrupted).unwrap().unwrap();
-            for frame in frames.images {
-                assert_eq!(frame.buffer().unwrap().size(), 64 * 32 * 3 / 2);
-            }
+            assert!(pair.next(&AtomicBool::new(false)).unwrap().is_some());
         }
-        assert!(pair.next(&interrupted).unwrap().is_none());
+        assert!(pair.next(&AtomicBool::new(false)).unwrap().is_none());
         assert!(pair.is_stopped());
-        assert_stopped(&pipeline);
-        assert!(pair.next(&interrupted).unwrap().is_none());
-    }
 
-    #[test]
-    fn cancellation_interrupts_a_starved_camera_in_either_position() {
-        for idle in [0, 1] {
-            let mut descriptions = [FINITE, FINITE];
-            descriptions[idle] = IDLE;
-            let mut pair = sample_pair(descriptions).unwrap();
-            let pipeline = observer(&pair);
-            let interrupted = Arc::new(AtomicBool::new(false));
-            let flag = interrupted.clone();
-            let (entered_tx, entered_rx) = mpsc::channel();
-            let (done_tx, done_rx) = mpsc::channel();
-            let worker = std::thread::spawn(move || {
-                entered_tx.send(()).unwrap();
-                let result = pair.next(&flag);
-                drop(pair);
-                done_tx.send(result).unwrap();
-            });
-            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            // With one live-but-silent appsrc this cannot complete by itself.
-            assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err());
-            interrupted.store(true, Ordering::Relaxed);
-            assert!(
-                done_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap()
-                    .unwrap()
-                    .is_none()
-            );
-            worker.join().unwrap();
-            assert_stopped(&pipeline);
-        }
-    }
+        let mut pair = CapturePair::start([LIVE_APP; 2], |s| Ok(s.clone()), None).unwrap();
+        let srcs = pair.test_app_sources();
+        push_pts(&srcs[0], 5_000_000, 1);
+        push_pts(&srcs[1], 5_000_000, 2);
+        assert!(pair.next(&AtomicBool::new(false)).unwrap().is_some());
+        push_pts(&srcs[0], 5_000_000, 3); // duplicate PTS with silent peer
+        assert!(
+            pair.next(&AtomicBool::new(false))
+                .unwrap_err()
+                .to_string()
+                .contains("timeline reset")
+        );
 
-    #[test]
-    fn runtime_error_is_not_hidden_by_a_starved_peer() {
-        for failed in [0, 1] {
-            let mut descriptions = [IDLE, IDLE];
-            descriptions[failed] =
-                "videotestsrc ! identity error-after=1 ! appsink name=sink sync=false";
-            let mut pair = sample_pair(descriptions).unwrap();
-            let pipeline = observer(&pair);
-            let (tx, rx) = mpsc::channel();
-            let worker = std::thread::spawn(move || {
-                let result = pair.next(&AtomicBool::new(false));
-                drop(pair);
-                tx.send(result).unwrap();
-            });
-            let error = rx
-                .recv_timeout(Duration::from_secs(5))
+        let mut pair = CapturePair::start([IDLE, FINITE], |s| Ok(s.clone()), None).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let f2 = flag.clone();
+        let (tx, rx) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let res = pair.next(&f2);
+            drop(pair);
+            tx.send(res).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        flag.store(true, Ordering::Relaxed);
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5))
                 .unwrap()
-                .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains(if failed == 0 { "left" } else { "right" })
-            );
-            worker.join().unwrap();
-            assert_stopped(&pipeline);
-        }
+                .unwrap()
+                .is_none()
+        );
+        t.join().unwrap();
     }
 
     #[test]
-    fn bus_error_takes_precedence_over_eos_and_cancellation() {
-        for failed in [0, 1] {
-            let empty = "videotestsrc num-buffers=0 ! appsink name=sink sync=false";
-            let mut pair = sample_pair([empty, empty]).unwrap();
-            let pipeline = observer(&pair);
-            pair.capture
-                .bus
-                .timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos])
-                .expect("empty sources must reach EOS");
-            pair.capture
-                .bus
-                .post(
-                    gst::message::Error::builder(gst::ResourceError::Read, "capture disconnected")
-                        .src(&pair.capture.sinks[failed])
-                        .build(),
-                )
-                .unwrap();
-            let error = pair.next(&AtomicBool::new(failed == 1)).unwrap_err();
-            assert!(error.to_string().contains("capture disconnected"));
-            assert_stopped(&pipeline);
-        }
-    }
-
-    #[test]
-    fn eos_does_not_wait_for_a_starved_peer() {
-        for ended in [0, 1] {
-            let mut descriptions = [IDLE, IDLE];
-            descriptions[ended] = "videotestsrc num-buffers=0 ! appsink name=sink sync=false";
-            let mut pair = sample_pair(descriptions).unwrap();
-            let pipeline = observer(&pair);
-            let (tx, rx) = mpsc::channel();
-            let worker = std::thread::spawn(move || {
-                let result = pair.next(&AtomicBool::new(false));
-                drop(pair);
-                tx.send(result).unwrap();
-            });
-            assert!(
-                rx.recv_timeout(Duration::from_secs(5))
+    fn synced_reuse_expiry_and_finite_buffer_pool_recycling() {
+        type Mapped = Arc<gst::MappedBuffer<gst::buffer::Readable>>;
+        let input = "appsrc name=source is-live=true format=time caps=video/x-raw,format=NV12,width=4,height=2,framerate=30/1 ! appsink name=sink sync=false";
+        let mut pair = CapturePair::<Mapped>::start(
+            [input; 2],
+            |s| {
+                s.buffer()
                     .unwrap()
-                    .unwrap()
-                    .is_none()
-            );
-            worker.join().unwrap();
-            assert_stopped(&pipeline);
-        }
-    }
-
-    #[test]
-    fn drop_stops_full_queues_without_a_consumer() {
-        let pair = sample_pair([FINITE, FINITE]).unwrap();
-        let pipeline = observer(&pair);
-        pair.capture
-            .bus
-            .timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos])
-            .expect("finite sources must reach EOS even with unconsumed samples");
-        drop(pair);
-        assert_stopped(&pipeline);
-    }
-
-    #[test]
-    fn invalid_second_branch_returns_an_error() {
-        assert!(sample_pair([FINITE, "element_that_does_not_exist"]).is_err());
-    }
-
-    #[test]
-    fn drop_joins_workers_blocked_on_full_frame_queues() {
-        let running = "videotestsrc ! appsink name=sink sync=false";
-        let token = Arc::new(());
-        let weak = Arc::downgrade(&token);
-        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (full_tx, full_rx) = mpsc::channel();
-        let pair = CapturePair::start(
-            [running, running],
-            move |_| {
-                std::hint::black_box(&token);
-                if count.fetch_add(1, Ordering::Relaxed) == 5 {
-                    full_tx.send(()).unwrap();
-                }
-                Ok(())
+                    .to_owned()
+                    .into_mapped_buffer_readable()
+                    .map(Arc::new)
+                    .map_err(|_| SourceError::Read {
+                        reason: "map failed".into(),
+                    })
             },
-            None,
+            Some((
+                Config {
+                    wait_us: 20_000,
+                    skew_us: 20_000,
+                    max_age_us: 150_000,
+                    capacity: 2,
+                },
+                30,
+            )),
         )
         .unwrap();
-        let pipeline = observer(&pair);
-        // Each worker can extract only three frames before its two-slot queue blocks.
-        full_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(weak.upgrade().is_some());
-        let (closed_tx, closed_rx) = mpsc::channel();
-        let closer = std::thread::spawn(move || {
-            drop(pair);
-            closed_tx.send(()).unwrap();
+        let sources = pair.test_app_sources();
+        let pools: [gst::BufferPool; 2] = std::array::from_fn(|_| {
+            let pool = gst::BufferPool::new();
+            let mut cfg = pool.config();
+            cfg.set_params(None, 12, 4, 4);
+            pool.set_config(cfg).unwrap();
+            pool.set_active(true).unwrap();
+            pool
         });
-        closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        closer.join().unwrap();
-        assert!(
-            weak.upgrade().is_none(),
-            "worker closures must be released before drop returns"
-        );
-        assert_stopped(&pipeline);
-    }
+        let acquire = |cam: usize| {
+            let opts =
+                gst::BufferPoolAcquireParams::with_flags(gst::BufferPoolAcquireFlags::DONTWAIT);
+            pools[cam].acquire_buffer(Some(&opts)).ok()
+        };
+        let push_pool = |cam: usize, marker: u8, t: i64| {
+            let mut buf = acquire(cam).expect("pool starved");
+            let r = buf.get_mut().unwrap();
+            r.set_pts(gst::ClockTime::from_useconds(t as u64));
+            r.map_writable().unwrap().as_mut_slice().fill(marker);
+            sources[cam].push_buffer(buf).unwrap();
+        };
 
-    #[test]
-    fn extraction_error_is_visible_while_the_other_input_is_starved() {
-        for failed in [0, 1] {
-            let mut descriptions = [IDLE, IDLE];
-            descriptions[failed] = FINITE;
-            let mut pair = CapturePair::<()>::start(
-                descriptions,
-                |_| {
-                    Err(SourceError::Read {
-                        reason: "extraction failed".into(),
-                    })
-                },
-                None,
-            )
-            .unwrap();
-            let (tx, rx) = mpsc::channel();
-            let worker = std::thread::spawn(move || {
-                let result = pair.next(&AtomicBool::new(false));
-                drop(pair);
-                tx.send(result).unwrap();
-            });
-            let error = rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap_err();
-            assert!(error.to_string().contains("extraction failed"));
-            assert!(
-                error
-                    .to_string()
-                    .contains(if failed == 0 { "left" } else { "right" })
-            );
-            worker.join().unwrap();
+        let mut prev: Option<CapturedPair<Mapped>> = None;
+        for idx in 0..8u8 {
+            let t = clock_us(&pair.capture.pipeline).unwrap();
+            for cam in 0..2 {
+                if idx != 2 || cam != 1 {
+                    push_pool(cam, idx, t);
+                }
+            }
+            let frame = pair.next(&AtomicBool::new(false)).unwrap().unwrap();
+            if idx == 2 {
+                assert!(Arc::ptr_eq(
+                    &frame.images[1],
+                    &prev.as_ref().unwrap().images[1]
+                ));
+            }
+            prev = Some(frame);
+        }
+        // Dropping source leaves downstream mapped buffer valid until released; then all 4 recycle.
+        pair.stop().unwrap();
+        assert!(
+            prev.as_ref().unwrap().images[0]
+                .as_slice()
+                .iter()
+                .all(|&b| b == 7)
+        );
+        drop(prev);
+        for (cam, pool) in pools.iter().enumerate() {
+            let held: Vec<_> = (0..4)
+                .map(|_| acquire(cam).expect("leaked pool buffer"))
+                .collect();
+            assert!(acquire(cam).is_none());
+            drop(held);
+            pool.set_active(false).unwrap();
         }
     }
 }

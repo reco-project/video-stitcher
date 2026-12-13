@@ -1,13 +1,12 @@
-//! Container and stream metadata inspection and chained-segment helpers.
+//! Single-segment container and stream metadata inspection.
 
 use super::{DecodeError, ffmpeg, is_full_range, raw_i32_to_pix_fmt};
 use crate::ffmpeg::ColorMetadata;
 use ffmpeg::Rescale;
 use ffmpeg::ffi;
-use ffmpeg::format::Pixel;
-use ffmpeg::format::input;
+use ffmpeg::format::{Pixel, input};
 use ffmpeg::media::Type;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Range and colour metadata reported by a probed video stream.
 pub(super) fn stream_color(stream: &ffmpeg::Stream<'_>) -> (bool, ColorMetadata) {
@@ -22,6 +21,7 @@ pub(super) fn stream_color(stream: &ffmpeg::Stream<'_>) -> (bool, ColorMetadata)
 }
 
 /// Container metadata for chain compatibility checks, without decoding frames.
+#[derive(Clone, Copy)]
 pub(crate) struct RecordingMetadata {
     pub frames: Option<u64>,
     /// Exact frame count when the container exposes a complete, strictly
@@ -30,6 +30,8 @@ pub(crate) struct RecordingMetadata {
     pub size: (u32, u32),
     pub rate: Option<ffmpeg::Rational>,
     pub rotation: i32,
+    pub full_range: bool,
+    pub color: ColorMetadata,
 }
 
 /// Exact frame count when `stream` provides a complete, strictly monotonic,
@@ -50,9 +52,7 @@ pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Opti
         if count <= 0 || i64::from(count) != nb_frames {
             return None;
         }
-        let mut first_ts: Option<i64> = None;
-        let mut prev_ts: Option<i64> = None;
-        let mut max_step: i64 = 0;
+        let (mut first_ts, mut prev_ts, mut max_step) = (None, None, 0i64);
         for idx in 0..count {
             let entry = ffi::avformat_index_get_entry(st_ptr, idx);
             if entry.is_null() {
@@ -64,7 +64,6 @@ pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Opti
                 return None;
             }
             if idx == 0 {
-                // Entry 0 must be a keyframe so ordinal 0 aligns with decoded frame 0.
                 if (flags & ffi::AVINDEX_KEYFRAME) == 0 {
                     return None;
                 }
@@ -77,13 +76,10 @@ pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Opti
             }
             prev_ts = Some(entry.timestamp);
         }
-        // Reject partial indexes such as fragmented MP4 with `global_sidx`, where
-        // `moov` reports only the first fragment's `nb_frames` and index entries
-        // while `stream.duration()` spans the full movie.
+        // Reject partial indexes such as fragmented MP4 with `global_sidx`.
         let duration = stream.duration();
         if duration > 0 {
-            let first = first_ts?;
-            let last = prev_ts?;
+            let (first, last) = (first_ts?, prev_ts?);
             let margin = if count > 1 {
                 max_step.saturating_mul(2)
             } else {
@@ -99,8 +95,7 @@ pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Opti
                 }
                 one_frame.max(1).saturating_mul(2)
             };
-            let covered = last.checked_sub(first)?.saturating_add(margin);
-            if covered < duration {
+            if last.checked_sub(first)?.saturating_add(margin) < duration {
                 return None;
             }
         }
@@ -138,24 +133,24 @@ pub(super) fn recording_metadata_from_context(
     let parameters = stream.parameters();
     // SAFETY: parameters owns a live AVCodecParameters for this video stream.
     let size = unsafe {
-        let parameters = &*parameters.as_ptr();
-        (
-            parameters.width.max(0) as u32,
-            parameters.height.max(0) as u32,
-        )
+        let p = &*parameters.as_ptr();
+        (p.width.max(0) as u32, p.height.max(0) as u32)
     };
+    let (full_range, color) = stream_color(&stream);
     Ok(RecordingMetadata {
         frames: video_frame_count(&stream, context.duration()),
         exact_frames: stream_full_frame_index_count(&stream),
         size,
         rate: pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None),
         rotation: stream_rotation(&stream),
+        full_range,
+        color,
     })
 }
 
-/// Read each recording independently for chain compatibility checks.
+/// Read one recording independently for chain compatibility checks.
 pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeError> {
-    ffmpeg::init()?;
+    crate::init();
     let context = input(path)?;
     recording_metadata_from_context(&context)
 }
@@ -165,9 +160,9 @@ fn video_frame_count(stream: &ffmpeg::Stream<'_>, container_duration: i64) -> Op
         return Some(stream.frames() as u64);
     }
     let rate = pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None)?;
-    let time_base = stream.time_base();
-    let seconds = if stream.duration() > 0 && time_base.0 > 0 && time_base.1 > 0 {
-        stream.duration() as f64 * time_base.0 as f64 / time_base.1 as f64
+    let tb = stream.time_base();
+    let seconds = if stream.duration() > 0 && tb.0 > 0 && tb.1 > 0 {
+        stream.duration() as f64 * tb.0 as f64 / tb.1 as f64
     } else if container_duration > 0 {
         container_duration as f64 / f64::from(ffi::AV_TIME_BASE)
     } else {
@@ -177,133 +172,14 @@ fn video_frame_count(stream: &ffmpeg::Stream<'_>, container_duration: i64) -> Op
     (frames.is_finite() && frames > 0.0 && frames < u64::MAX as f64).then_some(frames as u64)
 }
 
-/// Exact video segment duration in microseconds, preferring the video stream's
-/// own timeline so a longer audio track does not shift chained video PTS.
-pub(super) fn segment_duration_us(
-    stream: &ffmpeg::Stream<'_>,
-    container_duration: i64,
-) -> Option<i64> {
-    let time_base = stream.time_base();
-    if stream.duration() > 0 && time_base.0 > 0 && time_base.1 > 0 {
-        let us = stream.duration().rescale_with(
-            time_base,
-            ffmpeg::util::mathematics::rescale::TIME_BASE,
-            ffmpeg::Rounding::Zero,
-        );
-        if us > 0 && us != i64::MIN {
-            return Some(us);
-        }
-    }
-    if stream.frames() > 0
-        && let Some(rate) =
-            pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None)
-    {
-        let us = stream.frames().rescale_with(
-            rate.invert(),
-            ffmpeg::util::mathematics::rescale::TIME_BASE,
-            ffmpeg::Rounding::Zero,
-        );
-        if us > 0 && us != i64::MIN {
-            return Some(us);
-        }
-    }
-    (container_duration > 0).then_some(container_duration)
-}
-
-pub(super) struct ChainProbe {
-    pub durations_us: Vec<Option<i64>>,
-    pub full_range: bool,
-    pub color: ColorMetadata,
-}
-
-/// Validate all segments in a chain for compatible colour metadata and gather
-/// per-segment video durations. Reuses `open_context` at `open_index` to avoid
-/// opening that segment twice.
-pub(super) fn probe_chain(
-    paths: &[PathBuf],
-    open_index: usize,
-    open_context: &ffmpeg::format::context::Input,
-) -> Result<ChainProbe, DecodeError> {
-    let mut durations_us = Vec::with_capacity(paths.len());
-    let probe_segment = |path: &Path, context: &ffmpeg::format::context::Input| {
-        let stream = context
-            .streams()
-            .best(Type::Video)
-            .ok_or(DecodeError::NoVideoStream)?;
-        let duration = segment_duration_us(&stream, context.duration());
-        if duration.is_none() {
-            log::warn!(
-                "Chained decode: duration unknown for {}; cross-segment seek may be unavailable",
-                path.display()
-            );
-        }
-        Ok::<_, DecodeError>((stream_color(&stream), duration))
-    };
-    let probe_at = |index: usize| {
-        let path = &paths[index];
-        let result = if index == open_index {
-            probe_segment(path, open_context)
-        } else {
-            input(path)
-                .map_err(DecodeError::from)
-                .and_then(|context| probe_segment(path, &context))
-        };
-        result.map_err(|error| {
-            DecodeError::Ffmpeg(format!("chained segment {}: {error}", path.display()))
-        })
-    };
-
-    let first = &paths[0];
-    let ((full_range, mut color), duration) = probe_at(0)?;
-    durations_us.push(duration);
-    for (index, path) in paths.iter().enumerate().skip(1) {
-        let ((segment_range, segment_color), duration) = probe_at(index)?;
-        durations_us.push(duration);
-        if segment_range != full_range {
-            return Err(DecodeError::ConversionError(format!(
-                "segment color ranges differ ({} and {})",
-                first.display(),
-                path.display()
-            )));
-        }
-        let compatible = color
-            .matches_description(segment_color)
-            .map_err(DecodeError::ConversionError)?;
-        if !compatible {
-            return Err(DecodeError::ConversionError(format!(
-                "segment color metadata differ ({}: {color}; {}: {segment_color})",
-                first.display(),
-                path.display()
-            )));
-        }
-        color = color.or(segment_color);
-    }
-    Ok(ChainProbe {
-        durations_us,
-        full_range,
-        color,
-    })
-}
-
-/// Upper bound for a believable source frame rate. High-speed phone modes
-/// reach 960fps; a 90000/1 rational is a demuxer surfacing its 90kHz time
-/// base as `r_frame_rate`, not a camera.
+/// Upper bound for a believable source frame rate (rejects 90kHz time-base artifacts).
 const MAX_SANE_FPS: f64 = 1000.0;
 
-/// FFmpeg reports "unset" as 0/0 or 0/1; anything non-positive or above
-/// [`MAX_SANE_FPS`] is a placeholder or time-base artifact, not a rate.
 pub(super) fn is_plausible_rate(r: &ffmpeg::Rational) -> bool {
     r.0 > 0 && r.1 > 0 && (r.0 as f64 / r.1 as f64) <= MAX_SANE_FPS
 }
 
-/// Pick the frame rate, nominal first, mirroring FFmpeg's own
-/// `av_guess_frame_rate`: container `r_frame_rate` (for MP4 the demuxer
-/// derives it from packet durations and snaps to the standard-rate table,
-/// so it reads 30000/1001 where a raw measured average would read
-/// 13455000/448949), then `avg_frame_rate`, then the codec context (needs
-/// bitstream VUI timing). The `avg < 70 && r > 210` guard is ported from
-/// av_guess_frame_rate: an r that high with a sane avg is a field or
-/// telecine rate, not a picture rate.
+/// Pick the frame rate, nominal first, mirroring FFmpeg's `av_guess_frame_rate`.
 pub(super) fn pick_frame_rate(
     stream_r: Option<ffmpeg::Rational>,
     stream_avg: Option<ffmpeg::Rational>,
@@ -331,66 +207,47 @@ mod tests {
     const UNSET: ffmpeg::Rational = ffmpeg::Rational(0, 0);
 
     #[test]
-    fn prefers_nominal_r_frame_rate() {
-        // r is the demuxer's measured-then-snapped rate (30000/1001), avg
-        // the raw average; nominal wins per av_guess_frame_rate.
-        assert_eq!(
-            pick_frame_rate(Some(NTSC), Some(R60), Some(R30)),
-            Some(NTSC)
-        );
-    }
-
-    #[test]
-    fn falls_back_to_avg_frame_rate_when_r_unset() {
-        assert_eq!(pick_frame_rate(Some(UNSET), Some(R60), None), Some(R60));
-    }
-
-    #[test]
-    fn telecine_guard_prefers_sane_avg_over_field_rate() {
-        // Ported av_guess_frame_rate guard: r=240 with avg=29.97 is a
-        // field/telecine rate, not the picture rate.
-        let field = ffmpeg::Rational(240, 1);
-        assert_eq!(pick_frame_rate(Some(field), Some(NTSC), None), Some(NTSC));
-        // r=120 is under the 210 threshold: a real high-speed rate wins.
-        let r120 = ffmpeg::Rational(120, 1);
-        assert_eq!(pick_frame_rate(Some(r120), Some(R60), None), Some(r120));
-    }
-
-    #[test]
-    fn falls_back_to_codec_context_last() {
-        assert_eq!(
-            pick_frame_rate(Some(UNSET), Some(ffmpeg::Rational(0, 1)), Some(NTSC)),
-            Some(NTSC)
-        );
-    }
-
-    #[test]
-    fn none_when_everything_is_unset() {
-        assert_eq!(pick_frame_rate(Some(UNSET), Some(UNSET), None), None);
-        assert_eq!(pick_frame_rate(None, None, None), None);
-    }
-
-    #[test]
-    fn rejects_negative_rationals() {
-        assert_eq!(
-            pick_frame_rate(Some(ffmpeg::Rational(-1, 1)), Some(R30), None),
-            Some(R30)
-        );
-    }
-
-    /// A timing-less stream surfaces its 90kHz time base as r_frame_rate;
-    /// trusting it would size the encoder at 90000fps, far worse than the
-    /// old wrong-but-sane 30fps default.
-    #[test]
-    fn rejects_time_base_artifact_rates() {
-        let tb = ffmpeg::Rational(90000, 1);
-        assert_eq!(pick_frame_rate(Some(tb), Some(tb), Some(NTSC)), Some(NTSC));
-        assert_eq!(pick_frame_rate(Some(tb), Some(tb), None), None);
+    fn pick_frame_rate_contract() {
+        let cases = [
+            (Some(NTSC), Some(R60), Some(R30), Some(NTSC)),
+            (Some(UNSET), Some(R60), None, Some(R60)),
+            (Some(ffmpeg::Rational(240, 1)), Some(NTSC), None, Some(NTSC)),
+            (
+                Some(ffmpeg::Rational(120, 1)),
+                Some(R60),
+                None,
+                Some(ffmpeg::Rational(120, 1)),
+            ),
+            (
+                Some(UNSET),
+                Some(ffmpeg::Rational(0, 1)),
+                Some(NTSC),
+                Some(NTSC),
+            ),
+            (Some(UNSET), Some(UNSET), None, None),
+            (None, None, None, None),
+            (Some(ffmpeg::Rational(-1, 1)), Some(R30), None, Some(R30)),
+            (
+                Some(ffmpeg::Rational(90000, 1)),
+                Some(ffmpeg::Rational(90000, 1)),
+                Some(NTSC),
+                Some(NTSC),
+            ),
+            (
+                Some(ffmpeg::Rational(90000, 1)),
+                Some(ffmpeg::Rational(90000, 1)),
+                None,
+                None,
+            ),
+        ];
+        for (r, avg, codec, expected) in cases {
+            assert_eq!(pick_frame_rate(r, avg, codec), expected);
+        }
     }
 
     #[test]
     fn frame_count_prefers_video_metadata_and_preserves_unknowns() {
-        ffmpeg::init().unwrap();
+        crate::init();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mjpeg60.mov");
         super::super::tests::write_mjpeg_60fps(&path);
@@ -404,15 +261,11 @@ mod tests {
             (*stream.as_mut_ptr()).nb_frames = 48;
             (*stream.as_mut_ptr()).duration = 300300;
         }
-        let longer_audio_duration = 100 * i64::from(ffi::AV_TIME_BASE);
-        assert_eq!(video_frame_count(&stream, longer_audio_duration), Some(48));
-        unsafe {
-            (*stream.as_mut_ptr()).nb_frames = 0;
-        }
-        assert_eq!(video_frame_count(&stream, longer_audio_duration), Some(300));
-        unsafe {
-            (*stream.as_mut_ptr()).duration = ffi::AV_NOPTS_VALUE;
-        }
+        let longer = 100 * i64::from(ffi::AV_TIME_BASE);
+        assert_eq!(video_frame_count(&stream, longer), Some(48));
+        unsafe { (*stream.as_mut_ptr()).nb_frames = 0 };
+        assert_eq!(video_frame_count(&stream, longer), Some(300));
+        unsafe { (*stream.as_mut_ptr()).duration = ffi::AV_NOPTS_VALUE };
         assert_eq!(
             video_frame_count(&stream, 10 * i64::from(ffi::AV_TIME_BASE)),
             Some(300)
@@ -420,6 +273,6 @@ mod tests {
         assert_eq!(video_frame_count(&stream, ffi::AV_NOPTS_VALUE), None);
         stream.set_rate(UNSET);
         stream.set_avg_frame_rate(UNSET);
-        assert_eq!(video_frame_count(&stream, longer_audio_duration), None);
+        assert_eq!(video_frame_count(&stream, longer), None);
     }
 }
