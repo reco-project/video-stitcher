@@ -136,7 +136,7 @@ fn upload(bytes: &[u8]) -> CudaBuffer {
     cuda_memcpy_htod_2d(
         buffer.ptr(),
         bytes.len(),
-        bytes.as_ptr(),
+        bytes,
         bytes.len(),
         bytes.len(),
         1,

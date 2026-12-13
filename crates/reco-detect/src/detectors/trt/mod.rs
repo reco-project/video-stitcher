@@ -305,7 +305,7 @@ impl TrtGpuDetector {
                 cuda_memcpy_htod_2d(
                     y_ptr,
                     width as usize,
-                    raw.y.as_ptr(),
+                    raw.y,
                     width as usize,
                     width as usize,
                     height as usize,
@@ -313,7 +313,7 @@ impl TrtGpuDetector {
                 cuda_memcpy_htod_2d(
                     uv_ptr,
                     width as usize,
-                    uv.as_ptr(),
+                    uv,
                     width as usize,
                     width as usize,
                     height as usize / 2,
@@ -344,7 +344,7 @@ impl TrtGpuDetector {
                     self.upload_rgba = Some(CudaBuffer::new(self.max_pixels * 4)?);
                 }
                 let ptr = self.upload_rgba.as_ref().unwrap().ptr();
-                cuda_memcpy_htod_2d(ptr, pitch, data.as_ptr(), pitch, pitch, height as usize)?;
+                cuda_memcpy_htod_2d(ptr, pitch, data, pitch, pitch, height as usize)?;
                 cuda::synchronize(std::ptr::null_mut())?;
                 self.preprocess_rgba(layout, ptr, pitch)
             }

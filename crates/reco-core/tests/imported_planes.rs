@@ -289,12 +289,12 @@ fn caller_owned_outputs_preserve_images_conversion_and_srgb_unorm_views() {
                 .device()
                 .create_command_encoder(&Default::default())
                 .finish();
-            if let Some(b) = conv.convert_and_readback(&g, &target, empty).unwrap() {
+            if let Some((b, _)) = conv.convert_and_readback(&g, &target, empty, None).unwrap() {
                 conv_out.push(b.to_vec());
             }
             outputs.push(target);
         }
-        while let Some(b) = conv.flush_pending(&g).unwrap() {
+        while let Some((b, _)) = conv.flush_pending(&g).unwrap() {
             conv_out.push(b.to_vec());
         }
         reference.finish().unwrap();

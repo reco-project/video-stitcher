@@ -614,7 +614,7 @@ mod tests {
                 cuda_memcpy_htod_2d(
                     texture.cuda_ptr,
                     texture.pitch,
-                    expected.as_ptr(),
+                    &expected,
                     row_bytes as usize,
                     row_bytes as usize,
                     height as usize,

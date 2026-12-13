@@ -167,7 +167,7 @@ impl<T: Clone + Send + 'static> CapturePair<T> {
             let sink = sink.clone();
             let extract = extract.clone();
             let pipeline = capture.pipeline.clone();
-            workers.spawn(cam, format!("capture_{label}"), label, move |handle| {
+            if let Err(err) = workers.spawn(cam, format!("capture_{label}"), label, move |handle| {
                 let mut prev_time = None;
                 while let Ok(sample) = sink.pull_sample() {
                     let item = (|| -> Result<QueuedItem<T>, SourceError> {
@@ -201,7 +201,13 @@ impl<T: Clone + Send + 'static> CapturePair<T> {
                     }
                 }
                 Ok(())
-            })?;
+            }) {
+                // Stop GStreamer before joining any already-spawned worker blocked in pull_sample.
+                if let Err(stop_err) = workers.stop_and_join(|| capture.stop()) {
+                    log::error!("{stop_err}");
+                }
+                return Err(err);
+            }
         }
 
         Ok(Self {

@@ -111,7 +111,7 @@ struct Probe {
     exact_counts: Vec<Vec<Option<u64>>>,
     seekable: Vec<bool>,
     #[cfg(feature = "gpu")]
-    pixel_format: reco_core::render::renderer::GpuPixelFormat,
+    pixel_formats: Vec<reco_core::render::renderer::GpuPixelFormat>,
     #[cfg(feature = "gpu")]
     native_eligible: bool,
 }
@@ -166,11 +166,15 @@ impl Probe {
         let full_range = decoder.is_full_range();
         let mut rotations = vec![decoder.rotation()];
         #[cfg(feature = "gpu")]
-        let pixel_format = decoder.pixel_format();
+        let first_pixel_format = decoder.pixel_format();
+        #[cfg(feature = "gpu")]
+        let mut pixel_formats = Vec::with_capacity(inputs.len());
+        #[cfg(feature = "gpu")]
+        pixel_formats.push(first_pixel_format);
         #[cfg(feature = "gpu")]
         let mut native_eligible = {
             let mut decoder = decoder;
-            gpu.is_some_and(|gpu| probe_camera_native(&mut decoder, gpu, pixel_format, 0))
+            gpu.is_some_and(|gpu| probe_camera_native(&mut decoder, gpu, first_pixel_format, 0))
         };
         #[cfg(not(feature = "gpu"))]
         drop(decoder);
@@ -195,11 +199,13 @@ impl Probe {
             #[cfg(feature = "gpu")]
             {
                 let mut decoder = decoder;
+                let cam_format = decoder.pixel_format();
+                pixel_formats.push(cam_format);
                 native_eligible = native_eligible
                     && decoder.backend() == backend
-                    && decoder.pixel_format() == pixel_format
+                    && cam_format == first_pixel_format
                     && gpu.is_some_and(|gpu| {
-                        probe_camera_native(&mut decoder, gpu, pixel_format, index + 1)
+                        probe_camera_native(&mut decoder, gpu, first_pixel_format, index + 1)
                     });
             }
         }
@@ -241,7 +247,7 @@ impl Probe {
             exact_counts: probed.exact_counts,
             seekable,
             #[cfg(feature = "gpu")]
-            pixel_format,
+            pixel_formats,
             #[cfg(feature = "gpu")]
             native_eligible,
         })
@@ -403,7 +409,7 @@ impl FileSource {
                 probe.full_range,
                 probe.color,
                 #[cfg(feature = "gpu")]
-                Some(probe.pixel_format),
+                &probe.pixel_formats,
             )),
             probe,
             current_frame: 0,
@@ -543,7 +549,11 @@ impl FrameSource for FileSource {
 
     #[cfg(feature = "gpu")]
     fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
-        self.probe.pixel_format
+        self.probe
+            .pixel_formats
+            .first()
+            .copied()
+            .unwrap_or(reco_core::render::renderer::GpuPixelFormat::Nv12)
     }
 
     fn yuv_matrix(&self) -> YuvMatrix {

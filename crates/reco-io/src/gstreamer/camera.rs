@@ -124,34 +124,90 @@ fn nvmm_pipeline(
     ))
 }
 
-fn extract_i420(data: &[u8], width: u32, height: u32) -> Result<Yuv420pData, SourceError> {
-    let y_len = (width * height) as usize;
-    let uv_len = ((width / 2) * (height / 2)) as usize;
-    if data.len() < y_len + 2 * uv_len {
+fn copy_strided_plane(
+    src: &[u8],
+    offset: usize,
+    stride: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Vec<u8> {
+    if stride == row_bytes {
+        return src[offset..offset + row_bytes * rows].to_vec();
+    }
+    let mut out = Vec::with_capacity(row_bytes * rows);
+    for row in 0..rows {
+        let start = offset + row * stride;
+        out.extend_from_slice(&src[start..start + row_bytes]);
+    }
+    out
+}
+
+fn validate_yuv420_dims(width: u32, height: u32) -> Result<(usize, usize), SourceError> {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(SourceError::Read {
-            reason: format!("buffer too small: {} < {}", data.len(), y_len + 2 * uv_len),
+            reason: format!("YUV 4:2:0 dimensions must be positive and even, got {width}x{height}"),
         });
     }
+    Ok((width as usize, height as usize))
+}
+
+fn extract_i420(data: &[u8], width: u32, height: u32) -> Result<Yuv420pData, SourceError> {
+    let (w, h) = validate_yuv420_dims(width, height)?;
+    let (cw, ch) = (w / 2, h / 2);
+    // GStreamer's default I420 layout aligns both luma and chroma row strides to 4 bytes.
+    let y_stride = w.next_multiple_of(4);
+    let uv_stride = cw.next_multiple_of(4);
+    let padded_y = y_stride * h;
+    let padded_uv = uv_stride * ch;
+    let padded_len = padded_y + 2 * padded_uv;
+    let packed_y = w * h;
+    let packed_uv = cw * ch;
+    let packed_len = packed_y + 2 * packed_uv;
+
+    let (y_s, uv_s, u_off, v_off) = if data.len() >= padded_len {
+        (y_stride, uv_stride, padded_y, padded_y + padded_uv)
+    } else if data.len() == packed_len {
+        (w, cw, packed_y, packed_y + packed_uv)
+    } else {
+        return Err(SourceError::Read {
+            reason: format!("buffer too small: {} < {}", data.len(), padded_len),
+        });
+    };
+
     Ok(Yuv420pData {
         size: (width, height),
-        y: data[..y_len].to_vec(),
-        u: data[y_len..y_len + uv_len].to_vec(),
-        v: data[y_len + uv_len..y_len + 2 * uv_len].to_vec(),
+        y: copy_strided_plane(data, 0, y_s, w, h),
+        u: copy_strided_plane(data, u_off, uv_s, cw, ch),
+        v: copy_strided_plane(data, v_off, uv_s, cw, ch),
     })
 }
 
 fn extract_nv12(data: &[u8], width: u32, height: u32) -> Result<Nv12Data, SourceError> {
-    let y_len = (width * height) as usize;
-    let uv_len = (width * (height / 2)) as usize;
-    if data.len() < y_len + uv_len {
+    let (w, h) = validate_yuv420_dims(width, height)?;
+    let ch = h / 2;
+    // GStreamer's default NV12 layout aligns Y and interleaved UV row strides to 4 bytes.
+    let stride = w.next_multiple_of(4);
+    let padded_y = stride * h;
+    let padded_uv = stride * ch;
+    let padded_len = padded_y + padded_uv;
+    let packed_y = w * h;
+    let packed_uv = w * ch;
+    let packed_len = packed_y + packed_uv;
+
+    let (s, uv_off) = if data.len() >= padded_len {
+        (stride, padded_y)
+    } else if data.len() == packed_len {
+        (w, packed_y)
+    } else {
         return Err(SourceError::Read {
-            reason: format!("NV12 buffer too small: {} < {}", data.len(), y_len + uv_len),
+            reason: format!("NV12 buffer too small: {} < {}", data.len(), padded_len),
         });
-    }
+    };
+
     Ok(Nv12Data {
         size: (width, height),
-        y: data[..y_len].to_vec(),
-        uv: data[y_len..y_len + uv_len].to_vec(),
+        y: copy_strided_plane(data, 0, s, w, h),
+        uv: copy_strided_plane(data, uv_off, s, w, ch),
     })
 }
 
@@ -461,6 +517,121 @@ mod tests {
             assert!(nvmm_pipeline("0", &nvmm_cfg, Some("rec.mp4")).is_err());
             nvmm_cfg.synchronization = None;
             assert!(nvmm_pipeline("0", &nvmm_cfg, Some("rec.mp4")).is_ok());
+        }
+    }
+
+    #[test]
+    fn padded_stride_i420_and_nv12_extract_cleanly() {
+        // Odd and zero dimensions are rejected cleanly.
+        assert!(extract_i420(&[0u8; 64], 63, 32).is_err());
+        assert!(extract_nv12(&[0u8; 64], 64, 31).is_err());
+        assert!(extract_i420(&[0u8; 64], 0, 32).is_err());
+
+        // Tightly packed non-mod4 synthetic buffers still decode accurately.
+        let (w, h) = (66u32, 34u32);
+        let packed_i420 = [
+            vec![42u8; (w * h) as usize],
+            vec![99u8; ((w / 2) * (h / 2)) as usize],
+            vec![177u8; ((w / 2) * (h / 2)) as usize],
+        ]
+        .concat();
+        let out = extract_i420(&packed_i420, w, h).unwrap();
+        assert_eq!(out.y, vec![42u8; (w * h) as usize]);
+        assert_eq!(out.u, vec![99u8; ((w / 2) * (h / 2)) as usize]);
+        assert_eq!(out.v, vec![177u8; ((w / 2) * (h / 2)) as usize]);
+
+        let packed_nv12 = [
+            vec![55u8; (w * h) as usize],
+            vec![201u8; (w * (h / 2)) as usize],
+        ]
+        .concat();
+        let out = extract_nv12(&packed_nv12, w, h).unwrap();
+        assert_eq!(out.y, vec![55u8; (w * h) as usize]);
+        assert_eq!(out.uv, vec![201u8; (w * (h / 2)) as usize]);
+
+        // Live GStreamer videotestsrc buffers at non-mod4 (66x34) and mod4/non-mod8 (68x34)
+        // widths have 4-byte-aligned plane strides; extracted planes must have zero stride drift.
+        for (width, height) in [(66u32, 34u32), (68u32, 34u32)] {
+            for (fmt, is_nv12) in [("I420", false), ("NV12", true)] {
+                let desc = format!(
+                    "videotestsrc num-buffers=1 pattern=solid-color foreground-color=0xffff0000 ! \
+                     video/x-raw,format={fmt},width={width},height={height},framerate=10/1 ! \
+                     appsink name=sink sync=false"
+                );
+                let kind = if is_nv12 {
+                    CaptureKind::Nv12(
+                        CapturePair::start(
+                            [&desc; 2],
+                            move |s| extract_sample(s, width, height, extract_nv12).map(Arc::new),
+                            None,
+                        )
+                        .unwrap(),
+                    )
+                } else {
+                    CaptureKind::I420(
+                        CapturePair::start(
+                            [&desc; 2],
+                            move |s| extract_sample(s, width, height, extract_i420).map(Arc::new),
+                            None,
+                        )
+                        .unwrap(),
+                    )
+                };
+                let mut src = GstreamerSource {
+                    kind,
+                    info: SourceInfo {
+                        layout: StreamLayout::separate(vec![(width, height); 2]),
+                        fps: 10.0,
+                        fps_rational: Some((10, 1)),
+                        total_frames: None,
+                    },
+                    interrupted: Arc::new(AtomicBool::new(false)),
+                };
+                let f = src.next_frame().unwrap().unwrap();
+                match f.images {
+                    FrameSet::Yuv420p(v) => {
+                        let p = &v[0];
+                        assert_eq!(p.y.len(), (width * height) as usize);
+                        assert_eq!(p.u.len(), ((width / 2) * (height / 2)) as usize);
+                        assert_eq!(p.v.len(), ((width / 2) * (height / 2)) as usize);
+                        assert!(
+                            p.y.iter().all(|&b| b == p.y[0]),
+                            "{width}x{height} I420 Y drifted"
+                        );
+                        assert!(
+                            p.u.iter().all(|&b| b == p.u[0]),
+                            "{width}x{height} I420 U drifted"
+                        );
+                        assert!(
+                            p.v.iter().all(|&b| b == p.v[0]),
+                            "{width}x{height} I420 V drifted"
+                        );
+                        // Solid red has high V and low U, proving plane offsets did not cross planes.
+                        assert!(
+                            p.v[0] > 180 && p.u[0] < 110,
+                            "unexpected red chroma ({}, {})",
+                            p.u[0],
+                            p.v[0]
+                        );
+                    }
+                    FrameSet::Nv12(v) => {
+                        let p = &v[0];
+                        assert_eq!(p.y.len(), (width * height) as usize);
+                        assert_eq!(p.uv.len(), (width * (height / 2)) as usize);
+                        assert!(
+                            p.y.iter().all(|&b| b == p.y[0]),
+                            "{width}x{height} NV12 Y drifted"
+                        );
+                        let (u0, v0) = (p.uv[0], p.uv[1]);
+                        assert!(
+                            p.uv.chunks_exact(2).all(|uv| uv == [u0, v0]),
+                            "{width}x{height} NV12 UV drifted"
+                        );
+                        assert!(v0 > 180 && u0 < 110, "unexpected red chroma ({u0}, {v0})");
+                    }
+                    _ => panic!("expected host planes"),
+                }
+            }
         }
     }
 }

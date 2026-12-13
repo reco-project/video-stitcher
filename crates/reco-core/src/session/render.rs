@@ -38,7 +38,7 @@ impl Session {
             self.run_cpu_detection(frames, &[])?;
         }
         let requested = self.request_current_pose();
-        let pose = self.advance_pose(requested, self.frame_count, frame_seconds)?;
+        let pose = self.advance_pose_for_current_frame(requested, frame_seconds)?;
         self.submit_frame_at_pose(frames, pose)
     }
 
@@ -402,8 +402,8 @@ impl Session {
         let matrix = frame.camera(0).1.color.matrix;
         if self.try_gpu()?.delivery_matrix_differs(matrix) {
             self.flush_gpu_delivery()?;
-            self.try_gpu_mut()?.set_delivery_matrix(matrix);
         }
+        self.try_gpu_mut()?.set_delivery_matrix(matrix);
         let stitch_t0 = Instant::now();
         let exec = self.try_gpu_mut()?;
         let cmd = match present_view {

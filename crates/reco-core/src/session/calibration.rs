@@ -107,6 +107,7 @@ impl Session {
         if let Some(controller) = rebuilt {
             self.coverage_motion = Some(controller);
             self.coverage_error = None;
+            self.reset_coverage_clock();
         } else if !tracking_unchanged {
             self.coverage_error = None;
         }
@@ -165,23 +166,30 @@ impl Session {
                 let cap = c.cap();
                 self.coverage_motion = Some(c);
                 self.coverage_error = None;
+                self.reset_coverage_clock();
                 Ok(cap)
             }
             Err(error) => {
                 self.coverage_motion = None;
                 self.coverage_error = Some(error.clone());
+                self.reset_coverage_clock();
                 Err(SessionError::Config(error))
             }
         }
     }
 
-    /// Resolve one world-space pose request into a render-space pose over one output frame.
-    pub fn advance_pose(
+    pub(super) fn reset_coverage_clock(&mut self) {
+        self.coverage_step = 0;
+        self.last_coverage_frame = None;
+    }
+
+    fn advance_pose_inner(
         &mut self,
         requested: WorldPose,
-        index: u64,
+        event_frame_index: u64,
+        coverage_index: u64,
         frame_seconds: f32,
-    ) -> Result<RenderPose, SessionError> {
+    ) -> Result<(RenderPose, bool), SessionError> {
         if !frame_seconds.is_finite()
             || frame_seconds <= 0.0
             || !requested.yaw.is_finite()
@@ -193,6 +201,7 @@ impl Session {
                 "invalid presentation pose or frame duration".into(),
             ));
         }
+        let mut stepped_coverage = false;
         let pose = if let Some(fixed) = self.fixed_render_pose {
             if !valid_render_pose(fixed) {
                 return Err(SessionError::Config("invalid fixed render pose".into()));
@@ -202,24 +211,68 @@ impl Session {
             self.calibration().world_to_render_pose(requested)
         } else {
             self.prepare_coverage()?;
-            self.coverage_motion
+            let pose = self
+                .coverage_motion
                 .as_mut()
                 .expect("prepared coverage")
-                .advance(self.executor.calibration(), requested, index, frame_seconds)
-                .map_err(SessionError::Config)?
+                .advance(
+                    self.executor.calibration(),
+                    requested,
+                    coverage_index,
+                    frame_seconds,
+                )
+                .map_err(SessionError::Config)?;
+            stepped_coverage = true;
+            pose
         };
         if let Some(sink) = self.event_sink.as_deref_mut() {
             sink.emit(PipelineEvent::RenderPoseResolved {
-                frame_index: index,
+                frame_index: event_frame_index,
                 pose,
             });
+        }
+        Ok((pose, stepped_coverage))
+    }
+
+    pub(super) fn advance_pose_for_current_frame(
+        &mut self,
+        requested: WorldPose,
+        frame_seconds: f32,
+    ) -> Result<RenderPose, SessionError> {
+        let frame_index = self.frame_count;
+        let next_step = match self.last_coverage_frame {
+            Some(prev) if prev == frame_index => self.coverage_step,
+            Some(_) => self.coverage_step + 1,
+            None => 0,
+        };
+        let (pose, stepped_coverage) =
+            self.advance_pose_inner(requested, frame_index, next_step, frame_seconds)?;
+        if stepped_coverage {
+            self.coverage_step = next_step;
+            self.last_coverage_frame = Some(frame_index);
+        }
+        Ok(pose)
+    }
+
+    /// Resolve one world-space pose request into a render-space pose over one output frame.
+    pub fn advance_pose(
+        &mut self,
+        requested: WorldPose,
+        index: u64,
+        frame_seconds: f32,
+    ) -> Result<RenderPose, SessionError> {
+        let (pose, stepped_coverage) =
+            self.advance_pose_inner(requested, index, index, frame_seconds)?;
+        if stepped_coverage {
+            self.coverage_step = index;
+            self.last_coverage_frame = Some(index);
         }
         Ok(pose)
     }
 
     /// Resolve the latest world-space camera decision for the next submitted frame.
     pub fn advance_render_pose(&mut self, frame_seconds: f32) -> Result<RenderPose, SessionError> {
-        self.advance_pose(self.requested_world_pose, self.frame_count, frame_seconds)
+        self.advance_pose_for_current_frame(self.requested_world_pose, frame_seconds)
     }
 
     /// Resize the output viewport, rebuilding an active coverage controller before accepting.
@@ -230,6 +283,23 @@ impl Session {
         let size = ViewportSize { width, height };
         if self.executor.viewport_size() == &size {
             return Some((width, height));
+        }
+        let delivered = self.delivery_format().viewport_dims(width, height);
+        if let Some(sink) = self
+            .sinks
+            .iter()
+            .find(|s| s.expected_dims().is_some_and(|exp| exp != delivered))
+        {
+            let exp = sink.expected_dims().expect("matched Some above");
+            log::warn!(
+                "Resize to {width}x{height} (delivery {}x{}) rejected: sink '{}' expects {}x{}",
+                delivered.0,
+                delivered.1,
+                sink.name(),
+                exp.0,
+                exp.1
+            );
+            return None;
         }
         let rebuilt = match self
             .coverage_motion
@@ -278,6 +348,7 @@ impl Session {
     pub(super) fn invalidate_preview_coverage(&mut self) {
         self.coverage_motion = None;
         self.coverage_error = None;
+        self.reset_coverage_clock();
     }
 
     fn apply_resize(
@@ -294,6 +365,7 @@ impl Session {
             if let Some(c) = rebuilt {
                 self.coverage_motion = Some(c);
                 self.coverage_error = None;
+                self.reset_coverage_clock();
             } else if aspect_changed {
                 self.coverage_error = None;
             }

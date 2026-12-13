@@ -1,7 +1,6 @@
 //! Unified GPU stitching backend: pipelines, frame upload, native staging,
 //! packed YUV delivery, interactive preview, and single-camera lens preview.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -164,11 +163,6 @@ struct CachedRigGpu {
         [crate::projection::camera_rig::RigCamGpu; crate::projection::camera_rig::MAX_GPU_CAMERAS],
 }
 
-struct GpuDelivery {
-    converter: YuvConverter,
-    pending_pts: VecDeque<Option<i64>>,
-}
-
 /// Configuration for building a [`GpuExecutor`].
 pub struct GpuExecutorConfig {
     /// Camera calibration document.
@@ -236,7 +230,7 @@ pub struct GpuExecutor {
     lens_preview: Option<LensPreviewState>,
 
     pub(crate) importer: NativeImporter,
-    delivery: Option<GpuDelivery>,
+    delivery: Option<YuvConverter>,
     pub(crate) delivery_format: DeliveryFormat,
     delivery_color: YuvColor,
 }
@@ -880,10 +874,7 @@ impl GpuExecutor {
                 "GpuExecutor: {:?} delivery initialized ({w}x{h})",
                 self.delivery_format
             );
-            self.delivery = Some(GpuDelivery {
-                converter,
-                pending_pts: VecDeque::with_capacity(3),
-            });
+            self.delivery = Some(converter);
         }
         Ok(())
     }
@@ -897,19 +888,18 @@ impl GpuExecutor {
         let _ = self.output_target();
         let (dims, fmt) = (self.delivery_dims(), self.delivery_format);
         let rt = &self.render_target.get().expect("initialized").0;
-        let del = self.delivery.as_mut().expect("created");
-        let data = del.converter.convert_and_readback(&self.gpu, rt, cmds)?;
-        del.pending_pts.push_back(pts_us);
-        Ok(data.map(|d| delivery_frame(d, dims, fmt, &mut del.pending_pts)))
+        let converter = self.delivery.as_mut().expect("created");
+        let ready = converter.convert_and_readback(&self.gpu, rt, cmds, pts_us)?;
+        Ok(ready.map(|(d, pts)| delivery_frame(d, dims, fmt, pts)))
     }
 
     pub(crate) fn flush_delivery(&mut self) -> Result<Option<OutputFrame<'_>>, YuvConvertError> {
         let (dims, fmt) = (self.delivery_dims(), self.delivery_format);
-        let Some(del) = self.delivery.as_mut() else {
+        let Some(converter) = self.delivery.as_mut() else {
             return Ok(None);
         };
-        let data = del.converter.flush_pending(&self.gpu)?;
-        Ok(data.map(|d| delivery_frame(d, dims, fmt, &mut del.pending_pts)))
+        let ready = converter.flush_pending(&self.gpu)?;
+        Ok(ready.map(|(d, pts)| delivery_frame(d, dims, fmt, pts)))
     }
 
     pub(crate) fn discard_delivery(&mut self) {
@@ -1371,14 +1361,14 @@ fn delivery_frame<'a>(
     data: &'a [u8],
     (width, height): (u32, u32),
     format: DeliveryFormat,
-    pending_pts: &mut VecDeque<Option<i64>>,
+    pts_us: Option<i64>,
 ) -> OutputFrame<'a> {
     OutputFrame {
         data,
         width,
         height,
         format: format.pixel_format(),
-        pts_us: pending_pts.pop_front().expect("queued timestamp"),
+        pts_us,
     }
 }
 
