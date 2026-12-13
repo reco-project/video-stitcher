@@ -44,15 +44,15 @@ impl super::StitchCore {
         let Some(gpu) = self.executor.gpu() else {
             return Err(StitchCoreError::RequiresGpu);
         };
-        if gpu.pipeline.calibration().projection.camera_count() != 2
-            || gpu.pipeline.stream_layout().is_packed()
-            || !matches!(gpu.pipeline.source_sizes(), [left, right] if left == right)
+        if gpu.calibration().projection.camera_count() != 2
+            || gpu.stream_layout().is_packed()
+            || !matches!(gpu.source_sizes(), [left, right] if left == right)
         {
             return Err(StitchCoreError::Config(
                 "GPU stacked replay requires two separate equal-sized camera streams".into(),
             ));
         }
-        let source_format = match gpu.pipeline.input_format() {
+        let source_format = match gpu.input_format() {
             InputFormat::Yuv420p => SourceFormat::Yuv420p,
             InputFormat::Nv12 => SourceFormat::Nv12,
             InputFormat::Rgba => {
@@ -61,7 +61,7 @@ impl super::StitchCore {
                 ));
             }
         };
-        let packer = YuvStackPacker::new(gpu.pipeline.gpu(), layout, output_size, source_format)?;
+        let packer = YuvStackPacker::new(gpu.gpu(), layout, output_size, source_format)?;
         let (atlas_w, atlas_h) = packer.atlas_dims();
         log::info!(
             "reco-core: replay pack path = GPU shader (tiles {}x{} out, N={}, atlas {}x{}, source_format={:?})",
@@ -127,7 +127,7 @@ impl super::StitchCore {
     pub fn flush_stacked_gpu_recorder(&mut self) {
         if let Some(ref mut recorder) = self.stacked_gpu_recorder {
             if let (Some(packer), Some(exec)) = (&mut self.stacked_packer, self.executor.gpu()) {
-                while let Some(atlas) = packer.read_oldest(exec.pipeline.gpu()) {
+                while let Some(atlas) = packer.read_oldest(exec.gpu()) {
                     recorder.record_atlas(&atlas);
                 }
             }
@@ -177,13 +177,12 @@ impl super::StitchCore {
         };
         // The packer can only be enabled on a GPU engine (see
         // enable_gpu_stacked_replay), so this expect is an invariant.
-        let pipeline = &self
+        let gpu_exec = self
             .executor
             .gpu()
-            .expect("stacked packer implies the GPU executor")
-            .pipeline;
-        packer.set_full_range(pipeline.source_full_range());
-        let gpu = pipeline.gpu();
+            .expect("stacked packer implies the GPU executor");
+        packer.set_full_range(gpu_exec.source_full_range());
+        let gpu = gpu_exec.gpu();
         let mut encoder = gpu
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -236,15 +235,14 @@ impl super::StitchCore {
         // StackedPackSource variant matching the packer's
         // configured source format - the packer will route to the
         // right shader kernel internally.
-        let pipeline = &self
+        let gpu_exec = self
             .executor
             .gpu()
-            .expect("stacked packer implies the GPU executor")
-            .pipeline;
-        let (ly, lu, lv) = pipeline.left_plane_views();
-        let (ry, ru, rv) = pipeline.right_plane_views();
+            .expect("stacked packer implies the GPU executor");
+        let (ly, lu, lv) = gpu_exec.left_plane_views();
+        let (ry, ru, rv) = gpu_exec.right_plane_views();
         // Keep bindings alive across the pack call via locals.
-        let (left, right) = match pipeline.input_format() {
+        let (left, right) = match gpu_exec.input_format() {
             InputFormat::Yuv420p => (
                 StackedPackSource::Yuv420p {
                     y: &ly,

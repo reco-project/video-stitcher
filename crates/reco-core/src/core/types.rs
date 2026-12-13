@@ -10,7 +10,7 @@ use crate::gpu::GpuError;
 #[cfg(feature = "gpu")]
 use crate::gpu::yuv_stack_packer::{PackerError, StackedAtlas};
 #[cfg(feature = "gpu")]
-use crate::render::pipeline::PipelineError;
+use crate::render::PipelineError;
 use crate::stitch::StitchError;
 
 /// Errors from [`super::StitchCore`]. `Clone + Send + Sync` so consumers

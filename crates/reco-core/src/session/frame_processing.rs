@@ -527,6 +527,24 @@ impl StitchSession {
         Ok(self.core.render_to_view(frame, pose, view)?)
     }
 
+    /// Render a single prepared camera through KB4 lens undistortion into a fresh
+    /// sampleable `wgpu::Texture`.
+    ///
+    /// Delegates to [`StitchCore::render_lens_preview`](crate::core::StitchCore::render_lens_preview).
+    #[cfg(feature = "gpu")]
+    pub fn render_lens_preview(
+        &mut self,
+        frame: &crate::core::PreviewFrame,
+        camera: usize,
+        output_size: (u32, u32),
+        lens: &crate::calibration::Lens,
+        output_format: wgpu::TextureFormat,
+    ) -> Result<wgpu::Texture, SessionError> {
+        Ok(self
+            .core
+            .render_lens_preview(frame, camera, output_size, lens, output_format)?)
+    }
+
     /// Ensure the GPU delivery converter's matrix matches `matrix`, flushing any
     /// in-flight triple-buffered frames into attached sinks before switching.
     #[cfg(feature = "gpu")]
@@ -585,7 +603,7 @@ impl StitchSession {
                 .executor
                 .gpu_mut()
                 .ok_or(crate::core::types::StitchCoreError::RequiresGpu)?;
-            gpu.pipeline.draw_preview_and_present(frame, pose, view)?
+            gpu.draw_preview_and_present(frame, pose, view)?
         };
         let stitch = stitch_t0.elapsed();
         let delivery = self.submit_render_output(cmd, pts_us)?;
@@ -623,7 +641,7 @@ impl StitchSession {
                 .executor
                 .gpu_mut()
                 .ok_or(crate::core::types::StitchCoreError::RequiresGpu)?;
-            gpu.pipeline.draw_preview(frame, pose, None)?
+            gpu.draw_preview(frame, pose, None)?
         };
         let stitch = stitch_t0.elapsed();
         let delivery = self.submit_render_output(cmd, pts_us)?;

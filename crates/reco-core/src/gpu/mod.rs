@@ -7,7 +7,7 @@
 pub use reco_interop::gpu::{GpuContext, GpuError, SurfaceInfo};
 
 pub(crate) mod importer;
-pub mod vram_pool;
+pub(crate) mod staging_ring;
 pub mod yuv_converter;
 pub mod yuv_stack_packer;
 

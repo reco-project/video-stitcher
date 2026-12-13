@@ -161,12 +161,12 @@ fn reused_session_replaces_source_rotation_without_double_flipping_host_frames()
                 *y = 32 + (i % W as usize * 3) as u8;
             }
         }
-        let pipeline = &mut session.gpu_exec().pipeline;
-        let gpu = pipeline.gpu().clone();
-        let cmd = pipeline
+        let exec = session.gpu_exec();
+        let gpu = exec.gpu().clone();
+        let cmd = exec
             .render_frame_set(&frames, crate::geometry::RenderPose::default())
             .unwrap();
-        crate::gpu::readback_rgba_sync(&gpu, pipeline.render_target(), Some(cmd)).unwrap()
+        crate::gpu::readback_rgba_sync(&gpu, exec.render_target(), Some(cmd)).unwrap()
     }
     let mut session = build_test_session(None, None, 1).unwrap();
     let baseline = image(&mut session);

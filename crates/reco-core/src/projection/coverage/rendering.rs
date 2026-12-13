@@ -80,7 +80,7 @@ fn normalized_coordinates_preserve_the_recorded_pixel_output() {
 fn fitted_random_lenses_and_placements_render_without_gpu_holes() {
     use crate::{
         render::{planes::Nv12Planes, renderer::InputFormat},
-        stitch::{GpuExecutor, GpuExecutorConfig, StitchExecutor, test_support::gpu_or_skip},
+        stitch::{GpuExecutor, GpuExecutorConfig, test_support::gpu_or_skip},
     };
     let Some(gpu) = gpu_or_skip() else {
         return;
@@ -165,7 +165,7 @@ fn fitted_random_lenses_and_placements_render_without_gpu_holes() {
 fn fitted_viewports_render_white_across_lens_correction_and_aspects() {
     use crate::{
         render::{planes::Nv12Planes, renderer::InputFormat},
-        stitch::{GpuExecutor, GpuExecutorConfig, StitchExecutor, test_support::gpu_or_skip},
+        stitch::{GpuExecutor, GpuExecutorConfig, test_support::gpu_or_skip},
     };
     let Some(gpu) = gpu_or_skip() else {
         return;

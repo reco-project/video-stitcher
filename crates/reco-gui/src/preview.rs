@@ -15,8 +15,6 @@
 use reco_core::calibration::{Calibration, Lens};
 use reco_core::core::{PreviewFrame, StitchCore};
 use reco_core::gpu::GpuContext;
-use reco_core::lens::preview::LensPreviewRenderer;
-use reco_core::render::pipeline::PipelineError;
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::StitchSession;
 use reco_core::session::types::SessionError;
@@ -34,7 +32,6 @@ pub struct PreviewBridge {
     viewport_width: u32,
     viewport_height: u32,
     texture_format: wgpu::TextureFormat,
-    lens_preview: Option<((u32, u32), LensPreviewRenderer)>,
 }
 
 impl PreviewBridge {
@@ -84,7 +81,6 @@ impl PreviewBridge {
             viewport_width,
             viewport_height,
             texture_format,
-            lens_preview: None,
         })
     }
 
@@ -99,7 +95,6 @@ impl PreviewBridge {
             viewport_width,
             viewport_height,
             texture_format: wgpu::TextureFormat::Rgba8Unorm,
-            lens_preview: None,
         }
     }
 
@@ -180,8 +175,7 @@ impl PreviewBridge {
         Ok(())
     }
 
-    /// Render a single camera through orthographic projection with
-    /// optional lens correction. Returns a Slint image for display.
+    /// Render a single camera through KB4 lens undistortion into a Slint image.
     ///
     /// Correction strength comes from the selected camera's lens.
     pub fn render_lens_preview(
@@ -190,23 +184,13 @@ impl PreviewBridge {
         camera: usize,
         size: (u32, u32),
         params: &Lens,
-    ) -> Result<slint::Image, PipelineError> {
-        if self
-            .lens_preview
-            .as_ref()
-            .is_none_or(|(cached, _)| *cached != size)
-        {
-            self.lens_preview = Some((
-                size,
-                LensPreviewRenderer::new(self.session.gpu(), size.0, size.1, self.texture_format),
-            ));
-        }
-        let (_, lp) = self.lens_preview.as_mut().expect("prepared lens preview");
+    ) -> Result<slint::Image, SessionError> {
+        let texture =
+            self.session
+                .render_lens_preview(frame, camera, size, params, self.texture_format)?;
 
-        let texture = lp.render(frame, camera, params)?;
-
-        slint::Image::try_from(texture).map_err(|_| PipelineError::InvalidConfig {
-            reason: "slint::Image::try_from(wgpu::Texture) failed".into(),
+        slint::Image::try_from(texture).map_err(|_| {
+            SessionError::Config("slint::Image::try_from(wgpu::Texture) failed".into())
         })
     }
 }
