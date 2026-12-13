@@ -41,7 +41,7 @@ mod submission_tests;
 pub mod types;
 
 #[cfg(feature = "gpu")]
-pub use crate::render::preview::PreviewFrame;
+pub use crate::gpu::importer::PreviewFrame;
 
 use std::time::Instant;
 
@@ -53,7 +53,7 @@ use crate::detect::tracker::Tracker;
 use crate::geometry::{RenderPose, WorldPose};
 #[cfg(feature = "gpu")]
 use crate::gpu::yuv_stack_packer::YuvStackPacker;
-use crate::stitch::{Executor, StitchExecutor};
+use crate::stitch::Executor;
 
 #[cfg(feature = "gpu")]
 use self::types::StackedReplayGpuRecorder;
@@ -156,7 +156,7 @@ impl StitchCore {
         };
         log::info!(
             "StitchCore: engine constructed over the '{}' executor",
-            StitchExecutor::name(&executor)
+            executor.name()
         );
 
         let constrained_look = true;
@@ -558,7 +558,6 @@ impl StitchCore {
         self.executor
             .gpu()
             .expect("gpu() requires the GPU executor")
-            .pipeline
             .gpu()
     }
 }
@@ -587,7 +586,7 @@ impl crate::detect::DetectionTarget for StitchCore {
     }
     #[cfg(feature = "gpu")]
     fn gpu(&self) -> Option<&crate::gpu::GpuContext> {
-        self.executor.gpu().map(|g| g.pipeline.gpu())
+        self.executor.gpu().map(|g| g.gpu())
     }
 }
 

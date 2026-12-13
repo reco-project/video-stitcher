@@ -106,7 +106,6 @@ impl super::StitchCore {
             .executor
             .gpu_mut()
             .expect("GPU submit")
-            .pipeline
             .render_frame_set(frames, pose)?;
         self.deliver_gpu_render(cmd)
     }
@@ -157,11 +156,7 @@ impl super::StitchCore {
         let Executor::Gpu(gpu) = &self.executor else {
             unreachable!("routed from the GPU arm");
         };
-        let rgba = crate::gpu::readback_rgba_sync(
-            gpu.pipeline.gpu(),
-            gpu.pipeline.render_target(),
-            Some(cmd),
-        )?;
+        let rgba = crate::gpu::readback_rgba_sync(gpu.gpu(), gpu.render_target(), Some(cmd))?;
         Ok(self.deliver_rgba_frame(rgba))
     }
 
@@ -217,8 +212,29 @@ impl super::StitchCore {
         view: &wgpu::TextureView,
     ) -> Result<wgpu::SubmissionIndex, StitchCoreError> {
         let gpu = self.executor.gpu().ok_or(StitchCoreError::RequiresGpu)?;
-        let cmd = gpu.pipeline.draw_preview(frame, pose, Some(view))?;
-        Ok(gpu.pipeline.gpu().queue().submit(Some(cmd)))
+        let cmd = gpu.draw_preview(frame, pose, Some(view))?;
+        Ok(gpu.gpu().queue().submit(Some(cmd)))
+    }
+
+    /// Render a single prepared camera through KB4 lens undistortion into a fresh
+    /// sampleable `wgpu::Texture`.
+    ///
+    /// `output_size` is independent of the source camera resolution and may be
+    /// downscaled. Correction strength comes from `lens.correction`.
+    #[cfg(feature = "gpu")]
+    pub fn render_lens_preview(
+        &mut self,
+        frame: &super::PreviewFrame,
+        camera: usize,
+        output_size: (u32, u32),
+        lens: &crate::calibration::Lens,
+        output_format: wgpu::TextureFormat,
+    ) -> Result<wgpu::Texture, StitchCoreError> {
+        let gpu = self
+            .executor
+            .gpu_mut()
+            .ok_or(StitchCoreError::RequiresGpu)?;
+        Ok(gpu.render_lens_preview(frame, camera, output_size, lens, output_format)?)
     }
 
     // Session encoding combines a single frame's rendering and conversion in one submission.
@@ -240,7 +256,7 @@ impl super::StitchCore {
         let Executor::Gpu(gpu) = &mut self.executor else {
             return Err(StitchCoreError::RequiresGpu);
         };
-        Ok(gpu.pipeline.render_frame_set_timed(frames, pose)?)
+        Ok(gpu.render_frame_set_timed(frames, pose)?)
     }
 
     /// Encode imported NV12/P010 camera planes. Submit before another render changes the shared uniforms. Encoded commands retain wgpu bindings, not native producer-reuse protection.
@@ -253,6 +269,6 @@ impl super::StitchCore {
         let Executor::Gpu(gpu) = &mut self.executor else {
             return Err(StitchCoreError::RequiresGpu);
         };
-        Ok(gpu.pipeline.render_imported_views(cameras, pose)?)
+        Ok(gpu.render_imported_views(cameras, pose)?)
     }
 }

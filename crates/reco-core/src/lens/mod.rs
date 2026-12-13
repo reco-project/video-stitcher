@@ -9,9 +9,6 @@
 //!
 //! Shared optical mapping for rendering, source correspondence and calibration.
 
-#[cfg(feature = "gpu")]
-pub mod preview;
-
 use crate::calibration::Lens;
 
 pub(crate) mod inverse;
@@ -76,7 +73,7 @@ pub(crate) mod kb4 {
         theta_d(r.atan(), d) / r
     }
 
-    /// Forward scale blended between equidistant (zero-polynomial) and full KB4 by `correction` in `[0, 1]`. Matches the shader's `mix(theta, theta_d, correction)` in `fisheye.wgsl`; zero correction still applies `atan(r) / r`, not the identity mapping.
+    /// Forward scale blended between equidistant (zero-polynomial) and full KB4 by `correction` in `[0, 1]`. Matches the shader's `kb4_theta_d` in `lens_mapping.wgsl`; zero correction still applies `atan(r) / r`, not the identity mapping.
     #[cfg(test)]
     #[inline]
     pub fn kb4_forward_scale_with_correction(r: f64, d: &[f64; 4], correction: f64) -> f64 {

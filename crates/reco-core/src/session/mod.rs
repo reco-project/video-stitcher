@@ -245,7 +245,7 @@ impl StitchSession {
     /// for executor-agnostic access.
     #[cfg(feature = "gpu")]
     pub fn gpu(&self) -> &GpuContext {
-        self.gpu_exec_ref().pipeline.gpu()
+        self.gpu_exec_ref().gpu()
     }
 
     /// Packed CPU format delivered to all attached sinks.
@@ -428,6 +428,6 @@ impl crate::detect::DetectionTarget for StitchSession {
     }
     #[cfg(feature = "gpu")]
     fn gpu(&self) -> Option<&crate::gpu::GpuContext> {
-        self.core.executor.gpu().map(|g| g.pipeline.gpu())
+        self.core.executor.gpu().map(|g| g.gpu())
     }
 }

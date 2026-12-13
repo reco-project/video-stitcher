@@ -1,20 +1,49 @@
-//! Rendering subsystem: GPU pipeline, scene geometry, viewport, and frame planes.
+//! Rendering subsystem: pixel formats, color conversion, viewport, and frame planes.
 //!
-//! Groups the modules responsible for turning decoded video frames into a
-//! stitched panoramic output on the GPU. The `planes` and `viewport` value types also serve the CPU stitch path and remain available without the `gpu` feature.
+//! `color`, `nv12_cpu`, `planes`, and `viewport` remain available without the `gpu` feature.
 
 pub mod color;
 pub mod nv12_cpu;
-#[cfg(feature = "gpu")]
-pub mod pipeline;
 pub mod planes;
-#[cfg(feature = "gpu")]
-pub(crate) mod preview;
 #[cfg(feature = "gpu")]
 pub mod renderer;
 pub mod viewport;
 
-/// Projection-specific uniform & draw layout for a fullscreen GPU composite.
+/// Errors from GPU pipeline setup, frame validation, and rendering.
+///
+/// `Clone + Send + Sync` so consumers posting results to worker threads can
+/// carry the typed error.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum PipelineError {
+    /// GPU initialization or readback failed.
+    #[error("GPU error: {0}")]
+    Gpu(#[from] crate::gpu::GpuError),
+
+    /// The calibration document is invalid.
+    #[error("invalid calibration: {0}")]
+    Calibration(#[from] crate::calibration::CalibrationError),
+
+    /// Frame upload or render error.
+    #[error("render error: {0}")]
+    Render(#[from] renderer::RenderError),
+
+    /// Wrong FrameSet variant for this render method.
+    #[error("unsupported frame variant: {reason}")]
+    UnsupportedFrameVariant {
+        /// Description of the mismatch.
+        reason: &'static str,
+    },
+
+    /// Invalid configuration or frame/target dimensions.
+    #[error("invalid config: {reason}")]
+    InvalidConfig {
+        /// What is wrong.
+        reason: String,
+    },
+}
+
+/// Projection-specific uniform and draw layout for a fullscreen GPU composite.
 #[cfg(feature = "gpu")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuPass {
@@ -60,7 +89,7 @@ mod tests {
     use super::strip_srgb;
 
     #[test]
-    fn strip_srgb_converts_known_formats() {
+    fn strip_srgb_converts_known_formats_and_preserves_others() {
         assert_eq!(
             strip_srgb(wgpu::TextureFormat::Rgba8UnormSrgb),
             wgpu::TextureFormat::Rgba8Unorm,
@@ -69,10 +98,6 @@ mod tests {
             strip_srgb(wgpu::TextureFormat::Bgra8UnormSrgb),
             wgpu::TextureFormat::Bgra8Unorm,
         );
-    }
-
-    #[test]
-    fn strip_srgb_passes_through_non_srgb() {
         assert_eq!(
             strip_srgb(wgpu::TextureFormat::Rgba8Unorm),
             wgpu::TextureFormat::Rgba8Unorm,

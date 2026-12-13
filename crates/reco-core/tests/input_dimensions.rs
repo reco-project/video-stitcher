@@ -289,7 +289,7 @@ fn source_layout_is_validated_before_processing() {
 fn gpu_upload_matches_independent_cpu_sampling() {
     use reco_core::gpu::GpuContext;
     use reco_core::render::renderer::InputFormat;
-    use reco_core::stitch::{GpuExecutor, GpuExecutorConfig, StitchExecutor};
+    use reco_core::stitch::{GpuExecutor, GpuExecutorConfig};
     let Ok(gpu) = GpuContext::new_blocking() else {
         return;
     };

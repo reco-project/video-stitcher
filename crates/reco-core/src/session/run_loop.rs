@@ -102,7 +102,7 @@ impl StitchSession {
         frame: &'a crate::source::FrameSet,
     ) -> Option<crate::gpu::importer::NativeReadGuard<'a>> {
         let exec = self.core.executor.gpu()?;
-        crate::gpu::importer::NativeImporter::begin_reads(exec.pipeline.gpu(), frame)
+        crate::gpu::importer::NativeImporter::begin_reads(exec.gpu(), frame)
     }
 
     fn validate_source_frame(&self, frame: &crate::source::FrameSet) -> Result<(), SessionError> {
@@ -406,7 +406,7 @@ impl StitchSession {
                 if self.delivery_format() == crate::sink::DeliveryFormat::P010 {
                     self.gpu_exec().prepare_delivery()?;
                 }
-                match crate::gpu::lookahead_memory_budget(self.gpu_exec_ref().pipeline.gpu()) {
+                match crate::gpu::lookahead_memory_budget(self.gpu_exec_ref().gpu()) {
                     Some(vram) => {
                         let budget = vram.usable_bytes;
                         let free = vram.reported_free_bytes;

@@ -43,48 +43,10 @@ pub fn view_matrix(
     nalgebra::Isometry3::look_at_rh(&eye, &target, &up).to_homogeneous()
 }
 
-/// Convert a nalgebra `Matrix4` to column-major `[[f32; 4]; 4]` for wgpu.
-#[cfg(feature = "gpu")]
-pub(crate) fn matrix4_to_columns(m: &Matrix4<f32>) -> [[f32; 4]; 4] {
-    let s = m.as_slice();
-    [
-        [s[0], s[1], s[2], s[3]],
-        [s[4], s[5], s[6], s[7]],
-        [s[8], s[9], s[10], s[11]],
-        [s[12], s[13], s[14], s[15]],
-    ]
-}
-
-/// OpenGL to wgpu clip space correction: Z from \[-1,1\] to \[0,1\].
-///
-/// nalgebra's `Perspective3` uses OpenGL conventions. wgpu expects
-/// clip space Z in [0, 1], so we apply this correction.
-#[cfg(any(feature = "gpu", test))]
-#[rustfmt::skip]
-pub(crate) fn opengl_to_wgpu_matrix() -> Matrix4<f32> {
-    Matrix4::new(
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 0.5, 0.5,
-        0.0, 0.0, 0.0, 1.0,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geometry::VirtualCamera;
-
-    #[test]
-    fn opengl_to_wgpu_maps_z() {
-        let m = opengl_to_wgpu_matrix();
-        // Point at Z = -1 (OpenGL near) should map to Z = 0 (wgpu near)
-        let p = m * nalgebra::Vector4::new(0.0, 0.0, -1.0, 1.0);
-        assert!((p.z - (-0.5 + 0.5)).abs() < 1e-5); // -0.5 + 0.5 = 0
-        // Point at Z = 1 (OpenGL far) should map to Z = 1 (wgpu far)
-        let p = m * nalgebra::Vector4::new(0.0, 0.0, 1.0, 1.0);
-        assert!((p.z - 1.0).abs() < 1e-5);
-    }
 
     #[test]
     fn view_matrix_self_consistent_with_direction_to_yaw_pitch() {

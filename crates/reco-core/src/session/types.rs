@@ -11,7 +11,7 @@ use crate::gpu::yuv_converter::YuvConvertError;
 #[cfg(feature = "gpu")]
 use crate::gpu::{GpuContext, GpuError, OutputFormat};
 #[cfg(feature = "gpu")]
-use crate::render::pipeline::PipelineError;
+use crate::render::PipelineError;
 #[cfg(feature = "gpu")]
 use crate::render::renderer::InputFormat;
 #[cfg(feature = "gpu")]

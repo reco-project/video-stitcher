@@ -150,7 +150,7 @@ mod tests {
     use crate::render::planes::Nv12Planes;
     use crate::render::viewport::ViewportSize;
     use crate::stitch::test_support::{calib, nv12};
-    use crate::stitch::{CpuExecutor, Executor, StitchExecutor};
+    use crate::stitch::{CpuExecutor, Executor};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
