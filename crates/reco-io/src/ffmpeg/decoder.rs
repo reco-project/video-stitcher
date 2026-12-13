@@ -134,7 +134,7 @@ impl From<ffmpeg::Error> for DecodeError {
 /// `AVERROR_EOF` is treated as non-seekable only when the I/O context already
 /// reports `seekable == 0`, so seeking past the end of a normal seekable file
 /// is not misclassified.
-fn is_non_seekable_seek_error(error: ffmpeg::Error, pb_seekable: bool) -> bool {
+pub(super) fn is_non_seekable_seek_error(error: ffmpeg::Error, pb_seekable: bool) -> bool {
     match error {
         ffmpeg::Error::Other { errno } => {
             errno == ffmpeg::error::ESPIPE
@@ -144,6 +144,16 @@ fn is_non_seekable_seek_error(error: ffmpeg::Error, pb_seekable: bool) -> bool {
         }
         ffmpeg::Error::Eof => !pb_seekable,
         _ => false,
+    }
+}
+
+/// Whether FFmpeg's `AVIOContext` on `input` advertises normal or time-based seeking.
+pub(super) fn is_input_seekable(input: &ffmpeg::format::context::Input) -> bool {
+    // SAFETY: `input` is a live AVFormatContext owned by the caller.
+    unsafe {
+        let pb = (*input.as_ptr()).pb;
+        !pb.is_null()
+            && ((*pb).seekable & (ffi::AVIO_SEEKABLE_NORMAL | ffi::AVIO_SEEKABLE_TIME)) != 0
     }
 }
 
@@ -347,12 +357,7 @@ impl ActiveSegment {
     }
 
     fn is_seekable(&self) -> bool {
-        // SAFETY: `self.input` is a live AVFormatContext owned by `self`.
-        unsafe {
-            let pb = (*self.input.as_ptr()).pb;
-            !pb.is_null()
-                && ((*pb).seekable & (ffi::AVIO_SEEKABLE_NORMAL | ffi::AVIO_SEEKABLE_TIME)) != 0
-        }
+        is_input_seekable(&self.input)
     }
 
     fn seek_us(&mut self, ts: i64) -> Result<(), DecodeError> {

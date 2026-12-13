@@ -112,7 +112,7 @@ pub fn extract_frames(
     video_path: &Path,
     frame_indices: &[u64],
 ) -> Result<Vec<Yuv420pFrame>, CalibrationIoError> {
-    extract_selected(video_path, frame_indices, Ok)
+    extract_selected(video_path, frame_indices, Ok, |_, _| {})
 }
 
 /// Extract tightly packed 8-bit luma frames at specific frame indices,
@@ -123,17 +123,24 @@ pub fn extract_frames(
 /// while preserving aspect ratio, timestamps, and exact half-frame-interval
 /// index matching semantics (including single-pass sequential fallback for
 /// non-seekable streams). Frames already within `max_side` are returned
-/// unscaled without copying their luma plane.
+/// unscaled without copying their luma plane. `on_frame` is invoked with
+/// monotonically increasing `(completed, total)` counts as frames are extracted.
 pub fn extract_luma_frames(
     video_path: &Path,
     frame_indices: &[u64],
     max_side: u32,
+    on_frame: impl FnMut(usize, usize),
 ) -> Result<Vec<LumaImage>, CalibrationIoError> {
     if max_side < 64 {
         return Err(CalibrationIoError::InvalidMaxSide(max_side));
     }
     let mut scaler = LumaDownscaler::default();
-    extract_selected(video_path, frame_indices, |yuv| scaler.scale(yuv, max_side))
+    extract_selected(
+        video_path,
+        frame_indices,
+        |yuv| scaler.scale(yuv, max_side),
+        on_frame,
+    )
 }
 
 /// Compute aspect-preserving target dimensions bounded by `max_side`.
@@ -242,21 +249,31 @@ fn extract_selected<T: Clone>(
     video_path: &Path,
     frame_indices: &[u64],
     mut map_frame: impl FnMut(Yuv420pFrame) -> Result<T, CalibrationIoError>,
+    mut on_frame: impl FnMut(usize, usize),
 ) -> Result<Vec<T>, CalibrationIoError> {
     let mut decoder = VideoDecoder::open(video_path)?;
     let fps = decoder.fps().ok_or(CalibrationIoError::UnknownFrameRate)?;
     if frame_indices.is_empty() {
         return Ok(Vec::new());
     }
+    let total_frames = frame_indices.len();
     if !decoder.is_seekable() {
         log::info!(
             "Calibration frame extraction: {} is not seekable; stepping sequentially",
             video_path.display()
         );
-        return extract_frames_sequential(&mut decoder, fps, frame_indices, &mut map_frame);
+        return extract_frames_sequential(
+            &mut decoder,
+            fps,
+            frame_indices,
+            0,
+            total_frames,
+            &mut map_frame,
+            &mut on_frame,
+        );
     }
 
-    let mut frames = Vec::with_capacity(frame_indices.len());
+    let mut frames = Vec::with_capacity(total_frames);
     let half_frame = 0.5 / fps;
 
     for (pos, &target_idx) in frame_indices.iter().enumerate() {
@@ -274,17 +291,34 @@ fn extract_selected<T: Clone>(
             }
         }
         frames.push(selected.ok_or(CalibrationIoError::FrameUnavailable(target_idx))?);
+        on_frame(frames.len(), total_frames);
 
         // If seek_to_secs discovered at runtime that the stream is non-seekable
         // (e.g. a GVFS mount returning ESPIPE), collect the rest in one sequential pass.
-        if !decoder.is_seekable() && pos + 1 < frame_indices.len() {
+        if !decoder.is_seekable() && pos + 1 < total_frames {
             let remaining = &frame_indices[pos + 1..];
             let tail = if remaining.iter().all(|&idx| idx > target_idx) {
-                extract_frames_sequential(&mut decoder, fps, remaining, &mut map_frame)?
+                extract_frames_sequential(
+                    &mut decoder,
+                    fps,
+                    remaining,
+                    frames.len(),
+                    total_frames,
+                    &mut map_frame,
+                    &mut on_frame,
+                )?
             } else {
                 drop(decoder);
                 let mut fresh = VideoDecoder::open(video_path)?;
-                extract_frames_sequential(&mut fresh, fps, remaining, &mut map_frame)?
+                extract_frames_sequential(
+                    &mut fresh,
+                    fps,
+                    remaining,
+                    frames.len(),
+                    total_frames,
+                    &mut map_frame,
+                    &mut on_frame,
+                )?
             };
             frames.extend(tail);
             break;
@@ -301,15 +335,25 @@ fn extract_frames_sequential<T: Clone>(
     decoder: &mut VideoDecoder,
     fps: f64,
     frame_indices: &[u64],
+    completed_base: usize,
+    total_frames: usize,
     map_frame: &mut impl FnMut(Yuv420pFrame) -> Result<T, CalibrationIoError>,
+    on_frame: &mut impl FnMut(usize, usize),
 ) -> Result<Vec<T>, CalibrationIoError> {
     let mut targets = frame_indices.to_vec();
     targets.sort_unstable();
     targets.dedup();
 
+    let mut remaining_uses: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::with_capacity(frame_indices.len());
+    for &idx in frame_indices {
+        *remaining_uses.entry(idx).or_insert(0) += 1;
+    }
+
     let half_frame = 0.5 / fps;
     let mut found: Vec<Option<T>> = vec![None; targets.len()];
     let mut next_target = 0usize;
+    let mut completed = completed_base;
 
     while next_target < targets.len() {
         let Some(yuv) = decoder.next_frame()? else {
@@ -337,6 +381,12 @@ fn extract_frames_sequential<T: Clone>(
                     mapped = Some(map_frame(yuv.clone())?);
                 }
                 found[next_target] = mapped.clone();
+                let uses = remaining_uses
+                    .get(&targets[next_target])
+                    .copied()
+                    .unwrap_or(1);
+                completed = (completed + uses).min(total_frames);
+                on_frame(completed, total_frames);
             }
             next_target += 1;
         }
@@ -347,11 +397,6 @@ fn extract_frames_sequential<T: Clone>(
         .zip(found)
         .filter_map(|(idx, frame)| frame.map(|f| (idx, f)))
         .collect();
-    let mut remaining_uses: std::collections::HashMap<u64, usize> =
-        std::collections::HashMap::with_capacity(frame_indices.len());
-    for &idx in frame_indices {
-        *remaining_uses.entry(idx).or_insert(0) += 1;
-    }
 
     let mut frames = Vec::with_capacity(frame_indices.len());
     for &target_idx in frame_indices {
@@ -394,22 +439,54 @@ fn stream_start_secs(stream: &ffmpeg_next::Stream<'_>) -> f64 {
     }
 }
 
+/// Whether an FFmpeg seek or post-seek read error indicates a non-seekable stream/filesystem
+/// (`ESPIPE`, `EOPNOTSUPP`, `ENOTSUP`, `ENOSYS`, or `EOF` on a non-seekable `AVIOContext`)
+/// or an unindexed container where reopening and decoding sequentially can recover.
+fn is_audio_seek_fallback_error(error: ffmpeg_next::Error, pb_seekable: bool) -> bool {
+    super::decoder::is_non_seekable_seek_error(error, pb_seekable)
+        || matches!(
+            error,
+            ffmpeg_next::Error::InvalidData
+                | ffmpeg_next::Error::Unknown
+                | ffmpeg_next::Error::Other {
+                    errno: ffmpeg_next::error::EINVAL,
+                }
+        )
+}
+
+/// Read any negative sticky I/O error latched on FFmpeg's `AVIOContext` (ignoring `AVERROR_EOF`).
+fn avio_error(ictx: &ffmpeg_next::format::context::Input) -> Option<ffmpeg_next::Error> {
+    // SAFETY: `ictx` is a live AVFormatContext owned by the caller.
+    let code = unsafe {
+        let pb = (*ictx.as_ptr()).pb;
+        if pb.is_null() { 0 } else { (*pb).error }
+    };
+    (code < 0 && code != ffmpeg_next::ffi::AVERROR_EOF).then(|| ffmpeg_next::Error::from(code))
+}
+
+enum AudioWindowAttempt {
+    Window(AudioWindow),
+    RetrySequential(String),
+}
+
 /// Extract a mono PCM audio window from a video file covering video-timeline
 /// `[start_secs, start_secs + duration_secs)` at `sample_rate` Hz.
 ///
 /// Decodes in-process via FFmpeg and returns both the PCM samples and the exact
 /// video-relative presentation timestamp (`AudioWindow::start_secs`) of sample 0,
 /// accounting for nonzero audio-track and video-track start PTS.
+///
+/// When the underlying input is non-seekable (such as a pipe, FIFO, or GVFS/FUSE
+/// mount returning `ESPIPE`), or when a container seek fails on an unindexed stream,
+/// cleanly falls back to sequential decoding from the start (reopening first if a
+/// runtime seek failed so corrupted demuxer or latched `AVIOContext` error state is
+/// discarded).
 pub fn extract_audio_window(
     video_path: &Path,
     start_secs: f64,
     duration_secs: f64,
     sample_rate: u32,
 ) -> Result<AudioWindow, CalibrationIoError> {
-    use ffmpeg_next as ffmpeg;
-    use ffmpeg_next::format::Sample;
-    use ffmpeg_next::format::sample::Type;
-
     if !start_secs.is_finite()
         || start_secs < 0.0
         || !duration_secs.is_finite()
@@ -436,8 +513,74 @@ pub fn extract_audio_window(
 
     crate::init();
 
-    let mut ictx = ffmpeg::format::input(video_path)
-        .map_err(|e| CalibrationIoError::AudioExtraction(format!("open input: {e}")))?;
+    let source_label = video_path.display().to_string();
+    extract_audio_window_from_opener(
+        &source_label,
+        || {
+            ffmpeg_next::format::input(video_path)
+                .map_err(|e| CalibrationIoError::AudioExtraction(format!("open input: {e}")))
+        },
+        start_secs,
+        duration_secs,
+        sample_rate,
+    )
+}
+
+fn extract_audio_window_from_opener<F>(
+    source_label: &str,
+    mut open_input: F,
+    start_secs: f64,
+    duration_secs: f64,
+    sample_rate: u32,
+) -> Result<AudioWindow, CalibrationIoError>
+where
+    F: FnMut() -> Result<ffmpeg_next::format::context::Input, CalibrationIoError>,
+{
+    let first_ctx = open_input()?;
+    match extract_audio_window_attempt(
+        first_ctx,
+        source_label,
+        start_secs,
+        duration_secs,
+        sample_rate,
+        true,
+    )? {
+        AudioWindowAttempt::Window(window) => Ok(window),
+        AudioWindowAttempt::RetrySequential(reason) => {
+            log::info!(
+                "Calibration audio extraction: seek on {source_label} failed ({reason}); reopening for sequential decode"
+            );
+            let reopened = open_input()?;
+            match extract_audio_window_attempt(
+                reopened,
+                source_label,
+                start_secs,
+                duration_secs,
+                sample_rate,
+                false,
+            )? {
+                AudioWindowAttempt::Window(window) => Ok(window),
+                AudioWindowAttempt::RetrySequential(err) => {
+                    Err(CalibrationIoError::AudioExtraction(format!(
+                        "sequential audio decode failed for {source_label}: {err}"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+fn extract_audio_window_attempt(
+    mut ictx: ffmpeg_next::format::context::Input,
+    source_label: &str,
+    start_secs: f64,
+    duration_secs: f64,
+    sample_rate: u32,
+    allow_seek: bool,
+) -> Result<AudioWindowAttempt, CalibrationIoError> {
+    use ffmpeg_next as ffmpeg;
+    use ffmpeg_next::format::Sample;
+    use ffmpeg_next::format::sample::Type;
 
     let video_start_secs = ictx
         .streams()
@@ -449,7 +592,7 @@ pub fn extract_audio_window(
         let stream = ictx
             .streams()
             .best(ffmpeg::media::Type::Audio)
-            .ok_or_else(|| CalibrationIoError::NoAudio(video_path.display().to_string()))?;
+            .ok_or_else(|| CalibrationIoError::NoAudio(source_label.to_owned()))?;
         (
             stream.index(),
             stream.time_base(),
@@ -466,12 +609,34 @@ pub fn extract_audio_window(
     let window_end_pts = window_start_pts + duration_secs;
 
     // Hybrid seek: fast container seek 0.25s before target when seeking past the start,
-    // then sample-accurate trim on decoded PTS.
+    // then sample-accurate trim on decoded PTS. Skip seeking when the I/O context is
+    // non-seekable (FIFO/pipe), and cleanly reopen + decode sequentially on runtime
+    // ESPIPE / non-seekable / unindexed seek failures.
     const SEEK_PREROLL_SECS: f64 = 0.25;
-    if start_secs > SEEK_PREROLL_SECS {
-        let seek_secs = (window_start_pts - SEEK_PREROLL_SECS).max(0.0);
-        let seek_ts = (seek_secs * f64::from(ffmpeg::ffi::AV_TIME_BASE)).round() as i64;
-        let _ = ictx.seek(seek_ts, ..seek_ts);
+    let mut attempted_seek = false;
+    if allow_seek && start_secs > SEEK_PREROLL_SECS {
+        let pb_seekable = super::decoder::is_input_seekable(&ictx);
+        if !pb_seekable {
+            log::info!(
+                "Calibration audio extraction: {source_label} is not seekable; decoding sequentially"
+            );
+        } else {
+            let seek_secs = (window_start_pts - SEEK_PREROLL_SECS).max(0.0);
+            let seek_ts = (seek_secs * f64::from(ffmpeg::ffi::AV_TIME_BASE)).round() as i64;
+            match ictx.seek(seek_ts, ..seek_ts) {
+                Ok(()) => {
+                    attempted_seek = true;
+                }
+                Err(err) if is_audio_seek_fallback_error(err, pb_seekable) => {
+                    return Ok(AudioWindowAttempt::RetrySequential(err.to_string()));
+                }
+                Err(err) => {
+                    return Err(CalibrationIoError::AudioExtraction(format!(
+                        "seek audio to {seek_secs:.2}s in {source_label}: {err}"
+                    )));
+                }
+            }
+        }
     }
 
     let sr_f64 = f64::from(sample_rate);
@@ -728,29 +893,97 @@ pub fn extract_audio_window(
         Ok(cursor_val >= window_end_pts)
     };
 
-    for (stream, packet) in ictx.packets() {
-        if stream.index() != audio_index {
-            continue;
-        }
-        if decoder.send_packet(&packet).is_err() {
-            continue;
-        }
-        while decoder.receive_frame(&mut decoded).is_ok() {
-            if process_decoded(
-                &mut decoded,
-                &mut resampler,
-                &mut cursor_pts_secs,
-                &mut expected_input_pts_secs,
-                &mut samples,
-                &mut actual_start_secs,
-            )? {
-                done = true;
-                break;
+    const MAX_CONSECUTIVE_INVALID_PACKETS: usize = 64;
+    let mut consecutive_invalid_packets = 0usize;
+    let mut packet = ffmpeg::Packet::empty();
+    loop {
+        match packet.read(&mut ictx) {
+            Ok(()) => {
+                consecutive_invalid_packets = 0;
+                if packet.stream() != audio_index {
+                    continue;
+                }
+                if decoder.send_packet(&packet).is_err() {
+                    continue;
+                }
+                while decoder.receive_frame(&mut decoded).is_ok() {
+                    if process_decoded(
+                        &mut decoded,
+                        &mut resampler,
+                        &mut cursor_pts_secs,
+                        &mut expected_input_pts_secs,
+                        &mut samples,
+                        &mut actual_start_secs,
+                    )? {
+                        done = true;
+                        break;
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            Err(ffmpeg::Error::Eof) => break,
+            Err(ffmpeg::Error::InvalidData) => {
+                // Check latched AVIO errors first so hard I/O errors (such as EIO) surface
+                // directly instead of triggering a sequential retry.
+                let pb_seekable = super::decoder::is_input_seekable(&ictx);
+                if let Some(io_err) = avio_error(&ictx) {
+                    if attempted_seek
+                        && samples.is_empty()
+                        && is_audio_seek_fallback_error(io_err, pb_seekable)
+                    {
+                        return Ok(AudioWindowAttempt::RetrySequential(io_err.to_string()));
+                    }
+                    return Err(CalibrationIoError::AudioExtraction(format!(
+                        "read audio packet from {source_label}: {io_err}"
+                    )));
+                }
+                // Demuxers like `mov`/MP4 defer `avio_seek` until the first `av_read_frame`
+                // after `ictx.seek` (or the first packet past the initial buffered pre-roll)
+                // and report a failed deferred seek (e.g. GVFS `ESPIPE`) as
+                // `AVERROR_INVALIDDATA` ("partial file"). Fall back to sequential decode
+                // instead of spinning on unreadable post-seek packets.
+                if attempted_seek && samples.is_empty() {
+                    return Ok(AudioWindowAttempt::RetrySequential(
+                        "post-seek packet read returned invalid data".into(),
+                    ));
+                }
+                consecutive_invalid_packets += 1;
+                if consecutive_invalid_packets >= MAX_CONSECUTIVE_INVALID_PACKETS {
+                    return Err(CalibrationIoError::AudioExtraction(format!(
+                        "read audio packet from {source_label}: repeated invalid data"
+                    )));
+                }
+            }
+            Err(err)
+                if attempted_seek
+                    && samples.is_empty()
+                    && is_audio_seek_fallback_error(
+                        err,
+                        super::decoder::is_input_seekable(&ictx),
+                    ) =>
+            {
+                return Ok(AudioWindowAttempt::RetrySequential(err.to_string()));
+            }
+            Err(err) => {
+                return Err(CalibrationIoError::AudioExtraction(format!(
+                    "read audio packet from {source_label}: {err}"
+                )));
             }
         }
-        if done {
-            break;
+    }
+
+    if !done && let Some(io_err) = avio_error(&ictx) {
+        if attempted_seek
+            && samples.is_empty()
+            && is_audio_seek_fallback_error(io_err, super::decoder::is_input_seekable(&ictx))
+        {
+            return Ok(AudioWindowAttempt::RetrySequential(io_err.to_string()));
         }
+        return Err(CalibrationIoError::AudioExtraction(format!(
+            "read audio stream from {source_label}: {io_err}"
+        )));
     }
 
     if !done {
@@ -779,13 +1012,406 @@ pub fn extract_audio_window(
     }
 
     if samples.is_empty() {
-        return Err(CalibrationIoError::NoAudio(
-            video_path.display().to_string(),
-        ));
+        return Err(CalibrationIoError::NoAudio(source_label.to_owned()));
     }
 
-    Ok(AudioWindow {
+    Ok(AudioWindowAttempt::Window(AudioWindow {
         samples,
         start_secs: actual_start_secs.unwrap_or(start_secs),
-    })
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ffmpeg_next as ffmpeg;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn audio_seek_fallback_error_classification() {
+        for errno in [
+            ffmpeg::error::ESPIPE,
+            ffmpeg::error::EOPNOTSUPP,
+            ffmpeg::error::ENOTSUP,
+            ffmpeg::error::ENOSYS,
+            ffmpeg::error::EINVAL,
+        ] {
+            let err = ffmpeg::Error::Other { errno };
+            assert!(is_audio_seek_fallback_error(err, true), "errno {errno}");
+            assert!(is_audio_seek_fallback_error(err, false), "errno {errno}");
+        }
+        assert!(is_audio_seek_fallback_error(
+            ffmpeg::Error::InvalidData,
+            true
+        ));
+        assert!(is_audio_seek_fallback_error(ffmpeg::Error::Unknown, true));
+        assert!(is_audio_seek_fallback_error(ffmpeg::Error::Eof, false));
+        assert!(!is_audio_seek_fallback_error(ffmpeg::Error::Eof, true));
+
+        for errno in [
+            ffmpeg::error::EIO,
+            ffmpeg::error::ENOENT,
+            ffmpeg::error::EACCES,
+            ffmpeg::error::EPERM,
+            ffmpeg::error::ENOMEM,
+        ] {
+            let err = ffmpeg::Error::Other { errno };
+            assert!(!is_audio_seek_fallback_error(err, true), "errno {errno}");
+            assert!(!is_audio_seek_fallback_error(err, false), "errno {errno}");
+        }
+    }
+
+    struct FakeGvfsAvio {
+        data: Vec<u8>,
+        pos: usize,
+        fail_errno: i32,
+        seek_failures: Arc<AtomicUsize>,
+    }
+
+    struct CustomAvioGuard {
+        pb: *mut ffmpeg::ffi::AVIOContext,
+        opaque: *mut FakeGvfsAvio,
+    }
+
+    impl Drop for CustomAvioGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.pb.is_null() {
+                    if !(*self.pb).buffer.is_null() {
+                        ffmpeg::ffi::av_freep((&mut (*self.pb).buffer as *mut *mut u8).cast());
+                    }
+                    ffmpeg::ffi::avio_context_free(&mut self.pb);
+                }
+                if !self.opaque.is_null() {
+                    drop(Box::from_raw(self.opaque));
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn fake_gvfs_read(
+        opaque: *mut std::ffi::c_void,
+        buf: *mut u8,
+        buf_size: std::ffi::c_int,
+    ) -> std::ffi::c_int {
+        let state = unsafe { &mut *(opaque as *mut FakeGvfsAvio) };
+        if state.pos >= state.data.len() {
+            return ffmpeg::ffi::AVERROR_EOF;
+        }
+        let avail = state.data.len() - state.pos;
+        let to_copy = avail.min(buf_size.max(0) as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(state.data.as_ptr().add(state.pos), buf, to_copy);
+        }
+        state.pos += to_copy;
+        to_copy as std::ffi::c_int
+    }
+
+    unsafe extern "C" fn fake_gvfs_seek(
+        opaque: *mut std::ffi::c_void,
+        offset: i64,
+        whence: std::ffi::c_int,
+    ) -> i64 {
+        let state = unsafe { &mut *(opaque as *mut FakeGvfsAvio) };
+        if whence == ffmpeg::ffi::AVSEEK_SIZE {
+            return state.data.len() as i64;
+        }
+        const SEEK_CUR: std::ffi::c_int = 1;
+        if whence == SEEK_CUR && offset == 0 {
+            return state.pos as i64;
+        }
+        state.seek_failures.fetch_add(1, Ordering::AcqRel);
+        i64::from(ffmpeg::ffi::AVERROR(state.fail_errno))
+    }
+
+    fn open_fake_gvfs_input(
+        data: Vec<u8>,
+        fail_errno: i32,
+        seek_failures: Arc<AtomicUsize>,
+    ) -> (CustomAvioGuard, ffmpeg::format::context::Input) {
+        crate::init();
+        let opaque = Box::into_raw(Box::new(FakeGvfsAvio {
+            data,
+            pos: 0,
+            fail_errno,
+            seek_failures,
+        }));
+        const BUF_SIZE: usize = 4096;
+        unsafe {
+            let avio_buf = ffmpeg::ffi::av_malloc(BUF_SIZE) as *mut u8;
+            assert!(!avio_buf.is_null());
+            let pb = ffmpeg::ffi::avio_alloc_context(
+                avio_buf,
+                BUF_SIZE as std::ffi::c_int,
+                0,
+                opaque.cast(),
+                Some(fake_gvfs_read),
+                None,
+                Some(fake_gvfs_seek),
+            );
+            assert!(!pb.is_null());
+            let mut fmt_ctx = ffmpeg::ffi::avformat_alloc_context();
+            assert!(!fmt_ctx.is_null());
+            (*fmt_ctx).pb = pb;
+            (*fmt_ctx).flags |= ffmpeg::ffi::AVFMT_FLAG_CUSTOM_IO;
+            let ret = ffmpeg::ffi::avformat_open_input(
+                &mut fmt_ctx,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            );
+            assert!(ret >= 0, "avformat_open_input failed: {ret}");
+            let ret = ffmpeg::ffi::avformat_find_stream_info(fmt_ctx, std::ptr::null_mut());
+            assert!(ret >= 0, "avformat_find_stream_info failed: {ret}");
+            let guard = CustomAvioGuard { pb, opaque };
+            (guard, ffmpeg::format::context::Input::wrap(fmt_ctx))
+        }
+    }
+
+    /// Write a self-contained AV clip (256x256 noisy MJPEG video + 16 kHz mono audio)
+    /// well above FFmpeg's 32 KiB `SHORT_SEEK_THRESHOLD` so seeking to `t = 1.75s` must
+    /// invoke the underlying `AVIOContext` seek callback rather than short-seek reading.
+    fn write_av_clip(path: &Path, duration_secs: usize) {
+        crate::init();
+        let mut octx = ffmpeg::format::output(path).unwrap();
+        let global_header = octx
+            .format()
+            .flags()
+            .contains(ffmpeg::format::Flags::GLOBAL_HEADER);
+        let is_mp4 = path.extension().and_then(|e| e.to_str()) == Some("mp4");
+
+        let v_codec = ffmpeg::encoder::find(ffmpeg::codec::Id::MJPEG).expect("MJPEG encoder");
+        let mut v_stream = octx.add_stream(v_codec).unwrap();
+        let mut v_enc = ffmpeg::codec::context::Context::new_with_codec(v_codec)
+            .encoder()
+            .video()
+            .unwrap();
+        v_enc.set_width(256);
+        v_enc.set_height(256);
+        v_enc.set_format(ffmpeg::format::Pixel::YUVJ420P);
+        v_enc.set_time_base((1, 30));
+        v_enc.set_frame_rate(Some((30, 1)));
+        if global_header {
+            v_enc.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+        }
+        let mut v_enc = v_enc.open_as(v_codec).unwrap();
+        v_stream.set_parameters(&v_enc);
+        let v_idx = v_stream.index();
+
+        let (a_codec_id, a_sample_fmt) = if is_mp4 {
+            (
+                ffmpeg::codec::Id::AAC,
+                ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
+            )
+        } else {
+            (
+                ffmpeg::codec::Id::PCM_S16LE,
+                ffmpeg::format::Sample::I16(ffmpeg::format::sample::Type::Packed),
+            )
+        };
+        let a_codec = ffmpeg::encoder::find(a_codec_id).expect("audio encoder");
+        let mut a_stream = octx.add_stream(a_codec).unwrap();
+        a_stream.set_time_base((1, 16000));
+        let mut a_enc = ffmpeg::codec::context::Context::new_with_codec(a_codec)
+            .encoder()
+            .audio()
+            .unwrap();
+        a_enc.set_rate(16000);
+        a_enc.set_channel_layout(ffmpeg::ChannelLayout::MONO);
+        a_enc.set_format(a_sample_fmt);
+        a_enc.set_time_base((1, 16000));
+        if global_header {
+            a_enc.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+        }
+        let mut a_enc = a_enc.open_as(a_codec).unwrap();
+        a_stream.set_parameters(&a_enc);
+        let a_idx = a_stream.index();
+
+        let mut opts = ffmpeg::Dictionary::new();
+        if is_mp4 {
+            opts.set("movflags", "faststart");
+        }
+        octx.write_header_with(opts).unwrap();
+        let v_tb = octx.stream(v_idx).unwrap().time_base();
+        let a_tb = octx.stream(a_idx).unwrap().time_base();
+
+        for i in 0..(duration_secs * 30) {
+            let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUVJ420P, 256, 256);
+            let stride = frame.stride(0);
+            let mut rng = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for row in 0..256 {
+                let line = &mut frame.data_mut(0)[row * stride..row * stride + 256];
+                for byte in line.iter_mut() {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *byte = ((rng >> 56) as u8).clamp(16, 235);
+                }
+            }
+            frame.data_mut(1).fill(128);
+            frame.data_mut(2).fill(128);
+            frame.set_pts(Some(i as i64));
+            v_enc.send_frame(&frame).unwrap();
+            let mut pkt = ffmpeg::Packet::empty();
+            while v_enc.receive_packet(&mut pkt).is_ok() {
+                pkt.set_stream(v_idx);
+                pkt.rescale_ts((1, 30), v_tb);
+                pkt.write_interleaved(&mut octx).unwrap();
+            }
+        }
+        v_enc.send_eof().unwrap();
+        let mut pkt = ffmpeg::Packet::empty();
+        while v_enc.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(v_idx);
+            pkt.rescale_ts((1, 30), v_tb);
+            pkt.write_interleaved(&mut octx).unwrap();
+        }
+
+        let sr = 16_000usize;
+        let chunk = if is_mp4 {
+            (a_enc.frame_size() as usize).max(1024)
+        } else {
+            1600usize
+        };
+        let total = duration_secs * sr;
+        let mut seed = 42_424_u32;
+        let mut sent = 0usize;
+        while sent < total {
+            let n = chunk.min(total - sent);
+            let mut frame = ffmpeg::frame::Audio::new(a_sample_fmt, n, ffmpeg::ChannelLayout::MONO);
+            frame.set_rate(sr as u32);
+            frame.set_pts(Some(sent as i64));
+            if is_mp4 {
+                let plane = frame.plane_mut::<f32>(0);
+                for slot in plane.iter_mut().take(n) {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *slot = f32::from((seed >> 16) as i16) / 32768.0;
+                }
+            } else {
+                let plane = frame.plane_mut::<i16>(0);
+                for slot in plane.iter_mut().take(n) {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *slot = (seed >> 16) as i16;
+                }
+            }
+            a_enc.send_frame(&frame).unwrap();
+            let mut apkt = ffmpeg::Packet::empty();
+            while a_enc.receive_packet(&mut apkt).is_ok() {
+                apkt.set_stream(a_idx);
+                apkt.rescale_ts((1, sr as i32), a_tb);
+                apkt.write_interleaved(&mut octx).unwrap();
+            }
+            sent += n;
+        }
+        a_enc.send_eof().unwrap();
+        let mut apkt = ffmpeg::Packet::empty();
+        while a_enc.receive_packet(&mut apkt).is_ok() {
+            apkt.set_stream(a_idx);
+            apkt.rescale_ts((1, sr as i32), a_tb);
+            apkt.write_interleaved(&mut octx).unwrap();
+        }
+
+        octx.write_trailer().unwrap();
+    }
+
+    #[test]
+    fn extract_audio_window_recovers_from_runtime_espipe_on_gvfs_seek() {
+        let dir = tempfile::tempdir().unwrap();
+        let avi = dir.path().join("gvfs_audio.avi");
+        let mkv = dir.path().join("gvfs_audio.mkv");
+        let mp4 = dir.path().join("gvfs_audio.mp4");
+        write_av_clip(&avi, 5);
+        write_av_clip(&mkv, 5);
+        write_av_clip(&mp4, 5);
+
+        for clip in [&avi, &mkv, &mp4] {
+            let reference = extract_audio_window(clip, 2.0, 2.0, 16_000).unwrap();
+            assert_eq!(reference.samples.len(), 32_000);
+            let bytes = std::fs::read(clip).unwrap();
+
+            for errno in [
+                ffmpeg::error::ESPIPE,
+                ffmpeg::error::EOPNOTSUPP,
+                ffmpeg::error::ENOSYS,
+            ] {
+                let seek_failures = Arc::new(AtomicUsize::new(0));
+                let mut guards = Vec::new();
+                let label = clip.display().to_string();
+                let window = extract_audio_window_from_opener(
+                    &label,
+                    || {
+                        let (guard, ctx) =
+                            open_fake_gvfs_input(bytes.clone(), errno, Arc::clone(&seek_failures));
+                        guards.push(guard);
+                        Ok(ctx)
+                    },
+                    2.0,
+                    2.0,
+                    16_000,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("extract_audio_window should recover from errno {errno} on {label}: {e}")
+                });
+                // Guard drop order: Input contexts were already dropped inside
+                // extract_audio_window_from_opener, so CustomAvioGuards are safe to drop now.
+                drop(guards);
+
+                assert!(
+                    seek_failures.load(Ordering::Acquire) >= 1,
+                    "expected failing seek callback to trigger for errno {errno} on {label}"
+                );
+                assert_eq!(
+                    window.samples, reference.samples,
+                    "samples mismatch for errno {errno} on {label}"
+                );
+                assert!(
+                    (window.start_secs - reference.start_secs).abs() < 1e-4,
+                    "start_secs mismatch for errno {errno} on {label}: got {}, expected {}",
+                    window.start_secs,
+                    reference.start_secs
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extract_audio_window_surfaces_contextual_error_on_seek_eio() {
+        let dir = tempfile::tempdir().unwrap();
+        let avi = dir.path().join("gvfs_eio.avi");
+        write_av_clip(&avi, 5);
+        let bytes = std::fs::read(&avi).unwrap();
+        let seek_failures = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        let label = avi.display().to_string();
+
+        let err = extract_audio_window_from_opener(
+            &label,
+            || {
+                let (guard, ctx) = open_fake_gvfs_input(
+                    bytes.clone(),
+                    ffmpeg::error::EIO,
+                    Arc::clone(&seek_failures),
+                );
+                guards.push(guard);
+                Ok(ctx)
+            },
+            2.0,
+            2.0,
+            16_000,
+        )
+        .unwrap_err();
+        drop(guards);
+
+        assert!(seek_failures.load(Ordering::Acquire) >= 1);
+        match err {
+            CalibrationIoError::AudioExtraction(msg) => {
+                assert!(
+                    msg.contains("seek audio") || msg.contains("read audio"),
+                    "expected contextual seek/read audio error, got: {msg}"
+                );
+            }
+            other => panic!("expected AudioExtraction error on EIO, got {other:?}"),
+        }
+    }
 }

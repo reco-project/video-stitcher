@@ -451,6 +451,146 @@ mod fifo_tests {
         assert_eq!(fifo.open_count(), 1);
     }
 
+    fn write_av_mkv(path: &Path, duration_secs: usize) {
+        use ffmpeg_next as ffmpeg;
+
+        reco_io::init();
+        let mut octx = ffmpeg::format::output(path).unwrap();
+        let global_header = octx
+            .format()
+            .flags()
+            .contains(ffmpeg::format::Flags::GLOBAL_HEADER);
+
+        let v_codec = ffmpeg::encoder::find(ffmpeg::codec::Id::MJPEG).expect("MJPEG encoder");
+        let mut v_stream = octx.add_stream(v_codec).unwrap();
+        let mut v_enc = ffmpeg::codec::context::Context::new_with_codec(v_codec)
+            .encoder()
+            .video()
+            .unwrap();
+        v_enc.set_width(64);
+        v_enc.set_height(64);
+        v_enc.set_format(ffmpeg::format::Pixel::YUVJ420P);
+        v_enc.set_time_base((1, 30));
+        v_enc.set_frame_rate(Some((30, 1)));
+        if global_header {
+            v_enc.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+        }
+        let mut v_enc = v_enc.open_as(v_codec).unwrap();
+        v_stream.set_parameters(&v_enc);
+        let v_idx = v_stream.index();
+
+        let a_codec =
+            ffmpeg::encoder::find(ffmpeg::codec::Id::PCM_S16LE).expect("PCM_S16LE encoder");
+        let mut a_stream = octx.add_stream(a_codec).unwrap();
+        a_stream.set_time_base((1, 16000));
+        let mut a_enc = ffmpeg::codec::context::Context::new_with_codec(a_codec)
+            .encoder()
+            .audio()
+            .unwrap();
+        a_enc.set_rate(16000);
+        a_enc.set_channel_layout(ffmpeg::ChannelLayout::MONO);
+        a_enc.set_format(ffmpeg::format::Sample::I16(
+            ffmpeg::format::sample::Type::Packed,
+        ));
+        a_enc.set_time_base((1, 16000));
+        if global_header {
+            a_enc.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+        }
+        let mut a_enc = a_enc.open_as(a_codec).unwrap();
+        a_stream.set_parameters(&a_enc);
+        let a_idx = a_stream.index();
+
+        octx.write_header().unwrap();
+        let v_tb = octx.stream(v_idx).unwrap().time_base();
+        let a_tb = octx.stream(a_idx).unwrap().time_base();
+
+        for i in 0..(duration_secs * 30) {
+            let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUVJ420P, 64, 64);
+            frame.data_mut(0).fill(128);
+            frame.data_mut(1).fill(128);
+            frame.data_mut(2).fill(128);
+            frame.set_pts(Some(i as i64));
+            v_enc.send_frame(&frame).unwrap();
+            let mut pkt = ffmpeg::Packet::empty();
+            while v_enc.receive_packet(&mut pkt).is_ok() {
+                pkt.set_stream(v_idx);
+                pkt.rescale_ts((1, 30), v_tb);
+                pkt.write_interleaved(&mut octx).unwrap();
+            }
+        }
+        v_enc.send_eof().unwrap();
+        let mut pkt = ffmpeg::Packet::empty();
+        while v_enc.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(v_idx);
+            pkt.rescale_ts((1, 30), v_tb);
+            pkt.write_interleaved(&mut octx).unwrap();
+        }
+
+        let sr = 16_000usize;
+        let chunk = 1600usize;
+        let total = duration_secs * sr;
+        let mut seed = 13_579_u32;
+        let mut sent = 0usize;
+        while sent < total {
+            let n = chunk.min(total - sent);
+            let mut frame = ffmpeg::frame::Audio::new(
+                ffmpeg::format::Sample::I16(ffmpeg::format::sample::Type::Packed),
+                n,
+                ffmpeg::ChannelLayout::MONO,
+            );
+            frame.set_rate(sr as u32);
+            frame.set_pts(Some(sent as i64));
+            let plane = frame.plane_mut::<i16>(0);
+            for slot in plane.iter_mut().take(n) {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *slot = (seed >> 16) as i16;
+            }
+            a_enc.send_frame(&frame).unwrap();
+            let mut apkt = ffmpeg::Packet::empty();
+            while a_enc.receive_packet(&mut apkt).is_ok() {
+                apkt.set_stream(a_idx);
+                apkt.rescale_ts((1, sr as i32), a_tb);
+                apkt.write_interleaved(&mut octx).unwrap();
+            }
+            sent += n;
+        }
+        a_enc.send_eof().unwrap();
+        let mut apkt = ffmpeg::Packet::empty();
+        while a_enc.receive_packet(&mut apkt).is_ok() {
+            apkt.set_stream(a_idx);
+            apkt.rescale_ts((1, sr as i32), a_tb);
+            apkt.write_interleaved(&mut octx).unwrap();
+        }
+
+        octx.write_trailer().unwrap();
+    }
+
+    #[test]
+    fn non_seekable_fifo_calibration_extract_audio_window_succeeds_in_single_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("audio_source.mkv");
+        write_av_mkv(&backing, 5);
+        let reference = calibration_io::extract_audio_window(&backing, 2.0, 2.0, 16_000).unwrap();
+        assert_eq!(reference.samples.len(), 32_000);
+
+        let payload = std::fs::read(&backing).unwrap();
+        let fifo = OneShotFifo::new(dir.path().join("audio.mkv"), payload);
+
+        let window = calibration_io::extract_audio_window(fifo.path(), 2.0, 2.0, 16_000).unwrap();
+        assert_eq!(window.samples, reference.samples);
+        assert!(
+            (window.start_secs - reference.start_secs).abs() < 1e-4,
+            "start_secs mismatch: got {}, expected {}",
+            window.start_secs,
+            reference.start_secs
+        );
+        assert_eq!(
+            fifo.open_count(),
+            1,
+            "non-seekable audio window extraction should complete in one pass without seeking"
+        );
+    }
+
     #[test]
     fn non_seekable_fifo_fmp4_calibration_extract_frames_succeeds() {
         let dir = tempfile::tempdir().unwrap();

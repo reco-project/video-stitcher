@@ -113,8 +113,8 @@ impl CalibrationProgress {
     }
 }
 
-/// Steps in the calibration pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Steps in the calibration pipeline, ordered monotonically in execution order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CalibrationStep {
     /// Probing video metadata.
     Probing,

@@ -25,13 +25,23 @@ pub(crate) fn calibrate(
     profiles: [Option<&Lens>; 2],
     interrupted: &AtomicBool,
 ) -> Result<CalibrationResult, CalibrateError> {
-    run(frames, profiles, interrupted).map_err(CalibrateError::Alignment)
+    calibrate_with_progress(frames, profiles, interrupted, &mut |_| {})
+}
+
+pub(crate) fn calibrate_with_progress(
+    frames: &[(LumaFrame, LumaFrame)],
+    profiles: [Option<&Lens>; 2],
+    interrupted: &AtomicBool,
+    on_status: &mut dyn FnMut(String),
+) -> Result<CalibrationResult, CalibrateError> {
+    run(frames, profiles, interrupted, on_status).map_err(CalibrateError::Alignment)
 }
 
 fn run(
     frames: &[(LumaFrame, LumaFrame)],
     profiles: [Option<&Lens>; 2],
     interrupted: &AtomicBool,
+    on_status: &mut dyn FnMut(String),
 ) -> Result<CalibrationResult, String> {
     let started = Instant::now();
     let control = Control {
@@ -115,7 +125,9 @@ fn run(
     // fails (e.g. dark, occluded, or motion-blurred first pair) and >= 3 pairs exist, retry
     // once using frames[1] and verify strictly against the remaining unused frames (never
     // leaking the fitting frame into confirmation).
-    match run_with_fit_index(frames, 0, &seed, optics, &pool, &control, started) {
+    match run_with_fit_index(
+        frames, 0, &seed, optics, &pool, &control, started, on_status,
+    ) {
         Ok(result) => Ok(result),
         Err(first_err) => {
             control.check()?;
@@ -123,7 +135,11 @@ fn run(
                 log::warn!(
                     "Calibration fit on frame pair 0 failed ({first_err}); retrying on frame pair 1"
                 );
-                run_with_fit_index(frames, 1, &seed, optics, &pool, &control, started)
+                on_status("Retrying alignment on frame pair 2".into());
+                control.check()?;
+                run_with_fit_index(
+                    frames, 1, &seed, optics, &pool, &control, started, on_status,
+                )
             } else {
                 Err(first_err)
             }
@@ -131,6 +147,7 @@ fn run(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_fit_index(
     frames: &[(LumaFrame, LumaFrame)],
     fit_idx: usize,
@@ -139,6 +156,7 @@ fn run_with_fit_index(
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
     started: Instant,
+    on_status: &mut dyn FnMut(String),
 ) -> Result<CalibrationResult, String> {
     let prepare = |pair: &(LumaFrame, LumaFrame)| -> Result<_, String> {
         Ok([
@@ -149,7 +167,7 @@ fn run_with_fit_index(
     let images = prepare(&frames[fit_idx])?;
     let prepared_at = started.elapsed();
     let initial_lenses = seed.lenses.clone();
-    let proposal = workflow::fit(seed.clone(), &images, optics, pool, control)?;
+    let proposal = workflow::fit(seed.clone(), &images, optics, pool, control, on_status)?;
     drop(images);
     let solution = proposal
         .refinement
@@ -159,19 +177,30 @@ fn run_with_fit_index(
     calibration.validate().map_err(|e| e.to_string())?;
     let fitting_at = started.elapsed();
 
-    let mut checked_frames = Vec::new();
     let mut seen_left = vec![frames[fit_idx].0.timestamp_us];
     let mut seen_right = vec![frames[fit_idx].1.timestamp_us];
+    let mut pairs_to_check = Vec::new();
     for (idx, pair) in frames.iter().enumerate() {
         if idx == fit_idx {
             continue;
         }
-        control.check()?;
         if seen_left.contains(&pair.0.timestamp_us) || seen_right.contains(&pair.1.timestamp_us) {
             continue;
         }
         seen_left.push(pair.0.timestamp_us);
         seen_right.push(pair.1.timestamp_us);
+        pairs_to_check.push(pair);
+    }
+
+    let total_checks = pairs_to_check.len();
+    let mut checked_frames = Vec::with_capacity(total_checks);
+    for (check_idx, pair) in pairs_to_check.into_iter().enumerate() {
+        control.check()?;
+        on_status(format!(
+            "Verifying alignment (pair {}/{total_checks})",
+            check_idx + 1
+        ));
+        control.check()?;
         checked_frames.push(confirmation::check_frame(
             &calibration,
             &prepare(pair)?,
@@ -253,11 +282,12 @@ mod tests {
 
     #[test]
     fn cancellation_and_malformed_input_never_produce_a_calibration() {
+        let mut noop = |_| {};
         assert_eq!(
-            run(&[], [None, None], &AtomicBool::new(true)).unwrap_err(),
+            run(&[], [None, None], &AtomicBool::new(true), &mut noop).unwrap_err(),
             "calibration cancelled"
         );
-        assert!(run(&[], [None, None], &AtomicBool::new(false)).is_err());
+        assert!(run(&[], [None, None], &AtomicBool::new(false), &mut noop).is_err());
         let frame = LumaFrame {
             width: 64,
             height: 64,
@@ -270,7 +300,8 @@ mod tests {
             run(
                 &[(malformed, frame.clone())],
                 [None, None],
-                &AtomicBool::new(false)
+                &AtomicBool::new(false),
+                &mut noop,
             )
             .is_err()
         );
@@ -278,7 +309,8 @@ mod tests {
             run(
                 &vec![(frame.clone(), frame.clone()); 17],
                 [None, None],
-                &AtomicBool::new(false)
+                &AtomicBool::new(false),
+                &mut noop,
             )
             .is_err()
         );
@@ -291,7 +323,8 @@ mod tests {
             run(
                 &[(frame.clone(), frame.clone()), (larger, frame.clone())],
                 [None, None],
-                &AtomicBool::new(false)
+                &AtomicBool::new(false),
+                &mut noop,
             )
             .unwrap_err()
             .contains("dimensions changed")
@@ -300,7 +333,8 @@ mod tests {
             run(
                 &[(frame.clone(), frame)],
                 [None, None],
-                &AtomicBool::new(false)
+                &AtomicBool::new(false),
+                &mut noop,
             )
             .is_err()
         );
@@ -372,11 +406,46 @@ mod tests {
             make_pair(1_000_000, false),
             make_pair(2_000_000, false),
         ];
-        let res = run(&frames, [Some(&lens), Some(&lens)], &AtomicBool::new(false)).unwrap();
+        let mut statuses = Vec::new();
+        let res = run(
+            &frames,
+            [Some(&lens), Some(&lens)],
+            &AtomicBool::new(false),
+            &mut |msg| statuses.push(msg),
+        )
+        .unwrap();
         // Frame 1 was used for fitting; frames 0 (blank -> 0 matches) and 2 (clean) were checked.
         assert_eq!(res.frames_used, 1);
         assert_eq!(res.overlap_checks.len(), 2);
         assert_eq!(res.overlap_checks[0].matches, 0);
         assert!(res.overlap_checks[1].matches >= 15);
+        assert!(
+            statuses.iter().any(|s| s.contains("Retrying alignment")),
+            "expected retry heartbeat in {statuses:?}"
+        );
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.starts_with("Discovering image overlap")),
+            "expected discovery heartbeat in {statuses:?}"
+        );
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.starts_with("Refining overlap candidate")),
+            "expected candidate refinement heartbeat in {statuses:?}"
+        );
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s == "Verifying alignment (pair 1/2)"),
+            "expected pair 1/2 verification heartbeat in {statuses:?}"
+        );
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s == "Verifying alignment (pair 2/2)"),
+            "expected pair 2/2 verification heartbeat in {statuses:?}"
+        );
     }
 }
