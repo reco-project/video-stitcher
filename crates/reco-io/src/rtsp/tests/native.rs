@@ -29,15 +29,18 @@ fn gpu() -> GpuContext {
 fn luma(ptr: u64, pitch: usize, size: (u32, u32)) -> Vec<u8> {
     cuda_ensure_context().unwrap();
     let mut bytes = vec![0; (size.0 * size.1) as usize];
-    cuda_2d_copy_dtoh(
-        &mut bytes,
-        size.0 as usize,
-        ptr,
-        pitch,
-        size.0 as usize,
-        size.1 as usize,
-    )
-    .unwrap();
+    // SAFETY: `ptr` is a live decoded CUDA luma plane of `size` with row stride `pitch`.
+    unsafe {
+        cuda_2d_copy_dtoh(
+            &mut bytes,
+            size.0 as usize,
+            ptr,
+            pitch,
+            size.0 as usize,
+            size.1 as usize,
+        )
+        .unwrap();
+    }
     bytes
 }
 

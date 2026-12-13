@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use gstreamer as gst;
+use gstreamer_video::{self as gst_video, VideoFrameExt};
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 use reco_core::source::DmaBufFrame;
 use reco_core::source::{
@@ -124,22 +125,55 @@ fn nvmm_pipeline(
     ))
 }
 
-fn copy_strided_plane(
-    src: &[u8],
-    offset: usize,
-    stride: usize,
+fn copy_video_plane(
+    frame: &gst_video::VideoFrameRef<&gst::BufferRef>,
+    plane_index: u32,
     row_bytes: usize,
     rows: usize,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, SourceError> {
+    let stride = *frame
+        .plane_stride()
+        .get(plane_index as usize)
+        .ok_or_else(|| SourceError::Read {
+            reason: format!("capture frame missing plane {plane_index}"),
+        })?;
+    let stride = usize::try_from(stride).map_err(|_| SourceError::Read {
+        reason: format!("negative plane {plane_index} stride {stride} is unsupported"),
+    })?;
+    if stride < row_bytes {
+        return Err(SourceError::Read {
+            reason: format!("plane {plane_index} stride {stride} smaller than row {row_bytes}"),
+        });
+    }
+    let plane = frame
+        .plane_data(plane_index)
+        .map_err(|_| SourceError::Read {
+            reason: format!("capture frame plane {plane_index} unavailable"),
+        })?;
+    let required = rows
+        .checked_sub(1)
+        .and_then(|r| r.checked_mul(stride))
+        .and_then(|n| n.checked_add(row_bytes))
+        .ok_or_else(|| SourceError::Read {
+            reason: "plane byte span overflow".into(),
+        })?;
+    if plane.len() < required {
+        return Err(SourceError::Read {
+            reason: format!(
+                "plane {plane_index} buffer too small: {} < {required}",
+                plane.len()
+            ),
+        });
+    }
     if stride == row_bytes {
-        return src[offset..offset + row_bytes * rows].to_vec();
+        return Ok(plane[..row_bytes * rows].to_vec());
     }
     let mut out = Vec::with_capacity(row_bytes * rows);
     for row in 0..rows {
-        let start = offset + row * stride;
-        out.extend_from_slice(&src[start..start + row_bytes]);
+        let start = row * stride;
+        out.extend_from_slice(&plane[start..start + row_bytes]);
     }
-    out
+    Ok(out)
 }
 
 fn validate_yuv420_dims(width: u32, height: u32) -> Result<(usize, usize), SourceError> {
@@ -151,79 +185,64 @@ fn validate_yuv420_dims(width: u32, height: u32) -> Result<(usize, usize), Sourc
     Ok((width as usize, height as usize))
 }
 
-fn extract_i420(data: &[u8], width: u32, height: u32) -> Result<Yuv420pData, SourceError> {
-    let (w, h) = validate_yuv420_dims(width, height)?;
-    let (cw, ch) = (w / 2, h / 2);
-    // GStreamer's default I420 layout aligns both luma and chroma row strides to 4 bytes.
-    let y_stride = w.next_multiple_of(4);
-    let uv_stride = cw.next_multiple_of(4);
-    let padded_y = y_stride * h;
-    let padded_uv = uv_stride * ch;
-    let padded_len = padded_y + 2 * padded_uv;
-    let packed_y = w * h;
-    let packed_uv = cw * ch;
-    let packed_len = packed_y + 2 * packed_uv;
-
-    let (y_s, uv_s, u_off, v_off) = if data.len() >= padded_len {
-        (y_stride, uv_stride, padded_y, padded_y + padded_uv)
-    } else if data.len() == packed_len {
-        (w, cw, packed_y, packed_y + packed_uv)
-    } else {
-        return Err(SourceError::Read {
-            reason: format!("buffer too small: {} < {}", data.len(), padded_len),
-        });
-    };
-
-    Ok(Yuv420pData {
-        size: (width, height),
-        y: copy_strided_plane(data, 0, y_s, w, h),
-        u: copy_strided_plane(data, u_off, uv_s, cw, ch),
-        v: copy_strided_plane(data, v_off, uv_s, cw, ch),
-    })
-}
-
-fn extract_nv12(data: &[u8], width: u32, height: u32) -> Result<Nv12Data, SourceError> {
-    let (w, h) = validate_yuv420_dims(width, height)?;
-    let ch = h / 2;
-    // GStreamer's default NV12 layout aligns Y and interleaved UV row strides to 4 bytes.
-    let stride = w.next_multiple_of(4);
-    let padded_y = stride * h;
-    let padded_uv = stride * ch;
-    let padded_len = padded_y + padded_uv;
-    let packed_y = w * h;
-    let packed_uv = w * ch;
-    let packed_len = packed_y + packed_uv;
-
-    let (s, uv_off) = if data.len() >= padded_len {
-        (stride, padded_y)
-    } else if data.len() == packed_len {
-        (w, packed_y)
-    } else {
-        return Err(SourceError::Read {
-            reason: format!("NV12 buffer too small: {} < {}", data.len(), padded_len),
-        });
-    };
-
-    Ok(Nv12Data {
-        size: (width, height),
-        y: copy_strided_plane(data, 0, s, w, h),
-        uv: copy_strided_plane(data, uv_off, s, w, ch),
-    })
-}
-
-fn extract_sample<T>(
+fn map_video_frame(
     sample: &gst::Sample,
+    expected_format: gst_video::VideoFormat,
     width: u32,
     height: u32,
-    extract: fn(&[u8], u32, u32) -> Result<T, SourceError>,
-) -> Result<T, SourceError> {
+) -> Result<gst_video::VideoFrameRef<&gst::BufferRef>, SourceError> {
+    let caps = sample.caps().ok_or_else(|| SourceError::Read {
+        reason: "capture sample has no caps".into(),
+    })?;
+    let info = gst_video::VideoInfo::from_caps(caps).map_err(|e| SourceError::Read {
+        reason: format!("invalid capture video caps: {e}"),
+    })?;
+    if info.format() != expected_format || info.width() != width || info.height() != height {
+        return Err(SourceError::Read {
+            reason: format!(
+                "unexpected capture layout: {:?} {}x{} (expected {expected_format:?} {width}x{height})",
+                info.format(),
+                info.width(),
+                info.height()
+            ),
+        });
+    }
     let buf = sample.buffer().ok_or_else(|| SourceError::Read {
         reason: "capture sample has no buffer".into(),
     })?;
-    let map = buf.map_readable().map_err(|e| SourceError::Read {
-        reason: format!("capture buffer map failed: {e}"),
-    })?;
-    extract(map.as_slice(), width, height)
+    gst_video::VideoFrameRef::from_buffer_ref_readable(buf, &info).map_err(|_| SourceError::Read {
+        reason: "capture video frame map failed".into(),
+    })
+}
+
+fn extract_i420_sample(
+    sample: &gst::Sample,
+    width: u32,
+    height: u32,
+) -> Result<Yuv420pData, SourceError> {
+    let (w, h) = validate_yuv420_dims(width, height)?;
+    let frame = map_video_frame(sample, gst_video::VideoFormat::I420, width, height)?;
+    let (cw, ch) = (w / 2, h / 2);
+    Ok(Yuv420pData {
+        size: (width, height),
+        y: copy_video_plane(&frame, 0, w, h)?,
+        u: copy_video_plane(&frame, 1, cw, ch)?,
+        v: copy_video_plane(&frame, 2, cw, ch)?,
+    })
+}
+
+fn extract_nv12_sample(
+    sample: &gst::Sample,
+    width: u32,
+    height: u32,
+) -> Result<Nv12Data, SourceError> {
+    let (w, h) = validate_yuv420_dims(width, height)?;
+    let frame = map_video_frame(sample, gst_video::VideoFormat::Nv12, width, height)?;
+    Ok(Nv12Data {
+        size: (width, height),
+        y: copy_video_plane(&frame, 0, w, h)?,
+        uv: copy_video_plane(&frame, 1, w, h / 2)?,
+    })
 }
 
 enum CaptureKind {
@@ -303,13 +322,13 @@ impl GstreamerSource {
         let kind = if want_nv12 {
             CaptureKind::Nv12(CapturePair::start(
                 [&left, &right],
-                move |s| extract_sample(s, w, h, extract_nv12).map(Arc::new),
+                move |s| extract_nv12_sample(s, w, h).map(Arc::new),
                 policy,
             )?)
         } else {
             CaptureKind::I420(CapturePair::start(
                 [&left, &right],
-                move |s| extract_sample(s, w, h, extract_i420).map(Arc::new),
+                move |s| extract_i420_sample(s, w, h).map(Arc::new),
                 policy,
             )?)
         };
@@ -427,7 +446,7 @@ mod tests {
                 CaptureKind::Nv12(
                     CapturePair::start(
                         [&desc; 2],
-                        |s| extract_sample(s, 64, 32, extract_nv12).map(Arc::new),
+                        |s| extract_nv12_sample(s, 64, 32).map(Arc::new),
                         None,
                     )
                     .unwrap(),
@@ -436,7 +455,7 @@ mod tests {
                 CaptureKind::I420(
                     CapturePair::start(
                         [&desc; 2],
-                        |s| extract_sample(s, 64, 32, extract_i420).map(Arc::new),
+                        |s| extract_i420_sample(s, 64, 32).map(Arc::new),
                         None,
                     )
                     .unwrap(),
@@ -522,32 +541,116 @@ mod tests {
 
     #[test]
     fn padded_stride_i420_and_nv12_extract_cleanly() {
-        // Odd and zero dimensions are rejected cleanly.
-        assert!(extract_i420(&[0u8; 64], 63, 32).is_err());
-        assert!(extract_nv12(&[0u8; 64], 64, 31).is_err());
-        assert!(extract_i420(&[0u8; 64], 0, 32).is_err());
-
-        // Tightly packed non-mod4 synthetic buffers still decode accurately.
+        gst::init().unwrap();
         let (w, h) = (66u32, 34u32);
-        let packed_i420 = [
-            vec![42u8; (w * h) as usize],
-            vec![99u8; ((w / 2) * (h / 2)) as usize],
-            vec![177u8; ((w / 2) * (h / 2)) as usize],
-        ]
-        .concat();
-        let out = extract_i420(&packed_i420, w, h).unwrap();
-        assert_eq!(out.y, vec![42u8; (w * h) as usize]);
-        assert_eq!(out.u, vec![99u8; ((w / 2) * (h / 2)) as usize]);
-        assert_eq!(out.v, vec![177u8; ((w / 2) * (h / 2)) as usize]);
 
-        let packed_nv12 = [
-            vec![55u8; (w * h) as usize],
-            vec![201u8; (w * (h / 2)) as usize],
-        ]
-        .concat();
-        let out = extract_nv12(&packed_nv12, w, h).unwrap();
-        assert_eq!(out.y, vec![55u8; (w * h) as usize]);
-        assert_eq!(out.uv, vec![201u8; (w * (h / 2)) as usize]);
+        // Custom GstVideoMeta strides (e.g. 80-byte NV12 pitch on 66x34 and 96/48-byte I420 pitches)
+        // must be honored via VideoFrameRef instead of assuming default 4-byte alignment.
+        {
+            let stride = 80usize;
+            let uv_offset = stride * h as usize;
+            let mut raw = vec![0xEEu8; uv_offset + stride * (h as usize / 2)];
+            for row in 0..h as usize {
+                let start = row * stride;
+                for col in 0..w as usize {
+                    raw[start + col] = ((row + col) % 251) as u8;
+                }
+            }
+            for row in 0..(h as usize / 2) {
+                let start = uv_offset + row * stride;
+                for col in 0..w as usize {
+                    raw[start + col] = ((row * 3 + col + 17) % 251) as u8;
+                }
+            }
+            let mut buf = gst::Buffer::from_mut_slice(raw);
+            gst_video::VideoMeta::add_full(
+                buf.get_mut().unwrap(),
+                gst_video::VideoFrameFlags::empty(),
+                gst_video::VideoFormat::Nv12,
+                w,
+                h,
+                &[0, uv_offset],
+                &[stride as i32, stride as i32],
+            )
+            .unwrap();
+            let caps = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, w, h)
+                .build()
+                .unwrap()
+                .to_caps()
+                .unwrap();
+            let sample = gst::Sample::builder().buffer(&buf).caps(&caps).build();
+            let out = extract_nv12_sample(&sample, w, h).unwrap();
+            for row in 0..h as usize {
+                for col in 0..w as usize {
+                    assert_eq!(out.y[row * w as usize + col], ((row + col) % 251) as u8);
+                }
+            }
+            for row in 0..(h as usize / 2) {
+                for col in 0..w as usize {
+                    assert_eq!(
+                        out.uv[row * w as usize + col],
+                        ((row * 3 + col + 17) % 251) as u8
+                    );
+                }
+            }
+            // Mismatched format or odd dimensions are rejected cleanly.
+            assert!(extract_i420_sample(&sample, w, h).is_err());
+            assert!(extract_nv12_sample(&sample, 63, 34).is_err());
+            assert!(extract_nv12_sample(&sample, 0, 34).is_err());
+        }
+        {
+            let (y_stride, uv_stride) = (96usize, 48usize);
+            let u_offset = y_stride * h as usize;
+            let v_offset = u_offset + uv_stride * (h as usize / 2);
+            let mut raw = vec![0xCCu8; v_offset + uv_stride * (h as usize / 2)];
+            for row in 0..h as usize {
+                raw[row * y_stride..row * y_stride + w as usize].fill((row + 10) as u8);
+            }
+            for row in 0..(h as usize / 2) {
+                raw[u_offset + row * uv_stride..u_offset + row * uv_stride + (w as usize / 2)]
+                    .fill((row + 80) as u8);
+                raw[v_offset + row * uv_stride..v_offset + row * uv_stride + (w as usize / 2)]
+                    .fill((row + 160) as u8);
+            }
+            let mut buf = gst::Buffer::from_mut_slice(raw);
+            gst_video::VideoMeta::add_full(
+                buf.get_mut().unwrap(),
+                gst_video::VideoFrameFlags::empty(),
+                gst_video::VideoFormat::I420,
+                w,
+                h,
+                &[0, u_offset, v_offset],
+                &[y_stride as i32, uv_stride as i32, uv_stride as i32],
+            )
+            .unwrap();
+            let caps = gst_video::VideoInfo::builder(gst_video::VideoFormat::I420, w, h)
+                .build()
+                .unwrap()
+                .to_caps()
+                .unwrap();
+            let sample = gst::Sample::builder().buffer(&buf).caps(&caps).build();
+            let out = extract_i420_sample(&sample, w, h).unwrap();
+            for row in 0..h as usize {
+                assert!(
+                    out.y[row * w as usize..(row + 1) * w as usize]
+                        .iter()
+                        .all(|&b| b == (row + 10) as u8)
+                );
+            }
+            for row in 0..(h as usize / 2) {
+                let cw = w as usize / 2;
+                assert!(
+                    out.u[row * cw..(row + 1) * cw]
+                        .iter()
+                        .all(|&b| b == (row + 80) as u8)
+                );
+                assert!(
+                    out.v[row * cw..(row + 1) * cw]
+                        .iter()
+                        .all(|&b| b == (row + 160) as u8)
+                );
+            }
+        }
 
         // Live GStreamer videotestsrc buffers at non-mod4 (66x34) and mod4/non-mod8 (68x34)
         // widths have 4-byte-aligned plane strides; extracted planes must have zero stride drift.
@@ -562,7 +665,7 @@ mod tests {
                     CaptureKind::Nv12(
                         CapturePair::start(
                             [&desc; 2],
-                            move |s| extract_sample(s, width, height, extract_nv12).map(Arc::new),
+                            move |s| extract_nv12_sample(s, width, height).map(Arc::new),
                             None,
                         )
                         .unwrap(),
@@ -571,7 +674,7 @@ mod tests {
                     CaptureKind::I420(
                         CapturePair::start(
                             [&desc; 2],
-                            move |s| extract_sample(s, width, height, extract_i420).map(Arc::new),
+                            move |s| extract_i420_sample(s, width, height).map(Arc::new),
                             None,
                         )
                         .unwrap(),

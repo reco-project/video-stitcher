@@ -41,7 +41,7 @@ fn test_source(
     let (kind, inputs) = if nv12 {
         let pair = CapturePair::start(
             [&desc, &desc],
-            |s| extract_sample(s, W, H, extract_nv12).map(Arc::new),
+            |s| extract_nv12_sample(s, W, H).map(Arc::new),
             policy,
         )
         .unwrap();
@@ -50,7 +50,7 @@ fn test_source(
     } else {
         let pair = CapturePair::start(
             [&desc, &desc],
-            |s| extract_sample(s, W, H, extract_i420).map(Arc::new),
+            |s| extract_i420_sample(s, W, H).map(Arc::new),
             policy,
         )
         .unwrap();

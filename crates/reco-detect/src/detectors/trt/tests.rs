@@ -133,15 +133,18 @@ fn integer_letterbox_mapping_matches_written_roi() {
 
 fn upload(bytes: &[u8]) -> CudaBuffer {
     let buffer = CudaBuffer::new(bytes.len()).unwrap();
-    cuda_memcpy_htod_2d(
-        buffer.ptr(),
-        bytes.len(),
-        bytes,
-        bytes.len(),
-        bytes.len(),
-        1,
-    )
-    .unwrap();
+    // SAFETY: `buffer` was just allocated with `bytes.len()` bytes.
+    unsafe {
+        cuda_memcpy_htod_2d(
+            buffer.ptr(),
+            bytes.len(),
+            bytes,
+            bytes.len(),
+            bytes.len(),
+            1,
+        )
+        .unwrap();
+    }
     cuda::synchronize(std::ptr::null_mut()).unwrap();
     buffer
 }

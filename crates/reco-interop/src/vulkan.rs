@@ -611,14 +611,18 @@ mod tests {
                 for (index, byte) in expected.iter_mut().enumerate() {
                     *byte = ((index + generation * 79) % 251) as u8;
                 }
-                cuda_memcpy_htod_2d(
-                    texture.cuda_ptr,
-                    texture.pitch,
-                    &expected,
-                    row_bytes as usize,
-                    row_bytes as usize,
-                    height as usize,
-                )
+                // SAFETY: `texture` owns an imported CUDA device allocation sized for
+                // `height` rows of `texture.pitch` bytes.
+                unsafe {
+                    cuda_memcpy_htod_2d(
+                        texture.cuda_ptr,
+                        texture.pitch,
+                        &expected,
+                        row_bytes as usize,
+                        row_bytes as usize,
+                        height as usize,
+                    )
+                }
                 .unwrap();
                 cuda_synchronize().unwrap();
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());

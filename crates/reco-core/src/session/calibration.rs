@@ -183,13 +183,10 @@ impl Session {
         self.last_coverage_frame = None;
     }
 
-    fn advance_pose_inner(
-        &mut self,
+    fn validate_presentation_request(
         requested: WorldPose,
-        event_frame_index: u64,
-        coverage_index: u64,
         frame_seconds: f32,
-    ) -> Result<(RenderPose, bool), SessionError> {
+    ) -> Result<(), SessionError> {
         if !frame_seconds.is_finite()
             || frame_seconds <= 0.0
             || !requested.yaw.is_finite()
@@ -201,6 +198,17 @@ impl Session {
                 "invalid presentation pose or frame duration".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn advance_pose_inner(
+        &mut self,
+        requested: WorldPose,
+        event_frame_index: u64,
+        coverage_index: u64,
+        frame_seconds: f32,
+    ) -> Result<(RenderPose, bool), SessionError> {
+        Self::validate_presentation_request(requested, frame_seconds)?;
         let mut stepped_coverage = false;
         let pose = if let Some(fixed) = self.fixed_render_pose {
             if !valid_render_pose(fixed) {
@@ -239,11 +247,18 @@ impl Session {
         requested: WorldPose,
         frame_seconds: f32,
     ) -> Result<RenderPose, SessionError> {
+        Self::validate_presentation_request(requested, frame_seconds)?;
         let frame_index = self.frame_count;
-        let next_step = match self.last_coverage_frame {
-            Some(prev) if prev == frame_index => self.coverage_step,
-            Some(_) => self.coverage_step + 1,
-            None => 0,
+        let next_step = if self.fixed_render_pose.is_none() && self.constrained_look {
+            match self.last_coverage_frame {
+                Some(prev) if prev == frame_index => self.coverage_step,
+                Some(_) => self.coverage_step.checked_add(1).ok_or_else(|| {
+                    SessionError::Config("coverage presentation clock overflow".into())
+                })?,
+                None => 0,
+            }
+        } else {
+            0
         };
         let (pose, stepped_coverage) =
             self.advance_pose_inner(requested, frame_index, next_step, frame_seconds)?;
@@ -261,10 +276,29 @@ impl Session {
         index: u64,
         frame_seconds: f32,
     ) -> Result<RenderPose, SessionError> {
+        Self::validate_presentation_request(requested, frame_seconds)?;
+        let next_step = if self.fixed_render_pose.is_none() && self.constrained_look {
+            match self.last_coverage_frame {
+                Some(prev) if prev == index => self.coverage_step,
+                Some(prev) if Some(index) == prev.checked_add(1) => {
+                    self.coverage_step.checked_add(1).ok_or_else(|| {
+                        SessionError::Config("coverage presentation clock overflow".into())
+                    })?
+                }
+                Some(_) => {
+                    return Err(SessionError::Config(
+                        "coverage presentation clock is discontinuous".into(),
+                    ));
+                }
+                None => 0,
+            }
+        } else {
+            0
+        };
         let (pose, stepped_coverage) =
-            self.advance_pose_inner(requested, index, index, frame_seconds)?;
+            self.advance_pose_inner(requested, index, next_step, frame_seconds)?;
         if stepped_coverage {
-            self.coverage_step = index;
+            self.coverage_step = next_step;
             self.last_coverage_frame = Some(index);
         }
         Ok(pose)

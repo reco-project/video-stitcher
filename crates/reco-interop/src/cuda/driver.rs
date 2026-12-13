@@ -575,7 +575,13 @@ fn validate_2d_host_bounds(
 /// where the source buffer lives in system memory but the detector
 /// needs a CUDA device pointer. Cost is the PCIe/bus transfer time —
 /// about 1-2 ms for a 1080p NV12 Y+UV plane on Jetson.
-pub fn cuda_memcpy_htod_2d(
+///
+/// # Safety
+/// When `height > 0` and `width_bytes > 0`, `dst` must point to a valid,
+/// writable CUDA device allocation covering at least
+/// `(height - 1) * dst_pitch + width_bytes` bytes with `dst_pitch >= width_bytes`
+/// for the active CUDA context.
+pub unsafe fn cuda_memcpy_htod_2d(
     dst: CUdeviceptr,
     dst_pitch: usize,
     src: &[u8],
@@ -697,7 +703,13 @@ pub unsafe fn cuda_memcpy_dtoh(
 /// Copy a 2D region from device memory to host memory.
 ///
 /// Like [`cuda_2d_copy`] but the destination is host memory.
-pub fn cuda_2d_copy_dtoh(
+///
+/// # Safety
+/// When `height > 0` and `width_bytes > 0`, `src` must point to a valid,
+/// readable CUDA device allocation covering at least
+/// `(height - 1) * src_pitch + width_bytes` bytes with `src_pitch >= width_bytes`
+/// for the active CUDA context.
+pub unsafe fn cuda_2d_copy_dtoh(
     dst: &mut [u8],
     dst_pitch: usize,
     src: CUdeviceptr,
@@ -768,11 +780,11 @@ impl CudaKernel {
     /// `ptx` must be a null-terminated PTX string. `func_name` is the
     /// `extern "C" __global__` entry point name.
     pub fn from_ptx(ptx: &[u8], func_name: &str) -> Result<Self, CudaInteropError> {
-        if ptx.last() != Some(&0) {
-            return Err(CudaInteropError::InvalidArgument(
-                "PTX source must be null-terminated".into(),
-            ));
-        }
+        let ptx_cstr = std::ffi::CStr::from_bytes_with_nul(ptx).map_err(|_| {
+            CudaInteropError::InvalidArgument(
+                "PTX source must be a null-terminated string without interior NUL bytes".into(),
+            )
+        })?;
         let c_name = std::ffi::CString::new(func_name)
             .map_err(|_| CudaInteropError::InvalidArgument("invalid kernel name".into()))?;
         let cuda = cuda()?;
@@ -782,7 +794,7 @@ impl CudaKernel {
         unsafe {
             check_cuda(
                 "cuModuleLoadData",
-                (cuda.cu_module_load_data)(&mut module, ptx.as_ptr().cast()),
+                (cuda.cu_module_load_data)(&mut module, ptx_cstr.as_ptr().cast()),
             )?;
             if let Err(err) = check_cuda(
                 "cuModuleGetFunction",
@@ -872,30 +884,33 @@ mod tests {
     #[test]
     fn host_2d_copy_and_ptx_reject_invalid_arguments_before_driver_call() {
         let one = [0u8; 1];
-        assert!(matches!(
-            cuda_memcpy_htod_2d(0, 16, &one, 16, 16, 2),
-            Err(CudaInteropError::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            cuda_memcpy_htod_2d(0, 16, &[0u8; 32], 8, 16, 2),
-            Err(CudaInteropError::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            cuda_memcpy_htod_2d(0, 16, &[0u8; 32], usize::MAX, 16, 3),
-            Err(CudaInteropError::InvalidArgument(_))
-        ));
-        assert!(cuda_memcpy_htod_2d(0, 16, &[], 0, 0, 2).is_ok());
+        // SAFETY: invalid host bounds or zero-sized copies return before invoking CUDA.
+        unsafe {
+            assert!(matches!(
+                cuda_memcpy_htod_2d(0, 16, &one, 16, 16, 2),
+                Err(CudaInteropError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                cuda_memcpy_htod_2d(0, 16, &[0u8; 32], 8, 16, 2),
+                Err(CudaInteropError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                cuda_memcpy_htod_2d(0, 16, &[0u8; 32], usize::MAX, 16, 3),
+                Err(CudaInteropError::InvalidArgument(_))
+            ));
+            assert!(cuda_memcpy_htod_2d(0, 16, &[], 0, 0, 2).is_ok());
 
-        let mut dst = [0u8; 1];
-        assert!(matches!(
-            cuda_2d_copy_dtoh(&mut dst, 16, 0, 16, 16, 2),
-            Err(CudaInteropError::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            cuda_2d_copy_dtoh(&mut [0u8; 32], 8, 0, 16, 16, 2),
-            Err(CudaInteropError::InvalidArgument(_))
-        ));
-        assert!(cuda_2d_copy_dtoh(&mut [], 0, 0, 0, 16, 0).is_ok());
+            let mut dst = [0u8; 1];
+            assert!(matches!(
+                cuda_2d_copy_dtoh(&mut dst, 16, 0, 16, 16, 2),
+                Err(CudaInteropError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                cuda_2d_copy_dtoh(&mut [0u8; 32], 8, 0, 16, 16, 2),
+                Err(CudaInteropError::InvalidArgument(_))
+            ));
+            assert!(cuda_2d_copy_dtoh(&mut [], 0, 0, 0, 16, 0).is_ok());
+        }
 
         assert!(matches!(
             CudaKernel::from_ptx(b"", "k"),
@@ -903,6 +918,10 @@ mod tests {
         ));
         assert!(matches!(
             CudaKernel::from_ptx(b".version 7.0", "k"),
+            Err(CudaInteropError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            CudaKernel::from_ptx(b".version 7.0\0extra\0", "k"),
             Err(CudaInteropError::InvalidArgument(_))
         ));
         assert!(matches!(

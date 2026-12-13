@@ -13,7 +13,7 @@ default = ["ffmpeg", "gpu"]
 gpu = ["reco-core/gpu", "reco-interop/gpu"]
 ffmpeg = ["dep:crossbeam-channel", "dep:same-file", "dep:ffmpeg-next"]
 rpi = ["ffmpeg", "ffmpeg-next/rpi"]
-gstreamer = ["dep:gstreamer", "dep:gstreamer-app"]
+gstreamer = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
 profiling = ["tracing", "reco-core/profiling", "reco-interop/profiling"]
 
 [dependencies]
@@ -31,6 +31,7 @@ ffmpeg-next = { version = "9", default-features = false, features = ["codec", "f
 # GStreamer backend
 gstreamer = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", optional = true }
+gstreamer-video = { version = "0.25", optional = true }
 
 # Serde + serde_json are unconditional: `JsonlSink` serializes events to
 # JSON Lines with zero native/system library dependencies.

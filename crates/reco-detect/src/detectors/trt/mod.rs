@@ -302,22 +302,25 @@ impl TrtGpuDetector {
                 }
                 let y_ptr = self.upload_nv12.as_ref().unwrap().ptr();
                 let uv_ptr = y_ptr + self.max_pixels as u64;
-                cuda_memcpy_htod_2d(
-                    y_ptr,
-                    width as usize,
-                    raw.y,
-                    width as usize,
-                    width as usize,
-                    height as usize,
-                )?;
-                cuda_memcpy_htod_2d(
-                    uv_ptr,
-                    width as usize,
-                    uv,
-                    width as usize,
-                    width as usize,
-                    height as usize / 2,
-                )?;
+                // SAFETY: `upload_nv12` holds `self.max_pixels * 3 / 2` bytes (`>= pixels * 3 / 2`).
+                unsafe {
+                    cuda_memcpy_htod_2d(
+                        y_ptr,
+                        width as usize,
+                        raw.y,
+                        width as usize,
+                        width as usize,
+                        height as usize,
+                    )?;
+                    cuda_memcpy_htod_2d(
+                        uv_ptr,
+                        width as usize,
+                        uv,
+                        width as usize,
+                        width as usize,
+                        height as usize / 2,
+                    )?;
+                }
                 // Ensure pageable DMA completes before kernel reads or returning on error.
                 cuda::synchronize(std::ptr::null_mut())?;
                 self.preprocess_nv12(
@@ -344,7 +347,10 @@ impl TrtGpuDetector {
                     self.upload_rgba = Some(CudaBuffer::new(self.max_pixels * 4)?);
                 }
                 let ptr = self.upload_rgba.as_ref().unwrap().ptr();
-                cuda_memcpy_htod_2d(ptr, pitch, data, pitch, pitch, height as usize)?;
+                // SAFETY: `upload_rgba` holds `self.max_pixels * 4` bytes (`>= pitch * height`).
+                unsafe {
+                    cuda_memcpy_htod_2d(ptr, pitch, data, pitch, pitch, height as usize)?;
+                }
                 cuda::synchronize(std::ptr::null_mut())?;
                 self.preprocess_rgba(layout, ptr, pitch)
             }

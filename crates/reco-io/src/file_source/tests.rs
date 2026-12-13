@@ -795,7 +795,7 @@ fn mixed_bit_depth_host_decode_and_one_tick_timestamp_seek() {
     let u_stride = frame.stride(1);
     let v_stride = frame.stride(2);
     for i in 0..4usize {
-        let luma10 = (160u16 + (i as u16) * 40).to_le_bytes();
+        let luma10 = (240u16 + (i as u16) * 40).to_le_bytes();
         for row in 0..h as usize {
             for col in 0..w as usize {
                 let off = row * y_stride + col * 2;
@@ -839,6 +839,12 @@ fn mixed_bit_depth_host_decode_and_one_tick_timestamp_seek() {
     let mut decoded_pairs = 0usize;
     while let Some(f) = mixed.next_frame().unwrap() {
         assert_eq!(plane_luma(&f, 0), 40 + (decoded_pairs as u8) * 10);
+        let expected_cam1 = 60 + (decoded_pairs as u8) * 10;
+        assert!(
+            plane_luma(&f, 1).abs_diff(expected_cam1) <= 1,
+            "camera 1 frame {decoded_pairs}: got {}, expected ~{expected_cam1}",
+            plane_luma(&f, 1)
+        );
         decoded_pairs += 1;
     }
     assert_eq!(decoded_pairs, 4);
