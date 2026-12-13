@@ -156,8 +156,12 @@ pub(crate) fn run_preview(
         rig.blend_width_rad = b;
     }
 
-    // Use calibration's sync offset unless the user explicitly overrode it
-    let effective_sync = sync_offset.unwrap_or(cal.sync_offset);
+    // Use calibration's sync offset unless the user explicitly overrode it, while preserving
+    // any calibrated inter-camera clock drift compensation.
+    let effective_sync = reco_core::calibration::FrameSync::new(
+        sync_offset.unwrap_or(cal.sync_offset),
+        cal.sync_drift_ppm,
+    )?;
     // Use calibration's rig tilt unless the user explicitly overrode it.
     // User provides degrees, calibration stores radians.
     let rig_tilt_degrees = if rig_tilt_degrees.abs() > 1e-6 {
@@ -172,7 +176,7 @@ pub(crate) fn run_preview(
         cal.projection.camera_count(),
     )?;
     let spec = if input_layout.is_none() {
-        spec.with_sync_offset(effective_sync)?
+        spec.with_frame_sync(effective_sync)?
     } else {
         spec
     };

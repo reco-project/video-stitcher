@@ -37,10 +37,27 @@ pub(crate) struct ClockSyncEstimate {
 }
 
 impl ClockSyncEstimate {
-    /// Round `offset_0_secs` to the nearest video frame.
-    #[cfg(feature = "io")]
+    /// Round the temporal offset at aligned frame 0 to the nearest video frame.
+    ///
+    /// The probe model `offset(t_L) = offset_0 + d * t_L` is anchored at left
+    /// time `t_L = 0`:
+    /// - When `offset_0_secs >= 0`, aligned frame 0 is `(t_L = 0, t_R = offset_0)`,
+    ///   so camera 1 skips `round(offset_0_secs * fps)` leading frames.
+    /// - When `offset_0_secs < 0`, aligned frame 0 is `(t_L = -offset_0 / (1 + d), t_R = 0)`,
+    ///   so camera 0 skips `round((-offset_0_secs / (1 + d)) * fps)` leading frames.
+    ///
+    /// Paired with [`reco_core::calibration::FrameSync`], drift slip tracks the
+    /// quantized `sync_offset` slope within ±0.5 frames for all `n >= 0`, keeping
+    /// total error against the continuous audio model bounded by `<= 0.5 + |initial_phase|`
+    /// (`<= 1.0` frame) with zero cumulative drift.
+    #[cfg(any(feature = "io", test))]
     pub(crate) fn offset_frames_rounded(&self, fps: f64) -> i64 {
-        (self.offset_0_secs * fps).round() as i64
+        let aligned_offset_secs = if self.offset_0_secs < 0.0 {
+            self.offset_0_secs / (1.0 + self.drift_ppm * 1e-6)
+        } else {
+            self.offset_0_secs
+        };
+        (aligned_offset_secs * fps).round() as i64
     }
 }
 
@@ -573,6 +590,48 @@ mod tests {
                 "shifted length {len} offset={}",
                 res_shift.offset_secs
             );
+        }
+    }
+
+    #[test]
+    fn aligned_offset_and_frame_sync_match_linear_clock_for_all_sign_combos() {
+        let fps = 30.0;
+        for (offset_0_secs, drift_ppm) in [
+            (10.0, 500.0),
+            (10.0, -500.0),
+            (-1000.5, 500.0),
+            (-999.5, -500.0),
+            (0.0, -37.7),
+            (0.49 / fps, 37.7),
+            (-0.49 / fps, -37.7),
+        ] {
+            let est = ClockSyncEstimate {
+                offset_0_secs,
+                drift_ppm,
+                confidence: 40.0,
+            };
+            let offset = est.offset_frames_rounded(fps);
+            let sync = reco_core::calibration::FrameSync::new(offset, est.drift_ppm).unwrap();
+            let d = drift_ppm * 1e-6;
+            let l0 = sync.camera_frame(2, 0, 0).unwrap();
+            let r0 = sync.camera_frame(2, 1, 0).unwrap();
+            let true_r0 = ((1.0 + d) * (l0 as f64 / fps) + offset_0_secs) * fps;
+            let initial_phase_err = (r0 as f64 - true_r0).abs();
+            assert!(initial_phase_err <= 0.5 + 1e-6);
+            for n in [0_u64, 300, 13_000, 15_000, 45_000, 81_000] {
+                let l = sync.camera_frame(2, 0, n).unwrap();
+                let r = sync.camera_frame(2, 1, n).unwrap();
+                let ideal_from_offset = sync.right_start() as f64 + (n as f64) * (1.0 + d);
+                assert!(
+                    (r as f64 - ideal_from_offset).abs() <= 0.5 + 1e-6,
+                    "offset_0={offset_0_secs}, drift={drift_ppm}, n={n}: r={r} vs quantized ideal={ideal_from_offset}"
+                );
+                let true_r = ((1.0 + d) * (l as f64 / fps) + offset_0_secs) * fps;
+                assert!(
+                    (r as f64 - true_r).abs() <= 0.5 + initial_phase_err + 1e-6,
+                    "offset_0={offset_0_secs}, drift={drift_ppm}, n={n}: r={r} vs true_r={true_r}"
+                );
+            }
         }
     }
 }

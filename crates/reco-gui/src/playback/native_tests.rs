@@ -56,7 +56,7 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
 
     let input = FileInput::single(path);
     let inputs = std::slice::from_ref(&input);
-    let mut oracle = reco_io::FileSource::open_host(inputs, 0, true).unwrap();
+    let mut oracle = reco_io::FileSource::open_host(inputs, FrameSync::ZERO, true).unwrap();
     let sizes = oracle.info().stream_sizes().to_vec();
     let (width, height) = sizes[0];
     let lens = Lens::flat(width, height);
@@ -77,7 +77,9 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
 
     let cleanup = reco_io::DecoderCleanup::default();
     let mut playback = Playback::new();
-    playback.open(inputs, Some(&gpu), 0, &cleanup).unwrap();
+    playback
+        .open(inputs, Some(&gpu), FrameSync::ZERO, &cleanup)
+        .unwrap();
     let Some(source) = &playback.source else {
         panic!("expected file playback");
     };
@@ -146,7 +148,12 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
     let past_end = 2 * playback.total_frames().unwrap() as i64;
     assert!(
         playback
-            .open(&[input.clone(), input], Some(&gpu), past_end, &cleanup)
+            .open(
+                &[input.clone(), input],
+                Some(&gpu),
+                FrameSync::with_offset(past_end),
+                &cleanup,
+            )
             .is_err()
     );
     assert_eq!(

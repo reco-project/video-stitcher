@@ -38,6 +38,7 @@ use crate::output::{AudioMode, BitDepth, Codec, Container, Quality};
 use crate::source::{OpenedSource, SourceOpenOptions, SourceSpec};
 use crate::stacked_video::replay::ReplayRecordingSource;
 use crate::window::{ProcessingWindow, ProcessingWindowError};
+use reco_core::calibration::FrameSync;
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::StitchSession;
 use reco_core::session::types::FrameProgress;
@@ -170,11 +171,9 @@ impl JobSource {
         matches!(self, Self::Spec(SourceSpec::Files { inputs, .. }) if inputs.len() == 2)
     }
 
-    fn spec_sync_offset(&self) -> Option<i64> {
+    fn spec_sync(&self) -> Option<FrameSync> {
         match self {
-            Self::Spec(SourceSpec::Files { sync_offset, .. }) if *sync_offset != 0 => {
-                Some(*sync_offset)
-            }
+            Self::Spec(SourceSpec::Files { sync, .. }) => *sync,
             _ => None,
         }
     }
@@ -262,7 +261,7 @@ impl JobSource {
 
     fn open(
         self,
-        sync_offset: i64,
+        sync: FrameSync,
         software_only: bool,
         force_cpu_decode: bool,
         #[cfg(feature = "gpu")] gpu: Option<&reco_core::gpu::GpuContext>,
@@ -272,7 +271,7 @@ impl JobSource {
         match self {
             Self::Spec(spec) => {
                 let spec = if matches!(spec, SourceSpec::Files { .. }) {
-                    spec.with_sync_offset(sync_offset)
+                    spec.with_frame_sync(sync)
                         .map_err(|err| StitchError::Other(err.to_string()))?
                 } else {
                     spec
@@ -877,19 +876,38 @@ impl StitchJob {
         };
         self.source
             .validate_options(self.window, self.sync_offset, &self.audio)?;
-        let effective_sync = if self.source.supports_frame_sync() {
-            self.sync_offset
-                .or_else(|| self.source.spec_sync_offset())
-                .unwrap_or(cal.sync_offset)
+        let supports_frame_sync = self.source.supports_frame_sync();
+        let spec_sync = self.source.spec_sync();
+        let effective_sync = if supports_frame_sync {
+            let base = match spec_sync {
+                Some(sync) => sync,
+                None => cal
+                    .frame_sync()
+                    .map_err(|e| StitchError::Calibration(format!("{e}")))?,
+            };
+            match self.sync_offset {
+                Some(offset) => FrameSync::new(offset, base.drift_ppm())
+                    .map_err(|e| StitchError::Calibration(format!("{e}")))?,
+                None => base,
+            }
         } else {
-            0
+            FrameSync::ZERO
         };
-        if self.source.supports_frame_sync()
+        if supports_frame_sync
             && self.sync_offset.is_none()
-            && self.source.spec_sync_offset().is_none()
+            && spec_sync.is_none()
             && cal.sync_offset != 0
         {
-            log::info!("Sync offset: {} frames (from calibration)", effective_sync);
+            log::info!(
+                "Sync offset: {} frames (from calibration)",
+                effective_sync.offset()
+            );
+        }
+        if supports_frame_sync && effective_sync.drift_ppm() != 0.0 {
+            log::info!(
+                "Sync drift compensation: {:+.2} ppm (camera 1 relative to camera 0)",
+                effective_sync.drift_ppm()
+            );
         }
 
         // Input arity must match the calibration's logical camera count before any
@@ -1177,6 +1195,10 @@ impl StitchJob {
         session.telemetry_mut().set_decode_mode(decode_mode.clone());
 
         let live_audio = opened.audio();
+        let audio_camera_fps = match self.audio {
+            AudioMode::CopyFrom(camera) => opened.camera_fps(camera).unwrap_or(fps),
+            AudioMode::Disabled => fps,
+        };
         let file_source = opened.is_seekable();
         source = opened.into_frame_source();
         let output_color = reco_core::render::color::YuvColor::delivery(source.yuv_color().matrix);
@@ -1210,14 +1232,28 @@ impl StitchJob {
             }
 
             // Create encoder with optional audio passthrough.
-            // File video synchronization skips the leading frames of one camera.
-            // Its passthrough audio resolves from the exact same frame-aligned window.
-            let audio_sync_skip = match self.audio {
-                AudioMode::CopyFrom(0) if effective_sync < 0 => effective_sync.unsigned_abs(),
-                AudioMode::CopyFrom(1) if effective_sync > 0 => effective_sync as u64,
-                _ => 0,
+            // Camera 0 is the unslipped reference timeline so CopyFrom(0) stays
+            // clock-locked to output video across multi-hour drift-compensated exports.
+            // CopyFrom(1) aligns its window origin to camera 1's slipped start frame,
+            // though raw packet copy from camera 1 is not resampled.
+            let audio_start_frame = match self.audio {
+                AudioMode::CopyFrom(camera) if supports_frame_sync => effective_sync
+                    .camera_frame(2, camera, start_frame)
+                    .ok_or(ProcessingWindowError::FrameOverflow { fps })?,
+                _ => start_frame,
             };
-            let audio_window = resolved_window.audio_window(audio_sync_skip)?;
+            if supports_frame_sync
+                && matches!(self.audio, AudioMode::CopyFrom(1))
+                && effective_sync.drift_ppm() != 0.0
+            {
+                log::warn!(
+                    "Passthrough audio from camera 1 is not resampled and may drift at {:+.1} ppm \
+                     relative to camera 0's reference video clock; select camera 0 audio for drift-locked A/V sync",
+                    effective_sync.drift_ppm()
+                );
+            }
+            let audio_window =
+                resolved_window.audio_window_from_frame(audio_start_frame, audio_camera_fps)?;
 
             let enc_config = crate::ffmpeg::encoder::EncoderConfig {
                 encoder_name: self.encoder_name.clone(),

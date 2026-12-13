@@ -212,7 +212,7 @@ impl ProcessingWindow {
 /// [`Self::frame_count`] frames. Audio resolves its origin and end from the
 /// exact same rounded `start_frame` and `frame_count` via
 /// [`Self::audio_start_secs`], [`Self::audio_duration_secs`], and
-/// [`Self::audio_window`], guaranteeing zero sub-frame A/V drift even at
+/// [`Self::audio_window_from_frame`], guaranteeing zero sub-frame A/V drift even at
 /// fractional frame rates (such as 29.97 or 59.94 fps) or fractional start times.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResolvedWindow {
@@ -261,30 +261,40 @@ impl ResolvedWindow {
             .map(|end_frame| end_frame as f64 / self.fps)
     }
 
-    /// Frame-aligned [`ProcessingWindow`] for passthrough audio on a camera
-    /// stream, shifted by `sync_skip_frames` leading frames skipped during
-    /// multi-camera synchronization.
+    /// Frame-aligned [`ProcessingWindow`] for passthrough audio starting at
+    /// `start_frame` on the selected camera's raw timeline (`camera_fps`), with
+    /// duration matching this window's frame count on the output clock (`self.fps`).
     ///
-    /// Both `start` and `end` (when bounded) lie on exact video frame
-    /// boundaries so copied audio starts at the exact same source instant as
-    /// the first encoded video frame.
-    pub fn audio_window(
+    /// Converting the start frame using `camera_fps` keeps the audio origin locked
+    /// to the selected camera's stream clock even when stereo cameras differ slightly
+    /// in nominal rate (e.g. `30` vs `30000/1001`).
+    pub fn audio_window_from_frame(
         &self,
-        sync_skip_frames: u64,
+        start_frame: u64,
+        camera_fps: f64,
     ) -> Result<ProcessingWindow, ProcessingWindowError> {
-        let start_frame = self
-            .start_frame
-            .checked_add(sync_skip_frames)
-            .filter(|&f| f <= MAX_EXACT_FRAME_INDEX)
-            .ok_or(ProcessingWindowError::FrameOverflow { fps: self.fps })?;
-        let start = start_frame as f64 / self.fps;
+        if !camera_fps.is_finite() || camera_fps <= 0.0 {
+            return Err(ProcessingWindowError::InvalidFps { fps: camera_fps });
+        }
+        if start_frame > MAX_EXACT_FRAME_INDEX {
+            return Err(ProcessingWindowError::FrameOverflow { fps: camera_fps });
+        }
+        let start = start_frame as f64 / camera_fps;
         let end = match self.frame_count {
             Some(count) => {
-                let end_frame = start_frame
-                    .checked_add(count)
-                    .filter(|&f| f <= MAX_EXACT_FRAME_INDEX)
-                    .ok_or(ProcessingWindowError::FrameOverflow { fps: self.fps })?;
-                Some(end_frame as f64 / self.fps)
+                if camera_fps == self.fps {
+                    let end_frame = start_frame
+                        .checked_add(count)
+                        .filter(|&f| f <= MAX_EXACT_FRAME_INDEX)
+                        .ok_or(ProcessingWindowError::FrameOverflow { fps: self.fps })?;
+                    Some(end_frame as f64 / self.fps)
+                } else {
+                    let end = start + count as f64 / self.fps;
+                    if !end.is_finite() {
+                        return Err(ProcessingWindowError::FrameOverflow { fps: self.fps });
+                    }
+                    Some(end)
+                }
             }
             None => None,
         };
@@ -384,7 +394,11 @@ mod tests {
         assert_eq!(full.audio_start_secs(), 0.0);
         assert_eq!(full.audio_duration_secs(), None);
         assert_eq!(full.audio_end_secs(), None);
-        assert_eq!(full.audio_window(0).unwrap(), ProcessingWindow::full());
+        assert_eq!(
+            full.audio_window_from_frame(full.start_frame(), fps)
+                .unwrap(),
+            ProcessingWindow::full()
+        );
 
         let start_only = ProcessingWindow::from_start(2.0)
             .unwrap()
@@ -395,7 +409,9 @@ mod tests {
         assert_eq!(start_only.end_frame(), None);
         assert_eq!(start_only.audio_start_secs(), 2.0);
         assert_eq!(
-            start_only.audio_window(0).unwrap(),
+            start_only
+                .audio_window_from_frame(start_only.start_frame(), fps)
+                .unwrap(),
             ProcessingWindow::from_start(2.0).unwrap()
         );
 
@@ -407,7 +423,9 @@ mod tests {
         assert_eq!(end_only.audio_duration_secs(), Some(3.0));
         assert_eq!(end_only.audio_end_secs(), Some(3.0));
         assert_eq!(
-            end_only.audio_window(0).unwrap(),
+            end_only
+                .audio_window_from_frame(end_only.start_frame(), fps)
+                .unwrap(),
             ProcessingWindow::until(3.0).unwrap()
         );
 
@@ -422,7 +440,9 @@ mod tests {
         assert_eq!(bounded.audio_duration_secs(), Some(3.0));
         assert_eq!(bounded.audio_end_secs(), Some(4.0));
         assert_eq!(
-            bounded.audio_window(0).unwrap(),
+            bounded
+                .audio_window_from_frame(bounded.start_frame(), fps)
+                .unwrap(),
             ProcessingWindow::new(1.0, Some(4.0)).unwrap()
         );
         assert_eq!(
@@ -447,7 +467,9 @@ mod tests {
                 let video_start_secs = resolved.start_frame() as f64 / fps;
                 assert_eq!(resolved.audio_start_secs(), video_start_secs);
 
-                let audio = resolved.audio_window(0).unwrap();
+                let audio = resolved
+                    .audio_window_from_frame(resolved.start_frame(), fps)
+                    .unwrap();
                 assert_eq!(audio.start(), video_start_secs);
 
                 if let Some(count) = resolved.frame_count() {
@@ -462,7 +484,9 @@ mod tests {
 
                 // Multi-camera sync skip shifts both audio start and end by exact frame periods.
                 let sync_skip = 17u64;
-                let shifted_audio = resolved.audio_window(sync_skip).unwrap();
+                let shifted_audio = resolved
+                    .audio_window_from_frame(resolved.start_frame() + sync_skip, fps)
+                    .unwrap();
                 assert_eq!(
                     shifted_audio.start(),
                     (resolved.start_frame() + sync_skip) as f64 / fps
@@ -505,9 +529,24 @@ mod tests {
             .resolve(30.0)
             .unwrap();
         assert!(matches!(
-            valid.audio_window(u64::MAX),
+            valid.audio_window_from_frame(u64::MAX, 30.0),
             Err(ProcessingWindowError::FrameOverflow { .. })
         ));
+        assert!(matches!(
+            valid.audio_window_from_frame(0, 0.0),
+            Err(ProcessingWindowError::InvalidFps { .. })
+        ));
+
+        // When camera 1 has a slightly different nominal fps (e.g. 30000/1001 vs 30.0),
+        // the audio start uses camera 1's stream clock while duration uses the output clock.
+        let one_hour = ProcessingWindow::new(3600.0, Some(3610.0))
+            .unwrap()
+            .resolve(30.0)
+            .unwrap();
+        let cam1_fps = 30_000.0 / 1001.0;
+        let cam1_window = one_hour.audio_window_from_frame(107_892, cam1_fps).unwrap();
+        assert!((cam1_window.start() - 107_892.0 / cam1_fps).abs() < 1e-9);
+        assert!((cam1_window.duration().unwrap() - 10.0).abs() < 1e-9);
     }
 
     #[test]

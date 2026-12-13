@@ -403,7 +403,12 @@ fn relative_seek_uses_the_displayed_frame_without_fractional_rounding() {
     let input = reco_io::FileInput::single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
     state
         .playback
-        .open(&[input], None, 0, &state.decoder_cleanup)
+        .open(
+            &[input],
+            None,
+            reco_core::calibration::FrameSync::ZERO,
+            &state.decoder_cleanup,
+        )
         .unwrap();
     state.playback.seek_frame(17).unwrap();
     state.playback.advance_blocking().unwrap();

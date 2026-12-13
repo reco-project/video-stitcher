@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, mpsc::TryRecvError};
 
+use reco_core::calibration::FrameSync;
 use reco_core::render::color::YuvMatrix;
 use reco_core::source::{FrameSource, SourceError, SourceFrame, SourceInfo};
 
@@ -29,9 +30,12 @@ mod windows_tests;
 /// # Timeline
 ///
 /// Frame zero is the first complete aligned set. With exactly two cameras,
-/// a positive sync offset discards leading frames from camera 1 and a
-/// negative offset discards them from camera 0. Offsets are ignored for
-/// all other camera counts. Frame-count metadata is an estimate.
+/// [`FrameSync`] aligns camera 1 to camera 0: a positive sync offset discards
+/// leading frames from camera 1, a negative offset discards them from camera 0,
+/// and a non-zero relative clock drift slips camera 1 by dropping or repeating
+/// a frame whenever `aligned_frame * drift_ppm / 1e6` crosses ±0.5, ±1.5, ...
+/// while keeping camera 0 as the unslipped reference timeline. Offset and drift
+/// are ignored for all other camera counts. Frame-count metadata is an estimate.
 ///
 /// Seeking schedules an absolute aligned frame number. A short forward host
 /// seek may reuse queued frames. Other seeks disconnect the old output and
@@ -90,17 +94,23 @@ pub struct FileSource {
     terminal: Option<Result<(), SourceError>>,
 }
 
-fn frame_set_count(segments: &[Option<Vec<u64>>], sync_offset: i64) -> Option<u64> {
-    let mut shortest = None;
-    for (camera, counts) in segments.iter().enumerate() {
+fn frame_set_count(segments: &[Option<Vec<u64>>], sync: FrameSync) -> Option<u64> {
+    if segments.is_empty() {
+        return None;
+    }
+    let mut totals = Vec::with_capacity(segments.len());
+    for counts in segments {
         let total = counts
             .as_ref()?
             .iter()
-            .try_fold(0u64, |sum, count| sum.checked_add(*count))?
-            .saturating_sub(decode::camera_offset(segments.len(), camera, sync_offset));
-        shortest = Some(shortest.map_or(total, |previous: u64| previous.min(total)));
+            .try_fold(0u64, |sum, count| sum.checked_add(*count))?;
+        totals.push(total);
     }
-    shortest
+    if totals.len() == 2 {
+        Some(sync.aligned_frame_count(totals[0], totals[1]))
+    } else {
+        totals.into_iter().min()
+    }
 }
 
 /// Keep a common source clock only when every camera has usable, compatible timing.
@@ -138,6 +148,7 @@ struct Probe {
     color: ColorMetadata,
     matrix: YuvMatrix,
     rotations: Vec<i32>,
+    camera_fps: Vec<Option<f64>>,
     counts: Vec<Option<Vec<u64>>>,
     exact_counts: Vec<Vec<Option<u64>>>,
     seekable: Vec<bool>,
@@ -150,7 +161,7 @@ struct Probe {
 impl Probe {
     fn open(
         inputs: &[FileInput],
-        offset: i64,
+        sync: FrameSync,
         software: bool,
         #[cfg(feature = "gpu")] gpu: Option<&reco_core::gpu::GpuContext>,
     ) -> Result<Self, SourceError> {
@@ -182,6 +193,7 @@ impl Probe {
         let mut seekable = Vec::with_capacity(inputs.len());
         seekable.push(decoder.is_seekable());
         let fps_rational = decoder.frame_rate().map(|rate| (rate.0, rate.1));
+        let mut camera_fps = vec![fps_rational.map(|(num, den)| f64::from(num) / f64::from(den))];
         let mut sizes = vec![(decoder.width(), decoder.height())];
         let mut info = SourceInfo {
             layout: reco_core::source::StreamLayout::separate(sizes.clone()),
@@ -212,7 +224,9 @@ impl Probe {
                     reason: "camera color ranges differ; mixed full-range and limited-range inputs are not supported".into(),
                 });
             }
-            merge_frame_rate(&mut info, decoder.frame_rate(), input.first())?;
+            let rate = decoder.frame_rate();
+            merge_frame_rate(&mut info, rate, input.first())?;
+            camera_fps.push(rate.map(|r| f64::from(r.0) / f64::from(r.1)));
             first_segments.push(decoder.recording_metadata().ok());
             seekable.push(decoder.is_seekable());
             sizes.push((decoder.width(), decoder.height()));
@@ -234,7 +248,7 @@ impl Probe {
         for warning in probed.reports.iter().flat_map(|report| &report.warnings) {
             log::warn!("{warning}");
         }
-        info.total_frames = frame_set_count(&probed.counts, offset);
+        info.total_frames = frame_set_count(&probed.counts, sync);
         let (color, matrix) =
             ColorMetadata::reconcile(&colors).map_err(|reason| SourceError::Init {
                 path: first.first().display().to_string(),
@@ -247,6 +261,7 @@ impl Probe {
             color,
             matrix,
             rotations,
+            camera_fps,
             counts: probed.counts,
             exact_counts: probed.exact_counts,
             seekable,
@@ -324,19 +339,19 @@ impl FileSource {
     /// to host memory. Set `software_decode` to decode entirely on the CPU.
     pub fn open_host(
         inputs: &[FileInput],
-        sync_offset: i64,
+        sync: FrameSync,
         software_decode: bool,
     ) -> Result<Self, SourceError> {
         let probe = Probe::open(
             inputs,
-            sync_offset,
+            sync,
             software_decode,
             #[cfg(feature = "gpu")]
             None,
         )?;
         Ok(Self::new(
             inputs,
-            sync_offset,
+            sync,
             probe,
             Backend::Host { software_decode },
         ))
@@ -351,16 +366,16 @@ impl FileSource {
     pub fn open(
         inputs: &[FileInput],
         gpu: &reco_core::gpu::GpuContext,
-        sync_offset: i64,
+        sync: FrameSync,
     ) -> Result<Self, SourceError> {
-        let probe = Probe::open(inputs, sync_offset, false, Some(gpu))?;
+        let probe = Probe::open(inputs, sync, false, Some(gpu))?;
         let backend = Backend::native(gpu, &probe).unwrap_or(Backend::Host {
             software_decode: false,
         });
-        Ok(Self::new(inputs, sync_offset, probe, backend))
+        Ok(Self::new(inputs, sync, probe, backend))
     }
 
-    fn new(inputs: &[FileInput], offset: i64, probe: Probe, backend: Backend) -> Self {
+    fn new(inputs: &[FileInput], sync: FrameSync, probe: Probe, backend: Backend) -> Self {
         log::info!(
             "FileSource: {} ({:?})",
             backend.mode(),
@@ -371,7 +386,7 @@ impl FileSource {
             cleanup: DecoderTask::default(),
             inputs: Arc::new(DecodeInputs::new(
                 inputs,
-                offset,
+                sync,
                 backend,
                 &probe.seekable,
                 &probe.exact_counts,
@@ -410,6 +425,12 @@ impl FileSource {
     /// Stream rotation in degrees, or zero if this camera is absent.
     pub fn rotation(&self, camera: reco_core::geometry::CameraIndex) -> i32 {
         self.probe.rotations.get(camera).copied().unwrap_or(0)
+    }
+
+    /// Probed frame rate for `camera`, preserving per-camera nominal differences
+    /// (such as `30` vs `30000/1001`) for audio window origin conversion.
+    pub(crate) fn camera_fps(&self, camera: usize) -> Option<f64> {
+        self.probe.camera_fps.get(camera).copied().flatten()
     }
 
     /// Cached per-recording frame-count estimates for a camera, before synchronization.

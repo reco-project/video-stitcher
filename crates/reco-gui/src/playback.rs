@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use reco_core::calibration::FrameSync;
 use reco_core::core::{PreviewFrame, StitchCore, types::StitchCoreError};
 use reco_core::gpu::GpuContext;
 use reco_core::source::{FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo};
@@ -84,11 +85,11 @@ impl Playback {
         &mut self,
         inputs: &[FileInput],
         gpu: Option<&GpuContext>,
-        sync_offset: i64,
+        sync: FrameSync,
         cleanup: &reco_io::DecoderCleanup,
     ) -> Result<(), SourceError> {
         let spec = SourceSpec::files(inputs.iter().cloned())
-            .and_then(|spec| spec.with_sync_offset(sync_offset))
+            .and_then(|spec| spec.with_frame_sync(sync))
             .map_err(|err| SourceError::Init {
                 path: inputs
                     .first()
@@ -416,7 +417,12 @@ mod tests {
         let cleanup = reco_io::DecoderCleanup::default();
         let mut playback = Playback::new();
         playback
-            .open(std::slice::from_ref(&input), None, 0, &cleanup)
+            .open(
+                std::slice::from_ref(&input),
+                None,
+                FrameSync::ZERO,
+                &cleanup,
+            )
             .unwrap();
         let FrameSet::Yuv420p(before) = playback.decoded_selection().unwrap() else {
             panic!("YUV420P")
@@ -459,7 +465,7 @@ mod tests {
         playback.seek_frame(14).unwrap();
         finish_seek(&mut playback);
         assert_eq!(playback.frame_index(), 15);
-        let mut oracle = reco_io::FileSource::open_host(&[input], 0, false).unwrap();
+        let mut oracle = reco_io::FileSource::open_host(&[input], FrameSync::ZERO, false).unwrap();
         oracle.seek(14).unwrap();
         let FrameSet::Yuv420p(expected) = oracle.next_frame().unwrap().unwrap().images else {
             panic!("YUV420P")
@@ -534,14 +540,15 @@ mod tests {
         let input = FileInput::single(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
         for (cameras, offset) in [(1, 0), (2, -3), (2, 3), (3, 0)] {
             let inputs = vec![input.clone(); cameras];
-            let mut oracle = reco_io::FileSource::open_host(&inputs, offset, false).unwrap();
+            let sync = FrameSync::with_offset(offset);
+            let mut oracle = reco_io::FileSource::open_host(&inputs, sync, false).unwrap();
             let expected: Vec<_> = (0..24)
                 .map(|_| fingerprint(&oracle.next_frame().unwrap().unwrap().images))
                 .collect();
             drop(oracle);
             let cleanup = reco_io::DecoderCleanup::default();
             let mut playback = Playback::new();
-            playback.open(&inputs, None, offset, &cleanup).unwrap();
+            playback.open(&inputs, None, sync, &cleanup).unwrap();
             let mut sequence = 0x54321u64;
             for cycle in 0..24 {
                 for _ in 0..5 {
@@ -597,7 +604,12 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
         state
             .playback
-            .open(&[FileInput::single(path)], None, 0, &state.decoder_cleanup)
+            .open(
+                &[FileInput::single(path)],
+                None,
+                FrameSync::ZERO,
+                &state.decoder_cleanup,
+            )
             .unwrap();
         assert_eq!(state.playback.toggle(), PlayState::Playing);
         app.set_playing(true);
@@ -650,7 +662,7 @@ mod tests {
             .open(
                 &[FileInput::from_segments(vec![path, resized]).unwrap()],
                 None,
-                0,
+                FrameSync::ZERO,
                 &state.decoder_cleanup,
             )
             .unwrap();
@@ -725,7 +737,12 @@ mod tests {
         let cleanup = reco_io::DecoderCleanup::default();
         let mut playback = Playback::new();
         playback
-            .open(&[input.clone(), input.clone()], None, 0, &cleanup)
+            .open(
+                &[input.clone(), input.clone()],
+                None,
+                FrameSync::ZERO,
+                &cleanup,
+            )
             .unwrap();
         if std::env::var_os("RECO_REQUIRE_CUDA").is_some() {
             let Some(source) = &playback.source else {
@@ -756,24 +773,41 @@ mod tests {
         // The probe rejects a missing segment before the candidate starts.
         let broken = FileInput::from_segments(vec![path, missing]).unwrap();
         let error = playback
-            .open(&[input.clone(), broken], None, past_end, &cleanup)
+            .open(
+                &[input.clone(), broken],
+                None,
+                FrameSync::with_offset(past_end),
+                &cleanup,
+            )
             .unwrap_err();
         assert!(matches!(error, SourceError::Init { .. }), "{error}");
         assert_eq!(playback.frame_index(), index);
         assert_eq!(playback.total_frames(), total);
         assert_eq!(first_y(&playback), before);
         let error = playback
-            .open(&[input.clone(), input.clone()], None, past_end, &cleanup)
+            .open(
+                &[input.clone(), input.clone()],
+                None,
+                FrameSync::with_offset(past_end),
+                &cleanup,
+            )
             .unwrap_err();
         assert!(matches!(error, SourceError::Read { .. }), "{error}");
         assert_eq!(first_y(&playback), before);
         assert!(playback.advance_blocking().unwrap());
         playback
-            .open(&[input.clone(), input.clone()], None, 1, &cleanup)
+            .open(
+                &[input.clone(), input.clone()],
+                None,
+                FrameSync::with_offset(1),
+                &cleanup,
+            )
             .unwrap();
         assert_eq!(playback.frame_index(), 1);
         assert_eq!(playback.state(), PlayState::Paused);
-        playback.open(&[input], None, 0, &cleanup).unwrap();
+        playback
+            .open(&[input], None, FrameSync::ZERO, &cleanup)
+            .unwrap();
         playback
             .seek_frame(playback.total_frames().unwrap() / 2)
             .unwrap();

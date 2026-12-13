@@ -40,7 +40,7 @@ Non-KB4 lens models (such as 6-coefficient `insta360`, `opencv_standard`, or Son
 
 When no manual `--sync-offset` is provided, calibration synchronizes cameras in this order:
 
-1. **Multi-probe audio sync (bandpass GCC-PHAT-β)** — Locks the global offset on a wide initial window (up to 60 s) using 300–5000 Hz bandpass GCC-PHAT-β (`β = 0.8`) with parabolic sub-sample interpolation, split-half verification, and video-relative audio track PTS alignment. On longer shared overlaps, pre-aligned 15 s drift probes estimate relative clock drift (`offset_0 + drift_ppm * 1e-6 * t`, in ppm) and warn above 50 ppm; calibration and playback currently apply the rounded fixed frame offset (`offset_0`).
+1. **Multi-probe audio sync (bandpass GCC-PHAT-β)** — Locks the global offset on a wide initial window (up to 60 s) using 300–5000 Hz bandpass GCC-PHAT-β (`β = 0.8`) with parabolic sub-sample interpolation, split-half verification, and video-relative audio track PTS alignment. On longer shared overlaps, pre-aligned 15 s drift probes estimate relative clock drift (`offset_0 + drift_ppm * 1e-6 * t`, in ppm) and persist `sync_drift_ppm` alongside `sync_offset` in the calibration document; calibration frame sampling, file decoding, playback, and stitching apply exact integer frame slips on camera 1 via `FrameSync` while keeping camera 0 as the unslipped reference timeline.
 2. **Native IMU (gyroscope) FFT cross-correlation** — Falls back to overlap-normalized Pearson correlation of embedded native gyroscope magnitudes when audio is absent or uncorrelatable, rejecting ambiguous or periodic traces.
 3. **Manual offset** — If neither signal is usable, Reco requests an explicit `--sync-offset <frames>` (right frame minus left frame; `0` if pre-synced).
 
