@@ -185,7 +185,7 @@ impl super::StitchCore {
         packer.set_full_range(pipeline.source_full_range());
         let gpu = pipeline.gpu();
         let mut encoder = gpu
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("stitch_core_gpu_stacked_pack_ext"),
             });
@@ -199,7 +199,7 @@ impl super::StitchCore {
         {
             crate::profile_scope!("replay_copy_to_staging");
             packer.copy_to_staging(&mut encoder);
-            gpu.queue.submit(Some(encoder.finish()));
+            gpu.queue().submit(Some(encoder.finish()));
         }
 
         {

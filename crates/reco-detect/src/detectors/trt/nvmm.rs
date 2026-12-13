@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use super::{InputLayout, Result};
-use reco_core::interop::cuda::{CUdeviceptr, cuda_ensure_context, cuda_memset_d8};
+use reco_interop::cuda::{CUdeviceptr, cuda_ensure_context, cuda_memset_d8};
 
 // Values verified via offsetof()/printf on Jetson Orin Nano, JetPack 6.
 

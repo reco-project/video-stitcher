@@ -6,7 +6,7 @@ use reco_core::core::types::StackedReplayGpuRecorder;
 use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
 use reco_core::gpu::GpuContext;
 use reco_core::gpu::yuv_stack_packer::{OutputTileSize, StackGridLayout, StackedAtlas};
-use reco_core::interop::cuda::{cuda_2d_copy_dtoh, cuda_ensure_context};
+use reco_interop::cuda::{cuda_2d_copy_dtoh, cuda_ensure_context};
 
 fn options() -> RtspConfig {
     let mut options = config();

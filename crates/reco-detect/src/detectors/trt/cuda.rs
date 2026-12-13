@@ -1,7 +1,7 @@
 //! Owned CUDA allocations and ordered transfers for native TensorRT.
 
 use super::{Result, sys};
-use reco_core::interop::cuda::{CUdeviceptr, cuda_ensure_context};
+use reco_interop::cuda::{CUdeviceptr, cuda_ensure_context};
 use std::ffi::c_void;
 
 fn check(operation: &str, status: i32) -> Result<()> {

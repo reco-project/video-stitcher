@@ -2,12 +2,12 @@
 
 use crate::ffmpeg::decoder::{DecodeError, GpuFrame};
 use reco_core::gpu::GpuContext;
-use reco_core::interop::{
+use reco_core::render::{color::YuvColor, renderer::GpuPixelFormat};
+use reco_interop::{
     cuda::{CudaInteropError, cuda_2d_copy, cuda_ensure_context, cuda_synchronize},
     cuda_lease::{CudaLease, CudaSlotPool},
     vulkan::{Nv12Plane, create_nv12_shared_texture},
 };
-use reco_core::render::{color::YuvColor, renderer::GpuPixelFormat};
 
 pub(crate) fn allocate(
     gpu: &GpuContext,

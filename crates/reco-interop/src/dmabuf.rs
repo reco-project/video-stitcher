@@ -1,9 +1,25 @@
-//! Owned DMA-BUF video frame descriptors shared by Jetson NVMM and Linux VAAPI.
+//! Owned Linux DMA-BUF video frame descriptors and Vulkan import.
+//!
+//! Descriptor types ([`DmaBufFrame`], [`DmaBufFrameInfo`], [`DmaBufPlane`],
+//! [`DmaBufTiling`], [`DmaBufOrigin`]) and [`DRM_FORMAT_MOD_INVALID`] are pure
+//! Rust and remain available without the `gpu` feature. Vulkan DMA-BUF import
+//! and caching require the `gpu` feature.
 
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use crate::render::color::YuvSampleFormat;
+use crate::format::YuvSampleFormat;
+
+#[cfg(feature = "gpu")]
+mod import;
+#[cfg(feature = "gpu")]
+pub use import::{
+    DmaBufImportError, DmaBufTextureCache, DmaBufTextures, import_dmabuf, probe_dmabuf_import,
+    supports_drm_modifier_import,
+};
+
+/// Sentinel DRM modifier indicating an unknown/invalid modifier (`DRM_FORMAT_MOD_INVALID`).
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 /// Memory layout / tiling of a single DMA-BUF plane for Vulkan import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,36 +135,6 @@ impl DmaBufFrame {
     pub fn nvmm_surface_ptr(&self) -> Option<*mut c_void> {
         self.info.nvmm_surface_ptr()
     }
-
-    /// Lifetime-only NVMM fixture. Never import or dereference its descriptors.
-    #[cfg(test)]
-    pub(crate) fn lifetime_test_frame(owner: impl Send + Sync + 'static) -> Self {
-        Self {
-            info: DmaBufFrameInfo {
-                width: 4,
-                height: 2,
-                sample_format: YuvSampleFormat::Unorm8,
-                y: DmaBufPlane {
-                    fd: -1,
-                    offset: 0,
-                    pitch: 4,
-                    object_size: 12,
-                    tiling: DmaBufTiling::Optimal,
-                },
-                uv: DmaBufPlane {
-                    fd: -1,
-                    offset: 8,
-                    pitch: 4,
-                    object_size: 12,
-                    tiling: DmaBufTiling::Optimal,
-                },
-                origin: DmaBufOrigin::Nvmm {
-                    surface_ptr: std::ptr::null_mut(),
-                },
-            },
-            _owner: Arc::new(owner),
-        }
-    }
 }
 
 // SAFETY: the constructor requires immutable, cross-thread metadata and an
@@ -172,7 +158,33 @@ mod tests {
     fn clones_keep_owner_until_last_frame_drops() {
         let owner = Arc::new(());
         let weak = Arc::downgrade(&owner);
-        let frame = DmaBufFrame::lifetime_test_frame(owner);
+        let frame = unsafe {
+            DmaBufFrame::new(
+                DmaBufFrameInfo {
+                    width: 4,
+                    height: 2,
+                    sample_format: YuvSampleFormat::Unorm8,
+                    y: DmaBufPlane {
+                        fd: -1,
+                        offset: 0,
+                        pitch: 4,
+                        object_size: 12,
+                        tiling: DmaBufTiling::Optimal,
+                    },
+                    uv: DmaBufPlane {
+                        fd: -1,
+                        offset: 8,
+                        pitch: 4,
+                        object_size: 12,
+                        tiling: DmaBufTiling::Optimal,
+                    },
+                    origin: DmaBufOrigin::Nvmm {
+                        surface_ptr: std::ptr::null_mut(),
+                    },
+                },
+                owner,
+            )
+        };
         let other = frame.clone();
         drop(frame);
         assert!(weak.upgrade().is_some());

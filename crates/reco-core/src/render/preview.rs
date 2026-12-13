@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use super::color::{YuvColor, YuvSampleFormat};
+use super::color::YuvColor;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use super::color::YuvSampleFormat;
 use super::pipeline::PipelineError;
 use super::renderer::{
     GpuPixelFormat, InputFormat, VideoSampling, video_bind_group, video_plane, video_sampler,
@@ -12,7 +14,7 @@ use crate::gpu::GpuContext;
 use crate::source::FrameSet;
 
 #[cfg(target_os = "windows")]
-use crate::interop::d3d11::D3d11StagingPool;
+use reco_interop::d3d11::D3d11StagingPool;
 
 /// One complete set of prepared camera images, in calibration projection order.
 ///
@@ -172,7 +174,7 @@ impl PreviewStorage {
         &mut self,
         gpu: &GpuContext,
         sizes: &[(u32, u32)],
-        #[allow(unused_variables)] importer: &mut crate::interop::importer::NativeImporter,
+        #[allow(unused_variables)] importer: &mut crate::gpu::importer::NativeImporter,
         frames: FrameSet,
         color: YuvColor,
         rotations: &[i32],
@@ -378,7 +380,7 @@ impl PreviewStorage {
                         slot
                     } else {
                         let imported =
-                            crate::interop::importer::NativeImporter::import_uncached_dmabuf(
+                            crate::gpu::importer::NativeImporter::import_uncached_dmabuf(
                                 gpu, &images,
                             )
                             .map_err(interop_error)?;
@@ -579,10 +581,7 @@ fn video_sampling(
     mut color: YuvColor,
     rotation: i32,
 ) -> Result<VideoSampling, PipelineError> {
-    color.samples = match depth {
-        GpuPixelFormat::Nv12 => YuvSampleFormat::Unorm8,
-        GpuPixelFormat::P010 => YuvSampleFormat::P010,
-    };
+    color.samples = depth.sample_format();
     let orientation = super::renderer::rotation_to_orientation(rotation).map_err(invalid)?;
     Ok(VideoSampling {
         format,

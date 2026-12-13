@@ -188,8 +188,7 @@ fn host_layouts_share_panorama_lens_and_recording_color() {
             let recording = record(&mut core, &planar, pose);
             assert_eq!(recording.len(), (SIZE.0 * SIZE.1 * 3 / 2) as usize);
             let rgb_center = &planar_panorama[center_index() * 4..][..3];
-            let y = matrix
-                .luma()
+            let y = crate::render::color::yuv_matrix_luma(matrix)
                 .iter()
                 .zip(rgb_center)
                 .map(|(weight, code)| weight * f32::from(*code) / 255.0)
@@ -291,8 +290,8 @@ fn paused_host_redraw_releases_source_and_leaves_planes_untouched() {
 #[test]
 #[ignore = "requires NVIDIA CUDA and Vulkan external-memory interop"]
 fn cuda_preview_recycles_leases_while_paused_and_preserves_nv12_p010_pixels() {
-    use crate::interop::cuda::{cuda_ensure_context, cuda_memcpy_htod_2d, cuda_synchronize};
-    use crate::interop::cuda_lease::CudaSlotPool;
+    use reco_interop::cuda::{cuda_ensure_context, cuda_memcpy_htod_2d, cuda_synchronize};
+    use reco_interop::cuda_lease::CudaSlotPool;
     use std::time::{Duration, Instant};
 
     let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {

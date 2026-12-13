@@ -100,9 +100,9 @@ impl StitchSession {
     fn begin_native_reads<'a>(
         &self,
         frame: &'a crate::source::FrameSet,
-    ) -> Option<crate::interop::importer::NativeReadGuard<'a>> {
+    ) -> Option<crate::gpu::importer::NativeReadGuard<'a>> {
         let exec = self.core.executor.gpu()?;
-        crate::interop::importer::NativeImporter::begin_reads(exec.pipeline.gpu(), frame)
+        crate::gpu::importer::NativeImporter::begin_reads(exec.pipeline.gpu(), frame)
     }
 
     fn validate_source_frame(&self, frame: &crate::source::FrameSet) -> Result<(), SessionError> {
@@ -380,9 +380,7 @@ impl StitchSession {
         // Native decode/capture pools need persistent staging. Metal frames
         // retain CVPixelBuffers and render directly from those buffers.
         #[cfg(feature = "gpu")]
-        if source.is_gpu_resident()
-            && crate::interop::importer::NativeImporter::uses_lookahead_pool()
-        {
+        if source.is_gpu_resident() && crate::gpu::importer::NativeImporter::uses_lookahead_pool() {
             let pool_size = crate::lookahead::pool_slots(n).map_err(SessionError::Config)?;
             let per_slot = crate::lookahead::image_bytes(
                 self.core.source_sizes(),
@@ -408,7 +406,7 @@ impl StitchSession {
                 if self.delivery_format() == crate::sink::DeliveryFormat::P010 {
                     self.gpu_exec().prepare_delivery()?;
                 }
-                match self.gpu_exec_ref().pipeline.gpu().lookahead_memory_budget() {
+                match crate::gpu::lookahead_memory_budget(self.gpu_exec_ref().pipeline.gpu()) {
                     Some(vram) => {
                         let budget = vram.usable_bytes;
                         let free = vram.reported_free_bytes;

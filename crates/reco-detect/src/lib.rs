@@ -28,11 +28,11 @@ mod probe;
 // reco-core's responsibilities narrower and removes an unnecessary
 // split.
 //
-// Types used by these that remain in reco-core:
-//   - `reco_core::interop::cuda::*` — CUDA FFI + context mgmt; shared
+// Types used by these that live in reco-interop:
+//   - `reco_interop::cuda::*` — CUDA FFI + context mgmt; shared
 //     with reco-core's zero-copy bridge.
-//   - `reco_core::gpu::GpuContext` — used by `metal_compute`.
-//   - `reco_core::interop::metal::*` — shared Metal texture cache.
+//   - `reco_interop::gpu::GpuContext` (re-exported by `reco_core::gpu`) — used by `metal_compute`.
+//   - `reco_interop::metal::*` — shared Metal texture cache.
 //
 // CUDA kernels (P010→NV12, NV12→RGB CHW, RGBA→RGB CHW) for GPU YOLO preprocess.
 #[cfg(all(

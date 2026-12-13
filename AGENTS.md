@@ -16,6 +16,7 @@ consumer-side workaround.
 
 ## Architecture (Rust + wgpu)
 
+- `crates/reco-interop/` — Thin OS/GPU hardware FFI crate (`GpuContext`, native surface handles, CUDA/Vulkan/DMA-BUF/Metal/D3D11 interop; wgpu-free with `--no-default-features`)
 - `crates/reco-core/` — GPU stitching engine and interactive pose control (library crate, no I/O deps)
 - `crates/reco-cli/` — CLI binary (`reco stitch`, `reco info`, `reco calibrate`, `reco preview`, plus `reco camera` behind `--features gstreamer`)
 - `crates/reco-io/` — Pluggable I/O backends (FFmpeg decode/encode, GStreamer)

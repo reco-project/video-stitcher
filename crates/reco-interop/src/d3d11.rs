@@ -1,6 +1,6 @@
 //! D3D11VA to wgpu zero-copy interop via staging textures.
 //!
-//! Copies FFmpeg's D3D11VA decoded NV12 frames to shared staging textures,
+//! Copies FFmpeg's D3D11VA decoded NV12/P010 frames to shared staging textures,
 //! then imports those into wgpu via DX12 shared handles. Eliminates the
 //! GPU -> CPU -> GPU roundtrip.
 //!
@@ -21,9 +21,11 @@
 //! ensuring staging textures live on the same device as FFmpeg's decode
 //! pool. This avoids cross-device copies which hang on NVIDIA GPUs.
 
-use crate::gpu::GpuContext;
 use std::ffi::c_void;
 use thiserror::Error;
+
+use crate::format::GpuPixelFormat;
+use crate::gpu::GpuContext;
 
 use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, S_OK};
 use windows::Win32::Graphics::Direct3D11::{
@@ -39,18 +41,53 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::IDXGIResource1;
 use windows::core::Interface;
 
+/// One camera's D3D11VA decoded frame: an array texture plus the slice
+/// index within the decode pool.
+///
+/// Retains the texture and pins the decode slice until staging completes.
+pub struct D3d11CameraFrame {
+    pub(crate) texture: Option<ID3D11Texture2D>,
+    pub(crate) slice: usize,
+    _owner: Box<dyn Send>,
+}
+
+impl D3d11CameraFrame {
+    /// Attach the owner that pins the decoded texture slice until staging completes.
+    ///
+    /// # Safety
+    /// A non-null pointer must denote a live `ID3D11Texture2D` on the decode device.
+    /// The owner must prevent reuse of the slice for the entire lifetime of this frame.
+    pub unsafe fn from_raw(texture: *mut c_void, slice: usize, owner: impl Send + 'static) -> Self {
+        let texture = (!texture.is_null()).then(|| {
+            // The caller lends its COM reference; retain a reference for this frame.
+            let borrowed =
+                std::mem::ManuallyDrop::new(unsafe { ID3D11Texture2D::from_raw(texture) });
+            ID3D11Texture2D::clone(&borrowed)
+        });
+        Self {
+            texture,
+            slice,
+            _owner: Box::new(owner),
+        }
+    }
+}
+
 /// Errors from D3D11VA interop.
 #[derive(Debug, Error)]
 pub enum D3d11InteropError {
+    /// A Direct3D 11 or shared-resource operation failed.
     #[error("D3D11: {0}")]
     D3d11(String),
 
+    /// A DXGI operation failed.
     #[error("DXGI: {0}")]
     Dxgi(String),
 
+    /// The active wgpu backend is not DirectX 12.
     #[error("wgpu backend is not DX12")]
     NotDx12,
 
+    /// Staging pool configuration or copy validation failed.
     #[error("staging copy failed: {0}")]
     StagingCopy(String),
 }
@@ -61,10 +98,19 @@ impl From<windows::core::Error> for D3d11InteropError {
     }
 }
 
-impl From<D3d11InteropError> for crate::session::types::SessionError {
-    fn from(e: D3d11InteropError) -> Self {
-        crate::session::types::SessionError::ZeroCopy(e.to_string())
-    }
+/// Checked byte size of one semi-planar 4:2:0 frame set across `sizes`.
+fn staging_frame_bytes(sizes: &[(u32, u32)], bytes_per_sample: usize) -> Result<usize, String> {
+    sizes.iter().try_fold(0usize, |total, &(width, height)| {
+        let y = (width as usize).checked_mul(height as usize);
+        let chroma = (width as usize / 2)
+            .checked_mul(height as usize / 2)
+            .and_then(|n| n.checked_mul(2));
+        y.zip(chroma)
+            .and_then(|(y, uv)| y.checked_add(uv))
+            .and_then(|n| n.checked_mul(bytes_per_sample))
+            .and_then(|n| total.checked_add(n))
+            .ok_or_else(|| "D3D11 staging image byte size overflow".into())
+    })
 }
 
 /// Lazily-initialized D3D11 staging resources.
@@ -123,7 +169,7 @@ pub struct D3d11StagingPool {
     /// Number of complete frame-set slots.
     n_slots: usize,
     /// Pixel format (NV12 8-bit or P010 10-bit).
-    pixel_format: crate::render::renderer::GpuPixelFormat,
+    pixel_format: GpuPixelFormat,
     /// Lazily initialized on first `stage_frames` call.
     state: Option<StagingState>,
 }
@@ -138,7 +184,7 @@ impl D3d11StagingPool {
         gpu: &GpuContext,
         source_sizes: &[(u32, u32)],
         n_slots: usize,
-        pixel_format: crate::render::renderer::GpuPixelFormat,
+        pixel_format: GpuPixelFormat,
     ) -> Result<Self, D3d11InteropError> {
         if !gpu.is_dx12() {
             return Err(D3d11InteropError::NotDx12);
@@ -165,7 +211,7 @@ impl D3d11StagingPool {
                 "invalid staging dimensions or capacity".into(),
             ));
         }
-        crate::lookahead::image_bytes(source_sizes, pixel_format.bytes_per_sample())
+        staging_frame_bytes(source_sizes, pixel_format.bytes_per_sample())
             .and_then(|bytes| {
                 bytes
                     .checked_mul(n_slots)
@@ -228,7 +274,7 @@ impl D3d11StagingPool {
 
         // Create staging textures with shared handles on FFmpeg's device.
         let dxgi_format = match self.pixel_format {
-            crate::render::renderer::GpuPixelFormat::P010 => DXGI_FORMAT_P010,
+            GpuPixelFormat::P010 => DXGI_FORMAT_P010,
             _ => DXGI_FORMAT_NV12,
         };
         let desc = D3D11_TEXTURE2D_DESC {
@@ -255,7 +301,7 @@ impl D3d11StagingPool {
         let mut uv_views: Vec<wgpu::TextureView> = Vec::with_capacity(n);
 
         let bytes_per_frame =
-            crate::lookahead::image_bytes(&self.source_sizes, self.pixel_format.bytes_per_sample())
+            staging_frame_bytes(&self.source_sizes, self.pixel_format.bytes_per_sample())
                 .map_err(D3d11InteropError::StagingCopy)?;
         let total_mb = (bytes_per_frame * self.n_slots) as f64 / (1024.0 * 1024.0);
 
@@ -369,9 +415,11 @@ impl D3d11StagingPool {
         Ok(())
     }
 
-    pub(crate) fn matches_source_device(
+    /// Whether `frame` lives on the same D3D11 device this staging pool has bound to
+    /// (always `true` before lazy initialization).
+    pub fn matches_source_device(
         &self,
-        frame: &crate::source::D3d11CameraFrame,
+        frame: &D3d11CameraFrame,
     ) -> Result<bool, D3d11InteropError> {
         let Some(state) = &self.state else {
             return Ok(true);
@@ -387,10 +435,9 @@ impl D3d11StagingPool {
     ///
     /// All sources must belong to the same decode device. Source textures may be
     /// decoder-aligned, but only each camera's configured image extent is copied.
-    ///
     pub fn stage_frames(
         &mut self,
-        frames: &[crate::source::D3d11CameraFrame],
+        frames: &[D3d11CameraFrame],
         slot: usize,
     ) -> Result<(), D3d11InteropError> {
         if slot >= self.n_slots || frames.len() != self.source_sizes.len() {
@@ -465,7 +512,7 @@ impl D3d11StagingPool {
     }
 
     /// Plane views for one staged frame set, in camera order.
-    pub(crate) fn views(&self, slot: usize) -> Option<Vec<(wgpu::TextureView, wgpu::TextureView)>> {
+    pub fn views(&self, slot: usize) -> Option<Vec<(wgpu::TextureView, wgpu::TextureView)>> {
         let state = self.state.as_ref()?;
         if slot >= self.n_slots {
             return None;
@@ -479,16 +526,12 @@ impl D3d11StagingPool {
     }
 
     /// Frame slot assigned round-robin after reducing the full-width sequence number.
-    pub(crate) fn slot(&self, sequence: u64) -> usize {
+    pub fn slot(&self, sequence: u64) -> usize {
         (sequence % self.n_slots as u64) as usize
     }
 
-    pub(crate) fn matches(
-        &self,
-        sizes: &[(u32, u32)],
-        slots: usize,
-        format: crate::render::renderer::GpuPixelFormat,
-    ) -> bool {
+    /// Whether this staging pool matches the given camera extents, slot count, and pixel format.
+    pub fn matches(&self, sizes: &[(u32, u32)], slots: usize, format: GpuPixelFormat) -> bool {
         self.source_sizes == sizes && self.n_slots == slots && self.pixel_format == format
     }
 }
@@ -559,10 +602,10 @@ fn validate_source(
     desc: &D3D11_TEXTURE2D_DESC,
     slice: usize,
     (width, height): (u32, u32),
-    format: crate::render::renderer::GpuPixelFormat,
+    format: GpuPixelFormat,
 ) -> Result<(), D3d11InteropError> {
     let expected_format = match format {
-        crate::render::renderer::GpuPixelFormat::P010 => DXGI_FORMAT_P010,
+        GpuPixelFormat::P010 => DXGI_FORMAT_P010,
         _ => DXGI_FORMAT_NV12,
     };
     if desc.Width < width
@@ -584,12 +627,11 @@ fn validate_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::renderer::GpuPixelFormat;
 
     #[test]
     #[ignore = "requires a DX12 adapter"]
     fn frame_slot_layout_and_invalid_batches_do_not_allocate_native_resources() {
-        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+        let Some(gpu) = crate::gpu::test_support::gpu_or_skip() else {
             return;
         };
         for sizes in [
@@ -617,9 +659,7 @@ mod tests {
                     ));
                     let null_frames: Vec<_> = sizes
                         .iter()
-                        .map(|_| unsafe {
-                            crate::source::D3d11CameraFrame::from_raw(std::ptr::null_mut(), 0, ())
-                        })
+                        .map(|_| unsafe { D3d11CameraFrame::from_raw(std::ptr::null_mut(), 0, ()) })
                         .collect();
                     // Null pointers are rejected before attempting to borrow a COM reference.
                     assert!(pool.stage_frames(&[], 0).is_err());

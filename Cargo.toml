@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/reco-interop",
     "crates/reco-core",
     "crates/reco-cli",
     "crates/reco-io",

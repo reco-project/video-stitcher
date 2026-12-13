@@ -1,84 +1,40 @@
 //! Nonlinear YCbCr matrix and range conversion shared by render and delivery paths.
 
-/// Supported YCbCr matrix coefficients (ITU-T H.273).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum YuvMatrix {
-    /// BT.709.
-    #[default]
-    Bt709 = 0,
-    /// BT.2020 non-constant luminance.
-    Bt2020Ncl = 1,
-    /// Conventional BT.601 (SMPTE 170M or BT.470BG).
-    Bt601 = 2,
-}
+pub use reco_interop::format::{YuvColor, YuvMatrix, YuvSampleFormat};
 
-impl YuvMatrix {
-    pub(crate) fn luma(self) -> [f32; 3] {
-        match self {
-            Self::Bt709 => [0.2126, 0.7152, 0.0722],
-            Self::Bt2020Ncl => [0.2627, 0.6780, 0.0593],
-            Self::Bt601 => [0.299, 0.587, 0.114],
-        }
+pub(crate) fn yuv_matrix_luma(matrix: YuvMatrix) -> [f32; 3] {
+    match matrix {
+        YuvMatrix::Bt709 => [0.2126, 0.7152, 0.0722],
+        YuvMatrix::Bt2020Ncl => [0.2627, 0.6780, 0.0593],
+        YuvMatrix::Bt601 => [0.299, 0.587, 0.114],
     }
 }
 
-/// Storage of the normalized YCbCr samples supplied to the renderer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum YuvSampleFormat {
-    /// 8-bit samples normalized by 255.
-    #[default]
-    Unorm8,
-    /// 10-bit samples in the upper bits of a 16-bit UNORM plane.
-    P010,
+#[cfg(feature = "gpu")]
+pub(crate) fn yuv_flags(color: YuvColor) -> u32 {
+    u32::from(color.full_range)
+        | ((color.matrix as u32) << 1)
+        | (u32::from(color.samples == YuvSampleFormat::P010) << 3)
 }
 
-/// Matrix, range, and sample storage of a YCbCr image.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct YuvColor {
-    /// Matrix relating nonlinear RGB to YCbCr.
-    pub matrix: YuvMatrix,
-    /// Use the full code range, with chroma centered at 128 (8-bit) or 512 (10-bit).
-    pub full_range: bool,
-    /// Sample storage and normalization.
-    pub samples: YuvSampleFormat,
+pub(crate) fn yuv_encode_range(color: YuvColor) -> (f32, f32, f32) {
+    if color.full_range {
+        (0.0, 255.0, 255.0)
+    } else {
+        (16.0, 219.0, 224.0)
+    }
 }
 
-impl YuvColor {
-    /// Rendered delivery uses 8-bit limited-range samples in the source matrix.
-    pub const fn delivery(matrix: YuvMatrix) -> Self {
-        Self {
-            matrix,
-            full_range: false,
-            samples: YuvSampleFormat::Unorm8,
-        }
-    }
-
-    #[cfg(feature = "gpu")]
-    pub(crate) fn flags(self) -> u32 {
-        u32::from(self.full_range)
-            | ((self.matrix as u32) << 1)
-            | (u32::from(self.samples == YuvSampleFormat::P010) << 3)
-    }
-
-    pub(crate) fn encode_range(self) -> (f32, f32, f32) {
-        if self.full_range {
-            (0.0, 255.0, 255.0)
-        } else {
-            (16.0, 219.0, 224.0)
-        }
-    }
-
-    pub(crate) fn encode_coefficients(self) -> ([f32; 3], [f32; 3], [f32; 3]) {
-        let [kr, kg, kb] = self.matrix.luma();
-        let (cb, cr) = match self.matrix {
-            YuvMatrix::Bt709 => ([-0.1146, -0.3854, 0.5], [0.5, -0.4542, -0.0458]),
-            _ => (
-                [-kr / (2.0 * (1.0 - kb)), -kg / (2.0 * (1.0 - kb)), 0.5],
-                [0.5, -kg / (2.0 * (1.0 - kr)), -kb / (2.0 * (1.0 - kr))],
-            ),
-        };
-        ([kr, kg, kb], cb, cr)
-    }
+pub(crate) fn yuv_encode_coefficients(color: YuvColor) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let [kr, kg, kb] = yuv_matrix_luma(color.matrix);
+    let (cb, cr) = match color.matrix {
+        YuvMatrix::Bt709 => ([-0.1146, -0.3854, 0.5], [0.5, -0.4542, -0.0458]),
+        _ => (
+            [-kr / (2.0 * (1.0 - kb)), -kg / (2.0 * (1.0 - kb)), 0.5],
+            [0.5, -kg / (2.0 * (1.0 - kr)), -kb / (2.0 * (1.0 - kr))],
+        ),
+    };
+    ([kr, kg, kb], cb, cr)
 }
 
 /// Convert normalized YCbCr samples to clamped nonlinear R'G'B' in `[0, 1]`.

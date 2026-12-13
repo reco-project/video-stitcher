@@ -50,7 +50,7 @@ pub fn native_image_budget(
     if let Some(bytes) = explicit_bytes {
         return nonzero(bytes);
     }
-    match gpu.lookahead_memory_budget() {
+    match reco_core::gpu::lookahead_memory_budget(gpu) {
         Some(budget) => nonzero(budget.usable_bytes),
         None => image_budget(None),
     }

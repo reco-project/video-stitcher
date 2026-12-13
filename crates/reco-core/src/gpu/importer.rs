@@ -4,11 +4,11 @@
 //! one cohesive owner for lazy import caches, lookahead staging pools, and
 //! backend-specific completion synchronization:
 //! - Linux CUDA/Vulkan: exclusive leases pinned through [`NativeReadGuard`],
-//!   staged into [`VramPool`] for lookahead.
+//!   staged into [`VramPool`](super::vram_pool::VramPool) for lookahead.
 //! - Linux NVMM / VAAPI: DMA-BUF imports (cached by allocation identity for
 //!   fixed NVMM capture pools, imported directly per frame for VAAPI
 //!   `DRM_PRIME_2`), retired asynchronously via `DmaBufCompletion` on the
-//!   immediate path and staged into [`VramPool`] for lookahead.
+//!   immediate path and staged into [`VramPool`](super::vram_pool::VramPool) for lookahead.
 //! - Apple Metal: `CVPixelBuffer` imports via `MetalTextureCache` with
 //!   queue-completion retention; lookahead retains the pixel buffers directly.
 //! - Windows D3D11VA: `D3D11` -> `DX12` shared staging pool sized for immediate
@@ -47,7 +47,7 @@ impl NativeReadGuard<'_> {
     pub(crate) fn finish(#[allow(unused_mut)] mut self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         if let Some(device) = self.device.take() {
-            crate::gpu::wait_for_reads(&device)?;
+            reco_interop::gpu::wait_for_reads(&device)?;
         }
         Ok(())
     }
@@ -57,7 +57,7 @@ impl Drop for NativeReadGuard<'_> {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some(device) = self.device.take()
-            && let Err(error) = crate::gpu::wait_for_reads(&device)
+            && let Err(error) = reco_interop::gpu::wait_for_reads(&device)
         {
             log::error!("{error}");
         }
@@ -81,13 +81,13 @@ pub(crate) enum ImportedNative<'a> {
     #[cfg(target_os = "linux")]
     DmaBuf {
         views: Vec<(wgpu::TextureView, wgpu::TextureView)>,
-        _textures: Vec<super::dmabuf::DmaBufTextures>,
+        _textures: Vec<reco_interop::dmabuf::DmaBufTextures>,
         _reads: crate::stitch::dmabuf_completion::DmaBufRead,
     },
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     Metal {
         views: Vec<(wgpu::TextureView, wgpu::TextureView)>,
-        _frame: super::metal::ImportedFrame,
+        _frame: reco_interop::metal::ImportedFrame,
         _marker: PhantomData<&'a ()>,
     },
     #[cfg(target_os = "windows")]
@@ -128,19 +128,19 @@ pub(crate) struct NativeImporter {
     #[cfg(target_os = "linux")]
     vram_pool: Option<crate::gpu::vram_pool::VramPool>,
     #[cfg(target_os = "linux")]
-    dmabuf_cache: Option<super::dmabuf::DmaBufTextureCache>,
+    dmabuf_cache: Option<reco_interop::dmabuf::DmaBufTextureCache>,
     #[cfg(target_os = "linux")]
     dmabuf_completion: Option<crate::stitch::dmabuf_completion::DmaBufCompletion>,
     #[cfg(target_os = "linux")]
-    prepared_dmabuf: Option<(u64, Vec<super::dmabuf::DmaBufTextures>)>,
+    prepared_dmabuf: Option<(u64, Vec<reco_interop::dmabuf::DmaBufTextures>)>,
     #[cfg(target_os = "linux")]
     last_staged_slot: Option<(u64, usize)>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    metal_cache: Option<super::metal::MetalTextureCache>,
+    metal_cache: Option<reco_interop::metal::MetalTextureCache>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     metal_imports: u64,
     #[cfg(target_os = "windows")]
-    d3d11_staging: Option<super::d3d11::D3d11StagingPool>,
+    d3d11_staging: Option<reco_interop::d3d11::D3d11StagingPool>,
 }
 
 impl NativeImporter {
@@ -367,7 +367,7 @@ impl NativeImporter {
             )
         })?;
         pool.copy_from_textures(gpu, slot, cameras);
-        if let Err(error) = crate::gpu::wait_for_reads(&gpu.device) {
+        if let Err(error) = reco_interop::gpu::wait_for_reads(gpu.device()) {
             pool.release(slot);
             return Err(error);
         }
@@ -602,10 +602,10 @@ impl NativeImporter {
     pub(crate) fn import_cached_dmabuf(
         &mut self,
         gpu: &GpuContext,
-        cameras: &[crate::source::DmaBufFrame],
+        cameras: &[reco_interop::dmabuf::DmaBufFrame],
     ) -> Result<Vec<(wgpu::Texture, wgpu::Texture)>, String> {
         if self.dmabuf_cache.is_none() {
-            self.dmabuf_cache = Some(super::dmabuf::DmaBufTextureCache::new());
+            self.dmabuf_cache = Some(reco_interop::dmabuf::DmaBufTextureCache::new());
         }
         let cache = self.dmabuf_cache.as_mut().expect("created above");
         for (camera, frame) in cameras.iter().enumerate() {
@@ -625,13 +625,13 @@ impl NativeImporter {
     #[cfg(target_os = "linux")]
     pub(crate) fn import_uncached_dmabuf(
         gpu: &GpuContext,
-        cameras: &[crate::source::DmaBufFrame],
-    ) -> Result<Vec<super::dmabuf::DmaBufTextures>, String> {
+        cameras: &[reco_interop::dmabuf::DmaBufFrame],
+    ) -> Result<Vec<reco_interop::dmabuf::DmaBufTextures>, String> {
         cameras
             .iter()
             .enumerate()
             .map(|(camera, frame)| {
-                super::dmabuf::import_dmabuf(gpu, frame.info())
+                reco_interop::dmabuf::import_dmabuf(gpu, frame.info())
                     .map_err(|e| format!("camera {camera} DMA-BUF import: {e}"))
             })
             .collect()
@@ -641,11 +641,11 @@ impl NativeImporter {
     pub(crate) fn import_metal_frame(
         &mut self,
         gpu: &GpuContext,
-        cameras: &[super::metal::RetainedCVPixelBuffer],
-    ) -> Result<super::metal::ImportedFrame, String> {
+        cameras: &[reco_interop::metal::RetainedCVPixelBuffer],
+    ) -> Result<reco_interop::metal::ImportedFrame, String> {
         if self.metal_cache.is_none() {
             self.metal_cache =
-                Some(super::metal::MetalTextureCache::new(gpu).map_err(|e| e.to_string())?);
+                Some(reco_interop::metal::MetalTextureCache::new(gpu).map_err(|e| e.to_string())?);
         }
         let cache = self.metal_cache.as_mut().expect("created above");
         let imported = cache
@@ -662,7 +662,7 @@ impl NativeImporter {
     fn hold_dmabuf_reads(
         &mut self,
         gpu: &GpuContext,
-        frames: Vec<crate::source::DmaBufFrame>,
+        frames: Vec<reco_interop::dmabuf::DmaBufFrame>,
     ) -> Result<crate::stitch::dmabuf_completion::DmaBufRead, String> {
         if self.dmabuf_completion.is_none() {
             self.dmabuf_completion = Some(crate::stitch::dmabuf_completion::DmaBufCompletion::new(
@@ -681,7 +681,7 @@ impl NativeImporter {
         &mut self,
         gpu: &GpuContext,
         sizes: &[(u32, u32)],
-        cameras: &[crate::source::D3d11CameraFrame],
+        cameras: &[reco_interop::d3d11::D3d11CameraFrame],
         sequence: u64,
         lookahead_frames: usize,
         pixel_format: GpuPixelFormat,
@@ -694,10 +694,10 @@ impl NativeImporter {
             // FFmpeg's D3D11 CopySubresourceRegion is outside wgpu queue ordering.
             // Finish prior GPU reads before overwriting a reused staging slot in
             // both immediate and lookahead modes.
-            crate::gpu::wait_for_reads(gpu.device())?;
+            reco_interop::gpu::wait_for_reads(gpu.device())?;
         } else {
             self.d3d11_staging = Some(
-                super::d3d11::D3d11StagingPool::new(gpu, sizes, slots, pixel_format)
+                reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, slots, pixel_format)
                     .map_err(|e| format!("D3D11 staging pool: {e}"))?,
             );
         }

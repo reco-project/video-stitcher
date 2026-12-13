@@ -9,10 +9,9 @@ src/
   core/           - StitchCore push API (submit frames, preview)
   session/        - StitchSession pull API (sources, lookahead, preview recording, output sinks)
   render/         - GPU pipeline, shared image-plane views, CPU NV12 conversion, viewport dimensions
-  gpu/            - GpuContext, NV12/P010 converter, YUV stack packer
+  gpu/            - Re-exported GpuContext, native frame importer, VRAM pool, NV12/P010 converter, YUV stack packer
   detect/         - Detection/tracking vocabulary (detector, filter, tracker, panner traits)
   geometry/       - World/render poses, virtual camera, matrices, rig correction
-  interop/        - Platform zero-copy (CUDA, Vulkan, Metal, D3D11, DMA-BUF)
   projection/     - S² CameraRig, SphericalMap (Panini/Equirectangular/Cylinder), coverage controller, field ROI
   lens/           - KB4 fisheye model, single-camera lens preview
   stitch/         - Projection-agnostic CPU/GPU stitch executors + agreement tests
@@ -25,7 +24,7 @@ src/
 
 ## What it does NOT own
 
-Source acquisition, codecs and network delivery live in `reco-io` or injected consumers. Concrete inference backends live in `reco-detect`. The core has no FFmpeg, GStreamer or ONNX/TensorRT dependency.
+OS and GPU hardware FFI (`GpuContext` driver queries, CUDA, Vulkan, DMA-BUF, Metal, and D3D11 interop) lives in `reco-interop`. Source acquisition, codecs and network delivery live in `reco-io` or injected consumers. Concrete inference backends live in `reco-detect`. The core has no OS hardware-FFI, FFmpeg, GStreamer or ONNX/TensorRT dependency.
 
 ## Build
 

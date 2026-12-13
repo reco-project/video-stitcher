@@ -39,12 +39,12 @@ pub struct GpuFrame {
 ///
 /// The pixel buffer is backed by an IOSurface and can be imported into
 /// Metal as a texture via `CVMetalTextureCache` without a CPU copy.
-/// Owning a [`reco_core::interop::metal::RetainedCVPixelBuffer`] keeps the
+/// Owning a [`reco_interop::metal::RetainedCVPixelBuffer`] keeps the
 /// surface alive across subsequent decode calls and across thread boundaries.
 #[cfg(all(target_os = "macos", feature = "gpu"))]
 pub struct VtFrame {
     /// Retained `CVPixelBufferRef` from the decoded AVFrame (`frame->data[3]`).
-    pub pixel_buffer: reco_core::interop::metal::RetainedCVPixelBuffer,
+    pub pixel_buffer: reco_interop::metal::RetainedCVPixelBuffer,
     /// Frame width in pixels.
     pub width: u32,
     /// Frame height in pixels.

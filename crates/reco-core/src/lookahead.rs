@@ -118,56 +118,6 @@ pub(crate) fn unified_memory_budget_bytes(
     usize::try_from(budget).unwrap_or(usize::MAX)
 }
 
-/// Snapshot of macOS Mach `vm_statistics64` page counters and physical RAM size.
-#[cfg(any(
-    all(feature = "gpu", any(target_os = "macos", target_os = "ios")),
-    test
-))]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct MacosVmSample {
-    pub free_count: u32,
-    pub speculative_count: u32,
-    pub external_page_count: u32,
-    pub purgeable_count: u32,
-    pub internal_page_count: u32,
-    pub wire_count: u32,
-    pub compressor_page_count: u32,
-    pub page_size: u64,
-    pub host_total: u64,
-}
-
-/// Compute conservatively reclaimable host memory in bytes from a macOS
-/// `vm_statistics64` sample.
-///
-/// Counts truly free pages (`free_count - speculative_count`, since XNU nests
-/// speculative readahead inside `free_count`) plus clean file-backed cache
-/// (`external_page_count`) and volatile discardable pages (`purgeable_count`),
-/// capped at `host_total - (app + wired + compressed)`. Active/inactive
-/// anonymous app memory, wired kernel/driver memory, and compressed pages are
-/// excluded so lookahead retention does not induce compressor thrashing.
-#[cfg(any(
-    all(feature = "gpu", any(target_os = "macos", target_os = "ios")),
-    test
-))]
-pub(crate) fn macos_vm_available_bytes(sample: MacosVmSample) -> u64 {
-    let free_pages =
-        u64::from(sample.free_count).saturating_sub(u64::from(sample.speculative_count));
-    let direct_avail = free_pages
-        .saturating_add(u64::from(sample.external_page_count))
-        .saturating_add(u64::from(sample.purgeable_count))
-        .saturating_mul(sample.page_size);
-
-    let app_pages =
-        u64::from(sample.internal_page_count).saturating_sub(u64::from(sample.purgeable_count));
-    let used_bytes = app_pages
-        .saturating_add(u64::from(sample.wire_count))
-        .saturating_add(u64::from(sample.compressor_page_count))
-        .saturating_mul(sample.page_size);
-    let unused_ram = sample.host_total.saturating_sub(used_bytes);
-
-    direct_avail.min(unused_ram)
-}
-
 /// Tracks owned image allocations in the lookahead buffer.
 pub(crate) struct ImageBudget {
     retained: usize,
@@ -365,72 +315,5 @@ mod tests {
         // Bogus free=0 on a discrete driver still falls back to 70% of total.
         let bogus_free = discrete_vram_budget_bytes(0, 5_520_000_000);
         assert_eq!(bogus_free, (5_520_000_000f64 * 0.70) as usize);
-    }
-
-    #[test]
-    fn macos_vm_available_excludes_app_wired_compressed_and_speculative() {
-        let page = 16_384u64; // Apple Silicon 16 KiB pages
-        let total = 16 * GIB; // 1,048,576 pages
-
-        // Typical 16 GiB Apple Silicon state:
-        // free=180k (includes speculative=10k -> 170k truly free),
-        // external=250k, purgeable=20k (subset of internal=320k -> 300k app),
-        // wired=240k, compressor=60k.
-        let typical = macos_vm_available_bytes(MacosVmSample {
-            free_count: 180_000,
-            speculative_count: 10_000,
-            external_page_count: 250_000,
-            purgeable_count: 20_000,
-            internal_page_count: 320_000,
-            wire_count: 240_000,
-            compressor_page_count: 60_000,
-            page_size: page,
-            host_total: total,
-        });
-        assert_eq!(typical, (170_000 + 250_000 + 20_000) * page);
-
-        // Compressor thrashing (issue #469 vm_stat): ~5k free, heavy compressor/wired.
-        let thrashing = macos_vm_available_bytes(MacosVmSample {
-            free_count: 5_000,
-            speculative_count: 500,
-            external_page_count: 10_000,
-            purgeable_count: 1_000,
-            internal_page_count: 500_000,
-            wire_count: 250_000,
-            compressor_page_count: 280_000,
-            page_size: page,
-            host_total: total,
-        });
-        assert_eq!(thrashing, (4_500 + 10_000 + 1_000) * page);
-        assert!(thrashing < 512 * 1024 * 1024);
-
-        // Non-atomic counter race: speculative_count > free_count and
-        // purgeable_count > internal_page_count must saturate cleanly without underflow.
-        let raced = macos_vm_available_bytes(MacosVmSample {
-            free_count: 1_000,
-            speculative_count: 5_000,
-            external_page_count: 20_000,
-            purgeable_count: 10_000,
-            internal_page_count: 5_000,
-            wire_count: 200_000,
-            compressor_page_count: 0,
-            page_size: page,
-            host_total: total,
-        });
-        assert_eq!(raced, (20_000 + 10_000) * page);
-
-        // When used pages exceed host_total, availability clamps to 0.
-        let oversubscribed = macos_vm_available_bytes(MacosVmSample {
-            free_count: 100_000,
-            speculative_count: 0,
-            external_page_count: 100_000,
-            purgeable_count: 0,
-            internal_page_count: 600_000,
-            wire_count: 400_000,
-            compressor_page_count: 200_000,
-            page_size: page,
-            host_total: total,
-        });
-        assert_eq!(oversubscribed, 0);
     }
 }

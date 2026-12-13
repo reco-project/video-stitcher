@@ -18,7 +18,7 @@ use reco_core::detect::detector::{
     ChromaPlanes, CudaNv12Frame, Detection, Detector, DetectorError, DetectorFrame,
 };
 use reco_core::geometry::CameraIndex;
-use reco_core::interop::cuda::{
+use reco_interop::cuda::{
     CUdeviceptr, cuda_ensure_context, cuda_memcpy_htod_2d, is_cuda_available,
 };
 

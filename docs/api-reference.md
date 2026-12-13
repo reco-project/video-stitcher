@@ -19,7 +19,7 @@ Reco is structured as modular Rust crates (`edition = "2024"`, MSRV **1.92**). M
 
 ### GPU Context & Executors
 
-- **`GpuContext`** (`reco_core::gpu`, requires `gpu` feature) — Initializes `wgpu` 28, selects the platform backend, queries optional NV12/P010/16-bit texture support, and reports adapter/driver metadata and `LookaheadMemoryBudget`.
+- **`GpuContext`** (`reco_interop::gpu`, re-exported at `reco_core::gpu`, requires `gpu` feature) — Initializes `wgpu` 28, selects the platform backend, queries optional NV12/P010/16-bit texture support, and reports adapter/driver metadata and raw `DeviceMemoryInfo` (consumed by `reco_core::gpu::lookahead_memory_budget` to compute `LookaheadMemoryBudget`).
 - **`StitchExecutor` / `Executor`** (`reco_core::stitch`) — Unified execution enum (`Executor::Gpu(GpuExecutor)` or `Executor::Cpu(CpuExecutor)`). Building `reco-core` with `--no-default-features` omits `wgpu` entirely while keeping `CpuExecutor`, `StitchCore`, `StitchSession::with_executor`, geometry, calibration, and CPU NV12 delivery.
 
 ### Pluggable I/O Traits
@@ -97,11 +97,18 @@ let telemetry = session.telemetry_snapshot();
 
 ## Cargo Feature Flags
 
+### `reco-interop`
+
+| Feature | Default | Description |
+| --- | --- | --- |
+| `gpu` | Yes | Enables `wgpu` 28 `GpuContext` and platform zero-copy FFI (CUDA, Vulkan, DMA-BUF, Metal, D3D11) |
+| `profiling` | No | Enables `tracing` instrumentation spans (zero-cost when off) |
+
 ### `reco-core`
 
 | Feature | Default | Description |
 | --- | --- | --- |
-| `gpu` | Yes | Enables `wgpu` 28 rendering, GPU YUV conversion, and platform zero-copy interop |
+| `gpu` | Yes | Enables `wgpu` 28 rendering, GPU YUV conversion, and `reco-interop/gpu` native frame import |
 | `profiling` | No | Activates `profile_scope!` and `tracing` instrumentation spans (zero-cost when off) |
 
 ### `reco-io`
@@ -109,7 +116,7 @@ let telemetry = session.telemetry_snapshot();
 | Feature | Default | Description |
 | --- | --- | --- |
 | `ffmpeg` | Yes | FFmpeg file/RTSP decode, encoder catalog, muxers, audio passthrough, RTMP |
-| `gpu` | Yes | Enables `reco-core/gpu` for zero-copy decode and GPU encoding paths |
+| `gpu` | Yes | Enables `reco-core/gpu` and `reco-interop/gpu` for zero-copy decode and GPU encoding paths |
 | `gstreamer` | No | GStreamer live camera ingest (Linux / Jetson NVMM) |
 | `rpi` | No | Raspberry Pi FFmpeg SAND pixel-format extensions |
 | `profiling` | No | Enables `tracing` spans in I/O paths |

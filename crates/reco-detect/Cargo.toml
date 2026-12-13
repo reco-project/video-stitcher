@@ -19,10 +19,11 @@ directml = ["ort", "ort/directml"]
 load-dynamic = ["ort", "ort/load-dynamic", "dep:libloading"]
 tensorrt-native = ["dep:libloading"]
 ncnn = []
-profiling = ["reco-core/profiling"]
+profiling = ["reco-core/profiling", "reco-interop/profiling"]
 
 [dependencies]
 reco-core = { path = "../reco-core" }
+reco-interop = { path = "../reco-interop" }
 # Pin `api-24` explicitly because ort 2.0.0-rc.15 defaults to `api-31`,
 # while desktop packaging and CI (`scripts/*-desktop.json`, `release.yml`)
 # ship ONNX Runtime 1.24.4. Targeting C API 24 keeps `load-dynamic`

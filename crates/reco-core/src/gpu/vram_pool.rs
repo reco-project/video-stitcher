@@ -62,7 +62,7 @@ impl VramPool {
         for i in 0..n_slots {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let create_tex = |label: &str, fmt, w, h| {
-                    gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    gpu.device().create_texture(&wgpu::TextureDescriptor {
                         label: Some(label),
                         size: wgpu::Extent3d {
                             width: w,
@@ -141,7 +141,7 @@ impl VramPool {
         let dst = &self.slots[slot];
         assert_eq!(sources.len(), dst.textures.len());
         let mut encoder = gpu
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("vram_pool_copy"),
             });
@@ -180,7 +180,7 @@ impl VramPool {
             copy_tex(&mut encoder, uv, &textures[1], width / 2, height / 2);
         }
 
-        gpu.queue.submit(std::iter::once(encoder.finish()));
+        gpu.queue().submit(std::iter::once(encoder.finish()));
     }
 
     pub(crate) fn camera_views(&self, slot: usize) -> Vec<(wgpu::TextureView, wgpu::TextureView)> {
@@ -238,7 +238,7 @@ impl VramPool {
 ///
 /// For unified-memory GPUs (such as Apple Silicon), use
 /// [`unified_lookahead_budget_bytes`] or
-/// [`crate::gpu::GpuContext::lookahead_memory_budget`].
+/// [`crate::gpu::lookahead_memory_budget`].
 pub fn lookahead_budget_bytes(free_vram: u64, total_vram: u64) -> usize {
     crate::lookahead::discrete_vram_budget_bytes(free_vram, total_vram)
 }

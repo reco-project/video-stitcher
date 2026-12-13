@@ -2252,7 +2252,7 @@ impl VideoDecoder {
         // `self.decoded_frame` until the next receive call; `retain` increments
         // its CoreFoundation retain count so `VtFrame` owns an independent ref.
         let pixel_buffer =
-            unsafe { reco_core::interop::metal::RetainedCVPixelBuffer::retain(cv_pixel_buffer) };
+            unsafe { reco_interop::metal::RetainedCVPixelBuffer::retain(cv_pixel_buffer) };
 
         Ok(VtFrame {
             pixel_buffer,
@@ -2332,11 +2332,8 @@ impl VideoDecoder {
                     ));
                 }
                 profile_scope!("decode_cuda_ready");
-                reco_core::interop::cuda::cuda_wait_stream(
-                    device.cuda_ctx.cast(),
-                    device.stream.cast(),
-                )
-                .map_err(|error| DecodeError::ConversionError(error.to_string()))?;
+                reco_interop::cuda::cuda_wait_stream(device.cuda_ctx.cast(), device.stream.cast())
+                    .map_err(|error| DecodeError::ConversionError(error.to_string()))?;
             }
             match frames.sw_format {
                 ffi::AVPixelFormat::AV_PIX_FMT_NV12 => {

@@ -14,8 +14,9 @@
 //! - `VK_KHR_external_memory_fd` specification
 //! - wgpu HAL interop API (`texture_from_raw`, `create_texture_from_hal`)
 
+use crate::cuda::{CUdeviceptr, CudaImageMemory, CudaInteropError};
+use crate::format::GpuPixelFormat;
 use crate::gpu::GpuContext;
-use crate::interop::cuda::{CudaImageMemory, CudaInteropError};
 
 pub(crate) fn require_matching_cuda_device(gpu: &GpuContext) -> Result<(), CudaInteropError> {
     let render_uuid = unsafe {
@@ -31,7 +32,7 @@ pub(crate) fn require_matching_cuda_device(gpu: &GpuContext) -> Result<(), CudaI
             .get_physical_device_properties2(device.raw_physical_device(), &mut properties);
         id.device_uuid
     };
-    let decode_uuid = crate::interop::cuda::default_cuda_device_uuid()?;
+    let decode_uuid = crate::cuda::default_cuda_device_uuid()?;
     // Reject other render devices without creating a CUDA context on this thread.
     if render_uuid != decode_uuid {
         return Err(CudaInteropError::DeviceMismatch);
@@ -39,7 +40,7 @@ pub(crate) fn require_matching_cuda_device(gpu: &GpuContext) -> Result<(), CudaI
     matching_devices(
         render_uuid,
         decode_uuid,
-        crate::interop::cuda::get_cuda_device_uuid()?,
+        crate::cuda::get_cuda_device_uuid()?,
     )
 }
 
@@ -64,30 +65,14 @@ pub struct SharedTexture {
     pub texture: wgpu::Texture,
     /// The CUDA device pointer to the shared memory.
     /// Used for `cuMemcpy2D` from NVDEC output to this texture.
-    pub cuda_ptr: crate::interop::cuda::CUdeviceptr,
+    pub cuda_ptr: CUdeviceptr,
     /// Pitch (row stride in bytes) of the Vulkan image.
     /// May differ from `width * bpp` due to alignment requirements.
     pub pitch: usize,
 }
 
 /// Create a wgpu texture backed by CUDA shared memory.
-///
-/// This is the main entry point for zero-copy interop. The returned texture
-/// can be used in wgpu bind groups just like any other texture, but its memory
-/// is shared with CUDA — writes via `cuMemcpy2D` are visible to wgpu.
-///
-/// # Arguments
-/// - `gpu`: the wgpu GPU context (must be Vulkan backend)
-/// - `width`, `height`: texture dimensions in pixels
-/// - `format`: wgpu texture format (e.g. `R8Unorm` for Y/U/V planes)
-///
-/// # Errors
-/// - `NotVulkan` if the wgpu backend is not Vulkan
-/// - `DeviceMismatch` if allocation, decode and rendering devices differ
-/// - `CudaError` if CUDA import or mapping fails
-/// - `VulkanError` if image allocation, export or initialization fails
-#[cfg(target_os = "linux")]
-pub fn create_shared_texture(
+fn create_shared_texture(
     gpu: &GpuContext,
     width: u32,
     height: u32,
@@ -391,22 +376,25 @@ pub enum Nv12Plane {
     Uv,
 }
 
-/// Create a shared texture sized and formatted for an NV12 plane.
+/// Create a CUDA/Vulkan shared texture sized and formatted for an NV12/P010 plane.
 ///
-/// This is a convenience wrapper around [`create_shared_texture`] that
-/// infers the wgpu format and dimensions from the plane type and pixel
-/// format. The texture formats are determined by
-/// `GpuPixelFormat::y_format()` and `GpuPixelFormat::uv_format()`.
+/// Infers the wgpu texture format and dimensions from the plane type and pixel
+/// format (`GpuPixelFormat::y_format()` and `GpuPixelFormat::uv_format()`).
 ///
 /// Unorm normalization maps both 8-bit and 16-bit values to `[0.0, 1.0]`
 /// in the shader, so the fragment shader works unchanged across formats.
-#[cfg(target_os = "linux")]
+///
+/// # Errors
+/// - `NotVulkan` if the wgpu backend is not Vulkan
+/// - `DeviceMismatch` if allocation, decode and rendering devices differ
+/// - `CudaError` if CUDA import or mapping fails
+/// - `VulkanError` if image allocation, export or initialization fails
 pub fn create_nv12_shared_texture(
     gpu: &GpuContext,
     width: u32,
     height: u32,
     plane: Nv12Plane,
-    pixel_format: crate::render::renderer::GpuPixelFormat,
+    pixel_format: GpuPixelFormat,
 ) -> Result<SharedTexture, CudaInteropError> {
     match plane {
         Nv12Plane::Y => create_shared_texture(gpu, width, height, pixel_format.y_format()),
@@ -436,7 +424,7 @@ mod tests {
             if self.enabled(record.metadata()) {
                 eprintln!("{}: {}", record.target(), record.args());
                 if (record.level() == log::Level::Error && record.target().starts_with("wgpu"))
-                    || record.target().contains("interop::cuda")
+                    || record.target().contains("reco_interop::cuda")
                 {
                     self.0.fetch_add(1, Ordering::Relaxed);
                 }
@@ -585,7 +573,7 @@ mod tests {
     #[test]
     #[ignore = "requires NVIDIA CUDA and Vulkan external-memory interop"]
     fn shared_texture_preserves_cuda_pixels() {
-        use crate::interop::cuda::{cuda_ensure_context, cuda_memcpy_htod_2d, cuda_synchronize};
+        use crate::cuda::{cuda_ensure_context, cuda_memcpy_htod_2d, cuda_synchronize};
         capture_validation_errors();
         let gpu = GpuContext::new_blocking().unwrap();
         assert!(

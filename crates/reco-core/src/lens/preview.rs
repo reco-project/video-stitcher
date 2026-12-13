@@ -116,7 +116,7 @@ impl LensPreviewRenderer {
             width > 0 && height > 0,
             "lens preview output dimensions must be non-zero"
         );
-        let device = &gpu.device;
+        let device = gpu.device();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lens_preview"),
@@ -213,10 +213,10 @@ impl LensPreviewRenderer {
         let mut uniforms = build_gpu_uniforms(&mvp, params, false, 0.0, sampling);
         uniforms.lens_preview[0] = params.correction;
 
-        gpu.queue
+        gpu.queue()
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let output = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let output = gpu.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("lens_preview_output"),
             size: wgpu::Extent3d {
                 width: self.width,
@@ -235,7 +235,7 @@ impl LensPreviewRenderer {
         let output_view = output.create_view(&Default::default());
 
         let mut encoder = gpu
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("lens_preview_encode"),
             });
@@ -243,7 +243,7 @@ impl LensPreviewRenderer {
         let pipeline = if sampling.extended() {
             self.extended_pipeline.get_or_init(|| {
                 create_pipeline(
-                    &gpu.device,
+                    gpu.device(),
                     &self.pipeline_layout,
                     &self.shader,
                     self.output_format,
@@ -277,7 +277,7 @@ impl LensPreviewRenderer {
             pass.draw(0..6, 0..1);
         }
 
-        gpu.queue.submit(Some(encoder.finish()));
+        gpu.queue().submit(Some(encoder.finish()));
         Ok(output)
     }
 }
@@ -339,7 +339,7 @@ mod tests {
             LensPreviewRenderer::new(&gpu, width, height, wgpu::TextureFormat::Rgba8Unorm);
         let mut converter = YuvConverter::new(&gpu, width, height).unwrap();
         let mut storage = PreviewStorage::default();
-        let mut importer = crate::interop::importer::NativeImporter::default();
+        let mut importer = crate::gpu::importer::NativeImporter::default();
         let chroma = vec![128; (width * height / 4) as usize];
         let lens = Lens::fisheye(
             1024,
@@ -405,7 +405,7 @@ mod tests {
                         .unwrap();
                     let output = preview.render(&frame, 0, &lens).unwrap();
                     let empty = gpu
-                        .device
+                        .device()
                         .create_command_encoder(&Default::default())
                         .finish();
                     assert!(
@@ -444,7 +444,7 @@ mod tests {
         };
         let mut preview = LensPreviewRenderer::new(&gpu, 8, 8, wgpu::TextureFormat::Rgba8Unorm);
         let mut storage = PreviewStorage::default();
-        let mut importer = crate::interop::importer::NativeImporter::default();
+        let mut importer = crate::gpu::importer::NativeImporter::default();
         let image = std::sync::Arc::new(Yuv420pData {
             size: (8, 8),
             y: vec![160; 64],
@@ -469,10 +469,10 @@ mod tests {
             preview.render(&frame, 0, &lens).unwrap();
             assert_eq!(
                 preview.extended_pipeline.get().is_some(),
-                color.flags() != 0
+                crate::render::color::yuv_flags(color) != 0
             );
         }
-        gpu.device
+        gpu.device()
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
     }
@@ -488,7 +488,7 @@ mod tests {
             LensPreviewRenderer::new(&gpu, out_w, out_h, wgpu::TextureFormat::Rgba8Unorm);
         let mut converter = YuvConverter::new(&gpu, out_w, out_h).unwrap();
         let mut storage = PreviewStorage::default();
-        let mut importer = crate::interop::importer::NativeImporter::default();
+        let mut importer = crate::gpu::importer::NativeImporter::default();
         let lens = Lens::fisheye(
             src_w,
             src_h,
@@ -539,7 +539,7 @@ mod tests {
         let output = preview.render(&frame, 0, &lens).unwrap();
         assert_eq!((output.width(), output.height()), (out_w, out_h));
         let empty = gpu
-            .device
+            .device()
             .create_command_encoder(&Default::default())
             .finish();
         assert!(

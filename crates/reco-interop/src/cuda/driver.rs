@@ -1,24 +1,4 @@
-//! CUDA memory, copies and external-resource interop.
-//!
-//! Enables NVDEC-decoded frames to reach wgpu textures without
-//! leaving the GPU. Imports Vulkan-owned image memory on Linux into
-//! persistent CUDA mappings.
-//!
-//! ## Architecture (inspired by [Gyroflow](https://github.com/gyroflow/gyroflow)'s approach)
-//!
-//! ```text
-//! NVDEC decode → CUDA device memory (FFmpeg)
-//!        ↓  cuMemcpy2D (GPU-to-GPU, no CPU)
-//! Vulkan-owned linear image (exported fd, imported by CUDA)
-//!        ↓  shared allocation
-//! wgpu texture (via HAL) → render pipeline
-//! ```
-//!
-//! ## Platform Support
-//!
-//! - **Linux**: POSIX file descriptor sharing (`VK_KHR_external_memory_fd`)
-//! - **Windows**: CUDA memory and kernel operations, without graphics imports.
-//! - CUDA is loaded dynamically — no compile-time CUDA SDK dependency.
+//! Dynamic CUDA Driver API loader, memory/copy wrappers, and PTX kernel launch.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -33,7 +13,12 @@ pub enum CudaInteropError {
 
     /// CUDA API call returned an error.
     #[error("CUDA error {code} in {function}")]
-    CudaError { function: &'static str, code: i32 },
+    CudaError {
+        /// CUDA driver entry point that returned the non-zero status.
+        function: &'static str,
+        /// Raw `CUresult` error code.
+        code: i32,
+    },
 
     /// Vulkan interop failed.
     #[error("Vulkan interop: {0}")]
@@ -65,8 +50,8 @@ const CU_MEMORYTYPE_DEVICE: u32 = 2;
 /// CUDA UUID (16 bytes, matching Vulkan's device UUID).
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct CUuuid {
-    pub bytes: [u8; 16],
+struct CUuuid {
+    bytes: [u8; 16],
 }
 
 /// 2D memory copy descriptor.

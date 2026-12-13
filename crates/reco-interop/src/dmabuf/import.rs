@@ -19,35 +19,41 @@ use ash::vk;
 use thiserror::Error;
 use wgpu::hal::api::Vulkan;
 
+use super::{DRM_FORMAT_MOD_INVALID, DmaBufFrameInfo, DmaBufPlane, DmaBufTiling};
+use crate::format::YuvSampleFormat;
 use crate::gpu::GpuContext;
-use crate::render::color::YuvSampleFormat;
-use crate::source::{DmaBufFrameInfo, DmaBufPlane, DmaBufTiling};
-
-/// Sentinel DRM modifier indicating an unknown/invalid modifier (`DRM_FORMAT_MOD_INVALID`).
-pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 /// Serializes raw Vulkan queue submissions performed during DMA-BUF acquire barriers.
 static RAW_SUBMIT_LOCK: Mutex<()> = Mutex::new(());
 
+/// Errors returned while validating or importing a Linux DMA-BUF frame into Vulkan.
 #[derive(Debug, Error)]
 pub enum DmaBufImportError {
+    /// The active wgpu backend is not Vulkan.
     #[error("wgpu backend is not Vulkan")]
     NotVulkan,
+    /// A required Vulkan external-memory or DRM-modifier extension is missing.
     #[error("missing required Vulkan extension: {0}")]
     MissingExtension(&'static str),
+    /// The frame dimensions, sample format, or DRM modifier layout are unsupported.
     #[error("unsupported DMA-BUF layout: {0}")]
     UnsupportedLayout(String),
+    /// A Vulkan API call failed during image creation, memory binding, or acquire.
     #[error("Vulkan error: {0}")]
     Vulkan(String),
+    /// Duplicating a DMA-BUF file descriptor via `fcntl(F_DUPFD_CLOEXEC)` failed.
     #[error("dup() failed: {0}")]
     DupFd(std::io::Error),
+    /// Querying kernel inode identity via `fstat` failed.
     #[error("DMA-buf identity query failed: {0}")]
     Identity(std::io::Error),
 }
 
 /// Y + UV textures imported from a semi-planar NV12 or P010 DMA-BUF frame.
 pub struct DmaBufTextures {
+    /// Imported Y (luma) plane texture (`R8Unorm` or `R16Unorm`).
     pub y_texture: wgpu::Texture,
+    /// Imported UV (interleaved chroma) plane texture (`Rg8Unorm` or `Rg16Unorm`).
     pub uv_texture: wgpu::Texture,
 }
 
@@ -129,6 +135,7 @@ fn stat_fd(fd: i32) -> Result<(libc::dev_t, libc::ino_t), DmaBufImportError> {
 }
 
 impl DmaBufTextureCache {
+    /// Create an empty DMA-BUF texture cache.
     pub fn new() -> Self {
         Self {
             cache: HashMap::with_capacity(8),
@@ -222,7 +229,7 @@ pub fn probe_dmabuf_import(
 /// Import a semi-planar NV12 or P010 DMA-BUF frame as two wgpu textures (`Y`, `UV`).
 ///
 /// Each plane's fd is duplicated internally (`F_DUPFD_CLOEXEC`); the caller
-/// must still keep the owning [`DmaBufFrame`](crate::source::DmaBufFrame) alive
+/// must still keep the owning [`DmaBufFrame`](super::DmaBufFrame) alive
 /// until all submitted GPU reads complete so the producer cannot overwrite or
 /// recycle the underlying surface.
 pub fn import_dmabuf(
@@ -902,8 +909,8 @@ fn wrap_vulkan_texture(
 
 #[cfg(test)]
 mod tests {
+    use super::super::DmaBufOrigin;
     use super::*;
-    use crate::source::DmaBufOrigin;
     use std::os::fd::AsRawFd;
 
     fn sample_info(
@@ -938,7 +945,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU backend"]
     fn rejected_import_releases_duplicated_descriptor() {
-        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+        let Some(gpu) = crate::gpu::test_support::gpu_or_skip() else {
             return;
         };
         let file = tempfile::NamedTempFile::new().unwrap();

@@ -156,7 +156,7 @@ pub(crate) mod test_support {
     #[cfg(feature = "gpu")]
     pub fn gpu_with_test_limits(limits: wgpu::Limits) -> Option<GpuContext> {
         let shared = gpu_or_skip()?;
-        gpu_result_or_skip(pollster::block_on(shared.with_test_limits(limits)))
+        gpu_result_or_skip(shared.with_limits_blocking(limits))
     }
 
     /// Acquire a dedicated `wgpu::Device` on the shared `wgpu::Instance` and
@@ -167,8 +167,8 @@ pub(crate) mod test_support {
     #[allow(dead_code)]
     pub fn gpu_dedicated_device() -> Option<GpuContext> {
         let shared = gpu_or_skip()?;
-        let limits = shared.device.limits();
-        gpu_result_or_skip(pollster::block_on(shared.with_test_limits(limits)))
+        let limits = shared.device().limits();
+        gpu_result_or_skip(shared.with_limits_blocking(limits))
     }
 
     /// Apply the same adapter availability rule to custom test contexts.
@@ -2422,7 +2422,7 @@ mod tests {
             return;
         };
         let mut storage = PreviewStorage::default();
-        let mut importer = crate::interop::importer::NativeImporter::default();
+        let mut importer = crate::gpu::importer::NativeImporter::default();
         for n in [3usize, 4usize] {
             let sizes = vec![(16u32, 16u32); n];
             let frames = FrameSet::Nv12(

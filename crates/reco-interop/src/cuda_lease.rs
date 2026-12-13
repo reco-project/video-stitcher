@@ -19,14 +19,10 @@ use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
 
-use super::cuda::CudaInteropError;
-use super::vulkan::{Nv12Plane, SharedTexture, create_nv12_shared_texture};
-use crate::detect::detector::CudaNv12Frame;
+use crate::cuda::{CudaInteropError, CudaNv12Frame};
+use crate::format::{GpuPixelFormat, YuvColor};
 use crate::gpu::GpuContext;
-use crate::render::{
-    color::{YuvColor, YuvSampleFormat},
-    renderer::GpuPixelFormat,
-};
+use crate::vulkan::{Nv12Plane, SharedTexture, create_nv12_shared_texture};
 
 /// A double-buffered pool for one camera, shareable across decoder generations.
 #[derive(Clone)]
@@ -42,11 +38,7 @@ impl CudaSlotPool {
         rotation: i32,
     ) -> Result<Self, CudaInteropError> {
         let color = YuvColor {
-            samples: if format == GpuPixelFormat::P010 {
-                YuvSampleFormat::P010
-            } else {
-                YuvSampleFormat::Unorm8
-            },
+            samples: format.sample_format(),
             ..color
         };
         let allocate = || {
@@ -99,7 +91,8 @@ impl CudaLease {
         (&image.y_view, &image.uv_view)
     }
 
-    pub(crate) fn device(&self) -> &wgpu::Device {
+    /// Borrow the wgpu device that owns the imported shared textures.
+    pub fn device(&self) -> &wgpu::Device {
         &self.0.image().device
     }
 
@@ -286,9 +279,9 @@ mod tests {
     #[test]
     #[ignore = "requires NVIDIA CUDA and Vulkan external-memory interop"]
     fn cuda_leases_describe_nv12_and_p010_planes() {
-        use crate::render::color::YuvMatrix;
+        use crate::format::{YuvMatrix, YuvSampleFormat};
 
-        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+        let Some(gpu) = crate::gpu::test_support::gpu_or_skip() else {
             return;
         };
         assert!(gpu.supports_zero_copy());

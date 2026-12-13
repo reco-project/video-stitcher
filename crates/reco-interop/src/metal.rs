@@ -1,10 +1,10 @@
-//! Metal/VideoToolbox interop for macOS zero-copy decode.
+//! Metal/VideoToolbox interop for macOS/iOS zero-copy decode.
 //!
 //! Imports VideoToolbox-decoded `CVPixelBuffer`s into wgpu textures via
 //! `CVMetalTextureCache`, avoiding CPU copies. The flow:
 //!
-//! 1. VideoToolbox decodes H.264 -> `CVPixelBuffer` (IOSurface-backed)
-//! 2. `CVMetalTextureCacheCreateTextureFromImage` maps each NV12 plane to an `MTLTexture`
+//! 1. VideoToolbox decodes H.264/HEVC -> `CVPixelBuffer` (IOSurface-backed)
+//! 2. `CVMetalTextureCacheCreateTextureFromImage` maps each NV12/P010 plane to an `MTLTexture`
 //! 3. `wgpu::Device::create_texture_from_hal::<Metal>()` wraps it as a `wgpu::Texture`
 //!
 //! ## References
@@ -14,6 +14,7 @@
 
 use std::ffi::c_void;
 
+use crate::format::GpuPixelFormat;
 use crate::gpu::GpuContext;
 
 // ---------------------------------------------------------------------------
@@ -59,17 +60,11 @@ unsafe extern "C" {
 
     fn CVMetalTextureGetTexture(image: CVMetalTextureRef) -> *mut c_void;
 
-    pub(crate) fn CVPixelBufferGetPixelFormatType(pixel_buffer: CVPixelBufferRef) -> u32;
+    fn CVPixelBufferGetPixelFormatType(pixel_buffer: CVPixelBufferRef) -> u32;
     fn CVPixelBufferGetPlaneCount(pixel_buffer: CVPixelBufferRef) -> usize;
     fn CVPixelBufferGetDataSize(pixel_buffer: CVPixelBufferRef) -> usize;
-    pub(crate) fn CVPixelBufferGetWidthOfPlane(
-        pixel_buffer: CVPixelBufferRef,
-        plane_index: u64,
-    ) -> u64;
-    pub(crate) fn CVPixelBufferGetHeightOfPlane(
-        pixel_buffer: CVPixelBufferRef,
-        plane_index: u64,
-    ) -> u64;
+    fn CVPixelBufferGetWidthOfPlane(pixel_buffer: CVPixelBufferRef, plane_index: u64) -> u64;
+    fn CVPixelBufferGetHeightOfPlane(pixel_buffer: CVPixelBufferRef, plane_index: u64) -> u64;
 
     fn CVPixelBufferRetain(pixel_buffer: CVPixelBufferRef) -> CVPixelBufferRef;
     fn CVPixelBufferRelease(pixel_buffer: CVPixelBufferRef);
@@ -105,7 +100,7 @@ const K_CV_PIXEL_FORMAT_420_YP_CB_CR_10_BI_PLANAR_FULL_RANGE: u32 = 0x78663230; 
 /// Read the pixel format FourCC from a CVPixelBuffer.
 ///
 /// Wraps `CVPixelBufferGetPixelFormatType` so downstream crates
-/// (reco-detect's Metal preprocess) don't need their own FFI
+/// (`reco-detect`'s Metal preprocess) don't need their own FFI
 /// declaration. Returns raw `u32`; compare against `0x34323066`
 /// ("420f", full-range NV12) or `0x34323076` ("420v", video-range).
 ///
@@ -122,10 +117,8 @@ pub unsafe fn pixel_buffer_format(cv_pixel_buffer: CVPixelBufferRef) -> u32 {
 // Error type
 // ---------------------------------------------------------------------------
 
-fn metal_video_layout(
-    fourcc: u32,
-) -> Result<(crate::render::renderer::GpuPixelFormat, bool), MetalInteropError> {
-    use crate::render::renderer::GpuPixelFormat::{Nv12, P010};
+fn metal_video_layout(fourcc: u32) -> Result<(GpuPixelFormat, bool), MetalInteropError> {
+    use GpuPixelFormat::{Nv12, P010};
     match fourcc {
         K_CV_PIXEL_FORMAT_420_YP_CB_CR_8_BI_PLANAR_VIDEO_RANGE => Ok((Nv12, false)),
         K_CV_PIXEL_FORMAT_420_YP_CB_CR_8_BI_PLANAR_FULL_RANGE => Ok((Nv12, true)),
@@ -199,13 +192,13 @@ impl RetainedCVPixelBuffer {
         self.ptr
     }
 
-    pub(crate) fn video_layout(
-        &self,
-    ) -> Result<(crate::render::renderer::GpuPixelFormat, bool), MetalInteropError> {
+    /// Query the `(pixel_format, full_range)` layout reported by the pixel buffer's FourCC.
+    pub fn video_layout(&self) -> Result<(GpuPixelFormat, bool), MetalInteropError> {
         metal_video_layout(unsafe { CVPixelBufferGetPixelFormatType(self.as_ptr()) })
     }
 
-    pub(crate) fn data_size(&self) -> usize {
+    /// Total byte size reported by `CVPixelBufferGetDataSize` for this retained surface.
+    pub fn data_size(&self) -> usize {
         // SAFETY: this wrapper retains a valid CVPixelBuffer for its lifetime.
         unsafe { CVPixelBufferGetDataSize(self.ptr) }
     }
@@ -408,7 +401,7 @@ impl MetalTextureCache {
         }
         let format = unsafe { CVPixelBufferGetPixelFormatType(cv_pixel_buffer) };
         let (pixel_format, _) = metal_video_layout(format)?;
-        let is_10bit = pixel_format == crate::render::renderer::GpuPixelFormat::P010;
+        let is_10bit = pixel_format == GpuPixelFormat::P010;
 
         if !self.logged_format {
             let w = unsafe { CVPixelBufferGetWidthOfPlane(cv_pixel_buffer, 0) };
@@ -432,7 +425,10 @@ impl MetalTextureCache {
         Ok((y, uv))
     }
 
-    pub(crate) fn import_frame(
+    /// Import a complete camera-ordered set of retained pixel buffers, retiring
+    /// their CoreVideo handles through queue completion when the returned
+    /// [`ImportedFrame`] drops.
+    pub fn import_frame(
         &mut self,
         cameras: &[RetainedCVPixelBuffer],
         gpu: &GpuContext,
@@ -555,24 +551,33 @@ impl Drop for RetainedMetalTexture {
     }
 }
 
-/// Holds the complete native import through all wgpu reads submitted within its scope.
-pub(crate) struct ImportedFrame {
+/// Holds a complete camera-ordered Metal import through all wgpu reads
+/// submitted within its scope.
+///
+/// On drop, defers release of the underlying CoreVideo texture and pixel-buffer
+/// references to `wgpu::Queue::on_submitted_work_done` unless dismissed with
+/// [`Self::discard_unsubmitted`].
+pub struct ImportedFrame {
     planes: Vec<(ImportedPlaneTexture, ImportedPlaneTexture)>,
     queue: wgpu::Queue,
 }
 
 impl ImportedFrame {
-    pub(crate) fn textures(
+    /// Borrow camera-ordered `(Y, UV)` imported plane textures.
+    pub fn textures(
         &self,
     ) -> impl ExactSizeIterator<Item = (&wgpu::Texture, &wgpu::Texture)> + Clone {
         self.planes.iter().map(|(y, uv)| (&y.texture, &uv.texture))
     }
 
-    pub(crate) fn discard_unsubmitted(mut self) {
+    /// Release native owners immediately when no GPU work referencing this
+    /// import was submitted to the queue.
+    pub fn discard_unsubmitted(mut self) {
         self.planes.clear();
     }
 
-    pub(crate) fn views(&self) -> Vec<(wgpu::TextureView, wgpu::TextureView)> {
+    /// Create default `(Y, UV)` texture views for each camera in this import.
+    pub fn views(&self) -> Vec<(wgpu::TextureView, wgpu::TextureView)> {
         self.textures()
             .map(|(y, uv)| {
                 (
@@ -599,22 +604,4 @@ impl Drop for ImportedFrame {
         // Submission/readback polling drives release, including after errors.
         self.queue.on_submitted_work_done(move || drop(owners));
     }
-}
-
-/// Validate that a `CVPixelBuffer` has a supported pixel format.
-///
-/// Returns `true` for NV12 (`420v`/`420f`) and P010 (`x420`/`xf20`) formats.
-///
-/// # Safety
-///
-/// `cv_pixel_buffer` must be a valid, non-null `CVPixelBufferRef`.
-pub unsafe fn is_supported_format(cv_pixel_buffer: CVPixelBufferRef) -> bool {
-    let format = unsafe { CVPixelBufferGetPixelFormatType(cv_pixel_buffer) };
-    matches!(
-        format,
-        K_CV_PIXEL_FORMAT_420_YP_CB_CR_8_BI_PLANAR_VIDEO_RANGE
-            | K_CV_PIXEL_FORMAT_420_YP_CB_CR_8_BI_PLANAR_FULL_RANGE
-            | K_CV_PIXEL_FORMAT_420_YP_CB_CR_10_BI_PLANAR_VIDEO_RANGE
-            | K_CV_PIXEL_FORMAT_420_YP_CB_CR_10_BI_PLANAR_FULL_RANGE
-    )
 }

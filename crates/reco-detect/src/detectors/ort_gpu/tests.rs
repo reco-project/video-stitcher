@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::letterbox::Letterbox;
-use reco_core::interop::cuda::cuda_memcpy_htod_2d;
+use reco_interop::cuda::cuda_memcpy_htod_2d;
 
 use crate::detectors::tensor_probe::MODEL;
 

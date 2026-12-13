@@ -103,7 +103,7 @@ impl StitchSession {
         mut timing: crate::telemetry::FrameTiming,
         frame_t0: Instant,
         ctx: &FrameLoopContext,
-        #[cfg(feature = "gpu")] native_reads: Option<crate::interop::importer::NativeReadGuard<'_>>,
+        #[cfg(feature = "gpu")] native_reads: Option<crate::gpu::importer::NativeReadGuard<'_>>,
     ) -> Result<(), SessionError> {
         #[allow(unused_mut)]
         let mut upload_time = Duration::ZERO;

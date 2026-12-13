@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use reco_core::interop::cuda::{CUdeviceptr, CudaInteropError, CudaKernel};
+use reco_interop::cuda::{CUdeviceptr, CudaInteropError, CudaKernel};
 
 const CUDA_ERROR_INVALID_VALUE: i32 = 1;
 
@@ -148,7 +148,7 @@ pub(crate) fn p010_plane_to_nv12(
             code: CUDA_ERROR_INVALID_VALUE,
         });
     }
-    reco_core::interop::cuda::cuda_ensure_context()?;
+    reco_interop::cuda::cuda_ensure_context()?;
     let kernel = get_p010_kernel()?;
     let block = (128, 2, 1); // Matches the PTX entry's required block dimensions.
     let grid = (width.div_ceil(block.0), height.div_ceil(block.1), 1);
@@ -168,7 +168,7 @@ pub(crate) fn p010_plane_to_nv12(
     unsafe {
         kernel.launch(grid, block, 0, &mut args)?;
     }
-    reco_core::interop::cuda::cuda_synchronize()?;
+    reco_interop::cuda::cuda_synchronize()?;
     Ok(())
 }
 
@@ -473,7 +473,7 @@ pub(crate) fn nv12_to_rgb_chw(
     let (mut cw_val, mut ch_val) =
         letterbox_content(src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale).ok_or_else(invalid)?;
 
-    reco_core::interop::cuda::cuda_ensure_context()?;
+    reco_interop::cuda::cuda_ensure_context()?;
     let kernel = get_nv12_kernel()?;
 
     let block = (16u32, 16u32, 1u32);
@@ -518,7 +518,7 @@ pub(crate) fn nv12_to_rgb_chw(
         kernel.launch(grid, block, 0, &mut args)?;
     }
 
-    reco_core::interop::cuda::cuda_synchronize()?;
+    reco_interop::cuda::cuda_synchronize()?;
     Ok(())
 }
 
@@ -753,7 +753,7 @@ pub(crate) fn rgba_to_rgb_chw(
     let (mut cw_val, mut ch_val) =
         letterbox_content(src_w, src_h, dst_w, dst_h, pad_x, pad_y, scale).ok_or_else(invalid)?;
 
-    reco_core::interop::cuda::cuda_ensure_context()?;
+    reco_interop::cuda::cuda_ensure_context()?;
     let kernel = get_rgba_kernel()?;
 
     let block = (16u32, 16u32, 1u32);
@@ -790,7 +790,7 @@ pub(crate) fn rgba_to_rgb_chw(
         kernel.launch(grid, block, 0, &mut args)?;
     }
 
-    reco_core::interop::cuda::cuda_synchronize()?;
+    reco_interop::cuda::cuda_synchronize()?;
     Ok(())
 }
 

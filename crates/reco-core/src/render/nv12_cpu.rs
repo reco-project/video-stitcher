@@ -101,8 +101,9 @@ pub fn rgba_to_nv12_with_color_into(
         (f(rgba[i]), f(rgba[i + 1]), f(rgba[i + 2]))
     };
 
-    let ([kr, kg, kb], [cb_r, cb_g, _], [_, cr_g, cr_b]) = color.encode_coefficients();
-    let (y_offset, y_scale, c_scale) = color.encode_range();
+    let ([kr, kg, kb], [cb_r, cb_g, _], [_, cr_g, cr_b]) =
+        super::color::yuv_encode_coefficients(color);
+    let (y_offset, y_scale, c_scale) = super::color::yuv_encode_range(color);
     for row in 0..h {
         for col in 0..w {
             let (r, g, b) = px_rgb(col, row);

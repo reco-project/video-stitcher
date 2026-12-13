@@ -65,10 +65,10 @@ jobs:
             fi
           }
 
-          echo "reco_core=$(match '^(crates/reco-core/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)')" >> "$GITHUB_OUTPUT"
+          echo "reco_core=$(match '^(crates/reco-core/|crates/reco-interop/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)')" >> "$GITHUB_OUTPUT"
           echo "deps=$(match '^(Cargo\.toml$|Cargo\.lock$|crates/[^/]+/Cargo\.toml$|deny\.toml$|\.github/deny-dev-advisories\.inc$)')" >> "$GITHUB_OUTPUT"
           echo "ffmpeg_sdk=$(match '^(scripts/|\.github/actions/linux-desktop-sdk/|crates/reco-io/|Cargo\.lock$)')" >> "$GITHUB_OUTPUT"
-          echo "inference=$(match '^(crates/reco-detect/|crates/reco-autocam/|Cargo\.lock$)')" >> "$GITHUB_OUTPUT"
+          echo "inference=$(match '^(crates/reco-detect/|crates/reco-autocam/|crates/reco-interop/|Cargo\.lock$)')" >> "$GITHUB_OUTPUT"
 
   # ===========================================================================
   # Stage 1 — PR fast gate (required by branch protection on main).
@@ -101,9 +101,10 @@ jobs:
   #
   # Runs default workspace unit and integration tests without software lavapipe,
   # --features profiling, or repeated wgpu-free rebuilds (all covered in Stage 2
-  # via rust-extended.yml). Because reco-core has no workspace dependencies, PRs
-  # to dev that do not touch reco-core or Cargo/toolchain files run downstream
-  # workspace tests directly (~35s vs ~6-8m for reco-core's coverage-map tests).
+  # via rust-extended.yml). Because reco-core only depends on reco-interop, PRs
+  # to dev that do not touch reco-core, reco-interop, or Cargo/toolchain files
+  # run downstream workspace tests directly (~35s vs ~6-8m for reco-core's
+  # coverage-map tests).
   # ===========================================================================
   test:
     name: Test

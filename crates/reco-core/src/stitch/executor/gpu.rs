@@ -83,7 +83,7 @@ pub struct GpuExecutor {
     pub(crate) pipeline: StitchPipeline,
     /// Native imports and lookahead staging. Populated lazily by the
     /// native import/stage methods; empty for pure CPU-frame consumers.
-    pub(crate) importer: crate::interop::importer::NativeImporter,
+    pub(crate) importer: crate::gpu::importer::NativeImporter,
     /// Prepared 2-slot preview frame storage, sharing native import caches
     /// through `importer`.
     preview: crate::render::preview::PreviewStorage,
@@ -140,7 +140,7 @@ impl GpuExecutor {
         pipeline.set_full_range(config.full_range);
         Ok(Self {
             pipeline,
-            importer: crate::interop::importer::NativeImporter::default(),
+            importer: crate::gpu::importer::NativeImporter::default(),
             preview: Default::default(),
             delivery: None,
             delivery_format,
@@ -284,7 +284,7 @@ impl GpuExecutor {
         &mut self,
         native: &'a crate::source::NativeFrameSet,
         sequence: u64,
-    ) -> Result<crate::interop::importer::ImportedNative<'a>, String> {
+    ) -> Result<crate::gpu::importer::ImportedNative<'a>, String> {
         let gpu = self.pipeline.gpu();
         let sizes = self.pipeline.source_sizes();
         self.importer

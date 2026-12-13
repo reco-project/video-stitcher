@@ -1,9 +1,7 @@
 //! Pixel-level CUDA preprocessing checks.
 
 use super::*;
-use reco_core::interop::cuda::{
-    cuda_mem_alloc, cuda_mem_free, cuda_memcpy_dtoh, cuda_memcpy_htod_2d,
-};
+use reco_interop::cuda::{cuda_mem_alloc, cuda_mem_free, cuda_memcpy_dtoh, cuda_memcpy_htod_2d};
 
 #[test]
 fn invalid_rgba_layouts_fail_before_cuda_initialization() {
@@ -104,7 +102,7 @@ fn invalid_nv12_layouts_fail_before_cuda_initialization() {
 #[test]
 #[ignore = "requires NVIDIA CUDA"]
 fn rgba_normalization_preserves_channels_stride_and_guards() {
-    reco_core::interop::cuda::cuda_ensure_context().unwrap();
+    reco_interop::cuda::cuda_ensure_context().unwrap();
     const GUARD: usize = 8;
     for (width, height) in [(1, 1), (17, 9), (31, 33), (640, 640), (1280, 1280)] {
         for padding in [0, 1, 32, 256] {
@@ -164,7 +162,7 @@ fn rgba_normalization_preserves_channels_stride_and_guards() {
 #[test]
 #[ignore = "requires NVIDIA CUDA"]
 fn rgba_letterbox_preserves_nearest_sampling_stride_and_overwrites_padding() {
-    reco_core::interop::cuda::cuda_ensure_context().unwrap();
+    reco_interop::cuda::cuda_ensure_context().unwrap();
     const DST: u32 = 16;
     const GUARD: usize = 8;
     const OUT_LEN: usize = (DST * DST * 3) as usize;
@@ -269,7 +267,7 @@ fn invalid_p010_layouts_fail_before_cuda_initialization() {
 #[test]
 #[ignore = "requires NVIDIA CUDA"]
 fn p010_conversion_matches_high_bytes_with_padding_and_partial_blocks() {
-    reco_core::interop::cuda::cuda_ensure_context().unwrap();
+    reco_interop::cuda::cuda_ensure_context().unwrap();
     const GUARD: usize = 32;
     for (width, height) in [
         (1, 1),
@@ -355,7 +353,7 @@ impl Drop for Buffer {
 }
 
 fn check_tensor(sizes: &[(u32, u32)], y_pitch: u32, uv_pitch: u32, p010: bool) {
-    reco_core::interop::cuda::cuda_ensure_context().unwrap();
+    reco_interop::cuda::cuda_ensure_context().unwrap();
     const DST: u32 = 16;
     let poison = vec![-99.0f32; (DST * DST * 3) as usize];
     let tensor = Buffer::bytes(bytemuck::cast_slice(&poison));
@@ -462,7 +460,7 @@ fn p010_strides_and_shape_changes_preserve_tensor_pixels() {
 #[test]
 #[ignore = "requires NVIDIA CUDA"]
 fn nv12_range_expansion_matches_neutral_and_chromatic_samples() {
-    reco_core::interop::cuda::cuda_ensure_context().unwrap();
+    reco_interop::cuda::cuda_ensure_context().unwrap();
     for (luma, u, v) in [(16u8, 128u8, 128u8), (235, 128, 128), (64, 96, 160)] {
         let y = Buffer::bytes(&[luma; 8]);
         let uv = Buffer::bytes(&[u, v, u, v]);

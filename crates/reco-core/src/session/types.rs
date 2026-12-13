@@ -142,7 +142,7 @@ pub enum SessionError {
     /// Metal interop error (macOS zero-copy).
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
     #[error("Metal interop: {0}")]
-    MetalInterop(#[from] crate::interop::metal::MetalInteropError),
+    MetalInterop(#[from] reco_interop::metal::MetalInteropError),
 
     /// Zero-copy setup or runtime error.
     #[error("zero-copy: {0}")]
@@ -151,6 +151,13 @@ pub enum SessionError {
     /// Missing or invalid configuration.
     #[error("config: {0}")]
     Config(String),
+}
+
+#[cfg(all(feature = "gpu", target_os = "windows"))]
+impl From<reco_interop::d3d11::D3d11InteropError> for SessionError {
+    fn from(e: reco_interop::d3d11::D3d11InteropError) -> Self {
+        Self::ZeroCopy(e.to_string())
+    }
 }
 
 // Compile-time assertion: every error type reachable
@@ -287,7 +294,7 @@ impl StitchSessionBuilder {
 
         let gpu = match self.gpu {
             Some(g) => g,
-            None => pollster::block_on(GpuContext::new())?,
+            None => GpuContext::new_blocking()?,
         };
 
         let config = SessionConfig {
