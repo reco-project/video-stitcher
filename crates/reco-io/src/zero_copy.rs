@@ -4,15 +4,14 @@
 //! hardware devices, and mode labels) is driven directly by
 //! [`crate::ffmpeg::decoder::ALL_DECODE_PATHS`].
 
-#[cfg(target_os = "linux")]
-pub(crate) mod cuda;
-
 #[cfg(target_os = "windows")]
 use std::sync::Mutex;
 
 use reco_core::gpu::GpuContext;
 use reco_core::render::{color::YuvColor, renderer::GpuPixelFormat};
-use reco_core::source::{FrameSet, NativeFrameSet};
+use reco_core::source::FrameSet;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+use reco_core::source::NativeFrameSet;
 
 use crate::decode_stream::Cancel;
 #[cfg(target_os = "linux")]
@@ -24,14 +23,17 @@ use crate::ffmpeg::decoder::catalog::{DecodePathSpec, HOST_FILE_MODE_LABEL, file
 use crate::ffmpeg::decoder::catalog::{HOST_RTSP_MODE_LABEL, rtsp_zero_copy_path};
 use crate::ffmpeg::decoder::{DecodeBackend, DecodeError, SharedHwDevice, VideoDecoder};
 
-#[cfg(target_os = "linux")]
-use reco_interop::cuda_lease::{CudaLease, CudaSlotPool};
 #[cfg(target_os = "windows")]
 use reco_interop::d3d11::D3d11CameraFrame;
-#[cfg(target_os = "linux")]
-use reco_interop::dmabuf::DmaBufFrame;
 #[cfg(target_os = "macos")]
 use reco_interop::metal::RetainedCVPixelBuffer;
+#[cfg(target_os = "linux")]
+use reco_interop::{
+    cuda::{CudaInteropError, cuda_2d_copy, cuda_ensure_context, cuda_synchronize},
+    cuda_lease::{CudaLease, CudaSlotPool},
+    dmabuf::DmaBufFrame,
+    vulkan::{Nv12Plane, create_nv12_shared_texture},
+};
 
 /// Whether the active GPU device exposes the plane texture features needed for
 /// importing separate Y and UV zero-copy planes (`R8`/`RG8` or `R16Unorm`/`RG16Unorm`).
@@ -82,10 +84,6 @@ pub(crate) struct NativeDelivery {
 
 impl NativeDelivery {
     /// Select and initialize native zero-copy delivery for a probed file source.
-    ///
-    /// Returns `None` (logging the reason on allocation/feature fallback) when the
-    /// catalog does not enable zero-copy for this backend/topology or GPU interop
-    /// setup fails.
     pub(crate) fn select_file(
         gpu: &GpuContext,
         backend: DecodeBackend,
@@ -106,55 +104,59 @@ impl NativeDelivery {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (color, rotations);
-        match spec.backend {
-            #[cfg(target_os = "linux")]
-            DecodeBackend::Cuda => cuda::allocate(gpu, sizes, pixel_format, color, rotations)
-                .inspect_err(|error| log::info!("CUDA shared textures unavailable: {error}"))
-                .ok()
-                .map(|pools| Self {
-                    spec,
-                    kind: DeliveryKind::Cuda {
-                        pools,
-                        format: pixel_format,
-                    },
-                }),
-            #[cfg(target_os = "linux")]
-            DecodeBackend::Vaapi => {
-                if !gpu.supports_dmabuf_zero_copy() {
-                    log::info!("VAAPI DMA-BUF Vulkan import unavailable on this GPU");
-                    return None;
-                }
-                Some(Self {
-                    spec,
-                    kind: DeliveryKind::Vaapi,
-                })
-            }
-            #[cfg(target_os = "windows")]
-            DecodeBackend::D3d11va => {
-                reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, 1, pixel_format)
-                    .inspect_err(|error| log::info!("D3D11 shared textures unavailable: {error}"))
-                    .ok()?;
-                crate::ffmpeg::decoder::create_shared_hw_device()
-                    .filter(|device| device.backend() == DecodeBackend::D3d11va)
-                    .map(|device| Self {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        {
+            match spec.backend {
+                #[cfg(target_os = "linux")]
+                DecodeBackend::Cuda => cuda_allocate(gpu, sizes, pixel_format, color, rotations)
+                    .inspect_err(|e| log::info!("CUDA shared textures unavailable: {e}"))
+                    .ok()
+                    .map(|pools| Self {
                         spec,
-                        kind: DeliveryKind::D3d11(Mutex::new(device)),
+                        kind: DeliveryKind::Cuda {
+                            pools,
+                            format: pixel_format,
+                        },
+                    }),
+                #[cfg(target_os = "linux")]
+                DecodeBackend::Vaapi => {
+                    if !gpu.supports_dmabuf_zero_copy() {
+                        log::info!("VAAPI DMA-BUF Vulkan import unavailable on this GPU");
+                        return None;
+                    }
+                    Some(Self {
+                        spec,
+                        kind: DeliveryKind::Vaapi,
                     })
+                }
+                #[cfg(target_os = "windows")]
+                DecodeBackend::D3d11va => {
+                    reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, 1, pixel_format)
+                        .inspect_err(|e| log::info!("D3D11 shared textures unavailable: {e}"))
+                        .ok()?;
+                    crate::ffmpeg::decoder::create_shared_hw_device()
+                        .filter(|d| d.backend() == DecodeBackend::D3d11va)
+                        .map(|d| Self {
+                            spec,
+                            kind: DeliveryKind::D3d11(Mutex::new(d)),
+                        })
+                }
+                #[cfg(target_os = "macos")]
+                DecodeBackend::VideoToolbox => Some(Self {
+                    spec,
+                    kind: DeliveryKind::VideoToolbox,
+                }),
+                _ => None,
             }
-            #[cfg(target_os = "macos")]
-            DecodeBackend::VideoToolbox => Some(Self {
-                spec,
-                kind: DeliveryKind::VideoToolbox,
-            }),
-            _ => {
-                let _ = (gpu, sizes);
-                None
-            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (gpu, sizes, pixel_format, spec);
+            None
         }
     }
 
-    /// Initialize native zero-copy delivery for an RTSP source after workers have
-    /// negotiated a common native layout.
+    /// Initialize native zero-copy delivery for an RTSP source after layout negotiation.
     #[cfg(target_os = "linux")]
     pub(crate) fn select_rtsp(
         gpu: &GpuContext,
@@ -179,8 +181,8 @@ impl NativeDelivery {
                 "native {pixel_format:?} plane textures unavailable"
             ));
         }
-        let pools = cuda::allocate(gpu, sizes, pixel_format, color, rotations)
-            .map_err(|error| error.to_string())?;
+        let pools =
+            cuda_allocate(gpu, sizes, pixel_format, color, rotations).map_err(|e| e.to_string())?;
         Ok(Self {
             spec,
             kind: DeliveryKind::Cuda {
@@ -190,18 +192,15 @@ impl NativeDelivery {
         })
     }
 
-    /// Mode string reported by [`crate::FileSource::decode_mode`].
     pub(crate) fn file_mode(&self) -> &'static str {
         self.spec.file_mode_label.unwrap_or(HOST_FILE_MODE_LABEL)
     }
 
-    /// Mode string reported by [`crate::rtsp::RtspSource::decode_mode`].
     #[cfg(target_os = "linux")]
     pub(crate) fn rtsp_mode(&self) -> &'static str {
         self.spec.rtsp_mode_label.unwrap_or(HOST_RTSP_MODE_LABEL)
     }
 
-    /// Pixel format of the active RTSP native delivery pools.
     #[cfg(target_os = "linux")]
     pub(crate) fn pixel_format(&self) -> GpuPixelFormat {
         match &self.kind {
@@ -210,26 +209,25 @@ impl NativeDelivery {
         }
     }
 
-    /// Clone a handle to the shared hardware device when this path requires one
-    /// (Windows D3D11VA), so every camera and chained segment shares one device.
+    /// Clone a handle to the shared hardware device when required (Windows D3D11VA).
     pub(crate) fn shared_hw_device(&self) -> Option<SharedHwDevice> {
-        match &self.kind {
-            #[cfg(target_os = "windows")]
-            DeliveryKind::D3d11(device) => Some(device.lock().unwrap().new_ref()),
-            #[allow(unreachable_patterns)]
-            _ => None,
+        #[cfg(target_os = "windows")]
+        {
+            let DeliveryKind::D3d11(device) = &self.kind;
+            Some(device.lock().unwrap().new_ref())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = &self.kind;
+            None
         }
     }
 
-    /// Verify that the current decoded frame matches this delivery path's required
-    /// hardware backend and pixel format (including frames discarded during seeks).
     pub(crate) fn verify_frame(&self, decoder: &VideoDecoder) -> Result<(), DecodeError> {
         decoder.require_native(self.spec.backend, self.spec.hw_pix_fmt)
     }
 
     /// Extract and stage one camera's decoded hardware frame for [`crate::FileSource`].
-    ///
-    /// Returns `Ok(None)` if slot acquisition was cancelled before staging.
     pub(crate) fn stage_camera(
         &self,
         decoder: &VideoDecoder,
@@ -238,50 +236,46 @@ impl NativeDelivery {
     ) -> Result<Option<StagedCamera>, DecodeError> {
         #[cfg(not(target_os = "linux"))]
         let _ = (camera, stop);
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        let _ = decoder;
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        let mismatch = || DecodeError::BackendMismatch {
+            expected: self.spec.backend.label(),
+            actual: decoder.backend(),
+        };
         match &self.kind {
             #[cfg(target_os = "linux")]
             DeliveryKind::Cuda { pools, .. } => {
                 let Some(mut lease) = pools[camera].acquire(&stop.signal) else {
                     return Ok(None);
                 };
-                let Some(frame) = decoder.extract_hw_frame()?.into_cuda() else {
-                    return Err(DecodeError::BackendMismatch {
-                        expected: self.spec.backend.label(),
-                        actual: decoder.backend(),
-                    });
-                };
-                cuda::stage(&frame, &mut lease)?;
+                let frame = decoder
+                    .extract_hw_frame()?
+                    .into_cuda()
+                    .ok_or_else(mismatch)?;
+                cuda_stage(&frame, &mut lease)?;
                 Ok(Some(StagedCamera::Cuda(Box::new(lease))))
             }
             #[cfg(target_os = "linux")]
             DeliveryKind::Vaapi => {
                 let HwFrame::Vaapi(frame) = decoder.extract_hw_frame()? else {
-                    return Err(DecodeError::BackendMismatch {
-                        expected: self.spec.backend.label(),
-                        actual: decoder.backend(),
-                    });
+                    return Err(mismatch());
                 };
                 Ok(Some(StagedCamera::DmaBuf(frame.frame)))
             }
             #[cfg(target_os = "macos")]
             DeliveryKind::VideoToolbox => {
                 let HwFrame::VideoToolbox(frame) = decoder.extract_hw_frame()? else {
-                    return Err(DecodeError::BackendMismatch {
-                        expected: self.spec.backend.label(),
-                        actual: decoder.backend(),
-                    });
+                    return Err(mismatch());
                 };
                 Ok(Some(StagedCamera::VideoToolbox(frame.pixel_buffer)))
             }
             #[cfg(target_os = "windows")]
             DeliveryKind::D3d11(_) => {
                 let HwFrame::D3d11(frame) = decoder.extract_hw_frame()? else {
-                    return Err(DecodeError::BackendMismatch {
-                        expected: self.spec.backend.label(),
-                        actual: decoder.backend(),
-                    });
+                    return Err(mismatch());
                 };
-                // SAFETY: `frame` owns a cloned AVFrame that pins this texture slice until drop.
+                // SAFETY: `frame` owns a cloned AVFrame pinning this texture slice until drop.
                 Ok(Some(StagedCamera::D3d11(unsafe {
                     D3d11CameraFrame::from_raw(frame.texture, frame.array_slice, frame)
                 })))
@@ -296,51 +290,42 @@ impl NativeDelivery {
         #[cfg(target_os = "linux")]
         {
             match frames.first() {
-                Some(StagedCamera::DmaBuf(_)) => {
-                    let cameras = frames
+                Some(StagedCamera::DmaBuf(_)) => FrameSet::Native(NativeFrameSet::DmaBuf(
+                    frames
                         .into_iter()
-                        .map(|frame| match frame {
+                        .map(|f| match f {
                             StagedCamera::DmaBuf(frame) => frame,
-                            StagedCamera::Cuda(_) => {
-                                unreachable!("mixed CUDA and DMA-BUF cameras in one FileSource")
-                            }
+                            StagedCamera::Cuda(_) => unreachable!("mixed CUDA and DMA-BUF cameras"),
                         })
-                        .collect();
-                    FrameSet::Native(NativeFrameSet::DmaBuf(cameras))
-                }
-                _ => {
-                    let cameras = frames
+                        .collect(),
+                )),
+                _ => FrameSet::Native(NativeFrameSet::Cuda(
+                    frames
                         .into_iter()
-                        .map(|frame| match frame {
+                        .map(|f| match f {
                             StagedCamera::Cuda(lease) => *lease,
                             StagedCamera::DmaBuf(_) => {
-                                unreachable!("mixed CUDA and DMA-BUF cameras in one FileSource")
+                                unreachable!("mixed CUDA and DMA-BUF cameras")
                             }
                         })
-                        .collect();
-                    FrameSet::Native(NativeFrameSet::Cuda(cameras))
-                }
+                        .collect(),
+                )),
             }
         }
         #[cfg(target_os = "windows")]
         {
-            let cameras = frames
-                .into_iter()
-                .map(|frame| match frame {
-                    StagedCamera::D3d11(frame) => frame,
-                })
-                .collect();
-            FrameSet::Native(NativeFrameSet::D3d11(cameras))
+            FrameSet::Native(NativeFrameSet::D3d11(
+                frames.into_iter().map(|StagedCamera::D3d11(f)| f).collect(),
+            ))
         }
         #[cfg(target_os = "macos")]
         {
-            let cameras = frames
-                .into_iter()
-                .map(|frame| match frame {
-                    StagedCamera::VideoToolbox(buffer) => buffer,
-                })
-                .collect();
-            FrameSet::Native(NativeFrameSet::Metal(cameras))
+            FrameSet::Native(NativeFrameSet::Metal(
+                frames
+                    .into_iter()
+                    .map(|StagedCamera::VideoToolbox(b)| b)
+                    .collect(),
+            ))
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
@@ -350,9 +335,6 @@ impl NativeDelivery {
     }
 
     /// Non-blocking batch staging for paired RTSP CUDA frames.
-    ///
-    /// Fails immediately if any camera's CUDA slot pool has no free slot (indicating
-    /// the consumer is still holding every slot).
     #[cfg(target_os = "linux")]
     pub(crate) fn stage_rtsp_cuda(&self, frames: &[&GpuFrame]) -> Result<FrameSet, String> {
         let DeliveryKind::Cuda { pools, .. } = &self.kind else {
@@ -372,12 +354,82 @@ impl NativeDelivery {
                 let mut lease = pool.try_acquire().ok_or_else(|| {
                     "RTSP native delivery still in use by the consumer".to_string()
                 })?;
-                cuda::stage(frame, &mut lease).map_err(|error| error.to_string())?;
+                cuda_stage(frame, &mut lease).map_err(|e| e.to_string())?;
                 Ok(lease)
             })
             .collect::<Result<Vec<_>, String>>()?;
         Ok(FrameSet::Native(NativeFrameSet::Cuda(cameras)))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn cuda_allocate(
+    gpu: &GpuContext,
+    sizes: &[(u32, u32)],
+    format: GpuPixelFormat,
+    color: YuvColor,
+    rotations: &[i32],
+) -> Result<Vec<CudaSlotPool>, CudaInteropError> {
+    // NVIDIA driver workaround for R16Unorm: see issue #134.
+    let _warmup = (format == GpuPixelFormat::P010)
+        .then(|| {
+            Ok::<_, CudaInteropError>((
+                create_nv12_shared_texture(gpu, 16, 16, Nv12Plane::Y, format)?,
+                create_nv12_shared_texture(gpu, 16, 16, Nv12Plane::Uv, format)?,
+            ))
+        })
+        .transpose()?;
+    sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &size)| {
+            CudaSlotPool::new(
+                gpu,
+                size,
+                format,
+                color,
+                rotations.get(i).copied().unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn cuda_stage(frame: &GpuFrame, lease: &mut CudaLease) -> Result<(), DecodeError> {
+    let dst = lease.cuda_frame();
+    if frame.width != dst.width
+        || frame.height != dst.height
+        || frame.pixel_format != lease.pixel_format()
+    {
+        return Err(DecodeError::ConversionError(
+            "decoded frame layout does not match shared CUDA textures".into(),
+        ));
+    }
+    let stage = || {
+        cuda_ensure_context()?;
+        let width = dst.width as usize * frame.pixel_format.bytes_per_sample();
+        let copies = cuda_2d_copy(
+            dst.y_ptr,
+            dst.y_pitch,
+            frame.y_ptr,
+            frame.y_pitch,
+            width,
+            dst.height as usize,
+        )
+        .and_then(|()| {
+            cuda_2d_copy(
+                dst.uv_ptr,
+                dst.uv_pitch,
+                frame.uv_ptr,
+                frame.uv_pitch,
+                width,
+                dst.height as usize / 2,
+            )
+        });
+        let completed = cuda_synchronize();
+        copies.and(completed)
+    };
+    stage().map_err(|e| DecodeError::ConversionError(format!("CUDA staging: {e}")))
 }
 
 #[cfg(test)]

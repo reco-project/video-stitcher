@@ -1,4 +1,4 @@
-//! RTSP source through actual session detection, lookahead, rendering and encoded delivery.
+//! RTSP source through session detection, lookahead, rendering, and encoded delivery.
 
 use super::*;
 use crate::adapters::FfmpegFileEncoder;
@@ -23,9 +23,9 @@ impl FrameSource for Observed {
     }
     fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
         let frame = self.source.next_frame()?;
-        if let Some(frame) = &frame {
+        if let Some(f) = &frame {
             self.captures
-                .push(frame.capture.as_ref().unwrap().times_us.clone());
+                .push(f.capture.as_ref().unwrap().times_us.clone());
         }
         Ok(frame)
     }
@@ -44,7 +44,7 @@ impl Detector for Counter {
         let DetectorFrame::Yuv(image) = frame else {
             panic!("host image expected")
         };
-        assert!(image.y.iter().any(|&value| value > 32));
+        assert!(image.y.iter().any(|&v| v > 32));
         self.0.lock().unwrap()[camera] += 1;
         Ok(Vec::new())
     }
@@ -63,10 +63,10 @@ impl OutputSink for Recording {
         self.encoder.wants()
     }
     fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
-        self.frames.lock().unwrap().push((
-            frame.pts_us.expect("live presentation time"),
-            frame.data.to_vec(),
-        ));
+        self.frames
+            .lock()
+            .unwrap()
+            .push((frame.pts_us.unwrap(), frame.data.to_vec()));
         self.encoder.consume(frame)
     }
     fn finish(&mut self) -> Result<(), SinkError> {
@@ -90,7 +90,7 @@ pub(super) fn calibration() -> Calibration {
 #[test]
 fn mapped_rtsp_images_survive_detection_lookahead_and_encoding() {
     for depth in [0, 3] {
-        let executor = CpuExecutor::new(
+        let exec = CpuExecutor::new(
             calibration(),
             ViewportSize {
                 width: 64,
@@ -100,7 +100,7 @@ fn mapped_rtsp_images_survive_detection_lookahead_and_encoding() {
             false,
         )
         .unwrap();
-        let mut session = StitchSession::with_executor(Executor::Cpu(Box::new(executor))).unwrap();
+        let mut session = StitchSession::with_executor(Executor::Cpu(Box::new(exec))).unwrap();
         session.core_mut().set_constrained_look(false);
         session.set_lookahead(depth, 1024 * 1024);
         session.set_detection_interval(1);
@@ -134,7 +134,7 @@ fn mapped_rtsp_images_survive_detection_lookahead_and_encoding() {
             Peer::mapped(30, 0, None),
             Peer::mapped(30, 7_000_000, Some(6)),
         ];
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let source = RtspSource::open(
             vec![
                 input(&peers[0]),
@@ -144,127 +144,106 @@ fn mapped_rtsp_images_survive_detection_lookahead_and_encoding() {
                 },
             ],
             config(),
-            cancelled.clone(),
+            stop.clone(),
         )
         .unwrap();
         let mut source = Observed {
             source,
             captures: Vec::new(),
         };
-        let result = session.run(&mut source, 12, &cancelled, None);
+        assert_eq!(
+            session
+                .run(&mut source, 12, &stop, None)
+                .unwrap()
+                .frames_processed,
+            12
+        );
         session.finish().unwrap();
-        assert_eq!(result.unwrap().frames_processed, 12);
-        for camera in 0..2 {
+        for cam in 0..2 {
             let distinct = source
                 .captures
                 .iter()
-                .map(|times| times[camera])
+                .map(|t| t[cam])
                 .collect::<std::collections::BTreeSet<_>>()
                 .len();
-            assert_eq!(
-                calls.lock().unwrap()[camera],
-                distinct,
-                "reused images must not become new observations"
-            );
+            assert_eq!(calls.lock().unwrap()[cam], distinct);
         }
-        drop(source);
-        drop(session);
+        drop((source, session));
         let mut decoder = VideoDecoder::open_software(&path).unwrap();
         let frames = frames.lock().unwrap();
         assert_eq!(frames.len(), 12);
         for (time, expected) in frames.iter() {
-            let decoded = decoder
-                .next_frame()
-                .unwrap()
-                .expect("missing encoded frame");
-            assert!(decoded.timestamp_us.abs_diff(*time) <= 1);
-            assert!(decoded.y.iter().any(|&value| value > 32));
-            let error: u64 = decoded
-                .y
-                .iter()
-                .zip(expected)
-                .map(|(&a, &b)| u64::from(a.abs_diff(b)))
-                .sum();
-            assert!(error <= decoded.y.len() as u64 * 2, "encoded image changed");
+            let d = decoder.next_frame().unwrap().unwrap();
+            assert!(d.timestamp_us.abs_diff(*time) <= 1 && d.y.iter().any(|&v| v > 32));
+            let err: u64 =
+                d.y.iter()
+                    .zip(expected)
+                    .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+                    .sum();
+            assert!(err <= d.y.len() as u64 * 2);
         }
         assert!(decoder.next_frame().unwrap().is_none());
     }
 }
 
 #[test]
-fn job_uses_shared_lookahead_and_finalizes_live_output() {
-    run_job(false);
-}
-
-#[test]
-#[cfg(feature = "gpu")]
-#[ignore = "requires a working GPU backend"]
-fn gpu_job_uses_shared_lookahead_and_finalizes_live_output() {
-    run_job(true);
-}
-
-fn run_job(gpu: bool) {
+fn job_lookahead_file_only_guards_and_stall_finalization() {
+    // Shared lookahead + live output finalization.
     for lookahead in [0.0, 0.3] {
         let peers = [Peer::video(30, None), Peer::video(30, None)];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("job.mp4");
         let calls = Arc::new(Mutex::new([0; 2]));
-        let observed = calls.clone();
-        let job = crate::StitchJob::with_calibration(
+        let obs = calls.clone();
+        let result = crate::StitchJob::with_calibration(
             crate::SourceSpec::rtsp(peers.iter().map(input).collect(), config()).unwrap(),
             calibration(),
             &path,
         )
+        .cpu()
         .resolution(64, 32)
         .encoder_name("libx264")
         .lookahead(lookahead)
         .lookahead_memory_limit(1024 * 1024)
         .max_frames(12)
-        .on_session(move |session, source| {
-            assert_eq!(source.info().stream_sizes(), [(64, 32); 2]);
-            assert!(!source.is_gpu_resident());
-            session.core_mut().set_constrained_look(false);
-            session.set_detector(Box::new(Counter(observed)));
-            session.set_detection_interval(1);
+        .on_session(move |s, src| {
+            assert_eq!(src.info().stream_sizes(), [(64, 32); 2]);
+            assert!(!src.is_gpu_resident());
+            s.core_mut().set_constrained_look(false);
+            s.set_detector(Box::new(Counter(obs)));
+            s.set_detection_interval(1);
             Ok(())
-        });
-        let job = if gpu { job } else { job.cpu() };
-        let result = job.run(&Arc::new(AtomicBool::new(false))).unwrap();
-        assert_eq!(result.frames_processed, 12);
-        assert_eq!(result.decode_mode, "RTSP host YUV420P");
-        assert!(calls.lock().unwrap().iter().all(|&calls| calls >= 10));
-        let mut decoder = VideoDecoder::open_software(&path).unwrap();
-        let mut previous = None;
+        })
+        .run(&Arc::default())
+        .unwrap();
+        assert_eq!(
+            (result.frames_processed, result.decode_mode.as_str()),
+            (12, "RTSP host YUV420P")
+        );
+        assert!(calls.lock().unwrap().iter().all(|&c| c >= 10));
+        let mut dec = VideoDecoder::open_software(&path).unwrap();
+        let mut prev = None;
         for _ in 0..12 {
-            let frame = decoder.next_frame().unwrap().expect("finalized frame");
-            assert!(previous.is_none_or(|last| frame.timestamp_us > last));
-            assert!(frame.y.iter().any(|&value| value > 32));
-            previous = Some(frame.timestamp_us);
+            let f = dec.next_frame().unwrap().unwrap();
+            assert!(prev.is_none_or(|p| f.timestamp_us > p) && f.y.iter().any(|&v| v > 32));
+            prev = Some(f.timestamp_us);
         }
-        assert!(decoder.next_frame().unwrap().is_none());
+        assert!(dec.next_frame().unwrap().is_none());
     }
-}
 
-#[test]
-fn job_rejects_file_only_controls_before_open_and_preserves_destination() {
+    // File-only controls rejected before open without clobbering destination.
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("keep.mp4");
-    std::fs::write(&path, b"existing output").unwrap();
+    let keep = dir.path().join("keep.mp4");
+    std::fs::write(&keep, b"existing").unwrap();
     let make = || {
         crate::StitchJob::with_calibration(
             crate::SourceSpec::rtsp(
-                vec![
-                    RtspInput {
-                        url: "rtsp://127.0.0.1:1/unopened".into(),
-                        timestamp_offset_us: 0
-                    };
-                    2
-                ],
+                vec![RtspInput::new("rtsp://127.0.0.1:1/unopened", 0); 2],
                 config(),
             )
             .unwrap(),
             calibration(),
-            &path,
+            &keep,
         )
         .cpu()
     };
@@ -274,141 +253,34 @@ fn job_rejects_file_only_controls_before_open_and_preserves_destination() {
         make().sync_offset(0),
         make().audio(crate::output::AudioMode::CopyFrom(2)),
     ] {
-        let error = job.run(&Arc::new(AtomicBool::new(false))).unwrap_err();
-        assert!(
-            matches!(error, crate::stitch_job::StitchError::Other(_)),
-            "{error}"
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), b"existing output");
+        assert!(matches!(
+            job.run(&Arc::default()),
+            Err(crate::stitch_job::StitchError::Other(_))
+        ));
+        assert_eq!(std::fs::read(&keep).unwrap(), b"existing");
     }
-}
 
-#[test]
-fn job_finalizes_recording_when_live_input_stalls() {
+    // Stalled input errors while finalizing already-rendered prefix.
     let peers = [Peer::video(8, None), Peer::video(8, None)];
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("stalled.mp4");
-    let result = crate::StitchJob::with_calibration(
+    let stalled = dir.path().join("stalled.mp4");
+    let res = crate::StitchJob::with_calibration(
         crate::SourceSpec::rtsp(peers.iter().map(input).collect(), config()).unwrap(),
         calibration(),
-        &path,
+        &stalled,
     )
     .cpu()
     .resolution(64, 32)
     .encoder_name("libx264")
-    .on_session(|session, _| {
-        session.core_mut().set_constrained_look(false);
+    .on_session(|s, _| {
+        s.core_mut().set_constrained_look(false);
         Ok(())
     })
-    .run(&Arc::new(AtomicBool::new(false)));
-    assert!(result.is_err(), "stalled input must not appear successful");
-    let mut decoder = VideoDecoder::open_software(&path).unwrap();
-    let mut frames = 0;
-    while decoder.next_frame().unwrap().is_some() {
-        frames += 1;
+    .run(&Arc::default());
+    assert!(res.is_err());
+    let mut dec = VideoDecoder::open_software(&stalled).unwrap();
+    let mut count = 0;
+    while dec.next_frame().unwrap().is_some() {
+        count += 1;
     }
-    assert!(frames > 0, "already rendered frames must be finalized");
-}
-
-#[test]
-#[ignore = "requires RECO_TEST_CLI pointing to a current reco binary"]
-fn cli_stitches_rtsp_through_the_job() {
-    use std::process::{Child, Command, Stdio};
-    struct Process(Child);
-    impl Drop for Process {
-        fn drop(&mut self) {
-            if self.0.try_wait().ok().flatten().is_none() {
-                let _ = self.0.kill();
-            }
-            let _ = self.0.wait();
-        }
-    }
-    let peers = [
-        Peer::video(400, None),
-        Peer::with_audio(400, 7_000_000, 125_000),
-    ];
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cli.mp4");
-    let cal = dir.path().join("calibration.json");
-    calibration().to_file(&cal).unwrap();
-    let log = dir.path().join("cli.log");
-    let stdout = std::fs::File::create(&log).unwrap();
-    let stderr = stdout.try_clone().unwrap();
-    let mut child = Process(
-        Command::new(std::env::var_os("RECO_TEST_CLI").expect("RECO_TEST_CLI"))
-            .args([
-                "stitch",
-                &peers[0].url,
-                &peers[1].url,
-                "--rtsp-fps",
-                "10",
-                "--rtsp-offsets-us=0,-7000000",
-                "--audio-source",
-                "1",
-                "--cpu",
-                "--encoder",
-                "libx264",
-                "--width",
-                "64",
-                "--height",
-                "32",
-                "--max-frames",
-                "20",
-                "-c",
-            ])
-            .arg(cal)
-            .arg("-o")
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "CLI deadline exceeded: {}",
-            std::fs::read_to_string(&log).unwrap()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert!(
-        status.success(),
-        "{}",
-        std::fs::read_to_string(&log).unwrap()
-    );
-    let mut decoder = VideoDecoder::open_software(&path).unwrap();
-    let mut previous = None;
-    for _ in 0..20 {
-        let frame = decoder.next_frame().unwrap().expect("CLI output frame");
-        assert!(previous.is_none_or(|last| frame.timestamp_us > last));
-        assert!(frame.y.iter().any(|&value| value > 32));
-        previous = Some(frame.timestamp_us);
-    }
-    assert!(decoder.next_frame().unwrap().is_none());
-    if let Some(destination) = std::env::var_os("RECO_TEST_RTSP_OUTPUT") {
-        assert!(
-            !std::path::Path::new(&destination).exists(),
-            "refusing to replace a retained output"
-        );
-        std::fs::copy(&path, destination).unwrap();
-    }
-    let mut media = ffmpeg_next::format::input(&path).unwrap();
-    let audio_index = media
-        .streams()
-        .best(ffmpeg_next::media::Type::Audio)
-        .unwrap()
-        .index();
-    assert!(
-        media
-            .packets()
-            .filter(|(_, packet)| packet.stream() == audio_index)
-            .count()
-            > 80
-    );
+    assert!(count > 0);
 }

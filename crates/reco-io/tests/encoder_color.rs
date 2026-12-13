@@ -659,12 +659,16 @@ fn concat_rejects_incompatible_segment_color_before_decoding() {
         ([untagged, full_range], "segment color ranges differ"),
     ] {
         let input = FileInput::from_segments(paths.to_vec()).unwrap();
-        let decoder_error = VideoDecoder::open_input_software(&input)
-            .err()
-            .expect("concat open");
+        let source_error = FileSource::open_host(
+            std::slice::from_ref(&input),
+            reco_core::calibration::FrameSync::ZERO,
+            true,
+        )
+        .err()
+        .expect("source open");
         assert!(
-            decoder_error.to_string().contains(expected),
-            "{decoder_error}"
+            source_error.to_string().contains(expected),
+            "{source_error}"
         );
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &gpu {
@@ -680,14 +684,6 @@ fn concat_rejects_incompatible_segment_color_before_decoding() {
                 "{source_error}"
             );
         }
-        let source_error =
-            FileSource::open_host(&[input], reco_core::calibration::FrameSync::ZERO, true)
-                .err()
-                .expect("source open");
-        assert!(
-            source_error.to_string().contains(expected),
-            "{source_error}"
-        );
     }
 }
 
@@ -704,7 +700,8 @@ fn ordinary_and_stacked_files_reject_midstream_unspecified_color() {
 }
 
 fn assert_midstream_color_change(second_segment_args: &[&str]) {
-    use reco_io::stacked_video::{GridLayout, source::StackedSource};
+    use reco_core::source::FrameSource;
+    use reco_io::{FileInput, FileSource, StackedGrid};
 
     let dir = tempfile::tempdir().unwrap();
     let hdr = dir.path().join("hdr.ts");
@@ -718,15 +715,25 @@ fn assert_midstream_color_change(second_segment_args: &[&str]) {
 
     let mut decoder = VideoDecoder::open_software(&combined).unwrap();
     assert!(decoder.color_metadata().is_hdr());
-    let layout = GridLayout::vstack(64, 32, 2).unwrap();
-    let mut stacked = StackedSource::open(layout, &combined).unwrap();
+    let mut stacked = FileSource::open_host(
+        &[FileInput::single(&combined)],
+        reco_core::calibration::FrameSync::ZERO,
+        true,
+    )
+    .unwrap()
+    .with_stacked_grid(StackedGrid {
+        rows: 2,
+        cols: 1,
+        cameras: 2,
+    })
+    .unwrap();
     for _ in 0..60 {
         assert!(decoder.next_frame().unwrap().is_some());
-        assert!(stacked.next_tuple().unwrap().is_some());
+        assert!(stacked.next_frame().unwrap().is_some());
     }
 
     let decoder_error = decoder.next_frame().err();
-    let stacked_error = stacked.next_tuple().err();
+    let stacked_error = stacked.next_frame().err();
     assert!(
         decoder_error
             .as_ref()
@@ -770,7 +777,7 @@ fn seek_clears_frame_color_history() {
     }
     assert!(decoder.next_frame().unwrap().is_none());
 
-    decoder.seek_to_secs(0.0).unwrap();
+    decoder.seek_pts(0).unwrap();
     let frame = decoder
         .next_frame()
         .unwrap()
@@ -781,8 +788,8 @@ fn seek_clears_frame_color_history() {
 #[test]
 fn container_only_color_tags_keep_decoding() {
     use ffmpeg_next::color::{Primaries, Space, TransferCharacteristic};
-    use reco_io::ffmpeg::ColorMetadata;
-    use reco_io::stacked_video::{GridLayout, source::StackedSource};
+    use reco_core::source::FrameSource;
+    use reco_io::{FileInput, FileSource, StackedGrid, ffmpeg::ColorMetadata};
 
     let dir = tempfile::tempdir().unwrap();
     let untagged = dir.path().join("untagged.mp4");
@@ -818,14 +825,24 @@ fn container_only_color_tags_keep_decoding() {
 
         let mut decoder = VideoDecoder::open_software(&path).unwrap();
         assert_eq!(decoder.color_metadata(), expected, "{extension}");
-        let layout = GridLayout::vstack(64, 32, 2).unwrap();
-        let mut stacked = StackedSource::open(layout, &path).unwrap();
+        let mut stacked = FileSource::open_host(
+            &[FileInput::single(&path)],
+            reco_core::calibration::FrameSync::ZERO,
+            true,
+        )
+        .unwrap()
+        .with_stacked_grid(StackedGrid {
+            rows: 2,
+            cols: 1,
+            cameras: 2,
+        })
+        .unwrap();
         for _ in 0..60 {
             assert!(decoder.next_frame().unwrap().is_some(), "{extension}");
-            assert!(stacked.next_tuple().unwrap().is_some(), "{extension}");
+            assert!(stacked.next_frame().unwrap().is_some(), "{extension}");
         }
         assert!(decoder.next_frame().unwrap().is_none(), "{extension}");
-        assert!(stacked.next_tuple().unwrap().is_none(), "{extension}");
+        assert!(stacked.next_frame().unwrap().is_none(), "{extension}");
     }
 }
 

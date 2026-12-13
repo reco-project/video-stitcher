@@ -1,26 +1,25 @@
-//! File-job audio must follow the same source offset as synchronized video.
+//! File-job audio must follow the same source offset, processing window, and drift schedule as video.
 
 #![cfg(feature = "ffmpeg")]
+
+mod common;
 
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
-use reco_core::calibration::{Calibration, Framing, Lens};
-use reco_core::projection::CameraRig;
+use common::fixtures::stereo_calibration;
+use reco_core::calibration::{Calibration, FrameSync};
 use reco_io::ffmpeg::decoder::VideoDecoder;
-use reco_io::output::AudioMode;
-use reco_io::{ProcessingWindow, StitchJob};
+use reco_io::output::{AudioMode, Container, Quality};
+use reco_io::{ProcessingWindow, SourceSpec, StitchJob};
 
-fn fixture_with_rate(path: &Path, fps_arg: &str, duration_secs: u32, audio_expr: &str) {
-    let output = Command::new("ffmpeg")
+fn fixture_with_rate(path: &Path, size: &str, fps_arg: &str, secs: u32, audio_expr: &str) {
+    let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg(format!(
-            "color=c=gray:s=64x64:r={fps_arg}:d={duration_secs}"
-        ))
+        .arg(format!("color=c=gray:s={size}:r={fps_arg}:d={secs}"))
         .args(["-f", "lavfi", "-i"])
-        .arg(format!("aevalsrc={audio_expr}:s=48000:d={duration_secs}"))
+        .arg(format!("aevalsrc={audio_expr}:s=48000:d={secs}"))
         .args([
             "-c:v",
             "libx264",
@@ -32,63 +31,45 @@ fn fixture_with_rate(path: &Path, fps_arg: &str, duration_secs: u32, audio_expr:
         ])
         .arg(path)
         .output()
-        .expect("ffmpeg fixture encoder");
+        .expect("ffmpeg fixture");
     assert!(
-        output.status.success(),
+        out.status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
-fn fixture(path: &Path) {
-    // Each second has a different tone, exposing a one-second audio/video slip.
-    fixture_with_rate(path, "30", 4, "0.5*sin(2*PI*(400+200*floor(t))*t)");
-}
-
-fn calibration(offset: i64) -> Calibration {
-    let lens = Lens::fisheye(64, 64, 32.0, 32.0, 32.0, 32.0, [0.0; 4]);
-    let mut cal = Calibration::new(
-        vec![lens.clone(), lens],
-        CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
-        Framing {
-            yaw: 0.0,
-            tilt: 0.0,
-            roll: 0.0,
-        },
-    );
+fn cal_with_offset(offset: i64) -> Calibration {
+    let mut cal = stereo_calibration(64, 64);
     cal.sync_offset = offset;
     cal
 }
 
 fn tone_hz_in(path: &Path, ss: &str, duration: &str) -> f64 {
-    let output = Command::new("ffmpeg")
+    let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
         .args([
             "-ss", ss, "-t", duration, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1",
         ])
         .output()
-        .expect("ffmpeg audio decoder");
+        .expect("ffmpeg audio decode");
     assert!(
-        output.status.success(),
+        out.status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&out.stderr)
     );
-    let samples: Vec<_> = output
+    let samples: Vec<f32> = out
         .stdout
         .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
         .collect();
     assert!(!samples.is_empty(), "missing output audio");
     let crossings = samples
         .windows(2)
-        .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
+        .filter(|p| p[0] <= 0.0 && p[1] > 0.0)
         .count();
     crossings as f64 * 48_000.0 / samples.len() as f64
-}
-
-fn tone_hz(path: &Path) -> f64 {
-    tone_hz_in(path, "0.1", "0.2")
 }
 
 fn audio_end_secs(path: &Path) -> f64 {
@@ -96,82 +77,77 @@ fn audio_end_secs(path: &Path) -> f64 {
     let stream = input
         .streams()
         .best(ffmpeg_next::media::Type::Audio)
-        .expect("output audio stream");
-    let index = stream.index();
-    let tb = stream.time_base();
-    let mut end: f64 = 0.0;
-    for (stream, packet) in input.packets() {
-        if stream.index() == index
-            && let Some(pts) = packet.pts()
-        {
-            end = end.max((pts + packet.duration()) as f64 * tb.0 as f64 / tb.1 as f64);
-        }
-    }
-    end
+        .expect("audio stream");
+    let (idx, tb) = (stream.index(), stream.time_base());
+    input
+        .packets()
+        .filter(|(s, _)| s.index() == idx)
+        .filter_map(|(_, p)| {
+            p.pts()
+                .map(|pts| (pts + p.duration()) as f64 * tb.0 as f64 / tb.1 as f64)
+        })
+        .fold(0.0_f64, f64::max)
+}
+
+fn base_job(spec: SourceSpec, cal: Calibration, out: &Path, audio: AudioMode) -> StitchJob {
+    StitchJob::with_calibration(spec, cal, out)
+        .cpu()
+        .resolution(64, 64)
+        .audio(audio)
+        .encoder_name("libx264")
+        .preset("ultrafast")
+        .on_session(|s, _| {
+            s.core_mut().set_constrained_look(false);
+            Ok(())
+        })
 }
 
 fn check_offsets(cases: &[(i64, usize, f64, bool)]) {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input.mp4");
-    fixture(&input);
+    fixture_with_rate(
+        &input,
+        "64x64",
+        "30",
+        4,
+        "0.5*sin(2*PI*(400+200*floor(t))*t)",
+    );
     for &(offset, camera, start, explicit) in cases {
-        let output = dir
+        let out = dir
             .path()
             .join(format!("out-{offset}-{camera}-{start}-{explicit}.mp4"));
-        // A conflicting saved offset proves an explicit job offset takes precedence.
-        let mut job = StitchJob::with_calibration(
-            reco_io::SourceSpec::stereo_files(input.clone(), input.clone()),
-            calibration(if explicit { -offset } else { offset }),
-            &output,
+        let mut job = base_job(
+            SourceSpec::stereo_files(input.clone(), input.clone()),
+            cal_with_offset(if explicit { -offset } else { offset }),
+            &out,
+            AudioMode::CopyFrom(camera),
         )
-        .cpu()
-        .resolution(64, 64)
-        .audio(AudioMode::CopyFrom(camera))
-        .encoder_name("libx264")
         .window(ProcessingWindow::from_start(start).unwrap())
-        .max_frames(15)
-        .on_session(|session, _| {
-            session.core_mut().set_constrained_look(false);
-            Ok(())
-        });
+        .max_frames(15);
         if explicit {
             job = job.sync_offset(offset);
         }
-        job.run(&Arc::new(AtomicBool::new(false))).unwrap();
+        job.run(&Arc::default()).unwrap();
 
         let skipped = match (offset, camera) {
-            (value, 0) if value < 0 => -value,
-            (value, 1) if value > 0 => value,
+            (v, 0) if v < 0 => -v,
+            (v, 1) if v > 0 => v,
             _ => 0,
         };
         let expected = 400.0 + 200.0 * (start + skipped as f64 / 30.0).floor();
-        let measured = tone_hz(&output);
-        assert!(
-            (measured - expected).abs() < 15.0,
-            "offset={offset} camera={camera} start={start} explicit={explicit}: tone {measured}, expected {expected}"
-        );
-        let mut decoder = VideoDecoder::open_software(&output).unwrap();
-        let mut count = 0;
-        while decoder.next_frame().unwrap().is_some() {
-            count += 1;
-        }
-        assert_eq!(count, 15);
+        assert!((tone_hz_in(&out, "0.1", "0.2") - expected).abs() < 15.0);
+        let mut dec = VideoDecoder::open_software(&out).unwrap();
+        assert_eq!(std::iter::from_fn(|| dec.next_frame().unwrap()).count(), 15);
     }
 }
 
 #[test]
-fn negative_sync_trims_selected_left_audio() {
-    check_offsets(&[(-30, 0, 0.0, false), (-30, 0, 1.0, true)]);
-}
-
-#[test]
-fn positive_sync_trims_selected_right_audio() {
-    check_offsets(&[(30, 1, 0.0, true), (30, 1, 1.0, false)]);
-}
-
-#[test]
-fn unshifted_camera_and_zero_offset_keep_their_audio_origin() {
+fn sync_offsets_trim_selected_camera_and_preserve_unshifted_origin() {
     check_offsets(&[
+        (-30, 0, 0.0, false),
+        (-30, 0, 1.0, true),
+        (30, 1, 0.0, true),
+        (30, 1, 1.0, false),
         (-30, 1, 1.0, false),
         (30, 0, 1.0, true),
         (0, 0, 0.0, false),
@@ -180,218 +156,117 @@ fn unshifted_camera_and_zero_offset_keep_their_audio_origin() {
 }
 
 #[test]
-fn processing_window_shapes_align_video_and_audio_on_fractional_fps() {
+fn processing_window_shapes_and_rounded_start_frame_align_video_and_audio() {
     let dir = tempfile::tempdir().unwrap();
-    for (label, fps_arg, fps_value) in [
+    for (label, fps_arg, fps_val) in [
         ("29.97", "30000/1001", 30_000.0 / 1001.0),
         ("59.94", "60000/1001", 60_000.0 / 1001.0),
     ] {
-        let input = dir.path().join(format!("input-{label}.mp4"));
-        fixture_with_rate(&input, fps_arg, 3, "0.5*sin(2*PI*(400+200*floor(t))*t)");
+        let input = dir.path().join(format!("in-{label}.mp4"));
+        fixture_with_rate(
+            &input,
+            "64x64",
+            fps_arg,
+            3,
+            "0.5*sin(2*PI*(400+200*floor(t))*t)",
+        );
         let mut probe = VideoDecoder::open_software(&input).unwrap();
-        let mut total_source_frames = 0u64;
-        while probe.next_frame().unwrap().is_some() {
-            total_source_frames += 1;
-        }
+        let total = std::iter::from_fn(|| probe.next_frame().unwrap()).count() as u64;
 
-        let cases = [
+        for (name, window, expected_hz) in [
             ("full", ProcessingWindow::full(), 400.0),
-            (
-                "start_only",
-                ProcessingWindow::from_start(1.05).unwrap(),
-                600.0,
-            ),
-            ("end_only", ProcessingWindow::until(1.45).unwrap(), 400.0),
+            ("start", ProcessingWindow::from_start(1.05).unwrap(), 600.0),
+            ("end", ProcessingWindow::until(1.45).unwrap(), 400.0),
             (
                 "bounded",
                 ProcessingWindow::new(1.05, Some(2.45)).unwrap(),
                 600.0,
             ),
-        ];
-
-        for (name, window, expected_start_hz) in cases {
-            let output = dir.path().join(format!("out-{label}-{name}.mp4"));
-            let resolved = window.resolve(fps_value).unwrap();
-            let expected_frames = resolved.estimated_frames(total_source_frames);
-
-            let result = StitchJob::with_calibration(
-                reco_io::SourceSpec::stereo_files(input.clone(), input.clone()),
-                calibration(0),
-                &output,
+        ] {
+            let out = dir.path().join(format!("out-{label}-{name}.mp4"));
+            let expected_frames = window.resolve(fps_val).unwrap().estimated_frames(total);
+            let res = base_job(
+                SourceSpec::stereo_files(input.clone(), input.clone()),
+                cal_with_offset(0),
+                &out,
+                AudioMode::CopyFrom(0),
             )
-            .cpu()
-            .resolution(64, 64)
-            .audio(AudioMode::CopyFrom(0))
-            .encoder_name("libx264")
-            .preset("ultrafast")
             .window(window)
-            .on_session(|session, _| {
-                session.core_mut().set_constrained_look(false);
-                Ok(())
-            })
-            .run(&Arc::new(AtomicBool::new(false)))
+            .run(&Arc::default())
             .unwrap();
-
-            assert_eq!(
-                result.frames_processed, expected_frames,
-                "{label}/{name}: video frame count"
-            );
-
-            let measured_hz = tone_hz(&output);
+            assert_eq!(res.frames_processed, expected_frames, "{label}/{name}");
             assert!(
-                (measured_hz - expected_start_hz).abs() < 20.0,
-                "{label}/{name}: tone {measured_hz} Hz, expected {expected_start_hz} Hz"
+                (tone_hz_in(&out, "0.1", "0.2") - expected_hz).abs() < 20.0,
+                "{label}/{name}"
             );
-
-            let expected_duration = expected_frames as f64 / fps_value;
-            let actual_audio_end = audio_end_secs(&output);
-            assert!(
-                (actual_audio_end - expected_duration).abs() < 0.04,
-                "{label}/{name}: audio end {actual_audio_end:.4}s vs expected {expected_duration:.4}s"
-            );
+            assert!((audio_end_secs(&out) - expected_frames as f64 / fps_val).abs() < 0.04);
         }
     }
-}
 
-#[test]
-fn audio_origin_follows_rounded_start_frame_not_raw_start_time() {
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("step-10fps.mp4");
-    // At 10 fps (100ms/frame), start=0.96s rounds to frame 10 (1.000s).
-    // Audio switches cleanly from 400 Hz to 1400 Hz at t=1.000s.
+    // Rounded start frame: at 10 fps, start=0.96s rounds to frame 10 (1.000s -> 1400 Hz, no 400 Hz bleed).
+    let step = dir.path().join("step-10fps.mp4");
     fixture_with_rate(
-        &input,
+        &step,
+        "64x64",
         "10",
         3,
         "0.5*sin(2*PI*if(lt(t\\,1.0)\\,400\\,1400)*t)",
     );
-
-    let output = dir.path().join("aligned.mp4");
+    let out = dir.path().join("aligned.mp4");
     let window = ProcessingWindow::new(0.96, Some(1.96)).unwrap();
-    let resolved = window.resolve(10.0).unwrap();
-    assert_eq!(resolved.start_frame(), 10);
-    assert_eq!(resolved.audio_start_secs(), 1.0);
-
-    let result = StitchJob::with_calibration(
-        reco_io::SourceSpec::stereo_files(input.clone(), input.clone()),
-        calibration(0),
-        &output,
+    assert_eq!(window.resolve(10.0).unwrap().start_frame(), 10);
+    let res = base_job(
+        SourceSpec::stereo_files(step.clone(), step),
+        cal_with_offset(0),
+        &out,
+        AudioMode::CopyFrom(0),
     )
-    .cpu()
-    .resolution(64, 64)
-    .audio(AudioMode::CopyFrom(0))
-    .encoder_name("libx264")
-    .preset("ultrafast")
     .window(window)
-    .on_session(|session, _| {
-        session.core_mut().set_constrained_look(false);
-        Ok(())
-    })
-    .run(&Arc::new(AtomicBool::new(false)))
+    .run(&Arc::default())
     .unwrap();
-
-    assert_eq!(result.frames_processed, 10);
-
-    // Inspecting output [0.02s, 0.08s]: frame-aligned audio starts at source 1.000s,
-    // so this slice is purely 1400 Hz (unaligned 0.96s would contain 400 Hz bleed-in).
-    let measured_hz = tone_hz_in(&output, "0.02", "0.06");
-    assert!(
-        (measured_hz - 1400.0).abs() < 40.0,
-        "expected frame-aligned 1400 Hz at output origin, measured {measured_hz:.1} Hz"
-    );
+    assert_eq!(res.frames_processed, 10);
+    assert!((tone_hz_in(&out, "0.02", "0.06") - 1400.0).abs() < 40.0);
 }
 
 #[test]
 fn stacked_source_ignores_saved_calibration_sync_offset_for_audio() {
     let dir = tempfile::tempdir().unwrap();
-    let stacked = dir.path().join("packed_5s_10fps.mp4");
-
-    // 5s 10 fps vstack (64x128 = two 64x64 tiles) with per-second stepped audio tones.
-    let output_gen = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg("color=c=gray:s=64x128:r=10:d=5")
-        .args(["-f", "lavfi", "-i"])
-        .arg("aevalsrc=0.5*sin(2*PI*(400+200*floor(t))*t):s=48000:d=5")
-        .args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-c:a",
-            "aac",
-            "-y",
-        ])
-        .arg(&stacked)
-        .output()
-        .expect("ffmpeg stacked fixture encoder");
-    assert!(
-        output_gen.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output_gen.stderr)
+    let stacked = dir.path().join("packed.mp4");
+    fixture_with_rate(
+        &stacked,
+        "64x128",
+        "10",
+        5,
+        "0.5*sin(2*PI*(400+200*floor(t))*t)",
     );
-
     let out = dir.path().join("stitched_packed.mp4");
-    // Calibration carries sync_offset = -10 (-1.0s at 10 fps) and non-zero drift; packed video
-    // is already synced so neither video nor audio may be shifted or slipped by calibration sync.
-    let mut cal = calibration(-10);
+    let mut cal = cal_with_offset(-10);
     cal.sync_drift_ppm = -10_000.0;
-    let result = StitchJob::with_calibration(
-        reco_io::SourceSpec::stacked_file(&stacked, 2, 1, 2).unwrap(),
+    let res = base_job(
+        SourceSpec::stacked_file(&stacked, 2, 1, 2).unwrap(),
         cal,
         &out,
+        AudioMode::CopyFrom(0),
     )
-    .cpu()
-    .resolution(64, 64)
-    .audio(AudioMode::CopyFrom(0))
-    .encoder_name("libx264")
-    .preset("ultrafast")
-    .on_session(|session, _| {
-        session.core_mut().set_constrained_look(false);
-        Ok(())
-    })
-    .run(&Arc::new(AtomicBool::new(false)))
+    .run(&Arc::default())
     .unwrap();
-
-    assert_eq!(result.frames_processed, 50, "expected full 5.0s video");
-    let measured_hz = tone_hz(&out);
-    assert!(
-        (measured_hz - 400.0).abs() < 20.0,
-        "packed audio was shifted by calibration sync_offset: expected 400 Hz, got {measured_hz:.1} Hz"
-    );
-    let audio_dur = audio_end_secs(&out);
-    assert!(
-        (audio_dur - 5.0).abs() < 0.08,
-        "packed audio was trimmed by calibration sync_offset: expected ~5.0s, got {audio_dur:.3}s"
-    );
+    assert_eq!(res.frames_processed, 50);
+    assert!((tone_hz_in(&out, "0.1", "0.2") - 400.0).abs() < 20.0);
+    assert!((audio_end_secs(&out) - 5.0).abs() < 0.08);
 }
 
 #[test]
 fn drift_compensated_stitch_keeps_long_clip_seam_aligned_and_audio_locked() {
     use reco_io::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
-    use reco_io::output::{Container, Quality};
 
-    // Synthesize a 210-frame (7 s @ 30 fps) dual-camera pair where camera 1's clock runs
-    // 1% slower (-10,000 ppm -> ~2.1 frames of cumulative drift, matching a 45-minute match
-    // at -38 ppm compressed into a fast deterministic clip). A smooth 18-frame triangle luma
-    // wave (20 luma/frame slope) spans both cameras so any inter-camera lag shows directly
-    // across the hard stitch seam.
     let dir = tempfile::tempdir().unwrap();
-    let left_video = dir.path().join("left_raw.mkv");
-    let right_video = dir.path().join("right_raw.mkv");
-    let left_av = dir.path().join("left.mp4");
-    let right_av = dir.path().join("right.mp4");
-
-    let wave_luma = |t_frames: f64| -> u8 {
-        let phase = t_frames.rem_euclid(18.0);
-        let tri = if phase <= 9.0 {
-            phase / 9.0
-        } else {
-            (18.0 - phase) / 9.0
-        };
-        (36.0 + 180.0 * tri).round() as u8
-    };
-
-    let write_wave = |path: &Path, frames: usize, rate_scale: f64| {
+    let (lv, rv, la, ra) = (
+        dir.path().join("l.mkv"),
+        dir.path().join("r.mkv"),
+        dir.path().join("l.mp4"),
+        dir.path().join("r.mp4"),
+    );
+    let write_wave = |path: &Path, rate_scale: f64| {
         let cfg = EncoderConfig {
             encoder_name: Some("ffv1".into()),
             container: Container::Mkv,
@@ -400,34 +275,30 @@ fn drift_compensated_stitch_keeps_long_clip_seam_aligned_and_audio_locked() {
         };
         let mut enc = VideoEncoder::new(path, 64, 64, ffmpeg_next::Rational(30, 1), &cfg).unwrap();
         let mut nv12 = vec![128u8; 64 * 64 * 3 / 2];
-        for i in 0..frames {
-            nv12[..64 * 64].fill(wave_luma(i as f64 / rate_scale));
+        for i in 0..210usize {
+            let phase = (i as f64 / rate_scale).rem_euclid(18.0);
+            let tri = if phase <= 9.0 {
+                phase / 9.0
+            } else {
+                (18.0 - phase) / 9.0
+            };
+            nv12[..64 * 64].fill((36.0 + 180.0 * tri).round() as u8);
             enc.write_nv12_frame(&nv12, None).unwrap();
         }
         enc.finish().unwrap();
     };
-
-    const TOTAL_FRAMES: usize = 210;
     const DRIFT_PPM: f64 = -10_000.0;
-    let right_rate = 1.0 + DRIFT_PPM * 1e-6; // 0.99
-    write_wave(&left_video, TOTAL_FRAMES, 1.0);
-    write_wave(&right_video, TOTAL_FRAMES, right_rate);
+    write_wave(&lv, 1.0);
+    write_wave(&rv, 1.0 + DRIFT_PPM * 1e-6);
 
-    // Mux distinct audio tracks: camera 0 gets a per-second stepped tone (400 + 200*floor(t) Hz)
-    // so both camera selection and timeline origin are verified; camera 1 gets a distinct 1800 Hz tone.
-    for (src, dst, audio_expr) in [
-        (&left_video, &left_av, "0.5*sin(2*PI*(400+200*floor(t))*t)"),
-        (&right_video, &right_av, "0.5*sin(2*PI*1800*t)"),
+    for (src, dst, expr) in [
+        (&lv, &la, "0.5*sin(2*PI*(400+200*floor(t))*t)"),
+        (&rv, &ra, "0.5*sin(2*PI*1800*t)"),
     ] {
-        let status = Command::new("ffmpeg")
+        let st = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
             .arg(src)
-            .args([
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("aevalsrc={audio_expr}:s=48000:d=7"),
-            ])
+            .args(["-f", "lavfi", "-i", &format!("aevalsrc={expr}:s=48000:d=7")])
             .args([
                 "-c:v",
                 "libx264",
@@ -441,184 +312,97 @@ fn drift_compensated_stitch_keeps_long_clip_seam_aligned_and_audio_locked() {
             ])
             .arg(dst)
             .status()
-            .expect("mux wave fixture");
-        assert!(status.success());
+            .unwrap();
+        assert!(st.success());
     }
 
-    let stitch_and_measure_seam =
-        |drift_ppm: f64, name: &str| -> (Vec<f64>, Vec<f64>, std::path::PathBuf) {
-            let mut cal = calibration(0);
-            cal.projection.camera_rig_mut().unwrap().blend_width_rad = 0.0;
-            cal.sync_drift_ppm = drift_ppm;
-            let out = dir.path().join(name);
-            let result = StitchJob::with_calibration(
-                reco_io::SourceSpec::stereo_files(left_av.clone(), right_av.clone()),
-                cal,
-                &out,
-            )
-            .cpu()
-            .resolution(64, 64)
-            .quality(Quality::Value(95))
-            .audio(AudioMode::CopyFrom(0))
-            .encoder_name("libx264")
-            .preset("ultrafast")
-            .max_frames(205)
-            .on_session(|session, _| {
-                session.core_mut().set_constrained_look(false);
-                Ok(())
+    let measure_seam = |path: &Path| -> Vec<f64> {
+        let mut dec = VideoDecoder::open_software(path).unwrap();
+        std::iter::from_fn(|| dec.next_frame().unwrap())
+            .map(|f| {
+                let (w, row) = (f.width as usize, f.height as usize / 2);
+                (f64::from(f.y[row * w + w / 4]) - f64::from(f.y[row * w + 3 * w / 4])).abs()
             })
-            .run(&Arc::new(AtomicBool::new(false)))
-            .unwrap();
-            assert_eq!(result.frames_processed, 205);
+            .collect()
+    };
+    let hard_cal = |offset: i64, drift: f64| {
+        let mut c = cal_with_offset(offset);
+        c.projection.camera_rig_mut().unwrap().blend_width_rad = 0.0;
+        c.sync_drift_ppm = drift;
+        c
+    };
 
-            let mut dec = VideoDecoder::open_software(&out).unwrap();
-            let mut left_series = Vec::with_capacity(205);
-            let mut right_series = Vec::with_capacity(205);
-            while let Some(frame) = dec.next_frame().unwrap() {
-                let w = frame.width as usize;
-                let row = (frame.height as usize) / 2;
-                left_series.push(f64::from(frame.y[row * w + w / 4]));
-                right_series.push(f64::from(frame.y[row * w + (3 * w) / 4]));
-            }
-            assert_eq!(left_series.len(), 205);
-            (left_series, right_series, out)
-        };
-
-    // Without drift compensation, late frames accumulate ~2 frames (~40 luma) of seam desync.
-    let (uncomp_l, uncomp_r, _) = stitch_and_measure_seam(0.0, "uncompensated.mp4");
-    let uncomp_late_max = uncomp_l[180..205]
-        .iter()
-        .zip(&uncomp_r[180..205])
-        .map(|(l, r)| (l - r).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        uncomp_late_max > 30.0,
-        "expected >=1.5-frame (~30+ luma) uncompensated late seam desync, got {uncomp_late_max:.1}"
-    );
-
-    // With sync_drift_ppm = -10,000, every single frame stays within ±0.5 frames (~10 luma
-    // plus small codec/color tolerance) across the entire clip, and camera-0 audio stays locked.
-    let (comp_l, comp_r, comp_out) = stitch_and_measure_seam(DRIFT_PPM, "compensated.mp4");
-    let comp_max_diff = comp_l
-        .iter()
-        .zip(&comp_r)
-        .map(|(l, r)| (l - r).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        comp_max_diff <= 14.0,
-        "drift-compensated seam diverged beyond ±0.5 frames: max luma diff {comp_max_diff:.1} (expected <= 14.0)"
-    );
-    let early_hz = tone_hz_in(&comp_out, "0.2", "0.2");
-    assert!(
-        (early_hz - 400.0).abs() < 20.0,
-        "camera 0 early audio wrong: {early_hz:.1} Hz (expected 400 Hz)"
-    );
-    let late_hz = tone_hz_in(&comp_out, "5.2", "0.2");
-    assert!(
-        (late_hz - 1400.0).abs() < 25.0,
-        "camera 0 late audio drifted or wrong source: {late_hz:.1} Hz (expected 1400 Hz)"
-    );
-    let audio_dur = audio_end_secs(&comp_out);
-    let expected_dur = 205.0 / 30.0;
-    assert!(
-        (audio_dur - expected_dur).abs() < 0.08,
-        "camera 0 audio duration drifted from output video: {audio_dur:.3}s vs {expected_dur:.3}s"
-    );
-
-    // Explicit SourceSpec::with_frame_sync overrides calibration (offset, drift) as a unit:
-    // (1) passing (0, DRIFT_PPM) must NOT inherit a conflicting calibration sync_offset, and
-    // (2) passing FrameSync::ZERO must disable saved calibration drift.
-    let mut conflicting_cal = calibration(-30);
-    conflicting_cal
-        .projection
-        .camera_rig_mut()
-        .unwrap()
-        .blend_width_rad = 0.0;
-    conflicting_cal.sync_drift_ppm = 0.0;
-    let spec_override_out = dir.path().join("spec_override.mp4");
-    let spec_sync = reco_core::calibration::FrameSync::new(0, DRIFT_PPM).unwrap();
-    StitchJob::with_calibration(
-        reco_io::SourceSpec::stereo_files(left_av.clone(), right_av.clone())
-            .with_frame_sync(spec_sync)
-            .unwrap(),
-        conflicting_cal,
-        &spec_override_out,
+    // Uncompensated diverges >30 luma late; compensated stays <=14 across all 205 frames with locked audio.
+    let uncomp = dir.path().join("uncomp.mp4");
+    base_job(
+        SourceSpec::stereo_files(la.clone(), ra.clone()),
+        hard_cal(0, 0.0),
+        &uncomp,
+        AudioMode::CopyFrom(0),
     )
-    .cpu()
-    .resolution(64, 64)
     .quality(Quality::Value(95))
-    .audio(AudioMode::CopyFrom(0))
-    .encoder_name("libx264")
-    .preset("ultrafast")
+    .max_frames(205)
+    .run(&Arc::default())
+    .unwrap();
+    assert!(
+        measure_seam(&uncomp)[180..205]
+            .iter()
+            .copied()
+            .fold(0.0, f64::max)
+            > 30.0
+    );
+
+    let comp = dir.path().join("comp.mp4");
+    assert_eq!(
+        base_job(
+            SourceSpec::stereo_files(la.clone(), ra.clone()),
+            hard_cal(0, DRIFT_PPM),
+            &comp,
+            AudioMode::CopyFrom(0)
+        )
+        .quality(Quality::Value(95))
+        .max_frames(205)
+        .run(&Arc::default())
+        .unwrap()
+        .frames_processed,
+        205
+    );
+    assert!(measure_seam(&comp).into_iter().fold(0.0, f64::max) <= 14.0);
+    assert!((tone_hz_in(&comp, "0.2", "0.2") - 400.0).abs() < 20.0);
+    assert!((tone_hz_in(&comp, "5.2", "0.2") - 1400.0).abs() < 25.0);
+    assert!((audio_end_secs(&comp) - 205.0 / 30.0).abs() < 0.08);
+
+    // Explicit SourceSpec::with_frame_sync overrides calibration (offset, drift) as a unit.
+    let ov = dir.path().join("override.mp4");
+    base_job(
+        SourceSpec::stereo_files(la.clone(), ra.clone())
+            .with_frame_sync(FrameSync::new(0, DRIFT_PPM).unwrap())
+            .unwrap(),
+        hard_cal(-30, 0.0),
+        &ov,
+        AudioMode::CopyFrom(0),
+    )
+    .quality(Quality::Value(95))
     .window(ProcessingWindow::from_start(3.0).unwrap())
     .max_frames(90)
-    .on_session(|session, _| {
-        session.core_mut().set_constrained_look(false);
-        Ok(())
-    })
-    .run(&Arc::new(AtomicBool::new(false)))
+    .run(&Arc::default())
     .unwrap();
-    // Window starts at t=3.0s (past the n=50 slip) with offset=0 -> camera 0 tone is 1000 Hz
-    // (inheriting cal.sync_offset=-30 would have shifted audio to t=4.0s = 1200 Hz).
-    let override_hz = tone_hz_in(&spec_override_out, "0.2", "0.2");
-    assert!(
-        (override_hz - 1000.0).abs() < 25.0,
-        "explicit SourceSpec sync(0, drift) inherited calibration offset: got {override_hz:.1} Hz (expected 1000 Hz)"
-    );
-    let mut dec = VideoDecoder::open_software(&spec_override_out).unwrap();
-    let mut override_max_diff = 0.0_f64;
-    while let Some(frame) = dec.next_frame().unwrap() {
-        let w = frame.width as usize;
-        let row = (frame.height as usize) / 2;
-        let l = f64::from(frame.y[row * w + w / 4]);
-        let r = f64::from(frame.y[row * w + (3 * w) / 4]);
-        override_max_diff = override_max_diff.max((l - r).abs());
-    }
-    assert!(
-        override_max_diff <= 14.0,
-        "explicit SourceSpec drift after start_time=3.0s diverged: {override_max_diff:.1}"
-    );
+    assert!((tone_hz_in(&ov, "0.2", "0.2") - 1000.0).abs() < 25.0);
+    assert!(measure_seam(&ov).into_iter().fold(0.0, f64::max) <= 14.0);
 
-    let mut drift_cal = calibration(0);
-    drift_cal
-        .projection
-        .camera_rig_mut()
-        .unwrap()
-        .blend_width_rad = 0.0;
-    drift_cal.sync_drift_ppm = DRIFT_PPM;
-    let zero_override_out = dir.path().join("spec_zero_override.mp4");
-    StitchJob::with_calibration(
-        reco_io::SourceSpec::stereo_files(left_av, right_av)
-            .with_frame_sync(reco_core::calibration::FrameSync::ZERO)
+    let zero_ov = dir.path().join("zero_ov.mp4");
+    base_job(
+        SourceSpec::stereo_files(la, ra)
+            .with_frame_sync(FrameSync::ZERO)
             .unwrap(),
-        drift_cal,
-        &zero_override_out,
+        hard_cal(0, DRIFT_PPM),
+        &zero_ov,
+        AudioMode::Disabled,
     )
-    .cpu()
-    .resolution(64, 64)
     .quality(Quality::Value(95))
-    .audio(AudioMode::Disabled)
-    .encoder_name("libx264")
-    .preset("ultrafast")
     .window(ProcessingWindow::from_start(6.0).unwrap())
     .max_frames(20)
-    .on_session(|session, _| {
-        session.core_mut().set_constrained_look(false);
-        Ok(())
-    })
-    .run(&Arc::new(AtomicBool::new(false)))
+    .run(&Arc::default())
     .unwrap();
-    let mut dec = VideoDecoder::open_software(&zero_override_out).unwrap();
-    let mut zero_override_max_diff = 0.0_f64;
-    while let Some(frame) = dec.next_frame().unwrap() {
-        let w = frame.width as usize;
-        let row = (frame.height as usize) / 2;
-        let l = f64::from(frame.y[row * w + w / 4]);
-        let r = f64::from(frame.y[row * w + (3 * w) / 4]);
-        zero_override_max_diff = zero_override_max_diff.max((l - r).abs());
-    }
-    assert!(
-        zero_override_max_diff > 30.0,
-        "explicit FrameSync::ZERO failed to disable saved calibration drift: max diff {zero_override_max_diff:.1}"
-    );
+    assert!(measure_seam(&zero_ov).into_iter().fold(0.0, f64::max) > 30.0);
 }

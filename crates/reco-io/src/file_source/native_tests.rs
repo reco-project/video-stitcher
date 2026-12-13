@@ -156,14 +156,14 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
     let mut sizes = Vec::new();
     let mut reference = Vec::new();
     for input in &inputs {
-        let probe = VideoDecoder::open_input(input).unwrap();
+        let probe = VideoDecoder::open(input.first()).unwrap();
         #[cfg(target_os = "windows")]
         assert_eq!(probe.backend(), DecodeBackend::D3d11va);
         #[cfg(target_os = "macos")]
         assert_eq!(probe.backend(), DecodeBackend::VideoToolbox);
         sizes.push((probe.width(), probe.height()));
         drop(probe);
-        let mut decoder = VideoDecoder::open_input_software(input).unwrap();
+        let mut decoder = VideoDecoder::open_software(input.first()).unwrap();
         let mut luma = Vec::new();
         while let Some(frame) = decoder.next_frame().unwrap() {
             luma.push(frame.y[0]);

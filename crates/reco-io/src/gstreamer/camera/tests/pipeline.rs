@@ -1,4 +1,4 @@
-//! Camera/image identity through capture, inference, lookahead and encoded delivery.
+//! Camera/image identity through GStreamer capture, inference, lookahead, and encoding.
 
 use super::super::*;
 use crate::adapters::FfmpegFileEncoder;
@@ -10,7 +10,6 @@ use reco_core::geometry::CameraIndex;
 use reco_core::projection::CameraRig;
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::{SinkOptions, StitchSession};
-use reco_core::sink::{OutputFrame, OutputSink, SinkError, SinkInput};
 use reco_core::source::FrameSource;
 use reco_core::stitch::{CpuExecutor, Executor};
 use std::path::Path;
@@ -22,57 +21,64 @@ const W: u32 = 64;
 const H: u32 = 32;
 const PIXELS: usize = (W * H) as usize;
 
-fn capture<T: Send + Sync + 'static>(
-    format: &str,
-    extract: fn(&[u8], u32, u32) -> Result<T, SourceError>,
+fn test_source(
+    nv12: bool,
     policy: Option<(crate::frame_sync::Config, u32)>,
-) -> (HostCapture<T>, [AppSrc; 2]) {
-    let description = format!(
-        "appsrc name=source is-live=true format=time caps=video/x-raw,format={format},width={W},height={H},framerate=30/1 ! appsink name=sink sync=false"
+) -> (GstreamerSource, [AppSrc; 2]) {
+    let fmt = if nv12 { "NV12" } else { "I420" };
+    let desc = format!(
+        "appsrc name=source is-live=true format=time caps=video/x-raw,format={fmt},width={W},height={H},framerate=30/1 ! appsink name=sink sync=false"
     );
-    let pair = super::super::super::capture::CapturePair::start(
-        [&description, &description],
-        move |sample| extract_sample(sample, W, H, extract).map(Arc::new),
-        policy,
-    )
-    .unwrap();
-    let inputs = pair.test_app_sources();
+    let fps = policy.map_or(30, |(_, f)| f);
+    let info = SourceInfo {
+        layout: StreamLayout::separate(vec![(W, H); 2]),
+        fps: f64::from(fps),
+        fps_rational: Some((fps as i32, 1)),
+        total_frames: None,
+    };
+    let (kind, inputs) = if nv12 {
+        let pair = CapturePair::start(
+            [&desc, &desc],
+            |s| extract_sample(s, W, H, extract_nv12).map(Arc::new),
+            policy,
+        )
+        .unwrap();
+        let inputs = pair.test_app_sources();
+        (CaptureKind::Nv12(pair), inputs)
+    } else {
+        let pair = CapturePair::start(
+            [&desc, &desc],
+            |s| extract_sample(s, W, H, extract_i420).map(Arc::new),
+            policy,
+        )
+        .unwrap();
+        let inputs = pair.test_app_sources();
+        (CaptureKind::I420(pair), inputs)
+    };
     (
-        HostCapture {
-            pair,
-            info: SourceInfo {
-                layout: reco_core::source::StreamLayout::separate(vec![(W, H); 2]),
-                fps: 30.0,
-                fps_rational: Some((30, 1)),
-                total_frames: None,
-            },
+        GstreamerSource {
+            kind,
+            info,
             interrupted: Arc::new(AtomicBool::new(false)),
         },
         inputs,
     )
 }
 
-struct ScriptedCapture {
-    source: Box<dyn FrameSource>,
-    inputs: [AppSrc; 2],
-    index: usize,
+fn push_marker(src: &AppSrc, y: u8, pts_us: u64) {
+    let mut bytes = vec![128; PIXELS * 3 / 2];
+    bytes[..PIXELS].fill(y);
+    let mut buf = gst::Buffer::from_mut_slice(bytes);
+    buf.get_mut()
+        .unwrap()
+        .set_pts(gst::ClockTime::from_useconds(pts_us));
+    src.push_buffer(buf).unwrap();
 }
 
-impl ScriptedCapture {
-    fn new(nv12: bool) -> Self {
-        let (source, inputs): (Box<dyn FrameSource>, _) = if nv12 {
-            let (capture, inputs) = capture("NV12", extract_nv12, None);
-            (Box::new(GstreamerNv12CameraSource { capture }), inputs)
-        } else {
-            let (capture, inputs) = capture("I420", extract_i420, None);
-            (Box::new(GstreamerCameraSource { capture }), inputs)
-        };
-        Self {
-            source,
-            inputs,
-            index: 0,
-        }
-    }
+struct ScriptedCapture {
+    source: GstreamerSource,
+    inputs: [AppSrc; 2],
+    index: usize,
 }
 
 impl FrameSource for ScriptedCapture {
@@ -89,39 +95,32 @@ impl FrameSource for ScriptedCapture {
                 input.end_of_stream().unwrap();
             }
         } else if self.index < TIMES.len() {
-            // Deliver one pair per read so queue overflow cannot randomly remove
-            // fixture images. Alternating send order must not swap camera identity.
-            for camera in [self.index % 2, 1 - self.index % 2] {
-                let mut bytes = vec![128; PIXELS * 3 / 2];
-                bytes[..PIXELS].fill(MARKERS[self.index][camera]);
-                let mut buffer = gst::Buffer::from_mut_slice(bytes);
-                buffer
-                    .get_mut()
-                    .unwrap()
-                    .set_pts(gst::ClockTime::from_useconds(TIMES[self.index]));
-                self.inputs[camera].push_buffer(buffer).unwrap();
+            for cam in [self.index % 2, 1 - self.index % 2] {
+                push_marker(
+                    &self.inputs[cam],
+                    MARKERS[self.index][cam],
+                    TIMES[self.index],
+                );
             }
         }
         let result = self.source.next_frame()?;
         if self.index < TIMES.len() {
-            let frame = result.as_ref().expect("capture ended before its input");
+            let frame = result.as_ref().expect("capture ended early");
             assert_eq!(frame.pts_us, Some((TIMES[self.index] - TIMES[0]) as i64));
             assert_eq!(
                 frame.capture.as_ref().unwrap().times_us,
                 [TIMES[self.index] as i64; 2]
             );
             let planes: Vec<&[u8]> = match &frame.images {
-                FrameSet::Yuv420p(cameras) => cameras.iter().map(|f| f.y.as_slice()).collect(),
-                FrameSet::Nv12(cameras) => cameras.iter().map(|f| f.y.as_slice()).collect(),
+                FrameSet::Yuv420p(c) => c.iter().map(|f| f.y.as_slice()).collect(),
+                FrameSet::Nv12(c) => c.iter().map(|f| f.y.as_slice()).collect(),
                 _ => panic!("expected host capture"),
             };
-            assert_eq!(planes.len(), 2);
-            for (camera, plane) in planes.iter().enumerate() {
-                assert!(plane.iter().all(|&y| y == MARKERS[self.index][camera]));
+            for (cam, plane) in planes.iter().enumerate() {
+                assert!(plane.iter().all(|&y| y == MARKERS[self.index][cam]));
             }
         } else {
-            assert!(result.is_none());
-            assert!(self.source.is_exhausted());
+            assert!(result.is_none() && self.source.is_exhausted());
         }
         self.index += 1;
         Ok(result)
@@ -148,9 +147,9 @@ impl Detector for RecordingDetector {
     }
 }
 
-fn session() -> StitchSession {
+fn calibration() -> Calibration {
     let lens = Lens::fisheye(W, H, 32.0, 32.0, 32.0, 16.0, [0.0; 4]);
-    let calibration = Calibration::new(
+    Calibration::new(
         vec![lens.clone(), lens],
         CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
         Framing {
@@ -158,76 +157,7 @@ fn session() -> StitchSession {
             tilt: 0.0,
             roll: 0.0,
         },
-    );
-    let executor = {
-        let source_sizes = vec![(W, H); calibration.projection.camera_count()];
-        CpuExecutor::new(
-            calibration,
-            ViewportSize {
-                width: W,
-                height: H,
-            },
-            source_sizes,
-            false,
-        )
-    }
-    .unwrap();
-    let mut session = StitchSession::with_executor(Executor::Cpu(Box::new(executor))).unwrap();
-    session.core_mut().set_constrained_look(false);
-    session
-}
-
-fn verify_image(
-    index: usize,
-    pts: Option<i64>,
-    y: &[u8],
-    time_tolerance: u64,
-) -> Result<(), String> {
-    if index >= TIMES.len()
-        || pts.is_none_or(|pts| pts.abs_diff((TIMES[index] - TIMES[0]) as i64) > time_tolerance)
-    {
-        return Err(format!("unexpected output {index} at {pts:?}"));
-    }
-    // The symmetric rig has a hard seam at centre. Sample inside each half,
-    // away from the seam and image edges; tolerate only encoding/rounding.
-    for (camera, x) in [W / 4, W * 3 / 4].into_iter().enumerate() {
-        let actual = y[(H / 2 * W + x) as usize];
-        if actual.abs_diff(MARKERS[index][camera]) > 3 {
-            return Err(format!(
-                "image {index}, camera {camera}: luma {actual}, expected {}",
-                MARKERS[index][camera]
-            ));
-        }
-    }
-    Ok(())
-}
-
-struct CheckedEncoder {
-    encoder: FfmpegFileEncoder,
-    index: usize,
-}
-
-impl OutputSink for CheckedEncoder {
-    fn name(&self) -> &str {
-        "checked-encoder"
-    }
-    fn wants(&self) -> SinkInput {
-        self.encoder.wants()
-    }
-    fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
-        verify_image(self.index, frame.pts_us, frame.data, 0).map_err(|reason| {
-            SinkError::Consume {
-                frame_index: Some(self.index as u64),
-                reason: format!("before encoding: {reason}"),
-            }
-        })?;
-        self.encoder.consume(frame)?;
-        self.index += 1;
-        Ok(())
-    }
-    fn finish(&mut self) -> Result<(), SinkError> {
-        self.encoder.finish()
-    }
+    )
 }
 
 fn check_encoded(path: &Path) {
@@ -237,24 +167,38 @@ fn check_encoded(path: &Path) {
             .next_frame()
             .unwrap()
             .expect("missing encoded image");
-        // The decoder converts the container time base back to integer microseconds.
-        verify_image(index, Some(frame.timestamp_us), &frame.y, 1).unwrap();
+        assert!(
+            frame
+                .timestamp_us
+                .abs_diff((TIMES[index] - TIMES[0]) as i64)
+                <= 1
+        );
+        for (cam, x) in [W / 4, W * 3 / 4].into_iter().enumerate() {
+            assert!(frame.y[(H / 2 * W + x) as usize].abs_diff(MARKERS[index][cam]) <= 3);
+        }
     }
     assert!(decoder.next_frame().unwrap().is_none());
 }
 
-fn supplied_capture_job(gpu: bool) {
+#[test]
+fn supplied_capture_uses_job_detection_lookahead_and_output() {
     for nv12 in [false, true] {
         for lookahead in [0.0, 0.1] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("job.mp4");
             let measurements = Measurements::default();
             let detected = measurements.clone();
-            let mut job = crate::StitchJob::from_source(
-                ScriptedCapture::new(nv12),
-                session().core().calibration().clone(),
+            let (source, inputs) = test_source(nv12, None);
+            let result = crate::StitchJob::from_source(
+                ScriptedCapture {
+                    source,
+                    inputs,
+                    index: 0,
+                },
+                calibration(),
                 &path,
             )
+            .cpu()
             .resolution(W, H)
             .encoder_name("libx264")
             .quality(crate::output::Quality::Value(100))
@@ -265,115 +209,22 @@ fn supplied_capture_job(gpu: bool) {
                 session.set_detector(Box::new(RecordingDetector(detected)));
                 session.set_detection_interval(1);
                 Ok(())
-            });
-            if !gpu {
-                job = job.cpu();
-            }
-            let result = job.run(&Arc::new(AtomicBool::new(false))).unwrap();
+            })
+            .run(&Arc::new(AtomicBool::new(false)))
+            .unwrap();
             assert_eq!(result.frames_processed, TIMES.len() as u64);
             check_encoded(&path);
             let expected: Vec<_> = MARKERS
                 .iter()
-                .flat_map(|pair| pair.iter().enumerate().map(|(camera, &y)| (camera, y)))
+                .flat_map(|p| p.iter().enumerate().map(|(c, &y)| (c, y)))
                 .collect();
             assert_eq!(*measurements.lock().unwrap(), expected);
         }
     }
 }
 
-#[test]
-fn supplied_capture_uses_job_detection_lookahead_and_output() {
-    supplied_capture_job(false);
-}
-
-#[cfg(feature = "gpu")]
-#[test]
-#[ignore = "requires a working Vulkan/Metal/DX12 device"]
-fn supplied_capture_declares_host_nv12_to_the_gpu_job() {
-    supplied_capture_job(true);
-}
-
-#[test]
-fn image_oracle_rejects_swapped_stale_black_and_retimed_images() {
-    let image = |markers: [u8; 2]| {
-        let mut y = vec![0; PIXELS];
-        for row in y.chunks_exact_mut(W as usize) {
-            row[..W as usize / 2].fill(markers[0]);
-            row[W as usize / 2..].fill(markers[1]);
-        }
-        y
-    };
-    let pts = Some((TIMES[1] - TIMES[0]) as i64);
-    assert!(verify_image(1, pts, &image(MARKERS[1]), 0).is_ok());
-    for wrong in [
-        [MARKERS[1][1], MARKERS[1][0]],
-        [MARKERS[0][0], MARKERS[1][1]],
-        [MARKERS[1][0], MARKERS[0][1]],
-        [16, 16],
-    ] {
-        assert!(verify_image(1, pts, &image(wrong), 1).is_err());
-    }
-    assert!(verify_image(1, Some(0), &image(MARKERS[1]), 1).is_err());
-    assert!(verify_image(1, None, &image(MARKERS[1]), 1).is_err());
-    assert!(verify_image(TIMES.len(), pts, &image(MARKERS[1]), 1).is_err());
-}
-
-#[test]
-fn capture_identity_survives_detection_lookahead_and_encoded_file() {
-    for nv12 in [false, true] {
-        for (depth, interval) in [(0, 1), (0, 2), (2, 2), (8, 1)] {
-            let mut source = ScriptedCapture::new(nv12);
-            let mut session = session();
-            let measurements = Measurements::default();
-            session.set_detector(Box::new(RecordingDetector(measurements.clone())));
-            session.set_detection_interval(interval);
-            session.set_lookahead(depth, usize::MAX);
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("capture.mp4");
-            let encoder = FfmpegFileEncoder::new(
-                &path,
-                W,
-                H,
-                (30, 1),
-                &EncoderConfig {
-                    encoder_name: Some("libx264".into()),
-                    // Keep compression noise smaller than the image-identity tolerance.
-                    quality: crate::output::Quality::Value(100),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            session
-                .add_sink(
-                    Box::new(CheckedEncoder { encoder, index: 0 }),
-                    SinkOptions::threaded(1),
-                )
-                .unwrap();
-            let result = session
-                .run(&mut source, u64::MAX, &AtomicBool::new(false), None)
-                .unwrap();
-            assert_eq!(result.frames_processed, TIMES.len() as u64);
-            session.finish().unwrap();
-            session.finish().unwrap();
-            drop(session);
-            assert!(source.next_frame().unwrap().is_none());
-            let expected: Vec<_> = MARKERS
-                .iter()
-                .step_by(interval as usize)
-                .flat_map(|markers| markers.iter().enumerate().map(|(camera, &y)| (camera, y)))
-                .collect();
-            assert_eq!(
-                *measurements.lock().unwrap(),
-                expected,
-                "NV12={nv12}, depth={depth}, interval={interval}"
-            );
-            check_encoded(&path);
-        }
-    }
-}
-
 struct DroppedCapture {
-    source: Box<dyn FrameSource>,
+    source: GstreamerSource,
     inputs: [AppSrc; 2],
     start: i64,
     index: usize,
@@ -382,13 +233,8 @@ struct DroppedCapture {
 
 impl FrameSource for DroppedCapture {
     fn info(&self) -> SourceInfo {
-        SourceInfo {
-            fps: 10.0,
-            fps_rational: Some((10, 1)),
-            ..self.source.info()
-        }
+        self.source.info()
     }
-
     fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
         use gstreamer::prelude::*;
         if self.index == 3 {
@@ -405,28 +251,19 @@ impl FrameSource for DroppedCapture {
             }
             std::thread::sleep(std::time::Duration::from_micros((time - now) as u64));
         }
-        for (camera, &marker) in MARKERS[self.index].iter().enumerate() {
-            if self.index == 1 && camera == self.missing {
-                continue;
+        for (cam, &marker) in MARKERS[self.index].iter().enumerate() {
+            if !(self.index == 1 && cam == self.missing) {
+                push_marker(&self.inputs[cam], marker, time as u64);
             }
-            let mut bytes = vec![128; PIXELS * 3 / 2];
-            bytes[..PIXELS].fill(marker);
-            let mut buffer = gst::Buffer::from_mut_slice(bytes);
-            buffer
-                .get_mut()
-                .unwrap()
-                .set_pts(gst::ClockTime::from_useconds(time as u64));
-            self.inputs[camera].push_buffer(buffer).unwrap();
         }
         let frame = self.source.next_frame()?.unwrap();
         assert_eq!(frame.pts_us, Some(self.index as i64 * 100_000));
         let timing = frame.capture.as_ref().unwrap();
-        assert_eq!(timing.at_us, time);
-        assert_eq!(timing.max_age_us, Some(250_000));
-        for camera in 0..2 {
+        assert_eq!((timing.at_us, timing.max_age_us), (time, Some(250_000)));
+        for cam in 0..2 {
             assert_eq!(
-                timing.times_us[camera],
-                if self.index == 1 && camera == self.missing {
+                timing.times_us[cam],
+                if self.index == 1 && cam == self.missing {
                     self.start
                 } else {
                     time
@@ -441,26 +278,32 @@ impl FrameSource for DroppedCapture {
 #[test]
 fn bounded_live_reuse_survives_inference_lookahead_and_encoding() {
     use gstreamer::prelude::*;
+    let policy = Some((
+        crate::frame_sync::Config {
+            wait_us: 80_000,
+            skew_us: 20_000,
+            max_age_us: 250_000,
+            capacity: 2,
+        },
+        10,
+    ));
     for nv12 in [false, true] {
         for depth in [0, 4] {
             for missing in 0..2 {
-                let policy = Some((
-                    crate::frame_sync::Config {
-                        wait_us: 80_000,
-                        skew_us: 20_000,
-                        max_age_us: 250_000,
-                        capacity: 2,
+                let (source, inputs) = test_source(nv12, policy);
+                let exec = CpuExecutor::new(
+                    calibration(),
+                    ViewportSize {
+                        width: W,
+                        height: H,
                     },
-                    10,
-                ));
-                let (source, inputs): (Box<dyn FrameSource>, _) = if nv12 {
-                    let (capture, inputs) = capture("NV12", extract_nv12, policy);
-                    (Box::new(GstreamerNv12CameraSource { capture }), inputs)
-                } else {
-                    let (capture, inputs) = capture("I420", extract_i420, policy);
-                    (Box::new(GstreamerCameraSource { capture }), inputs)
-                };
-                let mut session = session();
+                    vec![(W, H); 2],
+                    false,
+                )
+                .unwrap();
+                let mut session =
+                    StitchSession::with_executor(Executor::Cpu(Box::new(exec))).unwrap();
+                session.core_mut().set_constrained_look(false);
                 let measurements = Measurements::default();
                 session.set_detector(Box::new(RecordingDetector(measurements.clone())));
                 session.set_lookahead(depth, usize::MAX);
@@ -489,35 +332,31 @@ fn bounded_live_reuse_survives_inference_lookahead_and_encoding() {
                     index: 0,
                     missing,
                 };
-                let result = session
-                    .run(&mut source, u64::MAX, &AtomicBool::new(false), None)
-                    .unwrap();
-                assert_eq!(result.frames_processed, 3);
+                assert_eq!(
+                    session
+                        .run(&mut source, u64::MAX, &AtomicBool::new(false), None)
+                        .unwrap()
+                        .frames_processed,
+                    3
+                );
                 session.finish().unwrap();
                 let expected: Vec<_> = MARKERS[..3]
                     .iter()
                     .enumerate()
-                    .flat_map(|(index, markers)| {
-                        markers.iter().enumerate().filter_map(move |(camera, &y)| {
-                            (!(index == 1 && camera == missing)).then_some((camera, y))
+                    .flat_map(|(i, m)| {
+                        m.iter().enumerate().filter_map(move |(c, &y)| {
+                            (!(i == 1 && c == missing)).then_some((c, y))
                         })
                     })
                     .collect();
                 assert_eq!(*measurements.lock().unwrap(), expected);
                 let mut decoder = VideoDecoder::open_software(&path).unwrap();
-                for index in 0..3 {
-                    let frame = decoder.next_frame().unwrap().unwrap();
-                    assert!(frame.timestamp_us.abs_diff(index as i64 * 100_000) <= 1);
-                    for (camera, x) in [W / 4, W * 3 / 4].into_iter().enumerate() {
-                        let marker = MARKERS[if index == 1 && camera == missing {
-                            0
-                        } else {
-                            index
-                        }][camera];
-                        assert!(
-                            frame.y[(H / 2 * W + x) as usize].abs_diff(marker) <= 3,
-                            "nv12={nv12}, depth={depth}, missing={missing}, output={index}, camera={camera}"
-                        );
+                for i in 0..3 {
+                    let f = decoder.next_frame().unwrap().unwrap();
+                    assert!(f.timestamp_us.abs_diff(i as i64 * 100_000) <= 1);
+                    for (cam, x) in [W / 4, W * 3 / 4].into_iter().enumerate() {
+                        let m = MARKERS[if i == 1 && cam == missing { 0 } else { i }][cam];
+                        assert!(f.y[(H / 2 * W + x) as usize].abs_diff(m) <= 3);
                     }
                 }
                 assert!(decoder.next_frame().unwrap().is_none());

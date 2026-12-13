@@ -1,10 +1,7 @@
 //! Declarative catalog of FFmpeg hardware decode paths and zero-copy capabilities.
 //!
-//! Single source of truth for:
-//! - platform hwaccel probe order (`hwaccel_candidates`)
-//! - file zero-copy probe eligibility (`VideoDecoder::probe_native_file_frames`)
-//! - native delivery selection (`crate::zero_copy::NativeDelivery`)
-//! - machine-readable documentation (`docs/generated/decode_paths.json`)
+//! Single source of truth for platform hwaccel probe order, zero-copy file/RTSP
+//! delivery selection, and `docs/generated/decode_paths.json`.
 
 use super::{DecodeBackend, ffmpeg};
 use ffmpeg::ffi::AVHWDeviceType;
@@ -86,7 +83,7 @@ impl CameraTopology {
         !matches!(self, Self::None)
     }
 
-    /// Whether a camera count alone could satisfy this topology (used before dimensions are known).
+    /// Whether a camera count alone could satisfy this topology.
     pub const fn accepts_camera_count(self, count: usize) -> bool {
         match self {
             Self::None => false,
@@ -151,9 +148,8 @@ pub struct DecodePathSpec {
 
 /// Canonical catalog of all FFmpeg hardware decode paths in Reco.
 ///
-/// Entries are ordered by platform and ascending [`DecodePathSpec::priority`].
-/// Every entry is compiled unconditionally so generated docs are byte-identical
-/// across Linux, Windows, and macOS hosts.
+/// Ordered by platform and ascending [`DecodePathSpec::priority`], compiled
+/// unconditionally so generated docs are byte-identical across targets.
 pub const ALL_DECODE_PATHS: &[DecodePathSpec] = &[
     DecodePathSpec {
         id: "linux-cuda",
@@ -294,80 +290,47 @@ mod tests {
         summary: &'static str,
     }
 
-    fn docs_json_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("docs/generated/decode_paths.json")
-    }
-
     #[test]
-    fn catalog_invariants_hold() {
+    fn catalog_invariants_and_topology_contract() {
         let mut ids = HashSet::new();
-        let mut platform_backends = HashSet::new();
+        let mut pairs = HashSet::new();
         for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
-            let mut prev_priority = 0u8;
+            let mut prev = 0u8;
             let entries: Vec<_> = ALL_DECODE_PATHS
                 .iter()
-                .filter(|spec| spec.platform == platform)
+                .filter(|s| s.platform == platform)
                 .collect();
-            assert!(!entries.is_empty(), "missing entries for {platform:?}");
-            for spec in entries {
-                assert!(ids.insert(spec.id), "duplicate decode path id: {}", spec.id);
-                assert!(
-                    platform_backends.insert((spec.platform.label(), spec.backend.label())),
-                    "duplicate (platform, backend): {:?}",
-                    spec.id
-                );
-                assert!(
-                    spec.priority > prev_priority,
-                    "priorities must be strictly ascending for {platform:?}: {}",
-                    spec.id
-                );
-                prev_priority = spec.priority;
+            assert!(!entries.is_empty());
+            for s in entries {
+                assert!(ids.insert(s.id));
+                assert!(pairs.insert((s.platform.label(), s.backend.label())));
+                assert!(s.priority > prev);
+                prev = s.priority;
                 assert_eq!(
-                    spec.zero_copy_files.supports_zero_copy(),
-                    spec.file_mode_label.is_some(),
-                    "file_mode_label mismatch for {}",
-                    spec.id
+                    s.zero_copy_files.supports_zero_copy(),
+                    s.file_mode_label.is_some()
                 );
-                assert_eq!(
-                    spec.zero_copy_rtsp,
-                    spec.rtsp_mode_label.is_some(),
-                    "rtsp_mode_label mismatch for {}",
-                    spec.id
-                );
-                if spec.zero_copy_rtsp {
-                    assert!(
-                        spec.zero_copy_files.supports_zero_copy(),
-                        "RTSP zero-copy path must also specify camera topology: {}",
-                        spec.id
-                    );
+                assert_eq!(s.zero_copy_rtsp, s.rtsp_mode_label.is_some());
+                if s.zero_copy_rtsp {
+                    assert!(s.zero_copy_files.supports_zero_copy());
                 }
             }
         }
-    }
-
-    #[test]
-    fn camera_topology_acceptance_matches_contract() {
-        assert!(!CameraTopology::None.accepts_sizes(&[(1920, 1080)]));
-        assert!(!CameraTopology::None.accepts_sizes(&[(1920, 1080), (1920, 1080)]));
-
-        assert!(!CameraTopology::SingleOrStereo.accepts_sizes(&[]));
-        assert!(CameraTopology::SingleOrStereo.accepts_sizes(&[(1920, 1080)]));
-        assert!(CameraTopology::SingleOrStereo.accepts_sizes(&[(1920, 1080), (1280, 720)]));
-        assert!(!CameraTopology::SingleOrStereo.accepts_sizes(&[(1920, 1080); 3]));
-
-        assert!(!CameraTopology::StereoOnly.accepts_sizes(&[(1920, 1080)]));
-        assert!(CameraTopology::StereoOnly.accepts_sizes(&[(1920, 1080), (1280, 720)]));
-        assert!(!CameraTopology::StereoOnly.accepts_sizes(&[(1920, 1080); 3]));
-
-        assert!(!CameraTopology::EqualSizeStereo.accepts_sizes(&[(1920, 1080)]));
-        assert!(CameraTopology::EqualSizeStereo.accepts_sizes(&[(1920, 1080), (1920, 1080)]));
-        assert!(!CameraTopology::EqualSizeStereo.accepts_sizes(&[(1920, 1080), (1280, 720)]));
-    }
-
-    #[test]
-    fn current_platform_hwaccel_order_matches_policy() {
+        let hd = (1920, 1080);
+        let sd = (1280, 720);
+        for (topo, sizes, ok) in [
+            (CameraTopology::None, &[hd][..], false),
+            (CameraTopology::SingleOrStereo, &[][..], false),
+            (CameraTopology::SingleOrStereo, &[hd][..], true),
+            (CameraTopology::SingleOrStereo, &[hd, sd][..], true),
+            (CameraTopology::SingleOrStereo, &[hd, hd, hd][..], false),
+            (CameraTopology::StereoOnly, &[hd][..], false),
+            (CameraTopology::StereoOnly, &[hd, sd][..], true),
+            (CameraTopology::EqualSizeStereo, &[hd, hd][..], true),
+            (CameraTopology::EqualSizeStereo, &[hd, sd][..], false),
+        ] {
+            assert_eq!(topo.accepts_sizes(sizes), ok, "{topo:?} {sizes:?}");
+        }
         let backends: Vec<_> = current_platform_paths().map(|s| s.backend).collect();
         #[cfg(target_os = "linux")]
         assert_eq!(backends, vec![DecodeBackend::Cuda, DecodeBackend::Vaapi]);
@@ -375,6 +338,8 @@ mod tests {
         assert_eq!(backends, vec![DecodeBackend::D3d11va, DecodeBackend::Cuda]);
         #[cfg(target_os = "macos")]
         assert_eq!(backends, vec![DecodeBackend::VideoToolbox]);
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        assert!(backends.is_empty());
     }
 
     #[test]
@@ -383,43 +348,39 @@ mod tests {
             schema_version: 1,
             decode_paths: ALL_DECODE_PATHS
                 .iter()
-                .map(|spec| DecodePathEntry {
-                    id: spec.id,
-                    platform: spec.platform.label(),
-                    backend: spec.backend.label().to_string(),
-                    priority: spec.priority,
-                    zero_copy_files: spec.zero_copy_files.label(),
-                    zero_copy_rtsp: if spec.zero_copy_rtsp {
+                .map(|s| DecodePathEntry {
+                    id: s.id,
+                    platform: s.platform.label(),
+                    backend: s.backend.label().to_string(),
+                    priority: s.priority,
+                    zero_copy_files: s.zero_copy_files.label(),
+                    zero_copy_rtsp: if s.zero_copy_rtsp {
                         "batch-only"
                     } else {
                         "host-fallback"
                     },
-                    ten_bit_zero_copy: spec.supports_10bit_zero_copy,
-                    shared_hw_device: spec.requires_shared_hw_device,
-                    file_mode_label: spec.file_mode_label,
-                    rtsp_mode_label: spec.rtsp_mode_label,
-                    summary: spec.summary,
+                    ten_bit_zero_copy: s.supports_10bit_zero_copy,
+                    shared_hw_device: s.requires_shared_hw_device,
+                    file_mode_label: s.file_mode_label,
+                    rtsp_mode_label: s.rtsp_mode_label,
+                    summary: s.summary,
                 })
                 .collect(),
         };
-        let mut actual =
-            serde_json::to_string_pretty(&doc).expect("serialize decode paths catalog");
+        let mut actual = serde_json::to_string_pretty(&doc).expect("serialize decode paths");
         actual.push('\n');
 
-        let path = docs_json_path();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/generated/decode_paths.json");
         if std::env::var_os("RECO_UPDATE_DOCS").is_some() {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).expect("create docs/generated");
             }
-            std::fs::write(&path, &actual).expect("write docs/generated/decode_paths.json");
+            std::fs::write(&path, &actual).expect("write decode_paths.json");
             return;
         }
-
         let expected = std::fs::read_to_string(&path).unwrap_or_else(|err| {
-            panic!(
-                "missing {} ({err}); run `RECO_UPDATE_DOCS=1 cargo test -p reco-io exported_decode_paths_catalog_matches_docs_json`",
-                path.display()
-            )
+            panic!("missing {} ({err}); run `RECO_UPDATE_DOCS=1 cargo test -p reco-io exported_decode_paths_catalog_matches_docs_json`", path.display())
         });
         assert_eq!(
             actual,

@@ -8,16 +8,15 @@ use std::ptr;
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, Mutex};
 
-/// A decoded NV12 or P010 frame still on the GPU (CUDA device memory).
+/// A decoded NV12 or P010 frame still in CUDA device memory.
 ///
-/// Owns a reference to the decoded allocation. Its CUDA pointers remain valid
-/// across subsequent decode calls and decoder destruction until this frame is dropped.
-/// Consumers must finish GPU reads before releasing their last frame reference.
+/// Owns a reference to the decoded allocation so its CUDA pointers remain valid
+/// across subsequent decode calls and decoder destruction until dropped.
 #[cfg(feature = "gpu")]
 pub struct GpuFrame {
     /// CUDA device pointer to the Y (luma) plane.
     pub y_ptr: u64,
-    /// CUDA device pointer to the UV (chroma) plane (NV12 interleaved).
+    /// CUDA device pointer to the UV (chroma) plane (NV12/P010 interleaved).
     pub uv_ptr: u64,
     /// Row stride (pitch) of the Y plane in bytes.
     pub y_pitch: usize,
@@ -29,18 +28,12 @@ pub struct GpuFrame {
     pub height: u32,
     /// Presentation timestamp in microseconds.
     pub timestamp_us: i64,
-    /// GPU pixel format (NV12 or P010). Determines shared texture formats
-    /// and CUDA copy byte widths.
+    /// GPU pixel format (NV12 or P010).
     pub pixel_format: reco_core::render::renderer::GpuPixelFormat,
     pub(super) _owner: VideoFrame,
 }
 
-/// A decoded frame from VideoToolbox, holding a retained `CVPixelBufferRef`.
-///
-/// The pixel buffer is backed by an IOSurface and can be imported into
-/// Metal as a texture via `CVMetalTextureCache` without a CPU copy.
-/// Owning a [`reco_interop::metal::RetainedCVPixelBuffer`] keeps the
-/// surface alive across subsequent decode calls and across thread boundaries.
+/// A decoded frame from VideoToolbox holding a retained `CVPixelBufferRef`.
 #[cfg(all(target_os = "macos", feature = "gpu"))]
 pub struct VtFrame {
     /// Retained `CVPixelBufferRef` from the decoded AVFrame (`frame->data[3]`).
@@ -53,16 +46,7 @@ pub struct VtFrame {
     pub timestamp_us: i64,
 }
 
-/// A decoded D3D11VA frame referencing the D3D11 array texture pool.
-///
-/// `texture` is the pool's `ID3D11Texture2D` (same pointer for all frames)
-/// and `array_slice` selects which slice within the pool holds this frame.
-/// Holds a D3D11VA decoded frame with a retained AVFrame reference.
-///
-/// The `_frame_ref` keeps the underlying texture slice pinned in FFmpeg's
-/// decode pool until this struct is dropped. Without it, FFmpeg recycles
-/// the slice and the decoder writes new frame data into it before the
-/// staging copy reads the original.
+/// A decoded D3D11VA texture-array slice with a retained `AVFrame` pin.
 #[cfg(all(target_os = "windows", feature = "gpu"))]
 pub struct D3d11Frame {
     /// Pointer to the D3D11VA decode pool texture (`ID3D11Texture2D*`).
@@ -75,7 +59,7 @@ pub struct D3d11Frame {
     pub height: u32,
     /// Presentation timestamp in microseconds.
     pub timestamp_us: i64,
-    /// Cloned AVFrame that pins the texture slice in the decode pool.
+    /// Cloned AVFrame pinning the texture slice in the decode pool.
     pub(super) _frame_ref: *mut ffi::AVFrame,
 }
 
@@ -83,25 +67,17 @@ pub struct D3d11Frame {
 impl Drop for D3d11Frame {
     fn drop(&mut self) {
         if !self._frame_ref.is_null() {
-            // SAFETY: `_frame_ref` was created by `av_frame_clone` and is
-            // exclusively owned by this `D3d11Frame` until drop.
-            unsafe {
-                ffi::av_frame_free(&mut self._frame_ref);
-            }
+            // SAFETY: `_frame_ref` was created by `av_frame_clone` and is exclusively owned here.
+            unsafe { ffi::av_frame_free(&mut self._frame_ref) };
         }
     }
 }
 
-// SAFETY: The AVFrame and its texture slice are refcounted. The D3d11Frame
-// owns an independent reference that keeps the slice alive across threads.
+// SAFETY: The cloned AVFrame and its texture slice are refcounted across threads.
 #[cfg(all(target_os = "windows", feature = "gpu"))]
 unsafe impl Send for D3d11Frame {}
 
 /// A decoded VAAPI frame exported as a `DRM_PRIME_2` DMA-BUF descriptor.
-///
-/// The inner [`reco_core::source::DmaBufFrame`] retains the mapped `AVFrame`
-/// (and therefore the underlying VA surface and PRIME file descriptors) until
-/// all GPU reads complete and the final handle is dropped.
 #[cfg(all(target_os = "linux", feature = "gpu"))]
 pub struct VaapiFrame {
     /// Retained DMA-BUF frame descriptor and mapped `AVFrame` owner.
@@ -111,10 +87,6 @@ pub struct VaapiFrame {
 }
 
 /// Unified hardware-resident decoded frame returned by [`super::VideoDecoder::next_hw_frame`].
-///
-/// Each variant retains ownership of its underlying GPU/DMA-BUF/IOSurface/D3D11
-/// allocation independently of the decoder so subsequent decode calls cannot
-/// overwrite it.
 #[cfg(feature = "gpu")]
 pub enum HwFrame {
     /// NVDEC CUDA device-memory NV12/P010 frame.
@@ -135,39 +107,39 @@ impl HwFrame {
     /// Frame width in pixels.
     pub fn width(&self) -> u32 {
         match self {
-            Self::Cuda(frame) => frame.width,
+            Self::Cuda(f) => f.width,
             #[cfg(target_os = "linux")]
-            Self::Vaapi(frame) => frame.frame.info().width,
+            Self::Vaapi(f) => f.frame.info().width,
             #[cfg(target_os = "windows")]
-            Self::D3d11(frame) => frame.width,
+            Self::D3d11(f) => f.width,
             #[cfg(target_os = "macos")]
-            Self::VideoToolbox(frame) => frame.width,
+            Self::VideoToolbox(f) => f.width,
         }
     }
 
     /// Frame height in pixels.
     pub fn height(&self) -> u32 {
         match self {
-            Self::Cuda(frame) => frame.height,
+            Self::Cuda(f) => f.height,
             #[cfg(target_os = "linux")]
-            Self::Vaapi(frame) => frame.frame.info().height,
+            Self::Vaapi(f) => f.frame.info().height,
             #[cfg(target_os = "windows")]
-            Self::D3d11(frame) => frame.height,
+            Self::D3d11(f) => f.height,
             #[cfg(target_os = "macos")]
-            Self::VideoToolbox(frame) => frame.height,
+            Self::VideoToolbox(f) => f.height,
         }
     }
 
     /// Presentation timestamp in microseconds.
     pub fn timestamp_us(&self) -> i64 {
         match self {
-            Self::Cuda(frame) => frame.timestamp_us,
+            Self::Cuda(f) => f.timestamp_us,
             #[cfg(target_os = "linux")]
-            Self::Vaapi(frame) => frame.timestamp_us,
+            Self::Vaapi(f) => f.timestamp_us,
             #[cfg(target_os = "windows")]
-            Self::D3d11(frame) => frame.timestamp_us,
+            Self::D3d11(f) => f.timestamp_us,
             #[cfg(target_os = "macos")]
-            Self::VideoToolbox(frame) => frame.timestamp_us,
+            Self::VideoToolbox(f) => f.timestamp_us,
         }
     }
 
@@ -181,18 +153,12 @@ impl HwFrame {
     }
 }
 
-/// Check if a frame is hardware-decoded (lives on GPU memory).
 pub(super) fn is_hw_frame(frame: &VideoFrame) -> bool {
     // SAFETY: `frame` wraps a live `AVFrame` managed by ffmpeg-next.
     unsafe { !(*frame.as_ptr()).hw_frames_ctx.is_null() }
 }
 
-/// Pre-created hw device that can be shared across multiple decoders.
-///
-/// D3D11VA textures are device-bound: `CopySubresourceRegion` requires source
-/// and destination on the same device. When two decoders each create their own
-/// device, the staging pool can only copy from one. Sharing a single device
-/// solves this.
+/// Pre-created hardware device shared across cameras and chained segments.
 pub struct SharedHwDevice {
     device_ref: *mut ffi::AVBufferRef,
     backend: DecodeBackend,
@@ -200,14 +166,12 @@ pub struct SharedHwDevice {
     pub(super) decoder_init: Arc<Mutex<()>>,
 }
 
-// SAFETY: The underlying AVBufferRef is refcounted. The D3D11VA/CUDA device
-// it wraps is either thread-safe (CUDA) or protected via ID3D11Multithread.
+// SAFETY: The underlying AVBufferRef is refcounted and the device is thread-safe
+// (CUDA) or serialized via ID3D11Multithread / `decoder_init`.
 unsafe impl Send for SharedHwDevice {}
 
 impl SharedHwDevice {
-    /// Create a new reference suitable for passing to another decoder.
-    ///
-    /// Each reference is independently owned and freed on drop.
+    /// Create a new owned reference for another decoder.
     pub fn new_ref(&self) -> Self {
         Self {
             // SAFETY: `self.device_ref` is a valid refcounted `AVBufferRef`.
@@ -218,8 +182,7 @@ impl SharedHwDevice {
         }
     }
 
-    /// Wrap an existing refcounted hardware device context so subsequent
-    /// segments in a chained decoder reuse the same device.
+    /// Wrap an existing refcounted hardware device context for segment reuse.
     pub(super) fn from_device_ref(
         device_ref: *mut ffi::AVBufferRef,
         backend: DecodeBackend,
@@ -229,10 +192,7 @@ impl SharedHwDevice {
         }
         // SAFETY: `device_ref` is a valid refcounted `AVBufferRef`.
         let owned = unsafe { ffi::av_buffer_ref(device_ref) };
-        if owned.is_null() {
-            return None;
-        }
-        Some(Self {
+        (!owned.is_null()).then(|| Self {
             device_ref: owned,
             backend,
             #[cfg(target_os = "windows")]
@@ -250,19 +210,11 @@ impl Drop for SharedHwDevice {
     fn drop(&mut self) {
         if !self.device_ref.is_null() {
             // SAFETY: `self.device_ref` is an owned reference released once on drop.
-            unsafe {
-                ffi::av_buffer_unref(&mut self.device_ref);
-            }
+            unsafe { ffi::av_buffer_unref(&mut self.device_ref) };
         }
     }
 }
 
-/// Create an FFmpeg hardware device context for `hw_type`.
-///
-/// Tries FFmpeg's default device first. On Linux, when default VAAPI
-/// initialization fails (for example on multi-GPU systems where
-/// `/dev/dri/renderD128` is a non-VAAPI discrete GPU and the VAAPI-capable
-/// GPU sits on `/dev/dri/renderD129`), probes `/dev/dri/renderD*` in order.
 fn create_hw_device_ctx(hw_type: ffi::AVHWDeviceType) -> Result<*mut ffi::AVBufferRef, i32> {
     let mut device_ref: *mut ffi::AVBufferRef = ptr::null_mut();
     // SAFETY: `device_ref` is a valid out-pointer; null device/options select defaults.
@@ -279,11 +231,11 @@ fn create_hw_device_ctx(hw_type: ffi::AVHWDeviceType) -> Result<*mut ffi::AVBuff
             let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
                 continue;
             };
-            let mut candidate_ref: *mut ffi::AVBufferRef = ptr::null_mut();
-            // SAFETY: `candidate_ref` is a valid out-pointer and `c_path` is a valid NUL-terminated path.
+            let mut candidate: *mut ffi::AVBufferRef = ptr::null_mut();
+            // SAFETY: `candidate` is a valid out-pointer and `c_path` is NUL-terminated.
             let node_ret = unsafe {
                 ffi::av_hwdevice_ctx_create(
-                    &mut candidate_ref,
+                    &mut candidate,
                     hw_type,
                     c_path.as_ptr(),
                     ptr::null_mut(),
@@ -292,11 +244,10 @@ fn create_hw_device_ctx(hw_type: ffi::AVHWDeviceType) -> Result<*mut ffi::AVBuff
             };
             if node_ret >= 0 {
                 log::debug!("VAAPI initialized on DRM render node {}", path.display());
-                return Ok(candidate_ref);
+                return Ok(candidate);
             }
         }
     }
-
     Err(ret)
 }
 
@@ -305,30 +256,27 @@ fn drm_render_nodes() -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir("/dev/dri") else {
         return Vec::new();
     };
-    let mut nodes: Vec<std::path::PathBuf> = entries
+    let mut nodes: Vec<_> = entries
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("renderD"))
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("renderD"))
         })
         .collect();
     nodes.sort();
     nodes
 }
 
-/// Create a shared hardware device for multi-decoder use.
-///
-/// Returns `None` if no hardware device is available (falls back to software).
+/// Create a shared hardware device for multi-decoder use, or `None` if unavailable.
 pub fn create_shared_hw_device() -> Option<SharedHwDevice> {
-    let candidates = hwaccel_candidates();
-    for (hw_type, backend) in candidates {
-        if let Ok(device_ref) = create_hw_device_ctx(hw_type) {
-            log::info!("Shared hw device created: {backend}");
+    for spec in super::catalog::current_platform_paths() {
+        if let Ok(device_ref) = create_hw_device_ctx(spec.hw_device_type) {
+            log::info!("Shared hw device created: {}", spec.backend);
             return Some(SharedHwDevice {
                 device_ref,
-                backend,
+                backend: spec.backend,
                 #[cfg(target_os = "windows")]
                 decoder_init: Arc::new(Mutex::new(())),
             });
@@ -337,17 +285,13 @@ pub fn create_shared_hw_device() -> Option<SharedHwDevice> {
     None
 }
 
-/// Attach a pre-created hw device to a codec context.
 pub(super) fn attach_shared_hw_device(
     context: &mut ffmpeg::codec::context::Context,
     shared: &SharedHwDevice,
 ) -> (DecodeBackend, *mut ffi::AVBufferRef) {
-    // SAFETY: `shared.device_ref` is a valid refcounted `AVBufferRef`.
+    // SAFETY: `shared.device_ref` is valid and `context` owns a live `AVCodecContext`.
     let our_ref = unsafe { ffi::av_buffer_ref(shared.device_ref) };
-    // SAFETY: `context` owns a live `AVCodecContext` and takes its own reference.
-    unsafe {
-        (*context.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(shared.device_ref);
-    }
+    unsafe { (*context.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(shared.device_ref) };
     log::debug!(
         "Hardware decode attached: {} (shared device)",
         shared.backend
@@ -355,72 +299,34 @@ pub(super) fn attach_shared_hw_device(
     (shared.backend, our_ref)
 }
 
-/// Platform-preferred hwaccel candidates from [`super::catalog::ALL_DECODE_PATHS`].
-fn hwaccel_candidates() -> Vec<(ffi::AVHWDeviceType, DecodeBackend)> {
-    super::catalog::current_platform_paths()
-        .map(|spec| (spec.hw_device_type, spec.backend))
-        .collect()
-}
-
-/// Try to enable hardware-accelerated decoding on the codec context.
-///
-/// Attempts platform-preferred backends first. Returns the active backend
-/// and the hw device reference (must be kept alive and freed on drop).
 pub(super) fn try_hwaccel(
     context: &mut ffmpeg::codec::context::Context,
 ) -> (DecodeBackend, *mut ffi::AVBufferRef) {
-    let candidates = hwaccel_candidates();
-
-    for (hw_type, backend) in candidates {
-        // SAFETY: `av_hwdevice_get_type_name` returns either null or a static
-        // NUL-terminated C string owned by FFmpeg.
-        let hw_type_name = unsafe {
-            let name = ffi::av_hwdevice_get_type_name(hw_type);
-            if name.is_null() {
-                "unknown"
-            } else {
-                std::ffi::CStr::from_ptr(name).to_str().unwrap_or("unknown")
+    for spec in super::catalog::current_platform_paths() {
+        match create_hw_device_ctx(spec.hw_device_type) {
+            Ok(device_ref) => {
+                // SAFETY: `context` owns a live `AVCodecContext` and `device_ref` is valid.
+                unsafe { (*context.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(device_ref) };
+                log::debug!("Hardware decode enabled: {}", spec.backend);
+                return (spec.backend, device_ref);
             }
-        };
-
-        let device_ref = match create_hw_device_ctx(hw_type) {
-            Ok(device_ref) => device_ref,
-            Err(ret) => {
-                log::debug!("Hardware decode {hw_type_name}: not available (error {ret})");
-                continue;
-            }
-        };
-
-        // Assign the hardware device context to the codec context.
-        // The codec context takes a reference (av_buffer_ref), so we keep our own.
-        // SAFETY: `context` owns a live `AVCodecContext` and `device_ref` was
-        // just created successfully by `av_hwdevice_ctx_create`.
-        unsafe {
-            (*context.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(device_ref);
+            Err(ret) => log::debug!(
+                "Hardware decode {}: not available (error {ret})",
+                spec.backend
+            ),
         }
-
-        log::debug!("Hardware decode enabled: {backend} ({hw_type_name})");
-        return (backend, device_ref);
     }
-
     log::info!("No hardware decoder available - using software decode");
     (DecodeBackend::Software, ptr::null_mut())
 }
 
-/// Convert a raw `i32` codec format to `ffi::AVPixelFormat`.
-///
-/// `AVPixelFormat` is `#[repr(i32)]`, so this is a layout-safe reinterpret
-/// via `union` rather than `std::mem::transmute`. FFmpeg accepts any i32
-/// and returns NULL/error for unknown values, so no Rust-side validation
-/// of the enum discriminant is needed.
+/// Layout-safe `i32` to `ffi::AVPixelFormat` conversion (`#[repr(i32)]`).
 pub(super) fn raw_i32_to_pix_fmt(v: i32) -> ffi::AVPixelFormat {
     #[repr(C)]
     union Reinterpret {
         i: i32,
         fmt: ffi::AVPixelFormat,
     }
-    // SAFETY: AVPixelFormat is #[repr(i32)], so i32 and AVPixelFormat have
-    // identical size and alignment. Reading fmt after writing i is defined
-    // because both are integer types with the same representation.
+    // SAFETY: `AVPixelFormat` is `#[repr(i32)]`, identical size/alignment to `i32`.
     unsafe { Reinterpret { i: v }.fmt }
 }

@@ -1,7 +1,9 @@
-//! RTSP inputs with bounded timestamp selection and cancellable TCP reads.
+//! RTSP-over-TCP live multi-camera source powered by `live_sync`.
 //!
-//! Explicit per-input offsets map decoded media timestamps onto one common timeline. They must be measured or supplied by the producer; connection order and packet arrival do not establish camera synchronization. The playout clock is anchored once from initial receipt, so age limits concern that media timeline, not independently certified exposure age. Untimed startup images are discarded within the opening deadline. After startup, clock resets, missing timestamps, format changes, unexpected end-of-stream and expired inputs fail the source without automatic reconnection.
-//! Direct opening delivers host images. GPU-aware jobs can retain CUDA images through pairing and stage selected images into existing CUDA/Vulkan surfaces without a host round trip.
+//! Explicit per-input offsets map decoded media timestamps onto one common timeline;
+//! connection order and packet arrival never fabricate synchronization. Direct opening
+//! delivers shared host YUV420P frames; Linux GPU batch jobs can retain CUDA frames
+//! through pairing and stage into CUDA/Vulkan slot pools without a host copy.
 
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 mod native;
@@ -9,17 +11,15 @@ mod native;
 mod tests;
 mod worker;
 
-use crate::decoder_cleanup::DecoderTask;
-use crate::ffmpeg::live_audio::LiveAudio;
-use crate::frame_sync::{Capture, Selector};
-use crate::source::{RtspConfig, RtspInput, validate_rtsp_url};
-use reco_core::source::{
-    CaptureTiming, FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo, Yuv420pData,
-};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use reco_core::source::{FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo, Yuv420pData};
+
+use crate::ffmpeg::live_audio::LiveAudio;
+use crate::live_sync::{Capture, GroupShared, PlayoutSync, PollStep, QueueMode, WorkerGroup};
+use crate::source::{RtspConfig, RtspInput, validate_rtsp_url};
 
 #[derive(Clone, Copy)]
 struct Metadata {
@@ -38,49 +38,9 @@ enum Image {
     Cuda(Arc<crate::ffmpeg::decoder::GpuFrame>),
 }
 
-struct Decoded {
-    time_us: i64,
-    arrived_us: i64,
-    image: Image,
-}
-
-#[derive(Default)]
-struct InputState {
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
-    layout: Option<native::Layout>,
-    metadata: Option<Metadata>,
-    audio: Option<LiveAudio>,
-    images: VecDeque<Decoded>,
-    terminal: Option<Result<(), SourceError>>,
-}
-
-struct State {
-    inputs: Vec<InputState>,
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
-    delivery: Option<native::Layout>,
-}
-
-struct Shared {
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
-    native_requested: bool,
-    #[cfg(all(feature = "gpu", target_os = "linux"))]
-    device_features: reco_core::wgpu::Features,
-    state: Mutex<State>,
-    wake: Condvar,
-}
-
-impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
 /// Camera-ordered RTSP video frames selected on one explicitly mapped media timeline.
-/// Drop cancels all owned decoder workers and joins them unless [`Self::defer_cleanup`] assigned a cleanup scope. FFmpeg interrupts are cooperative; system DNS resolution is not a hard real-time deadline.
 pub struct RtspSource {
-    shared: Arc<Shared>,
-    workers: Vec<DecoderTask>,
-    stop: Arc<AtomicBool>,
+    workers: WorkerGroup<Image, Metadata>,
     interrupted: Arc<AtomicBool>,
     start: Instant,
     config: RtspConfig,
@@ -88,17 +48,13 @@ pub struct RtspSource {
     full_range: bool,
     matrix: reco_core::render::color::YuvMatrix,
     color_metadata: crate::ffmpeg::ColorMetadata,
-    selector: Selector<Image>,
+    playout: PlayoutSync<Image>,
     #[cfg(all(feature = "gpu", target_os = "linux"))]
     native: Option<crate::zero_copy::NativeDelivery>,
     rotations: Vec<i32>,
     media_origin_us: i64,
     wall_shift_us: i64,
-    slot: Option<i64>,
-    waiting: bool,
     last_read: Instant,
-    remainder: u64,
-    output_origin_us: Option<i64>,
     audio: Option<LiveAudio>,
     exhausted: bool,
     failure: Option<SourceError>,
@@ -115,28 +71,8 @@ fn elapsed_us(start: Instant) -> Result<i64, SourceError> {
         .map_err(|_| read_error("RTSP running clock overflow"))
 }
 
-fn advance_slot(
-    slot: i64,
-    remainder: u64,
-    fps: (u32, u32),
-    after_us: i64,
-) -> Result<(i64, u64), SourceError> {
-    let distance = u128::try_from(i128::from(after_us) - i128::from(slot))
-        .map_err(|_| read_error("RTSP cadence cannot move backwards"))?;
-    let scale = 1_000_000u128 * u128::from(fps.1);
-    let rate = u128::from(fps.0);
-    let ticks = ((distance + 1) * rate - u128::from(remainder)).div_ceil(scale);
-    let numerator = ticks * scale + u128::from(remainder);
-    let step = i64::try_from(numerator / rate).map_err(|_| read_error("RTSP cadence overflow"))?;
-    let next = slot
-        .checked_add(step)
-        .ok_or_else(|| read_error("RTSP cadence overflow"))?;
-    Ok((next, (numerator % rate) as u64))
-}
-
 impl RtspSource {
-    /// Open all camera inputs concurrently. Metadata is fixed for the source's lifetime; this call waits for an initial decoded image from every camera.
-    /// Only `rtsp://` over TCP is accepted. Audio is not part of this video source.
+    /// Open all camera inputs concurrently over RTSP/TCP and wait for one initial image per camera.
     pub fn open(
         inputs: Vec<RtspInput>,
         config: RtspConfig,
@@ -165,199 +101,139 @@ impl RtspSource {
             path: "RTSP capture".into(),
             reason: reason.into(),
         };
-        if inputs.is_empty()
-            || inputs
-                .iter()
-                .any(|input| validate_rtsp_url(&input.url).is_err())
-        {
+        if inputs.is_empty() || inputs.iter().any(|i| validate_rtsp_url(&i.url).is_err()) {
             return Err(invalid(
                 "expected nonempty rtsp:// inputs without control characters",
             ));
         }
-        if audio_camera.is_some_and(|camera| camera >= inputs.len()) {
+        if audio_camera.is_some_and(|c| c >= inputs.len()) {
             return Err(invalid("audio camera index exceeds the RTSP input count"));
         }
         if let Err(err) = config.validate() {
             return Err(invalid(&err.to_string()));
         }
-        let selector = Selector::new(inputs.len(), config.synchronization).map_err(read_error)?;
+        let playout = PlayoutSync::new(inputs.len(), config.synchronization, config.fps)?;
         if interrupted.load(Ordering::Relaxed) {
             return Err(invalid("RTSP opening cancelled"));
         }
-        let shared = Arc::new(Shared {
-            #[cfg(all(feature = "gpu", target_os = "linux"))]
-            native_requested: !config.software_decode
+
+        let start = Instant::now();
+        let mut workers = WorkerGroup::<Image, Metadata>::new(
+            inputs.len(),
+            QueueMode::DropOldest(config.synchronization.capacity),
+        );
+        let audio_slot = Arc::new(Mutex::new(None::<LiveAudio>));
+        #[cfg(all(feature = "gpu", target_os = "linux"))]
+        let barrier = Arc::new(native::NativeBarrier::new(
+            inputs.len(),
+            !config.software_decode
                 && crate::ffmpeg::decoder::catalog::rtsp_zero_copy_supported_for_count(
                     inputs.len(),
                 )
-                && gpu.is_some_and(|gpu| gpu.supports_cuda_zero_copy()),
+                && gpu.is_some_and(|g| g.supports_cuda_zero_copy()),
+            gpu.map_or_else(reco_core::wgpu::Features::empty, |g| g.device().features()),
+        ));
+
+        for (camera, input) in inputs.into_iter().enumerate() {
+            let interrupted = interrupted.clone();
+            let audio_target = (audio_camera == Some(camera)).then(|| audio_slot.clone());
             #[cfg(all(feature = "gpu", target_os = "linux"))]
-            device_features: gpu.map_or_else(reco_core::wgpu::Features::empty, |gpu| {
-                gpu.device().features()
-            }),
-            state: Mutex::new(State {
-                inputs: (0..inputs.len()).map(|_| InputState::default()).collect(),
-                #[cfg(all(feature = "gpu", target_os = "linux"))]
-                delivery: None,
-            }),
-            wake: Condvar::new(),
-        });
-        let mut source = Self {
-            shared,
-            workers: Vec::new(),
-            stop: Arc::new(AtomicBool::new(false)),
+            let barrier = barrier.clone();
+            workers.spawn(
+                camera,
+                format!("rtsp_{camera}"),
+                "RTSP capture",
+                move |handle| {
+                    worker::decode(
+                        camera,
+                        input,
+                        config,
+                        audio_target,
+                        handle,
+                        interrupted,
+                        start,
+                        #[cfg(all(feature = "gpu", target_os = "linux"))]
+                        barrier,
+                    )
+                },
+            )?;
+        }
+
+        let metadata =
+            workers.wait_metadata(start, config.open_timeout, &interrupted, "RTSP capture")?;
+        let full_range = metadata[0].full_range;
+        if metadata.iter().any(|m| m.full_range != full_range) {
+            return Err(invalid("RTSP camera color ranges differ"));
+        }
+        let camera_colors: Vec<_> = metadata.iter().map(|m| m.color_metadata).collect();
+        let (color_metadata, matrix) = crate::ffmpeg::ColorMetadata::reconcile(&camera_colors)
+            .map_err(|reason| invalid(&reason))?;
+        let sizes: Vec<_> = metadata.iter().map(|m| m.size).collect();
+        let rotations: Vec<_> = metadata.iter().map(|m| m.rotation).collect();
+
+        #[cfg(all(feature = "gpu", target_os = "linux"))]
+        let native = match barrier.resolved() {
+            Some(native::Layout::Cuda(format)) => Some(
+                crate::zero_copy::NativeDelivery::select_rtsp(
+                    gpu.unwrap(),
+                    crate::ffmpeg::decoder::DecodeBackend::Cuda,
+                    &sizes,
+                    format,
+                    reco_core::render::color::YuvColor {
+                        matrix,
+                        full_range,
+                        ..Default::default()
+                    },
+                    &rotations,
+                )
+                .map_err(read_error)?,
+            ),
+            _ => None,
+        };
+
+        let media_origin_us = metadata.iter().map(|m| m.first_time_us).min().unwrap();
+        let shift = metadata
+            .iter()
+            .map(|m| {
+                i128::from(m.first_time_us)
+                    - i128::from(media_origin_us)
+                    - i128::from(m.first_arrived_us)
+            })
+            .max()
+            .unwrap();
+        let wall_shift_us =
+            i64::try_from(shift).map_err(|_| invalid("RTSP clock origin overflow"))?;
+
+        Ok(Self {
+            workers,
             interrupted,
-            start: Instant::now(),
+            start,
             config,
             info: SourceInfo {
-                layout: reco_core::source::StreamLayout::separate(Vec::new()),
+                layout: reco_core::source::StreamLayout::separate(sizes),
                 fps: f64::from(config.fps.0) / f64::from(config.fps.1),
                 fps_rational: Some((config.fps.0 as i32, config.fps.1 as i32)),
                 total_frames: None,
             },
-            full_range: false,
-            matrix: Default::default(),
-            color_metadata: crate::ffmpeg::ColorMetadata::default(),
-            selector,
+            full_range,
+            matrix,
+            color_metadata,
+            playout,
             #[cfg(all(feature = "gpu", target_os = "linux"))]
-            native: None,
-            rotations: Vec::new(),
-            media_origin_us: 0,
-            wall_shift_us: 0,
-            slot: None,
-            waiting: false,
+            native,
+            rotations,
+            media_origin_us,
+            wall_shift_us,
             last_read: Instant::now(),
-            remainder: 0,
-            output_origin_us: None,
-            audio: None,
+            audio: audio_slot.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             exhausted: false,
             failure: None,
-        };
-        for (camera, input) in inputs.into_iter().enumerate() {
-            let shared = source.shared.clone();
-            let stop = source.stop.clone();
-            let interrupted = source.interrupted.clone();
-            let start = source.start;
-            let handle = std::thread::Builder::new()
-                .name(format!("rtsp_{camera}"))
-                .spawn(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        worker::decode(
-                            camera,
-                            input,
-                            config,
-                            audio_camera == Some(camera),
-                            shared.clone(),
-                            stop,
-                            interrupted,
-                            start,
-                        )
-                    }))
-                    .unwrap_or_else(|_| {
-                        Err(read_error(format!("RTSP input {camera} worker panicked")))
-                    });
-                    shared.lock().inputs[camera].terminal = Some(result);
-                    shared.wake.notify_one();
-                })
-                .map_err(|e| invalid(&format!("cannot start RTSP worker: {e}")))?;
-            source.workers.push(DecoderTask::new(handle));
-        }
-        let metadata = {
-            let mut state = source.shared.lock();
-            loop {
-                source.check_errors(&state)?;
-                if source.interrupted.load(Ordering::Relaxed) {
-                    return Err(invalid("RTSP opening cancelled"));
-                }
-                if source.start.elapsed() >= config.open_timeout {
-                    return Err(invalid("RTSP initial image deadline exceeded"));
-                }
-                if state.inputs.iter().all(|input| input.metadata.is_some()) {
-                    break state
-                        .inputs
-                        .iter()
-                        .map(|input| input.metadata.unwrap())
-                        .collect::<Vec<_>>();
-                }
-                if state
-                    .inputs
-                    .iter()
-                    .any(|input| input.terminal.is_some() && input.metadata.is_none())
-                {
-                    return Err(invalid("RTSP input ended before its initial image"));
-                }
-                state = source
-                    .shared
-                    .wake
-                    .wait_timeout(state, Duration::from_millis(10))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-            }
-        };
-        source.full_range = metadata[0].full_range;
-        source.audio =
-            audio_camera.and_then(|camera| source.shared.lock().inputs[camera].audio.clone());
-        if metadata
-            .iter()
-            .any(|info| info.full_range != source.full_range)
-        {
-            return Err(invalid("RTSP camera color ranges differ"));
-        }
-        let camera_colors: Vec<_> = metadata.iter().map(|info| info.color_metadata).collect();
-        (source.color_metadata, source.matrix) =
-            crate::ffmpeg::ColorMetadata::reconcile(&camera_colors)
-                .map_err(|reason| invalid(&reason))?;
-        source.info.layout = reco_core::source::StreamLayout::separate(
-            metadata.iter().map(|info| info.size).collect(),
-        );
-        source.rotations = metadata.iter().map(|info| info.rotation).collect();
-        #[cfg(all(feature = "gpu", target_os = "linux"))]
-        let delivery = source.shared.lock().delivery;
-        #[cfg(all(feature = "gpu", target_os = "linux"))]
-        if let Some(native::Layout::Cuda(format)) = delivery {
-            source.native = Some(
-                crate::zero_copy::NativeDelivery::select_rtsp(
-                    gpu.unwrap(),
-                    crate::ffmpeg::decoder::DecodeBackend::Cuda,
-                    source.info.stream_sizes(),
-                    format,
-                    reco_core::render::color::YuvColor {
-                        matrix: source.matrix,
-                        full_range: source.full_range,
-                        ..Default::default()
-                    },
-                    &source.rotations,
-                )
-                .map_err(read_error)?,
-            );
-        }
-        source.media_origin_us = metadata
-            .iter()
-            .map(|info| info.first_time_us)
-            .min()
-            .unwrap();
-        // Only establish local playout phase. Relative camera times remain those
-        // supplied by the explicit offsets, never aligned by their arrival order.
-        let shift = metadata
-            .iter()
-            .map(|info| {
-                i128::from(info.first_time_us)
-                    - i128::from(source.media_origin_us)
-                    - i128::from(info.first_arrived_us)
-            })
-            .max()
-            .unwrap();
-        source.wall_shift_us =
-            i64::try_from(shift).map_err(|_| invalid("RTSP clock origin overflow"))?;
-        Ok(source)
+        })
     }
 
-    /// Cancel immediately on drop but let the supplied scope join retired decoder workers.
-    /// Interactive consumers can replace a source without waiting for native teardown. Drop the source before the scope.
+    /// Cancel immediately on drop and retire worker joins into `cleanup`.
     pub fn defer_cleanup(&mut self, cleanup: &crate::DecoderCleanup) {
-        for worker in &mut self.workers {
-            worker.defer_to(cleanup);
-        }
+        self.workers.defer_cleanup(cleanup);
     }
 
     /// Reconciled source colourimetry metadata across all RTSP cameras.
@@ -369,13 +245,12 @@ impl RtspSource {
         self.audio.clone()
     }
 
-    fn check_errors(&self, state: &State) -> Result<(), SourceError> {
-        for input in &state.inputs {
-            if let Some(Err(error)) = &input.terminal {
-                return Err(error.clone());
-            }
+    pub(crate) fn decode_mode(&self) -> &'static str {
+        #[cfg(all(feature = "gpu", target_os = "linux"))]
+        if let Some(native) = &self.native {
+            return native.rtsp_mode();
         }
-        Ok(())
+        crate::ffmpeg::decoder::catalog::HOST_RTSP_MODE_LABEL
     }
 
     fn now_us(&self) -> Result<i64, SourceError> {
@@ -384,39 +259,26 @@ impl RtspSource {
             .ok_or_else(|| read_error("RTSP running clock overflow"))
     }
 
-    fn advance(&mut self, after_us: i64) -> Result<(), SourceError> {
-        let (slot, remainder) = advance_slot(
-            self.slot.unwrap(),
-            self.remainder,
-            self.config.fps,
-            after_us,
-        )?;
-        self.slot = Some(slot);
-        self.remainder = remainder;
-        Ok(())
-    }
-
     fn receive(
         &mut self,
         blocking: bool,
         mut resuming: bool,
     ) -> Result<Option<SourceFrame>, SourceError> {
         loop {
-            let shared = self.shared.clone();
+            let shared = self.workers.shared().clone();
             let mut state = shared.lock();
-            self.check_errors(&state)?;
+            GroupShared::check_errors(&state)?;
             if self.interrupted.load(Ordering::Relaxed) {
                 self.exhausted = true;
                 return Ok(None);
             }
-            if self.slot.is_none() {
-                // Discovery can decode a buffered burst faster than media time.
-                // Establish one common playout phase from its freshest receipt,
-                // preserving every camera's explicit relative timestamp mapping.
-                for frame in state.inputs.iter().flat_map(|input| &input.images) {
-                    let shift = i128::from(frame.time_us)
+            if self.playout.is_uninitialized() {
+                // Establish common playout phase from discovery burst without shifting relative offsets.
+                for item in state.cameras.iter().flat_map(|c| &c.queue) {
+                    let arrived = item.arrived_us.unwrap_or(0);
+                    let shift = i128::from(item.time_us)
                         - i128::from(self.media_origin_us)
-                        - i128::from(frame.arrived_us);
+                        - i128::from(arrived);
                     self.wall_shift_us = self.wall_shift_us.max(
                         i64::try_from(shift)
                             .map_err(|_| read_error("RTSP clock origin overflow"))?,
@@ -424,118 +286,62 @@ impl RtspSource {
                 }
             }
             let mut latest = None::<i64>;
-            for (camera, input) in state.inputs.iter_mut().enumerate() {
-                while let Some(frame) = input.images.pop_front() {
-                    let time_us = frame
+            for (camera, slot) in state.cameras.iter_mut().enumerate() {
+                while let Some(item) = slot.queue.pop_front() {
+                    let time_us = item
                         .time_us
                         .checked_sub(self.media_origin_us)
                         .ok_or_else(|| read_error("RTSP mapped time overflow"))?;
-                    let arrived = frame
+                    let arrived = item
                         .arrived_us
+                        .unwrap_or(0)
                         .checked_add(self.wall_shift_us)
                         .ok_or_else(|| read_error("RTSP receipt time overflow"))?;
                     latest = Some(latest.map_or(time_us, |last| last.max(time_us)));
-                    // An early decoded burst can run ahead of local playout.
-                    // It becomes eligible at its media time, never sooner.
-                    self.selector
-                        .push(
-                            camera,
-                            Capture {
-                                time_us,
-                                image: frame.image,
-                            },
-                            arrived.max(time_us),
-                        )
-                        .map_err(read_error)?;
+                    self.playout
+                        .push(camera, time_us, arrived.max(time_us), item.image)?;
+                }
+                if slot.terminal.is_some() {
+                    self.playout.mark_ended(camera);
                 }
             }
-            if state.inputs.iter().enumerate().any(|(camera, input)| {
-                input.terminal.is_some() && !self.selector.has_pending(camera)
-            }) {
+            if self.playout.is_drained() {
                 self.exhausted = true;
                 return Ok(None);
             }
             let now = self.now_us()?;
-            if self.slot.is_none() {
-                self.slot = latest;
-            }
-            let mut wait_us = 10_000;
-            if let Some(mut slot) = self.slot {
-                if resuming || !self.waiting {
-                    if now.saturating_sub(slot) > self.config.synchronization.wait_us {
-                        if self.waiting {
-                            // An interactive consumer may pause between polls. Expire
-                            // that pending deadline before resuming at a fresh slot.
-                            match self.selector.poll(slot, now) {
-                                Ok(Some(_)) => {}
-                                Err(
-                                    crate::frame_sync::Error::Clock
-                                    | crate::frame_sync::Error::Config,
-                                ) => {
-                                    return Err(read_error("RTSP selector clock changed"));
-                                }
-                                _ => self.selector.skip_pending().map_err(read_error)?,
-                            }
-                        }
-                        self.advance(now - 1)?;
-                        slot = self.slot.unwrap();
+            match self.playout.poll(now, &mut resuming, latest, 10_000)? {
+                PollStep::Ready(batch) => {
+                    drop(state);
+                    if let Some(audio) = &self.audio {
+                        audio.set_origin(
+                            self.media_origin_us
+                                .checked_add(batch.origin_us)
+                                .ok_or_else(|| read_error("RTSP audio clock origin overflow"))?,
+                        );
                     }
-                    self.waiting = true;
-                    resuming = false;
+                    return Ok(Some(SourceFrame {
+                        pts_us: Some(batch.pts_us),
+                        capture: Some(batch.capture),
+                        images: self.deliver(batch.captures)?,
+                    }));
                 }
-                match self.selector.poll(slot, now).map_err(read_error)? {
-                    Some(selection) => {
-                        drop(state);
-                        self.waiting = false;
-                        self.advance(selection.at_us)?;
-                        let origin = *self.output_origin_us.get_or_insert(selection.at_us);
-                        if let Some(audio) = &self.audio {
-                            audio.set_origin(
-                                self.media_origin_us.checked_add(origin).ok_or_else(|| {
-                                    read_error("RTSP audio clock origin overflow")
-                                })?,
-                            );
-                        }
-                        return Ok(Some(SourceFrame {
-                            pts_us: Some(selection.at_us - origin),
-                            capture: Some(CaptureTiming {
-                                at_us: selection.at_us,
-                                times_us: selection.captures.iter().map(|c| c.time_us).collect(),
-                                max_age_us: Some(self.config.synchronization.max_age_us as u64),
-                            }),
-                            images: self.deliver(selection.captures)?,
-                        }));
+                PollStep::Wait(wait_us) => {
+                    if !blocking {
+                        return Ok(None);
                     }
-                    None => {
-                        let deadline = slot
-                            .checked_add(self.config.synchronization.wait_us)
-                            .ok_or_else(|| read_error("RTSP slot deadline overflow"))?;
-                        wait_us = if now < slot {
-                            slot - now
-                        } else {
-                            deadline - now
-                        };
-                    }
-                }
-            }
-            if !blocking {
-                return Ok(None);
-            }
-            drop(
-                shared
-                    .wake
-                    .wait_timeout(
+                    drop(shared.wait_consumer(
                         state,
                         Duration::from_micros(wait_us.clamp(1, 10_000) as u64),
-                    )
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
+                    ));
+                }
+            }
         }
     }
 
     fn read(&mut self, blocking: bool) -> Result<Option<SourceFrame>, SourceError> {
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
+        if let Some(err) = &self.failure {
+            return Err(err.clone());
         }
         if self.exhausted {
             return Ok(None);
@@ -547,12 +353,10 @@ impl RtspSource {
         self.last_read = Instant::now();
         let result = self.receive(blocking, resuming);
         match &result {
-            Ok(None) if self.exhausted => {
-                self.stop.store(true, Ordering::Relaxed);
-            }
-            Err(error) => {
-                self.failure = Some(error.clone());
-                self.stop.store(true, Ordering::Relaxed);
+            Ok(None) if self.exhausted => self.workers.signal_stop(),
+            Err(err) => {
+                self.failure = Some(err.clone());
+                self.workers.signal_stop();
             }
             Ok(_) => {}
         }
@@ -566,21 +370,13 @@ impl RtspSource {
         }
         let images = captures
             .into_iter()
-            .map(|capture| match capture.image {
-                Image::Host(image) => Ok(image),
+            .map(|c| match c.image {
+                Image::Host(img) => Ok(img),
                 #[cfg(all(feature = "gpu", target_os = "linux"))]
                 Image::Cuda(_) => Err(read_error("RTSP host image residency changed")),
             })
             .collect::<Result<_, _>>()?;
         Ok(FrameSet::Yuv420p(images))
-    }
-
-    pub(crate) fn decode_mode(&self) -> &'static str {
-        #[cfg(all(feature = "gpu", target_os = "linux"))]
-        if let Some(native) = &self.native {
-            return native.rtsp_mode();
-        }
-        crate::ffmpeg::decoder::catalog::HOST_RTSP_MODE_LABEL
     }
 }
 
@@ -625,18 +421,10 @@ impl FrameSource for RtspSource {
     fn yuv_matrix(&self) -> reco_core::render::color::YuvMatrix {
         self.matrix
     }
-
     fn is_full_range(&self) -> bool {
         self.full_range
     }
     fn is_exhausted(&self) -> bool {
         self.exhausted
-    }
-}
-
-impl Drop for RtspSource {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.shared.wake.notify_all();
     }
 }

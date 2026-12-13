@@ -1,10 +1,11 @@
-//! Seekable file decoding with host and native frame delivery.
+//! Seekable file decoding with host and native frame delivery, single-owner
+//! segment chaining, two-tier keyframe seek, and optional stacked-grid metadata.
 
 use std::sync::{Arc, mpsc::TryRecvError};
 
 use reco_core::calibration::FrameSync;
 use reco_core::render::color::YuvMatrix;
-use reco_core::source::{FrameSource, SourceError, SourceFrame, SourceInfo};
+use reco_core::source::{FrameSource, SourceError, SourceFrame, SourceInfo, StreamLayout};
 
 use crate::adapters::probe_recordings_with_first;
 use crate::decode_stream::{self, Message, Restartable};
@@ -25,64 +26,24 @@ mod tests;
 #[cfg(all(test, feature = "gpu", target_os = "windows"))]
 mod windows_tests;
 
-/// Camera-ordered video frames from a file or a chain of recordings.
+/// Grid geometry for a single frame-packed stacked video file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackedGrid {
+    /// Number of tile rows in the packed frame.
+    pub rows: u32,
+    /// Number of tile columns in the packed frame.
+    pub cols: u32,
+    /// Number of logical cameras (`1..=rows * cols`, row-major order).
+    pub cameras: usize,
+}
+
+/// Camera-ordered video frames from local files, chained recordings, or a
+/// frame-packed stacked video file.
 ///
-/// # Timeline
-///
-/// Frame zero is the first complete aligned set. With exactly two cameras,
-/// [`FrameSync`] aligns camera 1 to camera 0: a positive sync offset discards
-/// leading frames from camera 1, a negative offset discards them from camera 0,
-/// and a non-zero relative clock drift slips camera 1 by dropping or repeating
-/// a frame whenever `aligned_frame * drift_ppm / 1e6` crosses ±0.5, ±1.5, ...
-/// while keeping camera 0 as the unslipped reference timeline. Offset and drift
-/// are ignored for all other camera counts. Frame-count metadata is an estimate.
-///
-/// Seeking schedules an absolute aligned frame number. A short forward host
-/// seek may reuse queued frames. Other seeks disconnect the old output and
-/// cancel the old generation. Only the latest pending replacement runs, and
-/// its decoders open after all previous child receivers have been disconnected
-/// and all previous workers have exited. The caller never opens or joins a
-/// decoder during seek. An in-flight native call may delay the replacement.
-///
-/// Workers jump directly to a keyframe for seekable inputs. For containers
-/// with a complete per-frame index (such as MP4/MOV/AVI without discarded
-/// edit-list frames), workers seek by keyframe index and count exact frame
-/// ordinals, handling VFR jitter, timestamp discontinuities, non-zero
-/// `start_time`, and open-GOP leading frames. Other seekable containers seek
-/// by stream timestamp anchored to the stream's `start_time` with overshoot
-/// recovery. Non-seekable inputs and streams without usable seek metadata fall
-/// back to sequential decoding from frame zero and discard before staging.
-///
-/// # Reads and cancellation
-///
-/// Blocking reads wait for the next requested frame. Polling inspects at most
-/// one queued set, including a forward-seek discard. Only explicit EOF sets
-/// exhaustion. An error, including an unexpected disconnect, stays visible
-/// to both read modes until a new seek. EOF from one camera cannot hide an
-/// error at that collection boundary. Pausing means stopping reads. Bounded
-/// queues apply backpressure. Native probing may decode one frame per input
-/// at open. The delivery workers start on the first read.
-///
-/// Dropping the source disconnects the output and cancels the workers. It
-/// then joins them unless cleanup was transferred to a live
-/// [DecoderCleanup](crate::DecoderCleanup) scope.
-///
-/// # Native ownership
-///
-/// - Linux CUDA/Vulkan uses one slot pool per camera for the source's
-///   lifetime. A worker acquires an exclusive lease before staging. Cancelling
-///   a slot wait wakes the worker even when the consumer holds every lease.
-///   Queued frames, partial sets and failed sends return their slots on drop.
-///   A lease held through GPU completion keeps its slot unavailable across
-///   seeks, and the source can close while that lease is alive.
-/// - Windows D3D11VA/DX12 uses one device across cameras, segments and seeks.
-///   The shared device preserves FFmpeg's first-frame initialization gate and
-///   staging synchronizes access to the immediate context. A retained AVFrame
-///   pins each slice through staging. Stereo input may have per-camera extents
-///   and must share a supported pixel format.
-/// - macOS VideoToolbox/Metal retains each CVPixelBuffer before the next
-///   decode call. Cancelling drops unused queued references. Automatic native
-///   selection requires stereo of equal extents and a common pixel format.
+/// Owns per-camera `SegmentChain` traversal, two-tier keyframe seeking
+/// (indexed `AVIndexEntry` exact ordinal seek + timestamp seek with overshoot
+/// recovery + sequential fallback), stereo [`FrameSync`] drift-slip pairing,
+/// and [`DecoderCleanup`] lifecycle transfer.
 pub struct FileSource {
     // Disconnect the stream before joining its coordinator.
     stream: Option<Restartable<SourceFrame>>,
@@ -103,7 +64,7 @@ fn frame_set_count(segments: &[Option<Vec<u64>>], sync: FrameSync) -> Option<u64
         let total = counts
             .as_ref()?
             .iter()
-            .try_fold(0u64, |sum, count| sum.checked_add(*count))?;
+            .try_fold(0u64, |sum, c| sum.checked_add(*c))?;
         totals.push(total);
     }
     if totals.len() == 2 {
@@ -113,7 +74,6 @@ fn frame_set_count(segments: &[Option<Vec<u64>>], sync: FrameSync) -> Option<u64
     }
 }
 
-/// Keep a common source clock only when every camera has usable, compatible timing.
 fn merge_frame_rate(
     info: &mut SourceInfo,
     rate: Option<ffmpeg_next::Rational>,
@@ -122,7 +82,6 @@ fn merge_frame_rate(
     match (info.fps_rational, rate) {
         (Some(_), Some(rate)) => {
             let fps = rate.0 as f64 / rate.1 as f64;
-            // Permit nominal-rate rounding (30000/1001 vs 30), not camera drift (25 vs 30).
             if (fps - info.fps).abs() > 0.5 {
                 return Err(SourceError::Init {
                     path: path.display().to_string(),
@@ -181,30 +140,32 @@ impl Probe {
             crate::source::validate_input_path(input.first())?;
         }
 
-        let open = |input: &FileInput| {
-            VideoDecoder::open_input_probe(input, software).map_err(|error| SourceError::Init {
-                path: input.first().display().to_string(),
-                reason: error.to_string(),
+        let open_first = |input: &FileInput| {
+            VideoDecoder::open_with_options(input.first(), None, software).map_err(|error| {
+                SourceError::Init {
+                    path: input.first().display().to_string(),
+                    reason: error.to_string(),
+                }
             })
         };
-        let decoder = open(first)?;
+
+        let decoder = open_first(first)?;
         let mut first_segments = Vec::with_capacity(inputs.len());
         first_segments.push(decoder.recording_metadata().ok());
         let mut seekable = Vec::with_capacity(inputs.len());
         seekable.push(decoder.is_seekable());
-        let fps_rational = decoder.frame_rate().map(|rate| (rate.0, rate.1));
-        let mut camera_fps = vec![fps_rational.map(|(num, den)| f64::from(num) / f64::from(den))];
+        let fps_rational = decoder.frame_rate().map(|r| (r.0, r.1));
+        let mut camera_fps = vec![fps_rational.map(|(n, d)| f64::from(n) / f64::from(d))];
         let mut sizes = vec![(decoder.width(), decoder.height())];
         let mut info = SourceInfo {
-            layout: reco_core::source::StreamLayout::separate(sizes.clone()),
-            fps: fps_rational.map_or(0.0, |(num, den)| f64::from(num) / f64::from(den)),
+            layout: StreamLayout::separate(sizes.clone()),
+            fps: fps_rational.map_or(0.0, |(n, d)| f64::from(n) / f64::from(d)),
             fps_rational,
             total_frames: None,
         };
         let backend = decoder.backend();
         let full_range = decoder.is_full_range();
         let mut rotations = vec![decoder.rotation()];
-        let mut colors = vec![decoder.color_metadata()];
         #[cfg(feature = "gpu")]
         let pixel_format = decoder.pixel_format();
         #[cfg(feature = "gpu")]
@@ -217,7 +178,7 @@ impl Probe {
 
         for (index, input) in inputs[1..].iter().enumerate() {
             let _ = index;
-            let decoder = open(input)?;
+            let decoder = open_first(input)?;
             if decoder.is_full_range() != full_range {
                 return Err(SourceError::Init {
                     path: input.first().display().to_string(),
@@ -230,9 +191,8 @@ impl Probe {
             first_segments.push(decoder.recording_metadata().ok());
             seekable.push(decoder.is_seekable());
             sizes.push((decoder.width(), decoder.height()));
-            info.layout = reco_core::source::StreamLayout::separate(sizes.clone());
+            info.layout = StreamLayout::separate(sizes.clone());
             rotations.push(decoder.rotation());
-            colors.push(decoder.color_metadata());
             #[cfg(feature = "gpu")]
             {
                 let mut decoder = decoder;
@@ -244,10 +204,26 @@ impl Probe {
                     });
             }
         }
+
         let probed = probe_recordings_with_first(inputs, &first_segments);
         for warning in probed.reports.iter().flat_map(|report| &report.warnings) {
             log::warn!("{warning}");
         }
+        let mut colors = Vec::with_capacity(inputs.len());
+        for (cam, chain_res) in probed.chain_colors.into_iter().enumerate() {
+            let (cam_range, cam_color) = chain_res.map_err(|(path, reason)| SourceError::Init {
+                path: path.display().to_string(),
+                reason,
+            })?;
+            if cam_range != full_range {
+                return Err(SourceError::Init {
+                    path: inputs[cam].first().display().to_string(),
+                    reason: "camera color ranges differ; mixed full-range and limited-range inputs are not supported".into(),
+                });
+            }
+            colors.push(cam_color);
+        }
+
         info.total_frames = frame_set_count(&probed.counts, sync);
         let (color, matrix) =
             ColorMetadata::reconcile(&colors).map_err(|reason| SourceError::Init {
@@ -314,7 +290,7 @@ fn probe_camera_native(
         };
         if frame.info().sample_format != expected_sample {
             log::info!(
-                "VAAPI camera {camera} sample format {:?} does not match expected {:?}; falling back to host",
+                "VAAPI camera {camera} sample format {:?} != {:?}; falling back to host",
                 frame.info().sample_format,
                 expected_sample
             );
@@ -334,9 +310,6 @@ fn probe_camera_native(
 
 impl FileSource {
     /// Probe and open host YUV420P delivery for one or more cameras.
-    ///
-    /// With hardware decoding available, the decoder transfers its frames
-    /// to host memory. Set `software_decode` to decode entirely on the CPU.
     pub fn open_host(
         inputs: &[FileInput],
         sync: FrameSync,
@@ -357,11 +330,8 @@ impl FileSource {
         ))
     }
 
-    /// Probe and select native zero-copy delivery for the supplied GPU and inputs.
-    ///
-    /// Falls back to host YUV420P at open when interop is unavailable or a
-    /// camera's first recording cannot start native decode. Delivery mode stays
-    /// fixed for the lifetime of the source, including across later segments.
+    /// Probe and select native zero-copy delivery for the supplied GPU and inputs,
+    /// falling back to host YUV420P when interop is unavailable.
     #[cfg(feature = "gpu")]
     pub fn open(
         inputs: &[FileInput],
@@ -373,6 +343,45 @@ impl FileSource {
             software_decode: false,
         });
         Ok(Self::new(inputs, sync, probe, backend))
+    }
+
+    /// Attach frame-packed [`StackedGrid`] layout metadata to a single-stream file source.
+    pub fn with_stacked_grid(mut self, grid: StackedGrid) -> Result<Self, SourceError> {
+        let sizes = self.probe.info.stream_sizes();
+        let [(file_w, file_h)] = sizes else {
+            return Err(SourceError::Init {
+                path: "stacked file".into(),
+                reason: "stacked grid layout requires a single packed video stream".into(),
+            });
+        };
+        let (file_w, file_h) = (*file_w, *file_h);
+        let invalid = |reason: &str| SourceError::Init {
+            path: "stacked file".into(),
+            reason: format!(
+                "invalid stacked grid {}x{} for {} camera(s) on {file_w}x{file_h} file: {reason}",
+                grid.rows, grid.cols, grid.cameras
+            ),
+        };
+        if grid.rows == 0 || grid.cols == 0 {
+            return Err(invalid("rows and cols must be positive"));
+        }
+        let capacity = (grid.rows as usize).saturating_mul(grid.cols as usize);
+        if grid.cameras == 0 || grid.cameras > capacity {
+            return Err(invalid("cameras must be in 1..=rows*cols"));
+        }
+        if !file_w.is_multiple_of(grid.cols) || !file_h.is_multiple_of(grid.rows) {
+            return Err(invalid("file dimensions are not evenly divisible by grid"));
+        }
+        let (tile_w, tile_h) = (file_w / grid.cols, file_h / grid.rows);
+        if tile_w == 0 || tile_h == 0 || !tile_w.is_multiple_of(2) || !tile_h.is_multiple_of(2) {
+            return Err(invalid(
+                "tile dimensions must be positive and even for YUV420P",
+            ));
+        }
+        self.probe.info.layout =
+            StreamLayout::stacked_grid(tile_w, tile_h, grid.rows, grid.cols, grid.cameras)
+                .map_err(|_| invalid("invalid stacked grid geometry"))?;
+        Ok(self)
     }
 
     fn new(inputs: &[FileInput], sync: FrameSync, probe: Probe, backend: Backend) -> Self {
@@ -392,6 +401,8 @@ impl FileSource {
                 &probe.exact_counts,
                 probe.info.stream_sizes(),
                 &probe.rotations,
+                probe.full_range,
+                probe.color,
                 #[cfg(feature = "gpu")]
                 Some(probe.pixel_format),
             )),
@@ -400,11 +411,6 @@ impl FileSource {
             target: 0,
             terminal: None,
         }
-    }
-
-    /// Whether every underlying input stream supports container seeking.
-    pub(crate) fn is_seekable(&self) -> bool {
-        self.probe.seekable.iter().all(|&s| s)
     }
 
     /// The decode backend selected during input probing.
@@ -427,23 +433,17 @@ impl FileSource {
         self.probe.rotations.get(camera).copied().unwrap_or(0)
     }
 
-    /// Probed frame rate for `camera`, preserving per-camera nominal differences
-    /// (such as `30` vs `30000/1001`) for audio window origin conversion.
+    /// Probed frame rate for `camera`, preserving per-camera nominal differences.
     pub(crate) fn camera_fps(&self, camera: usize) -> Option<f64> {
         self.probe.camera_fps.get(camera).copied().flatten()
     }
 
     /// Cached per-recording frame-count estimates for a camera, before synchronization.
-    ///
-    /// Returns `None` if the camera is absent or any of its counts are unknown.
     pub fn segment_frame_counts(&self, camera: usize) -> Option<&[u64]> {
         self.probe.counts.get(camera)?.as_deref()
     }
 
-    /// Transfer the decoder join to an interactive consumer's lifetime scope.
-    ///
-    /// With a live scope, dropping the source cancels the stream and leaves
-    /// the wait to the scope. Otherwise the source joins its workers on drop.
+    /// Transfer decoder worker join to an interactive consumer's lifetime scope.
     pub fn defer_cleanup(&mut self, cleanup: &DecoderCleanup) {
         self.cleanup.defer_to(cleanup);
     }

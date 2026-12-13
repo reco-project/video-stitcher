@@ -17,8 +17,7 @@ pub enum OpenMode {
     #[default]
     Batch,
     /// Interactive polling (`try_next_frame()`). Keeps GPU zero-copy enabled for
-    /// seekable files, while selecting host delivery for RTSP because non-blocking
-    /// RTSP polling requires host frames.
+    /// seekable files while selecting host delivery for RTSP.
     Interactive,
 }
 
@@ -109,9 +108,6 @@ impl<'a> SourceOpenOptions<'a> {
 }
 
 /// Concrete opened media source returned by [`SourceSpec::open`].
-///
-/// Implements [`FrameSource`] directly while preserving cross-backend metadata,
-/// decode mode diagnostics, cleanup scoping, and live audio access.
 pub struct OpenedSource {
     inner: OpenedSourceInner,
 }
@@ -120,24 +116,16 @@ enum OpenedSourceInner {
     #[cfg(feature = "ffmpeg")]
     Files(Box<crate::FileSource>),
     #[cfg(feature = "ffmpeg")]
-    Stacked(Box<crate::stacked_video::source::StackedSource>),
-    #[cfg(feature = "ffmpeg")]
     Rtsp(Box<crate::rtsp::RtspSource>),
     #[cfg(feature = "gstreamer")]
-    GstreamerI420(Box<crate::gstreamer::camera::GstreamerCameraSource>),
-    #[cfg(feature = "gstreamer")]
-    GstreamerNv12(Box<crate::gstreamer::camera::GstreamerNv12CameraSource>),
-    #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
-    GstreamerNvmm(Box<crate::gstreamer::camera::GstreamerNvmmCameraSource>),
+    Gstreamer(Box<crate::gstreamer::camera::GstreamerSource>),
     Custom(Box<dyn FrameSource>),
 }
 
 impl OpenedSource {
     /// Wrap an externally constructed [`FrameSource`].
     pub fn from_frame_source(source: impl FrameSource + 'static) -> Self {
-        Self {
-            inner: OpenedSourceInner::Custom(Box::new(source)),
-        }
+        Self::from_boxed_frame_source(Box::new(source))
     }
 
     /// Wrap an already-boxed [`FrameSource`].
@@ -151,15 +139,11 @@ impl OpenedSource {
     pub fn kind(&self) -> SourceKind {
         match &self.inner {
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Files(_) | OpenedSourceInner::Stacked(_) => SourceKind::Files,
+            OpenedSourceInner::Files(_) => SourceKind::Files,
             #[cfg(feature = "ffmpeg")]
             OpenedSourceInner::Rtsp(_) => SourceKind::Rtsp,
             #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerI420(_) | OpenedSourceInner::GstreamerNv12(_) => {
-                SourceKind::Gstreamer
-            }
-            #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
-            OpenedSourceInner::GstreamerNvmm(_) => SourceKind::Gstreamer,
+            OpenedSourceInner::Gstreamer(_) => SourceKind::Gstreamer,
             OpenedSourceInner::Custom(_) => SourceKind::Custom,
         }
     }
@@ -171,62 +155,40 @@ impl OpenedSource {
 
     /// Whether [`FrameSource::seek`] is supported on this source.
     pub fn is_seekable(&self) -> bool {
-        match &self.inner {
-            #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Files(_) | OpenedSourceInner::Stacked(_) => true,
-            _ => false,
-        }
+        matches!(self.kind(), SourceKind::Files)
     }
 
     /// Human-readable description of the active decode / capture path.
     pub fn decode_mode(&self) -> &'static str {
         match &self.inner {
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Files(source) => source.decode_mode(),
+            OpenedSourceInner::Files(s) => s.decode_mode(),
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Stacked(source) => source.decode_mode(),
-            #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Rtsp(source) => source.decode_mode(),
+            OpenedSourceInner::Rtsp(s) => s.decode_mode(),
             #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerI420(_) => "GStreamer I420",
-            #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerNv12(_) => "GStreamer NV12",
-            #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
-            OpenedSourceInner::GstreamerNvmm(_) => "GStreamer NVMM zero-copy",
+            OpenedSourceInner::Gstreamer(s) => s.decode_mode(),
             OpenedSourceInner::Custom(_) => "supplied host source",
         }
     }
 
-    /// Defer native decoder teardown to `cleanup` so dropping this source does
-    /// not block the caller.
+    /// Defer native decoder teardown to `cleanup` so dropping this source does not block.
     pub fn defer_cleanup(&mut self, cleanup: &DecoderCleanup) {
         #[cfg(not(feature = "ffmpeg"))]
         let _ = cleanup;
         match &mut self.inner {
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Files(source) => source.defer_cleanup(cleanup),
+            OpenedSourceInner::Files(s) => s.defer_cleanup(cleanup),
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Stacked(source) => source.defer_cleanup(cleanup),
-            #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Rtsp(source) => source.defer_cleanup(cleanup),
-            #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerI420(_) | OpenedSourceInner::GstreamerNv12(_) => {}
-            #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
-            OpenedSourceInner::GstreamerNvmm(_) => {}
-            OpenedSourceInner::Custom(_) => {}
+            OpenedSourceInner::Rtsp(s) => s.defer_cleanup(cleanup),
+            _ => {}
         }
     }
 
     /// Explicitly stop live capture pipelines before finalizing downstream encoders.
-    /// No-op for sources that stop on drop.
     pub fn stop(&mut self) -> Result<(), SourceError> {
         match &mut self.inner {
             #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerI420(source) => source.stop(),
-            #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerNv12(source) => source.stop(),
-            #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
-            OpenedSourceInner::GstreamerNvmm(source) => source.stop(),
+            OpenedSourceInner::Gstreamer(s) => s.stop(),
             _ => Ok(()),
         }
     }
@@ -235,18 +197,12 @@ impl OpenedSource {
     pub fn into_frame_source(self) -> Box<dyn FrameSource> {
         match self.inner {
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Files(source) => source,
+            OpenedSourceInner::Files(s) => s,
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Stacked(source) => source,
-            #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Rtsp(source) => source,
+            OpenedSourceInner::Rtsp(s) => s,
             #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerI420(source) => source,
-            #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerNv12(source) => source,
-            #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
-            OpenedSourceInner::GstreamerNvmm(source) => source,
-            OpenedSourceInner::Custom(source) => source,
+            OpenedSourceInner::Gstreamer(s) => s,
+            OpenedSourceInner::Custom(s) => s,
         }
     }
 
@@ -254,9 +210,8 @@ impl OpenedSource {
     #[cfg(feature = "ffmpeg")]
     pub fn color_metadata(&self) -> crate::ffmpeg::ColorMetadata {
         match &self.inner {
-            OpenedSourceInner::Files(source) => source.color_metadata(),
-            OpenedSourceInner::Stacked(source) => source.color_metadata(),
-            OpenedSourceInner::Rtsp(source) => source.color_metadata(),
+            OpenedSourceInner::Files(s) => s.color_metadata(),
+            OpenedSourceInner::Rtsp(s) => s.color_metadata(),
             _ => crate::ffmpeg::ColorMetadata::default(),
         }
     }
@@ -265,7 +220,7 @@ impl OpenedSource {
     #[cfg(feature = "ffmpeg")]
     pub(crate) fn camera_fps(&self, camera: usize) -> Option<f64> {
         match &self.inner {
-            OpenedSourceInner::Files(source) => source.camera_fps(camera),
+            OpenedSourceInner::Files(s) => s.camera_fps(camera),
             _ => None,
         }
     }
@@ -274,105 +229,80 @@ impl OpenedSource {
     #[cfg(feature = "ffmpeg")]
     pub(crate) fn audio(&self) -> Option<crate::ffmpeg::live_audio::LiveAudio> {
         match &self.inner {
-            OpenedSourceInner::Rtsp(source) => source.audio(),
+            OpenedSourceInner::Rtsp(s) => s.audio(),
             _ => None,
         }
     }
 
-    fn as_frame_source(&self) -> &dyn FrameSource {
+    fn as_source(&self) -> &dyn FrameSource {
         match &self.inner {
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Files(source) => source.as_ref(),
+            OpenedSourceInner::Files(s) => s.as_ref(),
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Stacked(source) => source.as_ref(),
-            #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Rtsp(source) => source.as_ref(),
+            OpenedSourceInner::Rtsp(s) => s.as_ref(),
             #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerI420(source) => source.as_ref(),
-            #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerNv12(source) => source.as_ref(),
-            #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
-            OpenedSourceInner::GstreamerNvmm(source) => source.as_ref(),
-            OpenedSourceInner::Custom(source) => source.as_ref(),
+            OpenedSourceInner::Gstreamer(s) => s.as_ref(),
+            OpenedSourceInner::Custom(s) => s.as_ref(),
         }
     }
 
-    fn as_frame_source_mut(&mut self) -> &mut dyn FrameSource {
+    fn as_source_mut(&mut self) -> &mut dyn FrameSource {
         match &mut self.inner {
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Files(source) => source.as_mut(),
+            OpenedSourceInner::Files(s) => s.as_mut(),
             #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Stacked(source) => source.as_mut(),
-            #[cfg(feature = "ffmpeg")]
-            OpenedSourceInner::Rtsp(source) => source.as_mut(),
+            OpenedSourceInner::Rtsp(s) => s.as_mut(),
             #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerI420(source) => source.as_mut(),
-            #[cfg(feature = "gstreamer")]
-            OpenedSourceInner::GstreamerNv12(source) => source.as_mut(),
-            #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
-            OpenedSourceInner::GstreamerNvmm(source) => source.as_mut(),
-            OpenedSourceInner::Custom(source) => source.as_mut(),
+            OpenedSourceInner::Gstreamer(s) => s.as_mut(),
+            OpenedSourceInner::Custom(s) => s.as_mut(),
         }
     }
 }
 
 impl FrameSource for OpenedSource {
     fn info(&self) -> SourceInfo {
-        self.as_frame_source().info()
+        self.as_source().info()
     }
-
     fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
-        self.as_frame_source_mut().next_frame()
+        self.as_source_mut().next_frame()
     }
-
     fn try_next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
-        self.as_frame_source_mut().try_next_frame()
+        self.as_source_mut().try_next_frame()
     }
-
     fn is_gpu_resident(&self) -> bool {
-        self.as_frame_source().is_gpu_resident()
+        self.as_source().is_gpu_resident()
     }
-
     #[cfg(feature = "gpu")]
     fn input_format(&self) -> reco_core::render::renderer::InputFormat {
-        self.as_frame_source().input_format()
+        self.as_source().input_format()
     }
-
     #[cfg(feature = "gpu")]
     fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
-        self.as_frame_source().gpu_pixel_format()
+        self.as_source().gpu_pixel_format()
     }
-
     fn is_full_range(&self) -> bool {
-        self.as_frame_source().is_full_range()
+        self.as_source().is_full_range()
     }
-
     fn yuv_matrix(&self) -> reco_core::render::color::YuvMatrix {
-        self.as_frame_source().yuv_matrix()
+        self.as_source().yuv_matrix()
     }
-
     fn yuv_color(&self) -> reco_core::render::color::YuvColor {
-        self.as_frame_source().yuv_color()
+        self.as_source().yuv_color()
     }
-
     fn camera_rotations(&self) -> Vec<i32> {
-        self.as_frame_source().camera_rotations()
+        self.as_source().camera_rotations()
     }
-
     fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
-        self.as_frame_source_mut().seek(frame)
+        self.as_source_mut().seek(frame)
     }
-
     fn total_frames(&self) -> Option<u64> {
-        self.as_frame_source().total_frames()
+        self.as_source().total_frames()
     }
-
     fn is_exhausted(&self) -> bool {
-        self.as_frame_source().is_exhausted()
+        self.as_source().is_exhausted()
     }
-
     fn start_decoding(&mut self) {
-        self.as_frame_source_mut().start_decoding();
+        self.as_source_mut().start_decoding();
     }
 }
 
@@ -384,17 +314,21 @@ pub(super) fn open_spec(
         path: spec.kind().label().into(),
         reason: err.to_string(),
     })?;
-
     match spec {
         SourceSpec::Files { inputs, sync } => {
-            open_files(inputs, sync.unwrap_or(FrameSync::ZERO), options)
+            open_files(inputs, sync.unwrap_or(FrameSync::ZERO), None, options)
         }
         SourceSpec::StackedFile {
             path,
             rows,
             cols,
             camera_count,
-        } => open_stacked_file(path, *rows, *cols, *camera_count, options),
+        } => open_files(
+            &[super::FileInput::single(path)],
+            FrameSync::ZERO,
+            Some((*rows, *cols, *camera_count)),
+            options,
+        ),
         SourceSpec::Rtsp { inputs, config } => open_rtsp(inputs, *config, options),
         SourceSpec::Gstreamer(config) => open_gstreamer(config, options),
     }
@@ -404,6 +338,7 @@ pub(super) fn open_spec(
 fn open_files(
     inputs: &[super::FileInput],
     sync: FrameSync,
+    stacked: Option<(u32, u32, usize)>,
     options: SourceOpenOptions<'_>,
 ) -> Result<OpenedSource, SourceError> {
     #[cfg(feature = "gpu")]
@@ -418,6 +353,13 @@ fn open_files(
     #[cfg(not(feature = "gpu"))]
     let mut source = crate::FileSource::open_host(inputs, sync, options.software_decode)?;
 
+    if let Some((rows, cols, cameras)) = stacked {
+        source = source.with_stacked_grid(crate::StackedGrid {
+            rows,
+            cols,
+            cameras,
+        })?;
+    }
     if let Some(cleanup) = options.cleanup {
         source.defer_cleanup(cleanup);
     }
@@ -428,81 +370,22 @@ fn open_files(
 
 #[cfg(not(feature = "ffmpeg"))]
 fn open_files(
-    _inputs: &[super::FileInput],
+    inputs: &[super::FileInput],
     _sync: FrameSync,
+    stacked: Option<(u32, u32, usize)>,
     _options: SourceOpenOptions<'_>,
 ) -> Result<OpenedSource, SourceError> {
-    Err(SourceError::Init {
-        path: "file source".into(),
-        reason: "file decoding requires Cargo feature `ffmpeg`".into(),
-    })
-}
-
-#[cfg(feature = "ffmpeg")]
-fn open_stacked_file(
-    path: &std::path::Path,
-    rows: u32,
-    cols: u32,
-    camera_count: usize,
-    options: SourceOpenOptions<'_>,
-) -> Result<OpenedSource, SourceError> {
-    super::validate_input_path(path)?;
-    #[cfg(feature = "gpu")]
-    let mut source = if let Some(gpu) = options
-        .gpu
-        .filter(|_| options.zero_copy && !options.software_decode)
-    {
-        crate::stacked_video::source::StackedSource::open_grid_gpu(
-            rows,
-            cols,
-            camera_count,
-            path,
-            gpu,
-        )
+    let path = if stacked.is_some() {
+        inputs
+            .first()
+            .map(|i| i.first().display().to_string())
+            .unwrap_or_else(|| "stacked file".into())
     } else {
-        crate::stacked_video::source::StackedSource::open_grid(
-            rows,
-            cols,
-            camera_count,
-            path,
-            options.software_decode,
-        )
-    }
-    .map_err(|err| SourceError::Init {
-        path: path.display().to_string(),
-        reason: err.to_string(),
-    })?;
-    #[cfg(not(feature = "gpu"))]
-    let mut source = crate::stacked_video::source::StackedSource::open_grid(
-        rows,
-        cols,
-        camera_count,
-        path,
-        options.software_decode,
-    )
-    .map_err(|err| SourceError::Init {
-        path: path.display().to_string(),
-        reason: err.to_string(),
-    })?;
-    if let Some(cleanup) = options.cleanup {
-        source.defer_cleanup(cleanup);
-    }
-    Ok(OpenedSource {
-        inner: OpenedSourceInner::Stacked(Box::new(source)),
-    })
-}
-
-#[cfg(not(feature = "ffmpeg"))]
-fn open_stacked_file(
-    path: &std::path::Path,
-    _rows: u32,
-    _cols: u32,
-    _camera_count: usize,
-    _options: SourceOpenOptions<'_>,
-) -> Result<OpenedSource, SourceError> {
+        "file source".into()
+    };
     Err(SourceError::Init {
-        path: path.display().to_string(),
-        reason: "stacked file decoding requires Cargo feature `ffmpeg`".into(),
+        path,
+        reason: "file decoding requires Cargo feature `ffmpeg`".into(),
     })
 }
 
@@ -513,8 +396,7 @@ fn open_rtsp(
     options: SourceOpenOptions<'_>,
 ) -> Result<OpenedSource, SourceError> {
     config.software_decode |= options.software_decode;
-    // Non-blocking interactive polling (`try_next_frame`) requires host delivery
-    // because RtspSource rejects GPU-resident frames in interactive polling.
+    // Interactive polling (`try_next_frame`) requires host delivery for RTSP.
     #[cfg(feature = "gpu")]
     let gpu = options.gpu.filter(|_| {
         options.mode == OpenMode::Batch && options.zero_copy && !config.software_decode
@@ -552,54 +434,14 @@ fn open_gstreamer(
     config: &super::GstreamerConfig,
     options: SourceOpenOptions<'_>,
 ) -> Result<OpenedSource, SourceError> {
-    use super::GstreamerPixelFormat;
-
-    let want_nvmm = match config.pixel_format {
-        GstreamerPixelFormat::Nvmm => true,
-        GstreamerPixelFormat::Auto => super::is_tegra() && options.zero_copy,
-        GstreamerPixelFormat::I420 | GstreamerPixelFormat::Nv12 => false,
-    };
-
-    if want_nvmm {
-        #[cfg(all(feature = "gpu", target_os = "linux"))]
-        {
-            let source = crate::gstreamer::camera::GstreamerNvmmCameraSource::open(
-                config,
-                options.interrupted,
-            )?;
-            return Ok(OpenedSource {
-                inner: OpenedSourceInner::GstreamerNvmm(Box::new(source)),
-            });
-        }
-        #[cfg(not(all(feature = "gpu", target_os = "linux")))]
-        if config.pixel_format == GstreamerPixelFormat::Nvmm {
-            return Err(SourceError::Init {
-                path: "GStreamer NVMM capture".into(),
-                reason: "NVMM zero-copy requires Linux with Cargo features `gstreamer` and `gpu`"
-                    .into(),
-            });
-        }
-    }
-
-    let want_nv12 = match config.pixel_format {
-        GstreamerPixelFormat::Nv12 => true,
-        GstreamerPixelFormat::Auto => super::is_tegra(),
-        GstreamerPixelFormat::I420 | GstreamerPixelFormat::Nvmm => false,
-    };
-
-    if want_nv12 {
-        let source =
-            crate::gstreamer::camera::GstreamerNv12CameraSource::open(config, options.interrupted)?;
-        Ok(OpenedSource {
-            inner: OpenedSourceInner::GstreamerNv12(Box::new(source)),
-        })
-    } else {
-        let source =
-            crate::gstreamer::camera::GstreamerCameraSource::open(config, options.interrupted)?;
-        Ok(OpenedSource {
-            inner: OpenedSourceInner::GstreamerI420(Box::new(source)),
-        })
-    }
+    let source = crate::gstreamer::camera::GstreamerSource::open(
+        config,
+        options.zero_copy,
+        options.interrupted,
+    )?;
+    Ok(OpenedSource {
+        inner: OpenedSourceInner::Gstreamer(Box::new(source)),
+    })
 }
 
 #[cfg(not(feature = "gstreamer"))]
