@@ -1,8 +1,8 @@
 //! VA-API `DRM_PRIME_2` DMA-BUF frame extraction and descriptor validation.
 
-use reco_core::interop::dmabuf::DRM_FORMAT_MOD_INVALID;
 use reco_core::render::color::YuvSampleFormat;
 use reco_core::source::{DmaBufFrame, DmaBufFrameInfo, DmaBufOrigin, DmaBufPlane, DmaBufTiling};
+use reco_interop::dmabuf::DRM_FORMAT_MOD_INVALID;
 
 use super::hw_frame::VaapiFrame;
 use super::{DecodeError, ffmpeg};

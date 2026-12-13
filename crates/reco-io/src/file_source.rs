@@ -320,7 +320,7 @@ fn probe_camera_native(
             );
             return false;
         }
-        if let Err(error) = reco_core::interop::dmabuf::probe_dmabuf_import(gpu, frame.info()) {
+        if let Err(error) = reco_interop::dmabuf::probe_dmabuf_import(gpu, frame.info()) {
             log::info!(
                 "VAAPI DMA-BUF Vulkan probe failed for camera {camera} ({error}); falling back to host"
             );

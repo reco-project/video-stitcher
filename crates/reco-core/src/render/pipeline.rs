@@ -95,7 +95,7 @@ impl StitchPipeline {
         if let Err(e) = viewport_size.validate() {
             return Err(PipelineError::InvalidConfig { reason: e });
         }
-        let limit = gpu.device.limits().max_texture_dimension_2d;
+        let limit = gpu.device().limits().max_texture_dimension_2d;
         if viewport_size.width > limit || viewport_size.height > limit {
             return Err(PipelineError::InvalidConfig {
                 reason: format!("viewport exceeds the device texture dimension limit {limit}"),
@@ -134,7 +134,7 @@ impl StitchPipeline {
             "Pipeline initialized: {}x{} output, GPU: {}",
             viewport_size.width,
             viewport_size.height,
-            gpu.adapter_info.name
+            gpu.gpu_name()
         );
 
         Ok(Self {
@@ -212,7 +212,7 @@ impl StitchPipeline {
     ///
     /// Shaders and camera resources remain valid. Output storage is recreated only when used; caller-owned preview targets need none. Rejects zero or device-exceeding dimensions without mutation. Owners of readback storage must resize it too.
     pub fn resize(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
-        let limit = self.gpu.device.limits().max_texture_dimension_2d;
+        let limit = self.gpu.device().limits().max_texture_dimension_2d;
         if width == 0 || height == 0 || width > limit || height > limit {
             log::warn!("resize({width}, {height}) ignored: dimensions must be in 1..={limit}");
             return None;

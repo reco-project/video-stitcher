@@ -1,7 +1,8 @@
 //! Retire DMA-BUF camera inputs after their GPU reads, even while capture or decode waits.
 
-use crate::gpu::{GpuContext, wait_for_reads};
+use crate::gpu::GpuContext;
 use crate::source::DmaBufFrame;
+use reco_interop::gpu::wait_for_reads;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
@@ -18,7 +19,7 @@ impl DmaBufCompletion {
         // At most two queued frame sets plus the one being retired. Backpressure
         // bounds ownership without depending on further capture/submit calls.
         let (sender, receiver) = sync_channel::<Pending>(2);
-        let device = gpu.device.clone();
+        let device = gpu.device().clone();
         let worker = std::thread::Builder::new()
             .name("dmabuf_completion".into())
             .spawn(move || {
@@ -33,7 +34,7 @@ impl DmaBufCompletion {
             })
             .map_err(|e| format!("start DMA-BUF completion worker: {e}"))?;
         Ok(Self {
-            device: gpu.device.clone(),
+            device: gpu.device().clone(),
             sender: Some(sender),
             worker: Some(worker),
         })
@@ -124,7 +125,7 @@ mod tests {
             return;
         };
         let mut completion = DmaBufCompletion::new(&gpu).unwrap();
-        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("completion regression"),
             size: 1024 * 1024,
             usage: wgpu::BufferUsages::COPY_DST,
@@ -133,15 +134,15 @@ mod tests {
         let (free, recycled) = mpsc::channel();
         for _ in 0..900 {
             let completed = Arc::new(AtomicBool::new(false));
-            let frame = DmaBufFrame::lifetime_test_frame(Recycle {
+            let frame = crate::source::lifetime_test_dmabuf_frame(Recycle {
                 completed: completed.clone(),
                 free: free.clone(),
             });
             let reads = completion.hold(vec![frame.clone(), frame]);
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let mut encoder = gpu.device().create_command_encoder(&Default::default());
             encoder.clear_buffer(&buffer, 0, None);
-            gpu.queue.submit([encoder.finish()]);
-            gpu.queue
+            gpu.queue().submit([encoder.finish()]);
+            gpu.queue()
                 .on_submitted_work_done(move || completed.store(true, Ordering::Release));
             drop(reads);
             // Simulate producer waiting for its sole buffer. No more submissions
@@ -162,10 +163,10 @@ mod tests {
             let mut completion = DmaBufCompletion::new(&gpu).unwrap();
             let owner = Arc::new(());
             let weak = Arc::downgrade(&owner);
-            let frame = DmaBufFrame::lifetime_test_frame(owner);
+            let frame = crate::source::lifetime_test_dmabuf_frame(owner);
             let submit_then_fail = || -> Result<(), &'static str> {
                 let _reads = completion.hold(vec![frame.clone(), frame.clone()]);
-                gpu.queue.submit([]);
+                gpu.queue().submit([]);
                 Err("sink failed")
             };
             assert_eq!(submit_then_fail(), Err("sink failed"));

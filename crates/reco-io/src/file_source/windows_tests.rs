@@ -128,7 +128,7 @@ fn d3d11_source_repeated_close_releases_current_and_queued_frames() {
 #[test]
 #[ignore = "requires DX12 and RECO_DECODE_TEST_VIDEO/RECO_DECODE_TEST_VIDEO_OTHER at different extents"]
 fn mixed_extents_keep_one_staging_device_across_seek_generations() {
-    use reco_core::interop::d3d11::D3d11StagingPool;
+    use reco_interop::d3d11::D3d11StagingPool;
 
     let first = input();
     let other = FileInput::single(

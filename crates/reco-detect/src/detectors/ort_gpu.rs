@@ -15,7 +15,7 @@ use reco_core::detect::detector::{
     CudaNv12Frame, Detection, Detector, DetectorError, DetectorFrame,
 };
 use reco_core::geometry::CameraIndex;
-use reco_core::interop::cuda::{
+use reco_interop::cuda::{
     CUdeviceptr, CudaInteropError, cuda_ensure_context, cuda_mem_alloc, cuda_mem_free,
 };
 
@@ -233,7 +233,7 @@ impl OrtGpuDetector {
         // Ensure a CUDA context is current on this thread. The zero-copy
         // frame loop may not have one after NVDEC decode pushes/pops its
         // own context.
-        reco_core::interop::cuda::cuda_ensure_context()
+        reco_interop::cuda::cuda_ensure_context()
             .map_err(|e| DetectorError::InferenceFailed(format!("cuda_ensure_context: {e}")))?;
 
         // Step 0: Convert P010 (10-bit) to 8-bit NV12 if needed.

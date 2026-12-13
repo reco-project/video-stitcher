@@ -35,7 +35,7 @@ struct LumaProbe {
     samples: Arc<Mutex<Vec<(usize, u8)>>>,
     sizes: Vec<(u32, u32)>,
     #[cfg(target_os = "macos")]
-    cache: reco_core::interop::metal::MetalTextureCache,
+    cache: reco_interop::metal::MetalTextureCache,
 }
 
 impl Detector for LumaProbe {
@@ -259,7 +259,7 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
                         samples: samples.clone(),
                         sizes: source_sizes.clone(),
                         #[cfg(target_os = "macos")]
-                        cache: reco_core::interop::metal::MetalTextureCache::new(&gpu).unwrap(),
+                        cache: reco_interop::metal::MetalTextureCache::new(&gpu).unwrap(),
                     }));
 
                     let mut source =

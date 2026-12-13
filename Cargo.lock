@@ -5188,23 +5188,16 @@ dependencies = [
 name = "reco-core"
 version = "0.5.4"
 dependencies = [
- "ash",
  "bytemuck",
- "crossbeam-channel",
- "foreign-types 0.5.0",
- "libc",
- "libloading 0.9.1",
  "log",
- "metal 0.33.0",
  "nalgebra",
- "pollster 1.0.3",
+ "reco-interop",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
  "wgpu",
- "windows 0.62.2",
 ]
 
 [[package]]
@@ -5226,6 +5219,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "ort",
  "reco-core",
+ "reco-interop",
  "serde",
  "serde_json",
  "tempfile",
@@ -5263,6 +5257,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "reco-interop"
+version = "0.5.4"
+dependencies = [
+ "ash",
+ "crossbeam-channel",
+ "foreign-types 0.5.0",
+ "libc",
+ "libloading 0.9.1",
+ "log",
+ "metal 0.33.0",
+ "pollster 1.0.3",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tracing",
+ "wgpu",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "reco-io"
 version = "0.5.4"
 dependencies = [
@@ -5272,6 +5285,7 @@ dependencies = [
  "gstreamer-app",
  "log",
  "reco-core",
+ "reco-interop",
  "same-file",
  "serde",
  "serde_json",

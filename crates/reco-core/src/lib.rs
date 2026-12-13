@@ -67,7 +67,7 @@ macro_rules! profile_scope {
 #[cfg(feature = "gpu")]
 pub use wgpu;
 
-// The `gpu` feature gates GPU rendering and platform interop. CPU rendering,
+// The `gpu` feature gates GPU rendering and native texture import. CPU rendering,
 // engine/session orchestration and source/detection/sink traits remain available.
 pub mod calibration;
 /// Push-first `StitchCore` engine - the canonical entry point.
@@ -78,8 +78,6 @@ pub mod detect;
 pub mod geometry;
 #[cfg(feature = "gpu")]
 pub mod gpu;
-#[cfg(feature = "gpu")]
-pub mod interop;
 pub mod lens;
 mod lookahead;
 pub mod pose_control;

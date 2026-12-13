@@ -25,13 +25,13 @@ use crate::ffmpeg::decoder::catalog::{HOST_RTSP_MODE_LABEL, rtsp_zero_copy_path}
 use crate::ffmpeg::decoder::{DecodeBackend, DecodeError, SharedHwDevice, VideoDecoder};
 
 #[cfg(target_os = "linux")]
-use reco_core::interop::cuda_lease::{CudaLease, CudaSlotPool};
-#[cfg(target_os = "macos")]
-use reco_core::interop::metal::RetainedCVPixelBuffer;
+use reco_interop::cuda_lease::{CudaLease, CudaSlotPool};
 #[cfg(target_os = "windows")]
-use reco_core::source::D3d11CameraFrame;
+use reco_interop::d3d11::D3d11CameraFrame;
 #[cfg(target_os = "linux")]
-use reco_core::source::DmaBufFrame;
+use reco_interop::dmabuf::DmaBufFrame;
+#[cfg(target_os = "macos")]
+use reco_interop::metal::RetainedCVPixelBuffer;
 
 /// Whether the active GPU device exposes the plane texture features needed for
 /// importing separate Y and UV zero-copy planes (`R8`/`RG8` or `R16Unorm`/`RG16Unorm`).
@@ -131,7 +131,7 @@ impl NativeDelivery {
             }
             #[cfg(target_os = "windows")]
             DecodeBackend::D3d11va => {
-                reco_core::interop::d3d11::D3d11StagingPool::new(gpu, sizes, 1, pixel_format)
+                reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, 1, pixel_format)
                     .inspect_err(|error| log::info!("D3D11 shared textures unavailable: {error}"))
                     .ok()?;
                 crate::ffmpeg::decoder::create_shared_hw_device()

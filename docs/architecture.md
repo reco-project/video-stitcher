@@ -12,11 +12,12 @@ Reco turns two overlapping camera feeds (or a pre-stitched panorama) into a smoo
 
 ## Workspace Crates
 
-Dependencies flow strictly downward from consumers to the core engine. Every crate except `reco-gui` can run on CPU-only machines without a GPU; `reco-core`, `reco-io`, and `reco-autocam` can also build entirely without `wgpu` (`--no-default-features`), enforced by `test-cpu-boundaries` in `.github/workflows/rust-extended.yml`.
+Dependencies flow strictly downward from consumers to the core engine and hardware interop layer. Every crate except `reco-gui` can run on CPU-only machines without a GPU; `reco-interop`, `reco-core`, `reco-io`, and `reco-autocam` can also build entirely without `wgpu` (`--no-default-features`), enforced by `test-cpu-boundaries` in `.github/workflows/rust-extended.yml`.
 
 | Crate | Requires GPU at runtime | Role |
 | --- | --- | --- |
-| `reco-core` | No | Lens optics, projections, GPU/CPU stitching, pose control, lookahead memory budgets, GPU interop |
+| `reco-interop` | No | `GpuContext`, native surface handles, and platform zero-copy FFI (CUDA, Vulkan, DMA-BUF, Metal, D3D11) |
+| `reco-core` | No | Lens optics, projections, GPU/CPU stitching, pose control, lookahead memory budgets |
 | `reco-io` | No | FFmpeg decode/encode, encoder catalog, 10-bit HDR, audio sync, RTMP, live sources |
 | `reco-calibrate` | No | Direct stereo alignment, confirmation gate, audio and IMU clip sync |
 | `reco-detect` | No | Multi-backend YOLO inference and preprocessing |

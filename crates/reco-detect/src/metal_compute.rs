@@ -17,7 +17,7 @@
 use metal::{Buffer, CommandQueue, ComputePipelineState, Device, MTLResourceOptions, MTLSize};
 
 use reco_core::gpu::GpuContext;
-use reco_core::interop::metal::{CVPixelBufferRef, MetalInteropError, MetalTextureCache};
+use reco_interop::metal::{CVPixelBufferRef, MetalInteropError, MetalTextureCache};
 
 /// Errors from Metal compute operations.
 #[derive(Debug, thiserror::Error)]
@@ -258,7 +258,7 @@ impl MetalPreprocessPipeline {
         if cv_pixel_buffer.is_null() {
             return Err(MetalInteropError::InvalidLayout.into());
         }
-        let format = unsafe { reco_core::interop::metal::pixel_buffer_format(cv_pixel_buffer) };
+        let format = unsafe { reco_interop::metal::pixel_buffer_format(cv_pixel_buffer) };
         let full_range = format == 0x34323066 || format == 0x78663230;
         let params = PreprocessParams::new(size, self.input_size, full_range)
             .map_err(|e| MetalComputeError::Compute(e.to_string()))?;

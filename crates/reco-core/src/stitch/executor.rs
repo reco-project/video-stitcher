@@ -718,7 +718,7 @@ mod tests {
                         },
                     )
                     .unwrap();
-                    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    let target = gpu.device().create_texture(&wgpu::TextureDescriptor {
                         label: Some("preview oracle"),
                         size: wgpu::Extent3d {
                             width,

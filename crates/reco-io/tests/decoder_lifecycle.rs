@@ -267,7 +267,7 @@ fn mixed_native_inputs_preserve_pixels_detection_order_and_lookahead() {
             let offset = frame.y_pitch * (frame.height as usize - 1) + frame.width as usize - 1;
             // SAFETY: this is one byte inside the live decoded Y allocation.
             unsafe {
-                reco_core::interop::cuda::cuda_memcpy_dtoh(
+                reco_interop::cuda::cuda_memcpy_dtoh(
                     sample.as_mut_ptr().cast(),
                     frame.y_ptr + offset as u64,
                     1,
@@ -1972,8 +1972,8 @@ fn incompatible_detector_releases_native_decode_workers() {
 #[test]
 #[ignore = "requires NVIDIA CUDA/NVDEC and Vulkan external-memory interop"]
 fn cuda_file_source_seeks_like_host_decode_and_reuses_leases() {
-    use reco_core::interop::cuda::{cuda_ensure_context, cuda_memcpy_dtoh};
     use reco_core::source::SourceFrame;
+    use reco_interop::cuda::{cuda_ensure_context, cuda_memcpy_dtoh};
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
@@ -2491,8 +2491,8 @@ fn chained_segments_survive_parameter_changes_apostrophes_and_direct_seeks() {
 #[ignore = "requires NVIDIA CUDA/NVDEC and Vulkan external-memory interop"]
 fn cuda_chained_zero_copy_survives_dpb_growth_parameter_changes_and_seeks() {
     use reco_core::calibration::{Calibration, Framing, Lens};
-    use reco_core::interop::cuda::{cuda_ensure_context, cuda_memcpy_dtoh};
     use reco_core::projection::CameraRig;
+    use reco_interop::cuda::{cuda_ensure_context, cuda_memcpy_dtoh};
     use std::sync::{Arc, atomic::AtomicBool};
 
     let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();

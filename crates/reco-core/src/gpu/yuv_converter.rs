@@ -99,7 +99,7 @@ impl YuvConverter {
     ) -> Result<Self, YuvConvertError> {
         let frame_len = Self::validate_layout(gpu, width, height, format)?;
         let frame_bytes = frame_len as u64;
-        let device = &gpu.device;
+        let device = gpu.device();
 
         let (shader_name, source) = match format {
             DeliveryFormat::Nv12 => ("rgba_to_nv12", include_str!("../shaders/rgba_to_nv12.wgsl")),
@@ -156,9 +156,10 @@ impl YuvConverter {
             immediate_size: 0,
         });
 
-        let ([kr, kg, kb], [cb_r, cb_g, _], [_, cr_g, cr_b]) = color.encode_coefficients();
+        let ([kr, kg, kb], [cb_r, cb_g, _], [_, cr_g, cr_b]) =
+            crate::render::color::yuv_encode_coefficients(color);
         let (y_offset, y_scale, c_scale) = match format {
-            DeliveryFormat::Nv12 => color.encode_range(),
+            DeliveryFormat::Nv12 => crate::render::color::yuv_encode_range(color),
             DeliveryFormat::P010 if color.full_range => (0.0, 1023.0, 1023.0),
             DeliveryFormat::P010 => (64.0, 876.0, 896.0),
         };
@@ -274,7 +275,7 @@ impl YuvConverter {
         height: u32,
         format: DeliveryFormat,
     ) -> Result<usize, YuvConvertError> {
-        let limits = gpu.device.limits();
+        let limits = gpu.device().limits();
         format.frame_bytes(width, height)
             .filter(|_| format != DeliveryFormat::Nv12 || width.is_multiple_of(4))
             .filter(|&size| {
@@ -406,7 +407,7 @@ impl YuvConverter {
             }
             let render_target_view =
                 render_target.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let bind_group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("yuv_bind_group"),
                 layout: &self.bind_group_layout,
                 entries: &[
@@ -433,7 +434,7 @@ impl YuvConverter {
             .expect("bind group was just built above");
 
         let mut encoder = gpu
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("yuv_encoder"),
             });
@@ -461,7 +462,7 @@ impl YuvConverter {
 
         {
             crate::profile_scope!("yuv_submit");
-            gpu.queue.submit([render_commands, encoder.finish()]);
+            gpu.queue().submit([render_commands, encoder.finish()]);
         }
 
         Ok(())
@@ -481,7 +482,7 @@ impl YuvConverter {
 
         // Non-blocking poll: the GPU work for this buffer was submitted 2
         // frames ago, so it should be complete.
-        gpu.device
+        gpu.device()
             .poll(wgpu::PollType::Poll)
             .map_err(|_| YuvConvertError::BufferMapFailed)?;
 
@@ -490,7 +491,7 @@ impl YuvConverter {
             Ok(result) => result.map_err(|_| YuvConvertError::BufferMapFailed)?,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 // Safety net: block if the GPU somehow hasn't finished.
-                gpu.device
+                gpu.device()
                     .poll(wgpu::PollType::wait_indefinitely())
                     .map_err(|_| YuvConvertError::BufferMapFailed)?;
                 self.map_rx
@@ -525,7 +526,7 @@ impl YuvConverter {
         buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        gpu.device
+        gpu.device()
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|_| YuvConvertError::BufferMapFailed)?;
         self.map_rx

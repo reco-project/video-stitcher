@@ -1,7 +1,7 @@
 //! Native Metal tensor checks using IOSurface-backed constant-colour inputs.
 
 use super::*;
-use reco_core::interop::metal::RetainedCVPixelBuffer;
+use reco_interop::metal::RetainedCVPixelBuffer;
 use std::ffi::c_void;
 
 #[link(name = "CoreFoundation", kind = "framework")]

@@ -339,7 +339,7 @@ impl YuvStackPacker {
             )));
         }
 
-        let device = &gpu.device;
+        let device = gpu.device();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("yuv420p_stack_pack"),
@@ -627,13 +627,13 @@ impl YuvStackPacker {
             v_plane_u32_offset: (self.y_plane_bytes + self.uv_plane_bytes) / 4,
             sample_encoding: u32::from(p010) * (1 + u32::from(self.full_range)),
         };
-        gpu.queue.write_buffer(
+        gpu.queue().write_buffer(
             &self.params_buffers[tile_index as usize],
             0,
             bytemuck::bytes_of(&params),
         );
 
-        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(&format!("yuv_stack_pack_bg_tile_{tile_index}")),
             layout: &self.bind_group_layout,
             entries: &[
@@ -793,7 +793,7 @@ impl YuvStackPacker {
         });
         // Non-blocking poll first; on a fast GPU the map callback
         // has already fired because the work is 2 frames old.
-        let _ = gpu.device.poll(wgpu::PollType::Poll).ok()?;
+        let _ = gpu.device().poll(wgpu::PollType::Poll).ok()?;
 
         let recv_result = match self.map_rx.try_recv() {
             Ok(r) => r,
@@ -801,7 +801,9 @@ impl YuvStackPacker {
                 // Map callback hasn't fired yet — block on the
                 // device until it does. Typical wait is
                 // microseconds on a real GPU.
-                gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+                gpu.device()
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .ok()?;
                 self.map_rx.recv().ok()?
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
@@ -844,7 +846,7 @@ mod tests {
     /// Fill an R8Unorm texture with a single byte value across all
     /// pixels and return the view. Helper for the smoke tests below.
     fn make_filled_r8(gpu: &GpuContext, w: u32, h: u32, fill: u8) -> wgpu::TextureView {
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("test_filled_r8"),
             size: wgpu::Extent3d {
                 width: w,
@@ -859,7 +861,7 @@ mod tests {
             view_formats: &[],
         });
         let data = vec![fill; (w * h) as usize];
-        gpu.queue.write_texture(
+        gpu.queue().write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
@@ -891,12 +893,12 @@ mod tests {
     ) -> StackedAtlas {
         for _ in 0..8 {
             let mut enc = gpu
-                .device
+                .device()
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
             dispatch(&mut enc, packer);
             packer.copy_to_staging(&mut enc);
-            gpu.queue.submit(std::iter::once(enc.finish()));
-            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            gpu.queue().submit(std::iter::once(enc.finish()));
+            let _ = gpu.device().poll(wgpu::PollType::wait_indefinitely());
             if let Some(atlas) = packer.poll_ready(gpu) {
                 return atlas;
             }
@@ -1000,7 +1002,7 @@ mod tests {
     /// Fill an Rg8Unorm texture with constant (U, V) bytes. For the
     /// NV12 test where chroma is interleaved into one texture.
     fn make_filled_rg8(gpu: &GpuContext, w: u32, h: u32, u: u8, v: u8) -> wgpu::TextureView {
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("test_filled_rg8"),
             size: wgpu::Extent3d {
                 width: w,
@@ -1019,7 +1021,7 @@ mod tests {
             data.push(u);
             data.push(v);
         }
-        gpu.queue.write_texture(
+        gpu.queue().write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
@@ -1092,7 +1094,7 @@ mod tests {
                 height: size,
                 depth_or_array_layers: 1,
             };
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
                 label: Some("P010 test plane"),
                 size: extent,
                 mip_level_count: 1,
@@ -1104,7 +1106,7 @@ mod tests {
             });
             let pixel: Vec<_> = codes.iter().map(|code| code << 6).collect();
             let data = pixel.repeat((size * size) as usize);
-            gpu.queue.write_texture(
+            gpu.queue().write_texture(
                 texture.as_image_copy(),
                 bytemuck::cast_slice(&data),
                 wgpu::TexelCopyBufferLayout {
@@ -1126,7 +1128,7 @@ mod tests {
             packer.set_full_range(full_range);
             let y = plane(8, wgpu::TextureFormat::R16Unorm, &[y]);
             let uv = plane(4, wgpu::TextureFormat::Rg16Unorm, &[u, v]);
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let mut encoder = gpu.device().create_command_encoder(&Default::default());
             for tile in 0..2 {
                 packer.pack_tile_from_views(
                     &gpu,
@@ -1136,7 +1138,7 @@ mod tests {
                 );
             }
             packer.copy_to_staging(&mut encoder);
-            gpu.queue.submit(Some(encoder.finish()));
+            gpu.queue().submit(Some(encoder.finish()));
             let atlas = packer.read_oldest(&gpu).expect("packed atlas");
             for (plane, code) in [&atlas.y, &atlas.u, &atlas.v].into_iter().zip(expected) {
                 assert_eq!(plane[0], code);

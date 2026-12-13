@@ -21,7 +21,7 @@
 //!
 //! For GPU-resident frames (e.g. NVDEC output via CUDA interop),
 //! sources can write directly to shared GPU textures, avoiding
-//! CPU-GPU transfers entirely. See `interop::cuda` in `reco-core`.
+//! CPU-GPU transfers entirely. See `reco_interop::cuda`.
 
 use std::sync::Arc;
 use thiserror::Error;
@@ -195,48 +195,45 @@ impl Nv12Data {
     }
 }
 
-/// One camera's D3D11VA decoded frame: an array texture plus the slice
-/// index within the decode pool.
-///
-/// Retains the texture and pins the decode slice until staging completes.
 #[cfg(all(feature = "gpu", target_os = "windows"))]
-pub struct D3d11CameraFrame {
-    pub(crate) texture: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
-    pub(crate) slice: usize,
-    _owner: Box<dyn Send>,
-}
+pub use reco_interop::d3d11::D3d11CameraFrame;
+#[cfg(target_os = "linux")]
+pub use reco_interop::dmabuf::{
+    DmaBufFrame, DmaBufFrameInfo, DmaBufOrigin, DmaBufPlane, DmaBufTiling,
+};
 
-#[cfg(all(feature = "gpu", target_os = "windows"))]
-impl D3d11CameraFrame {
-    /// Attach the owner that pins the decoded texture slice until staging completes.
-    ///
-    /// # Safety
-    /// A non-null pointer must denote a live ID3D11Texture2D on the decode device.
-    /// The owner must prevent reuse of the slice for the entire lifetime of this frame.
-    pub unsafe fn from_raw(
-        texture: *mut std::ffi::c_void,
-        slice: usize,
-        owner: impl Send + 'static,
-    ) -> Self {
-        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-        use windows::core::Interface;
-        let texture = (!texture.is_null()).then(|| {
-            // The caller lends its COM reference; retain a reference for this frame.
-            let borrowed =
-                std::mem::ManuallyDrop::new(unsafe { ID3D11Texture2D::from_raw(texture) });
-            ID3D11Texture2D::clone(&borrowed)
-        });
-        Self {
-            texture,
-            slice,
-            _owner: Box::new(owner),
-        }
+/// Lifetime-only NVMM fixture for `reco-core` unit tests. Never import or dereference its descriptors.
+#[cfg(all(test, feature = "gpu", target_os = "linux"))]
+pub(crate) fn lifetime_test_dmabuf_frame(owner: impl Send + Sync + 'static) -> DmaBufFrame {
+    // SAFETY: synthetic lifetime-only fixture; descriptors are never imported or dereferenced.
+    unsafe {
+        DmaBufFrame::new(
+            DmaBufFrameInfo {
+                width: 4,
+                height: 2,
+                sample_format: crate::render::color::YuvSampleFormat::Unorm8,
+                y: DmaBufPlane {
+                    fd: -1,
+                    offset: 0,
+                    pitch: 4,
+                    object_size: 12,
+                    tiling: DmaBufTiling::Optimal,
+                },
+                uv: DmaBufPlane {
+                    fd: -1,
+                    offset: 8,
+                    pitch: 4,
+                    object_size: 12,
+                    tiling: DmaBufTiling::Optimal,
+                },
+                origin: DmaBufOrigin::Nvmm {
+                    surface_ptr: std::ptr::null_mut(),
+                },
+            },
+            owner,
+        )
     }
 }
-#[cfg(target_os = "linux")]
-mod dmabuf;
-#[cfg(target_os = "linux")]
-pub use dmabuf::{DmaBufFrame, DmaBufFrameInfo, DmaBufOrigin, DmaBufPlane, DmaBufTiling};
 
 /// Homogeneous native GPU-resident camera images, one per camera in projection order.
 ///
@@ -254,7 +251,7 @@ pub enum NativeFrameSet {
     /// CUDA/Vulkan NV12 or P010 images, one exclusive lease per camera.
     /// Keep the leases until all GPU reads complete.
     #[cfg(all(feature = "gpu", target_os = "linux"))]
-    Cuda(Vec<crate::interop::cuda_lease::CudaLease>),
+    Cuda(Vec<reco_interop::cuda_lease::CudaLease>),
     /// Linux DMA-BUF zero-copy: NV12 or P010 frames from Jetson NVMM capture or
     /// Linux VAAPI `DRM_PRIME_2` decode, one per camera. Frames retain their
     /// native buffers until GPU reads complete.
@@ -263,7 +260,7 @@ pub enum NativeFrameSet {
     /// Apple zero-copy: retained CVPixelBuffers from VideoToolbox decode,
     /// one per camera. Imported as Metal textures each frame.
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
-    Metal(Vec<crate::interop::metal::RetainedCVPixelBuffer>),
+    Metal(Vec<reco_interop::metal::RetainedCVPixelBuffer>),
     /// Windows D3D11VA zero-copy: decoded frames on D3D11 GPU memory,
     /// one per camera. Staged into shared NV12/P010 textures for wgpu rendering.
     #[cfg(all(feature = "gpu", target_os = "windows"))]
@@ -328,20 +325,10 @@ impl NativeFrameSet {
                         return Err("DMA-BUF image dimensions changed".into());
                     }
                     #[cfg(feature = "gpu")]
-                    {
-                        let expected_sample = match gpu_pixel_format {
-                            crate::render::renderer::GpuPixelFormat::Nv12 => {
-                                crate::render::color::YuvSampleFormat::Unorm8
-                            }
-                            crate::render::renderer::GpuPixelFormat::P010 => {
-                                crate::render::color::YuvSampleFormat::P010
-                            }
-                        };
-                        if info.sample_format != expected_sample {
-                            return Err(
-                                "DMA-BUF sample format does not match the configured source".into(),
-                            );
-                        }
+                    if info.sample_format != gpu_pixel_format.sample_format() {
+                        return Err(
+                            "DMA-BUF sample format does not match the configured source".into()
+                        );
                     }
                 }
                 Ok(images.len())

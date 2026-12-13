@@ -36,9 +36,7 @@ fn native_detection_dispatch_preserves_ownership_camera_order_and_capture_retrie
         let owners = [Arc::new(()), Arc::new(())];
         let weak = owners.each_ref().map(Arc::downgrade);
         let frame = FrameSet::Native(crate::source::NativeFrameSet::DmaBuf(
-            owners
-                .map(crate::source::DmaBufFrame::lifetime_test_frame)
-                .into(),
+            owners.map(crate::source::lifetime_test_dmabuf_frame).into(),
         ));
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut session = build_cpu_session();
@@ -135,13 +133,13 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
         .build()
         .unwrap();
     session.core_mut().set_constrained_look(false);
-    let queue = session.core.gpu().queue.clone();
+    let queue = session.core.gpu().queue().clone();
     let textures: [wgpu::Texture; 4] = std::array::from_fn(|i| {
         let uv = i % 2 == 1;
         session
             .core
             .gpu()
-            .device
+            .device()
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("simulated capture"),
                 size: wgpu::Extent3d {

@@ -93,6 +93,7 @@ exceptions = [
     # --- Project's own crates (declared AGPL-3.0-only). Listed here
     # instead of the base `allow` so a transitive third-party AGPL
     # dep can't slip in through the same gate. ---
+    { allow = ["AGPL-3.0-only"], crate = "reco-interop" },
     { allow = ["AGPL-3.0-only"], crate = "reco-core" },
     { allow = ["AGPL-3.0-only"], crate = "reco-cli" },
     { allow = ["AGPL-3.0-only"], crate = "reco-io" },
@@ -145,7 +146,7 @@ deny = []
 # crate). Keep this list short and reviewed.
 skip = []
 # Specific exception: libloading 0.9.0 exists as a 3-way duplicate per
-# Agent 1 - the Nov-2025 pin in reco-core vs older pulls from wgpu
+# Agent 1 - the Nov-2025 pin in reco-interop vs older pulls from wgpu
 # and nvml-wrapper. Remove when the transitive deps catch up.
 skip-tree = []
 

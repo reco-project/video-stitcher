@@ -13,6 +13,8 @@
 //! The slight wide-angle distortion is negligible for detection accuracy.
 
 use crate::geometry::CameraIndex;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use reco_interop::cuda::CudaNv12Frame;
 
 /// Borrowed CPU YUV image planes and dimensions for detection.
 ///
@@ -187,7 +189,7 @@ pub enum DetectorFrame<'a> {
     #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "gpu"))]
     CudaRgba {
         /// CUDA device pointer to packed RGBA data.
-        ptr: crate::interop::cuda::CUdeviceptr,
+        ptr: reco_interop::cuda::CUdeviceptr,
         /// Row pitch in bytes (may differ from width*4 due to alignment).
         pitch: usize,
         /// Frame width in pixels.
@@ -205,7 +207,7 @@ pub enum DetectorFrame<'a> {
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
     Metal {
         /// Opaque CVPixelBuffer pointer from VideoToolbox.
-        cv_pixel_buffer: crate::interop::metal::CVPixelBufferRef,
+        cv_pixel_buffer: reco_interop::metal::CVPixelBufferRef,
         /// Frame width in pixels.
         width: u32,
         /// Frame height in pixels.
@@ -241,7 +243,6 @@ impl DetectorFrame<'_> {
             Self::Rgba { .. } => "Rgba",
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::CudaNv12(_) => "CudaNv12",
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
             #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "gpu"))]
             Self::CudaRgba { .. } => "CudaRgba",
             #[cfg(all(target_os = "linux", feature = "gpu"))]
@@ -304,45 +305,6 @@ pub trait Detector: Send {
     fn class_names(&self) -> Option<&[String]> {
         None
     }
-}
-
-/// A GPU-resident NV12 frame described by CUDA device pointers.
-///
-/// Wraps the raw pointer/pitch/dimension parameters needed to locate the
-/// Y and UV planes of an NV12 frame in GPU memory. Passed by reference
-/// to detection backends instead of many loose arguments.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-#[derive(Debug, Clone, Copy)]
-pub struct CudaNv12Frame {
-    /// CUDA device pointer to the Y (luma) plane.
-    pub y_ptr: u64,
-    /// CUDA device pointer to the UV (chroma) plane.
-    pub uv_ptr: u64,
-    /// Row pitch in bytes for the Y plane.
-    pub y_pitch: usize,
-    /// Row pitch in bytes for the UV plane.
-    pub uv_pitch: usize,
-    /// Frame width in pixels.
-    pub width: u32,
-    /// Frame height in pixels.
-    pub height: u32,
-    /// Camera rotation from stream metadata (0, 90, 180, 270 degrees).
-    ///
-    /// In the GPU zero-copy path, NVDEC decodes without applying rotation
-    /// metadata. The rendering shader flips UV coordinates so the display
-    /// is correct, but the detector receives raw upside-down frames. When
-    /// `rotation == 180`, the detector must flip the frame during
-    /// preprocessing so detection models see correctly oriented images.
-    pub rotation: i32,
-    /// Whether this frame uses P010 (10-bit NV12) pixel format.
-    ///
-    /// P010 stores 10-bit luma/chroma values in the upper 10 bits of each
-    /// `u16` sample. Detectors that expect 8-bit NV12 (e.g. NPP's
-    /// `nppiNV12ToRGB_8u_P2C3R`) must convert P010 to 8-bit first by
-    /// right-shifting each sample by 8 bits.
-    pub is_10bit: bool,
-    /// Whether YUV uses full-range quantization; false means video range.
-    pub is_full_range: bool,
 }
 
 #[cfg(test)]

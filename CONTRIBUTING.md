@@ -49,8 +49,9 @@ Write clear commit messages. Use conventional prefixes:
 
 ## Architecture
 
-The project is a Cargo workspace with seven crates:
+The project is a Cargo workspace with eight crates:
 
+- **reco-interop** - OS/GPU hardware FFI (`GpuContext`, CUDA, Vulkan, DMA-BUF, Metal, D3D11)
 - **reco-core** - GPU stitching engine and interactive pose control (library, no I/O deps)
 - **reco-io** - FFmpeg/GStreamer backends
 - **reco-detect** - AI detection (ORT, TensorRT, NCNN, CoreML)
@@ -59,7 +60,7 @@ The project is a Cargo workspace with seven crates:
 - **reco-cli** - CLI binary
 - **reco-gui** - Slint desktop GUI
 
-`reco-core` must remain a pure library with no I/O dependencies (declared in [`crates/reco-core/Cargo.toml`](crates/reco-core/Cargo.toml); its wgpu-free build boundary is checked by `test-cpu-boundaries` in [`.github/workflows/rust-extended.yml`](.github/workflows/rust-extended.yml)). Detection, encoding, and camera backends live in their respective crates.
+`reco-core` must remain a pure library with no I/O or OS hardware-FFI dependencies (declared in [`crates/reco-core/Cargo.toml`](crates/reco-core/Cargo.toml); its wgpu-free and FFI-free build boundaries alongside `reco-interop` are checked by `test-cpu-boundaries` in [`.github/workflows/rust-extended.yml`](.github/workflows/rust-extended.yml)). Detection, encoding, and camera backends live in their respective crates.
 
 ## Reporting Issues
 

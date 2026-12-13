@@ -97,9 +97,10 @@ LIBVA_MESSAGING_LEVEL=2 ./target/release/reco stitch left.mp4 right.mp4 -c match
 
 ## Architecture
 
-Seven Rust crates. Strict dependency direction keeps the engine reusable as a library.
+Eight Rust crates. Strict dependency direction keeps the engine reusable as a library.
 
 ```
+reco-interop     OS/GPU hardware FFI (GpuContext, CUDA, Vulkan, DMA-BUF, Metal, D3D11).
 reco-core        GPU stitching engine (wgpu), shared pose control. No I/O, no domain logic.
 reco-io          FFmpeg decode/encode, RTSP/RTMP, GStreamer, SourceSpec & StitchJob API, stacked-video pack/unpack.
 reco-detect      Inference backends: ORT (CPU/CUDA/TensorRT/CoreML/DirectML), native CoreML, NCNN, native TensorRT.
@@ -109,7 +110,7 @@ reco-cli         Terminal consumer: stitch / calibrate / preview / info (+ featu
 reco-gui         Slint desktop consumer with wgpu preview + export UI.
 ```
 
-**Dependency direction:** `reco-cli` and `reco-gui` sit at the top (`reco-cli` accesses `reco-detect` through `reco-autocam`), `reco-autocam` optionally uses `reco-detect`, `reco-calibrate` optionally uses `reco-io` (`io` feature), and every crate builds on `reco-core`.
+**Dependency direction:** `reco-cli` and `reco-gui` sit at the top (`reco-cli` accesses `reco-detect` through `reco-autocam`), `reco-autocam` optionally uses `reco-detect`, `reco-calibrate` optionally uses `reco-io` (`io` feature), every engine/consumer crate builds on `reco-core`, and `reco-core` / `reco-io` / `reco-detect` build on `reco-interop` for GPU/OS hardware FFI.
 
 Push-based is the canonical ingestion path: consumers call `StitchCore::submit_frame` with a per-camera host `FrameSet` each frame, while interactive consumers use `StitchSession` (`prepare_preview_frame` / `present_preview_frame`) or `StitchCore::prepare_preview_frame` + `StitchCore::render_to_view`. Batch file processing (`StitchSession::run`) is a thin pull-adapter on top.
 
@@ -140,7 +141,7 @@ Workspace feature flags exist only at real external, platform, or packaging depe
 
 | Feature | Crates | Purpose |
 |---|---|---|
-| `gpu` (default) | `reco-core`, `reco-io` | `wgpu` GPU stitching, native texture interop, GPU atlas replay; disable for wgpu-free / Android CPU builds |
+| `gpu` (default) | `reco-interop`, `reco-core`, `reco-io` | `wgpu` GPU stitching, native texture interop, GPU atlas replay; disable for wgpu-free / Android CPU builds |
 | `ffmpeg` (default) | `reco-io` | FFmpeg decode/encode, RTSP/RTMP, `StitchJob`, and stacked-video replay wrappers |
 | `gstreamer` | `reco-io`, `reco-cli` | GStreamer live camera ingest (Linux / Jetson CSI) and live JPEG snapshots |
 | `rpi` | `reco-io`, `reco-cli` | Raspberry Pi FFmpeg hardware codec hooks |

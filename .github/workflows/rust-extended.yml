@@ -69,6 +69,8 @@ jobs:
       # on its own.
       - name: Clippy (reco-core wgpu-free)
         run: cargo clippy -p reco-core --all-targets --no-default-features -- -D warnings
+      - name: Clippy (reco-interop wgpu-free)
+        run: cargo clippy -p reco-interop --all-targets --no-default-features -- -D warnings
       - name: Profiling across consumer feature boundaries
         run: |
           cargo test -p reco-core --no-default-features --features profiling --test profiling
@@ -146,16 +148,28 @@ jobs:
       - uses: ./.github/actions/linux-build-deps
         with:
           extra-packages: ffmpeg
+      - name: Run tests (reco-interop wgpu-free)
+        run: |
+          cargo test -p reco-interop --no-default-features
+          interop_graph="$(cargo tree -p reco-interop --no-default-features -e normal --prefix none)"
+          for forbidden in "wgpu v" "pollster v" "ash v" "crossbeam-channel v" "libc v" "libloading v" "windows v" "metal v" "foreign-types v"; do
+            if [[ "$interop_graph" == *"$forbidden"* ]]; then
+              echo "wgpu-free reco-interop unexpectedly enables $forbidden" >&2
+              exit 1
+            fi
+          done
       # The wgpu-free build: -p bypasses workspace feature unification so
       # reco-core tests exercise the CPU engine and session without wgpu.
       - name: Run tests (reco-core wgpu-free)
         run: |
           cargo test -p reco-core --no-default-features
           core_graph="$(cargo tree -p reco-core --no-default-features -e normal --prefix none)"
-          if [[ "$core_graph" == *"wgpu v"* ]]; then
-            echo "CPU session unexpectedly enables wgpu" >&2
-            exit 1
-          fi
+          for forbidden in "wgpu v" "pollster v" "ash v" "crossbeam-channel v" "libc v" "libloading v" "windows v" "metal v" "foreign-types v"; do
+            if [[ "$core_graph" == *"$forbidden"* ]]; then
+              echo "CPU session unexpectedly enables $forbidden" >&2
+              exit 1
+            fi
+          done
       - name: Run tests (reco-io wgpu-free)
         run: |
           cargo test -p reco-io --no-default-features
@@ -230,6 +244,14 @@ jobs:
         run: cargo doc --workspace --no-deps --features profiling,gstreamer,load-dynamic
         env:
           RUSTDOCFLAGS: "-D warnings"
+      - name: Build docs (reco-interop wgpu-free)
+        run: cargo doc -p reco-interop --no-deps --no-default-features
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      - name: Build docs (reco-core wgpu-free)
+        run: cargo doc -p reco-core --no-deps --no-default-features
+        env:
+          RUSTDOCFLAGS: "-D warnings"
       - name: Build docs (reco-io wgpu-free)
         run: cargo doc -p reco-io --no-deps --no-default-features --features ffmpeg,gstreamer,profiling
         env:
@@ -283,6 +305,8 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - name: Install dependencies
         run: brew install ffmpeg gstreamer gst-plugins-base pkg-config
+      - name: Check reco-interop
+        run: cargo check -p reco-interop --all-targets
       - name: Check reco-core
         run: cargo check -p reco-core
       - name: Check reco-core (profiling)
@@ -310,6 +334,8 @@ jobs:
           prefix-key: v1-rust
           shared-key: check-windows
           save-if: ${{ github.event_name == 'push' }}
+      - name: Check reco-interop
+        run: cargo check -p reco-interop --all-targets
       - name: Check reco-core
         run: cargo check -p reco-core
       - name: Check reco-core (profiling)
@@ -333,6 +359,8 @@ jobs:
           prefix-key: v1-rust
           shared-key: check-windows-arm
           save-if: ${{ github.event_name == 'push' }}
+      - name: Check reco-interop
+        run: cargo check -p reco-interop --target aarch64-pc-windows-msvc --all-targets
       - name: Check reco-core
         run: cargo check -p reco-core --target aarch64-pc-windows-msvc
       - name: Check reco-core (profiling)
@@ -356,6 +384,8 @@ jobs:
           prefix-key: v1-rust
           shared-key: check-linux-arm
           save-if: ${{ github.event_name == 'push' }}
+      - name: Check reco-interop
+        run: cargo check -p reco-interop --target aarch64-unknown-linux-gnu --all-targets
       - name: Check reco-core
         run: cargo check -p reco-core --target aarch64-unknown-linux-gnu
       - name: Check reco-core (profiling)
@@ -379,6 +409,8 @@ jobs:
           prefix-key: v1-rust
           shared-key: check-android
           save-if: ${{ github.event_name == 'push' }}
+      - name: Check reco-interop (Android, no default features)
+        run: cargo check -p reco-interop --target aarch64-linux-android --no-default-features --all-targets
       - name: Check reco-core (Android, no default features)
         run: cargo check -p reco-core --target aarch64-linux-android --no-default-features
 
