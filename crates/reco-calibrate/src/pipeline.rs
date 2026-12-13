@@ -19,7 +19,7 @@ use crate::sampling;
 use crate::telemetry;
 use crate::types::CalibrationConfig;
 #[cfg(feature = "io")]
-use crate::types::{CalibrationResult, LumaFrame};
+use crate::types::{CalibrationProgress, CalibrationResult, CalibrationStep, LumaFrame};
 
 /// Video metadata provided by the decoder for frame selection and sync.
 #[derive(Debug, Clone)]
@@ -133,9 +133,27 @@ impl CalibrationPipeline {
     /// Extract per-camera IMU gravity vectors and optional native-gyro sync fallback.
     /// Always decoupled from `--sync-offset` so manual-offset runs still receive gravity leveling.
     #[cfg(feature = "io")]
-    pub(crate) fn extract_imu(&mut self, interrupted: &AtomicBool) {
+    pub(crate) fn extract_imu(
+        &mut self,
+        interrupted: &AtomicBool,
+        on_progress: &mut dyn FnMut(&CalibrationProgress),
+    ) {
         let skip = self.config.skip_start_secs;
-        let extract_one = |info: &VideoInfo, side: &str| -> Option<telemetry::TelemetryData> {
+        let extract_one = |info: &VideoInfo,
+                           side: &str,
+                           on_progress: &mut dyn FnMut(&CalibrationProgress)|
+         -> Option<telemetry::TelemetryData> {
+            if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            CalibrationProgress::emit(
+                on_progress,
+                CalibrationStep::Probing,
+                format!("Reading {side} camera telemetry"),
+            );
+            if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
             let dur = info.total_frames as f64 / info.fps;
             let frac = if dur > 45.0 {
                 // Include 1.5x VBR headroom so front-loaded bitrate never truncates before `skip`.
@@ -143,7 +161,13 @@ impl CalibrationPipeline {
             } else {
                 1.0
             };
-            let first = match telemetry::extract(&info.path, frac, interrupted) {
+            let first = match telemetry::extract(&info.path, frac, interrupted, &mut |pct| {
+                CalibrationProgress::emit(
+                    on_progress,
+                    CalibrationStep::Probing,
+                    format!("Reading {side} camera telemetry ({pct}%)"),
+                );
+            }) {
                 Ok(t) => t,
                 Err(e) => {
                     log::debug!(
@@ -159,16 +183,31 @@ impl CalibrationPipeline {
                 && !interrupted.load(std::sync::atomic::Ordering::Relaxed)
                 && (first.accel.is_empty() || first.accel.last().is_some_and(|s| s.t < skip + 2.0));
             if need_full {
-                match telemetry::extract(&info.path, 1.0, interrupted) {
+                CalibrationProgress::emit(
+                    on_progress,
+                    CalibrationStep::Probing,
+                    format!("Scanning full {side} camera telemetry"),
+                );
+                if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+                match telemetry::extract(&info.path, 1.0, interrupted, &mut |pct| {
+                    CalibrationProgress::emit(
+                        on_progress,
+                        CalibrationStep::Probing,
+                        format!("Scanning full {side} camera telemetry ({pct}%)"),
+                    );
+                }) {
                     Ok(full) => Some(full),
+                    Err(telemetry::TelemetryError::Cancelled) => None,
                     Err(_) => Some(first),
                 }
             } else {
                 Some(first)
             }
         };
-        let left_telem = extract_one(&self.left_info, "left");
-        let right_telem = extract_one(&self.right_info, "right");
+        let left_telem = extract_one(&self.left_info, "left", on_progress);
+        let right_telem = extract_one(&self.right_info, "right", on_progress);
         self.left_gravity_cam = left_telem
             .as_ref()
             .and_then(|t| telemetry::camera_gravity_cam_frame(t, skip));
@@ -257,16 +296,20 @@ impl CalibrationPipeline {
         &self,
         interrupted: &std::sync::atomic::AtomicBool,
         frames: &[(LumaFrame, LumaFrame)],
+        on_progress: &mut dyn FnMut(&CalibrationProgress),
     ) -> Result<CalibrationResult, CalibrateError> {
         self.config.validate()?;
 
         let offset = self.sync_offset_frames.ok_or_else(|| {
             CalibrateError::InvalidConfig("video sync offset is unresolved".into())
         })?;
-        let mut result = crate::direct::calibrate(
+        let mut result = crate::direct::calibrate_with_progress(
             frames,
             [self.left_params.as_ref(), self.right_params.as_ref()],
             interrupted,
+            &mut |detail| {
+                CalibrationProgress::emit(on_progress, CalibrationStep::Optimizing, detail)
+            },
         )?;
         if let Some(rig) = result.calibration.projection.camera_rig()
             && rig.cameras.len() >= 2

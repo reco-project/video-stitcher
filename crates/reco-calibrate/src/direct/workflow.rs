@@ -23,16 +23,18 @@ pub(crate) fn fit(
     optics: [bool; 2],
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
+    on_status: &mut dyn FnMut(String),
 ) -> Result<Proposal, String> {
     let mut cache = BlurCache::new(images);
-    let starts = super::overlap::discover(&seed, images, optics, pool, control)?;
+    let starts = super::overlap::discover(&seed, images, optics, pool, control, on_status)?;
     const TIGHT_TRAINING_RMSE: f64 = 0.30;
     const MAX_EXTRA_STARTS_AFTER_CONVERGED: usize = 2;
+    let total_starts = starts.len();
     let mut best: Option<Proposal> = None;
     let mut extra_after_converged = 0usize;
     let mut last_error = String::from("overlap discovery produced no converged alignment");
 
-    for start in starts {
+    for (idx, start) in starts.into_iter().enumerate() {
         control.check()?;
         if best.is_some() {
             if extra_after_converged >= MAX_EXTRA_STARTS_AFTER_CONVERGED {
@@ -40,6 +42,11 @@ pub(crate) fn fit(
             }
             extra_after_converged += 1;
         }
+        on_status(format!(
+            "Refining overlap candidate {}/{total_starts}",
+            idx + 1
+        ));
+        control.check()?;
         match evaluate_start(start, images, &mut cache, optics, pool, control) {
             Ok(proposal) => {
                 let rmse = proposal.training_rmse;

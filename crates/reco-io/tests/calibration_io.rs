@@ -567,7 +567,7 @@ fn extract_luma_frames_downscales_preserving_aspect_and_timestamps() {
 
     // Reject max_side < 64.
     assert!(matches!(
-        calibration_io::extract_luma_frames(&path, &indices, 63),
+        calibration_io::extract_luma_frames(&path, &indices, 63, |_, _| {}),
         Err(calibration_io::CalibrationIoError::InvalidMaxSide(63))
     ));
 
@@ -575,7 +575,12 @@ fn extract_luma_frames_downscales_preserving_aspect_and_timestamps() {
     let full = calibration_io::extract_frames(&path, &indices).unwrap();
 
     // Unscaled path (max_side >= largest dimension) keeps exact dimensions and bytes.
-    let unscaled = calibration_io::extract_luma_frames(&path, &indices, src_w).unwrap();
+    let mut unscaled_progress = Vec::new();
+    let unscaled = calibration_io::extract_luma_frames(&path, &indices, src_w, |done, total| {
+        unscaled_progress.push((done, total));
+    })
+    .unwrap();
+    assert_eq!(unscaled_progress, vec![(1, 4), (2, 4), (3, 4), (4, 4)]);
     assert_eq!(unscaled.len(), full.len());
     for (u, f) in unscaled.iter().zip(&full) {
         assert_eq!(
@@ -586,7 +591,12 @@ fn extract_luma_frames_downscales_preserving_aspect_and_timestamps() {
     }
 
     // Downscaled path (max_side = 160) preserves 16:9 aspect (160x90), timestamps, duplicates, and luma.
-    let scaled = calibration_io::extract_luma_frames(&path, &indices, 160).unwrap();
+    let mut scaled_progress = Vec::new();
+    let scaled = calibration_io::extract_luma_frames(&path, &indices, 160, |done, total| {
+        scaled_progress.push((done, total));
+    })
+    .unwrap();
+    assert_eq!(scaled_progress, vec![(1, 4), (2, 4), (3, 4), (4, 4)]);
     assert_eq!(scaled.len(), full.len());
     for (s, f) in scaled.iter().zip(&full) {
         assert_eq!((s.width, s.height), (160, 90));

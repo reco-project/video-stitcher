@@ -140,7 +140,7 @@ impl AutocamConfig {
     /// Mark the source as P010 (10-bit NV12).
     ///
     /// When set, GPU detectors allocate scratch buffers to convert 10-bit
-    /// samples to 8-bit before NPP color conversion.
+    /// samples to 8-bit NV12 before CUDA preprocessing.
     pub fn with_10bit(mut self, is_10bit: bool) -> Self {
         self.is_10bit = is_10bit;
         self
@@ -220,7 +220,7 @@ fn select_detector(
         let labels = reco_detect::read_labels_file(config.model_path.with_extension("labels"));
         match TrtGpuDetector::try_new(model_path, sizes, confidence, labels) {
             Ok(Some(detector)) => return Ok(Some(Box::new(detector))),
-            Ok(None) => log::warn!("Autocam: NPP not available, TRT detection disabled"),
+            Ok(None) => log::warn!("Autocam: CUDA not available, TRT detection disabled"),
             Err(error) => log::warn!("Autocam: TRT detector init failed ({error})"),
         }
     }

@@ -109,6 +109,8 @@ fn unresolved_timing_stops_before_optics_and_explicit_zero_resumes() {
         &interrupted,
     );
     assert!(matches!(result, Err(CalibrateVideosError::TimingRequired)));
+    assert!(steps.windows(2).all(|w| w[0] <= w[1]));
+    steps.dedup();
     assert_eq!(
         steps,
         [CalibrationStep::Probing, CalibrationStep::AudioSync]
@@ -130,6 +132,8 @@ fn unresolved_timing_stops_before_optics_and_explicit_zero_resumes() {
         &interrupted,
     );
     assert!(matches!(result, Err(CalibrateVideosError::Cancelled)));
+    assert!(steps.windows(2).all(|w| w[0] <= w[1]));
+    steps.dedup();
     assert_eq!(
         steps,
         [

@@ -320,6 +320,7 @@ pub(super) fn discover(
     optics: [bool; 2],
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
+    on_status: &mut dyn FnMut(String),
 ) -> Result<Vec<Calibration>, String> {
     let pair = |side| {
         Ok::<_, String>([
@@ -347,9 +348,20 @@ pub(super) fn discover(
             }
         }
     }
-    let single_seed = seeds.len() == 1;
+    let total_seeds = seeds.len();
+    let single_seed = total_seeds == 1;
     let mut tagged_starts = Vec::new();
     for (seed_idx, seed) in seeds.into_iter().enumerate() {
+        control.check()?;
+        if single_seed {
+            on_status("Discovering image overlap".into());
+        } else {
+            on_status(format!(
+                "Discovering image overlap ({}/{total_seeds})",
+                seed_idx + 1
+            ));
+        }
+        control.check()?;
         let pre = PrecomputedPair::new(&seed, &coarse[0])?;
         for (flip_id, start) in coarse_starts(&seed, &pre, &coarse[1], pool, control)? {
             tagged_starts.push((seed_idx, flip_id, start));
@@ -532,7 +544,15 @@ mod tests {
                 CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
                 Framing::default(),
             );
-            let starts = discover(&template, &images, [false, false], &pool, &control).unwrap();
+            let starts = discover(
+                &template,
+                &images,
+                [false, false],
+                &pool,
+                &control,
+                &mut |_| {},
+            )
+            .unwrap();
             let rig = starts[0].projection.camera_rig().unwrap();
             assert_eq!(rig.cameras[0].is_inverted(), inv0);
             assert_eq!(rig.cameras[1].is_inverted(), inv1);
@@ -598,7 +618,8 @@ mod tests {
             interrupted: &interrupted,
             deadline: Instant::now() + Duration::from_secs(120),
         };
-        let candidates = discover(&template, &images, [true; 2], &pool, &control).unwrap();
+        let candidates =
+            discover(&template, &images, [true; 2], &pool, &control, &mut |_| {}).unwrap();
         let top = &candidates[0];
         let found_sep = top
             .projection

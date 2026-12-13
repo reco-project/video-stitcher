@@ -49,32 +49,188 @@ impl ImuSample {
     }
 }
 
+/// Read buffer size for telemetry parsing so local disks and high-latency NAS/SMB mounts
+/// coalesce small metadata reads instead of issuing thousands of tiny `read()` syscalls.
+#[cfg(feature = "io")]
+const TELEMETRY_READ_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Minimum interval between throttled telemetry scan progress heartbeats.
+#[cfg(feature = "io")]
+const TELEMETRY_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Extract telemetry data from a video file (native gyro and raw accelerometer).
 ///
 /// `max_fraction` caps how far into the file (`0.005..=1.0`) metadata tracks are scanned so
 /// multi-hour match recordings only parse the initial window needed for gravity and gyro sync.
+/// `on_progress` receives throttled, monotonically increasing scan percentages (`1..=99`) during
+/// long scans.
 #[cfg(feature = "io")]
 pub(crate) fn extract(
     path: &Path,
     max_fraction: f64,
     interrupted: &AtomicBool,
+    on_progress: &mut dyn FnMut(u8),
 ) -> Result<TelemetryData, TelemetryError> {
     if interrupted.load(Ordering::Relaxed) {
         return Err(TelemetryError::Cancelled);
     }
-    let filesize = std::fs::metadata(path)
+    let file = std::fs::File::open(path).map_err(|e| TelemetryError::Io(e.to_string()))?;
+    let filesize = file
+        .metadata()
         .map_err(|e| TelemetryError::Io(e.to_string()))?
         .len() as usize;
-    let mut file = std::fs::File::open(path).map_err(|e| TelemetryError::Io(e.to_string()))?;
+    extract_from_reader(file, filesize, path, max_fraction, interrupted, on_progress)
+}
+
+/// Seek-aware buffered reader for telemetry parsing.
+///
+/// Unlike `std::io::BufReader` (which discards its buffer on every `SeekFrom::Start` and
+/// refills a full 256 KiB chunk on every random seek), this reader:
+/// 1. Serves seeks that land inside the cached `[buf_start, buf_end)` window with zero I/O.
+/// 2. Issues a direct unbuffered read on the first read after a non-contiguous seek outside
+///    the cache, avoiding 32x-500x read amplification on strided MP4/MOV sample reads over
+///    NAS/SMB (e.g., 0.5-8 KiB samples spaced 125 KiB to 5 MB apart).
+/// 3. Activates 256 KiB buffered read-ahead once sequential reads continue, coalescing
+///    contiguous container/log scans (e.g., GCSV or `moov` atom walks).
+#[cfg(feature = "io")]
+struct SeekAwareBufReader<R> {
+    inner: R,
+    buf: Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
+    pos: u64,
+    just_jumped: bool,
+    inner_pos: Option<u64>,
+}
+
+#[cfg(feature = "io")]
+impl<R> SeekAwareBufReader<R> {
+    fn with_capacity(capacity: usize, inner: R) -> Self {
+        Self {
+            inner,
+            buf: vec![0u8; capacity.max(1)],
+            buf_start: 0,
+            buf_len: 0,
+            pos: 0,
+            just_jumped: false,
+            inner_pos: Some(0),
+        }
+    }
+
+    fn contains(&self, offset: u64) -> bool {
+        self.buf_len > 0
+            && offset >= self.buf_start
+            && offset < self.buf_start.saturating_add(self.buf_len as u64)
+    }
+}
+
+#[cfg(feature = "io")]
+impl<R: std::io::Read + std::io::Seek> SeekAwareBufReader<R> {
+    fn sync_inner(&mut self) -> std::io::Result<()> {
+        if self.inner_pos != Some(self.pos) {
+            let actual = self.inner.seek(std::io::SeekFrom::Start(self.pos))?;
+            self.inner_pos = Some(actual);
+            self.pos = actual;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "io")]
+impl<R: std::io::Read + std::io::Seek> std::io::Read for SeekAwareBufReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.contains(self.pos) {
+            let offset = (self.pos - self.buf_start) as usize;
+            let n = (self.buf_len - offset).min(out.len());
+            out[..n].copy_from_slice(&self.buf[offset..offset + n]);
+            self.pos += n as u64;
+            self.just_jumped = false;
+            return Ok(n);
+        }
+        self.sync_inner()?;
+        if self.just_jumped || out.len() >= self.buf.len() {
+            let n = self.inner.read(out)?;
+            self.pos += n as u64;
+            self.inner_pos = Some(self.pos);
+            self.just_jumped = false;
+            return Ok(n);
+        }
+        let n = self.inner.read(&mut self.buf)?;
+        self.buf_start = self.pos;
+        self.buf_len = n;
+        self.inner_pos = Some(self.pos + n as u64);
+        let copy = n.min(out.len());
+        out[..copy].copy_from_slice(&self.buf[..copy]);
+        self.pos += copy as u64;
+        Ok(copy)
+    }
+}
+
+#[cfg(feature = "io")]
+impl<R: std::io::Seek> std::io::Seek for SeekAwareBufReader<R> {
+    fn seek(&mut self, style: std::io::SeekFrom) -> std::io::Result<u64> {
+        let target = match style {
+            std::io::SeekFrom::Start(p) => p,
+            std::io::SeekFrom::Current(delta) => {
+                self.pos.checked_add_signed(delta).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid seek to a negative or overflowing position",
+                    )
+                })?
+            }
+            std::io::SeekFrom::End(delta) => {
+                let actual = self.inner.seek(std::io::SeekFrom::End(delta))?;
+                self.inner_pos = Some(actual);
+                if !self.contains(actual) && actual != self.pos {
+                    self.just_jumped = true;
+                }
+                self.pos = actual;
+                return Ok(actual);
+            }
+        };
+        if target == self.pos {
+            return Ok(self.pos);
+        }
+        if !self.contains(target) {
+            self.just_jumped = true;
+        }
+        self.pos = target;
+        Ok(target)
+    }
+}
+
+/// Extract telemetry data from any seekable reader wrapped in a 256 KiB [`SeekAwareBufReader`].
+#[cfg(feature = "io")]
+fn extract_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    filesize: usize,
+    path: &Path,
+    max_fraction: f64,
+    interrupted: &AtomicBool,
+    on_progress: &mut dyn FnMut(u8),
+) -> Result<TelemetryData, TelemetryError> {
+    if interrupted.load(Ordering::Relaxed) {
+        return Err(TelemetryError::Cancelled);
+    }
+    let mut buffered = SeekAwareBufReader::with_capacity(TELEMETRY_READ_BUFFER_BYTES, reader);
     let cancel = Arc::new(AtomicBool::new(interrupted.load(Ordering::Relaxed)));
     let cancel_cb = Arc::clone(&cancel);
-    let stop_at = max_fraction.clamp(0.005, 1.0);
+    let stop_at = if max_fraction.is_finite() {
+        max_fraction.clamp(0.005, 1.0)
+    } else {
+        1.0
+    };
     // Trailer-based formats (e.g. Insta360) seek to EOF first, emitting progress ≈ 1.0
     // on the initial callback. Record the first callback to avoid tripping `stop_at` on them.
     let first_seen = AtomicBool::new(false);
     let trailer_format = AtomicBool::new(false);
+    let progress_state = std::cell::RefCell::new((on_progress, std::time::Instant::now(), 0u8));
     let input = telemetry_parser::Input::from_stream_with_options(
-        &mut file,
+        &mut buffered,
         filesize,
         path,
         move |progress| {
@@ -85,8 +241,25 @@ pub(crate) fn extract(
             if !first_seen.swap(true, Ordering::Relaxed) && progress >= 0.5 {
                 trailer_format.store(true, Ordering::Relaxed);
             }
-            if stop_at < 1.0 && !trailer_format.load(Ordering::Relaxed) && progress >= stop_at {
+            let is_trailer = trailer_format.load(Ordering::Relaxed);
+            if stop_at < 1.0 && !is_trailer && progress >= stop_at {
                 cancel_cb.store(true, Ordering::Relaxed);
+                return;
+            }
+            if !is_trailer && progress.is_finite() && progress > 0.0 {
+                let normalized = (progress / stop_at).clamp(0.0, 0.99);
+                let pct = (normalized * 100.0).floor() as u8;
+                if let Ok(mut state) = progress_state.try_borrow_mut() {
+                    let (ref mut cb, ref mut last_emit, ref mut last_pct) = *state;
+                    if pct > *last_pct && last_emit.elapsed() >= TELEMETRY_PROGRESS_INTERVAL {
+                        *last_pct = pct;
+                        *last_emit = std::time::Instant::now();
+                        cb(pct);
+                        if interrupted.load(Ordering::Relaxed) {
+                            cancel_cb.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
             }
         },
         cancel,
@@ -1092,5 +1265,246 @@ mod tests {
             (est - true_shift).abs() < 0.01,
             "expected {true_shift:.3}s, got {est:.3}s"
         );
+    }
+
+    #[cfg(feature = "io")]
+    #[test]
+    fn buffered_telemetry_extraction_coalesces_reads_and_respects_cancellation() {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        };
+
+        struct CountingReader {
+            inner: Cursor<Vec<u8>>,
+            read_calls: Arc<AtomicUsize>,
+            buf_lens: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.read_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                self.buf_lens.lock().unwrap().push(buf.len());
+                self.inner.read(buf)
+            }
+        }
+
+        impl Seek for CountingReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        // Build a ~160 KiB Gyroflow GCSV log (~4,000 rows) so unbuffered csv::Reader
+        // (8 KiB chunks) issues ~20+ read() calls while the 256 KiB BufReader coalesces
+        // the parse pass into a single underlying fill.
+        let mut gcsv = String::from(
+            "GYROFLOW IMU LOG\n\
+             version,1.3\n\
+             id,test_cam\n\
+             vendor,gcsv\n\
+             tscale,0.005\n\
+             gscale,1.0\n\
+             ascale,1.0\n\
+             orientation,XYZ\n\
+             t,gx,gy,gz,ax,ay,az\n",
+        );
+        let row_count = 4000usize;
+        for i in 0..row_count {
+            gcsv.push_str(&format!("{i},0.10,-0.20,0.30,1.000,0.000,0.000\n"));
+        }
+        let bytes = gcsv.into_bytes();
+        assert!(
+            bytes.len() > 100 * 1024 && bytes.len() < TELEMETRY_READ_BUFFER_BYTES,
+            "fixture should sit between 100 KiB and 256 KiB, got {} bytes",
+            bytes.len()
+        );
+        let virtual_path = Path::new("synthetic_telemetry.gcsv");
+
+        // Unbuffered baseline through telemetry_parser directly.
+        let unbuf_reads = Arc::new(AtomicUsize::new(0));
+        let unbuf_lens = Arc::new(Mutex::new(Vec::new()));
+        let mut unbuf_reader = CountingReader {
+            inner: Cursor::new(bytes.clone()),
+            read_calls: Arc::clone(&unbuf_reads),
+            buf_lens: Arc::clone(&unbuf_lens),
+        };
+        let baseline_input = telemetry_parser::Input::from_stream_with_options(
+            &mut unbuf_reader,
+            bytes.len(),
+            virtual_path,
+            |_| {},
+            Arc::new(AtomicBool::new(false)),
+            telemetry_parser::InputOptions::default(),
+        )
+        .expect("baseline unbuffered gcsv parse");
+        let baseline = extract_from_input(&baseline_input);
+        let baseline_read_count = unbuf_reads.load(AtomicOrdering::Relaxed);
+        assert!(
+            baseline_read_count >= 12,
+            "expected unbuffered parse to issue many small reads, got {baseline_read_count}"
+        );
+
+        // Buffered extraction via extract_from_reader.
+        let buf_reads = Arc::new(AtomicUsize::new(0));
+        let buf_lens = Arc::new(Mutex::new(Vec::new()));
+        let buf_reader = CountingReader {
+            inner: Cursor::new(bytes.clone()),
+            read_calls: Arc::clone(&buf_reads),
+            buf_lens: Arc::clone(&buf_lens),
+        };
+        let interrupted = AtomicBool::new(false);
+        let buffered = extract_from_reader(
+            buf_reader,
+            bytes.len(),
+            virtual_path,
+            1.0,
+            &interrupted,
+            &mut |_| {},
+        )
+        .expect("buffered gcsv parse");
+        let buffered_read_count = buf_reads.load(AtomicOrdering::Relaxed);
+        assert!(
+            buffered_read_count * 3 <= baseline_read_count,
+            "256 KiB BufReader should drastically reduce read calls (buffered={buffered_read_count}, unbuffered={baseline_read_count})"
+        );
+        assert!(
+            buf_lens
+                .lock()
+                .unwrap()
+                .contains(&TELEMETRY_READ_BUFFER_BYTES),
+            "expected BufReader to issue {TELEMETRY_READ_BUFFER_BYTES}-byte reads, got {:?}",
+            buf_lens.lock().unwrap()
+        );
+        assert!(buffered.has_native_gyro);
+        assert_eq!(buffered.gyro.len(), baseline.gyro.len());
+        assert_eq!(buffered.accel.len(), baseline.accel.len());
+        assert_eq!(buffered.gyro.len(), row_count);
+        let g = camera_gravity_cam_frame(&buffered, 0.0)
+            .expect("buffered accel track must preserve gravity vector");
+        assert!(
+            (g - Vector3::new(0.0, -1.0, 0.0)).norm() < 1e-6,
+            "unexpected gravity vector: {g:?}"
+        );
+
+        // Disk extract() smoke test + cancellation check (RAII temp dir cleanup).
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("reco-telem-buf-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let disk_path = dir.0.join("clip.gcsv");
+        std::fs::write(&disk_path, &bytes).unwrap();
+        let from_disk = extract(&disk_path, 1.0, &AtomicBool::new(false), &mut |_| {})
+            .expect("disk buffered telemetry extract");
+        assert_eq!(from_disk.gyro.len(), row_count);
+        assert_eq!(from_disk.accel.len(), row_count);
+
+        let cancelled = extract(&disk_path, 1.0, &AtomicBool::new(true), &mut |_| {});
+        assert!(
+            matches!(cancelled, Err(TelemetryError::Cancelled)),
+            "expected Cancelled, got {cancelled:?}"
+        );
+    }
+
+    #[cfg(feature = "io")]
+    #[test]
+    fn seek_aware_reader_avoids_read_amplification_on_strided_seeks_and_coalesces_sequential() {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct StatsReader {
+            inner: Cursor<Vec<u8>>,
+            read_calls: Arc<AtomicUsize>,
+            bytes_read: Arc<AtomicUsize>,
+            seek_calls: Arc<AtomicUsize>,
+        }
+
+        impl Read for StatsReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.read_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                let n = self.inner.read(buf)?;
+                self.bytes_read.fetch_add(n, AtomicOrdering::Relaxed);
+                Ok(n)
+            }
+        }
+
+        impl Seek for StatsReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.seek_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                self.inner.seek(pos)
+            }
+        }
+
+        // 8 MiB synthetic interleaved stream: pattern byte encodes (offset / 1024) mod 251.
+        let total_len = 8 * 1024 * 1024;
+        let mut data = vec![0u8; total_len];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = ((i / 1024) % 251) as u8;
+        }
+
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let seek_calls = Arc::new(AtomicUsize::new(0));
+        let mut reader = SeekAwareBufReader::with_capacity(
+            TELEMETRY_READ_BUFFER_BYTES,
+            StatsReader {
+                inner: Cursor::new(data.clone()),
+                read_calls: Arc::clone(&read_calls),
+                bytes_read: Arc::clone(&bytes_read),
+                seek_calls: Arc::clone(&seek_calls),
+            },
+        );
+
+        // 1. Strided random seeks (e.g., MP4 interleaved metadata samples: 1 KiB every 512 KiB).
+        let mut sample = [0u8; 1024];
+        for idx in 1..16usize {
+            let offset = (idx * 512 * 1024) as u64;
+            reader.seek(SeekFrom::Start(offset)).unwrap();
+            reader.read_exact(&mut sample).unwrap();
+            let expected = ((offset as usize / 1024) % 251) as u8;
+            assert!(sample.iter().all(|&b| b == expected));
+        }
+        assert_eq!(
+            bytes_read.load(AtomicOrdering::Relaxed),
+            15 * 1024,
+            "strided seeks must read exact sample bytes without 256 KiB amplification"
+        );
+
+        // 2. Contiguous sequential reads after a jump activate 256 KiB buffering and serve
+        //    in-window SeekFrom::Start hits without extra underlying reads or seeks.
+        let seq_start = 1024 * 1024u64;
+        reader.seek(SeekFrom::Start(seq_start)).unwrap();
+        let reads_before = read_calls.load(AtomicOrdering::Relaxed);
+        let mut chunk = [0u8; 4096];
+        for step in 0..32usize {
+            reader.read_exact(&mut chunk).unwrap();
+            let expected_start = seq_start as usize + step * 4096;
+            assert_eq!(chunk, data[expected_start..expected_start + 4096]);
+        }
+        let reads_for_seq = read_calls.load(AtomicOrdering::Relaxed) - reads_before;
+        assert!(
+            reads_for_seq <= 2,
+            "32x4 KiB sequential reads should coalesce into at most 2 underlying reads (1 direct + 1 fill), got {reads_for_seq}"
+        );
+
+        // Seek back inside the cached window: must incur zero underlying reads or seeks.
+        let reads_before_hit = read_calls.load(AtomicOrdering::Relaxed);
+        let seeks_before_hit = seek_calls.load(AtomicOrdering::Relaxed);
+        reader.seek(SeekFrom::Start(seq_start + 8192)).unwrap();
+        reader.read_exact(&mut chunk).unwrap();
+        assert_eq!(
+            chunk,
+            data[seq_start as usize + 8192..seq_start as usize + 8192 + 4096]
+        );
+        assert_eq!(read_calls.load(AtomicOrdering::Relaxed), reads_before_hit);
+        assert_eq!(seek_calls.load(AtomicOrdering::Relaxed), seeks_before_hit);
     }
 }
