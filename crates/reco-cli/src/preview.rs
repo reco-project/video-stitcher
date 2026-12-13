@@ -346,7 +346,7 @@ impl App {
             return;
         };
         let (rec_w, rec_h) = session.delivery_dims();
-        let encoder = match reco_io::adapters::FfmpegFileEncoder::new(
+        let encoder = match reco_io::ffmpeg::encoder::VideoEncoder::open_rendered(
             Path::new(&path),
             rec_w,
             rec_h,

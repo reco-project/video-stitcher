@@ -12,7 +12,6 @@ mod encoder_timing;
 mod hevc_color;
 mod hw_upload;
 pub(crate) mod live_audio;
-mod output_io;
 
 pub use color::ColorMetadata;
 
@@ -30,8 +29,7 @@ pub fn init() {
 
 fn configure_external_logging() {
     // Default to ERROR (not FATAL): real FFmpeg encode/decode errors stay
-    // visible for diagnostics, while the chatty WARNING/INFO output (codec
-    // probes, "zero duration" stream notes, driver banners) is suppressed.
+    // visible for diagnostics, while chatty WARNING/INFO output is suppressed.
     // Override with RECO_FFMPEG_LOG (e.g. `warning`, `info`, `debug`).
     let ffmpeg_level = std::env::var("RECO_FFMPEG_LOG")
         .ok()

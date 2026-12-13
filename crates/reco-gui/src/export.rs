@@ -1,6 +1,6 @@
 //! Export worker thread.
 //!
-//! Runs a [`StitchJob`](reco_io::StitchJob) on a background thread,
+//! Runs [`reco_io::run_stitch_job`] on a background thread,
 //! pumping progress back to the Slint UI via `invoke_from_event_loop`.
 
 use std::path::PathBuf;
@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use reco_core::calibration::Calibration;
 
 use crate::RecoApp;
-use reco_io::ffmpeg::encoder::{StreamMonitor, StreamStatus};
+use reco_io::egress::{StreamMonitor, StreamStatus};
 
 /// Choose the initial dialog codec. Publishing uses H.264. HDR file export
 /// selects HEVC when offered, and other file exports use the saved preference.
@@ -89,10 +89,17 @@ impl StreamState {
 fn stream_status(status: &StreamStatus) -> (String, bool) {
     match status {
         StreamStatus::Connecting => ("Stream: connecting…".into(), false),
-        StreamStatus::Connected => (
-            "Stream: connected (check playback on your service)".into(),
+        StreamStatus::Live => (
+            "Stream: live (check playback on your service)".into(),
             false,
         ),
+        StreamStatus::Degraded { dropped_packets } => (
+            format!("Stream: degraded ({dropped_packets} packets dropped)"),
+            false,
+        ),
+        StreamStatus::Reconnecting { attempt, .. } => {
+            (format!("Stream: reconnecting (attempt {attempt})…"), false)
+        }
         StreamStatus::Finished => ("Stream: finished".into(), false),
         StreamStatus::Cancelled => ("Stream: stopped".into(), false),
         StreamStatus::Failed(error) => (format!("Stream failed: {error}"), true),
@@ -260,7 +267,7 @@ impl reco_core::telemetry::TelemetrySink for ExportTelemetrySink {
     }
 }
 
-/// Run a StitchJob on the worker thread.
+/// Run a stitch job on the worker thread.
 pub fn run_export(
     request: ExportRequest,
     stream_monitor: Arc<OnceLock<StreamMonitor>>,
@@ -287,13 +294,13 @@ pub fn run_export(
         autocam,
     } = request;
     if let Err(error) = validate_stream(stream_url.as_deref(), &codec_str) {
-        return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(error));
+        return ExportOutcome::Failed(reco_io::StitchError::Other(error));
     }
 
     let (codec, quality) = match (codec_str.parse::<Codec>(), quality_str.parse::<Quality>()) {
         (Ok(codec), Ok(quality)) => (codec, quality),
         (Err(reason), _) | (_, Err(reason)) => {
-            return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(reason));
+            return ExportOutcome::Failed(reco_io::StitchError::Other(reason));
         }
     };
 
@@ -306,25 +313,34 @@ pub fn run_export(
         });
     };
 
+    let autocam_active = autocam.enabled && fixed_pose.is_none();
+    #[cfg(not(feature = "autocam"))]
+    if autocam_active {
+        return ExportOutcome::Failed(reco_io::StitchError::Other(
+            "AI tracking is unavailable in this build".into(),
+        ));
+    }
+
     #[cfg(feature = "autocam")]
-    if autocam.enabled
-        && fixed_pose.is_none()
+    if autocam_active
         && autocam.tracking_mode != "sweep"
         && !autocam.model_path.is_empty()
         && let Err(error) =
             reco_autocam::validate_model_path(std::path::Path::new(&autocam.model_path))
     {
-        return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(error.to_string()));
+        return ExportOutcome::Failed(reco_io::StitchError::Other(error.to_string()));
     }
 
     post_status("Opening encoder and decoders...".into());
+    if window.start() > 0.0 {
+        post_status(format!("Seeking to {:.0}s...", window.start()));
+    }
 
     let progress_weak = app_weak.clone();
     let total_frames = Arc::new(AtomicU64::new(0));
     let progress_total = Arc::clone(&total_frames);
     let output_str = output.to_string_lossy();
     let format = reco_io::output::Container::for_output(&output_str);
-    let autocam_active = autocam.enabled && fixed_pose.is_none();
     let metadata_comment = should_embed_export_metadata(&output_str, format).then(|| {
         build_export_metadata_comment(
             &codec_str,
@@ -338,19 +354,61 @@ pub fn run_export(
     });
 
     let live = source.is_live();
-    let mut job = reco_io::StitchJob::with_calibration(source, cal, &output)
-        .audio(audio)
-        .on_stream_ready(move |monitor| {
+    let mut protected_inputs = Vec::new();
+    if let Some(path) = calibration_path {
+        protected_inputs.push(path);
+    }
+    if autocam_active && !autocam.model_path.is_empty() {
+        protected_inputs.push(PathBuf::from(&autocam.model_path));
+    }
+    let replay = replay_enabled.then(|| {
+        let replay_path = output.with_extension("replay.mkv");
+        log::info!("Replay recording: {}", replay_path.display());
+        reco_io::ReplayConfig::new(replay_path)
+    });
+    if let Some(ref ep) = events_path {
+        log::info!("Pipeline events: {}", ep.display());
+    }
+
+    #[cfg(feature = "autocam")]
+    let lookahead_secs = if autocam_active && autocam.lookahead_secs > 0.0 {
+        autocam.lookahead_secs
+    } else {
+        0.0
+    };
+    #[cfg(not(feature = "autocam"))]
+    let lookahead_secs = 0.0;
+
+    let config = reco_io::StitchConfig {
+        codec: Some(codec),
+        quality,
+        container: Some(format),
+        audio: Some(audio),
+        geometry: reco_io::OutputGeometry::Fixed {
+            width,
+            height,
+            fixed_pose,
+        },
+        stream_url,
+        metadata_comment,
+        window,
+        lookahead_secs,
+        events_path,
+        replay,
+        protected_inputs,
+        ..Default::default()
+    };
+
+    let finalizing_weak = app_weak.clone();
+    let telem_weak = app_weak.clone();
+    #[cfg(feature = "autocam")]
+    let status_weak = app_weak.clone();
+    let hooks = reco_io::StitchHooks {
+        on_stream_ready: Some(Box::new(move |monitor| {
             let _ = stream_monitor.set(monitor);
-        })
-        .codec(codec)
-        .quality(quality)
-        .container(format)
-        .resolution(width, height)
-        .on_progress(move |p: &reco_core::session::FrameProgress| {
+        })),
+        on_progress: Some(Box::new(move |p: &reco_core::session::FrameProgress| {
             let frames = p.frames_completed;
-            // Use the session's own loop clock so progress FPS agrees with
-            // ExportTelemetrySink and excludes GPU/decoder/encoder init.
             let elapsed = p.elapsed.as_secs_f64();
             let fps = if elapsed > 0.0 {
                 frames as f64 / elapsed
@@ -378,166 +436,102 @@ pub fn run_export(
                     );
                 }
             });
-        });
-
-    if let Some(comment) = metadata_comment {
-        job = job.metadata_comment(comment);
-    }
-    if let Some(pose) = fixed_pose {
-        job = job.fixed_pose(pose);
-    }
-    if let Some(path) = calibration_path {
-        job = job.protect_input(path);
-    }
-    if autocam_active && !autocam.model_path.is_empty() {
-        job = job.protect_input(&autocam.model_path);
-    }
-    if let Some(url) = stream_url {
-        job = job.stream_to(url);
-    }
-
-    if window.start() > 0.0 {
-        post_status(format!("Seeking to {:.0}s...", window.start()));
-    }
-    job = job.window(window);
-
-    if replay_enabled {
-        let replay_path = output.with_extension("replay.mkv");
-        log::info!("Replay recording: {}", replay_path.display());
-        job = job.with_replay_recording(&replay_path);
-    }
-
-    if let Some(ref ep) = events_path {
-        log::info!("Pipeline events: {}", ep.display());
-        job = job.events(ep);
-    }
-
-    let finalizing_weak = app_weak.clone();
-    job = job.on_finalizing(move || {
-        let weak = finalizing_weak;
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
-                app.set_export_status_text("Finalizing output file...".into());
-            }
-        });
-    });
-
-    let telem_weak = app_weak.clone();
-    job = job.on_session(move |session, source| {
-        let total = estimated_export_frames(&source.info(), window).unwrap_or(0);
-        total_frames.store(total, Ordering::Relaxed);
-        let sink = ExportTelemetrySink { window: telem_weak };
-        session.set_telemetry_sink(Box::new(sink), 30);
-        Ok(())
-    });
-
-    #[cfg(feature = "autocam")]
-    if autocam_active && autocam.lookahead_secs > 0.0 {
-        job = job.lookahead(autocam.lookahead_secs);
-    }
-
-    #[cfg(feature = "autocam")]
-    if autocam_active && !autocam.model_path.is_empty() {
-        let ac = autocam.clone();
-        let status_weak = app_weak.clone();
-        job = job.on_session(move |session, source| {
-            let info = source.info();
-            let mode = match ac.tracking_mode.as_str() {
-                "ball" => reco_autocam::TrackingMode::Ball,
-                "sweep" => reco_autocam::TrackingMode::Sweep,
-                _ => reco_autocam::TrackingMode::Field,
-            };
-            let is_10bit =
-                source.gpu_pixel_format() == reco_core::render::renderer::GpuPixelFormat::P010;
-
-            // Map the GUI knobs onto FieldPannerConfig, leaving every other
-            // field at its validated default. Ball mode's ball_weight=1.0 is
-            // owned by setup_autocam, so we pass the slider value as-is.
-            let framing = match ac.framing.as_str() {
-                "frame_all" => reco_autocam::panners::FramingMode::FrameAll,
-                _ => reco_autocam::panners::FramingMode::Action,
-            };
-            let cluster_mode = match ac.cluster_mode.as_str() {
-                "trimmed_mean" => reco_autocam::panners::ClusterMode::TrimmedMean,
-                _ => reco_autocam::panners::ClusterMode::Density,
-            };
-            let panner_cfg = reco_autocam::panners::FieldPannerConfig {
-                framing,
-                cluster_mode,
-                cluster_bandwidth_rad: ac.cluster_bandwidth_rad,
-                dead_zone_rad: ac.dead_zone_rad,
-                ball_weight: ac.ball_weight,
-                lock_pitch: ac.lock_pitch,
-                fov_tight: ac.fov_tight,
-                fov_wide: ac.fov_wide,
-                fov_default: ac.fov_default,
-                frame_all_margin_deg: ac.frame_all_margin_deg,
-                // Preset is the base; the visible knobs above overlay it
-                // (they mirror the preset until the user tweaks them).
-                ..reco_autocam::panners::FieldPannerConfig::from_preset_name(&ac.preset)
-                    .unwrap_or_default()
-            };
-
-            let mut autocam_config = reco_autocam::AutocamConfig::new(&ac.model_path)
-                .with_tracking_mode(mode)
-                .with_detection_interval(ac.detection_interval as u64)
-                .with_10bit(is_10bit);
-            autocam_config.field_panner_config = Some(panner_cfg);
-            // Ball-only models need a higher floor than the 0.10 field
-            // default (matches the CLI's ball-mode override).
-            if mode == reco_autocam::TrackingMode::Ball {
-                autocam_config.confidence_threshold = Some(0.25);
-            }
-            let result = reco_autocam::setup_autocam(
-                session,
-                &autocam_config,
-                info.fps as f32,
-                source.is_gpu_resident(),
-            );
-            match result {
-                Ok(true) => {}
-                Ok(false) => return Err(reco_io::stitch_job::StitchError::Other(
-                    "AI tracking unavailable - build with --features tensorrt, or use CPU decode"
-                        .into(),
-                )),
-                Err(e) => {
-                    return Err(reco_io::stitch_job::StitchError::Other(format!(
-                        "AI tracking failed: {e}"
-                    )));
-                }
-            };
-            let banner = "AI tracking: active";
-            log::info!("Export: {banner}");
-            let weak = status_weak.clone();
+        })),
+        on_finalizing: Some(Box::new(move || {
+            let weak = finalizing_weak;
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
-                    // Banner goes to the export status only, never the main
-                    // status bar. This async set can land after the export
-                    // completion handler and would otherwise clobber the final
-                    // outcome (e.g. the VRAM error) shown there.
-                    app.set_export_status_text(banner.into());
+                    app.set_export_status_text("Finalizing output file...".into());
                 }
             });
-            Ok(())
-        });
-    }
-    // Defense in depth: the GUI blocks Start when AI is on with no model,
-    // but if that guard is ever bypassed, say so rather than silently
-    // producing a tracking-free export.
-    #[cfg(feature = "autocam")]
-    if autocam_active && autocam.model_path.is_empty() {
-        return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(
-            "AI tracking enabled but no model selected".into(),
-        ));
-    }
-    #[cfg(not(feature = "autocam"))]
-    if autocam_active {
-        return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(
-            "AI tracking is unavailable in this build".into(),
-        ));
-    }
+        })),
+        on_session: Some(Box::new(move |session, source| {
+            let total = estimated_export_frames(&source.info(), window).unwrap_or(0);
+            total_frames.store(total, Ordering::Relaxed);
+            let sink = ExportTelemetrySink { window: telem_weak };
+            session.set_telemetry_sink(Box::new(sink), 30);
 
-    match job.run(interrupted) {
+            #[cfg(feature = "autocam")]
+            if autocam_active && !autocam.model_path.is_empty() {
+                let info = source.info();
+                let mode = match autocam.tracking_mode.as_str() {
+                    "ball" => reco_autocam::TrackingMode::Ball,
+                    "sweep" => reco_autocam::TrackingMode::Sweep,
+                    _ => reco_autocam::TrackingMode::Field,
+                };
+                let is_10bit =
+                    source.gpu_pixel_format() == reco_core::render::renderer::GpuPixelFormat::P010;
+                let framing = match autocam.framing.as_str() {
+                    "frame_all" => reco_autocam::panners::FramingMode::FrameAll,
+                    _ => reco_autocam::panners::FramingMode::Action,
+                };
+                let cluster_mode = match autocam.cluster_mode.as_str() {
+                    "trimmed_mean" => reco_autocam::panners::ClusterMode::TrimmedMean,
+                    _ => reco_autocam::panners::ClusterMode::Density,
+                };
+                let panner_cfg = reco_autocam::panners::FieldPannerConfig {
+                    framing,
+                    cluster_mode,
+                    cluster_bandwidth_rad: autocam.cluster_bandwidth_rad,
+                    dead_zone_rad: autocam.dead_zone_rad,
+                    ball_weight: autocam.ball_weight,
+                    lock_pitch: autocam.lock_pitch,
+                    fov_tight: autocam.fov_tight,
+                    fov_wide: autocam.fov_wide,
+                    fov_default: autocam.fov_default,
+                    frame_all_margin_deg: autocam.frame_all_margin_deg,
+                    ..reco_autocam::panners::FieldPannerConfig::from_preset_name(&autocam.preset)
+                        .unwrap_or_default()
+                };
+
+                let mut autocam_config = reco_autocam::AutocamConfig::new(&autocam.model_path)
+                    .with_tracking_mode(mode)
+                    .with_detection_interval(autocam.detection_interval as u64)
+                    .with_10bit(is_10bit);
+                autocam_config.field_panner_config = Some(panner_cfg);
+                if mode == reco_autocam::TrackingMode::Ball {
+                    autocam_config.confidence_threshold = Some(0.25);
+                }
+                match reco_autocam::setup_autocam(
+                    session,
+                    &autocam_config,
+                    info.fps as f32,
+                    source.is_gpu_resident(),
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(reco_io::StitchError::Other(
+                            "AI tracking unavailable - build with --features tensorrt, or use CPU decode"
+                                .into(),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(reco_io::StitchError::Other(format!(
+                            "AI tracking failed: {e}"
+                        )));
+                    }
+                }
+                let banner = "AI tracking: active";
+                log::info!("Export: {banner}");
+                let weak = status_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_export_status_text(banner.into());
+                    }
+                });
+            }
+            Ok(())
+        })),
+    };
+
+    match reco_io::run_stitch_job(
+        source.into(),
+        cal.into(),
+        &output,
+        config,
+        hooks,
+        interrupted,
+    ) {
         Ok(r) => match r.completion {
             reco_core::session::RunCompletion::Completed => {
                 ExportOutcome::Ok(r.frames_processed, output)
@@ -548,8 +542,8 @@ pub fn run_export(
             reco_core::session::RunCompletion::Cancelled => ExportOutcome::Cancelled,
         },
         Err(
-            reco_io::stitch_job::StitchError::Encoder(reco_core::sink::SinkError::Cancelled)
-            | reco_io::stitch_job::StitchError::Session(reco_core::session::SessionError::Sink(
+            reco_io::StitchError::Encoder(reco_core::sink::SinkError::Cancelled)
+            | reco_io::StitchError::Session(reco_core::session::SessionError::Sink(
                 reco_core::sink::SinkError::Cancelled,
             )),
         ) => ExportOutcome::Cancelled,
@@ -618,7 +612,7 @@ fn build_export_metadata_comment(
 }
 
 // Delegate frame estimation directly to ProcessingWindow so GUI progress
-// matches StitchJob's exact frame resolution.
+// matches run_stitch_job's exact frame resolution.
 fn estimated_export_frames(
     info: &reco_core::source::SourceInfo,
     window: reco_io::ProcessingWindow,
@@ -733,12 +727,20 @@ mod tests {
             assert!(!error.contains("private-key"));
         }
         assert!(validate_stream(Some("rtmp://127.0.0.1/live/key"), "hevc").is_err());
-        assert!(!stream_status(&StreamStatus::Connected).1);
+        assert!(!stream_status(&StreamStatus::Live).1);
         assert!(stream_status(&StreamStatus::Failed("disconnected".into())).1);
         assert!(
-            stream_status(&StreamStatus::Connected)
+            stream_status(&StreamStatus::Live)
                 .0
                 .contains("check playback")
+        );
+        assert!(!stream_status(&StreamStatus::Degraded { dropped_packets: 4 }).1);
+        assert!(
+            !stream_status(&StreamStatus::Reconnecting {
+                attempt: 1,
+                reason: "eof".into()
+            })
+            .1
         );
     }
 
@@ -782,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a GPU, FFmpeg 8+ and RECO_EXPORT_TEST_VIDEO with at least two seconds of video"]
+    #[ignore = "requires a GPU and RECO_EXPORT_TEST_VIDEO with at least two seconds of video"]
     fn export_worker_keeps_recording_when_optional_peer_fails() {
         exercise_optional_stream(false);
     }

@@ -12,7 +12,9 @@ use common::fixtures::stereo_calibration;
 use reco_core::calibration::{Calibration, FrameSync};
 use reco_io::ffmpeg::decoder::VideoDecoder;
 use reco_io::output::{AudioMode, Container, Quality};
-use reco_io::{ProcessingWindow, SourceSpec, StitchJob};
+use reco_io::{
+    OutputGeometry, ProcessingWindow, SourceSpec, StitchConfig, StitchHooks, run_stitch_job,
+};
 
 fn fixture_with_rate(path: &Path, size: &str, fps_arg: &str, secs: u32, audio_expr: &str) {
     let out = Command::new("ffmpeg")
@@ -89,17 +91,29 @@ fn audio_end_secs(path: &Path) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
-fn base_job(spec: SourceSpec, cal: Calibration, out: &Path, audio: AudioMode) -> StitchJob {
-    StitchJob::with_calibration(spec, cal, out)
-        .cpu()
-        .resolution(64, 64)
-        .audio(audio)
-        .encoder_name("libx264")
-        .preset("ultrafast")
-        .on_session(|s, _| {
+fn base_config(audio: AudioMode) -> StitchConfig {
+    StitchConfig {
+        cpu_stitch: true,
+        geometry: OutputGeometry::Fixed {
+            width: 64,
+            height: 64,
+            fixed_pose: None,
+        },
+        audio: Some(audio),
+        encoder_name: Some("libx264".into()),
+        preset: Some("ultrafast".into()),
+        ..Default::default()
+    }
+}
+
+fn unconstrained_hooks() -> StitchHooks {
+    StitchHooks {
+        on_session: Some(Box::new(|s, _| {
             s.set_constrained_look(false);
             Ok(())
-        })
+        })),
+        ..Default::default()
+    }
 }
 
 fn check_offsets(cases: &[(i64, usize, f64, bool)]) {
@@ -116,18 +130,20 @@ fn check_offsets(cases: &[(i64, usize, f64, bool)]) {
         let out = dir
             .path()
             .join(format!("out-{offset}-{camera}-{start}-{explicit}.mp4"));
-        let mut job = base_job(
-            SourceSpec::stereo_files(input.clone(), input.clone()),
-            cal_with_offset(if explicit { -offset } else { offset }),
+        run_stitch_job(
+            SourceSpec::stereo_files(input.clone(), input.clone()).into(),
+            cal_with_offset(if explicit { -offset } else { offset }).into(),
             &out,
-            AudioMode::CopyFrom(camera),
+            StitchConfig {
+                window: ProcessingWindow::from_start(start).unwrap(),
+                max_frames: Some(15),
+                sync_offset: explicit.then_some(offset),
+                ..base_config(AudioMode::CopyFrom(camera))
+            },
+            unconstrained_hooks(),
+            &Arc::default(),
         )
-        .window(ProcessingWindow::from_start(start).unwrap())
-        .max_frames(15);
-        if explicit {
-            job = job.sync_offset(offset);
-        }
-        job.run(&Arc::default()).unwrap();
+        .unwrap();
 
         let skipped = match (offset, camera) {
             (v, 0) if v < 0 => -v,
@@ -185,14 +201,17 @@ fn processing_window_shapes_and_rounded_start_frame_align_video_and_audio() {
         ] {
             let out = dir.path().join(format!("out-{label}-{name}.mp4"));
             let expected_frames = window.resolve(fps_val).unwrap().estimated_frames(total);
-            let res = base_job(
-                SourceSpec::stereo_files(input.clone(), input.clone()),
-                cal_with_offset(0),
+            let res = run_stitch_job(
+                SourceSpec::stereo_files(input.clone(), input.clone()).into(),
+                cal_with_offset(0).into(),
                 &out,
-                AudioMode::CopyFrom(0),
+                StitchConfig {
+                    window,
+                    ..base_config(AudioMode::CopyFrom(0))
+                },
+                unconstrained_hooks(),
+                &Arc::default(),
             )
-            .window(window)
-            .run(&Arc::default())
             .unwrap();
             assert_eq!(res.frames_processed, expected_frames, "{label}/{name}");
             assert!(
@@ -215,14 +234,17 @@ fn processing_window_shapes_and_rounded_start_frame_align_video_and_audio() {
     let out = dir.path().join("aligned.mp4");
     let window = ProcessingWindow::new(0.96, Some(1.96)).unwrap();
     assert_eq!(window.resolve(10.0).unwrap().start_frame(), 10);
-    let res = base_job(
-        SourceSpec::stereo_files(step.clone(), step),
-        cal_with_offset(0),
+    let res = run_stitch_job(
+        SourceSpec::stereo_files(step.clone(), step).into(),
+        cal_with_offset(0).into(),
         &out,
-        AudioMode::CopyFrom(0),
+        StitchConfig {
+            window,
+            ..base_config(AudioMode::CopyFrom(0))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
     )
-    .window(window)
-    .run(&Arc::default())
     .unwrap();
     assert_eq!(res.frames_processed, 10);
     assert!((tone_hz_in(&out, "0.02", "0.06") - 1400.0).abs() < 40.0);
@@ -242,13 +264,14 @@ fn stacked_source_ignores_saved_calibration_sync_offset_for_audio() {
     let out = dir.path().join("stitched_packed.mp4");
     let mut cal = cal_with_offset(-10);
     cal.sync_drift_ppm = -10_000.0;
-    let res = base_job(
-        SourceSpec::stacked_file(&stacked, 2, 1, 2).unwrap(),
-        cal,
+    let res = run_stitch_job(
+        SourceSpec::stacked_file(&stacked, 2, 1, 2).unwrap().into(),
+        cal.into(),
         &out,
-        AudioMode::CopyFrom(0),
+        base_config(AudioMode::CopyFrom(0)),
+        unconstrained_hooks(),
+        &Arc::default(),
     )
-    .run(&Arc::default())
     .unwrap();
     assert_eq!(res.frames_processed, 50);
     assert!((tone_hz_in(&out, "0.1", "0.2") - 400.0).abs() < 20.0);
@@ -334,15 +357,18 @@ fn drift_compensated_stitch_keeps_long_clip_seam_aligned_and_audio_locked() {
 
     // Uncompensated diverges >30 luma late; compensated stays <=14 across all 205 frames with locked audio.
     let uncomp = dir.path().join("uncomp.mp4");
-    base_job(
-        SourceSpec::stereo_files(la.clone(), ra.clone()),
-        hard_cal(0, 0.0),
+    run_stitch_job(
+        SourceSpec::stereo_files(la.clone(), ra.clone()).into(),
+        hard_cal(0, 0.0).into(),
         &uncomp,
-        AudioMode::CopyFrom(0),
+        StitchConfig {
+            quality: Quality::Value(95),
+            max_frames: Some(205),
+            ..base_config(AudioMode::CopyFrom(0))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
     )
-    .quality(Quality::Value(95))
-    .max_frames(205)
-    .run(&Arc::default())
     .unwrap();
     assert!(
         measure_seam(&uncomp)[180..205]
@@ -354,15 +380,18 @@ fn drift_compensated_stitch_keeps_long_clip_seam_aligned_and_audio_locked() {
 
     let comp = dir.path().join("comp.mp4");
     assert_eq!(
-        base_job(
-            SourceSpec::stereo_files(la.clone(), ra.clone()),
-            hard_cal(0, DRIFT_PPM),
+        run_stitch_job(
+            SourceSpec::stereo_files(la.clone(), ra.clone()).into(),
+            hard_cal(0, DRIFT_PPM).into(),
             &comp,
-            AudioMode::CopyFrom(0)
+            StitchConfig {
+                quality: Quality::Value(95),
+                max_frames: Some(205),
+                ..base_config(AudioMode::CopyFrom(0))
+            },
+            unconstrained_hooks(),
+            &Arc::default(),
         )
-        .quality(Quality::Value(95))
-        .max_frames(205)
-        .run(&Arc::default())
         .unwrap()
         .frames_processed,
         205
@@ -374,35 +403,43 @@ fn drift_compensated_stitch_keeps_long_clip_seam_aligned_and_audio_locked() {
 
     // Explicit SourceSpec::with_frame_sync overrides calibration (offset, drift) as a unit.
     let ov = dir.path().join("override.mp4");
-    base_job(
+    run_stitch_job(
         SourceSpec::stereo_files(la.clone(), ra.clone())
             .with_frame_sync(FrameSync::new(0, DRIFT_PPM).unwrap())
-            .unwrap(),
-        hard_cal(-30, 0.0),
+            .unwrap()
+            .into(),
+        hard_cal(-30, 0.0).into(),
         &ov,
-        AudioMode::CopyFrom(0),
+        StitchConfig {
+            quality: Quality::Value(95),
+            window: ProcessingWindow::from_start(3.0).unwrap(),
+            max_frames: Some(90),
+            ..base_config(AudioMode::CopyFrom(0))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
     )
-    .quality(Quality::Value(95))
-    .window(ProcessingWindow::from_start(3.0).unwrap())
-    .max_frames(90)
-    .run(&Arc::default())
     .unwrap();
     assert!((tone_hz_in(&ov, "0.2", "0.2") - 1000.0).abs() < 25.0);
     assert!(measure_seam(&ov).into_iter().fold(0.0, f64::max) <= 14.0);
 
     let zero_ov = dir.path().join("zero_ov.mp4");
-    base_job(
+    run_stitch_job(
         SourceSpec::stereo_files(la, ra)
             .with_frame_sync(FrameSync::ZERO)
-            .unwrap(),
-        hard_cal(0, DRIFT_PPM),
+            .unwrap()
+            .into(),
+        hard_cal(0, DRIFT_PPM).into(),
         &zero_ov,
-        AudioMode::Disabled,
+        StitchConfig {
+            quality: Quality::Value(95),
+            window: ProcessingWindow::from_start(6.0).unwrap(),
+            max_frames: Some(20),
+            ..base_config(AudioMode::Disabled)
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
     )
-    .quality(Quality::Value(95))
-    .window(ProcessingWindow::from_start(6.0).unwrap())
-    .max_frames(20)
-    .run(&Arc::default())
     .unwrap();
     assert!(measure_seam(&zero_ov).into_iter().fold(0.0, f64::max) > 30.0);
 }

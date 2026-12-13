@@ -1,4 +1,4 @@
-//! Finite-input integrity across decoder, `FileSource`, and `StitchJob` lifecycle boundaries.
+//! Finite-input integrity across decoder, `FileSource`, and `run_stitch_job` lifecycle boundaries.
 
 #![cfg(feature = "ffmpeg")]
 
@@ -127,20 +127,16 @@ fn recording_inspection_rotations_dimensions_rates_and_missing_files() {
             expected
         );
 
-        let rep =
-            reco_io::adapters::inspect_recordings(&[chained(vec![first.clone(), later.clone()])]);
+        let rep = reco_io::inspect_recordings(&[chained(vec![first.clone(), later.clone()])]);
         assert_eq!(rep[0].different, [false, expected != 0]);
         assert_eq!(rep[0].warnings.is_empty(), expected == 0);
         if expected != 0 {
-            let rev = reco_io::adapters::inspect_recordings(&[chained(vec![
-                later.clone(),
-                first.clone(),
-            ])]);
+            let rev = reco_io::inspect_recordings(&[chained(vec![later.clone(), first.clone()])]);
             assert_eq!(rev[0].different, [false, true]);
             assert!(rev[0].warnings[0].contains("first.mp4"));
         }
         // Independent cameras may have distinct rotations without warning.
-        let cams = reco_io::adapters::inspect_recordings(&[
+        let cams = reco_io::inspect_recordings(&[
             FileInput::single(first.clone()),
             FileInput::single(later),
         ]);
@@ -151,8 +147,7 @@ fn recording_inspection_rotations_dimensions_rates_and_missing_files() {
     }
 
     for later in [&resized, &faster] {
-        let rep =
-            reco_io::adapters::inspect_recordings(&[chained(vec![first.clone(), later.clone()])]);
+        let rep = reco_io::inspect_recordings(&[chained(vec![first.clone(), later.clone()])]);
         assert_eq!(
             (rep[0].warnings.len(), &rep[0].different),
             (1, &vec![false, true])
@@ -162,11 +157,10 @@ fn recording_inspection_rotations_dimensions_rates_and_missing_files() {
             (Some((128, 96)), Some((30, 1)))
         );
     }
-    let matching =
-        reco_io::adapters::inspect_recordings(&[chained(vec![first.clone(), first.clone()])]);
+    let matching = reco_io::inspect_recordings(&[chained(vec![first.clone(), first.clone()])]);
     assert!(matching[0].warnings.is_empty() && matching[0].different == [false, false]);
 
-    let diff_res = reco_io::adapters::inspect_recordings(&[
+    let diff_res = reco_io::inspect_recordings(&[
         FileInput::single(first.clone()),
         FileInput::single(resized),
     ]);
@@ -175,19 +169,15 @@ fn recording_inspection_rotations_dimensions_rates_and_missing_files() {
             .iter()
             .all(|r| r.warnings[0].contains("resolutions differ"))
     );
-    let diff_fps = reco_io::adapters::inspect_recordings(&[
-        FileInput::single(first.clone()),
-        FileInput::single(faster),
-    ]);
+    let diff_fps =
+        reco_io::inspect_recordings(&[FileInput::single(first.clone()), FileInput::single(faster)]);
     assert!(
         diff_fps
             .iter()
             .all(|r| r.warnings[0].contains("without resampling"))
     );
-    let missing = reco_io::adapters::inspect_recordings(&[chained(vec![
-        dir.path().join("missing.mp4"),
-        first,
-    ])]);
+    let missing =
+        reco_io::inspect_recordings(&[chained(vec![dir.path().join("missing.mp4"), first])]);
     assert!(missing[0].warnings[0].contains("could not be checked"));
 }
 
@@ -290,7 +280,7 @@ fn file_counts_unknown_rates_and_rate_mismatch_guards() {
         assert_eq!(n, expected);
     }
 
-    // Unusable rate stays unknown (never fabricated 30 fps) across FileSource, stacked, calibration_io, StitchJob.
+    // Unusable rate stays unknown (never fabricated 30 fps) across FileSource, stacked, calibration_io, run_stitch_job.
     for paths in [
         vec![unusable.clone()],
         vec![unusable.clone(), normal.clone()],
@@ -308,14 +298,20 @@ fn file_counts_unknown_rates_and_rate_mismatch_guards() {
             stereo_calibration(WIDTH, HEIGHT)
         };
         let output = dir.path().join("unknown-out.mp4");
-        let err = reco_io::StitchJob::with_calibration(
-            reco_io::SourceSpec::files(inputs).unwrap(),
-            cal,
+        let err = reco_io::run_stitch_job(
+            reco_io::SourceSpec::files(inputs).unwrap().into(),
+            cal.into(),
             &output,
+            reco_io::StitchConfig {
+                cpu_stitch: true,
+                ..Default::default()
+            },
+            reco_io::StitchHooks {
+                on_session: Some(Box::new(|_, _| panic!("must fail before session"))),
+                ..Default::default()
+            },
+            &Arc::default(),
         )
-        .cpu()
-        .on_session(|_, _| panic!("must fail before session"))
-        .run(&Arc::default())
         .unwrap_err();
         assert!(err.to_string().contains("frame rate is unknown") && !output.exists());
     }
@@ -365,54 +361,98 @@ fn job_setup_completion_lookahead_and_failed_teardown_order() {
 
     // 1. Window bounds, cancellation, and host lookahead tail parity.
     let output = dir.path().join("out.mp4");
-    let make = || {
-        reco_io::StitchJob::with_calibration(
-            reco_io::SourceSpec::files([input.clone(), input.clone()]).unwrap(),
-            stereo_calibration(WIDTH, HEIGHT),
-            &output,
-        )
-        .cpu()
-        .resolution(64, 64)
-        .audio(reco_io::output::AudioMode::Disabled)
-        .encoder_name("libx264")
-        .on_session(|s, _| {
+    let base_cfg = || reco_io::StitchConfig {
+        cpu_stitch: true,
+        geometry: reco_io::OutputGeometry::Fixed {
+            width: 64,
+            height: 64,
+            fixed_pose: None,
+        },
+        audio: Some(reco_io::output::AudioMode::Disabled),
+        encoder_name: Some("libx264".into()),
+        ..Default::default()
+    };
+    let run_pair =
+        |cfg: reco_io::StitchConfig, hooks: reco_io::StitchHooks, flag: &Arc<AtomicBool>| {
+            reco_io::run_stitch_job(
+                reco_io::SourceSpec::files([input.clone(), input.clone()])
+                    .unwrap()
+                    .into(),
+                stereo_calibration(WIDTH, HEIGHT).into(),
+                &output,
+                cfg,
+                hooks,
+                flag,
+            )
+        };
+    let unconstrained = || reco_io::StitchHooks {
+        on_session: Some(Box::new(|s, _| {
             s.set_constrained_look(false);
             Ok(())
-        })
+        })),
+        ..Default::default()
     };
-    let err = make()
-        .on_session(|_, _| Err(StitchError::Other("setup failure".into())))
-        .run(&Arc::default())
-        .unwrap_err();
+    let err = run_pair(
+        base_cfg(),
+        reco_io::StitchHooks {
+            on_session: Some(Box::new(|_, _| {
+                Err(StitchError::Other("setup failure".into()))
+            })),
+            ..Default::default()
+        },
+        &Arc::default(),
+    )
+    .unwrap_err();
     assert_eq!(err.to_string(), "setup failure");
     assert!(!output.exists());
 
-    let res = make()
-        .window(reco_io::ProcessingWindow::new(0.051, Some(0.149)).unwrap())
-        .run(&Arc::default())
-        .unwrap();
+    let res = run_pair(
+        reco_io::StitchConfig {
+            window: reco_io::ProcessingWindow::new(0.051, Some(0.149)).unwrap(),
+            ..base_cfg()
+        },
+        unconstrained(),
+        &Arc::default(),
+    )
+    .unwrap();
     assert_eq!(res.frames_processed, 3);
     assert!(
-        make()
-            .window(reco_io::ProcessingWindow::from_start(20.0).unwrap())
-            .run(&Arc::default())
-            .unwrap_err()
-            .to_string()
-            .contains("no video frames remain")
+        run_pair(
+            reco_io::StitchConfig {
+                window: reco_io::ProcessingWindow::from_start(20.0).unwrap(),
+                ..base_cfg()
+            },
+            unconstrained(),
+            &Arc::default(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("no video frames remain")
     );
 
     for cancel in [true, false] {
         let flag = Arc::new(AtomicBool::new(false));
         let pf = flag.clone();
-        let res = make()
-            .max_frames(6)
-            .on_progress(move |p| {
-                if cancel && p.frames_completed == 3 {
-                    pf.store(true, Ordering::Relaxed);
-                }
-            })
-            .run(&flag)
-            .unwrap();
+        let res = run_pair(
+            reco_io::StitchConfig {
+                max_frames: Some(6),
+                ..base_cfg()
+            },
+            reco_io::StitchHooks {
+                on_session: Some(Box::new(|s, _| {
+                    s.set_constrained_look(false);
+                    Ok(())
+                })),
+                on_progress: Some(Box::new(move |p| {
+                    if cancel && p.frames_completed == 3 {
+                        pf.store(true, Ordering::Relaxed);
+                    }
+                })),
+                ..Default::default()
+            },
+            &flag,
+        )
+        .unwrap();
         let expected = if cancel { 3 } else { 6 };
         assert_eq!(res.frames_processed, expected);
         assert_eq!(
@@ -433,23 +473,33 @@ fn job_setup_completion_lookahead_and_failed_teardown_order() {
 
     // Host lookahead tail preserves frame count, timing, and gamut pixels.
     let la_out = dir.path().join("la.mp4");
-    let res = reco_io::StitchJob::with_calibration(
-        reco_io::SourceSpec::files([input.clone()]).unwrap(),
-        mono_calibration(WIDTH, HEIGHT),
+    let res = reco_io::run_stitch_job(
+        reco_io::SourceSpec::files([input.clone()]).unwrap().into(),
+        mono_calibration(WIDTH, HEIGHT).into(),
         &la_out,
+        reco_io::StitchConfig {
+            cpu_stitch: true,
+            geometry: reco_io::OutputGeometry::Fixed {
+                width: 64,
+                height: 32,
+                fixed_pose: None,
+            },
+            audio: Some(reco_io::output::AudioMode::Disabled),
+            encoder_name: Some("libx264".into()),
+            lookahead_secs: 0.1,
+            lookahead_memory_bytes: Some(1024 * 1024),
+            ..Default::default()
+        },
+        reco_io::StitchHooks {
+            on_session: Some(Box::new(|s, src| {
+                assert!(!src.is_gpu_resident());
+                s.set_constrained_look(false);
+                Ok(())
+            })),
+            ..Default::default()
+        },
+        &Arc::default(),
     )
-    .cpu()
-    .resolution(64, 32)
-    .audio(reco_io::output::AudioMode::Disabled)
-    .encoder_name("libx264")
-    .lookahead(0.1)
-    .lookahead_memory_limit(1024 * 1024)
-    .on_session(|s, src| {
-        assert!(!src.is_gpu_resident());
-        s.set_constrained_look(false);
-        Ok(())
-    })
-    .run(&Arc::default())
     .unwrap();
     assert_eq!(
         (res.frames_processed, res.gpu_name.as_str()),
@@ -553,38 +603,53 @@ fn job_setup_completion_lookahead_and_failed_teardown_order() {
             panic_on_read: case == "panic",
         };
         let (core, sink) = (mk("core"), FailSink(events.clone()));
-        let job =
-            reco_io::StitchJob::from_source(mk("source"), mono_calibration(WIDTH, HEIGHT), &out)
-                .cpu()
-                .resolution(64, 32)
-                .encoder_name("libx264")
-                .on_session(move |s, _| {
-                    s.set_constrained_look(false);
-                    s.set_event_sink(Box::new(core));
-                    s.add_sink(
-                        Box::new(sink),
-                        if case == "hook" {
-                            SinkOptions::inline_lossy()
-                        } else {
-                            SinkOptions::threaded(1)
-                        },
-                    )?;
-                    Ok(())
-                });
-        let job = match case {
-            "hook" => job.on_session(move |_, _| Err(StitchError::Other(expected.into()))),
-            "lookahead" => job.lookahead(0.1).lookahead_memory_limit(0),
-            "replay" => job.with_replay_recording(dir.path().join("r.mkv")),
-            _ => job,
+        let mut cfg = reco_io::StitchConfig {
+            cpu_stitch: true,
+            geometry: reco_io::OutputGeometry::Fixed {
+                width: 64,
+                height: 32,
+                fixed_pose: None,
+            },
+            encoder_name: Some("libx264".into()),
+            ..Default::default()
         };
+        if case == "lookahead" {
+            cfg.lookahead_secs = 0.1;
+            cfg.lookahead_memory_bytes = Some(0);
+        } else if case == "replay" {
+            cfg.replay = Some(reco_io::ReplayConfig::new(dir.path().join("r.mkv")));
+        }
+        let hooks = reco_io::StitchHooks {
+            on_session: Some(Box::new(move |s, _| {
+                s.set_constrained_look(false);
+                s.set_event_sink(Box::new(core));
+                s.add_sink(
+                    Box::new(sink),
+                    if case == "hook" {
+                        SinkOptions::inline_lossy()
+                    } else {
+                        SinkOptions::threaded(1)
+                    },
+                )?;
+                if case == "hook" {
+                    return Err(StitchError::Other(expected.into()));
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let src_in = reco_io::StitchInput::supplied(mk("source"));
+        let cal = mono_calibration(WIDTH, HEIGHT).into();
         if case == "panic" {
             assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run(&Arc::default())))
-                    .is_err()
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    reco_io::run_stitch_job(src_in, cal, &out, cfg, hooks, &Arc::default())
+                }))
+                .is_err()
             );
         } else {
             assert!(
-                job.run(&Arc::default())
+                reco_io::run_stitch_job(src_in, cal, &out, cfg, hooks, &Arc::default())
                     .unwrap_err()
                     .to_string()
                     .contains(expected),
@@ -638,30 +703,42 @@ fn job_setup_completion_lookahead_and_failed_teardown_order() {
         let done_cb = done.clone();
         let finishes = Arc::new(AtomicU64::new(0));
         let finishes_cb = finishes.clone();
-        let err = reco_io::StitchJob::with_calibration(
-            reco_io::SourceSpec::files([input.clone()]).unwrap(),
-            mono_calibration(WIDTH, HEIGHT),
+        let err = reco_io::run_stitch_job(
+            reco_io::SourceSpec::files([input.clone()]).unwrap().into(),
+            mono_calibration(WIDTH, HEIGHT).into(),
             &prefix_out,
-        )
-        .cpu()
-        .resolution(64, 32)
-        .audio(reco_io::output::AudioMode::Disabled)
-        .encoder_name("libx264")
-        .lookahead(lookahead)
-        .on_session(move |s, _| {
-            s.set_constrained_look(false);
-            s.set_detector(Box::new(FailAfter(12)));
-            s.add_sink(
-                Box::new(PrefixSink(finishes_cb)),
-                SinkOptions {
-                    delivery: SinkDelivery::Inline,
-                    on_error: SinkErrorPolicy::Abort,
+            reco_io::StitchConfig {
+                cpu_stitch: true,
+                geometry: reco_io::OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
                 },
-            )?;
-            Ok(())
-        })
-        .on_progress(move |p| done_cb.store(p.frames_completed, Ordering::Relaxed))
-        .run(&Arc::default())
+                audio: Some(reco_io::output::AudioMode::Disabled),
+                encoder_name: Some("libx264".into()),
+                lookahead_secs: lookahead,
+                ..Default::default()
+            },
+            reco_io::StitchHooks {
+                on_session: Some(Box::new(move |s, _| {
+                    s.set_constrained_look(false);
+                    s.set_detector(Box::new(FailAfter(12)));
+                    s.add_sink(
+                        Box::new(PrefixSink(finishes_cb)),
+                        SinkOptions {
+                            delivery: SinkDelivery::Inline,
+                            on_error: SinkErrorPolicy::Abort,
+                        },
+                    )?;
+                    Ok(())
+                })),
+                on_progress: Some(Box::new(move |p| {
+                    done_cb.store(p.frames_completed, Ordering::Relaxed);
+                })),
+                ..Default::default()
+            },
+            &Arc::default(),
+        )
         .unwrap_err();
         assert!(err.to_string().contains("injected-fail"), "{err}");
         assert_eq!(finishes.load(Ordering::Relaxed), 1);
@@ -707,7 +784,7 @@ fn reordered_bframes_wrong_backend_missing_and_mismatched_segments() {
         }
     }
 
-    // Missing segment fails preflight at FileSource & StitchJob without creating output.
+    // Missing segment fails preflight at FileSource & run_stitch_job without creating output.
     let missing_chain = chained(vec![path.clone(), dir.path().join("missing.mp4")]);
     assert!(
         FileSource::open_host(std::slice::from_ref(&missing_chain), FrameSync::ZERO, true)
@@ -718,14 +795,20 @@ fn reordered_bframes_wrong_backend_missing_and_mismatched_segments() {
     );
     let out = dir.path().join("no-out.mp4");
     assert!(matches!(
-        reco_io::StitchJob::with_calibration(
-            reco_io::SourceSpec::files([missing_chain.clone(), missing_chain]).unwrap(),
-            stereo_calibration(WIDTH, HEIGHT),
+        reco_io::run_stitch_job(
+            reco_io::SourceSpec::files([missing_chain.clone(), missing_chain])
+                .unwrap()
+                .into(),
+            stereo_calibration(WIDTH, HEIGHT).into(),
             &out,
-        )
-        .cpu()
-        .run(&Arc::default()),
-        Err(reco_io::stitch_job::StitchError::Source(_))
+            reco_io::StitchConfig {
+                cpu_stitch: true,
+                ..Default::default()
+            },
+            reco_io::StitchHooks::default(),
+            &Arc::default(),
+        ),
+        Err(reco_io::StitchError::Source(_))
     ));
     assert!(!out.exists());
 
@@ -1115,24 +1198,36 @@ fn cuda_decode_lookahead_chained_and_seek_smoke() {
     }
     drop(src);
 
-    // 2. End-to-end CUDA StitchJob with lookahead.
+    // 2. End-to-end CUDA stitch job with lookahead.
     let out = dir.path().join("cuda_job.mp4");
-    let res = reco_io::StitchJob::with_calibration(
-        reco_io::SourceSpec::files([chain.clone(), chain]).unwrap(),
-        stereo_calibration(256, 192),
+    let res = reco_io::run_stitch_job(
+        reco_io::SourceSpec::files([chain.clone(), chain])
+            .unwrap()
+            .into(),
+        stereo_calibration(256, 192).into(),
         &out,
+        reco_io::StitchConfig {
+            geometry: reco_io::OutputGeometry::Fixed {
+                width: 64,
+                height: 32,
+                fixed_pose: None,
+            },
+            encoder_name: Some("libx264".into()),
+            audio: Some(reco_io::output::AudioMode::Disabled),
+            lookahead_secs: 0.2,
+            lookahead_memory_bytes: Some(16 * 1024 * 1024),
+            ..Default::default()
+        },
+        reco_io::StitchHooks {
+            on_session: Some(Box::new(|s, src| {
+                assert!(src.is_gpu_resident());
+                s.set_constrained_look(false);
+                Ok(())
+            })),
+            ..Default::default()
+        },
+        &Arc::default(),
     )
-    .resolution(64, 32)
-    .encoder_name("libx264")
-    .audio(reco_io::output::AudioMode::Disabled)
-    .lookahead(0.2)
-    .lookahead_memory_limit(16 * 1024 * 1024)
-    .on_session(|s, src| {
-        assert!(src.is_gpu_resident());
-        s.set_constrained_look(false);
-        Ok(())
-    })
-    .run(&Arc::default())
     .unwrap();
     assert_eq!(res.frames_processed, 54);
 }

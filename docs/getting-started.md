@@ -30,7 +30,7 @@ Download the latest release from [GitHub Releases](https://github.com/reco-proje
     ```
   - **Windows:** Install FFmpeg 7+ development binaries and LLVM/Clang, and set `FFMPEG_DIR`.
 
-> **Note:** Dual-output RTMP/RTMPS streaming requires **FFmpeg 8+**. Default source builds download CPU ONNX Runtime automatically; pass `--features cuda`, `tensorrt`, `coreml`, `directml`, `tensorrt-native`, or `ncnn` to enable hardware or embedded inference backends.
+> **Note:** Default source builds download CPU ONNX Runtime automatically; pass `--features cuda`, `tensorrt`, `coreml`, `directml`, `tensorrt-native`, or `ncnn` to enable hardware or embedded inference backends.
 
 ## Build
 

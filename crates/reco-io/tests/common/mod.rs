@@ -17,8 +17,7 @@ pub mod fixtures {
     use reco_core::calibration::{Calibration, Framing, Lens};
     use reco_core::projection::{CameraRig, Cylinder};
     use reco_core::sink::{OutputFrame, OutputSink, PixelFormat};
-    use reco_io::adapters::FfmpegFileEncoder;
-    use reco_io::ffmpeg::encoder::EncoderConfig;
+    use reco_io::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
     use reco_io::output::Container;
 
     pub fn expected_luma(index: usize) -> u8 {
@@ -66,7 +65,7 @@ pub mod fixtures {
         )
     }
 
-    /// Write a numbered clip via [`FfmpegFileEncoder`]. When `noisy` is true, fills
+    /// Write a numbered clip via [`VideoEncoder::open_rendered`]. When `noisy` is true, fills
     /// pixels with deterministic high-entropy noise plus a 32x32 center patch carrying
     /// `expected_luma(offset + i)` so frames exceed FFmpeg's 32 KiB AVIO read buffer.
     #[allow(clippy::too_many_arguments)]
@@ -88,7 +87,8 @@ pub mod fixtures {
             gop_size: Some(gop),
             ..Default::default()
         };
-        let mut encoder = FfmpegFileEncoder::new(path, width, height, (30, 1), &config).unwrap();
+        let mut encoder =
+            VideoEncoder::open_rendered(path, width, height, (30, 1), &config).unwrap();
         let y_len = (width * height) as usize;
         let mut pixels = vec![128u8; y_len * 3 / 2];
         for i in 0..frames {

@@ -151,29 +151,41 @@ fn native_rtsp_job_preserves_detection_and_encoded_lookahead() {
         let samples = seen.clone();
         let replay = Arc::new(Mutex::new(Vec::new()));
         let recorded = replay.clone();
-        let result = crate::StitchJob::with_calibration(
-            crate::SourceSpec::rtsp(peers.iter().map(input).collect(), options()).unwrap(),
-            pipeline::calibration(),
+        let result = crate::run_stitch_job(
+            crate::SourceSpec::rtsp(peers.iter().map(input).collect(), options())
+                .unwrap()
+                .into(),
+            pipeline::calibration().into(),
             &output,
+            crate::StitchConfig {
+                geometry: crate::OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
+                },
+                encoder_name: Some("libx264".into()),
+                lookahead_secs: depth,
+                lookahead_memory_bytes: Some(16 * 1024 * 1024),
+                max_frames: Some(20),
+                ..Default::default()
+            },
+            crate::StitchHooks {
+                on_session: Some(Box::new(move |session, source| {
+                    assert!(source.is_gpu_resident());
+                    session.set_constrained_look(false);
+                    session.set_detection_interval(1);
+                    session.set_detector(Box::new(Probe(samples)));
+                    session.enable_gpu_stacked_replay(
+                        StackGridLayout::vstack(128, 96, 2).unwrap(),
+                        OutputTileSize::unscaled(128, 96),
+                    )?;
+                    session.set_stacked_gpu_recorder(Box::new(ReplayProbe(recorded)));
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+            &Arc::default(),
         )
-        .resolution(64, 32)
-        .encoder_name("libx264")
-        .lookahead(depth)
-        .lookahead_memory_limit(16 * 1024 * 1024)
-        .max_frames(20)
-        .on_session(move |session, source| {
-            assert!(source.is_gpu_resident());
-            session.set_constrained_look(false);
-            session.set_detection_interval(1);
-            session.set_detector(Box::new(Probe(samples)));
-            session.enable_gpu_stacked_replay(
-                StackGridLayout::vstack(128, 96, 2).unwrap(),
-                OutputTileSize::unscaled(128, 96),
-            )?;
-            session.set_stacked_gpu_recorder(Box::new(ReplayProbe(recorded)));
-            Ok(())
-        })
-        .run(&Arc::default())
         .unwrap();
         assert_eq!(
             (result.decode_mode.as_str(), result.frames_processed),
