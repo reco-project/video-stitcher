@@ -606,6 +606,68 @@ impl AppState {
         self.pose = preview_pose_control(None);
         self.preview_dirty = false;
         self.coverage_error_reported = false;
+        self.poll_shared_gpu();
+    }
+
+    /// Poll the shared wgpu device without blocking so retired preview
+    /// textures and completed command buffers are reclaimed promptly instead
+    /// of accumulating across rapid redraws or pipeline teardown.
+    fn poll_shared_gpu(&self) {
+        if let Some(gpu) = self.shared_gpu.as_ref() {
+            let _ = gpu.device().poll(reco_core::wgpu::PollType::Poll);
+        }
+    }
+
+    /// Replace the Slint preview image and prompt non-blocking GPU reclamation
+    /// for the previously displayed texture.
+    fn set_preview_frame(&self, app: &RecoApp, img: slint::Image) {
+        app.set_preview_frame(img);
+        self.poll_shared_gpu();
+    }
+
+    /// Release the displayed Slint preview image and prompt non-blocking GPU
+    /// reclamation.
+    pub(crate) fn clear_preview_frame(&self, app: &RecoApp) {
+        self.set_preview_frame(app, slint::Image::default());
+    }
+
+    /// Validate preview prerequisites that can be checked before releasing the
+    /// active playback decoders and GPU bridge, so rejected calibrations leave
+    /// the current preview running.
+    fn validate_preview_calibration(&self, cal: &Calibration) -> Result<(), String> {
+        if self.shared_gpu.is_none() {
+            return Err("GPU preview unavailable".into());
+        }
+        cal.validate()
+            .map_err(|e| format!("Invalid calibration: {e}"))?;
+        Ok(())
+    }
+
+    /// Stop active recording and drop the current playback decoders and GPU
+    /// bridge before opening replacements so reloads do not double peak RAM
+    /// and VRAM.
+    fn release_preview_resources(&mut self) {
+        let _ = self.stop_recording();
+        self.field_editor = None;
+        self.displayed_view = None;
+        // Drop playback before the bridge so PreviewFrame releases its
+        // PreviewStorage slot references before GPU storage tears down.
+        self.playback = Playback::new();
+        self.bridge = None;
+        self.pose = preview_pose_control(None);
+        self.preview_dirty = false;
+        self.coverage_error_reported = false;
+        self.poll_shared_gpu();
+    }
+
+    /// Synchronize UI properties after the active preview pipeline has been
+    /// torn down without a replacement.
+    pub(crate) fn sync_unloaded_preview_ui(&mut self, app: &RecoApp) {
+        app.set_files_loaded(false);
+        app.set_playing(false);
+        app.set_recording(self.is_recording());
+        self.clear_preview_frame(app);
+        field_editor::sync(self, app);
     }
 
     fn cancel_calibration(&self) {
@@ -947,7 +1009,10 @@ impl AppState {
         Ok(true)
     }
 
-    /// Load a document without discarding the accepted state on read or preview failure.
+    /// Load a document without discarding the accepted calibration on read or preview failure.
+    ///
+    /// Note that post-validation preview failures release the previous preview pipeline
+    /// before attempting to open the replacement, while keeping `self.calibration` unchanged.
     fn load_calibration(&mut self, path: PathBuf) -> Result<bool, String> {
         let cal =
             Calibration::from_file(&path).map_err(|e| format!("Calibration load error: {e}"))?;
@@ -996,13 +1061,32 @@ impl AppState {
     /// Replace playback and rendering together without changing the document or reset baseline.
     fn init_preview(&mut self, cal: &Calibration, start_frame: Option<u64>) -> Result<(), String> {
         if self.playback.is_live() {
-            let sizes = self.playback.source_sizes().unwrap().to_vec();
+            let sizes = self
+                .playback
+                .source_sizes()
+                .ok_or("No input dimensions")?
+                .to_vec();
             if sizes.len() != cal.projection.camera_count() {
                 return Err(
                     "Disconnect live inputs before changing the input stream count.".into(),
                 );
             }
-            let bridge = self.build_bridge(cal, sizes)?;
+            self.validate_preview_calibration(cal)?;
+            // Release the previous GPU bridge before building its replacement
+            // so peak VRAM does not hold two sessions simultaneously.
+            let _ = self.stop_recording();
+            self.field_editor = None;
+            self.displayed_view = None;
+            self.bridge = None;
+            self.poll_shared_gpu();
+
+            let bridge = match self.build_bridge(cal, sizes) {
+                Ok(bridge) => bridge,
+                Err(err) => {
+                    self.release_preview_resources();
+                    return Err(err);
+                }
+            };
             if !supports_lens_preview(cal) {
                 self.lens_preview_active = false;
                 self.lens_preview_side = "left".into();
@@ -1020,9 +1104,13 @@ impl AppState {
             .selected_inputs(cal)
             .ok_or("Select the calibration's video inputs")?;
 
+        self.validate_preview_calibration(cal)?;
         let sync = cal
             .frame_sync()
             .map_err(|e| format!("Invalid calibration sync: {e}"))?;
+
+        self.release_preview_resources();
+
         let mut playback = Playback::new();
         playback
             .open(
@@ -1053,7 +1141,6 @@ impl AppState {
             .map_err(|e| e.to_string())?;
 
         self.cancel_calibration();
-        let _ = self.stop_recording();
         if !supports_lens_preview(cal) {
             self.lens_preview_active = false;
             self.lens_preview_side = "left".into();
@@ -1231,7 +1318,8 @@ impl AppState {
             let camera = usize::from(
                 self.lens_preview_side == "right" && cal.projection.camera_count() >= 2,
             );
-            let size = *bridge.engine().source_sizes().get(camera)?;
+            let source_size = *bridge.engine().source_sizes().get(camera)?;
+            let size = capped_lens_preview_size(source_size, bridge.viewport_size());
             let params = cal.lenses.get(camera)?.clone();
             return match bridge.render_lens_preview(frame, camera, size, &params) {
                 Ok(img) => Some(img),
@@ -1573,6 +1661,31 @@ fn supports_lens_preview(cal: &Calibration) -> bool {
     cal.projection
         .camera_rig()
         .is_some_and(|r| r.cameras.len() <= 2)
+}
+
+const MAX_LENS_PREVIEW_SIZE: (u32, u32) = (1920, 1080);
+
+/// Cap single-camera lens preview output to fit inside the viewport (at most 1920x1080)
+/// without upscaling above `source`, preserving the source aspect ratio.
+fn capped_lens_preview_size(source: (u32, u32), viewport: (u32, u32)) -> (u32, u32) {
+    let (sw, sh) = (source.0.max(1), source.1.max(1));
+    let max_w = if viewport.0 > 0 {
+        viewport.0.min(MAX_LENS_PREVIEW_SIZE.0)
+    } else {
+        MAX_LENS_PREVIEW_SIZE.0
+    };
+    let max_h = if viewport.1 > 0 {
+        viewport.1.min(MAX_LENS_PREVIEW_SIZE.1)
+    } else {
+        MAX_LENS_PREVIEW_SIZE.1
+    };
+    if sw <= max_w && sh <= max_h {
+        return (sw, sh);
+    }
+    let scale = (f64::from(max_w) / f64::from(sw)).min(f64::from(max_h) / f64::from(sh));
+    let w = ((f64::from(sw) * scale).round() as u32).clamp(1, max_w);
+    let h = ((f64::from(sh) * scale).round() as u32).clamp(1, max_h);
+    (w, h)
 }
 
 /// Seed the Slint lens-tune sliders and their display ranges from a
@@ -2120,7 +2233,7 @@ fn main() -> anyhow::Result<()> {
                     if current_path.as_ref() != Some(&first) {
                         s.unload_pipeline();
                         if let Some(app) = app_weak.upgrade() {
-                            app.set_files_loaded(false);
+                            s.sync_unloaded_preview_ui(&app);
                             app.set_status_text(
                                 "File changed - re-calibrate or load calibration".into(),
                             );
@@ -2189,7 +2302,7 @@ fn main() -> anyhow::Result<()> {
             if current_path.as_ref() != Some(&path) {
                 s.unload_pipeline();
                 if let Some(app) = app_weak.upgrade() {
-                    app.set_files_loaded(false);
+                    s.sync_unloaded_preview_ui(&app);
                     app.set_status_text("File changed — re-calibrate or load calibration".into());
                 }
             }
@@ -2263,7 +2376,7 @@ fn main() -> anyhow::Result<()> {
                     app.set_right_path("".into());
                     app.set_status_text("Right video cleared. Calibration preserved.".into());
                 }
-                app.set_files_loaded(false);
+                s.sync_unloaded_preview_ui(&app);
                 sync_segments(&s, &app);
             }
         }
@@ -2284,7 +2397,7 @@ fn main() -> anyhow::Result<()> {
             app.set_cal_dirty(false);
             app.set_lens_dirty(false);
             app.set_calibration_path("".into());
-            app.set_files_loaded(false);
+            s.sync_unloaded_preview_ui(&app);
             app.set_status_text("Calibration cleared".into());
         }
     });
@@ -2317,7 +2430,7 @@ fn main() -> anyhow::Result<()> {
                     } else {
                         app.set_right_path(label.into());
                     }
-                    app.set_files_loaded(false);
+                    s.sync_unloaded_preview_ui(&app);
                     sync_segments(&s, &app);
                 }
                 drop(s);
@@ -3814,17 +3927,14 @@ fn main() -> anyhow::Result<()> {
                     s.unload_pipeline();
                     s.toasts.push(Severity::Error, "Could not restore preview", e);
                     if let Some(app) = app_weak.upgrade() {
-                        app.set_files_loaded(false);
-                        app.set_preview_frame(slint::Image::default());
+                        s.sync_unloaded_preview_ui(&app);
                         crate::toast::sync_to_ui(&s.toasts, &app);
                     }
                 }
                 if let Some(app) = app_weak.upgrade() {
                     s.export_stream.finish(&app);
                     if s.network.active.is_some() {
-                        app.set_files_loaded(false);
-                        app.set_preview_frame(slint::Image::default());
-                        app.set_playing(false);
+                        s.sync_unloaded_preview_ui(&app);
                     }
                     app.set_export_in_progress(false);
                     app.set_export_progress(0.0);
@@ -4082,7 +4192,7 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
             },
             s.pose.current_pose(),
         ));
-        app.set_preview_frame(img);
+        s.set_preview_frame(&app, img);
         field_editor::sync(&mut s, &app);
         let fps = s.playback.fps();
         let total = s.playback.total_frames().unwrap_or(0);
@@ -4218,6 +4328,7 @@ fn load_calibration_and_update(
 ) -> bool {
     let mut s = state.borrow_mut();
     let prev_total = s.playback.total_frames();
+    let had_bridge = s.bridge.is_some();
     match s.load_calibration(path.clone()) {
         Ok(ready) => {
             s.user_settings.push_calibration(path.clone());
@@ -4225,7 +4336,11 @@ fn load_calibration_and_update(
                 app.set_calibration_path(display_name(&path).into());
                 app.set_cal_dirty(false);
                 app.set_lens_dirty(false);
-                app.set_files_loaded(ready);
+                if ready {
+                    app.set_files_loaded(true);
+                } else {
+                    s.sync_unloaded_preview_ui(&app);
+                }
                 s.sync_calibration_controls(&app);
                 app.set_fix_left_optics(false);
                 app.set_fix_right_optics(false);
@@ -4239,6 +4354,11 @@ fn load_calibration_and_update(
         Err(error) => {
             log::error!("Calibration load failed: {error}");
             if let Some(app) = app_weak.upgrade() {
+                if had_bridge && s.bridge.is_none() {
+                    let (title, _) = classify_init_error(&error);
+                    s.sync_unloaded_preview_ui(&app);
+                    app.set_status_text(title.into());
+                }
                 s.toasts
                     .push(Severity::Error, "Calibration unchanged", error);
                 crate::toast::sync_to_ui(&s.toasts, &app);
@@ -4308,7 +4428,7 @@ fn update_preview_ui(
                         },
                         s.pose.current_pose(),
                     ));
-                    app.set_preview_frame(img);
+                    s.set_preview_frame(&app, img);
                     field_editor::sync(s, &app);
                 }
                 app.set_fov(clamped_fov);
@@ -4373,7 +4493,7 @@ fn update_preview_ui(
                 // failed" otherwise.
                 let (title, body) = classify_init_error(&e);
                 app.set_status_text(title.clone().into());
-                app.set_files_loaded(false);
+                s.sync_unloaded_preview_ui(&app);
                 s.toasts.push(Severity::Error, title, body);
                 crate::toast::sync_to_ui(&s.toasts, &app);
             }
@@ -4442,6 +4562,7 @@ fn handle_calibration_result(
             let left_profile = output.left_lens_profile.clone();
             let right_profile = output.right_lens_profile.clone();
             let prev_total = state.playback.total_frames();
+            let had_bridge = state.bridge.is_some();
             match state.init_with_calibration(output.calibration) {
                 Ok(()) => {
                     let fps = state.playback.fps();
@@ -4520,6 +4641,9 @@ fn handle_calibration_result(
                 Err(e) => {
                     log::error!("Post-calibration init: {e}");
                     if let Some(app) = app_weak.upgrade() {
+                        if had_bridge && state.bridge.is_none() {
+                            state.sync_unloaded_preview_ui(&app);
+                        }
                         app.set_status_text("Post-calibration init failed".into());
                         state.toasts.push(Severity::Error, "Init failed", e.clone());
                         crate::toast::sync_to_ui(&state.toasts, &app);
