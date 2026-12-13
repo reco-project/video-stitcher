@@ -16,9 +16,12 @@ reco stitch left.mp4 right.mp4 -c match.json --size native --max-width 5760 -o p
 # Multi-segment recordings chained per camera (quote ';' in POSIX shells)
 reco stitch "left_1.mp4;left_2.mp4" "right_1.mp4;right_2.mp4" -c match.json -o output.mp4
 
+# Single frame-packed / replay recording (e.g. vertical stack from --replay; object detection is not supported on packed streams)
+reco stitch replay.mkv --input-layout vstack -c match.json -o output.mp4
+
 # AI tracking with lookahead buffering
 reco stitch left.mp4 right.mp4 -c match.json -o tracked.mp4 \
-  --model yolov8n.onnx --tracking field --lookahead 1.5 --panner-preset broadcast
+  --model yolo26n.onnx --tracking field --lookahead 1.5 --panner-preset broadcast
 
 # Explicit HEVC and quality control (HDR inputs select 10-bit HEVC Main 10 automatically)
 reco stitch left.mp4 right.mp4 -c match.json -o output.mp4 --codec hevc --quality high
@@ -26,10 +29,10 @@ reco stitch left.mp4 right.mp4 -c match.json -o output.mp4 --encoder hevc_nvenc 
 
 # Local crash-safe MKV recording + simultaneous RTMP stream
 reco stitch left.mp4 right.mp4 -c match.json -o recording.mkv --container mkv \
-  --stream-url rtmp://a.rtmp.youtube.com/live2/<stream-key>
+  --stream-url "rtmp://a.rtmp.youtube.com/live2/<stream-key>"
 ```
 
-> **Note:** On default CPU ONNX Runtime builds (without `--features tensorrt`), add `--no-zero-copy` when using `--model` so decoded frames are delivered on the host. Use `--container mkv` or `fmp4` for long recordings so partial files remain playable if interrupted.
+> **Note:** Default ONNX Runtime builds handle zero-copy GPU-resident inputs automatically via `wgpu` compute preprocessing (or Metal on macOS). Pass `--no-zero-copy` when you need host-memory frames — for example with NCNN models, 90°/270° rotated cameras under `wgpu` detection, or to bypass GPU zero-copy decode while keeping hardware decode. Use `--container mkv` or `fmp4` for long recordings so partial files remain playable if interrupted.
 
 <!-- generated:cli:stitch -->
 
@@ -38,7 +41,7 @@ reco stitch left.mp4 right.mp4 -c match.json -o recording.mkv --container mkv \
 Compute and verify camera alignment from overlapping footage, outputting a Schema v3 calibration JSON.
 
 ```bash
-# Auto-sync via IMU or audio and verify on held-out frames
+# Auto-sync via audio (with IMU fallback) and verify on held-out frames
 reco calibrate left.mp4 right.mp4 -o match.json
 
 # Explicit lens profiles, known frame offset, and trim windows
@@ -97,7 +100,7 @@ Default builds (`--features autocam,ort`) include `stitch`, `calibrate`, `previe
 | `ort` *(default)* | CPU ONNX Runtime detection (`autocam`) |
 | `cuda`, `tensorrt`, `tensorrt-native` | NVIDIA GPU / TensorRT detection |
 | `coreml`, `directml`, `ncnn` | macOS CoreML, Windows DirectML, or lightweight NCNN CPU detection |
-| `gstreamer` | `reco camera` subcommand for live stereo GStreamer capture (`--live-calibrate`, `--v4l2-direct`) |
+| `gstreamer` | `reco camera` subcommand for live stereo GStreamer capture (`--live-calibrate`; `--v4l2-direct` additionally requires `--features v4l2`) |
 | `libcamera` | `reco libcamera` subcommand for Raspberry Pi CSI cameras via `rpicam-vid` |
 | `v4l2`, `rpi` | V4L2 and Raspberry Pi I/O backends in `reco-io` |
 | `profiling` | Chrome/Perfetto trace export via `tracing-chrome` |

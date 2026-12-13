@@ -17,7 +17,7 @@ new adversarial inputs running against the same parsers.
 
 | Target | Function under test | Covers |
 |---|---|---|
-| `calibration_json` | `serde_json::from_slice::<MatchCalibration>` + `.validate()` | B-10 sync_offset bounds, B-29 finite-float guards, serde depth bombs |
+| `calibration_json` | `serde_json::from_slice::<reco_core::calibration::Calibration>` + `.validate()` | B-10 sync_offset bounds, B-29 finite-float guards, serde depth bombs |
 | `onnx_names` | `reco_detect::__fuzz_parse_names_dict_string` | N-C1 OOM cap, parse-state invariants |
 | `input_path` | `reco_core::source::validate_input_path` | Path handling before FFmpeg gets to see it |
 
@@ -47,11 +47,7 @@ are written to `fuzz/artifacts/<target>/`.
 
 ## Running in CI
 
-A nightly GH Actions job is planned for M8 follow-up work; not wired
-up in this commit because the sanitizer dependencies take ~8 minutes
-to compile fresh and we don't want it blocking per-push CI. When
-landed, the job will run each target for a bounded time (e.g. 5
-minutes each) and fail if new artifacts appear.
+Fuzz targets are not wired into `.github/workflows/*.yml` today; run them locally with `cargo +nightly fuzz run <target>` when changing parser or validator boundaries.
 
 ## Adding a target
 

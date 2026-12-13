@@ -47,7 +47,7 @@
       "slug": "supported-cameras",
       "title": "Supported Cameras",
       "icon": "camera",
-      "description": "Rig requirements, projections, KB4 lens profiles, and automatic IMU/audio sync."
+      "description": "Rig requirements, projections, KB4 lens profiles, and automatic audio/IMU sync."
     },
     {
       "slug": "api-reference",

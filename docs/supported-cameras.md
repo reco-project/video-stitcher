@@ -5,7 +5,7 @@ Reco works with any fixed camera rig that produces FFmpeg-decodable video or RTS
 ## Camera & Rig Requirements
 
 - **Fixed multi-camera rig (`CameraRig`)** — Two or more wide-angle or fisheye cameras mounted rigidly with overlapping field of view (separate streams or frame-packed/stacked tiles). Disable electronic stabilization (such as HyperSmooth or horizon leveling) on fixed rigs so camera extrinsics stay constant.
-- **Resolution & frame rate** — Per-camera dimensions must be within `64`–`8192` px (up to 16 MP per camera during calibration). Both cameras must record at the **same constant frame rate** and constant resolution throughout a clip.
+- **Resolution & frame rate** — Direct in-memory calibration (`reco_calibrate::calibrate`, `crates/reco-calibrate/src/direct/intake.rs`) accepts luma planes within `64`–`8192` px per axis and up to **40 MP** (`40_000_000` px) per camera. File calibration (`reco calibrate` / `calibrate_videos`, `crates/reco-calibrate/src/video.rs`) downscales extracted luma to 960 px before fitting and rescales the fitted lenses back to source dimensions, clamping dimensions above `8192` px proportionally to fit `Calibration::validate` (covered by `rescale_calibration_to_sources_restores_full_and_ultra_high_res_lenses` in `crates/reco-calibrate/src/video.rs`). Rendering accepts lens dimensions up to `8192` px per axis (`Calibration::validate`). Both cameras must record at the **same constant frame rate** and constant resolution throughout a clip.
 - **Uncropped sensor frames** — Uniform downscaling is handled automatically via lens rescaling, but arbitrary cropping invalidates camera intrinsics.
 - **Live sources** — Supports TCP RTSP streams (with shared clock or measured microsecond offset), plus optional feature-gated live capture via GStreamer (Linux/Jetson CSI), `libcamera` (`rpicam-vid` on Raspberry Pi CSI), and direct V4L2 raw Bayer capture.
 
@@ -15,7 +15,7 @@ Calibration files use Schema v3 (`schema_version: 3`) and support four S² input
 
 | Projection | Cameras | Purpose |
 | --- | --- | --- |
-| `camera-rig` (`CameraRig`) | 1–4 | Calibrated SO(3) KB4 camera rig with weighted angular Voronoi blending; supports separate streams or stacked tiles, pan/zoom, AI tracking, and native Panini/Equirectangular/Cylinder export |
+| `camera-rig` (`CameraRig`) | 1–4 GPU (`N ≥ 1` CPU) | Calibrated SO(3) KB4 camera rig with weighted angular Voronoi blending; supports separate streams or stacked tiles (AI object detection requires separate streams; packed streams are rejected by `crates/reco-core/src/session/detection_dispatch.rs`), pan/zoom, and native Panini/Equirectangular/Cylinder export |
 | `panini` (`Panini`) | 1 | Pre-stitched Generalized Panini panorama mapped back to S² for interactive framing and AI tracking |
 | `equirectangular` (`Equirectangular`) | 1 | Pre-stitched 180°/360° or cropped equirectangular panorama mapped to S² |
 | `cylinder` (`Cylinder`) | 1 | Pre-stitched cylindrical panorama mapped to S² for interactive framing and AI tracking |
@@ -32,7 +32,7 @@ Non-KB4 lens models (such as 6-coefficient `insta360`, `opencv_standard`, or Son
 
 ### Built-in & Custom Profiles
 
-- **Embedded Gyroflow database** — Reco ships **4,200+ KB4 profiles** from Gyroflow, searchable by camera and resolution in `reco-gui` (**Lens → Browse profiles…**).
+- **Embedded Gyroflow database** — Reco ships **9,700+ KB4 profiles** from Gyroflow (plus curated built-in Reco profiles), searchable by camera and resolution in `reco-gui` (**Lens → Browse profiles...**).
 - **Manual selection only** — Calibration never guesses a database profile from file metadata. If you do not supply a profile (`--left-profile` / `--right-profile` or the GUI lens picker), `reco-calibrate` estimates KB4 optics directly from the overlap region for stitching. Supplied profiles act as the optical model during calibration (with an optional bounded trim when photometric fit improves).
 - **Custom JSON formats** — Accepts both Reco flat lens JSON (`width`, `height`, `fx`, `fy`, `cx`, `cy`, `distortion: [k1, k2, k3, k4]`) and Gyroflow `opencv_fisheye` JSON files. Profiles rescale automatically when footage is uniformly resized.
 
@@ -44,6 +44,6 @@ When no manual `--sync-offset` is provided, calibration synchronizes cameras in 
 2. **Native IMU (gyroscope) FFT cross-correlation** — Falls back to overlap-normalized Pearson correlation of embedded native gyroscope magnitudes when audio is absent or uncorrelatable, rejecting ambiguous or periodic traces.
 3. **Manual offset** — If neither signal is usable, Reco requests an explicit `--sync-offset <frames>` (right frame minus left frame; `0` if pre-synced).
 
-Accelerometer gravity leveling (`tilt` and `roll`) is decoupled from temporal sync and runs even when `--sync-offset` is supplied, gated by cross-camera consistency in rig space.
+Accelerometer gravity leveling (`tilt` and `roll`) is decoupled from temporal sync and runs even when `--sync-offset` is supplied, gated by cross-camera consistency in rig space (`crates/reco-calibrate/src/telemetry.rs`, `crates/reco-calibrate/src/pipeline.rs`).
 
 Every calibration fits on the first synchronized frame pair (retrying once on the second pair if `>= 3` pairs exist and the first pair fails) and independently verifies overlap accuracy across the remaining held-out frames (upper, middle, and lower vertical bands). Unconfirmed fits are saved as `<output>.review.json` for visual inspection rather than silently overwriting a good calibration.

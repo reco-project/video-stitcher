@@ -6,7 +6,7 @@ Thank you for your interest in contributing! This document covers the process fo
 
 1. Fork the repository
 2. Clone your fork and create a branch: `git checkout -b feat/your-feature` or `fix/your-bug`
-3. Install dependencies: FFmpeg dev libraries, Rust stable toolchain
+3. Install dependencies: Rust 1.92+ (workspace MSRV), FFmpeg development libraries, `pkg-config`, and `clang` (see [README.md](README.md#building))
 4. Build: `cargo build`
 5. Test: `cargo test --all`
 
@@ -41,7 +41,7 @@ Write clear commit messages. Use conventional prefixes:
 ### Pull requests
 
 - One PR per feature/fix, targeting the `dev` branch
-- PRs must pass CI (fmt, clippy, test, doc)
+- PRs must pass Stage 1 CI in [`.github/workflows/rust.yml`](.github/workflows/rust.yml) (`check` for `fmt` + default `clippy`, `test`, `secrets`, plus path-filtered `deny`, `inference-fast`, and `ffmpeg-sdk`) and stay compatible with the extended feature-matrix, lavapipe GPU, wgpu-free boundary, and `RUSTDOCFLAGS="-D warnings"` rustdoc checks in [`.github/workflows/rust-extended.yml`](.github/workflows/rust-extended.yml) (run on pushes to `dev`/`main`, PRs to `main`, `workflow_dispatch`, and PRs labeled `ci-full`, with Stage 3 checks also running nightly)
 - Squash merge to `dev`
 - Reference the issue number: `Closes #123`
 
@@ -59,7 +59,7 @@ The project is a Cargo workspace with seven crates:
 - **reco-cli** - CLI binary
 - **reco-gui** - Slint desktop GUI
 
-`reco-core` must remain a pure library with no I/O dependencies. Detection, encoding, and camera backends live in their respective crates.
+`reco-core` must remain a pure library with no I/O dependencies (declared in [`crates/reco-core/Cargo.toml`](crates/reco-core/Cargo.toml); its wgpu-free build boundary is checked by `test-cpu-boundaries` in [`.github/workflows/rust-extended.yml`](.github/workflows/rust-extended.yml)). Detection, encoding, and camera backends live in their respective crates.
 
 ## Reporting Issues
 

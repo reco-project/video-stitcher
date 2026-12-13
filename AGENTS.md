@@ -17,8 +17,8 @@ consumer-side workaround.
 ## Architecture (Rust + wgpu)
 
 - `crates/reco-core/` — GPU stitching engine and interactive pose control (library crate, no I/O deps)
-- `crates/reco-cli/` — CLI binary (`reco stitch`, `reco info`, `reco calibrate`, `reco preview`)
-- `crates/reco-io/` — Pluggable I/O backends (FFmpeg decode/encode, GStreamer, libcamera)
+- `crates/reco-cli/` — CLI binary (`reco stitch`, `reco info`, `reco calibrate`, `reco preview`, plus `reco camera` behind `--features gstreamer` and `reco libcamera` behind `--features libcamera`)
+- `crates/reco-io/` — Pluggable I/O backends (FFmpeg decode/encode, GStreamer, libcamera, V4L2)
 - `crates/reco-detect/` — AI detection backends (ORT CPU/GPU, TensorRT, NCNN, CoreML/Metal)
 - `crates/reco-autocam/` — AI camera control (trackers, panners, ROI filtering)
 - `crates/reco-calibrate/` — Stereo camera calibration from pixel overlap
@@ -54,12 +54,20 @@ cargo run --release -p reco-cli --features profiling -- stitch left.mp4 right.mp
 - Doc comments (`///`) on all public items
 - Module-level docs (`//!`) explaining purpose
 - Tests in each module (`#[cfg(test)] mod tests`)
-- All PRs must pass CI's full matrix (`.github/workflows/rust.yml`), not just
-  the default build: clippy `-D warnings` on every feature lane (default,
-  `profiling`, `gstreamer`, `libcamera`, `load-dynamic`,
-  `--no-default-features`) plus rustdoc under `RUSTDOCFLAGS="-D warnings"`.
-  Feature-gated code compiles in exactly one lane - skipping a lane ships
-  code no compiler ever saw. Run the matrix locally before pushing.
+- All PRs must pass CI's Stage 1 gate (`.github/workflows/rust.yml`, triggered
+  on pushes/PRs to `main`/`dev` and `workflow_dispatch`: `check` running `fmt`
+  and default-feature `clippy --workspace --all-targets -- -D warnings`, `test`,
+  `secrets`, plus path-filtered `deny`, `inference-fast`, and `ffmpeg-sdk`) and
+  stay clean across the extended CI matrix (`.github/workflows/rust-extended.yml`,
+  Stage 2 on pushes to `dev`/`main`, PRs targeting `main`, `workflow_dispatch`,
+  and PRs labeled `ci-full`; Stage 3 also nightly): `feature-matrix-lint`
+  clippy `-D warnings` across selected feature lanes (`profiling`, `gstreamer`,
+  `load-dynamic`, `libcamera`, `reco-gui --features automation`,
+  `--no-default-features`, and isolated wgpu-free / control-only crate builds),
+  lavapipe GPU tests (`test-gpu`), wgpu-free dependency-boundary checks
+  (`test-cpu-boundaries`), and rustdoc under `RUSTDOCFLAGS="-D warnings"`
+  (`doc`). Feature-gated code compiles in specific lanes - skipping a lane ships
+  code no compiler ever saw. Run the relevant matrix lanes locally before pushing.
 - Keep commit messages and PR descriptions concise and technical (what
   changed + why), especially when written by an AI agent - no filler, no
   marketing tone
@@ -86,10 +94,4 @@ cargo run --release -p reco-cli --features profiling -- stitch left.mp4 right.mp
 - Public items need a living consumer: speculative API surface gets cut,
   not kept for later
 - Verify changes actually run - exercise the binary or tests, not just `cargo check`
-
-## Maintainer workflow
-- Get user approval before posting public GitHub comments or opening/closing external issues and PRs.
-- Public comments: concise, factual tone; no em dashes, no exclamation marks.
 - Bugs require a deterministic reproduction before a fix; quality and performance claims require measurement first.
-- Run an independent review pass on non-trivial PRs before merging.
-- Keep tracking issues short and high-level.

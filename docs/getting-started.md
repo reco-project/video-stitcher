@@ -4,7 +4,12 @@ Reco turns two overlapping camera feeds (or a pre-stitched panorama) into a sing
 
 ## Desktop App (Fastest)
 
-Prebuilt releases for Linux, macOS, and Windows bundle the desktop GUI (`reco-gui`), CLI (`reco`), FFmpeg **9.0.2**, and CPU ONNX Runtime **1.24.4** (Linux bundles target Ubuntu 24.04 / glibc ≤ 2.39; GPU drivers stay external).
+Prebuilt releases (`.github/workflows/release.yml`) ship the desktop GUI (`reco-gui`) and CLI (`reco`):
+
+- **Linux x86-64** — Bundles pinned FFmpeg **9.0.2** and CPU ONNX Runtime **1.24.4** (targets Ubuntu 24.04 / glibc ≤ 2.39; graphics drivers stay external).
+- **Windows x86-64** — Bundles pinned FFmpeg **9.0.2** and ONNX Runtime DirectML **1.24.4** (with DirectML **1.15.4**).
+- **macOS (Apple Silicon & Intel)** — Bundles ONNX Runtime **1.24.4** against Homebrew FFmpeg (`reco-gui` builds best-effort in the build step and is checked before release creation).
+- **Linux ARM64** — Ships the CLI (and `reco-gui` when available) against system Ubuntu 24.04 FFmpeg.
 
 Download the latest release from [GitHub Releases](https://github.com/reco-project/video-stitcher/releases) and see the [Desktop GUI](./gui-guide.md) guide.
 
@@ -16,7 +21,8 @@ Download the latest release from [GitHub Releases](https://github.com/reco-proje
   - **Ubuntu / Debian:**
     ```bash
     sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
-      libavdevice-dev libavfilter-dev libswresample-dev pkg-config clang
+      libavdevice-dev libavfilter-dev libswresample-dev libfontconfig1-dev \
+      pkg-config clang libclang-dev
     ```
   - **macOS:**
     ```bash
@@ -50,7 +56,7 @@ Verify your GPU adapter and available hardware encoders:
 
 ### 1. Calibrate the camera rig
 
-Pass two overlapping videos from your fixed stereo rig. Reco automatically synchronizes them via native gyroscope (IMU) or audio correlation, aligns the lenses, and verifies the fit on held-out frames:
+Pass two overlapping videos from your fixed stereo rig. Reco automatically synchronizes them via audio correlation (with native gyroscope IMU fallback), aligns the lenses, and verifies the fit on held-out frames:
 
 ```bash
 ./target/release/reco calibrate left.mp4 right.mp4 -o match.json
@@ -74,9 +80,9 @@ Use `Space` to play/pause, drag or arrow keys to pan, scroll or `+`/`-` to zoom,
 # Standard 1080p export
 ./target/release/reco stitch left.mp4 right.mp4 -c match.json -o panorama.mp4
 
-# With AI tracking (add --no-zero-copy on default CPU ONNX Runtime builds)
+# With AI tracking
 ./target/release/reco stitch left.mp4 right.mp4 -c match.json -o tracked.mp4 \
-  --model yolov8n.onnx --tracking field --no-zero-copy
+  --model yolo26n.onnx --tracking field
 
 # Multi-segment recordings chained per camera
 ./target/release/reco stitch "left_1.mp4;left_2.mp4" "right_1.mp4;right_2.mp4" \
