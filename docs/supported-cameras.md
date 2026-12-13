@@ -15,7 +15,7 @@ Calibration files use Schema v3 (`schema_version: 3`) and support four S² input
 
 | Projection | Cameras | Purpose |
 | --- | --- | --- |
-| `camera-rig` (`CameraRig`) | 1–4 GPU (`N ≥ 1` CPU) | Calibrated SO(3) KB4 camera rig with weighted angular Voronoi blending; supports separate streams or stacked tiles (AI object detection requires separate streams; packed streams are rejected by `crates/reco-core/src/session/detection_dispatch.rs`), pan/zoom, and native Panini/Equirectangular/Cylinder export |
+| `camera-rig` (`CameraRig`) | 1–4 GPU (`N ≥ 1` CPU) | Calibrated SO(3) KB4 camera rig with weighted angular Voronoi blending; supports separate streams or stacked tiles (AI object detection requires separate streams; packed streams are rejected by `crates/reco-core/src/session/pose.rs`), pan/zoom, and native Panini/Equirectangular/Cylinder export |
 | `panini` (`Panini`) | 1 | Pre-stitched Generalized Panini panorama mapped back to S² for interactive framing and AI tracking |
 | `equirectangular` (`Equirectangular`) | 1 | Pre-stitched 180°/360° or cropped equirectangular panorama mapped to S² |
 | `cylinder` (`Cylinder`) | 1 | Pre-stitched cylindrical panorama mapped to S² for interactive framing and AI tracking |

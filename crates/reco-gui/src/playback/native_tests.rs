@@ -72,7 +72,7 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
     let mut bridge = PreviewBridge::new(gpu.clone(), cal.clone(), sizes.clone(), 64, 48).unwrap();
     let mut reference = PreviewBridge::new(gpu.clone(), cal, sizes, 64, 48).unwrap();
     for target in [&mut bridge, &mut reference] {
-        target.engine_mut().set_constrained_look(false);
+        target.session_mut().set_constrained_look(false);
     }
 
     let cleanup = reco_io::DecoderCleanup::default();
@@ -91,7 +91,7 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
         panic!("expected CUDA leases");
     };
     assert_eq!(leases[0].pixel_format(), format);
-    playback.prepare_preview(bridge.engine_mut()).unwrap();
+    playback.prepare_preview(bridge.session_mut()).unwrap();
     let pose = RenderPose::default();
     let before = recorded_pixels(&mut bridge, playback.preview().unwrap(), pose);
 
@@ -118,11 +118,11 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
     super::tests::finish_seek(&mut playback);
     assert_eq!(playback.frame_index(), 15);
     assert_eq!(playback.state(), PlayState::Paused);
-    playback.prepare_preview(bridge.engine_mut()).unwrap();
+    playback.prepare_preview(bridge.session_mut()).unwrap();
 
     oracle.seek(14).unwrap();
     let expected = reference
-        .engine_mut()
+        .session_mut()
         .prepare_preview_frame(
             oracle.next_frame().unwrap().unwrap().images,
             oracle.yuv_color(),
@@ -165,7 +165,7 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
     // Preparation can independently fail after decode. The selected frame
     // must remain usable by every paused render path.
     playback.decoded = Some(FrameSet::Yuv420p(Vec::new()));
-    assert!(playback.prepare_preview(bridge.engine_mut()).is_err());
+    assert!(playback.prepare_preview(bridge.session_mut()).is_err());
     assert_eq!(
         recorded_pixels(&mut bridge, playback.preview().unwrap(), pose),
         selected
@@ -200,7 +200,7 @@ fn exercise_cuda_playback(path: std::ffi::OsString, format: GpuPixelFormat) {
     );
     assert_eq!(playback.toggle(), PlayState::Playing);
     assert!(playback.advance_blocking().unwrap());
-    playback.prepare_preview(bridge.engine_mut()).unwrap();
+    playback.prepare_preview(bridge.session_mut()).unwrap();
     assert_eq!(playback.frame_index(), 16);
 
     // Cancel and drain with the display context and renderer still alive.

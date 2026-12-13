@@ -6,8 +6,7 @@ Calibrated panoramic rendering with CPU and GPU executors, shared pose resolutio
 
 ```
 src/
-  core/           - StitchCore push API (submit frames, preview)
-  session/        - StitchSession pull API (sources, lookahead, preview recording, output sinks)
+  session/        - Unified Session (push/pull rendering, preview recording, AI control, lookahead, output sinks)
   render/         - GPU pipeline, shared image-plane views, CPU NV12 conversion, viewport dimensions
   gpu/            - Re-exported GpuContext, native frame importer, VRAM pool, NV12/P010 converter, YUV stack packer
   detect/         - Detection/tracking vocabulary (detector, filter, tracker, panner traits)
@@ -35,4 +34,4 @@ cargo build -p reco-core --features profiling   # tracing spans; the application
 cargo doc --no-deps -p reco-core --open
 ```
 
-Without the default `gpu` feature, construct `StitchSession::with_executor` with `Executor::Cpu`. Detection/tracking, coverage, immediate and lookahead scheduling, and NV12 sink delivery use the same session implementation. GPU constructors, imports and readback methods require `gpu`. The isolated `reco-core wgpu-free` step in `test-cpu-boundaries` ([`.github/workflows/rust-extended.yml`](../../.github/workflows/rust-extended.yml)) exercises this configuration and checks that its dependency graph excludes `wgpu`.
+Without the default `gpu` feature, construct `Session::with_executor` with `Executor::Cpu`. Detection/tracking, coverage, immediate and lookahead scheduling, and NV12 sink delivery use the same session implementation. GPU constructors, imports and readback methods require `gpu`. The isolated `reco-core wgpu-free` step in `test-cpu-boundaries` ([`.github/workflows/rust-extended.yml`](../../.github/workflows/rust-extended.yml)) exercises this configuration and checks that its dependency graph excludes `wgpu`.

@@ -335,7 +335,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         .on_stream_ready(move |monitor| {
             let _ = stream_ready.set(monitor);
         })
-        .on_progress(move |p: &reco_core::session::types::FrameProgress| {
+        .on_progress(move |p: &reco_core::session::FrameProgress| {
             if let Some(monitor) = stream_progress.get() {
                 let status = monitor.status();
                 if last_stream_status.as_ref() != Some(&status) {
@@ -474,7 +474,6 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     if args.trajectory_path.is_none() && args.tracking_mode == "sweep" {
         job = job.on_session(|session, _source| {
             let max_fov = session
-                .core_mut()
                 .prepare_coverage()
                 .map_err(|error| reco_io::stitch_job::StitchError::Other(error.to_string()))?;
             let sweep_fov = (max_fov * 0.8).clamp(1.0, 50.0);
@@ -662,7 +661,7 @@ fn report_result(result: &reco_io::StitchResult, output: &str) -> anyhow::Result
         output
     };
     anyhow::ensure!(
-        result.completion != reco_core::session::types::RunCompletion::Cancelled,
+        result.completion != reco_core::session::RunCompletion::Cancelled,
         "stitch cancelled after {} frames; finalized output: {}",
         result.frames_processed,
         output
@@ -811,7 +810,7 @@ fn resolve_output_chart(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reco_core::session::types::RunCompletion;
+    use reco_core::session::RunCompletion;
 
     #[test]
     fn partial_export_is_not_reported_as_command_success() {

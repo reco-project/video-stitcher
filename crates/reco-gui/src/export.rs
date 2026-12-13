@@ -347,7 +347,7 @@ pub fn run_export(
         .quality(quality)
         .container(format)
         .resolution(width, height)
-        .on_progress(move |p: &reco_core::session::types::FrameProgress| {
+        .on_progress(move |p: &reco_core::session::FrameProgress| {
             let frames = p.frames_completed;
             // Use the session's own loop clock so progress FPS agrees with
             // ExportTelemetrySink and excludes GPU/decoder/encoder init.
@@ -539,23 +539,19 @@ pub fn run_export(
 
     match job.run(interrupted) {
         Ok(r) => match r.completion {
-            reco_core::session::types::RunCompletion::Completed => {
+            reco_core::session::RunCompletion::Completed => {
                 ExportOutcome::Ok(r.frames_processed, output)
             }
-            reco_core::session::types::RunCompletion::Cancelled
-                if live && r.frames_processed > 0 =>
-            {
+            reco_core::session::RunCompletion::Cancelled if live && r.frames_processed > 0 => {
                 ExportOutcome::Ok(r.frames_processed, output)
             }
-            reco_core::session::types::RunCompletion::Cancelled => ExportOutcome::Cancelled,
+            reco_core::session::RunCompletion::Cancelled => ExportOutcome::Cancelled,
         },
         Err(
             reco_io::stitch_job::StitchError::Encoder(reco_core::sink::SinkError::Cancelled)
-            | reco_io::stitch_job::StitchError::Session(
-                reco_core::session::types::SessionError::Sink(
-                    reco_core::sink::SinkError::Cancelled,
-                ),
-            ),
+            | reco_io::stitch_job::StitchError::Session(reco_core::session::SessionError::Sink(
+                reco_core::sink::SinkError::Cancelled,
+            )),
         ) => ExportOutcome::Cancelled,
         Err(e) => ExportOutcome::Failed(e),
     }

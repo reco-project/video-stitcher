@@ -1,19 +1,16 @@
-//! World-reference and render-space view poses, angular directions and source identity.
+//! World-reference and render-space view poses, angular directions, and camera indices.
 
-/// A requested view in the virtual camera's world-reference frame, before rig tilt/roll correction.
+/// Requested view in the virtual camera's world-reference frame (before rig tilt/roll).
 ///
-/// Panners produce this type. Convert through the calibrated world-to-render operation before rendering; copying the angles into a [`RenderPose`] does not perform that conversion.
-///
-/// A rendered result cannot be submitted as another world-space request:
 /// ```compile_fail
-/// use reco_core::{core::StitchCore, geometry::RenderPose};
-/// fn advance(core: &mut StitchCore) {
-///     core.advance_pose(RenderPose::default(), 0, 1.0 / 30.0);
+/// use reco_core::{Session, geometry::RenderPose};
+/// fn advance(session: &mut Session) {
+///     let _ = session.advance_pose(RenderPose::default(), 0, 1.0 / 30.0);
 /// }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorldPose {
-    /// Horizontal angle in radians relative to the virtual camera's reference forward direction.
+    /// Horizontal angle in radians relative to reference forward.
     pub yaw: f32,
     /// Elevation in radians above the world-reference horizontal plane.
     pub pitch: f32,
@@ -31,52 +28,26 @@ impl Default for WorldPose {
     }
 }
 
-/// A view expressed in the renderer's rig-adjusted yaw/pitch coordinates.
+/// View expressed in rig-adjusted render-space yaw/pitch coordinates.
 ///
-/// Direct viewport controls and render-at-pose methods use this type. It identifies a coordinate frame, not coverage validity: callers must constrain the view separately when source support is required.
-///
-/// World-reference requests cannot be passed directly to render-space APIs:
 /// ```compile_fail
-/// use reco_core::{core::StitchCore, geometry::WorldPose};
-/// fn constrain(core: &mut StitchCore) {
-///     core.constrain_render_pose(WorldPose::default(), WorldPose::default());
+/// use reco_core::{Session, geometry::WorldPose};
+/// fn constrain(session: &mut Session) {
+///     let _ = session.constrain_render_pose(WorldPose::default(), WorldPose::default());
 /// }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RenderPose {
     /// Yaw in radians around the rig-adjusted yaw axis.
     pub yaw: f32,
-
-    /// Pitch in radians around the renderer's pitch axis after yaw.
+    /// Pitch in radians around the pitch axis after yaw.
     pub pitch: f32,
-
-    /// Vertical field of view in degrees (nalgebra `Perspective3`
-    /// convention).
-    ///
-    /// Typical range: 30.0 (zoomed in) to 120.0 (wide). The single
-    /// home for fov: it travels with yaw/pitch in every pose, and the
-    /// render boundary clamps it to `[1, 179]` before building a
-    /// projection matrix. There is no retained pipeline fov state.
+    /// Vertical field of view in degrees (clamped to `[1, 179]` on render).
     pub fov_degrees: f32,
 }
 
-/// An angular direction in the virtual camera's reference frame, without zoom.
-/// Rig tilt and roll are not applied to these world-reference angles.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct YawPitch {
-    /// Horizontal angle in radians.
-    pub yaw: f32,
-    /// Vertical angle in radians; positive looks up.
-    pub pitch: f32,
-}
-
 impl RenderPose {
-    /// The fov this pose renders with: clamped to `[1, 179]` degrees.
-    ///
-    /// The single home for the render-boundary guard - 0 or 180 would
-    /// produce a NaN/Inf projection matrix (GPU) or a degenerate
-    /// frustum tangent (CPU maps). Every place a pose becomes a
-    /// matrix or ray basis goes through this.
+    /// Vertical FOV clamped to `[1, 179]` degrees for matrix/frustum construction.
     pub fn render_fov(&self) -> f32 {
         self.fov_degrees.clamp(1.0, 179.0)
     }
@@ -92,13 +63,16 @@ impl Default for RenderPose {
     }
 }
 
-/// Which camera produced a frame or detection: the index into
-/// `calibration.lenses`, in projection order (for a 2-camera `CameraRig`,
-/// camera 0 is left and camera 1 is right).
-///
-/// A plain index, not an enum: the calibration document is the
-/// authority on how many cameras exist, and serialized forms (the
-/// events JSONL) carry the same integer.
+/// World-reference angular direction without zoom (before rig tilt/roll).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct YawPitch {
+    /// Horizontal angle in radians.
+    pub yaw: f32,
+    /// Vertical angle in radians; positive looks up.
+    pub pitch: f32,
+}
+
+/// Index into `calibration.lenses` in projection order.
 pub type CameraIndex = usize;
 
 #[cfg(test)]
@@ -107,10 +81,17 @@ mod tests {
 
     #[test]
     fn pose_coordinate_types_preserve_serialized_fields() {
-        let value = serde_json::json!({"yaw": 0.25, "pitch": -0.5, "fov_degrees": 60.0});
-        let world: WorldPose = serde_json::from_value(value.clone()).unwrap();
-        let render: RenderPose = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(world).unwrap(), value);
-        assert_eq!(serde_json::to_value(render).unwrap(), value);
+        let v = serde_json::json!({"yaw": 0.25, "pitch": -0.5, "fov_degrees": 60.0});
+        let (w, r): (WorldPose, RenderPose) = (
+            serde_json::from_value(v.clone()).unwrap(),
+            serde_json::from_value(v.clone()).unwrap(),
+        );
+        assert_eq!(
+            (
+                serde_json::to_value(w).unwrap(),
+                serde_json::to_value(r).unwrap()
+            ),
+            (v.clone(), v)
+        );
     }
 }

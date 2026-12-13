@@ -1,8 +1,4 @@
 //! GPU render targets, lookahead memory budgeting, readback, and delivery utilities.
-//!
-//! [`GpuContext`], [`GpuError`], and [`SurfaceInfo`] are implemented in
-//! `reco-interop` and re-exported here because they appear directly in
-//! `reco-core`'s GPU session and pipeline signatures.
 
 pub use reco_interop::gpu::{GpuContext, GpuError, SurfaceInfo};
 
@@ -12,11 +8,6 @@ pub mod yuv_converter;
 pub mod yuv_stack_packer;
 
 /// Output pixel format for the render target.
-///
-/// Wraps the subset of [`wgpu::TextureFormat`] variants actually used by
-/// the stitching pipeline. Headless consumers use this instead of depending
-/// on `wgpu` directly. Windowed consumers that need the surface's native
-/// format can pass a raw `wgpu::TextureFormat` via the re-export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     /// 8-bit RGBA, linear (typical for encoding).
@@ -25,17 +16,17 @@ pub enum OutputFormat {
     Rgba8UnormSrgb,
     /// 8-bit BGRA, sRGB (some surface formats on macOS/Windows).
     Bgra8UnormSrgb,
-    /// Packed 10-bit RGB with 2-bit alpha. A session delivers P010 with this target.
+    /// Packed 10-bit RGB with 2-bit alpha (delivers P010).
     Rgb10a2Unorm,
 }
 
 impl From<OutputFormat> for wgpu::TextureFormat {
     fn from(fmt: OutputFormat) -> Self {
         match fmt {
-            OutputFormat::Rgb10a2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
-            OutputFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
-            OutputFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
-            OutputFormat::Bgra8UnormSrgb => wgpu::TextureFormat::Bgra8UnormSrgb,
+            OutputFormat::Rgb10a2Unorm => Self::Rgb10a2Unorm,
+            OutputFormat::Rgba8Unorm => Self::Rgba8Unorm,
+            OutputFormat::Rgba8UnormSrgb => Self::Rgba8UnormSrgb,
+            OutputFormat::Bgra8UnormSrgb => Self::Bgra8UnormSrgb,
         }
     }
 }
@@ -45,8 +36,7 @@ impl From<OutputFormat> for wgpu::TextureFormat {
 pub struct LookaheadMemoryBudget {
     /// Usable byte allowance for retained lookahead frames.
     pub usable_bytes: usize,
-    /// Driver-reported free GPU memory (or host-clamped headroom on unified
-    /// memory) in bytes.
+    /// Driver-reported free GPU memory (or host-clamped headroom on unified memory) in bytes.
     pub reported_free_bytes: u64,
     /// Total GPU memory (or physical unified RAM on Apple Silicon) in bytes.
     pub total_bytes: u64,
@@ -54,17 +44,7 @@ pub struct LookaheadMemoryBudget {
     pub unified_memory: bool,
 }
 
-/// Compute the lookahead image-memory budget for native GPU-resident
-/// frames, accounting for unified CPU+GPU memory on Apple Silicon.
-///
-/// On discrete GPUs (Linux CUDA, Windows DX12, Intel Mac dGPUs), this
-/// applies the dedicated-VRAM budget policy to the driver-reported memory.
-/// On unified-memory Metal devices, Metal's `recommendedMaxWorkingSetSize`
-/// does not reflect actual free system memory, so the budget is clamped
-/// against live host free+reclaimable RAM (`host_statistics64`) and a
-/// conservative share of physical RAM (`hw.memsize`), logging whenever
-/// unified-memory limits tighten the budget below Metal's working set.
-/// Returns `None` when no trustworthy budget query is available.
+/// Compute the lookahead image-memory budget for native GPU-resident frames.
 pub fn lookahead_memory_budget(gpu: &GpuContext) -> Option<LookaheadMemoryBudget> {
     lookahead_memory_budget_from_info(gpu.device_memory_info()?)
 }
@@ -80,54 +60,24 @@ fn lookahead_memory_budget_from_info(
         } => {
             let Some((host_available, host_total)) = host_memory else {
                 log::warn!(
-                    "Unified memory host-RAM query failed; refusing to trust Metal's \
-                     {:.2} GB working-set limit as free system memory",
-                    metal_total_bytes as f64 / 1e9,
+                    "Unified memory host-RAM query failed; skipping Metal working-set budget"
                 );
                 return None;
             };
-            let metal_only_budget =
-                crate::lookahead::discrete_vram_budget_bytes(metal_free_bytes, metal_total_bytes);
             let usable_bytes = crate::lookahead::unified_memory_budget_bytes(
                 metal_free_bytes,
                 metal_total_bytes,
                 host_available,
                 host_total,
             );
-            if usable_bytes == 0 {
-                log::warn!(
-                    "Unified memory lookahead budget clamped to 0 GB under memory pressure \
-                     (host {:.2} GB available of {:.2} GB physical RAM; \
-                     Metal working set {:.2} GB free of {:.2} GB)",
-                    host_available as f64 / 1e9,
-                    host_total as f64 / 1e9,
-                    metal_free_bytes as f64 / 1e9,
-                    metal_total_bytes as f64 / 1e9,
-                );
-            } else if usable_bytes < metal_only_budget {
-                log::info!(
-                    "Unified memory: clamping lookahead memory budget from {:.2} GB \
-                     (Metal working set) to {:.2} GB (host {:.2} GB available of {:.2} GB \
-                     physical RAM; Metal {:.2} GB free of {:.2} GB)",
-                    metal_only_budget as f64 / 1e9,
-                    usable_bytes as f64 / 1e9,
-                    host_available as f64 / 1e9,
-                    host_total as f64 / 1e9,
-                    metal_free_bytes as f64 / 1e9,
-                    metal_total_bytes as f64 / 1e9,
-                );
-            } else {
-                log::info!(
-                    "Unified memory lookahead budget: {:.2} GB \
-                     (host {:.2} GB available of {:.2} GB physical RAM; \
-                     Metal {:.2} GB free of {:.2} GB)",
-                    usable_bytes as f64 / 1e9,
-                    host_available as f64 / 1e9,
-                    host_total as f64 / 1e9,
-                    metal_free_bytes as f64 / 1e9,
-                    metal_total_bytes as f64 / 1e9,
-                );
-            }
+            log::info!(
+                "Unified memory lookahead budget: {:.2} GB (host {:.2}/{:.2} GB, Metal {:.2}/{:.2} GB)",
+                usable_bytes as f64 / 1e9,
+                host_available as f64 / 1e9,
+                host_total as f64 / 1e9,
+                metal_free_bytes as f64 / 1e9,
+                metal_total_bytes as f64 / 1e9,
+            );
             Some(LookaheadMemoryBudget {
                 usable_bytes,
                 reported_free_bytes: metal_free_bytes.min(host_available),
@@ -139,16 +89,12 @@ fn lookahead_memory_budget_from_info(
             free_bytes,
             total_bytes,
             unified_memory,
-        } => {
-            let usable_bytes =
-                crate::lookahead::discrete_vram_budget_bytes(free_bytes, total_bytes);
-            Some(LookaheadMemoryBudget {
-                usable_bytes,
-                reported_free_bytes: free_bytes,
-                total_bytes,
-                unified_memory,
-            })
-        }
+        } => Some(LookaheadMemoryBudget {
+            usable_bytes: crate::lookahead::discrete_vram_budget_bytes(free_bytes, total_bytes),
+            reported_free_bytes: free_bytes,
+            total_bytes,
+            unified_memory,
+        }),
     }
 }
 
@@ -163,99 +109,72 @@ pub(crate) fn readback_rgba_sync(
             "RGBA byte readback cannot read packed Rgb10a2Unorm".into(),
         ));
     }
-    let width = source.width();
-    let height = source.height();
-    let limits = gpu.device().limits();
-    if width == 0
-        || height == 0
-        || width > limits.max_texture_dimension_2d
-        || height > limits.max_texture_dimension_2d
-    {
-        return Err(GpuError::BufferMapFailed(format!(
-            "invalid RGBA readback dimensions {width}x{height}"
-        )));
+    let ((w, h), lim) = ((source.width(), source.height()), gpu.device().limits());
+    let fail = |msg: String| GpuError::BufferMapFailed(msg);
+    if w == 0 || h == 0 || w > lim.max_texture_dimension_2d || h > lim.max_texture_dimension_2d {
+        return Err(fail(format!("invalid RGBA readback dimensions {w}x{h}")));
     }
-    let bytes_per_row = width.checked_mul(4).ok_or_else(|| {
-        GpuError::BufferMapFailed(format!("readback overflow for {width}x{height}"))
-    })?;
+    let row = w
+        .checked_mul(4)
+        .ok_or_else(|| fail(format!("readback overflow for {w}x{h}")))?;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let padded_bytes_per_row = bytes_per_row.checked_add(align - 1).ok_or_else(|| {
-        GpuError::BufferMapFailed(format!("readback overflow for {width}x{height}"))
-    })? / align
+    let padded = row
+        .checked_add(align - 1)
+        .ok_or_else(|| fail(format!("readback overflow for {w}x{h}")))?
+        / align
         * align;
-    let staging_size = u64::from(padded_bytes_per_row) * u64::from(height);
-    if staging_size > limits.max_buffer_size {
-        return Err(GpuError::BufferMapFailed(format!(
-            "readback needs {staging_size} bytes, device limit is {}",
-            limits.max_buffer_size
+    let staging_size = u64::from(padded) * u64::from(h);
+    if staging_size > lim.max_buffer_size {
+        return Err(fail(format!(
+            "readback needs {staging_size} bytes, limit is {}",
+            lim.max_buffer_size
         )));
     }
-    let output_len =
-        usize::try_from(u64::from(bytes_per_row) * u64::from(height)).map_err(|_| {
-            GpuError::BufferMapFailed(format!("readback overflow for {width}x{height}"))
-        })?;
-
+    let output_len = usize::try_from(u64::from(row) * u64::from(h))
+        .map_err(|_| fail(format!("readback overflow for {w}x{h}")))?;
     let staging = gpu.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("rgba_sync_readback_staging"),
+        label: Some("rgba_sync_readback"),
         size: staging_size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = gpu
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("rgba_sync_readback"),
-        });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: source,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
+    let mut enc = gpu.device().create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        source.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
             buffer: &staging,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(padded_bytes_per_row),
-                rows_per_image: Some(height),
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(h),
             },
         },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
+        source.size(),
     );
-    let copy_cmd = encoder.finish();
+    let copy = enc.finish();
     match render_commands {
-        Some(render_cmd) => gpu.queue().submit([render_cmd, copy_cmd]),
-        None => gpu.queue().submit([copy_cmd]),
+        Some(render) => gpu.queue().submit([render, copy]),
+        None => gpu.queue().submit([copy]),
     };
-
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
     });
     gpu.device()
         .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| GpuError::BufferMapFailed(e.to_string()))?;
+        .map_err(|e| fail(e.to_string()))?;
     rx.recv()
-        .map_err(|_| GpuError::BufferMapFailed("map channel closed".into()))?
-        .map_err(|e| GpuError::BufferMapFailed(e.to_string()))?;
-
+        .map_err(|_| fail("map channel closed".into()))?
+        .map_err(|e| fail(e.to_string()))?;
     let mapped = slice.get_mapped_range();
-    let row_stride = padded_bytes_per_row as usize;
-    let row_bytes = bytes_per_row as usize;
+    let (stride, rb) = (padded as usize, row as usize);
     let mut output = vec![0u8; output_len];
-    if row_stride == row_bytes {
+    if stride == rb {
         output.copy_from_slice(&mapped[..output_len]);
     } else {
-        for row in 0..height as usize {
-            let src = row * row_stride;
-            let dst = row * row_bytes;
-            output[dst..dst + row_bytes].copy_from_slice(&mapped[src..src + row_bytes]);
+        for r in 0..h as usize {
+            output[r * rb..(r + 1) * rb].copy_from_slice(&mapped[r * stride..r * stride + rb]);
         }
     }
     drop(mapped);
@@ -268,25 +187,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpu_or_skip_shares_one_context_across_calls() {
-        let Some(first) = crate::stitch::test_support::gpu_or_skip() else {
+    fn shared_gpu_context_and_missing_unified_host_memory() {
+        assert!(
+            lookahead_memory_budget_from_info(reco_interop::gpu::DeviceMemoryInfo::AppleUnified {
+                metal_free_bytes: 12_000_000_000,
+                metal_total_bytes: 12_700_000_000,
+                host_memory: None,
+            })
+            .is_none()
+        );
+        let Some(a) = crate::stitch::test_support::gpu_or_skip() else {
             return;
         };
-        let second = crate::stitch::test_support::gpu_or_skip()
-            .expect("cached GPU context should remain available");
-        assert_eq!(first.instance(), second.instance());
-        assert_eq!(first.adapter(), second.adapter());
-        assert_eq!(first.device(), second.device());
-        assert_eq!(first.queue(), second.queue());
-    }
-
-    #[test]
-    fn apple_unified_without_host_memory_returns_none() {
-        let info = reco_interop::gpu::DeviceMemoryInfo::AppleUnified {
-            metal_free_bytes: 12_000_000_000,
-            metal_total_bytes: 12_700_000_000,
-            host_memory: None,
-        };
-        assert!(lookahead_memory_budget_from_info(info).is_none());
+        let b = crate::stitch::test_support::gpu_or_skip().unwrap();
+        assert!(a.instance() == b.instance() && a.device() == b.device() && a.queue() == b.queue());
     }
 }

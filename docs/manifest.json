@@ -53,7 +53,7 @@
       "slug": "api-reference",
       "title": "API Reference",
       "icon": "code",
-      "description": "Rust library entry points, StitchSession & StitchCore, pluggable traits, and Cargo feature flags."
+      "description": "Rust library entry points, Session API, pluggable traits, and Cargo feature flags."
     }
   ],
   "catalogs": [

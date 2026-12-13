@@ -131,11 +131,11 @@ impl ProgressReporter {
 /// The caller owns capture shutdown and output finalization.
 #[cfg(feature = "gstreamer")]
 pub(crate) fn run_capture_source(
-    session: &mut reco_core::session::StitchSession,
+    session: &mut reco_core::Session,
     source: &mut dyn reco_core::source::FrameSource,
     frame_limit: u64,
     interrupted: &std::sync::atomic::AtomicBool,
-) -> Result<reco_core::session::types::RunResult, reco_core::session::types::SessionError> {
+) -> Result<reco_core::session::RunResult, reco_core::session::SessionError> {
     let reporter = ProgressReporter::new(30);
     session.run(
         source,
@@ -151,12 +151,12 @@ pub(crate) fn run_capture_source(
 /// Keep capture sources inside the callback so they stop before finalization.
 #[cfg(feature = "gstreamer")]
 pub(crate) fn run_capture<T>(
-    session: &mut reco_core::session::StitchSession,
-    capture: impl FnOnce(&mut reco_core::session::StitchSession) -> anyhow::Result<T>,
+    session: &mut reco_core::Session,
+    capture: impl FnOnce(&mut reco_core::Session) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let result = (|| {
-        if session.core().constrained_look() {
-            session.core_mut().prepare_coverage()?;
+        if session.constrained_look() {
+            session.prepare_coverage()?;
         }
         capture(session)
     })();
@@ -182,7 +182,7 @@ mod tests {
     use reco_core::geometry::RenderPose;
     use reco_core::projection::Cylinder;
     use reco_core::render::viewport::ViewportSize;
-    use reco_core::session::{SinkDelivery, SinkErrorPolicy, SinkOptions, StitchSession};
+    use reco_core::session::{Session, SessionConfig, SinkDelivery, SinkErrorPolicy, SinkOptions};
     use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
     use reco_core::source::{FrameSet, Yuv420pData};
     use reco_core::stitch::{CpuExecutor, Executor};
@@ -222,11 +222,11 @@ mod tests {
         }
     }
 
-    pub(super) fn session(gpu: bool) -> StitchSession {
+    pub(super) fn session(gpu: bool) -> Session {
         session_with_format(gpu, false)
     }
 
-    pub(super) fn session_with_format(gpu: bool, nv12: bool) -> StitchSession {
+    pub(super) fn session_with_format(gpu: bool, nv12: bool) -> Session {
         let calibration = Calibration::new(
             vec![Lens::flat(64, 32)],
             Cylinder::default(),
@@ -241,22 +241,26 @@ mod tests {
             height: 32,
         };
         if gpu {
-            StitchSession::builder()
-                .calibration(calibration)
-                .stream_layout(vec![(64, 32)])
-                .viewport_size(size)
-                .input_format(if nv12 {
-                    reco_core::render::renderer::InputFormat::Nv12
-                } else {
-                    reco_core::render::renderer::InputFormat::Yuv420p
-                })
-                .build()
-                .unwrap()
+            let gpu = reco_core::gpu::GpuContext::new_blocking().unwrap();
+            Session::with_gpu(
+                gpu,
+                SessionConfig {
+                    calibration,
+                    stream_layout: vec![(64, 32)].into(),
+                    viewport_size: size,
+                    output_format: reco_core::gpu::OutputFormat::Rgba8Unorm,
+                    input_format: if nv12 {
+                        reco_core::render::renderer::InputFormat::Nv12
+                    } else {
+                        reco_core::render::renderer::InputFormat::Yuv420p
+                    },
+                },
+            )
+            .unwrap()
         } else {
-            StitchSession::with_executor(Executor::Cpu(Box::new(
+            Session::with_executor(Executor::Cpu(Box::new(
                 CpuExecutor::new(calibration, size, vec![(64, 32)], false).unwrap(),
             )))
-            .unwrap()
         }
     }
 
@@ -264,7 +268,7 @@ mod tests {
         for fail_capture in [true, false] {
             for fail_finish in [false, true] {
                 let mut session = session(gpu);
-                session.core_mut().set_constrained_look(false);
+                session.set_constrained_look(false);
                 let events = Arc::new(Mutex::new(Vec::new()));
                 session
                     .add_sink(
@@ -334,13 +338,10 @@ mod tests {
     fn coverage_is_ready_before_capture_opens() {
         for constrained in [true, false] {
             let mut session = session(false);
-            session.core_mut().set_constrained_look(constrained);
-            assert!(session.core().coverage_max_fov_degrees().is_none());
+            session.set_constrained_look(constrained);
+            assert!(session.coverage_max_fov_degrees().is_none());
             run_capture(&mut session, |session| {
-                assert_eq!(
-                    session.core().coverage_max_fov_degrees().is_some(),
-                    constrained
-                );
+                assert_eq!(session.coverage_max_fov_degrees().is_some(), constrained);
                 Ok(())
             })
             .unwrap();
@@ -350,9 +351,9 @@ mod tests {
     #[test]
     fn unusable_coverage_finalizes_outputs_without_opening_capture() {
         let mut session = session(false);
-        let mut calibration = session.core().calibration().clone();
+        let mut calibration = session.calibration().clone();
         calibration.projection = Cylinder::default().into();
-        session.core_mut().update_calibration(calibration).unwrap();
+        session.update_calibration(calibration).unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         session
             .add_sink(

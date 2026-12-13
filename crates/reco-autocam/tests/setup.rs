@@ -3,8 +3,8 @@
 use std::sync::{Arc, Mutex};
 
 use reco_autocam::{AutocamConfig, TrackingMode, setup_autocam};
+use reco_core::Session;
 use reco_core::calibration::{Calibration, Framing, Lens};
-use reco_core::core::StitchCore;
 use reco_core::detect::pipeline_event::{PipelineEvent, PipelineEventSink};
 use reco_core::geometry::WorldPose;
 use reco_core::projection::Cylinder;
@@ -47,7 +47,7 @@ fn sweep_needs_no_model_or_detector_and_uses_source_fps() {
             false,
         )
         .unwrap();
-        let mut core = StitchCore::new(Executor::Cpu(Box::new(executor))).unwrap();
+        let mut core = Session::with_executor(Executor::Cpu(Box::new(executor)));
         core.set_constrained_look(false);
         assert!(setup_autocam(&mut core, &config, fps, false).unwrap());
         assert!(!core.detection_due(0));

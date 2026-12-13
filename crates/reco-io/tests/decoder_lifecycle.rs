@@ -354,7 +354,7 @@ fn file_counts_unknown_rates_and_rate_mismatch_guards() {
 fn job_setup_completion_lookahead_and_failed_teardown_order() {
     use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
     use reco_core::detect::pipeline_event::{PipelineEvent, PipelineEventSink};
-    use reco_core::session::{SinkDelivery, SinkErrorPolicy, SinkOptions, types::RunCompletion};
+    use reco_core::session::{RunCompletion, SinkDelivery, SinkErrorPolicy, SinkOptions};
     use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
     use reco_core::source::{SourceError, SourceFrame, SourceInfo, StreamLayout};
     use reco_io::stitch_job::StitchError;
@@ -376,7 +376,7 @@ fn job_setup_completion_lookahead_and_failed_teardown_order() {
         .audio(reco_io::output::AudioMode::Disabled)
         .encoder_name("libx264")
         .on_session(|s, _| {
-            s.core_mut().set_constrained_look(false);
+            s.set_constrained_look(false);
             Ok(())
         })
     };
@@ -446,7 +446,7 @@ fn job_setup_completion_lookahead_and_failed_teardown_order() {
     .lookahead_memory_limit(1024 * 1024)
     .on_session(|s, src| {
         assert!(!src.is_gpu_resident());
-        s.core_mut().set_constrained_look(false);
+        s.set_constrained_look(false);
         Ok(())
     })
     .run(&Arc::default())
@@ -559,7 +559,7 @@ fn job_setup_completion_lookahead_and_failed_teardown_order() {
                 .resolution(64, 32)
                 .encoder_name("libx264")
                 .on_session(move |s, _| {
-                    s.core_mut().set_constrained_look(false);
+                    s.set_constrained_look(false);
                     s.set_event_sink(Box::new(core));
                     s.add_sink(
                         Box::new(sink),
@@ -649,7 +649,7 @@ fn job_setup_completion_lookahead_and_failed_teardown_order() {
         .encoder_name("libx264")
         .lookahead(lookahead)
         .on_session(move |s, _| {
-            s.core_mut().set_constrained_look(false);
+            s.set_constrained_look(false);
             s.set_detector(Box::new(FailAfter(12)));
             s.add_sink(
                 Box::new(PrefixSink(finishes_cb)),
@@ -1129,7 +1129,7 @@ fn cuda_decode_lookahead_chained_and_seek_smoke() {
     .lookahead_memory_limit(16 * 1024 * 1024)
     .on_session(|s, src| {
         assert!(src.is_gpu_resident());
-        s.core_mut().set_constrained_look(false);
+        s.set_constrained_look(false);
         Ok(())
     })
     .run(&Arc::default())

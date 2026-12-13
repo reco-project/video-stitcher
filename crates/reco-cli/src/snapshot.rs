@@ -31,7 +31,7 @@ struct SnapshotJob {
 /// Writes periodic JPEG snapshots of the stitched output to disk.
 ///
 /// Created once per camera session and attached via
-/// `StitchSession::add_sink`; the session finalizes it with the other
+/// `Session::add_sink`; the session finalizes it with the other
 /// sinks.
 pub(crate) struct SnapshotWriter {
     /// Kept alive to prevent the background thread from exiting early.

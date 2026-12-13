@@ -25,13 +25,13 @@ Instead of reading back full 32-bit RGBA frames over PCIe, `YuvConverter` runs a
 
 - **8-bit NV12** (`rgba_to_nv12`) — 1.5 bytes/pixel (2.7× less readback bandwidth than RGBA); width is rounded down to a multiple of 4 and height to even.
 - **10-bit P010** (`rgba_to_p010`) — 3 bytes/pixel from `Rgb10a2Unorm` for end-to-end HDR exports; even width and height.
-- **Triple-buffered staging ring** — Uses 3 `MAP_READ` staging buffers and 3 reused host readback buffers, submitting render, compute conversion, and buffer copy in a single `queue.submit`. This introduces a 2-frame latency while letting GPU rendering, GPU-to-CPU copy, and CPU/HW encoding overlap. Always drain trailing frames at end-of-stream (`StitchSession::finish` handles this automatically).
+- **Triple-buffered staging ring** — Uses 3 `MAP_READ` staging buffers and 3 reused host readback buffers, submitting render, compute conversion, and buffer copy in a single `queue.submit`. This introduces a 2-frame latency while letting GPU rendering, GPU-to-CPU copy, and CPU/HW encoding overlap. Always drain trailing frames at end-of-stream (`Session::finish` handles this automatically).
 
 <!-- visual:triple-buffer -->
 
 ## Async Sink Threads
 
-`StitchSession` decouples rendering from encoding via `SinkDelivery::Threaded { queue_depth }` (default `queue_depth = 2` in `StitchJob`). Each sink runs on its own worker thread with a pre-allocated ring of `queue_depth + 1` recycled buffers.
+`Session` decouples rendering from encoding via `SinkDelivery::Threaded { queue_depth }` (default `queue_depth = 2` in `StitchJob`). Each sink runs on its own worker thread with a pre-allocated ring of `queue_depth + 1` recycled buffers.
 
 - If an encoder falls behind rendering, the bounded queue blocks the render thread and records stalls in `TelemetrySnapshot` (`backpressure_stalls`, `backpressure_ms`).
 - Non-blocking taps can use `SinkDelivery::Inline` to borrow readback slices without copying.
@@ -48,7 +48,7 @@ Pass `--no-zero-copy` on the CLI if you need host-memory frames (for example, wh
 
 ## Lookahead Memory Budgets
 
-AI tracking lookahead buffers `N + 1` decoded frames ahead of the virtual camera so pans anticipate play smoothly. Reco bounds retained lookahead image storage (tested in `crates/reco-core/src/lookahead.rs` and `crates/reco-core/src/session/tests/lookahead.rs`), covering retained frame payloads rather than total process memory or driver overhead:
+AI tracking lookahead buffers `N + 1` decoded frames ahead of the virtual camera so pans anticipate play smoothly. Reco bounds retained lookahead image storage (tested in `crates/reco-core/src/lookahead.rs` and `crates/reco-core/src/session/tests.rs`), covering retained frame payloads rather than total process memory or driver overhead:
 
 - **Discrete GPUs (Linux CUDA / Windows DXGI / Intel Mac):** Caps the native lookahead pool at `min(free - 512 MiB, 70% total)` VRAM when a VRAM query is available (falling back to allocation-time error handling if unavailable).
 - **Unified memory (Apple Silicon):** Caps against both Metal's working-set headroom (`min(free - 512 MiB, 70% working set)`) and host memory headroom (`min(25% total, 50% available, available - 2 GiB)`).
@@ -58,7 +58,7 @@ When the retained-image allowance is exceeded, Reco fails with an error reportin
 
 ## Telemetry & Profiling
 
-- **Always-on telemetry:** `TelemetryCollector` records disjoint per-frame pipeline timings (`source_wait`, `upload`, `detection`, `tracking`, `stitch`, `readback`, `submit`, `sink_wait`) in a zero-allocation 256-frame ring buffer without GPU sync points; `StitchSession::telemetry_snapshot` combines those samples with per-sink worker statistics, fixed structural pipeline delay, bottleneck classification, and session health (`crates/reco-core/src/telemetry.rs`, `crates/reco-core/src/session/mod.rs`). In `reco-gui`, expand **Export diagnostics** in the `Adjust` tab to see live FPS, p99 frame time, stage breakdown, bottleneck, pipeline delay, health, and encoder backpressure.
+- **Always-on telemetry:** `TelemetryCollector` records disjoint per-frame pipeline timings (`source_wait`, `upload`, `detection`, `tracking`, `stitch`, `readback`, `submit`, `sink_wait`) in a zero-allocation 256-frame ring buffer without GPU sync points; `Session::telemetry_snapshot` combines those samples with per-sink worker statistics, fixed structural pipeline delay, bottleneck classification, and session health (`crates/reco-core/src/telemetry.rs`, `crates/reco-core/src/session/mod.rs`). In `reco-gui`, expand **Export diagnostics** in the `Adjust` tab to see live FPS, p99 frame time, stage breakdown, bottleneck, pipeline delay, health, and encoder backpressure.
 - **Perfetto / Chrome traces:** Build `reco-cli` with `--features profiling` to emit `reco-trace.json` via `tracing-chrome`, viewable in [Perfetto UI](https://ui.perfetto.dev) or `chrome://tracing`:
 
 ```bash

@@ -13,11 +13,11 @@ reco-core and reco-io.
 
 ### N16. Recording lags preview and drops frames during panning (resolved)
 
-`PreviewBridge` wraps `StitchSession` directly. Quick recording attaches `FfmpegFileEncoder` as a threaded `OutputSink` (`SinkOptions::threaded(4)`), presents and converts each frame in a single stitch render pass (`present_preview_frame`), drops the 1-in-5 display throttle, drains cleanly via `finish_sinks()`, and surfaces sink/finalization errors via UI toasts.
+`PreviewBridge` wraps `Session` directly. Quick recording attaches `FfmpegFileEncoder` as a threaded `OutputSink` (`SinkOptions::threaded(4)`), presents and converts each frame in a single stitch render pass (`present_preview_frame`), drops the 1-in-5 display throttle, drains cleanly via `finish_sinks()`, and surfaces sink/finalization errors via UI toasts.
 
 ### N20. Preview recording has no image-associated presentation timeline (resolved)
 
-Interactive recording generates strictly monotonic wall-clock `pts_us` timestamps at presentation time (`RecordingClock`), passes them into `StitchSession::present_preview_frame` (and a trailing hold frame on stop-after-pause), and preserves them through the session's triple-buffered GPU readback into the file sink.
+Interactive recording generates strictly monotonic wall-clock `pts_us` timestamps at presentation time (`RecordingClock`), passes them into `Session::present_preview_frame` (and a trailing hold frame on stop-after-pause), and preserves them through the session's triple-buffered GPU readback into the file sink.
 
 ### N21. Native file preview delivery (resolved)
 

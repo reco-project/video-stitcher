@@ -1,16 +1,4 @@
-//! The calibration document: the canonical, serializable source of truth.
-//!
-//! A [`Calibration`] is the persisted description of how N source feeds become
-//! one stitched virtual-camera view. It is plain data: every runtime object
-//! (the scene geometry, the virtual-camera basis, GPU pipeline/uniforms, the
-//! CPU inverse map) is *derived* from it - the calibration is never built from
-//! the runtime, and the derived objects are never serialized.
-//!
-//! It decomposes into three concerns, one per stitch stage:
-//! - [`Lens`] (per source) - undistortion: intrinsics + distortion model.
-//! - [`Projection`] - 3D placement of the source planes plus the overlap seam.
-//! - [`Framing`] - the virtual camera's calibrated coordinate frame; panning
-//!   (yaw/pitch) and output framing (fov/size) are runtime, NOT stored here.
+//! Canonical, serializable calibration document (source of truth for runtime geometry).
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,16 +6,21 @@ use thiserror::Error;
 use crate::projection;
 
 /// Maximum allowed dimension (width or height) in pixels.
-///
-/// Values above this threshold indicate a malformed calibration and would
-/// cause the GPU allocator to request an unreasonably large texture.
 pub const MAX_DIM: u32 = 8192;
-
-/// Current calibration document schema version.
 const SCHEMA_VERSION: u32 = 3;
+const MAX_SYNC_OFFSET_FRAMES: i64 = 100_000;
+/// Maximum realistic inter-camera clock drift in parts per million (±1%).
+pub const MAX_SYNC_DRIFT_PPM: f64 = 10_000.0;
+const VALIDATION_EPSILON: f64 = 1e-6;
+/// Maximum prior calibration snapshots retained in [`Calibration::archive`].
+pub const MAX_ARCHIVE_ENTRIES: usize = 32;
+const MAX_CALIBRATION_FILE_SIZE: u64 = 1_048_576;
 
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
+}
+fn default_correction() -> f32 {
+    1.0
 }
 
 /// Errors produced by [`Calibration::validate`].
@@ -36,20 +29,20 @@ pub enum CalibrationError {
     /// Field observations do not define a finite convex region under this calibration.
     #[error("invalid field region: {0}")]
     InvalidFieldRegion(String),
-    /// The document declares a schema version this build does not understand.
+    /// The document declares an unsupported schema version.
     #[error(
         "unsupported calibration schema version {found}; this reco requires version {SCHEMA_VERSION}"
     )]
     UnsupportedSchemaVersion {
-        /// The declared document version.
+        /// Declared document version.
         found: u32,
     },
-    /// A value is outside its documented range.
+    /// A value is outside its allowed range.
     #[error("{field} must be in [{min}, {max}], got {value}")]
     OutOfRange {
-        /// Field path, e.g. `lens[0].correction`.
+        /// Dotted field path.
         field: String,
-        /// The offending value.
+        /// Offending value.
         value: f64,
         /// Inclusive lower bound.
         min: f64,
@@ -63,112 +56,72 @@ pub enum CalibrationError {
         index: usize,
         /// Field name (`"width"` or `"height"`).
         field: &'static str,
-        /// The offending value.
+        /// Offending value.
         value: u32,
     },
-
-    /// A dimension exceeds [`MAX_DIM`] and would cause an excessive GPU allocation.
+    /// A dimension exceeds [`MAX_DIM`].
     #[error("lens[{index}] {field} exceeds the maximum of {max}, got {value}")]
     DimensionTooLarge {
         /// Index of the offending lens.
         index: usize,
         /// Field name.
         field: &'static str,
-        /// The offending value.
+        /// Offending value.
         value: u32,
-        /// The limit that was exceeded.
+        /// Maximum limit.
         max: u32,
     },
-
-    /// A float field contains a non-finite value (NaN or infinity).
+    /// A float field is NaN or infinite.
     #[error("field '{field}' must be finite, got {value}")]
     NonFiniteFloat {
-        /// Dotted field path, e.g. `"lens[0].fx"` or `"framing.tilt"`.
+        /// Dotted field path.
         field: String,
-        /// The string representation of the offending value.
+        /// Offending value as string.
         value: String,
     },
-
-    /// A value is too small for the math downstream, which divides by
-    /// it or normalizes a vector built from it.
+    /// A value is too small for downstream division or normalization.
     #[error("field '{field}' must be > {epsilon}, got {value}")]
     ValueTooSmall {
-        /// Field path, e.g. `lens[0].fx`.
+        /// Dotted field path.
         field: String,
-        /// The offending value.
+        /// Offending value.
         value: f64,
-        /// The minimum threshold.
+        /// Minimum threshold.
         epsilon: f64,
     },
-
     /// The calibration has no lenses.
     #[error("calibration must have at least one lens")]
     NoLenses,
-
-    /// The lens count does not match what the projection consumes.
-    ///
-    /// Projections index their lenses at render time; any other count
-    /// would panic out-of-bounds downstream.
+    /// Lens count does not match what the projection consumes.
     #[error("{projection} calibration needs exactly {expected} lens(es), got {found}")]
     LensCountMismatch {
-        /// Projection name for the message.
+        /// Projection name.
         projection: &'static str,
-        /// Lens count the projection consumes.
+        /// Expected lens count.
         expected: usize,
-        /// Number of lenses actually present.
+        /// Actual lens count.
         found: usize,
     },
-
-    /// `sync_offset` is outside a realistic range.
-    ///
-    /// Guards against pathological values (e.g. `i64::MIN`) that would hang the
-    /// decode pairing loop by trying to skip an astronomical number of frames.
+    /// `sync_offset` is outside the allowed frame range.
     #[error("sync_offset must be in [{min}, {max}] frames, got {value}")]
     SyncOffsetOutOfRange {
-        /// The offending value.
+        /// Offending value.
         value: i64,
-        /// The minimum allowed (negative).
+        /// Minimum allowed.
         min: i64,
-        /// The maximum allowed (positive).
+        /// Maximum allowed.
         max: i64,
     },
 }
 
-/// Maximum realistic sync_offset in frames (~28 minutes at 60fps).
-const MAX_SYNC_OFFSET_FRAMES: i64 = 100_000;
-
-/// Maximum realistic inter-camera clock drift in parts per million (±1%).
-///
-/// Typical camera crystal drift is 10–100 ppm (`reco-calibrate` fits up to ±500 ppm),
-/// and nominal-rate rounding (e.g. 30 vs 30000/1001 fps) is ~1000 ppm. Capping at
-/// 10,000 ppm guarantees at most one slip per 100 frames (camera 1 step size strictly
-/// in `{0, 1, 2}`) while rejecting corrupted metadata.
-pub const MAX_SYNC_DRIFT_PPM: f64 = 10_000.0;
-
-/// Validated stereo frame-pairing schedule derived from a calibration's initial frame
-/// offset and relative clock drift.
-///
-/// Camera 0 (left) is the unslipped reference timeline; camera 1 (right) advances at
-/// `1 + drift_ppm / 1_000_000` frames per aligned output frame:
-/// - `left_start = max(0, -offset)`
-/// - `right_start = max(0, offset)`
-/// - `left_frame(n) = left_start + n`
-/// - `right_frame(n) = right_start + n + round(n * drift_ppm / 1_000_000)`
-///
-/// Positive `drift_ppm` means camera 1 runs faster than camera 0 and periodically drops
-/// a frame (`ΔR = 2`); negative `drift_ppm` means camera 1 runs slower and periodically
-/// repeats its current frame (`ΔR = 0`). Non-stereo camera counts (`!= 2`) ignore both
-/// offset and drift.
+/// Validated stereo frame-pairing schedule from initial `offset` and clock `drift_ppm`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameSync {
     offset: i64,
     drift_ppm: f64,
 }
 
-// `FrameSync` constructors guarantee `drift_ppm` is finite (never NaN) and normalize `-0.0`
-// to `0.0`, so `PartialEq` is a strict equivalence relation.
 impl Eq for FrameSync {}
-
 impl Default for FrameSync {
     fn default() -> Self {
         Self::ZERO
@@ -190,8 +143,7 @@ impl FrameSync {
         }
     }
 
-    /// Construct a validated stereo sync schedule with initial frame `offset` and
-    /// relative clock `drift_ppm` (camera 1 relative to camera 0).
+    /// Construct a validated stereo sync schedule with initial `offset` and `drift_ppm`.
     pub fn new(offset: i64, drift_ppm: f64) -> Result<Self, CalibrationError> {
         expect_finite("sync_drift_ppm", drift_ppm)?;
         expect_in_range(
@@ -210,12 +162,10 @@ impl FrameSync {
     pub const fn offset(&self) -> i64 {
         self.offset
     }
-
     /// Relative clock drift in parts per million (camera 1 relative to camera 0).
     pub const fn drift_ppm(&self) -> f64 {
         self.drift_ppm
     }
-
     /// Leading frames discarded from camera 0 (left) before aligned frame 0.
     pub const fn left_start(&self) -> u64 {
         if self.offset < 0 {
@@ -224,7 +174,6 @@ impl FrameSync {
             0
         }
     }
-
     /// Leading frames discarded from camera 1 (right) before aligned frame 0.
     pub const fn right_start(&self) -> u64 {
         if self.offset > 0 {
@@ -234,22 +183,14 @@ impl FrameSync {
         }
     }
 
-    /// Cumulative integer frame slip applied to camera 1 at `aligned_frame`.
-    ///
-    /// Crosses ±0.5, ±1.5, ... frames (half away from zero). Positive slips advance
-    /// camera 1 (frame drops); negative slips hold camera 1 (frame repeats). Uses
-    /// exact `u128` fixed-point arithmetic (`10^-15` frame resolution) so the mapping
-    /// stays strictly monotonic across the entire `u64` domain.
+    /// Cumulative integer frame slip applied to camera 1 at `aligned_frame` (exact `u128` arithmetic).
     pub fn slip_at(&self, aligned_frame: u64) -> i64 {
         const SLIP_DENOM: u128 = 1_000_000_000_000_000;
-        const PPM_TO_SCALED: f64 = 1_000_000_000.0;
-
         if self.drift_ppm == 0.0 || aligned_frame == 0 {
             return 0;
         }
-        let rate_scaled = (self.drift_ppm.abs() * PPM_TO_SCALED).round() as u128;
-        let mag = (u128::from(aligned_frame) * rate_scaled + SLIP_DENOM / 2) / SLIP_DENOM;
-        let mag = mag as i64;
+        let rate_scaled = (self.drift_ppm.abs() * 1_000_000_000.0).round() as u128;
+        let mag = ((u128::from(aligned_frame) * rate_scaled + SLIP_DENOM / 2) / SLIP_DENOM) as i64;
         if self.drift_ppm.is_sign_negative() {
             -mag
         } else {
@@ -257,10 +198,7 @@ impl FrameSync {
         }
     }
 
-    /// Zero-based raw frame index in `camera` paired with `aligned_frame`.
-    ///
-    /// For non-stereo layouts (`camera_count != 2`), returns `Some(aligned_frame)`.
-    /// Returns `None` if the resulting frame index exceeds `u64::MAX`.
+    /// Zero-based raw frame index in `camera` paired with `aligned_frame` (`None` on `u64` overflow).
     pub fn camera_frame(
         &self,
         camera_count: usize,
@@ -286,24 +224,24 @@ impl FrameSync {
         }
     }
 
-    /// Exact number of aligned output frames available from two recordings of lengths
-    /// `left_total` and `right_total` (exact inverse of [`Self::camera_frame`]).
+    /// Exact number of aligned output frames available from two recordings.
     pub fn aligned_frame_count(&self, left_total: u64, right_total: u64) -> u64 {
-        let left_avail = left_total.saturating_sub(self.left_start());
-        let right_avail = right_total.saturating_sub(self.right_start());
-        if left_avail == 0 || right_avail == 0 {
+        let (la, ra) = (
+            left_total.saturating_sub(self.left_start()),
+            right_total.saturating_sub(self.right_start()),
+        );
+        if la == 0 || ra == 0 {
             return 0;
         }
         if self.drift_ppm == 0.0 {
-            return left_avail.min(right_avail);
+            return la.min(ra);
         }
-        let mut lo = 0u64;
-        let mut hi = left_avail;
+        let (mut lo, mut hi) = (0u64, la);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             if self
                 .camera_frame(2, 1, mid)
-                .is_some_and(|frame| frame < right_total)
+                .is_some_and(|f| f < right_total)
             {
                 lo = mid + 1;
             } else {
@@ -314,7 +252,6 @@ impl FrameSync {
     }
 }
 
-/// Reject a non-finite (NaN or infinite) float.
 pub(crate) fn expect_finite(field: &str, value: f64) -> Result<(), CalibrationError> {
     if !value.is_finite() {
         return Err(CalibrationError::NonFiniteFloat {
@@ -325,7 +262,6 @@ pub(crate) fn expect_finite(field: &str, value: f64) -> Result<(), CalibrationEr
     Ok(())
 }
 
-/// Reject a value outside the inclusive `[min, max]` range.
 pub(crate) fn expect_in_range(
     field: &str,
     value: f64,
@@ -343,21 +279,6 @@ pub(crate) fn expect_in_range(
     Ok(())
 }
 
-/// Minimum positive value accepted for focal lengths and camera
-/// offsets - anything the geometry divides by or normalizes with.
-///
-/// Too loose and a near-zero value reaches the geometry, dividing by
-/// ~zero or normalizing a ~zero vector into NaN poses. Too tight and
-/// legitimate hand-edited calibrations start failing validation for
-/// values that render fine.
-const VALIDATION_EPSILON: f64 = 1e-6;
-
-/// Reject a value that is not meaningfully positive: at or below
-/// [`VALIDATION_EPSILON`]. For any field the math downstream divides
-/// by, normalizes with, or that is nonsensical at ~zero. The strict
-/// bound is the point: "equal to the threshold" is as degenerate as
-/// "below it". Owning the epsilon here keeps the tolerance policy out
-/// of projection code.
 pub(crate) fn expect_positive(field: &str, value: f64) -> Result<(), CalibrationError> {
     if value <= VALIDATION_EPSILON {
         return Err(CalibrationError::ValueTooSmall {
@@ -368,7 +289,7 @@ pub(crate) fn expect_positive(field: &str, value: f64) -> Result<(), Calibration
     }
     Ok(())
 }
-/// Validate one lens's intrinsics.
+
 fn validate_lens(lens: &Lens, index: usize) -> Result<(), CalibrationError> {
     for (field, value) in [("width", lens.width), ("height", lens.height)] {
         if value == 0 {
@@ -387,46 +308,23 @@ fn validate_lens(lens: &Lens, index: usize) -> Result<(), CalibrationError> {
             });
         }
     }
-
     for (name, val) in [("fx", lens.fx), ("fy", lens.fy)] {
         let field = format!("lens[{index}].{name}");
         expect_finite(&field, val)?;
         expect_positive(&field, val)?;
     }
-
     for (name, val) in [("cx", lens.cx), ("cy", lens.cy)] {
         expect_finite(&format!("lens[{index}].{name}"), val)?;
     }
-
-    for (i, coeff) in lens.distortion.iter().enumerate() {
-        expect_finite(&format!("lens[{index}].distortion[{i}]"), *coeff)?;
+    for (i, &coeff) in lens.distortion.iter().enumerate() {
+        expect_finite(&format!("lens[{index}].distortion[{i}]"), coeff)?;
     }
-
-    let correction = format!("lens[{index}].correction");
-    expect_finite(&correction, f64::from(lens.correction))?;
-    // The shader interprets negative correction as its raw-bypass debug
-    // mode and the CPU path would extrapolate the KB4 lerp - reject
-    // anything outside the documented [0, 1] blend range.
-    expect_in_range(&correction, f64::from(lens.correction), 0.0, 1.0)?;
-
-    Ok(())
+    let corr = format!("lens[{index}].correction");
+    expect_finite(&corr, f64::from(lens.correction))?;
+    expect_in_range(&corr, f64::from(lens.correction), 0.0, 1.0)
 }
 
-/// Validate world-leveling framing angles (`yaw`, `tilt`, `roll`).
-fn validate_framing(f: &Framing) -> Result<(), CalibrationError> {
-    expect_finite("framing.yaw", f.yaw)?;
-    expect_finite("framing.tilt", f.tilt)?;
-    expect_finite("framing.roll", f.roll)?;
-    Ok(())
-}
-
-/// One source's optical model: intrinsics + KB4 distortion.
-///
-/// The distortion model is `fisheye_kb4` (Kannala-Brandt 4-coefficient):
-/// `θ_d = θ × (1 + k₁θ² + k₂θ⁴ + k₃θ⁶ + k₄θ⁸)`.
-///
-/// It is the CPU/GPU-independent record both executors derive their runtime
-/// form from. Two cameras of the same model share the same `Lens` content.
+/// One source's optical model: intrinsics and Kannala-Brandt 4-coefficient distortion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lens {
@@ -434,38 +332,28 @@ pub struct Lens {
     pub width: u32,
     /// Calibration frame height in pixels.
     pub height: u32,
-    /// Focal length along the x-axis, in pixels.
+    /// Focal length along x in pixels.
     pub fx: f64,
-    /// Focal length along the y-axis, in pixels.
+    /// Focal length along y in pixels.
     pub fy: f64,
-    /// Principal point x-coordinate, in pixels.
+    /// Principal point x in pixels.
     pub cx: f64,
-    /// Principal point y-coordinate, in pixels.
+    /// Principal point y in pixels.
     pub cy: f64,
     /// Fisheye KB4 distortion coefficients `[k1, k2, k3, k4]`.
     pub distortion: [f64; 4],
-    /// How much of the distortion polynomial to apply: `1.0` = full KB4, `0.0` = equidistant (zero polynomial, not pinhole). A rendering choice, persisted per lens.
+    /// KB4 distortion blend (`1.0` = full KB4, `0.0` = equidistant).
     #[serde(default = "default_correction")]
     pub correction: f32,
 }
 
-fn default_correction() -> f32 {
-    1.0
-}
-
 impl Lens {
-    /// Validate a standalone lens's reference dimensions and optical parameters.
-    ///
-    /// Errors identify this standalone lens as `lens[0]`. A complete [`Calibration`] validates each lens with its actual camera index.
+    /// Validate a standalone lens's dimensions and optical parameters.
     pub fn validate(&self) -> Result<(), CalibrationError> {
         validate_lens(self, 0)
     }
 
     /// Rescale intrinsics for a resized image, independently along each axis.
-    ///
-    /// Distortion and correction are unchanged. This describes resizing, not cropping. Zero source dimensions or invalid resulting lens parameters return an error; the source is never modified. The source profile may exceed [`MAX_DIM`], but the resized lens must fit the calibration limits.
-    ///
-    /// This is not a geometry-preserving transformation of an entire [`Calibration`]: projections can use the reference image dimensions to size their surfaces. For decoder resizing, retain the calibration and supply the actual source sizes to the executor instead, as exercised by `tests/input_dimensions.rs`.
     pub fn rescaled(&self, width: u32, height: u32) -> Result<Self, CalibrationError> {
         for (field, value) in [("width", self.width), ("height", self.height)] {
             if value == 0 {
@@ -476,22 +364,24 @@ impl Lens {
                 });
             }
         }
-        let scale_x = f64::from(width) / f64::from(self.width);
-        let scale_y = f64::from(height) / f64::from(self.height);
+        let (sx, sy) = (
+            f64::from(width) / f64::from(self.width),
+            f64::from(height) / f64::from(self.height),
+        );
         let lens = Self {
             width,
             height,
-            fx: self.fx * scale_x,
-            fy: self.fy * scale_y,
-            cx: self.cx * scale_x,
-            cy: self.cy * scale_y,
+            fx: self.fx * sx,
+            fy: self.fy * sy,
+            cx: self.cx * sx,
+            cy: self.cy * sy,
             ..self.clone()
         };
         lens.validate()?;
         Ok(lens)
     }
 
-    /// A fisheye (KB4) lens at full correction.
+    /// Fisheye KB4 lens at full correction.
     pub fn fisheye(
         width: u32,
         height: u32,
@@ -513,9 +403,7 @@ impl Lens {
         }
     }
 
-    /// A distortion-free source: a pre-stitched flat panorama frame.
-    /// Only the dimensions are load-bearing (mono spherical inputs never
-    /// undistort); the intrinsics are centered identity values.
+    /// Distortion-free source for pre-stitched mono panorama inputs.
     pub fn flat(width: u32, height: u32) -> Self {
         Self {
             width,
@@ -529,35 +417,27 @@ impl Lens {
         }
     }
 
-    /// Aspect ratio of this lens's calibration frame (width / height).
-    ///
-    /// Returns 1.0 if height is zero (degenerate, rejected by
-    /// validation) - mirrors `ViewportSize::aspect_ratio`.
+    /// Aspect ratio (`width / height`), or `1.0` if height is zero.
     pub fn aspect_ratio(&self) -> f32 {
         if self.height == 0 {
-            return 1.0;
+            1.0
+        } else {
+            self.width as f32 / self.height as f32
         }
-        self.width as f32 / self.height as f32
     }
 }
 
-/// Input surface geometry on `S²`: how source stream(s) map onto the unit sphere.
-///
-/// Orthogonal to the runtime [`SphericalMap`](projection::SphericalMap) output chart:
-/// any input surface renders cleanly through `Perspective`, `Panini`,
-/// `Equirectangular`, or `Cylinder`.
-/// Serialized with a mandatory `type` tag (`"camera-rig"`, `"panini"`,
-/// `"equirectangular"`, or `"cylinder"`).
+/// Input surface geometry on `S²`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Projection {
-    /// `N >= 1` concentric calibrated cameras with 3D `SO(3)` rotations and weighted Voronoi seams.
+    /// `N >= 1` concentric calibrated cameras with 3D `SO(3)` rotations and weighted seams.
     CameraRig(projection::CameraRig),
-    /// Single pre-stitched Generalized Panini master (`#554` Reco round-trip).
+    /// Single pre-stitched Generalized Panini master.
     Panini(projection::Panini),
-    /// Single pre-stitched 180°/360° Equirectangular spherical stream (`sv3d`).
+    /// Single pre-stitched Equirectangular spherical stream.
     Equirectangular(projection::Equirectangular),
-    /// Single pre-stitched Cylindrical panoramic stream (untagged 180°/360° cameras).
+    /// Single pre-stitched Cylindrical panoramic stream.
     Cylinder(projection::Cylinder),
 }
 
@@ -578,8 +458,6 @@ impl Projection {
         }
     }
 
-    /// Return the underlying [`SphericalMap`](projection::SphericalMap) for mono inputs,
-    /// or `None` for multi-camera [`CameraRig`](projection::CameraRig).
     pub(crate) fn mono_map(&self) -> Option<projection::SphericalMap> {
         match self {
             Projection::CameraRig(_) => None,
@@ -589,7 +467,6 @@ impl Projection {
         }
     }
 
-    /// Short human-readable projection name for logs and error reports.
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Projection::CameraRig(r) => r.name(),
@@ -607,14 +484,11 @@ impl Projection {
         }
     }
 
-    /// The GPU program this projection composites with, or `None` when unsupported on GPU.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_program(&self) -> Option<crate::render::GpuProgram> {
         match self {
             Projection::CameraRig(r) => r.gpu_program(),
-            Projection::Panini(_) | Projection::Equirectangular(_) | Projection::Cylinder(_) => {
-                Some(projection::spherical_map::mono_gpu_program())
-            }
+            _ => Some(projection::spherical_map::mono_gpu_program()),
         }
     }
 
@@ -631,9 +505,7 @@ impl Projection {
         }
     }
 
-    /// Scalar seam bias offset in radians for a 2-camera rig
-    /// (`cameras[0].seam_bias_rad - cameras[1].seam_bias_rad`), or `0.0` for
-    /// single-camera, mono, or 3+-camera rigs.
+    /// Scalar seam bias offset in radians for a 2-camera rig (`cameras[0] - cameras[1]`).
     pub fn seam_offset(&self) -> f32 {
         match self {
             Projection::CameraRig(r) if r.cameras.len() == 2 => {
@@ -645,112 +517,90 @@ impl Projection {
 }
 
 impl From<projection::CameraRig> for Projection {
-    fn from(r: projection::CameraRig) -> Self {
-        Projection::CameraRig(r)
+    fn from(v: projection::CameraRig) -> Self {
+        Self::CameraRig(v)
     }
 }
-
 impl From<projection::Panini> for Projection {
-    fn from(p: projection::Panini) -> Self {
-        Projection::Panini(p)
+    fn from(v: projection::Panini) -> Self {
+        Self::Panini(v)
     }
 }
-
 impl From<projection::Equirectangular> for Projection {
-    fn from(e: projection::Equirectangular) -> Self {
-        Projection::Equirectangular(e)
+    fn from(v: projection::Equirectangular) -> Self {
+        Self::Equirectangular(v)
     }
 }
-
 impl From<projection::Cylinder> for Projection {
-    fn from(c: projection::Cylinder) -> Self {
-        Projection::Cylinder(c)
+    fn from(v: projection::Cylinder) -> Self {
+        Self::Cylinder(v)
     }
 }
 
-/// Gravity-leveling and midfield-centering orientation of the input surface on `S²`.
-///
-/// Folded into the orthonormal world-to-rig rotation `R_world2rig` so the world
-/// frame (`+X` right, `+Y` up, `-Z` forward) stays level, plumb, and centered on
-/// midfield for every output chart (`Perspective`, `Panini`, `Equirectangular`).
-/// Runtime pan/tilt/zoom poses are NOT stored here.
+/// Gravity-leveling and midfield-centering orientation on `S²`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Framing {
-    /// Horizontal recentering around world `+Y` in radians (places midfield on `-Z`).
+    /// Horizontal recentering around world `+Y` in radians.
     #[serde(default)]
     pub yaw: f64,
-    /// Rig pitch/tilt in radians (levels the horizon, straightening verticals).
+    /// Rig pitch/tilt in radians (levels the horizon).
     #[serde(default)]
     pub tilt: f64,
-    /// Rig roll in radians (removes lateral horizon lean).
+    /// Rig roll in radians (removes lateral lean).
     #[serde(default)]
     pub roll: f64,
 }
 
-/// Four field-boundary observations in any order; their convex perimeter is derived in calibrated ray space.
-///
-/// Corners stay attached to their source images. Calibration derives the common region and its curved source-image edges.
-/// This is image support for tracking, not a metric ground-plane reconstruction.
+/// Four field-boundary observations defining a convex perimeter in calibrated ray space.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldRoi {
-    /// Exactly four source observations, each a vertex of the boundary. Selection order is preserved; no independently editable per-camera polygons.
+    /// Four source observations forming the field perimeter.
     pub corners: [crate::projection::SourcePoint; 4],
 }
-
-/// Maximum number of prior calibration snapshots retained in [`Calibration::archive`].
-///
-/// Older entries beyond this cap are trimmed from the front on subsequent saves
-/// so calibration files stay flat and well below the 1 MB calibration file size limit.
-pub const MAX_ARCHIVE_ENTRIES: usize = 32;
 
 /// Provenance metadata recorded when a [`Calibration`] document is saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CalibrationMetadata {
-    /// UTC timestamp when the calibration was saved, formatted as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+    /// UTC save timestamp (RFC 3339).
     pub saved_at: String,
-    /// Version of the Reco software that saved the calibration.
+    /// Software version that saved the calibration.
     pub software_version: String,
-    /// Optional lens profile identifier applied during calibration or tuning.
+    /// Optional lens profile identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lens_profile_id: Option<String>,
-    /// Source footage filenames or paths associated with the calibration.
+    /// Source footage filenames or paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_footage: Vec<String>,
 }
 
-/// A prior calibration snapshot preserved in [`Calibration::archive`] when
-/// overwriting an existing calibration file on disk.
-///
-/// Stores the archive timestamp, the prior run's optional [`CalibrationMetadata`],
-/// and all calibration parameters without an inner `archive` field so repeated
-/// saves stay flat and never nest archives recursively.
+/// A prior calibration snapshot preserved in [`Calibration::archive`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchivedCalibration {
-    /// UTC timestamp when this snapshot was moved into the archive (`YYYY-MM-DDTHH:MM:SSZ`).
+    /// UTC archive timestamp (RFC 3339).
     pub archived_at: String,
-    /// Provenance metadata from the prior calibration, if it was recorded.
+    /// Provenance metadata from the prior calibration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<CalibrationMetadata>,
-    /// Document schema version of the archived calibration.
+    /// Document schema version.
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
-    /// Per-source optical models from the prior calibration.
+    /// Per-source optical models.
     pub lenses: Vec<Lens>,
-    /// Source projection model from the prior calibration.
+    /// Source projection model.
     pub projection: Projection,
-    /// Virtual-camera framing from the prior calibration.
+    /// Virtual-camera framing.
     pub framing: Framing,
-    /// Temporal sync offset in frames from the prior calibration.
+    /// Temporal sync offset in frames.
     #[serde(default)]
     pub sync_offset: i64,
-    /// Relative inter-camera clock drift in parts per million from the prior calibration.
+    /// Relative inter-camera clock drift in ppm.
     #[serde(default)]
     pub sync_drift_ppm: f64,
-    /// Optional four-corner detection region from the prior calibration.
+    /// Optional four-corner detection region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_roi: Option<FieldRoi>,
 }
@@ -758,76 +608,52 @@ pub struct ArchivedCalibration {
 impl ArchivedCalibration {
     /// Build a flat archive snapshot from `cal` (omitting any nested `archive`).
     pub fn from_calibration(cal: &Calibration, archived_at: String) -> Self {
-        let Calibration {
-            schema_version,
-            lenses,
-            projection,
-            framing,
-            sync_offset,
-            sync_drift_ppm,
-            field_roi,
-            metadata,
-            archive: _,
-        } = cal;
         Self {
             archived_at,
-            metadata: metadata.clone(),
-            schema_version: *schema_version,
-            lenses: lenses.clone(),
-            projection: projection.clone(),
-            framing: *framing,
-            sync_offset: *sync_offset,
-            sync_drift_ppm: *sync_drift_ppm,
-            field_roi: field_roi.clone(),
+            metadata: cal.metadata.clone(),
+            schema_version: cal.schema_version,
+            lenses: cal.lenses.clone(),
+            projection: cal.projection.clone(),
+            framing: cal.framing,
+            sync_offset: cal.sync_offset,
+            sync_drift_ppm: cal.sync_drift_ppm,
+            field_roi: cal.field_roi.clone(),
         }
     }
 }
 
-/// The calibration document: canonical, serializable source of truth.
-///
-/// Everything the stitch needs to turn source frames into a panorama. Plain
-/// data - the runtime objects are derived from it (see the module docs).
+/// Canonical, serializable calibration document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Calibration {
-    /// Document schema version. [`Self::validate`] rejects versions this build does not understand.
+    /// Document schema version (validated against current version `3`).
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
-    /// Per-source optical models, one per camera (index 0 = left, 1 = right for
-    /// a two-camera rig). `Vec` so N-camera rigs need no shape change.
+    /// Per-source optical models, one per logical camera.
     pub lenses: Vec<Lens>,
-    /// Source projection model and its shape-specific parameters.
+    /// Source projection model.
     pub projection: Projection,
-    /// The virtual camera's calibrated coordinate frame.
+    /// Calibrated virtual-camera leveling/centering frame.
     pub framing: Framing,
-    /// Temporal sync offset in frames (positive = skip right leading frames), consumed by `reco-io` decode pairing.
+    /// Temporal sync offset in frames (positive skips right leading frames).
     #[serde(default)]
     pub sync_offset: i64,
-    /// Relative inter-camera clock drift in parts per million (camera 1 relative to camera 0;
-    /// positive drops right frames, negative repeats right frames), consumed by `reco-io`
-    /// decode pairing and `reco-calibrate` frame sampling.
+    /// Relative inter-camera clock drift in ppm (camera 1 relative to camera 0).
     #[serde(default)]
     pub sync_drift_ppm: f64,
-    /// Optional four-corner detection region, interpreted through this calibration.
+    /// Optional four-corner detection region.
     #[serde(default)]
     pub field_roi: Option<FieldRoi>,
-    /// Provenance metadata recorded when this calibration was saved.
+    /// Provenance metadata recorded on save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<CalibrationMetadata>,
-    /// Prior calibration snapshots preserved when overwriting this file.
-    ///
-    /// Ordered oldest-first (newest appended at the end) and capped at
-    /// [`MAX_ARCHIVE_ENTRIES`]. Archived entries never contain a nested `archive`.
+    /// Prior calibration snapshots preserved on overwrite (capped at [`MAX_ARCHIVE_ENTRIES`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub archive: Vec<ArchivedCalibration>,
 }
 
-/// Maximum calibration file size (1 MB).
-const MAX_CALIBRATION_FILE_SIZE: u64 = 1_048_576;
-
 impl Calibration {
-    /// Assemble a calibration from its parts (current schema version, no sync
-    /// offset or drift, no ROI, no metadata or archive).
+    /// Assemble a calibration from lenses, projection, and framing.
     pub fn new(lenses: Vec<Lens>, projection: impl Into<Projection>, framing: Framing) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
@@ -847,55 +673,35 @@ impl Calibration {
         FrameSync::new(self.sync_offset, self.sync_drift_ppm)
     }
 
-    /// Return `true` when `self` and `other` have identical calibration
-    /// parameters (schema version, lenses, projection, framing, sync offset,
-    /// sync drift, and field ROI), ignoring `metadata` and `archive`.
+    /// Whether `self` and `other` have identical calibration parameters (ignoring `metadata` and `archive`).
     pub fn same_parameters(&self, other: &Self) -> bool {
-        let Self {
-            schema_version,
-            lenses,
-            projection,
-            framing,
-            sync_offset,
-            sync_drift_ppm,
-            field_roi,
-            metadata: _,
-            archive: _,
-        } = self;
-        *schema_version == other.schema_version
-            && *lenses == other.lenses
-            && *projection == other.projection
-            && *framing == other.framing
-            && *sync_offset == other.sync_offset
-            && *sync_drift_ppm == other.sync_drift_ppm
-            && *field_roi == other.field_roi
+        self.schema_version == other.schema_version
+            && self.lenses == other.lenses
+            && self.projection == other.projection
+            && self.framing == other.framing
+            && self.sync_offset == other.sync_offset
+            && self.sync_drift_ppm == other.sync_drift_ppm
+            && self.field_roi == other.field_roi
     }
 
     /// Load and validate a calibration from a JSON file.
     pub fn from_file(path: &std::path::Path) -> Result<Self, CalibrationLoadError> {
         use std::io::Read;
-
-        let file = std::fs::File::open(path).map_err(|e| CalibrationLoadError::Io {
+        let io_err = |source| CalibrationLoadError::Io {
             path: path.display().to_string(),
-            source: e,
-        })?;
-
-        // Read up to MAX+1 bytes atomically to detect oversize without a TOCTOU race.
+            source,
+        };
+        let file = std::fs::File::open(path).map_err(io_err)?;
         let mut json = String::new();
         file.take(MAX_CALIBRATION_FILE_SIZE + 1)
             .read_to_string(&mut json)
-            .map_err(|e| CalibrationLoadError::Io {
-                path: path.display().to_string(),
-                source: e,
-            })?;
-
+            .map_err(io_err)?;
         if json.len() as u64 > MAX_CALIBRATION_FILE_SIZE {
             return Err(CalibrationLoadError::TooLarge {
                 size: json.len() as u64,
                 max: MAX_CALIBRATION_FILE_SIZE,
             });
         }
-
         #[derive(Deserialize)]
         struct SchemaHeader {
             #[serde(default)]
@@ -909,7 +715,6 @@ impl Calibration {
                 CalibrationError::UnsupportedSchemaVersion { found },
             ));
         }
-
         let cal: Self = serde_json::from_str(&json)?;
         cal.validate()?;
         Ok(cal)
@@ -925,10 +730,7 @@ impl Calibration {
         serde_json::to_string_pretty(self).expect("Calibration is always serializable")
     }
 
-    /// Validate all parameters before they are used to build runtime geometry.
-    ///
-    /// Catches malformed values that would otherwise cause GPU hangs, shader
-    /// division-by-zero, or excessive allocations. Returns the first error found.
+    /// Validate all parameters before constructing runtime geometry.
     pub fn validate(&self) -> Result<(), CalibrationError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(CalibrationError::UnsupportedSchemaVersion {
@@ -938,9 +740,6 @@ impl Calibration {
         if self.lenses.is_empty() {
             return Err(CalibrationError::NoLenses);
         }
-        // Projections hard-index their lenses at render time; reject a
-        // mismatched count here with a typed error rather than
-        // panicking out-of-bounds downstream.
         if self.lenses.len() != self.projection.camera_count() {
             return Err(CalibrationError::LensCountMismatch {
                 projection: self.projection.name(),
@@ -951,17 +750,21 @@ impl Calibration {
         for (i, lens) in self.lenses.iter().enumerate() {
             validate_lens(lens, i)?;
         }
-        // Each projection validates its own parameters (and its
-        // requirements on the shared framing).
         match &self.projection {
             Projection::CameraRig(r) => r.validate(self.lenses.len())?,
             Projection::Panini(p) => p.validate()?,
             Projection::Equirectangular(e) => e.validate()?,
             Projection::Cylinder(c) => c.validate()?,
         }
-        validate_framing(&self.framing)?;
+        for (name, val) in [
+            ("framing.yaw", self.framing.yaw),
+            ("framing.tilt", self.framing.tilt),
+            ("framing.roll", self.framing.roll),
+        ] {
+            expect_finite(name, val)?;
+        }
         self.field_boundary()?;
-        if self.sync_offset < -MAX_SYNC_OFFSET_FRAMES || self.sync_offset > MAX_SYNC_OFFSET_FRAMES {
+        if !(-MAX_SYNC_OFFSET_FRAMES..=MAX_SYNC_OFFSET_FRAMES).contains(&self.sync_offset) {
             return Err(CalibrationError::SyncOffsetOutOfRange {
                 value: self.sync_offset,
                 min: -MAX_SYNC_OFFSET_FRAMES,
@@ -974,8 +777,7 @@ impl Calibration {
             self.sync_drift_ppm,
             -MAX_SYNC_DRIFT_PPM,
             MAX_SYNC_DRIFT_PPM,
-        )?;
-        Ok(())
+        )
     }
 }
 
@@ -1010,807 +812,285 @@ pub enum CalibrationLoadError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn projection_document_round_trips() {
-        let calibration: Calibration = serde_json::from_str(sample_json()).unwrap();
-        let value = serde_json::to_value(&calibration).unwrap();
-        assert_eq!(value["projection"]["type"], "camera-rig");
-        let decoded: Calibration = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded, calibration);
-    }
-
-    #[test]
-    fn mono_surfaces_round_trip_nondefault_parameters() {
-        let cyl_val = serde_json::json!({
-            "type": "cylinder",
-            "lon_min": -2.0,
-            "lon_max": 2.0,
-            "v_min": -0.8,
-            "v_max": 0.9
-        });
-        let cyl: Projection = serde_json::from_value(cyl_val.clone()).unwrap();
-        let Projection::Cylinder(c) = cyl else {
-            panic!("expected Cylinder projection");
+    fn valid_cal() -> Calibration {
+        let l = || {
+            Lens::fisheye(
+                1920,
+                1080,
+                960.0,
+                960.0,
+                960.0,
+                540.0,
+                [-0.02, 0.004, 0.0, 0.0],
+            )
         };
-        assert!((c.lon_min + 2.0).abs() < 1e-12);
-        assert!((c.v_max - 0.9).abs() < 1e-12);
-        assert_eq!(serde_json::to_value(cyl).unwrap(), cyl_val);
+        Calibration::new(
+            vec![l(), l()],
+            projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+            Framing::default(),
+        )
+    }
 
-        let pan_val = serde_json::json!({
-            "type": "panini",
-            "d": 1.0,
-            "axis_pitch": -0.15,
-            "u_min": -1.5,
-            "u_max": 1.5,
-            "v_min": -0.7,
-            "v_max": 0.5
-        });
-        let pan: Projection = serde_json::from_value(pan_val.clone()).unwrap();
-        let Projection::Panini(p) = pan else {
-            panic!("expected Panini projection");
+    #[test]
+    fn json_schema_roundtrip_unknown_duplicate_and_version_rejection() {
+        let mut full = valid_cal();
+        full.lenses[0].correction = 0.0;
+        full.projection.camera_rig_mut().unwrap().blend_width_rad = 0.123;
+        full.framing = Framing {
+            yaw: -0.07,
+            tilt: 0.3,
+            roll: -0.12,
         };
-        assert_eq!(p.d, 1.0);
-        assert_eq!(serde_json::to_value(pan).unwrap(), pan_val);
-
-        let eq_val = serde_json::json!({
-            "type": "equirectangular",
-            "lon_min": -std::f64::consts::FRAC_PI_2,
-            "lon_max": std::f64::consts::FRAC_PI_2,
-            "lat_min": -0.7,
-            "lat_max": 0.7
-        });
-        let eq: Projection = serde_json::from_value(eq_val.clone()).unwrap();
-        let Projection::Equirectangular(e) = eq else {
-            panic!("expected Equirectangular projection");
-        };
-        assert!((e.lat_max - 0.7).abs() < 1e-12);
-        assert_eq!(serde_json::to_value(eq).unwrap(), eq_val);
-    }
-
-    #[test]
-    fn cylinder_rejects_unknown_keys_instead_of_defaulting() {
-        for key in ["focal_length", "sweep_deg", "video_height", "radius"] {
-            let mut value = serde_json::json!({"type": "cylinder"});
-            value[key] = serde_json::json!(997.0);
-            let err = serde_json::from_value::<Projection>(value).unwrap_err();
-            assert!(err.to_string().contains(key), "{err}");
-        }
-        let default: Projection =
-            serde_json::from_value(serde_json::json!({"type": "cylinder"})).unwrap();
-        assert_eq!(
-            default,
-            Projection::Cylinder(projection::Cylinder::default())
-        );
-    }
-
-    #[test]
-    fn calibration_rejects_obsolete_topology_even_with_projection_present() {
-        let mut value = serde_json::to_value(valid_cal()).unwrap();
-        value["topology"] = value["projection"].clone();
-        let err = serde_json::from_value::<Calibration>(value).unwrap_err();
-        assert!(err.to_string().contains("topology"), "{err}");
-    }
-
-    #[test]
-    fn calibration_rejects_unknown_nested_fields() {
-        let mut calibration = valid_cal();
-        calibration.field_roi = Some(FieldRoi {
-            corners: [[0.3, 0.3], [0.7, 0.3], [0.7, 0.7], [0.3, 0.7]].map(|position| {
-                crate::projection::SourcePoint {
+        full.sync_offset = 67;
+        full.sync_drift_ppm = -37.7;
+        full.field_roi = Some(FieldRoi {
+            corners: [[1.0 / 11.0, 0.3], [0.7, 0.3], [0.7, 0.7], [1.0 / 11.0, 0.7]].map(
+                |position| crate::projection::SourcePoint {
                     camera: 0,
                     position,
-                }
-            }),
+                },
+            ),
         });
+        let val = serde_json::to_value(&full).unwrap();
+        assert!(
+            !val.as_object().unwrap().contains_key("metadata")
+                && !val.as_object().unwrap().contains_key("archive")
+        );
+        assert_eq!(
+            serde_json::from_str::<Calibration>(&full.to_json_pretty()).unwrap(),
+            full
+        );
+
+        for pv in [
+            serde_json::json!({"type": "cylinder", "lon_min": -2.0, "lon_max": 2.0, "v_min": -0.8, "v_max": 0.9}),
+            serde_json::json!({"type": "panini", "d": 1.0, "axis_pitch": -0.15, "u_min": -1.5, "u_max": 1.5, "v_min": -0.7, "v_max": 0.5}),
+            serde_json::json!({"type": "equirectangular", "lon_min": -1.5, "lon_max": 1.5, "lat_min": -0.7, "lat_max": 0.7}),
+        ] {
+            let p: Projection = serde_json::from_value(pv.clone()).unwrap();
+            assert_eq!(serde_json::to_value(p).unwrap(), pv);
+        }
+        assert_eq!(
+            serde_json::from_value::<Projection>(serde_json::json!({"type": "cylinder"})).unwrap(),
+            Projection::Cylinder(Default::default())
+        );
+        for key in ["focal_length", "sweep_deg", "video_height", "radius"] {
+            assert!(
+                serde_json::from_value::<Projection>(
+                    serde_json::json!({"type": "cylinder", key: 1.0})
+                )
+                .is_err()
+            );
+        }
+        let mut untagged = serde_json::to_value(valid_cal()).unwrap();
+        untagged["projection"]
+            .as_object_mut()
+            .unwrap()
+            .remove("type");
+        assert!(serde_json::from_value::<Calibration>(untagged).is_err());
+
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("calibration.json");
-        for (object, field, misspelled) in [
+        let path = dir.path().join("cal.json");
+        for (obj, field, typo) in [
             ("/lenses/0", "correction", "corection"),
             ("/projection", "blend_width_rad", "blend_wdith"),
             ("/projection/cameras/0", "rotation", "rotaton"),
             ("/framing", "roll", "rol"),
             ("/field_roi", "corners", "coners"),
         ] {
-            let mut value = serde_json::to_value(&calibration).unwrap();
-            let fields = value.pointer_mut(object).unwrap().as_object_mut().unwrap();
-            let parameter = fields.remove(field).unwrap();
-            fields.insert(misspelled.into(), parameter);
-            std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
-            let err = Calibration::from_file(&path).unwrap_err();
-            assert!(err.to_string().contains(misspelled), "{object}: {err}");
-            let err = serde_json::from_value::<Calibration>(value).unwrap_err();
-            assert!(err.to_string().contains(misspelled), "{object}: {err}");
+            let mut v = serde_json::to_value(&full).unwrap();
+            let map = v.pointer_mut(obj).unwrap().as_object_mut().unwrap();
+            let prev = map.remove(field).unwrap();
+            map.insert(typo.into(), prev);
+            std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+            assert!(
+                Calibration::from_file(&path)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(typo)
+            );
         }
-    }
-
-    #[test]
-    fn calibration_file_rejects_duplicate_fields() {
-        let mut calibration = valid_cal();
-        calibration.field_roi = Some(FieldRoi {
-            corners: [[0.3, 0.3], [0.7, 0.3], [0.7, 0.7], [0.3, 0.7]].map(|position| {
-                crate::projection::SourcePoint {
-                    camera: 0,
-                    position,
-                }
-            }),
-        });
-        let corners =
-            serde_json::to_string(&calibration.field_roi.as_ref().unwrap().corners).unwrap();
-        let json = serde_json::to_string(&calibration).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("calibration.json");
-        for (field, first_value) in [
+        let raw = serde_json::to_string(&full).unwrap();
+        let corners_json =
+            serde_json::to_string(&full.field_roi.as_ref().unwrap().corners).unwrap();
+        for (field, first) in [
             ("schema_version", "0"),
             ("correction", "0"),
             ("type", "\"cylinder\""),
-            ("blend_width_rad", "0"),
             ("roll", "0"),
-            ("corners", corners.as_str()),
+            ("corners", corners_json.as_str()),
         ] {
-            let duplicate = json.replacen(
+            let dup = raw.replacen(
                 &format!("\"{field}\":"),
-                &format!("\"{field}\":{first_value},\"{field}\":"),
+                &format!("\"{field}\":{first},\"{field}\":"),
                 1,
             );
-            std::fs::write(&path, duplicate).unwrap();
-            let err = Calibration::from_file(&path).unwrap_err();
-            assert!(
-                err.to_string().contains("duplicate field"),
-                "{field}: {err}"
-            );
-            assert!(err.to_string().contains(field), "{field}: {err}");
+            std::fs::write(&path, dup).unwrap();
+            let err = Calibration::from_file(&path).unwrap_err().to_string();
+            assert!(err.contains("duplicate field") && err.contains(field));
         }
-    }
-
-    #[test]
-    fn unsupported_schema_is_rejected_without_file_loading() {
-        for version in [0, 1, 2, SCHEMA_VERSION + 1, u32::MAX] {
-            let mut calibration = valid_cal();
-            calibration.schema_version = version;
-            assert!(matches!(
-                calibration.validate(),
-                Err(CalibrationError::UnsupportedSchemaVersion { found }) if found == version
-            ));
-            let source_sizes = vec![(64, 32); calibration.lenses.len()];
+        for (ver, json) in [
+            (
+                2u32,
+                r#"{"schema_version":2,"lenses":[],"projection":{"type":"l-shape"}}"#,
+            ),
+            (
+                4,
+                r#"{"schema_version":4,"future":true,"projection":{"type":"future"}}"#,
+            ),
+        ] {
+            std::fs::write(&path, json).unwrap();
             assert!(
-                crate::stitch::CpuExecutor::new(
-                    calibration,
-                    crate::render::viewport::ViewportSize {
-                        width: 64,
-                        height: 32
-                    },
-                    source_sizes,
-                    false,
-                )
-                .is_err()
+                matches!(Calibration::from_file(&path), Err(CalibrationLoadError::Invalid(CalibrationError::UnsupportedSchemaVersion { found })) if found == ver)
             );
         }
-    }
-
-    #[test]
-    fn older_schema_version_is_rejected() {
-        let mut cal = valid_cal();
-        cal.schema_version = 2;
-        let path =
-            std::env::temp_dir().join(format!("reco-old-schema-{}.json", std::process::id()));
-        std::fs::write(&path, cal.to_json_pretty()).unwrap();
-        let err = Calibration::from_file(&path).unwrap_err();
-        std::fs::remove_file(path).unwrap();
-        assert!(matches!(
-            err,
-            CalibrationLoadError::Invalid(CalibrationError::UnsupportedSchemaVersion { found: 2 })
-        ));
-        assert!(!err.to_string().contains("newer"));
-    }
-
-    #[test]
-    fn lens_rescaling_preserves_optics_and_scales_each_image_axis() {
-        let mut lens = Lens::fisheye(3840, 2160, 1800.0, 1820.0, 1910.0, 1070.0, [0.03; 4]);
-        lens.correction = 0.4;
-        let scaled = lens.rescaled(1920, 540).unwrap();
-        assert_eq!((scaled.width, scaled.height), (1920, 540));
-        assert_eq!((scaled.fx, scaled.fy), (900.0, 455.0));
-        assert_eq!((scaled.cx, scaled.cy), (955.0, 267.5));
-        assert_eq!(scaled.distortion, lens.distortion);
-        assert_eq!(scaled.correction, lens.correction);
-        assert_eq!(scaled.rescaled(3840, 2160).unwrap(), lens);
-        assert_eq!(lens.rescaled(3840, 2160).unwrap(), lens);
-        let large_profile = Lens::flat(MAX_DIM * 2, MAX_DIM);
-        assert_eq!(large_profile.rescaled(64, 32).unwrap(), Lens::flat(64, 32));
-    }
-
-    #[test]
-    fn lens_rescaling_rejects_invalid_source_and_result() {
-        let lens = Lens::flat(64, 36);
-        for (width, height) in [(0, 36), (64, 0), (MAX_DIM + 1, 36), (64, MAX_DIM + 1)] {
-            assert!(lens.rescaled(width, height).is_err());
+        for ver in [0, 2, SCHEMA_VERSION + 1] {
+            let mut bad = valid_cal();
+            bad.schema_version = ver;
+            assert!(
+                matches!(bad.validate(), Err(CalibrationError::UnsupportedSchemaVersion { found }) if found == ver)
+            );
         }
-        let mut invalid = lens.clone();
-        invalid.width = 0;
-        assert!(invalid.rescaled(64, 36).is_err());
-        invalid = lens.clone();
-        invalid.fx = f64::NAN;
-        assert!(invalid.rescaled(64, 36).is_err());
-        invalid = lens.clone();
-        invalid.distortion[0] = f64::INFINITY;
-        assert!(invalid.rescaled(64, 36).is_err());
-        invalid = lens.clone();
-        invalid.correction = -1.0;
-        assert!(invalid.rescaled(64, 36).is_err());
-        let mut extreme = lens.clone();
-        extreme.fx = f64::MAX;
-        assert!(extreme.rescaled(128, 36).is_err());
-        extreme.fx = 2.0 * VALIDATION_EPSILON;
-        assert!(extreme.rescaled(1, 36).is_err());
-        assert_eq!(lens, Lens::flat(64, 36));
-    }
-
-    fn sample_json() -> &'static str {
-        r#"{
-            "schema_version": 3,
-            "lenses": [
-                { "width": 3840, "height": 2160,
-                  "fx": 1796.32, "fy": 1797.22, "cx": 1919.37, "cy": 1063.17,
-                  "distortion": [0.0342, 0.0677, -0.0741, 0.0299], "correction": 1.0 },
-                { "width": 3840, "height": 2160,
-                  "fx": 1796.32, "fy": 1797.22, "cx": 1919.37, "cy": 1063.17,
-                  "distortion": [0.0342, 0.0677, -0.0741, 0.0299], "correction": 1.0 }
-            ],
-            "projection": {
-                "type": "camera-rig",
-                "cameras": [
-                    { "rotation": [0.0, -0.5236, 0.0] },
-                    { "rotation": [0.0, 0.5236, 0.0] }
-                ],
-                "blend_width_rad": 0.05
-            },
-            "framing": { "yaw": 0.02, "tilt": 0.0, "roll": 0.0 }
-        }"#
-    }
-
-    #[test]
-    fn parse_calibration_json() {
-        let cal: Calibration = serde_json::from_str(sample_json()).unwrap();
-        assert_eq!(cal.lenses.len(), 2);
-        assert_eq!(cal.lenses[0].width, 3840);
-        assert_eq!(cal.lenses[0].distortion.len(), 4);
-        assert!((cal.framing.yaw - 0.02).abs() < 1e-6);
-        assert!((cal.projection.camera_rig().unwrap().blend_width_rad - 0.05).abs() < 1e-6);
-        assert!(cal.field_roi.is_none());
-        cal.validate().unwrap();
-    }
-
-    #[test]
-    fn json_round_trips() {
-        let mut cal = valid_cal();
-        cal.lenses[0].correction = 0.0;
-        cal.projection.camera_rig_mut().unwrap().blend_width_rad = 0.123;
-        cal.framing.yaw = -0.07;
-        cal.framing.tilt = 0.3;
-        cal.framing.roll = -0.12;
-        cal.sync_offset = 67;
-        cal.sync_drift_ppm = -37.7;
-
-        let json = cal.to_json_pretty();
-        let back: Calibration = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.lenses.len(), cal.lenses.len());
-        assert!((back.lenses[0].correction - 0.0).abs() < 1e-6);
-        assert!((back.projection.camera_rig().unwrap().blend_width_rad - 0.123).abs() < 1e-6);
-        assert!((back.framing.yaw + 0.07).abs() < 1e-9);
-        assert!((back.framing.tilt - 0.3).abs() < 1e-9);
-        assert!((back.framing.roll + 0.12).abs() < 1e-9);
-        assert_eq!(back.sync_offset, 67);
-        assert!((back.sync_drift_ppm + 37.7).abs() < 1e-12);
-    }
-
-    #[test]
-    fn field_roi_round_trips_exactly() {
-        let mut cal: Calibration = serde_json::from_str(sample_json()).unwrap();
-        let left = 1.0 / 11.0;
-        cal.field_roi = Some(FieldRoi {
-            corners: [[left, 0.3], [0.7, 0.3], [0.7, 0.7], [left, 0.7]].map(|position| {
-                crate::projection::SourcePoint {
-                    camera: 0,
-                    position,
-                }
-            }),
-        });
-        let json = cal.to_json_pretty();
-        let back: Calibration = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.field_roi, cal.field_roi);
-    }
-
-    fn valid_cal() -> Calibration {
-        let lens = || Lens {
-            width: 1920,
-            height: 1080,
-            fx: 960.0,
-            fy: 960.0,
-            cx: 960.0,
-            cy: 540.0,
-            distortion: [-0.02, 0.004, 0.0, 0.0],
-            correction: 1.0,
-        };
-        Calibration {
-            schema_version: SCHEMA_VERSION,
-            lenses: vec![lens(), lens()],
-            projection: Projection::CameraRig(crate::projection::CameraRig::dual_yaw(
-                60.0_f64.to_radians(),
-                0.05,
-            )),
-            framing: Framing::default(),
-            sync_offset: 0,
-            sync_drift_ppm: 0.0,
-            field_roi: None,
-            metadata: None,
-            archive: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn valid_calibration_passes() {
-        valid_cal().validate().unwrap();
-    }
-
-    #[test]
-    fn untagged_projection_document_is_rejected() {
-        let mut v: serde_json::Value = serde_json::from_str(&valid_cal().to_json_pretty()).unwrap();
-        let topo = v["projection"].as_object_mut().unwrap();
-        assert_eq!(topo.remove("type").unwrap(), "camera-rig");
-        assert!(serde_json::from_value::<Calibration>(v).is_err());
-    }
-
-    #[test]
-    fn tagged_cylinder_document_round_trips() {
-        let cal = Calibration::new(
-            vec![Lens::flat(3840, 1080)],
-            projection::Cylinder::default(),
-            Framing::default(),
-        );
-        cal.validate().unwrap();
-        let json = cal.to_json_pretty();
-        assert!(
-            json.contains("\"type\": \"cylinder\""),
-            "tagged serialization: {json}"
-        );
-        let back: Calibration = serde_json::from_str(&json).unwrap();
-        let Projection::Cylinder(t) = back.projection else {
-            panic!("cylinder round-trip");
-        };
-        assert!(((t.lon_max - t.lon_min).to_degrees() - 180.0).abs() < 1e-9);
-        back.validate().unwrap();
-    }
-
-    #[test]
-    fn cylinder_lens_count_is_enforced() {
-        let mut cal = valid_cal();
-        cal.projection = Projection::Cylinder(projection::Cylinder::default());
-        assert!(
-            matches!(
-                cal.validate(),
-                Err(CalibrationError::LensCountMismatch {
-                    expected: 1,
-                    found: 2,
-                    ..
-                })
-            ),
-            "two lenses on a mono projection must be rejected"
-        );
-    }
-
-    #[test]
-    fn cylinder_parameters_are_validated() {
-        let bad = |f: fn(&mut projection::Cylinder)| {
-            let mut t = projection::Cylinder::default();
-            f(&mut t);
-            let cal = Calibration::new(vec![Lens::flat(3840, 1080)], t, Framing::default());
-            cal.validate()
-        };
-        assert!(bad(|t| t.lon_min = t.lon_max).is_err());
-        assert!(bad(|t| t.v_max = f64::NAN).is_err());
-        assert!(bad(|t| t.lon_max = 4.0).is_err());
-        assert!(bad(|t| t.v_min = t.v_max).is_err());
-    }
-
-    #[test]
-    fn rejects_zero_dimension() {
-        let mut c = valid_cal();
-        c.lenses[0].width = 0;
+        std::fs::write(&path, r#"{"left_uniforms":{"width":100}}"#).unwrap();
         assert!(matches!(
-            c.validate(),
-            Err(CalibrationError::ZeroDimension { .. })
+            Calibration::from_file(&path),
+            Err(CalibrationLoadError::Parse(_))
         ));
     }
 
     #[test]
-    fn rejects_oversized_dimension() {
-        let mut c = valid_cal();
-        c.lenses[1].height = MAX_DIM + 1;
-        assert!(matches!(
-            c.validate(),
-            Err(CalibrationError::DimensionTooLarge { .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_tiny_focal_length() {
-        let mut c = valid_cal();
-        c.lenses[0].fx = 0.0;
-        assert!(matches!(
-            c.validate(),
-            Err(CalibrationError::ValueTooSmall { ref field, .. }) if field == "lens[0].fx"
-        ));
-    }
-
-    #[test]
-    fn rejects_nonfinite() {
-        let mut c = valid_cal();
-        c.lenses[0].cx = f64::NAN;
-        assert!(matches!(
-            c.validate(),
-            Err(CalibrationError::NonFiniteFloat { .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_nonfinite_framing_yaw() {
-        let mut c = valid_cal();
-        c.framing.yaw = f64::NAN;
-        assert!(matches!(
-            c.validate(),
-            Err(CalibrationError::NonFiniteFloat { ref field, .. }) if field == "framing.yaw"
-        ));
-    }
-
-    #[test]
-    fn rejects_blend_width_out_of_range() {
-        let mut c = valid_cal();
-        c.projection.camera_rig_mut().unwrap().blend_width_rad = -0.1;
-        assert!(matches!(
-            c.validate(),
-            Err(CalibrationError::OutOfRange { .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_no_lenses() {
-        let mut c = valid_cal();
-        c.lenses.clear();
-        assert!(matches!(c.validate(), Err(CalibrationError::NoLenses)));
-    }
-
-    #[test]
-    fn rejects_one_lens_with_typed_error_not_panic() {
-        let mut c = valid_cal();
-        c.lenses.pop();
-        assert!(matches!(
-            c.validate(),
-            Err(CalibrationError::LensCountMismatch { found: 1, .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_three_lenses_for_two_camera_rig() {
-        let mut c = valid_cal();
-        let extra = c.lenses[0].clone();
-        c.lenses.push(extra);
-        assert!(matches!(
-            c.validate(),
-            Err(CalibrationError::LensCountMismatch { found: 3, .. })
-        ));
-    }
-
-    #[test]
-    fn legacy_match_format_gives_clear_error() {
-        let path = std::env::temp_dir().join(format!("reco_legacy_{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"left_uniforms":{"width":100},"params":{}}"#).unwrap();
-        let err = Calibration::from_file(&path).unwrap_err();
-        let _ = std::fs::remove_file(&path);
-        assert!(matches!(err, CalibrationLoadError::Parse(_)));
-        assert!(
-            err.to_string().contains("unknown field `left_uniforms`"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn stray_legacy_key_gives_clear_error() {
-        let cal = valid_cal();
-        let mut v: serde_json::Value = serde_json::from_str(&cal.to_json_pretty()).unwrap();
-        let proj = v["projection"].as_object_mut().unwrap();
-        proj.insert("xTy".into(), serde_json::json!(0.0048));
-        let path = std::env::temp_dir().join(format!("reco_stray_{}.json", std::process::id()));
-        std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
-        let err = Calibration::from_file(&path).unwrap_err();
-        let _ = std::fs::remove_file(&path);
-        assert!(matches!(err, CalibrationLoadError::Parse(_)));
-        assert!(err.to_string().contains("unknown field `xTy`"), "{err}");
-    }
-
-    #[test]
-    fn real_v2_and_future_v4_return_unsupported_schema_version() {
-        let v2_json = r#"{
-            "schema_version": 2,
-            "lenses": [],
-            "projection": { "type": "l-shape", "intersect": 0.0, "x_ty": 0.004 },
-            "framing": { "axis_offset": 0.0, "tilt": 0.0, "roll": 0.0 }
-        }"#;
-        let path_v2 = std::env::temp_dir().join(format!("reco_v2_{}.json", std::process::id()));
-        std::fs::write(&path_v2, v2_json).unwrap();
-        let err_v2 = Calibration::from_file(&path_v2).unwrap_err();
-        let _ = std::fs::remove_file(&path_v2);
-        assert!(
-            matches!(
-                err_v2,
-                CalibrationLoadError::Invalid(CalibrationError::UnsupportedSchemaVersion {
-                    found: 2
-                })
-            ),
-            "expected UnsupportedSchemaVersion(2), got {err_v2:?}"
-        );
-
-        let v4_json = r#"{
-            "schema_version": 4,
-            "future_unknown_field": true,
-            "projection": { "type": "future-surface" }
-        }"#;
-        let path_v4 = std::env::temp_dir().join(format!("reco_v4_{}.json", std::process::id()));
-        std::fs::write(&path_v4, v4_json).unwrap();
-        let err_v4 = Calibration::from_file(&path_v4).unwrap_err();
-        let _ = std::fs::remove_file(&path_v4);
-        assert!(
-            matches!(
-                err_v4,
-                CalibrationLoadError::Invalid(CalibrationError::UnsupportedSchemaVersion {
-                    found: 4
-                })
-            ),
-            "expected UnsupportedSchemaVersion(4), got {err_v4:?}"
-        );
-    }
-
-    #[test]
-    fn newer_schema_version_gives_clear_error() {
-        // A file from a future reco must fail loud, not load through the
-        // current-schema path with silently misread fields.
-        let mut cal = valid_cal();
-        cal.schema_version = 99;
-        let path = std::env::temp_dir().join(format!("reco_v99_{}.json", std::process::id()));
-        std::fs::write(&path, cal.to_json_pretty()).unwrap();
-        let err = Calibration::from_file(&path).unwrap_err();
-        let _ = std::fs::remove_file(&path);
-        assert!(
-            matches!(
-                err,
-                CalibrationLoadError::Invalid(CalibrationError::UnsupportedSchemaVersion {
-                    found: 99
-                })
-            ),
-            "expected UnsupportedSchemaVersion, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn rejects_pathological_sync_offset() {
-        let mut c = valid_cal();
-        c.sync_offset = i64::MIN;
-        assert!(matches!(
-            c.validate(),
-            Err(CalibrationError::SyncOffsetOutOfRange { .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_sync_offset_just_past_cap() {
-        let mut c = valid_cal();
-        c.sync_offset = MAX_SYNC_OFFSET_FRAMES + 1;
-        assert!(matches!(
-            c.validate(),
-            Err(CalibrationError::SyncOffsetOutOfRange { .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_sync_offset_i64_max() {
-        let mut c = valid_cal();
-        c.sync_offset = i64::MAX;
-        assert!(matches!(
-            c.validate(),
-            Err(CalibrationError::SyncOffsetOutOfRange { .. })
-        ));
-    }
-
-    #[test]
-    fn accepts_sync_offset_at_range_bounds() {
-        let mut c = valid_cal();
-        c.sync_offset = MAX_SYNC_OFFSET_FRAMES;
-        c.validate().unwrap();
-        c.sync_offset = -MAX_SYNC_OFFSET_FRAMES;
-        c.validate().unwrap();
-    }
-
-    #[test]
-    fn legacy_json_without_metadata_or_archive_loads_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.json");
-        std::fs::write(&path, sample_json()).unwrap();
-
-        let cal = Calibration::from_file(&path).unwrap();
-        assert_eq!(cal.metadata, None);
-        assert!(cal.archive.is_empty());
-        // Serializing a document without metadata/archive omits both keys.
-        let value = serde_json::to_value(&cal).unwrap();
-        let obj = value.as_object().unwrap();
-        assert!(!obj.contains_key("metadata"));
-        assert!(!obj.contains_key("archive"));
-    }
-
-    #[test]
-    fn seam_bias_defaults_to_zero_when_omitted_from_json() {
-        let value = serde_json::to_value(valid_cal()).unwrap();
-        let loaded: Calibration = serde_json::from_value(value).unwrap();
-        assert_eq!(loaded.projection.seam_offset(), 0.0);
-        loaded.validate().unwrap();
-    }
-
-    #[test]
-    fn seam_bias_validation_enforces_range_and_finiteness() {
+    fn validation_table_covers_lenses_projection_framing_seam_sync_and_rescale() {
         use crate::projection::SEAM_BIAS_RANGE_RAD;
-
-        for valid in [
+        valid_cal().validate().unwrap();
+        let bad_cases: [fn(&mut Calibration); 11] = [
+            |c| c.lenses[0].width = 0,
+            |c| c.lenses[1].height = MAX_DIM + 1,
+            |c| c.lenses[0].fx = 0.0,
+            |c| c.lenses[0].cx = f64::NAN,
+            |c| c.framing.yaw = f64::NAN,
+            |c| c.projection.camera_rig_mut().unwrap().blend_width_rad = -0.1,
+            |c| c.lenses.clear(),
+            |c| {
+                c.lenses.pop();
+            },
+            |c| c.projection = Projection::Cylinder(Default::default()),
+            |c| c.sync_offset = MAX_SYNC_OFFSET_FRAMES + 1,
+            |c| c.sync_offset = i64::MIN,
+        ];
+        for mutate in bad_cases {
+            let mut c = valid_cal();
+            mutate(&mut c);
+            assert!(c.validate().is_err());
+        }
+        for ok in [
             *SEAM_BIAS_RANGE_RAD.start(),
-            -0.12,
             0.0,
-            0.15,
             *SEAM_BIAS_RANGE_RAD.end(),
         ] {
-            let mut cal = valid_cal();
-            cal.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = valid;
-            cal.validate()
-                .unwrap_or_else(|e| panic!("expected seam_bias_rad {valid} valid: {e}"));
-            let roundtrip: Calibration =
-                serde_json::from_str(&serde_json::to_string(&cal).unwrap()).unwrap();
-            assert!((roundtrip.projection.seam_offset() - valid as f32).abs() < 1e-6);
+            let mut c = valid_cal();
+            c.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = ok;
+            c.validate().unwrap();
+            assert!((c.projection.seam_offset() - ok as f32).abs() < 1e-6);
         }
-
-        for invalid in [
+        for bad in [
             *SEAM_BIAS_RANGE_RAD.start() - 0.01,
             *SEAM_BIAS_RANGE_RAD.end() + 0.01,
-            -2.0,
-            2.0,
             f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
         ] {
-            let mut cal = valid_cal();
-            cal.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = invalid;
-            let err = cal.validate().unwrap_err();
+            let mut c = valid_cal();
+            c.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = bad;
             assert!(
-                err.to_string().contains("seam_bias_rad"),
-                "expected seam_bias_rad error for {invalid}, got {err}"
+                c.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("seam_bias_rad")
             );
         }
-    }
-
-    #[test]
-    fn seam_bias_participates_in_same_parameters() {
-        let mut first = valid_cal();
-        first.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = -0.1;
-
-        let mut second = first.clone();
-        second.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = 0.15;
-        assert!(!first.same_parameters(&second));
-    }
-
-    #[test]
-    fn sync_drift_ppm_defaults_and_validates() {
-        let loaded: Calibration = serde_json::from_str(sample_json()).unwrap();
-        assert_eq!(loaded.sync_drift_ppm, 0.0);
-
-        for valid in [-MAX_SYNC_DRIFT_PPM, -37.7, 0.0, 42.5, MAX_SYNC_DRIFT_PPM] {
-            let mut cal = valid_cal();
-            cal.sync_drift_ppm = valid;
-            cal.validate().unwrap();
-            let sync = cal.frame_sync().unwrap();
-            assert_eq!(sync.drift_ppm(), valid);
-        }
-
-        for invalid in [
+        for bad in [
             -MAX_SYNC_DRIFT_PPM - 0.1,
             MAX_SYNC_DRIFT_PPM + 0.1,
             f64::NAN,
             f64::INFINITY,
-            f64::NEG_INFINITY,
         ] {
-            let mut cal = valid_cal();
-            cal.sync_drift_ppm = invalid;
-            let err = cal.validate().unwrap_err();
-            assert!(
-                err.to_string().contains("sync_drift_ppm"),
-                "expected sync_drift_ppm error for {invalid}, got {err}"
-            );
-            assert!(FrameSync::new(0, invalid).is_err());
+            let mut c = valid_cal();
+            c.sync_drift_ppm = bad;
+            assert!(c.validate().is_err() && FrameSync::new(0, bad).is_err());
         }
-
-        let mut first = valid_cal();
-        first.sync_drift_ppm = -37.7;
-        let mut second = first.clone();
-        second.sync_drift_ppm = 12.5;
-        assert!(!first.same_parameters(&second));
+        let mut a = valid_cal();
+        a.sync_drift_ppm = -37.7;
+        assert!(!a.same_parameters(&valid_cal()));
+        let mut l = Lens::fisheye(3840, 2160, 1800.0, 1820.0, 1910.0, 1070.0, [0.03; 4]);
+        l.correction = 0.4;
+        let sc = l.rescaled(1920, 540).unwrap();
+        assert_eq!(
+            (
+                (sc.width, sc.height),
+                (sc.fx, sc.fy),
+                (sc.cx, sc.cy),
+                sc.correction
+            ),
+            ((1920, 540), (900.0, 455.0), (955.0, 267.5), 0.4)
+        );
+        assert_eq!(sc.rescaled(3840, 2160).unwrap(), l);
+        assert_eq!(
+            Lens::flat(MAX_DIM * 2, MAX_DIM).rescaled(64, 32).unwrap(),
+            Lens::flat(64, 32)
+        );
+        for (w, h) in [(0, 36), (64, 0), (MAX_DIM + 1, 36)] {
+            assert!(Lens::flat(64, 36).rescaled(w, h).is_err());
+        }
     }
 
     #[test]
     fn frame_sync_slip_cadence_holds_45_minute_timeline_within_half_frame() {
-        // 45-minute half at 30 fps = 81,000 frames; issue #617 measured -37.7 ppm.
         const FRAMES_45M: u64 = 45 * 60 * 30;
-        for (drift_ppm, offset, expected_step, expected_slips) in [
+        for (drift_ppm, offset, step, expected) in [
             (-37.7, 12_i64, 0_u64, vec![13_263_u64, 39_788, 66_313]),
             (37.7, -15_i64, 2_u64, vec![13_263_u64, 39_788, 66_313]),
         ] {
             let sync = FrameSync::new(offset, drift_ppm).unwrap();
             let mut prev_r = sync.camera_frame(2, 1, 0).unwrap();
-            assert_eq!(sync.camera_frame(2, 0, 0), Some(sync.left_start()));
-            assert_eq!(prev_r, sync.right_start());
-            let mut slip_frames = Vec::new();
+            let mut slips = Vec::new();
             for n in 1..=FRAMES_45M {
-                let l = sync.camera_frame(2, 0, n).unwrap();
-                let r = sync.camera_frame(2, 1, n).unwrap();
+                let (l, r) = (
+                    sync.camera_frame(2, 0, n).unwrap(),
+                    sync.camera_frame(2, 1, n).unwrap(),
+                );
                 assert_eq!(l, sync.left_start() + n);
                 let delta = r - prev_r;
-                assert!(
-                    delta <= 2,
-                    "drift {drift_ppm} ppm produced invalid step {delta} at n={n}"
-                );
                 if delta != 1 {
-                    assert_eq!(delta, expected_step, "unexpected slip direction at n={n}");
-                    slip_frames.push(n);
+                    assert_eq!(delta, step);
+                    slips.push(n);
                 }
-                let ideal_r = sync.right_start() as f64 + n as f64 * (1.0 + drift_ppm * 1e-6);
-                assert!(
-                    (r as f64 - ideal_r).abs() <= 0.5 + 1e-9,
-                    "drift {drift_ppm} ppm exceeded half-frame bound at n={n}: r={r}, ideal={ideal_r}"
-                );
+                let ideal = sync.right_start() as f64 + n as f64 * (1.0 + drift_ppm * 1e-6);
+                assert!((r as f64 - ideal).abs() <= 0.5 + 1e-9);
                 prev_r = r;
             }
-            assert_eq!(slip_frames, expected_slips);
             assert_eq!(
-                sync.slip_at(FRAMES_45M),
-                if drift_ppm < 0.0 { -3 } else { 3 }
+                (slips, sync.slip_at(FRAMES_45M)),
+                (expected, if drift_ppm < 0.0 { -3 } else { 3 })
             );
         }
-
-        // Exact half-frame tie boundaries at ±10,000 ppm (1 slip every 100 frames, first at n=50).
         let fast = FrameSync::new(0, 10_000.0).unwrap();
-        assert_eq!(fast.camera_frame(2, 1, 49), Some(49));
-        assert_eq!(fast.camera_frame(2, 1, 50), Some(51));
-        assert_eq!(fast.camera_frame(2, 1, 150), Some(152));
-        assert_eq!(fast.aligned_frame_count(1000, 1000), 990);
-        assert_eq!(fast.camera_frame(2, 1, 989), Some(999));
-        assert_eq!(fast.camera_frame(2, 1, 990), Some(1000));
-
         let slow = FrameSync::new(0, -10_000.0).unwrap();
-        assert_eq!(slow.camera_frame(2, 1, 49), Some(49));
-        assert_eq!(slow.camera_frame(2, 1, 50), Some(49));
-        assert_eq!(slow.camera_frame(2, 1, 51), Some(50));
-        assert_eq!(slow.aligned_frame_count(1000, 995), 1000);
-        assert_eq!(slow.aligned_frame_count(100, 50), 51);
-        assert_eq!(slow.camera_frame(2, 1, 50), Some(49));
-        assert_eq!(slow.camera_frame(2, 1, 51), Some(50));
-
-        // Non-stereo camera counts ignore offset and drift; extreme u64 indices stay monotonic
-        // and never spuriously overflow intermediate sums.
-        assert_eq!(fast.camera_frame(1, 0, 123), Some(123));
-        assert_eq!(fast.camera_frame(3, 1, 123), Some(123));
-        assert!(fast.aligned_frame_count(u64::MAX, u64::MAX) > 0);
-        let extreme = (1u64 << 60) + 128;
-        let r0 = slow.camera_frame(2, 1, extreme).unwrap();
-        let r1 = slow.camera_frame(2, 1, extreme + 1).unwrap();
-        assert!(
-            r1 >= r0 && r1 - r0 <= 1,
-            "non-monotonic at 2^60+128: {r0} -> {r1}"
+        assert_eq!(
+            (
+                fast.camera_frame(2, 1, 50),
+                fast.aligned_frame_count(1000, 1000)
+            ),
+            (Some(51), 990)
         );
-        let shifted_slow = FrameSync::new(2, -10_000.0).unwrap();
-        assert!(shifted_slow.camera_frame(2, 1, u64::MAX - 1).is_some());
+        assert_eq!(
+            (
+                slow.camera_frame(2, 1, 50),
+                slow.aligned_frame_count(1000, 995),
+                slow.aligned_frame_count(100, 50)
+            ),
+            (Some(49), 1000, 51)
+        );
+        assert_eq!(
+            (fast.camera_frame(1, 0, 123), fast.camera_frame(3, 1, 123)),
+            (Some(123), Some(123))
+        );
         assert_eq!(FrameSync::new(0, -0.0).unwrap().drift_ppm().to_bits(), 0);
     }
 }

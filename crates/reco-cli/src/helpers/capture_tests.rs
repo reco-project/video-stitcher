@@ -2,7 +2,7 @@
 
 use super::tests::{session, session_with_format};
 use super::{run_capture, run_capture_source};
-use reco_core::session::{SinkOptions, types::RunCompletion};
+use reco_core::session::{RunCompletion, SinkOptions};
 use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
 use reco_core::source::{
     FrameSet, FrameSource, Nv12Data, SourceError, SourceFrame, SourceInfo, Yuv420pData,
@@ -101,7 +101,7 @@ fn check_capture_counts(gpu: bool, limits: &[u64], depths: &[usize]) {
         for &depth in depths {
             for &limit in limits {
                 let mut session = session_with_format(gpu, nv12);
-                session.core_mut().set_constrained_look(false);
+                session.set_constrained_look(false);
                 session.set_lookahead(depth, 1024 * 1024);
                 let times = Arc::new(Mutex::new(Vec::new()));
                 let events = Arc::new(Mutex::new(Vec::new()));
@@ -149,7 +149,7 @@ fn capture_cancellation_and_clock_reset_still_finalize() {
     for depth in [0, 2] {
         for cancelled in [false, true] {
             let mut session = session(false);
-            session.core_mut().set_constrained_look(false);
+            session.set_constrained_look(false);
             session.set_lookahead(depth, 1024 * 1024);
             let events = Arc::new(Mutex::new(Vec::new()));
             let times = Arc::new(Mutex::new(Vec::new()));

@@ -1,56 +1,52 @@
-//! Batch processing entry points for [`StitchSession`].
-//!
-//! The `run` / `run_immediate` frame loop, source configuration, and
-//! GPU zero-copy frame stepping live here.
+//! Unified batch processing loop for [`Session`], handling both `lookahead = 0` and `lookahead > 0`.
 
-use crate::geometry::WorldPose;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use super::StitchSession;
-use crate::session::types::{FrameProgress, ProgressCallback, SessionError};
-use crate::source::{FrameSource, SourceError, SourceFrame};
+use super::Session;
+use super::types::{FrameProgress, ProgressCallback, RunCompletion, RunResult, SessionError};
+use crate::detect::mapped_detection::MappedDetection;
+use crate::detect::tracker::{TrackState, WorldState};
+use crate::lookahead::ImageBudget;
+use crate::source::{CaptureTiming, FrameSet, FrameSource, SourceError, SourceFrame};
+use crate::stitch::Executor;
+use crate::telemetry::FrameTiming;
 
-fn accept_source_time(
-    previous: &mut Option<Option<i64>>,
-    next: Option<i64>,
+struct QueuedFrame {
+    frame: Option<FrameSet>,
+    pts_us: Option<i64>,
+    world: WorldState,
+    detections: Vec<MappedDetection>,
+    elapsed_ms: f64,
+    timing: FrameTiming,
+    #[cfg(feature = "gpu")]
+    vram_slot: Option<usize>,
+    retained_bytes: usize,
+}
+
+fn accept_timing(
+    prev_pts: &mut Option<Option<i64>>,
+    pts_us: Option<i64>,
+    prev_cap: &mut Option<Option<CaptureTiming>>,
+    capture: Option<&CaptureTiming>,
+    cameras: usize,
 ) -> Result<(), SourceError> {
-    let valid = match (*previous, next) {
-        (None, Some(time)) => time >= 0,
-        (Some(Some(last)), Some(time)) => time > last,
-        (None | Some(None), None) => true,
-        _ => false,
-    };
-    if !valid {
+    let pts_ok = matches!((*prev_pts, pts_us), (None, Some(t)) if t >= 0)
+        || matches!((*prev_pts, pts_us), (Some(Some(last)), Some(t)) if t > last)
+        || matches!((*prev_pts, pts_us), (None | Some(None), None));
+    if !pts_ok {
         return Err(SourceError::Read {
             reason: "source presentation timestamps must be nonnegative, strictly increasing and consistently present or absent".into(),
         });
     }
-    *previous = Some(next);
-    Ok(())
-}
+    *prev_pts = Some(pts_us);
 
-fn frame_seconds(fps: f64) -> Result<f32, SessionError> {
-    let seconds = (1.0 / fps) as f32;
-    if fps.is_finite() && fps > 0.0 && seconds.is_finite() && seconds > 0.0 {
-        Ok(seconds)
-    } else {
-        Err(SessionError::Config(format!(
-            "source frame rate must be finite and positive, got {fps}"
-        )))
-    }
-}
-
-fn accept_capture_timing(
-    previous: &mut Option<Option<crate::source::CaptureTiming>>,
-    capture: Option<&crate::source::CaptureTiming>,
-    cameras: usize,
-) -> Result<Option<(f32, bool)>, SourceError> {
-    if let Some(capture) = capture {
-        capture
-            .validate(cameras)
+    if let Some(c) = capture {
+        c.validate(cameras)
             .map_err(|reason| SourceError::Read { reason })?;
     }
-    let valid = match (previous.as_ref(), capture) {
+    let cap_ok = match (prev_cap.as_ref(), capture) {
         (None, _) | (Some(None), None) => true,
         (Some(Some(last)), Some(next)) => {
             last.max_age_us == next.max_age_us
@@ -60,59 +56,44 @@ fn accept_capture_timing(
                     .times_us
                     .iter()
                     .zip(&next.times_us)
-                    .all(|(last, next)| next >= last)
+                    .all(|(p, c)| c >= p)
         }
         _ => false,
     };
-    if !valid {
+    if !cap_ok {
         return Err(SourceError::Read {
             reason: "capture timing must remain ordered, with consistent availability and age policy; bounded assessment time must advance".into(),
         });
     }
-    let freshness = capture.map(|next| {
-        let repeated = matches!(
-            previous.as_ref(),
-            Some(Some(last))
-                if last
-                    .times_us
-                    .iter()
-                    .zip(&next.times_us)
-                    .any(|(prev, curr)| curr == prev)
-        );
-        let max_age_ms = next
-            .times_us
-            .iter()
-            .map(|&t| (next.at_us - t).max(0) as f32 / 1000.0)
-            .fold(0.0_f32, f32::max);
-        (max_age_ms, repeated)
-    });
-    if let (Some(Some(last)), Some(next)) = (previous.as_mut(), capture) {
+    if let (Some(Some(last)), Some(next)) = (prev_cap.as_mut(), capture) {
         last.times_us.clone_from(&next.times_us);
         last.at_us = next.at_us;
     } else {
-        *previous = Some(capture.cloned());
+        *prev_cap = Some(capture.cloned());
     }
-    Ok(freshness)
+    Ok(())
 }
 
-impl StitchSession {
-    #[cfg(feature = "gpu")]
-    fn begin_native_reads<'a>(
-        &self,
-        frame: &'a crate::source::FrameSet,
-    ) -> Option<crate::gpu::importer::NativeReadGuard<'a>> {
-        let exec = self.core.executor.gpu()?;
-        crate::gpu::importer::NativeImporter::begin_reads(exec.gpu(), frame)
-    }
+#[cfg(feature = "gpu")]
+fn finish_native_reads<T>(
+    result: Result<T, SessionError>,
+    guard: Option<crate::gpu::importer::NativeReadGuard<'_>>,
+) -> (Result<T, SessionError>, Duration) {
+    let t0 = Instant::now();
+    let done = guard
+        .map_or(Ok(()), |g| g.finish())
+        .map_err(SessionError::ZeroCopy);
+    (result.and_then(|v| done.map(|()| v)), t0.elapsed())
+}
 
-    fn validate_source_frame(&self, frame: &crate::source::FrameSet) -> Result<(), SessionError> {
+impl Session {
+    fn validate_source_frame(&self, frame: &FrameSet) -> Result<(), SessionError> {
         frame
-            .validate_host_images(self.core.source_sizes())
+            .validate_host_images(self.source_sizes())
             .map_err(SessionError::Config)?;
-        use crate::source::FrameSet;
-        let cameras = match frame {
-            FrameSet::Yuv420p(cameras) => cameras.len(),
-            FrameSet::Nv12(cameras) => cameras.len(),
+        let streams = match frame {
+            FrameSet::Yuv420p(c) => c.len(),
+            FrameSet::Nv12(c) => c.len(),
             #[cfg(any(
                 target_os = "linux",
                 all(
@@ -121,75 +102,87 @@ impl StitchSession {
                 )
             ))]
             FrameSet::Native(native) => {
-                if matches!(self.core.executor, crate::stitch::Executor::Cpu(_)) {
+                if matches!(self.executor, Executor::Cpu(_)) {
                     return Err(SessionError::Config(
                         "native resident frames require a GPU executor".into(),
                     ));
                 }
                 native
                     .validate(
-                        self.core.source_sizes(),
+                        self.source_sizes(),
                         #[cfg(feature = "gpu")]
                         self.gpu_pixel_format,
                     )
                     .map_err(SessionError::Config)?
             }
         };
-        let expected = self.core.stream_layout().stream_count();
-        if cameras != expected {
+        let expected = self.stream_layout().stream_count();
+        if streams != expected {
             return Err(SessionError::Config(format!(
-                "expected {expected} source streams, got {cameras}"
+                "expected {expected} source streams, got {streams}"
             )));
         }
         Ok(())
     }
 
-    /// Auto-configure the session from source metadata.
-    ///
-    /// Called at the start of [`run`](Self::run). Applies rotation from
-    /// the source's metadata.
-    fn configure_from_source(&mut self, source: &dyn FrameSource) -> Result<(), SessionError> {
-        #[cfg(feature = "gpu")]
-        {
-            self.gpu_pixel_format = source.gpu_pixel_format();
+    #[cfg(feature = "gpu")]
+    fn prepare_native_lookahead_pool(
+        &mut self,
+        lookahead: usize,
+        fps: f64,
+        image_budget: &mut ImageBudget,
+    ) -> Result<(), SessionError> {
+        let pool_size = crate::lookahead::pool_slots(lookahead).map_err(SessionError::Config)?;
+        let per_slot = crate::lookahead::image_bytes(
+            self.source_sizes(),
+            self.gpu_pixel_format.bytes_per_sample(),
+        )
+        .map_err(SessionError::Config)?;
+        let required = per_slot
+            .checked_mul(pool_size)
+            .ok_or_else(|| SessionError::Config("lookahead pool byte size overflow".into()))?;
+        self.gpu_exec_ref()
+            .importer
+            .validate_lookahead_pool(self.source_sizes(), pool_size, self.gpu_pixel_format)
+            .map_err(SessionError::Config)?;
+        if !self.gpu_exec_ref().importer.has_lookahead_pool() {
+            if self.delivery_format() == crate::sink::DeliveryFormat::P010 {
+                self.gpu_exec().prepare_delivery()?;
+            }
+            if let Some(vram) = crate::gpu::lookahead_memory_budget(&self.gpu_exec_ref().gpu) {
+                log::info!(
+                    "VRAM budget: {:.2}/{:.2} GB ({:.2} GB free); lookahead needs {:.2} GB ({pool_size} slots)",
+                    vram.usable_bytes as f64 / 1e9,
+                    vram.total_bytes as f64 / 1e9,
+                    vram.reported_free_bytes as f64 / 1e9,
+                    required as f64 / 1e9,
+                );
+                if required > vram.usable_bytes {
+                    let fps = fps.max(1.0);
+                    let max_n = crate::lookahead::max_frames(per_slot, vram.usable_bytes);
+                    return Err(SessionError::Config(format!(
+                        "not enough VRAM for {:.1}s lookahead (max <= {:.1}s; needs {:.1} GB, usable {:.1} GB)",
+                        lookahead as f64 / fps,
+                        max_n as f64 / fps,
+                        required as f64 / 1e9,
+                        vram.usable_bytes as f64 / 1e9,
+                    )));
+                }
+            }
         }
-        let color = source.yuv_color();
-        self.core.set_source_color(color);
-        self.delivery_color = crate::render::color::YuvColor::delivery(color.matrix);
-        // Apply rotation in the GPU shader ONLY for GPU-resident sources.
-        // CPU sources already deliver upright host planes from the decoder,
-        // so applying the shader rotation too would double-rotate them.
-        let rotations = if source.is_gpu_resident() {
-            source.camera_rotations()
-        } else {
-            vec![0; self.core.source_sizes().len()]
-        };
-        self.core.set_camera_rotations(&rotations)?;
-        if rotations.iter().any(|&r| r != 0) {
-            log::info!("Rotation: GPU sample orientations {rotations:?}°");
-        }
-        // WgpuNv12 detection (Linux VAAPI and Windows D3D11) consumes source orientation independently.
-        #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
-        {
-            self.camera_rotations = rotations;
-        }
-        Ok(())
+        image_budget.retain(required).map_err(|error| {
+            let max_frames = crate::lookahead::max_frames(per_slot, self.lookahead_memory_bytes);
+            SessionError::Config(format!(
+                "{error}; requested {lookahead} frames, fits at most {max_frames}"
+            ))
+        })?;
+        let fmt = self.gpu_pixel_format;
+        self.gpu_exec()
+            .create_lookahead_pool(pool_size, fmt)
+            .map_err(SessionError::Config)
     }
 
-    /// Batch-process frames from a source into the attached sinks.
-    ///
-    /// Runs the full decode-render-encode loop until the source is
-    /// exhausted, the frame limit is reached, or the interrupt flag
-    /// is set. Returns the processed frame count and the observed stop reason.
-    /// Reaching the frame limit takes precedence over a concurrent cancellation.
-    ///
-    /// Automatically handles CPU-resident and GPU-resident frames:
-    /// - CPU frames (`Yuv420p`, `Nv12`): software-rendered or uploaded to the GPU
-    /// - GPU frames (`Native`): imported/staged through `NativeImporter`
-    ///
-    /// Does NOT call [`Self::finish`] - the caller must do that after this
-    /// returns to flush the last frame and finalize encoding.
-    /// Each run clears cached detections and image identities because source capture clocks may have different origins. Tracker state is not reset.
+    /// Batch-process frames from `source` into attached sinks (`lookahead = 0` or `> 0`).
     #[cfg_attr(
         feature = "profiling",
         tracing::instrument(skip_all, name = "session_run")
@@ -200,143 +193,424 @@ impl StitchSession {
         frame_limit: u64,
         interrupted: &AtomicBool,
         mut on_progress: Option<ProgressCallback>,
-    ) -> Result<super::types::RunResult, SessionError> {
-        if source.info().layout != *self.core.stream_layout() {
+    ) -> Result<RunResult, SessionError> {
+        if source.info().layout != *self.stream_layout() {
             return Err(SessionError::Config(
                 "source stream layout does not match the executor".into(),
             ));
         }
-        if source.is_gpu_resident() && matches!(self.core.executor, crate::stitch::Executor::Cpu(_))
-        {
+        if source.is_gpu_resident() && matches!(self.executor, Executor::Cpu(_)) {
             return Err(SessionError::Config(
                 "native resident sources require a GPU executor".into(),
             ));
         }
+        let fps = source.info().fps;
+        let frame_secs = (1.0 / fps) as f32;
+        if !(fps.is_finite() && fps > 0.0 && frame_secs.is_finite() && frame_secs > 0.0) {
+            return Err(SessionError::Config(format!(
+                "source frame rate must be finite and positive, got {fps}"
+            )));
+        }
 
         self.telemetry.start();
-        self.telemetry.set_nominal_fps(source.info().fps);
+        self.telemetry.set_nominal_fps(fps);
         #[cfg(feature = "gpu")]
-        if self.core.executor.gpu().is_some() {
+        if self.executor.gpu().is_some() {
+            self.gpu_pixel_format = source.gpu_pixel_format();
             self.delivery_delay_frames = crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES;
+            if !source.is_gpu_resident() {
+                self.gpu_exec().importer.clear_staging();
+            }
         }
-        self.configure_from_source(source)?;
-        // A new source run owns its own capture-clock origin and observations.
-        self.core.clear_detection_cache();
-
-        // A host-backed run cannot consume cached native staging images.
-        // Release them before starting its retained-image allowance.
-        #[cfg(feature = "gpu")]
-        if !source.is_gpu_resident()
-            && let Some(exec) = self.core.executor.gpu_mut()
-        {
-            exec.importer.clear_staging();
-        }
-
-        let result = if self.lookahead_frames > 0 {
-            self.active_lookahead_frames = self.lookahead_frames;
-            let fps = source.info().fps.max(1.0);
-            log::info!(
-                "Lookahead: {} frames ({:.1}s at {:.2} fps)",
-                self.lookahead_frames,
-                self.lookahead_frames as f64 / fps,
-                fps,
-            );
-            self.run_buffered(source, frame_limit, interrupted, &mut on_progress)
+        let color = source.yuv_color();
+        self.set_source_color(color);
+        self.delivery_color = crate::render::color::YuvColor::delivery(color.matrix);
+        // Apply GPU shader rotation ONLY for GPU-resident sources; CPU decoders already rotate.
+        let rotations = if source.is_gpu_resident() {
+            source.camera_rotations()
         } else {
-            self.active_lookahead_frames = 0;
-            self.run_immediate(source, frame_limit, interrupted, &mut on_progress)
+            vec![0; self.source_sizes().len()]
         };
+        self.set_camera_rotations(&rotations)?;
+        self.clear_detection_cache();
 
+        let lookahead = self.lookahead_frames;
+        self.active_lookahead_frames = lookahead;
+        let mut image_budget = if lookahead > 0 {
+            #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+            let mut budget =
+                ImageBudget::new(self.lookahead_memory_bytes).map_err(SessionError::Config)?;
+            #[cfg(feature = "gpu")]
+            if source.is_gpu_resident()
+                && crate::gpu::importer::NativeImporter::uses_lookahead_pool()
+            {
+                self.prepare_native_lookahead_pool(lookahead, fps, &mut budget)?;
+            }
+            Some(budget)
+        } else {
+            None
+        };
+        let capacity = lookahead
+            .checked_add(1)
+            .ok_or_else(|| SessionError::Config("lookahead capacity overflow".into()))?;
+
+        let (start, first_output) = (Instant::now(), self.frame_count);
+        let (mut completion, mut prev_pts, mut prev_cap) = (RunCompletion::Completed, None, None);
+        let (mut queue, mut produce_count, mut eof) = (VecDeque::<QueuedFrame>::new(), 0u64, false);
+
+        let result = (|| -> Result<RunResult, SessionError> {
+            while (!eof || !queue.is_empty())
+                && self.frame_count < frame_limit
+                && completion != RunCompletion::Cancelled
+            {
+                if interrupted.load(Ordering::Relaxed) {
+                    completion = RunCompletion::Cancelled;
+                    break;
+                }
+                if !eof && queue.len() < capacity {
+                    let frame_t0 = Instant::now();
+                    let next = {
+                        crate::profile_scope!("wait_decode");
+                        source.next_frame()?
+                    };
+                    let Some(SourceFrame {
+                        images,
+                        pts_us,
+                        capture,
+                    }) = next
+                    else {
+                        if interrupted.load(Ordering::Relaxed) {
+                            completion = RunCompletion::Cancelled;
+                        }
+                        eof = true;
+                        continue;
+                    };
+                    let (source_wait, elapsed_ms) =
+                        (frame_t0.elapsed(), start.elapsed().as_secs_f64() * 1000.0);
+                    accept_timing(
+                        &mut prev_pts,
+                        pts_us,
+                        &mut prev_cap,
+                        capture.as_ref(),
+                        self.stream_layout().stream_count(),
+                    )?;
+                    self.validate_source_frame(&images)?;
+
+                    let retained_bytes = if let Some(budget) = image_budget.as_mut() {
+                        let bytes = images
+                            .retained_image_bytes()
+                            .map_err(SessionError::Config)?;
+                        budget.retain(bytes).map_err(|error| {
+                            let max_n =
+                                crate::lookahead::max_frames(bytes, self.lookahead_memory_bytes);
+                            SessionError::Config(format!(
+                                "{error}; requested {lookahead} frames, budget fits at most {max_n}"
+                            ))
+                        })?;
+                        bytes
+                    } else {
+                        0
+                    };
+
+                    #[cfg(feature = "gpu")]
+                    let native_reads = self.executor.gpu().and_then(|e| {
+                        crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
+                    });
+                    let seq = if lookahead == 0 {
+                        self.frame_count
+                    } else {
+                        produce_count
+                    };
+
+                    #[allow(unused_mut)]
+                    let mut upload = Duration::ZERO;
+                    #[cfg(feature = "gpu")]
+                    let mut vram_slot = None;
+                    #[cfg(feature = "gpu")]
+                    if lookahead > 0 {
+                        let t0 = Instant::now();
+                        vram_slot = self.copy_to_vram_pool(&images, seq)?;
+                        upload = t0.elapsed();
+                    } else {
+                        #[cfg(any(
+                            target_os = "linux",
+                            target_os = "macos",
+                            target_os = "ios",
+                            target_os = "windows"
+                        ))]
+                        if let FrameSet::Native(native) = &images
+                            && let Some(exec) = self.executor.gpu_mut()
+                        {
+                            let t0 = Instant::now();
+                            if exec
+                                .importer
+                                .prepare_immediate(
+                                    &exec.gpu,
+                                    &exec.stream_layout.stream_sizes,
+                                    native,
+                                    seq,
+                                    lookahead,
+                                    self.gpu_pixel_format,
+                                )
+                                .map_err(SessionError::ZeroCopy)?
+                            {
+                                upload = t0.elapsed();
+                            }
+                        }
+                    }
+
+                    let detect_res =
+                        (|| -> Result<(WorldState, Duration, Duration), SessionError> {
+                            let (expiry, det) = self.run_source_detection(
+                                &images,
+                                seq,
+                                capture.as_ref(),
+                                frame_secs,
+                            )?;
+                            let t0 = Instant::now();
+                            let world = if lookahead > 0 || self.panner.is_some() {
+                                self.update_trackers(seq, elapsed_ms)
+                            } else {
+                                self.fresh_cameras.clear();
+                                WorldState::default()
+                            };
+                            Ok((world, det, expiry + t0.elapsed()))
+                        })();
+                    let make_item = |world, detections, detection, tracking, total| QueuedFrame {
+                        frame: None,
+                        pts_us,
+                        world,
+                        detections,
+                        elapsed_ms,
+                        timing: FrameTiming {
+                            source_wait,
+                            upload,
+                            detection,
+                            tracking,
+                            total,
+                            ..Default::default()
+                        },
+                        #[cfg(feature = "gpu")]
+                        vram_slot,
+                        retained_bytes,
+                    };
+                    if lookahead > 0 {
+                        #[cfg(feature = "gpu")]
+                        let detect_res = finish_native_reads(detect_res, native_reads).0;
+                        let (world, detection, tracking) = match detect_res {
+                            Ok(v) => v,
+                            Err(error) => {
+                                #[cfg(feature = "gpu")]
+                                if let Some(slot) = vram_slot {
+                                    self.gpu_exec().importer.release_staged_slot(slot);
+                                }
+                                return Err(error);
+                            }
+                        };
+                        let mut item = make_item(
+                            world,
+                            self.last_detections.clone(),
+                            detection,
+                            tracking,
+                            frame_t0.elapsed(),
+                        );
+                        #[cfg(feature = "gpu")]
+                        {
+                            item.frame = vram_slot.is_none().then_some(images);
+                        }
+                        #[cfg(not(feature = "gpu"))]
+                        {
+                            item.frame = Some(images);
+                        }
+                        queue.push_back(item);
+                        produce_count += 1;
+                    } else {
+                        let (world, detection, tracking) = detect_res?;
+                        let item = make_item(
+                            world,
+                            self.last_detections.clone(),
+                            detection,
+                            tracking,
+                            Duration::ZERO,
+                        );
+                        self.consume_queued(
+                            item,
+                            Some(&images),
+                            &[],
+                            self.frame_count,
+                            frame_t0,
+                            start,
+                            frame_secs,
+                            false,
+                            &mut on_progress,
+                            #[cfg(feature = "gpu")]
+                            native_reads,
+                        )?;
+                    }
+                    continue;
+                }
+                let Some(mut oldest) = queue.pop_front() else {
+                    break;
+                };
+                let (retained, frame) = (oldest.retained_bytes, oldest.frame.take());
+                let futures: Vec<WorldState> = queue.iter().map(|f| f.world.clone()).collect();
+                let pan_idx = self.frame_count - first_output;
+                self.consume_queued(
+                    oldest,
+                    frame.as_ref(),
+                    &futures,
+                    pan_idx,
+                    Instant::now(),
+                    start,
+                    frame_secs,
+                    true,
+                    &mut on_progress,
+                    #[cfg(feature = "gpu")]
+                    None,
+                )?;
+                if let Some(budget) = image_budget.as_mut() {
+                    budget.release(retained);
+                }
+            }
+            Ok(RunResult {
+                frames_processed: self.frame_count,
+                completion,
+            })
+        })();
+
+        while let Some(frame) = queue.pop_front() {
+            #[cfg(feature = "gpu")]
+            if let Some(slot) = frame.vram_slot {
+                self.gpu_exec().importer.release_staged_slot(slot);
+            }
+            #[cfg(not(feature = "gpu"))]
+            let _ = frame;
+        }
         #[cfg(feature = "gpu")]
-        if let Some(exec) = self.core.executor.gpu_mut()
-            && let Err(error) = exec.finish_native_run()
+        if let Some(exec) = self.executor.gpu_mut()
+            && let Err(error) = exec.importer.finish_run()
         {
             if result.is_ok() {
                 return Err(SessionError::ZeroCopy(error));
             }
             log::error!("{error}");
         }
-
         result
     }
 
-    /// Render one buffered frame at the requested pose.
-    ///
-    /// Emit per-frame trace events, set the pose/skip-detection/slot state,
-    /// render via `process_frame_any`, release the VRAM-pool slot, and
-    /// fire the progress callback. `process_frame_any` increments
-    /// `frame_count`, so events are emitted at the pre-increment index.
-    fn render_buffered_frame(
+    #[allow(clippy::too_many_arguments)]
+    fn consume_queued(
         &mut self,
-        oldest: super::frame_buffer::BufferedFrame,
-        pose: WorldPose,
-        start: std::time::Instant,
-        ctx: &crate::session::types::FrameLoopContext,
+        mut item: QueuedFrame,
+        frame: Option<&FrameSet>,
+        futures: &[WorldState],
+        pan_index: u64,
+        frame_t0: Instant,
+        start: Instant,
+        frame_secs: f32,
+        buffered: bool,
         on_progress: &mut Option<ProgressCallback>,
+        #[cfg(feature = "gpu")] native_reads: Option<crate::gpu::importer::NativeReadGuard<'_>>,
     ) -> Result<(), SessionError> {
-        let frame_t0 = std::time::Instant::now();
+        let pan_t0 = Instant::now();
+        let has_panner = self.panner.is_some();
+        let pose =
+            self.decide_pose_with_lookahead(&item.world, futures, pan_index, item.elapsed_ms);
+        item.timing.tracking += pan_t0.elapsed();
+
         self.telemetry.record_detections(
-            oldest.detections.len() as u32,
-            oldest.world_state.players.len() as u32,
-            oldest
-                .world_state
+            item.detections.len() as u32,
+            item.world.players.len() as u32,
+            item.world
                 .ball
                 .as_ref()
-                .is_some_and(|ball| ball.state != crate::detect::tracker::TrackState::Lost),
+                .is_some_and(|b| b.state != TrackState::Lost),
         );
-        if let Some(sink) = self.core.event_sink.as_deref_mut() {
-            sink.emit(crate::detect::pipeline_event::PipelineEvent::FrameStart {
-                frame_index: self.frame_count,
-                timestamp_ms: start.elapsed().as_secs_f64() * 1000.0,
-            });
-            sink.emit(
-                crate::detect::pipeline_event::PipelineEvent::MappedDetections {
-                    frame_index: self.frame_count,
-                    detections: oldest.detections.clone(),
-                },
-            );
-            sink.emit(crate::detect::pipeline_event::PipelineEvent::WorldState {
-                frame_index: self.frame_count,
-                timestamp_ms: oldest.elapsed_ms,
-                players: oldest.world_state.players.clone(),
-                ball: oldest.world_state.ball,
-            });
-            sink.emit(crate::detect::pipeline_event::PipelineEvent::PanDecision {
-                frame_index: self.frame_count,
-                pose,
-            });
-        }
-
+        self.emit_ai_events(
+            Some(if buffered {
+                start.elapsed().as_secs_f64() * 1000.0
+            } else {
+                item.elapsed_ms
+            }),
+            item.elapsed_ms,
+            item.detections,
+            (buffered || has_panner).then_some((item.world, pose)),
+        );
         #[cfg(feature = "gpu")]
         {
-            self.current_vram_slot = oldest.vram_slot;
+            self.current_vram_slot = item.vram_slot;
         }
-
-        let frame_ctx = crate::session::types::FrameLoopContext {
-            capture_age_ms: oldest.capture_age_ms,
-            repeated_source: oldest.repeated_source,
-            tracking_complete: ctx.tracking_complete,
-            capture: None,
-            frame_seconds: ctx.frame_seconds,
-        };
-        let result = self.process_frame_any(
-            oldest.frame.as_ref(),
-            start.elapsed(),
-            oldest.pts_us,
-            oldest.timing,
+        let result = self.finish_step_render(
+            frame,
+            item.pts_us,
+            frame_secs,
+            item.timing,
             frame_t0,
-            &frame_ctx,
+            start,
+            on_progress,
+            #[cfg(feature = "gpu")]
+            native_reads,
         );
-
         #[cfg(feature = "gpu")]
         {
-            if let Some(slot) = oldest.vram_slot {
-                self.gpu_exec().release_pool_slot(slot);
+            if let Some(slot) = item.vram_slot {
+                self.gpu_exec().importer.release_staged_slot(slot);
             }
             self.current_vram_slot = None;
         }
-        result?;
+        result
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_step_render(
+        &mut self,
+        frame: Option<&FrameSet>,
+        pts_us: Option<i64>,
+        frame_secs: f32,
+        mut timing: FrameTiming,
+        frame_t0: Instant,
+        start: Instant,
+        on_progress: &mut Option<ProgressCallback>,
+        #[cfg(feature = "gpu")] native_reads: Option<crate::gpu::importer::NativeReadGuard<'_>>,
+    ) -> Result<(), SessionError> {
+        let t0 = Instant::now();
+        let pose = self.advance_render_pose(frame_secs)?;
+        timing.tracking += t0.elapsed();
+
+        let render_res = match frame {
+            #[cfg(feature = "gpu")]
+            None if self.current_vram_slot.is_some() => {
+                self.render_staged_frame_timed(self.current_vram_slot.unwrap(), pose, pts_us)
+            }
+            #[cfg(all(
+                feature = "gpu",
+                any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "windows"
+                )
+            ))]
+            Some(FrameSet::Native(native)) => self.render_native_frame_timed(native, pose, pts_us),
+            Some(frame) => self.render_frame_timed(frame, pose, pts_us),
+            None => Err(SessionError::Config(
+                "missing staged input for rendering".into(),
+            )),
+        };
+        #[cfg(feature = "gpu")]
+        let (render_res, native_sync) = finish_native_reads(render_res, native_reads);
+        #[cfg(not(feature = "gpu"))]
+        let native_sync = Duration::ZERO;
+
+        let render = render_res?;
+        timing.upload += render.upload;
+        timing.stitch = render.stitch;
+        timing.readback = render.readback + native_sync;
+        timing.submit = render.submit;
+        timing.sink_wait = render.sink_wait;
+        timing.total += frame_t0.elapsed();
+        self.telemetry.record_frame(timing);
+        self.publish_telemetry(false);
         if let Some(cb) = on_progress.as_mut() {
             cb(&FrameProgress {
                 frames_completed: self.frame_count,
@@ -344,413 +618,5 @@ impl StitchSession {
             });
         }
         Ok(())
-    }
-
-    /// Buffered frame loop with lookahead.
-    ///
-    /// Pre-fill the buffer with N frames (decode + detect), then produce
-    /// and render until EOF and the buffered tail are exhausted. The panner
-    /// sees future WorldStates via `decide_with_lookahead`.
-    fn run_buffered(
-        &mut self,
-        source: &mut dyn FrameSource,
-        frame_limit: u64,
-        interrupted: &AtomicBool,
-        on_progress: &mut Option<ProgressCallback>,
-    ) -> Result<super::types::RunResult, SessionError> {
-        use super::frame_buffer::{BufferedFrame, FrameBuffer};
-
-        let mut completion = super::types::RunCompletion::Completed;
-        let start = std::time::Instant::now();
-        let ctx = crate::session::types::FrameLoopContext {
-            tracking_complete: true,
-            capture: None,
-            frame_seconds: frame_seconds(source.info().fps)?,
-            ..Default::default()
-        };
-        let n = self.lookahead_frames;
-        let mut image_budget = crate::lookahead::ImageBudget::new(self.lookahead_memory_bytes)
-            .map_err(SessionError::Config)?;
-        let capacity = n
-            .checked_add(1)
-            .ok_or_else(|| SessionError::Config("lookahead capacity overflow".into()))?;
-        let mut buffer = FrameBuffer::new(capacity);
-        let mut produce_count: u64 = 0;
-
-        // Native decode/capture pools need persistent staging. Metal frames
-        // retain CVPixelBuffers and render directly from those buffers.
-        #[cfg(feature = "gpu")]
-        if source.is_gpu_resident() && crate::gpu::importer::NativeImporter::uses_lookahead_pool() {
-            let pool_size = crate::lookahead::pool_slots(n).map_err(SessionError::Config)?;
-            let per_slot = crate::lookahead::image_bytes(
-                self.core.source_sizes(),
-                self.gpu_pixel_format.bytes_per_sample(),
-            )
-            .map_err(SessionError::Config)?;
-            let required = per_slot
-                .checked_mul(pool_size)
-                .ok_or_else(|| SessionError::Config("lookahead pool byte size overflow".into()))?;
-            self.gpu_exec_ref()
-                .importer
-                .validate_lookahead_pool(self.core.source_sizes(), pool_size, self.gpu_pixel_format)
-                .map_err(SessionError::Config)?;
-
-            // Pre-flight VRAM budget check: fail fast with a fit suggestion.
-            // available_vram() is None on backends with no budget API; there
-            // we skip the check and rely on the allocation-time catch in
-            // VramPool::new plus graceful teardown for any slip-through.
-            let needs_allocation = !self.gpu_exec_ref().importer.has_lookahead_pool();
-            if needs_allocation {
-                // Include the larger P010 converter in the memory already committed
-                // when sampling the available lookahead budget.
-                if self.delivery_format() == crate::sink::DeliveryFormat::P010 {
-                    self.gpu_exec().prepare_delivery()?;
-                }
-                match crate::gpu::lookahead_memory_budget(self.gpu_exec_ref().gpu()) {
-                    Some(vram) => {
-                        let budget = vram.usable_bytes;
-                        let free = vram.reported_free_bytes;
-                        let total = vram.total_bytes;
-                        log::info!(
-                            "VRAM budget: {:.2} GB usable of {:.2} GB total ({:.2} GB reported free); \
-                         lookahead pool needs {:.2} GB ({pool_size} slots)",
-                            budget as f64 / 1e9,
-                            total as f64 / 1e9,
-                            free as f64 / 1e9,
-                            required as f64 / 1e9,
-                        );
-                        if required > budget {
-                            let fps = source.info().fps.max(1.0);
-                            let max_n = crate::lookahead::max_frames(per_slot, budget);
-                            let max_secs = max_n as f64 / fps;
-                            let req_secs = n as f64 / fps;
-                            return Err(SessionError::Config(format!(
-                                "not enough VRAM for a {req_secs:.1}s lookahead: reduce the lookahead \
-                             to <= {max_secs:.1}s, use lower-resolution source footage, or free \
-                             GPU memory. The frame pool needs ~{:.1} GB ({pool_size} slots @ \
-                             configured camera sizes); usable budget is ~{:.1} GB of {:.1} GB total.",
-                                required as f64 / 1e9,
-                                budget as f64 / 1e9,
-                                total as f64 / 1e9,
-                            )));
-                        }
-                    }
-                    None => {
-                        log::info!(
-                            "VRAM budget query unavailable on this backend; relying on \
-                         allocation-time OOM handling for the {pool_size}-slot lookahead pool \
-                         (~{:.2} GB)",
-                            required as f64 / 1e9,
-                        );
-                    }
-                }
-            }
-
-            image_budget.retain(required).map_err(|error| {
-                let max_frames = crate::lookahead::max_frames(per_slot, self.lookahead_memory_bytes);
-                SessionError::Config(format!(
-                    "{error}; requested {n} frames, staging payload fits at most {max_frames} lookahead frames"
-                ))
-            })?;
-
-            // Allocate upfront where the platform uses a pre-allocated pool (Linux VramPool);
-            // Windows allocates its D3D11 staging pool lazily on first staged frame.
-            let pixel_format = self.gpu_pixel_format;
-            self.gpu_exec()
-                .create_lookahead_pool(pool_size, pixel_format)
-                .map_err(SessionError::Config)?;
-        }
-
-        let mut previous_time = None;
-        let mut previous_capture_times = None;
-        let mut produce_one = |session: &mut StitchSession,
-                               source: &mut dyn FrameSource,
-                               buffer: &mut FrameBuffer,
-                               image_budget: &mut crate::lookahead::ImageBudget,
-                               produce_count: &mut u64,
-                               start: std::time::Instant,
-                               completion: &mut super::types::RunCompletion|
-         -> Result<bool, SessionError> {
-            let frame_t0 = std::time::Instant::now();
-            let frame = {
-                crate::profile_scope!("wait_decode");
-                match source.next_frame()? {
-                    Some(f) => f,
-                    None => {
-                        if interrupted.load(Ordering::Relaxed) {
-                            *completion = super::types::RunCompletion::Cancelled;
-                        }
-                        return Ok(false);
-                    }
-                }
-            };
-            let source_wait = frame_t0.elapsed();
-            let elapsed = start.elapsed();
-            let SourceFrame {
-                images: frame,
-                pts_us,
-                capture,
-            } = frame;
-            accept_source_time(&mut previous_time, pts_us)?;
-            let freshness = accept_capture_timing(
-                &mut previous_capture_times,
-                capture.as_ref(),
-                session.core.stream_layout().stream_count(),
-            )?;
-            session.validate_source_frame(&frame)?;
-            let retained_bytes = frame.retained_image_bytes().map_err(SessionError::Config)?;
-            image_budget.retain(retained_bytes).map_err(|error| {
-                let max_frames =
-                    crate::lookahead::max_frames(retained_bytes, session.lookahead_memory_bytes);
-                let max_secs = max_frames as f64 / source.info().fps.max(1.0);
-                SessionError::Config(format!(
-                    "{error}; requested {n} frames, budget fits at most {max_frames} lookahead frames ({max_secs:.2}s)"
-                ))
-            })?;
-
-            #[cfg(feature = "gpu")]
-            let native_reads = session.begin_native_reads(&frame);
-
-            // Stage GPU frames to persistent slots BEFORE detection,
-            // so detection can use the staged textures.
-            #[cfg(feature = "gpu")]
-            let (vram_slot, staging_time) = {
-                let start = std::time::Instant::now();
-                let slot = session.copy_to_vram_pool(&frame, *produce_count)?;
-                (slot, start.elapsed())
-            };
-            #[cfg(not(feature = "gpu"))]
-            let staging_time = std::time::Duration::ZERO;
-
-            let world_state = session.detect_and_track_only(
-                &frame,
-                elapsed,
-                *produce_count,
-                capture.as_ref(),
-                ctx.frame_seconds,
-            );
-            #[cfg(feature = "gpu")]
-            let world_state = {
-                let finished = native_reads
-                    .map_or(Ok(()), |guard| guard.finish())
-                    .map_err(SessionError::ZeroCopy);
-                world_state.and_then(|state| finished.map(|()| state))
-            };
-            let (world_state, mut timing) = match world_state {
-                Ok(state) => state,
-                Err(error) => {
-                    #[cfg(feature = "gpu")]
-                    if let Some(slot) = vram_slot {
-                        session.gpu_exec().release_pool_slot(slot);
-                    }
-                    return Err(error);
-                }
-            };
-            let detections = session.core.last_detections().to_vec();
-
-            // Release native inputs after staging and detection have finished reading.
-            // Lookahead owns independent copies, so decode can reuse the inputs.
-            #[cfg(feature = "gpu")]
-            let frame = vram_slot.is_none().then_some(frame);
-            #[cfg(not(feature = "gpu"))]
-            let frame = Some(frame);
-            timing.source_wait = Some(source_wait);
-            timing.upload = Some(staging_time);
-            timing.total = Some(frame_t0.elapsed());
-            buffer.push(BufferedFrame {
-                frame,
-                pts_us,
-                world_state,
-                detections,
-                elapsed_ms: elapsed.as_secs_f64() * 1000.0,
-                timing,
-                capture_age_ms: freshness.map(|(age, _)| age),
-                repeated_source: freshness.is_some_and(|(_, repeated)| repeated),
-                #[cfg(feature = "gpu")]
-                vram_slot,
-                retained_bytes,
-            });
-
-            *produce_count += 1;
-            Ok(true)
-        };
-
-        let first_output = self.frame_count;
-        let result = (|| {
-            let mut eof = false;
-            while (!eof || !buffer.is_empty())
-                && continue_run(&mut completion, self.frame_count, frame_limit, interrupted)
-            {
-                if !eof && !buffer.is_full() {
-                    eof = !produce_one(
-                        self,
-                        source,
-                        &mut buffer,
-                        &mut image_budget,
-                        &mut produce_count,
-                        start,
-                        &mut completion,
-                    )?;
-                    continue;
-                }
-
-                let Some(mut frame) = buffer.pop() else { break };
-                let panner_start = std::time::Instant::now();
-                let pose = self.core.decide_pose_with_lookahead(
-                    &frame.world_state,
-                    &buffer.future_world_states(),
-                    self.frame_count - first_output,
-                    frame.elapsed_ms,
-                );
-                let elapsed = panner_start.elapsed();
-                frame.timing.tracking = Some(frame.timing.tracking.unwrap_or_default() + elapsed);
-                frame.timing.total = Some(frame.timing.total.unwrap_or_default() + elapsed);
-                let retained_bytes = frame.retained_bytes;
-                self.render_buffered_frame(frame, pose, start, &ctx, on_progress)?;
-                image_budget.release(retained_bytes);
-            }
-
-            Ok(super::types::RunResult {
-                frames_processed: self.frame_count,
-                completion,
-            })
-        })();
-        let mut discarded = 0u64;
-        while let Some(frame) = buffer.pop() {
-            discarded += 1;
-            #[cfg(feature = "gpu")]
-            if let Some(slot) = frame.vram_slot {
-                self.gpu_exec().release_pool_slot(slot);
-            }
-            #[cfg(not(feature = "gpu"))]
-            let _ = frame;
-        }
-        if discarded > 0 {
-            self.telemetry.record_lookahead_discarded(discarded);
-        }
-        result
-    }
-
-    /// Standard frame loop. Handles CPU-resident and GPU-resident
-    /// frames transparently via [`process_frame_any`](Self::process_frame_any).
-    fn run_immediate(
-        &mut self,
-        source: &mut dyn FrameSource,
-        frame_limit: u64,
-        interrupted: &AtomicBool,
-        on_progress: &mut Option<ProgressCallback>,
-    ) -> Result<super::types::RunResult, SessionError> {
-        let mut completion = super::types::RunCompletion::Completed;
-        let start = std::time::Instant::now();
-        let mut previous_time = None;
-
-        let mut previous_capture_times = None;
-        let mut ctx = crate::session::types::FrameLoopContext {
-            tracking_complete: false,
-            capture: None,
-            frame_seconds: frame_seconds(source.info().fps)?,
-            ..Default::default()
-        };
-
-        while continue_run(&mut completion, self.frame_count, frame_limit, interrupted) {
-            let frame_t0 = std::time::Instant::now();
-
-            let frame = {
-                crate::profile_scope!("wait_decode");
-                match source.next_frame()? {
-                    Some(f) => f,
-                    None => {
-                        if interrupted.load(Ordering::Relaxed) {
-                            completion = super::types::RunCompletion::Cancelled;
-                        }
-                        break;
-                    }
-                }
-            };
-            let source_wait = frame_t0.elapsed();
-
-            let SourceFrame {
-                images: frame,
-                pts_us,
-                capture,
-            } = frame;
-            accept_source_time(&mut previous_time, pts_us)?;
-            let freshness = accept_capture_timing(
-                &mut previous_capture_times,
-                capture.as_ref(),
-                self.core.stream_layout().stream_count(),
-            )?;
-            ctx.capture = capture;
-            ctx.capture_age_ms = freshness.map(|(age, _)| age);
-            ctx.repeated_source = freshness.is_some_and(|(_, repeated)| repeated);
-            self.validate_source_frame(&frame)?;
-
-            if let Some(sink) = self.core.event_sink.as_deref_mut() {
-                sink.emit(crate::detect::pipeline_event::PipelineEvent::FrameStart {
-                    frame_index: self.frame_count,
-                    timestamp_ms: start.elapsed().as_secs_f64() * 1000.0,
-                });
-            }
-
-            #[cfg(feature = "gpu")]
-            let native_reads = self.begin_native_reads(&frame);
-            self.process_frame_any_inner(
-                Some(&frame),
-                start.elapsed(),
-                pts_us,
-                crate::telemetry::FrameTiming {
-                    source_wait: Some(source_wait),
-                    ..Default::default()
-                },
-                frame_t0,
-                &ctx,
-                #[cfg(feature = "gpu")]
-                native_reads,
-            )?;
-
-            if let Some(cb) = on_progress.as_mut() {
-                cb(&FrameProgress {
-                    frames_completed: self.frame_count,
-                    elapsed: start.elapsed(),
-                });
-            }
-        }
-
-        Ok(super::types::RunResult {
-            frames_processed: self.frame_count,
-            completion,
-        })
-    }
-}
-
-// Record cancellation where it stops processing, not after finalization when
-// a late UI request could relabel an already completed run.
-fn continue_run(
-    completion: &mut super::types::RunCompletion,
-    frames: u64,
-    limit: u64,
-    interrupted: &AtomicBool,
-) -> bool {
-    use super::types::RunCompletion;
-    if frames >= limit || *completion == RunCompletion::Cancelled {
-        return false;
-    }
-    if interrupted.load(Ordering::Relaxed) {
-        *completion = RunCompletion::Cancelled;
-        return false;
-    }
-    true
-}
-
-#[cfg(test)]
-mod frame_rate_tests {
-    use super::frame_seconds;
-
-    #[test]
-    fn session_clock_rejects_unknown_or_unrepresentable_rates() {
-        for fps in [0.0, -30.0, f64::NAN, f64::INFINITY, f64::MAX] {
-            assert!(frame_seconds(fps).is_err(), "fps={fps}");
-        }
-        assert_eq!(frame_seconds(30.0).unwrap(), 1.0 / 30.0);
     }
 }

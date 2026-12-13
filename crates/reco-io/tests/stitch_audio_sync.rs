@@ -97,7 +97,7 @@ fn base_job(spec: SourceSpec, cal: Calibration, out: &Path, audio: AudioMode) ->
         .encoder_name("libx264")
         .preset("ultrafast")
         .on_session(|s, _| {
-            s.core_mut().set_constrained_look(false);
+            s.set_constrained_look(false);
             Ok(())
         })
 }

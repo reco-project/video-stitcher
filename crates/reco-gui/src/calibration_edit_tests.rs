@@ -12,7 +12,7 @@ fn chained(paths: Vec<PathBuf>) -> reco_io::FileInput {
 
 #[test]
 fn preview_rest_and_reset_keep_the_world_direction_on_tilted_rigs() {
-    use reco_core::core::StitchCore;
+    use reco_core::Session;
     use reco_core::render::viewport::ViewportSize;
     use reco_core::stitch::{CpuExecutor, Executor};
 
@@ -33,18 +33,18 @@ fn preview_rest_and_reset_keep_the_world_direction_on_tilted_rigs() {
             )
         }
         .unwrap();
-        let mut core = StitchCore::new(Executor::Cpu(Box::new(executor))).unwrap();
-        core.set_constrained_look(false);
-        let expected = core
+        let mut session = Session::with_executor(Executor::Cpu(Box::new(executor)));
+        session.set_constrained_look(false);
+        let expected = session
             .calibration()
             .world_to_render_pose(reco_core::geometry::WorldPose::default());
-        let mut pose = preview_pose_control(Some(&core));
+        let mut pose = preview_pose_control(Some(&session));
         assert_eq!(pose.current_pose(), expected);
         pose.apply_drag(100.0, -30.0, 360.0);
-        pose.constrain(&mut core).unwrap();
+        pose.constrain(&mut session).unwrap();
         assert_ne!(pose.current_pose(), expected);
         pose.apply_intent(ControlIntent::Reset);
-        pose.constrain(&mut core).unwrap();
+        pose.constrain(&mut session).unwrap();
         assert_eq!(pose.current_pose(), expected);
     }
 }
@@ -627,7 +627,7 @@ fn export_preview_restores_exact_source_frame_pose_and_calibration_reset_baselin
     }
     state
         .playback
-        .prepare_preview(state.bridge.as_mut().unwrap().engine_mut())
+        .prepare_preview(state.bridge.as_mut().unwrap().session_mut())
         .unwrap();
     let pixels = |state: &mut AppState| {
         use reco_core::session::{SinkDelivery, SinkErrorPolicy, SinkOptions};
@@ -861,7 +861,7 @@ fn exercise_editor(state: &mut AppState, app: &RecoApp) {
     );
     if let Some(bridge) = &state.bridge {
         assert_eq!(
-            serde_json::to_value(bridge.engine().calibration()).unwrap(),
+            serde_json::to_value(bridge.session().calibration()).unwrap(),
             accepted
         );
     }
@@ -893,7 +893,7 @@ fn exercise_editor(state: &mut AppState, app: &RecoApp) {
     assert_eq!(app.get_lens_right_fx(), 32.0);
     if let Some(bridge) = &state.bridge {
         assert_eq!(
-            serde_json::to_value(bridge.engine().calibration()).unwrap(),
+            serde_json::to_value(bridge.session().calibration()).unwrap(),
             serde_json::to_value(cal).unwrap()
         );
     }
@@ -904,7 +904,7 @@ fn exercise_editor(state: &mut AppState, app: &RecoApp) {
     assert!(!state.apply_lens_profile(app, &invalid, "both"));
     assert_eq!(state.calibration.as_ref().unwrap(), &accepted);
     if let Some(bridge) = &state.bridge {
-        assert_eq!(bridge.engine().calibration(), &accepted);
+        assert_eq!(bridge.session().calibration(), &accepted);
     }
     assert!(state.apply_lens_profile(app, &profile, "both"));
     let accepted = state.calibration.as_ref().unwrap();
@@ -917,7 +917,7 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
         .bridge
         .as_mut()
         .unwrap()
-        .engine_mut()
+        .session_mut()
         .prepare_coverage()
         .unwrap();
     state.use_constrained_look = false;
@@ -931,7 +931,7 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
             .bridge
             .as_ref()
             .unwrap()
-            .engine()
+            .session()
             .coverage_max_fov_degrees(),
         None
     );
@@ -973,7 +973,7 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
             .bridge
             .as_ref()
             .unwrap()
-            .engine()
+            .session()
             .coverage_max_fov_degrees()
             .is_some()
     );
@@ -987,18 +987,18 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
         .bridge
         .as_ref()
         .unwrap()
-        .engine()
+        .session()
         .calibration()
         .render_to_world_pose(state.pose.current_pose());
     let cal = state.calibration.as_ref().unwrap();
     assert_eq!(cal.framing.tilt, 0.12);
     assert_eq!(cal.framing.roll, -0.09);
-    assert_eq!(state.bridge.as_ref().unwrap().engine().calibration(), cal);
+    assert_eq!(state.bridge.as_ref().unwrap().session().calibration(), cal);
     let accepted = state
         .bridge
         .as_ref()
         .unwrap()
-        .engine()
+        .session()
         .calibration()
         .render_to_world_pose(state.pose.current_pose());
     assert!((world.yaw - accepted.yaw).abs() < 1e-5);
@@ -1009,7 +1009,7 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
         .bridge
         .as_ref()
         .unwrap()
-        .engine()
+        .session()
         .calibration()
         .render_to_world_pose(state.pose.current_pose());
     assert!(reset.yaw.abs() < 1e-5 && reset.pitch.abs() < 1e-5);
@@ -1022,7 +1022,7 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
     let edited = state.calibration.clone().unwrap();
     assert_eq!(edited.lenses[0].cx, 1e9);
     assert_eq!(
-        state.bridge.as_ref().unwrap().engine().calibration(),
+        state.bridge.as_ref().unwrap().session().calibration(),
         &edited
     );
     assert_eq!(app.get_lens_left_cx(), 1e9_f32);
@@ -1270,7 +1270,7 @@ fn mono_calibration() -> Calibration {
 }
 
 fn probe_bridge(finished: Arc<AtomicBool>, dropped: Arc<AtomicBool>) -> PreviewBridge {
-    use reco_core::session::{SinkOptions, StitchSession};
+    use reco_core::session::{Session, SinkOptions};
     use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
     use reco_core::stitch::{CpuExecutor, Executor};
 
@@ -1314,7 +1314,7 @@ fn probe_bridge(finished: Arc<AtomicBool>, dropped: Arc<AtomicBool>) -> PreviewB
         false,
     )
     .unwrap();
-    let mut session = StitchSession::with_executor(Executor::Cpu(Box::new(cpu))).unwrap();
+    let mut session = Session::with_executor(Executor::Cpu(Box::new(cpu)));
     session
         .add_sink(
             Box::new(ProbeSink { finished, dropped }),
@@ -1547,7 +1547,7 @@ fn set_preview_frame_and_clear_poll_shared_gpu_across_rapid_redraws() {
     let mut state = AppState::new(Default::default());
     state.shared_gpu = Some(gpu.clone());
     let mut bridge = PreviewBridge::new(gpu, calibration(), vec![(64, 36); 2], 64, 36).unwrap();
-    bridge.engine_mut().set_constrained_look(false);
+    bridge.session_mut().set_constrained_look(false);
 
     let yuv = reco_core::source::Yuv420pData {
         size: (64, 36),
@@ -1556,7 +1556,7 @@ fn set_preview_frame_and_clear_poll_shared_gpu_across_rapid_redraws() {
         v: vec![128; 32 * 18],
     };
     let prepared = bridge
-        .engine_mut()
+        .session_mut()
         .prepare_preview_frame(
             reco_core::source::FrameSet::Yuv420p(vec![Arc::new(yuv.clone()), Arc::new(yuv)]),
             Default::default(),
@@ -1635,7 +1635,7 @@ fn lens_preview_renders_at_capped_viewport_size_from_larger_source() {
         v: vec![128; 128 * 72],
     };
     let prepared = bridge
-        .engine_mut()
+        .session_mut()
         .prepare_preview_frame(
             reco_core::source::FrameSet::Yuv420p(vec![Arc::new(yuv.clone()), Arc::new(yuv)]),
             Default::default(),
@@ -1644,7 +1644,7 @@ fn lens_preview_renders_at_capped_viewport_size_from_larger_source() {
         .unwrap();
     let capped = capped_lens_preview_size((256, 144), bridge.viewport_size());
     assert_eq!(capped, (128, 72));
-    let lens = bridge.engine().calibration().lenses[0].clone();
+    let lens = bridge.session().calibration().lenses[0].clone();
     let img = bridge
         .render_lens_preview(&prepared, 0, capped, &lens)
         .unwrap();

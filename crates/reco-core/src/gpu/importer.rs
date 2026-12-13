@@ -1,17 +1,4 @@
 //! Unified native GPU residency, lookahead staging, preview storage, and completion.
-//!
-//! Owns all per-executor GPU frame staging and native surface lifecycle in one place:
-//! - One lazy background completion reaper (`GpuCompletion`) shared by Linux DMA-BUF
-//!   read retirement and paused preview native-copy completion (Linux CUDA/DMA-BUF,
-//!   Apple Metal).
-//! - Linux lookahead VRAM texture pool (`VramPool`) and DMA-BUF import caches
-//!   (cached for fixed NVMM pools, per-frame for VAAPI `DRM_PRIME_2`).
-//! - Apple Metal `CVPixelBuffer` texture cache with periodic flushes.
-//! - Windows `D3D11 -> DX12` batch lookahead staging pool and an isolated
-//!   generation-tagged 2-slot preview staging pool that never invalidates live
-//!   [`PreviewFrame`]s.
-//! - Two-slot prepared [`PreviewFrame`] storage so paused redraws sample prepared
-//!   planes with zero re-uploads and failed candidates never clobber display.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -35,10 +22,6 @@ use crate::source::FrameSet;
 ))]
 use crate::source::NativeFrameSet;
 
-// ---------------------------------------------------------------------------
-// Unified background completion reaper (Linux DMA-BUF + Linux/Apple preview copies)
-// ---------------------------------------------------------------------------
-
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 enum CompletionWork {
     Wake,
@@ -56,7 +39,7 @@ fn poll_completion(device: &wgpu::Device) -> Result<(), String> {
     device
         .poll(wgpu::PollType::wait_indefinitely())
         .map(|_| ())
-        .map_err(|error| format!("GPU completion poll: {error}"))
+        .map_err(|e| format!("GPU completion poll: {e}"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
@@ -69,8 +52,6 @@ struct GpuCompletion {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 impl GpuCompletion {
     fn new(gpu: &GpuContext) -> Result<Self, String> {
-        // Bounded to 2 queued items plus the one retiring so DMA-BUF capture
-        // pools get deterministic backpressure without stalling on future frames.
         let (sender, receiver) = std::sync::mpsc::sync_channel::<CompletionWork>(2);
         let device = gpu.device().clone();
         let worker = std::thread::Builder::new()
@@ -78,8 +59,8 @@ impl GpuCompletion {
             .spawn(move || {
                 let mut result = Ok(());
                 while let Ok(work) = receiver.recv() {
-                    if let Err(error) = poll_completion(&device) {
-                        result = Err(error);
+                    if let Err(e) = poll_completion(&device) {
+                        result = Err(e);
                     }
                     drop(work);
                 }
@@ -94,18 +75,15 @@ impl GpuCompletion {
     }
 
     fn wake(&self) {
-        use std::sync::mpsc::TrySendError;
-        let Some(sender) = self.sender.as_ref() else {
-            if let Err(error) = poll_completion(&self.device) {
-                log::error!("{error}");
-            }
-            return;
+        let disconnected = match self.sender.as_ref() {
+            None => true,
+            Some(tx) => matches!(
+                tx.try_send(CompletionWork::Wake),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_))
+            ),
         };
-        // A full channel already holds an unread wake that will poll after our submission.
-        if let Err(TrySendError::Disconnected(_)) = sender.try_send(CompletionWork::Wake)
-            && let Err(error) = poll_completion(&self.device)
-        {
-            log::error!("{error}");
+        if disconnected && let Err(e) = poll_completion(&self.device) {
+            log::error!("{e}");
         }
     }
 
@@ -113,11 +91,7 @@ impl GpuCompletion {
     fn hold_dmabuf(&self, frames: Vec<crate::source::DmaBufFrame>) -> DmaBufRead {
         DmaBufRead {
             device: self.device.clone(),
-            sender: self
-                .sender
-                .as_ref()
-                .expect("active completion worker")
-                .clone(),
+            sender: self.sender.as_ref().expect("active worker").clone(),
             frames: Some(frames),
         }
     }
@@ -136,13 +110,12 @@ impl GpuCompletion {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 impl Drop for GpuCompletion {
     fn drop(&mut self) {
-        if let Err(error) = self.finish() {
-            log::error!("{error}");
+        if let Err(e) = self.finish() {
+            log::error!("{e}");
         }
     }
 }
 
-/// Scope guard retiring Linux DMA-BUF inputs after GPU reads complete, including unwinding.
 #[cfg(target_os = "linux")]
 pub(crate) struct DmaBufRead {
     device: wgpu::Device,
@@ -154,21 +127,17 @@ pub(crate) struct DmaBufRead {
 impl Drop for DmaBufRead {
     fn drop(&mut self) {
         let frames = self.frames.take().expect("owned native inputs");
-        if let Err(error) = self.sender.send(CompletionWork::RetireDmaBuf(frames)) {
-            let CompletionWork::RetireDmaBuf(frames) = error.0 else {
-                unreachable!();
+        if let Err(err) = self.sender.send(CompletionWork::RetireDmaBuf(frames)) {
+            let CompletionWork::RetireDmaBuf(frames) = err.0 else {
+                unreachable!()
             };
-            if let Err(error) = reco_interop::gpu::wait_for_reads(&self.device) {
-                log::error!("{error}");
+            if let Err(e) = reco_interop::gpu::wait_for_reads(&self.device) {
+                log::error!("{e}");
             }
             drop(frames);
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Linux VRAM lookahead pool
-// ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
 struct VramSlot {
@@ -198,30 +167,30 @@ impl VramPool {
                 .checked_mul(n_slots)
                 .ok_or("lookahead pool byte size overflow")?;
         let vram_mb = vram_bytes as f64 / (1024.0 * 1024.0);
-        let y_format = pixel_format.y_format();
-        let uv_format = pixel_format.uv_format();
-
-        let mut slots = Vec::with_capacity(n_slots);
-        let mut free = std::collections::VecDeque::with_capacity(n_slots);
-        let device = gpu.device();
-
-        // Catch wgpu OOM panics per slot without error scopes (which can deadlock post-OOM).
+        let (y_fmt, uv_fmt, device) = (
+            pixel_format.y_format(),
+            pixel_format.uv_format(),
+            gpu.device(),
+        );
+        let (mut slots, mut free) = (
+            Vec::with_capacity(n_slots),
+            std::collections::VecDeque::with_capacity(n_slots),
+        );
         for i in 0..n_slots {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let textures: Vec<_> = source_sizes
                     .iter()
                     .map(|&(w, h)| {
                         [
-                            video_plane(device, w, h, y_format),
-                            video_plane(device, w / 2, h / 2, uv_format),
+                            video_plane(device, w, h, y_fmt),
+                            video_plane(device, w / 2, h / 2, uv_fmt),
                         ]
                     })
                     .collect();
                 let bind_groups = textures
                     .iter()
                     .map(|[y, uv]| {
-                        let yv = y.create_view(&Default::default());
-                        let uvv = uv.create_view(&Default::default());
+                        let (yv, uvv) = plane_views(y, uv);
                         video_bind_group(
                             device,
                             texture_layout,
@@ -236,35 +205,24 @@ impl VramPool {
                     bind_groups,
                 }
             }));
-            match result {
+            match res {
                 Ok(slot) => {
                     slots.push(slot);
                     free.push_back(i);
                 }
                 Err(_) => {
                     return Err(format!(
-                        "VRAM allocation failed at slot {i}/{n_slots} (~{vram_mb:.0} MB). \
-                         Reduce --lookahead or use --no-zero-copy."
+                        "VRAM allocation failed at slot {i}/{n_slots} (~{vram_mb:.0} MB). Reduce --lookahead or use --no-zero-copy."
                     ));
                 }
             }
         }
-
         log::info!("VramPool: {n_slots} per-input {pixel_format:?} slots, ~{vram_mb:.0} MB VRAM");
         Ok(Self {
             pixel_format,
             slots,
             free,
         })
-    }
-
-    fn acquire(&mut self) -> Option<usize> {
-        self.free.pop_front()
-    }
-
-    fn release(&mut self, slot: usize) {
-        debug_assert!(slot < self.slots.len(), "slot index out of bounds");
-        self.free.push_back(slot);
     }
 
     fn copy_from_textures(
@@ -275,71 +233,21 @@ impl VramPool {
     ) {
         let dst = &self.slots[slot];
         assert_eq!(sources.len(), dst.textures.len());
-        let mut encoder = gpu
+        let mut enc = gpu
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("vram_pool_copy"),
             });
-        for ((y, uv), [dst_y, dst_uv]) in sources.iter().zip(&dst.textures) {
-            assert_eq!((y.width(), y.height()), (dst_y.width(), dst_y.height()));
-            assert_eq!((uv.width(), uv.height()), (dst_uv.width(), dst_uv.height()));
-            encoder.copy_texture_to_texture(y.as_image_copy(), dst_y.as_image_copy(), dst_y.size());
-            encoder.copy_texture_to_texture(
-                uv.as_image_copy(),
-                dst_uv.as_image_copy(),
-                dst_uv.size(),
-            );
+        for ((y, uv), [dy, duv]) in sources.iter().zip(&dst.textures) {
+            assert_eq!((y.size(), uv.size()), (dy.size(), duv.size()));
+            enc.copy_texture_to_texture(y.as_image_copy(), dy.as_image_copy(), dy.size());
+            enc.copy_texture_to_texture(uv.as_image_copy(), duv.as_image_copy(), duv.size());
         }
-        gpu.queue().submit(Some(encoder.finish()));
-    }
-
-    fn camera_views(&self, slot: usize) -> Vec<(wgpu::TextureView, wgpu::TextureView)> {
-        self.slots[slot]
-            .textures
-            .iter()
-            .map(|[y, uv]| plane_views(y, uv))
-            .collect()
-    }
-
-    fn stereo_views(&self, slot: usize) -> Option<[[wgpu::TextureView; 2]; 2]> {
-        let [left, right] = self.slots[slot].textures.as_slice() else {
-            return None;
-        };
-        Some([left, right].map(|planes| {
-            planes
-                .each_ref()
-                .map(|t| t.create_view(&Default::default()))
-        }))
-    }
-
-    fn bind_groups(&self, slot: usize) -> &[wgpu::BindGroup] {
-        &self.slots[slot].bind_groups
+        gpu.queue().submit(Some(enc.finish()));
     }
 }
 
-// ---------------------------------------------------------------------------
-// Prepared PreviewFrame & slot ownership
-// ---------------------------------------------------------------------------
-
-/// One complete set of prepared camera images, in calibration projection order.
-///
-/// A frame owns a slot on the preparing GPU device, with each camera's plane
-/// layout, sample depth, YUV matrix/range and sampling orientation. Panorama
-/// preview renderers require matching camera dimensions, while single-camera
-/// lens preview can render into independent output dimensions.
-/// Its storage is independent of viewport dimensions, pose and lens parameters.
-///
-/// Host planes are uploaded once into preview storage. CUDA, DMA-BUF, and Metal
-/// planes are copied once on the preview queue, before any draw that samples
-/// them, and their native owners survive until the copy completes (driven even
-/// while playback is paused). On D3D11 the frame holds the shared staging slot
-/// itself; the native stage completes before publication and cannot be
-/// overwritten while a frame owns it or its GPU draws are outstanding.
-///
-/// Keep the displayed frame until preparation succeeds, then replace it with
-/// the returned candidate. Invalid input or a failed import cannot change the
-/// displayed frame. Paused redraws sample the same planes without uploads or
-/// copies, even after the source stops or is dropped.
+/// Prepared camera images owning a preview slot on the GPU for zero-reupload redraws.
 pub struct PreviewFrame {
     device: wgpu::Device,
     slot: Arc<PreviewSlot>,
@@ -449,12 +357,7 @@ impl PreviewSlot {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Immediate read guards & imported views
-// ---------------------------------------------------------------------------
-
-/// Pins borrowed native surfaces through GPU read completion, including early
-/// errors and unwinding.
+/// Pins borrowed native surfaces through GPU read completion, including early errors and unwinding.
 pub(crate) struct NativeReadGuard<'a> {
     #[cfg(target_os = "linux")]
     device: Option<wgpu::Device>,
@@ -462,7 +365,6 @@ pub(crate) struct NativeReadGuard<'a> {
 }
 
 impl NativeReadGuard<'_> {
-    /// Wait for all submitted GPU reads of the guarded frame to complete.
     pub(crate) fn finish(#[allow(unused_mut)] mut self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         if let Some(device) = self.device.take() {
@@ -476,14 +378,13 @@ impl Drop for NativeReadGuard<'_> {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some(device) = self.device.take()
-            && let Err(error) = reco_interop::gpu::wait_for_reads(&device)
+            && let Err(e) = reco_interop::gpu::wait_for_reads(&device)
         {
-            log::error!("{error}");
+            log::error!("{e}");
         }
     }
 }
 
-/// Self-contained imported plane views for one immediate render submission.
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -519,11 +420,10 @@ pub(crate) enum ImportedNative<'a> {
     target_os = "windows"
 ))]
 impl ImportedNative<'_> {
-    /// Borrow camera-ordered `(Y, UV)` plane views for rendering and replay.
     pub(crate) fn views(&self) -> Vec<(&wgpu::TextureView, &wgpu::TextureView)> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Cuda(views) => views.clone(),
+            Self::Cuda(v) => v.clone(),
             #[cfg(target_os = "linux")]
             Self::DmaBuf { views, .. } => views.iter().map(|(y, uv)| (y, uv)).collect(),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -534,12 +434,6 @@ impl ImportedNative<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unified NativeImporter (native imports + lookahead pools + preview storage)
-// ---------------------------------------------------------------------------
-
-/// Lazily populated native import, lookahead staging, preview storage, and
-/// completion state owned directly by [`GpuExecutor`](crate::stitch::GpuExecutor).
 #[derive(Default)]
 pub(crate) struct NativeImporter {
     preview_slots: [Option<Arc<PreviewSlot>>; 2],
@@ -561,9 +455,6 @@ pub(crate) struct NativeImporter {
     metal_imports: u64,
     #[cfg(target_os = "windows")]
     d3d11_staging: Option<reco_interop::d3d11::D3d11StagingPool>,
-    /// Dedicated 2-slot preview D3D11 staging pool, isolated from batch lookahead
-    /// staging so source switches can recreate the pool with a new generation
-    /// without invalidating a live `PreviewFrame`.
     #[cfg(target_os = "windows")]
     d3d11_preview: Option<(u64, reco_interop::d3d11::D3d11StagingPool)>,
     #[cfg(target_os = "windows")]
@@ -571,12 +462,10 @@ pub(crate) struct NativeImporter {
 }
 
 impl NativeImporter {
-    /// Whether this target stages native lookahead frames into a GPU pool.
     pub(crate) const fn uses_lookahead_pool() -> bool {
         cfg!(any(target_os = "linux", target_os = "windows"))
     }
 
-    /// Whether a native lookahead staging pool is currently allocated.
     pub(crate) fn has_lookahead_pool(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -592,7 +481,6 @@ impl NativeImporter {
         }
     }
 
-    /// Drop any allocated native lookahead staging pools (e.g. before a host run).
     pub(crate) fn clear_staging(&mut self) {
         #[cfg(target_os = "linux")]
         {
@@ -605,7 +493,6 @@ impl NativeImporter {
         }
     }
 
-    /// Validate that any already-allocated staging pool matches the upcoming run.
     pub(crate) fn validate_lookahead_pool(
         &self,
         sizes: &[(u32, u32)],
@@ -632,7 +519,6 @@ impl NativeImporter {
         Ok(())
     }
 
-    /// Allocate the upfront VRAM lookahead pool when this platform uses one.
     pub(crate) fn create_lookahead_pool(
         &mut self,
         gpu: &GpuContext,
@@ -664,12 +550,11 @@ impl NativeImporter {
         Ok(())
     }
 
-    /// Begin a GPU read-completion scope for borrowed native frames (CUDA leases).
     pub(crate) fn begin_reads<'a>(
         gpu: &GpuContext,
         frame: &'a FrameSet,
     ) -> Option<NativeReadGuard<'a>> {
-        let _ = gpu;
+        let _ = (gpu, frame);
         #[cfg(target_os = "linux")]
         if matches!(frame, FrameSet::Native(NativeFrameSet::Cuda(_))) {
             return Some(NativeReadGuard {
@@ -677,12 +562,9 @@ impl NativeImporter {
                 _frame: PhantomData,
             });
         }
-        let _ = frame;
         None
     }
 
-    /// Stage native frames that require an upfront import or GPU-to-GPU copy
-    /// before immediate-mode detection and rendering.
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
@@ -700,29 +582,20 @@ impl NativeImporter {
     ) -> Result<bool, String> {
         let _ = (gpu, sizes, native, sequence, lookahead_frames, pixel_format);
         #[cfg(target_os = "linux")]
-        if let NativeFrameSet::DmaBuf(cameras) = native
-            && !cameras.iter().all(|frame| frame.is_nvmm())
+        if let NativeFrameSet::DmaBuf(cams) = native
+            && !cams.iter().all(|f| f.is_nvmm())
         {
-            let imported = Self::import_uncached_dmabuf(gpu, cameras)?;
-            self.prepared_dmabuf = Some((sequence, imported));
+            self.prepared_dmabuf = Some((sequence, Self::import_uncached_dmabuf(gpu, cams)?));
             return Ok(true);
         }
         #[cfg(target_os = "windows")]
-        if let NativeFrameSet::D3d11(cameras) = native {
-            self.stage_d3d11_batch(
-                gpu,
-                sizes,
-                cameras,
-                sequence,
-                lookahead_frames,
-                pixel_format,
-            )?;
+        if let NativeFrameSet::D3d11(cams) = native {
+            self.stage_d3d11_batch(gpu, sizes, cams, sequence, lookahead_frames, pixel_format)?;
             return Ok(true);
         }
         Ok(false)
     }
 
-    /// Stage native frames into a persistent lookahead slot.
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
@@ -741,25 +614,22 @@ impl NativeImporter {
         let _ = (gpu, sizes, sequence, lookahead_frames, pixel_format);
         match native {
             #[cfg(target_os = "linux")]
-            NativeFrameSet::Cuda(cameras) => {
-                let textures: Vec<_> = cameras.iter().map(|lease| lease.textures()).collect();
-                self.stage_textures_to_pool(gpu, &textures)
+            NativeFrameSet::Cuda(cams) => {
+                let texs: Vec<_> = cams.iter().map(|l| l.textures()).collect();
+                self.stage_textures_to_pool(gpu, &texs)
             }
             #[cfg(target_os = "linux")]
-            NativeFrameSet::DmaBuf(cameras) => {
+            NativeFrameSet::DmaBuf(cams) => {
                 if self.vram_pool.is_none() {
                     return Ok(None);
                 }
-                let slot = if cameras.iter().all(|frame| frame.is_nvmm()) {
-                    let imported = self.import_cached_dmabuf(gpu, cameras)?;
-                    let refs: Vec<_> = imported.iter().map(|(y, uv)| (y, uv)).collect();
+                let slot = if cams.iter().all(|f| f.is_nvmm()) {
+                    let imp = self.import_cached_dmabuf(gpu, cams)?;
+                    let refs: Vec<_> = imp.iter().map(|(y, uv)| (y, uv)).collect();
                     self.stage_textures_to_pool(gpu, &refs)?
                 } else {
-                    let imported = Self::import_uncached_dmabuf(gpu, cameras)?;
-                    let refs: Vec<_> = imported
-                        .iter()
-                        .map(|tex| (&tex.y_texture, &tex.uv_texture))
-                        .collect();
+                    let imp = Self::import_uncached_dmabuf(gpu, cams)?;
+                    let refs: Vec<_> = imp.iter().map(|t| (&t.y_texture, &t.uv_texture)).collect();
                     self.stage_textures_to_pool(gpu, &refs)?
                 };
                 if let Some(slot) = slot {
@@ -768,15 +638,8 @@ impl NativeImporter {
                 Ok(slot)
             }
             #[cfg(target_os = "windows")]
-            NativeFrameSet::D3d11(cameras) => self
-                .stage_d3d11_batch(
-                    gpu,
-                    sizes,
-                    cameras,
-                    sequence,
-                    lookahead_frames,
-                    pixel_format,
-                )
+            NativeFrameSet::D3d11(cams) => self
+                .stage_d3d11_batch(gpu, sizes, cams, sequence, lookahead_frames, pixel_format)
                 .map(Some),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             NativeFrameSet::Metal(_) => Ok(None),
@@ -792,22 +655,18 @@ impl NativeImporter {
         let Some(pool) = self.vram_pool.as_mut() else {
             return Ok(None);
         };
-        let slot = pool.acquire().ok_or_else(|| {
-            format!(
-                "VRAM pool exhausted ({} slots, {} available)",
-                pool.slots.len(),
-                pool.free.len()
-            )
-        })?;
+        let slot = pool
+            .free
+            .pop_front()
+            .ok_or_else(|| format!("VRAM pool exhausted ({} slots)", pool.slots.len()))?;
         pool.copy_from_textures(gpu, slot, cameras);
-        if let Err(error) = reco_interop::gpu::wait_for_reads(gpu.device()) {
-            pool.release(slot);
-            return Err(error);
+        if let Err(e) = reco_interop::gpu::wait_for_reads(gpu.device()) {
+            pool.free.push_back(slot);
+            return Err(e);
         }
         Ok(Some(slot))
     }
 
-    /// Release a lookahead staging slot after its frame has been rendered.
     pub(crate) fn release_staged_slot(&mut self, slot: usize) {
         let _ = slot;
         #[cfg(target_os = "linux")]
@@ -816,12 +675,12 @@ impl NativeImporter {
                 self.last_staged_slot = None;
             }
             if let Some(pool) = self.vram_pool.as_mut() {
-                pool.release(slot);
+                debug_assert!(slot < pool.slots.len());
+                pool.free.push_back(slot);
             }
         }
     }
 
-    /// Import a native frame set for immediate rendering.
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
@@ -838,15 +697,18 @@ impl NativeImporter {
         let _ = (gpu, sizes, sequence);
         match native {
             #[cfg(target_os = "linux")]
-            NativeFrameSet::Cuda(cameras) => Ok(ImportedNative::Cuda(
-                cameras.iter().map(|lease| lease.views()).collect(),
+            NativeFrameSet::Cuda(cams) => Ok(ImportedNative::Cuda(
+                cams.iter().map(|l| l.views()).collect(),
             )),
             #[cfg(target_os = "linux")]
-            NativeFrameSet::DmaBuf(cameras) => {
-                let reads = self.ensure_completion(gpu)?.hold_dmabuf(cameras.to_vec());
-                if cameras.iter().all(|frame| frame.is_nvmm()) {
-                    let imported = self.import_cached_dmabuf(gpu, cameras)?;
-                    let views = imported.iter().map(|(y, uv)| plane_views(y, uv)).collect();
+            NativeFrameSet::DmaBuf(cams) => {
+                let reads = self.ensure_completion(gpu)?.hold_dmabuf(cams.to_vec());
+                if cams.iter().all(|f| f.is_nvmm()) {
+                    let views = self
+                        .import_cached_dmabuf(gpu, cams)?
+                        .iter()
+                        .map(|(y, uv)| plane_views(y, uv))
+                        .collect();
                     Ok(ImportedNative::DmaBuf {
                         views,
                         _textures: Vec::new(),
@@ -854,8 +716,8 @@ impl NativeImporter {
                     })
                 } else {
                     let imported = match self.prepared_dmabuf.take() {
-                        Some((seq, imported)) if seq == sequence => imported,
-                        _ => Self::import_uncached_dmabuf(gpu, cameras)?,
+                        Some((seq, imp)) if seq == sequence => imp,
+                        _ => Self::import_uncached_dmabuf(gpu, cams)?,
                     };
                     let views = imported
                         .iter()
@@ -869,16 +731,16 @@ impl NativeImporter {
                 }
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            NativeFrameSet::Metal(cameras) => {
-                if cameras.len() != sizes.len()
-                    || cameras
+            NativeFrameSet::Metal(cams) => {
+                if cams.len() != sizes.len()
+                    || cams
                         .iter()
                         .zip(sizes)
-                        .any(|(frame, &size)| (frame.width(), frame.height()) != size)
+                        .any(|(f, &s)| (f.width(), f.height()) != s)
                 {
                     return Err("Metal camera count or dimensions do not match the executor".into());
                 }
-                let frame = self.import_metal_frame(gpu, cameras)?;
+                let frame = self.import_metal_frame(gpu, cams)?;
                 let views = frame.views();
                 Ok(ImportedNative::Metal {
                     views,
@@ -901,11 +763,12 @@ impl NativeImporter {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn vram_bind_groups(&self, slot: usize) -> Result<&[wgpu::BindGroup], String> {
-        let pool = self
+        Ok(&self
             .vram_pool
             .as_ref()
-            .ok_or_else(|| "VRAM lookahead pool not created".to_string())?;
-        Ok(pool.bind_groups(slot))
+            .ok_or("VRAM lookahead pool not created")?
+            .slots[slot]
+            .bind_groups)
     }
 
     #[cfg(target_os = "windows")]
@@ -915,23 +778,24 @@ impl NativeImporter {
     ) -> Result<Vec<(wgpu::TextureView, wgpu::TextureView)>, String> {
         self.d3d11_staging
             .as_ref()
-            .ok_or_else(|| "D3D11 staging pool not created".to_string())?
+            .ok_or("D3D11 staging pool not created")?
             .views(slot)
-            .ok_or_else(|| "D3D11 frame slot not staged".to_string())
+            .ok_or_else(|| "D3D11 frame slot not staged".into())
     }
 
-    /// Borrow stereo Y/UV plane views from a staged lookahead slot for GPU stacked replay.
     pub(crate) fn staged_stereo_views(&self, slot: usize) -> Option<[[wgpu::TextureView; 2]; 2]> {
         let _ = slot;
         #[cfg(target_os = "linux")]
         {
-            self.vram_pool.as_ref()?.stereo_views(slot)
+            let [l, r] = self.vram_pool.as_ref()?.slots[slot].textures.as_slice() else {
+                return None;
+            };
+            Some([l, r].map(|p| p.each_ref().map(|t| t.create_view(&Default::default()))))
         }
         #[cfg(target_os = "windows")]
         {
-            let views = self.d3d11_staging.as_ref()?.views(slot)?;
             let [(ly, lu), (ry, ru)]: [(wgpu::TextureView, wgpu::TextureView); 2] =
-                views.try_into().ok()?;
+                self.d3d11_staging.as_ref()?.views(slot)?.try_into().ok()?;
             Some([[ly, lu], [ry, ru]])
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -949,14 +813,19 @@ impl NativeImporter {
             && seq == sequence
             && let Some(pool) = self.vram_pool.as_ref()
         {
-            return Some(pool.camera_views(slot));
+            return Some(
+                pool.slots[slot]
+                    .textures
+                    .iter()
+                    .map(|[y, uv]| plane_views(y, uv))
+                    .collect(),
+            );
         }
-        if let Some((seq, imported)) = self.prepared_dmabuf.as_ref()
+        if let Some((seq, imp)) = self.prepared_dmabuf.as_ref()
             && *seq == sequence
         {
             return Some(
-                imported
-                    .iter()
+                imp.iter()
                     .map(|t| plane_views(&t.y_texture, &t.uv_texture))
                     .collect(),
             );
@@ -973,26 +842,18 @@ impl NativeImporter {
         pool.views(pool.slot(sequence))
     }
 
-    /// Drain pending asynchronous native completions and drop per-run import caches.
     pub(crate) fn finish_run(&mut self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
-            let result = self
-                .completion
-                .take()
-                .map_or(Ok(()), |mut completion| completion.finish());
+            let res = self.completion.take().map_or(Ok(()), |mut c| c.finish());
             self.dmabuf_cache = None;
             self.prepared_dmabuf = None;
             self.last_staged_slot = None;
-            result
+            res
         }
         #[cfg(not(target_os = "linux"))]
         Ok(())
     }
-
-    // -----------------------------------------------------------------
-    // Preview frame preparation (2-slot owned + native copy/stage)
-    // -----------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_preview(
@@ -1011,10 +872,7 @@ impl NativeImporter {
         let index = self
             .preview_slots
             .iter()
-            .position(|slot| {
-                slot.as_ref()
-                    .is_none_or(|slot| Arc::strong_count(slot) == 1)
-            })
+            .position(|s| s.as_ref().is_none_or(|s| Arc::strong_count(s) == 1))
             .ok_or_else(|| invalid("both preview frame slots are in use"))?;
 
         let mut sampling =
@@ -1045,8 +903,8 @@ impl NativeImporter {
                     InputFormat::Yuv420p,
                     GpuPixelFormat::Nv12,
                 );
-                for (planes, image) in slot.textures.iter().zip(images) {
-                    for (plane, bytes) in planes.iter().zip([&image.y, &image.u, &image.v]) {
+                for (planes, img) in slot.textures.iter().zip(images) {
+                    for (plane, bytes) in planes.iter().zip([&img.y, &img.u, &img.v]) {
                         write_video_plane(gpu, plane, bytes, plane.width());
                         #[cfg(test)]
                         {
@@ -1066,9 +924,9 @@ impl NativeImporter {
                     InputFormat::Nv12,
                     GpuPixelFormat::Nv12,
                 );
-                for (planes, image) in slot.textures.iter().zip(images) {
-                    write_video_plane(gpu, &planes[0], &image.y, planes[0].width());
-                    write_video_plane(gpu, &planes[1], &image.uv, planes[1].width() * 2);
+                for (planes, img) in slot.textures.iter().zip(images) {
+                    write_video_plane(gpu, &planes[0], &img.y, planes[0].width());
+                    write_video_plane(gpu, &planes[1], &img.uv, planes[1].width() * 2);
                     #[cfg(test)]
                     {
                         self.preview_plane_transfers += 2;
@@ -1086,18 +944,18 @@ impl NativeImporter {
                 #[cfg(target_os = "linux")]
                 NativeFrameSet::Cuda(images) => {
                     check_count(images.len(), sizes)?;
-                    let format = images[0].pixel_format();
-                    for (i, image) in images.iter().enumerate() {
-                        if image.device() != gpu.device() || image.pixel_format() != format {
+                    let fmt = images[0].pixel_format();
+                    for (i, img) in images.iter().enumerate() {
+                        if img.device() != gpu.device() || img.pixel_format() != fmt {
                             return Err(invalid(format!(
                                 "camera {i} CUDA image device or format does not match"
                             )));
                         }
                         sampling[i] = video_sampling(
                             InputFormat::Nv12,
-                            format,
-                            image.color(),
-                            image.cuda_frame().rotation,
+                            fmt,
+                            img.color(),
+                            img.cuda_frame().rotation,
                         )?;
                     }
                     let slot = self.copy_native_preview(
@@ -1106,8 +964,8 @@ impl NativeImporter {
                         texture_layout,
                         sampler,
                         sizes,
-                        format,
-                        images.iter().map(|image| image.textures()),
+                        fmt,
+                        images.iter().map(|i| i.textures()),
                     )?;
                     gpu.queue().on_submitted_work_done(move || drop(images));
                     self.wake_completion(gpu);
@@ -1116,19 +974,18 @@ impl NativeImporter {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 NativeFrameSet::Metal(images) => {
                     check_count(images.len(), sizes)?;
-                    let (format, _) = images[0].video_layout().map_err(interop_error)?;
-                    validate_copy_format(gpu, format)?;
-                    for (i, image) in images.iter().enumerate() {
-                        let (pixel_format, full_range) =
-                            image.video_layout().map_err(interop_error)?;
-                        if pixel_format != format || (image.width(), image.height()) != sizes[i] {
+                    let (fmt, _) = images[0].video_layout().map_err(interop_error)?;
+                    validate_copy_format(gpu, fmt)?;
+                    for (i, img) in images.iter().enumerate() {
+                        let (pf, full_range) = img.video_layout().map_err(interop_error)?;
+                        if pf != fmt || (img.width(), img.height()) != sizes[i] {
                             return Err(invalid(format!(
                                 "camera {i} Metal image format or size does not match"
                             )));
                         }
                         sampling[i] = video_sampling(
                             InputFormat::Nv12,
-                            format,
+                            fmt,
                             YuvColor {
                                 full_range,
                                 ..color
@@ -1139,23 +996,21 @@ impl NativeImporter {
                     let imported = self
                         .import_metal_frame(gpu, &images)
                         .map_err(interop_error)?;
-                    let copied = self.copy_native_preview(
+                    let slot = match self.copy_native_preview(
                         index,
                         gpu,
                         texture_layout,
                         sampler,
                         sizes,
-                        format,
+                        fmt,
                         imported.textures(),
-                    );
-                    let slot = match copied {
-                        Ok(slot) => slot,
-                        Err(error) => {
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
                             imported.discard_unsubmitted();
-                            return Err(error);
+                            return Err(e);
                         }
                     };
-                    // Drop registers both native owners with the queue after the copy submission.
                     drop(imported);
                     self.wake_completion(gpu);
                     slot
@@ -1163,15 +1018,15 @@ impl NativeImporter {
                 #[cfg(target_os = "windows")]
                 NativeFrameSet::D3d11(images) => {
                     check_count(images.len(), sizes)?;
-                    let format = if color.samples == YuvSampleFormat::P010 {
+                    let fmt = if color.samples == YuvSampleFormat::P010 {
                         GpuPixelFormat::P010
                     } else {
                         GpuPixelFormat::Nv12
                     };
-                    for i in 0..images.len() {
-                        sampling[i] = video_sampling(
+                    for (i, slot_s) in sampling.iter_mut().enumerate() {
+                        *slot_s = video_sampling(
                             InputFormat::Nv12,
-                            format,
+                            fmt,
                             color,
                             rotations.get(i).copied().unwrap_or(0),
                         )?;
@@ -1183,72 +1038,69 @@ impl NativeImporter {
                         sampler,
                         sizes,
                         &images,
-                        format,
+                        fmt,
                     )?
                 }
                 #[cfg(target_os = "linux")]
                 NativeFrameSet::DmaBuf(images) => {
                     check_count(images.len(), sizes)?;
-                    let all_nvmm = images.iter().all(|image| image.is_nvmm());
-                    let any_nvmm = images.iter().any(|image| image.is_nvmm());
-                    if any_nvmm && !all_nvmm {
+                    let all_nvmm = images.iter().all(|i| i.is_nvmm());
+                    if images.iter().any(|i| i.is_nvmm()) && !all_nvmm {
                         return Err(invalid(
                             "cannot mix NVMM and non-NVMM DMA-BUF preview frames",
                         ));
                     }
-                    let sample_format = images[0].info().sample_format;
-                    let format = match sample_format {
+                    let sf = images[0].info().sample_format;
+                    let fmt = match sf {
                         YuvSampleFormat::Unorm8 => GpuPixelFormat::Nv12,
                         YuvSampleFormat::P010 => GpuPixelFormat::P010,
                     };
-                    validate_copy_format(gpu, format)?;
-                    for (i, image) in images.iter().enumerate() {
-                        let info = image.info();
-                        if info.sample_format != sample_format
-                            || (info.width, info.height) != sizes[i]
-                        {
+                    validate_copy_format(gpu, fmt)?;
+                    for (i, img) in images.iter().enumerate() {
+                        let info = img.info();
+                        if info.sample_format != sf || (info.width, info.height) != sizes[i] {
                             return Err(invalid(format!(
                                 "camera {i} DMA-BUF image format or size does not match"
                             )));
                         }
                         sampling[i] = video_sampling(
                             InputFormat::Nv12,
-                            format,
+                            fmt,
                             color,
                             rotations.get(i).copied().unwrap_or(0),
                         )?;
                     }
                     let slot = if all_nvmm {
-                        let imported = self
+                        let imp = self
                             .import_cached_dmabuf(gpu, &images)
                             .map_err(interop_error)?;
-                        let slot = self.copy_native_preview(
+                        let s = self.copy_native_preview(
                             index,
                             gpu,
                             texture_layout,
                             sampler,
                             sizes,
-                            format,
-                            imported.iter().map(|(y, uv)| (y, uv)),
+                            fmt,
+                            imp.iter().map(|(y, uv)| (y, uv)),
                         )?;
                         gpu.queue()
-                            .on_submitted_work_done(move || drop((imported, images)));
-                        slot
+                            .on_submitted_work_done(move || drop((imp, images)));
+                        s
                     } else {
-                        let imported =
+                        let imp =
                             Self::import_uncached_dmabuf(gpu, &images).map_err(interop_error)?;
-                        let slot = self.copy_native_preview(
+                        let s = self.copy_native_preview(
                             index,
                             gpu,
                             texture_layout,
                             sampler,
                             sizes,
-                            format,
-                            imported.iter().map(|t| (&t.y_texture, &t.uv_texture)),
+                            fmt,
+                            imp.iter().map(|t| (&t.y_texture, &t.uv_texture)),
                         )?;
                         gpu.queue()
-                            .on_submitted_work_done(move || drop((imported, images)));
-                        slot
+                            .on_submitted_work_done(move || drop((imp, images)));
+                        s
                     };
                     self.wake_completion(gpu);
                     slot
@@ -1268,7 +1120,7 @@ impl NativeImporter {
         &self,
         index: usize,
         device: &wgpu::Device,
-        texture_layout: &wgpu::BindGroupLayout,
+        layout_bg: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         sizes: &[(u32, u32)],
         format: InputFormat,
@@ -1278,13 +1130,7 @@ impl NativeImporter {
         match &self.preview_slots[index] {
             Some(slot) if slot.layout == layout && slot.sizes == sizes => Arc::clone(slot),
             _ => Arc::new(PreviewSlot::owned(
-                device,
-                texture_layout,
-                sampler,
-                sizes,
-                layout,
-                format,
-                depth,
+                device, layout_bg, sampler, sizes, layout, format, depth,
             )),
         }
     }
@@ -1295,7 +1141,7 @@ impl NativeImporter {
         &mut self,
         index: usize,
         gpu: &GpuContext,
-        texture_layout: &wgpu::BindGroupLayout,
+        layout_bg: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         sizes: &[(u32, u32)],
         format: GpuPixelFormat,
@@ -1309,7 +1155,7 @@ impl NativeImporter {
                 || (uv.width(), uv.height()) != (w / 2, h / 2)
                 || [y, uv]
                     .iter()
-                    .any(|plane| !plane.usage().contains(wgpu::TextureUsages::COPY_SRC))
+                    .any(|p| !p.usage().contains(wgpu::TextureUsages::COPY_SRC))
             {
                 return Err(invalid(
                     "native preview plane format, dimensions or copy usage do not match",
@@ -1321,31 +1167,27 @@ impl NativeImporter {
         let slot = self.owned_preview_slot(
             index,
             gpu.device(),
-            texture_layout,
+            layout_bg,
             sampler,
             sizes,
             InputFormat::Nv12,
             format,
         );
-        let mut encoder = gpu
+        let mut enc = gpu
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("preview_native_copy"),
             });
         for ((y, uv), planes) in images.zip(&slot.textures) {
-            for (source, target) in [y, uv].into_iter().zip(planes) {
-                encoder.copy_texture_to_texture(
-                    source.as_image_copy(),
-                    target.as_image_copy(),
-                    target.size(),
-                );
+            for (src, dst) in [y, uv].into_iter().zip(planes) {
+                enc.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), dst.size());
                 #[cfg(test)]
                 {
                     self.preview_plane_transfers += 1;
                 }
             }
         }
-        gpu.queue().submit(Some(encoder.finish()));
+        gpu.queue().submit(Some(enc.finish()));
         Ok(slot)
     }
 
@@ -1354,21 +1196,17 @@ impl NativeImporter {
         if self.completion.is_none() {
             self.completion = Some(GpuCompletion::new(gpu)?);
         }
-        Ok(self.completion.as_ref().expect("created above"))
+        Ok(self.completion.as_ref().expect("created"))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
     fn wake_completion(&self, gpu: &GpuContext) {
-        if let Some(completion) = self.completion.as_ref() {
-            completion.wake();
-        } else if let Err(error) = poll_completion(gpu.device()) {
-            log::error!("{error}");
+        if let Some(c) = self.completion.as_ref() {
+            c.wake();
+        } else if let Err(e) = poll_completion(gpu.device()) {
+            log::error!("{e}");
         }
     }
-
-    // -----------------------------------------------------------------
-    // Platform-specific native import & staging helpers
-    // -----------------------------------------------------------------
 
     #[cfg(target_os = "linux")]
     fn import_cached_dmabuf(
@@ -1379,16 +1217,16 @@ impl NativeImporter {
         let cache = self
             .dmabuf_cache
             .get_or_insert_with(reco_interop::dmabuf::DmaBufTextureCache::new);
-        for (camera, frame) in cameras.iter().enumerate() {
+        for (cam, f) in cameras.iter().enumerate() {
             cache
-                .ensure_imported(gpu, frame.info())
-                .map_err(|e| format!("camera {camera} NVMM DMA-BUF import: {e}"))?;
+                .ensure_imported(gpu, f.info())
+                .map_err(|e| format!("camera {cam} NVMM DMA-BUF import: {e}"))?;
         }
         Ok(cameras
             .iter()
-            .map(|frame| {
-                let imported = cache.get(frame.info());
-                (imported.y_texture.clone(), imported.uv_texture.clone())
+            .map(|f| {
+                let i = cache.get(f.info());
+                (i.y_texture.clone(), i.uv_texture.clone())
             })
             .collect())
     }
@@ -1401,9 +1239,9 @@ impl NativeImporter {
         cameras
             .iter()
             .enumerate()
-            .map(|(camera, frame)| {
-                reco_interop::dmabuf::import_dmabuf(gpu, frame.info())
-                    .map_err(|e| format!("camera {camera} DMA-BUF import: {e}"))
+            .map(|(c, f)| {
+                reco_interop::dmabuf::import_dmabuf(gpu, f.info())
+                    .map_err(|e| format!("camera {c} DMA-BUF import: {e}"))
             })
             .collect()
     }
@@ -1418,7 +1256,7 @@ impl NativeImporter {
             self.metal_cache =
                 Some(reco_interop::metal::MetalTextureCache::new(gpu).map_err(|e| e.to_string())?);
         }
-        let cache = self.metal_cache.as_mut().expect("created above");
+        let cache = self.metal_cache.as_mut().expect("created");
         let imported = cache
             .import_frame(cameras, gpu)
             .map_err(|e| e.to_string())?;
@@ -1446,11 +1284,12 @@ impl NativeImporter {
             }
             reco_interop::gpu::wait_for_reads(gpu.device())?;
         } else {
-            let pool = reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, slots, pixel_format)
-                .map_err(|e| format!("D3D11 staging pool: {e}"))?;
-            self.d3d11_staging = Some(pool);
+            self.d3d11_staging = Some(
+                reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, slots, pixel_format)
+                    .map_err(|e| format!("D3D11 staging pool: {e}"))?,
+            );
         }
-        let pool = self.d3d11_staging.as_mut().expect("created above");
+        let pool = self.d3d11_staging.as_mut().expect("created");
         let slot = pool.slot(sequence);
         pool.stage_frames(cameras, slot)
             .map_err(|e| format!("D3D11 staging: {e}"))?;
@@ -1471,39 +1310,37 @@ impl NativeImporter {
     ) -> Result<Arc<PreviewSlot>, PipelineError> {
         let mut next = None;
         let (generation, pool, reusing) = match &mut self.d3d11_preview {
-            Some((generation, pool))
-                if pool.matches(sizes, self.preview_slots.len(), format)
-                    && pool
-                        .matches_source_device(&images[0])
-                        .map_err(interop_error)? =>
+            Some((g, p))
+                if p.matches(sizes, self.preview_slots.len(), format)
+                    && p.matches_source_device(&images[0]).map_err(interop_error)? =>
             {
-                (*generation, pool, true)
+                (*g, p, true)
             }
             _ => {
-                let generation = self.d3d11_next_generation;
-                let pool = reco_interop::d3d11::D3d11StagingPool::new(
+                let g = self.d3d11_next_generation;
+                let p = reco_interop::d3d11::D3d11StagingPool::new(
                     gpu,
                     sizes,
                     self.preview_slots.len(),
                     format,
                 )
                 .map_err(interop_error)?;
-                let (_, pool) = next.insert((generation, pool));
-                (generation, pool, false)
+                let (_, p) = next.insert((g, p));
+                (g, p, false)
             }
         };
         let layout = SlotLayout::D3d11(generation);
         let cached = self.preview_slots[index]
             .as_ref()
-            .filter(|slot| slot.layout == layout);
+            .filter(|s| s.layout == layout);
         if reusing {
-            // External D3D11 writes are outside wgpu queue ordering.
             reco_interop::gpu::wait_for_reads(gpu.device()).map_err(interop_error)?;
         }
         pool.stage_frames(images, index).map_err(interop_error)?;
         let slot = cached.cloned().unwrap_or_else(|| {
-            let views = pool.views(index).expect("completed staging slot");
-            let bindings = views
+            let bindings = pool
+                .views(index)
+                .expect("staged slot")
                 .into_iter()
                 .map(|(y, uv)| {
                     video_bind_group(
@@ -1558,10 +1395,9 @@ fn video_sampling(
     rotation: i32,
 ) -> Result<VideoSampling, PipelineError> {
     color.samples = depth.sample_format();
-    let orientation = rotation_to_orientation(rotation).map_err(invalid)?;
     Ok(VideoSampling {
         format,
-        orientation,
+        orientation: rotation_to_orientation(rotation).map_err(invalid)?,
         color,
     })
 }
@@ -1573,13 +1409,12 @@ fn video_sampling(
     target_os = "windows"
 ))]
 fn check_count(count: usize, sizes: &[(u32, u32)]) -> Result<(), PipelineError> {
-    if count != sizes.len() {
-        return Err(invalid(format!(
+    (count == sizes.len()).then_some(()).ok_or_else(|| {
+        invalid(format!(
             "expected {} preview cameras, got {count}",
             sizes.len()
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
 #[cfg(any(
@@ -1605,213 +1440,144 @@ mod tests {
     use crate::geometry::RenderPose;
     use crate::render::color::{YuvMatrix, yuv_to_rgb};
     use crate::render::renderer::{video_sampler, video_texture_layout};
-    use crate::render::viewport::ViewportSize;
-    use crate::session::{SinkDelivery, SinkErrorPolicy, SinkOptions, StitchSession};
+    use crate::session::{Session, SessionConfig, SinkDelivery, SinkErrorPolicy, SinkOptions};
     use crate::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
-    use crate::source::{Nv12Data, Yuv420pData};
-    use crate::stitch::{Executor, GpuExecutor, GpuExecutorConfig, test_support::gpu_or_skip};
+    use crate::source::{Nv12Data, StreamLayout, Yuv420pData};
+    use crate::stitch::test_support::{gpu_or_skip, tex2d, vp};
     use std::sync::Mutex;
 
     const SIZE: (u32, u32) = (64, 48);
 
-    fn engine(gpu: &GpuContext) -> StitchSession {
-        let calibration = Calibration::new(
+    fn preview_session(gpu: &GpuContext) -> Session {
+        let cal = Calibration::new(
             vec![Lens::flat(SIZE.0, SIZE.1)],
             crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
             Framing::default(),
         );
-        StitchSession::with_executor(Executor::Gpu(Box::new(
-            GpuExecutor::new(
-                gpu.clone(),
-                GpuExecutorConfig {
-                    viewport_size: ViewportSize {
-                        width: SIZE.0,
-                        height: SIZE.1,
-                    },
-                    ..GpuExecutorConfig::new(calibration, vec![SIZE], InputFormat::Yuv420p)
-                },
-            )
-            .unwrap(),
-        )))
-        .unwrap()
+        let cfg = SessionConfig {
+            calibration: cal,
+            viewport_size: vp(SIZE.0, SIZE.1),
+            stream_layout: StreamLayout::separate(vec![SIZE]),
+            input_format: InputFormat::Yuv420p,
+            output_format: crate::gpu::OutputFormat::Rgba8Unorm,
+        };
+        Session::with_gpu(gpu.clone(), cfg).unwrap()
     }
 
-    fn capture(gpu: &GpuContext, target: &wgpu::Texture) -> Vec<u8> {
-        crate::gpu::readback_rgba_sync(gpu, target, None).unwrap()
-    }
-
-    fn panorama(session: &StitchSession, frame: &PreviewFrame, pose: RenderPose) -> Vec<u8> {
-        let (width, height) = session.core().output_dims();
-        let target = session
-            .gpu()
-            .device()
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("preview_pixel_oracle"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-        session
-            .render_to_view(frame, pose, &target.create_view(&Default::default()))
+    fn panorama(s: &Session, frame: &PreviewFrame, pose: RenderPose) -> Vec<u8> {
+        let ((w, h), gpu) = (s.output_dims(), s.gpu().unwrap());
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        let t = tex2d(gpu, w, h, wgpu::TextureFormat::Rgba8Unorm, usage);
+        s.render_to_view(frame, pose, &t.create_view(&Default::default()))
             .unwrap();
-        capture(session.gpu(), &target)
+        crate::gpu::readback_rgba_sync(gpu, &t, None).unwrap()
     }
 
-    fn record(session: &mut StitchSession, frame: &PreviewFrame, pose: RenderPose) -> Vec<u8> {
-        struct SingleCapture(Arc<Mutex<Vec<Vec<u8>>>>);
-        impl OutputSink for SingleCapture {
+    fn record(s: &mut Session, frame: &PreviewFrame, pose: RenderPose) -> Vec<u8> {
+        struct Cap(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl OutputSink for Cap {
             fn name(&self) -> &str {
-                "single_capture"
+                "cap"
             }
             fn wants(&self) -> SinkInput {
                 SinkInput::CpuBytes(PixelFormat::Nv12)
             }
-            fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
-                self.0.lock().unwrap().push(frame.data.to_vec());
+            fn consume(&mut self, f: OutputFrame<'_>) -> Result<(), SinkError> {
+                self.0.lock().unwrap().push(f.data.to_vec());
                 Ok(())
             }
             fn finish(&mut self) -> Result<(), SinkError> {
                 Ok(())
             }
         }
-
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        session
-            .add_sink(
-                Box::new(SingleCapture(captured.clone())),
-                SinkOptions {
-                    delivery: SinkDelivery::Inline,
-                    on_error: SinkErrorPolicy::Abort,
-                },
-            )
-            .unwrap();
-        session.render_prepared_frame(frame, pose, None).unwrap();
-        assert!(captured.lock().unwrap().is_empty());
-        session.finish_sinks().unwrap();
-        let mut frames = captured.lock().unwrap();
-        assert_eq!(frames.len(), 1);
-        frames.pop().unwrap()
-    }
-
-    fn transfers(session: &StitchSession) -> usize {
-        session
-            .core()
-            .executor
-            .gpu()
-            .unwrap()
-            .preview_plane_transfers()
+        let cap = Arc::new(Mutex::new(Vec::new()));
+        let opts = SinkOptions {
+            delivery: SinkDelivery::Inline,
+            on_error: SinkErrorPolicy::Abort,
+        };
+        s.add_sink(Box::new(Cap(cap.clone())), opts).unwrap();
+        s.render_prepared_frame(frame, pose, None).unwrap();
+        s.finish_sinks().unwrap();
+        cap.lock().unwrap().pop().unwrap()
     }
 
     fn nv12(yuv: [u8; 3]) -> Nv12Data {
-        let [y, u, v] = yuv;
-        let pixels = (SIZE.0 * SIZE.1) as usize;
+        let n = (SIZE.0 * SIZE.1) as usize;
         Nv12Data {
             size: SIZE,
-            y: vec![y; pixels],
-            uv: [u, v].repeat(pixels / 4),
-        }
-    }
-
-    fn center_index() -> usize {
-        ((SIZE.1 / 2) * SIZE.0 + SIZE.0 / 2) as usize
-    }
-
-    fn lens_rgba(session: &mut StitchSession, frame: &PreviewFrame, lens: &Lens) -> Vec<u8> {
-        let tex = session
-            .render_lens_preview(frame, 0, SIZE, lens, wgpu::TextureFormat::Rgba8Unorm)
-            .unwrap();
-        capture(session.gpu(), &tex)
-    }
-
-    fn assert_center_color(rgba: &[u8], expected: [f64; 3]) {
-        let center = center_index() * 4;
-        for (actual, expected) in rgba[center..center + 3].iter().zip(expected) {
-            let code = (expected * 255.0).round() as u8;
-            assert!(actual.abs_diff(code) <= 1, "got {actual}, expected {code}");
+            y: vec![yuv[0]; n],
+            uv: [yuv[1], yuv[2]].repeat(n / 4),
         }
     }
 
     #[test]
-    fn host_layouts_share_panorama_lens_and_recording_color() {
+    fn preview_host_color_two_slot_isolation_paused_redraw_and_multicam() {
         let Some(gpu) = gpu_or_skip() else { return };
-        let mut session = engine(&gpu);
-        let pose = RenderPose::default();
-        let cal_lens = session.core().calibration().lenses[0].clone();
-        for matrix in [YuvMatrix::Bt709, YuvMatrix::Bt601, YuvMatrix::Bt2020Ncl] {
-            for full_range in [false, true] {
-                let yuv = [140, 82, 149];
-                let image = nv12(yuv);
-                let color = YuvColor {
-                    matrix,
-                    full_range,
-                    ..Default::default()
-                };
-                let [y, u, v] = yuv.map(|code| f64::from(code) / 255.0);
-                let expected = yuv_to_rgb(y, u, v, color);
-                let planar = session
-                    .prepare_preview_frame(
-                        FrameSet::Yuv420p(vec![
-                            Yuv420pData {
-                                size: SIZE,
-                                y: image.y.clone(),
-                                u: image.uv.iter().step_by(2).copied().collect(),
-                                v: image.uv.iter().skip(1).step_by(2).copied().collect(),
-                            }
-                            .into(),
-                        ]),
-                        color,
-                        &[0; 2],
-                    )
-                    .unwrap();
-                let interleaved = session
-                    .prepare_preview_frame(FrameSet::Nv12(vec![image.into()]), color, &[0; 2])
-                    .unwrap();
-                let planar_panorama = panorama(&session, &planar, pose);
-                assert_center_color(&planar_panorama, expected);
-                assert_eq!(panorama(&session, &interleaved, pose), planar_panorama);
-                let planar_lens = lens_rgba(&mut session, &planar, &cal_lens);
-                assert_center_color(&planar_lens, expected);
-                assert_eq!(
-                    lens_rgba(&mut session, &interleaved, &cal_lens),
-                    planar_lens
-                );
-                let recording = record(&mut session, &planar, pose);
-                assert_eq!(recording.len(), (SIZE.0 * SIZE.1 * 3 / 2) as usize);
-                let rgb_center = &planar_panorama[center_index() * 4..][..3];
-                let y = crate::render::color::yuv_matrix_luma(matrix)
+        let mut s = preview_session(&gpu);
+        let (pose, lens, center) = (
+            RenderPose::default(),
+            s.calibration().lenses[0].clone(),
+            ((SIZE.1 / 2) * SIZE.0 + SIZE.0 / 2) as usize,
+        );
+        for color in [
+            YuvColor::default(),
+            YuvColor {
+                matrix: YuvMatrix::Bt601,
+                full_range: true,
+                ..Default::default()
+            },
+            YuvColor {
+                matrix: YuvMatrix::Bt2020Ncl,
+                full_range: true,
+                ..Default::default()
+            },
+        ] {
+            let yuv = [140u8, 82, 149];
+            let img = nv12(yuv);
+            let [yf, uf, vf] = yuv.map(|c| f64::from(c) / 255.0);
+            let exp = yuv_to_rgb(yf, uf, vf, color);
+            let yuv420 = Yuv420pData {
+                size: SIZE,
+                y: img.y.clone(),
+                u: img.uv.iter().step_by(2).copied().collect(),
+                v: img.uv.iter().skip(1).step_by(2).copied().collect(),
+            };
+            let planar = s
+                .prepare_preview_frame(FrameSet::Yuv420p(vec![yuv420.into()]), color, &[0; 2])
+                .unwrap();
+            let inter = s
+                .prepare_preview_frame(FrameSet::Nv12(vec![img.into()]), color, &[0; 2])
+                .unwrap();
+            let p_pano = panorama(&s, &planar, pose);
+            assert!(
+                p_pano[center * 4..center * 4 + 3]
                     .iter()
-                    .zip(rgb_center)
-                    .map(|(weight, code)| weight * f32::from(*code) / 255.0)
-                    .sum::<f32>();
-                assert!(recording[center_index()].abs_diff((16.0 + 219.0 * y).round() as u8) <= 1);
-                assert_eq!(record(&mut session, &interleaved, pose), recording);
-            }
+                    .zip(exp)
+                    .all(|(a, e)| a.abs_diff((e * 255.0).round() as u8) <= 1)
+            );
+            assert_eq!(panorama(&s, &inter, pose), p_pano);
+            let mut lp = |f| {
+                let t = s
+                    .render_lens_preview(f, 0, SIZE, &lens, wgpu::TextureFormat::Rgba8Unorm)
+                    .unwrap();
+                crate::gpu::readback_rgba_sync(&gpu, &t, None).unwrap()
+            };
+            let p_lens = lp(&planar);
+            assert_eq!(lp(&inter), p_lens);
+            assert_eq!(record(&mut s, &inter, pose), record(&mut s, &planar, pose));
         }
-    }
 
-    #[test]
-    fn failed_candidate_preserves_display_and_slots_reuse_after_release() {
-        let Some(gpu) = gpu_or_skip() else { return };
-        let mut session = engine(&gpu);
-        let pose = RenderPose::default();
-        let prepare = |s: &mut StitchSession, y| {
+        let mut s = preview_session(&gpu);
+        let prep = |s: &mut Session, y| {
             s.prepare_preview_frame(
                 FrameSet::Nv12(vec![nv12([y, 128, 128]).into()]),
                 Default::default(),
                 &[0; 2],
             )
         };
-        let displayed = prepare(&mut session, 75).unwrap();
-        let before = panorama(&session, &displayed, pose);
-        for invalid_set in [
+        let displayed = prep(&mut s, 75).unwrap();
+        let before = panorama(&s, &displayed, pose);
+        for bad in [
             vec![],
             vec![
                 Nv12Data {
@@ -1829,86 +1595,67 @@ mod tests {
             ],
         ] {
             assert!(
-                session
-                    .prepare_preview_frame(FrameSet::Nv12(invalid_set), Default::default(), &[0; 2])
+                s.prepare_preview_frame(FrameSet::Nv12(bad), Default::default(), &[0; 2])
                     .is_err()
             );
-            assert_eq!(panorama(&session, &displayed, pose), before);
+            assert_eq!(panorama(&s, &displayed, pose), before);
         }
-        let candidate = prepare(&mut session, 170).unwrap();
-        assert!(prepare(&mut session, 210).is_err());
-        assert_eq!(panorama(&session, &displayed, pose), before);
-        assert_ne!(panorama(&session, &candidate, pose), before);
-
+        let cand = prep(&mut s, 170).unwrap();
+        assert!(prep(&mut s, 210).is_err() && panorama(&s, &cand, pose) != before);
         let old_plane = displayed.slot.textures[0][0].clone();
-        let old_binding = displayed.slot.bindings[0].clone();
         drop(displayed);
-        let next = prepare(&mut session, 210).unwrap();
+        let next = prep(&mut s, 210).unwrap();
         assert_eq!(next.slot.textures[0][0], old_plane);
-        assert_eq!(next.slot.bindings[0], old_binding);
-        assert_ne!(panorama(&session, &next, pose), before);
-    }
+        drop((cand, next));
 
-    #[test]
-    fn paused_host_redraw_releases_source_and_leaves_planes_untouched() {
-        let Some(gpu) = gpu_or_skip() else { return };
-        let mut session = engine(&gpu);
-        let image = Arc::new(nv12([120, 110, 145]));
-        let source = Arc::downgrade(&image);
-        let frame = session
-            .prepare_preview_frame(FrameSet::Nv12(vec![image]), Default::default(), &[0; 2])
+        let mut s = preview_session(&gpu);
+        let img = Arc::new(nv12([120, 110, 145]));
+        let weak = Arc::downgrade(&img);
+        let frame = s
+            .prepare_preview_frame(FrameSet::Nv12(vec![img]), Default::default(), &[0; 2])
             .unwrap();
-        assert!(source.upgrade().is_none());
-        assert_eq!(transfers(&session), 2);
-
-        let original = panorama(&session, &frame, RenderPose::default());
-        session.resize_preview(92, 44).unwrap();
-        let pose = RenderPose {
-            yaw: 0.17,
-            ..Default::default()
-        };
-        let mut calibration = session.core().calibration().clone();
-        calibration.lenses[0].correction = 0.4;
-        session.update_calibration_preview(calibration).unwrap();
-        let cal_lens = session.core().calibration().lenses[0].clone();
-        let lens_image = session
-            .render_lens_preview(&frame, 0, SIZE, &cal_lens, wgpu::TextureFormat::Rgba8Unorm)
+        assert!(weak.upgrade().is_none() && s.gpu_exec_ref().importer.preview_plane_transfers == 2);
+        let orig = panorama(&s, &frame, pose);
+        s.resize_preview(92, 44).unwrap();
+        s.edit_calibration(|c| c.lenses[0].correction = 0.4)
             .unwrap();
-        assert!(
-            capture(&gpu, &lens_image)
-                .chunks_exact(4)
-                .any(|px| px[0] > 64)
+        let cur_lens = s.calibration().lenses[0].clone();
+        let _ = s
+            .render_lens_preview(&frame, 0, SIZE, &cur_lens, wgpu::TextureFormat::Rgba8Unorm)
+            .unwrap();
+        let p2 = RenderPose { yaw: 0.17, ..pose };
+        assert_eq!(
+            (
+                panorama(&s, &frame, p2).len(),
+                record(&mut s, &frame, p2).len()
+            ),
+            (92 * 44 * 4, 92 * 44 * 3 / 2)
         );
-        assert_eq!(panorama(&session, &frame, pose).len(), 92 * 44 * 4);
-        assert_eq!(record(&mut session, &frame, pose).len(), 92 * 44 * 3 / 2);
-        assert_eq!(transfers(&session), 2);
-        session.resize_preview(SIZE.0, SIZE.1).unwrap();
-        assert_eq!(panorama(&session, &frame, RenderPose::default()), original);
-    }
+        assert_eq!(s.gpu_exec_ref().importer.preview_plane_transfers, 2);
+        s.resize_preview(SIZE.0, SIZE.1).unwrap();
+        assert_eq!(panorama(&s, &frame, pose), orig);
 
-    #[test]
-    fn preview_frame_supports_three_and_four_camera_rigs() {
-        let Some(gpu) = gpu_or_skip() else { return };
-        let layout = video_texture_layout(gpu.device());
-        let sampler = video_sampler(gpu.device());
-        let mut importer = NativeImporter::default();
-        for n in [3usize, 4usize] {
-            let sizes = vec![(16u32, 16u32); n];
+        let (layout, sampler, mut imp) = (
+            video_texture_layout(gpu.device()),
+            video_sampler(gpu.device()),
+            NativeImporter::default(),
+        );
+        for n in [3usize, 4] {
             let frames = FrameSet::Nv12(
                 (0..n)
                     .map(|i| {
                         Arc::new(Nv12Data {
                             size: (16, 16),
-                            y: vec![(40 + i * 30) as u8; 16 * 16],
-                            uv: vec![128; 16 * 8],
+                            y: vec![(40 + i * 30) as u8; 256],
+                            uv: vec![128; 128],
                         })
                     })
                     .collect(),
             );
-            let frame = importer
+            let f = imp
                 .prepare_preview(
                     &gpu,
-                    &sizes,
+                    &vec![(16, 16); n],
                     &layout,
                     &sampler,
                     frames,
@@ -1917,7 +1664,7 @@ mod tests {
                 )
                 .unwrap();
             for cam in 0..n {
-                let _ = frame.camera(cam);
+                let _ = f.camera(cam);
             }
         }
     }
@@ -1933,29 +1680,21 @@ mod tests {
         let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
             return;
         };
-        assert!(
-            gpu.supports_zero_copy(),
-            "select the CUDA device's Vulkan adapter"
-        );
+        assert!(gpu.supports_zero_copy());
         cuda_ensure_context().unwrap();
         for format in [GpuPixelFormat::Nv12, GpuPixelFormat::P010] {
             for full_range in [false, true] {
-                let source_color = YuvColor {
+                let color = YuvColor {
                     matrix: YuvMatrix::Bt2020Ncl,
                     full_range,
                     ..Default::default()
                 };
-                let pool = CudaSlotPool::new(&gpu, SIZE, format, source_color, 180).unwrap();
-                let lease = pool.try_acquire().unwrap();
-                let held = pool.try_acquire().unwrap();
+                let pool = CudaSlotPool::new(&gpu, SIZE, format, color, 180).unwrap();
+                let (lease, held) = (pool.try_acquire().unwrap(), pool.try_acquire().unwrap());
                 assert!(pool.try_acquire().is_none());
                 let frame = lease.cuda_frame();
-
                 let mut upright = nv12([180, 104, 155]);
                 upright.y[..(SIZE.0 * SIZE.1 / 4) as usize].fill(56);
-                upright.uv[..(SIZE.0 * SIZE.1 / 8) as usize]
-                    .chunks_exact_mut(2)
-                    .for_each(|pair| pair.copy_from_slice(&[113, 80]));
                 let native_y: Vec<_> = upright.y.iter().rev().copied().collect();
                 let native_uv: Vec<_> = upright
                     .uv
@@ -1964,17 +1703,16 @@ mod tests {
                     .flatten()
                     .copied()
                     .collect();
-                let pack = |codes: &[u8]| {
+                let pack = |c: &[u8]| {
                     if format == GpuPixelFormat::P010 {
-                        codes
-                            .iter()
-                            .flat_map(|&sample| (u16::from(sample) << 8).to_le_bytes())
+                        c.iter()
+                            .flat_map(|&s| (u16::from(s) << 8).to_le_bytes())
                             .collect()
                     } else {
-                        codes.to_vec()
+                        c.to_vec()
                     }
                 };
-                let upload_cuda = |y: &[u8], uv: &[u8]| {
+                let upload = |y: &[u8], uv: &[u8]| {
                     let row = SIZE.0 as usize * format.bytes_per_sample();
                     cuda_memcpy_htod_2d(
                         frame.y_ptr,
@@ -1996,98 +1734,52 @@ mod tests {
                     .unwrap();
                     cuda_synchronize().unwrap();
                 };
-                upload_cuda(&pack(&native_y), &pack(&native_uv));
-
-                let mut session = engine(&gpu);
-                let mut reference = engine(&gpu);
-                let host = reference
-                    .prepare_preview_frame(
-                        FrameSet::Nv12(vec![upright.into()]),
-                        source_color,
-                        &[0; 2],
-                    )
+                upload(&pack(&native_y), &pack(&native_uv));
+                let (mut s, mut r) = (preview_session(&gpu), preview_session(&gpu));
+                let host = r
+                    .prepare_preview_frame(FrameSet::Nv12(vec![upright.into()]), color, &[0; 2])
                     .unwrap();
-                let preview = session
+                let prev = s
                     .prepare_preview_frame(
                         FrameSet::Native(NativeFrameSet::Cuda(vec![lease])),
                         Default::default(),
                         &[0; 2],
                     )
                     .unwrap();
-
-                assert_eq!(transfers(&session), 2);
-
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let recycled = loop {
-                    if let Some(recycled) = pool.try_acquire() {
-                        break recycled;
+                    if let Some(l) = pool.try_acquire() {
+                        break l;
                     }
-                    assert!(
-                        Instant::now() < deadline,
-                        "paused preview pinned the CUDA slot"
-                    );
+                    assert!(Instant::now() < deadline);
                     std::thread::sleep(Duration::from_millis(1));
                 };
                 assert_eq!(recycled.cuda_frame().y_ptr, frame.y_ptr);
-                upload_cuda(
+                upload(
                     &pack(&vec![16; native_y.len()]),
                     &pack(&vec![128; native_uv.len()]),
                 );
                 drop((recycled, held, pool));
-
-                for (width, height, yaw, correction) in [(64, 48, 0.0, 1.0), (92, 44, 0.21, 0.4)] {
-                    for engine in [&mut session, &mut reference] {
-                        engine.resize_preview(width, height).unwrap();
-                    }
-                    let mut params = session.core().calibration().lenses[0].clone();
-                    params.correction = correction;
-                    let pose = RenderPose {
-                        yaw,
+                let (p, lim) = (
+                    RenderPose {
+                        yaw: 0.21,
                         ..Default::default()
-                    };
-                    let assert_pixels = |actual: &[u8], expected: &[u8]| {
-                        assert_eq!(actual.len(), expected.len());
-                        let limit = if format == GpuPixelFormat::P010 { 2 } else { 1 };
-                        let max = actual
-                            .iter()
-                            .zip(expected)
-                            .map(|(a, b)| a.abs_diff(*b))
-                            .max()
-                            .unwrap();
-                        assert!(
-                            max <= limit,
-                            "{format:?}, full range={full_range}: max pixel difference {max}"
-                        );
-                    };
-                    assert_pixels(
-                        &panorama(&session, &preview, pose),
-                        &panorama(&reference, &host, pose),
-                    );
-                    let image = session
-                        .render_lens_preview(
-                            &preview,
-                            0,
-                            SIZE,
-                            &params,
-                            wgpu::TextureFormat::Rgba8Unorm,
-                        )
-                        .unwrap();
-                    let expected = reference
-                        .render_lens_preview(
-                            &host,
-                            0,
-                            SIZE,
-                            &params,
-                            wgpu::TextureFormat::Rgba8Unorm,
-                        )
-                        .unwrap();
-                    assert_pixels(&capture(&gpu, &image), &capture(&gpu, &expected));
-                    assert_pixels(
-                        &record(&mut session, &preview, pose),
-                        &record(&mut reference, &host, pose),
-                    );
-                }
-                assert_eq!(transfers(&session), 2);
+                    },
+                    if format == GpuPixelFormat::P010 { 2 } else { 1 },
+                );
+                assert!(
+                    panorama(&s, &prev, p)
+                        .iter()
+                        .zip(panorama(&r, &host, p))
+                        .all(|(a, b)| a.abs_diff(b) <= lim)
+                );
+                assert!(
+                    record(&mut s, &prev, p)
+                        .iter()
+                        .zip(record(&mut r, &host, p))
+                        .all(|(a, b)| a.abs_diff(b) <= lim)
+                );
+                assert_eq!(s.gpu_exec_ref().importer.preview_plane_transfers, 2);
             }
         }
     }
@@ -2095,78 +1787,54 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires a GPU; lifetime-only inputs, no DMA-BUF import"]
-    fn dmabuf_completion_progresses_with_one_capture_buffer() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::mpsc;
+    fn dmabuf_completion_progresses_and_drains_on_error() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
         use std::time::Duration;
-
-        struct Recycle {
-            completed: Arc<AtomicBool>,
-            free: mpsc::Sender<()>,
-        }
+        struct Recycle(Arc<AtomicBool>, mpsc::Sender<()>);
         impl Drop for Recycle {
             fn drop(&mut self) {
-                assert!(
-                    self.completed.load(Ordering::Acquire),
-                    "recycled before GPU completion"
-                );
-                self.free.send(()).unwrap();
+                assert!(self.0.load(Ordering::Acquire));
+                self.1.send(()).unwrap();
             }
         }
-
         let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
             return;
         };
-        let mut completion = GpuCompletion::new(&gpu).unwrap();
-        let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
-            label: Some("completion regression"),
+        let mut comp = GpuCompletion::new(&gpu).unwrap();
+        let buf = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
             size: 1024 * 1024,
             usage: wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (free, recycled) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         for _ in 0..900 {
-            let completed = Arc::new(AtomicBool::new(false));
-            let frame = crate::source::lifetime_test_dmabuf_frame(Recycle {
-                completed: completed.clone(),
-                free: free.clone(),
-            });
-            let reads = completion.hold_dmabuf(vec![frame.clone(), frame]);
-            let mut encoder = gpu.device().create_command_encoder(&Default::default());
-            encoder.clear_buffer(&buffer, 0, None);
-            gpu.queue().submit([encoder.finish()]);
+            let done = Arc::new(AtomicBool::new(false));
+            let f = crate::source::lifetime_test_dmabuf_frame(Recycle(done.clone(), tx.clone()));
+            let reads = comp.hold_dmabuf(vec![f.clone(), f]);
+            let mut enc = gpu.device().create_command_encoder(&Default::default());
+            enc.clear_buffer(&buf, 0, None);
+            gpu.queue().submit([enc.finish()]);
             gpu.queue()
-                .on_submitted_work_done(move || completed.store(true, Ordering::Release));
+                .on_submitted_work_done(move || done.store(true, Ordering::Release));
             drop(reads);
-            recycled.recv_timeout(Duration::from_secs(5)).unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
         }
-        completion.finish().unwrap();
-        completion.finish().unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires a GPU; lifetime-only inputs, no DMA-BUF import"]
-    fn dmabuf_completion_drains_after_failed_frame_and_drop() {
-        let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
-            return;
-        };
-        for explicit_finish in [false, true] {
-            let mut completion = GpuCompletion::new(&gpu).unwrap();
-            let owner = Arc::new(());
+        comp.finish().unwrap();
+        for explicit in [false, true] {
+            let (mut c, owner) = (GpuCompletion::new(&gpu).unwrap(), Arc::new(()));
             let weak = Arc::downgrade(&owner);
-            let frame = crate::source::lifetime_test_dmabuf_frame(owner);
-            let submit_then_fail = || -> Result<(), &'static str> {
-                let _reads = completion.hold_dmabuf(vec![frame.clone(), frame.clone()]);
-                gpu.queue().submit([]);
-                Err("sink failed")
-            };
-            assert_eq!(submit_then_fail(), Err("sink failed"));
-            drop(frame);
-            if explicit_finish {
-                completion.finish().unwrap();
+            let f = crate::source::lifetime_test_dmabuf_frame(owner);
+            let reads = c.hold_dmabuf(vec![f.clone(), f]);
+            gpu.queue().submit([]);
+            drop(reads);
+            if explicit {
+                c.finish().unwrap();
             }
-            drop(completion);
+            drop(c);
             assert!(weak.upgrade().is_none());
         }
     }

@@ -136,7 +136,7 @@ pub(crate) fn run_camera(
     let capture_width = cam_config.width;
     let capture_height = cam_config.height;
 
-    let session_config = reco_core::session::types::SessionConfig {
+    let session_config = reco_core::session::SessionConfig {
         calibration: cal,
         viewport_size,
         stream_layout: reco_core::source::StreamLayout::separate(vec![
@@ -149,12 +149,12 @@ pub(crate) fn run_camera(
         output_format: reco_core::gpu::OutputFormat::Rgba8Unorm,
         input_format,
     };
-    let mut session = reco_core::session::StitchSession::with_gpu(gpu, session_config)?;
+    let mut session = reco_core::Session::with_gpu(gpu, session_config)?;
 
     // Constrained-look clamp. Default on; `--unconstrained` flips it
     // off so sweep / debug views can pan past the coverage boundary.
     if unconstrained {
-        session.core_mut().set_constrained_look(false);
+        session.set_constrained_look(false);
         log::info!("constrained_look: disabled (unconstrained viewport)");
     }
 
@@ -334,7 +334,7 @@ pub(crate) fn run_camera(
     }
 
     let frame_limit =
-        reco_core::session::types::compute_frame_limit(end_time, max_frames, capture_fps as f64);
+        reco_core::session::compute_frame_limit(end_time, max_frames, capture_fps as f64);
 
     if frame_limit < u64::MAX {
         println!("Capturing up to {frame_limit} frames");
@@ -347,7 +347,7 @@ pub(crate) fn run_camera(
             let frames = (lookahead * capture_fps as f64).round() as usize;
             let budget = if use_nvmm {
                 reco_io::lookahead::native_image_budget(
-                    session.core().gpu(),
+                    session.gpu().expect("GPU capture session"),
                     lookahead_memory_bytes,
                 )
             } else {

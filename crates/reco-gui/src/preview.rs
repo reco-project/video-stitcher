@@ -1,4 +1,4 @@
-//! Zero-copy GPU preview bridge: reco-core StitchSession -> Slint Image.
+//! Zero-copy GPU preview bridge: reco-core Session -> Slint Image.
 //!
 //! Slint uses the same wgpu context as the stitch session. Each frame is
 //! rendered into a sampleable texture and transferred to a Slint image,
@@ -13,11 +13,9 @@
 //! alias the same storage. Independent image ownership prevents overwriting a texture that the UI is still displaying.
 
 use reco_core::calibration::{Calibration, Lens};
-use reco_core::core::{PreviewFrame, StitchCore};
 use reco_core::gpu::GpuContext;
 use reco_core::render::viewport::ViewportSize;
-use reco_core::session::StitchSession;
-use reco_core::session::types::SessionError;
+use reco_core::session::{PreviewFrame, Session, SessionError};
 use reco_core::stitch::{Executor, GpuExecutor, GpuExecutorConfig};
 use reco_core::wgpu;
 
@@ -25,10 +23,10 @@ use reco_core::wgpu;
 ///
 /// Each `render_frame` call produces a fresh `slint::Image` backed by a
 /// GPU texture that Slint can sample directly. When recording sinks are
-/// attached to the underlying [`StitchSession`], the same stitch render
+/// attached to the underlying [`Session`], the same stitch render
 /// pass feeds both the Slint display texture and the GPU YUV converter.
 pub struct PreviewBridge {
-    session: StitchSession,
+    session: Session,
     viewport_width: u32,
     viewport_height: u32,
     texture_format: wgpu::TextureFormat,
@@ -72,9 +70,8 @@ impl PreviewBridge {
                 output_format: texture_format,
                 full_range: false,
             },
-        )
-        .map_err(reco_core::core::types::StitchCoreError::from)?;
-        let session = StitchSession::with_executor(Executor::Gpu(Box::new(executor)))?;
+        )?;
+        let session = Session::with_executor(Executor::Gpu(Box::new(executor)));
 
         Ok(Self {
             session,
@@ -86,7 +83,7 @@ impl PreviewBridge {
 
     #[cfg(test)]
     pub(crate) fn for_test_session(
-        session: StitchSession,
+        session: Session,
         viewport_width: u32,
         viewport_height: u32,
     ) -> Self {
@@ -106,7 +103,7 @@ impl PreviewBridge {
         pose: reco_core::geometry::RenderPose,
         pts_us: Option<i64>,
     ) -> Result<slint::Image, SessionError> {
-        let device = self.session.gpu().device();
+        let device = self.session.gpu().expect("GPU preview session").device();
 
         // Allocate a fresh texture on the shared device. RENDER_ATTACHMENT
         // lets reco-core render directly when idle; COPY_DST enables the
@@ -142,24 +139,14 @@ impl PreviewBridge {
         })
     }
 
-    /// Access the underlying session (recording sinks, delivery dims, preview pipeline).
-    pub fn session(&self) -> &StitchSession {
+    /// Access the underlying session (viewport, calibration, recording sinks, preview pipeline).
+    pub fn session(&self) -> &Session {
         &self.session
     }
 
     /// Mutable access to the underlying session.
-    pub fn session_mut(&mut self) -> &mut StitchSession {
+    pub fn session_mut(&mut self) -> &mut Session {
         &mut self.session
-    }
-
-    /// Access the underlying core for viewport and calibration inspection.
-    pub fn engine(&self) -> &StitchCore {
-        self.session.core()
-    }
-
-    /// Mutable access to the underlying core for pose clamping and calibration updates.
-    pub fn engine_mut(&mut self) -> &mut StitchCore {
-        self.session.core_mut()
     }
 
     /// Current viewport dimensions.

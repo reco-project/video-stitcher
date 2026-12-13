@@ -2,13 +2,12 @@
 
 Reco is structured as modular Rust crates (`edition = "2024"`, MSRV **1.92**). Most integrations start with `reco-core` (engine, calibration, session traits) and optionally `reco-io` (FFmpeg files, encoders, `StitchJob`) and `reco-autocam` (AI tracking).
 
-## Three API Layers
+## Two API Layers
 
 | Layer | Primary Entry Point | Crate | Best For |
 | --- | --- | --- | --- |
 | High-level batch job | `StitchJob` | `reco-io` | Unified `SourceSpec` (files, RTSP, GStreamer) stitching with FFmpeg decode/encode, audio, RTMP, and lookahead budgets |
-| Pull-based session | `StitchSession` / `StitchSessionBuilder` | `reco-core` | Custom `FrameSource` / `OutputSink` pipelines with threaded sinks, tracking, and telemetry |
-| Push-based core | `StitchCore` | `reco-core` | Interactive preview windows, frame-by-frame rendering, live pose/calibration updates |
+| Unified core session | `Session` | `reco-core` | Both pull (`FrameSource` / `OutputSink`, threaded sinks, lookahead, telemetry) and push/interactive preview (`submit_frame`, `prepare_preview_frame`, `present_preview_frame`, `render_to_view`, live pose/calibration updates) |
 
 ## Core Types (`reco-core`)
 
@@ -20,7 +19,7 @@ Reco is structured as modular Rust crates (`edition = "2024"`, MSRV **1.92**). M
 ### GPU Context & Executors
 
 - **`GpuContext`** (`reco_interop::gpu`, re-exported at `reco_core::gpu`, requires `gpu` feature) — Initializes `wgpu` 28, selects the platform backend, queries optional NV12/P010/16-bit texture support, and reports adapter/driver metadata and raw `DeviceMemoryInfo` (consumed by `reco_core::gpu::lookahead_memory_budget` to compute `LookaheadMemoryBudget`).
-- **`StitchExecutor` / `Executor`** (`reco_core::stitch`) — Unified execution enum (`Executor::Gpu(GpuExecutor)` or `Executor::Cpu(CpuExecutor)`). Building `reco-core` with `--no-default-features` omits `wgpu` entirely while keeping `CpuExecutor`, `StitchCore`, `StitchSession::with_executor`, geometry, calibration, and CPU NV12 delivery.
+- **`Executor`** (`reco_core::stitch`) — Unified execution enum (`Executor::Gpu(Box<GpuExecutor>)` or `Executor::Cpu(Box<CpuExecutor>)`). Building `reco-core` with `--no-default-features` omits `wgpu` entirely while keeping `CpuExecutor`, `Session::with_executor`, geometry, calibration, and CPU NV12 delivery.
 
 ### Pluggable I/O Traits
 
@@ -30,9 +29,9 @@ use reco_core::source::{FrameSet, FrameSource, SourceError, SourceInfo};
 ```
 
 - **`FrameSource`** (`reco_core::source`) — Pulls synchronized `FrameSet` variants (`Yuv420p`, `Nv12`, plus platform-gated `Native(NativeFrameSet)` carrying `Cuda`, `DmaBuf`, `Metal`, or `D3d11`) and exposes `input_format()`, `yuv_color()`, `camera_rotations()`, and `seek()`.
-- **`OutputSink`** (`reco_core::sink`) — Consumes `OutputFrame<'_>` carrying `PixelFormat` (`Nv12`, `P010`, or `Rgba8`, declared via `wants() -> SinkInput::CpuBytes(...)`) and implements `finish()`. `StitchSession::add_sink` delivers packed `Nv12` (8-bit) or `P010` (10-bit) frames and rejects `Rgba8` sinks at attach time (`validate_sink_input` in `crates/reco-core/src/session/sinks.rs`).
+- **`OutputSink`** (`reco_core::sink`) — Consumes `OutputFrame<'_>` carrying `PixelFormat` (`Nv12`, `P010`, or `Rgba8`, declared via `wants() -> SinkInput::CpuBytes(...)`) and implements `finish()`. `Session::add_sink` delivers packed `Nv12` (8-bit) or `P010` (10-bit) frames and rejects `Rgba8` sinks at attach time (`validate_sink` in `crates/reco-core/src/session/sinks.rs`).
 
-### `StitchSession` (Pull Pipeline)
+### `Session` (Unified Pull, Push, and Preview Pipeline)
 
 ```rust
 use std::path::Path;
@@ -40,14 +39,12 @@ use std::sync::atomic::AtomicBool;
 use reco_core::calibration::Calibration;
 use reco_core::gpu::{GpuContext, OutputFormat};
 use reco_core::render::viewport::ViewportSize;
-use reco_core::session::sinks::{SinkDelivery, SinkErrorPolicy, SinkOptions};
-use reco_core::session::types::SessionConfig;
-use reco_core::session::StitchSession;
+use reco_core::session::{Session, SessionConfig, SinkDelivery, SinkErrorPolicy, SinkOptions};
 use reco_core::source::FrameSource;
 
 let gpu = GpuContext::new().await?;
 let calibration = Calibration::from_file(Path::new("match.json"))?;
-let mut session = StitchSession::with_gpu(
+let mut session = Session::with_gpu(
     gpu,
     SessionConfig {
         calibration,
@@ -63,7 +60,7 @@ session.add_sink(
     Box::new(encoder_sink),
     SinkOptions {
         delivery: SinkDelivery::Threaded { queue_depth: 2 },
-        error_policy: SinkErrorPolicy::Abort,
+        on_error: SinkErrorPolicy::Abort,
     },
 )?;
 
@@ -73,21 +70,14 @@ session.finish()?;
 let telemetry = session.telemetry_snapshot();
 ```
 
-- Use `StitchSession::with_executor` when running CPU-only or supplying a pre-configured `GpuExecutor`.
+- Use `Session::with_executor` when running CPU-only or supplying a pre-configured `GpuExecutor`.
 - Attach multiple sinks (for example, local file recording + RTMP stream with `SinkErrorPolicy::Detach` so network drops never abort recording).
-- **Interactive preview & quick recording (GPU):** `prepare_preview_frame`, `present_preview_frame(&PreviewFrame, RenderPose, &TextureView, Option<i64>)`, `render_prepared_frame`, `resize_preview`, `update_calibration_preview`, `has_sinks`, and `finish_sinks`. When sinks are attached, `present_preview_frame` runs a single stitch render pass to feed both the display texture and GPU YUV conversion/readback while preserving explicit `pts_us` timestamps.
+- **Direct push & interactive preview (GPU/CPU):** `submit_frame`, `render_frame`, `prepare_preview_frame` (stages host or native CUDA/Metal/D3D11/DMA-BUF frames into a 2-slot preview buffer), `render_to_view(&PreviewFrame, RenderPose, &TextureView)`, `present_preview_frame(&PreviewFrame, RenderPose, &TextureView, Option<i64>)`, `render_prepared_frame`, `render_lens_preview`, `advance_pose`, `constrain_render_pose`, `resize` / `resize_preview`, `update_calibration` / `update_calibration_preview`, `has_sinks`, and `finish_sinks`. When sinks are attached, `present_preview_frame` runs a single stitch render pass to feed both the display texture and GPU YUV conversion/readback while preserving explicit `pts_us` timestamps.
 - Call `set_lookahead(frames, max_image_bytes)` to enable lookahead buffering with hard memory admission.
-
-### `StitchCore` (Push & Low-Level Control)
-
-`StitchCore` wraps an `Executor` for direct frame submission and interactive control:
-
-- **Preview rendering (GPU):** `prepare_preview_frame` stages host or native zero-copy frames (CUDA, Metal, D3D11, DMA-BUF / NVMM) via `NativeImporter` into a 2-slot preview buffer; `render_to_view(&PreviewFrame, RenderPose, &TextureView)` draws straight to a swapchain or UI texture.
-- **Pose & live edits:** `advance_pose`, `constrain_render_pose`, `set_camera_rotations(&[i32])`, `resize` / `resize_preview`, and `update_calibration` / `update_calibration_preview`.
 
 ### Detection & Tracking Traits
 
-`reco-core::detect` defines domain-generic contracts (`Detector`, `DetectionFilter`, `Tracker`, `Panner`, `DetectionTarget`, `PipelineEventSink`). Concrete YOLO runtimes live in `reco-detect`, and sports framing presets (`AutocamConfig`, `TrackingMode`, `FieldPannerConfig`, `setup_autocam`) live in `reco-autocam`.
+`reco-core::detect` defines domain-generic contracts (`Detector`, `DetectionFilter`, `Tracker`, `Panner`, `PipelineEventSink`). Concrete YOLO runtimes live in `reco-detect`, and sports framing presets (`AutocamConfig`, `TrackingMode`, `FieldPannerConfig`, `setup_autocam`) live in `reco-autocam`.
 
 ## Unified Sources & High-Level Job API (`reco-io`)
 

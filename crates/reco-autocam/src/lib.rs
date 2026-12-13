@@ -31,7 +31,7 @@
 //! use reco_autocam::{AutocamConfig, TrackingMode};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! # let mut session: reco_core::session::StitchSession = todo!();
+//! # let mut session: reco_core::Session = todo!();
 //! let config = AutocamConfig::new("ball_v0.onnx")
 //!     .with_tracking_mode(TrackingMode::Field);
 //! reco_autocam::setup_autocam(&mut session, &config, 30.0, false)?;
@@ -151,7 +151,7 @@ impl AutocamConfig {
 ///
 /// Source dimensions and GPU context come from the target. The caller supplies source FPS and residency. Returns `true` when configured, or `false` when no detector backend is available. Sweep mode requires neither a detector nor a model file.
 pub fn setup_autocam(
-    target: &mut impl reco_core::detect::DetectionTarget,
+    target: &mut reco_core::Session,
     config: &AutocamConfig,
     fps: f32,
     source_is_gpu_resident: bool,
@@ -182,7 +182,7 @@ pub fn setup_autocam(
 
 #[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn"))]
 fn setup_detection(
-    target: &mut impl reco_core::detect::DetectionTarget,
+    target: &mut reco_core::Session,
     config: &AutocamConfig,
     fps: f32,
     source_is_gpu_resident: bool,
@@ -196,7 +196,7 @@ fn setup_detection(
 
 #[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn"))]
 fn select_detector(
-    target: &impl reco_core::detect::DetectionTarget,
+    target: &reco_core::Session,
     config: &AutocamConfig,
     source_is_gpu_resident: bool,
 ) -> Result<Option<Box<dyn reco_core::detect::detector::Detector>>, Box<dyn std::error::Error>> {
@@ -301,7 +301,7 @@ fn select_detector(
 
 #[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn"))]
 fn attach_control(
-    target: &mut impl reco_core::detect::DetectionTarget,
+    target: &mut reco_core::Session,
     config: &AutocamConfig,
     fps: f32,
     detector: Box<dyn reco_core::detect::detector::Detector>,

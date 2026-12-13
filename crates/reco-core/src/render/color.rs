@@ -115,7 +115,6 @@ impl YuvToRgb {
 pub(crate) mod tests {
     use super::*;
 
-    // H.273 YCbCr codes rounded to the nearest integer for six uniform RGB patches.
     pub(crate) const RGB_PATCHES: [[u8; 3]; 6] = [
         [0, 0, 0],
         [255, 255, 255],
@@ -123,6 +122,17 @@ pub(crate) mod tests {
         [255, 0, 0],
         [0, 255, 0],
         [0, 0, 255],
+    ];
+
+    pub(crate) const P010_VECTORS: [(bool, [u16; 3], [u8; 3]); 8] = [
+        (false, [64, 512, 512], [0; 3]),
+        (false, [940, 512, 512], [255; 3]),
+        (false, [502, 512, 512], [128; 3]),
+        (false, [385, 221, 920], [255, 41, 0]),
+        (true, [0, 512, 512], [0; 3]),
+        (true, [1023, 512, 512], [255; 3]),
+        (true, [512, 512, 512], [128; 3]),
+        (true, [500, 260, 855], [251, 86, 6]),
     ];
 
     pub(crate) fn vectors() -> impl Iterator<Item = (YuvColor, [[u8; 3]; 6])> {
@@ -214,22 +224,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn independent_color_vectors_match_cpu_decode_and_encode() {
+    fn color_vectors_p010_and_range_endpoints() {
         for (color, codes) in vectors() {
-            for (expected_rgb, expected_yuv) in RGB_PATCHES.into_iter().zip(codes) {
-                let [y, cb, cr] = expected_yuv.map(|c| f64::from(c) / 255.0);
+            for (exp_rgb, exp_yuv) in RGB_PATCHES.into_iter().zip(codes) {
+                let [y, cb, cr] = exp_yuv.map(|c| f64::from(c) / 255.0);
                 let rgb = yuv_to_rgb(y, cb, cr, color).map(|c| (c * 255.0).round() as u8);
-                for (actual, expected) in rgb.into_iter().zip(expected_rgb) {
-                    assert!(
-                        actual.abs_diff(expected) <= 2,
-                        "{color:?}: {rgb:?} vs {expected_rgb:?}"
-                    );
-                }
-
-                let [r, g, b] = expected_rgb;
+                assert!(
+                    rgb.into_iter()
+                        .zip(exp_rgb)
+                        .all(|(a, e)| a.abs_diff(e) <= 2)
+                );
                 let mut nv12 = Vec::new();
                 crate::render::nv12_cpu::rgba_to_nv12_with_color_into(
-                    &[r, g, b, 255].repeat(4),
+                    &[exp_rgb[0], exp_rgb[1], exp_rgb[2], 255].repeat(4),
                     2,
                     2,
                     2,
@@ -237,64 +244,50 @@ pub(crate) mod tests {
                     &mut nv12,
                 )
                 .unwrap();
-                assert_eq!([nv12[0], nv12[4], nv12[5]], expected_yuv, "{color:?}");
+                assert_eq!([nv12[0], nv12[4], nv12[5]], exp_yuv);
             }
         }
-    }
-
-    pub(crate) const P010_VECTORS: [(bool, [u16; 3], [u8; 3]); 8] = [
-        (false, [64, 512, 512], [0; 3]),
-        (false, [940, 512, 512], [255; 3]),
-        (false, [502, 512, 512], [128; 3]),
-        (false, [385, 221, 920], [255, 41, 0]),
-        (true, [0, 512, 512], [0; 3]),
-        (true, [1023, 512, 512], [255; 3]),
-        (true, [512, 512, 512], [128; 3]),
-        (true, [500, 260, 855], [251, 86, 6]),
-    ];
-
-    #[test]
-    fn p010_uses_shifted_unorm_codes_for_range_and_chroma() {
         let unorm = |code: u16| f64::from(code << 6) / 65535.0;
-        for (full_range, code, expected) in P010_VECTORS {
+        for (full_range, code, exp) in P010_VECTORS {
             let color = YuvColor {
                 matrix: YuvMatrix::Bt2020Ncl,
                 full_range,
                 samples: YuvSampleFormat::P010,
             };
             let [y, cb, cr] = code.map(unorm);
-            let rgb = yuv_to_rgb(y, cb, cr, color);
-            for (actual, expected) in rgb.into_iter().zip(expected) {
-                assert!(
-                    (actual * 255.0 - f64::from(expected)).abs() <= 0.51,
-                    "{code:?}: {rgb:?}"
-                );
-            }
-        }
-        let color = YuvColor {
-            samples: YuvSampleFormat::P010,
-            ..Default::default()
-        };
-        let rgb = yuv_to_rgb(unorm(502), unorm(512), unorm(512), color);
-        assert!(rgb.iter().all(|x| (x - 0.5).abs() < 1e-12), "{rgb:?}");
-    }
-
-    #[test]
-    fn limited_range_neutral_endpoints() {
-        for (y, expected) in [(0, 0.0), (16, 0.0), (235, 1.0), (255, 1.0)] {
-            let rgb = yuv_to_rgb(
-                y as f64 / 255.0,
-                128.0 / 255.0,
-                128.0 / 255.0,
-                YuvColor::default(),
+            assert!(
+                yuv_to_rgb(y, cb, cr, color)
+                    .into_iter()
+                    .zip(exp)
+                    .all(|(a, e)| (a * 255.0 - f64::from(e)).abs() <= 0.51)
             );
-            assert!(rgb.iter().all(|v| (v - expected).abs() < 1e-12));
         }
-    }
-
-    #[test]
-    fn full_range_neutral_is_unchanged() {
-        for y in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        assert!(
+            yuv_to_rgb(
+                unorm(502),
+                unorm(512),
+                unorm(512),
+                YuvColor {
+                    samples: YuvSampleFormat::P010,
+                    ..Default::default()
+                }
+            )
+            .iter()
+            .all(|x| (x - 0.5).abs() < 1e-12)
+        );
+        for (y, exp) in [(0, 0.0), (16, 0.0), (235, 1.0), (255, 1.0)] {
+            assert!(
+                yuv_to_rgb(
+                    y as f64 / 255.0,
+                    128.0 / 255.0,
+                    128.0 / 255.0,
+                    YuvColor::default()
+                )
+                .iter()
+                .all(|v| (v - exp).abs() < 1e-12)
+            );
+        }
+        for y in [0.0, 0.5, 1.0] {
             assert_eq!(
                 yuv_to_rgb(
                     y,

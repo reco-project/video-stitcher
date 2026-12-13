@@ -6,7 +6,7 @@ use crate::ffmpeg::encoder::EncoderConfig;
 use crate::output::AudioMode;
 use ffmpeg_next::{self as ffmpeg, Rescale};
 use reco_core::render::viewport::ViewportSize;
-use reco_core::session::{SinkOptions, StitchSession};
+use reco_core::session::{Session, SinkOptions};
 use reco_core::stitch::{CpuExecutor, Executor};
 
 #[test]
@@ -121,8 +121,8 @@ fn selected_live_audio_survives_startup_trim_offsets_lookahead_and_job_modes() {
             false,
         )
         .unwrap();
-        let mut session = StitchSession::with_executor(Executor::Cpu(Box::new(exec))).unwrap();
-        session.core_mut().set_constrained_look(false);
+        let mut session = Session::with_executor(Executor::Cpu(Box::new(exec)));
+        session.set_constrained_look(false);
         session.set_lookahead(depth, 1024 * 1024);
         session
             .add_sink(Box::new(encoder), SinkOptions::threaded(2))
@@ -176,7 +176,7 @@ fn selected_live_audio_survives_startup_trim_offsets_lookahead_and_job_modes() {
         .lookahead_memory_limit(1024 * 1024)
         .max_frames(12)
         .on_session(|s, _| {
-            s.core_mut().set_constrained_look(false);
+            s.set_constrained_look(false);
             Ok(())
         })
         .run(&Arc::default())
