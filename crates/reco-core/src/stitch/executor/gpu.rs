@@ -5,7 +5,6 @@ use crate::calibration::Calibration;
 use crate::geometry::RenderPose;
 use crate::gpu::{
     GpuContext,
-    rgba_readback::RgbaReadback,
     yuv_converter::{YuvConvertError, YuvConverter},
 };
 use crate::render::planes::Nv12Planes;
@@ -88,11 +87,6 @@ pub struct GpuExecutor {
     /// Prepared 2-slot preview frame storage, sharing native import caches
     /// through `importer`.
     preview: crate::render::preview::PreviewStorage,
-    /// Readback ring for the synchronous [`StitchExecutor::stitch`]
-    /// path, created on first use so engine-embedded executors (which
-    /// read back through the engine's own pipelined ring) never
-    /// allocate it. Invalidated when output dimensions change.
-    sync_readback: Option<RgbaReadback>,
     /// Triple-buffered delivery for encoders and preview taps.
     /// Invalidated on resize, including when rounded NV12 dimensions are unchanged.
     delivery: Option<GpuDelivery>,
@@ -148,7 +142,6 @@ impl GpuExecutor {
             pipeline,
             importer: crate::interop::importer::NativeImporter::default(),
             preview: Default::default(),
-            sync_readback: None,
             delivery: None,
             delivery_format,
             delivery_color: Default::default(),
@@ -206,7 +199,6 @@ impl GpuExecutor {
         let changed = self.output_dims() != (width, height);
         let accepted = self.pipeline.resize(width, height)?;
         if changed {
-            self.sync_readback = None;
             self.delivery = None;
         }
         Some(accepted)
@@ -427,19 +419,13 @@ impl GpuExecutor {
                 self.pipeline.input_format()
             )));
         }
-        let dims = self.output_dims();
-        if self.sync_readback.is_none() {
-            let ring = RgbaReadback::new(self.pipeline.gpu(), dims.0, dims.1)?;
-            self.sync_readback = Some(ring);
-        }
         let cmd = self.pipeline.render_chart_nv12(planes, chart)?;
         let tex = self.pipeline.render_target();
-        let ring = self.sync_readback.as_mut().expect("created above");
-        ring.readback(self.pipeline.gpu(), tex, cmd)?;
-        let frame = ring
-            .flush_pending(self.pipeline.gpu())?
-            .expect("flush_pending yields the just-submitted frame");
-        Ok(frame.to_vec())
+        Ok(crate::gpu::readback_rgba_sync(
+            self.pipeline.gpu(),
+            tex,
+            Some(cmd),
+        )?)
     }
 
     /// Drop any pending triple-buffered delivery frames and timestamps after a delivery failure

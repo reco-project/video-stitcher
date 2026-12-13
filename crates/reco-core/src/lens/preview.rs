@@ -1,10 +1,9 @@
 //! Single-camera lens preview renderer.
 //!
 //! Renders one camera's input through orthographic projection with the
-//! KB4 fisheye shader. Unlike [`GpuUndistort`](super::undistort::GpuUndistort)
-//! (which does blocking GPU readback), this produces a fresh
-//! `wgpu::Texture` per frame with `RENDER_ATTACHMENT | TEXTURE_BINDING`
-//! so the result can be handed to a UI framework as a zero-copy image.
+//! KB4 fisheye shader into a fresh `wgpu::Texture` per frame with
+//! `RENDER_ATTACHMENT | TEXTURE_BINDING` so the result can be handed
+//! to a UI framework as a zero-copy image.
 //!
 //! The correction amount (0.0 to 1.0, the per-lens `Lens.correction`)
 //! lets users visually evaluate how much the lens profile contributes:

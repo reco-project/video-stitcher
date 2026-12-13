@@ -216,7 +216,7 @@ impl JobSource {
                             ));
                         }
                     }
-                    SourceSpec::Gstreamer(_) | SourceSpec::Libcamera(_) => {
+                    SourceSpec::Gstreamer(_) => {
                         if window.start() > 0.0 || offset.is_some() {
                             return Err(StitchError::Other(
                                 "live camera sources do not support start times or frame sync offsets".into(),

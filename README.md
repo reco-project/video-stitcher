@@ -13,7 +13,7 @@ Stitch two camera feeds into a seamless panoramic sports view with AI-powered au
 - **Zero-copy decode** - Supported batch and interactive file preview paths share native decode surfaces with the GPU.
 - **AI ball + player tracking** - YOLO detection via ONNX Runtime (CPU / CUDA / TensorRT / CoreML / DirectML), native TensorRT `.engine`, native CoreML `.mlmodelc`, or NCNN, with lookahead and density-peak player clustering
 - **Automatic calibration** - Direct image alignment with optional lens profiles, estimated optics, independent overlap checks and audio / IMU temporal sync
-- **Live production** - GStreamer camera ingest (Linux / Jetson CSI), push-based `StitchCore::submit_frame` for live streams, replay ring buffer, stacked-video pack/unpack
+- **Live production** - GStreamer camera ingest (Linux / Jetson CSI), push-based `StitchCore::submit_frame` for live streams, stacked-video pack/unpack
 - **Cross-platform** - Linux / macOS / Windows desktop, NVIDIA Jetson Orin, cloud workers
 
 ## Quick start
@@ -101,11 +101,11 @@ Seven Rust crates. Strict dependency direction keeps the engine reusable as a li
 
 ```
 reco-core        GPU stitching engine (wgpu), shared pose control. No I/O, no domain logic.
-reco-io          FFmpeg decode/encode, RTSP/RTMP, GStreamer/libcamera/V4L2, SourceSpec & StitchJob API, stacked-video pack/unpack.
+reco-io          FFmpeg decode/encode, RTSP/RTMP, GStreamer, SourceSpec & StitchJob API, stacked-video pack/unpack.
 reco-detect      Inference backends: ORT (CPU/CUDA/TensorRT/CoreML/DirectML), native CoreML, NCNN, native TensorRT.
 reco-autocam     Panners (field, ball, sweep), ROI filters.
 reco-calibrate   Direct pixel alignment, stereo optimization, lens database, luma-only calibration API.
-reco-cli         Terminal consumer: stitch / calibrate / preview / info (+ feature-gated camera / libcamera).
+reco-cli         Terminal consumer: stitch / calibrate / preview / info (+ feature-gated camera).
 reco-gui         Slint desktop consumer with wgpu preview + export UI.
 ```
 
@@ -143,8 +143,6 @@ Workspace feature flags exist only at real external, platform, or packaging depe
 | `gpu` (default) | `reco-core`, `reco-io` | `wgpu` GPU stitching, native texture interop, GPU atlas replay; disable for wgpu-free / Android CPU builds |
 | `ffmpeg` (default) | `reco-io` | FFmpeg decode/encode, RTSP/RTMP, `StitchJob`, and stacked-video replay wrappers |
 | `gstreamer` | `reco-io`, `reco-cli` | GStreamer live camera ingest (Linux / Jetson CSI) and live JPEG snapshots |
-| `libcamera` | `reco-io`, `reco-cli` | Raspberry Pi CSI camera capture via `rpicam-vid` |
-| `v4l2` | `reco-io`, `reco-cli` | Direct Linux V4L2 raw Bayer capture |
 | `rpi` | `reco-io`, `reco-cli` | Raspberry Pi FFmpeg hardware codec hooks |
 | `autocam` (default) / `detectors` | `reco-cli`, `reco-gui` / `reco-autocam`, `reco-cli` | Opt-out boundary separating pure CPU panning/tracking from `reco-detect` + `wgpu` |
 | `ort` (default) | `reco-detect`, `reco-autocam`, `reco-cli`, `reco-gui` | ONNX Runtime inference (CPU default) |

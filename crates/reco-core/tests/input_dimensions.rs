@@ -242,42 +242,6 @@ fn equal_byte_count_wrong_shape_is_rejected_before_detection() {
 }
 
 #[test]
-fn replay_rejects_unsupported_layout_at_attachment() {
-    use reco_core::core::types::StackedReplayRecorder;
-    use reco_core::render::planes::Yuv420pPlanes;
-
-    struct Recorder;
-    impl StackedReplayRecorder for Recorder {
-        fn record_yuv(&mut self, _: &Yuv420pPlanes<'_>, _: &Yuv420pPlanes<'_>, _: u32, _: u32) {
-            panic!("no frames submitted");
-        }
-    }
-
-    for (sizes, accepted) in [
-        (vec![(64, 32); 2], true),
-        (vec![(64, 32), (128, 16)], false),
-    ] {
-        let mut core = StitchCore::new(Executor::Cpu(Box::new(cpu(sizes)))).unwrap();
-        assert_eq!(
-            core.set_stacked_recorder(Box::new(Recorder)).is_ok(),
-            accepted
-        );
-    }
-    let mono = Calibration::new(
-        vec![Lens::flat(64, 32)],
-        reco_core::projection::Cylinder::symmetric_deg(180.0, 90.0),
-        Framing {
-            yaw: 0.0,
-            tilt: 0.0,
-            roll: 0.0,
-        },
-    );
-    let executor = CpuExecutor::new(mono, viewport(), vec![(64, 32)], false).unwrap();
-    let mut core = StitchCore::new(Executor::Cpu(Box::new(executor))).unwrap();
-    assert!(core.set_stacked_recorder(Box::new(Recorder)).is_err());
-}
-
-#[test]
 fn input_resolution_does_not_change_calibrated_geometry() {
     let mut reference = StitchCore::new(Executor::Cpu(Box::new(cpu(vec![(64, 32); 2])))).unwrap();
     let mut mixed =

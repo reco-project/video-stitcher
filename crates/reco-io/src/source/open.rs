@@ -129,8 +129,6 @@ enum OpenedSourceInner {
     GstreamerNv12(Box<crate::gstreamer::camera::GstreamerNv12CameraSource>),
     #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
     GstreamerNvmm(Box<crate::gstreamer::camera::GstreamerNvmmCameraSource>),
-    #[cfg(feature = "libcamera")]
-    Libcamera(Box<crate::libcamera::LibcameraCameraSource>),
     Custom(Box<dyn FrameSource>),
 }
 
@@ -162,18 +160,13 @@ impl OpenedSource {
             }
             #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
             OpenedSourceInner::GstreamerNvmm(_) => SourceKind::Gstreamer,
-            #[cfg(feature = "libcamera")]
-            OpenedSourceInner::Libcamera(_) => SourceKind::Libcamera,
             OpenedSourceInner::Custom(_) => SourceKind::Custom,
         }
     }
 
     /// Whether this source follows a live capture clock rather than a seekable file.
     pub fn is_live(&self) -> bool {
-        matches!(
-            self.kind(),
-            SourceKind::Rtsp | SourceKind::Gstreamer | SourceKind::Libcamera
-        )
+        matches!(self.kind(), SourceKind::Rtsp | SourceKind::Gstreamer)
     }
 
     /// Whether [`FrameSource::seek`] is supported on this source.
@@ -200,8 +193,6 @@ impl OpenedSource {
             OpenedSourceInner::GstreamerNv12(_) => "GStreamer NV12",
             #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
             OpenedSourceInner::GstreamerNvmm(_) => "GStreamer NVMM zero-copy",
-            #[cfg(feature = "libcamera")]
-            OpenedSourceInner::Libcamera(_) => "libcamera YUV420P",
             OpenedSourceInner::Custom(_) => "supplied host source",
         }
     }
@@ -222,8 +213,6 @@ impl OpenedSource {
             OpenedSourceInner::GstreamerI420(_) | OpenedSourceInner::GstreamerNv12(_) => {}
             #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
             OpenedSourceInner::GstreamerNvmm(_) => {}
-            #[cfg(feature = "libcamera")]
-            OpenedSourceInner::Libcamera(_) => {}
             OpenedSourceInner::Custom(_) => {}
         }
     }
@@ -257,8 +246,6 @@ impl OpenedSource {
             OpenedSourceInner::GstreamerNv12(source) => source,
             #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
             OpenedSourceInner::GstreamerNvmm(source) => source,
-            #[cfg(feature = "libcamera")]
-            OpenedSourceInner::Libcamera(source) => source,
             OpenedSourceInner::Custom(source) => source,
         }
     }
@@ -306,8 +293,6 @@ impl OpenedSource {
             OpenedSourceInner::GstreamerNv12(source) => source.as_ref(),
             #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
             OpenedSourceInner::GstreamerNvmm(source) => source.as_ref(),
-            #[cfg(feature = "libcamera")]
-            OpenedSourceInner::Libcamera(source) => source.as_ref(),
             OpenedSourceInner::Custom(source) => source.as_ref(),
         }
     }
@@ -326,8 +311,6 @@ impl OpenedSource {
             OpenedSourceInner::GstreamerNv12(source) => source.as_mut(),
             #[cfg(all(feature = "gstreamer", feature = "gpu", target_os = "linux"))]
             OpenedSourceInner::GstreamerNvmm(source) => source.as_mut(),
-            #[cfg(feature = "libcamera")]
-            OpenedSourceInner::Libcamera(source) => source.as_mut(),
             OpenedSourceInner::Custom(source) => source.as_mut(),
         }
     }
@@ -414,7 +397,6 @@ pub(super) fn open_spec(
         } => open_stacked_file(path, *rows, *cols, *camera_count, options),
         SourceSpec::Rtsp { inputs, config } => open_rtsp(inputs, *config, options),
         SourceSpec::Gstreamer(config) => open_gstreamer(config, options),
-        SourceSpec::Libcamera(config) => open_libcamera(config, options),
     }
 }
 
@@ -464,7 +446,7 @@ fn open_stacked_file(
     camera_count: usize,
     options: SourceOpenOptions<'_>,
 ) -> Result<OpenedSource, SourceError> {
-    reco_core::source::validate_input_path(path)?;
+    super::validate_input_path(path)?;
     #[cfg(feature = "gpu")]
     let mut source = if let Some(gpu) = options
         .gpu
@@ -628,27 +610,5 @@ fn open_gstreamer(
     Err(SourceError::Init {
         path: "GStreamer capture".into(),
         reason: "GStreamer capture requires Cargo feature `gstreamer`".into(),
-    })
-}
-
-#[cfg(feature = "libcamera")]
-fn open_libcamera(
-    config: &super::LibcameraConfig,
-    options: SourceOpenOptions<'_>,
-) -> Result<OpenedSource, SourceError> {
-    let source = crate::libcamera::LibcameraCameraSource::open(config, options.interrupted)?;
-    Ok(OpenedSource {
-        inner: OpenedSourceInner::Libcamera(Box::new(source)),
-    })
-}
-
-#[cfg(not(feature = "libcamera"))]
-fn open_libcamera(
-    _config: &super::LibcameraConfig,
-    _options: SourceOpenOptions<'_>,
-) -> Result<OpenedSource, SourceError> {
-    Err(SourceError::Init {
-        path: "libcamera capture".into(),
-        reason: "libcamera capture requires Cargo feature `libcamera`".into(),
     })
 }

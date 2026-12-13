@@ -965,11 +965,120 @@ mod tests {
     }
 }
 
-pub mod color_grade;
-pub mod rgba_readback;
 pub mod vram_pool;
 pub mod yuv_converter;
 pub mod yuv_stack_packer;
+
+/// Synchronously copy a non-packed 8-bit 4-channel texture into tightly packed RGBA bytes.
+pub(crate) fn readback_rgba_sync(
+    gpu: &GpuContext,
+    source: &wgpu::Texture,
+    render_commands: Option<wgpu::CommandBuffer>,
+) -> Result<Vec<u8>, GpuError> {
+    if source.format() == wgpu::TextureFormat::Rgb10a2Unorm {
+        return Err(GpuError::BufferMapFailed(
+            "RGBA byte readback cannot read packed Rgb10a2Unorm".into(),
+        ));
+    }
+    let width = source.width();
+    let height = source.height();
+    let limits = gpu.device.limits();
+    if width == 0
+        || height == 0
+        || width > limits.max_texture_dimension_2d
+        || height > limits.max_texture_dimension_2d
+    {
+        return Err(GpuError::BufferMapFailed(format!(
+            "invalid RGBA readback dimensions {width}x{height}"
+        )));
+    }
+    let bytes_per_row = width.checked_mul(4).ok_or_else(|| {
+        GpuError::BufferMapFailed(format!("readback overflow for {width}x{height}"))
+    })?;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bytes_per_row = bytes_per_row.checked_add(align - 1).ok_or_else(|| {
+        GpuError::BufferMapFailed(format!("readback overflow for {width}x{height}"))
+    })? / align
+        * align;
+    let staging_size = u64::from(padded_bytes_per_row) * u64::from(height);
+    if staging_size > limits.max_buffer_size {
+        return Err(GpuError::BufferMapFailed(format!(
+            "readback needs {staging_size} bytes, device limit is {}",
+            limits.max_buffer_size
+        )));
+    }
+    let output_len =
+        usize::try_from(u64::from(bytes_per_row) * u64::from(height)).map_err(|_| {
+            GpuError::BufferMapFailed(format!("readback overflow for {width}x{height}"))
+        })?;
+
+    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("rgba_sync_readback_staging"),
+        size: staging_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rgba_sync_readback"),
+        });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: source,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bytes_per_row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let copy_cmd = encoder.finish();
+    match render_commands {
+        Some(render_cmd) => gpu.queue.submit([render_cmd, copy_cmd]),
+        None => gpu.queue.submit([copy_cmd]),
+    };
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| GpuError::BufferMapFailed(e.to_string()))?;
+    rx.recv()
+        .map_err(|_| GpuError::BufferMapFailed("map channel closed".into()))?
+        .map_err(|e| GpuError::BufferMapFailed(e.to_string()))?;
+
+    let mapped = slice.get_mapped_range();
+    let row_stride = padded_bytes_per_row as usize;
+    let row_bytes = bytes_per_row as usize;
+    let mut output = vec![0u8; output_len];
+    if row_stride == row_bytes {
+        output.copy_from_slice(&mapped[..output_len]);
+    } else {
+        for row in 0..height as usize {
+            let src = row * row_stride;
+            let dst = row * row_bytes;
+            output[dst..dst + row_bytes].copy_from_slice(&mapped[src..src + row_bytes]);
+        }
+    }
+    drop(mapped);
+    staging.unmap();
+    Ok(output)
+}
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn wait_for_reads(device: &wgpu::Device) -> Result<(), String> {

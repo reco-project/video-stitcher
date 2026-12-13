@@ -815,14 +815,16 @@ impl ApplicationHandler for App {
                                 {
                                     source_footage = existing.source_footage.clone();
                                 }
-                                let metadata = reco_core::calibration::CalibrationMetadata::now(
+                                let metadata = reco_io::calibration_archive::metadata_now(
                                     self.cal
                                         .metadata
                                         .as_ref()
                                         .and_then(|m| m.lens_profile_id.clone()),
                                     source_footage,
                                 );
-                                match self.cal.save_with_archive(path, metadata) {
+                                match reco_io::calibration_archive::save_with_archive(
+                                    &self.cal, path, metadata,
+                                ) {
                                     Ok(saved) => {
                                         if let Some(session) = self.session.as_mut() {
                                             let _ =

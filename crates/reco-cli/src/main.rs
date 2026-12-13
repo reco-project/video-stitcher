@@ -11,8 +11,6 @@ mod camera;
 mod docs_export_tests;
 mod helpers;
 mod info;
-#[cfg(feature = "libcamera")]
-mod libcamera_cmd;
 mod preview;
 #[cfg(feature = "profiling")]
 mod profiling;
@@ -494,7 +492,7 @@ enum Commands {
         #[arg(long, default_value_t = 30)]
         snapshot_interval: u64,
 
-        /// Maximum future input in seconds for live AI panning. Zero disables buffering. Unavailable with raw Bayer capture.
+        /// Maximum future input in seconds for live AI panning. Zero disables buffering.
         #[arg(long, default_value_t = 0.75)]
         lookahead: f64,
 
@@ -550,23 +548,6 @@ enum Commands {
         #[arg(long, value_parser = parse_wxh)]
         replay_scale: Option<(u32, u32)>,
 
-        /// Capture raw Bayer via V4L2 direct (bypasses NVIDIA ISP).
-        /// Requires a custom camera driver and devices specified as
-        /// V4L2 paths (e.g. `/dev/video0`). Runs GPU demosaic +
-        /// ISP pipeline on the raw sensor data.
-        #[arg(long, default_value_t = false)]
-        v4l2_direct: bool,
-
-        /// Sensor exposure time in microseconds (V4L2 direct only).
-        /// Lower = darker. Outdoor daylight: 2000-8000. Indoor: 15000-30000.
-        #[arg(long, default_value_t = 780)]
-        exposure: u32,
-
-        /// Sensor analog gain (V4L2 direct only, 16-357 for IMX477).
-        /// Higher = brighter but noisier.
-        #[arg(long, default_value_t = 16)]
-        sensor_gain: u32,
-
         /// Run live calibration instead of stitching. Captures frame
         /// pairs from the cameras and aligns their images. Confirmed
         /// results are written to the --calibration path.
@@ -585,92 +566,6 @@ enum Commands {
         /// Fixed right camera lens profile JSON; omitted optics are estimated.
         #[arg(long)]
         right_lens_profile: Option<String>,
-    },
-
-    /// Stitch live RPi CSI camera feeds via libcamera (rpicam-vid).
-    #[cfg(feature = "libcamera")]
-    Libcamera {
-        /// Left camera index (e.g. 0).
-        #[arg(long, default_value_t = 0)]
-        left_camera: u32,
-
-        /// Right camera index (e.g. 1).
-        #[arg(long, default_value_t = 1)]
-        right_camera: u32,
-
-        /// Path to the calibration JSON file.
-        #[arg(short, long)]
-        calibration: String,
-
-        /// Output file path.
-        #[arg(short, long)]
-        output: String,
-
-        /// Capture width in pixels.
-        #[arg(long, default_value_t = 1920)]
-        capture_width: u32,
-
-        /// Capture height in pixels.
-        #[arg(long, default_value_t = 1080)]
-        capture_height: u32,
-
-        /// Capture frame rate.
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
-        capture_fps: u32,
-
-        /// Output width in pixels.
-        #[arg(long, default_value_t = 1920)]
-        width: u32,
-
-        /// Output height in pixels.
-        #[arg(long, default_value_t = 1080)]
-        height: u32,
-
-        /// Force a specific encoder (e.g. "libx264", "h264_v4l2m2m").
-        #[arg(long)]
-        encoder: Option<String>,
-
-        /// VAAPI render node or NVENC GPU index. Requires --encoder.
-        #[arg(long, requires = "encoder")]
-        encoder_device: Option<String>,
-
-        /// Output codec: h264, hevc, av1. Defaults to the named encoder's codec, or h264.
-        #[arg(long)]
-        codec: Option<String>,
-
-        /// Quality preset: fast, balanced, high.
-        #[arg(long, default_value = "fast")]
-        quality: String,
-
-        /// Angular Voronoi seam blend width in radians (0.0–0.5). 0 = hard cut.
-        /// Overrides the calibration's saved value; when omitted, the calibration decides.
-        #[arg(long, value_parser = parse_blend)]
-        blend: Option<f32>,
-
-        /// Maximum number of frames to capture.
-        #[arg(long)]
-        max_frames: Option<u64>,
-
-        /// Stop after this many seconds.
-        #[arg(long)]
-        end_time: Option<f64>,
-
-        /// Path to a YOLO model for ball detection and auto-tracking.
-        #[arg(long)]
-        model: Option<String>,
-
-        /// Detection interval: run detection every N frames (default: 1).
-        #[arg(long, default_value_t = 1)]
-        detection_interval: u64,
-
-        /// Encoder quality on a 0-100 scale (higher = better). Overrides the
-        /// quality preset. See `stitch --help` for the full mapping table.
-        #[arg(long = "quality-value")]
-        quality_value: Option<u8>,
-
-        /// Override encoder preset (e.g. ultrafast, veryfast, fast for x264).
-        #[arg(long)]
-        preset: Option<String>,
     },
 
     /// Align overlapping camera images and verify the fit on unused frames.
@@ -940,9 +835,6 @@ fn main() -> anyhow::Result<()> {
             unconstrained,
             replay,
             replay_scale,
-            v4l2_direct,
-            exposure,
-            sensor_gain,
             live_calibrate,
             calibrate_frames,
             left_lens_profile,
@@ -1009,77 +901,7 @@ fn main() -> anyhow::Result<()> {
                     replay_path: replay.as_deref(),
                     replay_scale,
                     stream_url: stream_url.as_deref(),
-                    use_nvmm: !v4l2_direct && reco_io::source::is_tegra(),
-                    v4l2_direct,
-                    exposure,
-                    sensor_gain,
-                },
-                &interrupted,
-            )
-        }
-
-        #[cfg(feature = "libcamera")]
-        Commands::Libcamera {
-            left_camera,
-            right_camera,
-            calibration,
-            output,
-            capture_width,
-            capture_height,
-            capture_fps,
-            width,
-            height,
-            encoder,
-            encoder_device,
-            codec,
-            quality,
-            blend,
-            max_frames,
-            end_time,
-            model,
-            detection_interval,
-            quality_value,
-            preset,
-        } => {
-            use reco_io::LibcameraConfig;
-
-            const MAX_DIM: u32 = 8192;
-            anyhow::ensure!(
-                width > 0 && width <= MAX_DIM && height > 0 && height <= MAX_DIM,
-                "Output dimensions {}x{} out of range: width and height must be 1..={MAX_DIM}",
-                width,
-                height,
-            );
-
-            log::info!("libcamera capture: cam{left_camera} + cam{right_camera}");
-
-            let cam_config = LibcameraConfig {
-                width: capture_width,
-                height: capture_height,
-                fps: capture_fps,
-                left_camera,
-                right_camera,
-            };
-
-            let window = reco_io::ProcessingWindow::from_bounds(None, end_time)?;
-            libcamera_cmd::run_libcamera(
-                libcamera_cmd::LibcameraRunConfig {
-                    cam_config,
-                    calibration: &calibration,
-                    output: &output,
-                    width,
-                    height,
-                    blend,
-                    encoder_name: encoder,
-                    encoder_device,
-                    codec: codec.as_deref(),
-                    quality: &quality,
-                    window,
-                    max_frames,
-                    model_path: model.as_deref(),
-                    detection_interval,
-                    quality_value,
-                    preset,
+                    use_nvmm: reco_io::source::is_tegra(),
                 },
                 &interrupted,
             )
@@ -1226,39 +1048,24 @@ mod tests {
         assert_eq!(panorama_vertical_fov, Some(110.0));
     }
 
-    #[cfg(any(feature = "gstreamer", feature = "libcamera"))]
+    #[cfg(feature = "gstreamer")]
     #[test]
     fn capture_commands_reject_zero_capture_fps_before_startup() {
-        let commands: &[&[&str]] = &[
-            #[cfg(feature = "gstreamer")]
-            &[
-                "reco",
-                "camera",
-                "--left-device",
-                "0",
-                "--right-device",
-                "1",
-                "-c",
-                "match.json",
-                "-o",
-                "out.mp4",
-                "--capture-fps",
-            ],
-            #[cfg(feature = "libcamera")]
-            &[
-                "reco",
-                "libcamera",
-                "-c",
-                "match.json",
-                "-o",
-                "out.mp4",
-                "--capture-fps",
-            ],
+        let args = [
+            "reco",
+            "camera",
+            "--left-device",
+            "0",
+            "--right-device",
+            "1",
+            "-c",
+            "match.json",
+            "-o",
+            "out.mp4",
+            "--capture-fps",
         ];
-        for &args in commands {
-            assert!(Cli::try_parse_from(args.iter().copied().chain(["0"])).is_err());
-            assert!(Cli::try_parse_from(args.iter().copied().chain(["1"])).is_ok());
-        }
+        assert!(Cli::try_parse_from(args.iter().copied().chain(["0"])).is_err());
+        assert!(Cli::try_parse_from(args.iter().copied().chain(["1"])).is_ok());
     }
 
     #[test]

@@ -965,7 +965,7 @@ impl AppState {
             .as_ref()
             .is_some_and(|c| c.projection.camera_count() == 1);
         let lens_profile_id = format_lens_profile_ids(&self.lens_profile_ids, mono);
-        reco_core::calibration::CalibrationMetadata::now(lens_profile_id, source_footage)
+        reco_io::calibration_archive::metadata_now(lens_profile_id, source_footage)
     }
 
     /// Write the current (edited) calibration back to disk with metadata and archive history.
@@ -974,8 +974,7 @@ impl AppState {
             return Err("No calibration or path to save".into());
         };
         let metadata = self.calibration_save_metadata();
-        let saved = cal
-            .save_with_archive(path, metadata)
+        let saved = reco_io::calibration_archive::save_with_archive(cal, path, metadata)
             .map_err(|e| format!("write {}: {e}", path.display()))?;
         let path_display = path.display().to_string();
         if let Some(bridge) = self.bridge.as_mut() {

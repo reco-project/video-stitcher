@@ -207,8 +207,8 @@ impl StitchSession {
     }
 
     /// Borrow the underlying [`StitchCore`]. Useful for consumers that
-    /// want to reach through to the push-first API
-    /// (`submit_frame_*`, replay buffer, etc.) without giving up the
+    /// want to reach through to the push-first API (`submit_frame`,
+    /// pose/calibration inspection, etc.) without giving up the
     /// session's encode-loop features.
     pub fn core(&self) -> &StitchCore {
         &self.core
@@ -239,8 +239,8 @@ impl StitchSession {
     }
 
     /// Shared reference to the GPU context, for consumers that create
-    /// auxiliary resources on the session's device (demosaic kernels,
-    /// preview textures). Panics on a CPU-executor session - use
+    /// auxiliary resources on the session's device (preview textures,
+    /// VRAM queries). Panics on a CPU-executor session - use
     /// [`DetectionTarget::gpu`](crate::detect::DetectionTarget::gpu)
     /// for executor-agnostic access.
     #[cfg(feature = "gpu")]

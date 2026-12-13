@@ -72,7 +72,7 @@ pub struct DecodePathCapability {
 /// Complete I/O capability snapshot for the current build and host.
 #[derive(Debug, Clone, Serialize)]
 pub struct IoCapabilities {
-    /// Compiled I/O feature backends (`"ffmpeg"`, `"gstreamer"`, `"libcamera"`, `"v4l2"`, `"rpi"`).
+    /// Compiled I/O feature backends (`"ffmpeg"`, `"gstreamer"`, `"rpi"`).
     pub backends: Vec<&'static str>,
     /// Video codecs with at least one registered encoder (`"h264"`, `"hevc"`, `"av1"`).
     pub available_codecs: Vec<&'static str>,
@@ -121,12 +121,6 @@ fn compiled_io_backends() -> Vec<&'static str> {
     }
     if cfg!(feature = "gstreamer") {
         backends.push("gstreamer");
-    }
-    if cfg!(feature = "libcamera") {
-        backends.push("libcamera");
-    }
-    if cfg!(feature = "v4l2") {
-        backends.push("v4l2");
     }
     if cfg!(feature = "rpi") {
         backends.push("rpi");

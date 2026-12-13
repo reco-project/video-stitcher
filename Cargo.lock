@@ -5239,6 +5239,7 @@ version = "0.5.4"
 dependencies = [
  "anyhow",
  "arboard",
+ "directories",
  "ffmpeg-next",
  "log",
  "open",
@@ -5266,11 +5267,9 @@ name = "reco-io"
 version = "0.5.4"
 dependencies = [
  "crossbeam-channel",
- "directories",
  "ffmpeg-next",
  "gstreamer",
  "gstreamer-app",
- "libc",
  "log",
  "reco-core",
  "same-file",

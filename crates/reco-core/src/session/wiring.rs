@@ -145,49 +145,6 @@ impl StitchSession {
         Ok(self.core.set_output_chart_override(chart)?)
     }
 
-    /// Attach a stacked-video replay recorder.
-    ///
-    /// Forwards to `StitchCore::set_stacked_recorder` on the
-    /// session's underlying core. Push-based consumers (OBS,
-    /// GStreamer bridge) that wire this get the same replay-recording
-    /// ergonomics the pull-side `StitchJob::with_replay_recording`
-    /// already provides: one method call, the session handles the
-    /// per-frame tap + encoder lifecycle internally.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// // reco-io exposes a constructor that returns the concrete
-    /// // `Box<dyn StackedReplayRecorder>`; consumers don't touch
-    /// // the encoder type directly.
-    /// let recorder = reco_io::stacked_video::replay::session_recorder(
-    ///     "replay.mkv",
-    ///     reco_io::stacked_video::encoder::StackedEncoderConfig::default(),
-    ///     info.stream_sizes()[0].0,
-    ///     info.stream_sizes()[0].1,
-    /// )?;
-    /// session.set_stacked_recorder(recorder)?;
-    /// ```
-    pub fn set_stacked_recorder(
-        &mut self,
-        recorder: Box<dyn crate::core::types::StackedReplayRecorder>,
-    ) -> Result<(), crate::core::types::StitchCoreError> {
-        self.core.set_stacked_recorder(recorder)
-    }
-
-    /// Finalize and drop the currently attached replay recorder.
-    /// No-op if no recorder is attached.
-    pub fn clear_stacked_recorder(&mut self) {
-        self.core.clear_stacked_recorder();
-    }
-
-    /// Flush the replay recorder's buffered bytes to disk. Call
-    /// periodically (e.g. once per second) so a concurrent reader
-    /// sees recent frames. No-op if no recorder is attached.
-    pub fn flush_stacked_recorder(&mut self) {
-        self.core.flush_stacked_recorder();
-    }
-
     /// Enable the GPU-pack replay path.
     ///
     /// Forwards to [`crate::core::StitchCore::enable_gpu_stacked_replay`].

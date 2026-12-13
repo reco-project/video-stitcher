@@ -17,8 +17,8 @@ consumer-side workaround.
 ## Architecture (Rust + wgpu)
 
 - `crates/reco-core/` — GPU stitching engine and interactive pose control (library crate, no I/O deps)
-- `crates/reco-cli/` — CLI binary (`reco stitch`, `reco info`, `reco calibrate`, `reco preview`, plus `reco camera` behind `--features gstreamer` and `reco libcamera` behind `--features libcamera`)
-- `crates/reco-io/` — Pluggable I/O backends (FFmpeg decode/encode, GStreamer, libcamera, V4L2)
+- `crates/reco-cli/` — CLI binary (`reco stitch`, `reco info`, `reco calibrate`, `reco preview`, plus `reco camera` behind `--features gstreamer`)
+- `crates/reco-io/` — Pluggable I/O backends (FFmpeg decode/encode, GStreamer)
 - `crates/reco-detect/` — AI detection backends (ORT CPU/GPU, TensorRT, NCNN, CoreML/Metal)
 - `crates/reco-autocam/` — AI camera control (trackers, panners, ROI filtering)
 - `crates/reco-calibrate/` — Stereo camera calibration from pixel overlap
@@ -62,7 +62,7 @@ cargo run --release -p reco-cli --features profiling -- stitch left.mp4 right.mp
   Stage 2 on pushes to `dev`/`main`, PRs targeting `main`, `workflow_dispatch`,
   and PRs labeled `ci-full`; Stage 3 also nightly): `feature-matrix-lint`
   clippy `-D warnings` across selected feature lanes (`profiling`, `gstreamer`,
-  `load-dynamic`, `libcamera`, `reco-gui --features automation`,
+  `load-dynamic`, `reco-gui --features automation`,
   `--no-default-features`, and isolated wgpu-free / control-only crate builds),
   lavapipe GPU tests (`test-gpu`), wgpu-free dependency-boundary checks
   (`test-cpu-boundaries`), and rustdoc under `RUSTDOCFLAGS="-D warnings"`

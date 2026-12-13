@@ -2,15 +2,12 @@
 //!
 //! This crate provides [`reco_core::source::FrameSource`] and
 //! [`reco_core::sink::OutputSink`] implementations backed by
-//! FFmpeg (files, network streams), GStreamer (live cameras),
-//! and libcamera (Raspberry Pi CSI cameras).
+//! FFmpeg (files, network streams) and GStreamer (live cameras).
 //!
 //! Enable backends via feature flags:
 //! - `ffmpeg` (default): file decode/encode, RTSP video input, RTMP/RTMPS output, and stacked-video replay wrappers (protocol availability depends on the FFmpeg build).
 //! - `gpu` (default): native texture sources, GPU stitching, and GPU atlas replay recording. FFmpeg hardware codecs remain available without this feature.
 //! - `gstreamer`: live camera capture (Jetson ISP, V4L2, etc.)
-//! - `libcamera`: RPi CSI camera capture via rpicam-vid
-//! - `v4l2`: direct Linux V4L2 Bayer capture
 //! - `rpi`: Raspberry Pi FFmpeg hardware codec hooks
 //! - `profiling`: tracing spans (forwards `reco-core/profiling`)
 
@@ -26,13 +23,8 @@ pub use decoder_cleanup::DecoderCleanup;
 #[cfg(feature = "gstreamer")]
 pub mod gstreamer;
 
-#[cfg(feature = "libcamera")]
-pub mod libcamera;
-
-#[cfg(feature = "v4l2")]
-pub mod v4l2;
-
 pub mod adapters;
+pub mod calibration_archive;
 pub mod capabilities;
 pub mod frame_sync;
 /// Default shipping [`reco_core::detect::pipeline_event::PipelineEventSink`]:
@@ -57,8 +49,6 @@ pub mod stitch_job;
 #[cfg(all(feature = "ffmpeg", feature = "gpu"))]
 mod zero_copy;
 
-pub mod settings;
-
 /// Pack N YUV420P camera tiles into one grid-layout frame and unpack them again. CPU primitives are unconditional; FFmpeg replay requires `ffmpeg`, and native GPU recording additionally requires `gpu`.
 pub mod stacked_video;
 
@@ -66,8 +56,8 @@ pub mod stacked_video;
 pub use file_source::FileSource;
 
 pub use source::{
-    FileInput, GstreamerConfig, GstreamerPixelFormat, LibcameraConfig, OpenMode, OpenedSource,
-    RtspConfig, RtspInput, SourceKind, SourceOpenOptions, SourceSpec, SourceSpecError,
+    FileInput, GstreamerConfig, GstreamerPixelFormat, OpenMode, OpenedSource, RtspConfig,
+    RtspInput, SourceKind, SourceOpenOptions, SourceSpec, SourceSpecError,
 };
 
 #[cfg(feature = "ffmpeg")]

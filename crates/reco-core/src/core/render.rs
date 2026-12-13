@@ -1,14 +1,14 @@
 //! Render and submit methods for [`StitchCore`](super::StitchCore).
 //!
-//! Contains the `submit_frame_*` push methods (which run detection,
-//! tick the panner, and read back RGBA) and the low-level
+//! Contains the `submit_frame` push method (which runs detection,
+//! ticks the panner, and reads back RGBA) and the low-level
 //! `render_*_at_pose` methods (GPU-only, no readback).
 
 use crate::geometry::RenderPose;
 use crate::render::planes::Yuv420pPlanes;
 use crate::stitch::Executor;
 
-use super::types::{RenderOutcome, ReplayFrame, StitchCoreError};
+use super::types::StitchCoreError;
 
 impl super::StitchCore {
     // -----------------------------------------------------------------
@@ -19,14 +19,11 @@ impl super::StitchCore {
     ///
     /// The panner-driven push entry for every CPU-resident format:
     /// runs detection on schedule, ticks the panner and coverage
-    /// clamping to pick the viewport, renders, and reads back RGBA.
-    /// On the GPU executor the first two calls produce
-    /// [`RenderOutcome::Warmup`] while the triple-buffered staging ring
-    /// fills; the CPU executor stitches synchronously.
+    /// clamping to pick the viewport, renders, and returns tightly
+    /// packed RGBA bytes (`output_width * output_height * 4`).
     ///
     /// The set length is validated against the projection's camera
-    /// count by the executor. Detection consumes every
-    /// camera; the stacked replay recorder consumes two-camera sets only.
+    /// count by the executor. Detection consumes every camera.
     ///
     /// GPU-resident variants (shared-texture slots, D3D11, NVMM,
     /// Metal) are session-managed zero-copy paths, not push submits;
@@ -35,7 +32,7 @@ impl super::StitchCore {
         &mut self,
         frames: &crate::source::FrameSet,
         frame_seconds: f32,
-    ) -> Result<RenderOutcome<'_>, StitchCoreError> {
+    ) -> Result<&[u8], StitchCoreError> {
         if !matches!(
             frames,
             crate::source::FrameSet::Yuv420p(_) | crate::source::FrameSet::Nv12(_)
@@ -61,7 +58,7 @@ impl super::StitchCore {
         &mut self,
         frames: &crate::source::FrameSet,
         pose: RenderPose,
-    ) -> Result<RenderOutcome<'_>, StitchCoreError> {
+    ) -> Result<&[u8], StitchCoreError> {
         use crate::source::FrameSet;
         frames
             .validate_host_images(self.source_sizes())
@@ -69,18 +66,6 @@ impl super::StitchCore {
         match frames {
             FrameSet::Yuv420p(cams) => {
                 self.anchor_session_start();
-                // Feed the stacked-video replay recorder before render
-                // so the recording captures the exact planes the
-                // pipeline will see. Errors inside the recorder are
-                // logged by the impl; never propagate them - a failing
-                // recorder must not break the live stitch output. The
-                // stacked format is 2-tile, so only pair sets record.
-                if let [left, right] = cams.as_slice()
-                    && let Some(ref mut recorder) = self.stacked_recorder
-                {
-                    let (src_w, src_h) = left.size;
-                    recorder.record_yuv(&left.as_planes(), &right.as_planes(), src_w, src_h);
-                }
                 match &self.executor {
                     Executor::Cpu(_) => {
                         let planes: Vec<Yuv420pPlanes<'_>> =
@@ -93,8 +78,6 @@ impl super::StitchCore {
             }
             FrameSet::Nv12(cams) => {
                 self.anchor_session_start();
-                // The stacked replay recorder is YUV420P-native and
-                // does not tap NV12 submits today.
                 match &self.executor {
                     Executor::Cpu(_) => {
                         let planes: Vec<crate::render::planes::Nv12Planes<'_>> =
@@ -118,23 +101,22 @@ impl super::StitchCore {
         &mut self,
         frames: &crate::source::FrameSet,
         pose: RenderPose,
-    ) -> Result<RenderOutcome<'_>, StitchCoreError> {
+    ) -> Result<&[u8], StitchCoreError> {
         let cmd = self
             .executor
             .gpu_mut()
             .expect("GPU submit")
             .pipeline
             .render_frame_set(frames, pose)?;
-        self.deliver_gpu_render(cmd, pose)
+        self.deliver_gpu_render(cmd)
     }
 
-    /// CPU arm of the YUV submits: synchronous software stitch - RGBA
-    /// immediately, no staging ring, no warmup.
+    /// CPU arm of the YUV submits: synchronous software stitch to RGBA.
     fn submit_cpu_yuv(
         &mut self,
         planes: &[Yuv420pPlanes<'_>],
         pose: RenderPose,
-    ) -> Result<RenderOutcome<'_>, StitchCoreError> {
+    ) -> Result<&[u8], StitchCoreError> {
         // Infallible on wgpu-free builds (single-variant enum); the gpu
         // build adds the second arm.
         #[allow(clippy::infallible_destructuring_match)]
@@ -144,7 +126,7 @@ impl super::StitchCore {
             Executor::Gpu(_) => unreachable!("routed from the CPU arm"),
         };
         let rgba = cpu.stitch_yuv(planes, pose)?;
-        Ok(self.deliver_cpu_frame(rgba, pose))
+        Ok(self.deliver_rgba_frame(rgba))
     }
 
     /// NV12 counterpart of [`Self::submit_cpu_yuv`].
@@ -152,7 +134,7 @@ impl super::StitchCore {
         &mut self,
         planes: &[crate::render::planes::Nv12Planes<'_>],
         pose: RenderPose,
-    ) -> Result<RenderOutcome<'_>, StitchCoreError> {
+    ) -> Result<&[u8], StitchCoreError> {
         // See submit_cpu_yuv for the wgpu-free lint note.
         #[allow(clippy::infallible_destructuring_match)]
         let cpu = match &self.executor {
@@ -161,89 +143,33 @@ impl super::StitchCore {
             Executor::Gpu(_) => unreachable!("routed from the CPU arm"),
         };
         let rgba = cpu.stitch_nv12(planes, pose)?;
-        Ok(self.deliver_cpu_frame(rgba, pose))
+        Ok(self.deliver_rgba_frame(rgba))
     }
 
     #[cfg(feature = "gpu")]
-    fn deliver_gpu_render(
-        &mut self,
-        cmd: wgpu::CommandBuffer,
-        pose: RenderPose,
-    ) -> Result<RenderOutcome<'_>, StitchCoreError> {
-        // GPU stacked-replay pack runs before the readback so the
-        // borrow checker sees `self.readback` free while the pack
-        // runs. Queue ordering: `queue.write_texture` inside
-        // `render_frame_set` is already enqueued; the pack submit
-        // processes the writes before its compute pass reads the
-        // textures, and the subsequent stitch submit reads the
-        // same textures into the render target. No-op when packer
+    fn deliver_gpu_render(&mut self, cmd: wgpu::CommandBuffer) -> Result<&[u8], StitchCoreError> {
+        // Queue ordering: `queue.write_texture` inside `render_frame_set` is
+        // already enqueued; the pack submit processes the writes before its
+        // compute pass reads the textures, and the subsequent stitch submit
+        // reads the same textures into the render target. No-op when packer
         // is not enabled.
         self.pack_replay_from_pipeline();
-        // Split-borrow: push_replay only accesses self.replay +
-        // self.session_start; self.readback keeps the rgba slice
-        // alive. Inlining the replay push (instead of going through
-        // `&mut self` on a helper) lets the borrow checker see the
-        // fields are disjoint.
-        let captured_at = self.session_start.map(|s| s.elapsed()).unwrap_or_default();
         let Executor::Gpu(gpu) = &self.executor else {
             unreachable!("routed from the GPU arm");
         };
-        if self.readback.is_none() {
-            self.readback = Some(crate::gpu::rgba_readback::RgbaReadback::new(
-                gpu.pipeline.gpu(),
-                self.output_width,
-                self.output_height,
-            )?);
-        }
-        let rgba = self
-            .readback
-            .as_mut()
-            .expect("gpu engine owns the readback ring")
-            .readback(gpu.pipeline.gpu(), gpu.pipeline.render_target(), cmd)?;
-        self.frame_count += 1;
-        if let (Some(replay), Some(bytes)) = (self.replay.as_mut(), rgba) {
-            replay.push(ReplayFrame {
-                rgba: bytes.to_vec(),
-                captured_at,
-                pose,
-            });
-        }
-        Ok(match rgba {
-            Some(bytes) => RenderOutcome::Rgba(bytes),
-            None => RenderOutcome::Warmup,
-        })
+        let rgba = crate::gpu::readback_rgba_sync(
+            gpu.pipeline.gpu(),
+            gpu.pipeline.render_target(),
+            Some(cmd),
+        )?;
+        Ok(self.deliver_rgba_frame(rgba))
     }
 
-    /// Store a CPU-stitched frame and hand out the borrowed outcome -
-    /// the synchronous dual of the GPU readback tail (replay push +
-    /// frame accounting).
-    fn deliver_cpu_frame(&mut self, rgba: Vec<u8>, pose: RenderPose) -> RenderOutcome<'_> {
-        let captured_at = self.session_start.map(|s| s.elapsed()).unwrap_or_default();
+    /// Store a stitched RGBA frame and return a borrowed view into it.
+    fn deliver_rgba_frame(&mut self, rgba: Vec<u8>) -> &[u8] {
         self.frame_count += 1;
-        if let Some(replay) = self.replay.as_mut() {
-            replay.push(ReplayFrame {
-                rgba: rgba.clone(),
-                captured_at,
-                pose,
-            });
-        }
-        self.cpu_frame = rgba;
-        RenderOutcome::Rgba(&self.cpu_frame)
-    }
-
-    /// Drain one pending readback slot without submitting a new frame.
-    ///
-    /// Useful at shutdown to collect the 1-2 frames still in-flight in
-    /// the triple-buffered staging pipeline.
-    #[cfg(feature = "gpu")]
-    pub fn flush(&mut self) -> Result<Option<&[u8]>, StitchCoreError> {
-        let Executor::Gpu(gpu) = &self.executor else {
-            return Err(StitchCoreError::RequiresGpu);
-        };
-        match &mut self.readback {
-            Some(readback) => Ok(readback.flush_pending(gpu.pipeline.gpu())?),
-            None => Ok(None),
-        }
+        self.rgba_frame = rgba;
+        &self.rgba_frame
     }
 
     // -----------------------------------------------------------------
@@ -296,26 +222,6 @@ impl super::StitchCore {
     }
 
     // Session encoding combines a single frame's rendering and conversion in one submission.
-
-    /// Render from GPU-resident RGBA textures (e.g. Bayer demosaic output).
-    ///
-    /// Copies the demosaiced textures into the stitch pipeline's input
-    /// planes (GPU-to-GPU blit), then renders the stitch. Returns the
-    /// render command buffer for `submit_render_output`.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn render_gpu_rgba_at_pose(
-        &mut self,
-        left_rgba: &wgpu::Texture,
-        right_rgba: &wgpu::Texture,
-        pose: RenderPose,
-    ) -> Result<wgpu::CommandBuffer, StitchCoreError> {
-        let Executor::Gpu(gpu) = &mut self.executor else {
-            return Err(StitchCoreError::RequiresGpu);
-        };
-        Ok(gpu
-            .pipeline
-            .render_from_gpu_rgba(left_rgba, right_rgba, pose)?)
-    }
 
     /// Encode host YUV420P/NV12 input at an explicit pose, returning `(commands, upload_time, stitch_time)`.
     #[cfg(feature = "gpu")]

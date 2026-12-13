@@ -1,6 +1,6 @@
 //! Fuzz target: input-path validator.
 //!
-//! `reco_core::source::validate_input_path` is the first-line filter
+//! `reco_io::source::validate_input_path` is the first-line filter
 //! that every file-backed `FrameSource` runs before passing a caller-
 //! supplied path to FFmpeg. It was designed to reject garbage paths
 //! with a structured `InvalidPathReason` instead of a stringified
@@ -25,6 +25,6 @@ fuzz_target!(|data: &[u8]| {
             // to waste cycles on giant string constants.
             return;
         }
-        let _ = reco_core::source::validate_input_path(Path::new(s));
+        let _ = reco_io::source::validate_input_path(Path::new(s));
     }
 });

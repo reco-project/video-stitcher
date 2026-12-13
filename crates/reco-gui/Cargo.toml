@@ -51,6 +51,7 @@ pollster = "1.0"
 log = "0.4"
 anyhow = "1"
 arboard = { version = "3", default-features = false }
+directories = "6"
 open = "5"
 ureq = "3"
 uuid = { version = "1", features = ["v4"] }

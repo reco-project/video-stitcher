@@ -173,7 +173,7 @@ pub enum DetectorFrame<'a> {
         src_height: u32,
     },
 
-    /// CPU-resident packed RGBA frame (e.g. Bayer demosaic readback).
+    /// CPU-resident packed RGBA frame.
     Rgba {
         /// Packed RGBA bytes, `width * height * 4` length.
         data: &'a [u8],
@@ -183,7 +183,7 @@ pub enum DetectorFrame<'a> {
         height: u32,
     },
 
-    /// CUDA device-pointer RGBA frame (zero-copy from Bayer demosaic).
+    /// CUDA device-pointer packed RGBA frame.
     #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "gpu"))]
     CudaRgba {
         /// CUDA device pointer to packed RGBA data.

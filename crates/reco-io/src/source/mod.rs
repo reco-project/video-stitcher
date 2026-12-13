@@ -6,11 +6,6 @@
 //! - Local single files and `;`-chained multi-segment recordings ([`FileInput`])
 //! - RTSP-over-TCP live camera streams ([`RtspInput`], [`RtspConfig`])
 //! - Feature-gated stereo GStreamer / Jetson NVMM capture ([`GstreamerConfig`])
-//! - Feature-gated Raspberry Pi CSI capture via `rpicam-vid` ([`LibcameraConfig`])
-//!
-//! Raw direct Linux V4L2 10-bit Bayer capture (`v4l2` feature) yields raw
-//! sensor pairs for GPU debayering rather than [`reco_core::source::FrameSource`]
-//! frames and remains a dedicated low-level API in `reco_io::v4l2`.
 //!
 //! The data model and validation helpers in this module are always compiled,
 //! even under `--no-default-features` (zero `wgpu` or FFmpeg dependency).
@@ -26,7 +21,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use reco_core::calibration::FrameSync;
-use reco_core::source::SourceError;
+use reco_core::source::{InvalidPathReason, SourceError};
 
 use crate::output::AudioMode;
 
@@ -377,42 +372,6 @@ impl GstreamerConfig {
     }
 }
 
-/// Stereo Raspberry Pi CSI capture configuration via `rpicam-vid`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LibcameraConfig {
-    /// Capture width in pixels, positive and even.
-    pub width: u32,
-    /// Capture height in pixels, positive and even.
-    pub height: u32,
-    /// Positive capture frame rate.
-    pub fps: u32,
-    /// Left camera index (`0`, `1`, ...).
-    pub left_camera: u32,
-    /// Right camera index. Equal indices duplicate a single camera's frames.
-    pub right_camera: u32,
-}
-
-impl LibcameraConfig {
-    /// Validate capture dimensions and frame rate.
-    pub fn validate(&self) -> Result<(), SourceSpecError> {
-        if self.width == 0
-            || self.height == 0
-            || !self.width.is_multiple_of(2)
-            || !self.height.is_multiple_of(2)
-        {
-            return Err(SourceSpecError::InvalidCaptureConfig {
-                reason: "capture width and height must be positive and even",
-            });
-        }
-        if self.fps == 0 || self.fps > i32::MAX as u32 {
-            return Err(SourceSpecError::InvalidCaptureConfig {
-                reason: "capture frame rate must be in 1..=i32::MAX",
-            });
-        }
-        Ok(())
-    }
-}
-
 /// Coarse backend family of a [`SourceSpec`] or [`OpenedSource`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -423,8 +382,6 @@ pub enum SourceKind {
     Rtsp,
     /// GStreamer / Jetson NVMM stereo camera capture.
     Gstreamer,
-    /// Raspberry Pi `rpicam-vid` stereo camera capture.
-    Libcamera,
     /// Externally supplied [`reco_core::source::FrameSource`].
     Custom,
 }
@@ -435,7 +392,6 @@ impl SourceKind {
             Self::Files => "file source",
             Self::Rtsp => "RTSP capture",
             Self::Gstreamer => "GStreamer capture",
-            Self::Libcamera => "libcamera capture",
             Self::Custom => "custom source",
         }
     }
@@ -474,8 +430,6 @@ pub enum SourceSpec {
     },
     /// Stereo GStreamer live camera capture (Linux V4L2 / Jetson ISP / NVMM / macOS / Windows).
     Gstreamer(GstreamerConfig),
-    /// Stereo Raspberry Pi CSI capture via `rpicam-vid`.
-    Libcamera(LibcameraConfig),
 }
 
 impl SourceSpec {
@@ -539,11 +493,6 @@ impl SourceSpec {
     /// Stereo GStreamer live camera source.
     pub fn gstreamer(config: GstreamerConfig) -> Self {
         Self::Gstreamer(config)
-    }
-
-    /// Stereo Raspberry Pi libcamera live camera source.
-    pub fn libcamera(config: LibcameraConfig) -> Self {
-        Self::Libcamera(config)
     }
 
     /// Parse one or more user-supplied camera strings (`"a.mp4"`, `"a1.mp4;a2.mp4"`,
@@ -612,7 +561,6 @@ impl SourceSpec {
             Self::Files { .. } | Self::StackedFile { .. } => SourceKind::Files,
             Self::Rtsp { .. } => SourceKind::Rtsp,
             Self::Gstreamer(_) => SourceKind::Gstreamer,
-            Self::Libcamera(_) => SourceKind::Libcamera,
         }
     }
 
@@ -622,7 +570,7 @@ impl SourceSpec {
             Self::Files { inputs, .. } => inputs.len(),
             Self::StackedFile { camera_count, .. } => *camera_count,
             Self::Rtsp { inputs, .. } => inputs.len(),
-            Self::Gstreamer(_) | Self::Libcamera(_) => 2,
+            Self::Gstreamer(_) => 2,
         }
     }
 
@@ -682,7 +630,6 @@ impl SourceSpec {
                 config.validate()
             }
             Self::Gstreamer(config) => config.validate(),
-            Self::Libcamera(config) => config.validate(),
         }
     }
 
@@ -725,6 +672,50 @@ impl FromStr for SourceSpec {
     /// `"file:///clip.mp4"`, or `"rtsp://..."`).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         parse::parse_single_spec(s)
+    }
+}
+
+/// Validate an input path against the basic prerequisites every
+/// file-backed source needs: exists, is a regular file, is non-empty,
+/// and is readable by the current process.
+///
+/// Returns `Ok(())` for valid paths, or
+/// [`SourceError::InvalidPath`] describing why it was rejected.
+pub fn validate_input_path(path: &Path) -> Result<(), SourceError> {
+    let make_err = |reason: InvalidPathReason| SourceError::InvalidPath {
+        path: path.display().to_string(),
+        reason,
+    };
+
+    let metadata = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            return Err(match e.kind() {
+                std::io::ErrorKind::NotFound => make_err(InvalidPathReason::NotFound),
+                std::io::ErrorKind::PermissionDenied => {
+                    make_err(InvalidPathReason::PermissionDenied)
+                }
+                _ => SourceError::InvalidPath {
+                    path: path.display().to_string(),
+                    reason: InvalidPathReason::NotFound,
+                },
+            });
+        }
+    };
+    if !metadata.is_file() {
+        return Err(make_err(InvalidPathReason::NotAFile));
+    }
+    if metadata.len() == 0 {
+        return Err(make_err(InvalidPathReason::Empty));
+    }
+    // Touch the file to surface permission errors that stat might miss
+    // (e.g. readable dir, unreadable file on some filesystems).
+    match std::fs::File::open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(make_err(InvalidPathReason::PermissionDenied))
+        }
+        Err(_) => Ok(()), // surface non-permission errors via the real opener
     }
 }
 
@@ -868,19 +859,56 @@ mod tests {
     }
 
     #[test]
-    fn disabled_backend_features_fail_cleanly_at_open() {
-        #[cfg(not(feature = "libcamera"))]
-        {
-            let spec = SourceSpec::libcamera(LibcameraConfig {
-                width: 640,
-                height: 480,
-                fps: 30,
-                left_camera: 0,
-                right_camera: 1,
-            });
-            let err = spec.open(SourceOpenOptions::batch()).err().unwrap();
-            assert!(err.to_string().contains("libcamera"));
+    fn validate_path_accepts_real_file() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("video.mp4");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(b"not a real mp4 but non-empty").unwrap();
+        assert!(validate_input_path(&path).is_ok());
+    }
+
+    #[test]
+    fn validate_path_rejects_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("does-not-exist.mp4");
+        match validate_input_path(&path) {
+            Err(SourceError::InvalidPath {
+                reason: InvalidPathReason::NotFound,
+                ..
+            }) => {}
+            other => panic!("expected NotFound, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn validate_path_rejects_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        match validate_input_path(dir.path()) {
+            Err(SourceError::InvalidPath {
+                reason: InvalidPathReason::NotAFile,
+                ..
+            }) => {}
+            other => panic!("expected NotAFile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_path_rejects_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.mp4");
+        std::fs::File::create(&path).unwrap();
+        match validate_input_path(&path) {
+            Err(SourceError::InvalidPath {
+                reason: InvalidPathReason::Empty,
+                ..
+            }) => {}
+            other => panic!("expected Empty, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn disabled_backend_features_fail_cleanly_at_open() {
         #[cfg(not(feature = "gstreamer"))]
         {
             let spec = SourceSpec::gstreamer(GstreamerConfig {

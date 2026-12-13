@@ -56,11 +56,6 @@ jobs:
         run: cargo clippy --workspace --all-targets --features gstreamer -- -D warnings
       - name: Clippy (with load-dynamic)
         run: cargo clippy --workspace --all-targets --features load-dynamic -- -D warnings
-      # Subprocess capture needs no camera SDK or device for lifecycle tests.
-      - name: Clippy (with libcamera)
-        run: cargo clippy --workspace --all-targets --features libcamera -- -D warnings
-      - name: Libcamera subprocess lifecycle
-        run: cargo test -p reco-io --no-default-features --features libcamera --lib 'libcamera::'
       - name: GStreamer capture lifecycle, ownership and encoded delivery
         timeout-minutes: 5
         run: cargo test -p reco-io --no-default-features --features gstreamer,ffmpeg --lib 'gstreamer::'
@@ -81,7 +76,7 @@ jobs:
       - name: Clippy (reco-io wgpu-free)
         run: |
           cargo clippy -p reco-io --all-targets --no-default-features -- -D warnings
-          cargo clippy -p reco-io --all-targets --no-default-features --features ffmpeg,gstreamer,libcamera,v4l2,profiling -- -D warnings
+          cargo clippy -p reco-io --all-targets --no-default-features --features ffmpeg,gstreamer,profiling -- -D warnings
       - name: Clippy (reco-autocam control-only)
         run: cargo clippy -p reco-autocam --all-targets --no-default-features --features profiling -- -D warnings
       - name: Clippy (reco-autocam detector adapters)
@@ -165,8 +160,8 @@ jobs:
         run: |
           cargo test -p reco-io --no-default-features
           cargo test -p reco-io --no-default-features --features ffmpeg
-          cargo test -p reco-io --no-default-features --features ffmpeg,gstreamer,libcamera,v4l2,profiling
-          io_graph="$(cargo tree -p reco-io --no-default-features --features ffmpeg,gstreamer,libcamera,v4l2,profiling -e normal --prefix none)"
+          cargo test -p reco-io --no-default-features --features ffmpeg,gstreamer,profiling
+          io_graph="$(cargo tree -p reco-io --no-default-features --features ffmpeg,gstreamer,profiling -e normal --prefix none)"
           if [[ "$io_graph" == *"wgpu v"* ]]; then
             echo "Host I/O unexpectedly enables wgpu" >&2
             exit 1
@@ -236,7 +231,7 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
       - name: Build docs (reco-io wgpu-free)
-        run: cargo doc -p reco-io --no-deps --no-default-features --features ffmpeg,gstreamer,libcamera,v4l2,profiling
+        run: cargo doc -p reco-io --no-deps --no-default-features --features ffmpeg,gstreamer,profiling
         env:
           RUSTDOCFLAGS: "-D warnings"
       - name: Build docs (reco-autocam control-only)

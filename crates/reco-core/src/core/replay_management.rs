@@ -1,13 +1,11 @@
-//! Stacked replay wiring for [`StitchCore`](super::StitchCore).
+//! GPU stacked replay wiring for [`StitchCore`](super::StitchCore).
 //!
-//! All methods related to the stacked replay recording system: CPU-path
-//! ([`StackedReplayRecorder`](super::types::StackedReplayRecorder)) and
-//! GPU-pack path ([`YuvStackPacker`](crate::gpu::yuv_stack_packer::YuvStackPacker)
+//! All methods related to the GPU-pack stacked replay recording path
+//! ([`YuvStackPacker`](crate::gpu::yuv_stack_packer::YuvStackPacker)
 //! + [`StackedReplayGpuRecorder`](super::types::StackedReplayGpuRecorder)).
 
 #[cfg(feature = "gpu")]
-use super::types::StackedReplayGpuRecorder;
-use super::types::{StackedReplayRecorder, StitchCoreError};
+use super::types::{StackedReplayGpuRecorder, StitchCoreError};
 #[cfg(feature = "gpu")]
 use crate::gpu::yuv_stack_packer::{
     OutputTileSize, SourceFormat, StackGridLayout, StackedPackSource, YuvStackPacker,
@@ -15,64 +13,8 @@ use crate::gpu::yuv_stack_packer::{
 #[cfg(feature = "gpu")]
 use crate::render::renderer::InputFormat;
 
+#[cfg(feature = "gpu")]
 impl super::StitchCore {
-    /// Attach a stacked-video replay recorder.
-    ///
-    /// Every subsequent YUV submit feeds the recorder before
-    /// rendering. Errors inside the recorder are swallowed so a
-    /// failing recorder cannot break the live stitch output; the
-    /// recorder's own implementation is expected to log any
-    /// failure. See [`StackedReplayRecorder`] for the full
-    /// contract.
-    ///
-    /// Dropping an existing recorder via [`Self::clear_stacked_recorder`]
-    /// is required before attaching a new one; otherwise the old
-    /// recording is quietly abandoned.
-    ///
-    /// Requires two cameras with equal decoded dimensions.
-    pub fn set_stacked_recorder(
-        &mut self,
-        recorder: Box<dyn StackedReplayRecorder>,
-    ) -> Result<(), StitchCoreError> {
-        if self.calibration().projection.camera_count() != 2
-            || self.stream_layout().is_packed()
-            || !matches!(self.source_sizes(), [left, right] if left == right)
-        {
-            return Err(StitchCoreError::Config(
-                "stacked replay requires two separate equal-sized camera streams".into(),
-            ));
-        }
-        if self.stacked_recorder.is_some() {
-            log::warn!(
-                "StitchCore::set_stacked_recorder replacing an existing recorder; \
-                 call clear_stacked_recorder first to finalize the previous recording"
-            );
-        }
-        log::info!("StitchCore: stacked-video replay recorder attached");
-        self.stacked_recorder = Some(recorder);
-        Ok(())
-    }
-
-    /// Drop the current replay recorder, calling `finish` first so
-    /// the recording file is finalized. No-op if no recorder is
-    /// attached.
-    pub fn clear_stacked_recorder(&mut self) {
-        if let Some(mut recorder) = self.stacked_recorder.take() {
-            recorder.finish();
-            log::info!("StitchCore: stacked-video replay recorder detached");
-        }
-    }
-
-    /// Flush the replay recorder's buffered bytes to disk. Call
-    /// periodically (e.g. once per second from a timer) so a
-    /// concurrent reader sees recent frames. No-op if no recorder
-    /// is attached.
-    pub fn flush_stacked_recorder(&mut self) {
-        if let Some(ref mut recorder) = self.stacked_recorder {
-            recorder.flush();
-        }
-    }
-
     /// Enable the GPU-pack replay path.
     ///
     /// Builds a [`YuvStackPacker`] sized for `layout` x `output_size`
@@ -115,9 +57,7 @@ impl super::StitchCore {
             InputFormat::Nv12 => SourceFormat::Nv12,
             InputFormat::Rgba => {
                 return Err(StitchCoreError::Config(
-                    "GPU stacked replay requires YUV420P or NV12 input; RGBA pipelines must use \
-                     the CPU replay-recording path"
-                        .into(),
+                    "GPU stacked replay requires YUV420P or NV12 input".into(),
                 ));
             }
         };
@@ -132,13 +72,6 @@ impl super::StitchCore {
             atlas_h,
             source_format,
         );
-        if self.stacked_recorder.is_some() {
-            log::warn!(
-                "StitchCore::enable_gpu_stacked_replay: a CPU StackedReplayRecorder is also \
-                 attached; both paths will run and duplicate work. Clear one to avoid \
-                 redundant recording."
-            );
-        }
         self.stacked_packer = Some(packer);
         Ok(())
     }

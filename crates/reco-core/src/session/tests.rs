@@ -166,11 +166,7 @@ fn reused_session_replaces_source_rotation_without_double_flipping_host_frames()
         let cmd = pipeline
             .render_frame_set(&frames, crate::geometry::RenderPose::default())
             .unwrap();
-        let mut readback = crate::gpu::rgba_readback::RgbaReadback::new(&gpu, W, H).unwrap();
-        readback
-            .readback(&gpu, pipeline.render_target(), cmd)
-            .unwrap();
-        readback.flush_pending(&gpu).unwrap().unwrap().to_vec()
+        crate::gpu::readback_rgba_sync(&gpu, pipeline.render_target(), Some(cmd)).unwrap()
     }
     let mut session = build_test_session(None, None, 1).unwrap();
     let baseline = image(&mut session);

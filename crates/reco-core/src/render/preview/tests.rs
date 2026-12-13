@@ -3,7 +3,6 @@
 use super::*;
 use crate::calibration::{Calibration, Framing, Lens};
 use crate::geometry::RenderPose;
-use crate::gpu::rgba_readback::RgbaReadback;
 use crate::lens::preview::LensPreviewRenderer;
 use crate::render::color::{YuvMatrix, yuv_to_rgb};
 use crate::render::viewport::ViewportSize;
@@ -42,13 +41,7 @@ fn engine(gpu: &GpuContext) -> StitchSession {
 }
 
 fn capture(gpu: &GpuContext, target: &wgpu::Texture) -> Vec<u8> {
-    let mut readback = RgbaReadback::new(gpu, target.width(), target.height()).unwrap();
-    let empty = gpu
-        .device()
-        .create_command_encoder(&Default::default())
-        .finish();
-    assert!(readback.readback(gpu, target, empty).unwrap().is_none());
-    readback.flush_pending(gpu).unwrap().unwrap().to_vec()
+    crate::gpu::readback_rgba_sync(gpu, target, None).unwrap()
 }
 
 fn panorama(session: &StitchSession, frame: &PreviewFrame, pose: RenderPose) -> Vec<u8> {

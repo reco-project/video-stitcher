@@ -1,7 +1,7 @@
 //! Independent CPU reference and layout checks for the P010 shader.
 
 use super::*;
-use crate::gpu::rgba_readback::{RgbaReadback, RgbaReadbackError};
+use crate::gpu::GpuError;
 use crate::render::color::{YuvMatrix, YuvSampleFormat};
 
 fn p010_reference(rgb: &[[u16; 3]], width: usize, height: usize, color: YuvColor) -> Vec<u16> {
@@ -176,11 +176,42 @@ fn gpu_p010_matches_cpu_reference_in_all_matrices_and_ranges() {
         }
     }
 
-    // The 8-bit RGBA API must never reinterpret a packed RGB10A2 texel.
-    let mut readback = RgbaReadback::new(&gpu, size.width, size.height).unwrap();
+    // The 8-bit RGBA readback must never reinterpret a packed RGB10A2 texel.
     assert!(matches!(
-        readback.readback(&gpu, &texture, commands()),
-        Err(RgbaReadbackError::PackedRgb10a2)
+        crate::gpu::readback_rgba_sync(&gpu, &texture, Some(commands())),
+        Err(GpuError::BufferMapFailed(msg)) if msg.contains("Rgb10a2Unorm")
     ));
-    assert!(readback.flush_pending(&gpu).unwrap().is_none());
+}
+
+#[test]
+fn converter_dimensions_respect_device_limits() {
+    use crate::gpu::yuv_converter::{YuvConvertError, YuvConverter};
+
+    let limits = wgpu::Limits {
+        max_texture_dimension_2d: 128,
+        max_buffer_size: 8192,
+        max_storage_buffer_binding_size: 4096,
+        ..wgpu::Limits::downlevel_defaults()
+    };
+    let Some(gpu) = crate::stitch::test_support::gpu_with_test_limits(limits) else {
+        return;
+    };
+    for (width, height) in [
+        (0, 2),
+        (4, 0),
+        (u32::MAX - 3, 2),
+        (4, u32::MAX - 1),
+        (128, 64),
+        (64, 64),
+    ] {
+        assert!(
+            matches!(
+                YuvConverter::new(&gpu, width, height),
+                Err(YuvConvertError::InvalidDimensions(_))
+            ),
+            "NV12 {width}x{height}"
+        );
+    }
+    assert!(YuvConverter::new(&gpu, 32, 32).is_ok());
+    assert!(YuvConverter::new(&gpu, 4, 2).is_ok());
 }

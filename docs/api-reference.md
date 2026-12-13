@@ -6,7 +6,7 @@ Reco is structured as modular Rust crates (`edition = "2024"`, MSRV **1.92**). M
 
 | Layer | Primary Entry Point | Crate | Best For |
 | --- | --- | --- | --- |
-| High-level batch job | `StitchJob` | `reco-io` | Unified `SourceSpec` (files, RTSP, GStreamer, libcamera) stitching with FFmpeg decode/encode, audio, RTMP, and lookahead budgets |
+| High-level batch job | `StitchJob` | `reco-io` | Unified `SourceSpec` (files, RTSP, GStreamer) stitching with FFmpeg decode/encode, audio, RTMP, and lookahead budgets |
 | Pull-based session | `StitchSession` / `StitchSessionBuilder` | `reco-core` | Custom `FrameSource` / `OutputSink` pipelines with threaded sinks, tracking, and telemetry |
 | Push-based core | `StitchCore` | `reco-core` | Interactive preview windows, frame-by-frame rendering, live pose/calibration updates |
 
@@ -14,7 +14,7 @@ Reco is structured as modular Rust crates (`edition = "2024"`, MSRV **1.92**). M
 
 ### Calibration & Geometry
 
-- **`Calibration`** (`reco_core::calibration`) — Schema v3 document (`from_file`, `to_file`, `save_with_archive`, `validate`, `map_source_point`). Splits into `lenses: Vec<Lens>`, `projection: Projection` (`CameraRig`, `Panini`, `Equirectangular`, `Cylinder`), `framing: Framing` (`yaw`, `tilt`, `roll`), plus optional `sync_offset`, `field_roi`, `metadata`, and `archive` (up to 32 snapshots). Unknown fields are rejected.
+- **`Calibration`** (`reco_core::calibration`) — Schema v3 document (`from_file`, `to_file`, `validate`, `map_source_point`). Splits into `lenses: Vec<Lens>`, `projection: Projection` (`CameraRig`, `Panini`, `Equirectangular`, `Cylinder`), `framing: Framing` (`yaw`, `tilt`, `roll`), plus optional `sync_offset`, `field_roi`, `metadata`, and `archive` (up to 32 snapshots; atomic archive saving lives in `reco_io::calibration_archive::save_with_archive`). Unknown fields are rejected.
 - **`WorldPose` / `RenderPose`** (`reco_core::geometry`) — Camera orientation and field of view (`yaw`, `pitch`, `fov_degrees`). Output dimensions live separately in `ViewportSize { width, height }` (`reco_core::render::viewport`).
 
 ### GPU Context & Executors
@@ -91,7 +91,7 @@ let telemetry = session.telemetry_snapshot();
 
 ## Unified Sources & High-Level Job API (`reco-io`)
 
-- **`SourceSpec` / `OpenedSource`** (`reco_io::source`, re-exported at `reco_io`) — Single declarative specification for `FrameSource`-backed inputs: files (`SourceSpec::files`, `FileInput`, `SourceSpec::parse_inputs`), frame-packed stacked files (`SourceSpec::stacked_file` / `SourceSpec::StackedFile`), RTSP (`SourceSpec::rtsp`, `RtspInput`, `RtspConfig`), GStreamer live cameras (`SourceSpec::gstreamer`, `GstreamerConfig`, `GstreamerPixelFormat`), and Raspberry Pi CSI cameras (`SourceSpec::libcamera`, `LibcameraConfig`). The `SourceSpec` types and constructors compile unconditionally; opening a backend whose Cargo feature (`ffmpeg`, `gstreamer`, or `libcamera`) is disabled returns `SourceError::Init`. Direct Linux V4L2 raw Bayer capture uses the separate `reco_io::v4l2` API (`v4l2` feature).
+- **`SourceSpec` / `OpenedSource`** (`reco_io::source`, re-exported at `reco_io`) — Single declarative specification for `FrameSource`-backed inputs: files (`SourceSpec::files`, `FileInput`, `SourceSpec::parse_inputs`), frame-packed stacked files (`SourceSpec::stacked_file` / `SourceSpec::StackedFile`), RTSP (`SourceSpec::rtsp`, `RtspInput`, `RtspConfig`), and GStreamer live cameras (`SourceSpec::gstreamer`, `GstreamerConfig`, `GstreamerPixelFormat`). The `SourceSpec` types and constructors compile unconditionally; opening a backend whose Cargo feature (`ffmpeg` or `gstreamer`) is disabled returns `SourceError::Init`.
 - **`SourceSpec::open(SourceOpenOptions)`** — Opens any `SourceSpec` into an `OpenedSource` (which implements `FrameSource` and exposes `kind()`, `is_live()`, `is_seekable()`, `decode_mode()`, `defer_cleanup()`, `stop()`, and `into_frame_source()`), choosing interactive vs. batch mode (`SourceOpenOptions::interactive()` / `SourceOpenOptions::batch()`) with optional GPU zero-copy, cancellation token, and async decoder cleanup.
 - **`StitchJob`** (`reco_io::StitchJob`) — For standard batch or live stitching without wiring `FrameSource` and encoders manually, call `reco_io::init()` and configure `StitchJob::new(source, calibration_path, output)` or `StitchJob::with_calibration(source, calibration, output)` with any `SourceSpec`, `ProcessingWindow`, encoder/container selection, audio passthrough, RTMP tee, and lookahead budgeting.
 
@@ -111,7 +111,5 @@ let telemetry = session.telemetry_snapshot();
 | `ffmpeg` | Yes | FFmpeg file/RTSP decode, encoder catalog, muxers, audio passthrough, RTMP |
 | `gpu` | Yes | Enables `reco-core/gpu` for zero-copy decode and GPU encoding paths |
 | `gstreamer` | No | GStreamer live camera ingest (Linux / Jetson NVMM) |
-| `libcamera` | No | Raspberry Pi CSI ingest via `rpicam-vid` |
-| `v4l2` | No | Direct V4L2 camera capture |
-| `rpi` | No | Raspberry Pi FFmpeg V4L2 M2M extensions |
+| `rpi` | No | Raspberry Pi FFmpeg SAND pixel-format extensions |
 | `profiling` | No | Enables `tracing` spans in I/O paths |

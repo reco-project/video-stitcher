@@ -57,7 +57,7 @@ fn fs_blit(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-// ---- GPU-side structs (retained for standalone lens/preview and lens/undistort) ----
+// ---- GPU-side structs (retained for standalone lens/preview) ----
 
 /// Uniform buffer layout for standalone single-lens undistort tools (`fisheye.wgsl`).
 #[repr(C)]
@@ -110,7 +110,7 @@ pub enum InputFormat {
     /// NVDEC native output format. V texture is a 1x1 dummy.
     Nv12,
     /// Packed RGBA: a single `Rgba8Unorm` texture at full resolution
-    /// holding sRGB-domain RGB, such as demosaiced Bayer capture.
+    /// holding sRGB-domain RGB.
     /// The shader samples the single plane
     /// and writes the RGB triple straight out (no YUV conversion).
     /// `u_texture` / `v_texture` are 1x1 dummies in this mode.
@@ -477,23 +477,6 @@ impl Renderer {
                 texture_bind_group,
             }
         })
-    }
-
-    /// Copy a GPU texture into the left input plane (RGBA mode).
-    ///
-    /// The source must be `Rgba8Unorm` with matching dimensions. The copy is
-    /// appended to `encoder` as a GPU-side blit with no CPU involvement.
-    pub fn copy_texture_to_left(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Texture) {
-        copy_texture_to_plane(encoder, source, &self.upload_textures(0).y_texture);
-    }
-
-    /// Copy a GPU texture into the right input plane (RGBA mode).
-    pub fn copy_texture_to_right(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::Texture,
-    ) {
-        copy_texture_to_plane(encoder, source, &self.upload_textures(1).y_texture);
     }
 
     /// Create a texture bind group from external textures.
@@ -1051,19 +1034,6 @@ impl Renderer {
 }
 
 // ---- Helper functions ----
-
-/// GPU-to-GPU texture copy into a plane's y_texture.
-fn copy_texture_to_plane(
-    encoder: &mut wgpu::CommandEncoder,
-    source: &wgpu::Texture,
-    target: &wgpu::Texture,
-) {
-    encoder.copy_texture_to_texture(
-        source.as_image_copy(),
-        target.as_image_copy(),
-        target.size(),
-    );
-}
 
 pub(crate) fn video_plane(
     device: &wgpu::Device,

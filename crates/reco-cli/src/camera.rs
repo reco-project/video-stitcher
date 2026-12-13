@@ -63,12 +63,6 @@ pub(crate) struct CameraRunConfig<'a> {
     /// Use NVMM zero-copy capture (DMA-buf + NvBufSurfTransform).
     /// Auto-enabled on Tegra when NvBufSurfTransform is available.
     pub(crate) use_nvmm: bool,
-    /// Use V4L2 direct capture with raw Bayer + GPU demosaic.
-    pub(crate) v4l2_direct: bool,
-    /// Sensor exposure in microseconds (V4L2 direct only).
-    pub(crate) exposure: u32,
-    /// Sensor analog gain (V4L2 direct only).
-    pub(crate) sensor_gain: u32,
 }
 
 /// Run live camera stitching via GStreamer (NV12 on Tegra, I420 elsewhere).
@@ -104,9 +98,6 @@ pub(crate) fn run_camera(
         replay_scale,
         stream_url,
         use_nvmm,
-        v4l2_direct,
-        exposure: _exposure,
-        sensor_gain: _sensor_gain,
     } = config;
     let capture_fps = cam_config.fps;
     #[cfg(feature = "autocam")]
@@ -136,10 +127,7 @@ pub(crate) fn run_camera(
 
     let gpu = reco_core::gpu::GpuContext::new_blocking()?;
 
-    let (use_nv12_capture, input_format) = if v4l2_direct {
-        // V4L2 direct: raw Bayer -> GPU demosaic -> RGBA -> stitch via BGRA path.
-        (true, reco_core::render::renderer::InputFormat::Rgba)
-    } else if use_nvmm || reco_io::source::is_tegra() {
+    let (use_nv12_capture, input_format) = if use_nvmm || reco_io::source::is_tegra() {
         (true, reco_core::render::renderer::InputFormat::Nv12)
     } else {
         (false, reco_core::render::renderer::InputFormat::Yuv420p)
@@ -204,15 +192,11 @@ pub(crate) fn run_camera(
     }
 
     let ai_tracking = model_path.is_some() && tracking != "sweep";
-    if lookahead > 0.0 && (!ai_tracking || v4l2_direct) {
-        log::warn!(
-            "capture lookahead requires AI tracking and is unavailable with raw Bayer capture"
-        );
+    if lookahead > 0.0 && !ai_tracking {
+        log::warn!("capture lookahead requires AI tracking");
     }
 
-    let mode_str = if v4l2_direct {
-        "Bayer RGGB (V4L2 direct)"
-    } else if use_nvmm {
+    let mode_str = if use_nvmm {
         "NVMM zero-copy (DMA-buf + NvBufSurfTransform)"
     } else if use_nv12_capture {
         "NV12"
@@ -359,7 +343,7 @@ pub(crate) fn run_camera(
     let summary = helpers::ProgressReporter::new(30);
 
     let capture_result = helpers::run_capture(&mut session, |session| {
-        if lookahead > 0.0 && ai_tracking && !v4l2_direct {
+        if lookahead > 0.0 && ai_tracking {
             let frames = (lookahead * capture_fps as f64).round() as usize;
             let budget = if use_nvmm {
                 reco_io::lookahead::native_image_budget(
@@ -372,168 +356,25 @@ pub(crate) fn run_camera(
             .map_err(anyhow::Error::msg)?;
             session.set_lookahead(frames, budget);
         }
-        if v4l2_direct {
-            #[cfg(not(feature = "v4l2"))]
-            anyhow::bail!("--v4l2-direct requires the `v4l2` feature flag");
-
-            #[cfg(feature = "v4l2")]
-            {
-                use reco_core::bayer::{AeController, AwbController, BayerDemosaic, IspParams};
-                use reco_io::v4l2::{V4l2CameraConfig, V4l2StereoCameraSource};
-                use std::sync::atomic::Ordering;
-
-                let mut frame_count = 0;
-                let make_v4l2_config = |device: String| V4l2CameraConfig {
-                    device,
-                    width: capture_width,
-                    height: capture_height,
-                    fps: capture_fps,
-                    exposure: _exposure,
-                    gain: _sensor_gain,
-                };
-                let left_v4l2 = make_v4l2_config(cam_config.left_device.clone());
-                let right_v4l2 = make_v4l2_config(cam_config.right_device.clone());
-
-                let mut isp = IspParams::imx477_default(capture_width, capture_height);
-                let mut demosaic_left =
-                    BayerDemosaic::new(session.gpu(), capture_width, capture_height, &isp);
-                let mut demosaic_right =
-                    BayerDemosaic::new(session.gpu(), capture_width, capture_height, &isp);
-
-                let mut awb = AwbController::new(isp.wb_r, isp.wb_b, 15);
-                let mut ae = AeController::new(
-                    _exposure,
-                    _sensor_gain,
-                    200.0,
-                    vec![left_v4l2.device.clone(), right_v4l2.device.clone()],
-                    15,
-                );
-
-                println!(
-                    "GPU demosaic ready ({}x{}, zero-copy, AE+AWB), exposure={}, gain={}",
-                    capture_width, capture_height, _exposure, _sensor_gain,
-                );
-
-                let mut source = V4l2StereoCameraSource::open(&left_v4l2, &right_v4l2)?;
-                if source.next_pair(interrupted)?.is_some() {
-                    println!("Warmup complete, starting V4L2 Bayer capture...");
-                }
-
-                let start = std::time::Instant::now();
-                let progress = helpers::ProgressReporter::new(30);
-
-                while frame_count < frame_limit && !interrupted.load(Ordering::Relaxed) {
-                    let (left_bytes, right_bytes) = {
-                        reco_core::profile_scope!("wait_capture");
-                        match source.next_pair(interrupted)? {
-                            Some(p) => p,
-                            None => break,
-                        }
-                    };
-
-                    if let Some((r, b)) = awb.update(left_bytes, capture_width, capture_height) {
-                        isp.wb_r = r;
-                        isp.wb_b = b;
-                        demosaic_left.update_params(session.gpu(), &isp);
-                        demosaic_right.update_params(session.gpu(), &isp);
-                    }
-                    ae.update(left_bytes, capture_width, capture_height);
-
-                    {
-                        reco_core::profile_scope!("demosaic");
-                        let gpu = session.gpu();
-                        let mut encoder = gpu.device().create_command_encoder(
-                            &reco_core::wgpu::CommandEncoderDescriptor {
-                                label: Some("bayer_demosaic"),
-                            },
-                        );
-                        demosaic_left.encode_demosaic(gpu, &mut encoder, left_bytes);
-                        demosaic_right.encode_demosaic(gpu, &mut encoder, right_bytes);
-                        gpu.queue().submit(std::iter::once(encoder.finish()));
-                    }
-
-                    // Detection: zero-copy CUDA path when available, CPU readback fallback.
-                    if session.detection_due() {
-                        #[cfg(target_os = "linux")]
-                        {
-                            reco_core::profile_scope!("detection_zerocopy");
-                            let gpu = session.gpu();
-                            let mut det_encoder = gpu.device().create_command_encoder(
-                                &reco_core::wgpu::CommandEncoderDescriptor {
-                                    label: Some("detection_copy"),
-                                },
-                            );
-                            let (l_ptr, l_pitch, w, h) =
-                                demosaic_left.copy_to_detection_shared(gpu, &mut det_encoder)?;
-                            let (r_ptr, r_pitch, _, _) =
-                                demosaic_right.copy_to_detection_shared(gpu, &mut det_encoder)?;
-                            let copied = gpu.queue().submit(std::iter::once(det_encoder.finish()));
-                            // CUDA cannot observe Vulkan queue ordering without a handoff.
-                            gpu.device().poll(reco_core::wgpu::PollType::Wait {
-                                submission_index: Some(copied),
-                                timeout: None,
-                            })?;
-                            session.detect_and_update_world_pose_cuda_rgba(
-                                l_ptr,
-                                l_pitch,
-                                r_ptr,
-                                r_pitch,
-                                w,
-                                h,
-                                start.elapsed(),
-                            )?;
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            reco_core::profile_scope!("detection_readback");
-                            let left_rgba = demosaic_left.readback_rgba(session.gpu())?;
-                            let right_rgba = demosaic_right.readback_rgba(session.gpu())?;
-                            session.detect_and_update_world_pose_rgba(
-                                &left_rgba,
-                                &right_rgba,
-                                capture_width,
-                                capture_height,
-                                start.elapsed(),
-                            )?;
-                        }
-                    } else {
-                        session.update_world_pose(start.elapsed())?;
-                    }
-                    let pos = session.advance_render_pose(1.0 / capture_fps as f32)?;
-                    session.render_frame_gpu_rgba(
-                        demosaic_left.output_texture(),
-                        demosaic_right.output_texture(),
-                        pos,
-                        None,
-                    )?;
-                    frame_count += 1;
-                    progress.report_with_elapsed(frame_count, start.elapsed());
-                }
-
-                drop(source);
-                Ok((progress, frame_count))
-            }
+        let mut cam_config = cam_config;
+        cam_config.pixel_format = if use_nvmm {
+            GstreamerPixelFormat::Nvmm
+        } else if use_nv12_capture {
+            GstreamerPixelFormat::Nv12
         } else {
-            let mut cam_config = cam_config;
-            cam_config.pixel_format = if use_nvmm {
-                GstreamerPixelFormat::Nvmm
-            } else if use_nv12_capture {
-                GstreamerPixelFormat::Nv12
-            } else {
-                GstreamerPixelFormat::I420
-            };
-            let mut source = SourceSpec::gstreamer(cam_config)
-                .open(SourceOpenOptions::batch().with_interrupted(interrupted.clone()))?;
-            if use_nvmm {
-                println!("Starting NVMM capture...");
-            }
-            let frame_count =
-                helpers::run_capture_source(session, &mut source, frame_limit, interrupted)?
-                    .frames_processed;
-            // Stop cameras before finishing the encoder.
-            source.stop()?;
-            Ok((summary, frame_count))
+            GstreamerPixelFormat::I420
+        };
+        let mut source = SourceSpec::gstreamer(cam_config)
+            .open(SourceOpenOptions::batch().with_interrupted(interrupted.clone()))?;
+        if use_nvmm {
+            println!("Starting NVMM capture...");
         }
+        let frame_count =
+            helpers::run_capture_source(session, &mut source, frame_limit, interrupted)?
+                .frames_processed;
+        // Stop cameras before finishing the encoder.
+        source.stop()?;
+        Ok((summary, frame_count))
     });
     if let Some(monitor) = stream_monitor {
         eprintln!("Stream: {:?}", monitor.status());
@@ -719,11 +560,15 @@ pub(crate) fn run_live_calibrate(
             ),
         }
     }
-    let metadata = reco_core::calibration::CalibrationMetadata::now(
+    let metadata = reco_io::calibration_archive::metadata_now(
         crate::calibrate::lens_profile_id(left_profile, right_profile),
         Vec::new(),
     );
-    cal.save_with_archive(std::path::Path::new(output_path), metadata)?;
+    reco_io::calibration_archive::save_with_archive(
+        &cal,
+        std::path::Path::new(output_path),
+        metadata,
+    )?;
     eprintln!("Written to {output_path}");
 
     let summary = serde_json::json!({
