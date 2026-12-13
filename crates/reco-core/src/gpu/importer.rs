@@ -1714,24 +1714,27 @@ mod tests {
                 };
                 let upload = |y: &[u8], uv: &[u8]| {
                     let row = SIZE.0 as usize * format.bytes_per_sample();
-                    cuda_memcpy_htod_2d(
-                        frame.y_ptr,
-                        frame.y_pitch,
-                        y.as_ptr(),
-                        row,
-                        row,
-                        SIZE.1 as usize,
-                    )
-                    .unwrap();
-                    cuda_memcpy_htod_2d(
-                        frame.uv_ptr,
-                        frame.uv_pitch,
-                        uv.as_ptr(),
-                        row,
-                        row,
-                        (SIZE.1 / 2) as usize,
-                    )
-                    .unwrap();
+                    // SAFETY: `frame` owns valid device Y and UV planes allocated for `SIZE`.
+                    unsafe {
+                        cuda_memcpy_htod_2d(
+                            frame.y_ptr,
+                            frame.y_pitch,
+                            y,
+                            row,
+                            row,
+                            SIZE.1 as usize,
+                        )
+                        .unwrap();
+                        cuda_memcpy_htod_2d(
+                            frame.uv_ptr,
+                            frame.uv_pitch,
+                            uv,
+                            row,
+                            row,
+                            (SIZE.1 / 2) as usize,
+                        )
+                        .unwrap();
+                    }
                     cuda_synchronize().unwrap();
                 };
                 upload(&pack(&native_y), &pack(&native_uv));

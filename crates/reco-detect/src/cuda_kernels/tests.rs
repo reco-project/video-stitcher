@@ -324,15 +324,10 @@ struct Buffer(CUdeviceptr);
 impl Buffer {
     fn bytes(data: &[u8]) -> Self {
         let buffer = Self(cuda_mem_alloc(data.len()).unwrap());
-        cuda_memcpy_htod_2d(
-            buffer.0,
-            data.len(),
-            data.as_ptr(),
-            data.len(),
-            data.len(),
-            1,
-        )
-        .unwrap();
+        // SAFETY: `buffer` was just allocated with `data.len()` bytes.
+        unsafe {
+            cuda_memcpy_htod_2d(buffer.0, data.len(), data, data.len(), data.len(), 1).unwrap();
+        }
         buffer
     }
 

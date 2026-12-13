@@ -12,13 +12,16 @@ struct ConvertParams {
     height: u32,
 }
 
+/// Packed NV12 or P010 frame bytes paired with their slot-attached presentation timestamp.
+pub type ConvertedFrame<'a> = (&'a [u8], Option<i64>);
+
 /// GPU-accelerated NV12 or P010 converter with triple-buffered readback.
 pub struct YuvConverter {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     params_buffer: wgpu::Buffer,
     output_buffer: wgpu::Buffer,
-    ring: StagingRing<3>,
+    ring: StagingRing<3, Option<i64>>,
     /// Cached bind group keyed by texture identity to avoid descriptor-pool churn (wgpu#7525).
     cached_bind_group: Option<(wgpu::Texture, wgpu::BindGroup)>,
     width: u32,
@@ -30,7 +33,7 @@ pub struct YuvConverter {
 
 impl YuvConverter {
     /// Fixed structural readback latency of the triple-buffered staging ring, in frames.
-    pub const LATENCY_FRAMES: u32 = StagingRing::<3>::LATENCY_FRAMES;
+    pub const LATENCY_FRAMES: u32 = StagingRing::<3, Option<i64>>::LATENCY_FRAMES;
 
     /// Create a new NV12 converter for the given output dimensions.
     pub fn new(gpu: &GpuContext, width: u32, height: u32) -> Result<Self, YuvConvertError> {
@@ -182,7 +185,7 @@ impl YuvConverter {
             })
     }
 
-    /// Convert the RGB render target and read back packed NV12 or P010 bytes.
+    /// Convert the RGB render target and read back packed NV12 or P010 bytes with its slot timestamp.
     #[cfg_attr(
         feature = "profiling",
         tracing::instrument(skip_all, name = "yuv_convert_readback")
@@ -192,7 +195,8 @@ impl YuvConverter {
         gpu: &GpuContext,
         render_target: &wgpu::Texture,
         render_commands: wgpu::CommandBuffer,
-    ) -> Result<Option<&[u8]>, YuvConvertError> {
+        pts_us: Option<i64>,
+    ) -> Result<Option<ConvertedFrame<'_>>, YuvConvertError> {
         self.ensure_bind_group(gpu, render_target)?;
         let (_, bg) = self.cached_bind_group.as_ref().expect("populated above");
         let mut enc = gpu.device().create_command_encoder(&Default::default());
@@ -203,7 +207,8 @@ impl YuvConverter {
             pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups(self.dispatch_x, self.dispatch_y, 1);
         }
-        self.ring.enqueue_copy(&mut enc, &self.output_buffer);
+        self.ring
+            .enqueue_copy(&mut enc, &self.output_buffer, pts_us);
         {
             crate::profile_scope!("yuv_submit");
             gpu.queue().submit([render_commands, enc.finish()]);
@@ -214,12 +219,15 @@ impl YuvConverter {
             .map_err(|_| YuvConvertError::BufferMapFailed)
     }
 
-    /// Flush one pending frame from the triple-buffer pipeline.
+    /// Flush one pending frame and its slot timestamp from the triple-buffer pipeline.
     #[cfg_attr(
         feature = "profiling",
         tracing::instrument(skip_all, name = "yuv_flush")
     )]
-    pub fn flush_pending(&mut self, gpu: &GpuContext) -> Result<Option<&[u8]>, YuvConvertError> {
+    pub fn flush_pending(
+        &mut self,
+        gpu: &GpuContext,
+    ) -> Result<Option<ConvertedFrame<'_>>, YuvConvertError> {
         crate::profile_scope!("yuv_readback_blocking");
         self.ring
             .flush_next(gpu)
@@ -399,19 +407,23 @@ mod tests {
         ));
         for vals in [&[0u8][..], &[255, 0][..], &[0, 255, 0, 255, 0][..]] {
             let mut out = Vec::new();
-            for &v in vals {
+            for (idx, &v) in vals.iter().enumerate() {
                 *tex = upload_tex(&gpu, 4, 2, wgpu::TextureFormat::Rgba8Unorm, &[v; 32]);
-                if let Some(b) = conv.convert_and_readback(&gpu, &tex, empty()).unwrap() {
-                    out.push(b[0]);
+                if let Some((b, pts)) = conv
+                    .convert_and_readback(&gpu, &tex, empty(), Some(idx as i64))
+                    .unwrap()
+                {
+                    out.push((b[0], pts));
                 }
             }
-            while let Some(b) = conv.flush_pending(&gpu).unwrap() {
-                out.push(b[0]);
+            while let Some((b, pts)) = conv.flush_pending(&gpu).unwrap() {
+                out.push((b[0], pts));
             }
             assert_eq!(
                 out,
                 vals.iter()
-                    .map(|&v| if v == 0 { 16 } else { 235 })
+                    .enumerate()
+                    .map(|(idx, &v)| (if v == 0 { 16 } else { 235 }, Some(idx as i64)))
                     .collect::<Vec<_>>()
             );
             assert!(conv.flush_pending(&gpu).unwrap().is_none());
@@ -458,14 +470,13 @@ mod tests {
                 let mut c =
                     YuvConverter::with_format(&gpu, w, h, DeliveryFormat::P010, color).unwrap();
                 assert!(
-                    c.convert_and_readback(&gpu, &t10, empty())
+                    c.convert_and_readback(&gpu, &t10, empty(), Some(7))
                         .unwrap()
                         .is_none()
                 );
-                let actual: Vec<u16> = c
-                    .flush_pending(&gpu)
-                    .unwrap()
-                    .unwrap()
+                let (bytes, pts) = c.flush_pending(&gpu).unwrap().unwrap();
+                assert_eq!(pts, Some(7));
+                let actual: Vec<u16> = bytes
                     .chunks_exact(2)
                     .map(|b| {
                         let word = u16::from_le_bytes([b[0], b[1]]);

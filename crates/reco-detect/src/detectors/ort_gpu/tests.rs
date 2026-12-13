@@ -40,15 +40,10 @@ fn invalid_source_dimensions_fail_before_model_or_cuda_initialization() {
 
 fn upload(bytes: &[u8]) -> Allocation {
     let buffer = Allocation::new(bytes.len()).unwrap();
-    cuda_memcpy_htod_2d(
-        buffer.0,
-        bytes.len(),
-        bytes.as_ptr(),
-        bytes.len(),
-        bytes.len(),
-        1,
-    )
-    .unwrap();
+    // SAFETY: `buffer` was just allocated with `bytes.len()` bytes.
+    unsafe {
+        cuda_memcpy_htod_2d(buffer.0, bytes.len(), bytes, bytes.len(), bytes.len(), 1).unwrap();
+    }
     buffer
 }
 

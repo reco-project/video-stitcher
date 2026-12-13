@@ -38,7 +38,7 @@ impl Session {
             self.run_cpu_detection(frames, &[])?;
         }
         let requested = self.request_current_pose();
-        let pose = self.advance_pose(requested, self.frame_count, frame_seconds)?;
+        let pose = self.advance_pose_for_current_frame(requested, frame_seconds)?;
         self.submit_frame_at_pose(frames, pose)
     }
 
@@ -144,6 +144,8 @@ impl Session {
             if let FrameSet::Native(native) = frame {
                 return self.render_native_frame_timed(native, pose, pts_us);
             }
+            let matrix = self.try_gpu()?.color.matrix;
+            self.ensure_gpu_delivery_matrix(matrix)?;
             let (cmd, upload, stitch) = self.try_gpu_mut()?.render_frame_set_timed(frame, pose)?;
             let timing = self.submit_render_output(cmd, pts_us, upload, stitch)?;
             self.pack_replay_from_pipeline();
@@ -212,6 +214,8 @@ impl Session {
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<FrameTiming, SessionError> {
+        let matrix = self.try_gpu()?.color.matrix;
+        self.ensure_gpu_delivery_matrix(matrix)?;
         let t0 = Instant::now();
         let cmd = self.try_gpu_mut()?.render_imported_views(cameras, pose)?;
         let timing = self.submit_render_output(cmd, pts_us, Duration::ZERO, t0.elapsed())?;
@@ -260,6 +264,8 @@ impl Session {
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<FrameTiming, SessionError> {
+        let matrix = self.try_gpu()?.color.matrix;
+        self.ensure_gpu_delivery_matrix(matrix)?;
         let t0 = Instant::now();
         let cmd = self
             .gpu_exec()
@@ -391,6 +397,18 @@ impl Session {
     }
 
     #[cfg(feature = "gpu")]
+    fn ensure_gpu_delivery_matrix(
+        &mut self,
+        matrix: crate::render::color::YuvMatrix,
+    ) -> Result<(), SessionError> {
+        if self.try_gpu()?.delivery_matrix_differs(matrix) {
+            self.flush_gpu_delivery()?;
+        }
+        self.try_gpu_mut()?.set_delivery_matrix(matrix);
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
     fn submit_preview_render(
         &mut self,
         frame: &super::PreviewFrame,
@@ -399,11 +417,7 @@ impl Session {
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
         let total_t0 = Instant::now();
-        let matrix = frame.camera(0).1.color.matrix;
-        if self.try_gpu()?.delivery_matrix_differs(matrix) {
-            self.flush_gpu_delivery()?;
-            self.try_gpu_mut()?.set_delivery_matrix(matrix);
-        }
+        self.ensure_gpu_delivery_matrix(frame.camera(0).1.color.matrix)?;
         let stitch_t0 = Instant::now();
         let exec = self.try_gpu_mut()?;
         let cmd = match present_view {

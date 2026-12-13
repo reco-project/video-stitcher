@@ -846,6 +846,46 @@ fn live_calibration_hotswap_rollback_reset_and_coverage_motion() {
     s.resize(W * 2, H * 2).unwrap();
     assert!(s.coverage_max_fov_degrees().is_some());
 
+    // Mixed automatic + explicit renders must keep coverage clock continuous without
+    // an intervening advance_render_pose, and direct advance_pose must continue cleanly.
+    let mut mix = cpu_session(stereo_cal());
+    let frame = yuv_frame(&[100, 140], false);
+    mix.submit_frame(&frame, 1.0 / 30.0).unwrap();
+    mix.render_frame(&frame, RenderPose::default(), Some(100))
+        .unwrap();
+    mix.submit_frame(&frame, 1.0 / 30.0).unwrap();
+    assert_eq!(mix.frame_count(), 3);
+    let direct_3 = mix
+        .advance_pose(WorldPose::default(), 3, 1.0 / 30.0)
+        .unwrap();
+    assert_eq!(
+        mix.advance_pose(WorldPose::default(), 3, 1.0 / 30.0)
+            .unwrap(),
+        direct_3
+    );
+    assert!(
+        mix.advance_pose(WorldPose::default(), 99, 1.0 / 30.0)
+            .is_err()
+    );
+
+    // Same-frame advance_render_pose remains idempotent.
+    let mut idem = cpu_session(stereo_cal());
+    let p0 = idem.advance_render_pose(1.0 / 30.0).unwrap();
+    assert_eq!(idem.advance_render_pose(1.0 / 30.0).unwrap(), p0);
+
+    // Fixed-dimension sinks must reject incompatible Session::resize calls.
+    let mut fixed = cpu_session(stereo_cal());
+    let (mut fixed_sink, _, _) = TestSink::new("fixed");
+    fixed_sink.expected_dims = Some(fixed.delivery_dims());
+    fixed
+        .add_sink(Box::new(fixed_sink), SinkOptions::inline_lossy())
+        .unwrap();
+    assert!(fixed.resize(W * 2, H * 2).is_none());
+    assert!(fixed.resize(H, W).is_none());
+    assert_eq!(fixed.output_dims(), (W, H));
+    fixed.finish_sinks().unwrap();
+    assert_eq!(fixed.resize(W * 2, H * 2), Some((W * 2, H * 2)));
+
     let mut broken = s.calibration().clone();
     broken.lenses.iter_mut().for_each(|l| l.cx = 1e9);
     s.update_calibration_preview(broken).unwrap();
@@ -1593,6 +1633,81 @@ fn gpu_p010_session_preserves_format_and_timestamps_through_resize_and_finish() 
     let g2 = c2.lock().unwrap();
     assert_eq!(g2.len(), 1);
     assert_eq!((g2[0].1, g2[0].2), ((W * 2, H * 2), Some(300)));
+}
+
+#[test]
+#[cfg(feature = "gpu")]
+fn first_recorded_preview_frame_uses_frame_color_matrix() {
+    let Some(gpu) = gpu_or_skip() else { return };
+    use crate::render::color::{YuvColor, YuvMatrix};
+
+    let mut s = gpu_session(
+        &gpu,
+        crate::render::renderer::InputFormat::Yuv420p,
+        crate::gpu::OutputFormat::Rgba8Unorm,
+    );
+    let (sink, captured, _) = TestSink::new("preview-color");
+    s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+        .unwrap();
+    let color = YuvColor {
+        matrix: YuvMatrix::Bt601,
+        ..Default::default()
+    };
+    // In-gamut BT.601 limited-range color whose Y/U shift by ~6 code values if encoded with BT.709.
+    let (in_y, in_u, in_v) = (140u8, 80u8, 185u8);
+    let make_frame = || {
+        FrameSet::Yuv420p(vec![
+            Arc::new(crate::source::Yuv420pData {
+                size: (W, H),
+                y: vec![in_y; (W * H) as usize],
+                u: vec![in_u; ((W / 2) * (H / 2)) as usize],
+                v: vec![in_v; ((W / 2) * (H / 2)) as usize],
+            }),
+            Arc::new(crate::source::Yuv420pData {
+                size: (W, H),
+                y: vec![in_y; (W * H) as usize],
+                u: vec![in_u; ((W / 2) * (H / 2)) as usize],
+                v: vec![in_v; ((W / 2) * (H / 2)) as usize],
+            }),
+        ])
+    };
+    let prepared = s
+        .prepare_preview_frame(make_frame(), color, &[0, 0])
+        .unwrap();
+    s.render_prepared_frame(&prepared, RenderPose::default(), Some(10))
+        .unwrap();
+    // The first frame must initialize delivery with BT.601 immediately (no mismatch left behind).
+    assert!(
+        !s.try_gpu()
+            .unwrap()
+            .delivery_matrix_differs(YuvMatrix::Bt601)
+    );
+    // A subsequent ordinary BT.709 render must flush BT.601 and restore BT.709 delivery
+    // instead of leaking the preview matrix.
+    s.render_frame(&make_frame(), RenderPose::default(), Some(20))
+        .unwrap();
+    assert!(
+        !s.try_gpu()
+            .unwrap()
+            .delivery_matrix_differs(YuvMatrix::Bt709)
+    );
+    s.finish_sinks().unwrap();
+    let frames = captured.lock().unwrap();
+    assert_eq!(frames.len(), 2);
+    let (dw, dh) = s.delivery_dims();
+    for (idx, expected_pts) in [(0, Some(10)), (1, Some(20))] {
+        assert_eq!(frames[idx].2, expected_pts);
+        let nv12 = &frames[idx].0;
+        let center_y = nv12[((dh / 2) * dw + dw / 2) as usize];
+        let uv_base = (dw * dh) as usize + ((dh / 4) * dw + ((dw / 2) & !1)) as usize;
+        let (center_u, center_v) = (nv12[uv_base], nv12[uv_base + 1]);
+        assert!(
+            center_y.abs_diff(in_y) <= 2
+                && center_u.abs_diff(in_u) <= 2
+                && center_v.abs_diff(in_v) <= 2,
+            "frame {idx} color round-trip drifted: got ({center_y}, {center_u}, {center_v}), expected ({in_y}, {in_u}, {in_v})"
+        );
+    }
 }
 
 #[test]

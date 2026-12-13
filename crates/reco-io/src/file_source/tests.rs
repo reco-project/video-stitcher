@@ -22,7 +22,7 @@ fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
             matrix: Default::default(),
             color: Default::default(),
             #[cfg(feature = "gpu")]
-            pixel_format: reco_core::render::renderer::GpuPixelFormat::Nv12,
+            pixel_formats: vec![reco_core::render::renderer::GpuPixelFormat::Nv12; 2],
             #[cfg(feature = "gpu")]
             native_eligible: false,
             rotations: vec![0],
@@ -359,7 +359,7 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
         false,
         Default::default(),
         #[cfg(feature = "gpu")]
-        None,
+        &[],
     ));
     let read_target = |target: u64, drain: bool| {
         let wi = inputs.clone();
@@ -757,5 +757,131 @@ fn stereo_drift_slip_drops_repeats_and_seeks_consistently() {
                 pairs[50 + step as usize]
             );
         }
+    }
+}
+
+#[test]
+fn mixed_bit_depth_host_decode_and_one_tick_timestamp_seek() {
+    use ffmpeg_next as ffmpeg;
+
+    let dir = tempfile::tempdir().unwrap();
+    let eight_bit = dir.path().join("cam8.mkv");
+    let ten_bit = dir.path().join("cam10.mkv");
+    write_numbered_mkv(&eight_bit, 4, 40);
+
+    // Encode a 10-bit YUV420P10LE FFV1 clip for camera 1.
+    crate::init();
+    let (w, h) = (64u32, 64u32);
+    let codec = ffmpeg::encoder::find_by_name("ffv1").expect("ffv1 encoder");
+    let mut out = ffmpeg::format::output(&ten_bit).unwrap();
+    let mut stream = out.add_stream(codec).unwrap();
+    let mut enc = ffmpeg::codec::context::Context::new_with_codec(codec)
+        .encoder()
+        .video()
+        .unwrap();
+    enc.set_width(w);
+    enc.set_height(h);
+    enc.set_format(ffmpeg::format::Pixel::YUV420P10LE);
+    enc.set_time_base((1, 30));
+    enc.set_frame_rate(Some((30, 1)));
+    enc.set_gop(1);
+    let mut enc = enc.open().unwrap();
+    stream.set_parameters(&enc);
+    stream.set_time_base((1, 30));
+    out.write_header().unwrap();
+    let stream_tb = out.stream(0).unwrap().time_base();
+    let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P10LE, w, h);
+    let y_stride = frame.stride(0);
+    let u_stride = frame.stride(1);
+    let v_stride = frame.stride(2);
+    for i in 0..4usize {
+        let luma10 = (240u16 + (i as u16) * 40).to_le_bytes();
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                let off = row * y_stride + col * 2;
+                frame.data_mut(0)[off..off + 2].copy_from_slice(&luma10);
+            }
+        }
+        let chroma10 = 512u16.to_le_bytes();
+        for (plane, stride) in [(1, u_stride), (2, v_stride)] {
+            for row in 0..(h / 2) as usize {
+                for col in 0..(w / 2) as usize {
+                    let off = row * stride + col * 2;
+                    frame.data_mut(plane)[off..off + 2].copy_from_slice(&chroma10);
+                }
+            }
+        }
+        frame.set_pts(Some(i as i64));
+        enc.send_frame(&frame).unwrap();
+        let mut pkt = ffmpeg::Packet::empty();
+        while enc.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(0);
+            pkt.rescale_ts((1, 30), stream_tb);
+            pkt.write_interleaved(&mut out).unwrap();
+        }
+    }
+    enc.send_eof().unwrap();
+    let mut pkt = ffmpeg::Packet::empty();
+    while enc.receive_packet(&mut pkt).is_ok() {
+        pkt.set_stream(0);
+        pkt.rescale_ts((1, 30), stream_tb);
+        pkt.write_interleaved(&mut out).unwrap();
+    }
+    out.write_trailer().unwrap();
+
+    // Mixed 8-bit + 10-bit inputs must open and decode cleanly on the host path.
+    let mut mixed = FileSource::open_host(
+        &[FileInput::single(eight_bit), FileInput::single(ten_bit)],
+        FrameSync::ZERO,
+        true,
+    )
+    .unwrap();
+    let mut decoded_pairs = 0usize;
+    while let Some(f) = mixed.next_frame().unwrap() {
+        assert_eq!(plane_luma(&f, 0), 40 + (decoded_pairs as u8) * 10);
+        let expected_cam1 = 60 + (decoded_pairs as u8) * 10;
+        assert!(
+            plane_luma(&f, 1).abs_diff(expected_cam1) <= 1,
+            "camera 1 frame {decoded_pairs}: got {}, expected ~{expected_cam1}",
+            plane_luma(&f, 1)
+        );
+        decoded_pairs += 1;
+    }
+    assert_eq!(decoded_pairs, 4);
+
+    // One-tick-per-frame timestamp seek must reach the exact last frame without EOF overshoot.
+    let one_tick = dir.path().join("one_tick.mp4");
+    write_indexed(
+        &one_tick,
+        "libx264",
+        20,
+        5,
+        0,
+        FAST_H264,
+        &[
+            ("movflags", "frag_keyframe+empty_moov"),
+            ("video_track_timescale", "30"),
+        ],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    let dec = VideoDecoder::open_software(&one_tick).unwrap();
+    assert_eq!(dec.full_frame_index_count(), None);
+    let timing = dec.stream_timing().unwrap();
+    assert_eq!(timing.frame_ticks, 1);
+    drop(dec);
+
+    let mut src =
+        FileSource::open_host(&[FileInput::single(one_tick)], FrameSync::ZERO, true).unwrap();
+    for target in [19u64, 18, 5, 0, 19] {
+        src.seek(target).unwrap();
+        let f = src
+            .next_frame()
+            .unwrap()
+            .unwrap_or_else(|| panic!("one-tick seek to frame {target} returned EOF"));
+        assert_eq!(decode_index(&f, 0), target as usize);
+        assert_eq!(src.inputs.take_seek_stats().1, 0);
     }
 }

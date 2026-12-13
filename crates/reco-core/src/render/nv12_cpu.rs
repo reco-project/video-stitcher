@@ -202,11 +202,11 @@ mod tests {
                 .create_command_encoder(&Default::default())
                 .finish();
             assert!(
-                conv.convert_and_readback(&gpu, &tex, empty)
+                conv.convert_and_readback(&gpu, &tex, empty, None)
                     .unwrap()
                     .is_none()
             );
-            let gpu_nv12 = conv.flush_pending(&gpu).unwrap().unwrap().to_vec();
+            let gpu_nv12 = conv.flush_pending(&gpu).unwrap().unwrap().0.to_vec();
             let mut cpu_nv12 = Vec::new();
             rgba_to_nv12_with_color_into(&rgba, w, w, h, color, &mut cpu_nv12).unwrap();
             assert!(

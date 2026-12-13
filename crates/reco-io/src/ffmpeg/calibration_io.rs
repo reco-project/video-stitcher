@@ -831,11 +831,11 @@ fn extract_audio_window_attempt(
         sample_rate,
     );
     let mut decoded = ffmpeg::frame::Audio::empty();
-    let mut packet = ffmpeg::Packet::empty();
     let mut done = false;
     let mut consecutive_invalid = 0usize;
 
     loop {
+        let mut packet = ffmpeg::Packet::empty();
         match packet.read(&mut ictx) {
             Ok(()) => {
                 consecutive_invalid = 0;

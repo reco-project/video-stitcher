@@ -59,6 +59,8 @@ pub struct Session {
 
     pub(crate) coverage_motion: Option<Controller>,
     pub(crate) coverage_error: Option<String>,
+    pub(crate) coverage_step: u64,
+    pub(crate) last_coverage_frame: Option<u64>,
     pub(crate) constrained_look: bool,
     pub(crate) fixed_render_pose: Option<RenderPose>,
 
@@ -108,6 +110,8 @@ impl Session {
             cpu_nv12: Vec::new(),
             coverage_motion: None,
             coverage_error: None,
+            coverage_step: 0,
+            last_coverage_frame: None,
             constrained_look: true,
             fixed_render_pose: None,
             detector: None,
@@ -231,10 +235,11 @@ impl Session {
 
     /// Enable or disable constrained-look coverage clamping.
     pub fn set_constrained_look(&mut self, enabled: bool) {
-        if enabled != self.constrained_look
-            && let Some(c) = &mut self.coverage_motion
-        {
-            c.reset();
+        if enabled != self.constrained_look {
+            if let Some(c) = &mut self.coverage_motion {
+                c.reset();
+            }
+            self.reset_coverage_clock();
         }
         self.constrained_look = enabled;
     }

@@ -43,7 +43,7 @@ impl Backend {
             gpu,
             probe.backend,
             probe.info.stream_sizes(),
-            probe.pixel_format,
+            probe.pixel_formats[0],
             color,
             &probe.rotations,
         )
@@ -293,7 +293,7 @@ impl DecodeInputs {
         rotations: &[i32],
         full_range: bool,
         color: ColorMetadata,
-        #[cfg(feature = "gpu")] pixel_format: Option<reco_core::render::renderer::GpuPixelFormat>,
+        #[cfg(feature = "gpu")] pixel_formats: &[reco_core::render::renderer::GpuPixelFormat],
     ) -> Self {
         Self {
             backend,
@@ -315,7 +315,7 @@ impl DecodeInputs {
                         expected_full_range: full_range,
                         expected_color: color,
                         #[cfg(feature = "gpu")]
-                        expected_pixel_format: pixel_format,
+                        expected_pixel_format: pixel_formats.get(camera).copied(),
                         seekable: AtomicBool::new(seekable),
                         indexed_segments: exact_counts.get(camera).cloned().unwrap_or_default(),
                         observed_segments: Mutex::new(Vec::new()),
@@ -730,7 +730,8 @@ impl DecodeInputs {
         let Some(target_pts) = decoder.frame_pts_for_timing(local_frame, timing) else {
             return Ok(SeekOutcome::FallbackSequential);
         };
-        let stop_threshold = target_pts.saturating_sub((timing.frame_ticks / 2).saturating_sub(1));
+        let stop_threshold =
+            target_pts.saturating_sub((timing.frame_ticks / 2).saturating_sub(1).max(0));
         let mut seek_pts = target_pts;
         let mut prev_landed: Option<i64> = None;
 

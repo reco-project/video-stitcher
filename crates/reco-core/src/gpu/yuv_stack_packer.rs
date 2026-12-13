@@ -377,7 +377,7 @@ impl YuvStackPacker {
 
     /// Copy the atlas buffer into the next staging slot.
     pub fn copy_to_staging(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        self.ring.enqueue_copy(encoder, &self.atlas_buffer);
+        self.ring.enqueue_copy(encoder, &self.atlas_buffer, ());
     }
 
     fn split_opt(&self, bytes: Option<&[u8]>) -> Option<StackedAtlas> {
@@ -396,12 +396,22 @@ impl YuvStackPacker {
 
     /// Poll for the frame two submits ago; returns `None` during the 2-frame warmup.
     pub fn poll_ready(&mut self, gpu: &GpuContext) -> Option<StackedAtlas> {
-        let bytes = self.ring.poll_ready(gpu).ok().flatten().map(<[u8]>::to_vec);
+        let bytes = self
+            .ring
+            .poll_ready(gpu)
+            .ok()
+            .flatten()
+            .map(|(b, ())| b.to_vec());
         self.split_opt(bytes.as_deref())
     }
 
     pub(crate) fn read_oldest(&mut self, gpu: &GpuContext) -> Option<StackedAtlas> {
-        let bytes = self.ring.flush_next(gpu).ok().flatten().map(<[u8]>::to_vec);
+        let bytes = self
+            .ring
+            .flush_next(gpu)
+            .ok()
+            .flatten()
+            .map(|(b, ())| b.to_vec());
         self.split_opt(bytes.as_deref())
     }
 }

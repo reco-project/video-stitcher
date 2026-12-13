@@ -282,6 +282,7 @@ pub(crate) struct SinkRunner {
     mode: DeliveryMode,
     on_error: SinkErrorPolicy,
     name: String,
+    expected_dims: Option<(u32, u32)>,
     frames_submitted: u64,
     finished: bool,
     error: Option<SinkError>,
@@ -295,6 +296,7 @@ impl SinkRunner {
         height: u32,
     ) -> Self {
         let name = sink.name().to_string();
+        let expected_dims = sink.expected_dims();
         let mode = match options.delivery {
             SinkDelivery::Threaded { queue_depth } => {
                 log::info!("Sink '{name}': threaded delivery, queue depth {queue_depth}");
@@ -314,10 +316,19 @@ impl SinkRunner {
             mode,
             on_error: options.on_error,
             name,
+            expected_dims,
             frames_submitted: 0,
             finished: false,
             error: None,
         }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn expected_dims(&self) -> Option<(u32, u32)> {
+        self.expected_dims
     }
 
     pub(crate) fn deliver(&mut self, frame: OutputFrame<'_>) -> Result<SubmitTiming, SinkError> {
