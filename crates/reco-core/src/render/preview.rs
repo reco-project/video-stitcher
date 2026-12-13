@@ -17,8 +17,9 @@ use crate::interop::d3d11::D3d11StagingPool;
 /// One complete set of prepared camera images, in calibration projection order.
 ///
 /// A frame owns a slot on the preparing GPU device, with each camera's plane
-/// layout, sample depth, YUV matrix/range and sampling orientation. It can be
-/// drawn by preview renderers on that device with matching camera dimensions.
+/// layout, sample depth, YUV matrix/range and sampling orientation. Panorama
+/// preview renderers require matching camera dimensions, while
+/// `LensPreviewRenderer` can render into independent output dimensions.
 /// Its storage is independent of viewport dimensions, pose and lens parameters.
 ///
 /// Host planes are uploaded once into preview storage. CUDA and Metal planes
@@ -57,11 +58,10 @@ impl PreviewFrame {
         &self,
         device: &wgpu::Device,
         camera: usize,
-        size: (u32, u32),
     ) -> Result<(&wgpu::BindGroup, VideoSampling), PipelineError> {
-        if self.device != *device || self.slot.sizes.get(camera) != Some(&size) {
+        if self.device != *device || camera >= self.slot.sizes.len() {
             return Err(invalid(
-                "preview frame device, camera index or lens preview dimensions do not match",
+                "preview frame device or camera index does not match",
             ));
         }
         Ok(self.camera(camera))

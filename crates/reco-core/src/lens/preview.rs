@@ -101,7 +101,10 @@ pub struct LensPreviewRenderer {
 impl LensPreviewRenderer {
     /// Create a renderer for single-camera preview.
     ///
-    /// `width`/`height` are the input frame dimensions.
+    /// `width`/`height` are the output texture dimensions (must be non-zero)
+    /// and may be smaller than the prepared source camera frame; the quad
+    /// fills the full output texture, so callers should match the source
+    /// aspect ratio to avoid stretching.
     /// `output_format` should match the UI's expected texture format
     /// (e.g. `Rgba8Unorm` for Slint).
     pub fn new(
@@ -110,6 +113,10 @@ impl LensPreviewRenderer {
         height: u32,
         output_format: wgpu::TextureFormat,
     ) -> Self {
+        assert!(
+            width > 0 && height > 0,
+            "lens preview output dimensions must be non-zero"
+        );
         let device = &gpu.device;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -188,8 +195,9 @@ impl LensPreviewRenderer {
 
     /// Render one prepared camera into a sampleable output texture.
     ///
-    /// The frame must belong to this GPU and the selected camera must match
-    /// the renderer's dimensions. Correction strength comes from the lens.
+    /// The frame must belong to this GPU and contain `camera`. Output texture
+    /// dimensions come from [`Self::new`] independently of the source frame size.
+    /// Correction strength comes from the lens.
     pub fn render(
         &mut self,
         frame: &PreviewFrame,
@@ -197,8 +205,7 @@ impl LensPreviewRenderer {
         params: &Lens,
     ) -> Result<wgpu::Texture, PipelineError> {
         let gpu = &self.gpu;
-        let (texture_bind_group, sampling) =
-            frame.lens_camera(gpu.device(), camera, (self.width, self.height))?;
+        let (texture_bind_group, sampling) = frame.lens_camera(gpu.device(), camera)?;
 
         let hh = 0.5 * self.height as f32 / self.width as f32;
         let ortho = Orthographic3::new(-0.5, 0.5, -hh, hh, -1.0, 1.0);
@@ -469,5 +476,103 @@ mod tests {
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
+    }
+
+    #[test]
+    fn renders_downscaled_output_from_larger_source_frame_and_rejects_bad_camera() {
+        let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+            return;
+        };
+        let (src_w, src_h) = (256_u32, 144_u32);
+        let (out_w, out_h) = (128_u32, 72_u32);
+        let mut preview =
+            LensPreviewRenderer::new(&gpu, out_w, out_h, wgpu::TextureFormat::Rgba8Unorm);
+        let mut converter = YuvConverter::new(&gpu, out_w, out_h).unwrap();
+        let mut storage = PreviewStorage::default();
+        let mut importer = crate::interop::importer::NativeImporter::default();
+        let lens = Lens::fisheye(
+            src_w,
+            src_h,
+            145.0,
+            140.0,
+            122.0,
+            75.0,
+            [0.2, -0.06, 0.015, -0.001],
+        );
+        let (source_x, source_y) = (64_i32, 36_i32);
+        let point = [
+            (f64::from(source_x) + 0.5) / f64::from(src_w),
+            (f64::from(source_y) + 0.5) / f64::from(src_h),
+        ];
+        let (u, v) = crate::lens::inverse_fisheye(point[0], point[1], &lens).unwrap();
+        let mapped = [(u + 0.5) * 0.5, (v + 0.5) * 0.5];
+        let mut y = vec![16; (src_w * src_h) as usize];
+        for dy in -4_i32..=4 {
+            for dx in -4_i32..=4 {
+                if dx * dx + dy * dy <= 16 {
+                    y[((source_y + dy) as u32 * src_w + (source_x + dx) as u32) as usize] = 235;
+                }
+            }
+        }
+        let chroma = vec![128; (src_w * src_h / 4) as usize];
+        let frame = storage
+            .prepare(
+                &gpu,
+                &[(src_w, src_h)],
+                &mut importer,
+                FrameSet::Yuv420p(vec![
+                    Yuv420pData {
+                        size: (src_w, src_h),
+                        y,
+                        u: chroma.clone(),
+                        v: chroma,
+                    }
+                    .into(),
+                ]),
+                Default::default(),
+                &[0; 2],
+            )
+            .unwrap();
+        assert!(matches!(
+            preview.render(&frame, 1, &lens),
+            Err(PipelineError::InvalidConfig { .. })
+        ));
+        let output = preview.render(&frame, 0, &lens).unwrap();
+        assert_eq!((output.width(), output.height()), (out_w, out_h));
+        let empty = gpu
+            .device
+            .create_command_encoder(&Default::default())
+            .finish();
+        assert!(
+            converter
+                .convert_and_readback(&gpu, &output, empty)
+                .unwrap()
+                .is_none()
+        );
+        let pixels = converter.flush_pending(&gpu).unwrap().unwrap();
+        let mut weight = 0.0;
+        let mut center = [0.0, 0.0];
+        for (index, &value) in pixels[..(out_w * out_h) as usize].iter().enumerate() {
+            let contribution = f64::from(value.saturating_sub(32));
+            weight += contribution;
+            center[0] += (index % out_w as usize) as f64 * contribution;
+            center[1] += (index / out_w as usize) as f64 * contribution;
+        }
+        assert!(weight > 50.0, "downscaled landmark disappeared");
+        for axis in 0..2 {
+            let extent = if axis == 0 { out_w } else { out_h };
+            let expected = mapped[axis] * f64::from(extent) - 0.5;
+            let actual = center[axis] / weight;
+            assert!(
+                (expected - actual).abs() < 0.75,
+                "downscaled axis={axis}: mapped {expected}, rendered {actual}"
+            );
+        }
+        let bg = ((out_h / 2) * out_w + out_w / 2) as usize;
+        assert!(
+            pixels[bg] < 40,
+            "expected dark background at output center, got {}",
+            pixels[bg]
+        );
     }
 }

@@ -214,9 +214,7 @@ pub fn bind(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         state.unload_pipeline();
         if let Some(app) = weak.upgrade() {
             app.set_network_active(false);
-            app.set_files_loaded(false);
-            app.set_playing(false);
-            app.set_preview_frame(slint::Image::default());
+            state.sync_unloaded_preview_ui(&app);
             app.set_status_text("Live inputs disconnected. Calibration preserved.".into());
         }
     });

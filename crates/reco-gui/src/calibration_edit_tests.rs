@@ -1256,3 +1256,397 @@ fn seam_offset_edits_persist_and_reset_while_show_seam_line_stays_transient() {
     assert_eq!(app.get_seam_offset(), 0.0);
     assert!(!app.get_show_seam_line());
 }
+
+fn mono_calibration() -> Calibration {
+    Calibration::new(
+        vec![Lens::flat(64, 36)],
+        reco_core::projection::Cylinder::default(),
+        Framing {
+            yaw: 0.0,
+            tilt: 0.0,
+            roll: 0.0,
+        },
+    )
+}
+
+fn probe_bridge(finished: Arc<AtomicBool>, dropped: Arc<AtomicBool>) -> PreviewBridge {
+    use reco_core::session::{SinkOptions, StitchSession};
+    use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+    use reco_core::stitch::{CpuExecutor, Executor};
+
+    struct ProbeSink {
+        finished: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl OutputSink for ProbeSink {
+        fn name(&self) -> &str {
+            "teardown-probe"
+        }
+
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), SinkError> {
+            self.finished.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    impl Drop for ProbeSink {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let cpu = CpuExecutor::new(
+        mono_calibration(),
+        ViewportSize {
+            width: 64,
+            height: 36,
+        },
+        vec![(64, 36)],
+        false,
+    )
+    .unwrap();
+    let mut session = StitchSession::with_executor(Executor::Cpu(Box::new(cpu))).unwrap();
+    session
+        .add_sink(
+            Box::new(ProbeSink { finished, dropped }),
+            SinkOptions::threaded(2),
+        )
+        .unwrap();
+    PreviewBridge::for_test_session(session, 64, 36)
+}
+
+fn gpu_or_skip() -> Option<GpuContext> {
+    match GpuContext::new_blocking() {
+        Ok(gpu) => Some(gpu),
+        Err(
+            error @ (reco_core::gpu::GpuError::NoAdapter
+            | reco_core::gpu::GpuError::AdapterRequest(_)),
+        ) => {
+            assert!(
+                std::env::var("RECO_REQUIRE_GPU").is_err(),
+                "GPU required: {error}"
+            );
+            eprintln!("Skipping GPU preview lifecycle checks: {error}");
+            None
+        }
+        Err(error) => panic!("GPU init: {error}"),
+    }
+}
+
+#[test]
+fn init_preview_preserves_existing_bridge_on_prevalidation_failure() {
+    let finished = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut state = AppState::new(Default::default());
+    let valid = mono_calibration();
+    state.calibration = Some(valid.clone());
+    state.bridge = Some(probe_bridge(finished.clone(), dropped.clone()));
+    state.recording_path = Some(PathBuf::from("probe.mp4"));
+    state.recording_clock = Some(RecordingClock::start());
+
+    // Missing input files fail before tearing down the existing bridge.
+    assert!(state.init_preview(&valid, None).is_err());
+    assert!(state.bridge.is_some());
+    assert!(!finished.load(Ordering::Relaxed));
+    assert!(!dropped.load(Ordering::Relaxed));
+
+    // Missing shared GPU fails before tearing down the existing bridge.
+    state.left_input = Some(reco_io::FileInput::single(PathBuf::from("missing.mp4")));
+    assert_eq!(
+        state.init_preview(&valid, None).unwrap_err(),
+        "GPU preview unavailable"
+    );
+    assert!(state.bridge.is_some());
+    assert!(!finished.load(Ordering::Relaxed));
+    assert!(!dropped.load(Ordering::Relaxed));
+
+    // Invalid calibration fails validation before tearing down.
+    let mut invalid = valid.clone();
+    invalid.lenses[0].fx = 0.0;
+    assert!(state.init_preview(&invalid, None).is_err());
+    assert!(state.bridge.is_some());
+    assert!(!finished.load(Ordering::Relaxed));
+    assert!(!dropped.load(Ordering::Relaxed));
+
+    // Dropping AppState cleanly drains and releases the probe sink.
+    drop(state);
+    assert!(finished.load(Ordering::Relaxed));
+    assert!(dropped.load(Ordering::Relaxed));
+}
+
+#[test]
+fn release_preview_resources_drains_recording_and_drops_bridge() {
+    let finished = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut state = AppState::new(Default::default());
+    let cal = mono_calibration();
+    state.calibration = Some(cal.clone());
+    state.cal_baseline = Some(cal.clone());
+    state.left_input = Some(reco_io::FileInput::single(PathBuf::from("left.mp4")));
+    state.bridge = Some(probe_bridge(finished.clone(), dropped.clone()));
+    state.recording_path = Some(PathBuf::from("recording.mp4"));
+    state.recording_clock = Some(RecordingClock::start());
+    state.displayed_view = Some((
+        ViewportSize {
+            width: 64,
+            height: 36,
+        },
+        state.pose.current_pose(),
+    ));
+    state.preview_dirty = true;
+
+    state.release_preview_resources();
+
+    assert!(finished.load(Ordering::Relaxed));
+    assert!(dropped.load(Ordering::Relaxed));
+    assert!(state.bridge.is_none());
+    assert_eq!(state.playback.state(), PlayState::Empty);
+    assert!(!state.is_recording());
+    assert!(state.displayed_view.is_none());
+    assert!(!state.preview_dirty);
+    assert_eq!(state.calibration.as_ref(), Some(&cal));
+    assert_eq!(state.cal_baseline.as_ref(), Some(&cal));
+    assert!(state.left_input.is_some());
+}
+
+#[test]
+fn init_preview_drops_previous_bridge_before_opening_replacement_and_syncs_ui() {
+    let Some(gpu) = gpu_or_skip() else {
+        return;
+    };
+    slint::platform::set_platform(Box::new(HeadlessPlatform)).unwrap();
+    let app = RecoApp::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-input.mp4");
+
+    // Pre-validation errors with a live GPU must still keep the active bridge intact.
+    let finished = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut state = AppState::new(Default::default());
+    let accepted = mono_calibration();
+    state.shared_gpu = Some(gpu.clone());
+    state.calibration = Some(accepted.clone());
+    state.cal_baseline = Some(accepted.clone());
+    state.left_input = Some(reco_io::FileInput::single(missing.clone()));
+    state.bridge = Some(probe_bridge(finished.clone(), dropped.clone()));
+    state.recording_path = Some(PathBuf::from("active.mp4"));
+    state.recording_clock = Some(RecordingClock::start());
+
+    let mut invalid_lens = accepted.clone();
+    invalid_lens.lenses[0].fx = 0.0;
+    assert!(state.init_preview(&invalid_lens, None).is_err());
+    assert!(state.bridge.is_some());
+    assert!(!finished.load(Ordering::Relaxed));
+    assert!(!dropped.load(Ordering::Relaxed));
+
+    let mut invalid_sync = accepted.clone();
+    invalid_sync.sync_drift_ppm = f64::NAN;
+    assert!(state.init_preview(&invalid_sync, None).is_err());
+    assert!(state.bridge.is_some());
+    assert!(!finished.load(Ordering::Relaxed));
+    assert!(!dropped.load(Ordering::Relaxed));
+
+    // A valid replacement drops the old bridge before opening the new source.
+    let err = state.init_preview(&accepted, None).unwrap_err();
+    assert!(
+        err.starts_with("Video open error:"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        finished.load(Ordering::Relaxed) && dropped.load(Ordering::Relaxed),
+        "previous bridge must be drained and dropped before opening replacements"
+    );
+    assert!(state.bridge.is_none());
+    assert_eq!(state.playback.state(), PlayState::Empty);
+
+    // When load_calibration_and_update tears down an active bridge and then fails
+    // to open replacements, the UI must drop files_loaded/preview_frame cleanly.
+    let finished = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    state.bridge = Some(probe_bridge(finished.clone(), dropped.clone()));
+    state.recording_path = Some(PathBuf::from("active.mp4"));
+    state.recording_clock = Some(RecordingClock::start());
+    let mut replacement = accepted.clone();
+    replacement.framing.roll = 0.15;
+    let replacement_path = dir.path().join("replacement.json");
+    replacement.to_file(&replacement_path).unwrap();
+
+    let stub_image = slint::Image::from_rgb8(slint::SharedPixelBuffer::new(4, 4));
+    app.set_preview_frame(stub_image.clone());
+    app.set_files_loaded(true);
+    app.set_recording(true);
+    let state = Rc::new(RefCell::new(state));
+    assert!(!load_calibration_and_update(
+        &state,
+        &app.as_weak(),
+        replacement_path
+    ));
+    assert!(finished.load(Ordering::Relaxed));
+    assert!(dropped.load(Ordering::Relaxed));
+    assert!(state.borrow().bridge.is_none());
+    assert_eq!(state.borrow().calibration.as_ref(), Some(&accepted));
+    assert!(!app.get_files_loaded());
+    assert!(!app.get_recording());
+    assert_eq!(app.get_preview_frame().size().width, 0);
+    assert!(
+        app.get_toasts()
+            .iter()
+            .any(|toast| toast.title == "Calibration unchanged")
+    );
+
+    // Same clean UI sync when post-calibration init fails after teardown.
+    let finished = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    {
+        let mut s = state.borrow_mut();
+        s.bridge = Some(probe_bridge(finished.clone(), dropped.clone()));
+        s.recording_path = Some(PathBuf::from("active.mp4"));
+        s.recording_clock = Some(RecordingClock::start());
+    }
+    app.set_preview_frame(stub_image);
+    app.set_files_loaded(true);
+    app.set_recording(true);
+    handle_calibration_result(
+        Ok(CalibrationOutput {
+            calibration: replacement,
+            assessment: reco_calibrate::CalibrationAssessment::Confirmed,
+            total_matches: 50,
+            left_lens_profile: None,
+            right_lens_profile: None,
+        }),
+        &mut state.borrow_mut(),
+        &app.as_weak(),
+        false,
+    );
+    assert!(finished.load(Ordering::Relaxed));
+    assert!(dropped.load(Ordering::Relaxed));
+    assert!(state.borrow().bridge.is_none());
+    assert!(!app.get_files_loaded());
+    assert!(!app.get_recording());
+    assert_eq!(app.get_preview_frame().size().width, 0);
+    assert_eq!(app.get_status_text(), "Post-calibration init failed");
+}
+
+#[test]
+fn set_preview_frame_and_clear_poll_shared_gpu_across_rapid_redraws() {
+    let Some(gpu) = gpu_or_skip() else {
+        return;
+    };
+    slint::platform::set_platform(Box::new(HeadlessPlatform)).unwrap();
+    let app = RecoApp::new().unwrap();
+
+    let mut state = AppState::new(Default::default());
+    state.shared_gpu = Some(gpu.clone());
+    let mut bridge = PreviewBridge::new(gpu, calibration(), vec![(64, 36); 2], 64, 36).unwrap();
+    bridge.engine_mut().set_constrained_look(false);
+
+    let yuv = reco_core::source::Yuv420pData {
+        size: (64, 36),
+        y: vec![128; 64 * 36],
+        u: vec![128; 32 * 18],
+        v: vec![128; 32 * 18],
+    };
+    let prepared = bridge
+        .engine_mut()
+        .prepare_preview_frame(
+            reco_core::source::FrameSet::Yuv420p(vec![Arc::new(yuv.clone()), Arc::new(yuv)]),
+            Default::default(),
+            &[0, 0],
+        )
+        .unwrap();
+
+    let pose = reco_core::geometry::RenderPose::default();
+    for _ in 0..8 {
+        let img = bridge.render_frame(&prepared, pose, None).unwrap();
+        state.set_preview_frame(&app, img);
+        assert_eq!(app.get_preview_frame().size().width, 64);
+        assert_eq!(app.get_preview_frame().size().height, 36);
+    }
+
+    state.clear_preview_frame(&app);
+    assert_eq!(app.get_preview_frame().size().width, 0);
+    drop(prepared);
+    state.bridge = Some(bridge);
+    state.reset_pipeline();
+    assert!(state.bridge.is_none());
+}
+
+#[test]
+fn capped_lens_preview_size_fits_viewport_and_1080p_preserving_aspect() {
+    // 8K and 4K sources cap to viewport (or 1080p max on HiDPI viewports)
+    assert_eq!(
+        capped_lens_preview_size((7680, 4320), (1280, 720)),
+        (1280, 720)
+    );
+    assert_eq!(
+        capped_lens_preview_size((7680, 4320), (2560, 1440)),
+        (1920, 1080)
+    );
+    // Non-16:9 (4:3 and 9:16) preserve exact aspect ratio inside bounds
+    assert_eq!(
+        capped_lens_preview_size((4000, 3000), (1280, 720)),
+        (960, 720)
+    );
+    assert_eq!(
+        capped_lens_preview_size((4000, 3000), (2560, 1440)),
+        (1440, 1080)
+    );
+    assert_eq!(
+        capped_lens_preview_size((2160, 3840), (1920, 1080)),
+        (608, 1080)
+    );
+    // Sources smaller than bounds are never upscaled
+    assert_eq!(
+        capped_lens_preview_size((640, 480), (1280, 720)),
+        (640, 480)
+    );
+    // Degenerate zero viewport / zero source / extreme aspect ratio edge cases
+    assert_eq!(capped_lens_preview_size((3840, 2160), (0, 0)), (1920, 1080));
+    assert_eq!(
+        capped_lens_preview_size((3840, 2160), (0, 720)),
+        (1280, 720)
+    );
+    assert_eq!(capped_lens_preview_size((0, 0), (1280, 720)), (1, 1));
+    assert_eq!(
+        capped_lens_preview_size((10000, 1), (1920, 1080)),
+        (1920, 1)
+    );
+}
+
+#[test]
+fn lens_preview_renders_at_capped_viewport_size_from_larger_source() {
+    let Some(gpu) = gpu_or_skip() else {
+        return;
+    };
+    let mut bridge = PreviewBridge::new(gpu, calibration(), vec![(256, 144); 2], 128, 72).unwrap();
+    let yuv = reco_core::source::Yuv420pData {
+        size: (256, 144),
+        y: vec![160; 256 * 144],
+        u: vec![128; 128 * 72],
+        v: vec![128; 128 * 72],
+    };
+    let prepared = bridge
+        .engine_mut()
+        .prepare_preview_frame(
+            reco_core::source::FrameSet::Yuv420p(vec![Arc::new(yuv.clone()), Arc::new(yuv)]),
+            Default::default(),
+            &[0, 0],
+        )
+        .unwrap();
+    let capped = capped_lens_preview_size((256, 144), bridge.viewport_size());
+    assert_eq!(capped, (128, 72));
+    let lens = bridge.engine().calibration().lenses[0].clone();
+    let img = bridge
+        .render_lens_preview(&prepared, 0, capped, &lens)
+        .unwrap();
+    assert_eq!((img.size().width, img.size().height), (128, 72));
+}
