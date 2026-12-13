@@ -40,8 +40,8 @@ use crate::stacked_video::replay::ReplayRecordingSource;
 use crate::window::{ProcessingWindow, ProcessingWindowError};
 use reco_core::calibration::FrameSync;
 use reco_core::render::viewport::ViewportSize;
-use reco_core::session::StitchSession;
-use reco_core::session::types::FrameProgress;
+use reco_core::session::FrameProgress;
+use reco_core::session::{RunCompletion, Session, SessionError};
 use reco_core::source::FrameSource;
 
 #[cfg(test)]
@@ -144,7 +144,7 @@ type ProgressCallback = Box<dyn FnMut(&FrameProgress) + Send>;
 
 /// Boxed session callback type alias to satisfy clippy::type_complexity.
 type SessionCallback =
-    Box<dyn FnOnce(&mut StitchSession, &dyn FrameSource) -> Result<(), StitchError> + Send>;
+    Box<dyn FnOnce(&mut Session, &dyn FrameSource) -> Result<(), StitchError> + Send>;
 
 /// Where to load calibration from.
 enum CalibrationSource {
@@ -233,8 +233,7 @@ impl JobSource {
             Self::Supplied(source) => {
                 if source.is_gpu_resident() {
                     return Err(StitchError::Other(
-                        "supplied native GPU sources require device-aware StitchSession setup"
-                            .into(),
+                        "supplied native GPU sources require device-aware Session setup".into(),
                     ));
                 }
                 if window.start() > 0.0 || offset.is_some() {
@@ -301,7 +300,7 @@ impl JobSource {
 #[derive(Debug)]
 pub struct StitchResult {
     /// Stop reason observed before output finalization.
-    pub completion: reco_core::session::types::RunCompletion,
+    pub completion: RunCompletion,
     pub frames_processed: u64,
     pub elapsed: Duration,
     pub gpu_name: String,
@@ -335,7 +334,7 @@ pub enum StitchError {
     Gpu(#[from] reco_core::gpu::GpuError),
     /// Session/pipeline error during stitching.
     #[error("session: {0}")]
-    Session(#[from] reco_core::session::types::SessionError),
+    Session(#[from] SessionError),
     /// Encoder sink error.
     #[error("encoder: {0}")]
     Encoder(#[from] reco_core::sink::SinkError),
@@ -413,7 +412,7 @@ impl StitchJob {
 
     /// Create a job from a caller-owned host-backed image source.
     ///
-    /// The job takes ownership of the source. On success or error, the job attempts to finalize attached outputs before dropping the session and its sinks. The source is dropped last, including during unwinding. The source owns acquisition, timestamp mapping and cancellation; pass the same interruption flag to its opener and [`Self::run`]. Metadata and image layout must remain fixed. Native GPU sources require device-aware [`StitchSession`] setup and are rejected here.
+    /// The job takes ownership of the source. On success or error, the job attempts to finalize attached outputs before dropping the session and its sinks. The source is dropped last, including during unwinding. The source owns acquisition, timestamp mapping and cancellation; pass the same interruption flag to its opener and [`Self::run`]. Metadata and image layout must remain fixed. Native GPU sources require device-aware [`Session`] setup and are rejected here.
     ///
     /// Audio is disabled because [`FrameSource`] delivers images only. File start-time and frame-offset settings are unavailable; [`Self::window`] with `start == 0.0` (e.g. [`ProcessingWindow::until`]) converts duration to a frame limit using the source rate, and [`Self::max_frames`] limits the number of images processed.
     pub fn from_source(
@@ -804,9 +803,7 @@ impl StitchJob {
     /// ```
     pub fn on_session(
         mut self,
-        cb: impl FnOnce(&mut StitchSession, &dyn FrameSource) -> Result<(), StitchError>
-        + Send
-        + 'static,
+        cb: impl FnOnce(&mut Session, &dyn FrameSource) -> Result<(), StitchError> + Send + 'static,
     ) -> Self {
         self.session_hooks.push(Box::new(cb));
         self
@@ -1147,9 +1144,9 @@ impl StitchJob {
                 false,
             )
             .map_err(|e| StitchError::Other(format!("CPU executor: {e}")))?;
-            Ok(StitchSession::with_executor(
-                reco_core::stitch::Executor::Cpu(Box::new(executor)),
-            )?)
+            Ok(Session::with_executor(reco_core::stitch::Executor::Cpu(
+                Box::new(executor),
+            )))
         };
         // Declare the owned source first so the session releases its sinks
         // and pending GPU work before source teardown, including during unwind.
@@ -1159,7 +1156,7 @@ impl StitchJob {
         let mut session = match gpu {
             Some(gpu) => {
                 gpu_name = gpu.gpu_name().to_string();
-                let session_config = reco_core::session::types::SessionConfig {
+                let session_config = reco_core::session::SessionConfig {
                     calibration: cal,
                     viewport_size,
                     stream_layout: info.layout.clone(),
@@ -1169,7 +1166,7 @@ impl StitchJob {
                     },
                     input_format: opened.input_format(),
                 };
-                reco_core::session::StitchSession::with_gpu(gpu, session_config)?
+                Session::with_gpu(gpu, session_config)?
             }
             None => {
                 gpu_name = "software (CPU)".to_string();
@@ -1209,9 +1206,8 @@ impl StitchJob {
                 hook(&mut session, source.as_ref())?;
             }
 
-            if session.core().constrained_look() {
+            if session.constrained_look() {
                 session
-                    .core_mut()
                     .prepare_coverage()
                     .map_err(|error| StitchError::Other(error.to_string()))?;
             }
@@ -1312,7 +1308,7 @@ impl StitchJob {
                 let budget = match source.is_gpu_resident() {
                     #[cfg(feature = "gpu")]
                     true => crate::lookahead::native_image_budget(
-                        session.core().gpu(),
+                        session.gpu().expect("GPU session"),
                         self.lookahead_memory_bytes,
                     ),
                     _ => crate::lookahead::image_budget(self.lookahead_memory_bytes),
@@ -1384,7 +1380,7 @@ impl StitchJob {
 
             // Replay starts after skipped frames, on the same output window.
             let replay_encoder = if let Some(cfg) = self.replay_recording.take() {
-                if session.core().calibration().projection.camera_count() != 2
+                if session.calibration().projection.camera_count() != 2
                     || info.layout.is_packed()
                     || !matches!(info.stream_sizes(), [left, right] if left == right)
                 {
@@ -1552,7 +1548,7 @@ impl StitchJob {
         if frame_count == 0
             && start_frame > 0
             && frame_limit > 0
-            && completion == reco_core::session::types::RunCompletion::Completed
+            && completion == RunCompletion::Completed
         {
             return Err(StitchError::Other(format!(
                 "no video frames remain at start time ({:.2}s)",

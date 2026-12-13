@@ -8,7 +8,7 @@ use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFr
 use reco_core::geometry::CameraIndex;
 use reco_core::projection::CameraRig;
 use reco_core::render::viewport::ViewportSize;
-use reco_core::session::{SinkOptions, StitchSession};
+use reco_core::session::{Session, SinkOptions};
 use reco_core::sink::{OutputFrame, OutputSink, SinkError, SinkInput};
 use reco_core::stitch::{CpuExecutor, Executor};
 
@@ -100,8 +100,8 @@ fn mapped_rtsp_images_survive_detection_lookahead_and_encoding() {
             false,
         )
         .unwrap();
-        let mut session = StitchSession::with_executor(Executor::Cpu(Box::new(exec))).unwrap();
-        session.core_mut().set_constrained_look(false);
+        let mut session = Session::with_executor(Executor::Cpu(Box::new(exec)));
+        session.set_constrained_look(false);
         session.set_lookahead(depth, 1024 * 1024);
         session.set_detection_interval(1);
         let calls = Arc::new(Mutex::new([0; 2]));
@@ -209,7 +209,7 @@ fn job_lookahead_file_only_guards_and_stall_finalization() {
         .on_session(move |s, src| {
             assert_eq!(src.info().stream_sizes(), [(64, 32); 2]);
             assert!(!src.is_gpu_resident());
-            s.core_mut().set_constrained_look(false);
+            s.set_constrained_look(false);
             s.set_detector(Box::new(Counter(obs)));
             s.set_detection_interval(1);
             Ok(())
@@ -272,7 +272,7 @@ fn job_lookahead_file_only_guards_and_stall_finalization() {
     .resolution(64, 32)
     .encoder_name("libx264")
     .on_session(|s, _| {
-        s.core_mut().set_constrained_look(false);
+        s.set_constrained_look(false);
         Ok(())
     })
     .run(&Arc::default());

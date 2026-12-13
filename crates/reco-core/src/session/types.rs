@@ -1,28 +1,22 @@
-//! Type definitions and builder for the stitching session.
-//!
-//! Shared run results, errors and progress types. GPU construction options
-//! and the auto-initializing builder are available with the `gpu` feature.
+//! Session types, configuration, progress reporting, and unified error enum.
 
 #[cfg(feature = "gpu")]
 use crate::calibration::Calibration;
-use crate::core::types::StitchCoreError;
 #[cfg(feature = "gpu")]
 use crate::gpu::yuv_converter::YuvConvertError;
 #[cfg(feature = "gpu")]
-use crate::gpu::{GpuContext, GpuError, OutputFormat};
+use crate::gpu::yuv_stack_packer::{PackerError, StackedAtlas};
+#[cfg(feature = "gpu")]
+use crate::gpu::{GpuError, OutputFormat};
 #[cfg(feature = "gpu")]
 use crate::render::PipelineError;
 #[cfg(feature = "gpu")]
 use crate::render::renderer::InputFormat;
 #[cfg(feature = "gpu")]
 use crate::render::viewport::ViewportSize;
-#[cfg(feature = "gpu")]
-use crate::session::sinks::SinkOptions;
-#[cfg(feature = "gpu")]
-use crate::sink::OutputSink;
 use crate::sink::SinkError;
 use crate::source::SourceError;
-
+use crate::stitch::StitchError;
 use thiserror::Error;
 
 /// Why a frame-processing loop stopped successfully.
@@ -45,9 +39,8 @@ pub struct RunResult {
 
 /// Compute the frame limit from optional duration and max-frames constraints.
 ///
-/// Both `duration_secs` and `max_frames` are optional. When both are provided,
-/// the stricter (lower) limit wins. Returns [`u64::MAX`] when neither is set,
-/// meaning "process all available frames".
+/// When both are provided, the stricter (lower) limit wins. Returns [`u64::MAX`]
+/// when neither is set. Non-positive `fps` falls back to `30.0`.
 pub fn compute_frame_limit(duration_secs: Option<f64>, max_frames: Option<u64>, fps: f64) -> u64 {
     let fps = if fps > 0.0 { fps } else { 30.0 };
     match (duration_secs, max_frames) {
@@ -58,24 +51,23 @@ pub fn compute_frame_limit(duration_secs: Option<f64>, max_frames: Option<u64>, 
     }
 }
 
-/// GPU configuration for creating a [`StitchSession`](super::StitchSession).
+/// GPU configuration for creating a [`Session`](super::Session) via [`Session::with_gpu`](super::Session::with_gpu).
 #[derive(Debug)]
 #[cfg(feature = "gpu")]
 pub struct SessionConfig {
-    /// Camera calibration data.
+    /// Camera calibration document.
     pub calibration: Calibration,
     /// Output viewport dimensions.
     pub viewport_size: ViewportSize,
     /// Physical-stream-to-logical-camera sampling layout.
     pub stream_layout: crate::source::StreamLayout,
-    /// GPU render target. [`OutputFormat::Rgb10a2Unorm`] selects P010 delivery
-    /// and requires even dimensions. Other targets retain NV12 delivery.
+    /// GPU render target format (`Rgb10a2Unorm` selects P010 delivery; others use NV12).
     pub output_format: OutputFormat,
     /// Input pixel format (YUV420P or NV12).
     pub input_format: InputFormat,
 }
 
-/// Progress information passed to the progress callback.
+/// Progress information passed to [`ProgressCallback`].
 #[derive(Debug, Clone)]
 pub struct FrameProgress {
     /// Number of frames processed so far.
@@ -84,236 +76,75 @@ pub struct FrameProgress {
     pub elapsed: std::time::Duration,
 }
 
-/// Callback for progress reporting during [`StitchSession::run`](super::StitchSession::run).
+/// Callback for progress reporting during [`Session::run`](super::Session::run).
 pub type ProgressCallback = Box<dyn FnMut(&FrameProgress) + Send>;
 
-/// Frame-loop configuration and the current input's capture identities.
-#[derive(Default)]
-pub(crate) struct FrameLoopContext {
-    /// Capture identities of the input currently being processed.
-    pub(crate) capture: Option<crate::source::CaptureTiming>,
-    /// The buffered producer already ran detection and tracking.
-    pub(crate) tracking_complete: bool,
-    /// Output frame duration, independent of decode and processing time.
-    pub(crate) frame_seconds: f32,
-    /// Maximum per-camera capture age in milliseconds for this frame, when available.
-    pub(crate) capture_age_ms: Option<f32>,
-    /// Whether at least one camera repeated its previous capture timestamp on this frame.
-    pub(crate) repeated_source: bool,
+/// Recorder hook for the GPU-packed stacked replay path.
+#[cfg(feature = "gpu")]
+pub trait StackedReplayGpuRecorder: Send {
+    /// Receive a packed YUV420P atlas ready from the triple-buffered staging ring.
+    fn record_atlas(&mut self, atlas: &StackedAtlas);
+    /// Best-effort flush of buffered bytes to disk.
+    fn flush(&mut self) {}
+    /// Finalize the recording when detached or when the session ends.
+    fn finish(&mut self) {}
 }
 
-/// Errors from [`StitchSession`](super::StitchSession). `Clone + Send + Sync` so consumers
-/// posting session results across thread boundaries (reco-gui export
-/// thread, reco-obs async init) can keep the typed enum instead of
-/// falling back to `Result<_, String>`.
+/// Unified error type for [`Session`](super::Session).
+///
+/// `Clone + Send + Sync` so worker-thread consumers carry typed errors across channels.
 #[derive(Debug, Clone, Error)]
 pub enum SessionError {
-    /// GPU initialization error.
+    /// The proposed calibration document is invalid.
+    #[error("invalid calibration: {0}")]
+    Calibration(#[from] crate::calibration::CalibrationError),
+    /// Applying this change requires reconstructing the session and its dependent state.
+    #[error("calibration change requires rebuilding the session: {0}")]
+    CalibrationRequiresRebuild(&'static str),
+    /// Stitch executor construction or rendering error.
+    #[error("executor: {0}")]
+    Executor(#[from] StitchError),
+    /// GPU initialization or readback error.
+    #[cfg(feature = "gpu")]
     #[error("GPU: {0}")]
-    #[cfg(feature = "gpu")]
     Gpu(#[from] GpuError),
-
     /// GPU pipeline error.
+    #[cfg(feature = "gpu")]
     #[error("pipeline: {0}")]
-    #[cfg(feature = "gpu")]
     Pipeline(#[from] PipelineError),
-
-    /// `StitchCore` error (wraps pipeline / readback / config).
-    #[error("core: {0}")]
-    Core(#[from] StitchCoreError),
-
-    /// GPU delivery conversion error.
-    #[error("YUV converter: {0}")]
+    /// GPU delivery conversion or readback error.
     #[cfg(feature = "gpu")]
+    #[error("YUV converter: {0}")]
     Delivery(#[from] YuvConvertError),
-
-    /// NV12 conversion error (CPU kernel).
+    /// GPU stacked-replay packer error.
+    #[cfg(feature = "gpu")]
+    #[error("stacked packer: {0}")]
+    StackedPacker(#[from] PackerError),
+    /// CPU NV12 conversion error.
     #[error("CPU NV12 conversion: {0}")]
     CpuNv12(#[from] crate::render::nv12_cpu::Nv12CpuError),
-
     /// Output sink error.
     #[error("sink: {0}")]
     Sink(#[from] SinkError),
-
-    /// Source error.
+    /// Frame source error.
     #[error("source: {0}")]
     Source(#[from] SourceError),
-
-    /// Metal interop error (macOS zero-copy).
-    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
-    #[error("Metal interop: {0}")]
-    MetalInterop(#[from] reco_interop::metal::MetalInteropError),
-
     /// Zero-copy setup or runtime error.
     #[error("zero-copy: {0}")]
     ZeroCopy(String),
-
+    /// Operation requires the GPU executor, but this session runs the CPU executor.
+    #[error("operation requires the GPU executor; this session runs the CPU executor")]
+    RequiresGpu,
     /// Missing or invalid configuration.
     #[error("config: {0}")]
     Config(String),
 }
 
-#[cfg(all(feature = "gpu", target_os = "windows"))]
-impl From<reco_interop::d3d11::D3d11InteropError> for SessionError {
-    fn from(e: reco_interop::d3d11::D3d11InteropError) -> Self {
-        Self::ZeroCopy(e.to_string())
-    }
-}
-
-// Compile-time assertion: every error type reachable
-// from the public session API is `Clone + Send + Sync`, so consumers
-// that post results to worker-thread channels (reco-gui export
-// thread, reco-obs async init) carry the typed error across the
-// boundary instead of stringifying. Regresses if a future variant
-// introduces a non-Clone wrapped error.
 const _: fn() = || {
     fn assert_clone_send_sync<T: Clone + Send + Sync + 'static>() {}
     assert_clone_send_sync::<SessionError>();
-    assert_clone_send_sync::<StitchCoreError>();
     assert_clone_send_sync::<crate::render::nv12_cpu::Nv12CpuError>();
     assert_clone_send_sync::<SinkError>();
     assert_clone_send_sync::<SourceError>();
     assert_clone_send_sync::<crate::detect::detector::DetectorError>();
 };
-
-/// Builder for constructing a [`StitchSession`](super::StitchSession) with sensible defaults.
-///
-/// Required fields: `calibration` and `stream_layout`. Everything else
-/// has defaults or is optional.
-///
-/// ```rust,ignore
-/// let session = StitchSession::builder()
-///     .calibration(cal)
-///     .stream_layout(vec![(1920, 1080); 2])
-///     .viewport_size(viewport)
-///     .gpu(gpu)
-///     .build()?;
-/// ```
-#[cfg(feature = "gpu")]
-pub struct StitchSessionBuilder {
-    pub(super) calibration: Option<Calibration>,
-    pub(super) viewport_size: Option<ViewportSize>,
-    pub(super) stream_layout: Option<crate::source::StreamLayout>,
-    pub(super) output_format: OutputFormat,
-    pub(super) input_format: InputFormat,
-    pub(super) gpu: Option<GpuContext>,
-    pub(super) sinks: Vec<(Box<dyn OutputSink>, SinkOptions)>,
-    pub(super) detector: Option<Box<dyn crate::detect::detector::Detector>>,
-    pub(super) detection_interval: u64,
-}
-
-#[cfg(feature = "gpu")]
-impl StitchSessionBuilder {
-    /// Set the camera calibration (required).
-    pub fn calibration(mut self, cal: Calibration) -> Self {
-        self.calibration = Some(cal);
-        self
-    }
-
-    /// Set the output viewport size. Defaults to 1920x1080 if not set.
-    pub fn viewport_size(mut self, viewport_size: ViewportSize) -> Self {
-        self.viewport_size = Some(viewport_size);
-        self
-    }
-
-    /// Set the physical-stream-to-logical-camera layout (required).
-    /// Accepts either `Vec<(u32, u32)>` (1:1 separate streams) or an explicit
-    /// [`StreamLayout`](crate::source::StreamLayout).
-    pub fn stream_layout(mut self, layout: impl Into<crate::source::StreamLayout>) -> Self {
-        self.stream_layout = Some(layout.into());
-        self
-    }
-
-    /// Set the GPU render target format.
-    ///
-    /// Defaults to [`OutputFormat::Rgba8Unorm`] for NV12 delivery.
-    /// Select [`OutputFormat::Rgb10a2Unorm`] for P010 delivery.
-    pub fn output_format(mut self, format: OutputFormat) -> Self {
-        self.output_format = format;
-        self
-    }
-
-    /// Set the input pixel format.
-    ///
-    /// Defaults to [`InputFormat::Yuv420p`].
-    pub fn input_format(mut self, format: InputFormat) -> Self {
-        self.input_format = format;
-        self
-    }
-
-    /// Provide a pre-initialized GPU context.
-    ///
-    /// If not set, the builder will auto-detect the best available GPU.
-    pub fn gpu(mut self, gpu: GpuContext) -> Self {
-        self.gpu = Some(gpu);
-        self
-    }
-
-    /// Attach an output sink (see
-    /// [`StitchSession::add_sink`](super::StitchSession::add_sink)).
-    pub fn sink(mut self, sink: Box<dyn OutputSink>, options: SinkOptions) -> Self {
-        self.sinks.push((sink, options));
-        self
-    }
-
-    /// Attach a [`Detector`](crate::detect::detector::Detector).
-    pub fn detector(mut self, detector: Box<dyn crate::detect::detector::Detector>) -> Self {
-        self.detector = Some(detector);
-        self
-    }
-
-    /// Set the detection interval (run detection every N frames).
-    ///
-    /// `1` = every frame (default), `3` = every 3rd frame, etc.
-    /// Detection is expensive (YOLO at 2-20ms/frame), so skipping
-    /// frames lets the render loop run faster while the panner
-    /// interpolates using the latest detections.
-    pub fn detection_interval(mut self, interval: u64) -> Self {
-        self.detection_interval = interval.max(1);
-        self
-    }
-
-    /// Build the session, initializing GPU if not provided.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError`] if required fields are missing or GPU
-    /// initialization fails.
-    pub fn build(self) -> Result<super::StitchSession, SessionError> {
-        let calibration = self.calibration.ok_or_else(|| {
-            SessionError::Config("StitchSessionBuilder: calibration is required".into())
-        })?;
-        let stream_layout = self.stream_layout.ok_or_else(|| {
-            SessionError::Config("StitchSessionBuilder: stream_layout is required".into())
-        })?;
-
-        let viewport_size = self.viewport_size.unwrap_or(ViewportSize {
-            width: 1920,
-            height: 1080,
-        });
-
-        let gpu = match self.gpu {
-            Some(g) => g,
-            None => GpuContext::new_blocking()?,
-        };
-
-        let config = SessionConfig {
-            calibration,
-            viewport_size,
-            stream_layout,
-            output_format: self.output_format,
-            input_format: self.input_format,
-        };
-
-        let mut session = super::StitchSession::with_gpu(gpu, config)?;
-        session.set_detection_interval(self.detection_interval);
-
-        for (sink, options) in self.sinks {
-            session.add_sink(sink, options)?;
-        }
-        if let Some(det) = self.detector {
-            session.set_detector(det);
-        }
-        Ok(session)
-    }
-}

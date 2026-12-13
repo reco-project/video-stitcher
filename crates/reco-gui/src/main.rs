@@ -306,10 +306,8 @@ fn build_bug_report(state: &AppState, app_weak: &slint::Weak<RecoApp>) -> String
     let gpu = state
         .bridge
         .as_ref()
-        .map(|b| {
-            let g = b.engine().gpu();
-            format!("{} ({:?})", g.gpu_name(), g.backend_name())
-        })
+        .and_then(|b| b.session().gpu())
+        .map(|g| format!("{} ({:?})", g.gpu_name(), g.backend_name()))
         .unwrap_or_else(|| "no GPU context".into());
 
     let version = format!(
@@ -471,15 +469,15 @@ impl PreviewBookmark {
     }
 }
 
-fn preview_pose_control(engine: Option<&reco_core::core::StitchCore>) -> PoseControl {
+fn preview_pose_control(session: Option<&reco_core::Session>) -> PoseControl {
     let mut config = PoseControlConfig {
         fov_min_degrees: FOV_MIN,
         fov_max_degrees: FOV_MAX,
         invert_drag_x: true,
         ..PoseControlConfig::default()
     };
-    if let Some(engine) = engine {
-        config.rest_pose = engine
+    if let Some(session) = session {
+        config.rest_pose = session
             .calibration()
             .world_to_render_pose(reco_core::geometry::WorldPose::default());
     }
@@ -768,7 +766,7 @@ impl AppState {
             PREVIEW_HEIGHT_DEFAULT,
         )
         .map_err(|e| format!("GPU init error: {e}"))?;
-        bridge.engine_mut().set_show_seam_line(
+        bridge.session_mut().set_show_seam_line(
             self.show_seam_line
                 && cal
                     .projection
@@ -783,7 +781,7 @@ impl AppState {
     fn set_show_seam_line(&mut self, show: bool) {
         self.show_seam_line = show;
         if let Some(bridge) = self.bridge.as_mut() {
-            bridge.engine_mut().set_show_seam_line(show);
+            bridge.session_mut().set_show_seam_line(show);
             self.preview_dirty = true;
         }
     }
@@ -811,23 +809,23 @@ impl AppState {
     fn apply_calibration(
         &mut self,
         calibration: Calibration,
-    ) -> Result<(), reco_core::core::types::StitchCoreError> {
+    ) -> Result<(), reco_core::session::SessionError> {
         if let Some(bridge) = self.bridge.as_mut() {
-            let previous_framing = &bridge.engine().calibration().framing;
+            let previous_framing = &bridge.session().calibration().framing;
             let world = (previous_framing.tilt != calibration.framing.tilt
                 || previous_framing.roll != calibration.framing.roll)
                 .then(|| {
                     bridge
-                        .engine()
+                        .session()
                         .calibration()
                         .render_to_world_pose(self.pose.current_pose())
                 });
             bridge
-                .engine_mut()
+                .session_mut()
                 .update_calibration_preview(calibration.clone())?;
             if let Some(world) = world {
                 self.pose
-                    .set_pose(bridge.engine().calibration().world_to_render_pose(world));
+                    .set_pose(bridge.session().calibration().world_to_render_pose(world));
             }
         } else {
             calibration.validate()?;
@@ -979,7 +977,7 @@ impl AppState {
         let path_display = path.display().to_string();
         if let Some(bridge) = self.bridge.as_mut() {
             let _ = bridge
-                .engine_mut()
+                .session_mut()
                 .update_calibration_preview(saved.clone());
         }
         self.calibration = Some(saved);
@@ -1136,7 +1134,7 @@ impl AppState {
 
         let mut bridge = self.build_bridge(cal, source_sizes)?;
         playback
-            .prepare_preview(bridge.engine_mut())
+            .prepare_preview(bridge.session_mut())
             .map_err(|e| e.to_string())?;
 
         self.cancel_calibration();
@@ -1297,8 +1295,8 @@ impl AppState {
 
     /// Redraw the accepted frame, preparing a new selection when one is available.
     fn render_current(&mut self) -> Option<slint::Image> {
-        let engine = self.bridge.as_mut()?.engine_mut();
-        if let Err(e) = self.playback.prepare_preview(engine) {
+        let session = self.bridge.as_mut()?.session_mut();
+        if let Err(e) = self.playback.prepare_preview(session) {
             log::error!("Preview preparation failed: {e}");
             return None;
         }
@@ -1310,14 +1308,14 @@ impl AppState {
         // Lens preview mode: render single camera flat
         if self.lens_preview_active {
             let bridge = self.bridge.as_mut()?;
-            let cal = bridge.engine().calibration();
+            let cal = bridge.session().calibration();
             if !supports_lens_preview(cal) {
                 return None;
             }
             let camera = usize::from(
                 self.lens_preview_side == "right" && cal.projection.camera_count() >= 2,
             );
-            let source_size = *bridge.engine().source_sizes().get(camera)?;
+            let source_size = *bridge.session().source_sizes().get(camera)?;
             let size = capped_lens_preview_size(source_size, bridge.viewport_size());
             let params = cal.lenses.get(camera)?.clone();
             return match bridge.render_lens_preview(frame, camera, size, &params) {
@@ -1439,7 +1437,7 @@ impl AppState {
                         .map_err(|error| error.to_string())?;
                 }
                 candidate
-                    .prepare_preview(bridge.engine_mut())
+                    .prepare_preview(bridge.session_mut())
                     .map_err(|error| error.to_string())
             })();
             if let Err(error) = result {
@@ -1482,7 +1480,7 @@ impl AppState {
             )
             .map_err(|error| error.to_string())?;
         candidate
-            .prepare_preview(bridge.engine_mut())
+            .prepare_preview(bridge.session_mut())
             .map_err(|error| error.to_string())?;
         self.playback = candidate;
         self.preview_dirty = true;
@@ -1532,18 +1530,18 @@ impl AppState {
 
     /// Restore the calibrated world-space rest direction as render-space input.
     fn reset_view(&mut self) {
-        self.pose = preview_pose_control(self.bridge.as_ref().map(|bridge| bridge.engine()));
+        self.pose = preview_pose_control(self.bridge.as_ref().map(|bridge| bridge.session()));
         self.preview_dirty = true;
     }
 
-    /// Accept the render-space input through the engine, discarding blocked deltas.
+    /// Accept the render-space input through the session, discarding blocked deltas.
     fn clamp_targets(&mut self) -> bool {
         let Some(bridge) = self.bridge.as_mut() else {
             return false;
         };
-        let renderer = bridge.engine_mut();
-        renderer.set_constrained_look(self.use_constrained_look);
-        let result = self.pose.constrain(renderer);
+        let session = bridge.session_mut();
+        session.set_constrained_look(self.use_constrained_look);
+        let result = self.pose.constrain(session);
         if let Err(error) = result {
             if !self.coverage_error_reported {
                 log::error!("Cannot fit preview: {error}");
@@ -4037,12 +4035,7 @@ fn main() -> anyhow::Result<()> {
                                     e.clone(),
                                 ),
                                 reco_io::stitch_job::StitchError::Session(
-                                    reco_core::session::types::SessionError::Config(detail),
-                                )
-                                | reco_io::stitch_job::StitchError::Session(
-                                    reco_core::session::types::SessionError::Core(
-                                        reco_core::core::types::StitchCoreError::Config(detail),
-                                    ),
+                                    reco_core::session::SessionError::Config(detail),
                                 ) => ("Export failed", detail.clone()),
                                 other => (
                                     "Export failed",
@@ -4453,10 +4446,8 @@ fn update_preview_ui(
                     let gpu = s
                         .bridge
                         .as_ref()
-                        .map(|b| {
-                            let g = b.engine().gpu();
-                            format!("{} ({:?})", g.gpu_name(), g.backend_name())
-                        })
+                        .and_then(|b| b.session().gpu())
+                        .map(|g| format!("{} ({:?})", g.gpu_name(), g.backend_name()))
                         .unwrap_or_else(|| "unknown".into());
                     let os = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
                     let (ai_status, _) = ai_capability_summary();

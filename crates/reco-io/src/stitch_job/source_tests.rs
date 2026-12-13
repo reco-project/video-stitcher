@@ -154,7 +154,7 @@ fn lifecycle(gpu: bool) {
                     .lookahead(lookahead)
                     .lookahead_memory_limit(1024 * 1024)
                     .on_session(|session, _| {
-                        session.core_mut().set_constrained_look(false);
+                        session.set_constrained_look(false);
                         Ok(())
                     })
                     .on_finalizing(move || {

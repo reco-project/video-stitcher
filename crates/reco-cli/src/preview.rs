@@ -10,10 +10,10 @@
 //! - Q / Escape: quit
 //!
 //! This module is intentionally CLI-only. Rendering and recording delivery are
-//! handled by `StitchSession` in reco-core. What remains here is the winit event
+//! handled by `Session` in reco-core. What remains here is the winit event
 //! loop, surface management, input handling, and frame pacing - all tightly
 //! coupled to the CLI preview window. Other consumers use their own event loops
-//! and call the same `StitchSession` API directly.
+//! and call the same `Session` API directly.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -22,10 +22,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
-use reco_core::core::PreviewFrame;
 use reco_core::pose_control::{ControlIntent, PoseControl, PoseControlConfig};
 use reco_core::render::viewport::ViewportSize;
-use reco_core::session::{SinkOptions, StitchSession};
+use reco_core::session::{PreviewFrame, Session, SinkOptions};
 use reco_core::source::{FrameSource, SourceInfo};
 use reco_core::stitch::{Executor, GpuExecutor, GpuExecutorConfig};
 use winit::application::ApplicationHandler;
@@ -245,7 +244,7 @@ struct App {
     preview: Option<PreviewFrame>,
     source: Option<reco_io::OpenedSource>,
     decoder_cleanup: reco_io::DecoderCleanup,
-    session: Option<StitchSession>,
+    session: Option<Session>,
     surface: Option<reco_core::wgpu::Surface<'static>>,
     window: Option<Arc<Window>>,
     surface_format: reco_core::wgpu::TextureFormat,
@@ -310,7 +309,7 @@ impl App {
             vec![]
         };
         surface.configure(
-            session.gpu().device(),
+            session.gpu().expect("GPU preview session").device(),
             &reco_core::wgpu::SurfaceConfiguration {
                 usage: reco_core::wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: self.surface_format,
@@ -430,13 +429,13 @@ impl App {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        let mut draft = session.core().calibration().clone();
+        let mut draft = session.calibration().clone();
         edit(&mut draft);
         if let Err(error) = session.update_calibration_preview(draft) {
             eprintln!("Calibration unchanged: {error}");
             return;
         }
-        self.cal = session.core().calibration().clone();
+        self.cal = session.calibration().clone();
         self.needs_redraw = true;
     }
 
@@ -488,8 +487,8 @@ impl App {
     /// Resolve each input against the accepted pose, discarding blocked movement.
     fn apply_camera(&mut self) {
         if let Some(session) = &mut self.session {
-            session.core_mut().set_constrained_look(self.clamp_enabled);
-            match self.pose.constrain(session.core_mut()) {
+            session.set_constrained_look(self.clamp_enabled);
+            match self.pose.constrain(session) {
                 Ok(()) => self.coverage_error_reported = false,
                 Err(error) => {
                     if !self.coverage_error_reported {
@@ -590,19 +589,14 @@ impl App {
             },
         )
         .context("Create preview executor")?;
-        let mut session = StitchSession::with_executor(Executor::Gpu(Box::new(executor)))
-            .context("Create preview session")?;
+        let mut session = Session::with_executor(Executor::Gpu(Box::new(executor)));
         session.set_nominal_fps(self.fps);
         let initial_world = reco_core::geometry::WorldPose {
             fov_degrees: self.pose.target_pose().fov_degrees,
             ..Default::default()
         };
-        self.pose.set_target(
-            session
-                .core()
-                .calibration()
-                .world_to_render_pose(initial_world),
-        );
+        self.pose
+            .set_target(session.calibration().world_to_render_pose(initial_world));
 
         let gpu_name = session.gpu_name().to_owned();
         self.session = Some(session);
@@ -983,13 +977,13 @@ impl ApplicationHandler for App {
         if !self.is_recording()
             && let Some(session) = &mut self.session
         {
-            let before = session.core().output_dims();
+            let before = session.output_dims();
             match session.resize_preview(self.width, self.height) {
                 Ok(()) => {
-                    if session.core().output_dims() != before {
+                    if session.output_dims() != before {
                         self.needs_redraw = true;
-                        needs_clamp = self.clamp_enabled
-                            && session.core().coverage_max_fov_degrees().is_none();
+                        needs_clamp =
+                            self.clamp_enabled && session.coverage_max_fov_degrees().is_none();
                     }
                 }
                 Err(error) => {

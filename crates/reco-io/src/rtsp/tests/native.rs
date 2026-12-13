@@ -2,10 +2,10 @@
 
 use super::*;
 use crate::ffmpeg::decoder::VideoDecoder;
-use reco_core::core::types::StackedReplayGpuRecorder;
 use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
 use reco_core::gpu::GpuContext;
 use reco_core::gpu::yuv_stack_packer::{OutputTileSize, StackGridLayout, StackedAtlas};
+use reco_core::session::StackedReplayGpuRecorder;
 use reco_interop::cuda::{cuda_2d_copy_dtoh, cuda_ensure_context};
 
 fn options() -> RtspConfig {
@@ -163,15 +163,13 @@ fn native_rtsp_job_preserves_detection_and_encoded_lookahead() {
         .max_frames(20)
         .on_session(move |session, source| {
             assert!(source.is_gpu_resident());
-            session.core_mut().set_constrained_look(false);
+            session.set_constrained_look(false);
             session.set_detection_interval(1);
             session.set_detector(Box::new(Probe(samples)));
-            session
-                .enable_gpu_stacked_replay(
-                    StackGridLayout::vstack(128, 96, 2).unwrap(),
-                    OutputTileSize::unscaled(128, 96),
-                )
-                .map_err(reco_core::session::types::SessionError::from)?;
+            session.enable_gpu_stacked_replay(
+                StackGridLayout::vstack(128, 96, 2).unwrap(),
+                OutputTileSize::unscaled(128, 96),
+            )?;
             session.set_stacked_gpu_recorder(Box::new(ReplayProbe(recorded)));
             Ok(())
         })

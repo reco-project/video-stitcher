@@ -13,7 +13,7 @@ Stitch two camera feeds into a seamless panoramic sports view with AI-powered au
 - **Zero-copy decode** - Supported batch and interactive file preview paths share native decode surfaces with the GPU.
 - **AI ball + player tracking** - YOLO detection via ONNX Runtime (CPU / CUDA / TensorRT / CoreML / DirectML), native TensorRT `.engine`, native CoreML `.mlmodelc`, or NCNN, with lookahead and density-peak player clustering
 - **Automatic calibration** - Direct image alignment with optional lens profiles, estimated optics, independent overlap checks and audio / IMU temporal sync
-- **Live production** - GStreamer camera ingest (Linux / Jetson CSI), push-based `StitchCore::submit_frame` for live streams, stacked-video pack/unpack
+- **Live production** - GStreamer camera ingest (Linux / Jetson CSI), push-based `Session::submit_frame` for live streams, stacked-video pack/unpack
 - **Cross-platform** - Linux / macOS / Windows desktop, NVIDIA Jetson Orin, cloud workers
 
 ## Quick start
@@ -112,7 +112,7 @@ reco-gui         Slint desktop consumer with wgpu preview + export UI.
 
 **Dependency direction:** `reco-cli` and `reco-gui` sit at the top (`reco-cli` accesses `reco-detect` through `reco-autocam`), `reco-autocam` optionally uses `reco-detect`, `reco-calibrate` optionally uses `reco-io` (`io` feature), every engine/consumer crate builds on `reco-core`, and `reco-core` / `reco-io` / `reco-detect` build on `reco-interop` for GPU/OS hardware FFI.
 
-Push-based is the canonical ingestion path: consumers call `StitchCore::submit_frame` with a per-camera host `FrameSet` each frame, while interactive consumers use `StitchSession` (`prepare_preview_frame` / `present_preview_frame`) or `StitchCore::prepare_preview_frame` + `StitchCore::render_to_view`. Batch file processing (`StitchSession::run`) is a thin pull-adapter on top.
+`Session` unifies push, interactive preview, and batch ingestion: consumers can push frames via `Session::submit_frame`, drive interactive preview/quick recording via `prepare_preview_frame` / `present_preview_frame` / `render_to_view`, or run pull-based batch pipelines via `Session::run`.
 
 ## Building
 

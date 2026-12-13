@@ -11,7 +11,7 @@ Reco can automatically frame and follow the match inside the stitched panorama, 
 ## Field ROI & Frame Deduplication
 
 - **Field ROI** — Restricts detections to a user-defined four-corner field region so sidelines, crowds, and adjacent fields are ignored (covered by `crates/reco-autocam/tests/roi_filter.rs`).
-- **Capture identity** — When the source supplies per-camera capture timestamps (`CaptureTiming`), already-analyzed frames are not re-inferred on reuse (failed inference may be retried), and stale observations expire automatically when the source declares a `max_age_us` age bound (`crates/reco-core/src/core/pose.rs`, `crates/reco-core/src/session/tests/capture_identity.rs`).
+- **Capture identity** — When the source supplies per-camera capture timestamps (`CaptureTiming`), already-analyzed frames are not re-inferred on reuse (failed inference may be retried), and stale observations expire automatically when the source declares a `max_age_us` age bound (`crates/reco-core/src/session/pose.rs`, `crates/reco-core/src/session/tests.rs`).
 
 ## Detection Backends
 

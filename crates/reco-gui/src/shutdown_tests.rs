@@ -3,7 +3,7 @@
 use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::projection::Cylinder;
 use reco_core::render::viewport::ViewportSize;
-use reco_core::session::{SinkOptions, StitchSession};
+use reco_core::session::{Session, SinkOptions};
 use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
 use reco_core::stitch::{CpuExecutor, Executor};
 
@@ -62,7 +62,7 @@ fn application_drop_cancels_export_and_drains_recording() {
         false,
     )
     .unwrap();
-    let mut session = StitchSession::with_executor(Executor::Cpu(Box::new(cpu))).unwrap();
+    let mut session = Session::with_executor(Executor::Cpu(Box::new(cpu)));
     let recorded = Arc::new(AtomicBool::new(false));
     session
         .add_sink(

@@ -1,34 +1,29 @@
 //! NCNN selection at the shared consumer boundary.
 
-use reco_core::detect::{
-    DetectionTarget,
-    detector::{ChromaPlanes, Detector, DetectorFrame, YuvView},
-    panner::Panner,
-    tracker::Tracker,
-};
-
 use super::*;
+use reco_core::calibration::{Calibration, Framing, Lens};
+use reco_core::detect::detector::{ChromaPlanes, DetectorFrame, YuvView};
+use reco_core::projection::CameraRig;
+use reco_core::render::viewport::ViewportSize;
+use reco_core::stitch::{CpuExecutor, Executor};
 
-struct Target {
-    sizes: Vec<(u32, u32)>,
-    detector: Option<Box<dyn Detector>>,
-}
-
-impl DetectionTarget for Target {
-    fn set_detection_filter(&mut self, _: Option<Box<dyn reco_core::detect::DetectionFilter>>) {}
-    fn set_detector(&mut self, detector: Box<dyn Detector>) {
-        self.detector = Some(detector);
-    }
-    fn set_detection_interval(&mut self, _: u64) {}
-    fn set_ball_tracker(&mut self, _: Box<dyn Tracker>) {}
-    fn set_player_tracker(&mut self, _: Box<dyn Tracker>) {}
-    fn set_panner(&mut self, _: Box<dyn Panner>) {}
-    fn source_sizes(&self) -> &[(u32, u32)] {
-        &self.sizes
-    }
-    fn gpu(&self) -> Option<&reco_core::gpu::GpuContext> {
-        None
-    }
+fn stereo_session(sizes: Vec<(u32, u32)>) -> reco_core::Session {
+    let cal = Calibration::new(
+        sizes.iter().map(|&(w, h)| Lens::flat(w, h)).collect(),
+        CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+        Framing::default(),
+    );
+    let exec = CpuExecutor::new(
+        cal,
+        ViewportSize {
+            width: 16,
+            height: 16,
+        },
+        sizes,
+        false,
+    )
+    .unwrap();
+    reco_core::Session::with_executor(Executor::Cpu(Box::new(exec)))
 }
 
 #[test]
@@ -45,30 +40,32 @@ fn host_ncnn_supports_mixed_sizes_in_both_camera_orders() {
         .collect();
     std::fs::write(model.path().join("model.ncnn.bin"), weights).unwrap();
     for sizes in [vec![(6, 4), (4, 6)], vec![(4, 6), (6, 4)]] {
-        let mut target = Target {
-            sizes,
-            detector: None,
-        };
+        let mut session = stereo_session(sizes.clone());
         let config = AutocamConfig::new(model.path());
-        assert!(setup_autocam(&mut target, &config, 30.0, false).unwrap());
-        let detector = target.detector.as_mut().unwrap();
-        assert_eq!(detector.name(), "ncnn");
-        for (camera, &(width, height)) in target.sizes.iter().enumerate() {
-            let detections = detector
-                .detect(
+        assert!(setup_autocam(&mut session, &config, 30.0, false).unwrap());
+        assert!(session.detection_due(0));
+        let frames: Vec<_> = sizes
+            .iter()
+            .enumerate()
+            .map(|(camera, &(width, height))| {
+                (
                     camera,
-                    &DetectorFrame::Yuv(YuvView {
+                    DetectorFrame::Yuv(YuvView {
                         y: &[100; 24],
                         chroma: ChromaPlanes::Nv12 { uv: &[128; 12] },
                         width,
                         height,
                     }),
                 )
-                .unwrap();
-            assert_eq!(detections.len(), 1);
-            assert_eq!(detections[0].camera, camera);
-            assert!((detections[0].center_x - 0.5).abs() < 0.01);
-            assert!((detections[0].center_y - 0.5).abs() < 0.01);
+            })
+            .collect();
+        session.run_detection_frames(&frames, &[]).unwrap();
+        let dets = session.last_detections();
+        assert_eq!(dets.len(), 2);
+        for (camera, d) in dets.iter().enumerate() {
+            assert_eq!(d.camera, camera);
+            assert!((d.camera_center.0 - 0.5).abs() < 0.01);
+            assert!((d.camera_center.1 - 0.5).abs() < 0.01);
         }
     }
 }
@@ -76,12 +73,9 @@ fn host_ncnn_supports_mixed_sizes_in_both_camera_orders() {
 #[test]
 fn gpu_resident_ncnn_fails_setup_instead_of_silently_skipping_detection() {
     let model = tempfile::tempdir().unwrap();
-    let mut target = Target {
-        sizes: vec![(6, 4); 2],
-        detector: None,
-    };
+    let mut session = stereo_session(vec![(6, 4); 2]);
     let error =
-        setup_autocam(&mut target, &AutocamConfig::new(model.path()), 30.0, true).unwrap_err();
+        setup_autocam(&mut session, &AutocamConfig::new(model.path()), 30.0, true).unwrap_err();
     assert!(error.to_string().contains("NCNN requires host YUV"));
-    assert!(target.detector.is_none());
+    assert!(!session.detection_due(0));
 }

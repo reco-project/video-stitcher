@@ -1,0 +1,510 @@
+//! Detection scheduling, capture identity dedup, observation-age expiry, and tracker/panner dispatch.
+
+use std::time::{Duration, Instant};
+
+use super::{Session, SessionError};
+use crate::detect::detector::{ChromaPlanes, Detection, DetectorError, DetectorFrame, YuvView};
+use crate::detect::mapped_detection::MappedDetection;
+use crate::detect::panner::PanContext;
+use crate::detect::pipeline_event::PipelineEvent;
+use crate::detect::tracker::WorldState;
+use crate::geometry::{CameraIndex, WorldPose};
+use crate::source::{CaptureTiming, FrameSet};
+
+impl Session {
+    /// Whether detection is scheduled to run at `index` (always true at index 0 when attached).
+    pub fn detection_due(&self, index: u64) -> bool {
+        self.detector.is_some()
+            && self.detection_interval > 0
+            && index.is_multiple_of(self.detection_interval)
+    }
+
+    pub(super) fn emit_ai_events(
+        &mut self,
+        frame_start_ms: Option<f64>,
+        world_ms: f64,
+        detections: Vec<MappedDetection>,
+        decision: Option<(WorldState, WorldPose)>,
+    ) {
+        let Some(sink) = self.event_sink.as_deref_mut() else {
+            return;
+        };
+        let frame_index = self.frame_count;
+        if let Some(timestamp_ms) = frame_start_ms {
+            sink.emit(PipelineEvent::FrameStart {
+                frame_index,
+                timestamp_ms,
+            });
+        }
+        sink.emit(PipelineEvent::MappedDetections {
+            frame_index,
+            detections,
+        });
+        if let Some((world, pose)) = decision {
+            sink.emit(PipelineEvent::WorldState {
+                frame_index,
+                timestamp_ms: world_ms,
+                players: world.players,
+                ball: world.ball,
+            });
+            sink.emit(PipelineEvent::PanDecision { frame_index, pose });
+            if let Some(dbg) = self
+                .panner
+                .as_ref()
+                .and_then(|p| p.debug_event(frame_index))
+            {
+                sink.emit(dbg);
+            }
+        }
+    }
+
+    pub(super) fn request_current_pose(&mut self) -> WorldPose {
+        let ms = self
+            .session_start
+            .map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
+        let idx = self.frame_count;
+        let decision = if self.panner.is_some() {
+            let world = self.update_trackers(idx, ms);
+            let pose = self.decide_pose_with_lookahead(&world, &[], idx, ms);
+            Some((world, pose))
+        } else {
+            self.fresh_cameras.clear();
+            None
+        };
+        let dets = self.last_detections.clone();
+        self.emit_ai_events(None, ms, dets, decision);
+        self.requested_world_pose
+    }
+
+    /// Update trackers only (no panner advance), consuming measurement freshness once.
+    pub fn update_trackers(&mut self, _index: u64, timestamp_ms: f64) -> WorldState {
+        let world = crate::detect::panner::run_trackers(
+            self.player_tracker.as_mut(),
+            self.ball_tracker.as_mut(),
+            &self.last_detections,
+            &self.fresh_cameras,
+            timestamp_ms,
+        );
+        self.fresh_cameras.clear();
+        world
+    }
+
+    pub(crate) fn decide_pose_with_lookahead(
+        &mut self,
+        world: &WorldState,
+        futures: &[WorldState],
+        index: u64,
+        timestamp_ms: f64,
+    ) -> WorldPose {
+        let Some(panner) = self.panner.as_mut() else {
+            return self.requested_world_pose;
+        };
+        let ctx = PanContext {
+            frame_index: index,
+            timestamp_ms,
+            previous_pose: self.requested_world_pose,
+            calibration: self.executor.calibration(),
+        };
+        self.requested_world_pose = panner.decide_with_lookahead(world, futures, &ctx);
+        self.requested_world_pose
+    }
+
+    /// Run the attached detector over per-camera frames with capture-time dedup and world mapping.
+    pub fn run_detection_frames(
+        &mut self,
+        frames: &[(CameraIndex, DetectorFrame<'_>)],
+        capture_times_us: &[i64],
+    ) -> Result<(), SessionError> {
+        let layout = self.stream_layout();
+        let count = self.calibration().projection.camera_count();
+        if self.detector.is_some() && layout.is_packed() {
+            return Err(SessionError::Config(
+                "object detection is not supported on frame-packed (stacked) streams".into(),
+            ));
+        }
+        if (!capture_times_us.is_empty() && capture_times_us.len() != layout.stream_count())
+            || capture_times_us.iter().any(|&t| t < 0)
+            || frames.iter().any(|(cam, _)| *cam >= count)
+        {
+            return Err(SessionError::Config(
+                "detection cameras and capture times must match the calibration".into(),
+            ));
+        }
+        for (cam, _) in frames {
+            if let (Some(&time), Some(Some(last))) = (
+                capture_times_us.get(layout.camera_stream(*cam)),
+                self.detected_capture_times.get(*cam),
+            ) && time < *last
+            {
+                return Err(SessionError::Config(
+                    "capture time precedes an already analysed image".into(),
+                ));
+            }
+        }
+        let camera_streams: Vec<usize> = (0..count).map(|c| layout.camera_stream(c)).collect();
+        let Some(ref mut detector) = self.detector else {
+            return Ok(());
+        };
+        self.detected_capture_times.resize(count, None);
+        let (mut out, mut unsupported) = (Vec::new(), None);
+        for (cam, frame) in frames {
+            let cap_t = capture_times_us.get(camera_streams[*cam]).copied();
+            if cap_t.is_some() && self.detected_capture_times[*cam] == cap_t {
+                continue;
+            }
+            match detector.detect(*cam, frame) {
+                Ok(v) => {
+                    self.detected_capture_times[*cam] = cap_t;
+                    if !self.fresh_cameras.contains(cam) {
+                        self.fresh_cameras.push(*cam);
+                    }
+                    self.last_detections.retain(|d| d.camera != *cam);
+                    out.retain(|d: &Detection| d.camera != *cam);
+                    out.extend(v);
+                }
+                Err(error) => {
+                    if !self.fresh_cameras.contains(cam) {
+                        self.last_detections.retain(|d| d.camera != *cam);
+                    }
+                    match error {
+                        DetectorError::UnsupportedFrameKind => {
+                            unsupported.get_or_insert_with(|| {
+                                SessionError::Config(format!(
+                                    "detector '{}' does not support {} input for camera {cam}",
+                                    detector.name(),
+                                    frame.variant_name()
+                                ))
+                            });
+                        }
+                        error => {
+                            log::warn!("Session detector '{}' {cam:?}: {error}", detector.name())
+                        }
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            let mapped = match self.map_detections(out) {
+                Ok(m) => m,
+                Err(error) => {
+                    self.clear_detection_cache();
+                    return Err(error);
+                }
+            };
+            self.last_detections.extend(mapped);
+            self.last_detections.sort_by_key(|d| d.camera);
+        }
+        unsupported.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn expire_observations(
+        &mut self,
+        capture: Option<&CaptureTiming>,
+        frame_seconds: f32,
+    ) -> Result<(), SessionError> {
+        let Some(capture) = capture else {
+            return Ok(());
+        };
+        capture
+            .validate(self.stream_layout().stream_count())
+            .map_err(SessionError::Config)?;
+        let Some(max_age) = capture.max_age_us else {
+            return Ok(());
+        };
+        let interval_us =
+            (f64::from(frame_seconds) * 1_000_000.0 * self.detection_interval as f64).ceil();
+        if !interval_us.is_finite() || interval_us <= 0.0 || interval_us >= u64::MAX as f64 {
+            return Err(SessionError::Config(
+                "invalid detection interval duration".into(),
+            ));
+        }
+        let limit = max_age.checked_add(interval_us as u64).ok_or_else(|| {
+            SessionError::Config("observation retention duration overflow".into())
+        })?;
+        let retained = |cam: usize| {
+            self.detected_capture_times
+                .get(cam)
+                .copied()
+                .flatten()
+                .is_some_and(|t| t <= capture.at_us && (capture.at_us - t) as u64 <= limit)
+        };
+        self.last_detections.retain(|d| retained(d.camera));
+        self.fresh_cameras.retain(|&cam| retained(cam));
+        Ok(())
+    }
+
+    pub(crate) fn run_cpu_detection(
+        &mut self,
+        frame: &FrameSet,
+        capture_times_us: &[i64],
+    ) -> Result<(), SessionError> {
+        if self.detector.is_some() && self.stream_layout().is_packed() {
+            return Err(SessionError::Config(
+                "object detection is not supported on frame-packed (stacked) streams".into(),
+            ));
+        }
+        frame
+            .validate_host_images(self.source_sizes())
+            .map_err(SessionError::Config)?;
+        let frames: Vec<_> = match frame {
+            FrameSet::Yuv420p(cams) => cams
+                .iter()
+                .enumerate()
+                .map(|(c, d)| {
+                    (
+                        c,
+                        DetectorFrame::Yuv(YuvView {
+                            y: &d.y,
+                            chroma: ChromaPlanes::Yuv420p { u: &d.u, v: &d.v },
+                            width: d.size.0,
+                            height: d.size.1,
+                        }),
+                    )
+                })
+                .collect(),
+            FrameSet::Nv12(cams) => cams
+                .iter()
+                .enumerate()
+                .map(|(c, d)| {
+                    (
+                        c,
+                        DetectorFrame::Yuv(YuvView {
+                            y: &d.y,
+                            chroma: ChromaPlanes::Nv12 { uv: &d.uv },
+                            width: d.size.0,
+                            height: d.size.1,
+                        }),
+                    )
+                })
+                .collect(),
+            #[cfg(any(
+                target_os = "linux",
+                all(
+                    feature = "gpu",
+                    any(target_os = "macos", target_os = "ios", target_os = "windows")
+                )
+            ))]
+            FrameSet::Native(_) => return Ok(()),
+        };
+        self.run_detection_frames(&frames, capture_times_us)
+    }
+
+    #[cfg(all(
+        feature = "gpu",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows"
+        )
+    ))]
+    pub(super) fn detect_native(
+        &mut self,
+        native: &crate::source::NativeFrameSet,
+        sequence: u64,
+        due: bool,
+        capture_times_us: &[i64],
+    ) -> Result<bool, SessionError> {
+        let _ = sequence;
+        if !due {
+            return Ok(false);
+        }
+        if self.stream_layout().is_packed() {
+            return Err(SessionError::Config(
+                "object detection is not supported on frame-packed (stacked) streams".into(),
+            ));
+        }
+        use crate::source::NativeFrameSet;
+        match native {
+            #[cfg(target_os = "linux")]
+            NativeFrameSet::Cuda(cams) => {
+                let prefers_cuda = self
+                    .detector
+                    .as_ref()
+                    .is_some_and(|d| d.prefers_cuda_nv12());
+                let frames: Vec<_> = cams
+                    .iter()
+                    .enumerate()
+                    .map(|(cam, lease)| {
+                        if prefers_cuda {
+                            (cam, DetectorFrame::CudaNv12(lease.cuda_frame()))
+                        } else {
+                            let ((y_view, uv_view), f) = (lease.views(), lease.cuda_frame());
+                            (
+                                cam,
+                                DetectorFrame::WgpuNv12 {
+                                    y_view,
+                                    uv_view,
+                                    width: f.width,
+                                    height: f.height,
+                                    rotation: f.rotation,
+                                },
+                            )
+                        }
+                    })
+                    .collect();
+                self.run_detection_frames(&frames, capture_times_us)?;
+                Ok(true)
+            }
+            #[cfg(target_os = "linux")]
+            NativeFrameSet::DmaBuf(cams) => {
+                if cams.iter().all(|f| f.is_nvmm()) {
+                    let frames: Vec<_> = cams
+                        .iter()
+                        .enumerate()
+                        .map(|(c, f)| (c, DetectorFrame::Nvmm(f)))
+                        .collect();
+                    self.run_detection_frames(&frames, capture_times_us)?;
+                    Ok(true)
+                } else if let Some(views) = self
+                    .executor
+                    .gpu()
+                    .and_then(|e| e.importer.dmabuf_views_for_sequence(sequence))
+                {
+                    self.run_wgpu_nv12_detection(&views, capture_times_us)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            NativeFrameSet::Metal(cams) => {
+                let frames: Vec<_> = cams
+                    .iter()
+                    .enumerate()
+                    .map(|(c, f)| {
+                        (
+                            c,
+                            DetectorFrame::Metal {
+                                cv_pixel_buffer: f.as_ptr(),
+                                width: f.width(),
+                                height: f.height(),
+                            },
+                        )
+                    })
+                    .collect();
+                self.run_detection_frames(&frames, capture_times_us)?;
+                Ok(true)
+            }
+            #[cfg(target_os = "windows")]
+            NativeFrameSet::D3d11(_) => {
+                let Some(views) = self
+                    .gpu_exec_ref()
+                    .importer
+                    .d3d11_views_for_sequence(sequence)
+                else {
+                    return Ok(false);
+                };
+                self.run_wgpu_nv12_detection(&views, capture_times_us)?;
+                Ok(true)
+            }
+        }
+    }
+
+    #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+    pub(super) fn run_wgpu_nv12_detection(
+        &mut self,
+        views: &[(wgpu::TextureView, wgpu::TextureView)],
+        capture_times_us: &[i64],
+    ) -> Result<(), SessionError> {
+        crate::profile_scope!("detect_wgpu_nv12");
+        if self
+            .camera_rotations
+            .iter()
+            .any(|&r| !matches!(r.rem_euclid(360), 0 | 180))
+        {
+            return Err(SessionError::Config(format!(
+                "GPU WgpuNv12 detection only supports 0° and 180° camera rotations (got {:?}°)",
+                self.camera_rotations
+            )));
+        }
+        let sizes = self.source_sizes();
+        let frames: Vec<_> = views
+            .iter()
+            .enumerate()
+            .map(|(cam, (y_view, uv_view))| {
+                let rotation = self
+                    .camera_rotations
+                    .get(cam)
+                    .copied()
+                    .unwrap_or(0)
+                    .rem_euclid(360);
+                (
+                    cam,
+                    DetectorFrame::WgpuNv12 {
+                        y_view,
+                        uv_view,
+                        width: sizes[cam].0,
+                        height: sizes[cam].1,
+                        rotation,
+                    },
+                )
+            })
+            .collect();
+        self.run_detection_frames(&frames, capture_times_us)
+    }
+
+    pub(super) fn run_source_detection(
+        &mut self,
+        frame: &FrameSet,
+        sequence: u64,
+        capture: Option<&CaptureTiming>,
+        frame_seconds: f32,
+    ) -> Result<(Duration, Duration), SessionError> {
+        let expiry_t0 = Instant::now();
+        self.expire_observations(capture, frame_seconds)?;
+        let expiry = expiry_t0.elapsed();
+        let cap_times = capture.map_or(&[][..], |c| c.times_us.as_slice());
+        let due = self.detection_due(sequence);
+        let det_t0 = Instant::now();
+        let ran = match frame {
+            #[cfg(all(
+                feature = "gpu",
+                any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "windows"
+                )
+            ))]
+            FrameSet::Native(native) => self.detect_native(native, sequence, due, cap_times)?,
+            _ => {
+                if due {
+                    self.run_cpu_detection(frame, cap_times)?;
+                }
+                due
+            }
+        };
+        Ok((
+            expiry,
+            if ran {
+                det_t0.elapsed()
+            } else {
+                Duration::ZERO
+            },
+        ))
+    }
+
+    fn map_detections(
+        &mut self,
+        mut detections: Vec<Detection>,
+    ) -> Result<Vec<MappedDetection>, SessionError> {
+        let cal = self.executor.calibration();
+        if let Some(filter) = &mut self.detection_filter {
+            filter.retain(cal, &mut detections)?;
+        }
+        Ok(detections
+            .into_iter()
+            .map(|d| MappedDetection {
+                camera: d.camera,
+                class_id: d.class_id,
+                confidence: d.confidence,
+                camera_center: (d.center_x, d.center_y),
+                camera_size: (d.width, d.height),
+                position: cal
+                    .map_source_point(d.camera, [d.center_x, d.center_y])
+                    .ok(),
+            })
+            .collect())
+    }
+}

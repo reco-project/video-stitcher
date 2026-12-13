@@ -5,8 +5,8 @@
 use std::time::{Duration, Instant};
 
 use reco_core::calibration::FrameSync;
-use reco_core::core::{PreviewFrame, StitchCore, types::StitchCoreError};
 use reco_core::gpu::GpuContext;
+use reco_core::session::{PreviewFrame, Session, SessionError};
 use reco_core::source::{FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo};
 use reco_io::{FileInput, OpenedSource, SourceOpenOptions, SourceSpec};
 
@@ -338,12 +338,12 @@ impl Playback {
     }
 
     /// Prepare an incoming selection while keeping the displayed frame on error.
-    pub fn prepare_preview(&mut self, engine: &mut StitchCore) -> Result<(), StitchCoreError> {
+    pub fn prepare_preview(&mut self, session: &mut Session) -> Result<(), SessionError> {
         if let Some(decoded) = self.decoded.take() {
             let (color, rotations) = self.source.as_ref().map_or(Default::default(), |source| {
                 (source.yuv_color(), source.camera_rotations())
             });
-            match engine.prepare_preview_frame(decoded, color, &rotations) {
+            match session.prepare_preview_frame(decoded, color, &rotations) {
                 Ok(prepared) => self.preview = Some((prepared, self.frame_index)),
                 Err(error) => {
                     if let Some((_, index)) = &self.preview {

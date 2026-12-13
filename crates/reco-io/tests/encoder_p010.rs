@@ -248,7 +248,7 @@ fn gpu_stitch_delivers_main10_without_losing_adjacent_luma_codes() {
     use reco_core::render::color::{YuvColor, YuvMatrix};
     use reco_core::render::renderer::{GpuPixelFormat, InputFormat};
     use reco_core::render::viewport::ViewportSize;
-    use reco_core::session::{SinkOptions, StitchSession};
+    use reco_core::session::{Session, SessionConfig, SinkOptions};
     use reco_core::wgpu;
 
     if !software_main10_available() {
@@ -283,22 +283,24 @@ fn gpu_stitch_delivers_main10_without_losing_adjacent_luma_codes() {
         ..config(transfer)
     };
     let sink = FfmpegFileEncoder::new(&path, WIDTH, HEIGHT, (30, 1), &config).unwrap();
-    let mut session = StitchSession::builder()
-        .gpu(gpu.clone())
-        .calibration(calibration)
-        .stream_layout(vec![(WIDTH, HEIGHT)])
-        .viewport_size(ViewportSize {
-            width: WIDTH,
-            height: HEIGHT,
-        })
-        .output_format(OutputFormat::Rgb10a2Unorm)
-        .input_format(InputFormat::Nv12)
-        .sink(Box::new(sink), SinkOptions::inline_lossy())
-        .build()
-        .unwrap();
+    let mut session = Session::with_gpu(
+        gpu.clone(),
+        SessionConfig {
+            calibration,
+            stream_layout: vec![(WIDTH, HEIGHT)].into(),
+            viewport_size: ViewportSize {
+                width: WIDTH,
+                height: HEIGHT,
+            },
+            output_format: OutputFormat::Rgb10a2Unorm,
+            input_format: InputFormat::Nv12,
+        },
+    )
+    .unwrap();
     session
-        .core_mut()
-        .set_source_color(YuvColor::delivery(YuvMatrix::Bt2020Ncl));
+        .add_sink(Box::new(sink), SinkOptions::inline_lossy())
+        .unwrap();
+    session.set_source_color(YuvColor::delivery(YuvMatrix::Bt2020Ncl));
 
     let texture = |width, height, format, data: &[u8]| {
         let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {

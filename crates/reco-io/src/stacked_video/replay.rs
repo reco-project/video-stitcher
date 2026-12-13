@@ -4,10 +4,10 @@ use super::encoder::{StackedEncodeError, StackedEncoder, StackedEncoderConfig};
 use super::{GridLayout, StackError};
 use crate::ffmpeg::{ColorMetadata, encoder::EncodeError};
 #[cfg(feature = "gpu")]
-use reco_core::core::types::StackedReplayGpuRecorder as CoreStackedGpuRecorder;
-#[cfg(feature = "gpu")]
 use reco_core::gpu::yuv_stack_packer::StackedAtlas;
 use reco_core::render::color::YuvMatrix;
+#[cfg(feature = "gpu")]
+use reco_core::session::StackedReplayGpuRecorder as CoreStackedGpuRecorder;
 use reco_core::source::{
     FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo, Yuv420pFrame,
 };

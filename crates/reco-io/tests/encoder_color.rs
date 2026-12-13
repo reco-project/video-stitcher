@@ -537,7 +537,7 @@ fn stitch_job_exports_bt2020_pixels_and_rejects_mixed_hdr_sdr() {
         .quality(reco_io::output::Quality::Value(100))
         .max_frames(4)
         .on_session(|session, _| {
-            session.core_mut().set_constrained_look(false);
+            session.set_constrained_look(false);
             Ok(())
         })
         .run(&Arc::new(AtomicBool::new(false)))

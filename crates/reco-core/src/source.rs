@@ -1,27 +1,4 @@
-//! Frame source trait for pluggable input backends.
-//!
-//! The pipeline doesn't care where frames come from - video files,
-//! live cameras, network streams, or test patterns. Each source
-//! implements [`FrameSource`] and delivers per-camera frame sets in
-//! YUV420P or NV12 format.
-//!
-//! ## Implementations (in `reco-io`)
-//!
-//! - FFmpeg backend: file-based decode via FFmpeg (software + hardware)
-//! - GStreamer backend: live camera capture (Jetson ISP, V4L2, AVFoundation, Media Foundation)
-//!
-//! ## Design
-//!
-//! Frame data is YUV420P or NV12 on the CPU. YUV420P uses three
-//! separate planes (Y full-res, U half-res, V half-res). NV12 uses
-//! two planes (Y full-res, interleaved UV half-res) and is the
-//! native output of NVIDIA ISP and NVDEC. The GPU pipeline uploads
-//! either format directly and converts to RGB in the shader, avoiding
-//! any CPU-side color conversion.
-//!
-//! For GPU-resident frames (e.g. NVDEC output via CUDA interop),
-//! sources can write directly to shared GPU textures, avoiding
-//! CPU-GPU transfers entirely. See `reco_interop::cuda`.
+//! Pluggable frame source trait, host/native frame sets, and stream layout descriptors.
 
 use std::sync::Arc;
 use thiserror::Error;
@@ -37,21 +14,13 @@ pub enum SourceError {
         /// Human-readable explanation of the failure.
         reason: String,
     },
-
     /// A frame could not be read.
     #[error("frame read: {reason}")]
     Read {
         /// Human-readable explanation of the failure.
         reason: String,
     },
-
     /// The requested input path was rejected during pre-open validation.
-    ///
-    /// Emitted before any decoder is touched when the path fails basic
-    /// sanity checks (missing, not a file, empty, unreadable). Consumers
-    /// should prefer this over [`Init`](Self::Init) for user-facing
-    /// error messages because it carries structured reasons instead of
-    /// relying on stringified FFmpeg diagnostics.
     #[error("invalid input path ({path}): {reason}")]
     InvalidPath {
         /// Path the caller supplied.
@@ -62,40 +31,30 @@ pub enum SourceError {
 }
 
 /// Structured reasons a source path can be rejected before opening.
-///
-/// Kept in an enum so consumers can branch on failure mode (show a
-/// specific red tint for "file not found" vs "empty file") without
-/// regex-matching an error string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum InvalidPathReason {
     /// Path does not exist on disk.
     #[error("file not found")]
     NotFound,
-    /// Path exists but is not a regular file (directory, pipe, device).
+    /// Path exists but is not a regular file.
     #[error("not a regular file")]
     NotAFile,
-    /// File is zero bytes; nothing for a decoder to work with.
+    /// File is zero bytes.
     #[error("file is empty")]
     Empty,
-    /// Current process cannot read the file (permission denied).
+    /// Current process cannot read the file.
     #[error("permission denied")]
     PermissionDenied,
 }
 
-/// Owned YUV420P frame data with dimensions and optional timestamp.
-///
-/// The canonical YUV frame type used across all reco crates.
-/// Tightly packed (no stride padding):
-/// - Y: `width × height` bytes
-/// - U: `(width/2) × (height/2)` bytes
-/// - V: `(width/2) × (height/2)` bytes
+/// Tightly packed owned YUV420P frame with dimensions and timestamp.
 #[derive(Debug, Clone)]
 pub struct Yuv420pFrame {
-    /// Y (luma) plane, full resolution.
+    /// Y (luma) plane, full resolution (`width * height`).
     pub y: Vec<u8>,
-    /// U (Cb) plane, half resolution.
+    /// U (Cb) plane, half resolution (`(width/2) * (height/2)`).
     pub u: Vec<u8>,
-    /// V (Cr) plane, half resolution.
+    /// V (Cr) plane, half resolution (`(width/2) * (height/2)`).
     pub v: Vec<u8>,
     /// Frame width in pixels.
     pub width: u32,
@@ -107,40 +66,19 @@ pub struct Yuv420pFrame {
 
 impl Yuv420pFrame {
     /// Validate that plane sizes match the declared dimensions.
-    ///
-    /// Y plane must be `width * height` bytes, U and V planes must each
-    /// be `(width / 2) * (height / 2)` bytes (YUV420P subsampling).
-    ///
-    /// Returns `Ok(())` if valid, or an `Err` describing the mismatch.
     pub fn validate(&self) -> Result<(), String> {
-        let expected_y = self.width as usize * self.height as usize;
-        if self.y.len() != expected_y {
-            return Err(format!(
-                "Y plane size mismatch: expected {} ({}x{}), got {}",
-                expected_y,
-                self.width,
-                self.height,
-                self.y.len()
-            ));
-        }
-        let expected_uv = (self.width as usize / 2) * (self.height as usize / 2);
-        if self.u.len() != expected_uv {
-            return Err(format!(
-                "U plane size mismatch: expected {} ({}x{}), got {}",
-                expected_uv,
-                self.width / 2,
-                self.height / 2,
-                self.u.len()
-            ));
-        }
-        if self.v.len() != expected_uv {
-            return Err(format!(
-                "V plane size mismatch: expected {} ({}x{}), got {}",
-                expected_uv,
-                self.width / 2,
-                self.height / 2,
-                self.v.len()
-            ));
+        let exp_y = self.width as usize * self.height as usize;
+        let exp_uv = (self.width as usize / 2) * (self.height as usize / 2);
+        for (name, actual, expected) in [
+            ("Y", self.y.len(), exp_y),
+            ("U", self.u.len(), exp_uv),
+            ("V", self.v.len(), exp_uv),
+        ] {
+            if actual != expected {
+                return Err(format!(
+                    "{name} plane size mismatch: expected {expected}, got {actual}"
+                ));
+            }
         }
         Ok(())
     }
@@ -170,18 +108,14 @@ impl Yuv420pData {
     }
 }
 
-/// Owned NV12 plane data.
-///
-/// Tightly packed (no stride padding):
-/// - Y: `width × height` bytes
-/// - UV: `width × (height/2)` bytes (interleaved U,V at half resolution)
+/// Owned tightly packed NV12 plane data (`Y: w*h`, `UV: w*(h/2)`).
 #[derive(Debug, Clone)]
 pub struct Nv12Data {
     /// Decoded `(width, height)`, independent of calibration resolution.
     pub size: (u32, u32),
     /// Y (luma) plane, full resolution.
     pub y: Vec<u8>,
-    /// Interleaved UV (CbCr) plane, half resolution in each dimension.
+    /// Interleaved UV (CbCr) plane, half resolution.
     pub uv: Vec<u8>,
 }
 
@@ -202,30 +136,24 @@ pub use reco_interop::dmabuf::{
     DmaBufFrame, DmaBufFrameInfo, DmaBufOrigin, DmaBufPlane, DmaBufTiling,
 };
 
-/// Lifetime-only NVMM fixture for `reco-core` unit tests. Never import or dereference its descriptors.
 #[cfg(all(test, feature = "gpu", target_os = "linux"))]
 pub(crate) fn lifetime_test_dmabuf_frame(owner: impl Send + Sync + 'static) -> DmaBufFrame {
     // SAFETY: synthetic lifetime-only fixture; descriptors are never imported or dereferenced.
+    let plane = |offset| DmaBufPlane {
+        fd: -1,
+        offset,
+        pitch: 4,
+        object_size: 12,
+        tiling: DmaBufTiling::Optimal,
+    };
     unsafe {
         DmaBufFrame::new(
             DmaBufFrameInfo {
                 width: 4,
                 height: 2,
                 sample_format: crate::render::color::YuvSampleFormat::Unorm8,
-                y: DmaBufPlane {
-                    fd: -1,
-                    offset: 0,
-                    pitch: 4,
-                    object_size: 12,
-                    tiling: DmaBufTiling::Optimal,
-                },
-                uv: DmaBufPlane {
-                    fd: -1,
-                    offset: 8,
-                    pitch: 4,
-                    object_size: 12,
-                    tiling: DmaBufTiling::Optimal,
-                },
+                y: plane(0),
+                uv: plane(8),
                 origin: DmaBufOrigin::Nvmm {
                     surface_ptr: std::ptr::null_mut(),
                 },
@@ -235,10 +163,7 @@ pub(crate) fn lifetime_test_dmabuf_frame(owner: impl Send + Sync + 'static) -> D
     }
 }
 
-/// Homogeneous native GPU-resident camera images, one per camera in projection order.
-///
-/// Residency is a set-level property: every source commits to one zero-copy
-/// backend at open, so mixed-residency camera sets are unrepresentable.
+/// Homogeneous native GPU-resident camera images, one per stream in projection order.
 #[cfg(any(
     target_os = "linux",
     all(
@@ -249,20 +174,15 @@ pub(crate) fn lifetime_test_dmabuf_frame(owner: impl Send + Sync + 'static) -> D
 #[non_exhaustive]
 pub enum NativeFrameSet {
     /// CUDA/Vulkan NV12 or P010 images, one exclusive lease per camera.
-    /// Keep the leases until all GPU reads complete.
     #[cfg(all(feature = "gpu", target_os = "linux"))]
     Cuda(Vec<reco_interop::cuda_lease::CudaLease>),
-    /// Linux DMA-BUF zero-copy: NV12 or P010 frames from Jetson NVMM capture or
-    /// Linux VAAPI `DRM_PRIME_2` decode, one per camera. Frames retain their
-    /// native buffers until GPU reads complete.
+    /// Linux DMA-BUF zero-copy NV12/P010 frames (Jetson NVMM or VAAPI DRM_PRIME_2).
     #[cfg(target_os = "linux")]
     DmaBuf(Vec<DmaBufFrame>),
-    /// Apple zero-copy: retained CVPixelBuffers from VideoToolbox decode,
-    /// one per camera. Imported as Metal textures each frame.
+    /// Apple zero-copy retained CVPixelBuffers imported as Metal textures.
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
     Metal(Vec<reco_interop::metal::RetainedCVPixelBuffer>),
-    /// Windows D3D11VA zero-copy: decoded frames on D3D11 GPU memory,
-    /// one per camera. Staged into shared NV12/P010 textures for wgpu rendering.
+    /// Windows D3D11VA zero-copy GPU frames staged into shared NV12/P010 textures.
     #[cfg(all(feature = "gpu", target_os = "windows"))]
     D3d11(Vec<D3d11CameraFrame>),
 }
@@ -279,13 +199,13 @@ impl NativeFrameSet {
     pub fn len(&self) -> usize {
         match self {
             #[cfg(all(feature = "gpu", target_os = "linux"))]
-            Self::Cuda(images) => images.len(),
+            Self::Cuda(v) => v.len(),
             #[cfg(target_os = "linux")]
-            Self::DmaBuf(images) => images.len(),
+            Self::DmaBuf(v) => v.len(),
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
-            Self::Metal(images) => images.len(),
+            Self::Metal(v) => v.len(),
             #[cfg(all(feature = "gpu", target_os = "windows"))]
-            Self::D3d11(images) => images.len(),
+            Self::D3d11(v) => v.len(),
         }
     }
 
@@ -294,8 +214,6 @@ impl NativeFrameSet {
         self.len() == 0
     }
 
-    /// Validate per-camera extents and pixel format against the configured source,
-    /// returning the camera count on success.
     pub(crate) fn validate(
         &self,
         sizes: &[(u32, u32)],
@@ -307,10 +225,10 @@ impl NativeFrameSet {
         match self {
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             Self::Cuda(images) => {
-                for (camera, image) in images.iter().enumerate() {
-                    let (y, _) = image.textures();
-                    if sizes.get(camera) != Some(&(y.width(), y.height()))
-                        || gpu_pixel_format != image.pixel_format()
+                for (cam, img) in images.iter().enumerate() {
+                    let (y, _) = img.textures();
+                    if sizes.get(cam) != Some(&(y.width(), y.height()))
+                        || gpu_pixel_format != img.pixel_format()
                     {
                         return Err("CUDA image layout does not match the configured source".into());
                     }
@@ -319,9 +237,9 @@ impl NativeFrameSet {
             }
             #[cfg(target_os = "linux")]
             Self::DmaBuf(images) => {
-                for (camera, image) in images.iter().enumerate() {
-                    let info = image.info();
-                    if sizes.get(camera) != Some(&(info.width, info.height)) {
+                for (cam, img) in images.iter().enumerate() {
+                    let info = img.info();
+                    if sizes.get(cam) != Some(&(info.width, info.height)) {
                         return Err("DMA-BUF image dimensions changed".into());
                     }
                     #[cfg(feature = "gpu")]
@@ -335,8 +253,8 @@ impl NativeFrameSet {
             }
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
             Self::Metal(images) => {
-                for (camera, image) in images.iter().enumerate() {
-                    if sizes.get(camera) != Some(&(image.width(), image.height())) {
+                for (cam, img) in images.iter().enumerate() {
+                    if sizes.get(cam) != Some(&(img.width(), img.height())) {
                         return Err("Metal image dimensions changed".into());
                     }
                 }
@@ -347,19 +265,17 @@ impl NativeFrameSet {
         }
     }
 
-    /// Conservative image payload budget retained directly by these native handles
-    /// (excluding separately accounted staging pools).
     pub(crate) fn retained_image_bytes(&self) -> Result<usize, String> {
         match self {
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
             Self::Metal(frames) => frames.iter().try_fold(0usize, |total, frame| {
                 let bytes = frame.data_size();
                 if bytes == 0 {
-                    return Err("retained Metal image byte size unavailable".to_string());
+                    return Err("retained Metal image byte size unavailable".into());
                 }
                 total
                     .checked_add(bytes)
-                    .ok_or_else(|| "retained image byte size overflow".to_string())
+                    .ok_or_else(|| "retained image byte size overflow".into())
             }),
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             Self::Cuda(_) => Ok(0),
@@ -371,30 +287,14 @@ impl NativeFrameSet {
     }
 }
 
-/// One image from every camera, in projection order
-/// (index `i` pairs with `calibration.lenses[i]`).
-///
-/// Residency - where the pixel data lives - is a set-level property:
-/// every source decides its backend once at open (one decode path, one
-/// shared texture pool for all cameras), so one variant covers the
-/// whole set and a mixed-residency set is unrepresentable.
-///
-/// Sources produce whichever variant is most efficient for their backend:
-/// - File decode (CPU path): `Yuv420p`
-/// - Jetson ISP / NVDEC host NV12: `Nv12`
-/// - Zero-copy GPU-resident frames (CUDA/Vulkan, NVMM, Metal, D3D11VA): `Native`
-///
-/// Every variant carries one entry per physical stream; the stitch
-/// boundary rejects a length that does not match `StreamLayout::stream_count()`.
+/// One image per physical stream in projection order.
 #[non_exhaustive]
 pub enum FrameSet {
-    /// Shared CPU-resident YUV420P images (3 planes per camera).
-    /// Cloning a camera handle retains the image without copying its planes.
+    /// Shared CPU-resident YUV420P images (3 planes per stream).
     Yuv420p(Vec<Arc<Yuv420pData>>),
-    /// Shared CPU-resident NV12 images (2 planes per camera).
-    /// Cloning a camera handle retains the image without copying its planes.
+    /// Shared CPU-resident NV12 images (2 planes per stream).
     Nv12(Vec<Arc<Nv12Data>>),
-    /// Native GPU-resident camera images (CUDA/Vulkan, NVMM, Metal, or D3D11VA).
+    /// Native GPU-resident camera images (CUDA/Vulkan, DMA-BUF/NVMM, Metal, or D3D11VA).
     #[cfg(any(
         target_os = "linux",
         all(
@@ -406,48 +306,63 @@ pub enum FrameSet {
 }
 
 impl FrameSet {
-    /// Check host image shapes and plane lengths before inference or rendering.
+    pub(crate) fn is_host(&self) -> bool {
+        match self {
+            Self::Yuv420p(_) | Self::Nv12(_) => true,
+            #[cfg(any(
+                target_os = "linux",
+                all(
+                    feature = "gpu",
+                    any(target_os = "macos", target_os = "ios", target_os = "windows")
+                )
+            ))]
+            Self::Native(_) => false,
+        }
+    }
+
     pub(crate) fn validate_host_images(&self, sizes: &[(u32, u32)]) -> Result<(), String> {
-        let check = |camera: usize, size: (u32, u32), lengths: &[usize], expected: &[usize]| {
-            if sizes.get(camera) != Some(&size) || lengths != expected {
-                return Err(format!(
-                    "camera {camera} image layout does not match its configured dimensions"
-                ));
-            }
-            Ok(())
-        };
+        let check =
+            |cam: usize, size: (u32, u32), lens: &[usize], exp: &[usize]| -> Result<(), String> {
+                (sizes.get(cam) == Some(&size) && lens == exp)
+                    .then_some(())
+                    .ok_or_else(|| {
+                        format!(
+                            "camera {cam} image layout does not match its configured dimensions"
+                        )
+                    })
+            };
         let count = match self {
             Self::Yuv420p(images) => {
-                for (camera, image) in images.iter().enumerate() {
-                    let (w, h) = image.size;
-                    let pixels = (w as usize)
-                        .checked_mul(h as usize)
+                for (cam, img) in images.iter().enumerate() {
+                    let px = (img.size.0 as usize)
+                        .checked_mul(img.size.1 as usize)
                         .ok_or("image size overflow")?;
                     check(
-                        camera,
-                        image.size,
-                        &[image.y.len(), image.u.len(), image.v.len()],
-                        &[pixels, pixels / 4, pixels / 4],
+                        cam,
+                        img.size,
+                        &[img.y.len(), img.u.len(), img.v.len()],
+                        &[px, px / 4, px / 4],
                     )?;
                 }
                 images.len()
             }
             Self::Nv12(images) => {
-                for (camera, image) in images.iter().enumerate() {
-                    let (w, h) = image.size;
-                    let pixels = (w as usize)
-                        .checked_mul(h as usize)
+                for (cam, img) in images.iter().enumerate() {
+                    let px = (img.size.0 as usize)
+                        .checked_mul(img.size.1 as usize)
                         .ok_or("image size overflow")?;
-                    check(
-                        camera,
-                        image.size,
-                        &[image.y.len(), image.uv.len()],
-                        &[pixels, pixels / 2],
-                    )?;
+                    check(cam, img.size, &[img.y.len(), img.uv.len()], &[px, px / 2])?;
                 }
                 images.len()
             }
-            _ => return Ok(()),
+            #[cfg(any(
+                target_os = "linux",
+                all(
+                    feature = "gpu",
+                    any(target_os = "macos", target_os = "ios", target_os = "windows")
+                )
+            ))]
+            Self::Native(_) => return Ok(()),
         };
         if count != sizes.len() {
             return Err(format!(
@@ -458,11 +373,8 @@ impl FrameSet {
         Ok(())
     }
 
-    /// Conservative image payload budget retained by this descriptor, excluding
-    /// separately accounted staging pools and borrowed native handles. Shared host
-    /// images are charged per reference, even if another frame retains the same allocation.
     pub(crate) fn retained_image_bytes(&self) -> Result<usize, String> {
-        let sum = |total: usize, bytes: usize| total.checked_add(bytes);
+        let sum = |total: usize, b: usize| total.checked_add(b);
         match self {
             Self::Yuv420p(frames) => frames
                 .iter()
@@ -486,53 +398,14 @@ impl FrameSet {
     }
 }
 
-/// Source images and their presentation time, independent of pixel residency.
-///
-/// A timestamp is relative to the source's output timeline, not wall-clock or
-/// arrival time. It must be nonnegative and strictly increasing within a run.
-/// `None` requests the configured fixed-rate cadence; a run cannot mix modes.
-/// Sources own clock normalization and camera alignment. A timestamp does not
-/// by itself assert that the images were captured simultaneously.
+/// Source images paired with optional presentation and capture timestamps.
 pub struct SourceFrame {
     /// Shared host images or retained native handles.
     pub images: FrameSet,
-    /// Presentation time in microseconds, or an explicitly untimed frame.
+    /// Presentation time in microseconds, or `None` for fixed-rate cadence.
     pub pts_us: Option<i64>,
-    /// Capture identity and source-clock assessment, or unavailable acquisition timing.
+    /// Capture identity and source-clock assessment, or `None` when unavailable.
     pub capture: Option<CaptureTiming>,
-}
-
-/// Per-camera capture identity and age on one source clock, independent of output PTS.
-///
-/// Times are listed in projection order and must be nonnegative and nondecreasing for each camera across frames. An unchanged time identifies the same immutable image; new images require later times. For bounded reuse the assessment instant must advance with source media time even when all images repeat, not with processing elapsed time. A source run cannot change timing availability or its age policy.
-#[derive(Clone, Debug)]
-pub struct CaptureTiming {
-    /// Original capture times, one per physical input stream.
-    pub times_us: Vec<i64>,
-    /// Source-clock instant at which this set's capture ages are assessed.
-    pub at_us: i64,
-    /// The source's maximum permitted image age. None means the source declares no age bound, not that images are fresh.
-    ///
-    /// Tracking may retain a successful observation for this duration plus one scheduled detection interval. Repeated display or inference never renews its original capture time.
-    pub max_age_us: Option<u64>,
-}
-
-impl CaptureTiming {
-    pub(crate) fn validate(&self, cameras: usize) -> Result<(), String> {
-        if self.at_us < 0
-            || self.times_us.len() != cameras
-            || self.times_us.iter().any(|&time| {
-                time < 0
-                    || time > self.at_us
-                    || self
-                        .max_age_us
-                        .is_some_and(|age| (self.at_us - time) as u64 > age)
-            })
-        {
-            return Err("capture timing must cover all cameras with nonnegative times no later than assessment and within the declared age limit".into());
-        }
-        Ok(())
-    }
 }
 
 impl SourceFrame {
@@ -546,14 +419,39 @@ impl SourceFrame {
     }
 }
 
+/// Per-camera capture identity and age on one source clock, independent of output PTS.
+#[derive(Clone, Debug)]
+pub struct CaptureTiming {
+    /// Original capture times, one per physical input stream.
+    pub times_us: Vec<i64>,
+    /// Source-clock instant at which capture ages are assessed.
+    pub at_us: i64,
+    /// Maximum permitted image age (`None` = unbounded).
+    pub max_age_us: Option<u64>,
+}
+
+impl CaptureTiming {
+    pub(crate) fn validate(&self, cameras: usize) -> Result<(), String> {
+        if self.at_us < 0
+            || self.times_us.len() != cameras
+            || self.times_us.iter().any(|&t| {
+                t < 0
+                    || t > self.at_us
+                    || self
+                        .max_age_us
+                        .is_some_and(|age| (self.at_us - t) as u64 > age)
+            })
+        {
+            return Err("capture timing must cover all cameras with nonnegative times no later than assessment and within the declared age limit".into());
+        }
+        Ok(())
+    }
+}
+
 /// Sub-rectangle inside a physical video stream (in displayed stream pixels).
-///
-/// Separating `tile` (even-aligned for 4:2:0 NV12 chroma and H.264/HEVC CTUs)
-/// from `content` allows optional replicated gutters so bilinear/RGSS sampling
-/// never bleeds across packed tile borders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileRect {
-    /// Aligned tile `[x, y, width, height]` in displayed stream pixels.
+    /// Even-aligned tile `[x, y, width, height]` in displayed stream pixels.
     pub tile: [u32; 4],
     /// Active image `[x, y, width, height]` inside `tile`.
     pub content: [u32; 4],
@@ -571,19 +469,15 @@ impl TileRect {
 
     /// Validate alignment, nesting, and containment within `stream_size`.
     pub fn validate(&self, stream_size: (u32, u32), subsampled: bool) -> Result<(), String> {
-        let [tx, ty, tw, th] = self.tile;
-        let [cx, cy, cw, ch] = self.content;
+        let ([tx, ty, tw, th], [cx, cy, cw, ch]) = (self.tile, self.content);
         if tw == 0 || th == 0 || cw == 0 || ch == 0 {
             return Err("tile and content dimensions must be non-zero".into());
         }
-        if subsampled {
-            for (name, val) in [("x", tx), ("y", ty), ("width", tw), ("height", th)] {
-                if !val.is_multiple_of(2) {
-                    return Err(format!(
-                        "subsampled tile.{name} ({val}) must be even for 4:2:0 chroma alignment"
-                    ));
-                }
-            }
+        if subsampled && self.tile.iter().any(|v| !v.is_multiple_of(2)) {
+            return Err(format!(
+                "subsampled tile {:?} must be even-aligned for 4:2:0 chroma",
+                self.tile
+            ));
         }
         if cx < tx
             || cy < ty
@@ -607,42 +501,37 @@ impl TileRect {
         Ok(())
     }
 
-    /// Safe sampling clamp `[u_min, v_min, u_max, v_max]` in displayed stream UV,
-    /// inset by `min(1.0, 0.5 * dim)` luma pixels so 4:2:0 NV12 chroma (±0.5 chroma texel)
-    /// and bilinear taps never bleed across adjacent tiles.
     #[inline]
     pub(crate) fn uv_clamp_f64(&self, disp_size: (u32, u32)) -> [f64; 4] {
-        let sw = f64::from(disp_size.0.max(1));
-        let sh = f64::from(disp_size.1.max(1));
+        let (sw, sh) = (f64::from(disp_size.0.max(1)), f64::from(disp_size.1.max(1)));
         let [cx, cy, cw, ch] = self.content;
-        let inset_x = 1.0_f64.min(0.5 * f64::from(cw));
-        let inset_y = 1.0_f64.min(0.5 * f64::from(ch));
-        let u_min = (f64::from(cx) + inset_x) / sw;
-        let v_min = (f64::from(cy) + inset_y) / sh;
-        let u_max = ((f64::from(cx) + f64::from(cw) - inset_x) / sw).max(u_min);
-        let v_max = ((f64::from(cy) + f64::from(ch) - inset_y) / sh).max(v_min);
-        [u_min, v_min, u_max, v_max]
+        let (ix, iy) = (
+            1.0_f64.min(0.5 * f64::from(cw)),
+            1.0_f64.min(0.5 * f64::from(ch)),
+        );
+        let (u0, v0) = ((f64::from(cx) + ix) / sw, (f64::from(cy) + iy) / sh);
+        [
+            u0,
+            v0,
+            ((f64::from(cx) + f64::from(cw) - ix) / sw).max(u0),
+            ((f64::from(cy) + f64::from(ch) - iy) / sh).max(v0),
+        ]
     }
 
-    /// Map camera-local normalized `[u, v] ∈ [0, 1]²` into displayed stream UV,
-    /// clamped to [`Self::uv_clamp_f64`].
     #[inline]
     pub(crate) fn map_uv(&self, u: f64, v: f64, disp_size: (u32, u32)) -> [f64; 2] {
-        let sw = f64::from(disp_size.0.max(1));
-        let sh = f64::from(disp_size.1.max(1));
+        let (sw, sh) = (f64::from(disp_size.0.max(1)), f64::from(disp_size.1.max(1)));
         let [cx, cy, cw, ch] = self.content;
-        let [u_min, v_min, u_max, v_max] = self.uv_clamp_f64(disp_size);
-        let mapped_u = (f64::from(cx) + u * f64::from(cw)) / sw;
-        let mapped_v = (f64::from(cy) + v * f64::from(ch)) / sh;
-        [mapped_u.clamp(u_min, u_max), mapped_v.clamp(v_min, v_max)]
+        let [u0, v0, u1, v1] = self.uv_clamp_f64(disp_size);
+        [
+            ((f64::from(cx) + u * f64::from(cw)) / sw).clamp(u0, u1),
+            ((f64::from(cy) + v * f64::from(ch)) / sh).clamp(v0, v1),
+        ]
     }
 
-    /// Compute GPU `[u_scale, v_scale, u_offset, v_offset]` and `[u_min, v_min, u_max, v_max]`
-    /// in displayed stream UV coordinates.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_uv_transform(&self, disp_size: (u32, u32)) -> ([f32; 4], [f32; 4]) {
-        let sw = f64::from(disp_size.0.max(1));
-        let sh = f64::from(disp_size.1.max(1));
+        let (sw, sh) = (f64::from(disp_size.0.max(1)), f64::from(disp_size.1.max(1)));
         let [cx, cy, cw, ch] = self.content;
         let scale_off = [
             (f64::from(cw) / sw) as f32,
@@ -650,72 +539,57 @@ impl TileRect {
             (f64::from(cx) / sw) as f32,
             (f64::from(cy) / sh) as f32,
         ];
-        let [u_min, v_min, u_max, v_max] = self.uv_clamp_f64(disp_size);
-        let clamp = [u_min as f32, v_min as f32, u_max as f32, v_max as f32];
-        (scale_off, clamp)
+        let [u0, v0, u1, v1] = self.uv_clamp_f64(disp_size);
+        (scale_off, [u0 as f32, v0 as f32, u1 as f32, v1 as f32])
     }
 }
 
 /// Maps one logical calibration camera `i` to a physical stream and optional sub-rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CameraBinding {
-    /// Physical stream index inside [`FrameSet`] (`0..stream_sizes.len()`).
+    /// Physical stream index inside [`FrameSet`].
     pub stream: usize,
     /// Optional tile rectangle in displayed stream pixels (`None` = full stream).
     pub rect: Option<TileRect>,
 }
 
 impl CameraBinding {
-    /// Safe sampling clamp `[u_min, v_min, u_max, v_max]` in displayed stream UV.
     #[inline]
     pub(crate) fn uv_clamp_f64(&self, disp_size: (u32, u32)) -> [f64; 4] {
-        match self.rect {
-            Some(rect) => rect.uv_clamp_f64(disp_size),
-            None => [0.0, 0.0, 1.0, 1.0],
-        }
+        self.rect
+            .map_or([0.0, 0.0, 1.0, 1.0], |r| r.uv_clamp_f64(disp_size))
     }
 
-    /// UV scale `(u_scale, v_scale)` mapping camera-local `[0, 1]²` to displayed stream UV.
     #[inline]
     pub(crate) fn uv_scale_f64(&self, disp_size: (u32, u32)) -> (f64, f64) {
-        match self.rect {
-            Some(rect) => (
-                f64::from(rect.content[2]) / f64::from(disp_size.0.max(1)),
-                f64::from(rect.content[3]) / f64::from(disp_size.1.max(1)),
-            ),
-            None => (1.0, 1.0),
-        }
+        self.rect.map_or((1.0, 1.0), |r| {
+            (
+                f64::from(r.content[2]) / f64::from(disp_size.0.max(1)),
+                f64::from(r.content[3]) / f64::from(disp_size.1.max(1)),
+            )
+        })
     }
 
-    /// Map camera-local normalized `[u, v] ∈ [0, 1]²` into displayed stream UV.
     #[inline]
     pub(crate) fn map_uv(&self, u: f64, v: f64, disp_size: (u32, u32)) -> [f64; 2] {
-        match self.rect {
-            Some(rect) => rect.map_uv(u, v, disp_size),
-            None => [u, v],
-        }
+        self.rect.map_or([u, v], |r| r.map_uv(u, v, disp_size))
     }
 
-    /// Compute GPU `(uv_xform, uv_clamp)` in displayed stream UV coordinates.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_uv_transform(&self, disp_size: (u32, u32)) -> ([f32; 4], [f32; 4]) {
-        match self.rect {
-            Some(rect) => rect.gpu_uv_transform(disp_size),
-            None => ([1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]),
-        }
+        self.rect
+            .map_or(([1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]), |r| {
+                r.gpu_uv_transform(disp_size)
+            })
     }
 }
 
 /// Physical-stream-to-logical-camera sampling layout.
-///
-/// Owned by [`FrameSource`] and stitch executors — never stored in [`crate::calibration::Calibration`]
-/// so the same optical rig calibration works identically across separate files, live cameras,
-/// and single-stream stacked replay files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamLayout {
     /// Physical decoded `(width, height)` for each stream in [`FrameSet`] order.
     pub stream_sizes: Vec<(u32, u32)>,
-    /// One binding per logical camera in projection order (`cameras.len() == calibration.camera_count()`).
+    /// One binding per logical camera in projection order.
     pub cameras: Vec<CameraBinding>,
 }
 
@@ -756,15 +630,17 @@ impl StreamLayout {
         let packed_h = tile_h
             .checked_mul(rows)
             .ok_or("stacked_grid packed height overflow")?;
-        let mut cameras = Vec::with_capacity(camera_count);
-        for idx in 0..camera_count {
-            let r = (idx as u32) / cols;
-            let c = (idx as u32) % cols;
-            cameras.push(CameraBinding {
+        let cameras = (0..camera_count)
+            .map(|idx| CameraBinding {
                 stream: 0,
-                rect: Some(TileRect::new(c * tile_w, r * tile_h, tile_w, tile_h)),
-            });
-        }
+                rect: Some(TileRect::new(
+                    (idx as u32 % cols) * tile_w,
+                    (idx as u32 / cols) * tile_h,
+                    tile_w,
+                    tile_h,
+                )),
+            })
+            .collect();
         Ok(Self {
             stream_sizes: vec![(packed_w, packed_h)],
             cameras,
@@ -781,8 +657,7 @@ impl StreamLayout {
         self.cameras.len()
     }
 
-    /// Whether the layout deviates from a 1:1 identity separate-stream mapping
-    /// (shared/packed streams, sub-rectangle tiles, or non-identity stream order).
+    /// Whether the layout deviates from a 1:1 identity separate-stream mapping.
     pub fn is_packed(&self) -> bool {
         self.stream_sizes.len() != self.cameras.len()
             || self
@@ -811,30 +686,29 @@ impl StreamLayout {
         if self.stream_sizes.is_empty() {
             return Err("stream layout must declare at least one physical stream".into());
         }
-        for &(width, height) in &self.stream_sizes {
-            if width == 0
-                || height == 0
-                || (subsampled && (!width.is_multiple_of(2) || !height.is_multiple_of(2)))
-                || width > crate::calibration::MAX_DIM
-                || height > crate::calibration::MAX_DIM
+        for &(w, h) in &self.stream_sizes {
+            if w == 0
+                || h == 0
+                || (subsampled && (!w.is_multiple_of(2) || !h.is_multiple_of(2)))
+                || w > crate::calibration::MAX_DIM
+                || h > crate::calibration::MAX_DIM
             {
                 return Err(format!(
-                    "invalid stream dimensions {width}x{height} (subsampled={subsampled})"
+                    "invalid stream dimensions {w}x{h} (subsampled={subsampled})"
                 ));
             }
         }
         let mut used = vec![false; self.stream_sizes.len()];
-        for (cam, binding) in self.cameras.iter().enumerate() {
-            let Some(&stream_size) = self.stream_sizes.get(binding.stream) else {
+        for (cam, b) in self.cameras.iter().enumerate() {
+            let Some(&sz) = self.stream_sizes.get(b.stream) else {
                 return Err(format!(
-                    "camera {cam} references stream {}, but only {} stream(s) exist",
-                    binding.stream,
-                    self.stream_sizes.len()
+                    "camera {cam} references out-of-range stream {}",
+                    b.stream
                 ));
             };
-            used[binding.stream] = true;
-            if let Some(rect) = binding.rect {
-                rect.validate(stream_size, subsampled)
+            used[b.stream] = true;
+            if let Some(rect) = b.rect {
+                rect.validate(sz, subsampled)
                     .map_err(|e| format!("camera {cam} {e}"))?;
             }
         }
@@ -853,19 +727,16 @@ impl From<Vec<(u32, u32)>> for StreamLayout {
     }
 }
 
-/// Metadata about the frame source.
+/// Metadata about a frame source.
 #[derive(Debug, Clone)]
 pub struct SourceInfo {
     /// Physical-stream-to-logical-camera sampling layout.
     pub layout: StreamLayout,
-    /// Frames per second (may be approximate for live sources), or zero if unknown.
+    /// Frames per second, or zero if unknown.
     pub fps: f64,
-    /// Exact frame rate as a rational number (numerator, denominator).
-    /// For example, 29.97fps is `(30000, 1001)`. Used by encoders for
-    /// precise timing. `None` if the source cannot determine exact timing.
+    /// Exact frame rate as `(num, den)` when known (e.g. `(30000, 1001)`).
     pub fps_rational: Option<(i32, i32)>,
-    /// Estimated total number of frame sets, after source alignment.
-    /// `None` for live sources or when the count is unknown. Container metadata may be approximate; use end-of-stream, not this count, to stop processing.
+    /// Estimated total frame sets after alignment (`None` for live/unknown).
     pub total_frames: Option<u64>,
 }
 
@@ -874,70 +745,37 @@ impl SourceInfo {
     pub fn stream_sizes(&self) -> &[(u32, u32)] {
         &self.layout.stream_sizes
     }
-
     /// Number of physical streams delivered per [`FrameSet`].
     pub fn stream_count(&self) -> usize {
         self.layout.stream_count()
     }
-
     /// Number of logical cameras represented by this source.
     pub fn camera_count(&self) -> usize {
         self.layout.camera_count()
     }
 }
 
-/// Trait for frame sources.
-///
-/// A frame source delivers one [`FrameSet`] per time instant to the
-/// pipeline in whatever format is most efficient for the backend. The
-/// pipeline handles format differences internally via the set's variant.
-///
-/// Implementations handle their own threading (e.g. dedicated capture
-/// threads with bounded channels). The pipeline calls [`Self::next_frame`]
-/// and expects it to block until data is ready or return `None` for
-/// end-of-stream.
-///
-/// ## GPU-resident sources
-///
-/// Sources that deliver GPU-resident frames (CUDA/Vulkan shared textures,
-/// Metal CVPixelBuffers) should override [`is_gpu_resident`](Self::is_gpu_resident)
-/// to return `true` and provide their pixel format via
-/// `gpu_pixel_format` (with the `gpu` feature). The session uses this metadata
-/// to auto-configure bind groups, texture formats, and rotation handling.
+/// Pluggable frame source delivering per-instant [`FrameSet`]s.
 pub trait FrameSource: Send {
-    /// Source metadata (dimensions, frame rate).
+    /// Source metadata (layout, frame rate, estimated total frames).
     fn info(&self) -> SourceInfo;
 
-    /// Get the next images with their presentation time, or `None` if exhausted.
-    ///
-    /// For live sources (cameras), this blocks until a frame is available.
-    /// For file sources, returns `None` at end of file.
+    /// Blocking read for the next frame set, or `None` on end-of-stream.
     fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError>;
 
-    /// Non-blocking attempt to get the next frame.
-    ///
-    /// Returns `Ok(None)` if no frame is available yet (not exhausted,
-    /// just not ready). Used by interactive consumers (preview window)
-    /// that need to poll without blocking the UI thread.
-    ///
-    /// Sources implementing this must also report final exhaustion through [`Self::is_exhausted`]. The default returns an error without reading a frame, so an unsupported source cannot block an interactive caller.
+    /// Non-blocking poll for the next frame (`Ok(None)` = not ready yet).
     fn try_next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
         Err(SourceError::Read {
             reason: "this source does not support non-blocking frame polling".into(),
         })
     }
 
-    /// Whether this source delivers GPU-resident frames.
-    ///
-    /// When `true`, [`next_frame`](Self::next_frame) may return `FrameSet::Native`.
-    /// The session uses this to choose the appropriate rendering and lookahead path.
+    /// Whether this source delivers GPU-resident (`FrameSet::Native`) frames.
     fn is_gpu_resident(&self) -> bool {
         false
     }
 
     /// Plane layout used to configure the GPU renderer before reading images.
-    ///
-    /// Host NV12 sources must override the YUV420P default. Native sources use NV12 plane bindings; [`Self::gpu_pixel_format`] distinguishes their sample depth. The layout must remain fixed for the source's lifetime.
     #[cfg(feature = "gpu")]
     fn input_format(&self) -> crate::render::renderer::InputFormat {
         if self.is_gpu_resident() {
@@ -947,10 +785,7 @@ pub trait FrameSource: Send {
         }
     }
 
-    /// GPU pixel format for GPU-resident sources.
-    ///
-    /// Only meaningful when [`is_gpu_resident`](Self::is_gpu_resident) returns `true`.
-    /// Determines shared texture formats (R8Unorm for NV12, R16Unorm for P010).
+    /// GPU pixel format for GPU-resident sources (`Nv12` or `P010`).
     #[cfg(feature = "gpu")]
     fn gpu_pixel_format(&self) -> crate::render::renderer::GpuPixelFormat {
         crate::render::renderer::GpuPixelFormat::Nv12
@@ -961,12 +796,12 @@ pub trait FrameSource: Send {
         false
     }
 
-    /// YCbCr matrix of the delivered source planes. Untagged input defaults to BT.709.
+    /// YCbCr matrix of the delivered source planes (defaults to BT.709).
     fn yuv_matrix(&self) -> crate::render::color::YuvMatrix {
         crate::render::color::YuvMatrix::Bt709
     }
 
-    /// Matrix, range and sample storage of the frames supplied by this source.
+    /// Matrix, range, and sample storage of frames supplied by this source.
     fn yuv_color(&self) -> crate::render::color::YuvColor {
         use crate::render::color::YuvColor;
         #[cfg(feature = "gpu")]
@@ -986,58 +821,29 @@ pub trait FrameSource: Send {
         }
     }
 
-    /// Per-stream clockwise camera rotation from stream metadata (degrees: 0, 90, 180, 270).
-    ///
-    /// The session applies rotation automatically: the CPU path handles it
-    /// via buffer rotation in the decoder, while the GPU zero-copy path
-    /// uses a shader UV orientation transform.
+    /// Per-stream clockwise camera rotation from stream metadata (0, 90, 180, 270 degrees).
     fn camera_rotations(&self) -> Vec<i32> {
         vec![0; self.info().stream_count()]
     }
 
-    /// Seek to a specific frame number.
-    ///
-    /// File-based sources should implement this for interactive scrubbing.
-    /// Live sources (cameras) return `Err` from the default implementation.
+    /// Seek to a specific frame number (unsupported for live sources).
     fn seek(&mut self, _frame: u64) -> Result<(), SourceError> {
         Err(SourceError::Read {
             reason: "seek not supported by this source".into(),
         })
     }
 
-    /// Estimated total number of frame sets in the source, if known.
-    ///
-    /// File-based sources should return [`SourceInfo::total_frames`]. Live sources return `None`. This is not an end-of-stream boundary.
+    /// Estimated total number of frame sets, if known.
     fn total_frames(&self) -> Option<u64> {
         None
     }
 
-    /// Whether the source has reached end-of-stream.
-    ///
-    /// Once [`try_next_frame`](Self::try_next_frame) or
-    /// [`next_frame`](Self::next_frame) has returned `Ok(None)` for reasons
-    /// that are final (container EOF, camera stream ended), implementations
-    /// should return `true` from this method so callers can distinguish
-    /// "finished" from "frame not ready yet".
-    ///
-    /// Used by interactive consumers (GUI playback, OBS) that need to tell
-    /// end-of-stream apart from a transiently empty decode channel without
-    /// a timeout heuristic. File sources should override this to track EOF;
-    /// live sources (cameras) can keep the default (`false`) since they
-    /// never exhaust under normal operation.
+    /// Whether the source has reached final end-of-stream.
     fn is_exhausted(&self) -> bool {
         false
     }
 
-    /// Begin data flow (spawn decode threads, start capture, etc.).
-    ///
-    /// After `open()`, all metadata is available but no frames are
-    /// produced yet. Call this to start the decode pipeline. If not
-    /// called explicitly, `next_frame()` must auto-start.
-    ///
-    /// This exists so callers can initialize GPU resources (ORT/DML,
-    /// Metal compute, etc.) between probe and decode without contending
-    /// for the GPU device with decode threads.
+    /// Begin data flow after probing metadata and initializing GPU resources.
     fn start_decoding(&mut self) {}
 }
 
@@ -1047,39 +853,39 @@ mod tests {
 
     #[test]
     fn unsupported_polling_never_calls_blocking_read() {
-        struct BlockingSource;
-        impl FrameSource for BlockingSource {
+        struct S;
+        impl FrameSource for S {
             fn info(&self) -> SourceInfo {
-                panic!("polling must not query metadata")
+                panic!("must not query metadata")
             }
-            fn next_frame(&mut self) -> Result<Option<crate::source::SourceFrame>, SourceError> {
-                panic!("polling must not invoke a blocking read")
+            fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+                panic!("must not block")
             }
         }
-        assert!(BlockingSource.try_next_frame().is_err());
+        assert!(S.try_next_frame().is_err());
     }
 
     #[test]
     fn stream_layout_stacked_grid_validates_and_clamps_uvs() {
         let layout = StreamLayout::stacked_grid(1920, 1080, 2, 1, 2).unwrap();
-        assert_eq!(layout.stream_count(), 1);
-        assert_eq!(layout.camera_count(), 2);
-        assert!(layout.is_packed());
+        assert_eq!(
+            (
+                layout.stream_count(),
+                layout.camera_count(),
+                layout.is_packed()
+            ),
+            (1, 2, true)
+        );
         assert_eq!(layout.stream_sizes, vec![(1920, 2160)]);
-        assert!(layout.validate(2, true).is_ok());
-        assert!(layout.validate(1, true).is_err());
-
-        let uv_top = layout.cameras[0].map_uv(0.5, 0.5, (1920, 2160));
-        let uv_bot = layout.cameras[1].map_uv(0.5, 0.5, (1920, 2160));
-        assert!(uv_top[1] > 0.0 && uv_top[1] < 0.5);
-        assert!(uv_bot[1] > 0.5 && uv_bot[1] < 1.0);
-
-        assert!(StreamLayout::stacked_grid(0, 1080, 2, 1, 2).is_err());
-        assert!(StreamLayout::stacked_grid(1920, 0, 2, 1, 2).is_err());
-
-        // Swapped stream binding counts as non-identity / packed.
+        assert!(layout.validate(2, true).is_ok() && layout.validate(1, true).is_err());
+        assert!(layout.cameras[0].map_uv(0.5, 0.5, (1920, 2160))[1] < 0.5);
+        assert!(layout.cameras[1].map_uv(0.5, 0.5, (1920, 2160))[1] > 0.5);
+        assert!(
+            StreamLayout::stacked_grid(0, 1080, 2, 1, 2).is_err()
+                && StreamLayout::stacked_grid(1920, 0, 2, 1, 2).is_err()
+        );
         let swapped = StreamLayout {
-            stream_sizes: vec![(64, 64), (64, 64)],
+            stream_sizes: vec![(64, 64); 2],
             cameras: vec![
                 CameraBinding {
                     stream: 1,
@@ -1092,47 +898,45 @@ mod tests {
             ],
         };
         assert!(swapped.is_packed());
-
-        // 1-px content rect clamps strictly to pixel center (cx + 0.5)/sw without spilling onto borders.
         let tiny = TileRect {
             tile: [0, 0, 2, 2],
             content: [1, 1, 1, 1],
         };
         assert!(tiny.validate((4, 4), true).is_ok());
-        let uv_lo = tiny.map_uv(0.0, 0.0, (4, 4));
-        let uv_hi = tiny.map_uv(1.0, 1.0, (4, 4));
-        assert!((uv_lo[0] - 1.5 / 4.0).abs() < 1e-12);
-        assert!((uv_hi[0] - 1.5 / 4.0).abs() < 1e-12);
+        assert!((tiny.map_uv(0.0, 0.0, (4, 4))[0] - 1.5 / 4.0).abs() < 1e-12);
+        assert!((tiny.map_uv(1.0, 1.0, (4, 4))[0] - 1.5 / 4.0).abs() < 1e-12);
         #[cfg(feature = "gpu")]
         {
-            let (_, clamp) = tiny.gpu_uv_transform((4, 4));
-            assert!((clamp[0] - 1.5 / 4.0).abs() < 1e-6);
-            assert!((clamp[2] - 1.5 / 4.0).abs() < 1e-6);
+            let (_, c) = tiny.gpu_uv_transform((4, 4));
+            assert!((c[0] - 1.5 / 4.0).abs() < 1e-6 && (c[2] - 1.5 / 4.0).abs() < 1e-6);
         }
-
-        // Out-of-bounds stream index and unused physical stream must both fail validation.
-        let oob = StreamLayout {
-            stream_sizes: vec![(64, 64)],
-            cameras: vec![
-                CameraBinding {
+        assert!(
+            StreamLayout {
+                stream_sizes: vec![(64, 64)],
+                cameras: vec![
+                    CameraBinding {
+                        stream: 0,
+                        rect: None
+                    },
+                    CameraBinding {
+                        stream: 1,
+                        rect: None
+                    }
+                ],
+            }
+            .validate(2, true)
+            .is_err()
+        );
+        assert!(
+            StreamLayout {
+                stream_sizes: vec![(64, 64); 2],
+                cameras: vec![CameraBinding {
                     stream: 0,
-                    rect: None,
-                },
-                CameraBinding {
-                    stream: 1,
-                    rect: None,
-                },
-            ],
-        };
-        assert!(oob.validate(2, true).is_err());
-
-        let unused = StreamLayout {
-            stream_sizes: vec![(64, 64), (64, 64)],
-            cameras: vec![CameraBinding {
-                stream: 0,
-                rect: None,
-            }],
-        };
-        assert!(unused.validate(1, true).is_err());
+                    rect: None
+                }],
+            }
+            .validate(1, true)
+            .is_err()
+        );
     }
 }

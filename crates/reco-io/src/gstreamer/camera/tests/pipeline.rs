@@ -9,7 +9,7 @@ use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFr
 use reco_core::geometry::CameraIndex;
 use reco_core::projection::CameraRig;
 use reco_core::render::viewport::ViewportSize;
-use reco_core::session::{SinkOptions, StitchSession};
+use reco_core::session::{Session, SinkOptions};
 use reco_core::source::FrameSource;
 use reco_core::stitch::{CpuExecutor, Executor};
 use std::path::Path;
@@ -205,7 +205,7 @@ fn supplied_capture_uses_job_detection_lookahead_and_output() {
             .lookahead(lookahead)
             .lookahead_memory_limit(1024 * 1024)
             .on_session(move |session, _| {
-                session.core_mut().set_constrained_look(false);
+                session.set_constrained_look(false);
                 session.set_detector(Box::new(RecordingDetector(detected)));
                 session.set_detection_interval(1);
                 Ok(())
@@ -301,9 +301,8 @@ fn bounded_live_reuse_survives_inference_lookahead_and_encoding() {
                     false,
                 )
                 .unwrap();
-                let mut session =
-                    StitchSession::with_executor(Executor::Cpu(Box::new(exec))).unwrap();
-                session.core_mut().set_constrained_look(false);
+                let mut session = Session::with_executor(Executor::Cpu(Box::new(exec)));
+                session.set_constrained_look(false);
                 let measurements = Measurements::default();
                 session.set_detector(Box::new(RecordingDetector(measurements.clone())));
                 session.set_lookahead(depth, usize::MAX);

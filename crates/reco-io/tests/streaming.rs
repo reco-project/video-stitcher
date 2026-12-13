@@ -387,7 +387,7 @@ fn rtsp_audio_recording_and_broadcast_share_packets_and_survive_receiver_failure
             }
         })
         .on_session(|session, _| {
-            session.core_mut().set_constrained_look(false);
+            session.set_constrained_look(false);
             Ok(())
         })
         .run(&Arc::new(AtomicBool::new(false)))
@@ -504,7 +504,7 @@ fn run_workflow(disconnect: bool) {
         }
     })
     .on_session(|session, _| {
-        session.core_mut().set_constrained_look(false);
+        session.set_constrained_look(false);
         Ok(())
     })
     .run(&Arc::new(AtomicBool::new(false)))

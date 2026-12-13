@@ -37,7 +37,7 @@ Minimum supported Rust version is **1.92** (enforced by `rust-toolchain.toml` an
 
 ## CLI vs Desktop GUI
 
-Both apps share the same `StitchSession` pipeline for batch exports, interactive preview, and quick recording, as well as the same encoding and calibration engine. Key differences:
+Both apps share the same `Session` pipeline for batch exports, interactive preview, and quick recording, as well as the same encoding and calibration engine. Key differences:
 
 | Area | CLI (`reco-cli`) | Desktop GUI (`reco-gui`) |
 | --- | --- | --- |

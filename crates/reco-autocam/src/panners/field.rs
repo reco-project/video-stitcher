@@ -1027,7 +1027,7 @@ mod tests {
 
     #[test]
     fn failed_camera_observations_stop_influencing_field_targets() {
-        use reco_core::core::StitchCore;
+        use reco_core::Session;
         use reco_core::detect::detector::{
             ChromaPlanes, Detection, Detector, DetectorError, DetectorFrame, YuvView,
         };
@@ -1063,7 +1063,7 @@ mod tests {
                 }
             }
         }
-        let submit = |core: &mut StitchCore, values: [u8; 2]| {
+        let submit = |core: &mut Session, values: [u8; 2]| {
             let frames: Vec<_> = values
                 .iter()
                 .enumerate()
@@ -1086,7 +1086,7 @@ mod tests {
             if values.contains(&3) {
                 assert!(matches!(
                     result,
-                    Err(reco_core::core::types::StitchCoreError::Config(_))
+                    Err(reco_core::session::SessionError::Config(_))
                 ));
             } else {
                 result.unwrap();
@@ -1112,7 +1112,7 @@ mod tests {
                     false,
                 )
                 .unwrap();
-                let mut core = StitchCore::new(Executor::Cpu(Box::new(executor))).unwrap();
+                let mut core = Session::with_executor(Executor::Cpu(Box::new(executor)));
                 core.set_detector(Box::new(Scripted));
                 core.set_player_tracker(Box::new(crate::trackers::ClassProvider::new(1)));
                 submit(&mut core, [1, 1]);
@@ -1729,8 +1729,8 @@ mod tests {
     fn mid_game_calibration_hotswap_resets_autocam_and_reacquires_under_new_geometry() {
         use crate::roi_filter::{RoiAnchor, RoiFilter};
         use crate::trackers::{BallTracker, ClassProvider};
+        use reco_core::Session;
         use reco_core::calibration::FieldRoi;
-        use reco_core::core::StitchCore;
         use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
         use reco_core::detect::pipeline_event::{PipelineEvent, PipelineEventSink};
         use reco_core::projection::SourcePoint;
@@ -1811,7 +1811,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let mut core = StitchCore::new(Executor::Cpu(Box::new(executor))).unwrap();
+        let mut core = Session::with_executor(Executor::Cpu(Box::new(executor)));
         let events = Arc::new(Mutex::new(RecordedEvents::default()));
         core.set_event_sink(Box::new(EventRecorder(events.clone())));
         core.set_detector(Box::new(BothCameraDetector));

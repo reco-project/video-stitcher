@@ -239,11 +239,10 @@ fn native_camera_frames_keep_dimensions_and_identity_with_and_without_lookahead(
                         width: 64,
                         height: 64,
                     };
-                    let mut session = reco_core::session::StitchSession::with_executor(
-                        Executor::Gpu(Box::new(GpuExecutor::new(gpu.clone(), config).unwrap())),
-                    )
-                    .unwrap();
-                    session.core_mut().set_constrained_look(false);
+                    let mut session = reco_core::Session::with_executor(Executor::Gpu(Box::new(
+                        GpuExecutor::new(gpu.clone(), config).unwrap(),
+                    )));
+                    session.set_constrained_look(false);
                     session.set_lookahead(lookahead, usize::MAX);
                     session.set_detection_interval(interval);
                     let rendered = CapturedFrames::default();

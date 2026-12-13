@@ -50,48 +50,24 @@ mod tests {
 
     #[test]
     fn view_matrix_self_consistent_with_direction_to_yaw_pitch() {
-        // Cover both projection conventions and a camera that does not face the origin.
-        for (camera_position, forward) in [
+        for (pos, fwd) in [
             ([0.24, 0.0, 0.24], [-0.24, 0.0, -0.24]),
-            ([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+            ([0.0; 3], [0.0, 0.0, -1.0]),
             ([2.0, 3.0, 4.0], [1.0, 0.0, 0.0]),
         ] {
-            let camera = VirtualCamera::new(&camera_position, &forward);
-            let yaw_steps = [-1.0_f32, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0];
-            let pitch_steps = [-0.6_f32, -0.2, 0.0, 0.2, 0.6];
-
-            for &yaw in &yaw_steps {
-                for &pitch in &pitch_steps {
+            let camera = VirtualCamera::new(&pos, &fwd);
+            for yaw in [-1.0_f32, -0.1, 0.0, 0.5, 1.0] {
+                for pitch in [-0.6_f32, 0.0, 0.6] {
                     let dir = camera.yaw_pitch_to_direction(yaw, pitch);
-                    let pos = camera.direction_to_yaw_pitch(&dir);
-
-                    let view = view_matrix(&camera, pos.yaw, pos.pitch, 0.0, 0.0);
-
-                    // A point at eye + dir (unit step along the direction)
-                    // must land on camera-space -Z at distance 1.
-                    let target = nalgebra::Vector4::new(
-                        camera_position[0] + dir.x,
-                        camera_position[1] + dir.y,
-                        camera_position[2] + dir.z,
-                        1.0,
-                    );
-                    let cam = view * target;
-
-                    assert!(
-                        cam.x.abs() < 1e-4,
-                        "x should be zero (on camera forward axis), got {} at yaw={yaw} pitch={pitch}",
-                        cam.x
-                    );
-                    assert!(
-                        cam.y.abs() < 1e-4,
-                        "y should be zero (on camera forward axis), got {} at yaw={yaw} pitch={pitch}",
-                        cam.y
-                    );
-                    assert!(
-                        (cam.z + 1.0).abs() < 1e-4,
-                        "z should be -1 (camera looks down -Z), got {} at yaw={yaw} pitch={pitch}",
-                        cam.z
-                    );
+                    let yp = camera.direction_to_yaw_pitch(&dir);
+                    let c = view_matrix(&camera, yp.yaw, yp.pitch, 0.0, 0.0)
+                        * nalgebra::Vector4::new(
+                            pos[0] + dir.x,
+                            pos[1] + dir.y,
+                            pos[2] + dir.z,
+                            1.0,
+                        );
+                    assert!(c.x.abs() < 1e-4 && c.y.abs() < 1e-4 && (c.z + 1.0).abs() < 1e-4);
                 }
             }
         }

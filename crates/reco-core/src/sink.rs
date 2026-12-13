@@ -1,51 +1,42 @@
-//! Output sink trait for consuming stitched frames.
-//!
-//! A sink receives rendered frames after GPU readback and delivers
-//! them somewhere: a video encoder, a periodic JPEG snapshot, a
-//! network stream. Implementations live in `reco-io` and consumers;
-//! the session fans each frame out to every attached sink.
+//! Output sink trait and packed delivery formats for consuming stitched frames.
 
 use thiserror::Error;
 
-/// Errors that can occur in a sink. `Clone + Send + Sync` so a
-/// background sink thread can send the result through an mpsc
-/// channel without forcing the consumer to stringify.
+/// Errors returned by an [`OutputSink`].
 #[derive(Debug, Clone, Error)]
 pub enum SinkError {
     /// Output I/O was interrupted by the caller.
     #[error("output cancelled")]
     Cancelled,
-    /// The sink failed to initialize.
+    /// Sink failed to initialize.
     #[error("sink initialization failed: {reason}")]
     Init {
-        /// Human-readable explanation of the failure.
+        /// Human-readable explanation.
         reason: String,
     },
-
     /// Failed to consume a frame.
     #[error("sink rejected frame {frame_index:?}: {reason}")]
     Consume {
-        /// Index of the frame that failed, if known.
+        /// Frame index, if known.
         frame_index: Option<u64>,
-        /// Human-readable explanation of the failure.
+        /// Human-readable explanation.
         reason: String,
     },
-
-    /// Failed to finalize the output.
+    /// Failed to finalize output.
     #[error("sink finalization failed: {reason}")]
     Finish {
-        /// Human-readable explanation of the failure.
+        /// Human-readable explanation.
         reason: String,
     },
 }
 
-/// Packed 4:2:0 delivery format used by a stitching session.
+/// Packed 4:2:0 delivery format produced by a stitching session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DeliveryFormat {
     /// 8-bit Y followed by interleaved Cb/Cr bytes.
     #[default]
     Nv12,
-    /// Y followed by interleaved Cb/Cr, each sample in the high ten bits of a little-endian u16.
+    /// 10-bit Y followed by interleaved Cb/Cr in high 10 bits of little-endian `u16`.
     P010,
 }
 
@@ -58,10 +49,7 @@ impl DeliveryFormat {
         }
     }
 
-    /// Packed frame dimensions delivered for a rendered `(width, height)` viewport.
-    ///
-    /// NV12 rounds width down to a multiple of 4 and height down to a multiple of 2
-    /// to match the GPU and CPU NV12 converters; P010 preserves the viewport dimensions.
+    /// Packed frame dimensions for a rendered `(width, height)` viewport.
     pub const fn viewport_dims(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::Nv12 => crate::render::nv12_cpu::nv12_dims(width, height),
@@ -69,11 +57,7 @@ impl DeliveryFormat {
         }
     }
 
-    /// Tightly packed frame size. Returns `None` for zero or odd dimensions or overflow.
-    ///
-    /// The GPU converter uses four buffers of this size (one compute output and
-    /// three staging buffers), three host vectors of this size, and a GPU
-    /// uniform containing two u32 dimensions. Sizes exclude allocator padding.
+    /// Tightly packed frame size in bytes, or `None` on zero/odd dimensions or overflow.
     pub fn frame_bytes(self, width: u32, height: u32) -> Option<usize> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return None;
@@ -86,93 +70,56 @@ impl DeliveryFormat {
     }
 }
 
-/// Pixel format of the frame data passed to a sink.
+/// Pixel format of frame data delivered to an [`OutputSink`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
-    /// RGBA 8-bit per channel, 4 bytes per pixel.
+    /// Packed 8-bit RGBA (4 bytes/pixel).
     Rgba8,
     /// NV12: Y plane followed by interleaved UV plane.
     Nv12,
-    /// Tightly packed P010LE, as described by [`DeliveryFormat::P010`].
+    /// Tightly packed P010LE.
     P010,
 }
 
-/// What a sink consumes, declared up front so the delivery loop can
-/// provide it (or reject the sink at attach time with a typed error).
-///
-/// Residency is part of the declaration: GPU-resident variants (a
-/// sink consuming the rendered texture without readback) extend this
-/// enum later without breaking the [`OutputSink`] trait.
+/// Frame residency and pixel format requested by an [`OutputSink`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SinkInput {
-    /// CPU bytes in the given pixel format, borrowed per frame.
+    /// Borrowed CPU bytes in the declared pixel format.
     CpuBytes(PixelFormat),
 }
 
-/// A rendered frame ready for a sink.
-///
-/// Borrows pixel data for the duration of the sink's consume call.
-/// A sink that retains the image must copy it into its own storage.
+/// Borrowed stitched frame delivered to [`OutputSink::consume`].
 #[derive(Debug, Clone, Copy)]
 pub struct OutputFrame<'a> {
-    /// Borrowed, tightly packed pixel data.
+    /// Tightly packed pixel bytes.
     pub data: &'a [u8],
     /// Frame width in pixels.
     pub width: u32,
     /// Frame height in pixels.
     pub height: u32,
-    /// Pixel format of the data.
+    /// Pixel format of `data`.
     pub format: PixelFormat,
-    /// Presentation time in microseconds on the output timeline, or `None` for
-    /// consecutive frames at the sink's configured frame rate. Timed streams
-    /// must supply strictly increasing, nonnegative timestamps for every frame.
+    /// Presentation timestamp in microseconds, or `None` for fixed-rate cadence.
     pub pts_us: Option<i64>,
 }
 
-/// Trait for stitched-output consumers (encoders, snapshots, streams).
-///
-/// The delivery loop calls [`OutputSink::consume`] for each rendered
-/// frame in presentation order, then [`OutputSink::finish`] when all
-/// frames have been processed.
+/// Stitched-output consumer (encoders, snapshots, live streams).
 pub trait OutputSink: Send {
-    /// A short human-readable identity for logs and errors
-    /// (e.g. the active encoder name, `"snapshot"`).
+    /// Short human-readable name for logs and telemetry.
     fn name(&self) -> &str;
-
-    /// What this sink consumes. The session delivers frames in the
-    /// declared format, or rejects the sink at attach time if it
-    /// cannot provide it.
+    /// Declared input residency and pixel format.
     fn wants(&self) -> SinkInput;
-
-    /// Fixed frame dimensions `(width, height)` this sink expects, if any.
-    ///
-    /// Size-agnostic sinks (such as JPEG snapshot writers or test stubs) return
-    /// `None`. Fixed-geometry sinks (such as video encoders) return their
-    /// configured dimensions so
-    /// [`StitchSession::add_sink`](crate::session::StitchSession::add_sink)
-    /// rejects dimension mismatches immediately at attach time rather than
-    /// failing on the first rendered frame.
+    /// Fixed `(width, height)` expected by this sink, or `None` if size-agnostic.
     fn expected_dims(&self) -> Option<(u32, u32)> {
         None
     }
-
-    /// Cumulative frames dropped internally by this sink (for example, lossy
-    /// snapshot or preview taps dropping frames on a full internal queue).
-    /// Lossless sinks keep the default of `0`.
+    /// Cumulative frames dropped internally by this sink (lossless sinks return `0`).
     fn dropped_frames(&self) -> u64 {
         0
     }
-
-    /// Consume a rendered frame.
-    ///
-    /// Frames arrive in presentation order. The sink is responsible
-    /// for buffering and reordering if needed (e.g. B-frames).
+    /// Consume one rendered frame in presentation order.
     fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError>;
-
-    /// Signal that all frames have been submitted.
-    ///
-    /// The sink should flush any buffered frames and finalize its
-    /// output file or stream.
+    /// Flush buffered frames and finalize the output.
     fn finish(&mut self) -> Result<(), SinkError>;
 }

@@ -252,7 +252,7 @@ pub fn poll(state: &mut AppState, weak: &slint::Weak<RecoApp>) {
             playback.source_sizes().unwrap().to_vec(),
         )?;
         playback
-            .prepare_preview(bridge.engine_mut())
+            .prepare_preview(bridge.session_mut())
             .map_err(|e| e.to_string())?;
         state.unload_pipeline();
         state.left_input = None;
