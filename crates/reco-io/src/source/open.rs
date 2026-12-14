@@ -150,7 +150,7 @@ impl OpenedSource {
 
     /// Whether this source follows a live capture clock rather than a seekable file.
     pub fn is_live(&self) -> bool {
-        matches!(self.kind(), SourceKind::Rtsp | SourceKind::Gstreamer)
+        self.as_source().is_live()
     }
 
     /// Whether [`FrameSource::seek`] is supported on this source.
@@ -464,4 +464,44 @@ fn open_gstreamer(
         path: "GStreamer capture".into(),
         reason: "GStreamer capture requires Cargo feature `gstreamer`".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reco_core::source::{SourceInfo, StreamLayout};
+
+    struct DummySource {
+        live: bool,
+    }
+
+    impl FrameSource for DummySource {
+        fn info(&self) -> SourceInfo {
+            SourceInfo {
+                layout: StreamLayout::separate(vec![(64, 32)]),
+                fps: 30.0,
+                fps_rational: Some((30, 1)),
+                total_frames: None,
+            }
+        }
+        fn is_live(&self) -> bool {
+            self.live
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            Ok(None)
+        }
+        fn is_exhausted(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn custom_opened_source_delegates_is_live_to_wrapped_frame_source() {
+        let live = OpenedSource::from_frame_source(DummySource { live: true });
+        let offline = OpenedSource::from_frame_source(DummySource { live: false });
+        assert!(live.is_live());
+        assert!(FrameSource::is_live(&live));
+        assert!(!offline.is_live());
+        assert!(!FrameSource::is_live(&offline));
+    }
 }

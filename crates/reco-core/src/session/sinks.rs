@@ -199,6 +199,7 @@ struct WorkerMetrics {
     consume_window: DurationRing<TELEMETRY_WINDOW>,
     frames_consumed: u64,
     frames_dropped: u64,
+    paced: bool,
     error: Option<String>,
 }
 
@@ -234,10 +235,12 @@ impl ThreadedSink {
             PixelFormat::Rgba8 => None,
         };
         let (tx, rx) = mpsc::sync_channel::<SinkJob>(queue_depth);
+        let initial_paced = sink.is_paced();
         let worker = Arc::new(Mutex::new(WorkerMetrics {
             consume_window: DurationRing::new(),
             frames_consumed: 0,
             frames_dropped: 0,
+            paced: initial_paced,
             error: None,
         }));
         let m = Arc::clone(&worker);
@@ -428,6 +431,13 @@ impl SinkRunner {
         self.expected_dims
     }
 
+    pub(crate) fn is_paced(&self) -> bool {
+        match &self.mode {
+            DeliveryMode::Threaded(t) => t.worker.lock().unwrap_or_else(|e| e.into_inner()).paced,
+            DeliveryMode::Inline(sink, ..) => sink.is_paced(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn deliver(&mut self, frame: OutputFrame<'_>) -> Result<SubmitTiming, SinkError> {
         let owned = OwnedOutputFrame {
@@ -460,7 +470,7 @@ impl SinkRunner {
                 self.frames_submitted += 1;
                 let t0 = Instant::now();
                 let res = sink.consume(frame.as_output_frame());
-                let work = t0.elapsed();
+                let work = t0.elapsed().saturating_sub(sink.last_pacing_wait());
                 match res {
                     Ok(()) => {
                         *consumed += 1;
@@ -562,12 +572,14 @@ fn consume_loop(
             err = Some(e);
             break;
         }
-        let elapsed = t0.elapsed();
+        let elapsed = t0.elapsed().saturating_sub(sink.last_pacing_wait());
+        let paced = sink.is_paced();
         {
             let mut g = worker.lock().unwrap_or_else(|e| e.into_inner());
             g.consume_window.push(elapsed);
             g.frames_consumed += 1;
             g.frames_dropped = sink.dropped_frames();
+            g.paced = paced;
         }
         // Dropping `job` returns the backing `Vec<u8>` to the session's `FrameBufferPool`
         // once every sink holding this `SharedFrameBuf` finishes consuming it.

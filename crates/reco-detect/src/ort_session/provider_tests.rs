@@ -3,7 +3,7 @@
 use super::*;
 
 // ONNX IR 8, opset 13: Identity(input: float[1,3,2,2]) -> output.
-const IDENTITY: &[u8] = &[
+pub(super) const IDENTITY: &[u8] = &[
     8, 8, 58, 104, 10, 25, 10, 5, 105, 110, 112, 117, 116, 18, 6, 111, 117, 116, 112, 117, 116, 34,
     8, 73, 100, 101, 110, 116, 105, 116, 121, 18, 8, 105, 100, 101, 110, 116, 105, 116, 121, 90,
     31, 10, 5, 105, 110, 112, 117, 116, 18, 22, 10, 20, 8, 1, 18, 16, 10, 2, 8, 1, 10, 2, 8, 3, 10,
@@ -250,7 +250,9 @@ fn missing_providers_reject_cuda_but_allow_host_inference() {
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("identity.onnx");
     std::fs::write(&model, IDENTITY).unwrap();
-    let error = create_cuda_ort_session(&model, vec![]).unwrap_err();
+    let error = create_cuda_ort_session(&model, vec![])
+        .err()
+        .expect("CUDA input must fail without GPU providers");
     assert!(
         error
             .to_string()

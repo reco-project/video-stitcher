@@ -2110,3 +2110,101 @@ fn lookahead_borrows_future_world_states_in_order_without_cloning() {
         assert_eq!(*futs, expected_futs, "frame {idx} future window mismatch");
     }
 }
+
+#[test]
+fn session_reuse_resets_source_liveness_and_paced_sink_excludes_sleep_from_worker_ms() {
+    struct LiveToggleSource {
+        inner: TestSource,
+        live: bool,
+    }
+    impl FrameSource for LiveToggleSource {
+        fn info(&self) -> SourceInfo {
+            self.inner.info()
+        }
+        fn is_live(&self) -> bool {
+            self.live
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            self.inner.next_frame()
+        }
+        fn is_exhausted(&self) -> bool {
+            self.inner.is_exhausted()
+        }
+    }
+
+    struct PacedSink {
+        sleep: Duration,
+        last_wait: Duration,
+    }
+    impl OutputSink for PacedSink {
+        fn name(&self) -> &str {
+            "paced"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn is_paced(&self) -> bool {
+            true
+        }
+        fn last_pacing_wait(&self) -> Duration {
+            self.last_wait
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            let t0 = Instant::now();
+            std::thread::sleep(self.sleep);
+            self.last_wait = t0.elapsed();
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let mut s = stereo_session();
+    let stop = AtomicBool::new(false);
+
+    // Run 1: live source enables per-run real-time deadline enforcement.
+    let mut live_src = LiveToggleSource {
+        inner: TestSource::from_frames(vec![sf(yuv_frame(&[80, 120], false), None, None)]),
+        live: true,
+    };
+    s.run(&mut live_src, u64::MAX, &stop, None).unwrap();
+    assert!(s.telemetry_snapshot().realtime_deadline);
+
+    // Run 2: reusing the same session with an offline source clears source_live.
+    let mut offline_src = LiveToggleSource {
+        inner: TestSource::from_frames(vec![sf(yuv_frame(&[80, 120], false), None, None)]),
+        live: false,
+    };
+    s.run(&mut offline_src, u64::MAX, &stop, None).unwrap();
+    assert!(!s.telemetry_snapshot().realtime_deadline);
+
+    // Run 3: explicit streaming deadline + paced sink subtracts intentional sleep from worker ms
+    // so a 25 ms pacing sleep at 60 Hz (16.67 ms period) does NOT trigger Degraded + Sink.
+    let mut s2 = stereo_session();
+    s2.telemetry_mut().set_realtime_deadline(true);
+    s2.add_sink(
+        Box::new(PacedSink {
+            sleep: Duration::from_millis(25),
+            last_wait: Duration::ZERO,
+        }),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+    let mut paced_src = TestSource::from_frames(
+        (0..4)
+            .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+            .collect(),
+    );
+    paced_src.fps = 60.0;
+    s2.run(&mut paced_src, u64::MAX, &stop, None).unwrap();
+    let snap = s2.telemetry_snapshot();
+    assert!(snap.realtime_deadline);
+    assert!(
+        snap.avg_encode_worker_ms < 5.0,
+        "intentional pacing sleep leaked into avg_encode_worker_ms: {}",
+        snap.avg_encode_worker_ms
+    );
+    assert_eq!(snap.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(snap.health.deadline_misses, 0);
+}

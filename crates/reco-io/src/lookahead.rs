@@ -53,7 +53,16 @@ pub fn native_image_budget(
         return nonzero(bytes);
     }
     match reco_core::gpu::lookahead_memory_budget(gpu) {
-        Some(budget) => nonzero(budget.usable_bytes),
+        Some(budget) => {
+            if !budget.unified_memory && budget.usable_bytes == 0 {
+                log::warn!(
+                    "Low free VRAM ({:.2}/{:.2} GB free); no lookahead VRAM budget available",
+                    budget.reported_free_bytes as f64 / 1e9,
+                    budget.total_bytes as f64 / 1e9,
+                );
+            }
+            nonzero(budget.usable_bytes)
+        }
         None => image_budget(None),
     }
 }

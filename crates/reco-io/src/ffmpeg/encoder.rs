@@ -244,6 +244,7 @@ pub struct VideoEncoder {
     hardware_upload: Option<HardwareUpload>,
     audio: Option<AudioPassthrough>,
     reorder_dts: Option<ReorderDts>,
+    last_pacing_wait: Duration,
 }
 
 // SAFETY: `VideoEncoder` is driven from a single thread at a time; FFmpeg pointers are never aliased.
@@ -1003,6 +1004,7 @@ impl VideoEncoder {
             hardware_upload: opened.hardware_upload,
             audio,
             reorder_dts,
+            last_pacing_wait: Duration::ZERO,
         })
     }
 
@@ -1360,8 +1362,10 @@ impl VideoEncoder {
         } else {
             self.timeline.duration_us()
         };
-        self.destination
-            .write_video(packet, self.encoder_time_base, pts_us, duration_us)
+        self.last_pacing_wait +=
+            self.destination
+                .write_video(packet, self.encoder_time_base, pts_us, duration_us)?;
+        Ok(())
     }
 }
 
@@ -1378,7 +1382,16 @@ impl OutputSink for VideoEncoder {
         Some(self.dimensions())
     }
 
+    fn is_paced(&self) -> bool {
+        self.destination.is_paced()
+    }
+
+    fn last_pacing_wait(&self) -> Duration {
+        self.last_pacing_wait
+    }
+
     fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
+        self.last_pacing_wait = Duration::ZERO;
         let res = match frame.format {
             PixelFormat::Nv12 => self.write_nv12_frame(frame.data, frame.pts_us),
             PixelFormat::Rgba8 => self.write_frame(frame.data, frame.pts_us),

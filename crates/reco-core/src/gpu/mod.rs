@@ -91,27 +91,12 @@ fn lookahead_memory_budget_from_info(
             free_bytes,
             total_bytes,
             unified_memory,
-        } => {
-            let usable_bytes =
-                crate::lookahead::discrete_vram_budget_bytes(free_bytes, total_bytes);
-            let total_based =
-                (total_bytes as f64 * crate::lookahead::DISCRETE_BUDGET_FRACTION) as u64;
-            if (usable_bytes as u64) < total_based {
-                log::warn!(
-                    "Low free VRAM ({:.2}/{:.2} GB free); capping lookahead budget to {:.2} GB (keeping {:.2} GB reserve)",
-                    free_bytes as f64 / 1e9,
-                    total_bytes as f64 / 1e9,
-                    usable_bytes as f64 / 1e9,
-                    crate::lookahead::DISCRETE_FREE_RESERVE_BYTES as f64 / 1e9,
-                );
-            }
-            Some(LookaheadMemoryBudget {
-                usable_bytes,
-                reported_free_bytes: free_bytes,
-                total_bytes,
-                unified_memory,
-            })
-        }
+        } => Some(LookaheadMemoryBudget {
+            usable_bytes: crate::lookahead::discrete_vram_budget_bytes(free_bytes, total_bytes),
+            reported_free_bytes: free_bytes,
+            total_bytes,
+            unified_memory,
+        }),
     }
 }
 

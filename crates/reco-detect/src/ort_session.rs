@@ -201,7 +201,7 @@ fn reco_cache_dir(subdir: &str) -> PathBuf {
     dir
 }
 
-/// Created ORT session along with validated input metadata and active execution provider.
+/// Created ORT session along with validated input metadata and execution provider summary.
 pub(crate) struct CreatedOrtSession {
     pub(crate) session: Session,
     pub(crate) input_size: u32,
@@ -209,16 +209,116 @@ pub(crate) struct CreatedOrtSession {
     pub(crate) execution_provider: String,
 }
 
-/// Summarize the active ORT execution provider from registration probe results.
-pub(crate) fn active_execution_provider(report: &AiProbeResult) -> String {
-    let accel: Vec<&str> = report
+fn normalize_ort_ep_name(raw: &str) -> String {
+    match raw {
+        "TensorrtExecutionProvider" | "NvTensorRTRTXExecutionProvider" | "TensorRT" => {
+            "TensorRT".to_string()
+        }
+        "CUDAExecutionProvider" | "CUDA" => "CUDA".to_string(),
+        "CoreMLExecutionProvider" | "CoreML" => "CoreML".to_string(),
+        "DmlExecutionProvider" | "DirectML" => "DirectML".to_string(),
+        "CPUExecutionProvider" | "CPU" => "CPU".to_string(),
+        other => other
+            .strip_suffix("ExecutionProvider")
+            .filter(|trimmed| !trimmed.is_empty())
+            .unwrap_or(other)
+            .to_string(),
+    }
+}
+
+/// Query per-EP graph node counts assigned by ONNX Runtime after model load.
+///
+/// Requires `session.record_ep_graph_assignment_info = "1"` on the session builder.
+fn assigned_execution_providers(session: &Session) -> Result<Vec<(String, usize)>, ort::Error> {
+    use ort::AsPointer;
+    use std::ffi::CStr;
+
+    let api = ort::api();
+    let mut subgraphs_ptr: *const *const ort::sys::OrtEpAssignedSubgraph = std::ptr::null();
+    let mut num_subgraphs: usize = 0;
+    // SAFETY: `session.ptr()` is a valid live `OrtSession` handle and the output pointers are
+    // valid stack locals. Returned array and subgraph handles are owned by `session` and must
+    // not be freed.
+    let status = unsafe {
+        (api.Session_GetEpGraphAssignmentInfo)(
+            session.ptr(),
+            &mut subgraphs_ptr,
+            &mut num_subgraphs,
+        )
+    };
+    // SAFETY: `status` was returned by `Session_GetEpGraphAssignmentInfo`.
+    unsafe { ort::Error::result_from_status(status)? };
+    if num_subgraphs == 0 || subgraphs_ptr.is_null() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: `Session_GetEpGraphAssignmentInfo` succeeded and returned `num_subgraphs` pointers
+    // valid for the lifetime of `session`.
+    let subgraphs = unsafe { std::slice::from_raw_parts(subgraphs_ptr, num_subgraphs) };
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for &sg in subgraphs {
+        if sg.is_null() {
+            continue;
+        }
+        let mut ep_name_ptr: *const std::ffi::c_char = std::ptr::null();
+        // SAFETY: `sg` is a valid non-null `OrtEpAssignedSubgraph` owned by `session`.
+        let status = unsafe { (api.EpAssignedSubgraph_GetEpName)(sg, &mut ep_name_ptr) };
+        // SAFETY: `status` was returned by `EpAssignedSubgraph_GetEpName`.
+        unsafe { ort::Error::result_from_status(status)? };
+        if ep_name_ptr.is_null() {
+            continue;
+        }
+        // SAFETY: `ep_name_ptr` is a NUL-terminated UTF-8 string owned by `sg` (do not free).
+        let ep_name = unsafe { CStr::from_ptr(ep_name_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        let mut nodes_ptr: *const *const ort::sys::OrtEpAssignedNode = std::ptr::null();
+        let mut num_nodes: usize = 0;
+        // SAFETY: `sg` is a valid non-null `OrtEpAssignedSubgraph` owned by `session`.
+        let status =
+            unsafe { (api.EpAssignedSubgraph_GetNodes)(sg, &mut nodes_ptr, &mut num_nodes) };
+        // SAFETY: `status` was returned by `EpAssignedSubgraph_GetNodes`.
+        unsafe { ort::Error::result_from_status(status)? };
+        let normalized = normalize_ort_ep_name(&ep_name);
+        if let Some((_, existing)) = counts.iter_mut().find(|(n, _)| n == &normalized) {
+            *existing += num_nodes;
+        } else {
+            counts.push((normalized, num_nodes));
+        }
+    }
+    Ok(counts)
+}
+
+/// Summarize the effective ORT execution provider from post-load graph assignment info,
+/// falling back to explicitly labeled registered providers when graph assignment is unavailable.
+pub(crate) fn summarize_execution_provider(
+    assigned: Option<&[(String, usize)]>,
+    report: &AiProbeResult,
+) -> String {
+    let registered_accel: Vec<&str> = report
         .providers
         .iter()
         .map(String::as_str)
         .filter(|p| *p != "CPU")
         .collect();
-    if !accel.is_empty() {
-        accel.join(" + ")
+    if let Some(eps) = assigned
+        && eps.iter().any(|(_, nodes)| *nodes > 0)
+    {
+        let assigned_accel: Vec<&str> = eps
+            .iter()
+            .filter(|(ep, nodes)| ep != "CPU" && *nodes > 0)
+            .map(|(ep, _)| ep.as_str())
+            .collect();
+        if !assigned_accel.is_empty() {
+            return assigned_accel.join(" + ");
+        }
+        return if !registered_accel.is_empty() || !report.errors.is_empty() {
+            "CPU (fallback)".to_string()
+        } else {
+            "CPU".to_string()
+        };
+    }
+    if !registered_accel.is_empty() {
+        format!("{} (registered)", registered_accel.join(" + "))
     } else if !report.errors.is_empty() {
         "CPU (fallback)".to_string()
     } else {
@@ -393,13 +493,13 @@ fn create_session(
     cuda_input: bool,
 ) -> Result<CreatedOrtSession, SessionError> {
     let (mut builder, report) = session_builder(cuda_input, Some(model_path))?;
-    let execution_provider = active_execution_provider(&report);
-    if execution_provider == "CPU (fallback)" {
-        log::warn!(
-            "ORT: all compiled GPU execution providers failed ({}); running inference on CPU",
-            report.errors.join("; ")
-        );
-    }
+    builder = match builder.with_config_entry("session.record_ep_graph_assignment_info", "1") {
+        Ok(b) => b,
+        Err(err) => {
+            log::debug!("ORT: could not enable EP graph assignment recording: {err}");
+            err.recover()
+        }
+    };
     let session = {
         // ORT model loading registers custom-op domains in a global registry.
         // Serialize our loads to avoid registration races, never inference.
@@ -407,6 +507,42 @@ fn create_session(
         let _load = MODEL_LOAD.lock().unwrap_or_else(|e| e.into_inner());
         builder.commit_from_file(model_path)?
     };
+    let assigned = match assigned_execution_providers(&session) {
+        Ok(eps) if !eps.is_empty() => {
+            let summary = eps
+                .iter()
+                .map(|(ep, nodes)| format!("{ep}={nodes} nodes"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            log::info!("ORT: graph assignment: {summary}");
+            Some(eps)
+        }
+        Ok(_) => None,
+        Err(err) => {
+            log::debug!("ORT: could not query EP graph assignment info: {err}");
+            None
+        }
+    };
+    let execution_provider = summarize_execution_provider(assigned.as_deref(), &report);
+    if execution_provider == "CPU (fallback)" {
+        let registered_gpu: Vec<&str> = report
+            .providers
+            .iter()
+            .map(String::as_str)
+            .filter(|p| *p != "CPU")
+            .collect();
+        if !registered_gpu.is_empty() {
+            log::warn!(
+                "ORT: registered GPU execution provider(s) ({}) received 0 graph nodes; running inference on CPU",
+                registered_gpu.join(", ")
+            );
+        } else {
+            log::warn!(
+                "ORT: all compiled GPU execution providers failed ({}); running inference on CPU",
+                report.errors.join("; ")
+            );
+        }
+    }
 
     // Extract input size from model metadata (BCHW layout).
     if session.inputs().len() != 1 || session.outputs().len() != 1 {
@@ -489,34 +625,93 @@ mod tests {
     }
 
     #[test]
-    fn active_execution_provider_distinguishes_gpu_cpu_and_fallback() {
+    fn summarize_execution_provider_distinguishes_assigned_registered_cpu_and_fallback() {
+        let trt_cuda_report = AiProbeResult {
+            providers: vec!["TensorRT".into(), "CUDA".into(), "CPU".into()],
+            errors: Vec::new(),
+        };
         assert_eq!(
-            active_execution_provider(&AiProbeResult {
-                providers: vec!["TensorRT".into(), "CUDA".into(), "CPU".into()],
-                errors: Vec::new(),
-            }),
+            summarize_execution_provider(
+                Some(&[
+                    ("TensorRT".into(), 1),
+                    ("CUDA".into(), 4),
+                    ("CPU".into(), 2)
+                ]),
+                &trt_cuda_report,
+            ),
             "TensorRT + CUDA"
         );
+        // Registered GPU provider received 0 graph nodes (silent CPU fallback).
         assert_eq!(
-            active_execution_provider(&AiProbeResult {
-                providers: vec!["CUDA".into(), "CPU".into()],
-                errors: vec!["TensorRT: missing nvinfer".into()],
-            }),
-            "CUDA"
-        );
-        assert_eq!(
-            active_execution_provider(&AiProbeResult {
-                providers: vec!["CPU".into()],
-                errors: vec!["TensorRT: missing".into(), "CUDA: failed".into()],
-            }),
+            summarize_execution_provider(Some(&[("CPU".into(), 12)]), &trt_cuda_report),
             "CPU (fallback)"
         );
+        // Assignment info unavailable: label honestly as registered rather than active.
         assert_eq!(
-            active_execution_provider(&AiProbeResult {
-                providers: vec!["CPU".into()],
-                errors: Vec::new(),
-            }),
+            summarize_execution_provider(None, &trt_cuda_report),
+            "TensorRT + CUDA (registered)"
+        );
+        // CUDA assigned even though TensorRT failed registration.
+        assert_eq!(
+            summarize_execution_provider(
+                Some(&[("CUDA".into(), 10)]),
+                &AiProbeResult {
+                    providers: vec!["CUDA".into(), "CPU".into()],
+                    errors: vec!["TensorRT: missing nvinfer".into()],
+                },
+            ),
+            "CUDA"
+        );
+        // All GPU providers failed registration.
+        assert_eq!(
+            summarize_execution_provider(
+                Some(&[("CPU".into(), 5)]),
+                &AiProbeResult {
+                    providers: vec!["CPU".into()],
+                    errors: vec!["TensorRT: missing".into(), "CUDA: failed".into()],
+                },
+            ),
+            "CPU (fallback)"
+        );
+        // Pure CPU build with no GPU provider failures.
+        assert_eq!(
+            summarize_execution_provider(
+                Some(&[("CPU".into(), 5)]),
+                &AiProbeResult {
+                    providers: vec!["CPU".into()],
+                    errors: Vec::new(),
+                },
+            ),
             "CPU"
+        );
+        assert_eq!(
+            normalize_ort_ep_name("TensorrtExecutionProvider"),
+            "TensorRT"
+        );
+        assert_eq!(normalize_ort_ep_name("CUDAExecutionProvider"), "CUDA");
+        assert_eq!(normalize_ort_ep_name("CoreMLExecutionProvider"), "CoreML");
+        assert_eq!(normalize_ort_ep_name("DmlExecutionProvider"), "DirectML");
+        assert_eq!(normalize_ort_ep_name("CPUExecutionProvider"), "CPU");
+    }
+
+    #[test]
+    fn post_load_ep_graph_assignment_reports_real_ort_nodes() {
+        if ort_runtime_available().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("identity.onnx");
+        std::fs::write(&model, provider_tests::IDENTITY).unwrap();
+        let created = create_ort_session(&model, Vec::new()).unwrap();
+        let assigned = assigned_execution_providers(&created.session).unwrap();
+        assert!(
+            !assigned.is_empty(),
+            "ORT 1.24 should report post-load graph assignment when enabled"
+        );
+        assert!(
+            !created.execution_provider.contains("(registered)"),
+            "expected post-load assigned EP rather than pre-load registered fallback, got {}",
+            created.execution_provider
         );
     }
 }

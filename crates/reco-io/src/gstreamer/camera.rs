@@ -252,10 +252,16 @@ enum CaptureKind {
     Nvmm(CapturePair<DmaBufFrame>),
 }
 
-/// Stereo live GStreamer camera source (I420, NV12, or Jetson NVMM zero-copy).
+#[cfg(any(all(feature = "gpu", target_os = "linux"), test))]
+fn nvmm_is_live(left_file: Option<&str>, right_file: Option<&str>) -> bool {
+    left_file.is_none() && right_file.is_none()
+}
+
+/// Stereo GStreamer camera source (I420, NV12, or Jetson NVMM zero-copy).
 pub struct GstreamerSource {
     kind: CaptureKind,
     info: SourceInfo,
+    live: bool,
     interrupted: Arc<AtomicBool>,
 }
 
@@ -277,16 +283,11 @@ impl GstreamerSource {
         if want_nvmm {
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             {
-                let left = nvmm_pipeline(
-                    &config.left_device,
-                    config,
-                    std::env::var("RECO_NVMM_LEFT").ok().as_deref(),
-                )?;
-                let right = nvmm_pipeline(
-                    &config.right_device,
-                    config,
-                    std::env::var("RECO_NVMM_RIGHT").ok().as_deref(),
-                )?;
+                let left_file = std::env::var("RECO_NVMM_LEFT").ok();
+                let right_file = std::env::var("RECO_NVMM_RIGHT").ok();
+                let live = nvmm_is_live(left_file.as_deref(), right_file.as_deref());
+                let left = nvmm_pipeline(&config.left_device, config, left_file.as_deref())?;
+                let right = nvmm_pipeline(&config.right_device, config, right_file.as_deref())?;
                 let pair =
                     CapturePair::start([&left, &right], super::nvmm::extract_sample, policy)?;
                 return Ok(Self {
@@ -297,6 +298,7 @@ impl GstreamerSource {
                         fps_rational: None,
                         total_frames: None,
                     },
+                    live,
                     interrupted,
                 });
             }
@@ -340,6 +342,7 @@ impl GstreamerSource {
                 fps_rational: Some((config.fps as i32, 1)),
                 total_frames: None,
             },
+            live: true,
             interrupted,
         })
     }
@@ -386,7 +389,7 @@ impl FrameSource for GstreamerSource {
     }
 
     fn is_live(&self) -> bool {
-        true
+        self.live
     }
 
     #[cfg(feature = "gpu")]
@@ -473,6 +476,7 @@ mod tests {
                     fps_rational: Some((10, 1)),
                     total_frames: None,
                 },
+                live: true,
                 interrupted: Arc::new(AtomicBool::new(false)),
             };
             for i in 0..2 {
@@ -692,6 +696,7 @@ mod tests {
                         fps_rational: Some((10, 1)),
                         total_frames: None,
                     },
+                    live: true,
                     interrupted: Arc::new(AtomicBool::new(false)),
                 };
                 let f = src.next_frame().unwrap().unwrap();
@@ -740,5 +745,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn recorded_nvmm_inputs_report_non_live_capture_clock() {
+        assert!(nvmm_is_live(None, None));
+        assert!(!nvmm_is_live(Some("/tmp/left.mp4"), None));
+        assert!(!nvmm_is_live(None, Some("/tmp/right.mp4")));
+        assert!(!nvmm_is_live(Some("/tmp/left.mp4"), Some("/tmp/right.mp4")));
+
+        let desc = "videotestsrc num-buffers=1 pattern=black ! video/x-raw,format=NV12,width=64,height=32,framerate=10/1 ! appsink name=sink sync=false";
+        let make = |live: bool| GstreamerSource {
+            kind: CaptureKind::Nv12(
+                CapturePair::start(
+                    [desc; 2],
+                    |s| extract_nv12_sample(s, 64, 32).map(Arc::new),
+                    None,
+                )
+                .unwrap(),
+            ),
+            info: SourceInfo {
+                layout: StreamLayout::separate(vec![(64, 32); 2]),
+                fps: 10.0,
+                fps_rational: Some((10, 1)),
+                total_frames: None,
+            },
+            live,
+            interrupted: Arc::new(AtomicBool::new(false)),
+        };
+        let mut live_src = make(true);
+        let mut recorded_src = make(false);
+        assert!(live_src.is_live());
+        assert!(!recorded_src.is_live());
+        let _ = live_src.stop();
+        let _ = recorded_src.stop();
     }
 }

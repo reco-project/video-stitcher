@@ -595,10 +595,11 @@ struct MediaPacer {
 }
 
 impl MediaPacer {
-    fn pace(&mut self, pts_us: i64, shared: &SharedQueue) -> Result<(), EncodeError> {
+    fn pace(&mut self, pts_us: i64, shared: &SharedQueue) -> Result<Duration, EncodeError> {
         let (start, first_pts) = *self.origin.get_or_insert((Instant::now(), pts_us));
         let target_us = pts_us.saturating_sub(first_pts).max(0) as u64;
         let target = start + Duration::from_micros(target_us);
+        let mut slept = Duration::ZERO;
         while let Some(remaining) = target.checked_duration_since(Instant::now()) {
             if remaining.is_zero() {
                 break;
@@ -607,11 +608,13 @@ impl MediaPacer {
                 return Err(EncodeError::Cancelled);
             }
             if shared.state.lock().unwrap().closed {
-                return Ok(());
+                return Ok(slept);
             }
+            let sleep_start = Instant::now();
             thread::sleep(remaining.min(Duration::from_millis(20)));
+            slept += sleep_start.elapsed();
         }
-        Ok(())
+        Ok(slept)
     }
 }
 
@@ -718,10 +721,17 @@ impl LiveEgress {
         self.shared.state.lock().unwrap().closed
     }
 
+    /// Whether media-clock pacing is currently active on this live egress worker.
+    pub(crate) fn is_paced(&self) -> bool {
+        self.pace_media && !self.is_closed()
+    }
+
     /// Pace media timestamps when `pace_media` is enabled and the worker is still active.
-    pub(crate) fn pace_if_active(&mut self, pts_us: i64) -> Result<(), EncodeError> {
+    ///
+    /// Returns the wall-clock duration spent intentionally sleeping.
+    pub(crate) fn pace_if_active(&mut self, pts_us: i64) -> Result<Duration, EncodeError> {
         if !self.pace_media || self.is_closed() {
-            return Ok(());
+            return Ok(Duration::ZERO);
         }
         self.pacer.pace(pts_us, &self.shared)
     }
@@ -1085,18 +1095,29 @@ impl PacketTee {
         self.monitor.clone()
     }
 
+    /// Whether optional live egress is actively pacing packet delivery.
+    pub(crate) fn is_paced(&self) -> bool {
+        self.live.as_ref().is_some_and(LiveEgress::is_paced)
+    }
+
     /// Write one video packet locally (synchronous) and tee a clone to live egress (non-blocking).
+    ///
+    /// Returns any deliberate media-clock pacing wait spent before teeing.
     pub fn write_video(
         &mut self,
         packet: &mut ffmpeg::Packet,
         src_tb: Rational,
         pts_us: i64,
         duration_us: i64,
-    ) -> Result<(), EncodeError> {
+    ) -> Result<Duration, EncodeError> {
+        let mut pacing_wait = Duration::ZERO;
         if let Some(ref mut live) = self.live {
             // Cancelling optional live egress stops pacing and teeing immediately
             // without aborting or truncating the local master recording.
-            if live.pace_if_active(pts_us).is_ok() && !live.is_closed() {
+            if let Ok(wait) = live.pace_if_active(pts_us)
+                && !live.is_closed()
+            {
+                pacing_wait = wait;
                 let is_key = packet.is_key();
                 live.try_push_video(
                     OwnedPacket(packet.clone()),
@@ -1107,7 +1128,8 @@ impl PacketTee {
                 );
             }
         }
-        self.local.write_video(packet, src_tb, duration_us)
+        self.local.write_video(packet, src_tb, duration_us)?;
+        Ok(pacing_wait)
     }
 
     /// Write one audio packet locally (synchronous) and tee a clone to live egress (non-blocking).
@@ -1163,24 +1185,35 @@ impl PacketDestination {
         }
     }
 
+    pub(crate) fn is_paced(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::Tee(tee) => tee.is_paced(),
+            Self::LiveOnly(live) => live.is_paced(),
+        }
+    }
+
     pub(crate) fn write_video(
         &mut self,
         packet: &mut ffmpeg::Packet,
         src_tb: Rational,
         pts_us: i64,
         duration_us: i64,
-    ) -> Result<(), EncodeError> {
+    ) -> Result<Duration, EncodeError> {
         match self {
-            Self::Local(local) => local.write_video(packet, src_tb, duration_us),
+            Self::Local(local) => {
+                local.write_video(packet, src_tb, duration_us)?;
+                Ok(Duration::ZERO)
+            }
             Self::Tee(tee) => tee.write_video(packet, src_tb, pts_us, duration_us),
             Self::LiveOnly(live) => {
                 live.check_live_only_error()?;
-                live.pace_if_active(pts_us)?;
+                let wait = live.pace_if_active(pts_us)?;
                 live.check_live_only_error()?;
                 let is_key = packet.is_key();
                 let owned = std::mem::replace(packet, ffmpeg::Packet::empty());
                 live.try_push_video(OwnedPacket(owned), src_tb, is_key, pts_us, duration_us);
-                Ok(())
+                Ok(wait)
             }
         }
     }

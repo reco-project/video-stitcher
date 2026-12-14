@@ -155,6 +155,20 @@ impl Session {
                 self.gpu_exec().prepare_delivery()?;
             }
             if let Some(vram) = crate::gpu::lookahead_memory_budget(&self.gpu_exec_ref().gpu) {
+                if !vram.unified_memory {
+                    let total_based = (vram.total_bytes as f64
+                        * crate::lookahead::DISCRETE_BUDGET_FRACTION)
+                        as u64;
+                    if (vram.usable_bytes as u64) < total_based {
+                        log::warn!(
+                            "Low free VRAM ({:.2}/{:.2} GB free); capping lookahead budget to {:.2} GB (keeping {:.2} GB reserve)",
+                            vram.reported_free_bytes as f64 / 1e9,
+                            vram.total_bytes as f64 / 1e9,
+                            vram.usable_bytes as f64 / 1e9,
+                            crate::lookahead::DISCRETE_FREE_RESERVE_BYTES as f64 / 1e9,
+                        );
+                    }
+                }
                 log::info!(
                     "VRAM budget: {:.2}/{:.2} GB ({:.2} GB free); lookahead needs {:.2} GB ({pool_size} slots)",
                     vram.usable_bytes as f64 / 1e9,
@@ -219,9 +233,7 @@ impl Session {
 
         self.telemetry.start();
         self.telemetry.set_nominal_fps(fps);
-        if source.is_live() {
-            self.telemetry.set_realtime_deadline(true);
-        }
+        self.telemetry.set_source_live(source.is_live());
         #[cfg(feature = "gpu")]
         if self.executor.gpu().is_some() {
             self.gpu_pixel_format = source.gpu_pixel_format();
@@ -649,7 +661,11 @@ impl Session {
         timing.submit = render.submit;
         timing.sink_wait = render.sink_wait;
         timing.total += frame_t0.elapsed();
-        self.telemetry.record_frame(timing);
+        let paced_sink = self
+            .sinks
+            .iter()
+            .any(crate::session::sinks::SinkRunner::is_paced);
+        self.telemetry.record_frame_with_pacing(timing, paced_sink);
         self.publish_telemetry(false);
         if let Some(cb) = on_progress.as_mut() {
             cb(&FrameProgress {

@@ -116,7 +116,11 @@ impl Session {
     fn record_direct_render(&mut self, mut timing: FrameTiming, total: Duration) {
         self.active_lookahead_frames = 0;
         timing.total = total;
-        self.telemetry.record_frame(timing);
+        let paced_sink = self
+            .sinks
+            .iter()
+            .any(crate::session::sinks::SinkRunner::is_paced);
+        self.telemetry.record_frame_with_pacing(timing, paced_sink);
         self.publish_telemetry(false);
     }
 
@@ -552,8 +556,18 @@ impl Session {
     pub fn clear_stacked_gpu_recorder(&mut self) {
         if let Some(ref mut recorder) = self.stacked_gpu_recorder {
             if let (Some(packer), Some(exec)) = (&mut self.stacked_packer, self.executor.gpu()) {
-                while let Some(atlas) = packer.read_oldest(&exec.gpu) {
-                    recorder.record_atlas(&atlas);
+                loop {
+                    match packer.read_oldest(&exec.gpu) {
+                        Ok(Some(atlas)) => recorder.record_atlas(&atlas),
+                        Ok(None) => break,
+                        Err(err) => {
+                            log::warn!(
+                                "GPU stacked replay flush readback failed; discarding remaining buffered frames: {err}"
+                            );
+                            packer.discard_pending();
+                            break;
+                        }
+                    }
                 }
             }
             recorder.flush();
@@ -605,10 +619,16 @@ impl Session {
         }
         {
             crate::profile_scope!("replay_poll_and_record");
-            if let Some(atlas) = packer.poll_ready(gpu)
-                && let Some(ref mut rec) = self.stacked_gpu_recorder
-            {
-                rec.record_atlas(&atlas);
+            match packer.poll_ready(gpu) {
+                Ok(Some(atlas)) => {
+                    if let Some(ref mut rec) = self.stacked_gpu_recorder {
+                        rec.record_atlas(&atlas);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    log::warn!("GPU stacked replay readback failed; dropping frame: {err}");
+                }
             }
         }
     }
