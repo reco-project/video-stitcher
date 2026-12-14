@@ -659,6 +659,87 @@ fn parse_wxh(s: &str) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
+#[cfg(feature = "profiling")]
+fn command_protected_paths(command: &Commands) -> Vec<std::path::PathBuf> {
+    let strip_file = |raw: &str| std::path::PathBuf::from(raw.strip_prefix("file:").unwrap_or(raw));
+    let push_input_specs = |out: &mut Vec<std::path::PathBuf>, inputs: &[String]| {
+        for raw in inputs {
+            for seg in raw.split(';') {
+                let seg = seg.trim();
+                if !seg.is_empty() {
+                    out.push(strip_file(seg));
+                }
+            }
+        }
+    };
+
+    let mut paths = Vec::new();
+    match command {
+        Commands::Stitch {
+            inputs,
+            calibration,
+            output,
+            model,
+            replay,
+            events,
+            trajectory,
+            panner_config,
+            ..
+        } => {
+            push_input_specs(&mut paths, inputs);
+            paths.push(strip_file(calibration));
+            paths.push(strip_file(output));
+            for opt in [model, replay, events, trajectory, panner_config]
+                .into_iter()
+                .flatten()
+            {
+                paths.push(strip_file(opt));
+            }
+        }
+        Commands::Preview {
+            inputs,
+            calibration,
+            ..
+        } => {
+            push_input_specs(&mut paths, inputs);
+            paths.push(strip_file(calibration));
+        }
+        #[cfg(feature = "gstreamer")]
+        Commands::Camera {
+            left_device,
+            right_device,
+            calibration,
+            output,
+            model,
+            snapshot_dir,
+            replay,
+            left_lens_profile,
+            right_lens_profile,
+            ..
+        } => {
+            paths.push(strip_file(left_device));
+            paths.push(strip_file(right_device));
+            paths.push(strip_file(calibration));
+            paths.push(strip_file(output));
+            for opt in [
+                model,
+                snapshot_dir,
+                replay,
+                left_lens_profile,
+                right_lens_profile,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                paths.push(strip_file(opt));
+            }
+        }
+        Commands::Calibrate(args) => paths.extend(args.protected_paths()),
+        Commands::Info { .. } => {}
+    }
+    paths
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
@@ -674,7 +755,8 @@ fn main() -> anyhow::Result<()> {
         init_tracing(json_stdout);
         None
     } else {
-        Some(profiling::init(json_stdout)?)
+        let protected = command_protected_paths(&cli.command);
+        Some(profiling::init(json_stdout, &protected)?)
     };
     #[cfg(not(feature = "profiling"))]
     init_tracing(json_stdout);

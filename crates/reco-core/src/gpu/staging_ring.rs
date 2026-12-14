@@ -152,18 +152,22 @@ impl<const N: usize, M> StagingRing<N, M> {
         blocking: bool,
         copy: impl FnOnce(&[u8], usize, &mut [Vec<u8>; N]) -> R,
     ) -> Result<Option<(R, M)>, GpuError> {
+        enum MapFailure {
+            Completed(String),
+            PollFailed(String),
+        }
+
         let slot = (self.write_slot + N - self.pending) % N;
         let submission = self.submissions[slot].take();
         let buffer = &self.staging[slot];
         let slice = buffer.slice(..);
+        let (tx, rx) = mpsc::sync_channel(1);
         let map_result = {
             crate::profile_scope!("staging_gpu_wait");
-            let (tx, rx) = mpsc::sync_channel(1);
             slice.map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
 
-            let map_err = |e: String| GpuError::BufferMapFailed(e);
             let poll_type = match submission {
                 Some(index) => wgpu::PollType::Wait {
                     submission_index: Some(index),
@@ -171,34 +175,53 @@ impl<const N: usize, M> StagingRing<N, M> {
                 },
                 None => wgpu::PollType::wait_indefinitely(),
             };
-            let wait_recv = || -> Result<(), GpuError> {
+            let wait_recv = || -> Result<(), MapFailure> {
                 gpu.device()
                     .poll(poll_type)
-                    .map_err(|e| map_err(e.to_string()))?;
+                    .map_err(|e| MapFailure::PollFailed(e.to_string()))?;
                 rx.recv()
-                    .map_err(|_| map_err("map channel closed".into()))?
-                    .map_err(|e| map_err(e.to_string()))
+                    .map_err(|_| MapFailure::Completed("map channel closed".into()))?
+                    .map_err(|e| MapFailure::Completed(e.to_string()))
             };
             if blocking {
                 wait_recv()
             } else {
                 gpu.device()
                     .poll(wgpu::PollType::Poll)
-                    .map_err(|e| map_err(e.to_string()))
+                    .map_err(|e| MapFailure::PollFailed(e.to_string()))
                     .and_then(|_| match rx.try_recv() {
-                        Ok(r) => r.map_err(|e| map_err(e.to_string())),
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(e)) => Err(MapFailure::Completed(e.to_string())),
                         Err(TryRecvError::Empty) => wait_recv(),
                         Err(TryRecvError::Disconnected) => {
-                            Err(map_err("map channel closed".into()))
+                            Err(MapFailure::Completed("map channel closed".into()))
                         }
                     })
             }
         };
-        if let Err(err) = map_result {
-            buffer.unmap();
+        if let Err(failure) = map_result {
+            let msg = match failure {
+                MapFailure::Completed(msg) => msg,
+                MapFailure::PollFailed(msg) => {
+                    // Cancel/unmap only while Waiting (`Empty`) or Active (`Ok(Ok(()))`)
+                    // on a live device; a completed `Err`, closed channel, or lost device
+                    // leaves the buffer Idle/destroyed in wgpu.
+                    if !gpu.is_device_lost()
+                        && matches!(rx.try_recv(), Err(TryRecvError::Empty) | Ok(Ok(())))
+                    {
+                        buffer.unmap();
+                    }
+                    msg
+                }
+            };
             self.meta[slot] = None;
             self.pending -= 1;
-            return Err(err);
+            return Err(GpuError::BufferMapFailed(msg));
+        }
+        if gpu.is_device_lost() {
+            self.meta[slot] = None;
+            self.pending -= 1;
+            return Err(GpuError::BufferMapFailed("GPU device lost".into()));
         }
         let result = {
             crate::profile_scope!("staging_pcie_memcpy");

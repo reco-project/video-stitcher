@@ -470,8 +470,6 @@ fn render_rows(
     parallel: bool,
     render_pixel: impl Fn(u32, u32) -> [f64; 3] + Sync,
 ) -> Vec<u8> {
-    let row_bytes = (out_w as usize) * 4;
-    let mut out = vec![0u8; row_bytes * (out_h as usize)];
     let pixels = (out_w as usize).saturating_mul(out_h as usize);
     let workers = if parallel && pixels >= PARALLEL_PIXEL_THRESHOLD {
         std::thread::available_parallelism()
@@ -481,11 +479,27 @@ fn render_rows(
     } else {
         1
     };
+    render_rows_with_spawn_limit(out_w, out_h, workers, usize::MAX, render_pixel)
+}
+
+fn render_rows_with_spawn_limit(
+    out_w: u32,
+    out_h: u32,
+    workers: usize,
+    max_spawns: usize,
+    render_pixel: impl Fn(u32, u32) -> [f64; 3] + Sync,
+) -> Vec<u8> {
+    if out_w == 0 || out_h == 0 {
+        return Vec::new();
+    }
+    let row_bytes = (out_w as usize) * 4;
+    let mut out = vec![0u8; row_bytes * (out_h as usize)];
+    let render_ref = &render_pixel;
     let fill_band = |start_row: u32, band: &mut [u8]| {
         for (local_y, row) in band.chunks_exact_mut(row_bytes).enumerate() {
             let py = start_row + local_y as u32;
             for px in 0..out_w {
-                let rgb = render_pixel(px, py);
+                let rgb = render_ref(px, py);
                 write_rgba(row, (px as usize) * 4, rgb);
             }
         }
@@ -496,25 +510,23 @@ fn render_rows(
     }
     let rows_per_band = (out_h as usize).div_ceil(workers);
     let band_bytes = rows_per_band * row_bytes;
-    let render_ref = &render_pixel;
+    let bands = std::sync::Mutex::new(out.chunks_mut(band_bytes).enumerate());
+    let run_worker = || {
+        while let Some((idx, band)) = bands.lock().unwrap_or_else(|e| e.into_inner()).next() {
+            fill_band((idx * rows_per_band) as u32, band);
+        }
+    };
     std::thread::scope(|scope| {
-        let mut bands = out.chunks_mut(band_bytes);
-        let first_band = bands.next();
-        for (idx, band) in bands.enumerate() {
-            let start_row = ((idx + 1) * rows_per_band) as u32;
-            scope.spawn(move || {
-                for (local_y, row) in band.chunks_exact_mut(row_bytes).enumerate() {
-                    let py = start_row + local_y as u32;
-                    for px in 0..out_w {
-                        let rgb = render_ref(px, py);
-                        write_rgba(row, (px as usize) * 4, rgb);
-                    }
-                }
-            });
+        for spawned in 0..workers.saturating_sub(1) {
+            if spawned >= max_spawns
+                || std::thread::Builder::new()
+                    .spawn_scoped(scope, run_worker)
+                    .is_err()
+            {
+                break;
+            }
         }
-        if let Some(band) = first_band {
-            fill_band(0, band);
-        }
+        run_worker();
     });
     out
 }
@@ -974,5 +986,32 @@ mod tests {
             false,
         );
         assert_eq!(mono_par, mono_seq);
+    }
+
+    #[test]
+    fn render_rows_falls_back_inline_when_thread_spawn_is_limited() {
+        let pixel = |x: u32, y: u32| {
+            [
+                f64::from(x % 251) / 255.0,
+                f64::from(y % 251) / 255.0,
+                f64::from((x ^ y) % 251) / 255.0,
+            ]
+        };
+        let expected = render_rows_with_spawn_limit(319, 257, 1, 0, pixel);
+        // Zero workers spawned (total thread exhaustion) and partial spawn failure both match.
+        assert_eq!(
+            render_rows_with_spawn_limit(319, 257, 8, 0, pixel),
+            expected
+        );
+        assert_eq!(
+            render_rows_with_spawn_limit(319, 257, 8, 2, pixel),
+            expected
+        );
+        assert_eq!(
+            render_rows_with_spawn_limit(319, 257, 8, usize::MAX, pixel),
+            expected
+        );
+        assert!(render_rows_with_spawn_limit(0, 16, 4, 4, pixel).is_empty());
+        assert!(render_rows_with_spawn_limit(16, 0, 4, 4, pixel).is_empty());
     }
 }

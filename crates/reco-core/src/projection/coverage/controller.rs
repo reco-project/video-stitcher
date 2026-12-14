@@ -350,9 +350,15 @@ impl Controller {
             let dy_short = wrap_angle(target.yaw - prev.yaw);
             let dp = target.pitch - prev.pitch;
             if dy_short.hypot(dp) < 1e-6 {
+                // Match `prev + 0.0 * dt` bit-for-bit (normalizing `-0.0` to `+0.0`).
+                let next = RenderPose {
+                    yaw: prev.yaw + 0.0,
+                    pitch: (prev.pitch + 0.0).clamp(-MAX_PITCH, MAX_PITCH),
+                    fov_degrees: prev.fov_degrees,
+                };
                 self.detour_yaw_sign = 0;
-                self.state = Some((prev, [0.0; 2], index));
-                return Ok(prev);
+                self.state = Some((next, [0.0; 2], index));
+                return Ok(next);
             }
         }
 
@@ -1679,6 +1685,15 @@ mod tests {
         let mut full = Controller::new(&cal, &vp).unwrap();
         let mut frame = 0u64;
 
+        let assert_pose_bits = |a: RenderPose, b: RenderPose, msg: &str| {
+            assert_eq!(a.yaw.to_bits(), b.yaw.to_bits(), "yaw bits {msg}");
+            assert_eq!(a.pitch.to_bits(), b.pitch.to_bits(), "pitch bits {msg}");
+            assert_eq!(
+                a.fov_degrees.to_bits(),
+                b.fov_degrees.to_bits(),
+                "fov bits {msg}"
+            );
+        };
         let assert_step = |fast: &mut Controller,
                            full: &mut Controller,
                            c: &Calibration,
@@ -1686,8 +1701,19 @@ mod tests {
                            idx: u64| {
             let pf = fast.advance(c, req, idx, dt).unwrap();
             let pr = full.advance_inner::<false>(c, req, idx, dt).unwrap();
-            assert_eq!(pf, pr, "pose mismatch at frame {idx} for {req:?}");
-            assert_eq!(fast.state, full.state, "state mismatch at frame {idx}");
+            assert_pose_bits(pf, pr, &format!("at frame {idx} for {req:?}"));
+            match (fast.state, full.state) {
+                (Some((fp, fv, fi)), Some((rp, rv, ri))) => {
+                    assert_pose_bits(fp, rp, &format!("state pose at frame {idx}"));
+                    assert_eq!(
+                        [fv[0].to_bits(), fv[1].to_bits()],
+                        [rv[0].to_bits(), rv[1].to_bits()],
+                        "state vel bits at frame {idx}"
+                    );
+                    assert_eq!(fi, ri, "state index at frame {idx}");
+                }
+                (a, b) => assert_eq!(a, b, "state mismatch at frame {idx}"),
+            }
             assert_eq!(
                 fast.detour_yaw_sign, full.detour_yaw_sign,
                 "detour sign mismatch at frame {idx}"
@@ -1695,7 +1721,16 @@ mod tests {
             pf
         };
 
-        // 1. Stationary interior target + 2π-wrapped equivalent yaw.
+        // 1. Signed-zero (`-0.0`) normalization + stationary interior target + 2π-wrapped yaw.
+        let neg_zero = WorldPose {
+            yaw: -0.0,
+            pitch: -0.0,
+            fov_degrees: 50.0,
+        };
+        for _ in 0..3 {
+            assert_step(&mut fast, &mut full, &cal, neg_zero, frame);
+            frame += 1;
+        }
         let center = WorldPose {
             yaw: 0.0,
             pitch: 0.0,
@@ -1744,17 +1779,37 @@ mod tests {
             frame += 1;
         }
 
-        // 4. Framing change (different calibration passed to advance) exits stationary fast-path.
-        let mut tilted = cal.clone();
-        tilted.framing.yaw = 0.15;
-        let mut fast_t = Controller::new(&cal, &vp).unwrap();
-        let mut full_t = Controller::new(&cal, &vp).unwrap();
-        assert_step(&mut fast_t, &mut full_t, &cal, center, 0);
-        assert_step(&mut fast_t, &mut full_t, &cal, center, 1);
-        assert_step(&mut fast_t, &mut full_t, &tilted, center, 2);
-        assert_step(&mut fast_t, &mut full_t, &tilted, center, 3);
+        // 4. Deadband-edge yaw/pitch/FOV nudges exit stationary fast-path cleanly.
+        let mut fast_edge = Controller::new(&cal, &vp).unwrap();
+        let mut full_edge = Controller::new(&cal, &vp).unwrap();
+        assert_step(&mut fast_edge, &mut full_edge, &cal, center, 0);
+        assert_step(&mut fast_edge, &mut full_edge, &cal, center, 1);
+        assert_step(
+            &mut fast_edge,
+            &mut full_edge,
+            &cal,
+            WorldPose {
+                yaw: 2e-6,
+                pitch: -2e-6,
+                fov_degrees: 50.0,
+            },
+            2,
+        );
+        assert_step(
+            &mut fast_edge,
+            &mut full_edge,
+            &cal,
+            WorldPose {
+                yaw: 2e-6,
+                pitch: -2e-6,
+                fov_degrees: 50.01,
+            },
+            3,
+        );
 
         // 5. Calibration hot-swap rebuild resets state and re-certifies fresh.
+        let mut tilted = cal.clone();
+        tilted.framing.yaw = 0.15;
         let mut fast_new = Controller::new(&tilted, &vp).unwrap();
         let mut full_new = Controller::new(&tilted, &vp).unwrap();
         for idx in 0..6 {

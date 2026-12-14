@@ -67,7 +67,7 @@ impl Session {
                 let gpu = self.gpu_exec_ref();
                 let rgba =
                     crate::gpu::readback_rgba_sync(&gpu.gpu, gpu.render_target(), Some(cmd))?;
-                gpu.mark_stitch_submitted();
+                gpu.collect_stitch_timestamps();
                 rgba
             }
         };
@@ -411,7 +411,7 @@ impl Session {
         let gpu = self.try_gpu()?;
         let cmd = gpu.draw_preview(frame, pose, Some(view))?;
         let sub = gpu.gpu.queue().submit(Some(cmd));
-        gpu.mark_stitch_submitted();
+        gpu.collect_stitch_timestamps();
         Ok(sub)
     }
 

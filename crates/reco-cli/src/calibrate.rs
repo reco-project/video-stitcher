@@ -54,6 +54,27 @@ pub(crate) struct Args {
     output: String,
 }
 
+#[cfg(feature = "profiling")]
+impl Args {
+    /// All input and output file paths referenced by `reco calibrate`.
+    pub(crate) fn protected_paths(&self) -> Vec<std::path::PathBuf> {
+        let strip_file =
+            |raw: &str| std::path::PathBuf::from(raw.strip_prefix("file:").unwrap_or(raw));
+        let mut paths = vec![
+            strip_file(&self.left),
+            strip_file(&self.right),
+            strip_file(&self.output),
+        ];
+        if let Some(ref p) = self.left_profile {
+            paths.push(strip_file(p));
+        }
+        if let Some(ref p) = self.right_profile {
+            paths.push(strip_file(p));
+        }
+        paths
+    }
+}
+
 /// Fit through the same workflow as the desktop consumer.
 pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Result<()> {
     let load = |path: Option<&str>| -> anyhow::Result<_> {

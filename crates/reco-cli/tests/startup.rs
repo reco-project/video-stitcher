@@ -18,6 +18,7 @@ fn argument_only_exits_leave_trace_untouched() {
             let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
                 .args(&arguments)
                 .current_dir(&directory)
+                .env_remove("RECO_TRACE_PATH")
                 .output()
                 .unwrap();
             assert_eq!(
@@ -112,6 +113,106 @@ fn unusable_trace_path_is_a_command_error_not_a_panic() {
     std::fs::remove_dir(directory).unwrap();
 }
 
+#[cfg(feature = "profiling")]
+#[test]
+fn trace_path_collisions_leave_inputs_and_outputs_intact() {
+    let dir =
+        std::env::temp_dir().join(format!("reco-cli-trace-collisions-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+
+    let cal = dir.join("match.json");
+    let seg1 = dir.join("left1.mp4");
+    let seg2 = dir.join("left2.mp4");
+    let hard_cal = dir.join("hard-match.json");
+    let default_named_cal = dir.join("reco-trace.json");
+    std::fs::write(&cal, b"sentinel calibration").unwrap();
+    std::fs::write(&seg1, b"sentinel segment 1").unwrap();
+    std::fs::write(&seg2, b"sentinel segment 2").unwrap();
+    std::fs::hard_link(&cal, &hard_cal).unwrap();
+    std::fs::write(&default_named_cal, b"sentinel default trace name").unwrap();
+
+    let chained = format!("{};file:{}", seg1.display(), seg2.display());
+    let out = dir.join("out.mp4");
+
+    let mut cases: Vec<(&str, std::path::PathBuf)> = vec![
+        ("calibration", cal.clone()),
+        ("hardlink calibration", hard_cal.clone()),
+        ("first input segment", seg1.clone()),
+        ("second file: input segment", seg2.clone()),
+        ("output destination", out.clone()),
+    ];
+    #[cfg(unix)]
+    {
+        let sym_cal = dir.join("sym-match.json");
+        std::os::unix::fs::symlink(&cal, &sym_cal).unwrap();
+        cases.push(("symlink calibration", sym_cal));
+    }
+
+    for (label, trace_dest) in cases {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", &trace_dest)
+            .arg("stitch")
+            .arg(&chained)
+            .arg("-c")
+            .arg(&cal)
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("must be distinct"),
+            "{label}: expected collision error, got: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&cal).unwrap(),
+            b"sentinel calibration",
+            "{label}: calibration truncated"
+        );
+        assert_eq!(
+            std::fs::read(&seg1).unwrap(),
+            b"sentinel segment 1",
+            "{label}: seg1 truncated"
+        );
+        assert_eq!(
+            std::fs::read(&seg2).unwrap(),
+            b"sentinel segment 2",
+            "{label}: seg2 truncated"
+        );
+        assert!(!out.exists(), "{label}: out.mp4 created");
+    }
+
+    // Default `reco-trace.json` colliding with `-c reco-trace.json` also leaves file intact.
+    let default_collision = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+        .current_dir(&dir)
+        .env_remove("RECO_TRACE_PATH")
+        .arg("stitch")
+        .arg(&seg1)
+        .arg("-c")
+        .arg("reco-trace.json")
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(
+        default_collision.status.code(),
+        Some(1),
+        "{default_collision:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&default_collision.stderr).contains("must be distinct"),
+        "{default_collision:?}"
+    );
+    assert_eq!(
+        std::fs::read(&default_named_cal).unwrap(),
+        b"sentinel default trace name"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn export_collisions_leave_inputs_intact() {
     use reco_core::calibration::{Calibration, Framing, Lens};
@@ -141,6 +242,7 @@ fn export_collisions_leave_inputs_intact() {
     ] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
             .current_dir(&dir)
+            .env_remove("RECO_TRACE_PATH")
             .arg("stitch")
             .arg(source)
             .arg("-c")
@@ -191,6 +293,7 @@ fn preview_startup_reports_open_and_first_frame_failures() {
         ),
     ] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .env_remove("RECO_TRACE_PATH")
             .arg("preview")
             .arg(&input)
             .arg(right)

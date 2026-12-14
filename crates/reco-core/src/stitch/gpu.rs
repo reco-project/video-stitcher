@@ -381,12 +381,7 @@ impl GpuExecutor {
             gpu.gpu_name()
         );
         #[cfg(feature = "profiling")]
-        let stitch_timer = Mutex::new(GpuPassTimer::new(
-            gpu.device(),
-            gpu.queue(),
-            GpuPassKind::Stitch,
-            "stitch_pass",
-        ));
+        let stitch_timer = Mutex::new(GpuPassTimer::new(&gpu, GpuPassKind::Stitch, "stitch_pass"));
         Ok(Self {
             gpu,
             calibration: config.calibration,
@@ -570,7 +565,7 @@ impl GpuExecutor {
         }
         let cmd = self.render_chart_nv12(planes, chart)?;
         let out = readback_rgba_sync(&self.gpu, self.render_target(), Some(cmd))?;
-        self.mark_stitch_submitted();
+        self.collect_stitch_timestamps();
         Ok(out)
     }
 
@@ -961,14 +956,25 @@ impl GpuExecutor {
         Ok(())
     }
 
-    pub(crate) fn mark_stitch_submitted(&self) {
-        #[cfg(feature = "profiling")]
-        mark_stitch_timer(&self.stitch_timer);
-    }
-
     pub(crate) fn collect_stitch_timestamps(&self) {
         #[cfg(feature = "profiling")]
         collect_stitch_timer(&self.stitch_timer);
+    }
+
+    pub(crate) fn poll_and_collect_stitch_timestamps(&self) {
+        #[cfg(feature = "profiling")]
+        {
+            let has_in_flight = self
+                .stitch_timer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(GpuPassTimer::has_in_flight);
+            if has_in_flight {
+                let _ = self.gpu.device().poll(wgpu::PollType::Poll);
+                collect_stitch_timer(&self.stitch_timer);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -984,9 +990,7 @@ impl GpuExecutor {
         let converter = self.delivery.as_mut().expect("created");
         let ready = converter.convert_and_readback(&self.gpu, rt, cmds, pts_us);
         #[cfg(feature = "profiling")]
-        if ready.is_ok() || matches!(ready, Err(YuvConvertError::BufferMapFailed)) {
-            mark_stitch_timer(&self.stitch_timer);
-        }
+        collect_stitch_timer(&self.stitch_timer);
         Ok(ready?.map(|(d, pts)| delivery_frame(d, dims, fmt, pts)))
     }
 
@@ -1002,9 +1006,7 @@ impl GpuExecutor {
         let rt = &self.render_target.get().expect("initialized").0;
         let converter = self.delivery.as_mut().expect("created");
         let ready = converter.convert_and_readback_into(&self.gpu, rt, cmds, pts_us, make_buf);
-        if ready.is_ok() || matches!(ready, Err(YuvConvertError::BufferMapFailed)) {
-            self.mark_stitch_submitted();
-        }
+        self.collect_stitch_timestamps();
         Ok(ready?.map(|(data, pts_us)| DeliveryOutput {
             data,
             dims,
@@ -1016,9 +1018,11 @@ impl GpuExecutor {
     #[cfg(test)]
     pub(crate) fn flush_delivery(&mut self) -> Result<Option<OutputFrame<'_>>, YuvConvertError> {
         let (dims, fmt) = (self.delivery_dims(), self.delivery_format);
-        let Some(converter) = self.delivery.as_mut() else {
+        if self.delivery.is_none() {
+            self.poll_and_collect_stitch_timestamps();
             return Ok(None);
-        };
+        }
+        let converter = self.delivery.as_mut().expect("checked above");
         let ready = converter.flush_pending(&self.gpu)?;
         #[cfg(feature = "profiling")]
         collect_stitch_timer(&self.stitch_timer);
@@ -1031,6 +1035,7 @@ impl GpuExecutor {
     ) -> Result<Option<DeliveryOutput>, YuvConvertError> {
         let (dims, format) = (self.delivery_dims(), self.delivery_format);
         let Some(converter) = self.delivery.as_mut() else {
+            self.poll_and_collect_stitch_timestamps();
             return Ok(None);
         };
         let ready = converter.flush_pending_into(&self.gpu, make_buf)?;
@@ -1284,7 +1289,7 @@ impl GpuExecutor {
                     pass.draw(0..3, 0..1);
                 }
             }
-            if let (Some(slot), Some(timer)) = (ts_slot, timer_guard.as_ref()) {
+            if let (Some(slot), Some(timer)) = (ts_slot, timer_guard.as_mut()) {
                 timer.resolve_slot(&mut enc, slot);
             }
         }
@@ -1566,9 +1571,9 @@ fn upload_p010_planes(
 }
 
 #[cfg(feature = "profiling")]
-fn mark_stitch_timer(timer: &Mutex<Option<GpuPassTimer<4>>>) {
-    if let Some(t) = timer.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        t.mark_submitted();
+impl Drop for GpuExecutor {
+    fn drop(&mut self) {
+        self.poll_and_collect_stitch_timestamps();
     }
 }
 
@@ -2184,5 +2189,75 @@ mod tests {
             .unwrap();
         let lens_rgba = readback_rgba_sync(&gpu, &lens_tex, None).unwrap();
         assert!(lens_rgba.iter().any(|&v| v > 0));
+    }
+
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn sync_stitch_and_converterless_flush_collect_gpu_stitch_timestamps() {
+        let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
+            return;
+        };
+        if !gpu
+            .device()
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            return;
+        }
+        let cal = Calibration::new(
+            vec![Lens::flat(64, 36)],
+            crate::projection::Cylinder::default(),
+            Framing::default(),
+        );
+        let mut exec = mk_exec(&gpu, cal, (64, 36), vec![(64, 36)], InputFormat::Nv12);
+        let y = vec![128u8; 64 * 36];
+        let uv = vec![128u8; 64 * 18];
+        let planes = [Nv12Planes { y: &y, uv: &uv }];
+        let _rgba = exec
+            .stitch(&planes, RenderPose::default())
+            .expect("sync stitch succeeds");
+        {
+            let guard = exec.stitch_timer.lock().unwrap();
+            let timer = guard.as_ref().expect("TIMESTAMP_QUERY enabled");
+            assert_eq!(
+                timer.collected_count(),
+                1,
+                "single sync stitch() must collect its GPU timestamp immediately"
+            );
+            assert!(!timer.has_in_flight());
+        }
+
+        // Preview-only submission without a delivery converter collects on converterless flush.
+        let frames = FrameSet::Nv12(vec![Arc::new(Nv12Data {
+            size: (64, 36),
+            y,
+            uv,
+        })]);
+        let preview = exec
+            .prepare_preview_frame(frames, YuvColor::default(), &[0])
+            .unwrap();
+        let cmd = exec
+            .draw_preview(&preview, RenderPose::default(), None)
+            .unwrap();
+        let sub = gpu.queue().submit(Some(cmd));
+        gpu.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(sub),
+                timeout: None,
+            })
+            .unwrap();
+        assert!(
+            exec.flush_delivery_into(|n| vec![0u8; n])
+                .unwrap()
+                .is_none()
+        );
+        let guard = exec.stitch_timer.lock().unwrap();
+        let timer = guard.as_ref().expect("TIMESTAMP_QUERY enabled");
+        assert_eq!(
+            timer.collected_count(),
+            2,
+            "converterless flush must harvest completed preview GPU timestamp"
+        );
+        assert!(!timer.has_in_flight());
     }
 }

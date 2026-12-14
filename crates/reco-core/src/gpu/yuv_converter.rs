@@ -167,12 +167,7 @@ impl YuvConverter {
             dispatch_x: bx.div_ceil(16),
             dispatch_y: by.div_ceil(4),
             #[cfg(feature = "profiling")]
-            compute_timer: GpuPassTimer::new(
-                dev,
-                gpu.queue(),
-                GpuPassKind::YuvConvert,
-                "yuv_compute",
-            ),
+            compute_timer: GpuPassTimer::new(gpu, GpuPassKind::YuvConvert, "yuv_compute"),
         })
     }
 
@@ -217,23 +212,26 @@ impl YuvConverter {
         {
             crate::profile_scope!("yuv_compute");
             #[cfg(feature = "profiling")]
-            let timestamp_writes = ts_slot.and_then(|s| {
-                self.compute_timer
-                    .as_ref()
-                    .map(|t| t.compute_timestamp_writes(s))
-            });
+            let pass_desc = {
+                let timestamp_writes = ts_slot.and_then(|s| {
+                    self.compute_timer
+                        .as_ref()
+                        .map(|t| t.compute_timestamp_writes(s))
+                });
+                wgpu::ComputePassDescriptor {
+                    label: Some("yuv_compute"),
+                    timestamp_writes,
+                }
+            };
             #[cfg(not(feature = "profiling"))]
-            let timestamp_writes = None;
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("yuv_compute"),
-                timestamp_writes,
-            });
+            let pass_desc = wgpu::ComputePassDescriptor::default();
+            let mut pass = enc.begin_compute_pass(&pass_desc);
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups(self.dispatch_x, self.dispatch_y, 1);
         }
         #[cfg(feature = "profiling")]
-        if let (Some(slot), Some(timer)) = (ts_slot, self.compute_timer.as_ref()) {
+        if let (Some(slot), Some(timer)) = (ts_slot, self.compute_timer.as_mut()) {
             timer.resolve_slot(&mut enc, slot);
         }
         self.ring
@@ -243,10 +241,6 @@ impl YuvConverter {
             gpu.queue().submit([render_commands, enc.finish()])
         };
         self.ring.record_submission(submission);
-        #[cfg(feature = "profiling")]
-        if let Some(timer) = self.compute_timer.as_mut() {
-            timer.mark_submitted();
-        }
         Ok(())
     }
 

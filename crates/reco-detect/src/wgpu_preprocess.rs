@@ -351,20 +351,33 @@ impl WgpuPreprocessor {
         {
             reco_core::profile_scope!("wgpu_preprocess_readback");
             let slice = self.staging_buffer.slice(..);
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
             slice.map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
-            let mapped = device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission),
-                    timeout: None,
-                })
-                .map_err(|e| e.to_string())
-                .and_then(|_| rx.recv().map_err(|e| e.to_string()))
-                .and_then(|result| result.map_err(|e| e.to_string()));
-            if let Err(error) = mapped {
-                self.staging_buffer.unmap();
+            let poll_res = device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            });
+            let map_err = match poll_res {
+                Err(error) => {
+                    // Cancel/unmap only while Waiting (`Empty`) or Active (`Ok(Ok(()))`);
+                    // a completed `Err` or closed channel leaves the buffer Idle in wgpu.
+                    if matches!(
+                        rx.try_recv(),
+                        Err(std::sync::mpsc::TryRecvError::Empty) | Ok(Ok(()))
+                    ) {
+                        self.staging_buffer.unmap();
+                    }
+                    Some(error.to_string())
+                }
+                Ok(_) => match rx.recv() {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error.to_string()),
+                    Err(error) => Some(error.to_string()),
+                },
+            };
+            if let Some(error) = map_err {
                 return Err(DetectorError::InferenceFailed(format!(
                     "wgpu tensor readback: {error}"
                 )));

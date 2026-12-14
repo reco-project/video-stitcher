@@ -43,9 +43,7 @@ impl FrameBufferPool {
             .unwrap_or_else(|e| e.into_inner())
             .pop()
             .unwrap_or_default();
-        if len > 0 {
-            buf.resize(len, 0);
-        }
+        buf.resize(len, 0);
         buf
     }
 
