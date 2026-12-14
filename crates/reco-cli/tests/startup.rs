@@ -723,6 +723,92 @@ fn trace_path_collisions_handle_utf8_nested_file_prefixes_trailing_space_and_mod
         std::fs::read(&engine_labels).unwrap(),
         b"sentinel trt labels"
     );
+
+    // Compound FFmpeg `concat:` inputs protect every `|`-delimited member.
+    let concat_left1 = dir.join("left1.ts");
+    let concat_left2 = dir.join("left2.ts");
+    std::fs::write(&concat_left1, b"sentinel concat 1").unwrap();
+    std::fs::write(&concat_left2, b"sentinel concat 2").unwrap();
+    for (label, trace_dest) in [
+        ("concat member 1", concat_left1.as_path()),
+        ("concat member 2", concat_left2.as_path()),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", trace_dest)
+            .args([
+                "calibrate",
+                "concat:left1.ts|left2.ts",
+                "right.mp4",
+                "-o",
+                "out.json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("must be distinct"),
+            "{label}: {output:?}"
+        );
+    }
+    assert_eq!(std::fs::read(&concat_left1).unwrap(), b"sentinel concat 1");
+    assert_eq!(std::fs::read(&concat_left2).unwrap(), b"sentinel concat 2");
+
+    // Network URLs with `;` parameters or `..` must not false-collide with local paths or
+    // leak embedded credentials in stderr.
+    let crates_trace = dir.join("crates");
+    let rtsp_semi = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+        .current_dir(&dir)
+        .env("RECO_TRACE_PATH", &crates_trace)
+        .args([
+            "stitch",
+            "rtsp://camera.invalid/live;crates",
+            "-c",
+            "match.json",
+            "-o",
+            "out.mp4",
+        ])
+        .output()
+        .unwrap();
+    let rtsp_semi_stderr = String::from_utf8_lossy(&rtsp_semi.stderr);
+    assert!(
+        !rtsp_semi_stderr.contains("must be distinct"),
+        "RTSP `;` parameter must not false-collide as local file: {rtsp_semi_stderr}"
+    );
+    assert!(
+        crates_trace.exists(),
+        "trace file should be created when no local collision exists"
+    );
+    std::fs::remove_file(&crates_trace).unwrap();
+
+    let rtsp_creds = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+        .current_dir(&dir)
+        .env("RECO_TRACE_PATH", &crates_trace)
+        .args([
+            "calibrate",
+            "rtsp://user:secret@camera.invalid/../../crates",
+            "right.mp4",
+            "--left-profile",
+            "missing-lens.json",
+            "-o",
+            "out.json",
+        ])
+        .output()
+        .unwrap();
+    let rtsp_creds_stderr = String::from_utf8_lossy(&rtsp_creds.stderr);
+    assert!(
+        !rtsp_creds_stderr.contains("must be distinct"),
+        "RTSP URL with `..` must not false-collide as local file: {rtsp_creds_stderr}"
+    );
+    assert!(
+        !rtsp_creds_stderr.contains("user:secret"),
+        "RTSP credentials must not leak in stderr: {rtsp_creds_stderr}"
+    );
+    assert!(
+        crates_trace.exists(),
+        "trace file should be created when RTSP input has no local collision"
+    );
+
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -15,6 +15,7 @@ use tracing_subscriber::{
 pub(super) const TRACE_PATH_ENV: &str = "RECO_TRACE_PATH";
 const DEFAULT_TRACE_PATH: &str = "reco-trace.json";
 const MAX_SYMLINK_HOPS: usize = 40;
+const MAX_FFMPEG_PROTOCOL_DEPTH: usize = 8;
 
 type BoxedLayer = Box<dyn Layer<Registry> + Send + Sync>;
 type ReloadedLayers = reload::Layer<Option<BoxedLayer>, Registry>;
@@ -72,23 +73,68 @@ impl ProtectedPaths {
     }
 
     /// Protect an FFmpeg-opened file or URL without trimming whitespace:
+    /// - skips recognized non-`file` network URI schemes (e.g. `rtsp://`, `http://`),
     /// - preserves the literal path,
+    /// - expands compound FFmpeg `concat:` / `concatf:` / `subfile:` inputs recursively,
     /// - iteratively strips `file:` / case-insensitive `FILE:` prefixes (so `file:file:clip.mp4`
     ///   protects `file:file:clip.mp4`, `file:clip.mp4`, and `clip.mp4`), and
     /// - protects both FFmpeg's verbatim `file:`-stripped path (e.g. `//localhost/...`) and
     ///   the normalized RFC 8089 local path (`/...` or Windows drive path).
     pub(super) fn push_ffmpeg_path(&mut self, raw: &str) {
-        if raw.is_empty() {
+        self.push_ffmpeg_path_inner(raw, 0);
+    }
+
+    fn push_ffmpeg_path_inner(&mut self, raw: &str, depth: usize) {
+        if raw.is_empty()
+            || depth > MAX_FFMPEG_PROTOCOL_DEPTH
+            || has_non_file_uri_scheme(raw)
+            || has_non_file_uri_scheme(raw.trim())
+        {
             return;
         }
         self.push_unique_file(PathBuf::from(raw));
+
+        if let Some(rest) = strip_ascii_prefix_ignore_case(raw, "concat:") {
+            for member in rest.split('|') {
+                if !member.is_empty() {
+                    self.push_ffmpeg_path_inner(member, depth + 1);
+                }
+            }
+            return;
+        }
+        if let Some(rest) = strip_ascii_prefix_ignore_case(raw, "concatf:") {
+            self.push_ffmpeg_path_inner(rest, depth + 1);
+            return;
+        }
+        if let Some(rest) = strip_ascii_prefix_ignore_case(raw, "subfile:") {
+            self.push_ffmpeg_path_inner(rest, depth + 1);
+            return;
+        }
+        if strip_ascii_prefix_ignore_case(raw, "subfile,").is_some()
+            && let Some((_, inner)) = raw.split_once(",,:")
+        {
+            self.push_ffmpeg_path_inner(inner, depth + 1);
+            return;
+        }
+
         let mut current = raw;
         while let Some(rest) = strip_ascii_prefix_ignore_case(current, "file:") {
-            if rest.is_empty() {
+            if rest.is_empty()
+                || has_non_file_uri_scheme(rest)
+                || has_non_file_uri_scheme(rest.trim())
+            {
                 break;
             }
             // FFmpeg's `file:` protocol strips `file:` verbatim (including `//localhost/...`).
             self.push_unique_file(PathBuf::from(rest));
+            if strip_ascii_prefix_ignore_case(rest, "concat:").is_some()
+                || strip_ascii_prefix_ignore_case(rest, "concatf:").is_some()
+                || strip_ascii_prefix_ignore_case(rest, "subfile:").is_some()
+                || strip_ascii_prefix_ignore_case(rest, "subfile,").is_some()
+            {
+                self.push_ffmpeg_path_inner(rest, depth + 1);
+                break;
+            }
             if let Some(after_slashes) = rest.strip_prefix("//") {
                 if let Some(tail) = strip_ascii_prefix_ignore_case(after_slashes, "localhost/") {
                     if !tail.is_empty() {
@@ -127,12 +173,15 @@ impl ProtectedPaths {
             }
         }
         for raw in inputs {
+            let trimmed_entry = raw.trim();
+            // Skip full network URLs before `;` splitting so URL path parameters such as
+            // `rtsp://camera.invalid/live;crates` are never split into fake local paths.
+            if trimmed_entry.is_empty() || has_non_file_uri_scheme(trimmed_entry) {
+                continue;
+            }
             for raw_seg in raw.split(';') {
                 let trimmed = raw_seg.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if has_non_file_uri_scheme(trimmed) {
+                if trimmed.is_empty() || has_non_file_uri_scheme(trimmed) {
                     continue;
                 }
                 if let Ok(file_input) = trimmed.parse::<reco_io::FileInput>() {
@@ -222,6 +271,22 @@ fn extract_uri_scheme(raw: &str) -> Option<&str> {
 
 fn has_non_file_uri_scheme(raw: &str) -> bool {
     extract_uri_scheme(raw).is_some_and(|scheme| !scheme.eq_ignore_ascii_case("file"))
+}
+
+/// Format a path for diagnostics while redacting embedded URI credentials
+/// (`scheme://user:pass@host/...` -> `scheme://***@host/...`).
+fn format_path_redacted(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(scheme) = extract_uri_scheme(&raw) {
+        let authority_start = scheme.len() + "://".len();
+        let rest = &raw[authority_start..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!("{}://***@{}", &raw[..scheme.len()], &rest[at_pos + 1..]);
+        }
+    }
+    raw.into_owned()
 }
 
 enum OwnedComponent {
@@ -467,15 +532,15 @@ fn validate_trace_path(trace: &Path, protected: &ProtectedPaths) -> anyhow::Resu
     if trace.is_symlink() && !trace.exists() {
         bail!(
             "profiling trace path {} is a dangling symlink",
-            trace.display()
+            format_path_redacted(trace)
         );
     }
     for other in &protected.files {
         if paths_collide(trace, other) {
             bail!(
                 "profiling trace path {} must be distinct from command inputs and outputs ({})",
-                trace.display(),
-                other.display()
+                format_path_redacted(trace),
+                format_path_redacted(other)
             );
         }
     }
@@ -483,8 +548,8 @@ fn validate_trace_path(trace: &Path, protected: &ProtectedPaths) -> anyhow::Resu
         if path_is_inside_dir(trace, dir) {
             bail!(
                 "profiling trace path {} must be distinct from command directory ({})",
-                trace.display(),
-                dir.display()
+                format_path_redacted(trace),
+                format_path_redacted(dir)
             );
         }
     }
@@ -492,12 +557,40 @@ fn validate_trace_path(trace: &Path, protected: &ProtectedPaths) -> anyhow::Resu
         if collides_with_atomic_temp_sibling(trace, target) {
             bail!(
                 "profiling trace path {} must be distinct from temporary output for {}",
-                trace.display(),
-                target.display()
+                format_path_redacted(trace),
+                format_path_redacted(target)
             );
         }
     }
     Ok(())
+}
+
+/// Unlink a newly created trace file only when `path` still refers to the exact non-symlink
+/// entry created by `file`; if a parent symlink was retargeted concurrently, leave the new
+/// target untouched.
+fn safe_remove_created_trace(file: std::fs::File, path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same_entry = match (file.metadata(), std::fs::symlink_metadata(path)) {
+            (Ok(opened), Ok(entry)) if !entry.file_type().is_symlink() => {
+                opened.dev() == entry.dev() && opened.ino() == entry.ino()
+            }
+            _ => false,
+        };
+        drop(file);
+        if same_entry {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let same_entry = !path.is_symlink() && opened_file_matches_path(&file, path);
+        drop(file);
+        if same_entry {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn verify_opened_trace_file(
@@ -511,8 +604,8 @@ fn verify_opened_trace_file(
         if opened_file_matches_path(&file, other) {
             collision = Some(format!(
                 "profiling trace path {} must be distinct from command inputs and outputs ({})",
-                path.display(),
-                other.display()
+                format_path_redacted(path),
+                format_path_redacted(other)
             ));
             break;
         }
@@ -522,8 +615,8 @@ fn verify_opened_trace_file(
             if opened_file_matches_path(&file, dir) {
                 collision = Some(format!(
                     "profiling trace path {} must be distinct from command directory ({})",
-                    path.display(),
-                    dir.display()
+                    format_path_redacted(path),
+                    format_path_redacted(dir)
                 ));
                 break;
             }
@@ -535,10 +628,10 @@ fn verify_opened_trace_file(
         collision = Some(err.to_string());
     }
     if let Some(message) = collision {
-        // Drop the handle before unlinking so Windows allows deleting a newly created file.
-        drop(file);
         if created_new {
-            let _ = std::fs::remove_file(path);
+            safe_remove_created_trace(file, path);
+        } else {
+            drop(file);
         }
         bail!("{message}");
     }
@@ -549,6 +642,14 @@ fn verify_opened_trace_file(
 /// confirm it does not alias any protected path (closing case-insensitive volume and TOCTOU
 /// gaps).
 fn open_trace_file(path: &Path, protected: &ProtectedPaths) -> anyhow::Result<std::fs::File> {
+    open_trace_file_with_hook(path, protected, || {})
+}
+
+fn open_trace_file_with_hook(
+    path: &Path,
+    protected: &ProtectedPaths,
+    after_open: impl FnOnce(),
+) -> anyhow::Result<std::fs::File> {
     validate_trace_path(path, protected)?;
     let (file, created_new) = match std::fs::OpenOptions::new()
         .write(true)
@@ -561,17 +662,21 @@ fn open_trace_file(path: &Path, protected: &ProtectedPaths) -> anyhow::Result<st
                 .write(true)
                 .truncate(false)
                 .open(path)
-                .with_context(|| format!("create profiling trace {}", path.display()))?;
+                .with_context(|| {
+                    format!("create profiling trace {}", format_path_redacted(path))
+                })?;
             (file, false)
         }
         Err(err) => {
-            return Err(err).with_context(|| format!("create profiling trace {}", path.display()));
+            return Err(err)
+                .with_context(|| format!("create profiling trace {}", format_path_redacted(path)));
         }
     };
+    after_open();
     let file = verify_opened_trace_file(file, created_new, path, protected)?;
     if !created_new && file.metadata().is_ok_and(|meta| meta.is_file()) {
         file.set_len(0)
-            .with_context(|| format!("truncate profiling trace {}", path.display()))?;
+            .with_context(|| format!("truncate profiling trace {}", format_path_redacted(path)))?;
     }
     Ok(file)
 }
@@ -984,6 +1089,53 @@ mod tests {
                 .files
                 .contains(&std::path::PathBuf::from("foo.labels"))
         );
+
+        // Compound FFmpeg `concat:` / `concatf:` / `subfile:` inputs protect member paths.
+        let mut compound = super::ProtectedPaths::default();
+        compound.push_ffmpeg_path("concat:left1.ts|left2.ts");
+        compound.push_ffmpeg_path("CONCAT:file:a.ts|file://localhost/tmp/b.ts");
+        compound.push_ffmpeg_path("concatf:list.txt");
+        compound.push_ffmpeg_path("subfile,,start,0,,:slice.mp4");
+        for expected in [
+            "concat:left1.ts|left2.ts",
+            "left1.ts",
+            "left2.ts",
+            "a.ts",
+            "/tmp/b.ts",
+            "//localhost/tmp/b.ts",
+            "list.txt",
+            "slice.mp4",
+        ] {
+            assert!(
+                compound.files.contains(&std::path::PathBuf::from(expected)),
+                "missing compound FFmpeg member {expected}: {:?}",
+                compound.files
+            );
+        }
+
+        // Network URLs with `;` or `..` must be excluded before splitting or literal storage,
+        // and any credential-bearing URI formatted in an error is redacted.
+        let mut net_inputs = super::ProtectedPaths::default();
+        net_inputs.push_source_inputs(&["rtsp://camera.invalid/live;crates".to_string()]);
+        net_inputs.push_ffmpeg_path("rtsp://user:secret@camera.invalid/../../crates");
+        assert!(
+            net_inputs.files.is_empty(),
+            "network URLs must not register local paths: {:?}",
+            net_inputs.files
+        );
+        assert_eq!(
+            super::format_path_redacted(std::path::Path::new(
+                "rtsp://user:secret@camera.invalid/live"
+            )),
+            "rtsp://***@camera.invalid/live"
+        );
+        let cred_url = std::path::PathBuf::from("rtsp://user:secret@camera.invalid/live");
+        let cred_prot = protected_files(std::slice::from_ref(&cred_url));
+        let cred_err = super::validate_trace_path(&cred_url, &cred_prot)
+            .unwrap_err()
+            .to_string();
+        assert!(!cred_err.contains("secret"), "leaked secret: {cred_err}");
+        assert!(cred_err.contains("rtsp://***@camera.invalid/live"));
     }
 
     #[test]
@@ -1017,6 +1169,24 @@ mod tests {
         );
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"sentinel media bytes");
 
+        // Post-open handle-identity check rejects a handle aliasing `sentinel` even when the
+        // supplied pathname resolves to an unrelated, non-colliding file.
+        let alias = dir.join("alias.mp4");
+        std::fs::hard_link(&sentinel, &alias).unwrap();
+        let unrelated = dir.join("unrelated-trace.json");
+        assert!(super::validate_trace_path(&unrelated, &prot_existing).is_ok());
+        let opened_alias = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(false)
+            .open(&alias)
+            .unwrap();
+        assert!(
+            super::verify_opened_trace_file(opened_alias, false, &unrelated, &prot_existing)
+                .is_err(),
+            "opened handle aliasing protected sentinel must be rejected independently of path"
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"sentinel media bytes");
+
         // Post-open collision on a newly created file (`created_new = true`) unlinks it.
         let newly_created = dir.join("new-collision.json");
         let opened_new = std::fs::OpenOptions::new()
@@ -1040,6 +1210,49 @@ mod tests {
             super::fold_path_components(std::path::Path::new("/TMP/game.mp4"))
         );
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeted_parent_symlink_never_deletes_protected_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "reco-profiling-retarget-symlink-{}",
+            std::process::id()
+        ));
+        let dir_a = dir.join("dir_a");
+        let dir_b = dir.join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let protected_b = dir_b.join("match.json");
+        std::fs::write(&protected_b, b"protected dir_b").unwrap();
+
+        let current = dir.join("current");
+        std::os::unix::fs::symlink(&dir_a, &current).unwrap();
+        let trace_path = current.join("match.json");
+
+        let mut protected = super::ProtectedPaths::default();
+        protected.push_literal(&protected_b);
+
+        // Retarget `current` from `dir_a` to `dir_b` right after `create_new` creates
+        // `dir_a/match.json`: post-open verification detects the collision with `dir_b/match.json`,
+        // sees `(dev, ino)` no longer matches our created handle, and must NOT unlink `dir_b/match.json`.
+        let err = super::open_trace_file_with_hook(&trace_path, &protected, || {
+            let replacement = dir.join("current.next");
+            std::os::unix::fs::symlink(&dir_b, &replacement).unwrap();
+            std::fs::rename(&replacement, &current).unwrap();
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("must be distinct"),
+            "expected collision error, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&protected_b).unwrap(),
+            b"protected dir_b",
+            "retargeted protected file must never be deleted"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
