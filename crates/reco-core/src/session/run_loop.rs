@@ -201,18 +201,7 @@ impl Session {
             .map_err(SessionError::Config)
     }
 
-    /// Batch-process frames from `source` into attached sinks (`lookahead = 0` or `> 0`).
-    #[cfg_attr(
-        feature = "profiling",
-        tracing::instrument(skip_all, name = "session_run")
-    )]
-    pub fn run(
-        &mut self,
-        source: &mut dyn FrameSource,
-        frame_limit: u64,
-        interrupted: &AtomicBool,
-        mut on_progress: Option<ProgressCallback>,
-    ) -> Result<RunResult, SessionError> {
+    fn validate_run_source(&self, source: &dyn FrameSource) -> Result<f64, SessionError> {
         if source.info().layout != *self.stream_layout() {
             return Err(SessionError::Config(
                 "source stream layout does not match the executor".into(),
@@ -230,6 +219,73 @@ impl Session {
                 "source frame rate must be finite and positive, got {fps}"
             )));
         }
+        Ok(fps)
+    }
+
+    fn admit_lookahead_budget(
+        &mut self,
+        source: &dyn FrameSource,
+        fps: f64,
+    ) -> Result<Option<ImageBudget>, SessionError> {
+        let lookahead = self.lookahead_frames;
+        if lookahead == 0 {
+            return Ok(None);
+        }
+        #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+        let mut budget =
+            ImageBudget::new(self.lookahead_memory_bytes).map_err(SessionError::Config)?;
+        #[cfg(feature = "gpu")]
+        if self.executor.gpu().is_some() {
+            self.gpu_pixel_format = source.gpu_pixel_format();
+        }
+        #[cfg(feature = "gpu")]
+        if source.is_gpu_resident() && crate::gpu::importer::NativeImporter::uses_lookahead_pool() {
+            self.prepare_native_lookahead_pool(lookahead, fps, &mut budget)?;
+            return Ok(Some(budget));
+        }
+        let _ = fps;
+        let pool_size = crate::lookahead::pool_slots(lookahead).map_err(SessionError::Config)?;
+        let bytes_per_sample = match source.sample_format() {
+            crate::render::color::YuvSampleFormat::Unorm8 => 1,
+            crate::render::color::YuvSampleFormat::P010 => 2,
+        };
+        let per_slot = crate::lookahead::image_bytes(self.source_sizes(), bytes_per_sample)
+            .map_err(SessionError::Config)?;
+        let required = per_slot
+            .checked_mul(pool_size)
+            .ok_or_else(|| SessionError::Config("lookahead image byte size overflow".into()))?;
+        let mut preflight =
+            ImageBudget::new(self.lookahead_memory_bytes).map_err(SessionError::Config)?;
+        preflight.retain(required).map_err(|error| {
+            let max_frames = crate::lookahead::max_frames(per_slot, self.lookahead_memory_bytes);
+            SessionError::Config(format!(
+                "{error}; requested {lookahead} frames, budget fits at most {max_frames}"
+            ))
+        })?;
+        Ok(Some(budget))
+    }
+
+    /// Validate lookahead memory/VRAM admission and prepare any native staging pool before opening sinks.
+    pub fn prepare_lookahead(&mut self, source: &dyn FrameSource) -> Result<(), SessionError> {
+        let fps = self.validate_run_source(source)?;
+        self.admit_lookahead_budget(source, fps)?;
+        Ok(())
+    }
+
+    /// Batch-process frames from `source` into attached sinks (`lookahead = 0` or `> 0`).
+    #[cfg_attr(
+        feature = "profiling",
+        tracing::instrument(skip_all, name = "session_run")
+    )]
+    pub fn run(
+        &mut self,
+        source: &mut dyn FrameSource,
+        frame_limit: u64,
+        interrupted: &AtomicBool,
+        mut on_progress: Option<ProgressCallback>,
+    ) -> Result<RunResult, SessionError> {
+        let fps = self.validate_run_source(source)?;
+        let frame_secs = (1.0 / fps) as f32;
 
         self.telemetry.start();
         self.telemetry.set_nominal_fps(fps);
@@ -260,20 +316,7 @@ impl Session {
 
         let lookahead = self.lookahead_frames;
         self.active_lookahead_frames = lookahead;
-        let mut image_budget = if lookahead > 0 {
-            #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
-            let mut budget =
-                ImageBudget::new(self.lookahead_memory_bytes).map_err(SessionError::Config)?;
-            #[cfg(feature = "gpu")]
-            if source.is_gpu_resident()
-                && crate::gpu::importer::NativeImporter::uses_lookahead_pool()
-            {
-                self.prepare_native_lookahead_pool(lookahead, fps, &mut budget)?;
-            }
-            Some(budget)
-        } else {
-            None
-        };
+        let mut image_budget = self.admit_lookahead_budget(source, fps)?;
         let capacity = lookahead
             .checked_add(1)
             .ok_or_else(|| SessionError::Config("lookahead capacity overflow".into()))?;

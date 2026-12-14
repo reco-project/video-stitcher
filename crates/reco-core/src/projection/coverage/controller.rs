@@ -117,6 +117,9 @@ impl Controller {
         let prev_covered = self.is_covered(previous);
         if prev_covered {
             requested.yaw = previous.yaw + wrap_angle(requested.yaw - previous.yaw);
+            if requested == previous {
+                return Ok(requested);
+            }
         }
         if self.is_covered(requested) {
             return Ok(requested);

@@ -53,7 +53,7 @@ use crate::output::{
     AudioMode, BitDepth, BitDepthPolicy, Codec, Container, Quality, ToneMapPolicy,
 };
 use crate::source::{OpenedSource, SourceOpenOptions, SourceSpec};
-use crate::stacked_video::encoder::{StackedEncoder, StackedEncoderConfig};
+use crate::stacked_video::encoder::{PreparedStackedEncoder, StackedEncoder, StackedEncoderConfig};
 use crate::stacked_video::replay::ReplayRecordingSource;
 use crate::window::{ProcessingWindow, ProcessingWindowError};
 
@@ -643,17 +643,6 @@ pub fn run_stitch_job(
                 .prepare_coverage()
                 .map_err(|e| StitchError::Other(e.to_string()))?;
         }
-        if file_source && start_frame > 0 {
-            source.seek(start_frame)?;
-        }
-        source.start_decoding();
-
-        if let Some(ref events_path) = config.events_path {
-            let sink = crate::jsonl_sink::JsonlSink::create(events_path).map_err(|e| {
-                StitchError::Other(format!("could not create requested event file: {e}"))
-            })?;
-            session.set_event_sink(Box::new(sink));
-        }
 
         let audio_start_frame = match audio_mode {
             AudioMode::CopyFrom(c) if supports_frame_sync => effective_sync
@@ -672,6 +661,22 @@ pub fn run_stitch_job(
         }
         let audio_window =
             resolved_window.audio_window_from_frame(audio_start_frame, audio_camera_fps)?;
+
+        // Resolve and admit lookahead storage before opening any output file.
+        if config.lookahead_secs > 0.0 {
+            let frames = (config.lookahead_secs * info.fps).round() as usize;
+            let budget = match source.is_gpu_resident() {
+                #[cfg(feature = "gpu")]
+                true => crate::lookahead::native_image_budget(
+                    session.gpu().expect("GPU session"),
+                    config.lookahead_memory_bytes,
+                ),
+                _ => crate::lookahead::image_budget(config.lookahead_memory_bytes),
+            }
+            .map_err(StitchError::Other)?;
+            session.set_lookahead(frames, budget);
+        }
+        session.prepare_lookahead(source.as_ref())?;
 
         let enc_config = EncoderConfig {
             encoder_name: config.encoder_name.clone(),
@@ -702,7 +707,9 @@ pub fn run_stitch_job(
                 session.delivery_format()
             );
         }
-        let encoder = VideoEncoder::open_rendered_with_audio(
+
+        // Open both primary and replay codecs in memory before creating or truncating any output file.
+        let prepared_primary = VideoEncoder::prepare_rendered_with_audio(
             &output,
             enc_w,
             enc_h,
@@ -712,29 +719,25 @@ pub fn run_stitch_job(
             output_color,
         )
         .map_err(|e| StitchError::Encoder(e.into_sink_init_error()))?;
-        let enc_name = encoder.encoder_name().to_string();
-        let stream_monitor = encoder.stream_monitor();
-        if let Some(monitor) = &stream_monitor
-            && let Some(cb) = hooks.on_stream_ready.take()
-        {
-            cb(monitor.clone());
-        }
-        session.telemetry_mut().set_encoder_name(enc_name.clone());
-        session.add_sink(Box::new(encoder), SinkOptions::threaded(2))?;
+        let enc_name = prepared_primary.encoder_name().to_string();
 
-        if config.lookahead_secs > 0.0 {
-            let frames = (config.lookahead_secs * info.fps).round() as usize;
-            let budget = match source.is_gpu_resident() {
-                #[cfg(feature = "gpu")]
-                true => crate::lookahead::native_image_budget(
-                    session.gpu().expect("GPU session"),
-                    config.lookahead_memory_bytes,
-                ),
-                _ => crate::lookahead::image_budget(config.lookahead_memory_bytes),
-            }
-            .map_err(StitchError::Other)?;
-            session.set_lookahead(frames, budget);
+        let prepared_replay = match config.replay.take() {
+            Some(replay_cfg) => Some(prepare_replay(
+                &mut session,
+                source.as_ref(),
+                &info,
+                replay_cfg,
+                &enc_name,
+                source_color,
+                fps_rational,
+            )?),
+            None => None,
+        };
+
+        if file_source && start_frame > 0 {
+            source.seek(start_frame)?;
         }
+        source.start_decoding();
 
         if !file_source {
             for skipped in 0..start_frame {
@@ -752,16 +755,82 @@ pub fn run_stitch_job(
             (None, None) => u64::MAX,
         };
 
-        let replay_encoder = match config.replay.take() {
-            Some(replay_cfg) => setup_replay(
-                &mut session,
-                source.as_ref(),
-                &info,
-                replay_cfg,
-                &enc_name,
-                source_color,
-                fps_rational,
-            )?,
+        // Open secondary files before opening the primary destination so a secondary file-open
+        // error cannot truncate an existing primary output.
+        let replay_cleanup_path = prepared_replay
+            .as_ref()
+            .map(PreparedReplay::path)
+            .filter(|p| !crate::output::is_network_destination(p))
+            .map(|p| ffmpeg_file_path(p).to_path_buf())
+            .filter(|p| !p.exists());
+        let opened_replay = match prepared_replay {
+            Some(prepared) => match prepared.open() {
+                Ok(opened) => Some(opened),
+                Err(err) => {
+                    if let Some(ref path) = replay_cleanup_path {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+
+        let events_cleanup_path = config
+            .events_path
+            .as_deref()
+            .filter(|p| !p.exists())
+            .map(Path::to_path_buf);
+        let events_sink = match config.events_path.as_deref() {
+            Some(events_path) => match crate::jsonl_sink::JsonlSink::create(events_path) {
+                Ok(sink) => Some(sink),
+                Err(e) => {
+                    drop(opened_replay);
+                    if let Some(ref path) = replay_cleanup_path {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(StitchError::Other(format!(
+                        "could not create requested event file: {e}"
+                    )));
+                }
+            },
+            None => None,
+        };
+
+        let encoder = match prepared_primary.open(&output, &enc_config) {
+            Ok(encoder) => encoder,
+            Err(e) => {
+                drop(opened_replay);
+                drop(events_sink);
+                if let Some(ref path) = replay_cleanup_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                if let Some(ref path) = events_cleanup_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(StitchError::Encoder(e.into_sink_init_error()));
+            }
+        };
+
+        if let Some(sink) = events_sink {
+            session.set_event_sink(Box::new(sink));
+        }
+        let stream_monitor = encoder.stream_monitor();
+        if let Some(monitor) = &stream_monitor
+            && let Some(cb) = hooks.on_stream_ready.take()
+        {
+            cb(monitor.clone());
+        }
+        session.telemetry_mut().set_encoder_name(enc_name.clone());
+        session.add_sink(Box::new(encoder), SinkOptions::threaded(2))?;
+
+        let replay_encoder = match opened_replay {
+            #[cfg(feature = "gpu")]
+            Some(OpenedReplay::Gpu(recorder)) => {
+                session.set_stacked_gpu_recorder(recorder);
+                None
+            }
+            Some(OpenedReplay::Cpu(encoder)) => Some(*encoder),
             None => None,
         };
 
@@ -1193,7 +1262,70 @@ fn build_session(
     }
 }
 
-fn setup_replay(
+enum PreparedReplay {
+    #[cfg(feature = "gpu")]
+    Gpu {
+        path: PathBuf,
+        tile_w: u32,
+        tile_h: u32,
+        atlas_w: u32,
+        atlas_h: u32,
+        prepared: PreparedStackedEncoder,
+    },
+    Cpu {
+        path: PathBuf,
+        prepared: PreparedStackedEncoder,
+    },
+}
+
+enum OpenedReplay {
+    #[cfg(feature = "gpu")]
+    Gpu(Box<dyn reco_core::session::StackedReplayGpuRecorder>),
+    Cpu(Box<StackedEncoder>),
+}
+
+impl PreparedReplay {
+    fn path(&self) -> &Path {
+        match self {
+            #[cfg(feature = "gpu")]
+            Self::Gpu { path, .. } => path,
+            Self::Cpu { path, .. } => path,
+        }
+    }
+
+    fn open(self) -> Result<OpenedReplay, StitchError> {
+        match self {
+            #[cfg(feature = "gpu")]
+            Self::Gpu {
+                path,
+                tile_w,
+                tile_h,
+                atlas_w,
+                atlas_h,
+                prepared,
+            } => {
+                let recorder = crate::stacked_video::replay::GpuAtlasRecorder::open_prepared(
+                    prepared, atlas_w, atlas_h,
+                )
+                .map_err(|e| StitchError::Other(format!("open GPU replay recorder: {e}")))?;
+                log::info!(
+                    "reco-io: replay pack path = GPU (tile {tile_w}x{tile_h}, atlas {atlas_w}x{atlas_h}) -> {}",
+                    path.display()
+                );
+                Ok(OpenedReplay::Gpu(recorder))
+            }
+            Self::Cpu { path, prepared } => {
+                let encoder = prepared
+                    .open()
+                    .map_err(|e| StitchError::Other(format!("replay recording open: {e}")))?;
+                log::info!("reco-io: replay pack path = CPU -> {}", path.display());
+                Ok(OpenedReplay::Cpu(Box::new(encoder)))
+            }
+        }
+    }
+}
+
+fn prepare_replay(
     session: &mut Session,
     source: &dyn FrameSource,
     info: &reco_core::source::SourceInfo,
@@ -1201,7 +1333,7 @@ fn setup_replay(
     primary_encoder: &str,
     source_color: crate::ffmpeg::ColorMetadata,
     fps_rational: (i32, i32),
-) -> Result<Option<StackedEncoder>, StitchError> {
+) -> Result<PreparedReplay, StitchError> {
     if session.calibration().projection.camera_count() != 2
         || info.layout.is_packed()
         || !matches!(info.stream_sizes(), [left, right] if left == right)
@@ -1242,28 +1374,38 @@ fn setup_replay(
             let (atlas_w, atlas_h) = session.stacked_atlas_dims().ok_or_else(|| {
                 StitchError::Other("stacked_atlas_dims missing after enable".into())
             })?;
-            let recorder = crate::stacked_video::replay::session_gpu_recorder(
+            let prepared = crate::stacked_video::replay::GpuAtlasRecorder::prepare(
                 &cfg.path,
                 cfg.encoder,
                 atlas_w,
                 atlas_h,
+                cfg.scale.is_some(),
             )
-            .map_err(|e| StitchError::Other(format!("open GPU replay recorder: {e}")))?;
-            session.set_stacked_gpu_recorder(recorder);
-            log::info!(
-                "reco-io: replay pack path = GPU (tile {tile_w}x{tile_h}, atlas {atlas_w}x{atlas_h}) -> {}",
-                cfg.path.display()
-            );
-            Ok(None)
+            .map_err(|e| StitchError::Other(format!("prepare GPU replay recorder: {e}")))?;
+            Ok(PreparedReplay::Gpu {
+                path: cfg.path,
+                tile_w,
+                tile_h,
+                atlas_w,
+                atlas_h,
+                prepared,
+            })
         }
         _ => {
             if cfg.scale.is_some() {
                 log::warn!("reco-io: --replay-scale ignored on CPU-resident source");
             }
-            let encoder = ReplayRecordingSource::open_encoder(source, &cfg.path, cfg.encoder)
-                .map_err(|e| StitchError::Other(format!("replay recording open: {e}")))?;
-            log::info!("reco-io: replay pack path = CPU -> {}", cfg.path.display());
-            Ok(Some(encoder))
+            let prepared = ReplayRecordingSource::prepare_encoder(
+                source,
+                &cfg.path,
+                cfg.encoder,
+                cfg.scale.is_some(),
+            )
+            .map_err(|e| StitchError::Other(format!("replay recording prepare: {e}")))?;
+            Ok(PreparedReplay::Cpu {
+                path: cfg.path,
+                prepared,
+            })
         }
     }
 }
@@ -2116,5 +2258,356 @@ mod tests {
             None,
             Path::new("/tmp/match.mp4")
         ));
+    }
+
+    #[test]
+    fn late_replay_and_lookahead_failures_preserve_playable_primary_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let primary = dir.path().join("existing_primary.mp4");
+
+        // Build a real playable 4-frame primary export to serve as the sentinel destination.
+        let seed_res = run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (64, 32),
+                frames: 4,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(64, 32).into(),
+            &primary,
+            StitchConfig {
+                cpu_stitch: true,
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
+                },
+                encoder_name: Some("libx264".into()),
+                preset: Some("ultrafast".into()),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(seed_res.frames_processed, 4);
+        let original_bytes = std::fs::read(&primary).unwrap();
+        assert!(!original_bytes.is_empty());
+        let mut seed_dec = crate::ffmpeg::decoder::VideoDecoder::open_software(&primary).unwrap();
+        assert_eq!(
+            std::iter::from_fn(|| seed_dec.next_frame().unwrap()).count(),
+            4
+        );
+
+        let assert_primary_intact = |label: &str, replay_path: &Path| {
+            assert_eq!(
+                std::fs::read(&primary).unwrap(),
+                original_bytes,
+                "{label}: existing primary export bytes were modified"
+            );
+            assert!(
+                !replay_path.exists(),
+                "{label}: partial replay file was created at {}",
+                replay_path.display()
+            );
+        };
+
+        // 1. Unscaled UHD replay exceeds H.264 encoder limits (3840x4320 > 4096x4096).
+        // Primary is already HEVC when libx265 is present, or 64x32 H.264 otherwise.
+        let primary_codec = ffmpeg_next::encoder::find_by_name("libx265")
+            .is_some()
+            .then_some(Codec::HEVC);
+        let replay_unscaled = dir.path().join("fail_unscaled.mkv");
+        let err = run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (3840, 2160),
+                frames: 0,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(3840, 2160).into(),
+            &primary,
+            StitchConfig {
+                cpu_stitch: true,
+                codec: primary_codec,
+                preset: Some("ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
+                },
+                replay: Some(ReplayConfig::new(&replay_unscaled)),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("3840x4320")
+                && msg.contains("4096x4096")
+                && msg.contains("--replay-scale")
+                && !msg.contains("--codec hevc")
+                && !msg.contains("--max-width"),
+            "unexpected unscaled UHD replay error: {msg}"
+        );
+        assert_primary_intact("unscaled UHD replay", &replay_unscaled);
+
+        // GPU-pack replay hint also points to --replay-scale / replay encoder, not primary flags.
+        #[cfg(feature = "gpu")]
+        {
+            let gpu_err = crate::stacked_video::replay::GpuAtlasRecorder::prepare(
+                &replay_unscaled,
+                StackedEncoderConfig::default(),
+                3840,
+                4320,
+                false,
+            )
+            .err()
+            .expect("3840x4320 H.264 GPU replay must be rejected");
+            let gpu_msg = gpu_err.to_string();
+            assert!(
+                gpu_msg.contains("3840x4320")
+                    && gpu_msg.contains("--replay-scale")
+                    && !gpu_msg.contains("--codec hevc")
+                    && !gpu_msg.contains("--max-width"),
+                "unexpected GPU replay hint: {gpu_msg}"
+            );
+            assert!(!replay_unscaled.exists());
+        }
+
+        // 2. Forced host delivery ignores --replay-scale and hits full-size replay encoder limits.
+        let replay_host_scaled = dir.path().join("fail_host_scaled.mkv");
+        let mut host_replay = ReplayConfig::new(&replay_host_scaled);
+        host_replay.scale = Some((640, 360));
+        let err = run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (3840, 2160),
+                frames: 0,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(3840, 2160).into(),
+            &primary,
+            StitchConfig {
+                cpu_stitch: true,
+                force_cpu_decode: true,
+                codec: primary_codec,
+                preset: Some("ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
+                },
+                replay: Some(host_replay),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("3840x4320")
+                && msg.contains("--replay-scale")
+                && msg.contains("ignored on CPU-resident")
+                && !msg.contains("--codec hevc")
+                && !msg.contains("--max-width"),
+            "unexpected forced-host replay error: {msg}"
+        );
+        assert_primary_intact("forced host replay scale", &replay_host_scaled);
+
+        // 3. Lookahead budget admission fails before opening primary or replay outputs.
+        let replay_lookahead = dir.path().join("fail_lookahead.mkv");
+        let err = run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (64, 32),
+                frames: 4,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(64, 32).into(),
+            &primary,
+            StitchConfig {
+                cpu_stitch: true,
+                encoder_name: Some("libx264".into()),
+                preset: Some("ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
+                },
+                lookahead_secs: 1.5,
+                lookahead_memory_bytes: Some(6144),
+                replay: Some(ReplayConfig::new(&replay_lookahead)),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("lookahead"),
+            "unexpected lookahead rejection: {err}"
+        );
+        assert_primary_intact("lookahead budget rejection", &replay_lookahead);
+
+        // 4a. Replay encoder codec open fails (missing encoder name).
+        let replay_bad_codec = dir.path().join("fail_bad_codec.mkv");
+        let mut bad_codec_replay = ReplayConfig::new(&replay_bad_codec);
+        bad_codec_replay.encoder.inner.encoder_name = Some("nonexistent_replay_codec".into());
+        let err = run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (64, 32),
+                frames: 4,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(64, 32).into(),
+            &primary,
+            StitchConfig {
+                cpu_stitch: true,
+                encoder_name: Some("libx264".into()),
+                preset: Some("ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
+                },
+                replay: Some(bad_codec_replay),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("nonexistent_replay_codec"),
+            "unexpected bad replay codec error: {err}"
+        );
+        assert_primary_intact("replay codec open failure", &replay_bad_codec);
+
+        // 4b. Replay output container/path open fails after replay codec already opened.
+        let replay_missing_dir = dir.path().join("missing-dir").join("fail_open.mkv");
+        let err = run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (64, 32),
+                frames: 4,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(64, 32).into(),
+            &primary,
+            StitchConfig {
+                cpu_stitch: true,
+                encoder_name: Some("libx264".into()),
+                preset: Some("ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
+                },
+                replay: Some(ReplayConfig::new(&replay_missing_dir)),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("replay recording open"),
+            "unexpected replay path open error: {err}"
+        );
+        assert_primary_intact("replay file open failure", &replay_missing_dir);
+
+        // 5. Positive scaled-replay run succeeds end-to-end (GPU zero-copy scales tiles when
+        // available; host fallback still succeeds cleanly with playable primary and replay).
+        let input_clip = dir.path().join("clip_320x180.mp4");
+        {
+            let enc_cfg = EncoderConfig {
+                encoder_name: Some("libx264".into()),
+                preset: Some("ultrafast".into()),
+                ..Default::default()
+            };
+            let mut enc = VideoEncoder::new(
+                &input_clip,
+                320,
+                180,
+                ffmpeg_next::Rational(30, 1),
+                &enc_cfg,
+            )
+            .unwrap();
+            let y = vec![140u8; 320 * 180];
+            let u = vec![128u8; 160 * 90];
+            let v = vec![128u8; 160 * 90];
+            for _ in 0..4 {
+                enc.write_yuv420p_planes(&y, &u, &v, None).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        let ok_primary = dir.path().join("ok_primary.mp4");
+        let ok_replay = dir.path().join("ok_replay_scaled.mkv");
+        let mut ok_replay_cfg = ReplayConfig::new(&ok_replay);
+        ok_replay_cfg.scale = Some((160, 90));
+        #[cfg(feature = "gpu")]
+        let use_cpu = reco_core::gpu::GpuContext::new_blocking().is_err();
+        #[cfg(not(feature = "gpu"))]
+        let use_cpu = true;
+        let ok_res = run_stitch_job(
+            SourceSpec::stereo_files(input_clip.as_path(), input_clip.as_path()).into(),
+            stereo_cal(320, 180).into(),
+            &ok_primary,
+            StitchConfig {
+                cpu_stitch: use_cpu,
+                preset: use_cpu.then(|| "ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 320,
+                    height: 180,
+                    fixed_pose: None,
+                },
+                replay: Some(ok_replay_cfg),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(ok_res.frames_processed, 4);
+        let mut pdec = crate::ffmpeg::decoder::VideoDecoder::open_software(&ok_primary).unwrap();
+        assert_eq!(std::iter::from_fn(|| pdec.next_frame().unwrap()).count(), 4);
+        let mut rdec = crate::ffmpeg::decoder::VideoDecoder::open_software(&ok_replay).unwrap();
+        let is_host_decode = matches!(
+            ok_res.decode_mode.as_str(),
+            crate::ffmpeg::decoder::catalog::HOST_FILE_MODE_LABEL
+                | crate::ffmpeg::decoder::catalog::HOST_FILE_NV12_MODE_LABEL
+                | crate::ffmpeg::decoder::catalog::HOST_FILE_P010_MODE_LABEL
+        );
+        let expected_replay_dims = if !use_cpu && !is_host_decode {
+            (160, 180)
+        } else {
+            (320, 360)
+        };
+        assert_eq!((rdec.width(), rdec.height()), expected_replay_dims);
+        assert_eq!(std::iter::from_fn(|| rdec.next_frame().unwrap()).count(), 4);
     }
 }

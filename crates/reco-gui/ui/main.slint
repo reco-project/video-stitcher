@@ -91,6 +91,7 @@ export component RecoApp inherits Window {
     in-out property <float> fps: 0.0;
     in-out property <bool> calibrating: false;
     in-out property <bool> calibration-needs-review: false;
+    in-out property <string> calibration-review-summary: "";
     in-out property <bool> fix-left-optics: false;
     in-out property <bool> fix-right-optics: false;
     in-out property <string> calibration-offset-input;
@@ -1095,10 +1096,32 @@ export component RecoApp inherits Window {
                                         enabled: !root.setup-locked;
                                     }
 
-                                    if root.calibration-needs-review: Button {
-                                        text: "Preview candidate (not saved)";
-                                        enabled: !root.export-in-progress && !root.recording && !root.calibrating;
-                                        clicked => { root.review-calibration(); }
+                                    if root.calibration-needs-review: Rectangle {
+                                        background: Theme.bg-card;
+                                        border-width: 1px;
+                                        border-color: Theme.accent-warn;
+                                        border-radius: 6px;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 6px;
+                                            Text {
+                                                text: "Calibration review required";
+                                                color: Theme.accent-warn;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                            }
+                                            if root.calibration-review-summary != "": Text {
+                                                text: root.calibration-review-summary;
+                                                color: Theme.text-body;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                            Button {
+                                                text: "Preview candidate (not saved)";
+                                                enabled: !root.export-in-progress && !root.recording && !root.calibrating;
+                                                clicked => { root.review-calibration(); }
+                                            }
+                                        }
                                     }
 
                                     cal-advanced := SectionHeader {

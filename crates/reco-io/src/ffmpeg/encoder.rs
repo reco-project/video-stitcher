@@ -110,6 +110,50 @@ impl EncodeError {
             },
         }
     }
+
+    pub(crate) fn with_replay_hint(self, is_gpu_pack: bool, scale_requested: bool) -> Self {
+        match self {
+            Self::UnsupportedDimensions {
+                width,
+                height,
+                max_width,
+                max_height,
+                encoder,
+                codec,
+                ..
+            } => {
+                let hint = if is_gpu_pack {
+                    if codec == Codec::H264.label() {
+                        format!(
+                            "use --replay-scale WxH so stacked replay fits within {max_width}x{max_height}, or select an HEVC replay encoder"
+                        )
+                    } else {
+                        format!(
+                            "use --replay-scale WxH so stacked replay fits within {max_width}x{max_height}"
+                        )
+                    }
+                } else if scale_requested {
+                    format!(
+                        "--replay-scale is ignored on CPU-resident sources (full stacked size {width}x{height} exceeds {max_width}x{max_height}); enable GPU zero-copy decode to scale replay, or configure an HEVC replay encoder"
+                    )
+                } else {
+                    format!(
+                        "CPU-resident replay encodes full-size stacked tiles ({width}x{height} exceeds {max_width}x{max_height}); enable GPU zero-copy decode with --replay-scale WxH or configure an HEVC replay encoder"
+                    )
+                };
+                Self::UnsupportedDimensions {
+                    width,
+                    height,
+                    max_width,
+                    max_height,
+                    encoder,
+                    codec,
+                    hint,
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 /// Configuration for [`VideoEncoder`].
@@ -181,6 +225,37 @@ struct OpenedVideoEncoder {
     encoder: ffmpeg::encoder::video::Encoder,
     scaler: Option<ScalingContext>,
     hardware_upload: Option<HardwareUpload>,
+}
+
+/// Validated FFmpeg codec and audio-passthrough state opened without touching the output path.
+pub(crate) struct PreparedVideoEncoder {
+    opened: OpenedVideoEncoder,
+    hevc_color: Option<HevcColor>,
+    codec_id: codec::Id,
+    candidate_name: String,
+    candidate_family: EncoderFamily,
+    candidate_is_hardware: bool,
+    candidate_staging: StagingMode,
+    width: u32,
+    height: u32,
+    fps: Rational,
+    color: OutputColor,
+    video_params: codec::Parameters,
+    audio: Option<AudioPassthrough>,
+}
+
+impl PreparedVideoEncoder {
+    pub(crate) fn encoder_name(&self) -> &str {
+        &self.candidate_name
+    }
+
+    pub(crate) fn open(
+        self,
+        path: &Path,
+        config: &EncoderConfig,
+    ) -> Result<VideoEncoder, EncodeError> {
+        VideoEncoder::finish_setup(self, path, config)
+    }
 }
 
 enum FrameInput<'a> {
@@ -316,7 +391,28 @@ impl VideoEncoder {
         live_audio: Option<LiveAudio>,
         output_color: reco_core::render::color::YuvColor,
     ) -> Result<Self, EncodeError> {
-        Self::open_inner(
+        Self::prepare_rendered_with_audio(
+            path,
+            width,
+            height,
+            fps,
+            config,
+            live_audio,
+            output_color,
+        )?
+        .open(path, config)
+    }
+
+    pub(crate) fn prepare_rendered_with_audio(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: (i32, i32),
+        config: &EncoderConfig,
+        live_audio: Option<LiveAudio>,
+        output_color: reco_core::render::color::YuvColor,
+    ) -> Result<PreparedVideoEncoder, EncodeError> {
+        Self::prepare_inner(
             path,
             width,
             height,
@@ -331,15 +427,15 @@ impl VideoEncoder {
         )
     }
 
-    pub(crate) fn new_source(
+    pub(crate) fn prepare_source(
         path: &Path,
         width: u32,
         height: u32,
         fps: Rational,
         config: &EncoderConfig,
         full_range: bool,
-    ) -> Result<Self, EncodeError> {
-        Self::open_inner(
+    ) -> Result<PreparedVideoEncoder, EncodeError> {
+        Self::prepare_inner(
             path,
             width,
             height,
@@ -363,7 +459,27 @@ impl VideoEncoder {
         color: OutputColor,
         live_audio: Option<LiveAudio>,
     ) -> Result<Self, EncodeError> {
+        Self::prepare_inner(path, width, height, fps, config, color, live_audio)?.open(path, config)
+    }
+
+    fn prepare_inner(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: Rational,
+        config: &EncoderConfig,
+        color: OutputColor,
+        live_audio: Option<LiveAudio>,
+    ) -> Result<PreparedVideoEncoder, EncodeError> {
         Self::validate_layout_and_config(width, height, fps, config)?;
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| EncodeError::InvalidConfig("output path is not UTF-8".into()))?;
+        if std::ffi::CString::new(path_str).is_err() {
+            return Err(EncodeError::InvalidConfig(
+                "output path contains NUL".into(),
+            ));
+        }
         let path_is_network = crate::output::is_network_destination(path);
         if path_is_network && config.stream_url.is_some() {
             return Err(EncodeError::InvalidConfig(
@@ -373,9 +489,8 @@ impl VideoEncoder {
         if config.bit_depth == BitDepth::Ten
             && (config.container == Container::Flv
                 || config.stream_url.is_some()
-                || path
-                    .to_str()
-                    .is_some_and(|p| p.starts_with("rtmp://") || p.starts_with("rtmps://")))
+                || path_str.starts_with("rtmp://")
+                || path_str.starts_with("rtmps://"))
         {
             return Err(EncodeError::InvalidConfig(
                 "10-bit HEVC output is incompatible with FLV or RTMP".into(),
@@ -442,19 +557,33 @@ impl VideoEncoder {
                         } else {
                             None
                         };
-                        return Self::finish_setup(
+                        let video_params = match &hevc_color {
+                            Some(filter) => filter.parameters()?,
+                            None => codec::Parameters::from(&opened.encoder),
+                        };
+                        let audio = AudioPassthrough::open(config, live_audio)?;
+                        if path_is_network
+                            && (path_str.starts_with("rtmp://") || path_str.starts_with("rtmps://"))
+                        {
+                            let audio_params = audio.as_ref().map(|a| a.parameters());
+                            validate_rtmp_tee(path_str, &video_params, audio_params.as_ref())
+                                .map_err(EncodeError::InvalidConfig)?;
+                        }
+                        return Ok(PreparedVideoEncoder {
                             opened,
                             hevc_color,
-                            codec.id(),
-                            candidate,
-                            path,
+                            codec_id: codec.id(),
+                            candidate_name: candidate.name.to_string(),
+                            candidate_family: candidate.family,
+                            candidate_is_hardware: candidate.is_hardware,
+                            candidate_staging: candidate.staging,
                             width,
                             height,
                             fps,
-                            config,
                             color,
-                            live_audio,
-                        );
+                            video_params,
+                            audio,
+                        });
                     }
                     Err(e) => {
                         if idx == 0 && allow_b_frames && candidate.is_hardware {
@@ -808,30 +937,31 @@ impl VideoEncoder {
         Ok(scaler)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_setup(
-        opened: OpenedVideoEncoder,
-        hevc_color: Option<HevcColor>,
-        codec_id: codec::Id,
-        candidate: ResolvedCandidate<'_>,
+        prepared: PreparedVideoEncoder,
         path: &Path,
-        width: u32,
-        height: u32,
-        fps: Rational,
         config: &EncoderConfig,
-        color: OutputColor,
-        live_audio: Option<LiveAudio>,
     ) -> Result<Self, EncodeError> {
-        let video_params = match &hevc_color {
-            Some(filter) => filter.parameters()?,
-            None => codec::Parameters::from(&opened.encoder),
-        };
-        let mut audio = AudioPassthrough::open(config, live_audio)?;
+        let PreparedVideoEncoder {
+            opened,
+            hevc_color,
+            codec_id,
+            candidate_name,
+            candidate_family,
+            candidate_is_hardware,
+            candidate_staging,
+            width,
+            height,
+            fps,
+            color,
+            video_params,
+            mut audio,
+        } = prepared;
         let audio_info = audio.as_ref().map(|a| (a.parameters(), a.time_base()));
 
         let timeout = config.network_timeout.unwrap_or(DEFAULT_NETWORK_TIMEOUT);
         // VAAPI Main 10 parameter sets can differ from FFmpeg's extradata; keep in-band `hev1`.
-        let apply_hvc1_tag = !matches!(candidate.staging, StagingMode::VaapiSurface(BitDepth::Ten));
+        let apply_hvc1_tag = !matches!(candidate_staging, StagingMode::VaapiSurface(BitDepth::Ten));
         let destination = if crate::output::is_network_destination(path) {
             let url = path
                 .to_str()
@@ -945,8 +1075,8 @@ impl VideoEncoder {
 
         log::info!(
             "Encoder: {width}x{height} {} ({}) @ {}/{} fps (path: {})",
-            candidate.name,
-            if candidate.is_hardware {
+            candidate_name,
+            if candidate_is_hardware {
                 "hardware"
             } else {
                 "software"
@@ -955,7 +1085,7 @@ impl VideoEncoder {
             fps.1,
             if opened.hardware_upload.is_some() {
                 "VAAPI surface upload"
-            } else if candidate.is_hardware {
+            } else if candidate_is_hardware {
                 "implicit driver upload"
             } else {
                 "software"
@@ -966,7 +1096,7 @@ impl VideoEncoder {
             .then(|| HevcHeaderCheck::new(&opened.encoder))
             .transpose()?;
         let mut yuv_frame =
-            VideoFrame::new(candidate.staging.staging_pixel_format(), width, height);
+            VideoFrame::new(candidate_staging.staging_pixel_format(), width, height);
         // SAFETY: `yuv_frame` is newly allocated and uniquely owned.
         unsafe {
             (*yuv_frame.as_mut_ptr()).chroma_location =
@@ -974,7 +1104,7 @@ impl VideoEncoder {
         }
 
         let timeline = Timeline::new(fps);
-        let reorder_dts = if matches!(candidate.family, EncoderFamily::Nvenc | EncoderFamily::Qsv) {
+        let reorder_dts = if matches!(candidate_family, EncoderFamily::Nvenc | EncoderFamily::Qsv) {
             // SAFETY: `opened.encoder` is a live opened FFmpeg encoder context.
             let delay = unsafe {
                 let raw = &*opened.encoder.as_ptr();
@@ -996,7 +1126,7 @@ impl VideoEncoder {
             width,
             height,
             finished: false,
-            encoder_name: candidate.name.to_string(),
+            encoder_name: candidate_name,
             header_check,
             hevc_color,
             yuv_frame,

@@ -13,6 +13,7 @@
 #[cfg(test)]
 mod calibration_edit_tests;
 mod calibration_job;
+mod coverage_worker;
 mod export;
 mod field_editor;
 mod network;
@@ -68,10 +69,11 @@ const COVERAGE_RECLAMP_DEBOUNCE: Duration = Duration::from_millis(180);
 const FOV_MIN: f32 = 1.0;
 const FOV_MAX: f32 = 150.0;
 
-/// Fitted calibration with the assessment and optical source for each camera.
+/// Fitted calibration with the assessment, verification checks, and optical source for each camera.
 struct CalibrationOutput {
     calibration: Calibration,
     assessment: reco_calibrate::CalibrationAssessment,
+    overlap_checks: Vec<reco_calibrate::OverlapCheck>,
     total_matches: usize,
     left_lens_profile: Option<LensProfileInfo>,
     right_lens_profile: Option<LensProfileInfo>,
@@ -188,6 +190,15 @@ impl AutoloadSpec {
 }
 
 /// Application state shared between Slint callbacks.
+#[derive(Clone, Copy, PartialEq)]
+struct ClampedPoseKey {
+    current: reco_core::geometry::RenderPose,
+    target: reco_core::geometry::RenderPose,
+    constrained: bool,
+    coverage_generation: u64,
+    cap_bits: Option<u32>,
+}
+
 struct AppState {
     left_path: Option<PathBuf>,
     right_path: Option<PathBuf>,
@@ -242,8 +253,16 @@ struct AppState {
     /// A changed frame or control needs rendering even while playback is paused.
     preview_dirty: bool,
     /// Deferred coverage re-clamp deadline after an interactive calibration edit
-    /// invalidated coverage, avoiding synchronous `Controller::new` rebuilds per drag tick.
+    /// invalidated coverage, avoiding eager background builds per drag tick.
     coverage_reclamp_after: Option<Instant>,
+    /// Bounded single-thread worker building preview coverage off the UI thread.
+    coverage_worker: coverage_worker::CoverageWorker,
+    /// Monotonic counter incremented whenever preview coverage state changes.
+    coverage_generation: u64,
+    /// Generation for which a background coverage build is already in flight.
+    coverage_build_requested_gen: Option<u64>,
+    /// Cached pose+coverage state from the last completed constraint to skip redundant checks.
+    last_clamped_pose: Option<ClampedPoseKey>,
     coverage_error_reported: bool,
     /// Interrupt flag for a running export. Set to true when the user
     /// clicks Cancel; the stitch job checks it between frames and aborts.
@@ -528,6 +547,23 @@ fn displayed_image_height(width: f32, height: f32, image: (u32, u32)) -> f32 {
     height.min(width * image.1 as f32 / image.0 as f32)
 }
 
+fn same_coverage_geometry(a: &Calibration, b: &Calibration) -> bool {
+    if a.lenses != b.lenses || a.framing != b.framing {
+        return false;
+    }
+    if a.projection == b.projection {
+        return true;
+    }
+    let mut g = b.projection.clone();
+    if let (Some(old), Some(new)) = (a.projection.camera_rig(), g.camera_rig_mut()) {
+        new.blend_width_rad = old.blend_width_rad;
+        for (o, n) in old.cameras.iter().zip(new.cameras.iter_mut()) {
+            n.seam_bias_rad = o.seam_bias_rad;
+        }
+    }
+    a.projection == g
+}
+
 impl Drop for AppState {
     fn drop(&mut self) {
         self.shutdown();
@@ -537,6 +573,7 @@ impl Drop for AppState {
 impl AppState {
     fn shutdown(&mut self) {
         self.export_interrupted.store(true, Ordering::Relaxed);
+        self.coverage_worker.shutdown();
         self.unload_pipeline();
         // An active export owns the cleanup scope for its suspended preview.
         if let Some(worker) = self.export_thread.take() {
@@ -582,6 +619,10 @@ impl AppState {
             pose: preview_pose_control(None),
             preview_dirty: false,
             coverage_reclamp_after: None,
+            coverage_worker: coverage_worker::CoverageWorker::new(),
+            coverage_generation: 0,
+            coverage_build_requested_gen: None,
+            last_clamped_pose: None,
             coverage_error_reported: false,
             export_interrupted: Arc::new(AtomicBool::new(false)),
             export_thread: None,
@@ -614,6 +655,7 @@ impl AppState {
         self.pose = preview_pose_control(None);
         self.preview_dirty = false;
         self.coverage_reclamp_after = None;
+        self.invalidate_coverage_state();
         self.coverage_error_reported = false;
         self.poll_shared_gpu();
     }
@@ -666,6 +708,7 @@ impl AppState {
         self.pose = preview_pose_control(None);
         self.preview_dirty = false;
         self.coverage_reclamp_after = None;
+        self.invalidate_coverage_state();
         self.coverage_error_reported = false;
         self.poll_shared_gpu();
     }
@@ -804,6 +847,9 @@ impl AppState {
             return false;
         };
         edit(&mut draft);
+        if self.editor_calibration() == Some(&draft) {
+            return true;
+        }
         match self.apply_calibration(draft) {
             Ok(()) => self.finish_calibration_edit(app),
             Err(error) => {
@@ -822,7 +868,10 @@ impl AppState {
         &mut self,
         calibration: Calibration,
     ) -> Result<(), reco_core::session::SessionError> {
+        let mut geometry_changed = false;
         if let Some(bridge) = self.bridge.as_mut() {
+            geometry_changed =
+                !same_coverage_geometry(bridge.session().calibration(), &calibration);
             let previous_framing = &bridge.session().calibration().framing;
             let world = (previous_framing.tilt != calibration.framing.tilt
                 || previous_framing.roll != calibration.framing.roll)
@@ -846,15 +895,15 @@ impl AppState {
         self.calibration = Some(calibration);
         self.displayed_view = None;
         self.preview_dirty = true;
-        let coverage_invalidated = self
-            .bridge
-            .as_ref()
-            .is_some_and(|bridge| bridge.session().coverage_max_fov_degrees().is_none());
-        if self.use_constrained_look && coverage_invalidated {
-            self.coverage_reclamp_after = Some(Instant::now() + COVERAGE_RECLAMP_DEBOUNCE);
-        } else {
-            self.coverage_reclamp_after = None;
-            self.clamp_targets();
+        if geometry_changed {
+            self.invalidate_coverage_state();
+            if self.use_constrained_look {
+                self.coverage_reclamp_after = Some(Instant::now() + COVERAGE_RECLAMP_DEBOUNCE);
+            } else {
+                self.coverage_reclamp_after = None;
+            }
+        } else if self.coverage_reclamp_after.is_none() {
+            self.clamp_targets_nonblocking();
         }
         Ok(())
     }
@@ -1258,6 +1307,11 @@ impl AppState {
         );
 
         self.lens_preview_active = false;
+        if self.use_constrained_look {
+            self.coverage_reclamp_after = None;
+            self.poll_coverage_worker();
+            self.clamp_targets();
+        }
         self.preview_dirty = true;
         self.recording_clock = Some(RecordingClock::start());
         self.recording_error = None;
@@ -1320,6 +1374,74 @@ impl AppState {
                 .is_some_and(|bridge| bridge.session().has_sinks())
     }
 
+    fn invalidate_coverage_state(&mut self) {
+        self.coverage_worker.invalidate();
+        self.coverage_generation = self.coverage_generation.wrapping_add(1);
+        self.coverage_build_requested_gen = None;
+        self.last_clamped_pose = None;
+    }
+
+    fn schedule_coverage_build(&mut self) {
+        if !self.use_constrained_look {
+            return;
+        }
+        let Some(bridge) = self.bridge.as_ref() else {
+            return;
+        };
+        if bridge.session().is_coverage_ready() {
+            self.coverage_build_requested_gen = None;
+            return;
+        }
+        if self.coverage_build_requested_gen == Some(self.coverage_generation) {
+            return;
+        }
+        let (width, height) = bridge.viewport_size();
+        let cal = bridge.session().calibration();
+        let pose = self.pose.target_pose();
+        self.coverage_worker
+            .request(cal, ViewportSize { width, height }, pose);
+        self.coverage_build_requested_gen = Some(self.coverage_generation);
+    }
+
+    fn poll_coverage_worker(&mut self) -> bool {
+        let Some(done) = self.coverage_worker.take_completed() else {
+            return false;
+        };
+        let installed = self
+            .bridge
+            .as_mut()
+            .is_some_and(|bridge| bridge.session_mut().install_coverage(done.prepared));
+        if !installed {
+            return false;
+        }
+        self.coverage_generation = self.coverage_generation.wrapping_add(1);
+        self.coverage_build_requested_gen = None;
+        self.last_clamped_pose = None;
+        if self.use_constrained_look {
+            if let Some(fitted) = done.fitted_pose
+                && self.pose.current_pose() == done.requested_pose
+                && self.pose.target_pose() == done.requested_pose
+                && let Some(bridge) = self.bridge.as_mut()
+            {
+                let session = bridge.session_mut();
+                session.set_constrained_look(true);
+                self.pose.set_pose(fitted);
+                self.coverage_error_reported = false;
+                self.last_clamped_pose = Some(ClampedPoseKey {
+                    current: fitted,
+                    target: fitted,
+                    constrained: true,
+                    coverage_generation: self.coverage_generation,
+                    cap_bits: session.coverage_max_fov_degrees().map(f32::to_bits),
+                });
+            } else {
+                self.clamp_targets();
+            }
+        }
+        self.preview_dirty = true;
+        true
+    }
+
     fn is_coverage_clamp_deferred(&mut self) -> bool {
         match self.coverage_reclamp_after {
             Some(deadline) if Instant::now() < deadline => true,
@@ -1338,9 +1460,11 @@ impl AppState {
             log::error!("Preview preparation failed: {e}");
             return None;
         }
-        if !self.lens_preview_active && !self.is_coverage_clamp_deferred() && !self.clamp_targets()
-        {
-            return None;
+        if !self.lens_preview_active {
+            let _ = self.poll_coverage_worker();
+            if !self.is_coverage_clamp_deferred() && !self.clamp_targets_nonblocking() {
+                return None;
+            }
         }
         let frame = self.playback.preview()?;
 
@@ -1405,7 +1529,7 @@ impl AppState {
         let height = displayed_image_height(width, height, bridge.viewport_size());
         self.coverage_reclamp_after = None;
         self.pose.apply_drag(dx_px, dy_px, height);
-        self.clamp_targets();
+        self.clamp_targets_nonblocking();
         // Paused playback still needs a redraw after input.
         self.preview_dirty = true;
     }
@@ -1415,7 +1539,7 @@ impl AppState {
         self.coverage_reclamp_after = None;
         self.pose
             .apply_intent(ControlIntent::DeltaFovDeg(delta_deg));
-        self.clamp_targets();
+        self.clamp_targets_nonblocking();
         self.preview_dirty = true;
     }
 
@@ -1423,17 +1547,18 @@ impl AppState {
     fn set_fov(&mut self, fov_deg: f32) {
         self.coverage_reclamp_after = None;
         self.pose.apply_intent(ControlIntent::SetFovDeg(fov_deg));
-        self.clamp_targets();
+        self.clamp_targets_nonblocking();
         self.preview_dirty = true;
     }
 
     /// Refit input after geometry changes, reporting whether a redraw is needed.
     fn resolve_camera(&mut self) -> bool {
-        if self.is_coverage_clamp_deferred() {
-            return false;
-        }
         let before = self.pose.current_pose();
-        self.clamp_targets();
+        let installed = self.poll_coverage_worker();
+        if self.is_coverage_clamp_deferred() {
+            return installed;
+        }
+        self.clamp_targets_nonblocking();
         let after = self.pose.current_pose();
 
         let yaw_changed = (before.yaw - after.yaw).abs() > f32::EPSILON;
@@ -1442,7 +1567,7 @@ impl AppState {
 
         // FOV rides the pose into every render_frame call, so no cached
         // push is needed here - the render can never see a stale value.
-        yaw_changed || pitch_changed || fov_changed
+        installed || yaw_changed || pitch_changed || fov_changed
     }
 
     fn set_sync_offset(&mut self, app: &RecoApp, frames: i32) -> bool {
@@ -1580,12 +1705,41 @@ impl AppState {
         self.preview_dirty = true;
     }
 
+    /// Fit input through coverage when already ready, or schedule a background build
+    /// without blocking the UI thread.
+    fn clamp_targets_nonblocking(&mut self) -> bool {
+        let Some(bridge) = self.bridge.as_ref() else {
+            return false;
+        };
+        if !self.use_constrained_look || bridge.session().is_coverage_ready() {
+            return self.clamp_targets();
+        }
+        self.schedule_coverage_build();
+        self.pose.set_pose(self.pose.target_pose());
+        true
+    }
+
     /// Accept the render-space input through the session, discarding blocked deltas.
     fn clamp_targets(&mut self) -> bool {
         let Some(bridge) = self.bridge.as_mut() else {
             return false;
         };
         let session = bridge.session_mut();
+        let ready = !self.use_constrained_look || session.is_coverage_ready();
+        let cap_bits = session.coverage_max_fov_degrees().map(f32::to_bits);
+        let key = ClampedPoseKey {
+            current: self.pose.current_pose(),
+            target: self.pose.target_pose(),
+            constrained: self.use_constrained_look,
+            coverage_generation: self.coverage_generation,
+            cap_bits,
+        };
+        let unprinted_cached_error =
+            self.use_constrained_look && cap_bits.is_none() && !self.coverage_error_reported;
+        if ready && !unprinted_cached_error && self.last_clamped_pose == Some(key) {
+            session.set_constrained_look(self.use_constrained_look);
+            return true;
+        }
         session.set_constrained_look(self.use_constrained_look);
         let result = self.pose.constrain(session);
         if let Err(error) = result {
@@ -1600,6 +1754,14 @@ impl AppState {
         } else {
             self.coverage_error_reported = false;
         }
+        let updated_cap_bits = session.coverage_max_fov_degrees().map(f32::to_bits);
+        self.last_clamped_pose = Some(ClampedPoseKey {
+            current: self.pose.current_pose(),
+            target: self.pose.target_pose(),
+            constrained: self.use_constrained_look,
+            coverage_generation: self.coverage_generation,
+            cap_bits: updated_cap_bits,
+        });
         true
     }
 
@@ -2701,6 +2863,7 @@ fn main() -> anyhow::Result<()> {
         let mut s = state_ref.borrow_mut();
         if let Some(app) = app_weak.upgrade() {
             app.set_calibration_needs_review(false);
+            app.set_calibration_review_summary("".into());
         }
         if let Some((output, snapshot)) = s.review_calibration.take() {
             if snapshot.matches(&s)
@@ -2766,6 +2929,7 @@ fn main() -> anyhow::Result<()> {
         };
         app.set_calibrating(true);
         app.set_calibration_needs_review(false);
+        app.set_calibration_review_summary("".into());
         app.set_calibration_step("Starting...".into());
         app.set_status_text("Auto-calibrating...".into());
 
@@ -2844,6 +3008,7 @@ fn main() -> anyhow::Result<()> {
                     Ok(CalibrationOutput {
                         calibration: r.calibration,
                         assessment: r.assessment,
+                        overlap_checks: r.overlap_checks,
                         total_matches: r.total_matches,
                         left_lens_profile: r.left_lens_profile,
                         right_lens_profile: r.right_lens_profile,
@@ -3343,11 +3508,10 @@ fn main() -> anyhow::Result<()> {
         let mut s = state_ref.borrow_mut();
         s.use_constrained_look = new_value;
         s.coverage_reclamp_after = None;
-        // When re-enabling, apply the clamp to the current target so
-        // the camera snaps back inside coverage instead of waiting for
-        // the next pan/zoom input.
+        // When re-enabling, apply the clamp if coverage is ready or start
+        // building coverage in the background without stalling the UI thread.
         if new_value {
-            s.clamp_targets();
+            s.clamp_targets_nonblocking();
         }
         s.preview_dirty = true;
     });
@@ -4167,11 +4331,21 @@ fn main() -> anyhow::Result<()> {
             // not need vsync alignment. When playback is active we
             // nudge Slint to keep redrawing so BeforeRendering fires
             // even if nothing marked the window dirty yet.
+            let coverage_installed = s.poll_coverage_worker();
+            if coverage_installed
+                && let Some(app) = app_weak.upgrade()
+            {
+                crate::toast::sync_to_ui(&s.toasts, &app);
+            }
             let reclamp_due = s
                 .coverage_reclamp_after
                 .is_some_and(|deadline| Instant::now() >= deadline);
+            if reclamp_due {
+                s.coverage_reclamp_after = None;
+                s.schedule_coverage_build();
+            }
             if let Some(app) = app_weak.upgrade()
-                && (app.get_playing() || s.preview_dirty || reclamp_due)
+                && (app.get_playing() || s.preview_dirty || coverage_installed)
             {
                 app.window().request_redraw();
             }
@@ -4214,8 +4388,17 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
         let area_h = (app.get_preview_area_height().max(240.0) as u32).min(1080);
         let (cur_w, cur_h) = bridge.viewport_size();
         if area_w.abs_diff(cur_w) > 16 || area_h.abs_diff(cur_h) > 16 {
-            match bridge.resize(area_w, area_h) {
-                Ok(()) => s.preview_dirty = true,
+            let resize_res = bridge.resize(area_w, area_h);
+            let coverage_ready = bridge.session().is_coverage_ready();
+            match resize_res {
+                Ok(()) => {
+                    s.preview_dirty = true;
+                    if !coverage_ready {
+                        s.coverage_reclamp_after = None;
+                        s.invalidate_coverage_state();
+                        s.schedule_coverage_build();
+                    }
+                }
                 Err(error) => app.set_status_text(format!("Cannot resize preview: {error}").into()),
             }
         }
@@ -4406,8 +4589,11 @@ fn load_calibration_and_update(
     let had_bridge = s.bridge.is_some();
     match s.load_calibration(path.clone()) {
         Ok(ready) => {
+            s.review_calibration = None;
             s.user_settings.push_calibration(path.clone());
             if let Some(app) = app_weak.upgrade() {
+                app.set_calibration_needs_review(false);
+                app.set_calibration_review_summary("".into());
                 app.set_calibration_path(display_name(&path).into());
                 app.set_cal_dirty(false);
                 app.set_lens_dirty(false);
@@ -4598,6 +4784,31 @@ fn classify_init_error(err: &str) -> (String, String) {
     }
 }
 
+/// Format an actionable review summary combining the failing gate reason with per-pair metrics.
+fn format_calibration_review_summary(
+    reason: &str,
+    checks: &[reco_calibrate::OverlapCheck],
+) -> String {
+    if checks.is_empty() {
+        return reason.to_string();
+    }
+    let pairs: Vec<String> = checks
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| match (c.median_pixels, c.p95_pixels) {
+            (Some(med), Some(p95)) => {
+                format!(
+                    "#{} {}m (med {med:.2}, p95 {p95:.2} px)",
+                    idx + 1,
+                    c.matches
+                )
+            }
+            _ => format!("#{} {}m", idx + 1, c.matches),
+        })
+        .collect();
+    format!("{reason}\nPairs: {}", pairs.join(" | "))
+}
+
 /// Handle a calibration result from the background thread.
 fn handle_calibration_result(
     result: CalibrationResult,
@@ -4612,16 +4823,23 @@ fn handle_calibration_result(
     match result {
         Ok(output) => {
             let confirmed = output.assessment == reco_calibrate::CalibrationAssessment::Confirmed;
-            if let reco_calibrate::CalibrationAssessment::NeedsReview { reason } =
-                &output.assessment
+            let review_summary = match &output.assessment {
+                reco_calibrate::CalibrationAssessment::NeedsReview { reason, .. } => Some((
+                    reason.clone(),
+                    format_calibration_review_summary(reason, &output.overlap_checks),
+                )),
+                reco_calibrate::CalibrationAssessment::Confirmed => None,
+            };
+            if let Some((reason, summary)) = &review_summary
                 && !explicit_preview
             {
                 state
                     .toasts
-                    .push(Severity::Warn, "Calibration needs review", reason.clone());
+                    .push(Severity::Warn, "Calibration needs review", summary.clone());
                 if let Some(app) = app_weak.upgrade() {
                     app.set_calibration_needs_review(true);
-                    app.set_status_text("Candidate ready. Preview it before saving.".into());
+                    app.set_calibration_review_summary(summary.clone().into());
+                    app.set_status_text(format!("Review calibration: {reason}").into());
                     crate::toast::sync_to_ui(&state.toasts, &app);
                 }
                 state.review_calibration =
@@ -4702,10 +4920,18 @@ fn handle_calibration_result(
                         crate::toast::sync_to_ui(&state.toasts, &app);
 
                         if !confirmed {
+                            let preview_body = review_summary
+                                .as_ref()
+                                .map(|(reason, _)| {
+                                    format!("{reason} Use Save to accept this candidate.")
+                                })
+                                .unwrap_or_else(|| {
+                                    "Inspect the seam and use Save to accept this candidate.".into()
+                                });
                             state.toasts.push(
                                 Severity::Warn,
                                 "Unsaved calibration preview",
-                                "Inspect the seam and use Save to accept this candidate.",
+                                preview_body,
                             );
                             crate::toast::sync_to_ui(&state.toasts, &app);
                         }

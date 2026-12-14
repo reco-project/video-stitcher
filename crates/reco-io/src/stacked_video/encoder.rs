@@ -1,10 +1,10 @@
 //! Encode packed camera planes for replay without rendered-output colour conversion.
 
 use super::{GridLayout, StackError, pack_yuv420p};
-use crate::ffmpeg::encoder::{EncodeError, EncoderConfig, VideoEncoder};
+use crate::ffmpeg::encoder::{EncodeError, EncoderConfig, PreparedVideoEncoder, VideoEncoder};
 use crate::output::{BitDepth, Codec, Container, Quality, QualityPreset};
 use reco_core::source::Yuv420pFrame;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Errors from stacked-video encoding (flattens pack and FFmpeg layers).
@@ -57,6 +57,33 @@ pub struct StackedEncoder {
     encoder: VideoEncoder,
 }
 
+/// Validated stacked-video codec state opened without creating the replay output file.
+pub(crate) struct PreparedStackedEncoder {
+    layout: GridLayout,
+    output_path: PathBuf,
+    config: StackedEncoderConfig,
+    prepared: PreparedVideoEncoder,
+}
+
+impl PreparedStackedEncoder {
+    pub(crate) fn open(self) -> Result<StackedEncoder, StackedEncodeError> {
+        let encoder = self.prepared.open(&self.output_path, &self.config.inner)?;
+        log::info!(
+            "StackedEncoder: {}x{} ({}x{} grid) -> {} ({})",
+            self.layout.packed_width(),
+            self.layout.packed_height(),
+            self.layout.rows(),
+            self.layout.cols(),
+            self.output_path.display(),
+            encoder.encoder_name(),
+        );
+        Ok(StackedEncoder {
+            layout: self.layout,
+            encoder,
+        })
+    }
+}
+
 impl StackedEncoder {
     /// Open a new stacked-video file for `layout`.
     pub fn new(
@@ -64,6 +91,16 @@ impl StackedEncoder {
         output_path: &Path,
         config: StackedEncoderConfig,
     ) -> Result<Self, StackedEncodeError> {
+        Self::prepare(layout, output_path, config, false, false)?.open()
+    }
+
+    pub(crate) fn prepare(
+        layout: GridLayout,
+        output_path: &Path,
+        config: StackedEncoderConfig,
+        is_gpu_pack: bool,
+        scale_requested: bool,
+    ) -> Result<PreparedStackedEncoder, StackedEncodeError> {
         if config.inner.bit_depth == BitDepth::Ten {
             return Err(EncodeError::InvalidConfig(
                 "stacked video requires 8-bit YUV420P input".into(),
@@ -74,24 +111,21 @@ impl StackedEncoder {
             log::warn!("StackedEncoder opened without fps; defaulting to 30fps");
             (30, 1)
         });
-        let encoder = VideoEncoder::new_source(
+        let prepared = VideoEncoder::prepare_source(
             output_path,
             layout.packed_width(),
             layout.packed_height(),
             ffmpeg_next::Rational(n, d),
             &config.inner,
             config.full_range,
-        )?;
-        log::info!(
-            "StackedEncoder: {}x{} ({}x{} grid) -> {} ({})",
-            layout.packed_width(),
-            layout.packed_height(),
-            layout.rows(),
-            layout.cols(),
-            output_path.display(),
-            encoder.encoder_name(),
-        );
-        Ok(Self { layout, encoder })
+        )
+        .map_err(|e| e.with_replay_hint(is_gpu_pack, scale_requested))?;
+        Ok(PreparedStackedEncoder {
+            layout,
+            output_path: output_path.to_path_buf(),
+            config,
+            prepared,
+        })
     }
 
     /// Pack and write one row-major tuple of optional tiles.

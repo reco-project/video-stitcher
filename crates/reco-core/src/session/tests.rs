@@ -3415,3 +3415,53 @@ fn prior_sink_drops_and_abort_failures_stay_in_lifetime_fields_without_poisoning
     assert!(!rec_snap.health.recording_unaffected);
     s2.finish_sinks().unwrap();
 }
+
+#[test]
+fn prepared_coverage_install_rejects_stale_geometry_and_aspect() {
+    let mut s = stereo_session();
+    assert!(!s.is_coverage_ready());
+
+    let mut rolled = s.calibration().clone();
+    rolled.framing.roll = 0.12;
+    let stale_geom = super::PreparedCoverage::build(&rolled, &vp(W, H));
+    assert!(!s.install_coverage(stale_geom));
+    assert!(!s.is_coverage_ready());
+
+    // Wrong aspect ratio is rejected.
+    let stale_aspect = super::PreparedCoverage::build(s.calibration(), &vp(W, W));
+    assert!(!s.install_coverage(stale_aspect));
+    assert!(!s.is_coverage_ready());
+
+    // Matching geometry and equivalent aspect (2x scaled) installs cleanly.
+    let mut blend_only = s.calibration().clone();
+    blend_only
+        .projection
+        .camera_rig_mut()
+        .unwrap()
+        .blend_width_rad = 0.15;
+    let matching = super::PreparedCoverage::build(&blend_only, &vp(W * 2, H * 2));
+    assert!(s.install_coverage(matching));
+    assert!(s.is_coverage_ready());
+    assert!(s.coverage_max_fov_degrees().is_some());
+
+    // Seam-only preview edits retain installed coverage.
+    s.update_calibration_preview(blend_only).unwrap();
+    assert!(s.is_coverage_ready());
+
+    // Geometry preview edits invalidate coverage; degenerate coverage installs its cached error.
+    let mut broken = s.calibration().clone();
+    for lens in &mut broken.lenses {
+        lens.cx = 1e9;
+    }
+    s.update_calibration_preview(broken.clone()).unwrap();
+    assert!(!s.is_coverage_ready());
+    let prepared_err = super::PreparedCoverage::build(&broken, &vp(W, H));
+    assert!(s.install_coverage(prepared_err));
+    assert!(s.is_coverage_ready());
+    assert!(s.coverage_max_fov_degrees().is_none());
+    s.set_constrained_look(true);
+    assert!(
+        s.constrain_render_pose(RenderPose::default(), RenderPose::default())
+            .is_err()
+    );
+}

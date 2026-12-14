@@ -511,7 +511,7 @@ pub(crate) fn run_live_calibrate(
 
     eprintln!("Calibration complete: {} matches", result.total_matches,);
 
-    if let reco_calibrate::CalibrationAssessment::NeedsReview { reason } = &result.assessment {
+    if let reco_calibrate::CalibrationAssessment::NeedsReview { reason, .. } = &result.assessment {
         let report = crate::calibrate::review_report_path(Path::new(output_path));
         std::fs::write(&report, serde_json::to_string_pretty(&result)?)?;
         anyhow::bail!(

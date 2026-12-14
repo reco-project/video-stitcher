@@ -1,6 +1,8 @@
 //! Replay recording writers for host [`FrameSource`] passthrough and GPU-packed atlases.
 
-use super::encoder::{StackedEncodeError, StackedEncoder, StackedEncoderConfig};
+use super::encoder::{
+    PreparedStackedEncoder, StackedEncodeError, StackedEncoder, StackedEncoderConfig,
+};
 use super::{GridLayout, StackError};
 use crate::ffmpeg::{ColorMetadata, encoder::EncodeError};
 #[cfg(feature = "gpu")]
@@ -133,6 +135,16 @@ impl ReplayRecordingSource {
         path: &Path,
         config: StackedEncoderConfig,
     ) -> Result<StackedEncoder, StackedEncodeError> {
+        Self::prepare_encoder(inner, path, config, false)?.open()
+    }
+
+    /// Validate layout and open the replay codec without creating `path`.
+    pub(crate) fn prepare_encoder(
+        inner: &dyn FrameSource,
+        path: &Path,
+        config: StackedEncoderConfig,
+        scale_requested: bool,
+    ) -> Result<PreparedStackedEncoder, StackedEncodeError> {
         let info = inner.info();
         if info.layout.is_packed() {
             return Err(EncodeError::InvalidConfig(
@@ -164,7 +176,7 @@ impl ReplayRecordingSource {
                 expected_h: (first.1 / 2) * 2,
             }
         })?;
-        StackedEncoder::new(layout, path, config)
+        StackedEncoder::prepare(layout, path, config, false, scale_requested)
     }
 
     pub(crate) fn with_encoder(inner: Box<dyn FrameSource>, encoder: StackedEncoder) -> Self {
@@ -349,6 +361,17 @@ impl GpuAtlasRecorder {
         atlas_width: u32,
         atlas_height: u32,
     ) -> Result<Box<dyn CoreStackedGpuRecorder>, StackedEncodeError> {
+        let prepared = Self::prepare(path, config, atlas_width, atlas_height, false)?;
+        Self::open_prepared(prepared, atlas_width, atlas_height)
+    }
+
+    pub(crate) fn prepare(
+        path: &Path,
+        config: StackedEncoderConfig,
+        atlas_width: u32,
+        atlas_height: u32,
+        scale_requested: bool,
+    ) -> Result<PreparedStackedEncoder, StackedEncodeError> {
         let layout = GridLayout::vstack(atlas_width, atlas_height, 1).ok_or_else(|| {
             StackError::TileDimensionMismatch {
                 index: 0,
@@ -358,7 +381,15 @@ impl GpuAtlasRecorder {
                 expected_h: (atlas_height / 2) * 2,
             }
         })?;
-        let encoder = StackedEncoder::new(layout, path, config)?;
+        StackedEncoder::prepare(layout, path, config, true, scale_requested)
+    }
+
+    pub(crate) fn open_prepared(
+        prepared: PreparedStackedEncoder,
+        atlas_width: u32,
+        atlas_height: u32,
+    ) -> Result<Box<dyn CoreStackedGpuRecorder>, StackedEncodeError> {
+        let encoder = prepared.open()?;
         Ok(Box::new(Self {
             writer: ReplayWriter::new(encoder),
             atlas_size: (atlas_width, atlas_height),

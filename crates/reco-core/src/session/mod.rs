@@ -12,6 +12,7 @@ mod tests;
 
 #[cfg(feature = "gpu")]
 pub use crate::gpu::importer::PreviewFrame;
+pub use calibration::PreparedCoverage;
 pub use sinks::{SinkDelivery, SinkErrorPolicy, SinkOptions};
 pub use types::{
     FrameProgress, ProgressCallback, RunCompletion, RunResult, SessionError, compute_frame_limit,
