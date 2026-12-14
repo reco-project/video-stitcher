@@ -27,6 +27,8 @@ pub enum InputFormat {
     Nv12,
     /// Packed RGBA: a single `Rgba8Unorm` texture at full resolution.
     Rgba,
+    /// 10-bit P010: Y as R16Unorm (full-res) + interleaved UV as Rg16Unorm (half-res).
+    P010,
 }
 
 /// Per-camera video sampling metadata packed into shader uniform flags.
@@ -38,17 +40,22 @@ pub(crate) struct VideoSampling {
 }
 
 impl VideoSampling {
-    pub(crate) fn flags(self, camera: u32) -> [u32; 4] {
+    pub(crate) fn flags(self, camera: u32, mode: super::color::OutputColorMode) -> [u32; 4] {
+        let layout = match self.format {
+            InputFormat::Yuv420p => 0u32,
+            InputFormat::Nv12 | InputFormat::P010 => 1u32,
+            InputFormat::Rgba => 2u32,
+        };
         [
             camera,
-            self.format as u32,
+            layout,
             self.orientation,
-            super::color::yuv_flags(self.color),
+            super::color::yuv_flags(self.color, mode),
         ]
     }
 
-    pub(crate) fn extended(self) -> bool {
-        self.format != InputFormat::Rgba && super::color::yuv_flags(self.color) != 0
+    pub(crate) fn extended(self, mode: super::color::OutputColorMode) -> bool {
+        self.format != InputFormat::Rgba && super::color::yuv_flags(self.color, mode) != 0
     }
 }
 

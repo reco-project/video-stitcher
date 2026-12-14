@@ -71,7 +71,12 @@ impl PreviewBridge {
                 full_range: false,
             },
         )?;
-        let session = Session::with_executor(Executor::Gpu(Box::new(executor)));
+        let mut session = Session::with_executor(Executor::Gpu(Box::new(executor)));
+        // Slint displays 8-bit SDR Rgba8Unorm textures; tone-map HDR sources to SDR BT.709
+        // in the stitch shader (no-op for SDR sources).
+        session.set_output_color_mode(reco_core::render::color::OutputColorMode::ToneMapSdr(
+            reco_core::render::color::ToneMapOperator::Bt2390,
+        ));
 
         Ok(Self {
             session,

@@ -181,6 +181,7 @@ fn fs_main(in: FsVertexOut) -> @location(0) vec4<f32> {
     // maps displayed stream UVs (and RGSS footprints) into raw stored texture space.
     var rgb = sample_video_aa_clamped(mapped_uv, ddx, ddy, u.flags, u.uv_clamp).rgb;
     rgb = apply_color_transfer(rgb, u.color_scale.xyz, u.color_offset.xyz);
+    rgb = apply_output_color(rgb, u.flags.w);
 
     // Optional debug seam indicator right on the Voronoi bisector (delta ~ 0).
     if u.seam.y > 0.5 && has_second && delta < 0.012 {

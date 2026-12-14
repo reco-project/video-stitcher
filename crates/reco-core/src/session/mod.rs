@@ -34,7 +34,7 @@ use crate::gpu::GpuContext;
 #[cfg(feature = "gpu")]
 use crate::gpu::yuv_stack_packer::YuvStackPacker;
 use crate::projection::coverage::controller::Controller;
-use crate::render::color::YuvColor;
+use crate::render::color::{OutputColorMode, YuvColor, effective_delivery_matrix};
 use crate::sink::{DeliveryFormat, OutputSink, SinkError};
 use crate::source::StreamLayout;
 use crate::stitch::Executor;
@@ -262,9 +262,23 @@ impl Session {
         self.executor.set_full_range(full_range);
     }
 
-    /// Configure source YUV matrix, range, and sample storage.
+    /// Configure source YUV matrix, range, sample storage, and colourimetry.
     pub fn set_source_color(&mut self, color: YuvColor) {
         self.executor.set_source_color(color);
+        let matrix = effective_delivery_matrix(color, self.executor.output_color_mode());
+        self.delivery_color = YuvColor::delivery(matrix);
+    }
+
+    /// Active output colour transfer mode (passthrough or single-pass HDR-to-SDR tone-mapping).
+    pub fn output_color_mode(&self) -> OutputColorMode {
+        self.executor.output_color_mode()
+    }
+
+    /// Configure output colour transfer mode (passthrough or single-pass HDR-to-SDR tone-mapping).
+    pub fn set_output_color_mode(&mut self, mode: OutputColorMode) {
+        self.executor.set_output_color_mode(mode);
+        let matrix = effective_delivery_matrix(self.executor.source_color(), mode);
+        self.delivery_color = YuvColor::delivery(matrix);
     }
 
     /// Configure clockwise source camera rotations (`0`, `90`, `180`, `270` degrees).

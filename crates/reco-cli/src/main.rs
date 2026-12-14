@@ -217,10 +217,23 @@ enum Commands {
         encoder_device: Option<String>,
 
         /// Output codec (h264, hevc, av1). With automatic encoder selection, SDR
-        /// defaults to 8-bit H.264 and HDR to 10-bit HEVC Main 10. HDR requires
-        /// GPU rendering and an HEVC Main 10 encoder.
+        /// defaults to 8-bit H.264 and HDR passthrough to 10-bit HEVC Main 10.
+        /// Selecting H.264, FLV/RTMP, or `--cpu` on HDR sources automatically
+        /// applies HDR-to-SDR tone-mapping unless `--tone-map off` is passed.
         #[arg(long)]
         codec: Option<String>,
+
+        /// Output bit depth: auto (default), 8, or 10. `auto` selects 10-bit HEVC
+        /// Main 10 for GPU HDR passthrough and 8-bit otherwise; `10` forces 10-bit
+        /// HEVC Main 10 (including 10-bit SDR BT.709) on GPU.
+        #[arg(long, default_value = "auto")]
+        bit_depth: reco_io::output::BitDepthPolicy,
+
+        /// HDR-to-SDR tone-mapping: auto (default), off, bt2390, or reinhard.
+        /// `auto` preserves HDR for 10-bit HEVC and applies ITU-R BT.2390 when
+        /// outputting 8-bit, H.264, FLV/RTMP, or `--cpu`.
+        #[arg(long, default_value = "auto")]
+        tone_map: reco_io::output::ToneMapPolicy,
 
         /// Quality preset: fast, balanced, high.
         #[arg(long, default_value = "balanced")]
@@ -696,6 +709,8 @@ fn main() -> anyhow::Result<()> {
             encoder,
             encoder_device,
             codec,
+            bit_depth,
+            tone_map,
             quality,
             blend,
             seam_offset,
@@ -748,6 +763,8 @@ fn main() -> anyhow::Result<()> {
                     encoder_name: encoder,
                     encoder_device,
                     codec: codec.as_deref(),
+                    bit_depth,
+                    tone_map,
                     quality: &quality,
                     sync_offset,
                     model_path: model.as_deref(),

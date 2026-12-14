@@ -23,8 +23,9 @@ reco stitch replay.mkv --input-layout vstack -c match.json -o output.mp4
 reco stitch left.mp4 right.mp4 -c match.json -o tracked.mp4 \
   --model yolo26n.onnx --tracking field --lookahead 1.5 --panner-preset broadcast
 
-# Explicit HEVC and quality control (HDR inputs select 10-bit HEVC Main 10 automatically)
-reco stitch left.mp4 right.mp4 -c match.json -o output.mp4 --codec hevc --quality high
+# Explicit HEVC, 10-bit SDR, and HDR-to-SDR tone-mapping control
+reco stitch left.mp4 right.mp4 -c match.json -o output.mp4 --codec hevc --bit-depth 10 --quality high
+reco stitch hdr_l.mp4 hdr_r.mp4 -c match.json -o sdr.mp4 --codec h264 --tone-map bt2390
 reco stitch left.mp4 right.mp4 -c match.json -o output.mp4 --encoder hevc_nvenc --quality-value 80
 
 # Local crash-safe MKV recording + simultaneous RTMP stream

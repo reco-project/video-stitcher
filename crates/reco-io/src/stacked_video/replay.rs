@@ -202,9 +202,45 @@ impl ReplayRecordingSource {
                     enc.push(&[Some(&left), Some(&right)])
                 });
             }
+            FrameSet::P010(cams) if cams.len() == 2 => {
+                let full_range = self.inner.is_full_range();
+                let to_frame = |c: &reco_core::source::P010Data| {
+                    let sample_to_u8 = |raw: u16, chroma: bool| -> u8 {
+                        let code = i32::from((raw >> 6) & 1023);
+                        let v = if !full_range {
+                            (code + 2) / 4
+                        } else if chroma {
+                            128 + ((code - 512) * 255 + 511).div_euclid(1023)
+                        } else {
+                            (code * 255 + 511) / 1023
+                        };
+                        v.clamp(0, 255) as u8
+                    };
+                    let y: Vec<u8> = c.y.iter().map(|&s| sample_to_u8(s, false)).collect();
+                    let pairs = c.uv.len() / 2;
+                    let mut u = Vec::with_capacity(pairs);
+                    let mut v = Vec::with_capacity(pairs);
+                    for pair in c.uv.chunks_exact(2) {
+                        u.push(sample_to_u8(pair[0], true));
+                        v.push(sample_to_u8(pair[1], true));
+                    }
+                    Yuv420pFrame {
+                        y,
+                        u,
+                        v,
+                        width: c.size.0,
+                        height: c.size.1,
+                        timestamp_us: 0,
+                    }
+                };
+                let (left, right) = (to_frame(&cams[0]), to_frame(&cams[1]));
+                self.writer.record_step("Replay recording", |enc| {
+                    enc.push(&[Some(&left), Some(&right)])
+                });
+            }
             _ => {
                 if !self.warned_non_yuv420p {
-                    log::warn!("replay recording: non-2-tile Yuv420p frame; disabling recording");
+                    log::warn!("replay recording: non-2-tile host YUV frame; disabling recording");
                     self.warned_non_yuv420p = true;
                     self.writer.encoder = None;
                 }
@@ -241,11 +277,17 @@ impl FrameSource for ReplayRecordingSource {
     fn is_exhausted(&self) -> bool {
         self.inner.is_exhausted()
     }
+    fn sample_format(&self) -> reco_core::render::color::YuvSampleFormat {
+        self.inner.sample_format()
+    }
     fn yuv_matrix(&self) -> YuvMatrix {
         self.inner.yuv_matrix()
     }
     fn is_full_range(&self) -> bool {
         self.inner.is_full_range()
+    }
+    fn yuv_color(&self) -> reco_core::render::color::YuvColor {
+        self.inner.yuv_color()
     }
     #[cfg(feature = "gpu")]
     fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {

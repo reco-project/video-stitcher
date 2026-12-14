@@ -28,7 +28,7 @@ use reco_core::sink::{OutputFrame, OutputSink, SinkError, SinkInput};
 use reco_core::source::{FrameSet, FrameSource, SourceError, SourceInfo};
 ```
 
-- **`FrameSource`** (`reco_core::source`) — Pulls synchronized `FrameSet` variants (`Yuv420p`, `Nv12`, plus platform-gated `Native(NativeFrameSet)` carrying `Cuda`, `DmaBuf`, `Metal`, or `D3d11`) and exposes `input_format()`, `yuv_color()`, `camera_rotations()`, and `seek()`.
+- **`FrameSource`** (`reco_core::source`) — Pulls synchronized `FrameSet` variants (`Yuv420p`, `Nv12`, `P010`, plus platform-gated `Native(NativeFrameSet)` carrying `Cuda`, `DmaBuf`, `Metal`, or `D3d11`) and exposes `input_format()`, `sample_format()`, `yuv_color()`, `camera_rotations()`, and `seek()`.
 - **`OutputSink`** (`reco_core::sink`) — Consumes `OutputFrame<'_>` carrying `PixelFormat` (`Nv12`, `P010`, or `Rgba8`, declared via `wants() -> SinkInput::CpuBytes(...)`) and implements `finish()`. `Session::add_sink` delivers packed `Nv12` (8-bit) or `P010` (10-bit) frames and rejects `Rgba8` sinks at attach time (`validate_sink` in `crates/reco-core/src/session/sinks.rs`).
 
 ### `Session` (Unified Pull, Push, and Preview Pipeline)
@@ -72,7 +72,7 @@ let telemetry = session.telemetry_snapshot();
 
 - Use `Session::with_executor` when running CPU-only or supplying a pre-configured `GpuExecutor`.
 - Attach multiple sinks (for example, local file recording + RTMP stream with `SinkErrorPolicy::Detach` so network drops never abort recording).
-- **Direct push & interactive preview (GPU/CPU):** `submit_frame`, `render_frame`, `prepare_preview_frame` (stages host or native CUDA/Metal/D3D11/DMA-BUF frames into a 2-slot preview buffer), `render_to_view(&PreviewFrame, RenderPose, &TextureView)`, `present_preview_frame(&PreviewFrame, RenderPose, &TextureView, Option<i64>)`, `render_prepared_frame`, `render_lens_preview`, `advance_pose`, `constrain_render_pose`, `resize` / `resize_preview`, `update_calibration` / `update_calibration_preview`, `has_sinks`, and `finish_sinks`. When sinks are attached, `present_preview_frame` runs a single stitch render pass to feed both the display texture and GPU YUV conversion/readback while preserving explicit `pts_us` timestamps.
+- **Direct push & interactive preview (GPU/CPU):** `submit_frame`, `render_frame`, `prepare_preview_frame` (stages host or native CUDA/Metal/D3D11/DMA-BUF frames into a 2-slot preview buffer), `render_to_view(&PreviewFrame, RenderPose, &TextureView)`, `present_preview_frame(&PreviewFrame, RenderPose, &TextureView, Option<i64>)`, `render_prepared_frame`, `render_lens_preview`, `set_output_color_mode(OutputColorMode)` (passthrough or single-pass BT.2390 / Reinhard HDR-to-SDR tone-mapping), `advance_pose`, `constrain_render_pose`, `resize` / `resize_preview`, `update_calibration` / `update_calibration_preview`, `has_sinks`, and `finish_sinks`. When sinks are attached, `present_preview_frame` runs a single stitch render pass to feed both the display texture and GPU YUV conversion/readback while preserving explicit `pts_us` timestamps.
 - Call `set_lookahead(frames, max_image_bytes)` to enable lookahead buffering with hard memory admission.
 
 ### Detection & Tracking Traits

@@ -13,7 +13,9 @@ use crate::gpu::importer::{NativeImporter, PreviewFrame};
 use crate::gpu::yuv_converter::{YuvConvertError, YuvConverter};
 use crate::gpu::{GpuContext, readback_rgba_sync};
 use crate::projection::SphericalMap;
-use crate::render::color::{YuvColor, YuvMatrix, YuvSampleFormat};
+use crate::render::color::{
+    OutputColorMode, YuvColor, YuvMatrix, YuvSampleFormat, effective_delivery_matrix,
+};
 use crate::render::planes::Nv12Planes;
 use crate::render::renderer::{
     GpuPixelFormat, InputFormat, RenderError, VideoSampling, rotation_to_orientation,
@@ -23,7 +25,7 @@ use crate::render::renderer::{
 use crate::render::viewport::ViewportSize;
 use crate::render::{GpuPass, GpuProgram, PipelineError};
 use crate::sink::{DeliveryFormat, OutputFrame};
-use crate::source::{CameraBinding, FrameSet, Nv12Data, StreamLayout, Yuv420pData};
+use crate::source::{CameraBinding, FrameSet, Nv12Data, P010Data, StreamLayout, Yuv420pData};
 
 const BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -58,7 +60,8 @@ struct LensVertexOut { @builtin(position) clip_position: vec4<f32>, @location(0)
     if !(sample_uv.x >= 0.0 && sample_uv.x <= 1.0 && sample_uv.y >= 0.0 && sample_uv.y <= 1.0) {
         return vec4<f32>(0.0);
     }
-    return vec4<f32>(sample_video_aa(sample_uv, ddx, ddy, u.flags).rgb, 1.0);
+    let rgb = apply_output_color(sample_video_aa(sample_uv, ddx, ddy, u.flags).rgb, u.flags.w);
+    return vec4<f32>(rgb, 1.0);
 }
 "#
 );
@@ -146,6 +149,7 @@ struct PlaneTextures {
 enum UploadedImage {
     Yuv420p(Weak<Yuv420pData>),
     Nv12(Weak<Nv12Data>),
+    P010(Weak<P010Data>),
 }
 
 struct StreamUpload {
@@ -209,6 +213,7 @@ pub struct GpuExecutor {
     pub(crate) input_format: InputFormat,
     output_format: wgpu::TextureFormat,
     pub(crate) color: YuvColor,
+    pub(crate) output_color_mode: OutputColorMode,
     orientations: Vec<u32>,
     pub(crate) show_seam_line: bool,
     output_chart_override: Option<SphericalMap>,
@@ -266,6 +271,17 @@ impl GpuExecutor {
             .validate()
             .map_err(|reason| PipelineError::InvalidConfig { reason })?;
         let limit = gpu.device().limits().max_texture_dimension_2d;
+        if config.input_format == InputFormat::P010
+            && !gpu
+                .device()
+                .features()
+                .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            return Err(PipelineError::InvalidConfig {
+                reason: "10-bit P010 input requires GPU TEXTURE_FORMAT_16BIT_NORM support".into(),
+            }
+            .into());
+        }
         if config.viewport_size.width > limit || config.viewport_size.height > limit {
             return Err(PipelineError::InvalidConfig {
                 reason: format!("viewport exceeds the device texture dimension limit {limit}"),
@@ -359,8 +375,14 @@ impl GpuExecutor {
             output_format: config.output_format,
             color: YuvColor {
                 full_range: config.full_range,
+                samples: if config.input_format == InputFormat::P010 {
+                    YuvSampleFormat::P010
+                } else {
+                    YuvSampleFormat::Unorm8
+                },
                 ..Default::default()
             },
+            output_color_mode: OutputColorMode::Passthrough,
             orientations,
             show_seam_line: false,
             output_chart_override: None,
@@ -407,7 +429,14 @@ impl GpuExecutor {
 
     pub(crate) fn set_source_color(&mut self, color: YuvColor) {
         self.color = color;
-        self.set_delivery_matrix(color.matrix);
+        let matrix = effective_delivery_matrix(self.color, self.output_color_mode);
+        self.set_delivery_matrix(matrix);
+    }
+
+    pub(crate) fn set_output_color_mode(&mut self, mode: OutputColorMode) {
+        self.output_color_mode = mode;
+        let matrix = effective_delivery_matrix(self.color, self.output_color_mode);
+        self.set_delivery_matrix(matrix);
     }
 
     pub(crate) fn set_output_chart_override(
@@ -431,7 +460,10 @@ impl GpuExecutor {
                     .map_err(|reason| PipelineError::InvalidConfig { reason })
             })
             .collect::<Result<_, _>>()?;
-        let subsampled = matches!(self.input_format, InputFormat::Yuv420p | InputFormat::Nv12);
+        let subsampled = matches!(
+            self.input_format,
+            InputFormat::Yuv420p | InputFormat::Nv12 | InputFormat::P010
+        );
         for (cam, binding) in self.stream_layout.cameras.iter().enumerate() {
             if let Some(rect) = binding.rect {
                 let ori = codes.get(binding.stream).copied().unwrap_or(0);
@@ -546,8 +578,16 @@ impl GpuExecutor {
         let t0 = Instant::now();
         self.upload_frame_set(frames)?;
         let (upload, t1) = (t0.elapsed(), Instant::now());
+        let color = if self.input_format == InputFormat::P010 {
+            YuvColor {
+                samples: YuvSampleFormat::P010,
+                ..self.color
+            }
+        } else {
+            self.color
+        };
         Ok((
-            self.draw_chart(self.chart_for(pose), None, self.color),
+            self.draw_chart(self.chart_for(pose), None, color),
             upload,
             t1.elapsed(),
         ))
@@ -641,6 +681,18 @@ impl GpuExecutor {
                     if !self.streams[cam].is_same(&id) {
                         self.streams[cam].uploaded = None;
                         upload_planes(&self.gpu, self.upload_textures(cam), &d.y, &d.uv, None)?;
+                        self.streams[cam].uploaded = Some(id);
+                        uploads += 1;
+                    }
+                }
+            }
+            FrameSet::P010(cams) => {
+                self.check_inputs(cams.len(), InputFormat::P010)?;
+                for (cam, d) in cams.iter().enumerate() {
+                    let id = UploadedImage::P010(Arc::downgrade(d));
+                    if !self.streams[cam].is_same(&id) {
+                        self.streams[cam].uploaded = None;
+                        upload_p010_planes(&self.gpu, self.upload_textures(cam), &d.y, &d.uv)?;
                         self.streams[cam].uploaded = Some(id);
                         uploads += 1;
                     }
@@ -785,7 +837,7 @@ impl GpuExecutor {
                 lens.cy as f32 / h,
             ],
             dist: lens.distortion.map(|d| d as f32),
-            flags: sampling.flags(0),
+            flags: sampling.flags(0, self.output_color_mode),
             params: [lens.correction, 0.0, 0.0, 0.0],
         };
         let state = self.lens_preview.get_or_insert_with(|| {
@@ -807,7 +859,11 @@ impl GpuExecutor {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("lens_preview_encode"),
         });
-        let pipeline = state.pipeline(device, output_format, sampling.extended());
+        let pipeline = state.pipeline(
+            device,
+            output_format,
+            sampling.extended(self.output_color_mode),
+        );
         {
             let mut pass = begin_clear_pass(&mut enc, "lens_preview_pass", &view);
             pass.set_pipeline(pipeline);
@@ -927,7 +983,7 @@ impl GpuExecutor {
     fn upload_textures(&self, stream: usize) -> &PlaneTextures {
         let s = &self.streams[stream];
         s.planes.get_or_init(|| {
-            use wgpu::TextureFormat::{R8Unorm, Rg8Unorm, Rgba8Unorm};
+            use wgpu::TextureFormat::{R8Unorm, R16Unorm, Rg8Unorm, Rg16Unorm, Rgba8Unorm};
             let ((w, h), dev) = (s.size, self.gpu.device());
             let [y, u, v] = match self.input_format {
                 InputFormat::Yuv420p => [
@@ -938,6 +994,11 @@ impl GpuExecutor {
                 InputFormat::Nv12 => [
                     video_plane(dev, w, h, R8Unorm),
                     video_plane(dev, w / 2, h / 2, Rg8Unorm),
+                    video_plane(dev, 1, 1, R8Unorm),
+                ],
+                InputFormat::P010 => [
+                    video_plane(dev, w, h, R16Unorm),
+                    video_plane(dev, w / 2, h / 2, Rg16Unorm),
                     video_plane(dev, 1, 1, R8Unorm),
                 ],
                 InputFormat::Rgba => [
@@ -1078,7 +1139,7 @@ impl GpuExecutor {
                     n,
                     rig.blend_width_rad,
                     self.show_seam_line,
-                    samp.flags(i as u32),
+                    samp.flags(i as u32, self.output_color_mode),
                     uv_xform,
                     uv_clamp,
                     cams_gpu,
@@ -1098,7 +1159,7 @@ impl GpuExecutor {
                 aspect,
                 [1.0, 1.0, 1.0, 0.0],
                 [0.0; 4],
-                samp.flags(0),
+                samp.flags(0, self.output_color_mode),
                 uv_xform,
                 uv_clamp,
             );
@@ -1114,7 +1175,9 @@ impl GpuExecutor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("stitch_frame"),
             });
-        let pipeline = self.video_pipeline((0..self.streams.len()).any(|i| camera(i).1.extended()));
+        let pipeline = self.video_pipeline(
+            (0..self.streams.len()).any(|i| camera(i).1.extended(self.output_color_mode)),
+        );
         {
             let mut pass = begin_clear_pass(&mut enc, "stitch_pass", target_view);
             pass.set_pipeline(pipeline);
@@ -1182,6 +1245,7 @@ impl StreamUpload {
         match (&self.uploaded, id) {
             (Some(UploadedImage::Yuv420p(a)), UploadedImage::Yuv420p(b)) => a.ptr_eq(b),
             (Some(UploadedImage::Nv12(a)), UploadedImage::Nv12(b)) => a.ptr_eq(b),
+            (Some(UploadedImage::P010(a)), UploadedImage::P010(b)) => a.ptr_eq(b),
             _ => false,
         }
     }
@@ -1354,6 +1418,30 @@ fn upload_planes(
         write_video_plane(gpu, &p.y, y, w);
         write_video_plane(gpu, &p.u, u, uw * 2);
     }
+    Ok(())
+}
+
+fn upload_p010_planes(
+    gpu: &GpuContext,
+    p: &PlaneTextures,
+    y: &[u16],
+    uv: &[u16],
+) -> Result<(), RenderError> {
+    let ((w, h), (uw, uh)) = (
+        (p.y.width(), p.y.height()),
+        (p.y.width() / 2, p.y.height() / 2),
+    );
+    let check = |actual, expected| {
+        (actual == expected)
+            .then_some(())
+            .ok_or(RenderError::FrameSizeMismatch { expected, actual })
+    };
+    let y_bytes = bytemuck::cast_slice(y);
+    let uv_bytes = bytemuck::cast_slice(uv);
+    check(y_bytes.len(), (w * h * 2) as usize)?;
+    check(uv_bytes.len(), (uw * uh * 4) as usize)?;
+    write_video_plane(gpu, &p.y, y_bytes, w * 2);
+    write_video_plane(gpu, &p.u, uv_bytes, uw * 4);
     Ok(())
 }
 
@@ -1534,6 +1622,7 @@ mod tests {
             match &mut input {
                 FrameSet::Yuv420p(c) => Arc::make_mut(&mut c[1]).y.fill(160),
                 FrameSet::Nv12(c) => Arc::make_mut(&mut c[1]).y.fill(160),
+                FrameSet::P010(_) => unreachable!(),
                 #[cfg(any(
                     target_os = "linux",
                     target_os = "macos",
@@ -1733,10 +1822,232 @@ mod tests {
                 .as_ref()
                 .and_then(|s| s.pipelines.as_ref())
                 .is_some_and(|p| p.2.is_some());
-            assert_eq!(ext, crate::render::color::yuv_flags(color) != 0);
+            assert_eq!(
+                ext,
+                crate::render::color::yuv_flags(color, OutputColorMode::Passthrough) != 0
+            );
         }
         gpu.device()
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
+    }
+
+    #[test]
+    fn host_p010_ramp_precision_and_cpu_gpu_hdr_tonemap_parity() {
+        use crate::render::color::{ColorPrimaries, ColorTransfer, ToneMapOperator};
+        use crate::stitch::CpuExecutor;
+
+        let Some(gpu) = gpu_or_skip() else { return };
+        if !gpu
+            .device()
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            return;
+        }
+
+        // 1. Host P010 upload into Rgb10a2Unorm -> P010 delivery preserves >500 distinct 10-bit levels
+        //    for both 10-bit BT.709 SDR and 10-bit BT.2020 HLG without 8-bit truncation.
+        let (w, h) = (512u32, 16u32);
+        let cal_mono = Calibration::new(
+            vec![Lens::flat(w, h)],
+            crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
+            Framing::default(),
+        );
+        let ramp_y: Vec<u16> = (0..h)
+            .flat_map(|_| {
+                (0..w).map(|x| {
+                    let code = 64 + ((x * 876) / (w - 1)) as u16;
+                    code << 6
+                })
+            })
+            .collect();
+        let neutral_uv = vec![512u16 << 6; (w * h / 2) as usize];
+        let ramp_frame = FrameSet::P010(vec![Arc::new(P010Data {
+            size: (w, h),
+            y: ramp_y,
+            uv: neutral_uv,
+        })]);
+
+        for color in [
+            YuvColor {
+                matrix: YuvMatrix::Bt709,
+                samples: YuvSampleFormat::P010,
+                ..Default::default()
+            },
+            YuvColor {
+                matrix: YuvMatrix::Bt2020Ncl,
+                samples: YuvSampleFormat::P010,
+                transfer: ColorTransfer::Hlg,
+                primaries: ColorPrimaries::Bt2020,
+                ..Default::default()
+            },
+        ] {
+            let mut cfg = GpuExecutorConfig::new(cal_mono.clone(), vec![(w, h)], InputFormat::P010);
+            cfg.viewport_size = vp(w, h);
+            cfg.output_format = wgpu::TextureFormat::Rgb10a2Unorm;
+            let mut ex = GpuExecutor::new(gpu.clone(), cfg).unwrap();
+            ex.set_output_chart_override(Some(SphericalMap::Cylinder(
+                crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
+            )))
+            .unwrap();
+            ex.set_source_color(color);
+            let cmd = ex
+                .render_frame_set(&ramp_frame, RenderPose::default())
+                .unwrap();
+            let _ = ex.convert_delivery(cmd, Some(0)).unwrap();
+            let mut out_bytes = None;
+            while let Some(frame) = ex.flush_delivery().unwrap() {
+                out_bytes = Some(frame.data.to_vec());
+            }
+            let p010 = out_bytes.expect("flushed P010 frame");
+            let mid_row = (h as usize / 2) * (w as usize) * 2;
+            let row_slice = &p010[mid_row..mid_row + (w as usize) * 2];
+            let mut distinct = std::collections::BTreeSet::new();
+            for px in row_slice.chunks_exact(2) {
+                distinct.insert(u16::from_le_bytes([px[0], px[1]]) >> 6);
+            }
+            assert!(
+                distinct.len() >= 500,
+                "expected >=500 distinct 10-bit luma codes for {color:?}, got {}",
+                distinct.len()
+            );
+        }
+
+        // 2. CPU vs GPU parity for single-pass HDR-to-SDR tone-mapping (PQ + HLG x Bt2390 + Reinhard)
+        //    across host P010 stereo CameraRig: exact <= 1 LSB on uniform patches (zero step-edge UV noise).
+        let (pw, ph) = (64u32, 32u32);
+        let stereo_cal = Calibration::new(
+            vec![Lens::flat(pw, ph); 2],
+            crate::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+            Framing::default(),
+        );
+        let patches: [[u16; 3]; 8] = [
+            [64, 512, 512],  // black
+            [300, 512, 512], // shadow
+            [502, 512, 512], // midtone
+            [720, 512, 512], // HLG 75% white
+            [940, 512, 512], // peak white
+            [385, 221, 920], // saturated red
+            [680, 180, 220], // saturated green
+            [240, 910, 480], // saturated blue
+        ];
+        let pose = RenderPose::default();
+
+        for transfer in [ColorTransfer::Pq, ColorTransfer::Hlg] {
+            let color = YuvColor {
+                matrix: YuvMatrix::Bt2020Ncl,
+                samples: YuvSampleFormat::P010,
+                transfer,
+                primaries: ColorPrimaries::Bt2020,
+                ..Default::default()
+            };
+            for op in [ToneMapOperator::Bt2390, ToneMapOperator::ReinhardExtended] {
+                let mode = OutputColorMode::ToneMapSdr(op);
+                let mut g = mk_exec(
+                    &gpu,
+                    stereo_cal.clone(),
+                    (pw, ph),
+                    vec![(pw, ph); 2],
+                    InputFormat::P010,
+                );
+                g.set_source_color(color);
+                g.set_output_color_mode(mode);
+
+                let mut c =
+                    CpuExecutor::new(stereo_cal.clone(), vp(pw, ph), vec![(pw, ph); 2], false)
+                        .unwrap();
+                c.set_source_color(color);
+                c.set_output_color_mode(mode);
+
+                for patch in patches {
+                    let cam_img = Arc::new(P010Data {
+                        size: (pw, ph),
+                        y: vec![patch[0] << 6; (pw * ph) as usize],
+                        uv: [patch[1] << 6, patch[2] << 6].repeat((pw * ph / 4) as usize),
+                    });
+                    let stereo_frames = FrameSet::P010(vec![cam_img.clone(), cam_img.clone()]);
+                    let cmd = g.render_frame_set(&stereo_frames, pose).unwrap();
+                    let gpu_rgba = readback(&g, cmd);
+                    let cpu_rgba = c
+                        .stitch_p010(&[cam_img.as_planes(), cam_img.as_planes()], pose)
+                        .unwrap();
+
+                    let max_diff = gpu_rgba
+                        .iter()
+                        .zip(&cpu_rgba)
+                        .map(|(&a, &b)| a.abs_diff(b))
+                        .max()
+                        .unwrap_or(0);
+                    assert!(
+                        max_diff <= 1,
+                        "CPU vs GPU tone-map mismatch for {transfer:?}/{op:?} patch {patch:?}: max channel diff = {max_diff}"
+                    );
+                }
+            }
+        }
+
+        // 3. PreviewFrame with FrameSet::P010 + ToneMapSdr(Bt2390) matches direct GPU render
+        //    and applies tone-mapping to lens preview too.
+        let mut py = vec![0u16; (pw * ph) as usize];
+        let mut puv = vec![512u16 << 6; (pw * ph / 2) as usize];
+        for row in 0..ph {
+            for col in 0..pw {
+                let patch = patches[((col / 8) as usize).min(patches.len() - 1)];
+                py[(row * pw + col) as usize] = patch[0] << 6;
+                if row % 2 == 0 && col % 2 == 0 {
+                    let idx = ((row / 2) * pw + col) as usize;
+                    puv[idx] = patch[1] << 6;
+                    puv[idx + 1] = patch[2] << 6;
+                }
+            }
+        }
+        let cam_img = Arc::new(P010Data {
+            size: (pw, ph),
+            y: py,
+            uv: puv,
+        });
+        let stereo_frames = FrameSet::P010(vec![cam_img.clone(), cam_img.clone()]);
+        let hlg = YuvColor {
+            matrix: YuvMatrix::Bt2020Ncl,
+            samples: YuvSampleFormat::P010,
+            transfer: ColorTransfer::Hlg,
+            primaries: ColorPrimaries::Bt2020,
+            ..Default::default()
+        };
+        let mut g = mk_exec(
+            &gpu,
+            stereo_cal.clone(),
+            (pw, ph),
+            vec![(pw, ph); 2],
+            InputFormat::P010,
+        );
+        g.set_source_color(hlg);
+        g.set_output_color_mode(OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390));
+        let direct_cmd = g.render_frame_set(&stereo_frames, pose).unwrap();
+        let direct_rgba = readback(&g, direct_cmd);
+
+        let preview = g
+            .prepare_preview_frame(
+                FrameSet::P010(vec![cam_img.clone(), cam_img.clone()]),
+                hlg,
+                &[0, 0],
+            )
+            .unwrap();
+        let preview_cmd = g.draw_preview(&preview, pose, None).unwrap();
+        let preview_rgba = readback(&g, preview_cmd);
+        assert_eq!(preview_rgba, direct_rgba);
+
+        let lens_tex = g
+            .render_lens_preview(
+                &preview,
+                0,
+                (pw, ph),
+                &stereo_cal.lenses[0],
+                wgpu::TextureFormat::Rgba8Unorm,
+            )
+            .unwrap();
+        let lens_rgba = readback_rgba_sync(&gpu, &lens_tex, None).unwrap();
+        assert!(lens_rgba.iter().any(|&v| v > 0));
     }
 }

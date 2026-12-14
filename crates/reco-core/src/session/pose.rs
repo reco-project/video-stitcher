@@ -246,6 +246,24 @@ impl Session {
         frame
             .validate_host_images(self.source_sizes())
             .map_err(SessionError::Config)?;
+        let p010_scratch: Vec<crate::source::Nv12Data> = match frame {
+            FrameSet::P010(cams) => cams
+                .iter()
+                .map(|d| crate::source::Nv12Data {
+                    size: d.size,
+                    y: d.y
+                        .iter()
+                        .map(|&s| (((u32::from(s) >> 6) + 2) / 4).min(255) as u8)
+                        .collect(),
+                    uv: d
+                        .uv
+                        .iter()
+                        .map(|&s| (((u32::from(s) >> 6) + 2) / 4).min(255) as u8)
+                        .collect(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let frames: Vec<_> = match frame {
             FrameSet::Yuv420p(cams) => cams
                 .iter()
@@ -263,6 +281,21 @@ impl Session {
                 })
                 .collect(),
             FrameSet::Nv12(cams) => cams
+                .iter()
+                .enumerate()
+                .map(|(c, d)| {
+                    (
+                        c,
+                        DetectorFrame::Yuv(YuvView {
+                            y: &d.y,
+                            chroma: ChromaPlanes::Nv12 { uv: &d.uv },
+                            width: d.size.0,
+                            height: d.size.1,
+                        }),
+                    )
+                })
+                .collect(),
+            FrameSet::P010(_) => p010_scratch
                 .iter()
                 .enumerate()
                 .map(|(c, d)| {

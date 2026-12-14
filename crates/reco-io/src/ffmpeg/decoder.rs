@@ -301,7 +301,6 @@ pub struct VideoDecoder {
     width: u32,
     height: u32,
     rotation: i32,
-    #[cfg(feature = "gpu")]
     is_10bit: bool,
     is_full_range: bool,
     color_metadata: super::ColorMetadata,
@@ -406,7 +405,6 @@ impl VideoDecoder {
         }
 
         let rotation = stream_rotation(&stream);
-        #[cfg(feature = "gpu")]
         let is_10bit = {
             // SAFETY: `stream.parameters()` owns a live `AVCodecParameters`.
             let fmt_i32 = unsafe { (*stream.parameters().as_ptr()).format };
@@ -453,7 +451,6 @@ impl VideoDecoder {
             width,
             height,
             rotation,
-            #[cfg(feature = "gpu")]
             is_10bit,
             is_full_range,
             color_metadata,
@@ -483,6 +480,11 @@ impl VideoDecoder {
     /// Frame height in pixels.
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Whether the stream uses a 10-bit 4:2:0 pixel format (`YUV420P10` or `P010`).
+    pub fn is_10bit(&self) -> bool {
+        self.is_10bit
     }
 
     /// GPU pixel format (`P010` for 10-bit sources, `Nv12` for 8-bit).
@@ -785,7 +787,7 @@ impl VideoDecoder {
         expected_rotation: i32,
         expected_full_range: bool,
         expected_color: super::ColorMetadata,
-        #[cfg(feature = "gpu")] expected_pixel_format: reco_core::render::renderer::GpuPixelFormat,
+        expected_is_10bit: bool,
     ) -> Result<(), DecodeError> {
         if (self.width, self.height) != expected_size {
             return Err(DecodeError::ConversionError(format!(
@@ -799,8 +801,7 @@ impl VideoDecoder {
                 self.rotation
             )));
         }
-        #[cfg(feature = "gpu")]
-        if self.pixel_format() != expected_pixel_format {
+        if self.is_10bit != expected_is_10bit {
             return Err(DecodeError::ConversionError(
                 "decoded bit depth changed; the source requires a fixed pixel format".into(),
             ));
@@ -1355,6 +1356,145 @@ impl VideoDecoder {
             timestamp_us,
         })
     }
+
+    /// Extract tightly packed MSB-aligned 10-bit P010 planes from `self.decoded_frame`,
+    /// preserving full 10-bit precision and applying 180-degree display rotation on host.
+    pub(crate) fn extract_p010(&mut self) -> Result<reco_core::source::P010Data, DecodeError> {
+        let cpu_frame = if is_hw_frame(&self.decoded_frame) {
+            profile_scope!("hw_transfer");
+            // SAFETY: `self.sw_frame` and `self.decoded_frame` are live AVFrames owned by `self`.
+            unsafe {
+                let ret = ffi::av_hwframe_transfer_data(
+                    self.sw_frame.as_mut_ptr(),
+                    self.decoded_frame.as_ptr(),
+                    0,
+                );
+                if ret < 0 {
+                    return Err(DecodeError::ConversionError(format!(
+                        "av_hwframe_transfer_data: {}",
+                        ffmpeg::Error::from(ret)
+                    )));
+                }
+                (*self.sw_frame.as_mut_ptr()).pts = (*self.decoded_frame.as_ptr()).pts;
+                &self.sw_frame
+            }
+        } else {
+            &self.decoded_frame
+        };
+
+        let frame_format = cpu_frame.format();
+        if !matches!(
+            frame_format,
+            Pixel::P010LE | Pixel::P010BE | Pixel::YUV420P10LE | Pixel::YUV420P10BE
+        ) {
+            return Err(DecodeError::ConversionError(format!(
+                "expected 10-bit P010 or YUV420P10 frame, got {frame_format:?}"
+            )));
+        }
+
+        let (mut y, mut uv) =
+            extract_10bit_p010(cpu_frame, self.width as usize, self.height as usize)?;
+        if self.rotation == 180 {
+            y.reverse();
+            // Reverse interleaved (U, V) pairs rather than individual u16s so chroma channels stay paired.
+            let pairs = uv.len() / 2;
+            for i in 0..pairs / 2 {
+                let j = pairs - 1 - i;
+                uv.swap(2 * i, 2 * j);
+                uv.swap(2 * i + 1, 2 * j + 1);
+            }
+        }
+        Ok(reco_core::source::P010Data {
+            size: (self.width, self.height),
+            y,
+            uv,
+        })
+    }
+}
+
+fn extract_10bit_p010(
+    frame: &VideoFrame,
+    w: usize,
+    h: usize,
+) -> Result<(Vec<u16>, Vec<u16>), DecodeError> {
+    let packed = matches!(frame.format(), Pixel::P010LE | Pixel::P010BE);
+    let read = if matches!(frame.format(), Pixel::P010BE | Pixel::YUV420P10BE) {
+        u16::from_be_bytes
+    } else {
+        u16::from_le_bytes
+    };
+    let check_plane =
+        |data: &[u8], stride: usize, row_bytes: usize, rows: usize| -> Result<(), DecodeError> {
+            if stride < row_bytes {
+                return Err(DecodeError::ConversionError(format!(
+                    "10-bit plane stride ({stride}) < row bytes ({row_bytes})"
+                )));
+            }
+            if rows > 0 {
+                let required = (rows - 1)
+                    .checked_mul(stride)
+                    .and_then(|n| n.checked_add(row_bytes))
+                    .ok_or_else(|| {
+                        DecodeError::ConversionError("10-bit plane size overflow".into())
+                    })?;
+                if data.len() < required {
+                    return Err(DecodeError::ConversionError(format!(
+                        "10-bit plane buffer too small: {} < {required}",
+                        data.len()
+                    )));
+                }
+            }
+            Ok(())
+        };
+
+    let y_data = frame.data(0);
+    let y_stride = frame.stride(0);
+    let y_row_bytes = w * 2;
+    check_plane(y_data, y_stride, y_row_bytes, h)?;
+    let mut y = Vec::with_capacity(w * h);
+    for r in 0..h {
+        let row = &y_data[r * y_stride..r * y_stride + y_row_bytes];
+        for px in row.chunks_exact(2) {
+            let raw = read([px[0], px[1]]);
+            y.push(if packed {
+                raw & 0xFFC0
+            } else {
+                (raw & 0x03FF) << 6
+            });
+        }
+    }
+
+    let (uw, uh) = (w / 2, h / 2);
+    let mut uv = Vec::with_capacity(w * uh);
+    if packed {
+        let uv_data = frame.data(1);
+        let uv_stride = frame.stride(1);
+        let uv_row_bytes = w * 2;
+        check_plane(uv_data, uv_stride, uv_row_bytes, uh)?;
+        for r in 0..uh {
+            let row = &uv_data[r * uv_stride..r * uv_stride + uv_row_bytes];
+            for px in row.chunks_exact(2) {
+                uv.push(read([px[0], px[1]]) & 0xFFC0);
+            }
+        }
+    } else {
+        let u_data = frame.data(1);
+        let u_stride = frame.stride(1);
+        let v_data = frame.data(2);
+        let v_stride = frame.stride(2);
+        let c_row_bytes = uw * 2;
+        check_plane(u_data, u_stride, c_row_bytes, uh)?;
+        check_plane(v_data, v_stride, c_row_bytes, uh)?;
+        for r in 0..uh {
+            let u_row = &u_data[r * u_stride..r * u_stride + c_row_bytes];
+            let v_row = &v_data[r * v_stride..r * v_stride + c_row_bytes];
+            for (u_px, v_px) in u_row.chunks_exact(2).zip(v_row.chunks_exact(2)) {
+                uv.push((read([u_px[0], u_px[1]]) & 0x03FF) << 6);
+                uv.push((read([v_px[0], v_px[1]]) & 0x03FF) << 6);
+            }
+        }
+    }
+    Ok((y, uv))
 }
 
 fn extract_10bit_yuv(frame: &VideoFrame, full_range: bool, output: [&mut Vec<u8>; 3]) {

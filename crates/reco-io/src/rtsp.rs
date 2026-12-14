@@ -182,6 +182,8 @@ impl RtspSource {
                     reco_core::render::color::YuvColor {
                         matrix,
                         full_range,
+                        transfer: color_metadata.transfer_kind(),
+                        primaries: color_metadata.primaries_kind(),
                         ..Default::default()
                     },
                     &rotations,
@@ -423,6 +425,15 @@ impl FrameSource for RtspSource {
     }
     fn is_full_range(&self) -> bool {
         self.full_range
+    }
+    fn yuv_color(&self) -> reco_core::render::color::YuvColor {
+        reco_core::render::color::YuvColor {
+            matrix: self.matrix,
+            full_range: self.full_range,
+            samples: self.sample_format(),
+            transfer: self.color_metadata.transfer_kind(),
+            primaries: self.color_metadata.primaries_kind(),
+        }
     }
     fn is_exhausted(&self) -> bool {
         self.exhausted

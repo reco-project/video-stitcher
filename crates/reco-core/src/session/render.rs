@@ -10,7 +10,9 @@ use crate::geometry::RenderPose;
 use crate::gpu::yuv_stack_packer::{
     OutputTileSize, SourceFormat, StackGridLayout, StackedPackSource, YuvStackPacker,
 };
-use crate::render::planes::{Nv12Planes, Yuv420pPlanes};
+#[cfg(feature = "gpu")]
+use crate::render::color::effective_delivery_matrix;
+use crate::render::planes::{Nv12Planes, P010Planes, Yuv420pPlanes};
 #[cfg(feature = "gpu")]
 use crate::render::renderer::InputFormat;
 use crate::source::FrameSet;
@@ -91,6 +93,10 @@ impl Session {
                 let planes: Vec<Nv12Planes<'_>> = cams.iter().map(|c| c.as_planes()).collect();
                 Ok(cpu.stitch_nv12(&planes, pose)?)
             }
+            FrameSet::P010(cams) => {
+                let planes: Vec<P010Planes<'_>> = cams.iter().map(|c| c.as_planes()).collect();
+                Ok(cpu.stitch_p010(&planes, pose)?)
+            }
             #[cfg(any(
                 target_os = "linux",
                 all(
@@ -99,7 +105,7 @@ impl Session {
                 )
             ))]
             FrameSet::Native(_) => Err(SessionError::Config(
-                "submit_frame requires CPU-resident YUV420P or NV12 frames".into(),
+                "submit_frame requires CPU-resident YUV420P, NV12, or P010 frames".into(),
             )),
         }
     }
@@ -144,7 +150,8 @@ impl Session {
             if let FrameSet::Native(native) = frame {
                 return self.render_native_frame_timed(native, pose, pts_us);
             }
-            let matrix = self.try_gpu()?.color.matrix;
+            let gpu = self.try_gpu()?;
+            let matrix = effective_delivery_matrix(gpu.color, gpu.output_color_mode);
             self.ensure_gpu_delivery_matrix(matrix)?;
             let (cmd, upload, stitch) = self.try_gpu_mut()?.render_frame_set_timed(frame, pose)?;
             let timing = self.submit_render_output(cmd, pts_us, upload, stitch)?;
@@ -214,7 +221,8 @@ impl Session {
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<FrameTiming, SessionError> {
-        let matrix = self.try_gpu()?.color.matrix;
+        let gpu = self.try_gpu()?;
+        let matrix = effective_delivery_matrix(gpu.color, gpu.output_color_mode);
         self.ensure_gpu_delivery_matrix(matrix)?;
         let t0 = Instant::now();
         let cmd = self.try_gpu_mut()?.render_imported_views(cameras, pose)?;
@@ -264,7 +272,8 @@ impl Session {
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<FrameTiming, SessionError> {
-        let matrix = self.try_gpu()?.color.matrix;
+        let gpu = self.try_gpu()?;
+        let matrix = effective_delivery_matrix(gpu.color, gpu.output_color_mode);
         self.ensure_gpu_delivery_matrix(matrix)?;
         let t0 = Instant::now();
         let cmd = self
@@ -417,7 +426,8 @@ impl Session {
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
         let total_t0 = Instant::now();
-        self.ensure_gpu_delivery_matrix(frame.camera(0).1.color.matrix)?;
+        let matrix = effective_delivery_matrix(frame.camera(0).1.color, self.output_color_mode());
+        self.ensure_gpu_delivery_matrix(matrix)?;
         let stitch_t0 = Instant::now();
         let exec = self.try_gpu_mut()?;
         let cmd = match present_view {
@@ -477,10 +487,10 @@ impl Session {
         }
         let source_format = match gpu.input_format {
             InputFormat::Yuv420p => SourceFormat::Yuv420p,
-            InputFormat::Nv12 => SourceFormat::Nv12,
+            InputFormat::Nv12 | InputFormat::P010 => SourceFormat::Nv12,
             InputFormat::Rgba => {
                 return Err(SessionError::Config(
-                    "GPU stacked replay requires YUV420P or NV12 input".into(),
+                    "GPU stacked replay requires YUV420P, NV12, or P010 input".into(),
                 ));
             }
         };
@@ -594,7 +604,7 @@ impl Session {
                     v: &rv,
                 },
             ),
-            InputFormat::Nv12 => (
+            InputFormat::Nv12 | InputFormat::P010 => (
                 StackedPackSource::Nv12 { y: &ly, uv: &lu },
                 StackedPackSource::Nv12 { y: &ry, uv: &ru },
             ),

@@ -1,7 +1,7 @@
 //! Stream colourimetry metadata (VUI / container colour description).
 
 use ffmpeg_next as ffmpeg;
-use reco_core::render::color::YuvMatrix;
+use reco_core::render::color::{ColorPrimaries, ColorTransfer, YuvMatrix};
 use std::fmt;
 
 pub(crate) fn swscale_matrix(matrix: YuvMatrix) -> i32 {
@@ -29,6 +29,39 @@ pub struct ColorMetadata {
 }
 
 impl ColorMetadata {
+    /// Standard SDR BT.709 colourimetry metadata (primaries, transfer, and matrix).
+    pub const fn sdr_bt709() -> Self {
+        Self {
+            primaries: Some(ffmpeg::color::Primaries::BT709),
+            transfer: Some(ffmpeg::color::TransferCharacteristic::BT709),
+            space: Some(ffmpeg::color::Space::BT709),
+        }
+    }
+
+    /// Classify source transfer characteristics for renderer colour-space handling.
+    pub fn transfer_kind(self) -> ColorTransfer {
+        match self.normalized().transfer {
+            Some(ffmpeg::color::TransferCharacteristic::SMPTE2084) => ColorTransfer::Pq,
+            Some(ffmpeg::color::TransferCharacteristic::ARIB_STD_B67) => ColorTransfer::Hlg,
+            _ => ColorTransfer::Sdr,
+        }
+    }
+
+    /// Classify source colour primaries for renderer gamut handling.
+    pub fn primaries_kind(self) -> ColorPrimaries {
+        let normalized = self.normalized();
+        if normalized.primaries == Some(ffmpeg::color::Primaries::BT2020)
+            || matches!(
+                normalized.space,
+                Some(ffmpeg::color::Space::BT2020NCL | ffmpeg::color::Space::BT2020CL)
+            )
+        {
+            ColorPrimaries::Bt2020
+        } else {
+            ColorPrimaries::Bt709
+        }
+    }
+
     /// Construct normalized metadata from raw FFmpeg codec parameters.
     pub(crate) fn from_raw(
         primaries: ffmpeg::ffi::AVColorPrimaries,

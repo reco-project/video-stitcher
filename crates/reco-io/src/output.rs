@@ -59,6 +59,85 @@ pub enum BitDepth {
     Ten,
 }
 
+/// Caller policy for output bit depth in [`crate::StitchConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BitDepthPolicy {
+    /// Preserve 10-bit HEVC Main 10 for HDR passthrough on GPU; otherwise 8-bit.
+    #[default]
+    Auto,
+    /// Force 8-bit output (auto tone-maps HDR sources to SDR BT.709 unless `--tone-map off`).
+    Eight,
+    /// Force 10-bit HEVC Main 10 output (requires GPU rendering and an HEVC-capable container).
+    Ten,
+}
+
+impl FromStr for BitDepthPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "8" | "8bit" | "8-bit" => Ok(Self::Eight),
+            "10" | "10bit" | "10-bit" => Ok(Self::Ten),
+            _ => Err(format!(
+                "unknown bit depth: {s:?} (expected auto, 8, or 10)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for BitDepthPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Eight => f.write_str("8"),
+            Self::Ten => f.write_str("10"),
+        }
+    }
+}
+
+/// Caller policy for HDR-to-SDR tone-mapping in [`crate::StitchConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToneMapPolicy {
+    /// Preserve HDR for 10-bit HEVC outputs; automatically apply BT.2390 SDR tone-mapping
+    /// when targeting 8-bit, H.264, FLV/RTMP, or CPU rendering.
+    #[default]
+    Auto,
+    /// Disable tone-mapping (pass through source transfer and primaries unchanged).
+    Off,
+    /// Always apply ITU-R BT.2390 HDR-to-SDR tone-mapping on HDR sources.
+    Bt2390,
+    /// Always apply luminance-preserving extended Reinhard HDR-to-SDR tone-mapping on HDR sources.
+    Reinhard,
+}
+
+impl FromStr for ToneMapPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "off" | "none" | "passthrough" => Ok(Self::Off),
+            "bt2390" => Ok(Self::Bt2390),
+            "reinhard" => Ok(Self::Reinhard),
+            _ => Err(format!(
+                "unknown tone-map mode: {s:?} (expected auto, off, bt2390, or reinhard)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for ToneMapPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Off => f.write_str("off"),
+            Self::Bt2390 => f.write_str("bt2390"),
+            Self::Reinhard => f.write_str("reinhard"),
+        }
+    }
+}
+
 /// Mutually exclusive encoder quality selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Quality {

@@ -3,8 +3,10 @@
 use crate::calibration::Calibration;
 use crate::geometry::RenderPose;
 use crate::projection::SphericalMap;
-use crate::render::color::{YuvColor, YuvToRgb};
-use crate::render::planes::{Nv12Planes, Yuv420pPlanes};
+use crate::render::color::{
+    OutputColorMode, YuvColor, YuvSampleFormat, YuvToRgb, apply_output_color,
+};
+use crate::render::planes::{Nv12Planes, P010Planes, Yuv420pPlanes};
 use crate::render::viewport::ViewportSize;
 use crate::source::StreamLayout;
 
@@ -30,6 +32,7 @@ pub struct CpuExecutor {
     pub(crate) viewport_size: ViewportSize,
     pub(crate) stream_layout: StreamLayout,
     pub(crate) color: YuvColor,
+    pub(crate) output_color_mode: OutputColorMode,
     pub(crate) output_chart_override: Option<SphericalMap>,
 }
 
@@ -59,6 +62,7 @@ impl CpuExecutor {
                 full_range,
                 ..Default::default()
             },
+            output_color_mode: OutputColorMode::Passthrough,
             output_chart_override: None,
         })
     }
@@ -71,6 +75,16 @@ impl CpuExecutor {
     /// Short backend name for logs and diagnostics.
     pub fn name(&self) -> &'static str {
         "cpu"
+    }
+
+    /// Configure source YUV colourimetry, matrix, range, and sample storage.
+    pub fn set_source_color(&mut self, color: YuvColor) {
+        self.color = color;
+    }
+
+    /// Configure output colour transfer mode (passthrough or single-pass HDR-to-SDR tone-mapping).
+    pub fn set_output_color_mode(&mut self, mode: OutputColorMode) {
+        self.output_color_mode = mode;
     }
 
     /// Override the output projection chart (`Panini` / `Equirectangular` / `Cylinder`).
@@ -119,6 +133,18 @@ impl CpuExecutor {
         self.stitch_chart_yuv(planes, chart)
     }
 
+    /// Stateless 10-bit P010 stitch to tightly packed RGBA at the configured output size.
+    pub fn stitch_p010(
+        &self,
+        planes: &[P010Planes<'_>],
+        pose: RenderPose,
+    ) -> Result<Vec<u8>, StitchError> {
+        let chart = self
+            .output_chart_override
+            .unwrap_or(SphericalMap::Perspective(pose));
+        self.stitch_chart_p010(planes, chart)
+    }
+
     pub(crate) fn stitch_chart_nv12(
         &self,
         planes: &[Nv12Planes<'_>],
@@ -131,6 +157,7 @@ impl CpuExecutor {
             &self.viewport_size,
             chart,
             self.color,
+            self.output_color_mode,
         )
     }
 
@@ -146,15 +173,32 @@ impl CpuExecutor {
             &self.viewport_size,
             chart,
             self.color,
+            self.output_color_mode,
+        )
+    }
+
+    pub(crate) fn stitch_chart_p010(
+        &self,
+        planes: &[P010Planes<'_>],
+        chart: SphericalMap,
+    ) -> Result<Vec<u8>, StitchError> {
+        stitch_chart_rgba_p010(
+            planes,
+            &self.stream_layout,
+            &self.calib,
+            &self.viewport_size,
+            chart,
+            self.color,
+            self.output_color_mode,
         )
     }
 }
 
-fn check_plane(plane: &[u8], expected: usize) -> Result<(), StitchError> {
-    if plane.len() != expected {
+fn check_plane(plane_len: usize, expected: usize) -> Result<(), StitchError> {
+    if plane_len != expected {
         return Err(StitchError::FrameSizeMismatch {
             expected,
-            actual: plane.len(),
+            actual: plane_len,
         });
     }
     Ok(())
@@ -166,6 +210,7 @@ fn prepare_chart_inputs(
     calib: &Calibration,
     plane_count: usize,
     color: YuvColor,
+    samples: YuvSampleFormat,
 ) -> Result<YuvToRgb, StitchError> {
     chart
         .validate()
@@ -186,10 +231,7 @@ fn prepare_chart_inputs(
             )));
         }
     }
-    Ok(YuvToRgb::new(YuvColor {
-        samples: Default::default(),
-        ..color
-    }))
+    Ok(YuvToRgb::new(YuvColor { samples, ..color }))
 }
 
 /// Render one tightly packed NV12 frame per physical stream through any [`SphericalMap`].
@@ -200,12 +242,20 @@ pub(crate) fn stitch_chart_rgba(
     viewport_size: &ViewportSize,
     chart: SphericalMap,
     color: YuvColor,
+    mode: OutputColorMode,
 ) -> Result<Vec<u8>, StitchError> {
-    let conv = prepare_chart_inputs(chart, layout, calib, planes.len(), color)?;
+    let conv = prepare_chart_inputs(
+        chart,
+        layout,
+        calib,
+        planes.len(),
+        color,
+        YuvSampleFormat::Unorm8,
+    )?;
     for (p, &(cw, ch)) in planes.iter().zip(&layout.stream_sizes) {
         let (w, h) = (cw as usize, ch as usize);
-        check_plane(p.y, w * h)?;
-        check_plane(p.uv, w * (h / 2))?;
+        check_plane(p.y.len(), w * h)?;
+        check_plane(p.uv.len(), w * (h / 2))?;
     }
     let samplers: Vec<_> = planes
         .iter()
@@ -218,6 +268,8 @@ pub(crate) fn stitch_chart_rgba(
         chart,
         layout,
         &samplers,
+        color,
+        mode,
     ))
 }
 
@@ -229,14 +281,22 @@ pub(crate) fn stitch_chart_rgba_yuv420p(
     viewport_size: &ViewportSize,
     chart: SphericalMap,
     color: YuvColor,
+    mode: OutputColorMode,
 ) -> Result<Vec<u8>, StitchError> {
-    let conv = prepare_chart_inputs(chart, layout, calib, planes.len(), color)?;
+    let conv = prepare_chart_inputs(
+        chart,
+        layout,
+        calib,
+        planes.len(),
+        color,
+        YuvSampleFormat::Unorm8,
+    )?;
     for (p, &(cw, ch)) in planes.iter().zip(&layout.stream_sizes) {
         let (w, h) = (cw as usize, ch as usize);
         let chroma = (w / 2) * (h / 2);
-        check_plane(p.y, w * h)?;
-        check_plane(p.u, chroma)?;
-        check_plane(p.v, chroma)?;
+        check_plane(p.y.len(), w * h)?;
+        check_plane(p.u.len(), chroma)?;
+        check_plane(p.v.len(), chroma)?;
     }
     let samplers: Vec<_> = planes
         .iter()
@@ -249,6 +309,47 @@ pub(crate) fn stitch_chart_rgba_yuv420p(
         chart,
         layout,
         &samplers,
+        color,
+        mode,
+    ))
+}
+
+/// Render one tightly packed 10-bit P010 frame per physical stream through any [`SphericalMap`].
+pub(crate) fn stitch_chart_rgba_p010(
+    planes: &[P010Planes<'_>],
+    layout: &StreamLayout,
+    calib: &Calibration,
+    viewport_size: &ViewportSize,
+    chart: SphericalMap,
+    color: YuvColor,
+    mode: OutputColorMode,
+) -> Result<Vec<u8>, StitchError> {
+    let conv = prepare_chart_inputs(
+        chart,
+        layout,
+        calib,
+        planes.len(),
+        color,
+        YuvSampleFormat::P010,
+    )?;
+    for (p, &(cw, ch)) in planes.iter().zip(&layout.stream_sizes) {
+        let (w, h) = (cw as usize, ch as usize);
+        check_plane(p.y.len(), w * h)?;
+        check_plane(p.uv.len(), w * (h / 2))?;
+    }
+    let samplers: Vec<_> = planes
+        .iter()
+        .zip(&layout.stream_sizes)
+        .map(|(p, &(cw, ch))| move |u, v| sample_p010(p, cw, ch, u, v, conv))
+        .collect();
+    Ok(stitch_with_chart(
+        calib,
+        viewport_size,
+        chart,
+        layout,
+        &samplers,
+        color,
+        mode,
     ))
 }
 
@@ -258,15 +359,35 @@ fn stitch_with_chart(
     chart: SphericalMap,
     layout: &StreamLayout,
     samplers: &[impl Fn(f64, f64) -> [f64; 3]],
+    color: YuvColor,
+    mode: OutputColorMode,
 ) -> Vec<u8> {
     if let crate::calibration::Projection::CameraRig(rig) = &calib.projection {
-        stitch_camera_rig_rgba(rig, calib, viewport_size, chart, layout, samplers)
+        stitch_camera_rig_rgba(
+            rig,
+            calib,
+            viewport_size,
+            chart,
+            layout,
+            samplers,
+            color,
+            mode,
+        )
     } else {
         let in_map = calib
             .projection
             .mono_map()
             .expect("non-rig projection is mono");
-        stitch_mono_rgba(in_map, calib, viewport_size, chart, layout, samplers)
+        stitch_mono_rgba(
+            in_map,
+            calib,
+            viewport_size,
+            chart,
+            layout,
+            samplers,
+            color,
+            mode,
+        )
     }
 }
 
@@ -340,6 +461,7 @@ fn black_rgba(out_w: u32, out_h: u32) -> Vec<u8> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stitch_camera_rig_rgba(
     rig: &crate::projection::CameraRig,
     calib: &Calibration,
@@ -347,6 +469,8 @@ fn stitch_camera_rig_rgba(
     chart: SphericalMap,
     layout: &StreamLayout,
     samplers: &[impl Fn(f64, f64) -> [f64; 3]],
+    color: YuvColor,
+    mode: OutputColorMode,
 ) -> Vec<u8> {
     let (out_w, out_h) = (viewport_size.width, viewport_size.height);
     let Some(prep_chart) = chart.prepare(f64::from(out_w) / f64::from(out_h)) else {
@@ -372,14 +496,15 @@ fn stitch_camera_rig_rgba(
                 .map(|uv| binding.map_uv(uv[0], uv[1], disp))
         };
         let sub = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0], a[1] - b[1]);
-        sample_rgss(
+        let rgb = sample_rgss(
             uv0,
             finite_diff(ndc, [dx_ndc, 0.0], project, sub, uv0),
             finite_diff(ndc, [0.0, dy_ndc], project, sub, uv0),
             (f64::from(disp.0), f64::from(disp.1)),
             |du, dv| clamped_tap(uv0, clamps[s.camera], du, dv),
             &samplers[binding.stream],
-        )
+        );
+        apply_output_color(rgb, color, mode)
     };
 
     for py in 0..out_h {
@@ -405,6 +530,7 @@ fn stitch_camera_rig_rgba(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stitch_mono_rgba(
     in_map: SphericalMap,
     calib: &Calibration,
@@ -412,6 +538,8 @@ fn stitch_mono_rgba(
     out_map: SphericalMap,
     layout: &StreamLayout,
     samplers: &[impl Fn(f64, f64) -> [f64; 3]],
+    color: YuvColor,
+    mode: OutputColorMode,
 ) -> Vec<u8> {
     let (out_w, out_h) = (viewport_size.width, viewport_size.height);
     let (Some(prep_out), Some(prep_in)) = (
@@ -473,7 +601,7 @@ fn stitch_mono_rgba(
                 } else {
                     (w, h)
                 };
-                sample_rgss(
+                let rgb = sample_rgss(
                     mapped,
                     d_x,
                     d_y,
@@ -495,7 +623,8 @@ fn stitch_mono_rgba(
                         }
                     },
                     sampler,
-                )
+                );
+                apply_output_color(rgb, color, mode)
             } else {
                 [0.0; 3]
             };
@@ -558,6 +687,19 @@ fn sample_yuv420p(p: &Yuv420pPlanes, cw: u32, ch: u32, u: f64, v: f64, conv: Yuv
     }) / 255.0;
     let cb = bilerp(uw, uh, ux, vy, |x, y| p.u[y * uw + x] as f64) / 255.0;
     let cr = bilerp(uw, uh, ux, vy, |x, y| p.v[y * uw + x] as f64) / 255.0;
+    conv.convert(y, cb, cr)
+}
+
+#[inline]
+fn sample_p010(p: &P010Planes, cw: u32, ch: u32, u: f64, v: f64, conv: YuvToRgb) -> [f64; 3] {
+    let (w, h) = (cw as usize, ch as usize);
+    let (uw, uh) = (w / 2, h / 2);
+    let (ux, vy) = (u * uw as f64 - 0.5, v * uh as f64 - 0.5);
+    let y = bilerp(w, h, u * w as f64 - 0.5, v * h as f64 - 0.5, |x, y| {
+        f64::from(p.y[y * w + x])
+    }) / 65535.0;
+    let cb = bilerp(uw, uh, ux, vy, |x, y| f64::from(p.uv[y * w + x * 2])) / 65535.0;
+    let cr = bilerp(uw, uh, ux, vy, |x, y| f64::from(p.uv[y * w + x * 2 + 1])) / 65535.0;
     conv.convert(y, cb, cr)
 }
 
@@ -638,6 +780,7 @@ mod tests {
                 fov_degrees: 50.0,
             }),
             YuvColor::default(),
+            OutputColorMode::Passthrough,
         )
         .unwrap();
         let (l, r) = (&rgba[(16 * 64 + 8) * 4..], &rgba[(16 * 64 + 55) * 4..]);

@@ -1,6 +1,41 @@
-//! Nonlinear YCbCr matrix and range conversion shared by render and delivery paths.
+//! Nonlinear YCbCr matrix/range conversion and single-pass HDR-to-SDR tone-mapping
+//! shared by CPU and GPU render and delivery paths.
 
-pub use reco_interop::format::{YuvColor, YuvMatrix, YuvSampleFormat};
+pub use reco_interop::format::{
+    ColorPrimaries, ColorTransfer, YuvColor, YuvMatrix, YuvSampleFormat,
+};
+
+/// Luminance tone-mapping operator used when converting HDR to SDR.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToneMapOperator {
+    /// ITU-R BT.2390-11 Hermite spline roll-off in perceptual luminance.
+    #[default]
+    Bt2390,
+    /// Luminance-preserving extended Reinhard roll-off (`L * (1 + L / L_white^2) / (1 + L)`).
+    ReinhardExtended,
+}
+
+/// Colour transfer behavior between decoded source frames and the render target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputColorMode {
+    /// Preserve source primaries and transfer characteristics unchanged.
+    #[default]
+    Passthrough,
+    /// Convert HDR or BT.2020 wide-gamut sources into SDR BT.709 `[0, 1]` in the stitch pass.
+    ///
+    /// No-op when the source is already SDR BT.709.
+    ToneMapSdr(ToneMapOperator),
+}
+
+/// Resolve the YCbCr delivery matrix matching the render target after applying `mode`.
+///
+/// Tone-mapped HDR outputs are encoded in BT.709; passthrough outputs retain the source matrix.
+pub const fn effective_delivery_matrix(source: YuvColor, mode: OutputColorMode) -> YuvMatrix {
+    match mode {
+        OutputColorMode::ToneMapSdr(_) if source.is_hdr() => YuvMatrix::Bt709,
+        _ => source.matrix,
+    }
+}
 
 pub(crate) fn yuv_matrix_luma(matrix: YuvMatrix) -> [f32; 3] {
     match matrix {
@@ -10,11 +45,203 @@ pub(crate) fn yuv_matrix_luma(matrix: YuvMatrix) -> [f32; 3] {
     }
 }
 
+/// Pack source YCbCr decode flags and optional HDR-to-SDR tone-mapping mode into `flags.w`.
+///
+/// Bit layout (SYNC_WITH `shaders/video_sampling.wgsl`):
+/// - bit 0: `full_range`
+/// - bits 1..=2: `YuvMatrix` (`0=Bt709`, `1=Bt2020Ncl`, `2=Bt601`)
+/// - bit 3: `YuvSampleFormat::P010`
+/// - bits 4..=5: `ColorTransfer` (`0=Sdr`, `1=Pq`, `2=Hlg`, set only when tone-mapping is active)
+/// - bit 6: `ColorPrimaries::Bt2020` (set only when tone-mapping is active)
+/// - bits 7..=8: tone-map operator (`0=Passthrough`, `1=Bt2390`, `2=ReinhardExtended`)
 #[cfg(feature = "gpu")]
-pub(crate) fn yuv_flags(color: YuvColor) -> u32 {
-    u32::from(color.full_range)
+pub(crate) fn yuv_flags(color: YuvColor, mode: OutputColorMode) -> u32 {
+    let base = u32::from(color.full_range)
         | ((color.matrix as u32) << 1)
-        | (u32::from(color.samples == YuvSampleFormat::P010) << 3)
+        | (u32::from(color.samples == YuvSampleFormat::P010) << 3);
+    match mode {
+        OutputColorMode::ToneMapSdr(op) if color.is_hdr() => {
+            let op_code = match op {
+                ToneMapOperator::Bt2390 => 1u32,
+                ToneMapOperator::ReinhardExtended => 2u32,
+            };
+            base | ((color.transfer as u32) << 4)
+                | (u32::from(color.primaries == ColorPrimaries::Bt2020) << 6)
+                | (op_code << 7)
+        }
+        _ => base,
+    }
+}
+
+// ---- Single-pass HDR-to-SDR tone-mapping (SYNC_WITH `shaders/video_sampling.wgsl`) ----
+
+const PQ_M1: f64 = 2610.0 / 16384.0;
+const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
+const PQ_C1: f64 = 3424.0 / 4096.0;
+const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
+const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
+
+const HLG_A: f64 = 0.17883277;
+const HLG_B: f64 = 0.28466892;
+const HLG_C: f64 = 0.55991073;
+
+const BT709_ALPHA: f64 = 1.09929682680944;
+const BT709_BETA: f64 = 0.018053968510807;
+const BT709_BETA_LIN: f64 = 4.5 * BT709_BETA;
+
+const HDR_PEAK_NITS: f64 = 1000.0;
+const SDR_WHITE_NITS: f64 = 203.0;
+
+#[inline]
+fn pq_eotf(e: f64) -> f64 {
+    if e <= 0.0 {
+        return 0.0;
+    }
+    let ep = e.powf(1.0 / PQ_M2);
+    let num = (ep - PQ_C1).max(0.0);
+    if num <= 0.0 {
+        return 0.0;
+    }
+    let den = (PQ_C2 - PQ_C3 * ep).max(1e-12);
+    (num / den).powf(1.0 / PQ_M1)
+}
+
+#[inline]
+fn pq_oetf(l: f64) -> f64 {
+    if l <= 0.0 {
+        return 0.0;
+    }
+    let lp = l.powf(PQ_M1);
+    ((PQ_C1 + PQ_C2 * lp) / (1.0 + PQ_C3 * lp)).powf(PQ_M2)
+}
+
+#[inline]
+fn hlg_inv_oetf(e: f64) -> f64 {
+    if e <= 0.0 {
+        0.0
+    } else if e <= 0.5 {
+        (e * e) / 3.0
+    } else {
+        (((e - HLG_C) / HLG_A).exp() + HLG_B) / 12.0
+    }
+}
+
+#[inline]
+fn bt709_eotf(e: f64) -> f64 {
+    if e <= 0.0 {
+        0.0
+    } else if e < BT709_BETA_LIN {
+        e / 4.5
+    } else {
+        ((e + (BT709_ALPHA - 1.0)) / BT709_ALPHA).powf(1.0 / 0.45)
+    }
+}
+
+#[inline]
+fn bt709_oetf(l: f64) -> f64 {
+    if l <= 0.0 {
+        0.0
+    } else if l < BT709_BETA {
+        4.5 * l
+    } else {
+        (BT709_ALPHA * l.powf(0.45) - (BT709_ALPHA - 1.0)).clamp(0.0, 1.0)
+    }
+}
+
+/// Apply optional HDR-to-SDR tone-mapping and BT.2020-to-BT.709 gamut compression
+/// to nonlinear R'G'B' in `[0, 1]`.
+///
+/// Mirrors `apply_output_color` in `shaders/video_sampling.wgsl`. Returns `rgb`
+/// unchanged for [`OutputColorMode::Passthrough`] or SDR BT.709 inputs.
+#[inline]
+pub fn apply_output_color(rgb: [f64; 3], color: YuvColor, mode: OutputColorMode) -> [f64; 3] {
+    let OutputColorMode::ToneMapSdr(op) = mode else {
+        return rgb;
+    };
+    if !color.is_hdr() {
+        return rgb;
+    }
+
+    let luma_w = if color.primaries == ColorPrimaries::Bt2020 {
+        [0.2627, 0.6780, 0.0593]
+    } else {
+        [0.2126, 0.7152, 0.0722]
+    };
+
+    // 1. Inverse EOTF into display-referred linear RGB (nits).
+    let rgb_nits = match color.transfer {
+        ColorTransfer::Pq => rgb.map(|c| pq_eotf(c.clamp(0.0, 1.0)) * 10_000.0),
+        ColorTransfer::Hlg => {
+            let scene = rgb.map(|c| hlg_inv_oetf(c.clamp(0.0, 1.0)));
+            let ys = scene[0] * luma_w[0] + scene[1] * luma_w[1] + scene[2] * luma_w[2];
+            let gain = if ys > 0.0 { ys.powf(0.2) } else { 0.0 };
+            scene.map(|c| c * (HDR_PEAK_NITS * gain))
+        }
+        ColorTransfer::Sdr => rgb.map(|c| bt709_eotf(c.clamp(0.0, 1.0)) * SDR_WHITE_NITS),
+    };
+
+    // 2. Luminance-preserving tone-mapping into normalized SDR linear light (1.0 = SDR white).
+    let mut rgb_sdr = if color.transfer == ColorTransfer::Sdr {
+        rgb_nits.map(|c| c / SDR_WHITE_NITS)
+    } else {
+        let y_in = rgb_nits[0] * luma_w[0] + rgb_nits[1] * luma_w[1] + rgb_nits[2] * luma_w[2];
+        if y_in <= 0.0 {
+            [0.0; 3]
+        } else {
+            let scale = match op {
+                ToneMapOperator::Bt2390 => {
+                    let e_max = pq_oetf(HDR_PEAK_NITS / 10_000.0);
+                    let max_lum = pq_oetf(SDR_WHITE_NITS / 10_000.0) / e_max;
+                    let ks = 1.5 * max_lum - 0.5;
+                    let e1 = (pq_oetf((y_in / 10_000.0).min(1.0)) / e_max).clamp(0.0, 1.0);
+                    let e2 = if e1 < ks {
+                        e1
+                    } else {
+                        let t = ((e1 - ks) / (1.0 - ks)).clamp(0.0, 1.0);
+                        let t2 = t * t;
+                        let t3 = t2 * t;
+                        (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+                            + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+                            + (-2.0 * t3 + 3.0 * t2) * max_lum
+                    };
+                    let y_out_nits = pq_eotf(e2 * e_max) * 10_000.0;
+                    (y_out_nits / y_in) / SDR_WHITE_NITS
+                }
+                ToneMapOperator::ReinhardExtended => {
+                    let l_in = y_in / SDR_WHITE_NITS;
+                    let l_white = HDR_PEAK_NITS / SDR_WHITE_NITS;
+                    let l_out =
+                        (l_in * (1.0 + l_in / (l_white * l_white)) / (1.0 + l_in)).clamp(0.0, 1.0);
+                    l_out / y_in
+                }
+            };
+            rgb_nits.map(|c| c * scale)
+        }
+    };
+
+    // 3. BT.2020 -> BT.709 linear matrix (ITU-R BT.2087) + soft luminance-preserving gamut clip.
+    if color.primaries == ColorPrimaries::Bt2020 {
+        let [r, g, b] = rgb_sdr;
+        rgb_sdr = [
+            1.6604910 * r - 0.5876411 * g - 0.0728499 * b,
+            -0.1245505 * r + 1.1328999 * g - 0.0083494 * b,
+            -0.0181508 * r - 0.1005789 * g + 1.1187297 * b,
+        ];
+    }
+    let y709 = (0.2126 * rgb_sdr[0] + 0.7152 * rgb_sdr[1] + 0.0722 * rgb_sdr[2]).clamp(0.0, 1.0);
+    let min_c = rgb_sdr[0].min(rgb_sdr[1]).min(rgb_sdr[2]);
+    if min_c < 0.0 {
+        let t = y709 / (y709 - min_c).max(1e-7);
+        rgb_sdr = rgb_sdr.map(|c| y709 + (c - y709) * t);
+    }
+    let max_c = rgb_sdr[0].max(rgb_sdr[1]).max(rgb_sdr[2]);
+    if max_c > 1.0 {
+        let t = (1.0 - y709) / (max_c - y709).max(1e-7);
+        rgb_sdr = rgb_sdr.map(|c| y709 + (c - y709) * t);
+    }
+
+    // 4. BT.709 OETF into nonlinear SDR R'G'B'.
+    rgb_sdr.map(|c| bt709_oetf(c.clamp(0.0, 1.0)))
 }
 
 pub(crate) fn yuv_encode_range(color: YuvColor) -> (f32, f32, f32) {
@@ -253,6 +480,7 @@ pub(crate) mod tests {
                 matrix: YuvMatrix::Bt2020Ncl,
                 full_range,
                 samples: YuvSampleFormat::P010,
+                ..Default::default()
             };
             let [y, cb, cr] = code.map(unorm);
             assert!(
@@ -301,5 +529,107 @@ pub(crate) mod tests {
                 [y; 3]
             );
         }
+    }
+
+    #[test]
+    fn hdr_tone_mapping_invariants_monotonicity_and_passthrough() {
+        let sdr = YuvColor::default();
+        let sample = [0.25, 0.55, 0.85];
+        for op in [ToneMapOperator::Bt2390, ToneMapOperator::ReinhardExtended] {
+            assert_eq!(
+                apply_output_color(sample, sdr, OutputColorMode::ToneMapSdr(op)),
+                sample
+            );
+            assert_eq!(
+                effective_delivery_matrix(sdr, OutputColorMode::ToneMapSdr(op)),
+                YuvMatrix::Bt709
+            );
+        }
+
+        let hdr_cases = [
+            YuvColor {
+                matrix: YuvMatrix::Bt2020Ncl,
+                transfer: ColorTransfer::Pq,
+                primaries: ColorPrimaries::Bt2020,
+                ..Default::default()
+            },
+            YuvColor {
+                matrix: YuvMatrix::Bt2020Ncl,
+                transfer: ColorTransfer::Hlg,
+                primaries: ColorPrimaries::Bt2020,
+                ..Default::default()
+            },
+            YuvColor {
+                matrix: YuvMatrix::Bt2020Ncl,
+                transfer: ColorTransfer::Sdr,
+                primaries: ColorPrimaries::Bt2020,
+                ..Default::default()
+            },
+        ];
+
+        for color in hdr_cases {
+            assert_eq!(
+                apply_output_color(sample, color, OutputColorMode::Passthrough),
+                sample
+            );
+            assert_eq!(
+                effective_delivery_matrix(color, OutputColorMode::Passthrough),
+                YuvMatrix::Bt2020Ncl
+            );
+
+            for op in [ToneMapOperator::Bt2390, ToneMapOperator::ReinhardExtended] {
+                let mode = OutputColorMode::ToneMapSdr(op);
+                assert_eq!(effective_delivery_matrix(color, mode), YuvMatrix::Bt709);
+
+                // Black stays exact black and neutral ramp stays strictly bounded and monotonic.
+                assert_eq!(apply_output_color([0.0; 3], color, mode), [0.0; 3]);
+                let mut prev = -1.0f64;
+                for step in 0..=100 {
+                    let v = f64::from(step) / 100.0;
+                    let out = apply_output_color([v; 3], color, mode);
+                    assert!(
+                        out.iter()
+                            .all(|&c| c.is_finite() && (0.0..=1.0).contains(&c))
+                    );
+                    assert!(
+                        (out[0] - out[1]).abs() < 1e-6 && (out[1] - out[2]).abs() < 1e-6,
+                        "neutral color shifted hue: {out:?}"
+                    );
+                    assert!(
+                        out[0] + 1e-9 >= prev,
+                        "non-monotonic tone-map at step {step}: {prev} -> {}",
+                        out[0]
+                    );
+                    prev = out[0];
+                }
+                assert!(
+                    prev > 0.95,
+                    "peak white compressed too aggressively: {prev}"
+                );
+
+                // Out-of-BT.709-gamut BT.2020 primaries stay finite and inside [0, 1].
+                for primary in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+                    let out = apply_output_color(primary, color, mode);
+                    assert!(
+                        out.iter()
+                            .all(|&c| c.is_finite() && (0.0..=1.0).contains(&c)),
+                        "out-of-range primary {primary:?} -> {out:?}"
+                    );
+                }
+            }
+        }
+
+        // BT.2390 leaves HLG 50% midtones (~50.7 nits, below KS) untouched relative to BT.709 OETF.
+        let hlg = hdr_cases[1];
+        let mid = apply_output_color(
+            [0.5; 3],
+            hlg,
+            OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
+        );
+        let expected_mid = bt709_oetf((1000.0 * (1.0f64 / 12.0).powf(1.2)) / SDR_WHITE_NITS);
+        assert!(
+            (mid[0] - expected_mid).abs() < 1e-5,
+            "{mid:?} vs {expected_mid}"
+        );
     }
 }

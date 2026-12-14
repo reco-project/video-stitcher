@@ -38,14 +38,20 @@ use std::time::{Duration, Instant};
 use reco_core::calibration::{Calibration, FrameSync};
 use reco_core::geometry::RenderPose;
 use reco_core::projection::{FitMapRequest, SEAM_OFFSET_RANGE, SphericalMap};
+use reco_core::render::color::{
+    OutputColorMode, ToneMapOperator, YuvColor, YuvMatrix, effective_delivery_matrix,
+};
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::{FrameProgress, RunCompletion, Session, SessionError, SinkOptions};
 use reco_core::sink::{DeliveryFormat, SinkError};
 use reco_core::source::FrameSource;
 
 use crate::egress::{StreamMonitor, StreamStatus};
+use crate::ffmpeg::ColorMetadata;
 use crate::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
-use crate::output::{AudioMode, BitDepth, Codec, Container, Quality};
+use crate::output::{
+    AudioMode, BitDepth, BitDepthPolicy, Codec, Container, Quality, ToneMapPolicy,
+};
 use crate::source::{OpenedSource, SourceOpenOptions, SourceSpec};
 use crate::stacked_video::encoder::{StackedEncoder, StackedEncoderConfig};
 use crate::stacked_video::replay::ReplayRecordingSource;
@@ -309,8 +315,12 @@ impl ReplayConfig {
 /// Declarative configuration for [`run_stitch_job`].
 #[derive(Debug, Clone, Default)]
 pub struct StitchConfig {
-    /// Output codec (`None` = auto: 8-bit H.264 for SDR, 10-bit HEVC Main 10 for HDR).
+    /// Output codec (`None` = auto: 8-bit H.264 for SDR, 10-bit HEVC Main 10 for HDR passthrough).
     pub codec: Option<Codec>,
+    /// Output bit-depth policy (`Auto`, `Eight`, or `Ten`).
+    pub bit_depth: BitDepthPolicy,
+    /// HDR-to-SDR tone-mapping policy (`Auto`, `Off`, `Bt2390`, or `Reinhard`).
+    pub tone_map: ToneMapPolicy,
     /// Output quality preset or numeric value (`0..=100`).
     pub quality: Quality,
     /// Output container (`None` = inferred from output path / URL).
@@ -479,7 +489,19 @@ pub fn run_stitch_job(
     let (out_w, out_h, resolved_fixed_pose, resolved_chart) =
         resolve_geometry(&cal, &config.geometry)?;
 
-    if config.codec.is_some() || config.encoder_name.is_some() || config.cpu_stitch {
+    if config.bit_depth == BitDepthPolicy::Ten {
+        #[cfg(feature = "gpu")]
+        let cpu_only = config.cpu_stitch;
+        #[cfg(not(feature = "gpu"))]
+        let cpu_only = true;
+        if cpu_only {
+            return Err(StitchError::Other(
+                "10-bit export requires GPU rendering (CPU stitching only supports 8-bit output)"
+                    .into(),
+            ));
+        }
+        preflight_encoder(out_w, out_h, BitDepth::Ten, container, &config)?;
+    } else if config.codec.is_some() || config.encoder_name.is_some() || config.cpu_stitch {
         preflight_encoder(out_w, out_h, BitDepth::Eight, container, &config)?;
     }
 
@@ -513,27 +535,28 @@ pub fn run_stitch_job(
     if !source_color.is_empty() {
         log::info!("Source colour metadata: {source_color}");
     }
-    let bit_depth = if source_color.is_hdr() {
-        BitDepth::Ten
-    } else {
-        BitDepth::Eight
-    };
+    #[cfg(feature = "gpu")]
+    let gpu_rendering = gpu.is_some();
+    #[cfg(not(feature = "gpu"))]
+    let gpu_rendering = false;
+
+    let plan = resolve_delivery_plan(
+        source_color,
+        opened.yuv_color(),
+        &config,
+        container,
+        &output,
+        gpu_rendering,
+    )?;
+    let bit_depth = plan.bit_depth;
     if bit_depth == BitDepth::Ten {
-        #[cfg(feature = "gpu")]
-        let gpu_rendering = gpu.is_some();
-        #[cfg(not(feature = "gpu"))]
-        let gpu_rendering = false;
-        if !gpu_rendering {
-            return Err(StitchError::Other(
-                "10-bit HDR export requires GPU rendering (CPU stitching only supports 8-bit output)".into(),
-            ));
-        }
-        if config.codec.is_some_and(|c| c != Codec::HEVC) {
-            return Err(StitchError::Other(
-                "10-bit HDR export requires HEVC Main 10".into(),
-            ));
-        }
-        log::info!("Selected 10-bit HDR delivery (P010LE, HEVC Main 10)");
+        log::info!(
+            "Selected 10-bit delivery (P010LE, HEVC Main 10, color: {})",
+            plan.encoder_color
+        );
+    }
+    if let OutputColorMode::ToneMapSdr(op) = plan.output_color_mode {
+        log::info!("Enabled single-pass HDR-to-SDR tone-mapping ({op:?} -> BT.709)");
     }
 
     preflight_encoder(out_w, out_h, bit_depth, container, &config)?;
@@ -572,6 +595,7 @@ pub fn run_stitch_job(
     )?;
 
     session.set_show_seam_line(config.show_seam_line);
+    session.set_output_color_mode(plan.output_color_mode);
     if let Some(chart) = resolved_chart {
         session.set_output_chart_override(Some(chart))?;
     }
@@ -588,7 +612,7 @@ pub fn run_stitch_job(
     };
     let file_source = opened.is_seekable();
     source = opened.into_frame_source();
-    let output_color = reco_core::render::color::YuvColor::delivery(source.yuv_color().matrix);
+    let output_color = YuvColor::delivery(plan.delivery_matrix);
     let start_frame = resolved_window.start_frame();
 
     let setup_result = (|| -> Result<_, StitchError> {
@@ -648,7 +672,7 @@ pub fn run_stitch_job(
             stream_url: config.stream_url.take(),
             interrupted: Some(interrupted.clone()),
             network_timeout: None,
-            color_metadata: source_color,
+            color_metadata: plan.encoder_color,
             metadata_comment: config.metadata_comment.clone(),
             low_latency: false,
         };
@@ -933,6 +957,109 @@ fn resolve_geometry(
             Ok((width, height, None, Some(chart)))
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeliveryPlan {
+    bit_depth: BitDepth,
+    output_color_mode: OutputColorMode,
+    encoder_color: ColorMetadata,
+    delivery_matrix: YuvMatrix,
+}
+
+fn resolve_delivery_plan(
+    source_color: ColorMetadata,
+    source_yuv: YuvColor,
+    config: &StitchConfig,
+    container: Container,
+    output: &Path,
+    gpu_rendering: bool,
+) -> Result<DeliveryPlan, StitchError> {
+    let source_is_hdr = source_color.is_hdr() || source_yuv.is_hdr();
+    let network_or_flv = container == Container::Flv
+        || config.stream_url.is_some()
+        || crate::output::is_network_destination(output);
+    let encoder_forbids_10bit = config
+        .encoder_name
+        .as_deref()
+        .is_some_and(|name| !VideoEncoder::supports_10bit_encoder(name));
+    let target_forbids_10bit = !gpu_rendering
+        || network_or_flv
+        || config.codec.is_some_and(|c| c != Codec::HEVC)
+        || encoder_forbids_10bit;
+
+    let output_color_mode = if !source_is_hdr {
+        if matches!(
+            config.tone_map,
+            ToneMapPolicy::Bt2390 | ToneMapPolicy::Reinhard
+        ) {
+            log::info!("Tone-mapping ignored for SDR source");
+        }
+        OutputColorMode::Passthrough
+    } else {
+        match config.tone_map {
+            ToneMapPolicy::Bt2390 => OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
+            ToneMapPolicy::Reinhard => {
+                OutputColorMode::ToneMapSdr(ToneMapOperator::ReinhardExtended)
+            }
+            ToneMapPolicy::Off => OutputColorMode::Passthrough,
+            ToneMapPolicy::Auto => {
+                if config.bit_depth == BitDepthPolicy::Eight
+                    || (config.bit_depth == BitDepthPolicy::Auto && target_forbids_10bit)
+                {
+                    OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390)
+                } else {
+                    OutputColorMode::Passthrough
+                }
+            }
+        }
+    };
+
+    let bit_depth = match config.bit_depth {
+        BitDepthPolicy::Ten => BitDepth::Ten,
+        BitDepthPolicy::Eight => BitDepth::Eight,
+        BitDepthPolicy::Auto => {
+            if source_is_hdr && matches!(output_color_mode, OutputColorMode::Passthrough) {
+                BitDepth::Ten
+            } else {
+                BitDepth::Eight
+            }
+        }
+    };
+
+    if bit_depth == BitDepth::Ten {
+        if !gpu_rendering {
+            return Err(StitchError::Other(
+                "10-bit export requires GPU rendering (CPU stitching only supports 8-bit output)"
+                    .into(),
+            ));
+        }
+        if config.codec.is_some_and(|c| c != Codec::HEVC) {
+            return Err(StitchError::Other(
+                "10-bit export requires HEVC Main 10".into(),
+            ));
+        }
+        if network_or_flv {
+            return Err(StitchError::Other(
+                "10-bit HEVC output is incompatible with FLV or RTMP".into(),
+            ));
+        }
+    }
+
+    let tone_mapped = source_is_hdr && matches!(output_color_mode, OutputColorMode::ToneMapSdr(_));
+    let encoder_color = if tone_mapped || (bit_depth == BitDepth::Ten && source_color.is_empty()) {
+        ColorMetadata::sdr_bt709()
+    } else {
+        source_color
+    };
+    let delivery_matrix = effective_delivery_matrix(source_yuv, output_color_mode);
+
+    Ok(DeliveryPlan {
+        bit_depth,
+        output_color_mode,
+        encoder_color,
+        delivery_matrix,
+    })
 }
 
 fn preflight_encoder(
@@ -1618,6 +1745,194 @@ mod tests {
             );
             let frame = dec.next_frame().unwrap().unwrap();
             assert!(*frame.y.iter().min().unwrap() > 100);
+        }
+    }
+
+    #[test]
+    fn resolve_delivery_plan_policy_matrix() {
+        use ffmpeg_next::color::{Primaries, Space, TransferCharacteristic};
+        use reco_core::render::color::{ColorPrimaries, ColorTransfer};
+
+        let hdr_meta = ColorMetadata {
+            primaries: Some(Primaries::BT2020),
+            transfer: Some(TransferCharacteristic::ARIB_STD_B67),
+            space: Some(Space::BT2020NCL),
+        };
+        let hdr_yuv = YuvColor {
+            matrix: YuvMatrix::Bt2020Ncl,
+            transfer: ColorTransfer::Hlg,
+            primaries: ColorPrimaries::Bt2020,
+            ..Default::default()
+        };
+        let sdr_meta = ColorMetadata::default();
+        let sdr_yuv = YuvColor::default();
+        let mp4 = Path::new("out.mp4");
+        let flv = Path::new("out.flv");
+
+        // HDR + Auto + GPU + MP4 => 10-bit passthrough.
+        let p = resolve_delivery_plan(
+            hdr_meta,
+            hdr_yuv,
+            &StitchConfig::default(),
+            Container::Mp4,
+            mp4,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                p.bit_depth,
+                p.output_color_mode,
+                p.encoder_color,
+                p.delivery_matrix
+            ),
+            (
+                BitDepth::Ten,
+                OutputColorMode::Passthrough,
+                hdr_meta,
+                YuvMatrix::Bt2020Ncl
+            )
+        );
+
+        // HDR + Auto + (H.264 / FLV / RTMP / CPU / BitDepthPolicy::Eight) => 8-bit BT.2390 SDR BT.709.
+        for (cfg, container, path, gpu) in [
+            (
+                StitchConfig {
+                    codec: Some(Codec::H264),
+                    ..Default::default()
+                },
+                Container::Mp4,
+                mp4,
+                true,
+            ),
+            (
+                StitchConfig {
+                    encoder_name: Some("libx264".into()),
+                    ..Default::default()
+                },
+                Container::Mp4,
+                mp4,
+                true,
+            ),
+            (StitchConfig::default(), Container::Flv, flv, true),
+            (
+                StitchConfig {
+                    stream_url: Some("rtmp://127.0.0.1/live/k".into()),
+                    ..Default::default()
+                },
+                Container::Mp4,
+                mp4,
+                true,
+            ),
+            (StitchConfig::default(), Container::Mp4, mp4, false),
+            (
+                StitchConfig {
+                    bit_depth: BitDepthPolicy::Eight,
+                    ..Default::default()
+                },
+                Container::Mp4,
+                mp4,
+                true,
+            ),
+        ] {
+            let p = resolve_delivery_plan(hdr_meta, hdr_yuv, &cfg, container, path, gpu).unwrap();
+            assert_eq!(p.bit_depth, BitDepth::Eight);
+            assert_eq!(
+                p.output_color_mode,
+                OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390)
+            );
+            assert_eq!(p.encoder_color, ColorMetadata::sdr_bt709());
+            assert_eq!(p.delivery_matrix, YuvMatrix::Bt709);
+        }
+
+        // SDR + BitDepthPolicy::Ten + GPU => 10-bit HEVC with explicit BT.709 tags.
+        let p = resolve_delivery_plan(
+            sdr_meta,
+            sdr_yuv,
+            &StitchConfig {
+                bit_depth: BitDepthPolicy::Ten,
+                ..Default::default()
+            },
+            Container::Mp4,
+            mp4,
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.bit_depth, BitDepth::Ten);
+        assert_eq!(p.output_color_mode, OutputColorMode::Passthrough);
+        assert_eq!(p.encoder_color, ColorMetadata::sdr_bt709());
+        assert_eq!(p.delivery_matrix, YuvMatrix::Bt709);
+
+        // HDR + BitDepthPolicy::Ten + ToneMapPolicy::Reinhard => 10-bit tone-mapped BT.709.
+        let p = resolve_delivery_plan(
+            hdr_meta,
+            hdr_yuv,
+            &StitchConfig {
+                bit_depth: BitDepthPolicy::Ten,
+                tone_map: ToneMapPolicy::Reinhard,
+                ..Default::default()
+            },
+            Container::Mp4,
+            mp4,
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.bit_depth, BitDepth::Ten);
+        assert_eq!(
+            p.output_color_mode,
+            OutputColorMode::ToneMapSdr(ToneMapOperator::ReinhardExtended)
+        );
+        assert_eq!(p.encoder_color, ColorMetadata::sdr_bt709());
+        assert_eq!(p.delivery_matrix, YuvMatrix::Bt709);
+
+        // Explicit contradictions fail fast.
+        for (cfg, container, path, gpu, needle) in [
+            (
+                StitchConfig {
+                    tone_map: ToneMapPolicy::Off,
+                    codec: Some(Codec::H264),
+                    ..Default::default()
+                },
+                Container::Mp4,
+                mp4,
+                true,
+                "HEVC Main 10",
+            ),
+            (
+                StitchConfig {
+                    tone_map: ToneMapPolicy::Off,
+                    ..Default::default()
+                },
+                Container::Mp4,
+                mp4,
+                false,
+                "requires GPU rendering",
+            ),
+            (
+                StitchConfig {
+                    bit_depth: BitDepthPolicy::Ten,
+                    codec: Some(Codec::H264),
+                    ..Default::default()
+                },
+                Container::Mp4,
+                mp4,
+                true,
+                "HEVC Main 10",
+            ),
+            (
+                StitchConfig {
+                    bit_depth: BitDepthPolicy::Ten,
+                    ..Default::default()
+                },
+                Container::Flv,
+                flv,
+                true,
+                "incompatible with FLV or RTMP",
+            ),
+        ] {
+            let err =
+                resolve_delivery_plan(hdr_meta, hdr_yuv, &cfg, container, path, gpu).unwrap_err();
+            assert!(err.to_string().contains(needle), "unexpected error: {err}");
         }
     }
 }

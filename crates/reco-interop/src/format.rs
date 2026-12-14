@@ -27,7 +27,29 @@ pub enum YuvSampleFormat {
     P010,
 }
 
-/// Matrix, range, and sample storage of a YCbCr image.
+/// Transfer characteristics (ITU-T H.273) relevant to SDR/HDR rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorTransfer {
+    /// Standard dynamic range (BT.709 / sRGB / unspecified).
+    #[default]
+    Sdr = 0,
+    /// Perceptual Quantizer (SMPTE ST 2084 / HDR10).
+    Pq = 1,
+    /// Hybrid Log-Gamma (ARIB STD-B67).
+    Hlg = 2,
+}
+
+/// Colour primaries (ITU-T H.273) relevant to SDR/HDR gamut mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorPrimaries {
+    /// BT.709 / sRGB (or unspecified SDR).
+    #[default]
+    Bt709 = 0,
+    /// BT.2020 / BT.2100 wide colour gamut.
+    Bt2020 = 1,
+}
+
+/// Matrix, range, sample storage, and colourimetry of a YCbCr image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct YuvColor {
     /// Matrix relating nonlinear RGB to YCbCr.
@@ -36,16 +58,28 @@ pub struct YuvColor {
     pub full_range: bool,
     /// Sample storage and normalization.
     pub samples: YuvSampleFormat,
+    /// Transfer function (`Sdr`, `Pq`, or `Hlg`).
+    pub transfer: ColorTransfer,
+    /// Colour primaries (`Bt709` or `Bt2020`).
+    pub primaries: ColorPrimaries,
 }
 
 impl YuvColor {
-    /// Rendered delivery uses 8-bit limited-range samples in the source matrix.
+    /// Rendered delivery uses 8-bit limited-range samples in the target matrix.
     pub const fn delivery(matrix: YuvMatrix) -> Self {
         Self {
             matrix,
             full_range: false,
             samples: YuvSampleFormat::Unorm8,
+            transfer: ColorTransfer::Sdr,
+            primaries: ColorPrimaries::Bt709,
         }
+    }
+
+    /// Whether this image carries an HDR transfer function or BT.2020 colourimetry.
+    pub const fn is_hdr(self) -> bool {
+        !matches!(self.transfer, ColorTransfer::Sdr)
+            || matches!(self.primaries, ColorPrimaries::Bt2020)
     }
 }
 

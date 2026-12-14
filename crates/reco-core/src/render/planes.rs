@@ -40,3 +40,17 @@ pub struct Nv12Planes<'a> {
     /// Interleaved UV (CbCr) plane, half resolution in each dimension.
     pub uv: &'a [u8],
 }
+
+/// Borrowed 10-bit P010 plane references for pipeline input.
+///
+/// Samples are tightly packed MSB-aligned 10-bit codes (`code << 6` in each
+/// `u16`), matching hardware P010 / `R16Unorm` + `Rg16Unorm` normalization:
+/// - `y`: `width * height` `u16` samples
+/// - `uv`: `width * (height/2)` `u16` samples (interleaved U,V pairs)
+#[derive(Clone, Copy)]
+pub struct P010Planes<'a> {
+    /// Y (luma) plane, full resolution.
+    pub y: &'a [u16],
+    /// Interleaved UV (CbCr) plane, half resolution in each dimension.
+    pub uv: &'a [u16],
+}
