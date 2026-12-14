@@ -244,7 +244,7 @@ impl Playback {
             return Ok(false);
         }
 
-        if self.is_live() {
+        if self.is_live() || self.frame_duration.is_zero() {
             return self.advance(false);
         }
 
@@ -262,11 +262,7 @@ impl Playback {
         // Drift-free target: where the playhead SHOULD be based on wall
         // clock, not based on when the last advance happened.
         let elapsed = now.duration_since(start);
-        let frames_since_start = if self.frame_duration.is_zero() {
-            1
-        } else {
-            (elapsed.as_secs_f64() / self.frame_duration.as_secs_f64()) as u64
-        };
+        let frames_since_start = (elapsed.as_secs_f64() / self.frame_duration.as_secs_f64()) as u64;
         let target_frame = start_frame.saturating_add(frames_since_start);
 
         if self.frame_index >= target_frame {
@@ -277,7 +273,7 @@ impl Playback {
         const MAX_CATCHUP_FRAMES: u64 = 2;
         let behind = target_frame - self.frame_index;
         let advanced = self.advance(false)?;
-        if advanced && !self.frame_duration.is_zero() && behind > MAX_CATCHUP_FRAMES {
+        if advanced && behind > MAX_CATCHUP_FRAMES {
             // Drop accumulated stall debt so subsequent ticks pace at 1x instead of
             // bursting queued frames at the UI timer rate.
             self.playback_anchor = Some((now, self.frame_index));
@@ -904,5 +900,18 @@ mod tests {
             );
         }
         assert_eq!(playback.frame_index(), stalled_frame + 1);
+
+        // Zero frame_duration advances continuously to EOF (used by drain tests).
+        playback.frame_duration = Duration::ZERO;
+        while playback.state() == PlayState::Playing {
+            assert!(
+                Instant::now() < deadline,
+                "zero-duration playback did not reach EOF"
+            );
+            let _ = playback.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(playback.state(), PlayState::Finished);
+        assert_eq!(playback.frame_index(), 12);
     }
 }

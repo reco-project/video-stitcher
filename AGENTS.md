@@ -69,9 +69,9 @@ cargo run --release -p reco-cli --features profiling -- stitch left.mp4 right.mp
   (`test-cpu-boundaries`), and rustdoc under `RUSTDOCFLAGS="-D warnings"`
   (`doc`). Feature-gated code compiles in specific lanes - skipping a lane ships
   code no compiler ever saw. Run the relevant matrix lanes locally before pushing.
-- Keep commit messages and PR descriptions concise and technical (what
-  changed + why), especially when written by an AI agent - no filler, no
-  marketing tone
+- Keep commit messages and PR descriptions short and scannable (a few terse
+  bullets covering what changed + why, plus verification), with no filler,
+  prose walls, or marketing tone
 - `profiling` feature: opt-in `tracing` + `tracing-chrome` instrumentation (zero-cost when off)
 
 ## Context

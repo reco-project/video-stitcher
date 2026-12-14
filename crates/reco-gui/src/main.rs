@@ -1313,6 +1313,17 @@ impl AppState {
                 .is_some_and(|bridge| bridge.session().has_sinks())
     }
 
+    fn is_coverage_clamp_deferred(&mut self) -> bool {
+        match self.coverage_reclamp_after {
+            Some(deadline) if Instant::now() < deadline => true,
+            Some(_) => {
+                self.coverage_reclamp_after = None;
+                false
+            }
+            None => false,
+        }
+    }
+
     /// Redraw the accepted frame, preparing a new selection when one is available.
     fn render_current(&mut self) -> Option<slint::Image> {
         let session = self.bridge.as_mut()?.session_mut();
@@ -1320,7 +1331,8 @@ impl AppState {
             log::error!("Preview preparation failed: {e}");
             return None;
         }
-        if !self.lens_preview_active && !self.clamp_targets() {
+        if !self.lens_preview_active && !self.is_coverage_clamp_deferred() && !self.clamp_targets()
+        {
             return None;
         }
         let frame = self.playback.preview()?;
@@ -1410,11 +1422,8 @@ impl AppState {
 
     /// Refit input after geometry changes, reporting whether a redraw is needed.
     fn resolve_camera(&mut self) -> bool {
-        if let Some(deadline) = self.coverage_reclamp_after {
-            if Instant::now() < deadline {
-                return false;
-            }
-            self.coverage_reclamp_after = None;
+        if self.is_coverage_clamp_deferred() {
+            return false;
         }
         let before = self.pose.current_pose();
         self.clamp_targets();
@@ -4119,8 +4128,11 @@ fn main() -> anyhow::Result<()> {
             // not need vsync alignment. When playback is active we
             // nudge Slint to keep redrawing so BeforeRendering fires
             // even if nothing marked the window dirty yet.
+            let reclamp_due = s
+                .coverage_reclamp_after
+                .is_some_and(|deadline| Instant::now() >= deadline);
             if let Some(app) = app_weak.upgrade()
-                && (app.get_playing() || s.preview_dirty)
+                && (app.get_playing() || s.preview_dirty || reclamp_due)
             {
                 app.window().request_redraw();
             }

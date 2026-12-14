@@ -960,6 +960,7 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
     );
     assert!(state.coverage_reclamp_after.is_some());
     assert!(!state.resolve_camera());
+    let _ = state.render_current();
     assert_eq!(
         state
             .bridge
@@ -968,7 +969,7 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
             .session()
             .coverage_max_fov_degrees(),
         None,
-        "debounce window must skip coverage rebuild during active drags"
+        "debounce window must skip coverage rebuild across both resolve_camera and render_current"
     );
     state.coverage_reclamp_after = Some(Instant::now() - Duration::from_millis(1));
     let _ = state.resolve_camera();
