@@ -2553,8 +2553,20 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
     let snap_b = paced.telemetry_snapshot();
     assert_eq!(snap_b.health.status, SessionHealthStatus::Healthy);
     assert_eq!(snap_b.health.deadline_misses, 0);
-    assert_eq!(snap_b.backpressure_stalls, 0);
-    assert_eq!(snap_b.avg_sink_wait_ms, 0.0);
+    assert_ne!(
+        snap_b.bottleneck,
+        crate::telemetry::PipelineBottleneck::Sink
+    );
+    assert!(
+        snap_b.backpressure_ms < 5.0,
+        "25 ms pacing sleep must be excluded from backpressure_ms (only tiny return/mutex glue remains), got {}",
+        snap_b.backpressure_ms
+    );
+    assert!(
+        snap_b.avg_sink_wait_ms < 2.0,
+        "25 ms pacing sleep must be excluded from avg_sink_wait_ms, got {}",
+        snap_b.avg_sink_wait_ms
+    );
     assert!(snap_b.avg_encode_worker_ms < 5.0);
 }
 
@@ -2889,4 +2901,106 @@ fn prepared_preview_render_syncs_sink_window_epochs() {
         "stale 25 ms pre-switch encode samples leaked past prepared-render epoch sync: {}",
         snap.avg_encode_worker_ms
     );
+}
+
+#[test]
+fn finished_encoder_rolling_metrics_preserve_final_snapshot_and_expire_on_resumed_render() {
+    use crate::telemetry::{PipelineBottleneck, SinkHealth, TelemetrySink, TelemetrySnapshot};
+
+    struct SlowEncoderSink {
+        sleep: Duration,
+    }
+    impl OutputSink for SlowEncoderSink {
+        fn name(&self) -> &str {
+            "slow_rec"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            std::thread::sleep(self.sleep);
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    struct CaptureTelemetry(Arc<Mutex<Vec<TelemetrySnapshot>>>);
+    impl TelemetrySink for CaptureTelemetry {
+        fn on_snapshot(&mut self, snapshot: &TelemetrySnapshot) {
+            self.0.lock().unwrap().push(snapshot.clone());
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut s = stereo_session();
+    s.set_nominal_fps(60.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    s.set_telemetry_sink(Box::new(CaptureTelemetry(Arc::clone(&captured))), 100);
+    // Depth-2 queue accepts 2 frames without render-thread backpressure, so only the
+    // threaded worker's 25 ms avg_consume_ms (> 16.67 ms period) triggers Degraded + Sink.
+    s.add_sink(
+        Box::new(SlowEncoderSink {
+            sleep: Duration::from_millis(25),
+        }),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+
+    let frame = yuv_frame(&[80, 120], false);
+    s.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    s.finish_sinks().unwrap();
+
+    // (a) Immediately after finish_sinks(), both the emitted final TelemetrySink snapshot
+    //     and telemetry_snapshot() preserve the finished encoder's metrics and Degraded/Sink state.
+    let emitted_final = captured
+        .lock()
+        .unwrap()
+        .last()
+        .expect("finish_sinks must emit final snapshot")
+        .clone();
+    let snap_after_finish = s.telemetry_snapshot();
+    for (label, snap) in [
+        ("emitted final", &emitted_final),
+        ("immediate snapshot", &snap_after_finish),
+    ] {
+        assert_eq!(snap.sinks.len(), 1, "{label}");
+        assert_eq!(snap.sinks[0].health, SinkHealth::Finished, "{label}");
+        assert_eq!(snap.sinks[0].frames_consumed, 2, "{label}");
+        assert!(
+            snap.sinks[0].avg_consume_ms >= 18.0,
+            "{label}: expected preserved ~25 ms avg_consume_ms, got {}",
+            snap.sinks[0].avg_consume_ms
+        );
+        assert!(
+            snap.avg_encode_worker_ms >= 18.0,
+            "{label}: expected preserved ~25 ms avg_encode_worker_ms, got {}",
+            snap.avg_encode_worker_ms
+        );
+        assert_eq!(snap.health.status, SessionHealthStatus::Degraded, "{label}");
+        assert_eq!(snap.bottleneck, PipelineBottleneck::Sink, "{label}");
+    }
+
+    // (b) Resuming rendering at the exact same 60 fps and realtime deadline mode (without
+    //     changing FPS/deadline or attaching a new sink) expires the retired Finished encoder's
+    //     rolling metrics while preserving its lifetime counters.
+    for i in 2..5i64 {
+        s.render_frame(&frame, RenderPose::default(), Some(i * 16_667))
+            .unwrap();
+    }
+    let snap_resumed = s.telemetry_snapshot();
+    assert!(snap_resumed.realtime_deadline);
+    assert_eq!(snap_resumed.frames_processed, 5);
+    assert_eq!(snap_resumed.sinks.len(), 1);
+    assert_eq!(snap_resumed.sinks[0].health, SinkHealth::Finished);
+    assert_eq!(snap_resumed.sinks[0].frames_consumed, 2);
+    assert_eq!(snap_resumed.sinks[0].avg_consume_ms, 0.0);
+    assert!(!snap_resumed.sinks[0].backpressure_recent);
+    assert_eq!(snap_resumed.avg_encode_worker_ms, 0.0);
+    assert_eq!(snap_resumed.health.status, SessionHealthStatus::Healthy);
+    assert_ne!(snap_resumed.bottleneck, PipelineBottleneck::Sink);
 }

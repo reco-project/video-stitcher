@@ -605,20 +605,20 @@ impl MediaPacer {
         let (start, first_pts) = *self.origin.get_or_insert((Instant::now(), pts_us));
         let target_us = pts_us.saturating_sub(first_pts).max(0) as u64;
         let target = start + Duration::from_micros(target_us);
-        let mut sleep_guard = None;
-        while let Some(remaining) = target.checked_duration_since(Instant::now()) {
-            if remaining.is_zero() {
-                break;
-            }
+        while target > Instant::now() {
             if shared.is_cancelled() {
                 return Err(EncodeError::Cancelled);
             }
             if shared.state.lock().unwrap().closed {
                 return Ok(());
             }
-            if sleep_guard.is_none() {
-                sleep_guard = pacing.map(PacingTracker::begin_sleep);
+            let Some(remaining) = target.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
             }
+            let _guard = pacing.map(PacingTracker::begin_sleep);
             thread::sleep(remaining.min(Duration::from_millis(20)));
         }
         Ok(())

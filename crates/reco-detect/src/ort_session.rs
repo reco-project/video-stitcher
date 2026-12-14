@@ -323,6 +323,18 @@ fn assigned_execution_providers(session: &Session) -> Result<Vec<(String, usize)
     Ok(counts)
 }
 
+fn canonical_ep_sort_key(provider: &str) -> (u8, &str) {
+    let rank = match provider {
+        "TensorRT" => 0,
+        "CUDA" => 1,
+        "CoreML" => 2,
+        "DirectML" => 3,
+        "CPU" => u8::MAX,
+        _ => 4,
+    };
+    (rank, provider)
+}
+
 /// Summarize effective ORT execution provider placement from post-load graph assignment info,
 /// preserving all assigned providers and node counts (including `CPU` nodes in mixed GPU+CPU
 /// graphs) and falling back to explicitly labeled registered providers when assignment info is
@@ -331,12 +343,14 @@ pub(crate) fn summarize_ep_placement(
     assigned: Option<&[(String, usize)]>,
     report: &AiProbeResult,
 ) -> EpPlacementSummary {
-    let registered_accel: Vec<&str> = report
+    let mut registered_accel: Vec<&str> = report
         .providers
         .iter()
         .map(String::as_str)
         .filter(|p| *p != "CPU")
         .collect();
+    registered_accel.sort_by_key(|p| canonical_ep_sort_key(p));
+    registered_accel.dedup();
     if let Some(eps) = assigned {
         let mut accel: Vec<ProviderNodeCount> = Vec::new();
         let mut cpu_nodes = 0usize;
@@ -356,6 +370,9 @@ pub(crate) fn summarize_ep_placement(
                 });
             }
         }
+        accel.sort_by(|a, b| {
+            canonical_ep_sort_key(&a.provider).cmp(&canonical_ep_sort_key(&b.provider))
+        });
         let mut all_assigned = accel;
         let has_accel = !all_assigned.is_empty();
         if cpu_nodes > 0 {
@@ -888,6 +905,103 @@ mod tests {
         assert_eq!(normalize_ort_ep_name("CoreMLExecutionProvider"), "CoreML");
         assert_eq!(normalize_ort_ep_name("DmlExecutionProvider"), "DirectML");
         assert_eq!(normalize_ort_ep_name("CPUExecutionProvider"), "CPU");
+    }
+
+    #[test]
+    fn ep_placement_summary_canonicalizes_accelerator_ordering() {
+        let report_trt_first = AiProbeResult {
+            providers: vec!["TensorRT".into(), "CUDA".into(), "CPU".into()],
+            errors: Vec::new(),
+        };
+        let report_cuda_first = AiProbeResult {
+            providers: vec!["CUDA".into(), "TensorRT".into(), "CPU".into()],
+            errors: Vec::new(),
+        };
+
+        // Reversed [CUDA, TensorRT] vs [TensorRT, CUDA] produce identical labels and vectors.
+        let a = summarize_ep_placement(
+            Some(&[
+                ("CUDAExecutionProvider".into(), 8),
+                ("TensorrtExecutionProvider".into(), 2),
+            ]),
+            &report_cuda_first,
+        );
+        let b = summarize_ep_placement(
+            Some(&[
+                ("TensorrtExecutionProvider".into(), 2),
+                ("CUDAExecutionProvider".into(), 8),
+            ]),
+            &report_trt_first,
+        );
+        assert_eq!(a.kind, PlacementKind::AcceleratedOnly);
+        assert_eq!(a.label, "TensorRT + CUDA");
+        assert_eq!(a.label, b.label);
+        assert_eq!(a.assigned, b.assigned);
+        assert_eq!(
+            a.assigned,
+            vec![
+                ProviderNodeCount {
+                    provider: "TensorRT".into(),
+                    nodes: 2,
+                },
+                ProviderNodeCount {
+                    provider: "CUDA".into(),
+                    nodes: 8,
+                },
+            ]
+        );
+
+        // Mixed GPU + CPU permutations also match identically, with CPU always last.
+        let mixed_a = summarize_ep_placement(
+            Some(&[
+                ("CPUExecutionProvider".into(), 3),
+                ("CUDAExecutionProvider".into(), 7),
+                ("TensorrtExecutionProvider".into(), 4),
+            ]),
+            &report_cuda_first,
+        );
+        let mixed_b = summarize_ep_placement(
+            Some(&[
+                ("TensorrtExecutionProvider".into(), 4),
+                ("CPUExecutionProvider".into(), 3),
+                ("CUDAExecutionProvider".into(), 7),
+            ]),
+            &report_trt_first,
+        );
+        assert_eq!(mixed_a.kind, PlacementKind::MixedWithCpuFallback);
+        assert_eq!(
+            mixed_a.label,
+            "TensorRT=4 + CUDA=7 + CPU=3 (partial CPU fallback)"
+        );
+        assert_eq!(mixed_a.label, mixed_b.label);
+        assert_eq!(mixed_a.assigned, mixed_b.assigned);
+
+        // Full canonical precedence: TensorRT -> CUDA -> CoreML -> DirectML -> others lex -> CPU.
+        let full = summarize_ep_placement(
+            Some(&[
+                ("ROCMExecutionProvider".into(), 1),
+                ("CPUExecutionProvider".into(), 2),
+                ("DmlExecutionProvider".into(), 3),
+                ("OpenVINOExecutionProvider".into(), 4),
+                ("CoreMLExecutionProvider".into(), 5),
+                ("CUDAExecutionProvider".into(), 6),
+                ("TensorrtExecutionProvider".into(), 7),
+            ]),
+            &report_trt_first,
+        );
+        let providers: Vec<&str> = full.assigned.iter().map(|p| p.provider.as_str()).collect();
+        assert_eq!(
+            providers,
+            vec![
+                "TensorRT", "CUDA", "CoreML", "DirectML", "OpenVINO", "ROCM", "CPU"
+            ]
+        );
+
+        // Registered-only fallback also canonicalizes provider order.
+        let reg_a = summarize_ep_placement(None, &report_cuda_first);
+        let reg_b = summarize_ep_placement(None, &report_trt_first);
+        assert_eq!(reg_a.label, "TensorRT + CUDA (registered)");
+        assert_eq!(reg_a.label, reg_b.label);
     }
 
     #[test]

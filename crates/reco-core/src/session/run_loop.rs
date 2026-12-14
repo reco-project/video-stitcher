@@ -663,6 +663,7 @@ impl Session {
         timing.sink_wait = render.sink_wait;
         timing.pacing_wait = render.pacing_wait;
         timing.total += frame_t0.elapsed();
+        self.expire_finished_sinks();
         self.telemetry.record_frame(timing);
         self.publish_telemetry(false);
         if let Some(cb) = on_progress.as_mut() {

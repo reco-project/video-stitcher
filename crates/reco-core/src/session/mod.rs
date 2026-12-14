@@ -40,7 +40,7 @@ use crate::source::StreamLayout;
 use crate::stitch::Executor;
 #[cfg(feature = "gpu")]
 use crate::stitch::{GpuExecutor, GpuExecutorConfig};
-use crate::telemetry::{SinkTelemetry, TelemetryCollector, TelemetrySink, TelemetrySnapshot};
+use crate::telemetry::{SinkHealth, TelemetryCollector, TelemetrySink, TelemetrySnapshot};
 
 /// Unified CPU/GPU stitching session owning execution, coverage, AI control,
 /// preview presentation, lookahead scheduling, and output sink fan-out.
@@ -84,7 +84,7 @@ pub struct Session {
     pub(crate) telemetry: TelemetryCollector,
     pub(crate) synced_sink_epoch: u64,
     telemetry_sink: Option<(Box<dyn TelemetrySink>, u64)>,
-    pub(crate) retired_sinks: Vec<SinkTelemetry>,
+    pub(crate) retired_sinks: Vec<sinks::RetiredSink>,
     pub(crate) delivery_delay_frames: u32,
     pub(crate) delivery_color: YuvColor,
 
@@ -420,7 +420,14 @@ impl Session {
     pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
         let stale_windows = self.synced_sink_epoch != self.telemetry.window_epoch();
         let mut sinks = Vec::with_capacity(self.retired_sinks.len() + self.sinks.len());
-        sinks.extend(self.retired_sinks.iter().cloned());
+        for retired in &self.retired_sinks {
+            let mut snap = retired.telemetry.clone();
+            if snap.health == SinkHealth::Finished && self.frame_count > retired.retired_at_frame {
+                snap.avg_consume_ms = 0.0;
+                snap.backpressure_recent = false;
+            }
+            sinks.push(snap);
+        }
         sinks.extend(self.sinks.iter().map(sinks::SinkRunner::telemetry));
         if stale_windows {
             for sink in &mut sinks {
@@ -442,8 +449,19 @@ impl Session {
                 sink.reset_rolling_window(epoch);
             }
             for retired in &mut self.retired_sinks {
-                retired.avg_consume_ms = 0.0;
-                retired.backpressure_recent = false;
+                retired.telemetry.avg_consume_ms = 0.0;
+                retired.telemetry.backpressure_recent = false;
+            }
+        }
+    }
+
+    /// Expire rolling encode/backpressure metrics on retired `Finished` sinks once rendering
+    /// resumes after `finish_sinks()`, so encoder-less preview never inherits stale sink stalls.
+    pub(super) fn expire_finished_sinks(&mut self) {
+        for retired in &mut self.retired_sinks {
+            if retired.telemetry.health == SinkHealth::Finished {
+                retired.telemetry.avg_consume_ms = 0.0;
+                retired.telemetry.backpressure_recent = false;
             }
         }
     }
@@ -541,7 +559,12 @@ impl Session {
                 format: out.format.pixel_format(),
                 pts_us: out.pts_us,
             };
-            sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &frame)?;
+            sinks::deliver_owned_frame(
+                &mut self.sinks,
+                &mut self.retired_sinks,
+                &frame,
+                self.frame_count,
+            )?;
         }
         Ok(())
     }
@@ -552,7 +575,7 @@ impl Session {
         #[cfg(feature = "gpu")]
         let delivery_result = self.flush_gpu_delivery();
 
-        let result = sinks::finish_all(&mut self.sinks, &mut self.retired_sinks);
+        let result = sinks::finish_all(&mut self.sinks, &mut self.retired_sinks, self.frame_count);
         if delivery_result.is_err() {
             #[cfg(feature = "gpu")]
             if let Some(exec) = self.executor.gpu_mut() {

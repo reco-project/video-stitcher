@@ -72,6 +72,7 @@ impl Session {
             }
         };
         self.frame_count += 1;
+        self.expire_finished_sinks();
         self.rgba_frame = rgba;
         Ok(&self.rgba_frame)
     }
@@ -115,6 +116,7 @@ impl Session {
 
     fn record_direct_render(&mut self, mut timing: FrameTiming, total: Duration) {
         self.active_lookahead_frames = 0;
+        self.expire_finished_sinks();
         timing.total = total;
         self.telemetry.record_frame(timing);
         self.publish_telemetry(false);
@@ -197,7 +199,12 @@ impl Session {
                 format: crate::sink::PixelFormat::Nv12,
                 pts_us,
             };
-            super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &owned)?
+            super::sinks::deliver_owned_frame(
+                &mut self.sinks,
+                &mut self.retired_sinks,
+                &owned,
+                self.frame_count,
+            )?
         };
         self.rgba_frame = rgba;
         self.frame_count += 1;
@@ -346,7 +353,12 @@ impl Session {
                     format: out.format.pixel_format(),
                     pts_us: out.pts_us,
                 };
-                super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &frame)?
+                super::sinks::deliver_owned_frame(
+                    &mut self.sinks,
+                    &mut self.retired_sinks,
+                    &frame,
+                    self.frame_count,
+                )?
             }
         } else {
             SubmitTiming::default()
@@ -490,6 +502,7 @@ impl Session {
             self.active_lookahead_frames = 0;
             self.delivery_delay_frames = 0;
             self.render_to_view(frame, pose, view)?;
+            self.expire_finished_sinks();
             return Ok(());
         }
         self.submit_preview_render(frame, pose, Some(view), pts_us)
