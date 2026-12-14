@@ -251,7 +251,7 @@ pub struct GpuExecutor {
     pub(crate) delivery_format: DeliveryFormat,
     delivery_color: YuvColor,
     #[cfg(feature = "profiling")]
-    stitch_timer: Mutex<Option<GpuPassTimer<4>>>,
+    stitch_timer: Mutex<Option<GpuPassTimer<8>>>,
 }
 
 impl GpuExecutor {
@@ -565,7 +565,7 @@ impl GpuExecutor {
         }
         let cmd = self.render_chart_nv12(planes, chart)?;
         let out = readback_rgba_sync(&self.gpu, self.render_target(), Some(cmd))?;
-        self.collect_stitch_timestamps();
+        self.flush_stitch_timestamps();
         Ok(out)
     }
 
@@ -969,19 +969,22 @@ impl GpuExecutor {
         collect_stitch_timer(&self.stitch_timer);
     }
 
-    pub(crate) fn poll_and_collect_stitch_timestamps(&self) {
+    pub(crate) fn flush_stitch_timestamps(&self) {
         #[cfg(feature = "profiling")]
-        {
-            let has_in_flight = self
-                .stitch_timer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .is_some_and(GpuPassTimer::has_in_flight);
-            if has_in_flight {
-                let _ = self.gpu.device().poll(wgpu::PollType::Poll);
-                collect_stitch_timer(&self.stitch_timer);
-            }
+        flush_stitch_timer(&self.stitch_timer);
+    }
+
+    #[cfg(feature = "profiling")]
+    fn poll_and_collect_stitch_timestamps(&self) {
+        let has_in_flight = self
+            .stitch_timer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(GpuPassTimer::has_in_flight);
+        if has_in_flight {
+            let _ = self.gpu.device().poll(wgpu::PollType::Poll);
+            collect_stitch_timer(&self.stitch_timer);
         }
     }
 
@@ -1027,13 +1030,17 @@ impl GpuExecutor {
     pub(crate) fn flush_delivery(&mut self) -> Result<Option<OutputFrame<'_>>, YuvConvertError> {
         let (dims, fmt) = (self.delivery_dims(), self.delivery_format);
         if self.delivery.is_none() {
-            self.poll_and_collect_stitch_timestamps();
+            self.flush_stitch_timestamps();
             return Ok(None);
         }
         let converter = self.delivery.as_mut().expect("checked above");
         let ready = converter.flush_pending(&self.gpu)?;
         #[cfg(feature = "profiling")]
-        collect_stitch_timer(&self.stitch_timer);
+        if ready.is_none() {
+            flush_stitch_timer(&self.stitch_timer);
+        } else {
+            collect_stitch_timer(&self.stitch_timer);
+        }
         Ok(ready.map(|(d, pts)| delivery_frame(d, dims, fmt, pts)))
     }
 
@@ -1043,11 +1050,15 @@ impl GpuExecutor {
     ) -> Result<Option<DeliveryOutput>, YuvConvertError> {
         let (dims, format) = (self.delivery_dims(), self.delivery_format);
         let Some(converter) = self.delivery.as_mut() else {
-            self.poll_and_collect_stitch_timestamps();
+            self.flush_stitch_timestamps();
             return Ok(None);
         };
         let ready = converter.flush_pending_into(&self.gpu, make_buf)?;
-        self.collect_stitch_timestamps();
+        if ready.is_none() {
+            self.flush_stitch_timestamps();
+        } else {
+            self.collect_stitch_timestamps();
+        }
         Ok(ready.map(|(data, pts_us)| DeliveryOutput {
             data,
             dims,
@@ -1297,8 +1308,8 @@ impl GpuExecutor {
                     pass.draw(0..3, 0..1);
                 }
             }
-            if let (Some(slot), Some(timer)) = (ts_slot, timer_guard.as_mut()) {
-                timer.resolve_slot(&mut enc, slot);
+            if let Some(timer) = timer_guard.as_mut() {
+                timer.finish_pass(&mut enc, ts_slot);
             }
         }
         #[cfg(not(feature = "profiling"))]
@@ -1586,9 +1597,16 @@ impl Drop for GpuExecutor {
 }
 
 #[cfg(feature = "profiling")]
-fn collect_stitch_timer(timer: &Mutex<Option<GpuPassTimer<4>>>) {
+fn collect_stitch_timer(timer: &Mutex<Option<GpuPassTimer<8>>>) {
     if let Some(t) = timer.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         let _ = t.collect_ready();
+    }
+}
+
+#[cfg(feature = "profiling")]
+fn flush_stitch_timer(timer: &Mutex<Option<GpuPassTimer<8>>>) {
+    if let Some(t) = timer.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let _ = t.flush_ready();
     }
 }
 
@@ -2232,6 +2250,12 @@ mod tests {
                 1,
                 "single sync stitch() must collect its GPU timestamp immediately"
             );
+            assert!(
+                timer.collected_samples()[0] > 0.0,
+                "non-empty sync stitch() must report positive GPU duration, got {:?}",
+                timer.collected_samples()
+            );
+            assert_ne!(timer.collected_ticks()[0], (0, 0));
             assert!(!timer.has_in_flight());
         }
 
@@ -2265,6 +2289,17 @@ mod tests {
             timer.collected_count(),
             2,
             "converterless flush must harvest completed preview GPU timestamp"
+        );
+        assert!(
+            timer.collected_samples()[1] > 0.0,
+            "non-empty preview stitch must report positive GPU duration, got {:?}",
+            timer.collected_samples()
+        );
+        assert_ne!(timer.collected_ticks()[1], (0, 0));
+        assert_ne!(
+            timer.collected_ticks()[0],
+            timer.collected_ticks()[1],
+            "second stitch pass must not repeat stale ticks from the first pass"
         );
         assert!(!timer.has_in_flight());
     }

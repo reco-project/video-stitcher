@@ -329,6 +329,30 @@ fn bframes_live_mode_gop_and_preset_override() {
 
     let overridden = build_encoder_opts("libx264", Quality::default(), Some("ultrafast"), offline);
     assert_eq!(overridden.get("preset"), Some("ultrafast"));
+
+    // Apple VideoToolbox H.264 emits PTS < DTS packets with B-frames enabled, so it must
+    // always emit bf=0; HEVC VideoToolbox keeps B-frames for regular MP4 and disables them
+    // for live/fMP4 or explicit no-B-frame retries.
+    assert_eq!(
+        build_encoder_opts("h264_videotoolbox", Quality::default(), None, offline).get("bf"),
+        Some("0")
+    );
+    assert_eq!(
+        build_encoder_opts("h264_videotoolbox", Quality::default(), None, live).get("bf"),
+        Some("0")
+    );
+    assert_eq!(
+        build_encoder_opts("hevc_videotoolbox", Quality::default(), None, offline).get("bf"),
+        Some("2")
+    );
+    assert_eq!(
+        build_encoder_opts("hevc_videotoolbox", Quality::default(), None, live).get("bf"),
+        Some("0")
+    );
+    assert_eq!(
+        build_encoder_opts("hevc_videotoolbox", Quality::default(), None, no_bf).get("bf"),
+        Some("0")
+    );
 }
 
 #[test]

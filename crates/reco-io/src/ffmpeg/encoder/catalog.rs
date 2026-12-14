@@ -432,7 +432,10 @@ pub(crate) const ALL_ENCODERS: &[EncoderSpec] = &[
             quality: VT_QUALITY,
             profile: "high",
         },
-        BFramePolicy::Offline(2),
+        // Apple VideoToolbox H.264 emits packets with PTS < DTS upstream of muxing when
+        // B-frames are enabled (verified with standalone FFmpeg `-debug_ts` on Apple
+        // Silicon); HEVC VideoToolbox does not exhibit this bug and keeps Offline(2).
+        BFramePolicy::Disabled,
         (4096, 4096),
     ),
     EncoderSpec::new(

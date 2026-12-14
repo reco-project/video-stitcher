@@ -67,7 +67,7 @@
       "main10": false,
       "staging_10bit": null,
       "numeric_quality": true,
-      "b_frame_policy": "offline(2)",
+      "b_frame_policy": "disabled",
       "max_width": 4096,
       "max_height": 4096,
       "presets_1080p": "Fast: Q50 (max 12M) · Bal: Q60 (max 18M) · High: Q75 (max 30M)"
