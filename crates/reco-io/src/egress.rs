@@ -328,6 +328,7 @@ impl LocalMuxer {
                 "output path contains NUL".into(),
             ));
         }
+        validate_metadata_comment(metadata_comment)?;
         let policy = ContainerPolicy::for_container(container);
         let mut octx = format::output_as(path, policy.muxer_name())?;
 
@@ -464,6 +465,17 @@ impl Drop for LocalMuxer {
     fn drop(&mut self) {
         let _ = self.finish();
     }
+}
+
+pub(crate) fn validate_metadata_comment(comment: Option<&str>) -> Result<(), EncodeError> {
+    if let Some(comment) = comment
+        && CString::new(comment).is_err()
+    {
+        return Err(EncodeError::InvalidConfig(
+            "metadata value contains NUL".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn set_container_metadata_tag(

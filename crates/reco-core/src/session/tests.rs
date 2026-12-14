@@ -3465,3 +3465,55 @@ fn prepared_coverage_install_rejects_stale_geometry_and_aspect() {
             .is_err()
     );
 }
+
+#[test]
+fn lookahead_preflight_matches_runtime_accounting_for_overcapacity_host_frames() {
+    let lookahead = 3usize;
+    let sizes = [(W, H), (W, H)];
+    let exact_per_slot = crate::lookahead::image_bytes(&sizes, 1).unwrap();
+    let exact_budget = crate::lookahead::pool_slots(lookahead).unwrap() * exact_per_slot;
+
+    // Build valid YUV420P frames with 4x spare Vec capacity (simulating pooled/padded buffers).
+    let padded_yuv = || {
+        let mut frames = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let y_len = (W * H) as usize;
+            let uv_len = y_len / 4;
+            let mut y = Vec::with_capacity(y_len * 4);
+            y.resize(y_len, 128u8);
+            let mut u = Vec::with_capacity(uv_len * 4);
+            u.resize(uv_len, 128u8);
+            let mut v = Vec::with_capacity(uv_len * 4);
+            v.resize(uv_len, 128u8);
+            assert!(y.capacity() > y.len());
+            frames.push(Arc::new(Yuv420pData {
+                y,
+                u,
+                v,
+                size: (W, H),
+            }));
+        }
+        FrameSet::Yuv420p(frames)
+    };
+
+    let frames: Vec<SourceFrame> = (0..6)
+        .map(|i| sf(padded_yuv(), Some(i * 33_333), None))
+        .collect();
+    let mut src = TestSource::from_frames(frames);
+    let mut s = stereo_session();
+
+    // 1 byte below exact budget must fail upfront in prepare_lookahead before sinks open.
+    s.set_lookahead(lookahead, exact_budget - 1);
+    assert!(matches!(
+        s.prepare_lookahead(&src),
+        Err(SessionError::Config(_))
+    ));
+
+    // Exact budget must pass BOTH prepare_lookahead and Session::run even with padded Vec capacities.
+    s.set_lookahead(lookahead, exact_budget);
+    s.prepare_lookahead(&src).unwrap();
+    let res = s
+        .run(&mut src, u64::MAX, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(res.frames_processed, 6);
+}

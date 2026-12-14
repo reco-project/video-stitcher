@@ -95,6 +95,8 @@ pub struct Session {
     pub(crate) camera_rotations: Vec<i32>,
     #[cfg(feature = "gpu")]
     pub(crate) gpu_pixel_format: crate::render::renderer::GpuPixelFormat,
+    #[cfg(feature = "gpu")]
+    pub(crate) admitted_native_lookahead: Option<(usize, crate::render::renderer::GpuPixelFormat)>,
 }
 
 impl Session {
@@ -147,6 +149,8 @@ impl Session {
             camera_rotations: Vec::new(),
             #[cfg(feature = "gpu")]
             gpu_pixel_format: crate::render::renderer::GpuPixelFormat::Nv12,
+            #[cfg(feature = "gpu")]
+            admitted_native_lookahead: None,
         }
     }
 
@@ -358,6 +362,10 @@ impl Session {
         self.lookahead_frames = frames;
         self.active_lookahead_frames = frames;
         self.lookahead_memory_bytes = max_image_bytes;
+        #[cfg(feature = "gpu")]
+        {
+            self.admitted_native_lookahead = None;
+        }
     }
 
     /// Attach a detector, clearing cached detections and capture-time history.

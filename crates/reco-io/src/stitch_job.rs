@@ -755,40 +755,41 @@ pub fn run_stitch_job(
             (None, None) => u64::MAX,
         };
 
-        // Open secondary files before opening the primary destination so a secondary file-open
-        // error cannot truncate an existing primary output.
-        let replay_cleanup_path = prepared_replay
-            .as_ref()
-            .map(PreparedReplay::path)
-            .filter(|p| !crate::output::is_network_destination(p))
-            .map(|p| ffmpeg_file_path(p).to_path_buf())
-            .filter(|p| !p.exists());
+        // Stage all local output destinations transactionally so a failure while
+        // opening any output restores every pre-existing primary, replay, and
+        // events file byte-for-byte and removes any newly created partial files.
+        let mut local_destinations = Vec::new();
+        if !crate::output::is_network_destination(&output) {
+            local_destinations.push(ffmpeg_file_path(&output));
+        }
+        if let Some(ref replay) = prepared_replay
+            && !crate::output::is_network_destination(replay.path())
+        {
+            local_destinations.push(ffmpeg_file_path(replay.path()));
+        }
+        if let Some(events_path) = config.events_path.as_deref() {
+            local_destinations.push(events_path);
+        }
+        let output_tx = crate::output::OutputOpenTransaction::begin(&local_destinations)
+            .map_err(StitchError::Other)?;
+
         let opened_replay = match prepared_replay {
             Some(prepared) => match prepared.open() {
                 Ok(opened) => Some(opened),
                 Err(err) => {
-                    if let Some(ref path) = replay_cleanup_path {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    output_tx.rollback();
                     return Err(err);
                 }
             },
             None => None,
         };
 
-        let events_cleanup_path = config
-            .events_path
-            .as_deref()
-            .filter(|p| !p.exists())
-            .map(Path::to_path_buf);
         let events_sink = match config.events_path.as_deref() {
             Some(events_path) => match crate::jsonl_sink::JsonlSink::create(events_path) {
                 Ok(sink) => Some(sink),
                 Err(e) => {
                     drop(opened_replay);
-                    if let Some(ref path) = replay_cleanup_path {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    output_tx.rollback();
                     return Err(StitchError::Other(format!(
                         "could not create requested event file: {e}"
                     )));
@@ -802,15 +803,11 @@ pub fn run_stitch_job(
             Err(e) => {
                 drop(opened_replay);
                 drop(events_sink);
-                if let Some(ref path) = replay_cleanup_path {
-                    let _ = std::fs::remove_file(path);
-                }
-                if let Some(ref path) = events_cleanup_path {
-                    let _ = std::fs::remove_file(path);
-                }
+                output_tx.rollback();
                 return Err(StitchError::Encoder(e.into_sink_init_error()));
             }
         };
+        output_tx.commit();
 
         if let Some(sink) = events_sink {
             session.set_event_sink(Box::new(sink));
@@ -928,17 +925,16 @@ fn validate_paths(
     }
 
     for (idx, dst) in destinations.iter().enumerate() {
-        if dst.is_symlink() && !dst.exists() {
-            return Err(StitchError::Other(
-                "output symlink has no accessible target".into(),
-            ));
+        let is_events = config.events_path.as_deref() == Some(*dst);
+        if is_events || !crate::output::is_network_destination(dst) {
+            crate::output::validate_local_destination(dst).map_err(StitchError::Other)?;
         }
         for other in destinations[..idx]
             .iter()
             .copied()
             .chain(sources.iter().map(PathBuf::as_path))
         {
-            if paths_collide(dst, other) {
+            if crate::output::paths_collide(dst, other) {
                 return Err(StitchError::Other(
                     "input, event, replay and output paths must be distinct".into(),
                 ));
@@ -1435,21 +1431,6 @@ fn ffmpeg_file_path(path: &Path) -> &Path {
         .and_then(|s| s.strip_prefix("file:"))
         .map(Path::new)
         .unwrap_or(path)
-}
-
-fn paths_collide(first: &Path, second: &Path) -> bool {
-    if first == second || same_file::is_same_file(first, second).unwrap_or(false) {
-        return true;
-    }
-    fn resolved_parent(path: &Path) -> Option<PathBuf> {
-        std::path::absolute(path)
-            .ok()?
-            .parent()?
-            .canonicalize()
-            .ok()
-    }
-    first.file_name() == second.file_name()
-        && resolved_parent(first).is_some_and(|dir| Some(dir) == resolved_parent(second))
 }
 
 #[cfg(test)]
@@ -2504,7 +2485,7 @@ mod tests {
         );
         assert_primary_intact("replay codec open failure", &replay_bad_codec);
 
-        // 4b. Replay output container/path open fails after replay codec already opened.
+        // 4b. Replay output in a nonexistent directory is rejected upfront without touching primary.
         let replay_missing_dir = dir.path().join("missing-dir").join("fail_open.mkv");
         let err = run_stitch_job(
             StitchInput::supplied(SyntheticSource {
@@ -2535,7 +2516,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.to_string().contains("replay recording open"),
+            err.to_string().contains("parent directory does not exist"),
             "unexpected replay path open error: {err}"
         );
         assert_primary_intact("replay file open failure", &replay_missing_dir);
@@ -2609,5 +2590,247 @@ mod tests {
         };
         assert_eq!((rdec.width(), rdec.height()), expected_replay_dims);
         assert_eq!(std::iter::from_fn(|| rdec.next_frame().unwrap()).count(), 4);
+    }
+
+    #[test]
+    fn partial_open_and_metadata_failures_preserve_primary_replay_and_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let make_source = || {
+            StitchInput::supplied(SyntheticSource {
+                size: (64, 32),
+                frames: 3,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            })
+        };
+
+        // Seed existing playable primary, playable replay, and JSONL events files.
+        let primary = dir.path().join("existing_primary.mp4");
+        let replay = dir.path().join("existing_replay.mkv");
+        let events = dir.path().join("existing_events.jsonl");
+        let seed_res = run_stitch_job(
+            make_source(),
+            stereo_cal(64, 32).into(),
+            &primary,
+            StitchConfig {
+                cpu_stitch: true,
+                encoder_name: Some("libx264".into()),
+                preset: Some("ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
+                },
+                replay: Some(ReplayConfig::new(&replay)),
+                events_path: Some(events.clone()),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(seed_res.frames_processed, 3);
+        let original_primary = std::fs::read(&primary).unwrap();
+        let original_replay = std::fs::read(&replay).unwrap();
+        let original_events = std::fs::read(&events).unwrap();
+        assert!(!original_primary.is_empty());
+        assert!(!original_replay.is_empty());
+        assert!(!original_events.is_empty());
+
+        let assert_all_intact = |case: &str| {
+            assert_eq!(
+                std::fs::read(&primary).unwrap(),
+                original_primary,
+                "{case}: primary output was altered"
+            );
+            assert_eq!(
+                std::fs::read(&replay).unwrap(),
+                original_replay,
+                "{case}: replay output was altered"
+            );
+            assert_eq!(
+                std::fs::read(&events).unwrap(),
+                original_events,
+                "{case}: events output was altered"
+            );
+        };
+
+        let base_cfg = || StitchConfig {
+            cpu_stitch: true,
+            encoder_name: Some("libx264".into()),
+            preset: Some("ultrafast".into()),
+            geometry: OutputGeometry::Fixed {
+                width: 64,
+                height: 32,
+                fixed_pose: None,
+            },
+            replay: Some(ReplayConfig::new(&replay)),
+            events_path: Some(events.clone()),
+            ..Default::default()
+        };
+
+        // 1. Primary in nonexistent directory leaves existing replay and events intact.
+        let missing_primary = dir.path().join("missing_dir").join("out.mp4");
+        let err = run_stitch_job(
+            make_source(),
+            stereo_cal(64, 32).into(),
+            &missing_primary,
+            base_cfg(),
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("parent directory"), "{err}");
+        assert!(!missing_primary.exists());
+        assert_all_intact("primary missing parent dir");
+
+        // 2. Primary pointing to an existing directory leaves replay and events intact.
+        let existing_dir = dir.path().join("subdir");
+        std::fs::create_dir(&existing_dir).unwrap();
+        let err = run_stitch_job(
+            make_source(),
+            stereo_cal(64, 32).into(),
+            &existing_dir,
+            base_cfg(),
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("directory"), "{err}");
+        assert_all_intact("primary is directory");
+
+        // 3. Events in nonexistent directory leaves primary and replay intact.
+        let mut bad_events_cfg = base_cfg();
+        let missing_events = dir.path().join("missing_events").join("events.jsonl");
+        bad_events_cfg.events_path = Some(missing_events.clone());
+        let err = run_stitch_job(
+            make_source(),
+            stereo_cal(64, 32).into(),
+            &primary,
+            bad_events_cfg,
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("parent directory"), "{err}");
+        assert!(!missing_events.exists());
+        assert_all_intact("events missing parent dir");
+
+        // 4. Embedded NUL in metadata_comment fails with InvalidConfig before opening any file.
+        let mut bad_meta_cfg = base_cfg();
+        bad_meta_cfg.metadata_comment = Some("bad\0tag".into());
+        let err = run_stitch_job(
+            make_source(),
+            stereo_cal(64, 32).into(),
+            &primary,
+            bad_meta_cfg,
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, StitchError::Encoder(SinkError::Init { .. }))
+                && err.to_string().contains("NUL"),
+            "unexpected metadata_comment error: {err}"
+        );
+        assert_all_intact("metadata_comment NUL via stitch_job");
+
+        // 5. Direct VideoEncoder::open_rendered rejects NUL metadata_comment before touching primary.
+        let direct_err = VideoEncoder::open_rendered(
+            &primary,
+            64,
+            32,
+            (30, 1),
+            &EncoderConfig {
+                encoder_name: Some("libx264".into()),
+                preset: Some("ultrafast".into()),
+                metadata_comment: Some("bad\0tag".into()),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("NUL metadata comment must fail");
+        assert!(
+            matches!(
+                direct_err,
+                crate::ffmpeg::encoder::EncodeError::InvalidConfig(_)
+            ),
+            "expected InvalidConfig, got {direct_err}"
+        );
+        assert_all_intact("metadata_comment NUL via VideoEncoder::open_rendered");
+
+        // 6. Transaction rollback restores all pre-existing files and deletes newly created partial
+        // files if a later open fails after earlier outputs were already opened.
+        let new_partial = dir.path().join("partial_new.mp4");
+        {
+            let tx = crate::output::OutputOpenTransaction::begin(&[
+                &primary,
+                &replay,
+                &events,
+                &new_partial,
+            ])
+            .unwrap();
+            std::fs::write(&replay, b"corrupted replay").unwrap();
+            std::fs::write(&events, b"corrupted events").unwrap();
+            std::fs::write(&new_partial, b"partial new").unwrap();
+            tx.rollback();
+        }
+        assert!(!new_partial.exists());
+        assert_all_intact("transaction rollback");
+
+        // 7. Read-only existing destination (when enforced by OS permissions) preserves all files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_file = dir.path().join("readonly_primary.mp4");
+            std::fs::write(&ro_file, b"immutable").unwrap();
+            std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let ro_writable = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&ro_file)
+                .is_ok();
+            if !ro_writable {
+                let err = run_stitch_job(
+                    make_source(),
+                    stereo_cal(64, 32).into(),
+                    &ro_file,
+                    base_cfg(),
+                    StitchHooks::default(),
+                    &stop,
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("not writable"), "{err}");
+                assert_eq!(std::fs::read(&ro_file).unwrap(), b"immutable");
+                assert_all_intact("read-only primary destination");
+            }
+            let _ = std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o644));
+
+            let ro_dir = dir.path().join("readonly_dir");
+            std::fs::create_dir(&ro_dir).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_new = ro_dir.join("new_primary.mp4");
+            let dir_writable = std::fs::File::create(&ro_new).is_ok();
+            if dir_writable {
+                let _ = std::fs::remove_file(&ro_new);
+            } else {
+                let err = run_stitch_job(
+                    make_source(),
+                    stereo_cal(64, 32).into(),
+                    &ro_new,
+                    base_cfg(),
+                    StitchHooks::default(),
+                    &stop,
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("not writable"), "{err}");
+                assert!(!ro_new.exists());
+                assert_all_intact("read-only primary parent directory");
+            }
+            let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+        }
     }
 }

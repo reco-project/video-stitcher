@@ -713,6 +713,83 @@ impl AppState {
         self.poll_shared_gpu();
     }
 
+    /// Discard any pending unaccepted calibration review card and clear its UI notice.
+    pub(crate) fn clear_review_calibration(&mut self, app: &RecoApp) {
+        self.review_calibration = None;
+        app.set_calibration_needs_review(false);
+        app.set_calibration_review_summary("".into());
+    }
+
+    /// Replace or append a video input slot, resetting any stale preview and review card.
+    fn select_video_input(
+        &mut self,
+        app: Option<&RecoApp>,
+        left: bool,
+        input: reco_io::FileInput,
+        label: String,
+    ) {
+        let first = input.first().to_path_buf();
+        let current_path = if left {
+            &self.left_path
+        } else {
+            &self.right_path
+        };
+        let path_changed = current_path.as_ref() != Some(&first);
+        if path_changed {
+            self.unload_pipeline();
+            if let Some(app) = app {
+                self.sync_unloaded_preview_ui(app);
+                app.set_status_text("File changed - re-calibrate or load calibration".into());
+            }
+        }
+        self.review_calibration = None;
+        if let Some(app) = app {
+            self.clear_review_calibration(app);
+            if left {
+                app.set_left_path(label.into());
+            } else {
+                app.set_right_path(label.into());
+            }
+        }
+        if left {
+            self.user_settings.push_left(first.clone());
+            self.left_input = Some(input);
+            self.left_path = Some(first);
+        } else {
+            self.user_settings.push_right(first.clone());
+            self.right_input = Some(input);
+            self.right_path = Some(first);
+        }
+        if let Some(app) = app {
+            sync_recent_paths(&self.user_settings, app);
+        }
+    }
+
+    /// Clear one video input slot and any stale review card tied to the previous videos.
+    fn clear_video_input(&mut self, app: Option<&RecoApp>, left: bool) {
+        self.unload_pipeline();
+        if left {
+            self.left_path = None;
+            self.left_input = None;
+        } else {
+            self.right_path = None;
+            self.right_input = None;
+        }
+        self.review_calibration = None;
+        if let Some(app) = app {
+            self.clear_review_calibration(app);
+            if left {
+                app.set_left_path("".into());
+                app.set_status_text("Left video cleared. Calibration preserved.".into());
+            } else {
+                app.set_right_path("".into());
+                app.set_status_text("Right video cleared. Calibration preserved.".into());
+            }
+            self.sync_unloaded_preview_ui(app);
+            sync_segments(self, app);
+        }
+    }
+
     /// Synchronize UI properties after the active preview pipeline has been
     /// torn down without a replacement.
     pub(crate) fn sync_unloaded_preview_ui(&mut self, app: &RecoApp) {
@@ -1329,17 +1406,35 @@ impl AppState {
         if let Some(mut clock) = clock
             && !self.lens_preview_active
             && clock.elapsed_since_last() >= Duration::from_millis(50)
-            && let Some(frame) = self.playback.preview()
-            && let Some(bridge) = self.bridge.as_mut()
-            && bridge.session().has_sinks()
+            && self.playback.preview().is_some()
+            && self
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.session().has_sinks())
         {
-            let pose = self.pose.current_pose();
-            match bridge
-                .session_mut()
-                .render_prepared_frame(frame, pose, Some(clock.next_pts_us()))
+            if self.use_constrained_look
+                && !self
+                    .bridge
+                    .as_ref()
+                    .is_some_and(|bridge| bridge.session().is_coverage_ready())
             {
-                Ok(()) => self.recording_frames += 1,
-                Err(e) => finish_err = Some(e.to_string()),
+                self.coverage_reclamp_after = None;
+                let _ = self.poll_coverage_worker();
+                let _ = self.clamp_targets();
+            }
+            let pose = self.pose.current_pose();
+            if let Some(frame) = self.playback.preview()
+                && let Some(bridge) = self.bridge.as_mut()
+                && bridge.session().has_sinks()
+            {
+                match bridge.session_mut().render_prepared_frame(
+                    frame,
+                    pose,
+                    Some(clock.next_pts_us()),
+                ) {
+                    Ok(()) => self.recording_frames += 1,
+                    Err(e) => finish_err = Some(e.to_string()),
+                }
             }
         }
 
@@ -1462,7 +1557,20 @@ impl AppState {
         }
         if !self.lens_preview_active {
             let _ = self.poll_coverage_worker();
-            if !self.is_coverage_clamp_deferred() && !self.clamp_targets_nonblocking() {
+            // Never emit a quick-recorded frame with an unconstrained pose while
+            // coverage is deferred or rebuilding asynchronously.
+            if self.is_recording()
+                && self.use_constrained_look
+                && !self
+                    .bridge
+                    .as_ref()
+                    .is_some_and(|bridge| bridge.session().is_coverage_ready())
+            {
+                self.coverage_reclamp_after = None;
+                if !self.clamp_targets() {
+                    return None;
+                }
+            } else if !self.is_coverage_clamp_deferred() && !self.clamp_targets_nonblocking() {
                 return None;
             }
         }
@@ -1687,6 +1795,7 @@ impl AppState {
         }
 
         self.cancel_calibration();
+        self.clear_review_calibration(app);
         if left {
             self.left_path = Some(first);
             app.set_left_path(label.into());
@@ -1715,7 +1824,12 @@ impl AppState {
             return self.clamp_targets();
         }
         self.schedule_coverage_build();
-        self.pose.set_pose(self.pose.target_pose());
+        // Keep pending unconstrained user input out of current_pose while
+        // quick recording is active; render_current resolves coverage before
+        // emitting a recorded frame.
+        if !self.is_recording() {
+            self.pose.set_pose(self.pose.target_pose());
+        }
         true
     }
 
@@ -2464,37 +2578,10 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                     };
-                    let first = input.first().to_path_buf();
+                    let label = input_label(&input);
+                    let app = app_weak.upgrade();
                     let mut s = state_ref.borrow_mut();
-                    let current_path = if left { &s.left_path } else { &s.right_path };
-                    if current_path.as_ref() != Some(&first) {
-                        s.unload_pipeline();
-                        if let Some(app) = app_weak.upgrade() {
-                            s.sync_unloaded_preview_ui(&app);
-                            app.set_status_text(
-                                "File changed - re-calibrate or load calibration".into(),
-                            );
-                        }
-                    }
-                    if let Some(app) = app_weak.upgrade() {
-                        if left {
-                            app.set_left_path(input_label(&input).into());
-                        } else {
-                            app.set_right_path(input_label(&input).into());
-                        }
-                    }
-                    if left {
-                        s.user_settings.push_left(first.clone());
-                        s.left_input = Some(input);
-                        s.left_path = Some(first);
-                    } else {
-                        s.user_settings.push_right(first.clone());
-                        s.right_input = Some(input);
-                        s.right_path = Some(first);
-                    }
-                    if let Some(app) = app_weak.upgrade() {
-                        sync_recent_paths(&s.user_settings, &app);
-                    }
+                    s.select_video_input(app.as_ref(), left, input, label);
                     drop(s);
                     try_init_and_update(state_ref, app_weak);
                 },
@@ -2534,36 +2621,11 @@ fn main() -> anyhow::Result<()> {
         let state_ref = Rc::clone(&state);
         move |entry: slint::SharedString| {
             let path = PathBuf::from(entry.as_str());
+            let label = display_name(&path);
+            let input = reco_io::FileInput::single(path);
+            let app = app_weak.upgrade();
             let mut s = state_ref.borrow_mut();
-            let current_path = if left { &s.left_path } else { &s.right_path };
-            if current_path.as_ref() != Some(&path) {
-                s.unload_pipeline();
-                if let Some(app) = app_weak.upgrade() {
-                    s.sync_unloaded_preview_ui(&app);
-                    app.set_status_text("File changed — re-calibrate or load calibration".into());
-                }
-            }
-            if let Some(app) = app_weak.upgrade() {
-                if left {
-                    app.set_left_path(display_name(&path).into());
-                } else {
-                    app.set_right_path(display_name(&path).into());
-                }
-            }
-            // try_init and the segment list read *_input, not *_path (#328).
-            let input = Some(reco_io::FileInput::single(path.clone()));
-            if left {
-                s.user_settings.push_left(path.clone());
-                s.left_input = input;
-                s.left_path = Some(path);
-            } else {
-                s.user_settings.push_right(path.clone());
-                s.right_input = input;
-                s.right_path = Some(path);
-            }
-            if let Some(app) = app_weak.upgrade() {
-                sync_recent_paths(&s.user_settings, &app);
-            }
+            s.select_video_input(app.as_ref(), left, input, label);
             drop(s);
             try_init_and_update(&state_ref, &app_weak);
         }
@@ -2596,26 +2658,9 @@ fn main() -> anyhow::Result<()> {
         let app_weak = app.as_weak();
         let state_ref = Rc::clone(&state);
         move || {
+            let app = app_weak.upgrade();
             let mut s = state_ref.borrow_mut();
-            s.unload_pipeline();
-            if left {
-                s.left_path = None;
-                s.left_input = None;
-            } else {
-                s.right_path = None;
-                s.right_input = None;
-            }
-            if let Some(app) = app_weak.upgrade() {
-                if left {
-                    app.set_left_path("".into());
-                    app.set_status_text("Left video cleared. Calibration preserved.".into());
-                } else {
-                    app.set_right_path("".into());
-                    app.set_status_text("Right video cleared. Calibration preserved.".into());
-                }
-                s.sync_unloaded_preview_ui(&app);
-                sync_segments(&s, &app);
-            }
+            s.clear_video_input(app.as_ref(), left);
         }
     };
     app.on_clear_left(clear_video(true));
@@ -2630,7 +2675,9 @@ fn main() -> anyhow::Result<()> {
         s.calibration = None;
         s.cal_baseline = None;
         s.lens_profile_ids = [None, None];
+        s.review_calibration = None;
         if let Some(app) = app_weak.upgrade() {
+            s.clear_review_calibration(&app);
             app.set_cal_dirty(false);
             app.set_lens_dirty(false);
             app.set_calibration_path("".into());
@@ -2661,7 +2708,9 @@ fn main() -> anyhow::Result<()> {
                     s.right_path = first;
                 }
                 s.unload_pipeline();
+                s.review_calibration = None;
                 if let Some(app) = app_weak.upgrade() {
+                    s.clear_review_calibration(&app);
                     if left {
                         app.set_left_path(label.into());
                     } else {

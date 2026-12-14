@@ -547,6 +547,13 @@ impl NativeImporter {
                 pixel_format,
             )?);
         }
+        #[cfg(target_os = "windows")]
+        if self.d3d11_staging.is_none() {
+            self.d3d11_staging = Some(
+                reco_interop::d3d11::D3d11StagingPool::new(gpu, source_sizes, slots, pixel_format)
+                    .map_err(|e| format!("D3D11 staging pool: {e}"))?,
+            );
+        }
         Ok(())
     }
 

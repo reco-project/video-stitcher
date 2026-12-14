@@ -365,7 +365,8 @@ impl ReviewDiagnostics {
                     median_pixels,
                     max_median_pixels,
                 } => details.push(format!(
-                    "pair {pair} ({matches} matches) had median error {median_pixels:.2} px (limit <= {max_median_pixels:.2} px)"
+                    "pair {pair} ({matches} matches) had median error {} px (limit <= {max_median_pixels:.2} px)",
+                    format_exceeded_value(*median_pixels, *max_median_pixels),
                 )),
                 ReviewGate::PairP95Exceeded {
                     pair,
@@ -373,21 +374,24 @@ impl ReviewDiagnostics {
                     p95_pixels,
                     max_p95_pixels,
                 } => details.push(format!(
-                    "pair {pair} ({matches} matches) had p95 error {p95_pixels:.2} px (limit <= {max_p95_pixels:.2} px)"
+                    "pair {pair} ({matches} matches) had p95 error {} px (limit <= {max_p95_pixels:.2} px)",
+                    format_exceeded_value(*p95_pixels, *max_p95_pixels),
                 )),
                 ReviewGate::AggregateMedianExceeded {
                     median_pixels,
                     max_median_pixels,
                     pool_pairs,
                 } => details.push(format!(
-                    "aggregate median error was {median_pixels:.2} px (limit <= {max_median_pixels:.2} px across {pool_pairs} pair(s))"
+                    "aggregate median error was {} px (limit <= {max_median_pixels:.2} px across {pool_pairs} pair(s))",
+                    format_exceeded_value(*median_pixels, *max_median_pixels),
                 )),
                 ReviewGate::AggregateP95Exceeded {
                     p95_pixels,
                     max_p95_pixels,
                     pool_pairs,
                 } => details.push(format!(
-                    "aggregate p95 error was {p95_pixels:.2} px (limit <= {max_p95_pixels:.2} px across {pool_pairs} pair(s))"
+                    "aggregate p95 error was {} px (limit <= {max_p95_pixels:.2} px across {pool_pairs} pair(s))",
+                    format_exceeded_value(*p95_pixels, *max_p95_pixels),
                 )),
                 ReviewGate::BandMedianExceeded {
                     band,
@@ -396,8 +400,9 @@ impl ReviewDiagnostics {
                     contributing_pairs,
                     total_pairs,
                 } => details.push(format!(
-                    "the {} band had median error {median_pixels:.2} px (limit <= {max_median_pixels:.2} px across {contributing_pairs}/{total_pairs} pairs)",
-                    band.label()
+                    "the {} band had median error {} px (limit <= {max_median_pixels:.2} px across {contributing_pairs}/{total_pairs} pairs)",
+                    band.label(),
+                    format_exceeded_value(*median_pixels, *max_median_pixels),
                 )),
                 ReviewGate::BandP95Exceeded {
                     band,
@@ -406,8 +411,9 @@ impl ReviewDiagnostics {
                     contributing_pairs,
                     total_pairs,
                 } => details.push(format!(
-                    "the {} band had p95 error {p95_pixels:.2} px (limit <= {max_p95_pixels:.2} px across {contributing_pairs}/{total_pairs} pairs)",
-                    band.label()
+                    "the {} band had p95 error {} px (limit <= {max_p95_pixels:.2} px across {contributing_pairs}/{total_pairs} pairs)",
+                    band.label(),
+                    format_exceeded_value(*p95_pixels, *max_p95_pixels),
                 )),
             }
         }
@@ -435,6 +441,23 @@ impl ReviewDiagnostics {
             )
         }
     }
+}
+
+/// Format a failing pixel error, extending decimals beyond 2 whenever 2-decimal
+/// rounding would make `value > limit` appear equal to `limit`.
+fn format_exceeded_value(value: f64, limit: f64) -> String {
+    if value.is_finite() && limit.is_finite() && value > limit {
+        for decimals in 2..=6 {
+            let candidate = format!("{value:.decimals$}");
+            if let Ok(rounded) = candidate.parse::<f64>()
+                && rounded > limit
+            {
+                return candidate;
+            }
+        }
+        return value.to_string();
+    }
+    format!("{value:.2}")
 }
 
 /// Whether independent overlap measurements support applying a candidate automatically.
@@ -481,4 +504,35 @@ pub struct CalibrationResult {
     pub left_lens_profile: Option<LensProfileInfo>,
     /// Optical provenance for the right camera.
     pub right_lens_profile: Option<LensProfileInfo>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_exceeded_value_extends_precision_when_two_decimals_tie_limit() {
+        assert_eq!(format_exceeded_value(3.504, 3.50), "3.504");
+        assert_eq!(format_exceeded_value(3.5004, 3.50), "3.5004");
+        assert_eq!(format_exceeded_value(4.5, 4.0), "4.50");
+
+        let diag = ReviewDiagnostics {
+            passing_pairs: 2,
+            total_pairs: 2,
+            failing_gates: vec![ReviewGate::AggregateP95Exceeded {
+                p95_pixels: 3.504,
+                max_p95_pixels: 3.50,
+                pool_pairs: 2,
+            }],
+        };
+        let reason = diag.format_reason();
+        assert!(
+            reason.contains("3.504 px (limit <= 3.50 px across 2 pair(s))"),
+            "expected extra precision in reason: {reason}"
+        );
+        assert!(
+            !reason.contains("3.50 px (limit <= 3.50 px"),
+            "failing measurement must not round to equal the limit: {reason}"
+        );
+    }
 }

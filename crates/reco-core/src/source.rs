@@ -413,17 +413,17 @@ impl FrameSet {
         match self {
             Self::Yuv420p(frames) => frames
                 .iter()
-                .flat_map(|f| [f.y.capacity(), f.u.capacity(), f.v.capacity()])
+                .flat_map(|f| [f.y.len(), f.u.len(), f.v.len()])
                 .try_fold(0, sum)
                 .ok_or_else(|| "retained image byte size overflow".into()),
             Self::Nv12(frames) => frames
                 .iter()
-                .flat_map(|f| [f.y.capacity(), f.uv.capacity()])
+                .flat_map(|f| [f.y.len(), f.uv.len()])
                 .try_fold(0, sum)
                 .ok_or_else(|| "retained image byte size overflow".into()),
             Self::P010(frames) => frames
                 .iter()
-                .flat_map(|f| [f.y.capacity(), f.uv.capacity()])
+                .flat_map(|f| [f.y.len(), f.uv.len()])
                 .try_fold(0usize, |total, samples| {
                     samples
                         .checked_mul(std::mem::size_of::<u16>())

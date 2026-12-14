@@ -58,7 +58,7 @@ pub struct StackedEncoder {
 }
 
 /// Validated stacked-video codec state opened without creating the replay output file.
-pub(crate) struct PreparedStackedEncoder {
+pub struct PreparedStackedEncoder {
     layout: GridLayout,
     output_path: PathBuf,
     config: StackedEncoderConfig,
@@ -66,7 +66,8 @@ pub(crate) struct PreparedStackedEncoder {
 }
 
 impl PreparedStackedEncoder {
-    pub(crate) fn open(self) -> Result<StackedEncoder, StackedEncodeError> {
+    /// Open the replay container and muxer for this prepared encoder.
+    pub fn open(self) -> Result<StackedEncoder, StackedEncodeError> {
         let encoder = self.prepared.open(&self.output_path, &self.config.inner)?;
         log::info!(
             "StackedEncoder: {}x{} ({}x{} grid) -> {} ({})",

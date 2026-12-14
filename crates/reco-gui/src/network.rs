@@ -213,6 +213,7 @@ pub fn bind(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         }
         state.unload_pipeline();
         if let Some(app) = weak.upgrade() {
+            state.clear_review_calibration(&app);
             app.set_network_active(false);
             state.sync_unloaded_preview_ui(&app);
             app.set_status_text("Live inputs disconnected. Calibration preserved.".into());
@@ -269,6 +270,7 @@ pub fn poll(state: &mut AppState, weak: &slint::Weak<RecoApp>) {
         app.set_network_opening(false);
         match result {
             Ok(()) => {
+                state.clear_review_calibration(&app);
                 app.set_network_dialog_open(false);
                 app.set_network_active(true);
                 app.set_left_path("".into());

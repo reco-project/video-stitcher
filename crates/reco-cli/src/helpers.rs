@@ -352,8 +352,13 @@ mod tests {
     fn unusable_coverage_finalizes_outputs_without_opening_capture() {
         let mut session = session(false);
         let mut calibration = session.calibration().clone();
-        calibration.projection = Cylinder::default().into();
-        session.update_calibration(calibration).unwrap();
+        calibration.projection = Cylinder {
+            v_min: -0.001,
+            v_max: 0.001,
+            ..Default::default()
+        }
+        .into();
+        session.update_calibration_preview(calibration).unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         session
             .add_sink(

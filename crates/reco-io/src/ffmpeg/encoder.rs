@@ -228,10 +228,10 @@ struct OpenedVideoEncoder {
 }
 
 /// Validated FFmpeg codec and audio-passthrough state opened without touching the output path.
-pub(crate) struct PreparedVideoEncoder {
+pub struct PreparedVideoEncoder {
     opened: OpenedVideoEncoder,
     hevc_color: Option<HevcColor>,
-    codec_id: codec::Id,
+    header_check: Option<HevcHeaderCheck>,
     candidate_name: String,
     candidate_family: EncoderFamily,
     candidate_is_hardware: bool,
@@ -245,15 +245,13 @@ pub(crate) struct PreparedVideoEncoder {
 }
 
 impl PreparedVideoEncoder {
-    pub(crate) fn encoder_name(&self) -> &str {
+    /// Name of the selected FFmpeg encoder (e.g. `"h264_nvenc"`, `"libx264"`).
+    pub fn encoder_name(&self) -> &str {
         &self.candidate_name
     }
 
-    pub(crate) fn open(
-        self,
-        path: &Path,
-        config: &EncoderConfig,
-    ) -> Result<VideoEncoder, EncodeError> {
+    /// Open the muxer or live egress destination for this prepared encoder.
+    pub fn open(self, path: &Path, config: &EncoderConfig) -> Result<VideoEncoder, EncodeError> {
         VideoEncoder::finish_setup(self, path, config)
     }
 }
@@ -359,19 +357,20 @@ impl VideoEncoder {
         )
     }
 
-    /// Create a rendered-output encoder (limited range + delivery colour matrix) ready for [`OutputSink`].
-    pub fn open_rendered(
+    /// Prepare a rendered-output encoder (codec, colour filter, and metadata validation)
+    /// without opening or truncating `path`.
+    pub fn prepare_rendered(
         path: &Path,
         width: u32,
         height: u32,
         fps: (i32, i32),
         config: &EncoderConfig,
-    ) -> Result<Self, EncodeError> {
+    ) -> Result<PreparedVideoEncoder, EncodeError> {
         let matrix = config
             .color_metadata
             .matrix()
             .map_err(EncodeError::InvalidConfig)?;
-        Self::open_rendered_with_audio(
+        Self::prepare_rendered_with_audio(
             path,
             width,
             height,
@@ -382,6 +381,18 @@ impl VideoEncoder {
         )
     }
 
+    /// Create a rendered-output encoder (limited range + delivery colour matrix) ready for [`OutputSink`].
+    pub fn open_rendered(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: (i32, i32),
+        config: &EncoderConfig,
+    ) -> Result<Self, EncodeError> {
+        Self::prepare_rendered(path, width, height, fps, config)?.open(path, config)
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_rendered_with_audio(
         path: &Path,
         width: u32,
@@ -561,6 +572,9 @@ impl VideoEncoder {
                             Some(filter) => filter.parameters()?,
                             None => codec::Parameters::from(&opened.encoder),
                         };
+                        let header_check = (codec.id() == codec::Id::HEVC)
+                            .then(|| HevcHeaderCheck::new(&opened.encoder))
+                            .transpose()?;
                         let audio = AudioPassthrough::open(config, live_audio)?;
                         if path_is_network
                             && (path_str.starts_with("rtmp://") || path_str.starts_with("rtmps://"))
@@ -572,7 +586,7 @@ impl VideoEncoder {
                         return Ok(PreparedVideoEncoder {
                             opened,
                             hevc_color,
-                            codec_id: codec.id(),
+                            header_check,
                             candidate_name: candidate.name.to_string(),
                             candidate_family: candidate.family,
                             candidate_is_hardware: candidate.is_hardware,
@@ -670,6 +684,7 @@ impl VideoEncoder {
                 "device selection requires a named encoder".into(),
             ));
         }
+        crate::egress::validate_metadata_comment(config.metadata_comment.as_deref())?;
         Ok(())
     }
 
@@ -945,7 +960,7 @@ impl VideoEncoder {
         let PreparedVideoEncoder {
             opened,
             hevc_color,
-            codec_id,
+            header_check,
             candidate_name,
             candidate_family,
             candidate_is_hardware,
@@ -1092,9 +1107,6 @@ impl VideoEncoder {
             },
         );
 
-        let header_check = (codec_id == codec::Id::HEVC)
-            .then(|| HevcHeaderCheck::new(&opened.encoder))
-            .transpose()?;
         let mut yuv_frame =
             VideoFrame::new(candidate_staging.staging_pixel_format(), width, height);
         // SAFETY: `yuv_frame` is newly allocated and uniquely owned.

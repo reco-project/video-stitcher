@@ -365,7 +365,8 @@ impl GpuAtlasRecorder {
         Self::open_prepared(prepared, atlas_width, atlas_height)
     }
 
-    pub(crate) fn prepare(
+    /// Prepare a GPU-pack atlas codec for `atlas_width × atlas_height` without creating `path`.
+    pub fn prepare(
         path: &Path,
         config: StackedEncoderConfig,
         atlas_width: u32,
@@ -384,7 +385,8 @@ impl GpuAtlasRecorder {
         StackedEncoder::prepare(layout, path, config, true, scale_requested)
     }
 
-    pub(crate) fn open_prepared(
+    /// Open the replay container for a previously prepared GPU-pack atlas recorder.
+    pub fn open_prepared(
         prepared: PreparedStackedEncoder,
         atlas_width: u32,
         atlas_height: u32,
