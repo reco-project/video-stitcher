@@ -129,6 +129,30 @@ impl Nv12Data {
     }
 }
 
+/// Owned tightly packed 10-bit P010 plane data (`Y: w*h`, `UV: w*(h/2)` `u16` samples).
+///
+/// Samples use MSB-aligned 10-bit codes (`code << 6`), matching hardware P010
+/// and `R16Unorm` / `Rg16Unorm` textures.
+#[derive(Debug, Clone)]
+pub struct P010Data {
+    /// Decoded `(width, height)`, independent of calibration resolution.
+    pub size: (u32, u32),
+    /// Y (luma) plane, full resolution.
+    pub y: Vec<u16>,
+    /// Interleaved UV (CbCr) plane, half resolution.
+    pub uv: Vec<u16>,
+}
+
+impl P010Data {
+    /// Borrow as pipeline-ready plane references.
+    pub fn as_planes(&self) -> crate::render::planes::P010Planes<'_> {
+        crate::render::planes::P010Planes {
+            y: &self.y,
+            uv: &self.uv,
+        }
+    }
+}
+
 #[cfg(all(feature = "gpu", target_os = "windows"))]
 pub use reco_interop::d3d11::D3d11CameraFrame;
 #[cfg(target_os = "linux")]
@@ -294,6 +318,8 @@ pub enum FrameSet {
     Yuv420p(Vec<Arc<Yuv420pData>>),
     /// Shared CPU-resident NV12 images (2 planes per stream).
     Nv12(Vec<Arc<Nv12Data>>),
+    /// Shared CPU-resident 10-bit P010 images (2 MSB-aligned `u16` planes per stream).
+    P010(Vec<Arc<P010Data>>),
     /// Native GPU-resident camera images (CUDA/Vulkan, DMA-BUF/NVMM, Metal, or D3D11VA).
     #[cfg(any(
         target_os = "linux",
@@ -308,7 +334,7 @@ pub enum FrameSet {
 impl FrameSet {
     pub(crate) fn is_host(&self) -> bool {
         match self {
-            Self::Yuv420p(_) | Self::Nv12(_) => true,
+            Self::Yuv420p(_) | Self::Nv12(_) | Self::P010(_) => true,
             #[cfg(any(
                 target_os = "linux",
                 all(
@@ -355,6 +381,15 @@ impl FrameSet {
                 }
                 images.len()
             }
+            Self::P010(images) => {
+                for (cam, img) in images.iter().enumerate() {
+                    let px = (img.size.0 as usize)
+                        .checked_mul(img.size.1 as usize)
+                        .ok_or("image size overflow")?;
+                    check(cam, img.size, &[img.y.len(), img.uv.len()], &[px, px / 2])?;
+                }
+                images.len()
+            }
             #[cfg(any(
                 target_os = "linux",
                 all(
@@ -385,6 +420,15 @@ impl FrameSet {
                 .iter()
                 .flat_map(|f| [f.y.capacity(), f.uv.capacity()])
                 .try_fold(0, sum)
+                .ok_or_else(|| "retained image byte size overflow".into()),
+            Self::P010(frames) => frames
+                .iter()
+                .flat_map(|f| [f.y.capacity(), f.uv.capacity()])
+                .try_fold(0usize, |total, samples| {
+                    samples
+                        .checked_mul(std::mem::size_of::<u16>())
+                        .and_then(|bytes| total.checked_add(bytes))
+                })
                 .ok_or_else(|| "retained image byte size overflow".into()),
             #[cfg(any(
                 target_os = "linux",
@@ -780,6 +824,8 @@ pub trait FrameSource: Send {
     fn input_format(&self) -> crate::render::renderer::InputFormat {
         if self.is_gpu_resident() {
             crate::render::renderer::InputFormat::Nv12
+        } else if self.sample_format() == crate::render::color::YuvSampleFormat::P010 {
+            crate::render::renderer::InputFormat::P010
         } else {
             crate::render::renderer::InputFormat::Yuv420p
         }
@@ -789,6 +835,17 @@ pub trait FrameSource: Send {
     #[cfg(feature = "gpu")]
     fn gpu_pixel_format(&self) -> crate::render::renderer::GpuPixelFormat {
         crate::render::renderer::GpuPixelFormat::Nv12
+    }
+
+    /// Sample storage format delivered by this source (`Unorm8` or `P010`).
+    fn sample_format(&self) -> crate::render::color::YuvSampleFormat {
+        #[cfg(feature = "gpu")]
+        if self.is_gpu_resident()
+            && self.gpu_pixel_format() == crate::render::renderer::GpuPixelFormat::P010
+        {
+            return crate::render::color::YuvSampleFormat::P010;
+        }
+        crate::render::color::YuvSampleFormat::Unorm8
     }
 
     /// Whether the source uses full-range YUV (0-255) rather than limited (16-235).
@@ -801,21 +858,11 @@ pub trait FrameSource: Send {
         crate::render::color::YuvMatrix::Bt709
     }
 
-    /// Matrix, range, and sample storage of frames supplied by this source.
+    /// Matrix, range, sample storage, and colourimetry of frames supplied by this source.
     fn yuv_color(&self) -> crate::render::color::YuvColor {
-        use crate::render::color::YuvColor;
-        #[cfg(feature = "gpu")]
-        if self.is_gpu_resident()
-            && self.gpu_pixel_format() == crate::render::renderer::GpuPixelFormat::P010
-        {
-            return YuvColor {
-                full_range: self.is_full_range(),
-                samples: crate::render::color::YuvSampleFormat::P010,
-                matrix: self.yuv_matrix(),
-            };
-        }
-        YuvColor {
+        crate::render::color::YuvColor {
             full_range: self.is_full_range(),
+            samples: self.sample_format(),
             matrix: self.yuv_matrix(),
             ..Default::default()
         }

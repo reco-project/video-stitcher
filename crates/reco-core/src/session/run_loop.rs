@@ -94,6 +94,7 @@ impl Session {
         let streams = match frame {
             FrameSet::Yuv420p(c) => c.len(),
             FrameSet::Nv12(c) => c.len(),
+            FrameSet::P010(c) => c.len(),
             #[cfg(any(
                 target_os = "linux",
                 all(
@@ -224,7 +225,9 @@ impl Session {
         }
         let color = source.yuv_color();
         self.set_source_color(color);
-        self.delivery_color = crate::render::color::YuvColor::delivery(color.matrix);
+        let delivery_matrix =
+            crate::render::color::effective_delivery_matrix(color, self.output_color_mode());
+        self.delivery_color = crate::render::color::YuvColor::delivery(delivery_matrix);
         // Apply GPU shader rotation ONLY for GPU-resident sources; CPU decoders already rotate.
         let rotations = if source.is_gpu_resident() {
             source.camera_rotations()

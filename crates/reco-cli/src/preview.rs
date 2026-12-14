@@ -352,7 +352,11 @@ impl App {
             rec_h,
             fps_rational,
             &reco_io::ffmpeg::encoder::EncoderConfig {
-                color_metadata: source.color_metadata(),
+                color_metadata: if source.color_metadata().is_hdr() {
+                    reco_io::ffmpeg::ColorMetadata::sdr_bt709()
+                } else {
+                    source.color_metadata()
+                },
                 low_latency: true,
                 ..Default::default()
             },
@@ -590,6 +594,9 @@ impl App {
         )
         .context("Create preview executor")?;
         let mut session = Session::with_executor(Executor::Gpu(Box::new(executor)));
+        session.set_output_color_mode(reco_core::render::color::OutputColorMode::ToneMapSdr(
+            reco_core::render::color::ToneMapOperator::Bt2390,
+        ));
         session.set_nominal_fps(self.fps);
         let initial_world = reco_core::geometry::WorldPose {
             fov_degrees: self.pose.target_pose().fov_degrees,

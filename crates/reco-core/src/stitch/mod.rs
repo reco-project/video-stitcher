@@ -15,7 +15,7 @@ use crate::gpu::GpuError;
 use crate::projection::SphericalMap;
 #[cfg(feature = "gpu")]
 use crate::render::PipelineError;
-use crate::render::color::YuvColor;
+use crate::render::color::{OutputColorMode, YuvColor};
 use crate::render::planes::Nv12Planes;
 use crate::render::viewport::ViewportSize;
 use crate::source::StreamLayout;
@@ -173,9 +173,33 @@ impl Executor {
 
     pub(crate) fn set_source_color(&mut self, color: YuvColor) {
         match self {
-            Self::Cpu(c) => c.color = color,
+            Self::Cpu(c) => c.set_source_color(color),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.set_source_color(color),
+        }
+    }
+
+    pub(crate) fn source_color(&self) -> YuvColor {
+        match self {
+            Self::Cpu(c) => c.color,
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.color,
+        }
+    }
+
+    pub(crate) fn set_output_color_mode(&mut self, mode: OutputColorMode) {
+        match self {
+            Self::Cpu(c) => c.set_output_color_mode(mode),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.set_output_color_mode(mode),
+        }
+    }
+
+    pub(crate) fn output_color_mode(&self) -> OutputColorMode {
+        match self {
+            Self::Cpu(c) => c.output_color_mode,
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.output_color_mode,
         }
     }
 

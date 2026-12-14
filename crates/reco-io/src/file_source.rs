@@ -110,6 +110,7 @@ struct Probe {
     counts: Vec<Option<Vec<u64>>>,
     exact_counts: Vec<Vec<Option<u64>>>,
     seekable: Vec<bool>,
+    is_10bit: Vec<bool>,
     #[cfg(feature = "gpu")]
     pixel_formats: Vec<reco_core::render::renderer::GpuPixelFormat>,
     #[cfg(feature = "gpu")]
@@ -117,6 +118,10 @@ struct Probe {
 }
 
 impl Probe {
+    fn all_10bit(&self) -> bool {
+        !self.is_10bit.is_empty() && self.is_10bit.iter().all(|&b| b)
+    }
+
     fn open(
         inputs: &[FileInput],
         sync: FrameSync,
@@ -165,6 +170,8 @@ impl Probe {
         let backend = decoder.backend();
         let full_range = decoder.is_full_range();
         let mut rotations = vec![decoder.rotation()];
+        let mut is_10bit = Vec::with_capacity(inputs.len());
+        is_10bit.push(decoder.is_10bit());
         #[cfg(feature = "gpu")]
         let first_pixel_format = decoder.pixel_format();
         #[cfg(feature = "gpu")]
@@ -196,6 +203,7 @@ impl Probe {
             sizes.push((decoder.width(), decoder.height()));
             info.layout = StreamLayout::separate(sizes.clone());
             rotations.push(decoder.rotation());
+            is_10bit.push(decoder.is_10bit());
             #[cfg(feature = "gpu")]
             {
                 let mut decoder = decoder;
@@ -246,6 +254,7 @@ impl Probe {
             counts: probed.counts,
             exact_counts: probed.exact_counts,
             seekable,
+            is_10bit,
             #[cfg(feature = "gpu")]
             pixel_formats,
             #[cfg(feature = "gpu")]
@@ -314,11 +323,21 @@ fn probe_camera_native(
 }
 
 impl FileSource {
-    /// Probe and open host YUV420P delivery for one or more cameras.
+    /// Probe and open host delivery (10-bit P010 when all cameras are 10-bit, else YUV420P)
+    /// for one or more cameras.
     pub fn open_host(
         inputs: &[FileInput],
         sync: FrameSync,
         software_decode: bool,
+    ) -> Result<Self, SourceError> {
+        Self::open_host_inner(inputs, sync, software_decode, true)
+    }
+
+    pub(crate) fn open_host_inner(
+        inputs: &[FileInput],
+        sync: FrameSync,
+        software_decode: bool,
+        allow_p010: bool,
     ) -> Result<Self, SourceError> {
         let probe = Probe::open(
             inputs,
@@ -327,16 +346,21 @@ impl FileSource {
             #[cfg(feature = "gpu")]
             None,
         )?;
+        let p010 = allow_p010 && probe.all_10bit();
         Ok(Self::new(
             inputs,
             sync,
             probe,
-            Backend::Host { software_decode },
+            Backend::Host {
+                software_decode,
+                p010,
+            },
         ))
     }
 
     /// Probe and select native zero-copy delivery for the supplied GPU and inputs,
-    /// falling back to host YUV420P when interop is unavailable.
+    /// falling back to host delivery (10-bit P010 when supported, else YUV420P) when
+    /// interop is unavailable.
     #[cfg(feature = "gpu")]
     pub fn open(
         inputs: &[FileInput],
@@ -344,8 +368,14 @@ impl FileSource {
         sync: FrameSync,
     ) -> Result<Self, SourceError> {
         let probe = Probe::open(inputs, sync, false, Some(gpu))?;
+        let allow_p010 = gpu
+            .device()
+            .features()
+            .contains(reco_core::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        let p010 = allow_p010 && probe.all_10bit();
         let backend = Backend::native(gpu, &probe).unwrap_or(Backend::Host {
             software_decode: false,
+            p010,
         });
         Ok(Self::new(inputs, sync, probe, backend))
     }
@@ -408,8 +438,7 @@ impl FileSource {
                 &probe.rotations,
                 probe.full_range,
                 probe.color,
-                #[cfg(feature = "gpu")]
-                &probe.pixel_formats,
+                &probe.is_10bit,
             )),
             probe,
             current_frame: 0,
@@ -556,12 +585,35 @@ impl FrameSource for FileSource {
             .unwrap_or(reco_core::render::renderer::GpuPixelFormat::Nv12)
     }
 
+    fn sample_format(&self) -> reco_core::render::color::YuvSampleFormat {
+        if self.inputs.backend.is_host_p010() {
+            return reco_core::render::color::YuvSampleFormat::P010;
+        }
+        #[cfg(feature = "gpu")]
+        if self.is_gpu_resident()
+            && self.gpu_pixel_format() == reco_core::render::renderer::GpuPixelFormat::P010
+        {
+            return reco_core::render::color::YuvSampleFormat::P010;
+        }
+        reco_core::render::color::YuvSampleFormat::Unorm8
+    }
+
     fn yuv_matrix(&self) -> YuvMatrix {
         self.probe.matrix
     }
 
     fn is_full_range(&self) -> bool {
         self.probe.full_range
+    }
+
+    fn yuv_color(&self) -> reco_core::render::color::YuvColor {
+        reco_core::render::color::YuvColor {
+            matrix: self.probe.matrix,
+            full_range: self.probe.full_range,
+            samples: self.sample_format(),
+            transfer: self.probe.color.transfer_kind(),
+            primaries: self.probe.color.primaries_kind(),
+        }
     }
 
     fn camera_rotations(&self) -> Vec<i32> {

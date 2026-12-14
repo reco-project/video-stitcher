@@ -466,6 +466,7 @@ mod tests {
                     matrix,
                     full_range,
                     samples: YuvSampleFormat::P010,
+                    ..Default::default()
                 };
                 let mut c =
                     YuvConverter::with_format(&gpu, w, h, DeliveryFormat::P010, color).unwrap();

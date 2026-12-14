@@ -1218,10 +1218,15 @@ impl AppState {
         let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
         let path = folder.join(format!("reco_recording_{epoch}.mp4"));
 
+        let source_color = self.playback.color_metadata();
         let config = reco_io::ffmpeg::encoder::EncoderConfig {
             codec: Some(codec.parse::<reco_io::output::Codec>()?),
             quality: quality.parse()?,
-            color_metadata: self.playback.color_metadata(),
+            color_metadata: if source_color.is_hdr() {
+                reco_io::ffmpeg::ColorMetadata::sdr_bt709()
+            } else {
+                source_color
+            },
             low_latency: true,
             ..Default::default()
         };

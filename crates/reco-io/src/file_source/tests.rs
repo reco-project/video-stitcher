@@ -30,9 +30,11 @@ fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
             counts: vec![],
             exact_counts: vec![],
             seekable: vec![],
+            is_10bit: vec![false; 2],
         },
         Backend::Host {
             software_decode: true,
+            p010: false,
         },
     );
     source.stream = Some(Restartable::from_receiver(rx));
@@ -351,6 +353,7 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
         FrameSync::ZERO,
         Backend::Host {
             software_decode: true,
+            p010: false,
         },
         &[true],
         &[],
@@ -358,7 +361,6 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
         &[],
         false,
         Default::default(),
-        #[cfg(feature = "gpu")]
         &[],
     ));
     let read_target = |target: u64, drain: bool| {

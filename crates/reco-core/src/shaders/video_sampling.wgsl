@@ -276,3 +276,165 @@ fn extended_yuv_to_rgb(raw: vec3<f32>, color: u32) -> vec3<f32> {
         default: { return yuv_to_rgb(yuv); }
     }
 }
+
+// ---- Single-pass HDR-to-SDR tone-mapping (SYNC_WITH `render/color.rs`) ----
+
+const PQ_M1: f32 = 0.1593017578125;
+const PQ_M2: f32 = 78.84375;
+const PQ_C1: f32 = 0.8359375;
+const PQ_C2: f32 = 18.8515625;
+const PQ_C3: f32 = 18.6875;
+
+const HLG_A: f32 = 0.17883277;
+const HLG_B: f32 = 0.28466892;
+const HLG_C: f32 = 0.55991073;
+
+const BT709_ALPHA: f32 = 1.0992968;
+const BT709_BETA: f32 = 0.018053969;
+const BT709_BETA_LIN: f32 = 0.08124286;
+
+const HDR_PEAK_NITS: f32 = 1000.0;
+const SDR_WHITE_NITS: f32 = 203.0;
+
+fn safe_pow(base: f32, exp: f32) -> f32 {
+    return select(0.0, pow(max(base, 1e-12), exp), base > 0.0);
+}
+
+fn pq_eotf(e: f32) -> f32 {
+    if e <= 0.0 {
+        return 0.0;
+    }
+    let ep = safe_pow(e, 1.0 / PQ_M2);
+    let num = max(ep - PQ_C1, 0.0);
+    if num <= 0.0 {
+        return 0.0;
+    }
+    let den = max(PQ_C2 - PQ_C3 * ep, 1e-12);
+    return safe_pow(num / den, 1.0 / PQ_M1);
+}
+
+fn pq_oetf(l: f32) -> f32 {
+    if l <= 0.0 {
+        return 0.0;
+    }
+    let lp = safe_pow(l, PQ_M1);
+    return safe_pow((PQ_C1 + PQ_C2 * lp) / (1.0 + PQ_C3 * lp), PQ_M2);
+}
+
+fn hlg_inv_oetf(e: f32) -> f32 {
+    if e <= 0.0 {
+        return 0.0;
+    }
+    if e <= 0.5 {
+        return (e * e) / 3.0;
+    }
+    return (exp((e - HLG_C) / HLG_A) + HLG_B) / 12.0;
+}
+
+fn bt709_eotf(e: f32) -> f32 {
+    if e <= 0.0 {
+        return 0.0;
+    }
+    if e < BT709_BETA_LIN {
+        return e / 4.5;
+    }
+    return safe_pow((e + (BT709_ALPHA - 1.0)) / BT709_ALPHA, 1.0 / 0.45);
+}
+
+fn bt709_oetf(l: f32) -> f32 {
+    if l <= 0.0 {
+        return 0.0;
+    }
+    if l < BT709_BETA {
+        return 4.5 * l;
+    }
+    return clamp(BT709_ALPHA * safe_pow(l, 0.45) - (BT709_ALPHA - 1.0), 0.0, 1.0);
+}
+
+/// Apply optional single-pass HDR-to-SDR tone-mapping and BT.2020-to-BT.709 gamut compression.
+///
+/// Compiled out when `extended_video_color` is false, and skipped when tone-map bits (7..=8) are 0.
+fn apply_output_color(rgb: vec3<f32>, color: u32) -> vec3<f32> {
+    if !extended_video_color {
+        return rgb;
+    }
+    let op = (color >> 7u) & 3u;
+    if op == 0u {
+        return rgb;
+    }
+
+    let transfer = (color >> 4u) & 3u;
+    let is_bt2020 = ((color >> 6u) & 1u) != 0u;
+    let luma_w = select(vec3<f32>(0.2126, 0.7152, 0.0722), vec3<f32>(0.2627, 0.6780, 0.0593), is_bt2020);
+    let c = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    var rgb_nits: vec3<f32>;
+    if transfer == 1u {
+        rgb_nits = vec3<f32>(pq_eotf(c.r), pq_eotf(c.g), pq_eotf(c.b)) * 10000.0;
+    } else if transfer == 2u {
+        let scene = vec3<f32>(hlg_inv_oetf(c.r), hlg_inv_oetf(c.g), hlg_inv_oetf(c.b));
+        let ys = dot(scene, luma_w);
+        let gain = safe_pow(ys, 0.2);
+        rgb_nits = scene * (HDR_PEAK_NITS * gain);
+    } else {
+        rgb_nits = vec3<f32>(bt709_eotf(c.r), bt709_eotf(c.g), bt709_eotf(c.b)) * SDR_WHITE_NITS;
+    }
+
+    var rgb_sdr: vec3<f32>;
+    if transfer == 0u {
+        rgb_sdr = rgb_nits / SDR_WHITE_NITS;
+    } else {
+        let y_in = dot(rgb_nits, luma_w);
+        if y_in <= 0.0 {
+            rgb_sdr = vec3<f32>(0.0);
+        } else {
+            var scale: f32;
+            if op == 1u {
+                let e_max = pq_oetf(HDR_PEAK_NITS / 10000.0);
+                let max_lum = pq_oetf(SDR_WHITE_NITS / 10000.0) / e_max;
+                let ks = 1.5 * max_lum - 0.5;
+                let e1 = clamp(pq_oetf(min(y_in / 10000.0, 1.0)) / e_max, 0.0, 1.0);
+                var e2 = e1;
+                if e1 >= ks {
+                    let t = clamp((e1 - ks) / (1.0 - ks), 0.0, 1.0);
+                    let t2 = t * t;
+                    let t3 = t2 * t;
+                    e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+                        + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+                        + (-2.0 * t3 + 3.0 * t2) * max_lum;
+                }
+                let y_out_nits = pq_eotf(e2 * e_max) * 10000.0;
+                scale = (y_out_nits / y_in) / SDR_WHITE_NITS;
+            } else {
+                let l_in = y_in / SDR_WHITE_NITS;
+                let l_white = HDR_PEAK_NITS / SDR_WHITE_NITS;
+                let l_out = clamp(l_in * (1.0 + l_in / (l_white * l_white)) / (1.0 + l_in), 0.0, 1.0);
+                scale = l_out / y_in;
+            }
+            rgb_sdr = rgb_nits * scale;
+        }
+    }
+
+    if is_bt2020 {
+        rgb_sdr = vec3<f32>(
+            1.6604910 * rgb_sdr.r - 0.5876411 * rgb_sdr.g - 0.0728499 * rgb_sdr.b,
+            -0.1245505 * rgb_sdr.r + 1.1328999 * rgb_sdr.g - 0.0083494 * rgb_sdr.b,
+            -0.0181508 * rgb_sdr.r - 0.1005789 * rgb_sdr.g + 1.1187297 * rgb_sdr.b,
+        );
+    }
+
+    let y709 = clamp(dot(rgb_sdr, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    let min_c = min(rgb_sdr.r, min(rgb_sdr.g, rgb_sdr.b));
+    if min_c < 0.0 {
+        let t = y709 / max(y709 - min_c, 1e-7);
+        rgb_sdr = vec3<f32>(y709) + (rgb_sdr - vec3<f32>(y709)) * t;
+    }
+    let max_c = max(rgb_sdr.r, max(rgb_sdr.g, rgb_sdr.b));
+    if max_c > 1.0 {
+        let t = (1.0 - y709) / max(max_c - y709, 1e-7);
+        rgb_sdr = vec3<f32>(y709) + (rgb_sdr - vec3<f32>(y709)) * t;
+    }
+
+    let clamped = clamp(rgb_sdr, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec3<f32>(bt709_oetf(clamped.r), bt709_oetf(clamped.g), bt709_oetf(clamped.b));
+}

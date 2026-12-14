@@ -293,6 +293,7 @@ mod tests {
                 matrix: YuvMatrix::Bt2020Ncl,
                 full_range,
                 samples,
+                ..Default::default()
             };
             let pool = CudaSlotPool::new(&gpu, (128, 96), format, color, rotation).unwrap();
             let lease = pool.try_acquire().unwrap();

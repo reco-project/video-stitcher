@@ -23,6 +23,7 @@ use crate::zero_copy::NativeDelivery;
 pub(super) enum Backend {
     Host {
         software_decode: bool,
+        p010: bool,
     },
     #[cfg(feature = "gpu")]
     Native(NativeDelivery),
@@ -37,6 +38,8 @@ impl Backend {
         let color = reco_core::render::color::YuvColor {
             full_range: probe.full_range,
             matrix: probe.matrix,
+            transfer: probe.color.transfer_kind(),
+            primaries: probe.color.primaries_kind(),
             ..Default::default()
         };
         NativeDelivery::select_file(
@@ -54,6 +57,10 @@ impl Backend {
         matches!(self, Self::Host { .. })
     }
 
+    pub(super) fn is_host_p010(&self) -> bool {
+        matches!(self, Self::Host { p010: true, .. })
+    }
+
     pub(super) fn mode(&self) -> &'static str {
         match self {
             Self::Host { .. } => HOST_FILE_MODE_LABEL,
@@ -66,7 +73,8 @@ impl Backend {
         matches!(
             self,
             Self::Host {
-                software_decode: true
+                software_decode: true,
+                ..
             }
         )
     }
@@ -103,8 +111,7 @@ struct Input {
     expected_rotation: i32,
     expected_full_range: bool,
     expected_color: ColorMetadata,
-    #[cfg(feature = "gpu")]
-    expected_pixel_format: Option<reco_core::render::renderer::GpuPixelFormat>,
+    expected_is_10bit: Option<bool>,
     seekable: AtomicBool,
     indexed_segments: Vec<Option<u64>>,
     observed_segments: Mutex<Vec<u64>>,
@@ -139,17 +146,13 @@ impl Input {
         let Some(expected_size) = self.expected_size else {
             return Ok(());
         };
-        #[cfg(feature = "gpu")]
-        let expected_pixel_format = self
-            .expected_pixel_format
-            .unwrap_or_else(|| decoder.pixel_format());
+        let expected_is_10bit = self.expected_is_10bit.unwrap_or_else(|| decoder.is_10bit());
         decoder.validate_expected_layout(
             expected_size,
             self.expected_rotation,
             self.expected_full_range,
             self.expected_color,
-            #[cfg(feature = "gpu")]
-            expected_pixel_format,
+            expected_is_10bit,
         )
     }
 }
@@ -293,7 +296,7 @@ impl DecodeInputs {
         rotations: &[i32],
         full_range: bool,
         color: ColorMetadata,
-        #[cfg(feature = "gpu")] pixel_formats: &[reco_core::render::renderer::GpuPixelFormat],
+        is_10bit: &[bool],
     ) -> Self {
         Self {
             backend,
@@ -314,8 +317,7 @@ impl DecodeInputs {
                         expected_rotation: rotations.get(camera).copied().unwrap_or(0),
                         expected_full_range: full_range,
                         expected_color: color,
-                        #[cfg(feature = "gpu")]
-                        expected_pixel_format: pixel_formats.get(camera).copied(),
+                        expected_is_10bit: is_10bit.get(camera).copied(),
                         seekable: AtomicBool::new(seekable),
                         indexed_segments: exact_counts.get(camera).cloned().unwrap_or_default(),
                         observed_segments: Mutex::new(Vec::new()),
@@ -373,7 +375,14 @@ impl DecodeInputs {
         stop: &Cancel,
     ) -> Result<(), SourceError> {
         match &self.backend {
-            Backend::Host { .. } => self.collect(
+            Backend::Host { p010: true, .. } => self.collect(
+                target,
+                tx,
+                stop,
+                |_, decoder, _, _| Ok(Some(Arc::new(decoder.extract_p010()?))),
+                FrameSet::P010,
+            ),
+            Backend::Host { p010: false, .. } => self.collect(
                 target,
                 tx,
                 stop,

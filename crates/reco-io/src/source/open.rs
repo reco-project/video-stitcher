@@ -280,6 +280,9 @@ impl FrameSource for OpenedSource {
     fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
         self.as_source().gpu_pixel_format()
     }
+    fn sample_format(&self) -> reco_core::render::color::YuvSampleFormat {
+        self.as_source().sample_format()
+    }
     fn is_full_range(&self) -> bool {
         self.as_source().is_full_range()
     }
@@ -348,7 +351,12 @@ fn open_files(
     {
         crate::FileSource::open(inputs, gpu, sync)?
     } else {
-        crate::FileSource::open_host(inputs, sync, options.software_decode)?
+        let allow_p010 = options.gpu.is_none_or(|gpu| {
+            gpu.device()
+                .features()
+                .contains(reco_core::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        });
+        crate::FileSource::open_host_inner(inputs, sync, options.software_decode, allow_p010)?
     };
     #[cfg(not(feature = "gpu"))]
     let mut source = crate::FileSource::open_host(inputs, sync, options.software_decode)?;

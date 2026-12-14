@@ -1,7 +1,7 @@
 //! Stream colourimetry metadata (VUI / container colour description).
 
 use ffmpeg_next as ffmpeg;
-use reco_core::render::color::YuvMatrix;
+use reco_core::render::color::{ColorPrimaries, ColorTransfer, YuvMatrix};
 use std::fmt;
 
 pub(crate) fn swscale_matrix(matrix: YuvMatrix) -> i32 {
@@ -29,6 +29,61 @@ pub struct ColorMetadata {
 }
 
 impl ColorMetadata {
+    /// Standard SDR BT.709 colourimetry metadata (primaries, transfer, and matrix).
+    pub const fn sdr_bt709() -> Self {
+        Self {
+            primaries: Some(ffmpeg::color::Primaries::BT709),
+            transfer: Some(ffmpeg::color::TransferCharacteristic::BT709),
+            space: Some(ffmpeg::color::Space::BT709),
+        }
+    }
+
+    /// Derive FFmpeg VUI colourimetry tags from a renderer [`reco_core::render::color::YuvColor`].
+    pub const fn from_yuv_color(color: reco_core::render::color::YuvColor) -> Self {
+        Self {
+            primaries: Some(match color.primaries {
+                ColorPrimaries::Bt2020 => ffmpeg::color::Primaries::BT2020,
+                ColorPrimaries::Bt709 => ffmpeg::color::Primaries::BT709,
+            }),
+            transfer: Some(match color.transfer {
+                ColorTransfer::Pq => ffmpeg::color::TransferCharacteristic::SMPTE2084,
+                ColorTransfer::Hlg => ffmpeg::color::TransferCharacteristic::ARIB_STD_B67,
+                ColorTransfer::Sdr => ffmpeg::color::TransferCharacteristic::BT709,
+            }),
+            space: Some(match color.matrix {
+                YuvMatrix::Bt2020Ncl => ffmpeg::color::Space::BT2020NCL,
+                YuvMatrix::Bt709 => ffmpeg::color::Space::BT709,
+                YuvMatrix::Bt601 => ffmpeg::color::Space::SMPTE170M,
+            }),
+        }
+    }
+
+    /// Classify source transfer characteristics for renderer colour-space handling.
+    pub fn transfer_kind(self) -> ColorTransfer {
+        match self.normalized().transfer {
+            Some(ffmpeg::color::TransferCharacteristic::SMPTE2084) => ColorTransfer::Pq,
+            Some(ffmpeg::color::TransferCharacteristic::ARIB_STD_B67) => ColorTransfer::Hlg,
+            _ => ColorTransfer::Sdr,
+        }
+    }
+
+    fn effective_primaries(self) -> ffmpeg::color::Primaries {
+        self.primaries.unwrap_or(match self.space {
+            Some(ffmpeg::color::Space::BT2020NCL | ffmpeg::color::Space::BT2020CL) => {
+                ffmpeg::color::Primaries::BT2020
+            }
+            _ => ffmpeg::color::Primaries::BT709,
+        })
+    }
+
+    /// Classify source colour primaries for renderer gamut handling.
+    pub fn primaries_kind(self) -> ColorPrimaries {
+        match self.normalized().effective_primaries() {
+            ffmpeg::color::Primaries::BT2020 => ColorPrimaries::Bt2020,
+            _ => ColorPrimaries::Bt709,
+        }
+    }
+
     /// Construct normalized metadata from raw FFmpeg codec parameters.
     pub(crate) fn from_raw(
         primaries: ffmpeg::ffi::AVColorPrimaries,
@@ -152,15 +207,14 @@ impl ColorMetadata {
         metadata
     }
 
-    /// Compare effective tags, including the defaults for untagged SDR.
+    /// Compare effective tags, including the defaults for untagged SDR and inferred BT.2020 primaries.
     pub(crate) fn matches_description(self, other: Self) -> Result<bool, String> {
-        use ffmpeg::color::{Primaries, TransferCharacteristic};
+        use ffmpeg::color::TransferCharacteristic;
 
         let left = self.normalized();
         let right = other.normalized();
         Ok(left.matrix()? == right.matrix()?
-            && left.primaries.unwrap_or(Primaries::BT709)
-                == right.primaries.unwrap_or(Primaries::BT709)
+            && left.effective_primaries() == right.effective_primaries()
             && left.transfer.unwrap_or(TransferCharacteristic::BT709)
                 == right.transfer.unwrap_or(TransferCharacteristic::BT709))
     }
@@ -285,6 +339,47 @@ mod tests {
                 .unwrap()
                 .0,
             sdr_bt709()
+        );
+
+        // Missing primaries on a BT.2020 NCL HLG camera reconcile with explicit BT.2020 primaries.
+        let hlg_missing_primaries = ColorMetadata {
+            primaries: None,
+            ..hlg_bt2020()
+        };
+        assert_eq!(
+            ColorMetadata::reconcile(&[hlg_bt2020(), hlg_missing_primaries])
+                .unwrap()
+                .0,
+            hlg_bt2020()
+        );
+        assert_eq!(
+            hlg_missing_primaries.primaries_kind(),
+            ColorPrimaries::Bt2020
+        );
+
+        // Explicit BT.709 primaries are not overridden by a BT.2020 matrix tag.
+        let explicit_bt709_primaries = ColorMetadata {
+            primaries: Some(Primaries::BT709),
+            transfer: Some(TransferCharacteristic::ARIB_STD_B67),
+            space: Some(Space::BT2020NCL),
+        };
+        assert_eq!(
+            explicit_bt709_primaries.primaries_kind(),
+            ColorPrimaries::Bt709
+        );
+        assert!(ColorMetadata::reconcile(&[hlg_bt2020(), explicit_bt709_primaries]).is_err());
+
+        // YuvColor -> ColorMetadata preserves HDR transfer, primaries, and matrix.
+        let yuv_pq = reco_core::render::color::YuvColor {
+            matrix: YuvMatrix::Bt2020Ncl,
+            transfer: ColorTransfer::Pq,
+            primaries: ColorPrimaries::Bt2020,
+            ..Default::default()
+        };
+        assert_eq!(ColorMetadata::from_yuv_color(yuv_pq), pq_bt2020());
+        assert_eq!(
+            ColorMetadata::from_yuv_color(reco_core::render::color::YuvColor::default()),
+            ColorMetadata::sdr_bt709()
         );
     }
 

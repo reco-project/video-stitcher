@@ -261,8 +261,32 @@
           "long": "--codec",
           "positional": false,
           "required": false,
-          "help": "Output codec (h264, hevc, av1). With automatic encoder selection, SDR defaults to 8-bit H.264 and HDR to 10-bit HEVC Main 10. HDR requires GPU rendering and an HEVC Main 10 encoder",
+          "help": "Output codec (h264, hevc, av1). With automatic encoder selection, SDR defaults to 8-bit H.264 and HDR passthrough to 10-bit HEVC Main 10. Selecting H.264, FLV/RTMP, or `--cpu` on HDR sources automatically applies HDR-to-SDR tone-mapping unless `--tone-map off` is passed",
           "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "bit_depth",
+          "short": null,
+          "long": "--bit-depth",
+          "positional": false,
+          "required": false,
+          "help": "Output bit depth: auto (default), 8, or 10. `auto` selects 10-bit HEVC Main 10 for GPU HDR passthrough and 8-bit otherwise; `10` forces 10-bit HEVC Main 10 (including 10-bit SDR BT.709) on GPU",
+          "defaults": [
+            "auto"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "tone_map",
+          "short": null,
+          "long": "--tone-map",
+          "positional": false,
+          "required": false,
+          "help": "HDR-to-SDR tone-mapping: auto (default), off, bt2390, or reinhard. `auto` preserves HDR for 10-bit HEVC and applies ITU-R BT.2390 when outputting 8-bit, H.264, FLV/RTMP, or `--cpu`",
+          "defaults": [
+            "auto"
+          ],
           "possible_values": []
         },
         {

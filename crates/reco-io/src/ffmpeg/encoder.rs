@@ -599,6 +599,13 @@ impl VideoEncoder {
         })
     }
 
+    /// Whether the named encoder supports 10-bit HEVC Main 10 staging in the encoder catalog.
+    pub(crate) fn supports_10bit_encoder(name: &str) -> bool {
+        find_encoder_spec(name)
+            .and_then(|spec| spec.staging_for(BitDepth::Ten))
+            .is_some()
+    }
+
     fn resolve_candidates(
         config: &EncoderConfig,
     ) -> Result<Vec<ResolvedCandidate<'_>>, EncodeError> {

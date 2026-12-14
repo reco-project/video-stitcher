@@ -934,6 +934,43 @@ impl NativeImporter {
                 }
                 slot
             }
+            FrameSet::P010(images) => {
+                validate_copy_format(gpu, GpuPixelFormat::P010)?;
+                sampling.fill(video_sampling(
+                    InputFormat::P010,
+                    GpuPixelFormat::P010,
+                    color,
+                    0,
+                )?);
+                let slot = self.owned_preview_slot(
+                    index,
+                    gpu.device(),
+                    texture_layout,
+                    sampler,
+                    sizes,
+                    InputFormat::P010,
+                    GpuPixelFormat::P010,
+                );
+                for (planes, img) in slot.textures.iter().zip(images) {
+                    write_video_plane(
+                        gpu,
+                        &planes[0],
+                        bytemuck::cast_slice(&img.y),
+                        planes[0].width() * 2,
+                    );
+                    write_video_plane(
+                        gpu,
+                        &planes[1],
+                        bytemuck::cast_slice(&img.uv),
+                        planes[1].width() * 4,
+                    );
+                    #[cfg(test)]
+                    {
+                        self.preview_plane_transfers += 2;
+                    }
+                }
+                slot
+            }
             #[cfg(any(
                 target_os = "linux",
                 target_os = "macos",
@@ -1375,7 +1412,6 @@ fn plane_views(y: &wgpu::Texture, uv: &wgpu::Texture) -> (wgpu::TextureView, wgp
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 fn validate_copy_format(gpu: &GpuContext, format: GpuPixelFormat) -> Result<(), PipelineError> {
     if format == GpuPixelFormat::P010
         && !gpu

@@ -26,7 +26,7 @@ use reco_io::ffmpeg::decoder::VideoDecoder;
 use reco_io::ffmpeg::encoder::{EncodeError, EncoderConfig, VideoEncoder};
 #[cfg(feature = "gpu")]
 use reco_io::output::Codec;
-use reco_io::output::{BitDepth, Container, Quality};
+use reco_io::output::{BitDepth, BitDepthPolicy, Container, Quality, ToneMapPolicy};
 use reco_io::{
     FileInput, FileSource, OutputGeometry, SourceSpec, StackedGrid, StitchConfig, StitchError,
     StitchHooks, run_stitch_job,
@@ -861,14 +861,17 @@ fn stitch_hdr_sdr_defaults_guards_and_gpu_main10_roundtrip() {
         (Some("h264"), Some("yuv420p"))
     );
 
-    // 2. HDR rejects CPU rendering and mixed HDR/SDR cameras before opening output.
-    let cpu_hdr_out = dir.path().join("cpu_hdr.mp4");
+    // 2. HDR + ToneMapPolicy::Off rejects CPU rendering before opening output,
+    //    while default Auto tone-maps HDR -> 8-bit SDR BT.709 on CPU cleanly.
+    //    Mixed HDR/SDR cameras remain rejected.
+    let cpu_hdr_off_out = dir.path().join("cpu_hdr_off.mp4");
     let err = run_stitch_job(
         SourceSpec::stereo_files(hdr_in.as_path(), hdr_in.as_path()).into(),
         stereo_calibration(256, 256).into(),
-        &cpu_hdr_out,
+        &cpu_hdr_off_out,
         StitchConfig {
             cpu_stitch: true,
+            tone_map: ToneMapPolicy::Off,
             geometry: OutputGeometry::Fixed {
                 width: 256,
                 height: 256,
@@ -878,7 +881,7 @@ fn stitch_hdr_sdr_defaults_guards_and_gpu_main10_roundtrip() {
         },
         StitchHooks {
             on_session: Some(Box::new(|_, _| {
-                panic!("must not build session for CPU HDR")
+                panic!("must not build session for CPU HDR passthrough")
             })),
             ..Default::default()
         },
@@ -886,9 +889,71 @@ fn stitch_hdr_sdr_defaults_guards_and_gpu_main10_roundtrip() {
     )
     .unwrap_err();
     assert!(
-        matches!(err, StitchError::Other(m) if m.contains("10-bit HDR export requires GPU rendering"))
+        matches!(err, StitchError::Other(m) if m.contains("10-bit export requires GPU rendering"))
     );
-    assert!(!cpu_hdr_out.exists());
+    assert!(!cpu_hdr_off_out.exists());
+
+    // Explicit BitDepthPolicy::Ten also rejects CPU rendering before opening output.
+    let cpu_10bit_out = dir.path().join("cpu_10bit.mp4");
+    let err = run_stitch_job(
+        SourceSpec::stereo_files(sdr_in.as_path(), sdr_in.as_path()).into(),
+        stereo_calibration(256, 256).into(),
+        &cpu_10bit_out,
+        StitchConfig {
+            cpu_stitch: true,
+            bit_depth: BitDepthPolicy::Ten,
+            geometry: OutputGeometry::Fixed {
+                width: 256,
+                height: 256,
+                fixed_pose: None,
+            },
+            ..Default::default()
+        },
+        StitchHooks::default(),
+        &stop,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, StitchError::Other(m) if m.contains("10-bit export requires GPU rendering"))
+    );
+    assert!(!cpu_10bit_out.exists());
+
+    let cpu_hdr_sdr_out = dir.path().join("cpu_hdr_tonemapped.mp4");
+    let res = run_stitch_job(
+        SourceSpec::stereo_files(hdr_in.as_path(), hdr_in.as_path()).into(),
+        stereo_calibration(256, 256).into(),
+        &cpu_hdr_sdr_out,
+        StitchConfig {
+            cpu_stitch: true,
+            geometry: OutputGeometry::Fixed {
+                width: 256,
+                height: 256,
+                fixed_pose: None,
+            },
+            ..Default::default()
+        },
+        StitchHooks::default(),
+        &stop,
+    )
+    .unwrap();
+    assert_eq!(res.frames_processed, 6);
+    let cpu_v = ffprobe_video(&cpu_hdr_sdr_out);
+    assert_eq!(
+        (
+            cpu_v["codec_name"].as_str(),
+            cpu_v["pix_fmt"].as_str(),
+            cpu_v["color_primaries"].as_str(),
+            cpu_v["color_transfer"].as_str(),
+            cpu_v["color_space"].as_str(),
+        ),
+        (
+            Some("h264"),
+            Some("yuv420p"),
+            Some("bt709"),
+            Some("bt709"),
+            Some("bt709"),
+        )
+    );
 
     let mixed_out = dir.path().join("mixed.mp4");
     let err = run_stitch_job(
@@ -905,16 +970,19 @@ fn stitch_hdr_sdr_defaults_guards_and_gpu_main10_roundtrip() {
     .unwrap_err();
     assert!(err.to_string().contains("camera color metadata differ") && !mixed_out.exists());
 
-    // 3. GPU HDR checks: rejects H.264, defaults to Main 10 HLG + 8-bit replay, preserves BT.2020 gamut.
+    // 3. GPU HDR checks: explicit 10-bit/passthrough + H.264 rejects; Auto HDR + H.264 / FLV
+    //    auto tone-maps to SDR BT.709; default HDR produces Main 10 HLG + 8-bit replay and
+    //    preserves adjacent 10-bit codes on both native and host P010 decode.
     #[cfg(feature = "gpu")]
     if has_gpu {
-        let bad_codec_out = dir.path().join("hdr_h264.mp4");
+        let bad_codec_out = dir.path().join("hdr_h264_off.mp4");
         let err = run_stitch_job(
             SourceSpec::stereo_files(hdr_in.as_path(), hdr_in.as_path()).into(),
             stereo_calibration(256, 256).into(),
             &bad_codec_out,
             StitchConfig {
                 codec: Some(Codec::H264),
+                tone_map: ToneMapPolicy::Off,
                 geometry: OutputGeometry::Fixed {
                     width: 256,
                     height: 256,
@@ -924,7 +992,7 @@ fn stitch_hdr_sdr_defaults_guards_and_gpu_main10_roundtrip() {
             },
             StitchHooks {
                 on_session: Some(Box::new(|_, _| {
-                    panic!("must reject HDR+H264 before session")
+                    panic!("must reject HDR+H264 with tone_map=Off before session")
                 })),
                 ..Default::default()
             },
@@ -932,14 +1000,80 @@ fn stitch_hdr_sdr_defaults_guards_and_gpu_main10_roundtrip() {
         )
         .unwrap_err();
         assert!(
-            matches!(err, StitchError::Other(m) if m.contains("10-bit HDR export requires HEVC Main 10"))
+            matches!(err, StitchError::Other(m) if m.contains("10-bit export requires HEVC Main 10"))
         );
         assert!(!bad_codec_out.exists());
 
+        // Auto HDR + H.264 tone-maps to 8-bit SDR BT.709.
+        let hdr_h264_out = dir.path().join("hdr_h264_sdr.mp4");
+        let res = run_stitch_job(
+            SourceSpec::stereo_files(hdr_in.as_path(), hdr_in.as_path()).into(),
+            stereo_calibration(256, 256).into(),
+            &hdr_h264_out,
+            StitchConfig {
+                codec: Some(Codec::H264),
+                geometry: OutputGeometry::Fixed {
+                    width: 256,
+                    height: 256,
+                    fixed_pose: None,
+                },
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(res.frames_processed, 6);
+        let h264_v = ffprobe_video(&hdr_h264_out);
+        assert_eq!(
+            (
+                h264_v["codec_name"].as_str(),
+                h264_v["pix_fmt"].as_str(),
+                h264_v["color_primaries"].as_str(),
+                h264_v["color_transfer"].as_str(),
+                h264_v["color_space"].as_str(),
+            ),
+            (
+                Some("h264"),
+                Some("yuv420p"),
+                Some("bt709"),
+                Some("bt709"),
+                Some("bt709"),
+            )
+        );
+
+        // Auto HDR + FLV (RTMP container) tone-maps to 8-bit H.264 SDR BT.709.
+        let hdr_flv_out = dir.path().join("hdr_stream.flv");
+        let res = run_stitch_job(
+            SourceSpec::stereo_files(hdr_in.as_path(), hdr_in.as_path()).into(),
+            stereo_calibration(256, 256).into(),
+            &hdr_flv_out,
+            StitchConfig {
+                geometry: OutputGeometry::Fixed {
+                    width: 256,
+                    height: 256,
+                    fixed_pose: None,
+                },
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(res.frames_processed, 6);
+        let flv_v = ffprobe_video(&hdr_flv_out);
+        assert_eq!(
+            (flv_v["codec_name"].as_str(), flv_v["pix_fmt"].as_str()),
+            (Some("h264"), Some("yuv420p"))
+        );
+
         let hdr_out = dir.path().join("hdr_out.mp4");
         let replay_out = dir.path().join("hdr_replay.mkv");
-        let native = Arc::new(AtomicBool::new(false));
-        let native_flag = native.clone();
+        let has_16bit_norm = reco_core::gpu::GpuContext::new_blocking().is_ok_and(|g| {
+            g.device()
+                .features()
+                .contains(reco_core::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        });
         let res = run_stitch_job(
             SourceSpec::stereo_files(hdr_in.as_path(), hdr_in.as_path()).into(),
             stereo_calibration(256, 256).into(),
@@ -954,13 +1088,7 @@ fn stitch_hdr_sdr_defaults_guards_and_gpu_main10_roundtrip() {
                 replay: Some(ReplayConfig::new(&replay_out)),
                 ..Default::default()
             },
-            StitchHooks {
-                on_session: Some(Box::new(move |_, src| {
-                    native_flag.store(src.is_gpu_resident(), std::sync::atomic::Ordering::Relaxed);
-                    Ok(())
-                })),
-                ..Default::default()
-            },
+            StitchHooks::default(),
             &stop,
         )
         .unwrap();
@@ -979,27 +1107,202 @@ fn stitch_hdr_sdr_defaults_guards_and_gpu_main10_roundtrip() {
             (Some("h264"), Some("yuv420p"))
         );
 
-        if native.load(std::sync::atomic::Ordering::Relaxed) {
-            let bytes = run_cmd(
+        if has_16bit_norm {
+            let check_adjacent = |path: &Path| {
+                let bytes = run_cmd(
+                    Command::new("ffmpeg")
+                        .args(["-v", "error", "-i"])
+                        .arg(path)
+                        .args([
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "yuv420p10le",
+                            "-threads",
+                            "1",
+                            "pipe:1",
+                        ]),
+                );
+                let center = (128 * 256 + 128) * 2;
+                let luma: Vec<u16> = bytes
+                    .chunks_exact(256 * 256 * 3)
+                    .map(|f| u16::from_le_bytes(f[center..center + 2].try_into().unwrap()))
+                    .collect();
+                assert_eq!(luma, [512, 513, 512, 513, 512, 513]);
+            };
+            check_adjacent(&hdr_out);
+
+            // Force host P010 decode (`force_cpu_decode: true`) + replay: must ALSO preserve
+            // exact adjacent 10-bit codes [512, 513] AND write valid 8-bit H.264 replay!
+            let host_hdr_out = dir.path().join("hdr_host_p010.mp4");
+            let host_replay_out = dir.path().join("hdr_host_replay.mkv");
+            run_stitch_job(
+                SourceSpec::stereo_files(hdr_in.as_path(), hdr_in.as_path()).into(),
+                stereo_calibration(256, 256).into(),
+                &host_hdr_out,
+                StitchConfig {
+                    force_cpu_decode: true,
+                    quality: Quality::Value(100),
+                    geometry: OutputGeometry::Fixed {
+                        width: 256,
+                        height: 256,
+                        fixed_pose: None,
+                    },
+                    replay: Some(ReplayConfig::new(&host_replay_out)),
+                    ..Default::default()
+                },
+                StitchHooks::default(),
+                &stop,
+            )
+            .unwrap();
+            check_adjacent(&host_hdr_out);
+            let hrv = ffprobe_video(&host_replay_out);
+            assert_eq!(
+                (hrv["codec_name"].as_str(), hrv["pix_fmt"].as_str()),
+                (Some("h264"), Some("yuv420p"))
+            );
+
+            // End-to-end 10-bit SDR BT.709 (BitDepthPolicy::Ten) + host P010 ramp (>256 distinct codes)
+            // and explicit Reinhard tone-map into 10-bit SDR BT.709 HEVC Main 10.
+            let ramp_sdr_in = dir.path().join("ramp_sdr10.mp4");
+            run_cmd(
+                Command::new("ffmpeg")
+                    .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+                    .arg(
+                        "nullsrc=s=512x64:r=10,format=yuv420p10le,\
+                         geq=lum='64+floor(X*876/511)':cb=512:cr=512,\
+                         setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                    )
+                    .args([
+                        "-c:v",
+                        "libx265",
+                        "-preset",
+                        "ultrafast",
+                        "-x265-params",
+                        "lossless=1:pools=none:frame-threads=1",
+                        "-color_range",
+                        "tv",
+                        "-color_primaries",
+                        "bt709",
+                        "-color_trc",
+                        "bt709",
+                        "-colorspace",
+                        "bt709",
+                        "-frames:v",
+                        "6",
+                    ])
+                    .arg(&ramp_sdr_in),
+            );
+            let cyl = reco_core::projection::Cylinder::symmetric_deg(180.0, 90.0);
+            let mono_cal = reco_core::calibration::Calibration::new(
+                vec![reco_core::calibration::Lens::flat(512, 64)],
+                cyl,
+                reco_core::calibration::Framing::default(),
+            );
+            let sdr10_out = dir.path().join("ramp_sdr10_out.mp4");
+            run_stitch_job(
+                SourceSpec::file(ramp_sdr_in.as_path()).into(),
+                mono_cal.into(),
+                &sdr10_out,
+                StitchConfig {
+                    force_cpu_decode: true,
+                    bit_depth: BitDepthPolicy::Ten,
+                    encoder_name: software_main10_available().then(|| "libx265".into()),
+                    quality: Quality::Value(100),
+                    geometry: OutputGeometry::Chart {
+                        width: 512,
+                        height: 64,
+                        chart: reco_core::projection::SphericalMap::Cylinder(cyl),
+                    },
+                    ..Default::default()
+                },
+                StitchHooks::default(),
+                &stop,
+            )
+            .unwrap();
+            let s10v = ffprobe_video(&sdr10_out);
+            assert_eq!(
+                (
+                    s10v["codec_name"].as_str(),
+                    s10v["profile"].as_str(),
+                    s10v["pix_fmt"].as_str(),
+                    s10v["color_primaries"].as_str(),
+                    s10v["color_transfer"].as_str(),
+                    s10v["color_space"].as_str(),
+                ),
+                (
+                    Some("hevc"),
+                    Some("Main 10"),
+                    Some("yuv420p10le"),
+                    Some("bt709"),
+                    Some("bt709"),
+                    Some("bt709"),
+                )
+            );
+            let raw = run_cmd(
                 Command::new("ffmpeg")
                     .args(["-v", "error", "-i"])
-                    .arg(&hdr_out)
+                    .arg(&sdr10_out)
                     .args([
                         "-f",
                         "rawvideo",
                         "-pix_fmt",
                         "yuv420p10le",
-                        "-threads",
+                        "-frames:v",
                         "1",
                         "pipe:1",
                     ]),
             );
-            let center = (128 * 256 + 128) * 2;
-            let luma: Vec<u16> = bytes
-                .chunks_exact(256 * 256 * 3)
-                .map(|f| u16::from_le_bytes(f[center..center + 2].try_into().unwrap()))
+            let mid_row = 32 * 512 * 2;
+            let distinct: std::collections::BTreeSet<u16> = raw[mid_row..mid_row + 512 * 2]
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
                 .collect();
-            assert_eq!(luma, [512, 513, 512, 513, 512, 513]);
+            assert!(
+                distinct.len() > 256,
+                "10-bit SDR BT.709 host pipeline lost precision: only {} distinct luma codes",
+                distinct.len()
+            );
+
+            // Explicit Reinhard tone-map + BitDepthPolicy::Ten produces 10-bit SDR BT.709 HEVC.
+            let hdr_reinhard10 = dir.path().join("hdr_reinhard10.mp4");
+            run_stitch_job(
+                SourceSpec::stereo_files(hdr_in.as_path(), hdr_in.as_path()).into(),
+                stereo_calibration(256, 256).into(),
+                &hdr_reinhard10,
+                StitchConfig {
+                    bit_depth: BitDepthPolicy::Ten,
+                    tone_map: ToneMapPolicy::Reinhard,
+                    geometry: OutputGeometry::Fixed {
+                        width: 256,
+                        height: 256,
+                        fixed_pose: None,
+                    },
+                    ..Default::default()
+                },
+                StitchHooks::default(),
+                &stop,
+            )
+            .unwrap();
+            let r10v = ffprobe_video(&hdr_reinhard10);
+            assert_eq!(
+                (
+                    r10v["codec_name"].as_str(),
+                    r10v["profile"].as_str(),
+                    r10v["pix_fmt"].as_str(),
+                    r10v["color_primaries"].as_str(),
+                    r10v["color_transfer"].as_str(),
+                    r10v["color_space"].as_str(),
+                ),
+                (
+                    Some("hevc"),
+                    Some("Main 10"),
+                    Some("yuv420p10le"),
+                    Some("bt709"),
+                    Some("bt709"),
+                    Some("bt709"),
+                )
+            );
         }
 
         // Verify BT.2020 NCL clamping/matrix fidelity on GPU stitch with 8-bit host decode.
