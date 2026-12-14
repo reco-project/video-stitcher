@@ -2134,7 +2134,7 @@ fn session_reuse_resets_source_liveness_and_paced_sink_excludes_sleep_from_worke
 
     struct PacedSink {
         sleep: Duration,
-        last_wait: Duration,
+        pacing: crate::sink::PacingTracker,
     }
     impl OutputSink for PacedSink {
         fn name(&self) -> &str {
@@ -2143,13 +2143,12 @@ fn session_reuse_resets_source_liveness_and_paced_sink_excludes_sleep_from_worke
         fn wants(&self) -> SinkInput {
             SinkInput::CpuBytes(PixelFormat::Nv12)
         }
-        fn last_pacing_wait(&self) -> Duration {
-            self.last_wait
+        fn pacing_tracker(&self) -> Option<crate::sink::PacingTracker> {
+            Some(self.pacing.clone())
         }
         fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
-            let t0 = Instant::now();
+            let _sleep = self.pacing.begin_sleep();
             std::thread::sleep(self.sleep);
-            self.last_wait = t0.elapsed();
             Ok(())
         }
         fn finish(&mut self) -> Result<(), SinkError> {
@@ -2183,7 +2182,7 @@ fn session_reuse_resets_source_liveness_and_paced_sink_excludes_sleep_from_worke
     s2.add_sink(
         Box::new(PacedSink {
             sleep: Duration::from_millis(25),
-            last_wait: Duration::ZERO,
+            pacing: crate::sink::PacingTracker::new(),
         }),
         SinkOptions::threaded(2),
     )
@@ -2213,7 +2212,7 @@ fn session_reuse_resets_source_liveness_and_paced_sink_excludes_sleep_from_worke
         .add_sink(
             Box::new(PacedSink {
                 sleep: Duration::from_millis(35),
-                last_wait: Duration::ZERO,
+                pacing: crate::sink::PacingTracker::new(),
             }),
             SinkOptions::inline_lossy(),
         )
@@ -2258,7 +2257,7 @@ fn session_reuse_resets_source_liveness_and_paced_sink_excludes_sleep_from_worke
         .add_sink(
             Box::new(PacedSink {
                 sleep: Duration::from_millis(5),
-                last_wait: Duration::ZERO,
+                pacing: crate::sink::PacingTracker::new(),
             }),
             SinkOptions::threaded(1),
         )
@@ -2446,7 +2445,7 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
     struct ConfigurablePacingSink {
         encode_sleep: Duration,
         pacing_sleep: Duration,
-        last_wait: Duration,
+        pacing: crate::sink::PacingTracker,
         pacing_entered_tx: Option<mpsc::Sender<()>>,
     }
     impl OutputSink for ConfigurablePacingSink {
@@ -2456,21 +2455,19 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
         fn wants(&self) -> SinkInput {
             SinkInput::CpuBytes(PixelFormat::Nv12)
         }
-        fn last_pacing_wait(&self) -> Duration {
-            self.last_wait
+        fn pacing_tracker(&self) -> Option<crate::sink::PacingTracker> {
+            Some(self.pacing.clone())
         }
         fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
-            self.last_wait = Duration::ZERO;
             if !self.encode_sleep.is_zero() {
                 std::thread::sleep(self.encode_sleep);
             }
             if !self.pacing_sleep.is_zero() {
-                let t0 = Instant::now();
+                let _sleep = self.pacing.begin_sleep();
                 if let Some(tx) = self.pacing_entered_tx.take() {
                     let _ = tx.send(());
                 }
                 std::thread::sleep(self.pacing_sleep);
-                self.last_wait = t0.elapsed();
             }
             Ok(())
         }
@@ -2481,7 +2478,7 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
 
     let stop = AtomicBool::new(false);
 
-    // (a) A paced network sink that actually stalls 100 ms in encoding with last_pacing_wait == 0
+    // (a) A paced network sink that actually stalls 100 ms in encoding with zero pacing sleep
     //     must record real sink_wait, backpressure_stalls, Degraded health, and Sink bottleneck.
     let mut stalled = stereo_session();
     stalled.telemetry_mut().set_realtime_deadline(true);
@@ -2490,7 +2487,7 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
             Box::new(ConfigurablePacingSink {
                 encode_sleep: Duration::from_millis(100),
                 pacing_sleep: Duration::ZERO,
-                last_wait: Duration::ZERO,
+                pacing: crate::sink::PacingTracker::new(),
                 pacing_entered_tx: None,
             }),
             SinkOptions::threaded(1),
@@ -2522,7 +2519,7 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
 
     // (b) Deterministically wait until the worker has popped frame 0 and entered its 25 ms
     //     pacing sleep before filling the depth-1 queue with frames 1 and 2, so frame 2 is
-    //     guaranteed to block on actual pacing sleep rather than worker startup jitter.
+    //     guaranteed to block strictly during actual pacing sleep.
     let (entered_tx, entered_rx) = mpsc::channel();
     let mut paced = stereo_session();
     paced.set_nominal_fps(60.0);
@@ -2532,7 +2529,7 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
             Box::new(ConfigurablePacingSink {
                 encode_sleep: Duration::ZERO,
                 pacing_sleep: Duration::from_millis(25),
-                last_wait: Duration::ZERO,
+                pacing: crate::sink::PacingTracker::new(),
                 pacing_entered_tx: Some(entered_tx),
             }),
             SinkOptions::threaded(1),
@@ -2559,6 +2556,155 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
     assert_eq!(snap_b.backpressure_stalls, 0);
     assert_eq!(snap_b.avg_sink_wait_ms, 0.0);
     assert!(snap_b.avg_encode_worker_ms < 5.0);
+}
+
+#[test]
+fn post_pacing_real_work_stall_records_backpressure_without_crediting_prior_sleep() {
+    use std::sync::mpsc;
+
+    // Reproduces the exact B2 pacing-credit erasure scenario:
+    // Worker finishes a 20 ms pacing sleep first, then stalls 25 ms on real post-pacing work
+    // (e.g. slow local mux write). Producer blocks strictly during the 25 ms real work and
+    // must record genuine backpressure rather than crediting the already-completed pacing sleep.
+    struct PaceThenStallSink {
+        pacing: crate::sink::PacingTracker,
+        pacing_sleep: Duration,
+        post_pacing_work: Duration,
+        spin_post_work: bool,
+        on_pacing_entered: Option<mpsc::Sender<()>>,
+        on_pacing_finished: Option<mpsc::Sender<()>>,
+    }
+    impl OutputSink for PaceThenStallSink {
+        fn name(&self) -> &str {
+            "pace_then_mux"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn pacing_tracker(&self) -> Option<crate::sink::PacingTracker> {
+            Some(self.pacing.clone())
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            {
+                let _sleep = self.pacing.begin_sleep();
+                if let Some(tx) = self.on_pacing_entered.take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(self.pacing_sleep);
+            }
+            if let Some(tx) = self.on_pacing_finished.take() {
+                let _ = tx.send(());
+            }
+            if !self.post_pacing_work.is_zero() {
+                if self.spin_post_work {
+                    let until = Instant::now() + self.post_pacing_work;
+                    while Instant::now() < until {
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    std::thread::sleep(self.post_pacing_work);
+                }
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let frame = yuv_frame(&[80, 120], false);
+
+    // (a) Non-overlapping post-pacing stall: pacing ends BEFORE producer blocks.
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut s = stereo_session();
+    s.set_nominal_fps(60.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    s.add_sink(
+        Box::new(PaceThenStallSink {
+            pacing: crate::sink::PacingTracker::new(),
+            pacing_sleep: Duration::from_millis(20),
+            post_pacing_work: Duration::from_millis(25),
+            spin_post_work: false,
+            on_pacing_entered: None,
+            on_pacing_finished: Some(done_tx),
+        }),
+        SinkOptions::threaded(1),
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    // Wait until frame 0's pacing sleep has finished and real post-pacing work has begun.
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should finish pacing sleep before starting real work");
+    // Frame 1 fills the depth-1 queue; frame 2 blocks strictly during frame 0's 25 ms real work.
+    s.render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(33_333))
+        .unwrap();
+    s.finish_sinks().unwrap();
+    let snap = s.telemetry_snapshot();
+    assert!(
+        snap.backpressure_stalls >= 1,
+        "post-pacing real work stall must record backpressure_stalls, got 0"
+    );
+    assert!(
+        snap.backpressure_ms >= 10.0,
+        "post-pacing real work stall must record non-zero backpressure_ms, got {}",
+        snap.backpressure_ms
+    );
+    assert!(
+        snap.avg_sink_wait_ms > 0.0,
+        "post-pacing real work stall must record non-zero avg_sink_wait_ms, got {}",
+        snap.avg_sink_wait_ms
+    );
+    assert_eq!(snap.health.status, SessionHealthStatus::Degraded);
+    assert_eq!(snap.bottleneck, crate::telemetry::PipelineBottleneck::Sink);
+
+    // (b) Overlapping pacing + genuine sub-millisecond (0.5 ms) post-pacing work:
+    //     producer blocks mid-pacing and stays blocked through 0.5 ms of real work.
+    //     Must NOT silently swallow the < 1 ms residual real wait.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let mut s_sub = stereo_session();
+    s_sub.set_nominal_fps(60.0);
+    s_sub.telemetry_mut().set_realtime_deadline(true);
+    s_sub
+        .add_sink(
+            Box::new(PaceThenStallSink {
+                pacing: crate::sink::PacingTracker::new(),
+                pacing_sleep: Duration::from_millis(20),
+                post_pacing_work: Duration::from_micros(500),
+                spin_post_work: true,
+                on_pacing_entered: Some(entered_tx),
+                on_pacing_finished: None,
+            }),
+            SinkOptions::threaded(1),
+        )
+        .unwrap();
+    s_sub
+        .render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should enter frame 0 pacing sleep");
+    s_sub
+        .render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    s_sub
+        .render_frame(&frame, RenderPose::default(), Some(33_333))
+        .unwrap();
+    s_sub.finish_sinks().unwrap();
+    let snap_sub = s_sub.telemetry_snapshot();
+    assert!(
+        snap_sub.backpressure_stalls >= 1,
+        "genuine 0.5 ms post-pacing work must not be swallowed when pacing overlapped"
+    );
+    assert!(
+        snap_sub.backpressure_ms >= 0.4 && snap_sub.backpressure_ms < 12.0,
+        "expected ~0.5 ms residual backpressure (excluding 20 ms pacing sleep), got {} ms",
+        snap_sub.backpressure_ms
+    );
+    assert!(snap_sub.avg_sink_wait_ms > 0.0);
 }
 
 #[test]

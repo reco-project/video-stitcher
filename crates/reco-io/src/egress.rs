@@ -29,6 +29,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ffmpeg::{Rational, Rescale, codec, format, sys};
+use reco_core::sink::PacingTracker;
 
 use crate::ffmpeg::encoder::EncodeError;
 use crate::ffmpeg::encoder::container::{ContainerPolicy, OutputColor, apply_video_codec_tag};
@@ -595,11 +596,16 @@ struct MediaPacer {
 }
 
 impl MediaPacer {
-    fn pace(&mut self, pts_us: i64, shared: &SharedQueue) -> Result<Duration, EncodeError> {
+    fn pace(
+        &mut self,
+        pts_us: i64,
+        shared: &SharedQueue,
+        pacing: Option<&PacingTracker>,
+    ) -> Result<(), EncodeError> {
         let (start, first_pts) = *self.origin.get_or_insert((Instant::now(), pts_us));
         let target_us = pts_us.saturating_sub(first_pts).max(0) as u64;
         let target = start + Duration::from_micros(target_us);
-        let mut slept = Duration::ZERO;
+        let mut sleep_guard = None;
         while let Some(remaining) = target.checked_duration_since(Instant::now()) {
             if remaining.is_zero() {
                 break;
@@ -608,13 +614,14 @@ impl MediaPacer {
                 return Err(EncodeError::Cancelled);
             }
             if shared.state.lock().unwrap().closed {
-                return Ok(slept);
+                return Ok(());
             }
-            let sleep_start = Instant::now();
+            if sleep_guard.is_none() {
+                sleep_guard = pacing.map(PacingTracker::begin_sleep);
+            }
             thread::sleep(remaining.min(Duration::from_millis(20)));
-            slept += sleep_start.elapsed();
         }
-        Ok(slept)
+        Ok(())
     }
 }
 
@@ -626,6 +633,7 @@ pub struct LiveEgress {
     finish_timeout: Duration,
     pace_media: bool,
     pacer: MediaPacer,
+    pacing: Option<PacingTracker>,
 }
 
 impl LiveEgress {
@@ -708,6 +716,7 @@ impl LiveEgress {
             finish_timeout: options.network_timeout,
             pace_media: options.pace_media,
             pacer: MediaPacer::default(),
+            pacing: options.pace_media.then(PacingTracker::new),
         }
     }
 
@@ -716,19 +725,22 @@ impl LiveEgress {
         self.shared.monitor.clone()
     }
 
+    /// Shared pacing sleep interval tracker when media-clock pacing is enabled.
+    pub(crate) fn pacing_tracker(&self) -> Option<PacingTracker> {
+        self.pacing.clone()
+    }
+
     /// Whether the worker has already terminated (failed, cancelled, or finished).
     pub fn is_closed(&self) -> bool {
         self.shared.state.lock().unwrap().closed
     }
 
     /// Pace media timestamps when `pace_media` is enabled and the worker is still active.
-    ///
-    /// Returns the wall-clock duration spent intentionally sleeping.
-    pub(crate) fn pace_if_active(&mut self, pts_us: i64) -> Result<Duration, EncodeError> {
+    pub(crate) fn pace_if_active(&mut self, pts_us: i64) -> Result<(), EncodeError> {
         if !self.pace_media || self.is_closed() {
-            return Ok(Duration::ZERO);
+            return Ok(());
         }
-        self.pacer.pace(pts_us, &self.shared)
+        self.pacer.pace(pts_us, &self.shared, self.pacing.as_ref())
     }
 
     /// Enqueue a video packet without blocking. Drops and awaits the next keyframe on overflow.
@@ -1090,24 +1102,23 @@ impl PacketTee {
         self.monitor.clone()
     }
 
+    /// Shared pacing sleep interval tracker when live egress pacing is active.
+    pub(crate) fn pacing_tracker(&self) -> Option<PacingTracker> {
+        self.live.as_ref().and_then(LiveEgress::pacing_tracker)
+    }
+
     /// Write one video packet locally (synchronous) and tee a clone to live egress (non-blocking).
-    ///
-    /// Returns any deliberate media-clock pacing wait spent before teeing.
     pub fn write_video(
         &mut self,
         packet: &mut ffmpeg::Packet,
         src_tb: Rational,
         pts_us: i64,
         duration_us: i64,
-    ) -> Result<Duration, EncodeError> {
-        let mut pacing_wait = Duration::ZERO;
+    ) -> Result<(), EncodeError> {
         if let Some(ref mut live) = self.live {
             // Cancelling optional live egress stops pacing and teeing immediately
             // without aborting or truncating the local master recording.
-            if let Ok(wait) = live.pace_if_active(pts_us)
-                && !live.is_closed()
-            {
-                pacing_wait = wait;
+            if live.pace_if_active(pts_us).is_ok() && !live.is_closed() {
                 let is_key = packet.is_key();
                 live.try_push_video(
                     OwnedPacket(packet.clone()),
@@ -1118,8 +1129,7 @@ impl PacketTee {
                 );
             }
         }
-        self.local.write_video(packet, src_tb, duration_us)?;
-        Ok(pacing_wait)
+        self.local.write_video(packet, src_tb, duration_us)
     }
 
     /// Write one audio packet locally (synchronous) and tee a clone to live egress (non-blocking).
@@ -1175,27 +1185,32 @@ impl PacketDestination {
         }
     }
 
+    pub(crate) fn pacing_tracker(&self) -> Option<PacingTracker> {
+        match self {
+            Self::Local(_) => None,
+            Self::Tee(tee) => tee.pacing_tracker(),
+            Self::LiveOnly(live) => live.pacing_tracker(),
+        }
+    }
+
     pub(crate) fn write_video(
         &mut self,
         packet: &mut ffmpeg::Packet,
         src_tb: Rational,
         pts_us: i64,
         duration_us: i64,
-    ) -> Result<Duration, EncodeError> {
+    ) -> Result<(), EncodeError> {
         match self {
-            Self::Local(local) => {
-                local.write_video(packet, src_tb, duration_us)?;
-                Ok(Duration::ZERO)
-            }
+            Self::Local(local) => local.write_video(packet, src_tb, duration_us),
             Self::Tee(tee) => tee.write_video(packet, src_tb, pts_us, duration_us),
             Self::LiveOnly(live) => {
                 live.check_live_only_error()?;
-                let wait = live.pace_if_active(pts_us)?;
+                live.pace_if_active(pts_us)?;
                 live.check_live_only_error()?;
                 let is_key = packet.is_key();
                 let owned = std::mem::replace(packet, ffmpeg::Packet::empty());
                 live.try_push_video(OwnedPacket(owned), src_tb, is_key, pts_us, duration_us);
-                Ok(wait)
+                Ok(())
             }
         }
     }

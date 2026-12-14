@@ -15,7 +15,7 @@ fn host_inference(model: &Path) {
     let mut created = create_ort_session(model, vec!["object".into()]).unwrap();
     assert_eq!(created.input_size, 2);
     assert_eq!(created.labels, ["object"]);
-    assert!(!created.execution_provider.is_empty());
+    assert!(!created.placement.label.is_empty());
     assert_identity(&mut created.session);
 }
 

@@ -113,8 +113,9 @@ impl OrtGpuDetector {
             session,
             input_size,
             labels,
-            execution_provider,
+            placement,
         } = crate::ort_session::create_cuda_ort_session(model_path.as_ref(), labels)?;
+        let execution_provider = placement.label;
 
         let inputs = source_sizes
             .iter()

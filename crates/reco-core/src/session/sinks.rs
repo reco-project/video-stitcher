@@ -1,12 +1,13 @@
 //! Output sink delivery options, unified threaded/inline runner, and fan-out.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, Weak};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::sink::{DeliveryFormat, OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+use crate::sink::{
+    DeliveryFormat, OutputFrame, OutputSink, PacingTracker, PixelFormat, SinkError, SinkInput,
+};
 use crate::telemetry::{
     DurationRing, SinkDeliveryKind, SinkHealth, SinkPolicyKind, SinkTelemetry, TELEMETRY_WINDOW,
 };
@@ -213,11 +214,151 @@ enum SubmitError {
     Fatal(SinkError),
 }
 
+/// Sub-50 µs return/enqueue glue between `PacingSleepGuard::drop` and `OutputSink::consume`
+/// returning (e.g. non-blocking `LiveEgress::try_push_video` + `avcodec_receive_packet(EAGAIN)`).
+///
+/// Genuine output work (local mux writes, encoder stalls, sub-millisecond stalls >= 50 µs,
+/// and *all* blocked waits with zero overlapping pacing sleep) is never suppressed.
+const PACING_RETURN_NOISE_FLOOR: Duration = Duration::from_micros(50);
+
+struct SinkQueueState {
+    items: VecDeque<SinkJob>,
+    capacity: usize,
+    sender_closed: bool,
+    receiver_closed: bool,
+    waiting_producers: usize,
+    /// `sink.consume()` completion instant of the job whose completion freed a slot
+    /// for a blocked producer.
+    last_unblock_consume_end: Option<Instant>,
+}
+
+struct SinkQueue {
+    state: Mutex<SinkQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+enum QueueTrySend {
+    Sent,
+    Full(SinkJob),
+    Disconnected,
+}
+
+impl SinkQueue {
+    fn new(capacity: usize) -> Arc<Self> {
+        let capacity = capacity.max(1);
+        Arc::new(Self {
+            state: Mutex::new(SinkQueueState {
+                items: VecDeque::with_capacity(capacity),
+                capacity,
+                sender_closed: false,
+                receiver_closed: false,
+                waiting_producers: 0,
+                last_unblock_consume_end: None,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        })
+    }
+
+    fn try_send(&self, job: SinkJob) -> QueueTrySend {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if q.receiver_closed {
+            return QueueTrySend::Disconnected;
+        }
+        if q.items.len() >= q.capacity {
+            return QueueTrySend::Full(job);
+        }
+        q.items.push_back(job);
+        self.not_empty.notify_one();
+        QueueTrySend::Sent
+    }
+
+    fn send_blocking(&self, job: SinkJob) -> (bool, Option<Instant>) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        q.waiting_producers += 1;
+        while !q.receiver_closed && q.items.len() >= q.capacity {
+            q = self.not_full.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        q.waiting_producers -= 1;
+        let unblock_consume_end = q.last_unblock_consume_end.take();
+        if q.receiver_closed {
+            return (false, None);
+        }
+        q.items.push_back(job);
+        self.not_empty.notify_one();
+        (true, unblock_consume_end)
+    }
+
+    fn recv(&self, mut prev_consume_end: Option<Instant>) -> Option<SinkJob> {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = q.items.pop_front() {
+                if q.waiting_producers > 0 && q.last_unblock_consume_end.is_none() {
+                    q.last_unblock_consume_end = prev_consume_end;
+                }
+                self.not_full.notify_one();
+                return Some(job);
+            }
+            if q.sender_closed {
+                return None;
+            }
+            // Queue drained completely; prior frame completion cannot be what unblocks a future wait.
+            prev_consume_end = None;
+            if q.waiting_producers == 0 {
+                q.last_unblock_consume_end = None;
+            }
+            q = self.not_empty.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn close_sender(&self) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        q.sender_closed = true;
+        self.not_empty.notify_all();
+    }
+
+    fn close_receiver(&self) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        q.receiver_closed = true;
+        q.items.clear();
+        self.not_full.notify_all();
+    }
+}
+
+/// Partition a producer queue wait `[wait_start, wait_end]` into `(real_wait, pacing_wait)`
+/// via exact temporal intersection against recorded/active pacing sleep intervals.
+fn attribute_blocked_wait(
+    wait_start: Instant,
+    wait_end: Instant,
+    unblock_consume_end: Option<Instant>,
+    pacing: Option<&PacingTracker>,
+) -> (Duration, Duration) {
+    let raw_wait = wait_end.saturating_duration_since(wait_start);
+    let effective_end = match unblock_consume_end {
+        Some(c_end) if c_end > wait_start => c_end.min(wait_end),
+        _ => wait_end,
+    };
+    let effective_wait = effective_end.saturating_duration_since(wait_start);
+    let pacing_wait = pacing
+        .map_or(Duration::ZERO, |p| p.overlap(wait_start, effective_end))
+        .min(effective_wait);
+    if pacing_wait.is_zero() {
+        return (raw_wait, Duration::ZERO);
+    }
+    let work_wait = effective_wait.saturating_sub(pacing_wait);
+    if work_wait >= PACING_RETURN_NOISE_FLOOR {
+        (work_wait, pacing_wait)
+    } else {
+        (Duration::ZERO, pacing_wait)
+    }
+}
+
 struct ThreadedSink {
-    tx: Option<SyncSender<SinkJob>>,
+    queue: Option<Arc<SinkQueue>>,
     handle: Option<JoinHandle<Result<(), SinkError>>>,
     worker: Arc<Mutex<WorkerMetrics>>,
-    total_pacing_ns: Arc<AtomicU64>,
+    pacing: Option<PacingTracker>,
     queue_capacity: usize,
     backpressure_stalls: u64,
     backpressure_ns: u64,
@@ -227,7 +368,7 @@ struct ThreadedSink {
 
 impl Drop for ThreadedSink {
     fn drop(&mut self) {
-        // Close channels BEFORE joining so the worker exits rx.recv() instead of deadlocking.
+        // Close sender BEFORE joining so the worker exits queue.recv() instead of deadlocking.
         let _ = self.join_worker();
     }
 }
@@ -240,7 +381,8 @@ impl ThreadedSink {
             PixelFormat::P010 => Some(DeliveryFormat::P010),
             PixelFormat::Rgba8 => None,
         };
-        let (tx, rx) = mpsc::sync_channel::<SinkJob>(queue_depth);
+        let queue_capacity = queue_depth.max(1);
+        let queue = SinkQueue::new(queue_capacity);
         let worker = Arc::new(Mutex::new(WorkerMetrics {
             consume_window: DurationRing::new(),
             window_epoch,
@@ -248,19 +390,20 @@ impl ThreadedSink {
             frames_dropped: 0,
             error: None,
         }));
-        let total_pacing_ns = Arc::new(AtomicU64::new(0));
+        let pacing = sink.pacing_tracker();
+        let rx_queue = Arc::clone(&queue);
         let m = Arc::clone(&worker);
-        let p = Arc::clone(&total_pacing_ns);
+        let worker_pacing = pacing.clone();
         let handle = thread::Builder::new()
             .name("sink".into())
-            .spawn(move || consume_loop(rx, sink, fmt, m, p))
+            .spawn(move || consume_loop(rx_queue, sink, fmt, m, worker_pacing))
             .expect("spawn sink thread");
         Self {
-            tx: Some(tx),
+            queue: Some(queue),
             handle: Some(handle),
             worker,
-            total_pacing_ns,
-            queue_capacity: queue_depth,
+            pacing,
+            queue_capacity,
             backpressure_stalls: 0,
             backpressure_ns: 0,
             last_stall_frame: None,
@@ -269,7 +412,9 @@ impl ThreadedSink {
     }
 
     fn join_worker(&mut self) -> Option<Result<(), SinkError>> {
-        self.tx.take();
+        if let Some(queue) = self.queue.take() {
+            queue.close_sender();
+        }
         self.handle.take().map(|h| {
             h.join().unwrap_or_else(|_| {
                 Err(SinkError::Finish {
@@ -296,7 +441,7 @@ impl ThreadedSink {
         window_epoch: u64,
     ) -> Result<SubmitTiming, SubmitError> {
         crate::profile_scope!("sink_thread_submit");
-        let tx = self.tx.as_ref().ok_or_else(|| {
+        let queue = self.queue.as_ref().ok_or_else(|| {
             SubmitError::Rejected(SinkError::Consume {
                 frame_index: None,
                 reason: "sink already finished".into(),
@@ -320,8 +465,8 @@ impl ThreadedSink {
             pts_us: frame.pts_us,
             window_epoch,
         };
-        match tx.try_send(job) {
-            Ok(()) => {
+        match queue.try_send(job) {
+            QueueTrySend::Sent => {
                 *submitted += 1;
                 Ok(SubmitTiming {
                     work: t0.elapsed(),
@@ -329,48 +474,39 @@ impl ThreadedSink {
                     pacing_wait: Duration::ZERO,
                 })
             }
-            Err(TrySendError::Full(job)) => {
+            QueueTrySend::Full(job) => {
                 let work = t0.elapsed();
-                let pacing_before = self.total_pacing_ns.load(Ordering::Acquire);
-                let wt0 = Instant::now();
-                let sent = {
+                let wait_start = Instant::now();
+                let (sent, unblock_consume_end) = {
                     crate::profile_scope!("sink_backpressure_wait");
-                    tx.send(job).is_ok()
+                    queue.send_blocking(job)
                 };
-                let wait = wt0.elapsed();
-                // Credit only actual deliberate worker pacing sleep that completed while
-                // blocked in `tx.send`; any excess wait is genuine encoder/sink backpressure.
-                let pacing_after = self.total_pacing_ns.load(Ordering::Acquire);
-                let pacing_credit = Duration::from_nanos(pacing_after.wrapping_sub(pacing_before));
-                let pacing_wait = wait.min(pacing_credit);
-                let real_wait = wait.saturating_sub(pacing_wait);
-                // Ignore sub-millisecond wakeup jitter when the wait was covered by worker pacing.
-                let is_backpressure = !real_wait.is_zero()
-                    && (pacing_wait.is_zero() || real_wait >= Duration::from_millis(1));
-                if is_backpressure {
+                let wait_end = Instant::now();
+                let (real_wait, pacing_wait) = attribute_blocked_wait(
+                    wait_start,
+                    wait_end,
+                    unblock_consume_end,
+                    self.pacing.as_ref(),
+                );
+                if !real_wait.is_zero() {
                     self.backpressure_ns = self
                         .backpressure_ns
                         .saturating_add(real_wait.as_nanos().min(u64::MAX as u128) as u64);
                     self.backpressure_stalls += 1;
                     self.last_stall_frame = Some(*submitted);
                 }
-                let reported_wait = if is_backpressure {
-                    real_wait
-                } else {
-                    Duration::ZERO
-                };
                 if sent {
                     *submitted += 1;
                     Ok(SubmitTiming {
                         work,
-                        wait: reported_wait,
-                        pacing_wait: wait.saturating_sub(reported_wait),
+                        wait: real_wait,
+                        pacing_wait,
                     })
                 } else {
                     Err(SubmitError::Fatal(self.join_error()))
                 }
             }
-            Err(TrySendError::Disconnected(_)) => Err(SubmitError::Fatal(self.join_error())),
+            QueueTrySend::Disconnected => Err(SubmitError::Fatal(self.join_error())),
         }
     }
 
@@ -413,11 +549,12 @@ impl ThreadedSink {
 
 enum DeliveryMode {
     Threaded(Box<ThreadedSink>),
-    Inline(
-        Box<dyn OutputSink>,
-        u64,
-        Box<DurationRing<TELEMETRY_WINDOW>>,
-    ),
+    Inline {
+        sink: Box<dyn OutputSink>,
+        pacing: Option<PacingTracker>,
+        consumed: u64,
+        win: Box<DurationRing<TELEMETRY_WINDOW>>,
+    },
 }
 
 /// Unified inline or threaded runner for one attached [`OutputSink`].
@@ -447,7 +584,13 @@ impl SinkRunner {
             }
             SinkDelivery::Inline => {
                 log::info!("Sink '{name}': inline delivery on the render thread");
-                DeliveryMode::Inline(sink, 0, Box::new(DurationRing::new()))
+                let pacing = sink.pacing_tracker();
+                DeliveryMode::Inline {
+                    sink,
+                    pacing,
+                    consumed: 0,
+                    win: Box::new(DurationRing::new()),
+                }
             }
         };
         Self {
@@ -480,7 +623,7 @@ impl SinkRunner {
                 drop(g);
                 t.last_stall_frame = None;
             }
-            DeliveryMode::Inline(_, _, win) => win.clear(),
+            DeliveryMode::Inline { win, .. } => win.clear(),
         }
     }
 
@@ -514,12 +657,26 @@ impl SinkRunner {
                     }
                 }
             }
-            DeliveryMode::Inline(sink, consumed, win) => {
+            DeliveryMode::Inline {
+                sink,
+                pacing,
+                consumed,
+                win,
+            } => {
                 self.frames_submitted += 1;
+                let seq_before = pacing.as_ref().map_or(0, PacingTracker::sequence);
                 let t0 = Instant::now();
                 let res = sink.consume(frame.as_output_frame());
-                let elapsed = t0.elapsed();
-                let pacing_wait = sink.last_pacing_wait().min(elapsed);
+                let t1 = Instant::now();
+                let elapsed = t1.saturating_duration_since(t0);
+                let pacing_wait = pacing
+                    .as_ref()
+                    .filter(|p| {
+                        let seq_after = p.sequence();
+                        seq_after != seq_before || !seq_after.is_multiple_of(2)
+                    })
+                    .map_or(Duration::ZERO, |p| p.overlap(t0, t1))
+                    .min(elapsed);
                 let work = elapsed.saturating_sub(pacing_wait);
                 match res {
                     Ok(()) => {
@@ -543,7 +700,7 @@ impl SinkRunner {
     pub(crate) fn finish(&mut self) -> Result<(), SinkError> {
         let result = match &mut self.mode {
             DeliveryMode::Threaded(t) => t.finish(),
-            DeliveryMode::Inline(sink, ..) => sink.finish(),
+            DeliveryMode::Inline { sink, .. } => sink.finish(),
         };
         self.finished = true;
         if let Err(err) = &result {
@@ -577,7 +734,12 @@ impl SinkRunner {
             DeliveryMode::Threaded(t) => {
                 t.fill_telemetry(&mut snap, self.frames_submitted, self.finished)
             }
-            DeliveryMode::Inline(sink, consumed, win) => {
+            DeliveryMode::Inline {
+                sink,
+                consumed,
+                win,
+                ..
+            } => {
                 (
                     snap.frames_consumed,
                     snap.frames_dropped,
@@ -603,15 +765,24 @@ impl SinkRunner {
 }
 
 fn consume_loop(
-    rx: Receiver<SinkJob>,
+    queue: Arc<SinkQueue>,
     mut sink: Box<dyn OutputSink>,
     format: PixelFormat,
     worker: Arc<Mutex<WorkerMetrics>>,
-    total_pacing_ns: Arc<AtomicU64>,
+    pacing: Option<PacingTracker>,
 ) -> Result<(), SinkError> {
+    struct ReceiverCloseGuard<'a>(&'a SinkQueue);
+    impl Drop for ReceiverCloseGuard<'_> {
+        fn drop(&mut self) {
+            self.0.close_receiver();
+        }
+    }
+    let _close_guard = ReceiverCloseGuard(&queue);
     let mut err = None;
-    while let Ok(job) = rx.recv() {
+    let mut prev_consume_end = None;
+    while let Some(job) = queue.recv(prev_consume_end) {
         crate::profile_scope!("sink_consume");
+        let seq_before = pacing.as_ref().map_or(0, PacingTracker::sequence);
         let t0 = Instant::now();
         let frame = OutputFrame {
             data: job.data.as_slice(),
@@ -624,13 +795,18 @@ fn consume_loop(
             err = Some(e);
             break;
         }
-        let raw_elapsed = t0.elapsed();
-        let pacing = sink.last_pacing_wait().min(raw_elapsed);
-        let elapsed = raw_elapsed.saturating_sub(pacing);
-        let pacing_ns = pacing.as_nanos().min(u64::MAX as u128) as u64;
-        if pacing_ns > 0 {
-            total_pacing_ns.fetch_add(pacing_ns, Ordering::Release);
-        }
+        let t1 = Instant::now();
+        prev_consume_end = Some(t1);
+        let raw_elapsed = t1.saturating_duration_since(t0);
+        let pacing_wait = pacing
+            .as_ref()
+            .filter(|p| {
+                let seq_after = p.sequence();
+                seq_after != seq_before || !seq_after.is_multiple_of(2)
+            })
+            .map_or(Duration::ZERO, |p| p.overlap(t0, t1))
+            .min(raw_elapsed);
+        let elapsed = raw_elapsed.saturating_sub(pacing_wait);
         {
             let mut g = worker.lock().unwrap_or_else(|e| e.into_inner());
             if job.window_epoch == g.window_epoch {
@@ -838,5 +1014,48 @@ mod tests {
         assert_eq!(recycled.as_ptr() as usize, orig_ptr);
         assert_eq!(recycled.len(), len);
         assert_eq!(recycled[0], 42);
+    }
+
+    #[test]
+    fn blocked_wait_attribution_uses_exact_temporal_overlap_and_preserves_sub_ms_stalls() {
+        let tracker = PacingTracker::new();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let us = |n: u64| t0 + Duration::from_micros(n);
+
+        // Worker paced [0ms, 16ms], then blocked [16ms, 24ms] writing local mux.
+        tracker.record_interval(t0, ms(16));
+
+        // B2 bug scenario: producer blocks [16ms, 24ms] strictly after pacing ended.
+        // Zero temporal overlap => full 8 ms attributed to real backpressure, 0 to pacing.
+        let (real, pacing) = attribute_blocked_wait(ms(16), ms(24), Some(ms(24)), Some(&tracker));
+        assert_eq!(real, Duration::from_millis(8));
+        assert_eq!(pacing, Duration::ZERO);
+
+        // Sub-millisecond stall (500 µs) after pacing ended [16.0ms, 16.5ms]: never swallowed.
+        let (real, pacing) =
+            attribute_blocked_wait(ms(16), us(16_500), Some(us(16_500)), Some(&tracker));
+        assert_eq!(real, Duration::from_micros(500));
+        assert_eq!(pacing, Duration::ZERO);
+
+        // Partial overlap [10ms, 16.5ms]: 6 ms overlapped pacing, 500 µs (< 1 ms!) was real work.
+        // Genuine sub-millisecond residual work must be preserved, not swallowed.
+        let (real, pacing) =
+            attribute_blocked_wait(ms(10), us(16_500), Some(us(16_500)), Some(&tracker));
+        assert_eq!(real, Duration::from_micros(500));
+        assert_eq!(pacing, Duration::from_millis(6));
+
+        // Producer blocks strictly during pacing [2ms, 16.05ms] with consume ending at 16.001ms
+        // (1 µs return glue + 49 µs OS futex wakeup): 14 ms pacing, 0 false backpressure.
+        let (real, pacing) =
+            attribute_blocked_wait(ms(2), us(16_050), Some(us(16_001)), Some(&tracker));
+        assert_eq!(real, Duration::ZERO);
+        assert_eq!(pacing, Duration::from_millis(14));
+
+        // Producer blocks strictly inside an active sleep [20ms, ∞): 0 false backpressure.
+        tracker.set_active_sleep(Some(ms(20)));
+        let (real, pacing) = attribute_blocked_wait(ms(22), ms(30), None, Some(&tracker));
+        assert_eq!(real, Duration::ZERO);
+        assert_eq!(pacing, Duration::from_millis(8));
     }
 }

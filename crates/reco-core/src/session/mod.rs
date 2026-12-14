@@ -338,8 +338,11 @@ impl Session {
                 .ensure_capacity(queue_depth.saturating_add(4));
         }
         self.sync_sink_windows();
-        self.sinks
-            .push(sinks::SinkRunner::new(sink, options, self.synced_sink_epoch));
+        self.sinks.push(sinks::SinkRunner::new(
+            sink,
+            options,
+            self.synced_sink_epoch,
+        ));
         Ok(())
     }
 

@@ -1,5 +1,10 @@
 //! Output sink trait and packed delivery formats for consuming stitched frames.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use thiserror::Error;
 
 /// Errors returned by an [`OutputSink`].
@@ -104,6 +109,131 @@ pub struct OutputFrame<'a> {
     pub pts_us: Option<i64>,
 }
 
+/// Maximum number of recent completed pacing sleep intervals retained per sink.
+const MAX_PACING_INTERVALS: usize = 64;
+
+#[derive(Default)]
+struct PacingState {
+    active_sleep_start: Option<Instant>,
+    active_depth: usize,
+    completed: VecDeque<(Instant, Instant)>,
+}
+
+/// Shared tracker recording exact wall-clock intervals of intentional pacing sleeps.
+///
+/// Sinks that deliberately sleep to match a media clock (for example live RTMP/SRT
+/// egress) construct a `PacingTracker`, return a clone from [`OutputSink::pacing_tracker`],
+/// and bracket each pacing sleep with [`PacingTracker::begin_sleep`]. Unpaced sinks
+/// and unblocked submissions never acquire the internal lock.
+#[derive(Clone, Default)]
+pub struct PacingTracker {
+    state: Arc<Mutex<PacingState>>,
+    /// Incremented whenever an outer pacing sleep starts (odd) or ends (even),
+    /// letting non-sleeping frames skip locking the mutex.
+    seq: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for PacingTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PacingTracker")
+            .field("seq", &self.seq.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl PacingTracker {
+    /// Create a new empty pacing sleep tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Begin recording an intentional pacing sleep interval starting now.
+    ///
+    /// Dropping the returned [`PacingSleepGuard`] records the completed `(start, end)`
+    /// interval and clears the active sleep marker even on early return or panic.
+    pub fn begin_sleep(&self) -> PacingSleepGuard<'_> {
+        let start = Instant::now();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.active_depth == 0 {
+                state.active_sleep_start = Some(start);
+                self.seq.fetch_add(1, Ordering::Release);
+            }
+            state.active_depth += 1;
+        }
+        PacingSleepGuard { tracker: self }
+    }
+
+    /// Exact wall-clock duration within `[window_start, window_end]` that overlapped
+    /// recorded or currently active pacing sleeps, clamped to `window_end - window_start`.
+    pub fn overlap(&self, window_start: Instant, window_end: Instant) -> Duration {
+        if window_end <= window_start || self.seq.load(Ordering::Acquire) == 0 {
+            return Duration::ZERO;
+        }
+        let max_dur = window_end.saturating_duration_since(window_start);
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total = Duration::ZERO;
+        for &(s, e) in &state.completed {
+            let ov_start = s.max(window_start);
+            let ov_end = e.min(window_end);
+            if ov_end > ov_start {
+                total = total.saturating_add(ov_end.saturating_duration_since(ov_start));
+            }
+        }
+        if let Some(active_start) = state.active_sleep_start {
+            let ov_start = active_start.max(window_start);
+            if window_end > ov_start {
+                total = total.saturating_add(window_end.saturating_duration_since(ov_start));
+            }
+        }
+        total.min(max_dur)
+    }
+
+    pub(crate) fn sequence(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_interval(&self, start: Instant, end: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.completed.len() >= MAX_PACING_INTERVALS {
+            state.completed.pop_front();
+        }
+        state.completed.push_back((start, end.max(start)));
+        self.seq.fetch_add(2, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_active_sleep(&self, start: Option<Instant>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_sleep_start = start;
+        state.active_depth = usize::from(start.is_some());
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// RAII guard recording one intentional pacing sleep interval in a [`PacingTracker`].
+pub struct PacingSleepGuard<'a> {
+    tracker: &'a PacingTracker,
+}
+
+impl Drop for PacingSleepGuard<'_> {
+    fn drop(&mut self) {
+        let end = Instant::now();
+        let mut state = self.tracker.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_depth = state.active_depth.saturating_sub(1);
+        if state.active_depth == 0
+            && let Some(start) = state.active_sleep_start.take()
+        {
+            if state.completed.len() >= MAX_PACING_INTERVALS {
+                state.completed.pop_front();
+            }
+            state.completed.push_back((start, end.max(start)));
+            self.tracker.seq.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// Stitched-output consumer (encoders, snapshots, live streams).
 pub trait OutputSink: Send {
     /// Short human-readable name for logs and telemetry.
@@ -118,15 +248,77 @@ pub trait OutputSink: Send {
     fn dropped_frames(&self) -> u64 {
         0
     }
-    /// Intentional pacing sleep duration spent inside the most recent [`OutputSink::consume`] call.
+    /// Optional tracker reporting exact wall-clock intervals of intentional pacing sleeps.
     ///
-    /// Subtracted from sink worker timing and queue wait so telemetry measures actual
-    /// encode/write work and genuine backpressure instead of deliberate media-clock sleeps.
-    fn last_pacing_wait(&self) -> std::time::Duration {
-        std::time::Duration::ZERO
+    /// Sinks that deliberately sleep to pace output (such as live RTMP/SRT egress) return
+    /// a shared [`PacingTracker`] so telemetry excludes only pacing sleeps that actually
+    /// overlapped sink execution or queue waits, without erasing genuine stalls.
+    fn pacing_tracker(&self) -> Option<PacingTracker> {
+        None
     }
     /// Consume one rendered frame in presentation order.
     fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError>;
     /// Flush buffered frames and finalize the output.
     fn finish(&mut self) -> Result<(), SinkError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacing_tracker_computes_exact_temporal_overlap() {
+        let tracker = PacingTracker::new();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        // No recorded sleeps -> zero overlap.
+        assert_eq!(tracker.overlap(t0, ms(10)), Duration::ZERO);
+
+        // Completed sleep [0ms, 16ms].
+        tracker.record_interval(t0, ms(16));
+        // Strictly after sleep [16ms, 24ms]: zero overlap (must NOT credit prior sleep!).
+        assert_eq!(tracker.overlap(ms(16), ms(24)), Duration::ZERO);
+        // Strictly before sleep: zero overlap.
+        assert_eq!(tracker.overlap(t0, t0), Duration::ZERO);
+        // Strictly inside sleep [2ms, 14ms]: full 12ms overlap.
+        assert_eq!(tracker.overlap(ms(2), ms(14)), Duration::from_millis(12));
+        // Partial overlap [10ms, 24ms]: only [10ms, 16ms] = 6ms overlaps.
+        assert_eq!(tracker.overlap(ms(10), ms(24)), Duration::from_millis(6));
+        // Spanning entire sleep plus real work [0ms, 24ms]: only 16ms overlaps.
+        assert_eq!(tracker.overlap(t0, ms(24)), Duration::from_millis(16));
+
+        // Second completed sleep [30ms, 40ms] + currently active sleep starting at 50ms.
+        tracker.record_interval(ms(30), ms(40));
+        tracker.set_active_sleep(Some(ms(50)));
+        // Window [10ms, 55ms] intersects [10..16]=6ms + [30..40]=10ms + [50..55]=5ms = 21ms.
+        assert_eq!(tracker.overlap(ms(10), ms(55)), Duration::from_millis(21));
+        // Window ending before active sleep [42ms, 48ms]: zero overlap.
+        assert_eq!(tracker.overlap(ms(42), ms(48)), Duration::ZERO);
+    }
+
+    #[test]
+    fn pacing_sleep_guard_records_active_then_completed_interval() {
+        let tracker = PacingTracker::new();
+        let before = Instant::now();
+        {
+            let _guard = tracker.begin_sleep();
+            std::thread::sleep(Duration::from_millis(10));
+            let mid = Instant::now();
+            let active_ov = tracker.overlap(before, mid);
+            assert!(
+                active_ov >= Duration::from_millis(5),
+                "in-progress sleep must overlap active query, got {active_ov:?}"
+            );
+        }
+        let after = Instant::now();
+        let completed_ov = tracker.overlap(before, after);
+        assert!(
+            completed_ov >= Duration::from_millis(8),
+            "completed sleep interval must overlap [before, after], got {completed_ov:?}"
+        );
+        // A window strictly after the guard dropped has zero overlap.
+        let later = after + Duration::from_millis(5);
+        assert_eq!(tracker.overlap(after, later), Duration::ZERO);
+    }
 }

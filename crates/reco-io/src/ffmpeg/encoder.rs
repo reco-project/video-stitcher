@@ -21,7 +21,7 @@ use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{context::Context as ScalingContext, flag::Flags as ScalingFlags};
 use ffmpeg::util::frame::video::Video as VideoFrame;
 use ffmpeg::{Rational, Rescale, codec, encoder};
-use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+use reco_core::sink::{OutputFrame, OutputSink, PacingTracker, PixelFormat, SinkError, SinkInput};
 use thiserror::Error;
 
 use audio::AudioPassthrough;
@@ -244,7 +244,6 @@ pub struct VideoEncoder {
     hardware_upload: Option<HardwareUpload>,
     audio: Option<AudioPassthrough>,
     reorder_dts: Option<ReorderDts>,
-    last_pacing_wait: Duration,
 }
 
 // SAFETY: `VideoEncoder` is driven from a single thread at a time; FFmpeg pointers are never aliased.
@@ -1004,7 +1003,6 @@ impl VideoEncoder {
             hardware_upload: opened.hardware_upload,
             audio,
             reorder_dts,
-            last_pacing_wait: Duration::ZERO,
         })
     }
 
@@ -1362,10 +1360,8 @@ impl VideoEncoder {
         } else {
             self.timeline.duration_us()
         };
-        self.last_pacing_wait +=
-            self.destination
-                .write_video(packet, self.encoder_time_base, pts_us, duration_us)?;
-        Ok(())
+        self.destination
+            .write_video(packet, self.encoder_time_base, pts_us, duration_us)
     }
 }
 
@@ -1382,12 +1378,11 @@ impl OutputSink for VideoEncoder {
         Some(self.dimensions())
     }
 
-    fn last_pacing_wait(&self) -> Duration {
-        self.last_pacing_wait
+    fn pacing_tracker(&self) -> Option<PacingTracker> {
+        self.destination.pacing_tracker()
     }
 
     fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
-        self.last_pacing_wait = Duration::ZERO;
         let res = match frame.format {
             PixelFormat::Nv12 => self.write_nv12_frame(frame.data, frame.pts_us),
             PixelFormat::Rgba8 => self.write_frame(frame.data, frame.pts_us),

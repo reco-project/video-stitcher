@@ -59,8 +59,9 @@ impl CpuYoloDetector {
             mut session,
             input_size,
             labels,
-            execution_provider,
+            placement,
         } = crate::ort_session::create_ort_session(path.as_ref(), labels)?;
+        let execution_provider = placement.label;
 
         let sz = input_size as usize;
         let rgb_chw_buf = vec![114.0 / 255.0_f32; 3 * sz * sz];

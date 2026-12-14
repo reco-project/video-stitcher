@@ -105,13 +105,13 @@ impl MetalYoloDetector {
                 session,
                 input_size,
                 labels,
-                execution_provider,
+                placement,
             } = crate::ort_session::create_ort_session(path, labels)?;
             (
                 InferenceBackend::OrtSession {
                     session,
                     input_size,
-                    execution_provider,
+                    execution_provider: placement.label,
                 },
                 input_size,
                 labels,
