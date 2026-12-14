@@ -69,9 +69,9 @@ cargo run --release -p reco-cli --features profiling -- stitch left.mp4 right.mp
   (`test-cpu-boundaries`), and rustdoc under `RUSTDOCFLAGS="-D warnings"`
   (`doc`). Feature-gated code compiles in specific lanes - skipping a lane ships
   code no compiler ever saw. Run the relevant matrix lanes locally before pushing.
-- Keep commit messages and PR descriptions concise and technical (what
-  changed + why), especially when written by an AI agent - no filler, no
-  marketing tone
+- Keep commit messages and PR descriptions short and scannable (a few terse
+  bullets covering what changed + why, plus verification), with no filler,
+  prose walls, or marketing tone
 - `profiling` feature: opt-in `tracing` + `tracing-chrome` instrumentation (zero-cost when off)
 
 ## Context
@@ -92,6 +92,11 @@ cargo run --release -p reco-cli --features profiling -- stitch left.mp4 right.mp
 - Docs that claim something is enforced, gated, or covered must point at
   the artifact that enforces it (test, CI lane, validation) - otherwise
   the claim does not ship
+- Keep docs and comments durable: write markdown docs at the contract and
+  architecture level (see `docs/README.md`), avoiding volatile internal symbol
+  lists, line numbers, or prose that duplicates code. Code comments explain
+  why (invariants, math, `SAFETY`, platform quirks), not what; update or delete
+  affected comments and READMEs in the same PR when refactoring.
 - Public items need a living consumer: speculative API surface gets cut,
   not kept for later
 - Verify changes actually run - exercise the binary or tests, not just `cargo check`

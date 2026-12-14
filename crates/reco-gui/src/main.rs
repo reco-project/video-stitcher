@@ -58,6 +58,10 @@ const PREVIEW_HEIGHT_DEFAULT: u32 = 1080;
 /// drift-free scheduler in `Playback::tick` can catch up when a scheduled frame boundary is crossed between callbacks. Display delivery still depends on the presentation backend.
 const TICK_INTERVAL_MS: i64 = 2;
 
+/// Debounce window before rebuilding coverage after interactive calibration edits
+/// so rig tilt/roll and geometry sliders stay responsive on the UI thread.
+const COVERAGE_RECLAMP_DEBOUNCE: Duration = Duration::from_millis(180);
+
 /// FOV clamp range (degrees), matching CLI preview.
 const FOV_MIN: f32 = 1.0;
 const FOV_MAX: f32 = 150.0;
@@ -235,6 +239,9 @@ struct AppState {
     pose: PoseControl,
     /// A changed frame or control needs rendering even while playback is paused.
     preview_dirty: bool,
+    /// Deferred coverage re-clamp deadline after an interactive calibration edit
+    /// invalidated coverage, avoiding synchronous `Controller::new` rebuilds per drag tick.
+    coverage_reclamp_after: Option<Instant>,
     coverage_error_reported: bool,
     /// Interrupt flag for a running export. Set to true when the user
     /// clicks Cancel; the stitch job checks it between frames and aborts.
@@ -572,6 +579,7 @@ impl AppState {
             auto_export_base: None,
             pose: preview_pose_control(None),
             preview_dirty: false,
+            coverage_reclamp_after: None,
             coverage_error_reported: false,
             export_interrupted: Arc::new(AtomicBool::new(false)),
             export_thread: None,
@@ -603,6 +611,7 @@ impl AppState {
         self.bridge = None;
         self.pose = preview_pose_control(None);
         self.preview_dirty = false;
+        self.coverage_reclamp_after = None;
         self.coverage_error_reported = false;
         self.poll_shared_gpu();
     }
@@ -654,6 +663,7 @@ impl AppState {
         self.bridge = None;
         self.pose = preview_pose_control(None);
         self.preview_dirty = false;
+        self.coverage_reclamp_after = None;
         self.coverage_error_reported = false;
         self.poll_shared_gpu();
     }
@@ -834,7 +844,16 @@ impl AppState {
         self.calibration = Some(calibration);
         self.displayed_view = None;
         self.preview_dirty = true;
-        self.clamp_targets();
+        let coverage_invalidated = self
+            .bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.session().coverage_max_fov_degrees().is_none());
+        if self.use_constrained_look && coverage_invalidated {
+            self.coverage_reclamp_after = Some(Instant::now() + COVERAGE_RECLAMP_DEBOUNCE);
+        } else {
+            self.coverage_reclamp_after = None;
+            self.clamp_targets();
+        }
         Ok(())
     }
 
@@ -1294,6 +1313,17 @@ impl AppState {
                 .is_some_and(|bridge| bridge.session().has_sinks())
     }
 
+    fn is_coverage_clamp_deferred(&mut self) -> bool {
+        match self.coverage_reclamp_after {
+            Some(deadline) if Instant::now() < deadline => true,
+            Some(_) => {
+                self.coverage_reclamp_after = None;
+                false
+            }
+            None => false,
+        }
+    }
+
     /// Redraw the accepted frame, preparing a new selection when one is available.
     fn render_current(&mut self) -> Option<slint::Image> {
         let session = self.bridge.as_mut()?.session_mut();
@@ -1301,7 +1331,8 @@ impl AppState {
             log::error!("Preview preparation failed: {e}");
             return None;
         }
-        if !self.lens_preview_active && !self.clamp_targets() {
+        if !self.lens_preview_active && !self.is_coverage_clamp_deferred() && !self.clamp_targets()
+        {
             return None;
         }
         let frame = self.playback.preview()?;
@@ -1365,6 +1396,7 @@ impl AppState {
     fn apply_pan(&mut self, dx_px: f32, dy_px: f32, width: f32, height: f32) {
         let Some(bridge) = &self.bridge else { return };
         let height = displayed_image_height(width, height, bridge.viewport_size());
+        self.coverage_reclamp_after = None;
         self.pose.apply_drag(dx_px, dy_px, height);
         self.clamp_targets();
         // Paused playback still needs a redraw after input.
@@ -1373,6 +1405,7 @@ impl AppState {
 
     /// Apply and constrain a FOV delta in degrees.
     fn apply_zoom(&mut self, delta_deg: f32) {
+        self.coverage_reclamp_after = None;
         self.pose
             .apply_intent(ControlIntent::DeltaFovDeg(delta_deg));
         self.clamp_targets();
@@ -1381,6 +1414,7 @@ impl AppState {
 
     /// Set and constrain the slider's absolute FOV.
     fn set_fov(&mut self, fov_deg: f32) {
+        self.coverage_reclamp_after = None;
         self.pose.apply_intent(ControlIntent::SetFovDeg(fov_deg));
         self.clamp_targets();
         self.preview_dirty = true;
@@ -1388,6 +1422,9 @@ impl AppState {
 
     /// Refit input after geometry changes, reporting whether a redraw is needed.
     fn resolve_camera(&mut self) -> bool {
+        if self.is_coverage_clamp_deferred() {
+            return false;
+        }
         let before = self.pose.current_pose();
         self.clamp_targets();
         let after = self.pose.current_pose();
@@ -1531,6 +1568,7 @@ impl AppState {
 
     /// Restore the calibrated world-space rest direction as render-space input.
     fn reset_view(&mut self) {
+        self.coverage_reclamp_after = None;
         self.pose = preview_pose_control(self.bridge.as_ref().map(|bridge| bridge.session()));
         self.preview_dirty = true;
     }
@@ -3265,6 +3303,7 @@ fn main() -> anyhow::Result<()> {
         let new_value = app.get_use_constrained_look();
         let mut s = state_ref.borrow_mut();
         s.use_constrained_look = new_value;
+        s.coverage_reclamp_after = None;
         // When re-enabling, apply the clamp to the current target so
         // the camera snaps back inside coverage instead of waiting for
         // the next pan/zoom input.
@@ -4089,8 +4128,11 @@ fn main() -> anyhow::Result<()> {
             // not need vsync alignment. When playback is active we
             // nudge Slint to keep redrawing so BeforeRendering fires
             // even if nothing marked the window dirty yet.
+            let reclamp_due = s
+                .coverage_reclamp_after
+                .is_some_and(|deadline| Instant::now() >= deadline);
             if let Some(app) = app_weak.upgrade()
-                && (app.get_playing() || s.preview_dirty)
+                && (app.get_playing() || s.preview_dirty || reclamp_due)
             {
                 app.window().request_redraw();
             }
