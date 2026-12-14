@@ -445,9 +445,18 @@ mod tests {
             });
         }
         timer.resolve_slot(&mut enc, slot);
-        let _sub = gpu.queue().submit(Some(enc.finish()));
+        let sub = gpu.queue().submit(Some(enc.finish()));
         gpu.device().destroy();
-        let _ = gpu.device().poll(wgpu::PollType::Poll);
+        let _ = gpu.device().poll(wgpu::PollType::Wait {
+            submission_index: Some(sub),
+            timeout: Some(std::time::Duration::from_secs(2)),
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !gpu.is_device_lost() && std::time::Instant::now() < deadline {
+            let _ = gpu.device().poll(wgpu::PollType::Poll);
+            std::thread::yield_now();
+        }
+        assert!(gpu.is_device_lost());
         assert!(timer.collect_ready().is_empty());
         assert!(timer.try_begin_slot().is_none());
         assert!(errors.lock().unwrap().is_empty(), "{errors:?}");

@@ -758,8 +758,11 @@ mod tests {
             assert_eq!(entries.as_slice(), &[(orig_ptr, 42)]);
         }
 
-        // After every sink drops its handle, the exact same backing buffer is back in the pool.
+        // After every sink drops its handle, the exact same backing buffer is back in the pool
+        // with its length preserved when checked out at matching frame size (no truncate/re-zero).
         let recycled = pool.checkout(len);
         assert_eq!(recycled.as_ptr() as usize, orig_ptr);
+        assert_eq!(recycled.len(), len);
+        assert_eq!(recycled[0], 42);
     }
 }

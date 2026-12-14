@@ -511,10 +511,15 @@ fn render_rows_with_spawn_limit(
     let rows_per_band = (out_h as usize).div_ceil(workers);
     let band_bytes = rows_per_band * row_bytes;
     let bands = std::sync::Mutex::new(out.chunks_mut(band_bytes).enumerate());
-    let run_worker = || {
-        while let Some((idx, band)) = bands.lock().unwrap_or_else(|e| e.into_inner()).next() {
-            fill_band((idx * rows_per_band) as u32, band);
-        }
+    let run_worker = || loop {
+        let next = {
+            let mut guard = bands.lock().unwrap_or_else(|e| e.into_inner());
+            guard.next()
+        };
+        let Some((idx, band)) = next else {
+            break;
+        };
+        fill_band((idx * rows_per_band) as u32, band);
     };
     std::thread::scope(|scope| {
         for spawned in 0..workers.saturating_sub(1) {
@@ -1013,5 +1018,65 @@ mod tests {
         );
         assert!(render_rows_with_spawn_limit(0, 16, 4, 4, pixel).is_empty());
         assert!(render_rows_with_spawn_limit(16, 0, 4, 4, pixel).is_empty());
+    }
+
+    #[test]
+    fn render_rows_executes_bands_concurrently_across_workers() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct Rendezvous {
+            active: usize,
+            max_active: usize,
+            met: bool,
+            timed_out: bool,
+        }
+
+        let state = Mutex::new(Rendezvous::default());
+        let cv = Condvar::new();
+        let timeout = Duration::from_secs(2);
+
+        let rgba = render_rows_with_spawn_limit(4, 4, 2, 2, |x, y| {
+            // Rendezvous on the first pixel of each of the two 2-row bands (y=0 and y=2).
+            // Holding the band-queue mutex across `fill_band` would serialize workers and
+            // trip the bounded timeout rather than hanging.
+            if x == 0 && (y == 0 || y == 2) {
+                let mut guard = state.lock().unwrap();
+                guard.active += 1;
+                guard.max_active = guard.max_active.max(guard.active);
+                if guard.active >= 2 {
+                    guard.met = true;
+                    cv.notify_all();
+                } else {
+                    let deadline = Instant::now() + timeout;
+                    while !guard.met && !guard.timed_out {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            guard.timed_out = true;
+                            break;
+                        };
+                        let (next, res) = cv.wait_timeout(guard, rem).unwrap();
+                        guard = next;
+                        if res.timed_out() && !guard.met {
+                            guard.timed_out = true;
+                            break;
+                        }
+                    }
+                }
+                guard.active -= 1;
+            }
+            [f64::from(x) / 3.0, f64::from(y) / 3.0, 0.5]
+        });
+
+        let final_state = state.lock().unwrap();
+        assert!(
+            final_state.met && !final_state.timed_out && final_state.max_active >= 2,
+            "CPU workers were serialized (max_active={}, met={}, timed_out={})",
+            final_state.max_active,
+            final_state.met,
+            final_state.timed_out
+        );
+        assert_eq!(rgba.len(), 4 * 4 * 4);
+        assert_eq!(rgba[(3 * 4 + 3) * 4..][..4], [255, 255, 128, 255]);
     }
 }

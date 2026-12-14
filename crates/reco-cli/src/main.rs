@@ -660,20 +660,8 @@ fn parse_wxh(s: &str) -> Result<(u32, u32), String> {
 }
 
 #[cfg(feature = "profiling")]
-fn command_protected_paths(command: &Commands) -> Vec<std::path::PathBuf> {
-    let strip_file = |raw: &str| std::path::PathBuf::from(raw.strip_prefix("file:").unwrap_or(raw));
-    let push_input_specs = |out: &mut Vec<std::path::PathBuf>, inputs: &[String]| {
-        for raw in inputs {
-            for seg in raw.split(';') {
-                let seg = seg.trim();
-                if !seg.is_empty() {
-                    out.push(strip_file(seg));
-                }
-            }
-        }
-    };
-
-    let mut paths = Vec::new();
+fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
+    let mut protected = profiling::ProtectedPaths::default();
     match command {
         Commands::Stitch {
             inputs,
@@ -686,14 +674,17 @@ fn command_protected_paths(command: &Commands) -> Vec<std::path::PathBuf> {
             panner_config,
             ..
         } => {
-            push_input_specs(&mut paths, inputs);
-            paths.push(strip_file(calibration));
-            paths.push(strip_file(output));
-            for opt in [model, replay, events, trajectory, panner_config]
+            protected.push_source_inputs(inputs);
+            protected.push_literal(calibration);
+            protected.push_ffmpeg_path(output);
+            if let Some(replay) = replay {
+                protected.push_ffmpeg_path(replay);
+            }
+            for opt in [model, events, trajectory, panner_config]
                 .into_iter()
                 .flatten()
             {
-                paths.push(strip_file(opt));
+                protected.push_literal(opt);
             }
         }
         Commands::Preview {
@@ -701,8 +692,9 @@ fn command_protected_paths(command: &Commands) -> Vec<std::path::PathBuf> {
             calibration,
             ..
         } => {
-            push_input_specs(&mut paths, inputs);
-            paths.push(strip_file(calibration));
+            protected.push_source_inputs(inputs);
+            protected.push_literal(calibration);
+            protected.push_atomic_save_target(preview::ADJUSTED_CALIBRATION_PATH);
         }
         #[cfg(feature = "gstreamer")]
         Commands::Camera {
@@ -713,31 +705,41 @@ fn command_protected_paths(command: &Commands) -> Vec<std::path::PathBuf> {
             model,
             snapshot_dir,
             replay,
+            live_calibrate,
             left_lens_profile,
             right_lens_profile,
             ..
         } => {
-            paths.push(strip_file(left_device));
-            paths.push(strip_file(right_device));
-            paths.push(strip_file(calibration));
-            paths.push(strip_file(output));
-            for opt in [
-                model,
-                snapshot_dir,
-                replay,
-                left_lens_profile,
-                right_lens_profile,
-            ]
-            .into_iter()
-            .flatten()
+            protected.push_literal(left_device);
+            protected.push_literal(right_device);
+            if *live_calibrate {
+                let cal = std::path::Path::new(calibration);
+                protected.push_atomic_save_target(cal);
+                protected.push_literal(calibrate::review_report_path(cal));
+            } else {
+                protected.push_literal(calibration);
+            }
+            protected.push_ffmpeg_path(output);
+            if let Some(replay) = replay {
+                protected.push_ffmpeg_path(replay);
+            }
+            if let Some(dir) = snapshot_dir {
+                let dir = std::path::Path::new(dir);
+                protected.push_directory(dir);
+                protected.push_literal(dir.join(snapshot::SNAPSHOT_FILE));
+                protected.push_literal(dir.join(snapshot::SNAPSHOT_TMP_FILE));
+            }
+            for opt in [model, left_lens_profile, right_lens_profile]
+                .into_iter()
+                .flatten()
             {
-                paths.push(strip_file(opt));
+                protected.push_literal(opt);
             }
         }
-        Commands::Calibrate(args) => paths.extend(args.protected_paths()),
+        Commands::Calibrate(args) => args.collect_protected_paths(&mut protected),
         Commands::Info { .. } => {}
     }
-    paths
+    protected
 }
 
 fn main() -> anyhow::Result<()> {

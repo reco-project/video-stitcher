@@ -213,6 +213,317 @@ fn trace_path_collisions_leave_inputs_and_outputs_intact() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(feature = "profiling")]
+fn file_localhost_url(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if raw.starts_with('/') {
+        format!("file://localhost{raw}")
+    } else {
+        format!("file://localhost/{raw}")
+    }
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn trace_path_collisions_handle_file_urls_literal_file_prefix_and_symlink_parents() {
+    let dir = std::env::temp_dir().join(format!(
+        "reco-cli-trace-url-collisions-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+
+    let cal = dir.join("match.json");
+    let seg_localhost = dir.join("localhost.mp4");
+    let seg_upper = dir.join("upper.mp4");
+    let out = dir.join("out.mp4");
+    std::fs::write(&cal, b"sentinel cal").unwrap();
+    std::fs::write(&seg_localhost, b"sentinel localhost").unwrap();
+    std::fs::write(&seg_upper, b"sentinel upper").unwrap();
+
+    let localhost_url = file_localhost_url(&seg_localhost);
+    let upper_url = format!("FILE:{}", seg_upper.display());
+    let out_upper_url = format!("FILE:{}", out.display());
+    let chained = format!("{localhost_url};{upper_url}");
+
+    // `file://localhost/...` and uppercase `FILE:...` inputs and outputs are protected.
+    for (label, trace_dest, output_arg) in [
+        (
+            "file://localhost input",
+            seg_localhost.as_path(),
+            out.to_str().unwrap(),
+        ),
+        (
+            "uppercase FILE: input",
+            seg_upper.as_path(),
+            out.to_str().unwrap(),
+        ),
+        (
+            "uppercase FILE: output",
+            out.as_path(),
+            out_upper_url.as_str(),
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", trace_dest)
+            .arg("stitch")
+            .arg(&chained)
+            .arg("-c")
+            .arg(&cal)
+            .arg("-o")
+            .arg(output_arg)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("must be distinct"),
+            "{label}: expected collision error, got: {stderr}"
+        );
+    }
+
+    // Partially invalid input lists still protect valid `file://localhost/...` segments.
+    let partial_invalid = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+        .current_dir(&dir)
+        .env("RECO_TRACE_PATH", &seg_localhost)
+        .arg("stitch")
+        .arg(&localhost_url)
+        .arg("http://unsupported.invalid/stream")
+        .arg("-c")
+        .arg(&cal)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(
+        partial_invalid.status.code(),
+        Some(1),
+        "{partial_invalid:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&partial_invalid.stderr).contains("must be distinct"),
+        "{partial_invalid:?}"
+    );
+
+    assert_eq!(
+        std::fs::read(&seg_localhost).unwrap(),
+        b"sentinel localhost"
+    );
+    assert_eq!(std::fs::read(&seg_upper).unwrap(), b"sentinel upper");
+    assert!(!out.exists());
+
+    // Literal filesystem arguments starting with `file:` must not have `file:` stripped.
+    #[cfg(unix)]
+    {
+        let literal_cal = dir.join("file:match.json");
+        std::fs::write(&literal_cal, b"sentinel literal file colon").unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", "file:match.json")
+            .arg("stitch")
+            .arg(&seg_localhost)
+            .arg("-c")
+            .arg("file:match.json")
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("must be distinct"),
+            "{output:?}"
+        );
+        assert_eq!(
+            std::fs::read(&literal_cal).unwrap(),
+            b"sentinel literal file colon",
+            "literal file:match.json must remain intact"
+        );
+
+        // Symlinked parent folded with `..` resolves to the symlink target's parent.
+        let real_dir = dir.join("real_dir");
+        let real_sub = real_dir.join("sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&real_sub, &alias).unwrap();
+        let real_out = real_dir.join("out.mp4");
+        let alias_out = alias.join("../out.mp4");
+        let sym_output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", &alias_out)
+            .arg("stitch")
+            .arg(&seg_localhost)
+            .arg("-c")
+            .arg(&cal)
+            .arg("-o")
+            .arg(&real_out)
+            .output()
+            .unwrap();
+        assert_eq!(sym_output.status.code(), Some(1), "{sym_output:?}");
+        assert!(
+            String::from_utf8_lossy(&sym_output.stderr).contains("must be distinct"),
+            "{sym_output:?}"
+        );
+        assert!(!real_out.exists());
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn trace_path_collisions_protect_derived_cli_outputs() {
+    let dir = std::env::temp_dir().join(format!(
+        "reco-cli-trace-derived-outputs-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+
+    let left = dir.join("left.mp4");
+    let right = dir.join("right.mp4");
+    let cal = dir.join("match.json");
+    let review = dir.join("match.json.review.json");
+    let atomic_cal_tmp = dir.join(".match.json.99999.0.tmp");
+    let adjusted = dir.join("calibration_adjusted.json");
+    let atomic_adj_tmp = dir.join(".calibration_adjusted.json.99999.0.tmp");
+    std::fs::write(&left, b"sentinel left").unwrap();
+    std::fs::write(&right, b"sentinel right").unwrap();
+    std::fs::write(&cal, b"sentinel cal").unwrap();
+    std::fs::write(&review, b"sentinel review").unwrap();
+    std::fs::write(&atomic_cal_tmp, b"sentinel atomic cal tmp").unwrap();
+    std::fs::write(&adjusted, b"sentinel adjusted").unwrap();
+    std::fs::write(&atomic_adj_tmp, b"sentinel atomic adj tmp").unwrap();
+
+    // `reco calibrate`: review report, atomic sibling temp, and FFmpeg URL media inputs.
+    let left_url = file_localhost_url(&left);
+    let right_url = format!("FILE:{}", right.display());
+    for (label, trace_dest) in [
+        ("calibrate review report", review.as_path()),
+        ("calibrate atomic temp sibling", atomic_cal_tmp.as_path()),
+        ("calibrate file://localhost left", left.as_path()),
+        ("calibrate FILE: right", right.as_path()),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", trace_dest)
+            .args(["calibrate", &left_url, &right_url, "-o", "match.json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("must be distinct"),
+            "{label}: {output:?}"
+        );
+    }
+
+    // `reco preview`: `calibration_adjusted.json` and its atomic temp sibling.
+    for (label, trace_dest) in [
+        ("preview adjusted calibration", adjusted.as_path()),
+        ("preview adjusted atomic temp", atomic_adj_tmp.as_path()),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", trace_dest)
+            .arg("preview")
+            .arg(&left)
+            .arg("-c")
+            .arg(&cal)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("must be distinct"),
+            "{label}: {output:?}"
+        );
+    }
+
+    // `reco camera`: snapshot directory, snapshot files, and live-calibrate review report.
+    #[cfg(feature = "gstreamer")]
+    {
+        let snap_dir = dir.join("snaps");
+        std::fs::create_dir(&snap_dir).unwrap();
+        let snap_file = snap_dir.join("snapshot.jpg");
+        let snap_tmp = snap_dir.join(".snapshot.jpg.tmp");
+        let snap_nested = snap_dir.join("trace.json");
+        std::fs::write(&snap_file, b"sentinel snap").unwrap();
+        std::fs::write(&snap_tmp, b"sentinel snap tmp").unwrap();
+
+        for (label, trace_dest) in [
+            ("camera snapshot.jpg", snap_file.as_path()),
+            ("camera .snapshot.jpg.tmp", snap_tmp.as_path()),
+            ("camera trace inside snapshot_dir", snap_nested.as_path()),
+        ] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+                .current_dir(&dir)
+                .env("RECO_TRACE_PATH", trace_dest)
+                .args([
+                    "camera",
+                    "--left-device",
+                    "0",
+                    "--right-device",
+                    "1",
+                    "-c",
+                    "match.json",
+                    "-o",
+                    "out.mp4",
+                    "--snapshot-dir",
+                    "snaps",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("must be distinct"),
+                "{label}: {output:?}"
+            );
+        }
+
+        let live_cal_review = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", &review)
+            .args([
+                "camera",
+                "--left-device",
+                "0",
+                "--right-device",
+                "1",
+                "-c",
+                "match.json",
+                "-o",
+                "out.mp4",
+                "--live-calibrate",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            live_cal_review.status.code(),
+            Some(1),
+            "{live_cal_review:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&live_cal_review.stderr).contains("must be distinct"),
+            "{live_cal_review:?}"
+        );
+        assert_eq!(std::fs::read(&snap_file).unwrap(), b"sentinel snap");
+        assert_eq!(std::fs::read(&snap_tmp).unwrap(), b"sentinel snap tmp");
+        assert!(!snap_nested.exists());
+    }
+
+    assert_eq!(std::fs::read(&left).unwrap(), b"sentinel left");
+    assert_eq!(std::fs::read(&right).unwrap(), b"sentinel right");
+    assert_eq!(std::fs::read(&cal).unwrap(), b"sentinel cal");
+    assert_eq!(std::fs::read(&review).unwrap(), b"sentinel review");
+    assert_eq!(
+        std::fs::read(&atomic_cal_tmp).unwrap(),
+        b"sentinel atomic cal tmp"
+    );
+    assert_eq!(std::fs::read(&adjusted).unwrap(), b"sentinel adjusted");
+    assert_eq!(
+        std::fs::read(&atomic_adj_tmp).unwrap(),
+        b"sentinel atomic adj tmp"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn export_collisions_leave_inputs_intact() {
     use reco_core::calibration::{Calibration, Framing, Lens};
@@ -283,16 +594,17 @@ fn preview_startup_reports_open_and_first_frame_failures() {
     )
     .to_file(&calibration)
     .unwrap();
-    let input = std::env::var_os("RECO_PLAYBACK_TEST_VIDEO").unwrap();
+    let input = std::path::absolute(std::env::var_os("RECO_PLAYBACK_TEST_VIDEO").unwrap()).unwrap();
     let missing = directory.join("missing.mp4");
     for (right, diagnostic) in [
-        (missing.into_os_string(), "Open preview inputs"),
+        (missing, "Open preview inputs"),
         (
             input.clone(),
             "No video frames available at the requested sync offset",
         ),
     ] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&directory)
             .env_remove("RECO_TRACE_PATH")
             .arg("preview")
             .arg(&input)

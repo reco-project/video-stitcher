@@ -56,23 +56,27 @@ pub(crate) struct Args {
 
 #[cfg(feature = "profiling")]
 impl Args {
-    /// All input and output file paths referenced by `reco calibrate`.
-    pub(crate) fn protected_paths(&self) -> Vec<std::path::PathBuf> {
-        let strip_file =
-            |raw: &str| std::path::PathBuf::from(raw.strip_prefix("file:").unwrap_or(raw));
-        let mut paths = vec![
-            strip_file(&self.left),
-            strip_file(&self.right),
-            strip_file(&self.output),
-        ];
+    /// Register all inputs, outputs, and derived files referenced by `reco calibrate`.
+    pub(crate) fn collect_protected_paths(&self, protected: &mut crate::profiling::ProtectedPaths) {
+        protected.push_ffmpeg_path(&self.left);
+        protected.push_ffmpeg_path(&self.right);
+        let output = Path::new(&self.output);
+        protected.push_atomic_save_target(output);
+        protected.push_literal(review_report_path(output));
         if let Some(ref p) = self.left_profile {
-            paths.push(strip_file(p));
+            protected.push_literal(p);
         }
         if let Some(ref p) = self.right_profile {
-            paths.push(strip_file(p));
+            protected.push_literal(p);
         }
-        paths
     }
+}
+
+/// Derived review report path written when calibration requires visual verification.
+pub(crate) fn review_report_path(output: &Path) -> std::path::PathBuf {
+    let mut report = output.as_os_str().to_os_string();
+    report.push(".review.json");
+    std::path::PathBuf::from(report)
 }
 
 /// Fit through the same workflow as the desktop consumer.
@@ -149,9 +153,7 @@ fn publish_result(
         && !accept_unconfirmed
     {
         // A report retains the candidate without publishing it as an active calibration.
-        let mut report = output.as_os_str().to_os_string();
-        report.push(".review.json");
-        let report = std::path::PathBuf::from(report);
+        let report = review_report_path(output);
         std::fs::write(&report, serde_json::to_string_pretty(&result)?)?;
         anyhow::bail!(
             "{reason} Candidate and measurements: {}. Requested output was not modified.",

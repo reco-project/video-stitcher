@@ -44,6 +44,11 @@ pub(crate) struct SnapshotWriter {
     dropped_frames: Arc<AtomicU64>,
 }
 
+/// Live preview snapshot filename written inside `--snapshot-dir`.
+pub(crate) const SNAPSHOT_FILE: &str = "snapshot.jpg";
+/// Temporary staging filename atomically renamed over [`SNAPSHOT_FILE`].
+pub(crate) const SNAPSHOT_TMP_FILE: &str = ".snapshot.jpg.tmp";
+
 impl SnapshotWriter {
     /// Create a limited-range BT.709 NV12 snapshot sink writing to `dir/snapshot.jpg`.
     ///
@@ -51,8 +56,8 @@ impl SnapshotWriter {
     pub(crate) fn new(dir: &Path, interval: u64) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
 
-        let snapshot_path = dir.join("snapshot.jpg");
-        let tmp_path = dir.join(".snapshot.jpg.tmp");
+        let snapshot_path = dir.join(SNAPSHOT_FILE);
+        let tmp_path = dir.join(SNAPSHOT_TMP_FILE);
 
         // Capacity 1: consume can always try_send without blocking.
         // If the background thread is still encoding the previous

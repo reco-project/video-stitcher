@@ -10,6 +10,7 @@ pub(crate) struct StagingRing<const N: usize, M = ()> {
     readback: [Vec<u8>; N],
     meta: [Option<M>; N],
     submissions: [Option<wgpu::SubmissionIndex>; N],
+    label_prefix: String,
     byte_len: usize,
     write_slot: usize,
     pending: usize,
@@ -21,24 +22,33 @@ impl<const N: usize, M> StagingRing<N, M> {
         (N - 1) as u32
     };
 
+    fn create_staging_buffer(
+        device: &wgpu::Device,
+        byte_len: usize,
+        label_prefix: &str,
+        slot: usize,
+    ) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("{label_prefix}_staging_{slot}")),
+            size: byte_len as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+    }
+
     pub(crate) fn new(device: &wgpu::Device, byte_len: usize, label_prefix: &str) -> Self {
         const {
             assert!(N >= 1, "StagingRing requires at least 1 staging slot");
         }
         assert!(byte_len > 0 && byte_len.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize));
-        let staging = std::array::from_fn(|i| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("{label_prefix}_staging_{i}")),
-                size: byte_len as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            })
-        });
+        let staging =
+            std::array::from_fn(|i| Self::create_staging_buffer(device, byte_len, label_prefix, i));
         Self {
             staging,
             readback: std::array::from_fn(|_| Vec::new()),
             meta: std::array::from_fn(|_| None),
             submissions: std::array::from_fn(|_| None),
+            label_prefix: label_prefix.to_owned(),
             byte_len,
             write_slot: 0,
             pending: 0,
@@ -159,14 +169,19 @@ impl<const N: usize, M> StagingRing<N, M> {
 
         let slot = (self.write_slot + N - self.pending) % N;
         let submission = self.submissions[slot].take();
-        let buffer = &self.staging[slot];
-        let slice = buffer.slice(..);
+        if gpu.is_device_lost() {
+            self.meta[slot] = None;
+            self.pending -= 1;
+            return Err(GpuError::BufferMapFailed("GPU device lost".into()));
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         let map_result = {
             crate::profile_scope!("staging_gpu_wait");
-            slice.map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
+            self.staging[slot]
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
 
             let poll_type = match submission {
                 Some(index) => wgpu::PollType::Wait {
@@ -209,11 +224,22 @@ impl<const N: usize, M> StagingRing<N, M> {
                     if !gpu.is_device_lost()
                         && matches!(rx.try_recv(), Err(TryRecvError::Empty) | Ok(Ok(())))
                     {
-                        buffer.unmap();
+                        self.staging[slot].unmap();
                     }
                     msg
                 }
             };
+            if !gpu.is_device_lost() {
+                // A failed `map_async` in wgpu 28 can leave `wgpu-core` Idle while
+                // the frontend `map_context` stays populated; recreate the slot's
+                // staging buffer so reusing the slot cannot panic with `Buffer is already mapped`.
+                self.staging[slot] = Self::create_staging_buffer(
+                    gpu.device(),
+                    self.byte_len,
+                    &self.label_prefix,
+                    slot,
+                );
+            }
             self.meta[slot] = None;
             self.pending -= 1;
             return Err(GpuError::BufferMapFailed(msg));
@@ -225,10 +251,12 @@ impl<const N: usize, M> StagingRing<N, M> {
         }
         let result = {
             crate::profile_scope!("staging_pcie_memcpy");
-            let mapped = slice.get_mapped_range();
+            let mapped = self.staging[slot].slice(..).get_mapped_range();
             let out = copy(&mapped, slot, &mut self.readback);
             drop(mapped);
-            buffer.unmap();
+            if !gpu.is_device_lost() {
+                self.staging[slot].unmap();
+            }
             out
         };
         let meta = self.meta[slot].take().expect("staging slot metadata");
@@ -340,5 +368,64 @@ mod tests {
         }
         assert_eq!(got, seq);
         assert!(r_into.readback.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn failed_mapping_replaces_slot_buffer_so_retry_succeeds() {
+        use std::sync::{Arc, Mutex};
+
+        let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&errors);
+        gpu.device().on_uncaptured_error(Arc::new(move |err| {
+            sink.lock().unwrap().push(err.to_string());
+        }));
+
+        let len = 64usize;
+        let src = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("staging_ring_poison_src"),
+            size: len as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let mut ring = StagingRing::<1, u8>::new(gpu.device(), len, "poison");
+
+        gpu.queue().write_buffer(&src, 0, &vec![11u8; len]);
+        let mut enc = gpu.device().create_command_encoder(&Default::default());
+        ring.enqueue_copy(&mut enc, &src, 11);
+        let sub = gpu.queue().submit(Some(enc.finish()));
+        ring.record_submission(sub);
+
+        let poisoned = ring.staging[0].clone();
+        {
+            // Induce a backend mapping failure while the device stays alive: wgpu's frontend
+            // populates `map_context` before `wgpu-core` fails the map and delivers `Err`.
+            let _scope = gpu.device().push_error_scope(wgpu::ErrorFilter::Validation);
+            ring.staging[0].destroy();
+            let err = ring.poll_ready(&gpu);
+            assert!(
+                matches!(err, Err(GpuError::BufferMapFailed(_))),
+                "expected BufferMapFailed on poisoned slot, got {err:?}"
+            );
+        }
+        assert_ne!(
+            ring.staging[0], poisoned,
+            "failed mapping must replace the slot buffer instead of returning it to circulation"
+        );
+        assert_eq!(ring.pending, 0);
+
+        // Retry outside the validation error scope: must succeed cleanly without panicking
+        // with `Buffer is already mapped` and without uncaptured validation errors.
+        gpu.queue().write_buffer(&src, 0, &vec![77u8; len]);
+        let mut enc = gpu.device().create_command_encoder(&Default::default());
+        ring.enqueue_copy(&mut enc, &src, 77);
+        let sub = gpu.queue().submit(Some(enc.finish()));
+        ring.record_submission(sub);
+        let (bytes, meta) = ring.poll_ready(&gpu).unwrap().unwrap();
+        assert_eq!(meta, 77);
+        assert!(bytes.iter().all(|&b| b == 77));
+        assert!(errors.lock().unwrap().is_empty(), "{errors:?}");
     }
 }

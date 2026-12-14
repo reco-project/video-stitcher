@@ -172,7 +172,10 @@ impl Session {
         let rgba = self.stitch_cpu_rgba(frame, pose)?;
         let stitch = stitch_t0.elapsed();
         let convert_t0 = Instant::now();
-        let mut nv12 = self.delivery_pool.checkout(0);
+        let nv12_len = crate::sink::DeliveryFormat::Nv12
+            .frame_bytes(width, height)
+            .unwrap_or(0);
+        let mut nv12 = self.delivery_pool.checkout(nv12_len);
         crate::render::nv12_cpu::rgba_to_nv12_with_color_into(
             &rgba,
             render_width,

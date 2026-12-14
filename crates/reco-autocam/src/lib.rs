@@ -279,8 +279,7 @@ fn select_detector(
                 let input_size = detector.input_size();
                 return Ok(Some(Box::new(WgpuPreprocessingDetector::new(
                     Box::new(detector),
-                    gpu.device().clone(),
-                    gpu.queue().clone(),
+                    gpu.clone(),
                     input_size,
                     sizes.to_vec(),
                 )?)));
