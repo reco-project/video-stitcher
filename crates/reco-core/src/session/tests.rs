@@ -3292,3 +3292,126 @@ fn direct_sink_reattachment_after_stalled_finish_expires_rolling_window_and_pres
     );
     s.finish_sinks().unwrap();
 }
+
+#[test]
+fn prior_sink_drops_and_abort_failures_stay_in_lifetime_fields_without_poisoning_reattached_health()
+{
+    struct DropOrFailSink {
+        name: &'static str,
+        drops: u64,
+        fail_on_finish: bool,
+    }
+    impl OutputSink for DropOrFailSink {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn dropped_frames(&self) -> u64 {
+            self.drops
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            if self.fail_on_finish {
+                Err(SinkError::Finish {
+                    reason: "simulated flush failure".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let frame = yuv_frame(&[80, 120], false);
+
+    // Case 1: previous optional (Detach) sink dropped 1 frame -> Degraded on finish,
+    // then reattached healthy recording is Healthy while lifetime sink_frames_dropped == 1
+    // and recording_unaffected stays true.
+    let mut s = stereo_session();
+    s.set_nominal_fps(60.0);
+    s.add_sink(
+        Box::new(DropOrFailSink {
+            name: "optional_dropper",
+            drops: 1,
+            fail_on_finish: false,
+        }),
+        SinkOptions {
+            delivery: SinkDelivery::Inline,
+            on_error: SinkErrorPolicy::Detach,
+        },
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    s.finish_sinks().unwrap();
+    let snap1 = s.telemetry_snapshot();
+    assert_eq!(snap1.health.status, SessionHealthStatus::Degraded);
+    assert_eq!(snap1.health.sink_frames_dropped, 1);
+    assert!(snap1.health.recording_unaffected);
+
+    s.add_sink(
+        Box::new(DropOrFailSink {
+            name: "healthy_rec",
+            drops: 0,
+            fail_on_finish: false,
+        }),
+        SinkOptions {
+            delivery: SinkDelivery::Inline,
+            on_error: SinkErrorPolicy::Abort,
+        },
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    let snap2 = s.telemetry_snapshot();
+    assert_eq!(snap2.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(snap2.health.sink_frames_dropped, 1);
+    assert!(snap2.health.recording_unaffected);
+    s.finish_sinks().unwrap();
+
+    // Case 2: previous critical (Abort) sink failed on finish -> Failed immediately,
+    // then reattached healthy recording reports Healthy current status while lifetime
+    // recording_unaffected stays false.
+    let mut s2 = stereo_session();
+    s2.set_nominal_fps(60.0);
+    s2.add_sink(
+        Box::new(DropOrFailSink {
+            name: "failing_abort_rec",
+            drops: 0,
+            fail_on_finish: true,
+        }),
+        SinkOptions {
+            delivery: SinkDelivery::Inline,
+            on_error: SinkErrorPolicy::Abort,
+        },
+    )
+    .unwrap();
+    s2.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    assert!(s2.finish_sinks().is_err());
+    let fail_snap = s2.telemetry_snapshot();
+    assert_eq!(fail_snap.health.status, SessionHealthStatus::Failed);
+    assert!(!fail_snap.health.recording_unaffected);
+
+    s2.add_sink(
+        Box::new(DropOrFailSink {
+            name: "recovered_rec",
+            drops: 0,
+            fail_on_finish: false,
+        }),
+        SinkOptions {
+            delivery: SinkDelivery::Inline,
+            on_error: SinkErrorPolicy::Abort,
+        },
+    )
+    .unwrap();
+    s2.render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    let rec_snap = s2.telemetry_snapshot();
+    assert_eq!(rec_snap.health.status, SessionHealthStatus::Healthy);
+    assert!(!rec_snap.health.recording_unaffected);
+    s2.finish_sinks().unwrap();
+}

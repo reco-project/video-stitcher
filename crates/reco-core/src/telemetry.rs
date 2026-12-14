@@ -516,10 +516,10 @@ impl TelemetryCollector {
         let (mut active_enc, mut any_enc) = (0.0_f32, 0.0_f32);
         let mut bp_ms_total = self.cleared_backpressure_ms;
         let mut bp_stalls = self.cleared_backpressure_stalls;
-        let mut dropped = self.cleared_sink_frames_dropped;
-        let mut abort_failed = self.cleared_abort_failed;
-        let mut abort_dropped = self.cleared_abort_dropped;
-        let mut any_issue = false;
+        let mut lifetime_dropped = self.cleared_sink_frames_dropped;
+        let mut lifetime_abort_failed = self.cleared_abort_failed;
+        let mut lifetime_abort_dropped = self.cleared_abort_dropped;
+        let (mut current_dropped, mut current_abort_failed, mut any_issue) = (0u64, false, false);
         for s in &sinks {
             if s.delivery == SinkDeliveryKind::Threaded {
                 any_enc = any_enc.max(s.avg_consume_ms);
@@ -529,10 +529,13 @@ impl TelemetryCollector {
             }
             bp_stalls = bp_stalls.saturating_add(s.backpressure_stalls);
             bp_ms_total += f64::from(s.backpressure_ms);
-            dropped = dropped.saturating_add(s.frames_dropped);
+            current_dropped = current_dropped.saturating_add(s.frames_dropped);
+            lifetime_dropped = lifetime_dropped.saturating_add(s.frames_dropped);
             if s.error_policy == SinkPolicyKind::Abort {
-                abort_failed |= s.health == SinkHealth::Failed;
-                abort_dropped |= s.frames_dropped > 0;
+                let failed = s.health == SinkHealth::Failed;
+                current_abort_failed |= failed;
+                lifetime_abort_failed |= failed;
+                lifetime_abort_dropped |= s.frames_dropped > 0;
             }
             any_issue |= !matches!(s.health, SinkHealth::Healthy | SinkHealth::Finished);
         }
@@ -547,9 +550,9 @@ impl TelemetryCollector {
         let source_cadence_loss =
             realtime_deadline && (sustained_cadence_loss || single_source_stall);
         let realtime_over_budget = active_over_budget || encode_over_budget || source_cadence_loss;
-        let status = if abort_failed {
+        let status = if current_abort_failed {
             SessionHealthStatus::Failed
-        } else if any_issue || dropped > 0 || realtime_over_budget {
+        } else if any_issue || current_dropped > 0 || realtime_over_budget {
             SessionHealthStatus::Degraded
         } else {
             SessionHealthStatus::Healthy
@@ -598,8 +601,8 @@ impl TelemetryCollector {
             sinks,
             health: SessionHealth {
                 status,
-                recording_unaffected: !abort_failed && !abort_dropped,
-                sink_frames_dropped: dropped,
+                recording_unaffected: !lifetime_abort_failed && !lifetime_abort_dropped,
+                sink_frames_dropped: lifetime_dropped,
                 deadline_misses: self.deadline_misses,
             },
             total_detections: self.total_detections,
