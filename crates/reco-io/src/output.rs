@@ -9,8 +9,17 @@ use std::str::FromStr;
 
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn is_network_destination(path: &std::path::Path) -> bool {
-    path.to_str()
-        .is_some_and(|value| value.contains("://") && !value.starts_with("file://"))
+    let Some(value) = path.to_str() else {
+        return false;
+    };
+    let bytes = value.as_bytes();
+    let scheme_len = bytes
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        .count();
+    scheme_len >= 2
+        && value[scheme_len..].starts_with("://")
+        && !value[..scheme_len].eq_ignore_ascii_case("file")
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -290,13 +299,59 @@ impl Default for AudioMode {
     }
 }
 
-/// Strip FFmpeg's `file:` protocol prefix from a local filesystem path so path validation,
-/// collision checks, and transactional backups target the exact path FFmpeg will open.
+/// Whether `path` starts with an FFmpeg protocol prefix (such as `file:`, `tee:`,
+/// `pipe:`, or `subfile,...:`) rather than a plain local filesystem path.
+///
+/// Mirrors FFmpeg's `libavformat/avio.c` scheme parsing so Windows drive letters
+/// (`C:\...`, `C:/...`) and paths with colons after a directory separator
+/// (`/tmp/12:30/out.mp4`, `./12:30.mp4`) remain valid plain local paths.
+pub fn has_ffmpeg_protocol_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    // Single-letter Windows drive prefix (`C:\...`, `C:/...`, `C:file.mp4`).
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    // FFmpeg's `subfile,,options,,:path` protocol uses commas before the colon.
+    if path.len() >= 8 && path[..8].eq_ignore_ascii_case("subfile,") && path.contains(':') {
+        return true;
+    }
+    let scheme_len = bytes
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        .count();
+    scheme_len >= 2 && bytes.get(scheme_len) == Some(&b':')
+}
+
+/// Iteratively strip FFmpeg's `file:` protocol prefix(es) from a local filesystem path
+/// so collision checks inspect the underlying filesystem target.
 pub fn local_ffmpeg_path(path: &std::path::Path) -> &std::path::Path {
-    path.to_str()
-        .and_then(|s| s.strip_prefix("file:"))
-        .map(std::path::Path::new)
-        .unwrap_or(path)
+    let Some(mut s) = path.to_str() else {
+        return path;
+    };
+    while s.len() >= 5 && s[..5].eq_ignore_ascii_case("file:") {
+        s = &s[5..];
+    }
+    std::path::Path::new(s)
+}
+
+/// Reject local FFmpeg output destinations that carry an FFmpeg protocol prefix
+/// (including `file:`, nested `file:file:`, `tee:`, `pipe:`, or `subfile,...:`)
+/// so FFmpeg cannot resolve a different target than path validation and
+/// [`OutputOpenTransaction`] inspect.
+pub fn validate_local_ffmpeg_destination(path: &std::path::Path) -> Result<(), String> {
+    let Some(s) = path.to_str() else {
+        return Err(format!("output path is not UTF-8: {}", path.display()));
+    };
+    if s.contains('\0') {
+        return Err("output path contains NUL".into());
+    }
+    if has_ffmpeg_protocol_prefix(s) {
+        return Err(format!(
+            "local output path must not include an FFmpeg protocol prefix: {}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -543,11 +598,18 @@ impl OutputOpenTransaction {
                         }
                     };
                     if target_meta.is_file() {
-                        // Copy rather than rename the symlink target so the symlink never
-                        // becomes temporarily dangling (which breaks CreateFile on Windows).
                         let backup = next_backup_path(&target);
-                        if let Err(e) = fs::copy(&target, &backup) {
+                        // On Unix, rename the original inode aside so sibling hard links are
+                        // never exposed to truncation and rollback restores the exact inode
+                        // (`open(dangling_symlink, O_CREAT)` creates a fresh inode at `target`).
+                        // On Windows, copy instead because `CreateFile` fails on dangling symlinks.
+                        #[cfg(unix)]
+                        let stage_res = fs::rename(&target, &backup);
+                        #[cfg(not(unix))]
+                        let stage_res = fs::copy(&target, &backup).map(|_| ()).inspect_err(|_| {
                             let _ = fs::remove_file(&backup);
+                        });
+                        if let Err(e) = stage_res {
                             tx.rollback();
                             return Err(format!(
                                 "cannot stage output backup for symlink target ({}): {e}",
@@ -655,25 +717,100 @@ mod tests {
 
         let cal = dir.path().join("cal.json");
         let prefixed = std::path::PathBuf::from(format!("file:{}", cal.display()));
+        let nested = std::path::PathBuf::from(format!("file:FILE:{}", cal.display()));
         assert_eq!(local_ffmpeg_path(&prefixed), cal.as_path());
+        assert_eq!(local_ffmpeg_path(&nested), cal.as_path());
         assert!(paths_collide(local_ffmpeg_path(&prefixed), &cal));
+        assert!(paths_collide(local_ffmpeg_path(&nested), &cal));
+    }
+
+    #[test]
+    fn local_ffmpeg_destination_rejects_protocol_prefixes_and_allows_plain_paths() {
+        for bad in [
+            "file:cal.json",
+            "FILE:cal.json",
+            "file:file:cal.json",
+            "file:///tmp/cal.json",
+            "FILE:///tmp/cal.json",
+            "tee:cal.json",
+            "tee:[f=mp4]cal.json|rtmp://example.com/live/key",
+            "pipe:1",
+            "subfile,,start,0,end,100,,:cal.json",
+        ] {
+            assert!(
+                has_ffmpeg_protocol_prefix(bad),
+                "expected protocol prefix for {bad}"
+            );
+            assert!(
+                validate_local_ffmpeg_destination(std::path::Path::new(bad)).is_err(),
+                "expected local destination rejection for {bad}"
+            );
+            #[cfg(feature = "ffmpeg")]
+            assert!(
+                !is_network_destination(std::path::Path::new(bad)),
+                "protocol-prefixed local path {bad} must not be treated as a network URL"
+            );
+        }
+
+        assert!(
+            validate_local_ffmpeg_destination(std::path::Path::new("bad\0path.mp4")).is_err(),
+            "embedded NUL must be rejected"
+        );
+
+        for good in [
+            "out.mp4",
+            "/tmp/12:30/out.mp4",
+            "./12:30.mp4",
+            "C:\\videos\\match.mp4",
+            "C:/videos/match.mp4",
+        ] {
+            assert!(
+                !has_ffmpeg_protocol_prefix(good),
+                "unexpected protocol prefix for {good}"
+            );
+            assert!(
+                validate_local_ffmpeg_destination(std::path::Path::new(good)).is_ok(),
+                "expected plain local path {good} to be allowed"
+            );
+        }
+
+        #[cfg(feature = "ffmpeg")]
+        for net in [
+            "rtmp://a.rtmp.youtube.com/live2/key",
+            "rtmps://example.com/app/key",
+            "srt://127.0.0.1:9000",
+        ] {
+            assert!(
+                is_network_destination(std::path::Path::new(net)),
+                "expected network URL for {net}"
+            );
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn output_transaction_backs_up_symlink_targets_and_rejects_backup_permission_denied() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Existing symlink target survives byte-for-byte on rollback and keeps symlink intact.
+        // 1. Existing hard-linked symlink target survives byte-for-byte on rollback,
+        // keeps the symlink intact, and never truncates the sibling hard link.
         let target = dir.path().join("real_events.jsonl");
+        let sibling_hardlink = dir.path().join("sibling_events.jsonl");
         let link = dir.path().join("events_link.jsonl");
         std::fs::write(&target, b"{\"kind\":\"original\"}\n").unwrap();
+        std::fs::hard_link(&target, &sibling_hardlink).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
+        let orig_ino = std::fs::metadata(&target).unwrap().ino();
 
         let tx = OutputOpenTransaction::begin(&[&link]).unwrap();
         std::fs::write(&link, b"truncated").unwrap();
+        // Even while the transaction is open, the sibling hard link must remain intact.
+        assert_eq!(
+            std::fs::read(&sibling_hardlink).unwrap(),
+            b"{\"kind\":\"original\"}\n"
+        );
         tx.rollback();
 
         assert!(link.is_symlink(), "symlink must remain a symlink");
@@ -682,6 +819,19 @@ mod tests {
             b"{\"kind\":\"original\"}\n"
         );
         assert_eq!(std::fs::read(&link).unwrap(), b"{\"kind\":\"original\"}\n");
+        assert_eq!(
+            std::fs::read(&sibling_hardlink).unwrap(),
+            b"{\"kind\":\"original\"}\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().ino(),
+            orig_ino,
+            "rollback must restore the original inode shared with the hard link"
+        );
+        assert_eq!(
+            std::fs::metadata(&sibling_hardlink).unwrap().ino(),
+            orig_ino
+        );
 
         // 2. Writable file inside a read-only parent directory cannot be backed up:
         // transaction must fail without truncating the file (when enforced by OS permissions).

@@ -205,10 +205,10 @@ impl SharedHwDevice {
         self.backend
     }
 
-    /// Raw `ID3D11Device*` owned by this shared D3D11VA hardware device context,
-    /// allowing lookahead staging textures to be allocated upfront before frame 0.
-    #[cfg(target_os = "windows")]
-    pub(crate) fn d3d11_device_ptr(&self) -> Option<*mut std::ffi::c_void> {
+    /// Retained COM handle to the `ID3D11Device` owned by this shared D3D11VA hardware
+    /// device context, allowing lookahead staging textures to be allocated upfront before frame 0.
+    #[cfg(all(feature = "gpu", target_os = "windows"))]
+    pub(crate) fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {
         if self.backend != DecodeBackend::D3d11va || self.device_ref.is_null() {
             return None;
         }
@@ -224,7 +224,7 @@ impl SharedHwDevice {
                 return None;
             }
             let raw_device = *((*ctx).hwctx as *const *mut std::ffi::c_void);
-            (!raw_device.is_null()).then_some(raw_device)
+            reco_core::source::RetainedD3d11Device::from_raw(raw_device)
         }
     }
 }

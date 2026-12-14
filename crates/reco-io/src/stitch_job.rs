@@ -908,14 +908,24 @@ fn validate_paths(
     calibration: &CalibrationInput,
     config: &StitchConfig,
 ) -> Result<(), StitchError> {
-    let mut destinations = vec![crate::output::local_ffmpeg_path(output)];
-    destinations.extend(config.events_path.as_deref());
-    destinations.extend(
-        config
-            .replay
-            .as_ref()
-            .map(|r| crate::output::local_ffmpeg_path(&r.path)),
-    );
+    let mut raw_destinations: Vec<(&Path, bool)> = vec![(output, false)];
+    if let Some(events) = config.events_path.as_deref() {
+        raw_destinations.push((events, true));
+    }
+    if let Some(replay) = config.replay.as_ref() {
+        raw_destinations.push((&replay.path, false));
+    }
+
+    let normalized_destinations: Vec<&Path> = raw_destinations
+        .iter()
+        .map(|&(dst, is_events)| {
+            if is_events {
+                dst
+            } else {
+                crate::output::local_ffmpeg_path(dst)
+            }
+        })
+        .collect();
 
     let mut sources = config.protected_inputs.clone();
     if let StitchInput::Spec(spec) = input {
@@ -929,12 +939,10 @@ fn validate_paths(
         sources.push(path.clone());
     }
 
-    for (idx, dst) in destinations.iter().enumerate() {
-        let is_events = config.events_path.as_deref() == Some(*dst);
-        if is_events || !crate::output::is_network_destination(dst) {
-            crate::output::validate_local_destination(dst).map_err(StitchError::Other)?;
-        }
-        for other in destinations[..idx]
+    // Check collisions first (after stripping any `file:` prefixes) so aliasing an input,
+    // calibration, or sibling output always reports a clear distinct-path error.
+    for (idx, &dst) in normalized_destinations.iter().enumerate() {
+        for other in normalized_destinations[..idx]
             .iter()
             .copied()
             .chain(sources.iter().map(PathBuf::as_path))
@@ -944,6 +952,16 @@ fn validate_paths(
                     "input, event, replay and output paths must be distinct".into(),
                 ));
             }
+        }
+    }
+
+    for &(raw_dst, is_events) in &raw_destinations {
+        if is_events {
+            crate::output::validate_local_destination(raw_dst).map_err(StitchError::Other)?;
+        } else if !crate::output::is_network_destination(raw_dst) {
+            crate::output::validate_local_ffmpeg_destination(raw_dst)
+                .map_err(StitchError::Other)?;
+            crate::output::validate_local_destination(raw_dst).map_err(StitchError::Other)?;
         }
     }
     Ok(())
@@ -2760,6 +2778,28 @@ mod tests {
             "expected InvalidConfig, got {direct_err}"
         );
         assert_all_intact("metadata_comment NUL via VideoEncoder::open_rendered");
+
+        // 5b. Protocol-prefixed local outputs (`file:file:...`, `tee:...`) are rejected
+        // cleanly without touching existing primary, replay, or events files.
+        for bad_out in [
+            format!("file:file:{}", primary.display()),
+            format!("tee:{}", primary.display()),
+        ] {
+            let err = run_stitch_job(
+                make_source(),
+                stereo_cal(64, 32).into(),
+                &bad_out,
+                base_cfg(),
+                StitchHooks::default(),
+                &stop,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("protocol prefix") || err.to_string().contains("distinct"),
+                "unexpected protocol-prefixed output error for {bad_out}: {err}"
+            );
+            assert_all_intact(&format!("protocol prefix output {bad_out}"));
+        }
 
         // 6. Transaction rollback restores all pre-existing files and deletes newly created partial
         // files if a later open fails after earlier outputs were already opened.

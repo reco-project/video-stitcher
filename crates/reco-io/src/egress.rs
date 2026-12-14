@@ -320,14 +320,8 @@ impl LocalMuxer {
         color: OutputColor,
         metadata_comment: Option<&str>,
     ) -> Result<Self, EncodeError> {
-        let path_str = path
-            .to_str()
-            .ok_or_else(|| EncodeError::InvalidConfig("output path is not UTF-8".into()))?;
-        if CString::new(path_str).is_err() {
-            return Err(EncodeError::InvalidConfig(
-                "output path contains NUL".into(),
-            ));
-        }
+        crate::output::validate_local_ffmpeg_destination(path)
+            .map_err(EncodeError::InvalidConfig)?;
         validate_metadata_comment(metadata_comment)?;
         let policy = ContainerPolicy::for_container(container);
         let mut octx = format::output_as(path, policy.muxer_name())?;

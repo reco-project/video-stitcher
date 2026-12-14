@@ -1349,6 +1349,17 @@ impl AppState {
         let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
         let path = folder.join(format!("reco_recording_{epoch}.mp4"));
 
+        if self.use_constrained_look {
+            self.coverage_reclamp_after = None;
+            let _ = self.poll_coverage_worker();
+            if !self.clamp_targets() || !self.can_deliver_recording_frame() {
+                return Err(
+                    "Coverage is unavailable for the current calibration; fix geometry or disable constrained look before recording."
+                        .into(),
+                );
+            }
+        }
+
         let source_color = self.playback.color_metadata();
         let config = reco_io::ffmpeg::encoder::EncoderConfig {
             codec: Some(codec.parse::<reco_io::output::Codec>()?),
@@ -1387,11 +1398,6 @@ impl AppState {
         );
 
         self.lens_preview_active = false;
-        if self.use_constrained_look {
-            self.coverage_reclamp_after = None;
-            self.poll_coverage_worker();
-            self.clamp_targets();
-        }
         self.preview_dirty = true;
         self.recording_clock = Some(RecordingClock::start());
         self.recording_error = None;
@@ -1415,12 +1421,7 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|bridge| bridge.session().has_sinks())
         {
-            if self.use_constrained_look
-                && !self
-                    .bridge
-                    .as_ref()
-                    .is_some_and(|bridge| bridge.session().is_coverage_ready())
-            {
+            if self.use_constrained_look && !self.can_deliver_recording_frame() {
                 self.coverage_reclamp_after = None;
                 let _ = self.poll_coverage_worker();
                 let _ = self.clamp_targets();
@@ -1456,8 +1457,19 @@ impl AppState {
         let path = path?;
         Some(match finish_err {
             Some(err) => {
+                if frames == 0 {
+                    let _ = std::fs::remove_file(&path);
+                }
                 log::error!("Recording stopped with error ({frames} frames): {err}");
                 Err(err)
+            }
+            None if frames == 0 => {
+                let _ = std::fs::remove_file(&path);
+                log::warn!(
+                    "Recording stopped with 0 frames; removed empty output {}",
+                    path.display()
+                );
+                Err("No frames were recorded.".into())
             }
             None => {
                 log::info!("Recording stopped: {frames} frames to {}", path.display());
@@ -1479,11 +1491,21 @@ impl AppState {
         if !self.use_constrained_look {
             return true;
         }
-        self.last_constraint_ok
-            && self
-                .bridge
-                .as_ref()
-                .is_some_and(|bridge| bridge.session().is_coverage_ready())
+        let Some(bridge) = self.bridge.as_ref() else {
+            return false;
+        };
+        let session = bridge.session();
+        if !self.last_constraint_ok || !session.is_coverage_ready() {
+            return false;
+        }
+        let key = ClampedPoseKey {
+            current: self.pose.current_pose(),
+            target: self.pose.target_pose(),
+            constrained: true,
+            coverage_generation: self.coverage_generation,
+            cap_bits: session.coverage_max_fov_degrees().map(f32::to_bits),
+        };
+        self.last_clamped_pose == Some(key)
     }
 
     fn invalidate_coverage_state(&mut self) {
@@ -1491,7 +1513,7 @@ impl AppState {
         self.coverage_generation = self.coverage_generation.wrapping_add(1);
         self.coverage_build_requested_gen = None;
         self.last_clamped_pose = None;
-        self.last_constraint_ok = true;
+        self.last_constraint_ok = false;
     }
 
     fn schedule_coverage_build(&mut self) {
@@ -1584,14 +1606,11 @@ impl AppState {
         }
         if !self.lens_preview_active {
             let _ = self.poll_coverage_worker();
-            // Never emit a quick-recorded frame with an unconstrained pose while
-            // coverage is deferred or rebuilding asynchronously.
+            // Never emit a quick-recorded frame with an unconstrained or unverified pose
+            // (including after a view reset or while coverage is deferred/rebuilding).
             if self.is_recording()
                 && self.use_constrained_look
-                && !self
-                    .bridge
-                    .as_ref()
-                    .is_some_and(|bridge| bridge.session().is_coverage_ready())
+                && !self.can_deliver_recording_frame()
             {
                 self.coverage_reclamp_after = None;
                 if !self.clamp_targets() {
@@ -1844,6 +1863,8 @@ impl AppState {
     fn reset_view(&mut self) {
         self.coverage_reclamp_after = None;
         self.pose = preview_pose_control(self.bridge.as_ref().map(|bridge| bridge.session()));
+        self.last_clamped_pose = None;
+        self.last_constraint_ok = false;
         self.preview_dirty = true;
     }
 

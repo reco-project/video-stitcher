@@ -492,6 +492,10 @@ impl VideoEncoder {
             ));
         }
         let path_is_network = crate::output::is_network_destination(path);
+        if !path_is_network {
+            crate::output::validate_local_ffmpeg_destination(path)
+                .map_err(EncodeError::InvalidConfig)?;
+        }
         if path_is_network && config.stream_url.is_some() {
             return Err(EncodeError::InvalidConfig(
                 "cannot combine a network primary destination with secondary stream_url".into(),

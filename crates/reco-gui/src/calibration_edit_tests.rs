@@ -70,6 +70,7 @@ struct HeadlessPlatform;
 #[test]
 fn reviewable_calibration_does_not_replace_or_save_the_current_document() {
     let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+    reco_io::init();
     let app = RecoApp::new().unwrap();
     let mut state = AppState::new(Default::default());
     let accepted = calibration();
@@ -1878,6 +1879,7 @@ fn async_coverage_worker_supersedes_stale_builds_without_blocking_ui() {
     use std::sync::mpsc;
 
     let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+    reco_io::init();
     let app = RecoApp::new().unwrap();
 
     let (first_started_tx, first_started_rx) = mpsc::channel();
@@ -2004,6 +2006,7 @@ fn async_coverage_worker_supersedes_stale_builds_without_blocking_ui() {
 #[test]
 fn rig_roll_and_tilt_edits_during_paced_playback_have_no_ui_stalls() {
     let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+    reco_io::init();
     let app = RecoApp::new().unwrap();
 
     // Stereo 4K fisheye rig (matching the 3840x2160 stereo rig that previously stalled 319-481 ms).
@@ -2145,6 +2148,7 @@ fn quick_recording_never_emits_unconstrained_pose_during_async_coverage_rebuild(
     }
 
     let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+    reco_io::init();
     let app = RecoApp::new().unwrap();
 
     let run_case = |bridge: PreviewBridge, with_preview_frame: bool| {
@@ -2298,6 +2302,7 @@ fn failed_coverage_suppresses_recording_delivery_while_keeping_preview_editable(
     }
 
     let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+    reco_io::init();
     let app = RecoApp::new().unwrap();
 
     let run_case = |bridge: PreviewBridge, with_preview_frame: bool| {
@@ -2345,8 +2350,27 @@ fn failed_coverage_suppresses_recording_delivery_while_keeping_preview_editable(
                 SinkOptions::inline_lossy(),
             )
             .unwrap();
+        let dummy_dir = tempfile::tempdir().unwrap();
+        state.recording_path = Some(dummy_dir.path().join("suppressed.mp4"));
         state.recording_clock = Some(RecordingClock::start());
         assert!(state.is_recording());
+
+        // Record one valid frame first so `RecordingClock::last_pts_us` is populated and
+        // `elapsed_since_last()` later crosses the 50 ms trailing-frame threshold in
+        // `stop_recording()`.
+        let expected_valid_frames = if with_preview_frame {
+            assert!(
+                state.render_current().is_some(),
+                "initial valid preview frame must render and record"
+            );
+            assert_eq!(state.recording_frames, 1);
+            1usize
+        } else {
+            // CPU bridge has no GPU preview texture; prime the clock directly to exercise
+            // the trailing-frame elapsed check.
+            let _ = state.recording_clock.as_mut().unwrap().next_pts_us();
+            0usize
+        };
 
         // Break coverage mid-recording so no covered viewport exists.
         assert!(state.edit_calibration(&app, |cal| {
@@ -2374,17 +2398,34 @@ fn failed_coverage_suppresses_recording_delivery_while_keeping_preview_editable(
         if with_preview_frame {
             assert!(img.is_some(), "preview must still render while editing");
         }
-        assert_eq!(state.recording_frames, 0);
+        assert_eq!(state.recording_frames, expected_valid_frames as u64);
 
-        // Wait past the 50 ms trailing-frame threshold in stop_recording and ensure
-        // stop_recording ALSO suppresses unconstrained final-frame delivery.
+        // Wait past the 50 ms trailing-frame threshold in stop_recording and verify the
+        // clock actually exceeded it, then ensure stop_recording suppresses unconstrained
+        // final-frame delivery.
         std::thread::sleep(Duration::from_millis(60));
-        let _ = state.stop_recording();
+        assert!(
+            state.recording_clock.as_ref().unwrap().elapsed_since_last()
+                >= Duration::from_millis(50),
+            "test must exercise stop_recording's trailing-frame branch"
+        );
+        let stop_res = state.stop_recording();
         assert_eq!(
             recorded_frames.load(Ordering::SeqCst),
-            0,
+            expected_valid_frames,
             "no unconstrained frame may reach the recording sink during render or stop_recording"
         );
+        if with_preview_frame {
+            assert!(
+                matches!(stop_res, Some(Ok((_, 1)))),
+                "expected 1 valid frame saved, got {stop_res:?}"
+            );
+        } else {
+            assert!(
+                matches!(stop_res, Some(Err(ref msg)) if msg.contains("No frames")),
+                "0-frame stop must return an error, got {stop_res:?}"
+            );
+        }
     };
 
     run_case(cpu_stereo_bridge(calibration(), (64, 36)), false);
@@ -2393,5 +2434,191 @@ fn failed_coverage_suppresses_recording_delivery_while_keeping_preview_editable(
         && let Ok(bridge) = PreviewBridge::new(gpu, calibration(), vec![(64, 36); 2], 64, 36)
     {
         run_case(bridge, true);
+    }
+}
+
+#[test]
+fn reset_view_reclamps_before_trailing_recording_frame_and_start_stop_guards_hold() {
+    use reco_core::session::SinkOptions;
+    use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+    use reco_core::source::{FrameSet, Yuv420pData};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSink(Arc<AtomicUsize>);
+    impl OutputSink for CountingSink {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+    reco_io::init();
+    let app = RecoApp::new().unwrap();
+
+    // 1. start_recording rejects failed coverage under constrained look without creating a file.
+    let rec_dir = tempfile::tempdir().unwrap();
+    let settings = crate::settings::GuiSettings {
+        recording_folder: Some(rec_dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let mut state = AppState::new(settings.clone());
+    state.calibration = Some(calibration());
+    state.use_constrained_look = true;
+    state.bridge = Some(cpu_stereo_bridge(calibration(), (64, 36)));
+    assert!(state.edit_calibration(&app, |cal| {
+        for lens in &mut cal.lenses {
+            lens.cx = 1e9;
+        }
+    }));
+    let err = state
+        .start_recording("h264", "fast")
+        .expect_err("start_recording must fail when constrained coverage is unavailable");
+    assert!(
+        err.contains("Coverage"),
+        "expected coverage error from start_recording, got: {err}"
+    );
+    assert!(!state.is_recording());
+    assert_eq!(
+        std::fs::read_dir(rec_dir.path()).unwrap().count(),
+        0,
+        "rejected start_recording must not create an output file"
+    );
+
+    // 2. stop_recording with 0 recorded frames deletes the empty file and reports an error.
+    let mut state_zero = AppState::new(settings);
+    state_zero.calibration = Some(calibration());
+    state_zero.use_constrained_look = true;
+    state_zero.bridge = Some(cpu_stereo_bridge(calibration(), (64, 36)));
+    let started_path = state_zero
+        .start_recording("h264", "fast")
+        .expect("valid coverage must allow start_recording");
+    assert!(started_path.exists());
+    let stop_zero = state_zero
+        .stop_recording()
+        .expect("active recording must return stop result");
+    let zero_err = stop_zero.expect_err("0-frame recording must not report success");
+    assert!(
+        zero_err.contains("No frames"),
+        "expected 0-frame error, got: {zero_err}"
+    );
+    assert!(
+        !started_path.exists(),
+        "0-frame recording must delete its empty output file"
+    );
+
+    // 3. reset_view invalidates `last_constraint_ok` and re-clamps before trailing delivery.
+    let mut state_reset = AppState::new(crate::settings::GuiSettings::default());
+    state_reset.calibration = Some(calibration());
+    state_reset.use_constrained_look = true;
+    state_reset.bridge = Some(cpu_stereo_bridge(calibration(), (64, 36)));
+    assert!(state_reset.clamp_targets());
+    assert!(state_reset.can_deliver_recording_frame());
+    let max_fov = state_reset
+        .bridge
+        .as_ref()
+        .unwrap()
+        .session()
+        .coverage_max_fov_degrees()
+        .expect("test calibration must have a finite coverage cap");
+    assert!(
+        max_fov < 70.0,
+        "test calibration must cap FOV below the 75 deg rest pose (got {max_fov})"
+    );
+    state_reset.reset_view();
+    assert!(
+        state_reset.pose.current_pose().fov_degrees > max_fov + 1.0,
+        "reset_view sets the unconstrained rest FOV before clamping"
+    );
+    assert!(
+        !state_reset.can_deliver_recording_frame(),
+        "reset_view must invalidate constrained delivery certification"
+    );
+
+    // Full GPU trailing-frame path: record 1 frame, reset_view to 75 deg, wait >= 50 ms,
+    // and call stop_recording directly without rendering in between.
+    if let Ok(gpu) = reco_core::gpu::GpuContext::new_blocking()
+        && let Ok(bridge) = PreviewBridge::new(gpu, calibration(), vec![(64, 36); 2], 64, 36)
+    {
+        let mut gpu_state = AppState::new(crate::settings::GuiSettings::default());
+        gpu_state.calibration = Some(calibration());
+        gpu_state.use_constrained_look = true;
+        gpu_state.bridge = Some(bridge);
+        let make_yuv = || {
+            let y_len = 64 * 36;
+            let uv_len = y_len / 4;
+            Arc::new(Yuv420pData {
+                y: vec![180u8; y_len],
+                u: vec![128u8; uv_len],
+                v: vec![128u8; uv_len],
+                size: (64, 36),
+            })
+        };
+        let preview = gpu_state
+            .bridge
+            .as_mut()
+            .unwrap()
+            .session_mut()
+            .prepare_preview_frame(
+                FrameSet::Yuv420p(vec![make_yuv(), make_yuv()]),
+                Default::default(),
+                &[0, 0],
+            )
+            .unwrap();
+        gpu_state.playback.set_preview_for_test(preview);
+        assert!(gpu_state.clamp_targets());
+
+        let recorded_frames = Arc::new(AtomicUsize::new(0));
+        gpu_state
+            .bridge
+            .as_mut()
+            .unwrap()
+            .session_mut()
+            .add_sink(
+                Box::new(CountingSink(Arc::clone(&recorded_frames))),
+                SinkOptions::inline_lossy(),
+            )
+            .unwrap();
+        let gpu_dir = tempfile::tempdir().unwrap();
+        gpu_state.recording_path = Some(gpu_dir.path().join("reset-view.mp4"));
+        gpu_state.recording_clock = Some(RecordingClock::start());
+
+        assert!(gpu_state.render_current().is_some());
+        assert_eq!(gpu_state.recording_frames, 1);
+
+        gpu_state.reset_view();
+        assert!(gpu_state.pose.current_pose().fov_degrees > max_fov + 1.0);
+        assert!(!gpu_state.can_deliver_recording_frame());
+
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            gpu_state
+                .recording_clock
+                .as_ref()
+                .unwrap()
+                .elapsed_since_last()
+                >= Duration::from_millis(50)
+        );
+        let stop_res = gpu_state.stop_recording();
+        assert!(
+            matches!(stop_res, Some(Ok((_, 2)))),
+            "expected initial + clamped trailing frame, got {stop_res:?}"
+        );
+        assert_eq!(recorded_frames.load(Ordering::SeqCst), 2);
+        assert!(
+            gpu_state.pose.current_pose().fov_degrees <= max_fov + 1e-4,
+            "stop_recording must clamp reset_view pose (got {}, cap {max_fov})",
+            gpu_state.pose.current_pose().fov_degrees
+        );
     }
 }

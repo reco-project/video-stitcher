@@ -308,8 +308,8 @@ impl FrameSource for OpenedSource {
         self.as_source().is_exhausted()
     }
     #[cfg(all(feature = "gpu", target_os = "windows"))]
-    fn d3d11_device_ptr(&self) -> Option<*mut std::ffi::c_void> {
-        self.as_source().d3d11_device_ptr()
+    fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {
+        self.as_source().d3d11_device()
     }
     fn start_decoding(&mut self) {
         self.as_source_mut().start_decoding();

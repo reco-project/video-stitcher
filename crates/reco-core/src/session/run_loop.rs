@@ -219,9 +219,9 @@ impl Session {
             .create_lookahead_pool(pool_size, fmt)
             .map_err(SessionError::Config)?;
         #[cfg(target_os = "windows")]
-        if let Some(raw_device) = source.d3d11_device_ptr() {
+        if let Some(device) = source.d3d11_device() {
             self.gpu_exec()
-                .bind_d3d11_lookahead_device(raw_device)
+                .bind_d3d11_lookahead_device(&device)
                 .map_err(SessionError::Config)?;
         }
         self.admitted_native_lookahead = Some((lookahead, fmt));

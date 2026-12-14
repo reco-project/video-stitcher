@@ -133,9 +133,9 @@ impl Backend {
     }
 
     #[cfg(all(feature = "gpu", target_os = "windows"))]
-    pub(super) fn d3d11_device_ptr(&self) -> Option<*mut std::ffi::c_void> {
+    pub(super) fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {
         if let Self::Native(delivery) = self {
-            return delivery.d3d11_device_ptr();
+            return delivery.d3d11_device();
         }
         None
     }

@@ -332,6 +332,10 @@ impl FrameSource for ReplayRecordingSource {
     fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
         self.inner.gpu_pixel_format()
     }
+    #[cfg(all(feature = "gpu", target_os = "windows"))]
+    fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {
+        self.inner.d3d11_device()
+    }
     fn camera_rotations(&self) -> Vec<i32> {
         self.inner.camera_rotations()
     }

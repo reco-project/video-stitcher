@@ -645,8 +645,8 @@ impl FrameSource for FileSource {
     }
 
     #[cfg(all(feature = "gpu", target_os = "windows"))]
-    fn d3d11_device_ptr(&self) -> Option<*mut std::ffi::c_void> {
-        self.inputs.backend.d3d11_device_ptr()
+    fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {
+        self.inputs.backend.d3d11_device()
     }
 
     fn start_decoding(&mut self) {

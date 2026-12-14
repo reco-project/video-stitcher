@@ -41,6 +41,37 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::IDXGIResource1;
 use windows::core::Interface;
 
+/// Retained COM reference to a D3D11 decode device (`ID3D11Device`).
+///
+/// Safe callers cannot construct this from an arbitrary pointer; obtaining one
+/// requires the `unsafe` [`Self::from_raw`] boundary. Cloning retains another COM
+/// reference (`AddRef`) and dropping releases it (`Release`).
+#[derive(Clone)]
+pub struct RetainedD3d11Device {
+    device: ID3D11Device,
+}
+
+// SAFETY: D3D11 devices are free-threaded COM objects and this wrapper only holds
+// a refcounted COM interface pointer.
+unsafe impl Send for RetainedD3d11Device {}
+unsafe impl Sync for RetainedD3d11Device {}
+
+impl RetainedD3d11Device {
+    /// Retain a COM reference to a live `ID3D11Device*` without taking ownership
+    /// of the caller's reference. Returns `None` if `raw` is null.
+    ///
+    /// # Safety
+    /// When non-null, `raw` must be a valid `ID3D11Device` COM interface pointer.
+    pub unsafe fn from_raw(raw: *mut c_void) -> Option<Self> {
+        (!raw.is_null()).then(|| {
+            let borrowed = std::mem::ManuallyDrop::new(unsafe { ID3D11Device::from_raw(raw) });
+            Self {
+                device: ID3D11Device::clone(&borrowed),
+            }
+        })
+    }
+}
+
 /// One camera's D3D11VA decoded frame: an array texture plus the slice
 /// index within the decode pool.
 ///
@@ -175,11 +206,10 @@ pub struct D3d11StagingPool {
 }
 
 impl D3d11StagingPool {
-    /// Create a staging pool that will bind to FFmpeg's D3D11 device lazily.
+    /// Create a staging pool that binds to FFmpeg's D3D11 device either eagerly
+    /// via [`Self::init_with_retained_device`] or lazily on the first `stage_frames` call.
     ///
     /// Validates the backend, dimensions and capacity without allocating textures.
-    /// The actual D3D11 device, staging textures, and wgpu imports are
-    /// created on the first `stage_frames` call.
     pub fn new(
         gpu: &GpuContext,
         source_sizes: &[(u32, u32)],
@@ -228,26 +258,17 @@ impl D3d11StagingPool {
         })
     }
 
-    /// Eagerly allocate staging textures and wgpu DX12 imports on `raw_device`
-    /// (`ID3D11Device*`), matching FFmpeg's shared D3D11VA decode device so VRAM
-    /// allocation runs during lookahead preflight before opening output files.
-    ///
-    /// # Safety
-    /// `raw_device` must be a valid non-null `ID3D11Device` COM pointer.
-    pub unsafe fn init_from_raw_device(
+    /// Eagerly allocate staging textures and wgpu DX12 imports on `device`,
+    /// matching FFmpeg's shared D3D11VA decode device so VRAM allocation runs
+    /// during lookahead preflight before opening output files.
+    pub fn init_with_retained_device(
         &mut self,
-        raw_device: *mut c_void,
+        device: &RetainedD3d11Device,
     ) -> Result<(), D3d11InteropError> {
         if self.state.is_some() {
             return Ok(());
         }
-        if raw_device.is_null() {
-            return Err(D3d11InteropError::StagingCopy("null D3D11 device".into()));
-        }
-        // Retain a COM reference for the pool without taking ownership of the caller's pointer.
-        let borrowed = std::mem::ManuallyDrop::new(unsafe { ID3D11Device::from_raw(raw_device) });
-        let device = ID3D11Device::clone(&borrowed);
-        self.init_with_device(device)
+        self.init_with_device(device.device.clone())
     }
 
     /// Initialize staging resources using FFmpeg's D3D11 device.

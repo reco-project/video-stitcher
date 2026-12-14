@@ -154,7 +154,7 @@ impl P010Data {
 }
 
 #[cfg(all(feature = "gpu", target_os = "windows"))]
-pub use reco_interop::d3d11::D3d11CameraFrame;
+pub use reco_interop::d3d11::{D3d11CameraFrame, RetainedD3d11Device};
 #[cfg(target_os = "linux")]
 pub use reco_interop::dmabuf::{
     DmaBufFrame, DmaBufFrameInfo, DmaBufOrigin, DmaBufPlane, DmaBufTiling,
@@ -919,10 +919,10 @@ pub trait FrameSource: Send {
         false
     }
 
-    /// Optional raw `ID3D11Device*` backing D3D11VA frames so lookahead staging
+    /// Optional retained D3D11 decode device backing D3D11VA frames so lookahead staging
     /// textures can be allocated eagerly during [`crate::Session::prepare_lookahead`].
     #[cfg(all(feature = "gpu", target_os = "windows"))]
-    fn d3d11_device_ptr(&self) -> Option<*mut std::ffi::c_void> {
+    fn d3d11_device(&self) -> Option<RetainedD3d11Device> {
         None
     }
 

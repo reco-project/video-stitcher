@@ -223,11 +223,11 @@ impl NativeDelivery {
         }
     }
 
-    /// Raw `ID3D11Device*` backing D3D11VA zero-copy decode on Windows.
+    /// Retained D3D11 decode device backing D3D11VA zero-copy decode on Windows.
     #[cfg(target_os = "windows")]
-    pub(crate) fn d3d11_device_ptr(&self) -> Option<*mut std::ffi::c_void> {
+    pub(crate) fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {
         let DeliveryKind::D3d11(device) = &self.kind;
-        device.lock().unwrap().d3d11_device_ptr()
+        device.lock().unwrap().d3d11_device()
     }
 
     pub(crate) fn verify_frame(&self, decoder: &VideoDecoder) -> Result<(), DecodeError> {
