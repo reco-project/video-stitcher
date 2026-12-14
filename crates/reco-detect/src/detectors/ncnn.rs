@@ -259,6 +259,7 @@ impl NcnnYoloDetector {
         frame: &YuvView<'_>,
         layout: &Letterbox,
     ) -> Result<Vec<Detection>, DetectorError> {
+        reco_core::profile_scope!("yolo_postprocess");
         output.require_data()?;
         let (proposals, features) = unsafe {
             if ncnn_mat_get_dims(output.0) != 2

@@ -6,8 +6,10 @@ use super::{GpuContext, GpuError};
 
 pub(crate) struct StagingRing<const N: usize, M = ()> {
     staging: [wgpu::Buffer; N],
+    /// Lazily populated only when the borrowed-slice readback API is used.
     readback: [Vec<u8>; N],
     meta: [Option<M>; N],
+    submissions: [Option<wgpu::SubmissionIndex>; N],
     byte_len: usize,
     write_slot: usize,
     pending: usize,
@@ -34,8 +36,9 @@ impl<const N: usize, M> StagingRing<N, M> {
         });
         Self {
             staging,
-            readback: std::array::from_fn(|_| vec![0u8; byte_len]),
+            readback: std::array::from_fn(|_| Vec::new()),
             meta: std::array::from_fn(|_| None),
+            submissions: std::array::from_fn(|_| None),
             byte_len,
             write_slot: 0,
             pending: 0,
@@ -57,8 +60,17 @@ impl<const N: usize, M> StagingRing<N, M> {
             self.byte_len as u64,
         );
         self.meta[self.write_slot] = Some(meta);
+        self.submissions[self.write_slot] = None;
         self.write_slot = (self.write_slot + 1) % N;
         self.pending = (self.pending + 1).min(N);
+    }
+
+    /// Record the queue submission index for the most recently enqueued copy so
+    /// readback waits only for that slot's GPU work instead of draining newer frames.
+    pub(crate) fn record_submission(&mut self, submission: wgpu::SubmissionIndex) {
+        assert!(self.pending > 0, "record_submission with no pending copy");
+        let slot = (self.write_slot + N - 1) % N;
+        self.submissions[slot] = Some(submission);
     }
 
     pub(crate) fn poll_ready(&mut self, gpu: &GpuContext) -> Result<Option<(&[u8], M)>, GpuError> {
@@ -77,39 +89,110 @@ impl<const N: usize, M> StagingRing<N, M> {
         }
     }
 
+    /// Poll the oldest slot when the ring is full, copying directly into a caller-supplied
+    /// buffer to avoid an extra host-to-host frame copy.
+    pub(crate) fn poll_ready_into(
+        &mut self,
+        gpu: &GpuContext,
+        make_buf: impl FnOnce(usize) -> Vec<u8>,
+    ) -> Result<Option<(Vec<u8>, M)>, GpuError> {
+        if self.pending < N {
+            Ok(None)
+        } else {
+            self.read_oldest_into(gpu, false, make_buf)
+        }
+    }
+
+    /// Blocking drain of the oldest slot directly into a caller-supplied buffer.
+    pub(crate) fn flush_next_into(
+        &mut self,
+        gpu: &GpuContext,
+        make_buf: impl FnOnce(usize) -> Vec<u8>,
+    ) -> Result<Option<(Vec<u8>, M)>, GpuError> {
+        if self.pending == 0 {
+            Ok(None)
+        } else {
+            self.read_oldest_into(gpu, true, make_buf)
+        }
+    }
+
     fn read_oldest(
         &mut self,
         gpu: &GpuContext,
         blocking: bool,
     ) -> Result<Option<(&[u8], M)>, GpuError> {
+        let Some((slot, meta)) = self.map_and_copy_oldest(gpu, blocking, |mapped, slot, rb| {
+            rb[slot].resize(mapped.len(), 0);
+            rb[slot].copy_from_slice(mapped);
+            slot
+        })?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((&self.readback[slot], meta)))
+    }
+
+    fn read_oldest_into(
+        &mut self,
+        gpu: &GpuContext,
+        blocking: bool,
+        make_buf: impl FnOnce(usize) -> Vec<u8>,
+    ) -> Result<Option<(Vec<u8>, M)>, GpuError> {
+        self.map_and_copy_oldest(gpu, blocking, |mapped, _, _| {
+            let mut dst = make_buf(mapped.len());
+            dst.resize(mapped.len(), 0);
+            dst.copy_from_slice(mapped);
+            dst
+        })
+    }
+
+    fn map_and_copy_oldest<R>(
+        &mut self,
+        gpu: &GpuContext,
+        blocking: bool,
+        copy: impl FnOnce(&[u8], usize, &mut [Vec<u8>; N]) -> R,
+    ) -> Result<Option<(R, M)>, GpuError> {
         let slot = (self.write_slot + N - self.pending) % N;
+        let submission = self.submissions[slot].take();
         let buffer = &self.staging[slot];
         let slice = buffer.slice(..);
-        let (tx, rx) = mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
+        let map_result = {
+            crate::profile_scope!("staging_gpu_wait");
+            let (tx, rx) = mpsc::sync_channel(1);
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
 
-        let map_err = |e: String| GpuError::BufferMapFailed(e);
-        let wait_recv = || -> Result<(), GpuError> {
-            gpu.device()
-                .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|e| map_err(e.to_string()))?;
-            rx.recv()
-                .map_err(|_| map_err("map channel closed".into()))?
-                .map_err(|e| map_err(e.to_string()))
-        };
-        let map_result = if blocking {
-            wait_recv()
-        } else {
-            gpu.device()
-                .poll(wgpu::PollType::Poll)
-                .map_err(|e| map_err(e.to_string()))
-                .and_then(|_| match rx.try_recv() {
-                    Ok(r) => r.map_err(|e| map_err(e.to_string())),
-                    Err(TryRecvError::Empty) => wait_recv(),
-                    Err(TryRecvError::Disconnected) => Err(map_err("map channel closed".into())),
-                })
+            let map_err = |e: String| GpuError::BufferMapFailed(e);
+            let poll_type = match submission {
+                Some(index) => wgpu::PollType::Wait {
+                    submission_index: Some(index),
+                    timeout: None,
+                },
+                None => wgpu::PollType::wait_indefinitely(),
+            };
+            let wait_recv = || -> Result<(), GpuError> {
+                gpu.device()
+                    .poll(poll_type)
+                    .map_err(|e| map_err(e.to_string()))?;
+                rx.recv()
+                    .map_err(|_| map_err("map channel closed".into()))?
+                    .map_err(|e| map_err(e.to_string()))
+            };
+            if blocking {
+                wait_recv()
+            } else {
+                gpu.device()
+                    .poll(wgpu::PollType::Poll)
+                    .map_err(|e| map_err(e.to_string()))
+                    .and_then(|_| match rx.try_recv() {
+                        Ok(r) => r.map_err(|e| map_err(e.to_string())),
+                        Err(TryRecvError::Empty) => wait_recv(),
+                        Err(TryRecvError::Disconnected) => {
+                            Err(map_err("map channel closed".into()))
+                        }
+                    })
+            }
         };
         if let Err(err) = map_result {
             buffer.unmap();
@@ -117,11 +200,17 @@ impl<const N: usize, M> StagingRing<N, M> {
             self.pending -= 1;
             return Err(err);
         }
-        self.readback[slot].copy_from_slice(&slice.get_mapped_range());
-        buffer.unmap();
+        let result = {
+            crate::profile_scope!("staging_pcie_memcpy");
+            let mapped = slice.get_mapped_range();
+            let out = copy(&mapped, slot, &mut self.readback);
+            drop(mapped);
+            buffer.unmap();
+            out
+        };
         let meta = self.meta[slot].take().expect("staging slot metadata");
         self.pending -= 1;
-        Ok(Some((&self.readback[slot], meta)))
+        Ok(Some((result, meta)))
     }
 }
 
@@ -193,5 +282,40 @@ mod tests {
             assert!(b.iter().all(|&b| b == val));
         }
         assert!(r1.flush_next(&gpu).unwrap().is_none());
+
+        // Owned `_into` path with per-slot submission indices: keeps internal readback
+        // buffers lazily empty and writes directly into caller-supplied recycled storage.
+        let mut r_into = StagingRing::<3, u8>::new(gpu.device(), len, "r_into");
+        let mut pool = vec![vec![0u8; len]; 2];
+        let mut got = Vec::new();
+        let seq = [7u8, 13, 29, 53, 89];
+        for (idx, &val) in seq.iter().enumerate() {
+            gpu.queue().write_buffer(&src, 0, &vec![val; len]);
+            let mut enc = gpu.device().create_command_encoder(&Default::default());
+            r_into.enqueue_copy(&mut enc, &src, val);
+            let sub = gpu.queue().submit(Some(enc.finish()));
+            r_into.record_submission(sub);
+            let ready = r_into
+                .poll_ready_into(&gpu, |n| pool.pop().unwrap_or_else(|| vec![0u8; n]))
+                .unwrap();
+            if idx < 2 {
+                assert!(ready.is_none());
+            } else {
+                let (buf, meta) = ready.unwrap();
+                assert!(buf.iter().all(|&x| x == meta));
+                got.push(buf[0]);
+                pool.push(buf);
+            }
+        }
+        while let Some((buf, meta)) = r_into
+            .flush_next_into(&gpu, |n| pool.pop().unwrap_or_else(|| vec![0u8; n]))
+            .unwrap()
+        {
+            assert!(buf.iter().all(|&x| x == meta));
+            got.push(buf[0]);
+            pool.push(buf);
+        }
+        assert_eq!(got, seq);
+        assert!(r_into.readback.iter().all(Vec::is_empty));
     }
 }

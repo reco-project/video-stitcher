@@ -353,12 +353,15 @@ pub(crate) fn stitch_chart_rgba_p010(
     ))
 }
 
+/// Minimum output pixel count before spawning scoped worker threads for row bands.
+const PARALLEL_PIXEL_THRESHOLD: usize = 65_536;
+
 fn stitch_with_chart(
     calib: &Calibration,
     viewport_size: &ViewportSize,
     chart: SphericalMap,
     layout: &StreamLayout,
-    samplers: &[impl Fn(f64, f64) -> [f64; 3]],
+    samplers: &[impl Fn(f64, f64) -> [f64; 3] + Sync],
     color: YuvColor,
     mode: OutputColorMode,
 ) -> Vec<u8> {
@@ -461,6 +464,61 @@ fn black_rgba(out_w: u32, out_h: u32) -> Vec<u8> {
     out
 }
 
+fn render_rows(
+    out_w: u32,
+    out_h: u32,
+    parallel: bool,
+    render_pixel: impl Fn(u32, u32) -> [f64; 3] + Sync,
+) -> Vec<u8> {
+    let row_bytes = (out_w as usize) * 4;
+    let mut out = vec![0u8; row_bytes * (out_h as usize)];
+    let pixels = (out_w as usize).saturating_mul(out_h as usize);
+    let workers = if parallel && pixels >= PARALLEL_PIXEL_THRESHOLD {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(out_h as usize)
+    } else {
+        1
+    };
+    let fill_band = |start_row: u32, band: &mut [u8]| {
+        for (local_y, row) in band.chunks_exact_mut(row_bytes).enumerate() {
+            let py = start_row + local_y as u32;
+            for px in 0..out_w {
+                let rgb = render_pixel(px, py);
+                write_rgba(row, (px as usize) * 4, rgb);
+            }
+        }
+    };
+    if workers <= 1 {
+        fill_band(0, &mut out);
+        return out;
+    }
+    let rows_per_band = (out_h as usize).div_ceil(workers);
+    let band_bytes = rows_per_band * row_bytes;
+    let render_ref = &render_pixel;
+    std::thread::scope(|scope| {
+        let mut bands = out.chunks_mut(band_bytes);
+        let first_band = bands.next();
+        for (idx, band) in bands.enumerate() {
+            let start_row = ((idx + 1) * rows_per_band) as u32;
+            scope.spawn(move || {
+                for (local_y, row) in band.chunks_exact_mut(row_bytes).enumerate() {
+                    let py = start_row + local_y as u32;
+                    for px in 0..out_w {
+                        let rgb = render_ref(px, py);
+                        write_rgba(row, (px as usize) * 4, rgb);
+                    }
+                }
+            });
+        }
+        if let Some(band) = first_band {
+            fill_band(0, band);
+        }
+    });
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stitch_camera_rig_rgba(
     rig: &crate::projection::CameraRig,
@@ -468,15 +526,39 @@ fn stitch_camera_rig_rgba(
     viewport_size: &ViewportSize,
     chart: SphericalMap,
     layout: &StreamLayout,
-    samplers: &[impl Fn(f64, f64) -> [f64; 3]],
+    samplers: &[impl Fn(f64, f64) -> [f64; 3] + Sync],
     color: YuvColor,
     mode: OutputColorMode,
+) -> Vec<u8> {
+    stitch_camera_rig_rgba_inner(
+        rig,
+        calib,
+        viewport_size,
+        chart,
+        layout,
+        samplers,
+        color,
+        mode,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stitch_camera_rig_rgba_inner(
+    rig: &crate::projection::CameraRig,
+    calib: &Calibration,
+    viewport_size: &ViewportSize,
+    chart: SphericalMap,
+    layout: &StreamLayout,
+    samplers: &[impl Fn(f64, f64) -> [f64; 3] + Sync],
+    color: YuvColor,
+    mode: OutputColorMode,
+    parallel: bool,
 ) -> Vec<u8> {
     let (out_w, out_h) = (viewport_size.width, viewport_size.height);
     let Some(prep_chart) = chart.prepare(f64::from(out_w) / f64::from(out_h)) else {
         return black_rgba(out_w, out_h);
     };
-    let mut out = vec![0u8; (out_w * out_h * 4) as usize];
     let prep_rig = rig.prepare(&calib.lenses, &calib.framing);
     let clamps: Vec<[f64; 4]> = layout
         .cameras
@@ -507,27 +589,23 @@ fn stitch_camera_rig_rgba(
         apply_output_color(rgb, color, mode)
     };
 
-    for py in 0..out_h {
-        for px in 0..out_w {
-            let ndc = viewport_size.pixel_ndc(px, py);
-            let rgb = match prep_chart.ndc_to_ray(ndc).map(|ray| prep_rig.eval_ray(ray)) {
-                Some(crate::projection::camera_rig::RigEval::Single(s)) => sample_cam(s, ndc),
-                Some(crate::projection::camera_rig::RigEval::Blend { samples, count }) => {
-                    let mut acc = [0.0; 3];
-                    for &s in &samples[..count] {
-                        let c = sample_cam(s, ndc);
-                        for k in 0..3 {
-                            acc[k] += c[k] * s.weight;
-                        }
+    render_rows(out_w, out_h, parallel, |px, py| {
+        let ndc = viewport_size.pixel_ndc(px, py);
+        match prep_chart.ndc_to_ray(ndc).map(|ray| prep_rig.eval_ray(ray)) {
+            Some(crate::projection::camera_rig::RigEval::Single(s)) => sample_cam(s, ndc),
+            Some(crate::projection::camera_rig::RigEval::Blend { samples, count }) => {
+                let mut acc = [0.0; 3];
+                for &s in &samples[..count] {
+                    let c = sample_cam(s, ndc);
+                    for k in 0..3 {
+                        acc[k] += c[k] * s.weight;
                     }
-                    acc
                 }
-                _ => [0.0; 3],
-            };
-            write_rgba(&mut out, ((py * out_w + px) * 4) as usize, rgb);
+                acc
+            }
+            _ => [0.0; 3],
         }
-    }
-    out
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,9 +615,34 @@ fn stitch_mono_rgba(
     viewport_size: &ViewportSize,
     out_map: SphericalMap,
     layout: &StreamLayout,
-    samplers: &[impl Fn(f64, f64) -> [f64; 3]],
+    samplers: &[impl Fn(f64, f64) -> [f64; 3] + Sync],
     color: YuvColor,
     mode: OutputColorMode,
+) -> Vec<u8> {
+    stitch_mono_rgba_inner(
+        in_map,
+        calib,
+        viewport_size,
+        out_map,
+        layout,
+        samplers,
+        color,
+        mode,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stitch_mono_rgba_inner(
+    in_map: SphericalMap,
+    calib: &Calibration,
+    viewport_size: &ViewportSize,
+    out_map: SphericalMap,
+    layout: &StreamLayout,
+    samplers: &[impl Fn(f64, f64) -> [f64; 3] + Sync],
+    color: YuvColor,
+    mode: OutputColorMode,
+    parallel: bool,
 ) -> Vec<u8> {
     let (out_w, out_h) = (viewport_size.width, viewport_size.height);
     let (Some(prep_out), Some(prep_in)) = (
@@ -548,7 +651,6 @@ fn stitch_mono_rgba(
     ) else {
         return black_rgba(out_w, out_h);
     };
-    let mut out = vec![0u8; (out_w * out_h * 4) as usize];
     let r_w2s = crate::projection::camera_rig::framing_world_to_rig(&calib.framing);
     let binding = layout.cameras[0];
     let disp = layout.stream_sizes[binding.stream];
@@ -576,62 +678,58 @@ fn stitch_mono_rgba(
         }
     };
 
-    for py in 0..out_h {
-        for px in 0..out_w {
-            let ndc = viewport_size.pixel_ndc(px, py);
-            let rgb = if let Some(center) = eval_local(ndc) {
-                let local = [
-                    if wraps_360 {
-                        center[0].rem_euclid(1.0)
-                    } else {
-                        center[0]
-                    },
-                    center[1],
-                ];
-                let mapped_clamped = binding.map_uv(local[0], local[1], disp);
-                let mapped = if full_width_wrap {
-                    [local[0], mapped_clamped[1]]
+    render_rows(out_w, out_h, parallel, |px, py| {
+        let ndc = viewport_size.pixel_ndc(px, py);
+        if let Some(center) = eval_local(ndc) {
+            let local = [
+                if wraps_360 {
+                    center[0].rem_euclid(1.0)
                 } else {
-                    mapped_clamped
-                };
-                let d_x = finite_diff(ndc, [dx_ndc, 0.0], eval_local, diff_uv, center);
-                let d_y = finite_diff(ndc, [0.0, dy_ndc], eval_local, diff_uv, center);
-                let texel_scale = if wraps_360 {
-                    (u_scale * w, v_scale * h)
-                } else {
-                    (w, h)
-                };
-                let rgb = sample_rgss(
-                    mapped,
-                    d_x,
-                    d_y,
-                    texel_scale,
-                    |du, dv| {
-                        if !wraps_360 {
-                            clamped_tap(mapped, uv_clamp, du, dv)
-                        } else {
-                            let tv = mapped[1] + dv * v_scale;
-                            (tv >= uv_clamp[1] && tv <= uv_clamp[3]).then(|| {
-                                let lu = (local[0] + du).rem_euclid(1.0);
-                                let tu = if full_width_wrap {
-                                    lu
-                                } else {
-                                    binding.map_uv(lu, local[1], disp)[0]
-                                };
-                                [tu, tv]
-                            })
-                        }
-                    },
-                    sampler,
-                );
-                apply_output_color(rgb, color, mode)
+                    center[0]
+                },
+                center[1],
+            ];
+            let mapped_clamped = binding.map_uv(local[0], local[1], disp);
+            let mapped = if full_width_wrap {
+                [local[0], mapped_clamped[1]]
             } else {
-                [0.0; 3]
+                mapped_clamped
             };
-            write_rgba(&mut out, ((py * out_w + px) * 4) as usize, rgb);
+            let d_x = finite_diff(ndc, [dx_ndc, 0.0], eval_local, diff_uv, center);
+            let d_y = finite_diff(ndc, [0.0, dy_ndc], eval_local, diff_uv, center);
+            let texel_scale = if wraps_360 {
+                (u_scale * w, v_scale * h)
+            } else {
+                (w, h)
+            };
+            let rgb = sample_rgss(
+                mapped,
+                d_x,
+                d_y,
+                texel_scale,
+                |du, dv| {
+                    if !wraps_360 {
+                        clamped_tap(mapped, uv_clamp, du, dv)
+                    } else {
+                        let tv = mapped[1] + dv * v_scale;
+                        (tv >= uv_clamp[1] && tv <= uv_clamp[3]).then(|| {
+                            let lu = (local[0] + du).rem_euclid(1.0);
+                            let tu = if full_width_wrap {
+                                lu
+                            } else {
+                                binding.map_uv(lu, local[1], disp)[0]
+                            };
+                            [tu, tv]
+                        })
+                    }
+                },
+                sampler,
+            );
+            apply_output_color(rgb, color, mode)
+        } else {
+            [0.0; 3]
         }
-    }
-    out
+    })
 }
 
 #[inline]
@@ -785,5 +883,96 @@ mod tests {
         .unwrap();
         let (l, r) = (&rgba[(16 * 64 + 8) * 4..], &rgba[(16 * 64 + 55) * 4..]);
         assert!(l[0] > 200 && l[2] < 180 && r[2] > 120 && r[0] < 60);
+    }
+
+    #[test]
+    fn parallel_cpu_stitch_matches_single_threaded_bit_for_bit() {
+        let lens = crate::calibration::Lens::fisheye(64, 64, 40.0, 40.0, 32.0, 32.0, [0.0; 4]);
+        let rig = crate::projection::CameraRig::dual_yaw(70.0_f64.to_radians(), 0.08);
+        let cal = Calibration::new(
+            vec![lens.clone(), lens],
+            rig.clone(),
+            crate::calibration::Framing::default(),
+        );
+        let layout = StreamLayout::separate(vec![(64, 64), (64, 64)]);
+        let y0: Vec<u8> = (0..64 * 64).map(|i| ((i * 17) % 220 + 16) as u8).collect();
+        let y1: Vec<u8> = (0..64 * 64).map(|i| ((i * 29) % 220 + 16) as u8).collect();
+        let uv0 = vec![96u8; 64 * 32];
+        let uv1 = vec![160u8; 64 * 32];
+        let planes = [
+            Nv12Planes { y: &y0, uv: &uv0 },
+            Nv12Planes { y: &y1, uv: &uv1 },
+        ];
+        let conv = YuvToRgb::new(YuvColor::default());
+        let samplers: Vec<_> = planes
+            .iter()
+            .zip(&layout.stream_sizes)
+            .map(|(p, &(cw, ch))| move |u, v| sample_nv12(p, cw, ch, u, v, conv))
+            .collect();
+        // Exceed PARALLEL_PIXEL_THRESHOLD (320 * 256 = 81_920 pixels).
+        let vp = ViewportSize {
+            width: 320,
+            height: 256,
+        };
+        let chart = SphericalMap::Perspective(RenderPose {
+            yaw: 0.05,
+            pitch: -0.02,
+            fov_degrees: 55.0,
+        });
+        let par = stitch_camera_rig_rgba_inner(
+            &rig,
+            &cal,
+            &vp,
+            chart,
+            &layout,
+            &samplers,
+            YuvColor::default(),
+            OutputColorMode::Passthrough,
+            true,
+        );
+        let seq = stitch_camera_rig_rgba_inner(
+            &rig,
+            &cal,
+            &vp,
+            chart,
+            &layout,
+            &samplers,
+            YuvColor::default(),
+            OutputColorMode::Passthrough,
+            false,
+        );
+        assert_eq!(par, seq);
+
+        let cyl_map =
+            SphericalMap::Cylinder(crate::projection::Cylinder::symmetric_deg(180.0, 90.0));
+        let mono_cal = Calibration::new(
+            vec![crate::calibration::Lens::flat(64, 64)],
+            crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
+            crate::calibration::Framing::default(),
+        );
+        let mono_layout = StreamLayout::separate(vec![(64, 64)]);
+        let mono_par = stitch_mono_rgba_inner(
+            cyl_map,
+            &mono_cal,
+            &vp,
+            chart,
+            &mono_layout,
+            &samplers[..1],
+            YuvColor::default(),
+            OutputColorMode::Passthrough,
+            true,
+        );
+        let mono_seq = stitch_mono_rgba_inner(
+            cyl_map,
+            &mono_cal,
+            &vp,
+            chart,
+            &mono_layout,
+            &samplers[..1],
+            YuvColor::default(),
+            OutputColorMode::Passthrough,
+            false,
+        );
+        assert_eq!(mono_par, mono_seq);
     }
 }

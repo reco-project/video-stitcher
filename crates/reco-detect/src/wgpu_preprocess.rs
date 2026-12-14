@@ -293,79 +293,88 @@ impl WgpuPreprocessor {
             scale: layout.scale,
             flip180: u32::from(rotation == 180),
         };
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        let submission = {
+            reco_core::profile_scope!("wgpu_preprocess_submit");
+            queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("detect_preprocess_bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(y_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(uv_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.output_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("detect_preprocess"),
-                timestamp_writes: None,
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("detect_preprocess_bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(y_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(uv_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.output_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(
-                self.input_size.div_ceil(16),
-                self.input_size.div_ceil(16),
-                1,
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("detect_preprocess"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(
+                    self.input_size.div_ceil(16),
+                    self.input_size.div_ceil(16),
+                    1,
+                );
+            }
+            encoder.copy_buffer_to_buffer(
+                &self.output_buffer,
+                0,
+                &self.staging_buffer,
+                0,
+                self.tensor_bytes as u64,
             );
-        }
-        encoder.copy_buffer_to_buffer(
-            &self.output_buffer,
-            0,
-            &self.staging_buffer,
-            0,
-            self.tensor_bytes as u64,
-        );
-        queue.submit(std::iter::once(encoder.finish()));
+            queue.submit(std::iter::once(encoder.finish()))
+        };
 
-        let slice = self.staging_buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let mapped = device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| e.to_string())
-            .and_then(|_| rx.recv().map_err(|e| e.to_string()))
-            .and_then(|result| result.map_err(|e| e.to_string()));
-        if let Err(error) = mapped {
+        {
+            reco_core::profile_scope!("wgpu_preprocess_readback");
+            let slice = self.staging_buffer.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let mapped = device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: None,
+                })
+                .map_err(|e| e.to_string())
+                .and_then(|_| rx.recv().map_err(|e| e.to_string()))
+                .and_then(|result| result.map_err(|e| e.to_string()));
+            if let Err(error) = mapped {
+                self.staging_buffer.unmap();
+                return Err(DetectorError::InferenceFailed(format!(
+                    "wgpu tensor readback: {error}"
+                )));
+            }
+
+            let data = slice.get_mapped_range();
+            self.tensor.copy_from_slice(bytemuck::cast_slice(&data));
+            drop(data);
             self.staging_buffer.unmap();
-            return Err(DetectorError::InferenceFailed(format!(
-                "wgpu tensor readback: {error}"
-            )));
         }
-
-        let data = slice.get_mapped_range();
-        self.tensor.copy_from_slice(bytemuck::cast_slice(&data));
-        drop(data);
-        self.staging_buffer.unmap();
         Ok(&self.tensor)
     }
 

@@ -22,14 +22,13 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Install the standard tracing subscriber for the non-profiling path.
+/// Install the standard tracing subscriber without Chrome trace recording.
 ///
 /// Routes legacy `log::*` macro calls from reco-core / reco-io /
 /// reco-calibrate into the tracing pipeline so a single structured
 /// source of truth carries every event. Reads `RUST_LOG` for level
 /// filtering; defaults to `info` if unset (or `warn` on stderr when
 /// `json_stdout` is true so stdout remains pure JSON).
-#[cfg(not(feature = "profiling"))]
 fn init_tracing(json_stdout: bool) {
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
@@ -666,13 +665,19 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     quiet_libva_info_by_default();
 
-    // When profiling, tracing-subscriber is owned by the chrome layer
-    // (one global subscriber per process). Otherwise, install our fmt
-    // subscriber + log bridge for normal structured output.
+    // When profiling is compiled in, attach ChromeLayer alongside the fmt
+    // subscriber + log bridge for trace-worthy commands (skipping `reco info`
+    // so capability queries never dump trace files into CWD).
+    let json_stdout = matches!(cli.command, Commands::Info { json: true });
     #[cfg(feature = "profiling")]
-    let _profiling_guard = profiling::init()?;
+    let _profiling_guard = if matches!(cli.command, Commands::Info { .. }) {
+        init_tracing(json_stdout);
+        None
+    } else {
+        Some(profiling::init(json_stdout)?)
+    };
     #[cfg(not(feature = "profiling"))]
-    init_tracing(matches!(cli.command, Commands::Info { json: true }));
+    init_tracing(json_stdout);
     install_panic_hook();
 
     // Set up Ctrl-C handler so stitch can finalize the output file

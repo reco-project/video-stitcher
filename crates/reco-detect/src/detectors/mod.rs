@@ -47,6 +47,7 @@ pub(crate) fn postprocess(
     frame_width: u32,
     frame_height: u32,
 ) -> Vec<Detection> {
+    reco_core::profile_scope!("yolo_postprocess");
     let expected_len = n * 6;
     if data.len() < expected_len {
         log::error!(

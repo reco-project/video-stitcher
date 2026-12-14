@@ -9,6 +9,8 @@ use bytemuck::{Pod, Zeroable};
 use super::StitchError;
 use crate::calibration::{Calibration, Framing, Lens, Projection};
 use crate::geometry::RenderPose;
+#[cfg(feature = "profiling")]
+use crate::gpu::gpu_timestamps::{GpuPassKind, GpuPassTimer};
 use crate::gpu::importer::{NativeImporter, PreviewFrame};
 use crate::gpu::yuv_converter::{YuvConvertError, YuvConverter};
 use crate::gpu::{GpuContext, readback_rgba_sync};
@@ -24,7 +26,9 @@ use crate::render::renderer::{
 };
 use crate::render::viewport::ViewportSize;
 use crate::render::{GpuPass, GpuProgram, PipelineError};
-use crate::sink::{DeliveryFormat, OutputFrame};
+use crate::sink::DeliveryFormat;
+#[cfg(test)]
+use crate::sink::OutputFrame;
 use crate::source::{CameraBinding, FrameSet, Nv12Data, P010Data, StreamLayout, Yuv420pData};
 
 const BLIT_WGSL: &str = r#"
@@ -167,6 +171,14 @@ struct CachedRigGpu {
         [crate::projection::camera_rig::RigCamGpu; crate::projection::camera_rig::MAX_GPU_CAMERAS],
 }
 
+/// Owned packed delivery payload produced by [`GpuExecutor`] readback.
+pub(crate) struct DeliveryOutput {
+    pub(crate) data: Vec<u8>,
+    pub(crate) dims: (u32, u32),
+    pub(crate) format: DeliveryFormat,
+    pub(crate) pts_us: Option<i64>,
+}
+
 /// Configuration for building a [`GpuExecutor`].
 pub struct GpuExecutorConfig {
     /// Camera calibration document.
@@ -238,6 +250,8 @@ pub struct GpuExecutor {
     delivery: Option<YuvConverter>,
     pub(crate) delivery_format: DeliveryFormat,
     delivery_color: YuvColor,
+    #[cfg(feature = "profiling")]
+    stitch_timer: Mutex<Option<GpuPassTimer<4>>>,
 }
 
 impl GpuExecutor {
@@ -366,6 +380,13 @@ impl GpuExecutor {
             projection.name(),
             gpu.gpu_name()
         );
+        #[cfg(feature = "profiling")]
+        let stitch_timer = Mutex::new(GpuPassTimer::new(
+            gpu.device(),
+            gpu.queue(),
+            GpuPassKind::Stitch,
+            "stitch_pass",
+        ));
         Ok(Self {
             gpu,
             calibration: config.calibration,
@@ -405,6 +426,8 @@ impl GpuExecutor {
             delivery: None,
             delivery_format,
             delivery_color: YuvColor::default(),
+            #[cfg(feature = "profiling")]
+            stitch_timer,
         })
     }
 
@@ -546,11 +569,9 @@ impl GpuExecutor {
             )));
         }
         let cmd = self.render_chart_nv12(planes, chart)?;
-        Ok(readback_rgba_sync(
-            &self.gpu,
-            self.render_target(),
-            Some(cmd),
-        )?)
+        let out = readback_rgba_sync(&self.gpu, self.render_target(), Some(cmd))?;
+        self.mark_stitch_submitted();
+        Ok(out)
     }
 
     pub(crate) fn render_chart_nv12(
@@ -940,6 +961,17 @@ impl GpuExecutor {
         Ok(())
     }
 
+    pub(crate) fn mark_stitch_submitted(&self) {
+        #[cfg(feature = "profiling")]
+        mark_stitch_timer(&self.stitch_timer);
+    }
+
+    pub(crate) fn collect_stitch_timestamps(&self) {
+        #[cfg(feature = "profiling")]
+        collect_stitch_timer(&self.stitch_timer);
+    }
+
+    #[cfg(test)]
     pub(crate) fn convert_delivery(
         &mut self,
         cmds: wgpu::CommandBuffer,
@@ -950,17 +982,65 @@ impl GpuExecutor {
         let (dims, fmt) = (self.delivery_dims(), self.delivery_format);
         let rt = &self.render_target.get().expect("initialized").0;
         let converter = self.delivery.as_mut().expect("created");
-        let ready = converter.convert_and_readback(&self.gpu, rt, cmds, pts_us)?;
-        Ok(ready.map(|(d, pts)| delivery_frame(d, dims, fmt, pts)))
+        let ready = converter.convert_and_readback(&self.gpu, rt, cmds, pts_us);
+        #[cfg(feature = "profiling")]
+        if ready.is_ok() || matches!(ready, Err(YuvConvertError::BufferMapFailed)) {
+            mark_stitch_timer(&self.stitch_timer);
+        }
+        Ok(ready?.map(|(d, pts)| delivery_frame(d, dims, fmt, pts)))
     }
 
+    pub(crate) fn convert_delivery_into(
+        &mut self,
+        cmds: wgpu::CommandBuffer,
+        pts_us: Option<i64>,
+        make_buf: impl FnOnce(usize) -> Vec<u8>,
+    ) -> Result<Option<DeliveryOutput>, YuvConvertError> {
+        self.prepare_delivery()?;
+        let _ = self.output_target();
+        let (dims, format) = (self.delivery_dims(), self.delivery_format);
+        let rt = &self.render_target.get().expect("initialized").0;
+        let converter = self.delivery.as_mut().expect("created");
+        let ready = converter.convert_and_readback_into(&self.gpu, rt, cmds, pts_us, make_buf);
+        if ready.is_ok() || matches!(ready, Err(YuvConvertError::BufferMapFailed)) {
+            self.mark_stitch_submitted();
+        }
+        Ok(ready?.map(|(data, pts_us)| DeliveryOutput {
+            data,
+            dims,
+            format,
+            pts_us,
+        }))
+    }
+
+    #[cfg(test)]
     pub(crate) fn flush_delivery(&mut self) -> Result<Option<OutputFrame<'_>>, YuvConvertError> {
         let (dims, fmt) = (self.delivery_dims(), self.delivery_format);
         let Some(converter) = self.delivery.as_mut() else {
             return Ok(None);
         };
         let ready = converter.flush_pending(&self.gpu)?;
+        #[cfg(feature = "profiling")]
+        collect_stitch_timer(&self.stitch_timer);
         Ok(ready.map(|(d, pts)| delivery_frame(d, dims, fmt, pts)))
+    }
+
+    pub(crate) fn flush_delivery_into(
+        &mut self,
+        make_buf: impl FnOnce(usize) -> Vec<u8>,
+    ) -> Result<Option<DeliveryOutput>, YuvConvertError> {
+        let (dims, format) = (self.delivery_dims(), self.delivery_format);
+        let Some(converter) = self.delivery.as_mut() else {
+            return Ok(None);
+        };
+        let ready = converter.flush_pending_into(&self.gpu, make_buf)?;
+        self.collect_stitch_timestamps();
+        Ok(ready.map(|(data, pts_us)| DeliveryOutput {
+            data,
+            dims,
+            format,
+            pts_us,
+        }))
     }
 
     pub(crate) fn discard_delivery(&mut self) {
@@ -1183,6 +1263,32 @@ impl GpuExecutor {
         let pipeline = self.video_pipeline(
             (0..self.streams.len()).any(|i| camera(i).1.extended(self.output_color_mode)),
         );
+        #[cfg(feature = "profiling")]
+        {
+            let mut timer_guard = self.stitch_timer.lock().unwrap_or_else(|e| e.into_inner());
+            let ts_slot = timer_guard.as_mut().and_then(GpuPassTimer::try_begin_slot);
+            {
+                let timestamp_writes = ts_slot
+                    .and_then(|s| timer_guard.as_ref().map(|t| t.render_timestamp_writes(s)));
+                let mut pass = begin_clear_pass_with_timestamps(
+                    &mut enc,
+                    "stitch_pass",
+                    target_view,
+                    timestamp_writes,
+                );
+                pass.set_pipeline(pipeline);
+                for i in 0..draw_count {
+                    let s = self.stream_layout.camera_stream(i);
+                    pass.set_bind_group(0, camera(s).0, &[]);
+                    pass.set_bind_group(1, &self.uniform_slots[i].1, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+            if let (Some(slot), Some(timer)) = (ts_slot, timer_guard.as_ref()) {
+                timer.resolve_slot(&mut enc, slot);
+            }
+        }
+        #[cfg(not(feature = "profiling"))]
         {
             let mut pass = begin_clear_pass(&mut enc, "stitch_pass", target_view);
             pass.set_pipeline(pipeline);
@@ -1354,6 +1460,15 @@ fn begin_clear_pass<'a>(
     label: &str,
     view: &'a wgpu::TextureView,
 ) -> wgpu::RenderPass<'a> {
+    begin_clear_pass_with_timestamps(encoder, label, view, None)
+}
+
+fn begin_clear_pass_with_timestamps<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    label: &str,
+    view: &'a wgpu::TextureView,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'a>>,
+) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1367,7 +1482,7 @@ fn begin_clear_pass<'a>(
         })],
         depth_stencil_attachment: None,
         occlusion_query_set: None,
-        timestamp_writes: None,
+        timestamp_writes,
         multiview_mask: None,
     })
 }
@@ -1450,6 +1565,21 @@ fn upload_p010_planes(
     Ok(())
 }
 
+#[cfg(feature = "profiling")]
+fn mark_stitch_timer(timer: &Mutex<Option<GpuPassTimer<4>>>) {
+    if let Some(t) = timer.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        t.mark_submitted();
+    }
+}
+
+#[cfg(feature = "profiling")]
+fn collect_stitch_timer(timer: &Mutex<Option<GpuPassTimer<4>>>) {
+    if let Some(t) = timer.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let _ = t.collect_ready();
+    }
+}
+
+#[cfg(test)]
 fn delivery_frame<'a>(
     data: &'a [u8],
     (width, height): (u32, u32),

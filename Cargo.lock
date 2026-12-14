@@ -5280,6 +5280,7 @@ dependencies = [
  "slint-build",
  "tempfile",
  "tracing",
+ "tracing-chrome",
  "tracing-log",
  "tracing-subscriber",
  "ureq",

@@ -687,13 +687,16 @@ pub fn wait_for_reads(device: &wgpu::Device) -> Result<(), String> {
     }
 }
 
-/// Enable only video formats supported by the adapter. Native P010 is
-/// needed for Windows D3D11VA imports. Other backends use 16-bit planes.
+/// Enable only optional features supported by the adapter: video plane
+/// formats (native P010 on Windows D3D11VA; 16-bit planes elsewhere) and
+/// hardware timestamp queries for GPU pass profiling.
 fn video_texture_features(supported: wgpu::Features) -> wgpu::Features {
-    let formats = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::TEXTURE_FORMAT_NV12;
+    let features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+        | wgpu::Features::TEXTURE_FORMAT_NV12
+        | wgpu::Features::TIMESTAMP_QUERY;
     #[cfg(target_os = "windows")]
-    let formats = formats | wgpu::Features::TEXTURE_FORMAT_P010;
-    supported & formats
+    let features = features | wgpu::Features::TEXTURE_FORMAT_P010;
+    supported & features
 }
 
 /// Clamp each limit field to what the adapter actually supports.
@@ -962,11 +965,12 @@ mod tests {
         use wgpu::Features;
 
         assert_eq!(video_texture_features(Features::empty()), Features::empty());
-        for format in [
+        for feature in [
             Features::TEXTURE_FORMAT_16BIT_NORM,
             Features::TEXTURE_FORMAT_NV12,
+            Features::TIMESTAMP_QUERY,
         ] {
-            assert_eq!(video_texture_features(format), format);
+            assert_eq!(video_texture_features(feature), feature);
         }
         let p010 = Features::TEXTURE_FORMAT_P010;
         let expected = if cfg!(target_os = "windows") {
@@ -975,7 +979,7 @@ mod tests {
             Features::empty()
         };
         assert_eq!(
-            video_texture_features(p010 | Features::TIMESTAMP_QUERY),
+            video_texture_features(p010 | Features::PIPELINE_STATISTICS_QUERY),
             expected
         );
     }

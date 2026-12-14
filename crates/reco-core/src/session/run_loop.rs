@@ -80,9 +80,13 @@ fn finish_native_reads<T>(
     guard: Option<crate::gpu::importer::NativeReadGuard<'_>>,
 ) -> (Result<T, SessionError>, Duration) {
     let t0 = Instant::now();
-    let done = guard
-        .map_or(Ok(()), |g| g.finish())
-        .map_err(SessionError::ZeroCopy);
+    let done = match guard {
+        Some(g) => {
+            crate::profile_scope!("native_read_sync");
+            g.finish().map_err(SessionError::ZeroCopy)
+        }
+        None => Ok(()),
+    };
     (result.and_then(|v| done.map(|()| v)), t0.elapsed())
 }
 
@@ -577,7 +581,10 @@ impl Session {
         #[cfg(feature = "gpu")] native_reads: Option<crate::gpu::importer::NativeReadGuard<'_>>,
     ) -> Result<(), SessionError> {
         let t0 = Instant::now();
-        let pose = self.advance_render_pose(frame_secs)?;
+        let pose = {
+            crate::profile_scope!("advance_render_pose");
+            self.advance_render_pose(frame_secs)?
+        };
         timing.tracking += t0.elapsed();
 
         let render_res = match frame {

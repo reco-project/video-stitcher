@@ -573,7 +573,7 @@ fn sink_runner_fanout_error_policies_backpressure_and_validation() {
     // Pre-enqueue malformed frames must be rejected without poisoning threaded delivery.
     {
         let (sink, cap, fin) = TestSink::new("strict");
-        let mut runner = sinks::SinkRunner::new(Box::new(sink), SinkOptions::threaded(2), W, H);
+        let mut runner = sinks::SinkRunner::new(Box::new(sink), SinkOptions::threaded(2));
         let valid_len = (W * H * 3 / 2) as usize;
         let valid_buf = vec![77u8; valid_len];
         for bad in [

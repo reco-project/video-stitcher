@@ -108,6 +108,7 @@ impl PreviewBridge {
         pose: reco_core::geometry::RenderPose,
         pts_us: Option<i64>,
     ) -> Result<slint::Image, SessionError> {
+        reco_core::profile_scope!("preview_render_frame");
         let device = self.session.gpu().expect("GPU preview session").device();
 
         // Allocate a fresh texture on the shared device. RENDER_ATTACHMENT
@@ -139,6 +140,7 @@ impl PreviewBridge {
 
         // Hand the texture to Slint. Ownership transfers; Slint releases
         // it when the Image is no longer referenced by any UI property.
+        reco_core::profile_scope!("slint_image_handoff");
         slint::Image::try_from(texture).map_err(|_| {
             SessionError::Config("slint::Image::try_from(wgpu::Texture) failed".into())
         })
@@ -181,6 +183,7 @@ impl PreviewBridge {
             self.session
                 .render_lens_preview(frame, camera, size, params, self.texture_format)?;
 
+        reco_core::profile_scope!("slint_image_handoff");
         slint::Image::try_from(texture).map_err(|_| {
             SessionError::Config("slint::Image::try_from(wgpu::Texture) failed".into())
         })

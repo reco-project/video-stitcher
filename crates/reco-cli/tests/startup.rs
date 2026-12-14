@@ -38,6 +38,25 @@ fn argument_only_exits_leave_trace_untouched() {
 
 #[cfg(feature = "profiling")]
 #[test]
+fn info_skips_trace_creation() {
+    let directory =
+        std::env::temp_dir().join(format!("reco-cli-info-trace-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let trace = directory.join("reco-trace.json");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+        .args(["info", "--json"])
+        .current_dir(&directory)
+        .env_remove("RECO_TRACE_PATH")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let _: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!trace.exists(), "reco info must not create reco-trace.json");
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[cfg(feature = "profiling")]
+#[test]
 fn unusable_trace_path_is_a_command_error_not_a_panic() {
     let directory =
         std::env::temp_dir().join(format!("reco-cli-trace-error-{}", std::process::id()));
@@ -45,8 +64,16 @@ fn unusable_trace_path_is_a_command_error_not_a_panic() {
     let trace = directory.join("reco-trace.json");
     std::fs::create_dir(&trace).unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
-        .arg("info")
+        .args([
+            "stitch",
+            "missing.mp4",
+            "-c",
+            "missing.json",
+            "-o",
+            "out.mp4",
+        ])
         .current_dir(&directory)
+        .env_remove("RECO_TRACE_PATH")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -56,6 +83,31 @@ fn unusable_trace_path_is_a_command_error_not_a_panic() {
         "{error}"
     );
     assert!(!error.contains("panicked"), "{error}");
+
+    let custom_dir = directory.join("custom-dir");
+    std::fs::create_dir(&custom_dir).unwrap();
+    let custom_output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+        .args([
+            "stitch",
+            "missing.mp4",
+            "-c",
+            "missing.json",
+            "-o",
+            "out.mp4",
+        ])
+        .current_dir(&directory)
+        .env("RECO_TRACE_PATH", &custom_dir)
+        .output()
+        .unwrap();
+    assert_eq!(custom_output.status.code(), Some(1), "{custom_output:?}");
+    let custom_error = String::from_utf8_lossy(&custom_output.stderr);
+    assert!(
+        custom_error.contains(&format!("create profiling trace {}", custom_dir.display())),
+        "{custom_error}"
+    );
+    assert!(!custom_error.contains("panicked"), "{custom_error}");
+
+    std::fs::remove_dir(custom_dir).unwrap();
     std::fs::remove_dir(trace).unwrap();
     std::fs::remove_dir(directory).unwrap();
 }

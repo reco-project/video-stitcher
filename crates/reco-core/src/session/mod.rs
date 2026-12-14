@@ -55,7 +55,7 @@ pub struct Session {
     pub(crate) stacked_packer: Option<YuvStackPacker>,
 
     pub(crate) rgba_frame: Vec<u8>,
-    pub(crate) cpu_nv12: Vec<u8>,
+    pub(crate) delivery_pool: sinks::FrameBufferPool,
 
     pub(crate) coverage_motion: Option<Controller>,
     pub(crate) coverage_error: Option<String>,
@@ -110,7 +110,7 @@ impl Session {
             #[cfg(feature = "gpu")]
             stacked_packer: None,
             rgba_frame: Vec::new(),
-            cpu_nv12: Vec::new(),
+            delivery_pool: sinks::FrameBufferPool::new(),
             coverage_motion: None,
             coverage_error: None,
             coverage_step: 0,
@@ -331,8 +331,11 @@ impl Session {
         if self.executor.gpu().is_some() {
             self.delivery_delay_frames = crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES;
         }
-        self.sinks
-            .push(sinks::SinkRunner::new(sink, options, width, height));
+        if let SinkDelivery::Threaded { queue_depth } = options.delivery {
+            self.delivery_pool
+                .ensure_capacity(queue_depth.saturating_add(4));
+        }
+        self.sinks.push(sinks::SinkRunner::new(sink, options));
         Ok(())
     }
 
@@ -483,10 +486,22 @@ impl Session {
     #[cfg(feature = "gpu")]
     pub(super) fn flush_gpu_delivery(&mut self) -> Result<(), SessionError> {
         while let Some(exec) = self.executor.gpu_mut() {
-            let Some(frame) = exec.flush_delivery()? else {
+            let pool = &self.delivery_pool;
+            let Some(out) = exec.flush_delivery_into(|len| pool.checkout(len))? else {
                 break;
             };
-            sinks::deliver_frame(&mut self.sinks, &mut self.retired_sinks, frame)?;
+            if self.sinks.is_empty() {
+                self.delivery_pool.recycle(out.data);
+                continue;
+            }
+            let frame = sinks::OwnedOutputFrame {
+                data: self.delivery_pool.share(out.data),
+                width: out.dims.0,
+                height: out.dims.1,
+                format: out.format.pixel_format(),
+                pts_us: out.pts_us,
+            };
+            sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &frame)?;
         }
         Ok(())
     }

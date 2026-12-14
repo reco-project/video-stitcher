@@ -25,13 +25,13 @@ Instead of reading back full 32-bit RGBA frames over PCIe, `YuvConverter` runs a
 
 - **8-bit NV12** (`rgba_to_nv12`) — 1.5 bytes/pixel (2.7× less readback bandwidth than RGBA); width is rounded down to a multiple of 4 and height to even.
 - **10-bit P010** (`rgba_to_p010`) — 3 bytes/pixel from `Rgb10a2Unorm` for end-to-end HDR exports; even width and height.
-- **Triple-buffered staging ring** — Uses 3 `MAP_READ` staging buffers and 3 reused host readback buffers, submitting render, compute conversion, and buffer copy in a single `queue.submit`. This introduces a 2-frame latency while letting GPU rendering, GPU-to-CPU copy, and CPU/HW encoding overlap. Always drain trailing frames at end-of-stream (`Session::finish` handles this automatically).
+- **Triple-buffered staging ring** — Uses 3 `MAP_READ` staging buffers with per-slot GPU submission tracking, submitting render, compute conversion, and buffer copy in a single `queue.submit`. Session delivery copies mapped staging bytes directly into pooled shared host buffers handed to sinks without an intermediate RAM copy, while waiting only for the oldest slot's submission. This introduces a 2-frame latency while letting GPU rendering, GPU-to-CPU copy, and CPU/HW encoding overlap. Always drain trailing frames at end-of-stream (`Session::finish` handles this automatically).
 
 <!-- visual:triple-buffer -->
 
 ## Async Sink Threads
 
-`Session` decouples rendering from encoding via `SinkDelivery::Threaded { queue_depth }` (default `queue_depth = 2` in `run_stitch_job`). Each sink runs on its own worker thread with a pre-allocated ring of `queue_depth + 1` recycled buffers.
+`Session` decouples rendering from encoding via `SinkDelivery::Threaded { queue_depth }` (default `queue_depth = 2` in `run_stitch_job`). Readback frames are wrapped in shared pooled buffers handed across one or more sink threads without copying and recycled automatically once the last consumer drops them.
 
 - If an encoder falls behind rendering, the bounded queue blocks the render thread and records stalls in `TelemetrySnapshot` (`backpressure_stalls`, `backpressure_ms`).
 - Non-blocking taps can use `SinkDelivery::Inline` to borrow readback slices without copying.
@@ -59,9 +59,9 @@ When the retained-image allowance is exceeded, Reco fails with an error reportin
 ## Telemetry & Profiling
 
 - **Always-on telemetry:** `TelemetryCollector` records disjoint per-frame pipeline timings (`source_wait`, `upload`, `detection`, `tracking`, `stitch`, `readback`, `submit`, `sink_wait`) in a zero-allocation 256-frame ring buffer without GPU sync points; `Session::telemetry_snapshot` combines those samples with per-sink worker statistics, fixed structural pipeline delay, bottleneck classification, and session health (`crates/reco-core/src/telemetry.rs`, `crates/reco-core/src/session/mod.rs`). In `reco-gui`, expand **Export diagnostics** in the `Adjust` tab to see live FPS, p99 frame time, stage breakdown, bottleneck, pipeline delay, health, and encoder backpressure.
-- **Perfetto / Chrome traces:** Build `reco-cli` with `--features profiling` to emit `reco-trace.json` via `tracing-chrome`, viewable in [Perfetto UI](https://ui.perfetto.dev) or `chrome://tracing`:
+- **Perfetto / Chrome traces:** Build `reco-cli` with `--features profiling` to emit a Chrome/Perfetto trace (default `reco-trace.json`, override with `RECO_TRACE_PATH`) alongside normal log output, skipping capability queries like `reco info`. When the GPU supports hardware timestamp queries, the trace also records non-blocking pass durations (`gpu_stitch_ms`, `gpu_yuv_convert_ms`). Build `reco-gui` with `--features profiling` and set `RECO_TRACE_PATH` to capture opt-in GUI traces viewable in [Perfetto UI](https://ui.perfetto.dev) or `chrome://tracing`:
 
 ```bash
 cargo build --release -p reco-cli --features profiling
-./target/release/reco stitch left.mp4 right.mp4 -c match.json -o out.mp4
+RECO_TRACE_PATH=stitch-trace.json ./target/release/reco stitch left.mp4 right.mp4 -c match.json -o out.mp4
 ```

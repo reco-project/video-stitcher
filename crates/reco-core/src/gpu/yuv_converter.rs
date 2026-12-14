@@ -1,5 +1,7 @@
 //! GPU conversion from the stitch render target to NV12 or P010 with triple-buffered readback.
 
+#[cfg(feature = "profiling")]
+use super::gpu_timestamps::{GpuPassKind, GpuPassTimer};
 use super::{GpuContext, staging_ring::StagingRing};
 use crate::{render::color::YuvColor, sink::DeliveryFormat};
 use bytemuck::{Pod, Zeroable};
@@ -15,6 +17,9 @@ struct ConvertParams {
 /// Packed NV12 or P010 frame bytes paired with their slot-attached presentation timestamp.
 pub type ConvertedFrame<'a> = (&'a [u8], Option<i64>);
 
+/// Owned packed NV12 or P010 frame bytes paired with their slot-attached presentation timestamp.
+pub(crate) type OwnedConvertedFrame = (Vec<u8>, Option<i64>);
+
 /// GPU-accelerated NV12 or P010 converter with triple-buffered readback.
 pub struct YuvConverter {
     pipeline: wgpu::ComputePipeline,
@@ -29,6 +34,8 @@ pub struct YuvConverter {
     format: DeliveryFormat,
     dispatch_x: u32,
     dispatch_y: u32,
+    #[cfg(feature = "profiling")]
+    compute_timer: Option<GpuPassTimer<4>>,
 }
 
 impl YuvConverter {
@@ -159,6 +166,13 @@ impl YuvConverter {
             format,
             dispatch_x: bx.div_ceil(16),
             dispatch_y: by.div_ceil(4),
+            #[cfg(feature = "profiling")]
+            compute_timer: GpuPassTimer::new(
+                dev,
+                gpu.queue(),
+                GpuPassKind::YuvConvert,
+                "yuv_compute",
+            ),
         })
     }
 
@@ -185,6 +199,57 @@ impl YuvConverter {
             })
     }
 
+    fn submit_conversion(
+        &mut self,
+        gpu: &GpuContext,
+        render_target: &wgpu::Texture,
+        render_commands: wgpu::CommandBuffer,
+        pts_us: Option<i64>,
+    ) -> Result<(), YuvConvertError> {
+        self.ensure_bind_group(gpu, render_target)?;
+        let (_, bg) = self.cached_bind_group.as_ref().expect("populated above");
+        let mut enc = gpu.device().create_command_encoder(&Default::default());
+        #[cfg(feature = "profiling")]
+        let ts_slot = self
+            .compute_timer
+            .as_mut()
+            .and_then(GpuPassTimer::try_begin_slot);
+        {
+            crate::profile_scope!("yuv_compute");
+            #[cfg(feature = "profiling")]
+            let timestamp_writes = ts_slot.and_then(|s| {
+                self.compute_timer
+                    .as_ref()
+                    .map(|t| t.compute_timestamp_writes(s))
+            });
+            #[cfg(not(feature = "profiling"))]
+            let timestamp_writes = None;
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("yuv_compute"),
+                timestamp_writes,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(self.dispatch_x, self.dispatch_y, 1);
+        }
+        #[cfg(feature = "profiling")]
+        if let (Some(slot), Some(timer)) = (ts_slot, self.compute_timer.as_ref()) {
+            timer.resolve_slot(&mut enc, slot);
+        }
+        self.ring
+            .enqueue_copy(&mut enc, &self.output_buffer, pts_us);
+        let submission = {
+            crate::profile_scope!("yuv_submit");
+            gpu.queue().submit([render_commands, enc.finish()])
+        };
+        self.ring.record_submission(submission);
+        #[cfg(feature = "profiling")]
+        if let Some(timer) = self.compute_timer.as_mut() {
+            timer.mark_submitted();
+        }
+        Ok(())
+    }
+
     /// Convert the RGB render target and read back packed NV12 or P010 bytes with its slot timestamp.
     #[cfg_attr(
         feature = "profiling",
@@ -197,26 +262,43 @@ impl YuvConverter {
         render_commands: wgpu::CommandBuffer,
         pts_us: Option<i64>,
     ) -> Result<Option<ConvertedFrame<'_>>, YuvConvertError> {
-        self.ensure_bind_group(gpu, render_target)?;
-        let (_, bg) = self.cached_bind_group.as_ref().expect("populated above");
-        let mut enc = gpu.device().create_command_encoder(&Default::default());
-        {
-            crate::profile_scope!("yuv_compute");
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(self.dispatch_x, self.dispatch_y, 1);
-        }
-        self.ring
-            .enqueue_copy(&mut enc, &self.output_buffer, pts_us);
-        {
-            crate::profile_scope!("yuv_submit");
-            gpu.queue().submit([render_commands, enc.finish()]);
-        }
+        self.submit_conversion(gpu, render_target, render_commands, pts_us)?;
         crate::profile_scope!("yuv_readback");
-        self.ring
+        let res = self
+            .ring
             .poll_ready(gpu)
-            .map_err(|_| YuvConvertError::BufferMapFailed)
+            .map_err(|_| YuvConvertError::BufferMapFailed);
+        #[cfg(feature = "profiling")]
+        if let Some(timer) = self.compute_timer.as_mut() {
+            let _ = timer.collect_ready();
+        }
+        res
+    }
+
+    /// Convert the RGB render target and read back directly into a caller-supplied buffer.
+    #[cfg_attr(
+        feature = "profiling",
+        tracing::instrument(skip_all, name = "yuv_convert_readback")
+    )]
+    pub(crate) fn convert_and_readback_into(
+        &mut self,
+        gpu: &GpuContext,
+        render_target: &wgpu::Texture,
+        render_commands: wgpu::CommandBuffer,
+        pts_us: Option<i64>,
+        make_buf: impl FnOnce(usize) -> Vec<u8>,
+    ) -> Result<Option<OwnedConvertedFrame>, YuvConvertError> {
+        self.submit_conversion(gpu, render_target, render_commands, pts_us)?;
+        crate::profile_scope!("yuv_readback");
+        let res = self
+            .ring
+            .poll_ready_into(gpu, make_buf)
+            .map_err(|_| YuvConvertError::BufferMapFailed);
+        #[cfg(feature = "profiling")]
+        if let Some(timer) = self.compute_timer.as_mut() {
+            let _ = timer.collect_ready();
+        }
+        res
     }
 
     /// Flush one pending frame and its slot timestamp from the triple-buffer pipeline.
@@ -229,9 +311,37 @@ impl YuvConverter {
         gpu: &GpuContext,
     ) -> Result<Option<ConvertedFrame<'_>>, YuvConvertError> {
         crate::profile_scope!("yuv_readback_blocking");
-        self.ring
+        let res = self
+            .ring
             .flush_next(gpu)
-            .map_err(|_| YuvConvertError::BufferMapFailed)
+            .map_err(|_| YuvConvertError::BufferMapFailed);
+        #[cfg(feature = "profiling")]
+        if let Some(timer) = self.compute_timer.as_mut() {
+            let _ = timer.collect_ready();
+        }
+        res
+    }
+
+    /// Flush one pending frame directly into a caller-supplied buffer.
+    #[cfg_attr(
+        feature = "profiling",
+        tracing::instrument(skip_all, name = "yuv_flush")
+    )]
+    pub(crate) fn flush_pending_into(
+        &mut self,
+        gpu: &GpuContext,
+        make_buf: impl FnOnce(usize) -> Vec<u8>,
+    ) -> Result<Option<OwnedConvertedFrame>, YuvConvertError> {
+        crate::profile_scope!("yuv_readback_blocking");
+        let res = self
+            .ring
+            .flush_next_into(gpu, make_buf)
+            .map_err(|_| YuvConvertError::BufferMapFailed);
+        #[cfg(feature = "profiling")]
+        if let Some(timer) = self.compute_timer.as_mut() {
+            let _ = timer.collect_ready();
+        }
+        res
     }
 
     fn ensure_bind_group(

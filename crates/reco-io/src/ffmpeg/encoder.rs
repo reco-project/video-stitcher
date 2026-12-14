@@ -1111,114 +1111,120 @@ impl VideoEncoder {
         let y_len = w * h;
         let is_10bit = self.rgba_input.is_none();
 
-        match input {
-            FrameInput::P010(data) => {
-                if !is_10bit {
-                    return Err(EncodeError::InvalidConfig(
-                        "P010LE frames require a 10-bit encoder".into(),
-                    ));
+        {
+            reco_core::profile_scope!("encoder_stage_planes");
+            match input {
+                FrameInput::P010(data) => {
+                    if !is_10bit {
+                        return Err(EncodeError::InvalidConfig(
+                            "P010LE frames require a 10-bit encoder".into(),
+                        ));
+                    }
+                    let expected = y_len * 3;
+                    if data.len() != expected {
+                        return Err(EncodeError::FrameSizeMismatch {
+                            expected,
+                            actual: data.len(),
+                        });
+                    }
+                    self.ensure_yuv_frame_writable()?;
+                    p010::stage(data, &mut self.yuv_frame);
                 }
-                let expected = y_len * 3;
-                if data.len() != expected {
-                    return Err(EncodeError::FrameSizeMismatch {
-                        expected,
-                        actual: data.len(),
-                    });
+                FrameInput::Rgba(data) => {
+                    if is_10bit {
+                        return Err(EncodeError::InvalidConfig(
+                            "10-bit encoders require P010LE frames".into(),
+                        ));
+                    }
+                    let expected = y_len * 4;
+                    if data.len() != expected {
+                        return Err(EncodeError::FrameSizeMismatch {
+                            expected,
+                            actual: data.len(),
+                        });
+                    }
+                    self.ensure_yuv_frame_writable()?;
+                    let (scaler, rgba_frame) = self
+                        .rgba_input
+                        .as_mut()
+                        .expect("8-bit encoder has an RGBA scaler");
+                    let stride = rgba_frame.stride(0);
+                    copy_plane_strided(rgba_frame.data_mut(0), stride, data, w * 4, h);
+                    scaler.run(rgba_frame, &mut self.yuv_frame)?;
                 }
-                self.ensure_yuv_frame_writable()?;
-                p010::stage(data, &mut self.yuv_frame);
-            }
-            FrameInput::Rgba(data) => {
-                if is_10bit {
-                    return Err(EncodeError::InvalidConfig(
-                        "10-bit encoders require P010LE frames".into(),
-                    ));
+                FrameInput::Nv12(data) => {
+                    if is_10bit {
+                        return Err(EncodeError::InvalidConfig(
+                            "10-bit encoders require P010LE frames".into(),
+                        ));
+                    }
+                    let expected = y_len * 3 / 2;
+                    if data.len() != expected {
+                        return Err(EncodeError::FrameSizeMismatch {
+                            expected,
+                            actual: data.len(),
+                        });
+                    }
+                    self.ensure_yuv_frame_writable()?;
+                    let (y_src, uv_src) = data.split_at(y_len);
+                    let y_stride = self.yuv_frame.stride(0);
+                    copy_plane_strided(self.yuv_frame.data_mut(0), y_stride, y_src, w, h);
+                    if self.yuv_frame.format() == Pixel::NV12 {
+                        let uv_stride = self.yuv_frame.stride(1);
+                        copy_plane_strided(self.yuv_frame.data_mut(1), uv_stride, uv_src, w, h / 2);
+                    } else {
+                        let (u_stride, v_stride) =
+                            (self.yuv_frame.stride(1), self.yuv_frame.stride(2));
+                        let (cw, ch) = (w / 2, h / 2);
+                        for row in 0..ch {
+                            let src_row = &uv_src[row * w..row * w + w];
+                            for col in 0..cw {
+                                self.yuv_frame.data_mut(1)[row * u_stride + col] = src_row[col * 2];
+                                self.yuv_frame.data_mut(2)[row * v_stride + col] =
+                                    src_row[col * 2 + 1];
+                            }
+                        }
+                    }
                 }
-                let expected = y_len * 4;
-                if data.len() != expected {
-                    return Err(EncodeError::FrameSizeMismatch {
-                        expected,
-                        actual: data.len(),
-                    });
-                }
-                self.ensure_yuv_frame_writable()?;
-                let (scaler, rgba_frame) = self
-                    .rgba_input
-                    .as_mut()
-                    .expect("8-bit encoder has an RGBA scaler");
-                let stride = rgba_frame.stride(0);
-                copy_plane_strided(rgba_frame.data_mut(0), stride, data, w * 4, h);
-                scaler.run(rgba_frame, &mut self.yuv_frame)?;
-            }
-            FrameInput::Nv12(data) => {
-                if is_10bit {
-                    return Err(EncodeError::InvalidConfig(
-                        "10-bit encoders require P010LE frames".into(),
-                    ));
-                }
-                let expected = y_len * 3 / 2;
-                if data.len() != expected {
-                    return Err(EncodeError::FrameSizeMismatch {
-                        expected,
-                        actual: data.len(),
-                    });
-                }
-                self.ensure_yuv_frame_writable()?;
-                let (y_src, uv_src) = data.split_at(y_len);
-                let y_stride = self.yuv_frame.stride(0);
-                copy_plane_strided(self.yuv_frame.data_mut(0), y_stride, y_src, w, h);
-                if self.yuv_frame.format() == Pixel::NV12 {
-                    let uv_stride = self.yuv_frame.stride(1);
-                    copy_plane_strided(self.yuv_frame.data_mut(1), uv_stride, uv_src, w, h / 2);
-                } else {
-                    let (u_stride, v_stride) = (self.yuv_frame.stride(1), self.yuv_frame.stride(2));
+                FrameInput::Yuv420p { y, u, v } => {
+                    if is_10bit {
+                        return Err(EncodeError::InvalidConfig(
+                            "10-bit encoders require P010LE frames".into(),
+                        ));
+                    }
                     let (cw, ch) = (w / 2, h / 2);
-                    for row in 0..ch {
-                        let src_row = &uv_src[row * w..row * w + w];
-                        for col in 0..cw {
-                            self.yuv_frame.data_mut(1)[row * u_stride + col] = src_row[col * 2];
-                            self.yuv_frame.data_mut(2)[row * v_stride + col] = src_row[col * 2 + 1];
-                        }
+                    let uv_len = cw * ch;
+                    if y.len() != y_len {
+                        return Err(EncodeError::FrameSizeMismatch {
+                            expected: y_len,
+                            actual: y.len(),
+                        });
                     }
-                }
-            }
-            FrameInput::Yuv420p { y, u, v } => {
-                if is_10bit {
-                    return Err(EncodeError::InvalidConfig(
-                        "10-bit encoders require P010LE frames".into(),
-                    ));
-                }
-                let (cw, ch) = (w / 2, h / 2);
-                let uv_len = cw * ch;
-                if y.len() != y_len {
-                    return Err(EncodeError::FrameSizeMismatch {
-                        expected: y_len,
-                        actual: y.len(),
-                    });
-                }
-                if u.len() != uv_len || v.len() != uv_len {
-                    return Err(EncodeError::FrameSizeMismatch {
-                        expected: uv_len,
-                        actual: if u.len() != uv_len { u.len() } else { v.len() },
-                    });
-                }
-                self.ensure_yuv_frame_writable()?;
-                let y_stride = self.yuv_frame.stride(0);
-                copy_plane_strided(self.yuv_frame.data_mut(0), y_stride, y, w, h);
-                if self.yuv_frame.format() == Pixel::NV12 {
-                    let uv_stride = self.yuv_frame.stride(1);
-                    let dst = self.yuv_frame.data_mut(1);
-                    for row in 0..ch {
-                        let (us, vs, ds) = (row * cw, row * cw, row * uv_stride);
-                        for col in 0..cw {
-                            dst[ds + col * 2] = u[us + col];
-                            dst[ds + col * 2 + 1] = v[vs + col];
-                        }
+                    if u.len() != uv_len || v.len() != uv_len {
+                        return Err(EncodeError::FrameSizeMismatch {
+                            expected: uv_len,
+                            actual: if u.len() != uv_len { u.len() } else { v.len() },
+                        });
                     }
-                } else {
-                    let (u_stride, v_stride) = (self.yuv_frame.stride(1), self.yuv_frame.stride(2));
-                    copy_plane_strided(self.yuv_frame.data_mut(1), u_stride, u, cw, ch);
-                    copy_plane_strided(self.yuv_frame.data_mut(2), v_stride, v, cw, ch);
+                    self.ensure_yuv_frame_writable()?;
+                    let y_stride = self.yuv_frame.stride(0);
+                    copy_plane_strided(self.yuv_frame.data_mut(0), y_stride, y, w, h);
+                    if self.yuv_frame.format() == Pixel::NV12 {
+                        let uv_stride = self.yuv_frame.stride(1);
+                        let dst = self.yuv_frame.data_mut(1);
+                        for row in 0..ch {
+                            let (us, vs, ds) = (row * cw, row * cw, row * uv_stride);
+                            for col in 0..cw {
+                                dst[ds + col * 2] = u[us + col];
+                                dst[ds + col * 2 + 1] = v[vs + col];
+                            }
+                        }
+                    } else {
+                        let (u_stride, v_stride) =
+                            (self.yuv_frame.stride(1), self.yuv_frame.stride(2));
+                        copy_plane_strided(self.yuv_frame.data_mut(1), u_stride, u, cw, ch);
+                        copy_plane_strided(self.yuv_frame.data_mut(2), v_stride, v, cw, ch);
+                    }
                 }
             }
         }
@@ -1340,6 +1346,7 @@ impl VideoEncoder {
     }
 
     fn write_video_packet(&mut self, packet: &mut ffmpeg::Packet) -> Result<(), EncodeError> {
+        reco_core::profile_scope!("mux_write_packet");
         // Interleave copied audio as encoded video advances in decode order.
         if let Some(audio) = &self.audio
             && let Some(time) = packet.dts().or_else(|| packet.pts())

@@ -295,6 +295,16 @@ impl Controller {
         index: u64,
         frame_seconds: f32,
     ) -> Result<RenderPose, String> {
+        self.advance_inner::<true>(calibration, requested, index, frame_seconds)
+    }
+
+    fn advance_inner<const ALLOW_STATIONARY_FAST_PATH: bool>(
+        &mut self,
+        calibration: &Calibration,
+        requested: WorldPose,
+        index: u64,
+        frame_seconds: f32,
+    ) -> Result<RenderPose, String> {
         if !frame_seconds.is_finite()
             || frame_seconds <= 0.0
             || frame_seconds > MAX_FRAME_SECONDS
@@ -330,6 +340,21 @@ impl Controller {
             }
             Some((prev, vel, _)) => (prev, vel),
         };
+
+        // Stationary fast-path: `prev` was already certified by this immutable `Controller`
+        // (calibration/viewport rebuilds and `reset()` clear `self.state` to `None`). When
+        // velocity is zero, clamped FOV is unchanged, and wrapped angular error to `target`
+        // is below the `< 1e-6` deadband, the full step clears `detour_yaw_sign`, selects
+        // zero velocity and `prev.fov_degrees`, and returns `prev` unchanged.
+        if ALLOW_STATIONARY_FAST_PATH && vel == [0.0; 2] && target.fov_degrees == prev.fov_degrees {
+            let dy_short = wrap_angle(target.yaw - prev.yaw);
+            let dp = target.pitch - prev.pitch;
+            if dy_short.hypot(dp) < 1e-6 {
+                self.detour_yaw_sign = 0;
+                self.state = Some((prev, [0.0; 2], index));
+                return Ok(prev);
+            }
+        }
 
         let dt = frame_seconds;
         let max_dfov = ZOOM_RATE * dt;
@@ -1641,6 +1666,127 @@ mod tests {
                 "vfov={vfov}° 359° cylinder stalled before -90°: final yaw={:.3}°",
                 prev_yaw.to_degrees()
             );
+        }
+    }
+
+    #[test]
+    fn stationary_fast_path_matches_full_advance_across_all_transitions() {
+        let cal = stereo();
+        let vp = hd();
+        let dt = 1.0_f32 / 30.0;
+
+        let mut fast = Controller::new(&cal, &vp).unwrap();
+        let mut full = Controller::new(&cal, &vp).unwrap();
+        let mut frame = 0u64;
+
+        let assert_step = |fast: &mut Controller,
+                           full: &mut Controller,
+                           c: &Calibration,
+                           req: WorldPose,
+                           idx: u64| {
+            let pf = fast.advance(c, req, idx, dt).unwrap();
+            let pr = full.advance_inner::<false>(c, req, idx, dt).unwrap();
+            assert_eq!(pf, pr, "pose mismatch at frame {idx} for {req:?}");
+            assert_eq!(fast.state, full.state, "state mismatch at frame {idx}");
+            assert_eq!(
+                fast.detour_yaw_sign, full.detour_yaw_sign,
+                "detour sign mismatch at frame {idx}"
+            );
+            pf
+        };
+
+        // 1. Stationary interior target + 2π-wrapped equivalent yaw.
+        let center = WorldPose {
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_degrees: 50.0,
+        };
+        for _ in 0..10 {
+            assert_step(&mut fast, &mut full, &cal, center, frame);
+            frame += 1;
+        }
+        let wrapped = WorldPose {
+            yaw: std::f32::consts::TAU,
+            ..center
+        };
+        for _ in 0..5 {
+            assert_step(&mut fast, &mut full, &cal, wrapped, frame);
+            frame += 1;
+        }
+
+        // 2. Pan away from stationary -> settle -> zoom in/out from stationary.
+        let shifted = WorldPose {
+            yaw: 0.25,
+            pitch: 0.04,
+            fov_degrees: 45.0,
+        };
+        for _ in 0..90 {
+            assert_step(&mut fast, &mut full, &cal, shifted, frame);
+            frame += 1;
+        }
+        let zoomed_out = WorldPose {
+            fov_degrees: fast.cap(),
+            ..shifted
+        };
+        for _ in 0..30 {
+            assert_step(&mut fast, &mut full, &cal, zoomed_out, frame);
+            frame += 1;
+        }
+
+        // 3. Out-of-bounds stationary request (boundary-clamped: prev != target must NOT shortcut).
+        let boundary_req = WorldPose {
+            yaw: 1.5,
+            pitch: 0.5,
+            fov_degrees: 45.0,
+        };
+        for _ in 0..40 {
+            assert_step(&mut fast, &mut full, &cal, boundary_req, frame);
+            frame += 1;
+        }
+
+        // 4. Framing change (different calibration passed to advance) exits stationary fast-path.
+        let mut tilted = cal.clone();
+        tilted.framing.yaw = 0.15;
+        let mut fast_t = Controller::new(&cal, &vp).unwrap();
+        let mut full_t = Controller::new(&cal, &vp).unwrap();
+        assert_step(&mut fast_t, &mut full_t, &cal, center, 0);
+        assert_step(&mut fast_t, &mut full_t, &cal, center, 1);
+        assert_step(&mut fast_t, &mut full_t, &tilted, center, 2);
+        assert_step(&mut fast_t, &mut full_t, &tilted, center, 3);
+
+        // 5. Calibration hot-swap rebuild resets state and re-certifies fresh.
+        let mut fast_new = Controller::new(&tilted, &vp).unwrap();
+        let mut full_new = Controller::new(&tilted, &vp).unwrap();
+        for idx in 0..6 {
+            assert_step(&mut fast_new, &mut full_new, &tilted, center, idx);
+        }
+
+        // 6. Partial-panorama detour settling into stationary clears detour sign identically.
+        let partial = Calibration::new(
+            vec![Lens::flat(3840, 1080)],
+            crate::projection::Cylinder::symmetric_deg(270.0, 90.0),
+            Framing::default(),
+        );
+        let mut fast_p = Controller::new(&partial, &vp).unwrap();
+        let mut full_p = Controller::new(&partial, &vp).unwrap();
+        assert_step(
+            &mut fast_p,
+            &mut full_p,
+            &partial,
+            WorldPose {
+                yaw: 100.0_f32.to_radians(),
+                pitch: 0.0,
+                fov_degrees: 20.0,
+            },
+            0,
+        );
+        let opp = WorldPose {
+            yaw: (-100.0_f32).to_radians(),
+            pitch: 0.0,
+            fov_degrees: 20.0,
+        };
+        for idx in 1..=260 {
+            assert_step(&mut fast_p, &mut full_p, &partial, opp, idx);
         }
     }
 }

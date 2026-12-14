@@ -233,6 +233,7 @@ impl Playback {
     /// wall-clock elapsed time since playback started, so any single
     /// late tick is caught up on the next tick rather than compounding.
     pub fn tick(&mut self) -> Result<bool, SourceError> {
+        reco_core::profile_scope!("playback_tick");
         if let Some(seek) = &self.pending_seek {
             return if seek.ready.is_some() {
                 self.advance(false)
