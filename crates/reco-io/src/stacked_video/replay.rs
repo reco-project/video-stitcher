@@ -26,7 +26,9 @@ pub(crate) fn configure_replay_color(
     source: &dyn FrameSource,
     source_metadata: ColorMetadata,
 ) -> Result<(), EncodeError> {
-    let matrix = source.yuv_matrix();
+    let source_yuv = source.yuv_color();
+    let matrix = source_yuv.matrix;
+    let effective_metadata = source_metadata.fallback_from_yuv_color(source_yuv);
     let requested = config.inner.color_metadata.normalized();
     if requested.space.is_some() {
         let requested_matrix = requested.matrix().map_err(EncodeError::InvalidConfig)?;
@@ -38,9 +40,9 @@ pub(crate) fn configure_replay_color(
     }
     config.full_range = source.is_full_range();
     config.inner.color_metadata = if matrix != YuvMatrix::Bt709 || requested.space.is_some() {
-        source_metadata.with_matrix(matrix)
+        effective_metadata.with_matrix(matrix)
     } else {
-        source_metadata
+        effective_metadata
     };
     Ok(())
 }
@@ -394,6 +396,7 @@ mod tests {
         polls: usize,
         full_range: bool,
         stream_sizes: Vec<(u32, u32)>,
+        color: reco_core::render::color::YuvColor,
     }
 
     impl FrameSource for PollingSource {
@@ -418,6 +421,12 @@ mod tests {
         fn is_full_range(&self) -> bool {
             self.full_range
         }
+        fn yuv_color(&self) -> reco_core::render::color::YuvColor {
+            reco_core::render::color::YuvColor {
+                full_range: self.full_range,
+                ..self.color
+            }
+        }
     }
     impl ReplaySource for PollingSource {}
 
@@ -429,6 +438,7 @@ mod tests {
                     polls: 0,
                     full_range,
                     stream_sizes: vec![(2, 2); 2],
+                    color: reco_core::render::color::YuvColor::default(),
                 }),
                 writer: ReplayWriter {
                     encoder: None,
@@ -440,6 +450,32 @@ mod tests {
             assert_eq!(src.is_full_range(), full_range);
             assert!(src.try_next_frame().unwrap().is_none() && !src.is_exhausted());
             assert!(src.try_next_frame().unwrap().is_none() && src.is_exhausted());
+        }
+
+        // Standalone replay backfills supplied HDR and BT.709-on-BT.2020-matrix colourimetry.
+        for yuv in [
+            reco_core::render::color::YuvColor {
+                matrix: YuvMatrix::Bt2020Ncl,
+                transfer: reco_core::render::color::ColorTransfer::Hlg,
+                primaries: reco_core::render::color::ColorPrimaries::Bt2020,
+                ..Default::default()
+            },
+            reco_core::render::color::YuvColor {
+                matrix: YuvMatrix::Bt2020Ncl,
+                transfer: reco_core::render::color::ColorTransfer::Sdr,
+                primaries: reco_core::render::color::ColorPrimaries::Bt709,
+                ..Default::default()
+            },
+        ] {
+            let src = PollingSource {
+                polls: 0,
+                full_range: false,
+                stream_sizes: vec![(128, 96); 2],
+                color: yuv,
+            };
+            let mut cfg = StackedEncoderConfig::default();
+            configure_replay_color(&mut cfg, &src, src.replay_color_metadata()).unwrap();
+            assert_eq!(cfg.inner.color_metadata, ColorMetadata::from_yuv_color(yuv));
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -454,6 +490,7 @@ mod tests {
                 polls: 0,
                 full_range: false,
                 stream_sizes: sizes,
+                color: reco_core::render::color::YuvColor::default(),
             };
             assert!(
                 ReplayRecordingSource::wrap(Box::new(src), &path, StackedEncoderConfig::default())

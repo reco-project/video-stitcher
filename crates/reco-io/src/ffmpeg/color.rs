@@ -58,6 +58,17 @@ impl ColorMetadata {
         }
     }
 
+    /// Backfill empty metadata from a renderer [`reco_core::render::color::YuvColor`] when
+    /// needed to preserve HDR transfer/primaries or explicit BT.709 primaries on a BT.2020 NCL
+    /// matrix (so reopening does not infer BT.2020 HDR from matrix alone).
+    pub(crate) fn fallback_from_yuv_color(self, color: reco_core::render::color::YuvColor) -> Self {
+        if self.is_empty() && (color.is_hdr() || color.matrix == YuvMatrix::Bt2020Ncl) {
+            Self::from_yuv_color(color)
+        } else {
+            self
+        }
+    }
+
     /// Classify source transfer characteristics for renderer colour-space handling.
     pub fn transfer_kind(self) -> ColorTransfer {
         match self.normalized().transfer {
@@ -146,20 +157,13 @@ impl ColorMetadata {
             && normalized.space.is_none()
     }
 
-    /// Returns `true` when the metadata signals an HDR transfer function or BT.2020 colourimetry.
+    /// Returns `true` when the metadata signals an HDR transfer function or BT.2020 primaries.
+    ///
+    /// Matches [`reco_core::render::color::YuvColor::is_hdr`] so colourimetry decisions stay
+    /// consistent between metadata checks and the renderer.
     pub fn is_hdr(self) -> bool {
-        let normalized = self.normalized();
-        matches!(
-            normalized.transfer,
-            Some(
-                ffmpeg::color::TransferCharacteristic::ARIB_STD_B67
-                    | ffmpeg::color::TransferCharacteristic::SMPTE2084
-            )
-        ) || normalized.primaries == Some(ffmpeg::color::Primaries::BT2020)
-            || matches!(
-                normalized.space,
-                Some(ffmpeg::color::Space::BT2020NCL | ffmpeg::color::Space::BT2020CL)
-            )
+        self.transfer_kind() != ColorTransfer::Sdr
+            || self.primaries_kind() == ColorPrimaries::Bt2020
     }
 
     /// Fill any unspecified fields in `self` from `fallback`, preserving explicit fields.
@@ -368,6 +372,40 @@ mod tests {
             ColorPrimaries::Bt709
         );
         assert!(ColorMetadata::reconcile(&[hlg_bt2020(), explicit_bt709_primaries]).is_err());
+
+        // ColorMetadata::is_hdr matches YuvColor::is_hdr across explicit and partial combinations.
+        let sdr_bt709_on_bt2020_matrix = ColorMetadata {
+            primaries: Some(Primaries::BT709),
+            transfer: Some(TransferCharacteristic::BT709),
+            space: Some(Space::BT2020NCL),
+        };
+        for meta in [
+            ColorMetadata::default(),
+            sdr_bt709(),
+            hlg_bt2020(),
+            pq_bt2020(),
+            hlg_missing_primaries,
+            explicit_bt709_primaries,
+            sdr_bt709_on_bt2020_matrix,
+            ColorMetadata {
+                primaries: None,
+                transfer: None,
+                space: Some(Space::BT2020NCL),
+            },
+        ] {
+            let yuv = reco_core::render::color::YuvColor {
+                matrix: meta.matrix().unwrap_or(YuvMatrix::Bt709),
+                transfer: meta.transfer_kind(),
+                primaries: meta.primaries_kind(),
+                ..Default::default()
+            };
+            assert_eq!(
+                meta.is_hdr(),
+                yuv.is_hdr(),
+                "is_hdr mismatch for {meta} vs {yuv:?}"
+            );
+        }
+        assert!(!sdr_bt709_on_bt2020_matrix.is_hdr());
 
         // YuvColor -> ColorMetadata preserves HDR transfer, primaries, and matrix.
         let yuv_pq = reco_core::render::color::YuvColor {

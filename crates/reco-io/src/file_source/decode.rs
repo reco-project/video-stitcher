@@ -379,7 +379,7 @@ impl DecodeInputs {
                 target,
                 tx,
                 stop,
-                |_, decoder, _, _| Ok(Some(Arc::new(decoder.extract_p010()?))),
+                |_, decoder, _, _| Ok(Some(decoder.extract_p010()?)),
                 FrameSet::P010,
             ),
             Backend::Host { p010: false, .. } => self.collect(
