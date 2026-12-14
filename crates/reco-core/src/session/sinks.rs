@@ -185,7 +185,10 @@ impl SinkOptions {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SubmitTiming {
     pub work: Duration,
+    /// Queue backpressure wait on unpaced threaded sinks.
     pub wait: Duration,
+    /// Intentional media-clock pacing sleep (inline) or queue wait behind a paced sink.
+    pub pacing_wait: Duration,
 }
 
 struct SinkJob {
@@ -316,6 +319,7 @@ impl ThreadedSink {
                 Ok(SubmitTiming {
                     work: t0.elapsed(),
                     wait: Duration::ZERO,
+                    pacing_wait: Duration::ZERO,
                 })
             }
             Err(TrySendError::Full(job)) => {
@@ -325,14 +329,29 @@ impl ThreadedSink {
                     tx.send(job).is_ok()
                 };
                 let wait = wt0.elapsed();
-                self.backpressure_ns = self
-                    .backpressure_ns
-                    .saturating_add(wait.as_nanos().min(u64::MAX as u128) as u64);
-                self.backpressure_stalls += 1;
-                self.last_stall_frame = Some(*submitted);
+                let is_paced = self.worker.lock().unwrap_or_else(|e| e.into_inner()).paced;
+                if !is_paced {
+                    self.backpressure_ns = self
+                        .backpressure_ns
+                        .saturating_add(wait.as_nanos().min(u64::MAX as u128) as u64);
+                    self.backpressure_stalls += 1;
+                    self.last_stall_frame = Some(*submitted);
+                }
                 if sent {
                     *submitted += 1;
-                    Ok(SubmitTiming { work, wait })
+                    Ok(if is_paced {
+                        SubmitTiming {
+                            work,
+                            wait: Duration::ZERO,
+                            pacing_wait: wait,
+                        }
+                    } else {
+                        SubmitTiming {
+                            work,
+                            wait,
+                            pacing_wait: Duration::ZERO,
+                        }
+                    })
                 } else {
                     Err(SubmitError::Fatal(self.join_error()))
                 }
@@ -431,10 +450,17 @@ impl SinkRunner {
         self.expected_dims
     }
 
-    pub(crate) fn is_paced(&self) -> bool {
-        match &self.mode {
-            DeliveryMode::Threaded(t) => t.worker.lock().unwrap_or_else(|e| e.into_inner()).paced,
-            DeliveryMode::Inline(sink, ..) => sink.is_paced(),
+    pub(crate) fn reset_rolling_window(&mut self) {
+        match &mut self.mode {
+            DeliveryMode::Threaded(t) => {
+                t.worker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .consume_window
+                    .clear();
+                t.last_stall_frame = None;
+            }
+            DeliveryMode::Inline(_, _, win) => win.clear(),
         }
     }
 
@@ -470,7 +496,9 @@ impl SinkRunner {
                 self.frames_submitted += 1;
                 let t0 = Instant::now();
                 let res = sink.consume(frame.as_output_frame());
-                let work = t0.elapsed().saturating_sub(sink.last_pacing_wait());
+                let elapsed = t0.elapsed();
+                let pacing_wait = sink.last_pacing_wait().min(elapsed);
+                let work = elapsed.saturating_sub(pacing_wait);
                 match res {
                     Ok(()) => {
                         *consumed += 1;
@@ -478,6 +506,7 @@ impl SinkRunner {
                         Ok(SubmitTiming {
                             work,
                             wait: Duration::ZERO,
+                            pacing_wait,
                         })
                     }
                     Err(err) => {
@@ -642,6 +671,7 @@ pub(crate) fn deliver_owned_frame(
             Ok(t) => {
                 total.work += t.work;
                 total.wait += t.wait;
+                total.pacing_wait += t.pacing_wait;
                 i += 1;
             }
             Err(e) => match sinks[i].on_error {

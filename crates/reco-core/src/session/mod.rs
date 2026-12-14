@@ -82,6 +82,7 @@ pub struct Session {
     pub(crate) frame_count: u64,
     pub(crate) session_start: Option<Instant>,
     pub(crate) telemetry: TelemetryCollector,
+    pub(crate) synced_sink_epoch: u64,
     telemetry_sink: Option<(Box<dyn TelemetrySink>, u64)>,
     pub(crate) retired_sinks: Vec<SinkTelemetry>,
     pub(crate) delivery_delay_frames: u32,
@@ -134,6 +135,7 @@ impl Session {
             frame_count: 0,
             session_start: None,
             telemetry: TelemetryCollector::new(),
+            synced_sink_epoch: 0,
             telemetry_sink: None,
             retired_sinks: Vec::new(),
             delivery_delay_frames: 0,
@@ -411,18 +413,40 @@ impl Session {
 
     /// Snapshot of session telemetry, per-sink stats, bottleneck, and health.
     pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        let stale_windows = self.synced_sink_epoch != self.telemetry.window_epoch();
         let mut sinks = Vec::with_capacity(self.retired_sinks.len() + self.sinks.len());
         sinks.extend(self.retired_sinks.iter().cloned());
         sinks.extend(self.sinks.iter().map(sinks::SinkRunner::telemetry));
+        if stale_windows {
+            for sink in &mut sinks {
+                sink.avg_consume_ms = 0.0;
+                sink.backpressure_recent = false;
+            }
+        }
         let delay = self
             .delivery_delay_frames
             .saturating_add(u32::try_from(self.active_lookahead_frames).unwrap_or(u32::MAX));
         self.telemetry.snapshot_for_session(sinks, delay)
     }
 
+    pub(super) fn sync_sink_windows(&mut self) {
+        let epoch = self.telemetry.window_epoch();
+        if self.synced_sink_epoch != epoch {
+            self.synced_sink_epoch = epoch;
+            for sink in &mut self.sinks {
+                sink.reset_rolling_window();
+            }
+            for retired in &mut self.retired_sinks {
+                retired.avg_consume_ms = 0.0;
+                retired.backpressure_recent = false;
+            }
+        }
+    }
+
     /// Set the nominal FPS used to compute fixed `pipeline_delay_ms` for manual loops.
     pub fn set_nominal_fps(&mut self, fps: f64) {
         self.telemetry.set_nominal_fps(fps);
+        self.sync_sink_windows();
     }
 
     /// Mutable access to the telemetry collector for backend/encoder/decode labels.

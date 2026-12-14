@@ -234,6 +234,7 @@ impl Session {
         self.telemetry.start();
         self.telemetry.set_nominal_fps(fps);
         self.telemetry.set_source_live(source.is_live());
+        self.sync_sink_windows();
         #[cfg(feature = "gpu")]
         if self.executor.gpu().is_some() {
             self.gpu_pixel_format = source.gpu_pixel_format();
@@ -660,12 +661,9 @@ impl Session {
         timing.readback = render.readback + native_sync;
         timing.submit = render.submit;
         timing.sink_wait = render.sink_wait;
+        timing.pacing_wait = render.pacing_wait;
         timing.total += frame_t0.elapsed();
-        let paced_sink = self
-            .sinks
-            .iter()
-            .any(crate::session::sinks::SinkRunner::is_paced);
-        self.telemetry.record_frame_with_pacing(timing, paced_sink);
+        self.telemetry.record_frame(timing);
         self.publish_telemetry(false);
         if let Some(cb) = on_progress.as_mut() {
             cb(&FrameProgress {

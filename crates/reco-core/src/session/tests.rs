@@ -2207,4 +2207,237 @@ fn session_reuse_resets_source_liveness_and_paced_sink_excludes_sleep_from_worke
     );
     assert_eq!(snap.health.status, SessionHealthStatus::Healthy);
     assert_eq!(snap.health.deadline_misses, 0);
+
+    // Run 4: inline paced sink sleeping 35 ms to pace a 30 fps stream (33.3 ms period)
+    // records pacing_wait separately so total active time has 0 false misses and stays Healthy.
+    let mut s_inline = stereo_session();
+    s_inline.telemetry_mut().set_realtime_deadline(true);
+    s_inline
+        .add_sink(
+            Box::new(PacedSink {
+                sleep: Duration::from_millis(35),
+                last_wait: Duration::ZERO,
+            }),
+            SinkOptions::inline_lossy(),
+        )
+        .unwrap();
+    let mut inline_src = TestSource::from_frames(
+        (0..3)
+            .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+            .collect(),
+    );
+    inline_src.fps = 30.0;
+    s_inline
+        .run(&mut inline_src, u64::MAX, &stop, None)
+        .unwrap();
+    let inline_snap = s_inline.telemetry_snapshot();
+    assert_eq!(inline_snap.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(inline_snap.health.deadline_misses, 0);
+    assert_eq!(inline_snap.deadline_miss_pct, 0.0);
+
+    // Run 5: paced sink alongside a stalled unpaced threaded sink must NOT hide the unpaced
+    // sink's backpressure or Sink bottleneck.
+    struct SlowUnpacedSink {
+        sleep: Duration,
+    }
+    impl OutputSink for SlowUnpacedSink {
+        fn name(&self) -> &str {
+            "slow_unpaced"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            std::thread::sleep(self.sleep);
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+    let mut s_mixed = stereo_session();
+    s_mixed.telemetry_mut().set_realtime_deadline(true);
+    s_mixed
+        .add_sink(
+            Box::new(PacedSink {
+                sleep: Duration::from_millis(5),
+                last_wait: Duration::ZERO,
+            }),
+            SinkOptions::threaded(1),
+        )
+        .unwrap();
+    s_mixed
+        .add_sink(
+            Box::new(SlowUnpacedSink {
+                sleep: Duration::from_millis(30),
+            }),
+            SinkOptions::threaded(1),
+        )
+        .unwrap();
+    let mut mixed_src = TestSource::from_frames(
+        (0..5)
+            .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+            .collect(),
+    );
+    mixed_src.fps = 60.0;
+    s_mixed.run(&mut mixed_src, u64::MAX, &stop, None).unwrap();
+    let mixed_snap = s_mixed.telemetry_snapshot();
+    assert_eq!(mixed_snap.health.status, SessionHealthStatus::Degraded);
+    assert_eq!(
+        mixed_snap.bottleneck,
+        crate::telemetry::PipelineBottleneck::Sink
+    );
+    assert!(
+        mixed_snap.backpressure_stalls > 0,
+        "expected unpaced threaded sink backpressure stalls to remain visible"
+    );
+    assert!(
+        mixed_snap.avg_sink_wait_ms > 0.0,
+        "expected unpaced sink_wait to remain visible alongside a paced sink"
+    );
+
+    // Run 6: switching 30 -> 60 fps with an active threaded sink resets rolling sink encode
+    // windows so prior 20 ms samples do not degrade the 60 fps run (immediately or on new frames).
+    struct AdjustableUnpacedSink {
+        sleep_ms: Arc<std::sync::atomic::AtomicU64>,
+    }
+    impl OutputSink for AdjustableUnpacedSink {
+        fn name(&self) -> &str {
+            "adjustable"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            let ms = self.sleep_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+    let sink_sleep_ms = Arc::new(std::sync::atomic::AtomicU64::new(20));
+    let mut s_reuse = stereo_session();
+    s_reuse
+        .add_sink(
+            Box::new(AdjustableUnpacedSink {
+                sleep_ms: Arc::clone(&sink_sleep_ms),
+            }),
+            SinkOptions::threaded(2),
+        )
+        .unwrap();
+    let mut slow_live_30 = LiveToggleSource {
+        inner: {
+            let mut ts = TestSource::from_frames(
+                (0..3)
+                    .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+                    .collect(),
+            );
+            ts.fps = 30.0;
+            ts
+        },
+        live: true,
+    };
+    s_reuse
+        .run(&mut slow_live_30, u64::MAX, &stop, None)
+        .unwrap();
+    // Wait briefly so the threaded worker completes its 3rd 20 ms frame before sampling.
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while s_reuse.telemetry_snapshot().sinks[0].frames_consumed < 3 {
+        assert!(Instant::now() < wait_deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let snap_30 = s_reuse.telemetry_snapshot();
+    assert_eq!(snap_30.health.status, SessionHealthStatus::Healthy);
+    assert!(
+        snap_30.avg_encode_worker_ms >= 15.0,
+        "expected ~20 ms rolling encode worker average, got {}",
+        snap_30.avg_encode_worker_ms
+    );
+    // Switching nominal FPS 30 -> 60 clears rolling encode averages on the still-active sink
+    // instead of immediately degrading on the previous 20 ms window.
+    s_reuse.set_nominal_fps(60.0);
+    let snap_after_60 = s_reuse.telemetry_snapshot();
+    assert_eq!(snap_after_60.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(snap_after_60.avg_encode_worker_ms, 0.0);
+    assert_eq!(snap_after_60.frames_processed, 3);
+    // Subsequent fast frames at 60 fps stay Healthy (prior 20 ms samples did not leak into average).
+    sink_sleep_ms.store(0, Ordering::Relaxed);
+    let mut fast_live_60_reuse = LiveToggleSource {
+        inner: {
+            let mut ts = TestSource::from_frames(
+                (0..3)
+                    .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+                    .collect(),
+            );
+            ts.fps = 60.0;
+            ts
+        },
+        live: true,
+    };
+    s_reuse
+        .run(&mut fast_live_60_reuse, u64::MAX, &stop, None)
+        .unwrap();
+    s_reuse.finish_sinks().unwrap();
+    let snap_60_done = s_reuse.telemetry_snapshot();
+    assert_eq!(snap_60_done.health.status, SessionHealthStatus::Healthy);
+    assert!(
+        snap_60_done.avg_encode_worker_ms < 5.0,
+        "stale 20 ms samples leaked into 60 fps encode average: {}",
+        snap_60_done.avg_encode_worker_ms
+    );
+    assert_eq!(snap_60_done.frames_processed, 6);
+
+    // Reusing a session from an offline run with deadline misses into a clean live run starts
+    // with a fresh live rolling health window while preserving cumulative deadline_misses.
+    let mut s_off_live = stereo_session();
+    s_off_live
+        .add_sink(
+            Box::new(SlowUnpacedSink {
+                sleep: Duration::from_millis(25),
+            }),
+            SinkOptions::inline_lossy(),
+        )
+        .unwrap();
+    let mut off_60 = LiveToggleSource {
+        inner: {
+            let mut ts = TestSource::from_frames(
+                (0..2)
+                    .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+                    .collect(),
+            );
+            ts.fps = 60.0;
+            ts
+        },
+        live: false,
+    };
+    s_off_live.run(&mut off_60, u64::MAX, &stop, None).unwrap();
+    s_off_live.finish_sinks().unwrap();
+    let off_snap = s_off_live.telemetry_snapshot();
+    assert_eq!(off_snap.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(off_snap.health.deadline_misses, 2);
+
+    let mut fast_live_60 = LiveToggleSource {
+        inner: {
+            let mut ts = TestSource::from_frames(
+                (0..2)
+                    .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+                    .collect(),
+            );
+            ts.fps = 60.0;
+            ts
+        },
+        live: true,
+    };
+    s_off_live
+        .run(&mut fast_live_60, u64::MAX, &stop, None)
+        .unwrap();
+    let live_snap = s_off_live.telemetry_snapshot();
+    assert!(live_snap.realtime_deadline);
+    assert_eq!(live_snap.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(live_snap.deadline_miss_pct, 0.0);
+    assert_eq!(live_snap.health.deadline_misses, 2);
 }

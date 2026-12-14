@@ -116,11 +116,7 @@ impl Session {
     fn record_direct_render(&mut self, mut timing: FrameTiming, total: Duration) {
         self.active_lookahead_frames = 0;
         timing.total = total;
-        let paced_sink = self
-            .sinks
-            .iter()
-            .any(crate::session::sinks::SinkRunner::is_paced);
-        self.telemetry.record_frame_with_pacing(timing, paced_sink);
+        self.telemetry.record_frame(timing);
         self.publish_telemetry(false);
     }
 
@@ -135,6 +131,7 @@ impl Session {
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
+        self.sync_sink_windows();
         let t0 = Instant::now();
         let timing = self.render_frame_timed(frame, pose, pts_us)?;
         self.record_direct_render(timing, t0.elapsed());
@@ -209,6 +206,7 @@ impl Session {
             readback,
             submit: sub.work,
             sink_wait: sub.wait,
+            pacing_wait: sub.pacing_wait,
             ..Default::default()
         })
     }
@@ -221,6 +219,7 @@ impl Session {
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
+        self.sync_sink_windows();
         let t0 = Instant::now();
         let timing = self.render_frame_imported_nv12_timed(cameras, pose, pts_us)?;
         self.record_direct_render(timing, t0.elapsed());
@@ -359,6 +358,7 @@ impl Session {
             readback,
             submit: sub.work,
             sink_wait: sub.wait,
+            pacing_wait: sub.pacing_wait,
             ..Default::default()
         })
     }
