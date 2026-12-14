@@ -461,6 +461,7 @@ impl Session {
         present_view: Option<&wgpu::TextureView>,
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
+        self.sync_sink_windows();
         let total_t0 = Instant::now();
         let matrix = effective_delivery_matrix(frame.camera(0).1.color, self.output_color_mode());
         self.ensure_gpu_delivery_matrix(matrix)?;

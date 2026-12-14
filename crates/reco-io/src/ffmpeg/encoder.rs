@@ -1382,10 +1382,6 @@ impl OutputSink for VideoEncoder {
         Some(self.dimensions())
     }
 
-    fn is_paced(&self) -> bool {
-        self.destination.is_paced()
-    }
-
     fn last_pacing_wait(&self) -> Duration {
         self.last_pacing_wait
     }

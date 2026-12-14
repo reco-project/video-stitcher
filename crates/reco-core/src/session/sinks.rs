@@ -1,5 +1,6 @@
 //! Output sink delivery options, unified threaded/inline runner, and fan-out.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -185,9 +186,9 @@ impl SinkOptions {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SubmitTiming {
     pub work: Duration,
-    /// Queue backpressure wait on unpaced threaded sinks.
+    /// Genuine queue backpressure wait on threaded sinks (excluding worker pacing sleep).
     pub wait: Duration,
-    /// Intentional media-clock pacing sleep (inline) or queue wait behind a paced sink.
+    /// Intentional media-clock pacing sleep (inline) or worker pacing sleep overlapped by submit.
     pub pacing_wait: Duration,
 }
 
@@ -196,13 +197,14 @@ struct SinkJob {
     width: u32,
     height: u32,
     pts_us: Option<i64>,
+    window_epoch: u64,
 }
 
 struct WorkerMetrics {
     consume_window: DurationRing<TELEMETRY_WINDOW>,
+    window_epoch: u64,
     frames_consumed: u64,
     frames_dropped: u64,
-    paced: bool,
     error: Option<String>,
 }
 
@@ -215,6 +217,7 @@ struct ThreadedSink {
     tx: Option<SyncSender<SinkJob>>,
     handle: Option<JoinHandle<Result<(), SinkError>>>,
     worker: Arc<Mutex<WorkerMetrics>>,
+    total_pacing_ns: Arc<AtomicU64>,
     queue_capacity: usize,
     backpressure_stalls: u64,
     backpressure_ns: u64,
@@ -230,7 +233,7 @@ impl Drop for ThreadedSink {
 }
 
 impl ThreadedSink {
-    fn spawn(sink: Box<dyn OutputSink>, queue_depth: usize) -> Self {
+    fn spawn(sink: Box<dyn OutputSink>, queue_depth: usize, window_epoch: u64) -> Self {
         let SinkInput::CpuBytes(fmt) = sink.wants();
         let delivery_format = match fmt {
             PixelFormat::Nv12 => Some(DeliveryFormat::Nv12),
@@ -238,23 +241,25 @@ impl ThreadedSink {
             PixelFormat::Rgba8 => None,
         };
         let (tx, rx) = mpsc::sync_channel::<SinkJob>(queue_depth);
-        let initial_paced = sink.is_paced();
         let worker = Arc::new(Mutex::new(WorkerMetrics {
             consume_window: DurationRing::new(),
+            window_epoch,
             frames_consumed: 0,
             frames_dropped: 0,
-            paced: initial_paced,
             error: None,
         }));
+        let total_pacing_ns = Arc::new(AtomicU64::new(0));
         let m = Arc::clone(&worker);
+        let p = Arc::clone(&total_pacing_ns);
         let handle = thread::Builder::new()
             .name("sink".into())
-            .spawn(move || consume_loop(rx, sink, fmt, m))
+            .spawn(move || consume_loop(rx, sink, fmt, m, p))
             .expect("spawn sink thread");
         Self {
             tx: Some(tx),
             handle: Some(handle),
             worker,
+            total_pacing_ns,
             queue_capacity: queue_depth,
             backpressure_stalls: 0,
             backpressure_ns: 0,
@@ -288,6 +293,7 @@ impl ThreadedSink {
         &mut self,
         frame: &OwnedOutputFrame,
         submitted: &mut u64,
+        window_epoch: u64,
     ) -> Result<SubmitTiming, SubmitError> {
         crate::profile_scope!("sink_thread_submit");
         let tx = self.tx.as_ref().ok_or_else(|| {
@@ -312,6 +318,7 @@ impl ThreadedSink {
             width: frame.width,
             height: frame.height,
             pts_us: frame.pts_us,
+            window_epoch,
         };
         match tx.try_send(job) {
             Ok(()) => {
@@ -323,34 +330,41 @@ impl ThreadedSink {
                 })
             }
             Err(TrySendError::Full(job)) => {
-                let (work, wt0) = (t0.elapsed(), Instant::now());
+                let work = t0.elapsed();
+                let pacing_before = self.total_pacing_ns.load(Ordering::Acquire);
+                let wt0 = Instant::now();
                 let sent = {
                     crate::profile_scope!("sink_backpressure_wait");
                     tx.send(job).is_ok()
                 };
                 let wait = wt0.elapsed();
-                let is_paced = self.worker.lock().unwrap_or_else(|e| e.into_inner()).paced;
-                if !is_paced {
+                // Credit only actual deliberate worker pacing sleep that completed while
+                // blocked in `tx.send`; any excess wait is genuine encoder/sink backpressure.
+                let pacing_after = self.total_pacing_ns.load(Ordering::Acquire);
+                let pacing_credit = Duration::from_nanos(pacing_after.wrapping_sub(pacing_before));
+                let pacing_wait = wait.min(pacing_credit);
+                let real_wait = wait.saturating_sub(pacing_wait);
+                // Ignore sub-millisecond wakeup jitter when the wait was covered by worker pacing.
+                let is_backpressure = !real_wait.is_zero()
+                    && (pacing_wait.is_zero() || real_wait >= Duration::from_millis(1));
+                if is_backpressure {
                     self.backpressure_ns = self
                         .backpressure_ns
-                        .saturating_add(wait.as_nanos().min(u64::MAX as u128) as u64);
+                        .saturating_add(real_wait.as_nanos().min(u64::MAX as u128) as u64);
                     self.backpressure_stalls += 1;
                     self.last_stall_frame = Some(*submitted);
                 }
+                let reported_wait = if is_backpressure {
+                    real_wait
+                } else {
+                    Duration::ZERO
+                };
                 if sent {
                     *submitted += 1;
-                    Ok(if is_paced {
-                        SubmitTiming {
-                            work,
-                            wait: Duration::ZERO,
-                            pacing_wait: wait,
-                        }
-                    } else {
-                        SubmitTiming {
-                            work,
-                            wait,
-                            pacing_wait: Duration::ZERO,
-                        }
+                    Ok(SubmitTiming {
+                        work,
+                        wait: reported_wait,
+                        pacing_wait: wait.saturating_sub(reported_wait),
                     })
                 } else {
                     Err(SubmitError::Fatal(self.join_error()))
@@ -412,19 +426,24 @@ pub(crate) struct SinkRunner {
     on_error: SinkErrorPolicy,
     name: String,
     expected_dims: Option<(u32, u32)>,
+    window_epoch: u64,
     frames_submitted: u64,
     finished: bool,
     error: Option<SinkError>,
 }
 
 impl SinkRunner {
-    pub(crate) fn new(sink: Box<dyn OutputSink>, options: SinkOptions) -> Self {
+    pub(crate) fn new(sink: Box<dyn OutputSink>, options: SinkOptions, window_epoch: u64) -> Self {
         let name = sink.name().to_string();
         let expected_dims = sink.expected_dims();
         let mode = match options.delivery {
             SinkDelivery::Threaded { queue_depth } => {
                 log::info!("Sink '{name}': threaded delivery, queue depth {queue_depth}");
-                DeliveryMode::Threaded(Box::new(ThreadedSink::spawn(sink, queue_depth)))
+                DeliveryMode::Threaded(Box::new(ThreadedSink::spawn(
+                    sink,
+                    queue_depth,
+                    window_epoch,
+                )))
             }
             SinkDelivery::Inline => {
                 log::info!("Sink '{name}': inline delivery on the render thread");
@@ -436,6 +455,7 @@ impl SinkRunner {
             on_error: options.on_error,
             name,
             expected_dims,
+            window_epoch,
             frames_submitted: 0,
             finished: false,
             error: None,
@@ -450,14 +470,14 @@ impl SinkRunner {
         self.expected_dims
     }
 
-    pub(crate) fn reset_rolling_window(&mut self) {
+    pub(crate) fn reset_rolling_window(&mut self, epoch: u64) {
+        self.window_epoch = epoch;
         match &mut self.mode {
             DeliveryMode::Threaded(t) => {
-                t.worker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .consume_window
-                    .clear();
+                let mut g = t.worker.lock().unwrap_or_else(|e| e.into_inner());
+                g.window_epoch = epoch;
+                g.consume_window.clear();
+                drop(g);
                 t.last_stall_frame = None;
             }
             DeliveryMode::Inline(_, _, win) => win.clear(),
@@ -484,14 +504,16 @@ impl SinkRunner {
             return Err(err.clone());
         }
         match &mut self.mode {
-            DeliveryMode::Threaded(t) => match t.submit_owned(frame, &mut self.frames_submitted) {
-                Ok(timing) => Ok(timing),
-                Err(SubmitError::Rejected(err)) => Err(err),
-                Err(SubmitError::Fatal(err)) => {
-                    self.error.get_or_insert_with(|| err.clone());
-                    Err(err)
+            DeliveryMode::Threaded(t) => {
+                match t.submit_owned(frame, &mut self.frames_submitted, self.window_epoch) {
+                    Ok(timing) => Ok(timing),
+                    Err(SubmitError::Rejected(err)) => Err(err),
+                    Err(SubmitError::Fatal(err)) => {
+                        self.error.get_or_insert_with(|| err.clone());
+                        Err(err)
+                    }
                 }
-            },
+            }
             DeliveryMode::Inline(sink, consumed, win) => {
                 self.frames_submitted += 1;
                 let t0 = Instant::now();
@@ -585,6 +607,7 @@ fn consume_loop(
     mut sink: Box<dyn OutputSink>,
     format: PixelFormat,
     worker: Arc<Mutex<WorkerMetrics>>,
+    total_pacing_ns: Arc<AtomicU64>,
 ) -> Result<(), SinkError> {
     let mut err = None;
     while let Ok(job) = rx.recv() {
@@ -601,14 +624,20 @@ fn consume_loop(
             err = Some(e);
             break;
         }
-        let elapsed = t0.elapsed().saturating_sub(sink.last_pacing_wait());
-        let paced = sink.is_paced();
+        let raw_elapsed = t0.elapsed();
+        let pacing = sink.last_pacing_wait().min(raw_elapsed);
+        let elapsed = raw_elapsed.saturating_sub(pacing);
+        let pacing_ns = pacing.as_nanos().min(u64::MAX as u128) as u64;
+        if pacing_ns > 0 {
+            total_pacing_ns.fetch_add(pacing_ns, Ordering::Release);
+        }
         {
             let mut g = worker.lock().unwrap_or_else(|e| e.into_inner());
-            g.consume_window.push(elapsed);
+            if job.window_epoch == g.window_epoch {
+                g.consume_window.push(elapsed);
+            }
             g.frames_consumed += 1;
             g.frames_dropped = sink.dropped_frames();
-            g.paced = paced;
         }
         // Dropping `job` returns the backing `Vec<u8>` to the session's `FrameBufferPool`
         // once every sink holding this `SharedFrameBuf` finishes consuming it.
@@ -763,6 +792,7 @@ mod tests {
                     seen: Arc::clone(&seen_t1),
                 }),
                 SinkOptions::threaded(2),
+                0,
             ),
             SinkRunner::new(
                 Box::new(PtrCaptureSink {
@@ -770,6 +800,7 @@ mod tests {
                     seen: Arc::clone(&seen_t2),
                 }),
                 SinkOptions::threaded(2),
+                0,
             ),
             SinkRunner::new(
                 Box::new(PtrCaptureSink {
@@ -777,6 +808,7 @@ mod tests {
                     seen: Arc::clone(&seen_in),
                 }),
                 SinkOptions::inline_lossy(),
+                0,
             ),
         ];
         let mut retired = Vec::new();

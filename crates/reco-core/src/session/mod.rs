@@ -337,7 +337,9 @@ impl Session {
             self.delivery_pool
                 .ensure_capacity(queue_depth.saturating_add(4));
         }
-        self.sinks.push(sinks::SinkRunner::new(sink, options));
+        self.sync_sink_windows();
+        self.sinks
+            .push(sinks::SinkRunner::new(sink, options, self.synced_sink_epoch));
         Ok(())
     }
 
@@ -434,7 +436,7 @@ impl Session {
         if self.synced_sink_epoch != epoch {
             self.synced_sink_epoch = epoch;
             for sink in &mut self.sinks {
-                sink.reset_rolling_window();
+                sink.reset_rolling_window(epoch);
             }
             for retired in &mut self.retired_sinks {
                 retired.avg_consume_ms = 0.0;

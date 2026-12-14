@@ -721,11 +721,6 @@ impl LiveEgress {
         self.shared.state.lock().unwrap().closed
     }
 
-    /// Whether media-clock pacing is currently active on this live egress worker.
-    pub(crate) fn is_paced(&self) -> bool {
-        self.pace_media && !self.is_closed()
-    }
-
     /// Pace media timestamps when `pace_media` is enabled and the worker is still active.
     ///
     /// Returns the wall-clock duration spent intentionally sleeping.
@@ -1095,11 +1090,6 @@ impl PacketTee {
         self.monitor.clone()
     }
 
-    /// Whether optional live egress is actively pacing packet delivery.
-    pub(crate) fn is_paced(&self) -> bool {
-        self.live.as_ref().is_some_and(LiveEgress::is_paced)
-    }
-
     /// Write one video packet locally (synchronous) and tee a clone to live egress (non-blocking).
     ///
     /// Returns any deliberate media-clock pacing wait spent before teeing.
@@ -1182,14 +1172,6 @@ impl PacketDestination {
             Self::Local(_) => None,
             Self::Tee(tee) => Some(tee.monitor()),
             Self::LiveOnly(live) => Some(live.monitor()),
-        }
-    }
-
-    pub(crate) fn is_paced(&self) -> bool {
-        match self {
-            Self::Local(_) => false,
-            Self::Tee(tee) => tee.is_paced(),
-            Self::LiveOnly(live) => live.is_paced(),
         }
     }
 

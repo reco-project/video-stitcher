@@ -118,15 +118,10 @@ pub trait OutputSink: Send {
     fn dropped_frames(&self) -> u64 {
         0
     }
-    /// Whether this sink intentionally paces frames to real-time media cadence
-    /// (for example, streaming a recorded file to RTMP/SRT).
-    fn is_paced(&self) -> bool {
-        false
-    }
     /// Intentional pacing sleep duration spent inside the most recent [`OutputSink::consume`] call.
     ///
-    /// Subtracted from sink worker timing so telemetry measures actual encode/write work
-    /// instead of deliberate media-clock sleeps.
+    /// Subtracted from sink worker timing and queue wait so telemetry measures actual
+    /// encode/write work and genuine backpressure instead of deliberate media-clock sleeps.
     fn last_pacing_wait(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }

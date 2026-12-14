@@ -573,7 +573,7 @@ fn sink_runner_fanout_error_policies_backpressure_and_validation() {
     // Pre-enqueue malformed frames must be rejected without poisoning threaded delivery.
     {
         let (sink, cap, fin) = TestSink::new("strict");
-        let mut runner = sinks::SinkRunner::new(Box::new(sink), SinkOptions::threaded(2));
+        let mut runner = sinks::SinkRunner::new(Box::new(sink), SinkOptions::threaded(2), 0);
         let valid_len = (W * H * 3 / 2) as usize;
         let valid_buf = vec![77u8; valid_len];
         for bad in [
@@ -2143,9 +2143,6 @@ fn session_reuse_resets_source_liveness_and_paced_sink_excludes_sleep_from_worke
         fn wants(&self) -> SinkInput {
             SinkInput::CpuBytes(PixelFormat::Nv12)
         }
-        fn is_paced(&self) -> bool {
-            true
-        }
         fn last_pacing_wait(&self) -> Duration {
             self.last_wait
         }
@@ -2440,4 +2437,242 @@ fn session_reuse_resets_source_liveness_and_paced_sink_excludes_sleep_from_worke
     assert_eq!(live_snap.health.status, SessionHealthStatus::Healthy);
     assert_eq!(live_snap.deadline_miss_pct, 0.0);
     assert_eq!(live_snap.health.deadline_misses, 2);
+}
+
+#[test]
+fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
+    struct ConfigurablePacingSink {
+        encode_sleep: Duration,
+        pacing_sleep: Duration,
+        last_wait: Duration,
+    }
+    impl OutputSink for ConfigurablePacingSink {
+        fn name(&self) -> &str {
+            "paced_net"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn last_pacing_wait(&self) -> Duration {
+            self.last_wait
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            self.last_wait = Duration::ZERO;
+            if !self.encode_sleep.is_zero() {
+                std::thread::sleep(self.encode_sleep);
+            }
+            if !self.pacing_sleep.is_zero() {
+                let t0 = Instant::now();
+                std::thread::sleep(self.pacing_sleep);
+                self.last_wait = t0.elapsed();
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let stop = AtomicBool::new(false);
+
+    // (a) A paced network sink that actually stalls 100 ms in encoding with last_pacing_wait == 0
+    //     must record real sink_wait, backpressure_stalls, Degraded health, and Sink bottleneck.
+    let mut stalled = stereo_session();
+    stalled.telemetry_mut().set_realtime_deadline(true);
+    stalled
+        .add_sink(
+            Box::new(ConfigurablePacingSink {
+                encode_sleep: Duration::from_millis(100),
+                pacing_sleep: Duration::ZERO,
+                last_wait: Duration::ZERO,
+            }),
+            SinkOptions::threaded(1),
+        )
+        .unwrap();
+    let mut src_a = TestSource::from_frames(
+        (0..4)
+            .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+            .collect(),
+    );
+    src_a.fps = 60.0;
+    stalled.run(&mut src_a, u64::MAX, &stop, None).unwrap();
+    stalled.finish_sinks().unwrap();
+    let snap_a = stalled.telemetry_snapshot();
+    assert_eq!(snap_a.health.status, SessionHealthStatus::Degraded);
+    assert_eq!(
+        snap_a.bottleneck,
+        crate::telemetry::PipelineBottleneck::Sink
+    );
+    assert!(
+        snap_a.backpressure_stalls > 0,
+        "100 ms encoder stall with zero pacing sleep must record backpressure_stalls"
+    );
+    assert!(
+        snap_a.avg_sink_wait_ms > 20.0,
+        "100 ms encoder stall must record real avg_sink_wait_ms, got {}",
+        snap_a.avg_sink_wait_ms
+    );
+
+    // (b) When the queue wait comes from actual last_pacing_wait(), the session stays Healthy
+    //     with 0 deadline misses and 0 backpressure stalls.
+    let mut paced = stereo_session();
+    paced.telemetry_mut().set_realtime_deadline(true);
+    paced
+        .add_sink(
+            Box::new(ConfigurablePacingSink {
+                encode_sleep: Duration::ZERO,
+                pacing_sleep: Duration::from_millis(25),
+                last_wait: Duration::ZERO,
+            }),
+            SinkOptions::threaded(1),
+        )
+        .unwrap();
+    let mut src_b = TestSource::from_frames(
+        (0..4)
+            .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+            .collect(),
+    );
+    src_b.fps = 60.0;
+    paced.run(&mut src_b, u64::MAX, &stop, None).unwrap();
+    paced.finish_sinks().unwrap();
+    let snap_b = paced.telemetry_snapshot();
+    assert_eq!(snap_b.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(snap_b.health.deadline_misses, 0);
+    assert_eq!(snap_b.backpressure_stalls, 0);
+    assert!(snap_b.avg_encode_worker_ms < 5.0);
+}
+
+#[test]
+fn inflight_threaded_sink_job_from_prior_epoch_does_not_pollute_new_fps_window() {
+    use std::sync::mpsc;
+
+    struct BarrierSink {
+        entered_tx: Option<mpsc::Sender<()>>,
+        release_rx: Option<mpsc::Receiver<()>>,
+        call_index: usize,
+    }
+    impl OutputSink for BarrierSink {
+        fn name(&self) -> &str {
+            "barrier"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            let idx = self.call_index;
+            self.call_index += 1;
+            if idx == 0 {
+                // Pre-switch 30-fps job takes >25 ms and blocks until released AFTER 30->60 switch.
+                std::thread::sleep(Duration::from_millis(25));
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.take() {
+                    let _ = rx.recv();
+                }
+            } else {
+                // Post-switch 60-fps job is healthy (<16.67 ms), e.g. 5 ms.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mut s = stereo_session();
+    s.set_nominal_fps(30.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    s.add_sink(
+        Box::new(BarrierSink {
+            entered_tx: Some(entered_tx),
+            release_rx: Some(release_rx),
+            call_index: 0,
+        }),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+
+    // Submit frame 0 under 30 fps epoch and wait until the worker is deterministically mid-consume.
+    let frame = yuv_frame(&[80, 120], false);
+    s.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("pre-switch job should enter consume");
+
+    // Switch 30 -> 60 fps while frame 0 is still in-flight, then allow frame 0 to complete.
+    s.set_nominal_fps(60.0);
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while s.telemetry_snapshot().sinks[0].frames_consumed < 1 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Frame 0 belonged to the prior epoch, so it must NOT populate the new 60 fps encode window.
+    let snap_after_inflight = s.telemetry_snapshot();
+    assert_eq!(snap_after_inflight.avg_encode_worker_ms, 0.0);
+    assert_eq!(
+        snap_after_inflight.health.status,
+        SessionHealthStatus::Healthy
+    );
+
+    // Submit frame 1 under the new 60 fps epoch (5 ms encode) and confirm no pollution.
+    s.render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    s.finish_sinks().unwrap();
+    let snap_final = s.telemetry_snapshot();
+    assert_eq!(snap_final.sinks[0].frames_consumed, 2);
+    assert!(
+        snap_final.avg_encode_worker_ms < 14.0,
+        "pre-switch 25+ ms in-flight job polluted 60 fps encode average: {}",
+        snap_final.avg_encode_worker_ms
+    );
+    assert_eq!(snap_final.health.status, SessionHealthStatus::Healthy);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn prepared_preview_render_syncs_sink_window_epochs() {
+    let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+        return;
+    };
+    let mut s = gpu_session(
+        &gpu,
+        crate::render::renderer::InputFormat::Yuv420p,
+        crate::gpu::OutputFormat::Rgba8Unorm,
+    );
+    let (sink, _, _) = TestSink::new("rec");
+    s.add_sink(Box::new(sink), SinkOptions::threaded(2))
+        .unwrap();
+
+    // Mutate telemetry directly via telemetry_mut() to create an unsynced epoch before rendering.
+    s.telemetry_mut().set_nominal_fps(60.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    assert_ne!(s.synced_sink_epoch, s.telemetry.window_epoch());
+
+    let prepared = s
+        .prepare_preview_frame(
+            yuv_frame(&[80, 120], false),
+            crate::render::color::YuvColor::default(),
+            &[0, 0],
+        )
+        .unwrap();
+    // Pump 3 prepared renders so the 2-frame delivery ring emits at least one frame to the sink.
+    for i in 0..3i64 {
+        s.render_prepared_frame(&prepared, RenderPose::default(), Some(i * 16_667))
+            .unwrap();
+    }
+    assert_eq!(
+        s.synced_sink_epoch,
+        s.telemetry.window_epoch(),
+        "render_prepared_frame must synchronize sink window epochs"
+    );
+    s.finish_sinks().unwrap();
+    let snap = s.telemetry_snapshot();
+    assert!(snap.sinks[0].frames_consumed >= 1);
+    assert_eq!(snap.health.status, SessionHealthStatus::Healthy);
 }
