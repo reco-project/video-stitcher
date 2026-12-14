@@ -233,6 +233,7 @@ fn resolve_output_dimensions(
 
 /// Run the stitch subcommand.
 pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow::Result<()> {
+    let command_start = std::time::Instant::now();
     #[cfg(feature = "autocam")]
     let tracking_mode = crate::helpers::parse_tracking_mode(args.tracking_mode)?;
     validate_size_args(&args)?;
@@ -530,7 +531,19 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
                         info.fps as f32,
                         source.is_gpu_resident(),
                     ) {
-                        Ok(true) => println!("Autocam: tracking enabled"),
+                        Ok(true) => match session.detector_info() {
+                            Some((name, ep)) => {
+                                println!(
+                                    "Autocam: tracking enabled (detector={name}, provider={ep})"
+                                );
+                                if ep.starts_with("CPU") {
+                                    log::warn!(
+                                        "Autocam: inference running on {ep} (no GPU execution provider active)"
+                                    );
+                                }
+                            }
+                            None => println!("Autocam: tracking enabled"),
+                        },
                         Ok(false) => {
                             let msg = "Tracking requested but detection cannot run in zero-copy mode. \
                                        Build with --features tensorrt for GPU detection, \
@@ -585,7 +598,8 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         eprintln!("Stream: {:?}", monitor.status());
     }
     let result = result?;
-    report_result(&result, args.output)
+    let wall_elapsed = command_start.elapsed().max(result.elapsed);
+    report_result(&result, args.output, wall_elapsed)
 }
 
 fn build_export_metadata_comment(
@@ -658,7 +672,50 @@ fn build_export_metadata_comment(
     .to_string()
 }
 
-fn report_result(result: &reco_io::StitchResult, output: &str) -> anyhow::Result<()> {
+fn rate_fps(frames: u64, elapsed: std::time::Duration) -> f64 {
+    let secs = elapsed.as_secs_f64();
+    if secs > 0.0 {
+        frames as f64 / secs
+    } else {
+        0.0
+    }
+}
+
+fn format_result_line(
+    result: &reco_io::StitchResult,
+    output: &str,
+    wall_elapsed: std::time::Duration,
+) -> String {
+    let wall = wall_elapsed.max(result.elapsed);
+    let wall_fps = rate_fps(result.frames_processed, wall);
+    let startup_secs = result.startup_elapsed.as_secs_f64();
+    match &result.telemetry {
+        Some(snap) => format!(
+            "Done: {} frames in {:.1}s stitch / {:.1}s wall ({:.1} stitch / {:.1} wall fps; {:.1}s startup) -> {}",
+            result.frames_processed,
+            snap.elapsed.as_secs_f64(),
+            wall.as_secs_f64(),
+            snap.fps_average,
+            wall_fps,
+            startup_secs,
+            output
+        ),
+        None => format!(
+            "Done: {} frames in {:.1}s wall ({:.1} fps; {:.1}s startup) -> {}",
+            result.frames_processed,
+            wall.as_secs_f64(),
+            wall_fps,
+            startup_secs,
+            output
+        ),
+    }
+}
+
+fn report_result(
+    result: &reco_io::StitchResult,
+    output: &str,
+    wall_elapsed: std::time::Duration,
+) -> anyhow::Result<()> {
     let output = if output.contains("://") {
         "network output"
     } else {
@@ -670,17 +727,7 @@ fn report_result(result: &reco_io::StitchResult, output: &str) -> anyhow::Result
         result.frames_processed,
         output
     );
-    let (elapsed, fps) = match &result.telemetry {
-        Some(snap) => (snap.elapsed, f64::from(snap.fps_average)),
-        None => (result.elapsed, result.fps()),
-    };
-    println!(
-        "\nDone: {} frames in {:.1}s ({:.1} fps) -> {}",
-        result.frames_processed,
-        elapsed.as_secs_f64(),
-        fps,
-        output
-    );
+    println!("\n{}", format_result_line(result, output, wall_elapsed));
 
     if let Some(snap) = &result.telemetry {
         let summary = reco_core::telemetry::SessionSummary {
@@ -822,19 +869,66 @@ mod tests {
             completion: RunCompletion::Completed,
             frames_processed: 3,
             elapsed: std::time::Duration::from_secs(1),
+            startup_elapsed: std::time::Duration::from_millis(400),
             gpu_name: "test".into(),
             encoder_name: "test".into(),
             decode_mode: "test".into(),
             telemetry: None,
             stream_status: None,
         };
-        assert!(report_result(&result, "output.mp4").is_ok());
+        assert!(report_result(&result, "output.mp4", result.elapsed).is_ok());
+        let line = format_result_line(
+            &result,
+            "output.mp4",
+            std::time::Duration::from_millis(1200),
+        );
+        assert!(
+            line.contains("1.2s wall") && line.contains("0.4s startup"),
+            "{line}"
+        );
         result.completion = RunCompletion::Cancelled;
-        let error = report_result(&result, "output.mp4").unwrap_err();
+        let error = report_result(&result, "output.mp4", result.elapsed).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("cancelled after 3 frames; finalized output: output.mp4")
+        );
+    }
+
+    #[test]
+    fn format_result_line_separates_stitch_wall_and_startup_times() {
+        let mut snap = reco_core::telemetry::TelemetryCollector::new().snapshot();
+        snap.elapsed = std::time::Duration::from_secs(3);
+        snap.fps_average = 300.0;
+        let result = reco_io::StitchResult {
+            completion: RunCompletion::Completed,
+            frames_processed: 900,
+            elapsed: std::time::Duration::from_secs(10),
+            startup_elapsed: std::time::Duration::from_secs(6),
+            gpu_name: "test".into(),
+            encoder_name: "hevc_nvenc".into(),
+            decode_mode: "GPU zero-copy".into(),
+            telemetry: Some(snap),
+            stream_status: None,
+        };
+        let line = format_result_line(&result, "out.mp4", std::time::Duration::from_secs(10));
+        assert_eq!(
+            line,
+            "Done: 900 frames in 3.0s stitch / 10.0s wall (300.0 stitch / 90.0 wall fps; 6.0s startup) -> out.mp4"
+        );
+        // Zero duration must never emit NaN or inf.
+        let zero = reco_io::StitchResult {
+            elapsed: std::time::Duration::ZERO,
+            startup_elapsed: std::time::Duration::ZERO,
+            telemetry: None,
+            ..result
+        };
+        let zero_line = format_result_line(&zero, "out.mp4", std::time::Duration::ZERO);
+        assert!(
+            zero_line.contains("0.0 fps")
+                && !zero_line.contains("inf")
+                && !zero_line.contains("NaN"),
+            "{zero_line}"
         );
     }
 

@@ -201,17 +201,38 @@ fn reco_cache_dir(subdir: &str) -> PathBuf {
     dir
 }
 
+/// Created ORT session along with validated input metadata and active execution provider.
+pub(crate) struct CreatedOrtSession {
+    pub(crate) session: Session,
+    pub(crate) input_size: u32,
+    pub(crate) labels: Vec<String>,
+    pub(crate) execution_provider: String,
+}
+
+/// Summarize the active ORT execution provider from registration probe results.
+pub(crate) fn active_execution_provider(report: &AiProbeResult) -> String {
+    let accel: Vec<&str> = report
+        .providers
+        .iter()
+        .map(String::as_str)
+        .filter(|p| *p != "CPU")
+        .collect();
+    if !accel.is_empty() {
+        accel.join(" + ")
+    } else if !report.errors.is_empty() {
+        "CPU (fallback)".to_string()
+    } else {
+        "CPU".to_string()
+    }
+}
+
 /// Create an ORT session for host-memory input with platform-specific providers and CPU fallback.
 ///
 /// CUDA-memory detectors use a separate checked entry point into the same builder.
-///
-/// Returns `(session, input_size, labels)` where `input_size` is extracted
-/// from the model's BCHW input shape and `labels` are auto-detected from
-/// the model's `names` metadata (or `fallback_labels` if provided).
 pub(crate) fn create_ort_session(
     model_path: &Path,
     fallback_labels: Vec<String>,
-) -> Result<(Session, u32, Vec<String>), SessionError> {
+) -> Result<CreatedOrtSession, SessionError> {
     create_session(model_path, fallback_labels, false)
 }
 
@@ -219,7 +240,7 @@ pub(crate) fn create_ort_session(
 pub(crate) fn create_cuda_ort_session(
     model_path: &Path,
     fallback_labels: Vec<String>,
-) -> Result<(Session, u32, Vec<String>), SessionError> {
+) -> Result<CreatedOrtSession, SessionError> {
     create_session(model_path, fallback_labels, true)
 }
 
@@ -370,8 +391,15 @@ fn create_session(
     model_path: &Path,
     fallback_labels: Vec<String>,
     cuda_input: bool,
-) -> Result<(Session, u32, Vec<String>), SessionError> {
-    let (mut builder, _) = session_builder(cuda_input, Some(model_path))?;
+) -> Result<CreatedOrtSession, SessionError> {
+    let (mut builder, report) = session_builder(cuda_input, Some(model_path))?;
+    let execution_provider = active_execution_provider(&report);
+    if execution_provider == "CPU (fallback)" {
+        log::warn!(
+            "ORT: all compiled GPU execution providers failed ({}); running inference on CPU",
+            report.errors.join("; ")
+        );
+    }
     let session = {
         // ORT model loading registers custom-op domains in a global registry.
         // Serialize our loads to avoid registration races, never inference.
@@ -416,7 +444,12 @@ fn create_session(
         fallback_labels
     };
 
-    Ok((session, input_size, labels))
+    Ok(CreatedOrtSession {
+        session,
+        input_size,
+        labels,
+        execution_provider,
+    })
 }
 
 #[cfg(test)]
@@ -453,5 +486,37 @@ mod tests {
         // ONNX Runtime 1.24.4. Keep ort's C API target at 24 unless the
         // bundled runtimes are upgraded in lockstep.
         assert_eq!(ort::MINOR_VERSION, 24);
+    }
+
+    #[test]
+    fn active_execution_provider_distinguishes_gpu_cpu_and_fallback() {
+        assert_eq!(
+            active_execution_provider(&AiProbeResult {
+                providers: vec!["TensorRT".into(), "CUDA".into(), "CPU".into()],
+                errors: Vec::new(),
+            }),
+            "TensorRT + CUDA"
+        );
+        assert_eq!(
+            active_execution_provider(&AiProbeResult {
+                providers: vec!["CUDA".into(), "CPU".into()],
+                errors: vec!["TensorRT: missing nvinfer".into()],
+            }),
+            "CUDA"
+        );
+        assert_eq!(
+            active_execution_provider(&AiProbeResult {
+                providers: vec!["CPU".into()],
+                errors: vec!["TensorRT: missing".into(), "CUDA: failed".into()],
+            }),
+            "CPU (fallback)"
+        );
+        assert_eq!(
+            active_execution_provider(&AiProbeResult {
+                providers: vec!["CPU".into()],
+                errors: Vec::new(),
+            }),
+            "CPU"
+        );
     }
 }

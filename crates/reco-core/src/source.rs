@@ -819,6 +819,11 @@ pub trait FrameSource: Send {
         false
     }
 
+    /// Whether this source delivers frames against a live real-time clock.
+    fn is_live(&self) -> bool {
+        false
+    }
+
     /// Plane layout used to configure the GPU renderer before reading images.
     #[cfg(feature = "gpu")]
     fn input_format(&self) -> crate::render::renderer::InputFormat {

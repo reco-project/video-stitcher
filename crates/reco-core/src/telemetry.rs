@@ -177,9 +177,11 @@ pub struct SinkTelemetry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionHealthStatus {
-    /// All sinks healthy/finished and zero dropped frames.
+    /// All sinks healthy/finished, zero dropped frames, and within real-time frame
+    /// deadlines when real-time enforcement is active.
     Healthy,
-    /// At least one sink degraded, dropped frames, or detached.
+    /// At least one sink degraded, dropped frames, or detached, or a real-time
+    /// session is missing its frame-period deadline.
     Degraded,
     /// A critical (`Abort`) sink failed.
     Failed,
@@ -196,6 +198,8 @@ pub struct SessionHealth {
     pub recording_unaffected: bool,
     /// Total frames dropped across all sinks.
     pub sink_frames_dropped: u64,
+    /// Cumulative frames that exceeded the nominal source frame-period budget.
+    pub deadline_misses: u64,
 }
 
 /// Always-on rolling telemetry accumulator.
@@ -209,9 +213,13 @@ pub struct TelemetryCollector {
     active_tracks: u32,
     session_start: Option<Instant>,
     nominal_fps: Option<f64>,
+    realtime_deadline: bool,
+    deadline_misses: u64,
     gpu_name: String,
     encoder_name: Option<String>,
     decode_mode: Option<String>,
+    detector_name: Option<String>,
+    execution_provider: Option<String>,
 }
 
 impl Default for TelemetryCollector {
@@ -233,9 +241,13 @@ impl TelemetryCollector {
             active_tracks: 0,
             session_start: None,
             nominal_fps: None,
+            realtime_deadline: false,
+            deadline_misses: 0,
             gpu_name: String::new(),
             encoder_name: None,
             decode_mode: None,
+            detector_name: None,
+            execution_provider: None,
         }
     }
 
@@ -254,11 +266,24 @@ impl TelemetryCollector {
         self.decode_mode = Some(mode);
     }
 
-    /// Set the nominal frame rate used to convert fixed pipeline delay to ms.
+    /// Record the active detector backend and inference execution provider.
+    pub fn set_detector(&mut self, name: String, execution_provider: String) {
+        self.detector_name = Some(name);
+        self.execution_provider = Some(execution_provider);
+    }
+
+    /// Set the nominal frame rate used for fixed pipeline delay and frame-period deadlines.
     pub fn set_nominal_fps(&mut self, fps: f64) {
         if fps.is_finite() && fps > 0.0 {
             self.nominal_fps = Some(fps);
         }
+    }
+
+    /// Enable or disable real-time frame-period deadline enforcement for health
+    /// and bottleneck classification (`true` for live capture / streaming; `false`
+    /// for offline batch file exports).
+    pub fn set_realtime_deadline(&mut self, enabled: bool) {
+        self.realtime_deadline = enabled;
     }
 
     pub(crate) fn start(&mut self) {
@@ -272,9 +297,19 @@ impl TelemetryCollector {
     fn record_frame_at(&mut self, timing: FrameTiming, at: Instant) {
         self.session_start.get_or_insert(at);
         self.frame_count += 1;
+        if let Some(period) = self.nominal_period()
+            && frame_missed_deadline(timing, period, self.realtime_deadline)
+        {
+            self.deadline_misses += 1;
+        }
         self.ring[self.ring_head] = (timing, Some(at));
         self.ring_head = (self.ring_head + 1) % TELEMETRY_WINDOW;
         self.ring_len = (self.ring_len + 1).min(TELEMETRY_WINDOW);
+    }
+
+    fn nominal_period(&self) -> Option<Duration> {
+        self.nominal_fps
+            .map(|fps| Duration::from_secs_f64(1.0 / fps))
     }
 
     pub(crate) fn record_detections(&mut self, count: u32, active_tracks: u32, ball_present: bool) {
@@ -326,9 +361,18 @@ impl TelemetryCollector {
             })
             .unwrap_or(fps_average);
 
+        let nominal_period = self.nominal_period();
+        let target_frame_period_ms =
+            nominal_period.map_or(0.0, |p| (p.as_secs_f64() * 1000.0) as f32);
         let (mut sums, mut totals) = ([0.0_f64; 8], Vec::with_capacity(self.ring_len));
+        let mut recent_deadline_misses = 0u32;
         for i in 0..self.ring_len {
             let t = self.ring[(start + i) % TELEMETRY_WINDOW].0;
+            if let Some(period) = nominal_period
+                && frame_missed_deadline(t, period, self.realtime_deadline)
+            {
+                recent_deadline_misses += 1;
+            }
             let stages = [
                 t.source_wait,
                 t.upload,
@@ -347,6 +391,11 @@ impl TelemetryCollector {
         let n = self.ring_len.max(1) as f64;
         let avgs = std::array::from_fn::<f32, 8, _>(|i| (sums[i] / n) as f32);
         let avg_total_ms = totals.iter().sum::<f32>() / totals.len().max(1) as f32;
+        let deadline_miss_pct = if self.ring_len > 0 {
+            recent_deadline_misses as f32 * 100.0 / self.ring_len as f32
+        } else {
+            0.0
+        };
         totals.sort_by(f32::total_cmp);
         let p99_idx = ((totals.len() as f32 * 0.99) as usize).min(totals.len().saturating_sub(1));
         let p99_total_ms = totals.get(p99_idx).copied().unwrap_or(0.0);
@@ -376,9 +425,18 @@ impl TelemetryCollector {
             }
             any_issue |= !matches!(s.health, SinkHealth::Healthy | SinkHealth::Finished);
         }
+        let encode_over_budget = self.realtime_deadline
+            && target_frame_period_ms > 0.0
+            && active_enc > target_frame_period_ms;
+        let realtime_over_budget = self.realtime_deadline
+            && target_frame_period_ms > 0.0
+            && self.ring_len > 0
+            && (recent_deadline_misses > 0
+                || avg_total_ms > target_frame_period_ms * 1.05
+                || encode_over_budget);
         let status = if abort_failed {
             SessionHealthStatus::Failed
-        } else if any_issue || dropped > 0 {
+        } else if any_issue || dropped > 0 || realtime_over_budget {
             SessionHealthStatus::Degraded
         } else {
             SessionHealthStatus::Healthy
@@ -393,9 +451,20 @@ impl TelemetryCollector {
             elapsed,
             fps_average,
             fps_recent,
+            realtime_deadline: self.realtime_deadline,
+            target_frame_period_ms,
+            deadline_miss_pct,
             pipeline_delay_frames,
             pipeline_delay_ms,
-            bottleneck: classify_bottleneck(self.frame_count, avgs, avg_total_ms, &sinks),
+            bottleneck: classify_bottleneck(
+                self.frame_count,
+                avgs,
+                avg_total_ms,
+                &sinks,
+                realtime_over_budget,
+                encode_over_budget,
+                target_frame_period_ms,
+            ),
             avg_source_wait_ms: avgs[0],
             avg_upload_ms: avgs[1],
             avg_detection_ms: avgs[2],
@@ -418,6 +487,7 @@ impl TelemetryCollector {
                 status,
                 recording_unaffected: !abort_failed && !abort_dropped,
                 sink_frames_dropped: dropped,
+                deadline_misses: self.deadline_misses,
             },
             total_detections: self.total_detections,
             detections_per_frame: self.total_detections as f32 * inv,
@@ -426,7 +496,23 @@ impl TelemetryCollector {
             gpu_name: self.gpu_name.clone(),
             encoder_name: self.encoder_name.clone(),
             decode_mode: self.decode_mode.clone(),
+            detector_name: self.detector_name.clone(),
+            execution_provider: self.execution_provider.clone(),
         }
+    }
+}
+
+fn frame_missed_deadline(timing: FrameTiming, period: Duration, realtime_deadline: bool) -> bool {
+    let active_work = timing.total.saturating_sub(timing.source_wait);
+    if active_work > period {
+        return true;
+    }
+    if realtime_deadline {
+        // Live paced sources naturally block in `source_wait` up to the next camera tick;
+        // allow 10% arrival/scheduling jitter before flagging a real deadline miss.
+        timing.total > period.saturating_add(period / 10)
+    } else {
+        timing.total > period
     }
 }
 
@@ -435,6 +521,9 @@ fn classify_bottleneck(
     avgs: [f32; 8],
     avg_total_ms: f32,
     sinks: &[SinkTelemetry],
+    realtime_over_budget: bool,
+    encode_over_budget: bool,
+    target_frame_period_ms: f32,
 ) -> PipelineBottleneck {
     use PipelineBottleneck as B;
     const KINDS: [B; 8] = [
@@ -455,6 +544,9 @@ fn classify_bottleneck(
     if frames == 0 || denom <= 0.0 {
         return B::Unknown;
     }
+    if encode_over_budget {
+        return B::Sink;
+    }
     let sink_paced = avgs[7] > 0.0
         && sinks.iter().any(|s| {
             s.delivery == SinkDeliveryKind::Threaded
@@ -471,10 +563,30 @@ fn classify_bottleneck(
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap();
     if ms / denom >= 0.40 {
-        best
-    } else {
-        B::Balanced
+        return best;
     }
+    if realtime_over_budget {
+        // A real-time session missing its frame-period budget must surface its largest
+        // limiter rather than reporting `Balanced`. When active work alone exceeds the
+        // frame period, prefer the largest non-source stage so live arrival waits do not
+        // mask the real processing limiter.
+        let active_work_ms = (avg_total_ms - avgs[0]).max(0.0);
+        if target_frame_period_ms > 0.0 && active_work_ms > target_frame_period_ms {
+            let (best_work, work_ms) = KINDS[1..]
+                .iter()
+                .copied()
+                .zip(avgs[1..].iter().copied())
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap();
+            if work_ms > 0.0 {
+                return best_work;
+            }
+        }
+        if ms > 0.0 {
+            return best;
+        }
+    }
+    B::Balanced
 }
 
 /// Point-in-time telemetry snapshot.
@@ -489,6 +601,12 @@ pub struct TelemetrySnapshot {
     pub fps_average: f32,
     /// Recent rolling-window frames per second.
     pub fps_recent: f32,
+    /// Whether real-time frame-period deadline enforcement is active (live/streaming vs offline batch).
+    pub realtime_deadline: bool,
+    /// Nominal source frame period in milliseconds (`0.0` if nominal FPS is unknown).
+    pub target_frame_period_ms: f32,
+    /// Percentage of recent rolling-window frames that missed the nominal frame period.
+    pub deadline_miss_pct: f32,
     /// Fixed structural pipeline delay in frames (`lookahead + delivery_ring`).
     pub pipeline_delay_frames: u32,
     /// Fixed structural pipeline delay in milliseconds at the nominal source rate.
@@ -539,6 +657,10 @@ pub struct TelemetrySnapshot {
     pub encoder_name: Option<String>,
     /// Active decode mode label, if configured.
     pub decode_mode: Option<String>,
+    /// Active detector backend name, if configured.
+    pub detector_name: Option<String>,
+    /// Active AI inference execution provider (e.g. `"TensorRT"`, `"CUDA"`, `"CPU (fallback)"`).
+    pub execution_provider: Option<String>,
 }
 
 mod duration_secs {
@@ -580,12 +702,25 @@ impl fmt::Display for SessionSummary {
             "Bottleneck:  {} | Health: {} (recording_unaffected={})",
             s.bottleneck, s.health.status, s.health.recording_unaffected
         )?;
+        if s.realtime_deadline && s.target_frame_period_ms > 0.0 {
+            writeln!(
+                f,
+                "Deadline:    {:.1} ms target | {} misses ({:.1}% recent)",
+                s.target_frame_period_ms, s.health.deadline_misses, s.deadline_miss_pct
+            )?;
+        }
         writeln!(f, "GPU:         {}", s.gpu_name)?;
         if let Some(enc) = &s.encoder_name {
             writeln!(f, "Encoder:     {enc}")?;
         }
         if let Some(dec) = &s.decode_mode {
             writeln!(f, "Decode:      {dec}")?;
+        }
+        match (&s.detector_name, &s.execution_provider) {
+            (Some(det), Some(ep)) if det != ep => writeln!(f, "Detector:    {det} ({ep})")?,
+            (Some(det), _) => writeln!(f, "Detector:    {det}")?,
+            (None, Some(ep)) => writeln!(f, "Detector:    {ep}")?,
+            (None, None) => {}
         }
         writeln!(
             f,
@@ -749,5 +884,139 @@ mod tests {
                 && text.contains("Bottleneck:  sink")
                 && text.contains("Delay:")
         );
+    }
+
+    #[test]
+    fn realtime_deadline_misses_degrade_health_and_prevent_balanced_misclassification() {
+        // 1. Live 60 Hz session with evenly split stages (each < 40% of total) exceeding
+        //    the 16.67 ms period must NOT report Healthy or Balanced.
+        let mut live = TelemetryCollector::new();
+        live.set_gpu_name("Test GPU".into());
+        live.set_nominal_fps(60.0);
+        live.set_realtime_deadline(true);
+        live.set_detector("ort-cuda".into(), "TensorRT".into());
+        let t0 = Instant::now();
+        live.session_start = Some(t0);
+        for i in 1..=30u64 {
+            // Upload=7.5ms (37.5%), Readback=6.5ms (32.5%), Submit=6.0ms (30%) -> total=20ms > 16.67ms.
+            let timing = FrameTiming {
+                upload: Duration::from_micros(7_500),
+                readback: Duration::from_micros(6_500),
+                submit: Duration::from_micros(6_000),
+                total: Duration::from_millis(20),
+                ..Default::default()
+            };
+            live.record_frame_at(timing, t0 + Duration::from_millis(i * 20));
+        }
+        let snap = live.build_snapshot(t0 + Duration::from_millis(600), Vec::new(), 2);
+        assert_eq!(snap.health.status, SessionHealthStatus::Degraded);
+        assert_eq!(snap.health.deadline_misses, 30);
+        assert!((snap.deadline_miss_pct - 100.0).abs() < 0.01);
+        assert_eq!(snap.bottleneck, PipelineBottleneck::Upload);
+        assert!(snap.health.recording_unaffected);
+        let summary = format!("{}", SessionSummary { snapshot: snap });
+        assert!(
+            summary.contains("Health: degraded")
+                && summary.contains("Bottleneck:  upload")
+                && summary.contains("Deadline:    16.7 ms target | 30 misses (100.0% recent)")
+                && summary.contains("Detector:    ort-cuda (TensorRT)"),
+            "{summary}"
+        );
+
+        // 2. Offline batch mode with identical slow timings keeps Healthy status while still
+        //    tracking deadline_misses truthfully as an informational metric.
+        let mut batch = TelemetryCollector::new();
+        batch.set_nominal_fps(60.0);
+        batch.session_start = Some(t0);
+        for i in 1..=30u64 {
+            let timing = FrameTiming {
+                upload: Duration::from_micros(7_500),
+                readback: Duration::from_micros(6_500),
+                submit: Duration::from_micros(6_000),
+                total: Duration::from_millis(20),
+                ..Default::default()
+            };
+            batch.record_frame_at(timing, t0 + Duration::from_millis(i * 20));
+        }
+        let batch_snap = batch.build_snapshot(t0 + Duration::from_millis(600), Vec::new(), 2);
+        assert_eq!(batch_snap.health.status, SessionHealthStatus::Healthy);
+        assert_eq!(batch_snap.bottleneck, PipelineBottleneck::Balanced);
+        assert_eq!(batch_snap.health.deadline_misses, 30);
+
+        // 3. Healthy live 60 Hz stream with normal arrival wait (within 10% jitter) stays Healthy.
+        let mut paced = TelemetryCollector::new();
+        paced.set_nominal_fps(60.0);
+        paced.set_realtime_deadline(true);
+        paced.session_start = Some(t0);
+        for i in 1..=30u64 {
+            let timing = FrameTiming {
+                source_wait: Duration::from_micros(13_500),
+                stitch: Duration::from_micros(2_000),
+                readback: Duration::from_micros(1_500),
+                total: Duration::from_micros(17_000), // 17.0 ms < 1.1 * 16.67 ms
+                ..Default::default()
+            };
+            paced.record_frame_at(timing, t0 + Duration::from_micros(i * 16_667));
+        }
+        let paced_snap = paced.build_snapshot(t0 + Duration::from_millis(500), Vec::new(), 2);
+        assert_eq!(paced_snap.health.status, SessionHealthStatus::Healthy);
+        assert_eq!(paced_snap.health.deadline_misses, 0);
+
+        // 4. Live session whose threaded encoder exceeds the frame period flags Degraded + Sink.
+        let enc_over = paced.build_snapshot(
+            t0 + Duration::from_millis(500),
+            vec![mk_sink(
+                "rec",
+                SinkPolicyKind::Abort,
+                SinkHealth::Healthy,
+                22.0,
+                false,
+                0,
+            )],
+            2,
+        );
+        assert_eq!(enc_over.health.status, SessionHealthStatus::Degraded);
+        assert_eq!(enc_over.bottleneck, PipelineBottleneck::Sink);
+
+        // 5. A transient early deadline miss recovers once it rolls out of TELEMETRY_WINDOW,
+        //    while preserving cumulative health.deadline_misses.
+        let mut recov = TelemetryCollector::new();
+        recov.set_nominal_fps(60.0);
+        recov.set_realtime_deadline(true);
+        recov.session_start = Some(t0);
+        recov.record_frame_at(
+            FrameTiming {
+                detection: Duration::from_millis(40),
+                total: Duration::from_millis(40),
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(40),
+        );
+        assert_eq!(
+            recov
+                .build_snapshot(t0 + Duration::from_millis(40), Vec::new(), 0)
+                .health
+                .status,
+            SessionHealthStatus::Degraded
+        );
+        for i in 1..=(TELEMETRY_WINDOW as u64) {
+            recov.record_frame_at(
+                FrameTiming {
+                    source_wait: Duration::from_millis(12),
+                    stitch: Duration::from_millis(2),
+                    total: Duration::from_millis(14),
+                    ..Default::default()
+                },
+                t0 + Duration::from_millis(40 + i * 16),
+            );
+        }
+        let recov_snap = recov.build_snapshot(
+            t0 + Duration::from_millis(40 + TELEMETRY_WINDOW as u64 * 16),
+            Vec::new(),
+            0,
+        );
+        assert_eq!(recov_snap.health.status, SessionHealthStatus::Healthy);
+        assert_eq!(recov_snap.health.deadline_misses, 1);
+        assert_eq!(recov_snap.deadline_miss_pct, 0.0);
     }
 }

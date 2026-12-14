@@ -83,7 +83,7 @@ pub type ProgressCallback = Box<dyn FnMut(&FrameProgress) + Send>;
 #[cfg(feature = "gpu")]
 pub trait StackedReplayGpuRecorder: Send {
     /// Receive a packed YUV420P atlas ready from the triple-buffered staging ring.
-    fn record_atlas(&mut self, atlas: &StackedAtlas);
+    fn record_atlas(&mut self, atlas: &StackedAtlas<'_>);
     /// Best-effort flush of buffered bytes to disk.
     fn flush(&mut self) {}
     /// Finalize the recording when detached or when the session ends.

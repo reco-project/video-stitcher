@@ -54,6 +54,7 @@ pub struct OrtGpuDetector {
     input_size: u32,
     confidence_threshold: f32,
     labels: Vec<String>,
+    execution_provider: String,
     inputs: Vec<InputLayout>,
     tensor_f32: Allocation,
     // One conversion allocation sized for the largest declared input. The offset locates UV.
@@ -108,8 +109,12 @@ impl OrtGpuDetector {
 
         cuda_ensure_context()?;
 
-        let (session, input_size, labels) =
-            crate::ort_session::create_cuda_ort_session(model_path.as_ref(), labels)?;
+        let crate::ort_session::CreatedOrtSession {
+            session,
+            input_size,
+            labels,
+            execution_provider,
+        } = crate::ort_session::create_cuda_ort_session(model_path.as_ref(), labels)?;
 
         let inputs = source_sizes
             .iter()
@@ -139,8 +144,9 @@ impl OrtGpuDetector {
         };
 
         log::info!(
-            "OrtGpuDetector ready: input={}x{}, cameras={}, \
+            "OrtGpuDetector ready: ep={}, input={}x{}, cameras={}, \
              tensor={:.1}MB, 10bit={}",
+            execution_provider,
             input_size,
             input_size,
             source_sizes.len(),
@@ -161,6 +167,7 @@ impl OrtGpuDetector {
             input_size,
             confidence_threshold,
             labels,
+            execution_provider,
             inputs,
             tensor_f32,
             p010_scratch,
@@ -343,6 +350,10 @@ impl OrtGpuDetector {
 impl Detector for OrtGpuDetector {
     fn name(&self) -> &'static str {
         "ort-cuda"
+    }
+
+    fn execution_provider(&self) -> &str {
+        &self.execution_provider
     }
 
     fn prefers_cuda_nv12(&self) -> bool {

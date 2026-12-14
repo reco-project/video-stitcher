@@ -272,6 +272,9 @@ impl FrameSource for OpenedSource {
     fn is_gpu_resident(&self) -> bool {
         self.as_source().is_gpu_resident()
     }
+    fn is_live(&self) -> bool {
+        OpenedSource::is_live(self)
+    }
     #[cfg(feature = "gpu")]
     fn input_format(&self) -> reco_core::render::renderer::InputFormat {
         self.as_source().input_format()

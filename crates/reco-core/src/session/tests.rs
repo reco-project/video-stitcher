@@ -1755,7 +1755,7 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
     use crate::gpu::yuv_stack_packer::{OutputTileSize, StackGridLayout, StackedAtlas};
     struct Recorder(Arc<Mutex<Vec<(u8, u8)>>>);
     impl StackedReplayGpuRecorder for Recorder {
-        fn record_atlas(&mut self, a: &StackedAtlas) {
+        fn record_atlas(&mut self, a: &StackedAtlas<'_>) {
             self.0.lock().unwrap().push((a.y[0], a.y[(W * H) as usize]));
         }
     }
@@ -1999,4 +1999,114 @@ fn cpu_render_frame_reuses_full_sized_nv12_pool_buffer() {
     session.delivery_pool.recycle(reused);
     let truncated = session.delivery_pool.checkout(0);
     assert!(truncated.is_empty());
+}
+
+#[test]
+fn lookahead_borrows_future_world_states_in_order_without_cloning() {
+    use crate::detect::tracker::{TrackState, TrackedEntity, Tracker};
+
+    struct SeqTracker {
+        next_id: u64,
+        ptrs: Arc<Mutex<Vec<usize>>>,
+    }
+    impl Tracker for SeqTracker {
+        fn update(
+            &mut self,
+            _: &[crate::detect::mapped_detection::MappedDetection],
+            _: &[crate::geometry::CameraIndex],
+            _: f64,
+        ) -> Vec<TrackedEntity> {
+            let id = self.next_id;
+            self.next_id += 1;
+            let players = vec![TrackedEntity {
+                id,
+                class_id: 0,
+                yaw: id as f32 * 0.01,
+                pitch: 0.0,
+                confidence: 0.9,
+                state: TrackState::Tracking,
+                age_frames: 1,
+                origin: 0,
+            }];
+            self.ptrs.lock().unwrap().push(players.as_ptr() as usize);
+            players
+        }
+        fn reset(&mut self) {}
+        fn class_id(&self) -> u16 {
+            0
+        }
+    }
+
+    type ObservedWindows = Arc<Mutex<Vec<(u64, Vec<u64>)>>>;
+
+    struct InspectPanner {
+        expected_ptrs: Arc<Mutex<Vec<usize>>>,
+        seen: ObservedWindows,
+    }
+    impl Panner for InspectPanner {
+        fn decide(&mut self, world: &WorldState, _: &PanContext<'_>) -> WorldPose {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((world.players[0].id, Vec::new()));
+            WorldPose::default()
+        }
+        fn decide_with_lookahead(
+            &mut self,
+            world: &WorldState,
+            future: &[WorldState],
+            _: &PanContext<'_>,
+        ) -> WorldPose {
+            let ptrs = self.expected_ptrs.lock().unwrap();
+            let cur_id = world.players[0].id;
+            assert_eq!(
+                world.players.as_ptr() as usize,
+                ptrs[cur_id as usize],
+                "current WorldState players Vec must not be cloned"
+            );
+            let mut fut_ids = Vec::with_capacity(future.len());
+            for f in future {
+                let fid = f.players[0].id;
+                assert_eq!(
+                    f.players.as_ptr() as usize,
+                    ptrs[fid as usize],
+                    "future WorldState players Vec for frame {fid} was cloned instead of borrowed"
+                );
+                fut_ids.push(fid);
+            }
+            self.seen.lock().unwrap().push((cur_id, fut_ids));
+            WorldPose::default()
+        }
+        fn reset(&mut self) {}
+    }
+
+    const LOOKAHEAD: usize = 4;
+    const TOTAL: usize = 25; // Exceeds 2*(LOOKAHEAD+1) to force multiple VecDeque wraparounds.
+    let ptrs = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut s = stereo_session();
+    s.set_player_tracker(Box::new(SeqTracker {
+        next_id: 0,
+        ptrs: Arc::clone(&ptrs),
+    }));
+    s.set_panner(Box::new(InspectPanner {
+        expected_ptrs: Arc::clone(&ptrs),
+        seen: Arc::clone(&seen),
+    }));
+    s.set_lookahead(LOOKAHEAD, 64 * 1024 * 1024);
+
+    let frames = (0..TOTAL)
+        .map(|i| sf(yuv_frame(&[40 + i as u8, 120], false), None, None))
+        .collect();
+    let res = run_all(&mut s, frames).unwrap();
+    assert_eq!(res.frames_processed, TOTAL as u64);
+
+    let observed = seen.lock().unwrap();
+    assert_eq!(observed.len(), TOTAL);
+    for (idx, (cur, futs)) in observed.iter().enumerate() {
+        assert_eq!(*cur, idx as u64);
+        let expected_end = (idx + 1 + LOOKAHEAD).min(TOTAL);
+        let expected_futs: Vec<u64> = ((idx + 1) as u64..expected_end as u64).collect();
+        assert_eq!(*futs, expected_futs, "frame {idx} future window mismatch");
+    }
 }

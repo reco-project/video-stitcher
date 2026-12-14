@@ -6,12 +6,17 @@ mod tracing {}
 #[test]
 fn profiling_scope_is_independent_of_caller_imports() {
     reco_core::profile_scope!("external_scope");
+    reco_core::profile_scope!("external_scope_fields", codec = "hevc");
 }
 
 #[cfg(not(feature = "profiling"))]
 #[test]
 fn disabled_profiling_does_not_evaluate_its_argument() {
     reco_core::profile_scope!(panic!("disabled profiling evaluated the span name"));
+    reco_core::profile_scope!(
+        "ignored_scope",
+        codec = panic!("disabled profiling evaluated field value")
+    );
 }
 
 #[cfg(feature = "profiling")]
@@ -57,6 +62,12 @@ mod enabled {
                 *events.lock().unwrap(),
                 ["measured_scope", "enter", "work", "exit"]
             );
+            events.lock().unwrap().clear();
+            {
+                reco_core::profile_scope!("video_decode", codec = "hevc");
+                assert_eq!(*events.lock().unwrap(), ["video_decode", "enter"]);
+            }
+            assert_eq!(*events.lock().unwrap(), ["video_decode", "enter", "exit"]);
         });
     }
 }

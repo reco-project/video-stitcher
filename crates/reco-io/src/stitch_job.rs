@@ -402,8 +402,10 @@ pub struct StitchResult {
     pub completion: RunCompletion,
     /// Total frames rendered and submitted to sinks.
     pub frames_processed: u64,
-    /// Total wall-clock elapsed time for the job.
+    /// Total wall-clock elapsed time for the job (startup + stitching + finalization + probe).
     pub elapsed: Duration,
+    /// Wall-clock time spent in initialization and setup before frame processing began.
+    pub startup_elapsed: Duration,
     /// Active GPU adapter name or `"software (CPU)"`.
     pub gpu_name: String,
     /// Active FFmpeg encoder name.
@@ -419,7 +421,12 @@ pub struct StitchResult {
 impl StitchResult {
     /// Average frames per second across the entire job duration.
     pub fn fps(&self) -> f64 {
-        self.frames_processed as f64 / self.elapsed.as_secs_f64()
+        let secs = self.elapsed.as_secs_f64();
+        if secs > 0.0 {
+            self.frames_processed as f64 / secs
+        } else {
+            0.0
+        }
     }
 }
 
@@ -605,6 +612,12 @@ pub fn run_stitch_job(
     }
     session.telemetry_mut().set_gpu_name(gpu_name.clone());
     session.telemetry_mut().set_decode_mode(decode_mode.clone());
+    let realtime_deadline = opened.is_live()
+        || config.stream_url.is_some()
+        || crate::output::is_rtmp_destination(&output);
+    session
+        .telemetry_mut()
+        .set_realtime_deadline(realtime_deadline);
 
     let live_audio = opened.audio();
     let audio_camera_fps = match audio_mode {
@@ -770,6 +783,7 @@ pub fn run_stitch_job(
         source = Box::new(ReplayRecordingSource::with_encoder(source, encoder));
     }
 
+    let startup_elapsed = start.elapsed();
     let run_result = session.run(
         source.as_mut(),
         frame_limit,
@@ -814,6 +828,7 @@ pub fn run_stitch_job(
         completion,
         frames_processed: frame_count,
         elapsed: start.elapsed(),
+        startup_elapsed,
         gpu_name,
         encoder_name: enc_name,
         decode_mode,

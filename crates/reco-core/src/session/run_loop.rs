@@ -16,7 +16,7 @@ use crate::telemetry::FrameTiming;
 struct QueuedFrame {
     frame: Option<FrameSet>,
     pts_us: Option<i64>,
-    world: WorldState,
+    detection_count: u32,
     detections: Vec<MappedDetection>,
     elapsed_ms: f64,
     timing: FrameTiming,
@@ -219,6 +219,9 @@ impl Session {
 
         self.telemetry.start();
         self.telemetry.set_nominal_fps(fps);
+        if source.is_live() {
+            self.telemetry.set_realtime_deadline(true);
+        }
         #[cfg(feature = "gpu")]
         if self.executor.gpu().is_some() {
             self.gpu_pixel_format = source.gpu_pixel_format();
@@ -264,6 +267,14 @@ impl Session {
         let (start, first_output) = (Instant::now(), self.frame_count);
         let (mut completion, mut prev_pts, mut prev_cap) = (RunCompletion::Completed, None, None);
         let (mut queue, mut produce_count, mut eof) = (VecDeque::<QueuedFrame>::new(), 0u64, false);
+        // Parallel deque of future WorldStates so `make_contiguous()` hands a borrowed
+        // `&[WorldState]` slice to `Panner::decide_with_lookahead` with zero per-frame clones.
+        let initial_world_cap = if lookahead > 0 {
+            capacity.min(256).saturating_mul(2)
+        } else {
+            0
+        };
+        let mut worlds = VecDeque::<WorldState>::with_capacity(initial_world_cap);
 
         let result = (|| -> Result<RunResult, SessionError> {
             while (!eof || !queue.is_empty())
@@ -383,24 +394,25 @@ impl Session {
                             };
                             Ok((world, det, expiry + t0.elapsed()))
                         })();
-                    let make_item = |world, detections, detection, tracking, total| QueuedFrame {
-                        frame: None,
-                        pts_us,
-                        world,
-                        detections,
-                        elapsed_ms,
-                        timing: FrameTiming {
-                            source_wait,
-                            upload,
-                            detection,
-                            tracking,
-                            total,
-                            ..Default::default()
-                        },
-                        #[cfg(feature = "gpu")]
-                        vram_slot,
-                        retained_bytes,
-                    };
+                    let make_item =
+                        |detection_count, detections, detection, tracking, total| QueuedFrame {
+                            frame: None,
+                            pts_us,
+                            detection_count,
+                            detections,
+                            elapsed_ms,
+                            timing: FrameTiming {
+                                source_wait,
+                                upload,
+                                detection,
+                                tracking,
+                                total,
+                                ..Default::default()
+                            },
+                            #[cfg(feature = "gpu")]
+                            vram_slot,
+                            retained_bytes,
+                        };
                     if lookahead > 0 {
                         #[cfg(feature = "gpu")]
                         let detect_res = finish_native_reads(detect_res, native_reads).0;
@@ -414,9 +426,14 @@ impl Session {
                                 return Err(error);
                             }
                         };
+                        let detections = if self.event_sink.is_some() {
+                            self.last_detections.clone()
+                        } else {
+                            Vec::new()
+                        };
                         let mut item = make_item(
-                            world,
-                            self.last_detections.clone(),
+                            self.last_detections.len() as u32,
+                            detections,
                             detection,
                             tracking,
                             frame_t0.elapsed(),
@@ -430,18 +447,25 @@ impl Session {
                             item.frame = Some(images);
                         }
                         queue.push_back(item);
+                        worlds.push_back(world);
                         produce_count += 1;
                     } else {
                         let (world, detection, tracking) = detect_res?;
+                        let detections = if self.event_sink.is_some() {
+                            self.last_detections.clone()
+                        } else {
+                            Vec::new()
+                        };
                         let item = make_item(
-                            world,
-                            self.last_detections.clone(),
+                            self.last_detections.len() as u32,
+                            detections,
                             detection,
                             tracking,
                             Duration::ZERO,
                         );
                         self.consume_queued(
                             item,
+                            world,
                             Some(&images),
                             &[],
                             self.frame_count,
@@ -459,13 +483,17 @@ impl Session {
                 let Some(mut oldest) = queue.pop_front() else {
                     break;
                 };
+                let oldest_world = worlds
+                    .pop_front()
+                    .expect("lookahead world queue stays in lockstep with frame queue");
                 let (retained, frame) = (oldest.retained_bytes, oldest.frame.take());
-                let futures: Vec<WorldState> = queue.iter().map(|f| f.world.clone()).collect();
+                let futures = worlds.make_contiguous();
                 let pan_idx = self.frame_count - first_output;
                 self.consume_queued(
                     oldest,
+                    oldest_world,
                     frame.as_ref(),
-                    &futures,
+                    futures,
                     pan_idx,
                     Instant::now(),
                     start,
@@ -484,6 +512,8 @@ impl Session {
                 completion,
             })
         })();
+
+        worlds.clear();
 
         while let Some(frame) = queue.pop_front() {
             #[cfg(feature = "gpu")]
@@ -509,6 +539,7 @@ impl Session {
     fn consume_queued(
         &mut self,
         mut item: QueuedFrame,
+        world: WorldState,
         frame: Option<&FrameSet>,
         futures: &[WorldState],
         pan_index: u64,
@@ -521,14 +552,13 @@ impl Session {
     ) -> Result<(), SessionError> {
         let pan_t0 = Instant::now();
         let has_panner = self.panner.is_some();
-        let pose =
-            self.decide_pose_with_lookahead(&item.world, futures, pan_index, item.elapsed_ms);
+        let pose = self.decide_pose_with_lookahead(&world, futures, pan_index, item.elapsed_ms);
         item.timing.tracking += pan_t0.elapsed();
 
         self.telemetry.record_detections(
-            item.detections.len() as u32,
-            item.world.players.len() as u32,
-            item.world
+            item.detection_count,
+            world.players.len() as u32,
+            world
                 .ball
                 .as_ref()
                 .is_some_and(|b| b.state != TrackState::Lost),
@@ -541,7 +571,7 @@ impl Session {
             }),
             item.elapsed_ms,
             item.detections,
-            (buffered || has_panner).then_some((item.world, pose)),
+            (buffered || has_panner).then_some((world, pose)),
         );
         #[cfg(feature = "gpu")]
         {

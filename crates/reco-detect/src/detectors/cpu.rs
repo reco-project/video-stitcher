@@ -36,6 +36,7 @@ pub struct CpuYoloDetector {
     input_size: u32,
     confidence_threshold: f32,
     labels: Vec<String>,
+    execution_provider: String,
     /// Pre-allocated preprocess scratch for `3 * input_size * input_size`
     /// f32 (4.9 MB at sz=640). A fresh allocation per frame is a
     /// measurable hotspot; this buffer is filled in place and handed
@@ -54,8 +55,12 @@ impl CpuYoloDetector {
         confidence_threshold: f32,
         labels: Vec<String>,
     ) -> Result<Self, crate::SessionError> {
-        let (mut session, input_size, labels) =
-            crate::ort_session::create_ort_session(path.as_ref(), labels)?;
+        let crate::ort_session::CreatedOrtSession {
+            mut session,
+            input_size,
+            labels,
+            execution_provider,
+        } = crate::ort_session::create_ort_session(path.as_ref(), labels)?;
 
         let sz = input_size as usize;
         let rgb_chw_buf = vec![114.0 / 255.0_f32; 3 * sz * sz];
@@ -64,7 +69,8 @@ impl CpuYoloDetector {
         session.run(ort::inputs![input])?;
 
         log::info!(
-            "CpuYoloDetector loaded: input={}x{}, {} classes, conf_thresh={}",
+            "CpuYoloDetector loaded: ep={}, input={}x{}, {} classes, conf_thresh={}",
+            execution_provider,
             input_size,
             input_size,
             labels.len(),
@@ -76,6 +82,7 @@ impl CpuYoloDetector {
             input_size,
             confidence_threshold,
             labels,
+            execution_provider,
             rgb_chw_buf,
         })
     }
@@ -299,6 +306,10 @@ impl CpuYoloDetector {
 impl Detector for CpuYoloDetector {
     fn name(&self) -> &'static str {
         "ort-cpu"
+    }
+
+    fn execution_provider(&self) -> &str {
+        &self.execution_provider
     }
 
     fn detect(

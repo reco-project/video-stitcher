@@ -17,19 +17,19 @@
 pub use tracing::info_span as __profile_span;
 
 /// Create a scope-bound tracing span when `reco-core`'s `profiling` feature is enabled.
-/// Otherwise expands to nothing without evaluating the argument.
+/// Otherwise expands to nothing without evaluating its arguments.
 #[cfg(feature = "profiling")]
 #[macro_export]
 macro_rules! profile_scope {
-    ($name:expr) => {
-        let _span = $crate::__profile_span!($name).entered();
+    ($name:expr $(, $($fields:tt)+)?) => {
+        let _span = $crate::__profile_span!($name $(, $($fields)+)?).entered();
     };
 }
 
 #[cfg(not(feature = "profiling"))]
 #[macro_export]
 macro_rules! profile_scope {
-    ($name:expr) => {};
+    ($name:expr $(, $($fields:tt)+)?) => {};
 }
 
 /// Re-export of [`wgpu`] for windowed consumers that need surface management.

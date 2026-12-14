@@ -353,6 +353,10 @@ impl Detector for NcnnYoloDetector {
         "ncnn"
     }
 
+    fn execution_provider(&self) -> &str {
+        "NCNN (CPU)"
+    }
+
     fn detect(
         &mut self,
         camera: CameraIndex,

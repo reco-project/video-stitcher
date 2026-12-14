@@ -9,6 +9,10 @@ use ffmpeg::format::Pixel;
 
 /// Host mode label reported when files decode to CPU-resident YUV420P.
 pub const HOST_FILE_MODE_LABEL: &str = "Host YUV420P";
+/// Host mode label reported when files decode to CPU-resident NV12.
+pub const HOST_FILE_NV12_MODE_LABEL: &str = "Host NV12";
+/// Host mode label reported when files decode to CPU-resident 10-bit P010.
+pub const HOST_FILE_P010_MODE_LABEL: &str = "Host P010";
 /// Host mode label reported when RTSP streams decode to CPU-resident YUV420P.
 pub const HOST_RTSP_MODE_LABEL: &str = "RTSP host YUV420P";
 

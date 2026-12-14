@@ -53,18 +53,36 @@ fn next_unpacked(
     let Some(frame) = src.next_frame()? else {
         return Ok(None);
     };
-    let FrameSet::Yuv420p(streams) = frame.images else {
-        panic!("expected host Yuv420p")
-    };
-    let data =
-        Arc::try_unwrap(streams.into_iter().next().unwrap()).unwrap_or_else(|a| (*a).clone());
-    let yuv = Yuv420pFrame {
-        width: data.size.0,
-        height: data.size.1,
-        y: data.y,
-        u: data.u,
-        v: data.v,
-        timestamp_us: frame.pts_us.unwrap_or(0),
+    let yuv = match frame.images {
+        FrameSet::Yuv420p(streams) => {
+            let data = Arc::try_unwrap(streams.into_iter().next().unwrap())
+                .unwrap_or_else(|a| (*a).clone());
+            Yuv420pFrame {
+                width: data.size.0,
+                height: data.size.1,
+                y: data.y,
+                u: data.u,
+                v: data.v,
+                timestamp_us: frame.pts_us.unwrap_or(0),
+            }
+        }
+        FrameSet::Nv12(streams) => {
+            let data = &streams[0];
+            let (u, v): (Vec<u8>, Vec<u8>) = data
+                .uv
+                .chunks_exact(2)
+                .map(|pair| (pair[0], pair[1]))
+                .unzip();
+            Yuv420pFrame {
+                width: data.size.0,
+                height: data.size.1,
+                y: data.y.clone(),
+                u,
+                v,
+                timestamp_us: frame.pts_us.unwrap_or(0),
+            }
+        }
+        _ => panic!("expected host Yuv420p or Nv12"),
     };
     Ok(Some(unpack_yuv420p(layout, &yuv).unwrap()))
 }

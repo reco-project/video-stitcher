@@ -349,7 +349,18 @@ impl Session {
     /// Attach a detector, clearing cached detections and capture-time history.
     pub fn set_detector(&mut self, detector: Box<dyn Detector>) {
         self.clear_detection_cache();
+        self.telemetry.set_detector(
+            detector.name().to_string(),
+            detector.execution_provider().to_string(),
+        );
         self.detector = Some(detector);
+    }
+
+    /// Active detector backend name and execution provider, if attached.
+    pub fn detector_info(&self) -> Option<(&str, &str)> {
+        self.detector
+            .as_deref()
+            .map(|d| (d.name(), d.execution_provider()))
     }
 
     /// Replace the post-inference detection filter and clear cached detections.

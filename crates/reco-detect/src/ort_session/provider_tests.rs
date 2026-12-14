@@ -12,10 +12,11 @@ const IDENTITY: &[u8] = &[
 ];
 
 fn host_inference(model: &Path) {
-    let (mut session, size, labels) = create_ort_session(model, vec!["object".into()]).unwrap();
-    assert_eq!(size, 2);
-    assert_eq!(labels, ["object"]);
-    assert_identity(&mut session);
+    let mut created = create_ort_session(model, vec!["object".into()]).unwrap();
+    assert_eq!(created.input_size, 2);
+    assert_eq!(created.labels, ["object"]);
+    assert!(!created.execution_provider.is_empty());
+    assert_identity(&mut created.session);
 }
 
 fn assert_identity(session: &mut Session) {
@@ -65,10 +66,10 @@ fn concurrent_sessions_run_independently() {
                     let result = create_ort_session(&model, vec!["object".into()]);
                     // Both loads must finish before inference, including a failed load.
                     barrier.wait();
-                    let (mut session, size, labels) = result.unwrap();
-                    assert_eq!(size, 2);
-                    assert_eq!(labels, ["object"]);
-                    assert_identity(&mut session);
+                    let mut created = result.unwrap();
+                    assert_eq!(created.input_size, 2);
+                    assert_eq!(created.labels, ["object"]);
+                    assert_identity(&mut created.session);
                 })
             })
             .collect();
@@ -119,12 +120,12 @@ fn cached_models_keep_their_static_dimensions() {
             }
         }
         std::fs::write(&model, bytes).unwrap();
-        let (mut session, actual, _) = create_ort_session(&model, vec![]).unwrap();
-        assert_eq!(actual, u32::from(size));
+        let mut created = create_ort_session(&model, vec![]).unwrap();
+        assert_eq!(created.input_size, u32::from(size));
         let size = usize::from(size);
         let values: Vec<f32> = (0..3 * size * size).map(|n| n as f32).collect();
         let input = ort::value::Tensor::from_array(([1, 3, size, size], values.clone())).unwrap();
-        let output = session.run(ort::inputs![input]).unwrap();
+        let output = created.session.run(ort::inputs![input]).unwrap();
         assert_eq!(output[0].try_extract_tensor::<f32>().unwrap().1, values);
         let engines = std::fs::read_dir(reco_cache_dir("trt-cache"))
             .unwrap()

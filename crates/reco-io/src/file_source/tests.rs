@@ -31,10 +31,11 @@ fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
             exact_counts: vec![],
             seekable: vec![],
             is_10bit: vec![false; 2],
+            host_nv12: vec![false; 2],
         },
         Backend::Host {
             software_decode: true,
-            p010: false,
+            format: HostFormat::Yuv420p,
         },
     );
     source.stream = Some(Restartable::from_receiver(rx));
@@ -353,7 +354,7 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
         FrameSync::ZERO,
         Backend::Host {
             software_decode: true,
-            p010: false,
+            format: HostFormat::Yuv420p,
         },
         &[true],
         &[],

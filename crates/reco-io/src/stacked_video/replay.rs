@@ -204,6 +204,29 @@ impl ReplayRecordingSource {
                     enc.push(&[Some(&left), Some(&right)])
                 });
             }
+            FrameSet::Nv12(cams) if cams.len() == 2 => {
+                let to_frame = |c: &reco_core::source::Nv12Data| {
+                    let pairs = c.uv.len() / 2;
+                    let mut u = Vec::with_capacity(pairs);
+                    let mut v = Vec::with_capacity(pairs);
+                    for pair in c.uv.chunks_exact(2) {
+                        u.push(pair[0]);
+                        v.push(pair[1]);
+                    }
+                    Yuv420pFrame {
+                        y: c.y.clone(),
+                        u,
+                        v,
+                        width: c.size.0,
+                        height: c.size.1,
+                        timestamp_us: 0,
+                    }
+                };
+                let (left, right) = (to_frame(&cams[0]), to_frame(&cams[1]));
+                self.writer.record_step("Replay recording", |enc| {
+                    enc.push(&[Some(&left), Some(&right)])
+                });
+            }
             FrameSet::P010(cams) if cams.len() == 2 => {
                 let full_range = self.inner.is_full_range();
                 let to_frame = |c: &reco_core::source::P010Data| {
@@ -270,6 +293,9 @@ impl FrameSource for ReplayRecordingSource {
     }
     fn is_gpu_resident(&self) -> bool {
         self.inner.is_gpu_resident()
+    }
+    fn is_live(&self) -> bool {
+        self.inner.is_live()
     }
     #[cfg(feature = "gpu")]
     fn input_format(&self) -> reco_core::render::renderer::InputFormat {
@@ -342,7 +368,7 @@ impl GpuAtlasRecorder {
 
 #[cfg(feature = "gpu")]
 impl CoreStackedGpuRecorder for GpuAtlasRecorder {
-    fn record_atlas(&mut self, atlas: &StackedAtlas) {
+    fn record_atlas(&mut self, atlas: &StackedAtlas<'_>) {
         if (atlas.width, atlas.height) != self.atlas_size {
             log::warn!(
                 "GpuAtlasRecorder: atlas {}x{} != {}x{}; disabling recording",
@@ -355,7 +381,7 @@ impl CoreStackedGpuRecorder for GpuAtlasRecorder {
             return;
         }
         self.writer.record_step("GpuAtlasRecorder", |enc| {
-            enc.push_prepacked_yuv420p(&atlas.y, &atlas.u, &atlas.v)
+            enc.push_prepacked_yuv420p(atlas.y, atlas.u, atlas.v)
         });
     }
 

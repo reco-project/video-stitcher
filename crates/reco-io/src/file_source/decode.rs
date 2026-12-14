@@ -10,20 +10,29 @@ use std::sync::{
 use crossbeam_channel::Sender;
 use ffmpeg_next::ffi;
 use reco_core::calibration::FrameSync;
-use reco_core::source::{FrameSet, SourceError, SourceFrame, Yuv420pData};
+use reco_core::source::{FrameSet, SourceError, SourceFrame};
 
 use crate::FileInput;
 use crate::decode_stream::{Cameras, Cancel, Message};
 use crate::ffmpeg::ColorMetadata;
-use crate::ffmpeg::decoder::catalog::HOST_FILE_MODE_LABEL;
+use crate::ffmpeg::decoder::catalog::{
+    HOST_FILE_MODE_LABEL, HOST_FILE_NV12_MODE_LABEL, HOST_FILE_P010_MODE_LABEL,
+};
 use crate::ffmpeg::decoder::{DecodeBackend, DecodeError, SharedHwDevice, VideoDecoder};
 #[cfg(feature = "gpu")]
 use crate::zero_copy::NativeDelivery;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostFormat {
+    Yuv420p,
+    Nv12,
+    P010,
+}
+
 pub(super) enum Backend {
     Host {
         software_decode: bool,
-        p010: bool,
+        format: HostFormat,
     },
     #[cfg(feature = "gpu")]
     Native(NativeDelivery),
@@ -58,12 +67,48 @@ impl Backend {
     }
 
     pub(super) fn is_host_p010(&self) -> bool {
-        matches!(self, Self::Host { p010: true, .. })
+        matches!(
+            self,
+            Self::Host {
+                format: HostFormat::P010,
+                ..
+            }
+        )
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn input_format(&self) -> reco_core::render::renderer::InputFormat {
+        match self {
+            Self::Host {
+                format: HostFormat::P010,
+                ..
+            } => reco_core::render::renderer::InputFormat::P010,
+            Self::Host {
+                format: HostFormat::Nv12,
+                ..
+            } => reco_core::render::renderer::InputFormat::Nv12,
+            Self::Host {
+                format: HostFormat::Yuv420p,
+                ..
+            } => reco_core::render::renderer::InputFormat::Yuv420p,
+            Self::Native(_) => reco_core::render::renderer::InputFormat::Nv12,
+        }
     }
 
     pub(super) fn mode(&self) -> &'static str {
         match self {
-            Self::Host { .. } => HOST_FILE_MODE_LABEL,
+            Self::Host {
+                format: HostFormat::P010,
+                ..
+            } => HOST_FILE_P010_MODE_LABEL,
+            Self::Host {
+                format: HostFormat::Nv12,
+                ..
+            } => HOST_FILE_NV12_MODE_LABEL,
+            Self::Host {
+                format: HostFormat::Yuv420p,
+                ..
+            } => HOST_FILE_MODE_LABEL,
             #[cfg(feature = "gpu")]
             Self::Native(delivery) => delivery.file_mode(),
         }
@@ -375,26 +420,34 @@ impl DecodeInputs {
         stop: &Cancel,
     ) -> Result<(), SourceError> {
         match &self.backend {
-            Backend::Host { p010: true, .. } => self.collect(
+            Backend::Host {
+                format: HostFormat::P010,
+                ..
+            } => self.collect(
                 target,
                 tx,
                 stop,
                 |_, decoder, _, _| Ok(Some(decoder.extract_p010()?)),
                 FrameSet::P010,
             ),
-            Backend::Host { p010: false, .. } => self.collect(
+            Backend::Host {
+                format: HostFormat::Nv12,
+                ..
+            } => self.collect(
                 target,
                 tx,
                 stop,
-                |_, decoder, _, _| {
-                    let f = decoder.extract_yuv()?;
-                    Ok(Some(Arc::new(Yuv420pData {
-                        size: (f.width, f.height),
-                        y: f.y,
-                        u: f.u,
-                        v: f.v,
-                    })))
-                },
+                |_, decoder, _, _| Ok(Some(decoder.extract_nv12()?)),
+                FrameSet::Nv12,
+            ),
+            Backend::Host {
+                format: HostFormat::Yuv420p,
+                ..
+            } => self.collect(
+                target,
+                tx,
+                stop,
+                |_, decoder, _, _| Ok(Some(decoder.extract_yuv420p()?)),
                 FrameSet::Yuv420p,
             ),
             #[cfg(feature = "gpu")]

@@ -385,6 +385,10 @@ impl FrameSource for GstreamerSource {
         false
     }
 
+    fn is_live(&self) -> bool {
+        true
+    }
+
     #[cfg(feature = "gpu")]
     fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
         reco_core::render::renderer::GpuPixelFormat::Nv12
