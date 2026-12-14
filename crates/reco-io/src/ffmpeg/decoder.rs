@@ -2081,6 +2081,19 @@ pub(crate) mod tests {
 
     #[test]
     fn p010_and_full_range_host_extraction_preserve_samples() {
+        fn init_frame_backing(frame: &mut VideoFrame, fill: u8) {
+            // SAFETY: `frame` owns a live `AVFrame`; initialize backing `AVBufferRef` storage
+            // via raw pointer writes before creating any `&mut [u8]` slice in tests.
+            unsafe {
+                let raw = &*frame.as_ptr();
+                for buf in raw.buf {
+                    if !buf.is_null() && !(*buf).data.is_null() {
+                        ptr::write_bytes((*buf).data, fill, (*buf).size);
+                    }
+                }
+            }
+        }
+
         for (full, y, cb, cr, expected) in [
             (
                 false,
@@ -2099,6 +2112,7 @@ pub(crate) mod tests {
         ] {
             for (fmt, be) in [(Pixel::P010LE, false), (Pixel::P010BE, true)] {
                 let mut frame = VideoFrame::new(fmt, 4, 2);
+                init_frame_backing(&mut frame, 0);
                 let enc = |c: u16| {
                     if be {
                         (c << 6).to_be_bytes()
@@ -2135,35 +2149,45 @@ pub(crate) mod tests {
                 assert_eq!(puv[1] >> 6, cr);
 
                 // Negative/zero linesizes and unbacked / half-open-end pointers must be rejected.
+                // Use scoped raw pointer writes so no `&mut AVFrame` aliases `&frame` reads.
                 // SAFETY: `frame` owns a live `AVFrame`; restore original fields before drop.
-                unsafe {
-                    let raw = &mut *frame.as_mut_ptr();
-                    let orig_linesize = raw.linesize[0];
-                    let orig_data = raw.data[0];
-                    let orig_buf0 = raw.buf[0];
+                let (orig_linesize, orig_data, orig_buf0, orig_buf1) = unsafe {
+                    let raw = frame.as_ptr();
+                    (
+                        (*raw).linesize[0],
+                        (*raw).data[0],
+                        (*raw).buf[0],
+                        (*raw).buf[1],
+                    )
+                };
+                unsafe { (*frame.as_mut_ptr()).linesize[0] = -orig_linesize };
+                assert!(extract_10bit_p010(&frame, 4, 2).is_err());
+                let (mut ny, mut nu, mut nv) = (Vec::new(), Vec::new(), Vec::new());
+                assert!(extract_10bit_yuv(&frame, full, [&mut ny, &mut nu, &mut nv]).is_err());
 
-                    raw.linesize[0] = -orig_linesize;
+                unsafe { (*frame.as_mut_ptr()).linesize[0] = 0 };
+                assert!(extract_10bit_p010(&frame, 4, 2).is_err());
+                unsafe { (*frame.as_mut_ptr()).linesize[0] = orig_linesize };
+
+                // Half-open boundary: data == buf.data + buf.size must NOT match this buffer.
+                let buf0_end = unsafe {
+                    (!orig_buf0.is_null() && !(*orig_buf0).data.is_null())
+                        .then(|| (*orig_buf0).data.add((*orig_buf0).size))
+                };
+                if let Some(end_ptr) = buf0_end {
+                    unsafe {
+                        (*frame.as_mut_ptr()).buf[1] = ptr::null_mut();
+                        (*frame.as_mut_ptr()).data[0] = end_ptr;
+                    }
                     assert!(extract_10bit_p010(&frame, 4, 2).is_err());
-                    let (mut ny, mut nu, mut nv) = (Vec::new(), Vec::new(), Vec::new());
-                    assert!(extract_10bit_yuv(&frame, full, [&mut ny, &mut nu, &mut nv]).is_err());
+                    unsafe { (*frame.as_mut_ptr()).data[0] = orig_data };
 
-                    raw.linesize[0] = 0;
+                    // Unbacked frame (no matching AVBufferRef) must not silently bypass bounds.
+                    unsafe { (*frame.as_mut_ptr()).buf[0] = ptr::null_mut() };
                     assert!(extract_10bit_p010(&frame, 4, 2).is_err());
-                    raw.linesize[0] = orig_linesize;
-
-                    // Half-open boundary: data == buf.data + buf.size must NOT match this buffer.
-                    if !orig_buf0.is_null() && !(*orig_buf0).data.is_null() {
-                        let orig_buf1 = raw.buf[1];
-                        raw.buf[1] = ptr::null_mut();
-                        raw.data[0] = (*orig_buf0).data.add((*orig_buf0).size);
-                        assert!(extract_10bit_p010(&frame, 4, 2).is_err());
-                        raw.data[0] = orig_data;
-
-                        // Unbacked frame (no matching AVBufferRef) must not silently bypass bounds.
-                        raw.buf[0] = ptr::null_mut();
-                        assert!(extract_10bit_p010(&frame, 4, 2).is_err());
-                        raw.buf[0] = orig_buf0;
-                        raw.buf[1] = orig_buf1;
+                    unsafe {
+                        (*frame.as_mut_ptr()).buf[0] = orig_buf0;
+                        (*frame.as_mut_ptr()).buf[1] = orig_buf1;
                     }
                 }
             }
@@ -2172,14 +2196,9 @@ pub(crate) mod tests {
         // Padded-stride frame with sentinel bytes in inter-row padding extracts cleanly via row slices.
         for fmt in [Pixel::P010LE, Pixel::YUV420P10LE] {
             let mut frame = VideoFrame::new(fmt, 4, 2);
+            init_frame_backing(&mut frame, 0xAA);
             let stride0 = frame.stride(0);
             assert!(stride0 >= 8);
-            // Fill entire backing allocation with sentinel 0xAA, then write only visible row bytes.
-            frame.data_mut(0).fill(0xAA);
-            frame.data_mut(1).fill(0xAA);
-            if fmt == Pixel::YUV420P10LE {
-                frame.data_mut(2).fill(0xAA);
-            }
             let sample_le = |c: u16| -> [u8; 2] {
                 if fmt == Pixel::P010LE {
                     (c << 6).to_le_bytes()
@@ -2223,6 +2242,7 @@ pub(crate) mod tests {
         write_mjpeg_60fps(&path);
         let mut dec = VideoDecoder::open_software(&path).unwrap();
         let mut p010 = VideoFrame::new(Pixel::P010LE, 4, 2);
+        init_frame_backing(&mut p010, 0);
         let p010_stride = p010.stride(0);
         for r in 0..2 {
             for x in 0..4 {

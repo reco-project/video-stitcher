@@ -531,13 +531,8 @@ pub fn run_stitch_job(
         &audio_mode,
     )?;
 
-    let raw_source_color = opened.color_metadata();
     let source_yuv = opened.yuv_color();
-    let source_color = if raw_source_color.is_empty() && source_yuv.is_hdr() {
-        ColorMetadata::from_yuv_color(source_yuv)
-    } else {
-        raw_source_color
-    };
+    let source_color = opened.color_metadata().fallback_from_yuv_color(source_yuv);
     if !source_color.is_empty() {
         log::info!("Source colour metadata: {source_color}");
     }
@@ -1061,10 +1056,10 @@ fn resolve_delivery_plan(
     let tone_mapped = source_is_hdr && matches!(output_color_mode, OutputColorMode::ToneMapSdr(_));
     let encoder_color = if tone_mapped {
         ColorMetadata::sdr_bt709()
-    } else if source_color.is_empty() && (bit_depth == BitDepth::Ten || source_yuv.is_hdr()) {
+    } else if source_color.is_empty() && bit_depth == BitDepth::Ten {
         ColorMetadata::from_yuv_color(source_yuv)
     } else {
-        source_color
+        source_color.fallback_from_yuv_color(source_yuv)
     };
     let delivery_matrix = effective_delivery_matrix(source_yuv, output_color_mode);
 
@@ -1926,6 +1921,33 @@ mod tests {
             assert_eq!(p.encoder_color, hdr_meta);
             assert_eq!(p.delivery_matrix, YuvMatrix::Bt2020Ncl);
         }
+
+        // Supplied SDR BT.709 primaries on BT.2020 NCL matrix retains explicit BT.709 primaries
+        // so reopening does not infer BT.2020 HDR from the matrix tag alone.
+        let sdr_on_bt2020_matrix = YuvColor {
+            matrix: YuvMatrix::Bt2020Ncl,
+            transfer: ColorTransfer::Sdr,
+            primaries: ColorPrimaries::Bt709,
+            ..Default::default()
+        };
+        let p = resolve_delivery_plan(
+            ColorMetadata::default(),
+            sdr_on_bt2020_matrix,
+            &StitchConfig::default(),
+            Container::Mp4,
+            mp4,
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.bit_depth, BitDepth::Eight);
+        assert_eq!(p.output_color_mode, OutputColorMode::Passthrough);
+        assert_eq!(p.encoder_color.primaries, Some(Primaries::BT709));
+        assert_eq!(
+            p.encoder_color.transfer,
+            Some(TransferCharacteristic::BT709)
+        );
+        assert_eq!(p.encoder_color.space, Some(Space::BT2020NCL));
+        assert!(!p.encoder_color.is_hdr());
 
         // SRT (Matroska) permits 10-bit HEVC HDR passthrough on Auto and explicit BitDepthPolicy::Ten.
         let srt = Path::new("srt://127.0.0.1:9000");

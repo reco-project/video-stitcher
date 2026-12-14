@@ -58,6 +58,17 @@ impl ColorMetadata {
         }
     }
 
+    /// Backfill empty metadata from a renderer [`reco_core::render::color::YuvColor`] when
+    /// needed to preserve HDR transfer/primaries or explicit BT.709 primaries on a BT.2020 NCL
+    /// matrix (so reopening does not infer BT.2020 HDR from matrix alone).
+    pub(crate) fn fallback_from_yuv_color(self, color: reco_core::render::color::YuvColor) -> Self {
+        if self.is_empty() && (color.is_hdr() || color.matrix == YuvMatrix::Bt2020Ncl) {
+            Self::from_yuv_color(color)
+        } else {
+            self
+        }
+    }
+
     /// Classify source transfer characteristics for renderer colour-space handling.
     pub fn transfer_kind(self) -> ColorTransfer {
         match self.normalized().transfer {
