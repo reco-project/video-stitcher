@@ -326,8 +326,14 @@ impl Session {
         let (width, height) = self.delivery_dims();
         sinks::validate_sink(self.delivery_format(), (width, height), sink.as_ref())
             .map_err(SessionError::Config)?;
-        if self.sinks.is_empty() {
-            self.retired_sinks.clear();
+        if self.sinks.is_empty() && !self.retired_sinks.is_empty() {
+            let had_unexpired = self.retired_sinks.iter().any(|r| !r.rolling_expired);
+            for retired in self.retired_sinks.drain(..) {
+                self.telemetry.accumulate_retired_sink(&retired.telemetry);
+            }
+            if had_unexpired {
+                self.telemetry.reset_rolling_window();
+            }
         }
         #[cfg(feature = "gpu")]
         if self.executor.gpu().is_some() {

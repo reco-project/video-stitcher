@@ -234,6 +234,11 @@ pub struct TelemetryCollector {
     explicit_realtime_deadline: bool,
     source_live: bool,
     deadline_misses: u64,
+    cleared_backpressure_stalls: u64,
+    cleared_backpressure_ms: f64,
+    cleared_sink_frames_dropped: u64,
+    cleared_abort_failed: bool,
+    cleared_abort_dropped: bool,
     gpu_name: String,
     encoder_name: Option<String>,
     decode_mode: Option<String>,
@@ -265,6 +270,11 @@ impl TelemetryCollector {
             explicit_realtime_deadline: false,
             source_live: false,
             deadline_misses: 0,
+            cleared_backpressure_stalls: 0,
+            cleared_backpressure_ms: 0.0,
+            cleared_sink_frames_dropped: 0,
+            cleared_abort_failed: false,
+            cleared_abort_dropped: false,
             gpu_name: String::new(),
             encoder_name: None,
             decode_mode: None,
@@ -348,6 +358,20 @@ impl TelemetryCollector {
         self.ring_head = 0;
         self.ring_len = 0;
         self.window_epoch = self.window_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn accumulate_retired_sink(&mut self, sink: &SinkTelemetry) {
+        self.cleared_backpressure_stalls = self
+            .cleared_backpressure_stalls
+            .saturating_add(sink.backpressure_stalls);
+        self.cleared_backpressure_ms += f64::from(sink.backpressure_ms);
+        self.cleared_sink_frames_dropped = self
+            .cleared_sink_frames_dropped
+            .saturating_add(sink.frames_dropped);
+        if sink.error_policy == SinkPolicyKind::Abort {
+            self.cleared_abort_failed |= sink.health == SinkHealth::Failed;
+            self.cleared_abort_dropped |= sink.frames_dropped > 0;
+        }
     }
 
     fn effective_realtime_deadline(&self) -> bool {
@@ -489,9 +513,13 @@ impl TelemetryCollector {
                 (f64::from(pipeline_delay_frames) * 1000.0 / fps) as f32
             });
 
-        let (mut active_enc, mut any_enc, mut bp_ms) = (0.0_f32, 0.0_f32, 0.0_f32);
-        let (mut bp_stalls, mut dropped) = (0u64, 0u64);
-        let (mut abort_failed, mut abort_dropped, mut any_issue) = (false, false, false);
+        let (mut active_enc, mut any_enc) = (0.0_f32, 0.0_f32);
+        let mut bp_ms_total = self.cleared_backpressure_ms;
+        let mut bp_stalls = self.cleared_backpressure_stalls;
+        let mut dropped = self.cleared_sink_frames_dropped;
+        let mut abort_failed = self.cleared_abort_failed;
+        let mut abort_dropped = self.cleared_abort_dropped;
+        let mut any_issue = false;
         for s in &sinks {
             if s.delivery == SinkDeliveryKind::Threaded {
                 any_enc = any_enc.max(s.avg_consume_ms);
@@ -499,15 +527,16 @@ impl TelemetryCollector {
                     active_enc = active_enc.max(s.avg_consume_ms);
                 }
             }
-            bp_stalls += s.backpressure_stalls;
-            bp_ms += s.backpressure_ms;
-            dropped += s.frames_dropped;
+            bp_stalls = bp_stalls.saturating_add(s.backpressure_stalls);
+            bp_ms_total += f64::from(s.backpressure_ms);
+            dropped = dropped.saturating_add(s.frames_dropped);
             if s.error_policy == SinkPolicyKind::Abort {
                 abort_failed |= s.health == SinkHealth::Failed;
                 abort_dropped |= s.frames_dropped > 0;
             }
             any_issue |= !matches!(s.health, SinkHealth::Healthy | SinkHealth::Finished);
         }
+        let bp_ms = bp_ms_total as f32;
         let encode_over_budget = realtime_deadline
             && self.ring_len > 0
             && target_frame_period_ms > 0.0

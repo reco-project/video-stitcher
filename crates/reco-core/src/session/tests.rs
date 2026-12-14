@@ -3185,3 +3185,110 @@ fn present_preview_frame_after_stalled_recording_expires_rolling_history_and_pre
     assert_eq!(snap_preview.health.status, SessionHealthStatus::Healthy);
     assert_ne!(snap_preview.bottleneck, PipelineBottleneck::Sink);
 }
+
+#[test]
+fn direct_sink_reattachment_after_stalled_finish_expires_rolling_window_and_preserves_lifetimes() {
+    use crate::telemetry::{PipelineBottleneck, SinkHealth};
+
+    struct SleepSink {
+        name: &'static str,
+        sleep: Duration,
+    }
+    impl OutputSink for SleepSink {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            if !self.sleep.is_zero() {
+                std::thread::sleep(self.sleep);
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let mut s = stereo_session();
+    s.set_nominal_fps(60.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    s.add_sink(
+        Box::new(SleepSink {
+            name: "stalled_rec1",
+            sleep: Duration::from_millis(25),
+        }),
+        SinkOptions::threaded(1),
+    )
+    .unwrap();
+
+    let frame = yuv_frame(&[80, 120], false);
+    for i in 0..4i64 {
+        s.render_frame(&frame, RenderPose::default(), Some(i * 16_667))
+            .unwrap();
+    }
+    s.finish_sinks().unwrap();
+
+    let snap_after_finish = s.telemetry_snapshot();
+    assert_eq!(
+        snap_after_finish.health.status,
+        SessionHealthStatus::Degraded
+    );
+    assert_eq!(snap_after_finish.bottleneck, PipelineBottleneck::Sink);
+    assert!(snap_after_finish.backpressure_stalls >= 1);
+    assert!(snap_after_finish.backpressure_ms > 0.0);
+    assert!(snap_after_finish.avg_sink_wait_ms > 0.0);
+    assert!(snap_after_finish.deadline_miss_pct > 0.0);
+    let expected_stalls = snap_after_finish.backpressure_stalls;
+    let expected_bp_ms = snap_after_finish.backpressure_ms;
+
+    // Directly attach a new fast recording sink at unchanged FPS and realtime deadline
+    // mode with NO intervening preview frame.
+    s.add_sink(
+        Box::new(SleepSink {
+            name: "fast_rec2",
+            sleep: Duration::from_millis(2),
+        }),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(4 * 16_667))
+        .unwrap();
+
+    // Wait briefly so fast_rec2's worker records its first frame's consume duration.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let snap_reattached = loop {
+        let snap = s.telemetry_snapshot();
+        if snap.sinks.len() == 1 && snap.sinks[0].frames_consumed == 1 {
+            break snap;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for fast_rec2");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+
+    assert_eq!(snap_reattached.frames_processed, 5);
+    assert_eq!(snap_reattached.sinks.len(), 1);
+    assert_eq!(snap_reattached.sinks[0].name, "fast_rec2");
+    assert_eq!(snap_reattached.sinks[0].health, SinkHealth::Healthy);
+    assert_eq!(snap_reattached.sinks[0].frames_consumed, 1);
+    assert!(
+        snap_reattached.sinks[0].avg_consume_ms >= 1.0
+            && snap_reattached.sinks[0].avg_consume_ms < 15.0,
+        "new sink's first frame metrics must be recorded cleanly, got {} ms",
+        snap_reattached.sinks[0].avg_consume_ms
+    );
+    assert_eq!(snap_reattached.avg_sink_wait_ms, 0.0);
+    assert_eq!(snap_reattached.deadline_miss_pct, 0.0);
+    assert_eq!(snap_reattached.health.status, SessionHealthStatus::Healthy);
+    assert_ne!(snap_reattached.bottleneck, PipelineBottleneck::Sink);
+    assert_eq!(snap_reattached.backpressure_stalls, expected_stalls);
+    assert!(
+        (snap_reattached.backpressure_ms - expected_bp_ms).abs() < 0.01,
+        "lifetime backpressure_ms must be preserved across reattachment: {} vs {}",
+        snap_reattached.backpressure_ms,
+        expected_bp_ms
+    );
+    s.finish_sinks().unwrap();
+}
