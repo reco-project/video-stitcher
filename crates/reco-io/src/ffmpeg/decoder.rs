@@ -41,8 +41,9 @@ use ffmpeg::util::frame::video::Video as VideoFrame;
 use reco_core::profile_scope;
 use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
 #[cfg(target_os = "windows")]
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use thiserror::Error;
 
 /// Re-export the canonical YUV frame type from reco-core.
@@ -313,6 +314,7 @@ pub struct VideoDecoder {
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
+    p010_pool: Vec<Arc<reco_core::source::P010Data>>,
     hw_device_ref: OwnedHwDeviceRef,
 }
 
@@ -463,6 +465,7 @@ impl VideoDecoder {
             y_buf: Vec::with_capacity(y_size),
             u_buf: Vec::with_capacity(uv_size),
             v_buf: Vec::with_capacity(uv_size),
+            p010_pool: Vec::new(),
             hw_device_ref,
         })
     }
@@ -1359,7 +1362,12 @@ impl VideoDecoder {
 
     /// Extract tightly packed MSB-aligned 10-bit P010 planes from `self.decoded_frame`,
     /// preserving full 10-bit precision and applying 180-degree display rotation on host.
-    pub(crate) fn extract_p010(&mut self) -> Result<reco_core::source::P010Data, DecodeError> {
+    ///
+    /// Reuses an unreferenced pooled [`reco_core::source::P010Data`] allocation when no
+    /// downstream strong or weak reference remains alive, avoiding per-frame large allocations.
+    pub(crate) fn extract_p010(&mut self) -> Result<Arc<reco_core::source::P010Data>, DecodeError> {
+        const P010_POOL_CAP: usize = 4;
+
         let cpu_frame = if is_hw_frame(&self.decoded_frame) {
             profile_scope!("hw_transfer");
             // SAFETY: `self.sw_frame` and `self.decoded_frame` are live AVFrames owned by `self`.
@@ -1392,156 +1400,319 @@ impl VideoDecoder {
             )));
         }
 
-        let (mut y, mut uv) =
-            extract_10bit_p010(cpu_frame, self.width as usize, self.height as usize)?;
-        if self.rotation == 180 {
-            y.reverse();
-            // Reverse interleaved (U, V) pairs rather than individual u16s so chroma channels stay paired.
-            let pairs = uv.len() / 2;
-            for i in 0..pairs / 2 {
-                let j = pairs - 1 - i;
-                uv.swap(2 * i, 2 * j);
-                uv.swap(2 * i + 1, 2 * j + 1);
-            }
+        let size = (self.width, self.height);
+        let (w, h) = (self.width as usize, self.height as usize);
+        let rotate_180 = self.rotation == 180;
+
+        if let Some(slot_idx) = self
+            .p010_pool
+            .iter_mut()
+            .position(|slot| Arc::get_mut(slot).is_some_and(|d| d.size == size))
+        {
+            let data = Arc::get_mut(&mut self.p010_pool[slot_idx])
+                .expect("exclusive pool slot verified above");
+            extract_10bit_p010_into(cpu_frame, w, h, rotate_180, &mut data.y, &mut data.uv)?;
+            return Ok(Arc::clone(&self.p010_pool[slot_idx]));
         }
-        Ok(reco_core::source::P010Data {
-            size: (self.width, self.height),
-            y,
-            uv,
-        })
+
+        let mut data = reco_core::source::P010Data {
+            size,
+            y: Vec::new(),
+            uv: Vec::new(),
+        };
+        extract_10bit_p010_into(cpu_frame, w, h, rotate_180, &mut data.y, &mut data.uv)?;
+        let arc = Arc::new(data);
+        if self.p010_pool.len() < P010_POOL_CAP {
+            self.p010_pool.push(Arc::clone(&arc));
+        }
+        Ok(arc)
     }
 }
 
-/// Validate raw FFmpeg plane pointers and signed linesizes before creating a Rust slice.
+/// Validated row cursor over one FFmpeg `AVFrame` plane.
 ///
-/// FFmpeg allows negative linesizes for bottom-up frames, while `ffmpeg-next`'s
-/// `Video::data()` casts `linesize` to `usize` before calling `slice::from_raw_parts`.
-fn checked_video_plane(
-    frame: &VideoFrame,
-    plane: usize,
+/// Validates raw pointers, positive signed linesizes, and half-open `AVBufferRef`
+/// containment before ever creating a Rust slice, and exposes slices strictly over
+/// each row's initialized `row_bytes` (never spanning uninitialized inter-row padding).
+struct CheckedPlane<'a> {
+    ptr: *const u8,
+    stride: usize,
     row_bytes: usize,
     rows: usize,
-) -> Result<(&[u8], usize), DecodeError> {
-    if plane >= 4 {
-        return Err(DecodeError::ConversionError(format!(
-            "invalid video plane index {plane}"
-        )));
-    }
-    // SAFETY: `frame` owns a live `AVFrame`; inspect `data` and signed `linesize` before slicing.
-    let (data_ptr, raw_stride, backing_avail) = unsafe {
-        let raw = &*frame.as_ptr();
-        let data_ptr = raw.data[plane];
-        let raw_stride = raw.linesize[plane];
-        let mut backing_avail = None;
-        if !data_ptr.is_null() {
-            let start = data_ptr as usize;
-            for buf in raw.buf {
-                if !buf.is_null() && !(*buf).data.is_null() {
+    _frame: std::marker::PhantomData<&'a VideoFrame>,
+}
+
+impl<'a> CheckedPlane<'a> {
+    fn new(
+        frame: &'a VideoFrame,
+        plane: usize,
+        row_bytes: usize,
+        rows: usize,
+    ) -> Result<Self, DecodeError> {
+        if plane >= 4 {
+            return Err(DecodeError::ConversionError(format!(
+                "invalid video plane index {plane}"
+            )));
+        }
+        // SAFETY: `frame` owns a live `AVFrame`; inspect `data`, signed `linesize`, and
+        // `AVBufferRef` backing ranges before creating any Rust slice.
+        let (data_ptr, raw_stride, backing_avail) = unsafe {
+            let raw = &*frame.as_ptr();
+            let data_ptr = raw.data[plane];
+            let raw_stride = raw.linesize[plane];
+            let mut backing_avail = None;
+            if !data_ptr.is_null() {
+                let start = data_ptr as usize;
+                let check_buf = |buf: *mut ffi::AVBufferRef| -> Option<usize> {
+                    if buf.is_null() || (*buf).data.is_null() {
+                        return None;
+                    }
                     let base = (*buf).data as usize;
-                    let end = base.saturating_add((*buf).size);
-                    if start >= base && start <= end {
-                        backing_avail = Some(end - start);
+                    let end = base.checked_add((*buf).size)?;
+                    (start >= base && start < end).then(|| end - start)
+                };
+                for buf in raw.buf {
+                    if let Some(avail) = check_buf(buf) {
+                        backing_avail = Some(avail);
                         break;
                     }
                 }
+                if backing_avail.is_none() && !raw.extended_buf.is_null() && raw.nb_extended_buf > 0
+                {
+                    for i in 0..raw.nb_extended_buf as usize {
+                        if let Some(avail) = check_buf(*raw.extended_buf.add(i)) {
+                            backing_avail = Some(avail);
+                            break;
+                        }
+                    }
+                }
             }
+            (data_ptr, raw_stride, backing_avail)
+        };
+        if raw_stride <= 0 {
+            return Err(DecodeError::ConversionError(format!(
+                "unsupported non-positive video plane {plane} linesize {raw_stride}"
+            )));
         }
-        (data_ptr, raw_stride, backing_avail)
-    };
-    if raw_stride <= 0 {
-        return Err(DecodeError::ConversionError(format!(
-            "unsupported non-positive video plane {plane} linesize {raw_stride}"
-        )));
+        let stride = raw_stride as usize;
+        if stride < row_bytes {
+            return Err(DecodeError::ConversionError(format!(
+                "10-bit plane {plane} stride ({stride}) < row bytes ({row_bytes})"
+            )));
+        }
+        if rows == 0 || row_bytes == 0 {
+            return Ok(Self {
+                ptr: ptr::null(),
+                stride,
+                row_bytes: 0,
+                rows: 0,
+                _frame: std::marker::PhantomData,
+            });
+        }
+        if data_ptr.is_null() {
+            return Err(DecodeError::ConversionError(format!(
+                "null data pointer on video plane {plane}"
+            )));
+        }
+        let required = (rows - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(row_bytes))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| DecodeError::ConversionError("10-bit plane size overflow".into()))?;
+        let Some(avail) = backing_avail else {
+            return Err(DecodeError::ConversionError(format!(
+                "10-bit plane {plane} data pointer is not backed by an AVBufferRef"
+            )));
+        };
+        if avail < required {
+            return Err(DecodeError::ConversionError(format!(
+                "10-bit plane {plane} buffer too small: {avail} < {required}"
+            )));
+        }
+        Ok(Self {
+            ptr: data_ptr,
+            stride,
+            row_bytes,
+            rows,
+            _frame: std::marker::PhantomData,
+        })
     }
-    let stride = raw_stride as usize;
-    if stride < row_bytes {
-        return Err(DecodeError::ConversionError(format!(
-            "10-bit plane {plane} stride ({stride}) < row bytes ({row_bytes})"
-        )));
+
+    #[inline]
+    fn row(&self, r: usize) -> &'a [u8] {
+        assert!(r < self.rows, "row index {r} out of bounds ({})", self.rows);
+        if self.row_bytes == 0 {
+            return &[];
+        }
+        // SAFETY: `CheckedPlane::new` verified `self.ptr` is non-null, `r * stride + row_bytes`
+        // fits within `isize::MAX` and the owning `AVBufferRef`, and each row's `row_bytes`
+        // bytes are visible pixel samples (excluding uninitialized inter-row stride padding).
+        unsafe { std::slice::from_raw_parts(self.ptr.add(r * self.stride), self.row_bytes) }
     }
-    if rows == 0 {
-        return Ok((&[], stride));
-    }
-    if data_ptr.is_null() {
-        return Err(DecodeError::ConversionError(format!(
-            "null data pointer on video plane {plane}"
-        )));
-    }
-    let required = (rows - 1)
-        .checked_mul(stride)
-        .and_then(|n| n.checked_add(row_bytes))
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or_else(|| DecodeError::ConversionError("10-bit plane size overflow".into()))?;
-    if let Some(avail) = backing_avail
-        && avail < required
-    {
-        return Err(DecodeError::ConversionError(format!(
-            "10-bit plane {plane} buffer too small: {avail} < {required}"
-        )));
-    }
-    // SAFETY: `data_ptr` is non-null, `raw_stride > 0`, `required <= isize::MAX`, and fits within
-    // FFmpeg's backing `AVBufferRef` (when present) for the borrow lifetime `'a` of `frame`.
-    let slice = unsafe { std::slice::from_raw_parts(data_ptr, required) };
-    Ok((slice, stride))
 }
 
+#[inline]
+fn copy_p010_packed_le(dst: &mut [u16], src: &[u8]) {
+    for (out, px) in dst.iter_mut().zip(src.chunks_exact(2)) {
+        *out = u16::from_le_bytes([px[0], px[1]]) & 0xFFC0;
+    }
+}
+
+#[inline]
+fn copy_p010_packed_be(dst: &mut [u16], src: &[u8]) {
+    for (out, px) in dst.iter_mut().zip(src.chunks_exact(2)) {
+        *out = u16::from_be_bytes([px[0], px[1]]) & 0xFFC0;
+    }
+}
+
+#[inline]
+fn copy_yuv420p10_plane_le(dst: &mut [u16], src: &[u8]) {
+    for (out, px) in dst.iter_mut().zip(src.chunks_exact(2)) {
+        *out = (u16::from_le_bytes([px[0], px[1]]) & 0x03FF) << 6;
+    }
+}
+
+#[inline]
+fn copy_yuv420p10_plane_be(dst: &mut [u16], src: &[u8]) {
+    for (out, px) in dst.iter_mut().zip(src.chunks_exact(2)) {
+        *out = (u16::from_be_bytes([px[0], px[1]]) & 0x03FF) << 6;
+    }
+}
+
+#[inline]
+fn interleave_yuv420p10_uv_le(dst: &mut [u16], u_src: &[u8], v_src: &[u8]) {
+    for ((out, u_px), v_px) in dst
+        .chunks_exact_mut(2)
+        .zip(u_src.chunks_exact(2))
+        .zip(v_src.chunks_exact(2))
+    {
+        out[0] = (u16::from_le_bytes([u_px[0], u_px[1]]) & 0x03FF) << 6;
+        out[1] = (u16::from_le_bytes([v_px[0], v_px[1]]) & 0x03FF) << 6;
+    }
+}
+
+#[inline]
+fn interleave_yuv420p10_uv_be(dst: &mut [u16], u_src: &[u8], v_src: &[u8]) {
+    for ((out, u_px), v_px) in dst
+        .chunks_exact_mut(2)
+        .zip(u_src.chunks_exact(2))
+        .zip(v_src.chunks_exact(2))
+    {
+        out[0] = (u16::from_be_bytes([u_px[0], u_px[1]]) & 0x03FF) << 6;
+        out[1] = (u16::from_be_bytes([v_px[0], v_px[1]]) & 0x03FF) << 6;
+    }
+}
+
+fn extract_10bit_p010_into(
+    frame: &VideoFrame,
+    w: usize,
+    h: usize,
+    rotate_180: bool,
+    y: &mut Vec<u16>,
+    uv: &mut Vec<u16>,
+) -> Result<(), DecodeError> {
+    profile_scope!("extract_p010");
+    if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+        return Err(DecodeError::OddDimensions {
+            width: w as u32,
+            height: h as u32,
+        });
+    }
+    let format = frame.format();
+    let (uw, uh) = (w / 2, h / 2);
+    let y_row_bytes = w
+        .checked_mul(2)
+        .ok_or_else(|| DecodeError::ConversionError("10-bit luma row size overflow".into()))?;
+    let y_len = w
+        .checked_mul(h)
+        .ok_or_else(|| DecodeError::ConversionError("10-bit luma size overflow".into()))?;
+    let uv_len = w
+        .checked_mul(uh)
+        .ok_or_else(|| DecodeError::ConversionError("10-bit chroma size overflow".into()))?;
+
+    // Validate every input plane before mutating destination buffers.
+    let y_plane = CheckedPlane::new(frame, 0, y_row_bytes, h)?;
+    match format {
+        Pixel::P010LE | Pixel::P010BE => {
+            let uv_plane = CheckedPlane::new(frame, 1, y_row_bytes, uh)?;
+            y.resize(y_len, 0);
+            uv.resize(uv_len, 0);
+            if format == Pixel::P010LE {
+                for r in 0..h {
+                    copy_p010_packed_le(&mut y[r * w..(r + 1) * w], y_plane.row(r));
+                }
+                for r in 0..uh {
+                    copy_p010_packed_le(&mut uv[r * w..(r + 1) * w], uv_plane.row(r));
+                }
+            } else {
+                for r in 0..h {
+                    copy_p010_packed_be(&mut y[r * w..(r + 1) * w], y_plane.row(r));
+                }
+                for r in 0..uh {
+                    copy_p010_packed_be(&mut uv[r * w..(r + 1) * w], uv_plane.row(r));
+                }
+            }
+        }
+        Pixel::YUV420P10LE | Pixel::YUV420P10BE => {
+            let c_row_bytes = uw.checked_mul(2).ok_or_else(|| {
+                DecodeError::ConversionError("10-bit chroma row size overflow".into())
+            })?;
+            let u_plane = CheckedPlane::new(frame, 1, c_row_bytes, uh)?;
+            let v_plane = CheckedPlane::new(frame, 2, c_row_bytes, uh)?;
+            y.resize(y_len, 0);
+            uv.resize(uv_len, 0);
+            if format == Pixel::YUV420P10LE {
+                for r in 0..h {
+                    copy_yuv420p10_plane_le(&mut y[r * w..(r + 1) * w], y_plane.row(r));
+                }
+                for r in 0..uh {
+                    interleave_yuv420p10_uv_le(
+                        &mut uv[r * w..(r + 1) * w],
+                        u_plane.row(r),
+                        v_plane.row(r),
+                    );
+                }
+            } else {
+                for r in 0..h {
+                    copy_yuv420p10_plane_be(&mut y[r * w..(r + 1) * w], y_plane.row(r));
+                }
+                for r in 0..uh {
+                    interleave_yuv420p10_uv_be(
+                        &mut uv[r * w..(r + 1) * w],
+                        u_plane.row(r),
+                        v_plane.row(r),
+                    );
+                }
+            }
+        }
+        other => {
+            return Err(DecodeError::ConversionError(format!(
+                "expected 10-bit P010 or YUV420P10 frame, got {other:?}"
+            )));
+        }
+    }
+
+    if rotate_180 {
+        y.reverse();
+        // Reverse interleaved (U, V) pairs rather than individual u16s so chroma channels stay paired.
+        let pairs = uv.len() / 2;
+        for i in 0..pairs / 2 {
+            let j = pairs - 1 - i;
+            uv.swap(2 * i, 2 * j);
+            uv.swap(2 * i + 1, 2 * j + 1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn extract_10bit_p010(
     frame: &VideoFrame,
     w: usize,
     h: usize,
 ) -> Result<(Vec<u16>, Vec<u16>), DecodeError> {
-    let packed = matches!(frame.format(), Pixel::P010LE | Pixel::P010BE);
-    let read = if matches!(frame.format(), Pixel::P010BE | Pixel::YUV420P10BE) {
-        u16::from_be_bytes
-    } else {
-        u16::from_le_bytes
-    };
-
-    let y_row_bytes = w
-        .checked_mul(2)
-        .ok_or_else(|| DecodeError::ConversionError("10-bit luma row size overflow".into()))?;
-    let (y_data, y_stride) = checked_video_plane(frame, 0, y_row_bytes, h)?;
-    let mut y = Vec::with_capacity(w * h);
-    for r in 0..h {
-        let row = &y_data[r * y_stride..r * y_stride + y_row_bytes];
-        for px in row.chunks_exact(2) {
-            let raw = read([px[0], px[1]]);
-            y.push(if packed {
-                raw & 0xFFC0
-            } else {
-                (raw & 0x03FF) << 6
-            });
-        }
-    }
-
-    let (uw, uh) = (w / 2, h / 2);
-    let mut uv = Vec::with_capacity(w * uh);
-    if packed {
-        let uv_row_bytes = w.checked_mul(2).ok_or_else(|| {
-            DecodeError::ConversionError("10-bit chroma row size overflow".into())
-        })?;
-        let (uv_data, uv_stride) = checked_video_plane(frame, 1, uv_row_bytes, uh)?;
-        for r in 0..uh {
-            let row = &uv_data[r * uv_stride..r * uv_stride + uv_row_bytes];
-            for px in row.chunks_exact(2) {
-                uv.push(read([px[0], px[1]]) & 0xFFC0);
-            }
-        }
-    } else {
-        let c_row_bytes = uw.checked_mul(2).ok_or_else(|| {
-            DecodeError::ConversionError("10-bit chroma row size overflow".into())
-        })?;
-        let (u_data, u_stride) = checked_video_plane(frame, 1, c_row_bytes, uh)?;
-        let (v_data, v_stride) = checked_video_plane(frame, 2, c_row_bytes, uh)?;
-        for r in 0..uh {
-            let u_row = &u_data[r * u_stride..r * u_stride + c_row_bytes];
-            let v_row = &v_data[r * v_stride..r * v_stride + c_row_bytes];
-            for (u_px, v_px) in u_row.chunks_exact(2).zip(v_row.chunks_exact(2)) {
-                uv.push((read([u_px[0], u_px[1]]) & 0x03FF) << 6);
-                uv.push((read([v_px[0], v_px[1]]) & 0x03FF) << 6);
-            }
-        }
-    }
+    let (mut y, mut uv) = (Vec::new(), Vec::new());
+    extract_10bit_p010_into(frame, w, h, false, &mut y, &mut uv)?;
     Ok((y, uv))
 }
 
@@ -1550,12 +1721,10 @@ fn extract_10bit_yuv(
     full_range: bool,
     output: [&mut Vec<u8>; 3],
 ) -> Result<(), DecodeError> {
-    let packed = matches!(frame.format(), Pixel::P010LE | Pixel::P010BE);
-    let read = if matches!(frame.format(), Pixel::P010BE | Pixel::YUV420P10BE) {
-        u16::from_be_bytes
-    } else {
-        u16::from_le_bytes
-    };
+    profile_scope!("extract_10bit_yuv");
+    let format = frame.format();
+    let packed = matches!(format, Pixel::P010LE | Pixel::P010BE);
+    let big_endian = matches!(format, Pixel::P010BE | Pixel::YUV420P10BE);
     for (plane, buf) in output.into_iter().enumerate() {
         let chroma = plane != 0;
         let plane_index = if packed && chroma { 1 } else { plane };
@@ -1566,19 +1735,21 @@ fn extract_10bit_yuv(
         } else {
             (0, 2)
         };
-        let row_bytes = if packed && chroma {
-            width * 4
-        } else {
-            width * 2
-        };
-        let (data, stride) = checked_video_plane(frame, plane_index, row_bytes, height)?;
+        let row_bytes = width
+            .checked_mul(if packed && chroma { 4 } else { 2 })
+            .ok_or_else(|| DecodeError::ConversionError("10-bit plane row size overflow".into()))?;
+        let checked = CheckedPlane::new(frame, plane_index, row_bytes, height)?;
         buf.clear();
         buf.reserve(width * height);
         for r in 0..height {
-            let row = &data[r * stride..r * stride + row_bytes];
+            let row = checked.row(r);
             buf.extend((0..width).map(|x| {
                 let i = start + x * step;
-                let raw = read([row[i], row[i + 1]]);
+                let raw = if big_endian {
+                    u16::from_be_bytes([row[i], row[i + 1]])
+                } else {
+                    u16::from_le_bytes([row[i], row[i + 1]])
+                };
                 let msb = if packed {
                     raw & 0xFFC0
                 } else {
@@ -1963,20 +2134,125 @@ pub(crate) mod tests {
                 assert_eq!(puv[0] >> 6, cb[0]);
                 assert_eq!(puv[1] >> 6, cr);
 
-                // Negative FFmpeg linesize (bottom-up frame) must be rejected before slicing.
-                // SAFETY: `frame` owns a live `AVFrame`; restore linesize before drop.
-                let orig_linesize = unsafe { (*frame.as_ptr()).linesize[0] };
-                unsafe { (*frame.as_mut_ptr()).linesize[0] = -orig_linesize };
-                assert!(extract_10bit_p010(&frame, 4, 2).is_err());
-                let (mut ny, mut nu, mut nv) = (Vec::new(), Vec::new(), Vec::new());
-                assert!(extract_10bit_yuv(&frame, full, [&mut ny, &mut nu, &mut nv]).is_err());
-                unsafe { (*frame.as_mut_ptr()).linesize[0] = orig_linesize };
+                // Negative/zero linesizes and unbacked / half-open-end pointers must be rejected.
+                // SAFETY: `frame` owns a live `AVFrame`; restore original fields before drop.
+                unsafe {
+                    let raw = &mut *frame.as_mut_ptr();
+                    let orig_linesize = raw.linesize[0];
+                    let orig_data = raw.data[0];
+                    let orig_buf0 = raw.buf[0];
+
+                    raw.linesize[0] = -orig_linesize;
+                    assert!(extract_10bit_p010(&frame, 4, 2).is_err());
+                    let (mut ny, mut nu, mut nv) = (Vec::new(), Vec::new(), Vec::new());
+                    assert!(extract_10bit_yuv(&frame, full, [&mut ny, &mut nu, &mut nv]).is_err());
+
+                    raw.linesize[0] = 0;
+                    assert!(extract_10bit_p010(&frame, 4, 2).is_err());
+                    raw.linesize[0] = orig_linesize;
+
+                    // Half-open boundary: data == buf.data + buf.size must NOT match this buffer.
+                    if !orig_buf0.is_null() && !(*orig_buf0).data.is_null() {
+                        let orig_buf1 = raw.buf[1];
+                        raw.buf[1] = ptr::null_mut();
+                        raw.data[0] = (*orig_buf0).data.add((*orig_buf0).size);
+                        assert!(extract_10bit_p010(&frame, 4, 2).is_err());
+                        raw.data[0] = orig_data;
+
+                        // Unbacked frame (no matching AVBufferRef) must not silently bypass bounds.
+                        raw.buf[0] = ptr::null_mut();
+                        assert!(extract_10bit_p010(&frame, 4, 2).is_err());
+                        raw.buf[0] = orig_buf0;
+                        raw.buf[1] = orig_buf1;
+                    }
+                }
             }
         }
 
+        // Padded-stride frame with sentinel bytes in inter-row padding extracts cleanly via row slices.
+        for fmt in [Pixel::P010LE, Pixel::YUV420P10LE] {
+            let mut frame = VideoFrame::new(fmt, 4, 2);
+            let stride0 = frame.stride(0);
+            assert!(stride0 >= 8);
+            // Fill entire backing allocation with sentinel 0xAA, then write only visible row bytes.
+            frame.data_mut(0).fill(0xAA);
+            frame.data_mut(1).fill(0xAA);
+            if fmt == Pixel::YUV420P10LE {
+                frame.data_mut(2).fill(0xAA);
+            }
+            let sample_le = |c: u16| -> [u8; 2] {
+                if fmt == Pixel::P010LE {
+                    (c << 6).to_le_bytes()
+                } else {
+                    c.to_le_bytes()
+                }
+            };
+            for r in 0..2 {
+                let row = &mut frame.data_mut(0)[r * stride0..r * stride0 + 8];
+                for (i, code) in [100u16, 200, 300, 400].into_iter().enumerate() {
+                    row[i * 2..i * 2 + 2].copy_from_slice(&sample_le(code + r as u16));
+                }
+            }
+            if fmt == Pixel::P010LE {
+                let row = &mut frame.data_mut(1)[..8];
+                for (i, code) in [512u16, 600, 520, 610].into_iter().enumerate() {
+                    row[i * 2..i * 2 + 2].copy_from_slice(&sample_le(code));
+                }
+            } else {
+                for (i, code) in [512u16, 520].into_iter().enumerate() {
+                    frame.data_mut(1)[i * 2..i * 2 + 2].copy_from_slice(&sample_le(code));
+                }
+                for (i, code) in [600u16, 610].into_iter().enumerate() {
+                    frame.data_mut(2)[i * 2..i * 2 + 2].copy_from_slice(&sample_le(code));
+                }
+            }
+            let (py, puv) = extract_10bit_p010(&frame, 4, 2).unwrap();
+            assert_eq!(
+                py.iter().map(|&v| v >> 6).collect::<Vec<_>>(),
+                vec![100, 200, 300, 400, 101, 201, 301, 401]
+            );
+            assert_eq!(
+                puv.iter().map(|&v| v >> 6).collect::<Vec<_>>(),
+                vec![512, 600, 520, 610]
+            );
+        }
+
+        // VideoDecoder::extract_p010 pool reuses unreferenced buffers without aliasing Strong or Weak refs.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("full.mov");
         write_mjpeg_60fps(&path);
+        let mut dec = VideoDecoder::open_software(&path).unwrap();
+        let mut p010 = VideoFrame::new(Pixel::P010LE, 4, 2);
+        let p010_stride = p010.stride(0);
+        for r in 0..2 {
+            for x in 0..4 {
+                p010.data_mut(0)[r * p010_stride + x * 2..r * p010_stride + x * 2 + 2]
+                    .copy_from_slice(&(512u16 << 6).to_le_bytes());
+            }
+        }
+        for x in 0..4 {
+            p010.data_mut(1)[x * 2..x * 2 + 2].copy_from_slice(&(512u16 << 6).to_le_bytes());
+        }
+        dec.width = 4;
+        dec.height = 2;
+        dec.decoded_frame = p010;
+        let a = dec.extract_p010().unwrap();
+        let ptr_a = Arc::as_ptr(&a);
+        // While Strong `a` is held, next call must allocate a distinct buffer.
+        let b = dec.extract_p010().unwrap();
+        assert_ne!(Arc::as_ptr(&b), ptr_a);
+        // While Weak `wa` is held (e.g. GpuExecutor upload cache) even after Strong `a` drops,
+        // pool must NOT mutate/reuse `a`.
+        let wa = Arc::downgrade(&a);
+        drop(a);
+        let c = dec.extract_p010().unwrap();
+        assert_ne!(Arc::as_ptr(&c), ptr_a);
+        // Once Weak `wa` drops too, `a`'s pooled slot is safely reused in place.
+        drop(wa);
+        let d = dec.extract_p010().unwrap();
+        assert_eq!(Arc::as_ptr(&d), ptr_a);
+        drop((b, c, d));
+
         let mut dec = VideoDecoder::open_software(&path).unwrap();
         let f = dec.next_frame().unwrap().unwrap();
         assert!(f.y.iter().all(|&v| v.abs_diff(32) <= 1));

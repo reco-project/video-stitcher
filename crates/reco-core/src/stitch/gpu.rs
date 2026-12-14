@@ -655,6 +655,7 @@ impl GpuExecutor {
     }
 
     fn upload_frame_set(&mut self, frames: &FrameSet) -> Result<usize, PipelineError> {
+        crate::profile_scope!("upload_frame_set");
         frames
             .validate_host_images(&self.stream_layout.stream_sizes)
             .map_err(|reason| PipelineError::InvalidConfig { reason })?;

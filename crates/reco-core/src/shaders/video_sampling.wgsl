@@ -295,6 +295,9 @@ const BT709_BETA_LIN: f32 = 0.08124286;
 
 const HDR_PEAK_NITS: f32 = 1000.0;
 const SDR_WHITE_NITS: f32 = 203.0;
+const BT2390_E_MAX: f32 = 0.7518271;
+const BT2390_MAX_LUM: f32 = 0.77237025;
+const BT2390_KS: f32 = 0.6585554;
 
 fn safe_pow(base: f32, exp: f32) -> f32 {
     return select(0.0, pow(max(base, 1e-12), exp), base > 0.0);
@@ -390,20 +393,17 @@ fn apply_output_color(rgb: vec3<f32>, color: u32) -> vec3<f32> {
         } else {
             var scale: f32;
             if op == 1u {
-                let e_max = pq_oetf(HDR_PEAK_NITS / 10000.0);
-                let max_lum = pq_oetf(SDR_WHITE_NITS / 10000.0) / e_max;
-                let ks = 1.5 * max_lum - 0.5;
-                let e1 = clamp(pq_oetf(min(y_in / 10000.0, 1.0)) / e_max, 0.0, 1.0);
+                let e1 = clamp(pq_oetf(min(y_in / 10000.0, 1.0)) / BT2390_E_MAX, 0.0, 1.0);
                 var e2 = e1;
-                if e1 >= ks {
-                    let t = clamp((e1 - ks) / (1.0 - ks), 0.0, 1.0);
+                if e1 >= BT2390_KS {
+                    let t = clamp((e1 - BT2390_KS) / (1.0 - BT2390_KS), 0.0, 1.0);
                     let t2 = t * t;
                     let t3 = t2 * t;
-                    e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
-                        + (t3 - 2.0 * t2 + t) * (1.0 - ks)
-                        + (-2.0 * t3 + 3.0 * t2) * max_lum;
+                    e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * BT2390_KS
+                        + (t3 - 2.0 * t2 + t) * (1.0 - BT2390_KS)
+                        + (-2.0 * t3 + 3.0 * t2) * BT2390_MAX_LUM;
                 }
-                let y_out_nits = pq_eotf(e2 * e_max) * 10000.0;
+                let y_out_nits = pq_eotf(e2 * BT2390_E_MAX) * 10000.0;
                 scale = (y_out_nits / y_in) / SDR_WHITE_NITS;
             } else {
                 let l_in = y_in / SDR_WHITE_NITS;

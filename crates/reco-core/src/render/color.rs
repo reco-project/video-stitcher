@@ -91,6 +91,13 @@ const BT709_BETA_LIN: f64 = 4.5 * BT709_BETA;
 
 const HDR_PEAK_NITS: f64 = 1000.0;
 const SDR_WHITE_NITS: f64 = 203.0;
+// Precomputed ITU-R BT.2390 constants for HDR_PEAK_NITS = 1000.0, SDR_WHITE_NITS = 203.0:
+//   E_MAX   = pq_oetf(1000.0 / 10_000.0)
+//   MAX_LUM = pq_oetf(203.0 / 10_000.0) / E_MAX
+//   KS      = 1.5 * MAX_LUM - 0.5
+const BT2390_E_MAX: f64 = 0.751_827_096_247_041;
+const BT2390_MAX_LUM: f64 = 0.772_370_248_346_042_2;
+const BT2390_KS: f64 = 0.658_555_372_519_063_4;
 
 #[inline]
 fn pq_eotf(e: f64) -> f64 {
@@ -190,21 +197,18 @@ pub fn apply_output_color(rgb: [f64; 3], color: YuvColor, mode: OutputColorMode)
         } else {
             let scale = match op {
                 ToneMapOperator::Bt2390 => {
-                    let e_max = pq_oetf(HDR_PEAK_NITS / 10_000.0);
-                    let max_lum = pq_oetf(SDR_WHITE_NITS / 10_000.0) / e_max;
-                    let ks = 1.5 * max_lum - 0.5;
-                    let e1 = (pq_oetf((y_in / 10_000.0).min(1.0)) / e_max).clamp(0.0, 1.0);
-                    let e2 = if e1 < ks {
+                    let e1 = (pq_oetf((y_in / 10_000.0).min(1.0)) / BT2390_E_MAX).clamp(0.0, 1.0);
+                    let e2 = if e1 < BT2390_KS {
                         e1
                     } else {
-                        let t = ((e1 - ks) / (1.0 - ks)).clamp(0.0, 1.0);
+                        let t = ((e1 - BT2390_KS) / (1.0 - BT2390_KS)).clamp(0.0, 1.0);
                         let t2 = t * t;
                         let t3 = t2 * t;
-                        (2.0 * t3 - 3.0 * t2 + 1.0) * ks
-                            + (t3 - 2.0 * t2 + t) * (1.0 - ks)
-                            + (-2.0 * t3 + 3.0 * t2) * max_lum
+                        (2.0 * t3 - 3.0 * t2 + 1.0) * BT2390_KS
+                            + (t3 - 2.0 * t2 + t) * (1.0 - BT2390_KS)
+                            + (-2.0 * t3 + 3.0 * t2) * BT2390_MAX_LUM
                     };
-                    let y_out_nits = pq_eotf(e2 * e_max) * 10_000.0;
+                    let y_out_nits = pq_eotf(e2 * BT2390_E_MAX) * 10_000.0;
                     (y_out_nits / y_in) / SDR_WHITE_NITS
                 }
                 ToneMapOperator::ReinhardExtended => {
@@ -646,6 +650,14 @@ pub(crate) mod tests {
             (mid[0] - expected_mid).abs() < 1e-5,
             "{mid:?} vs {expected_mid}"
         );
+
+        // Precomputed BT.2390 constants match pq_oetf evaluation to f64 precision.
+        let e_max = pq_oetf(HDR_PEAK_NITS / 10_000.0);
+        let max_lum = pq_oetf(SDR_WHITE_NITS / 10_000.0) / e_max;
+        let ks = 1.5 * max_lum - 0.5;
+        assert!((BT2390_E_MAX - e_max).abs() < 1e-15);
+        assert!((BT2390_MAX_LUM - max_lum).abs() < 1e-15);
+        assert!((BT2390_KS - ks).abs() < 1e-15);
 
         // P010 -> 8-bit downsampling matches limited and full-range luma/chroma endpoints.
         assert_eq!(downsample_p010_to_u8(64 << 6, false, false), 16);

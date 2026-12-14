@@ -531,7 +531,13 @@ pub fn run_stitch_job(
         &audio_mode,
     )?;
 
-    let source_color = opened.color_metadata();
+    let raw_source_color = opened.color_metadata();
+    let source_yuv = opened.yuv_color();
+    let source_color = if raw_source_color.is_empty() && source_yuv.is_hdr() {
+        ColorMetadata::from_yuv_color(source_yuv)
+    } else {
+        raw_source_color
+    };
     if !source_color.is_empty() {
         log::info!("Source colour metadata: {source_color}");
     }
@@ -542,7 +548,7 @@ pub fn run_stitch_job(
 
     let plan = resolve_delivery_plan(
         source_color,
-        opened.yuv_color(),
+        source_yuv,
         &config,
         container,
         &output,
@@ -618,6 +624,12 @@ pub fn run_stitch_job(
     let setup_result = (|| -> Result<_, StitchError> {
         if let Some(hook) = hooks.on_session.take() {
             hook(&mut session, source.as_ref())?;
+        }
+        if session.output_color_mode() != plan.output_color_mode {
+            return Err(StitchError::Other(
+                "on_session hook cannot change output_color_mode; configure StitchConfig::tone_map instead"
+                    .into(),
+            ));
         }
         if session.constrained_look() {
             session
@@ -1049,7 +1061,7 @@ fn resolve_delivery_plan(
     let tone_mapped = source_is_hdr && matches!(output_color_mode, OutputColorMode::ToneMapSdr(_));
     let encoder_color = if tone_mapped {
         ColorMetadata::sdr_bt709()
-    } else if bit_depth == BitDepth::Ten && source_color.is_empty() {
+    } else if source_color.is_empty() && (bit_depth == BitDepth::Ten || source_yuv.is_hdr()) {
         ColorMetadata::from_yuv_color(source_yuv)
     } else {
         source_color
@@ -1887,20 +1899,33 @@ mod tests {
         assert_eq!(p.encoder_color, ColorMetadata::sdr_bt709());
         assert_eq!(p.delivery_matrix, YuvMatrix::Bt709);
 
-        // Supplied HDR source with empty FFmpeg metadata retains HDR VUI tags derived from source_yuv.
-        let p = resolve_delivery_plan(
-            ColorMetadata::default(),
-            hdr_yuv,
-            &StitchConfig::default(),
-            Container::Mp4,
-            mp4,
-            true,
-        )
-        .unwrap();
-        assert_eq!(p.bit_depth, BitDepth::Ten);
-        assert_eq!(p.output_color_mode, OutputColorMode::Passthrough);
-        assert_eq!(p.encoder_color, hdr_meta);
-        assert_eq!(p.delivery_matrix, YuvMatrix::Bt2020Ncl);
+        // Supplied HDR source with empty FFmpeg metadata retains HDR VUI tags on both 10-bit
+        // auto passthrough and explicit 8-bit passthrough.
+        for (cfg, expected_depth) in [
+            (StitchConfig::default(), BitDepth::Ten),
+            (
+                StitchConfig {
+                    bit_depth: BitDepthPolicy::Eight,
+                    tone_map: ToneMapPolicy::Off,
+                    ..Default::default()
+                },
+                BitDepth::Eight,
+            ),
+        ] {
+            let p = resolve_delivery_plan(
+                ColorMetadata::default(),
+                hdr_yuv,
+                &cfg,
+                Container::Mp4,
+                mp4,
+                true,
+            )
+            .unwrap();
+            assert_eq!(p.bit_depth, expected_depth);
+            assert_eq!(p.output_color_mode, OutputColorMode::Passthrough);
+            assert_eq!(p.encoder_color, hdr_meta);
+            assert_eq!(p.delivery_matrix, YuvMatrix::Bt2020Ncl);
+        }
 
         // SRT (Matroska) permits 10-bit HEVC HDR passthrough on Auto and explicit BitDepthPolicy::Ten.
         let srt = Path::new("srt://127.0.0.1:9000");
@@ -1980,5 +2005,42 @@ mod tests {
                 resolve_delivery_plan(hdr_meta, hdr_yuv, &cfg, container, path, gpu).unwrap_err();
             assert!(err.to_string().contains(needle), "unexpected error: {err}");
         }
+
+        // on_session hook mutating output_color_mode after delivery planning must fail fast.
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let err = run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (128, 72),
+                frames: 1,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(128, 72).into(),
+            dir.path().join("hook-reject.mp4"),
+            StitchConfig {
+                cpu_stitch: true,
+                preset: Some("ultrafast".into()),
+                ..Default::default()
+            },
+            StitchHooks {
+                on_session: Some(Box::new(|session, _| {
+                    session.set_output_color_mode(OutputColorMode::ToneMapSdr(
+                        ToneMapOperator::Bt2390,
+                    ));
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+            &stop,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("output_color_mode"),
+            "unexpected hook error: {err}"
+        );
     }
 }
