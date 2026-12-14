@@ -760,12 +760,12 @@ pub fn run_stitch_job(
         // events file byte-for-byte and removes any newly created partial files.
         let mut local_destinations = Vec::new();
         if !crate::output::is_network_destination(&output) {
-            local_destinations.push(ffmpeg_file_path(&output));
+            local_destinations.push(crate::output::local_ffmpeg_path(&output));
         }
         if let Some(ref replay) = prepared_replay
             && !crate::output::is_network_destination(replay.path())
         {
-            local_destinations.push(ffmpeg_file_path(replay.path()));
+            local_destinations.push(crate::output::local_ffmpeg_path(replay.path()));
         }
         if let Some(events_path) = config.events_path.as_deref() {
             local_destinations.push(events_path);
@@ -908,16 +908,21 @@ fn validate_paths(
     calibration: &CalibrationInput,
     config: &StitchConfig,
 ) -> Result<(), StitchError> {
-    let mut destinations = vec![ffmpeg_file_path(output)];
+    let mut destinations = vec![crate::output::local_ffmpeg_path(output)];
     destinations.extend(config.events_path.as_deref());
-    destinations.extend(config.replay.as_ref().map(|r| ffmpeg_file_path(&r.path)));
+    destinations.extend(
+        config
+            .replay
+            .as_ref()
+            .map(|r| crate::output::local_ffmpeg_path(&r.path)),
+    );
 
     let mut sources = config.protected_inputs.clone();
     if let StitchInput::Spec(spec) = input {
         sources.extend(
             spec.file_paths()
                 .into_iter()
-                .map(|p| ffmpeg_file_path(p).to_owned()),
+                .map(|p| crate::output::local_ffmpeg_path(p).to_owned()),
         );
     }
     if let CalibrationInput::File(path) = calibration {
@@ -1424,13 +1429,6 @@ fn verify_output_non_empty(output: &Path, frame_count: u64) -> Result<(), Stitch
         ),
     }
     Ok(())
-}
-
-fn ffmpeg_file_path(path: &Path) -> &Path {
-    path.to_str()
-        .and_then(|s| s.strip_prefix("file:"))
-        .map(Path::new)
-        .unwrap_or(path)
 }
 
 #[cfg(test)]
@@ -2831,6 +2829,34 @@ mod tests {
                 assert_all_intact("read-only primary parent directory");
             }
             let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+
+            // 8. Symlinked events target survives byte-for-byte when primary fails to open
+            // (both on upfront path rejection and mid-transaction rollback).
+            let events_link = dir.path().join("events_symlink.jsonl");
+            std::os::unix::fs::symlink(&events, &events_link).unwrap();
+            let mut symlink_cfg = base_cfg();
+            symlink_cfg.events_path = Some(events_link.clone());
+            let err = run_stitch_job(
+                make_source(),
+                stereo_cal(64, 32).into(),
+                &missing_primary,
+                symlink_cfg,
+                StitchHooks::default(),
+                &stop,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("parent directory"), "{err}");
+            assert!(events_link.is_symlink());
+            assert_all_intact("symlinked events with failing primary");
+
+            // Rollback after overwriting through a symlink restores the target intact.
+            let tx =
+                crate::output::OutputOpenTransaction::begin(&[&primary, &replay, &events_link])
+                    .unwrap();
+            std::fs::write(&events_link, b"clobbered through symlink").unwrap();
+            tx.rollback();
+            assert!(events_link.is_symlink());
+            assert_all_intact("symlinked events rollback");
         }
     }
 }

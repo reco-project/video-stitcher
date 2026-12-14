@@ -208,13 +208,20 @@ impl Session {
             .map_err(SessionError::Config)
     }
 
-    /// Whether coverage is already resolved (built or cached error) for the current calibration and viewport.
+    /// Whether a usable coverage controller is built and matches the current viewport.
+    ///
+    /// Returns `false` while coverage is unbuilt, stale for the viewport aspect, or
+    /// cached as unavailable for the current geometry.
     pub fn is_coverage_ready(&self) -> bool {
         let size = self.executor.viewport_size();
         self.coverage_motion
             .as_ref()
             .is_some_and(|c| c.matches_viewport(size))
-            || self.coverage_error.is_some()
+    }
+
+    /// Whether coverage computation failed for the current calibration geometry and is cached.
+    pub fn has_coverage_error(&self) -> bool {
+        self.coverage_error.is_some()
     }
 
     /// Install pre-built coverage if its geometry and viewport aspect still match this session.

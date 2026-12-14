@@ -228,6 +228,28 @@ impl D3d11StagingPool {
         })
     }
 
+    /// Eagerly allocate staging textures and wgpu DX12 imports on `raw_device`
+    /// (`ID3D11Device*`), matching FFmpeg's shared D3D11VA decode device so VRAM
+    /// allocation runs during lookahead preflight before opening output files.
+    ///
+    /// # Safety
+    /// `raw_device` must be a valid non-null `ID3D11Device` COM pointer.
+    pub unsafe fn init_from_raw_device(
+        &mut self,
+        raw_device: *mut c_void,
+    ) -> Result<(), D3d11InteropError> {
+        if self.state.is_some() {
+            return Ok(());
+        }
+        if raw_device.is_null() {
+            return Err(D3d11InteropError::StagingCopy("null D3D11 device".into()));
+        }
+        // Retain a COM reference for the pool without taking ownership of the caller's pointer.
+        let borrowed = std::mem::ManuallyDrop::new(unsafe { ID3D11Device::from_raw(raw_device) });
+        let device = ID3D11Device::clone(&borrowed);
+        self.init_with_device(device)
+    }
+
     /// Initialize staging resources using FFmpeg's D3D11 device.
     ///
     /// Extracts the device from `src_texture` via `ID3D11DeviceChild::GetDevice`,
@@ -248,7 +270,10 @@ impl D3d11StagingPool {
         // textures on this same device ensures CopySubresourceRegion stays
         // within one device.
         let device = unsafe { src_texture.GetDevice()? };
+        self.init_with_device(device)
+    }
 
+    fn init_with_device(&mut self, device: ID3D11Device) -> Result<(), D3d11InteropError> {
         // Enable multithread protection on FFmpeg's device. FFmpeg's decode
         // threads and our staging thread share the immediate context. D3D11
         // immediate contexts are single-threaded by default; this adds an

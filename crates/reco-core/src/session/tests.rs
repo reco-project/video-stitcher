@@ -3457,7 +3457,8 @@ fn prepared_coverage_install_rejects_stale_geometry_and_aspect() {
     assert!(!s.is_coverage_ready());
     let prepared_err = super::PreparedCoverage::build(&broken, &vp(W, H));
     assert!(s.install_coverage(prepared_err));
-    assert!(s.is_coverage_ready());
+    assert!(!s.is_coverage_ready());
+    assert!(s.has_coverage_error());
     assert!(s.coverage_max_fov_degrees().is_none());
     s.set_constrained_look(true);
     assert!(

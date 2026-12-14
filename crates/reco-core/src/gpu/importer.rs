@@ -557,6 +557,19 @@ impl NativeImporter {
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
+    pub(crate) fn bind_d3d11_lookahead_device(
+        &mut self,
+        raw_device: *mut std::ffi::c_void,
+    ) -> Result<(), String> {
+        if let Some(pool) = self.d3d11_staging.as_mut() {
+            // SAFETY: `raw_device` is a live `ID3D11Device*` borrowed from the source's shared hw device.
+            unsafe { pool.init_from_raw_device(raw_device) }
+                .map_err(|e| format!("D3D11 staging pool: {e}"))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn begin_reads<'a>(
         gpu: &GpuContext,
         frame: &'a FrameSet,

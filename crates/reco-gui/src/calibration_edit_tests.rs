@@ -2271,3 +2271,127 @@ fn quick_recording_never_emits_unconstrained_pose_during_async_coverage_rebuild(
         run_case(bridge, true);
     }
 }
+
+#[test]
+fn failed_coverage_suppresses_recording_delivery_while_keeping_preview_editable() {
+    use reco_core::session::SinkOptions;
+    use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+    use reco_core::source::{FrameSet, Yuv420pData};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSink(Arc<AtomicUsize>);
+    impl OutputSink for CountingSink {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+    let app = RecoApp::new().unwrap();
+
+    let run_case = |bridge: PreviewBridge, with_preview_frame: bool| {
+        let mut state = AppState::new(crate::settings::GuiSettings::default());
+        state.calibration = Some(calibration());
+        state.use_constrained_look = true;
+        state.bridge = Some(bridge);
+
+        if with_preview_frame {
+            let make_yuv = || {
+                let y_len = 64 * 36;
+                let uv_len = y_len / 4;
+                Arc::new(Yuv420pData {
+                    y: vec![180u8; y_len],
+                    u: vec![128u8; uv_len],
+                    v: vec![128u8; uv_len],
+                    size: (64, 36),
+                })
+            };
+            let preview = state
+                .bridge
+                .as_mut()
+                .unwrap()
+                .session_mut()
+                .prepare_preview_frame(
+                    FrameSet::Yuv420p(vec![make_yuv(), make_yuv()]),
+                    Default::default(),
+                    &[0, 0],
+                )
+                .unwrap();
+            state.playback.set_preview_for_test(preview);
+        }
+
+        assert!(state.clamp_targets());
+        assert!(state.can_deliver_recording_frame());
+
+        let recorded_frames = Arc::new(AtomicUsize::new(0));
+        state
+            .bridge
+            .as_mut()
+            .unwrap()
+            .session_mut()
+            .add_sink(
+                Box::new(CountingSink(Arc::clone(&recorded_frames))),
+                SinkOptions::inline_lossy(),
+            )
+            .unwrap();
+        state.recording_clock = Some(RecordingClock::start());
+        assert!(state.is_recording());
+
+        // Break coverage mid-recording so no covered viewport exists.
+        assert!(state.edit_calibration(&app, |cal| {
+            for lens in &mut cal.lenses {
+                lens.cx = 1e9;
+            }
+        }));
+        assert!(state.clamp_targets());
+        let session = state.bridge.as_ref().unwrap().session();
+        assert!(
+            !session.is_coverage_ready(),
+            "failed coverage must not report is_coverage_ready == true"
+        );
+        assert!(session.has_coverage_error());
+        assert!(!state.can_deliver_recording_frame());
+
+        // Preview remains editable even though recording delivery is suppressed.
+        let before = state.pose.current_pose();
+        state.apply_pan(20.0, 10.0, 640.0, 360.0);
+        assert_ne!(before, state.pose.current_pose());
+        assert!(!state.can_deliver_recording_frame());
+
+        // render_current renders live preview without delivering to the recording sink.
+        let img = state.render_current();
+        if with_preview_frame {
+            assert!(img.is_some(), "preview must still render while editing");
+        }
+        assert_eq!(state.recording_frames, 0);
+
+        // Wait past the 50 ms trailing-frame threshold in stop_recording and ensure
+        // stop_recording ALSO suppresses unconstrained final-frame delivery.
+        std::thread::sleep(Duration::from_millis(60));
+        let _ = state.stop_recording();
+        assert_eq!(
+            recorded_frames.load(Ordering::SeqCst),
+            0,
+            "no unconstrained frame may reach the recording sink during render or stop_recording"
+        );
+    };
+
+    run_case(cpu_stereo_bridge(calibration(), (64, 36)), false);
+
+    if let Ok(gpu) = reco_core::gpu::GpuContext::new_blocking()
+        && let Ok(bridge) = PreviewBridge::new(gpu, calibration(), vec![(64, 36); 2], 64, 36)
+    {
+        run_case(bridge, true);
+    }
+}

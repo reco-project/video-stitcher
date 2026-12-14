@@ -187,10 +187,13 @@ impl Session {
     #[cfg(feature = "gpu")]
     fn prepare_native_lookahead_pool(
         &mut self,
+        source: &dyn FrameSource,
         lookahead: usize,
         fps: f64,
         image_budget: &mut ImageBudget,
     ) -> Result<(), SessionError> {
+        #[cfg(not(target_os = "windows"))]
+        let _ = source;
         let pool_size = crate::lookahead::pool_slots(lookahead).map_err(SessionError::Config)?;
         let per_slot = crate::lookahead::image_bytes(
             self.source_sizes(),
@@ -215,6 +218,12 @@ impl Session {
         self.gpu_exec()
             .create_lookahead_pool(pool_size, fmt)
             .map_err(SessionError::Config)?;
+        #[cfg(target_os = "windows")]
+        if let Some(raw_device) = source.d3d11_device_ptr() {
+            self.gpu_exec()
+                .bind_d3d11_lookahead_device(raw_device)
+                .map_err(SessionError::Config)?;
+        }
         self.admitted_native_lookahead = Some((lookahead, fmt));
         Ok(())
     }
@@ -259,7 +268,7 @@ impl Session {
         #[cfg(feature = "gpu")]
         if source.is_gpu_resident() {
             if crate::gpu::importer::NativeImporter::uses_lookahead_pool() {
-                self.prepare_native_lookahead_pool(lookahead, fps, &mut budget)?;
+                self.prepare_native_lookahead_pool(source, lookahead, fps, &mut budget)?;
                 return Ok(Some(budget));
             }
             let pool_size =

@@ -108,6 +108,27 @@ impl PreviewBridge {
         pose: reco_core::geometry::RenderPose,
         pts_us: Option<i64>,
     ) -> Result<slint::Image, SessionError> {
+        self.render_frame_inner(frame, pose, pts_us, true)
+    }
+
+    /// Render the prepared frame into a Slint preview image without delivering
+    /// to attached recording sinks (used to keep preview editable when
+    /// constrained-look coverage is unavailable during quick recording).
+    pub fn render_preview_only(
+        &mut self,
+        frame: &PreviewFrame,
+        pose: reco_core::geometry::RenderPose,
+    ) -> Result<slint::Image, SessionError> {
+        self.render_frame_inner(frame, pose, None, false)
+    }
+
+    fn render_frame_inner(
+        &mut self,
+        frame: &PreviewFrame,
+        pose: reco_core::geometry::RenderPose,
+        pts_us: Option<i64>,
+        deliver_to_sinks: bool,
+    ) -> Result<slint::Image, SessionError> {
         reco_core::profile_scope!("preview_render_frame");
         let device = self.session.gpu().expect("GPU preview session").device();
 
@@ -135,8 +156,12 @@ impl PreviewBridge {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Submit to the shared queue before Slint samples the texture.
-        self.session
-            .present_preview_frame(frame, pose, &view, pts_us)?;
+        if deliver_to_sinks {
+            self.session
+                .present_preview_frame(frame, pose, &view, pts_us)?;
+        } else {
+            self.session.render_to_view(frame, pose, &view)?;
+        }
 
         // Hand the texture to Slint. Ownership transfers; Slint releases
         // it when the Image is no longer referenced by any UI property.

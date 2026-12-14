@@ -102,31 +102,35 @@ pub(crate) fn run_camera(
     let capture_fps = cam_config.fps;
     #[cfg(feature = "autocam")]
     let tracking_mode = helpers::parse_tracking_mode(tracking)?;
-    // Reject FFmpeg network URLs and validate local destinations upfront before opening anything.
+    // Reject FFmpeg network URLs, normalize FFmpeg `file:` prefixes, and validate local
+    // destinations upfront before opening anything.
     anyhow::ensure!(
         !output.contains("://"),
         "Output path looks like a network URL. Only local file paths are supported.",
     );
-    let output_path = Path::new(output);
+    let output_path = reco_io::output::local_ffmpeg_path(Path::new(output));
     let calibration_path = Path::new(calibration);
     reco_io::output::validate_local_destination(output_path).map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
         !reco_io::output::paths_collide(output_path, calibration_path),
         "calibration and output paths must be distinct",
     );
-    if let Some(rp) = replay_path {
+    let replay_fs_path = if let Some(rp) = replay_path {
         anyhow::ensure!(
             !rp.contains("://"),
             "Replay path looks like a network URL. Only local file paths are supported.",
         );
-        let rp = Path::new(rp);
+        let rp = reco_io::output::local_ffmpeg_path(Path::new(rp));
         reco_io::output::validate_local_destination(rp).map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
             !reco_io::output::paths_collide(rp, output_path)
                 && !reco_io::output::paths_collide(rp, calibration_path),
             "calibration, replay and output paths must be distinct",
         );
-    }
+        Some(rp)
+    } else {
+        None
+    };
 
     let out_quality: reco_io::output::Quality = quality.parse().map_err(anyhow::Error::msg)?;
     let out_codec = codec
@@ -137,7 +141,7 @@ pub(crate) fn run_camera(
         c.parse()
             .map_err(|e: String| anyhow::anyhow!("{e} (expected mp4, fmp4, mkv, mov, or flv)"))?
     } else {
-        reco_io::output::Container::for_output(output)
+        reco_io::output::Container::for_output(output_path.to_str().unwrap_or(output))
     };
 
     let mut cal = reco_core::calibration::Calibration::from_file(Path::new(calibration))?;
@@ -302,7 +306,7 @@ pub(crate) fn run_camera(
     // renderer's internal plane textures (populated by
     // `queue.write_texture` on each frame), so replay works
     // regardless of whether the source is NV12 or I420.
-    let prepared_replay = if let Some(replay_path) = replay_path {
+    let prepared_replay = if let Some(replay_path) = replay_fs_path {
         let (out_w, out_h, is_scaled) = if let Some((w, h)) = replay_scale {
             (w, h, true)
         } else if capture_width > 1920 {
@@ -344,21 +348,14 @@ pub(crate) fn run_camera(
             ..Default::default()
         };
         let prepared = reco_io::stacked_video::replay::GpuAtlasRecorder::prepare(
-            Path::new(replay_path),
+            replay_path,
             encoder_config,
             atlas_w,
             atlas_h,
             replay_scale.is_some(),
         )
         .map_err(|e| anyhow::anyhow!("prepare GPU replay recorder: {e}"))?;
-        Some((
-            Path::new(replay_path),
-            prepared,
-            out_w,
-            out_h,
-            atlas_w,
-            atlas_h,
-        ))
+        Some((replay_path, prepared, out_w, out_h, atlas_w, atlas_h))
     } else {
         None
     };
@@ -789,6 +786,25 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("distinct"), "{err}");
         assert_eq!(std::fs::read(&primary).unwrap(), b"existing-primary-bytes");
+
+        // 2b. FFmpeg `file:` prefix aliasing calibration is rejected without touching calibration.
+        let original_cal = std::fs::read(&cal_path).unwrap();
+        let file_prefixed_cal = format!("file:{cal_str}");
+        let err = run_camera(
+            base_camera_config(cal_str, &file_prefixed_cal, Some(replay_str)),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("distinct"), "{err}");
+        assert_eq!(std::fs::read(&cal_path).unwrap(), original_cal);
+
+        let err = run_camera(
+            base_camera_config(cal_str, primary_str, Some(&file_prefixed_cal)),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("distinct"), "{err}");
+        assert_eq!(std::fs::read(&cal_path).unwrap(), original_cal);
 
         // 3. Invalid primary codec rejected before touching primary or replay.
         let mut bad_codec = base_camera_config(cal_str, primary_str, Some(replay_str));

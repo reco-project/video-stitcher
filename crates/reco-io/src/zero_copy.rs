@@ -223,6 +223,13 @@ impl NativeDelivery {
         }
     }
 
+    /// Raw `ID3D11Device*` backing D3D11VA zero-copy decode on Windows.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn d3d11_device_ptr(&self) -> Option<*mut std::ffi::c_void> {
+        let DeliveryKind::D3d11(device) = &self.kind;
+        device.lock().unwrap().d3d11_device_ptr()
+    }
+
     pub(crate) fn verify_frame(&self, decoder: &VideoDecoder) -> Result<(), DecodeError> {
         decoder.require_native(self.spec.backend, self.spec.hw_pix_fmt)
     }

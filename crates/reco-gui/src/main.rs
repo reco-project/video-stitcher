@@ -263,6 +263,8 @@ struct AppState {
     coverage_build_requested_gen: Option<u64>,
     /// Cached pose+coverage state from the last completed constraint to skip redundant checks.
     last_clamped_pose: Option<ClampedPoseKey>,
+    /// Whether the most recent pose constraint succeeded under the active coverage policy.
+    last_constraint_ok: bool,
     coverage_error_reported: bool,
     /// Interrupt flag for a running export. Set to true when the user
     /// clicks Cancel; the stitch job checks it between frames and aborts.
@@ -623,6 +625,7 @@ impl AppState {
             coverage_generation: 0,
             coverage_build_requested_gen: None,
             last_clamped_pose: None,
+            last_constraint_ok: true,
             coverage_error_reported: false,
             export_interrupted: Arc::new(AtomicBool::new(false)),
             export_thread: None,
@@ -1422,18 +1425,20 @@ impl AppState {
                 let _ = self.poll_coverage_worker();
                 let _ = self.clamp_targets();
             }
-            let pose = self.pose.current_pose();
-            if let Some(frame) = self.playback.preview()
-                && let Some(bridge) = self.bridge.as_mut()
-                && bridge.session().has_sinks()
-            {
-                match bridge.session_mut().render_prepared_frame(
-                    frame,
-                    pose,
-                    Some(clock.next_pts_us()),
-                ) {
-                    Ok(()) => self.recording_frames += 1,
-                    Err(e) => finish_err = Some(e.to_string()),
+            if self.can_deliver_recording_frame() {
+                let pose = self.pose.current_pose();
+                if let Some(frame) = self.playback.preview()
+                    && let Some(bridge) = self.bridge.as_mut()
+                    && bridge.session().has_sinks()
+                {
+                    match bridge.session_mut().render_prepared_frame(
+                        frame,
+                        pose,
+                        Some(clock.next_pts_us()),
+                    ) {
+                        Ok(()) => self.recording_frames += 1,
+                        Err(e) => finish_err = Some(e.to_string()),
+                    }
                 }
             }
         }
@@ -1469,11 +1474,24 @@ impl AppState {
                 .is_some_and(|bridge| bridge.session().has_sinks())
     }
 
+    /// Whether the active pose is certified for recording delivery under constrained look.
+    fn can_deliver_recording_frame(&self) -> bool {
+        if !self.use_constrained_look {
+            return true;
+        }
+        self.last_constraint_ok
+            && self
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.session().is_coverage_ready())
+    }
+
     fn invalidate_coverage_state(&mut self) {
         self.coverage_worker.invalidate();
         self.coverage_generation = self.coverage_generation.wrapping_add(1);
         self.coverage_build_requested_gen = None;
         self.last_clamped_pose = None;
+        self.last_constraint_ok = true;
     }
 
     fn schedule_coverage_build(&mut self) {
@@ -1483,7 +1501,7 @@ impl AppState {
         let Some(bridge) = self.bridge.as_ref() else {
             return;
         };
-        if bridge.session().is_coverage_ready() {
+        if bridge.session().is_coverage_ready() || bridge.session().has_coverage_error() {
             self.coverage_build_requested_gen = None;
             return;
         }
@@ -1499,8 +1517,16 @@ impl AppState {
     }
 
     fn poll_coverage_worker(&mut self) -> bool {
-        let Some(done) = self.coverage_worker.take_completed() else {
-            return false;
+        let done = match self.coverage_worker.poll() {
+            coverage_worker::CoveragePoll::Pending => return false,
+            coverage_worker::CoveragePoll::WorkerPanicked => {
+                log::warn!(
+                    "Coverage worker panicked during in-flight request; clearing pending state"
+                );
+                self.coverage_build_requested_gen = None;
+                return false;
+            }
+            coverage_worker::CoveragePoll::Ready(done) => *done,
         };
         let installed = self
             .bridge
@@ -1522,6 +1548,7 @@ impl AppState {
                 session.set_constrained_look(true);
                 self.pose.set_pose(fitted);
                 self.coverage_error_reported = false;
+                self.last_constraint_ok = true;
                 self.last_clamped_pose = Some(ClampedPoseKey {
                     current: fitted,
                     target: fitted,
@@ -1600,7 +1627,8 @@ impl AppState {
 
         let pose = self.pose.current_pose();
         let recording = self.is_recording();
-        let pts_us = if recording {
+        let deliver_recording = recording && self.can_deliver_recording_frame();
+        let pts_us = if deliver_recording {
             self.recording_clock
                 .as_mut()
                 .map(RecordingClock::next_pts_us)
@@ -1609,15 +1637,20 @@ impl AppState {
         };
         let bridge = self.bridge.as_mut()?;
 
-        match bridge.render_frame(frame, pose, pts_us) {
+        let render_result = if deliver_recording {
+            bridge.render_frame(frame, pose, pts_us)
+        } else {
+            bridge.render_preview_only(frame, pose)
+        };
+        match render_result {
             Ok(img) => {
-                if recording && pts_us.is_some() {
+                if deliver_recording && pts_us.is_some() {
                     self.recording_frames += 1;
                 }
                 Some(img)
             }
             Err(e) => {
-                if recording {
+                if deliver_recording {
                     log::error!("Recording render error: {e}");
                     self.recording_clock = None;
                     self.recording_error = Some(e.to_string());
@@ -1820,7 +1853,9 @@ impl AppState {
         let Some(bridge) = self.bridge.as_ref() else {
             return false;
         };
-        if !self.use_constrained_look || bridge.session().is_coverage_ready() {
+        let session = bridge.session();
+        if !self.use_constrained_look || session.is_coverage_ready() || session.has_coverage_error()
+        {
             return self.clamp_targets();
         }
         self.schedule_coverage_build();
@@ -1839,7 +1874,9 @@ impl AppState {
             return false;
         };
         let session = bridge.session_mut();
-        let ready = !self.use_constrained_look || session.is_coverage_ready();
+        let resolved = !self.use_constrained_look
+            || session.is_coverage_ready()
+            || session.has_coverage_error();
         let cap_bits = session.coverage_max_fov_degrees().map(f32::to_bits);
         let key = ClampedPoseKey {
             current: self.pose.current_pose(),
@@ -1850,7 +1887,7 @@ impl AppState {
         };
         let unprinted_cached_error =
             self.use_constrained_look && cap_bits.is_none() && !self.coverage_error_reported;
-        if ready && !unprinted_cached_error && self.last_clamped_pose == Some(key) {
+        if resolved && !unprinted_cached_error && self.last_clamped_pose == Some(key) {
             session.set_constrained_look(self.use_constrained_look);
             return true;
         }
@@ -1863,10 +1900,13 @@ impl AppState {
                     .push(Severity::Error, "Coverage unavailable", error.to_string());
                 self.coverage_error_reported = true;
             }
-            // Valid geometry remains editable even when no covered viewport exists.
+            self.last_constraint_ok = false;
+            // Valid geometry remains editable even when no covered viewport exists;
+            // recording delivery is gated separately by `can_deliver_recording_frame`.
             self.pose.set_pose(self.pose.target_pose());
         } else {
             self.coverage_error_reported = false;
+            self.last_constraint_ok = true;
         }
         let updated_cap_bits = session.coverage_max_fov_degrees().map(f32::to_bits);
         self.last_clamped_pose = Some(ClampedPoseKey {

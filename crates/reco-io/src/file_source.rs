@@ -644,6 +644,11 @@ impl FrameSource for FileSource {
         self.probe.rotations.clone()
     }
 
+    #[cfg(all(feature = "gpu", target_os = "windows"))]
+    fn d3d11_device_ptr(&self) -> Option<*mut std::ffi::c_void> {
+        self.inputs.backend.d3d11_device_ptr()
+    }
+
     fn start_decoding(&mut self) {
         if self.terminal.is_none()
             && let Err(error) = self.ensure_started()

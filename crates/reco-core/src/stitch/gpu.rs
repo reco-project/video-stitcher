@@ -779,6 +779,14 @@ impl GpuExecutor {
         )
     }
 
+    #[cfg(target_os = "windows")]
+    pub(crate) fn bind_d3d11_lookahead_device(
+        &mut self,
+        raw_device: *mut std::ffi::c_void,
+    ) -> Result<(), String> {
+        self.importer.bind_d3d11_lookahead_device(raw_device)
+    }
+
     pub(crate) fn draw_preview(
         &self,
         frame: &PreviewFrame,
