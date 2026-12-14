@@ -429,14 +429,18 @@ impl GpuExecutor {
 
     pub(crate) fn set_source_color(&mut self, color: YuvColor) {
         self.color = color;
-        let matrix = effective_delivery_matrix(self.color, self.output_color_mode);
-        self.set_delivery_matrix(matrix);
+        if self.delivery.is_none() {
+            let matrix = effective_delivery_matrix(self.color, self.output_color_mode);
+            self.set_delivery_matrix(matrix);
+        }
     }
 
     pub(crate) fn set_output_color_mode(&mut self, mode: OutputColorMode) {
         self.output_color_mode = mode;
-        let matrix = effective_delivery_matrix(self.color, self.output_color_mode);
-        self.set_delivery_matrix(matrix);
+        if self.delivery.is_none() {
+            let matrix = effective_delivery_matrix(self.color, self.output_color_mode);
+            self.set_delivery_matrix(matrix);
+        }
     }
 
     pub(crate) fn set_output_chart_override(

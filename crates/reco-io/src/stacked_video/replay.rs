@@ -205,24 +205,23 @@ impl ReplayRecordingSource {
             FrameSet::P010(cams) if cams.len() == 2 => {
                 let full_range = self.inner.is_full_range();
                 let to_frame = |c: &reco_core::source::P010Data| {
-                    let sample_to_u8 = |raw: u16, chroma: bool| -> u8 {
-                        let code = i32::from((raw >> 6) & 1023);
-                        let v = if !full_range {
-                            (code + 2) / 4
-                        } else if chroma {
-                            128 + ((code - 512) * 255 + 511).div_euclid(1023)
-                        } else {
-                            (code * 255 + 511) / 1023
-                        };
-                        v.clamp(0, 255) as u8
-                    };
-                    let y: Vec<u8> = c.y.iter().map(|&s| sample_to_u8(s, false)).collect();
+                    let y: Vec<u8> = c
+                        .y
+                        .iter()
+                        .map(|&s| {
+                            reco_core::render::color::downsample_p010_to_u8(s, full_range, false)
+                        })
+                        .collect();
                     let pairs = c.uv.len() / 2;
                     let mut u = Vec::with_capacity(pairs);
                     let mut v = Vec::with_capacity(pairs);
                     for pair in c.uv.chunks_exact(2) {
-                        u.push(sample_to_u8(pair[0], true));
-                        v.push(sample_to_u8(pair[1], true));
+                        u.push(reco_core::render::color::downsample_p010_to_u8(
+                            pair[0], full_range, true,
+                        ));
+                        v.push(reco_core::render::color::downsample_p010_to_u8(
+                            pair[1], full_range, true,
+                        ));
                     }
                     Yuv420pFrame {
                         y,

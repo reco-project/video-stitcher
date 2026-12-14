@@ -13,6 +13,12 @@ pub(crate) fn is_network_destination(path: &std::path::Path) -> bool {
         .is_some_and(|value| value.contains("://") && !value.starts_with("file://"))
 }
 
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn is_rtmp_destination(path: &std::path::Path) -> bool {
+    path.to_str()
+        .is_some_and(|value| value.starts_with("rtmp://") || value.starts_with("rtmps://"))
+}
+
 /// Video codec for the output stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -59,7 +65,7 @@ pub enum BitDepth {
     Ten,
 }
 
-/// Caller policy for output bit depth in [`crate::StitchConfig`].
+/// Caller policy for output bit depth in `StitchConfig`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BitDepthPolicy {
     /// Preserve 10-bit HEVC Main 10 for HDR passthrough on GPU; otherwise 8-bit.
@@ -96,7 +102,7 @@ impl fmt::Display for BitDepthPolicy {
     }
 }
 
-/// Caller policy for HDR-to-SDR tone-mapping in [`crate::StitchConfig`].
+/// Caller policy for HDR-to-SDR tone-mapping in `StitchConfig`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToneMapPolicy {
     /// Preserve HDR for 10-bit HEVC outputs; automatically apply BT.2390 SDR tone-mapping

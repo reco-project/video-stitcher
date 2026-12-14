@@ -244,6 +244,21 @@ pub fn apply_output_color(rgb: [f64; 3], color: YuvColor, mode: OutputColorMode)
     rgb_sdr.map(|c| bt709_oetf(c.clamp(0.0, 1.0)))
 }
 
+/// Downsample an MSB-aligned 10-bit P010 sample (`code << 6`) to an 8-bit sample,
+/// matching the limited-range and full-range luma/chroma rounding used by host decoders.
+#[inline]
+pub fn downsample_p010_to_u8(raw: u16, full_range: bool, chroma: bool) -> u8 {
+    let code = i32::from((raw >> 6) & 1023);
+    let sample = if !full_range {
+        (code + 2) / 4
+    } else if chroma {
+        128 + ((code - 512) * 255 + 511).div_euclid(1023)
+    } else {
+        (code * 255 + 511) / 1023
+    };
+    sample.clamp(0, 255) as u8
+}
+
 pub(crate) fn yuv_encode_range(color: YuvColor) -> (f32, f32, f32) {
     if color.full_range {
         (0.0, 255.0, 255.0)
@@ -631,5 +646,14 @@ pub(crate) mod tests {
             (mid[0] - expected_mid).abs() < 1e-5,
             "{mid:?} vs {expected_mid}"
         );
+
+        // P010 -> 8-bit downsampling matches limited and full-range luma/chroma endpoints.
+        assert_eq!(downsample_p010_to_u8(64 << 6, false, false), 16);
+        assert_eq!(downsample_p010_to_u8(940 << 6, false, false), 235);
+        assert_eq!(downsample_p010_to_u8(512 << 6, false, true), 128);
+        assert_eq!(downsample_p010_to_u8(768 << 6, true, false), 191);
+        assert_eq!(downsample_p010_to_u8(1023 << 6, true, false), 255);
+        assert_eq!(downsample_p010_to_u8(512 << 6, true, true), 128);
+        assert_eq!(downsample_p010_to_u8(1023 << 6, true, true), 255);
     }
 }

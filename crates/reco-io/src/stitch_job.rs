@@ -976,15 +976,15 @@ fn resolve_delivery_plan(
     gpu_rendering: bool,
 ) -> Result<DeliveryPlan, StitchError> {
     let source_is_hdr = source_color.is_hdr() || source_yuv.is_hdr();
-    let network_or_flv = container == Container::Flv
+    let flv_or_rtmp = container == Container::Flv
         || config.stream_url.is_some()
-        || crate::output::is_network_destination(output);
+        || crate::output::is_rtmp_destination(output);
     let encoder_forbids_10bit = config
         .encoder_name
         .as_deref()
         .is_some_and(|name| !VideoEncoder::supports_10bit_encoder(name));
     let target_forbids_10bit = !gpu_rendering
-        || network_or_flv
+        || flv_or_rtmp
         || config.codec.is_some_and(|c| c != Codec::HEVC)
         || encoder_forbids_10bit;
 
@@ -1039,7 +1039,7 @@ fn resolve_delivery_plan(
                 "10-bit export requires HEVC Main 10".into(),
             ));
         }
-        if network_or_flv {
+        if flv_or_rtmp {
             return Err(StitchError::Other(
                 "10-bit HEVC output is incompatible with FLV or RTMP".into(),
             ));
@@ -1047,8 +1047,10 @@ fn resolve_delivery_plan(
     }
 
     let tone_mapped = source_is_hdr && matches!(output_color_mode, OutputColorMode::ToneMapSdr(_));
-    let encoder_color = if tone_mapped || (bit_depth == BitDepth::Ten && source_color.is_empty()) {
+    let encoder_color = if tone_mapped {
         ColorMetadata::sdr_bt709()
+    } else if bit_depth == BitDepth::Ten && source_color.is_empty() {
+        ColorMetadata::from_yuv_color(source_yuv)
     } else {
         source_color
     };
@@ -1884,6 +1886,50 @@ mod tests {
         );
         assert_eq!(p.encoder_color, ColorMetadata::sdr_bt709());
         assert_eq!(p.delivery_matrix, YuvMatrix::Bt709);
+
+        // Supplied HDR source with empty FFmpeg metadata retains HDR VUI tags derived from source_yuv.
+        let p = resolve_delivery_plan(
+            ColorMetadata::default(),
+            hdr_yuv,
+            &StitchConfig::default(),
+            Container::Mp4,
+            mp4,
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.bit_depth, BitDepth::Ten);
+        assert_eq!(p.output_color_mode, OutputColorMode::Passthrough);
+        assert_eq!(p.encoder_color, hdr_meta);
+        assert_eq!(p.delivery_matrix, YuvMatrix::Bt2020Ncl);
+
+        // SRT (Matroska) permits 10-bit HEVC HDR passthrough on Auto and explicit BitDepthPolicy::Ten.
+        let srt = Path::new("srt://127.0.0.1:9000");
+        let p = resolve_delivery_plan(
+            hdr_meta,
+            hdr_yuv,
+            &StitchConfig::default(),
+            Container::Mkv,
+            srt,
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.bit_depth, BitDepth::Ten);
+        assert_eq!(p.output_color_mode, OutputColorMode::Passthrough);
+        assert_eq!(p.encoder_color, hdr_meta);
+        let p_forced = resolve_delivery_plan(
+            sdr_meta,
+            sdr_yuv,
+            &StitchConfig {
+                bit_depth: BitDepthPolicy::Ten,
+                ..Default::default()
+            },
+            Container::Mkv,
+            srt,
+            true,
+        )
+        .unwrap();
+        assert_eq!(p_forced.bit_depth, BitDepth::Ten);
+        assert_eq!(p_forced.encoder_color, ColorMetadata::sdr_bt709());
 
         // Explicit contradictions fail fast.
         for (cfg, container, path, gpu, needle) in [

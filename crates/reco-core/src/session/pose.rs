@@ -246,6 +246,7 @@ impl Session {
         frame
             .validate_host_images(self.source_sizes())
             .map_err(SessionError::Config)?;
+        let full_range = self.executor.source_color().full_range;
         let p010_scratch: Vec<crate::source::Nv12Data> = match frame {
             FrameSet::P010(cams) => cams
                 .iter()
@@ -253,12 +254,12 @@ impl Session {
                     size: d.size,
                     y: d.y
                         .iter()
-                        .map(|&s| (((u32::from(s) >> 6) + 2) / 4).min(255) as u8)
+                        .map(|&s| crate::render::color::downsample_p010_to_u8(s, full_range, false))
                         .collect(),
                     uv: d
                         .uv
                         .iter()
-                        .map(|&s| (((u32::from(s) >> 6) + 2) / 4).min(255) as u8)
+                        .map(|&s| crate::render::color::downsample_p010_to_u8(s, full_range, true))
                         .collect(),
                 })
                 .collect(),

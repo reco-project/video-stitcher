@@ -99,6 +99,9 @@ impl Session {
     /// Create a session around a pre-configured CPU or GPU [`Executor`].
     pub fn with_executor(executor: Executor) -> Self {
         log::info!("Session constructed over '{}' executor", executor.name());
+        let delivery_matrix =
+            effective_delivery_matrix(executor.source_color(), executor.output_color_mode());
+        let delivery_color = YuvColor::delivery(delivery_matrix);
         Self {
             sinks: Vec::new(),
             #[cfg(feature = "gpu")]
@@ -134,7 +137,7 @@ impl Session {
             telemetry_sink: None,
             retired_sinks: Vec::new(),
             delivery_delay_frames: 0,
-            delivery_color: YuvColor::default(),
+            delivery_color,
             #[cfg(feature = "gpu")]
             current_vram_slot: None,
             #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]

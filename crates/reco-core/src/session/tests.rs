@@ -1851,3 +1851,81 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
     }
     assert!(all.len() == 8 && all[0].0 != all[1].0 && all[..4] == all[4..]);
 }
+
+#[test]
+fn preconfigured_cpu_color_and_gpu_mid_recording_tonemap_switch_preserve_delivery() {
+    use crate::render::color::{YuvColor, YuvMatrix};
+
+    let bt601 = YuvColor {
+        matrix: YuvMatrix::Bt601,
+        ..Default::default()
+    };
+    let img = Arc::new(Yuv420pData {
+        size: (W, H),
+        y: vec![150; (W * H) as usize],
+        u: vec![64; (W * H / 4) as usize],
+        v: vec![200; (W * H / 4) as usize],
+    });
+    let colored = FrameSet::Yuv420p(vec![img.clone(), img]);
+
+    // Preconfigured CPU executor preserves its delivery matrix when wrapped in Session.
+    let mut cpu_pre = CpuExecutor::new(stereo_cal(), vp(W, H), vec![(W, H); 2], false).unwrap();
+    cpu_pre.set_source_color(bt601);
+    let mut s_pre = Session::with_executor(Executor::Cpu(Box::new(cpu_pre)));
+    s_pre.set_constrained_look(false);
+    let (sink_pre, cap_pre, _) = TestSink::new("pre");
+    s_pre
+        .add_sink(Box::new(sink_pre), SinkOptions::inline_lossy())
+        .unwrap();
+    s_pre
+        .render_frame(&colored, RenderPose::default(), Some(0))
+        .unwrap();
+    s_pre.finish().unwrap();
+
+    let mut s_post = stereo_session();
+    s_post.set_source_color(bt601);
+    let (sink_post, cap_post, _) = TestSink::new("post");
+    s_post
+        .add_sink(Box::new(sink_post), SinkOptions::inline_lossy())
+        .unwrap();
+    s_post
+        .render_frame(&colored, RenderPose::default(), Some(0))
+        .unwrap();
+    s_post.finish().unwrap();
+    assert_eq!(cap_pre.lock().unwrap()[0].0, cap_post.lock().unwrap()[0].0);
+
+    // Switching tone-map mode mid-recording on GPU must flush queued frames, not drop them.
+    #[cfg(feature = "gpu")]
+    if let Some(gpu) = gpu_or_skip() {
+        use crate::render::color::{
+            ColorPrimaries, ColorTransfer, OutputColorMode, ToneMapOperator,
+        };
+        let mut s = gpu_session(
+            &gpu,
+            crate::render::renderer::InputFormat::Yuv420p,
+            crate::gpu::OutputFormat::Rgba8Unorm,
+        );
+        let hlg = YuvColor {
+            matrix: YuvMatrix::Bt2020Ncl,
+            transfer: ColorTransfer::Hlg,
+            primaries: ColorPrimaries::Bt2020,
+            ..Default::default()
+        };
+        s.set_source_color(hlg);
+        let (sink, cap, _) = TestSink::new("gpu_switch");
+        s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+            .unwrap();
+        s.render_frame(&colored, RenderPose::default(), Some(0))
+            .unwrap();
+        s.render_frame(&colored, RenderPose::default(), Some(1))
+            .unwrap();
+        s.set_output_color_mode(OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390));
+        s.render_frame(&colored, RenderPose::default(), Some(2))
+            .unwrap();
+        s.render_frame(&colored, RenderPose::default(), Some(3))
+            .unwrap();
+        s.finish().unwrap();
+        let pts: Vec<Option<i64>> = cap.lock().unwrap().iter().map(|f| f.2).collect();
+        assert_eq!(pts, vec![Some(0), Some(1), Some(2), Some(3)]);
+    }
+}
