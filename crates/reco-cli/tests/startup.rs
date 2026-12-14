@@ -524,6 +524,208 @@ fn trace_path_collisions_protect_derived_cli_outputs() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(feature = "profiling")]
+#[test]
+fn trace_path_collisions_handle_utf8_nested_file_prefixes_trailing_space_and_models() {
+    let dir =
+        std::env::temp_dir().join(format!("reco-cli-trace-utf8-models-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+
+    let cal = dir.join("match.json");
+    let utf8_out = dir.join("match_é.mp4");
+    let utf8_in = dir.join("équipe.mp4");
+    let nested_clip = dir.join("clip.mp4");
+    let right = dir.join("right.mp4");
+    let model_dir = dir.join("models").join("yolo");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let model_bin = model_dir.join("model.ncnn.bin");
+    let engine_labels = dir.join("foo.labels");
+
+    std::fs::write(&cal, b"sentinel cal").unwrap();
+    std::fs::write(&utf8_in, b"sentinel utf8 in").unwrap();
+    std::fs::write(&nested_clip, b"sentinel nested clip").unwrap();
+    std::fs::write(&right, b"sentinel right").unwrap();
+    std::fs::write(&model_bin, b"sentinel ncnn bin").unwrap();
+    std::fs::write(&engine_labels, b"sentinel trt labels").unwrap();
+
+    // Multibyte UTF-8 output and `file:///` input must never panic and must reject collisions.
+    let utf8_raw = utf8_in.to_string_lossy().replace('\\', "/");
+    let utf8_url = if utf8_raw.starts_with('/') {
+        format!("file://{utf8_raw}")
+    } else {
+        format!("file:///{utf8_raw}")
+    };
+    let utf8_non_colliding = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+        .current_dir(&dir)
+        .env("RECO_TRACE_PATH", dir.join("ok-trace.json"))
+        .args([
+            "stitch",
+            "file:///capture/équipe.mp4",
+            "-c",
+            "match.json",
+            "-o",
+            "match_é.mp4",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(
+        utf8_non_colliding.status.code(),
+        Some(101),
+        "UTF-8 paths must not panic: {utf8_non_colliding:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&utf8_non_colliding.stderr).contains("panicked"),
+        "{utf8_non_colliding:?}"
+    );
+
+    for (label, trace_dest) in [
+        ("UTF-8 file:/// input", utf8_in.as_path()),
+        ("UTF-8 output", utf8_out.as_path()),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", trace_dest)
+            .arg("stitch")
+            .arg(&utf8_url)
+            .args(["-c", "match.json", "-o", "match_é.mp4"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("must be distinct"),
+            "{label}: {output:?}"
+        );
+    }
+    assert_eq!(std::fs::read(&utf8_in).unwrap(), b"sentinel utf8 in");
+    assert!(!utf8_out.exists());
+
+    // Iterative `file:file:` prefix stripping after `SourceSpec::parse_inputs`.
+    let nested_output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+        .current_dir(&dir)
+        .env("RECO_TRACE_PATH", &nested_clip)
+        .args([
+            "stitch",
+            "file:file:clip.mp4",
+            "-c",
+            "match.json",
+            "-o",
+            "out.mp4",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(nested_output.status.code(), Some(1), "{nested_output:?}");
+    assert!(
+        String::from_utf8_lossy(&nested_output.stderr).contains("must be distinct"),
+        "{nested_output:?}"
+    );
+    assert_eq!(
+        std::fs::read(&nested_clip).unwrap(),
+        b"sentinel nested clip"
+    );
+
+    // Direct FFmpeg arguments preserve trailing spaces (`calibrate 'file:clip.mp4 '`).
+    #[cfg(unix)]
+    {
+        let trailing_space = dir.join("clip.mp4 ");
+        std::fs::write(&trailing_space, b"sentinel trailing space").unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", "clip.mp4 ")
+            .args(["calibrate", "file:clip.mp4 ", "right.mp4", "-o", "out.json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("must be distinct"),
+            "{output:?}"
+        );
+        assert_eq!(
+            std::fs::read(&trailing_space).unwrap(),
+            b"sentinel trailing space"
+        );
+    }
+
+    // `--model` bundle directory (`models/yolo/model.ncnn.bin`) and `.labels` sidecar (`foo.labels`).
+    for (label, model_arg, trace_dest) in [
+        (
+            "stitch ncnn model bundle",
+            "models/yolo",
+            model_bin.as_path(),
+        ),
+        (
+            "stitch trt labels sidecar",
+            "foo.engine",
+            engine_labels.as_path(),
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", trace_dest)
+            .args([
+                "stitch",
+                "clip.mp4",
+                "-c",
+                "match.json",
+                "-o",
+                "out.mp4",
+                "--model",
+                model_arg,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("must be distinct"),
+            "{label}: {output:?}"
+        );
+    }
+
+    #[cfg(feature = "gstreamer")]
+    for (label, model_arg, trace_dest) in [
+        (
+            "camera ncnn model bundle",
+            "models/yolo",
+            model_bin.as_path(),
+        ),
+        (
+            "camera trt labels sidecar",
+            "foo.engine",
+            engine_labels.as_path(),
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reco"))
+            .current_dir(&dir)
+            .env("RECO_TRACE_PATH", trace_dest)
+            .args([
+                "camera",
+                "--left-device",
+                "0",
+                "--right-device",
+                "1",
+                "-c",
+                "match.json",
+                "-o",
+                "out.mp4",
+                "--model",
+                model_arg,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("must be distinct"),
+            "{label}: {output:?}"
+        );
+    }
+
+    assert_eq!(std::fs::read(&model_bin).unwrap(), b"sentinel ncnn bin");
+    assert_eq!(
+        std::fs::read(&engine_labels).unwrap(),
+        b"sentinel trt labels"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn export_collisions_leave_inputs_intact() {
     use reco_core::calibration::{Calibration, Framing, Lens};

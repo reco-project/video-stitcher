@@ -55,6 +55,10 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-log = { workspace = true }
 tracing-chrome = { version = "0.7", optional = true }
-same-file = { version = "1", optional = true }
 ctrlc = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg"], optional = true }
+
+# Unix trace-collision checks compare (dev, ino) via `stat(2)` so named pipes
+# (FIFOs) never block on `open(2)`. Non-Unix targets use `same-file`.
+[target.'cfg(not(unix))'.dependencies]
+same-file = { version = "1", optional = true }

@@ -1982,7 +1982,21 @@ fn cpu_render_frame_reuses_full_sized_nv12_pool_buffer() {
     let recorded = seen.lock().unwrap();
     assert_eq!(recorded.len(), 2);
     assert_eq!(recorded[0], (recorded[1].0, expected_len));
-    let recycled = session.delivery_pool.checkout(expected_len);
+    let mut recycled = session.delivery_pool.checkout(expected_len);
     assert_eq!(recycled.as_ptr() as usize, recorded[0].0);
     assert_eq!(recycled.len(), expected_len);
+    // Matching-size checkout preserves the recycled payload without truncating or re-zeroing.
+    assert!(recycled.iter().any(|&b| b != 0));
+    recycled.fill(0xA5);
+    session.delivery_pool.recycle(recycled);
+
+    let reused = session.delivery_pool.checkout(expected_len);
+    assert_eq!(reused.as_ptr() as usize, recorded[0].0);
+    assert_eq!(reused.len(), expected_len);
+    assert!(reused.iter().all(|&b| b == 0xA5));
+
+    // Contrast with `checkout(0)`, which truncates the buffer and forces a full re-zero on resize.
+    session.delivery_pool.recycle(reused);
+    let truncated = session.delivery_pool.checkout(0);
+    assert!(truncated.is_empty());
 }

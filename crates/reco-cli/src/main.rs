@@ -680,10 +680,10 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
             if let Some(replay) = replay {
                 protected.push_ffmpeg_path(replay);
             }
-            for opt in [model, events, trajectory, panner_config]
-                .into_iter()
-                .flatten()
-            {
+            if let Some(model) = model {
+                protected.push_model(model);
+            }
+            for opt in [events, trajectory, panner_config].into_iter().flatten() {
                 protected.push_literal(opt);
             }
         }
@@ -729,7 +729,10 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
                 protected.push_literal(dir.join(snapshot::SNAPSHOT_FILE));
                 protected.push_literal(dir.join(snapshot::SNAPSHOT_TMP_FILE));
             }
-            for opt in [model, left_lens_profile, right_lens_profile]
+            if let Some(model) = model {
+                protected.push_model(model);
+            }
+            for opt in [left_lens_profile, right_lens_profile]
                 .into_iter()
                 .flatten()
             {

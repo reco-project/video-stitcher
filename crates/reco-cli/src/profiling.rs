@@ -60,66 +60,133 @@ pub(super) struct ProtectedPaths {
 }
 
 impl ProtectedPaths {
+    fn push_unique_file(&mut self, path: PathBuf) {
+        if !path.as_os_str().is_empty() && !self.files.contains(&path) {
+            self.files.push(path);
+        }
+    }
+
     /// Protect a literal filesystem path without stripping `file:` prefixes.
     pub(super) fn push_literal(&mut self, path: impl Into<PathBuf>) {
-        self.files.push(path.into());
+        self.push_unique_file(path.into());
     }
 
-    /// Protect an FFmpeg-opened file or URL (`file://localhost/...`, `file://...`,
-    /// case-insensitive `FILE:` / `file:`), protecting both the resolved local path and the
-    /// literal path when they differ.
+    /// Protect an FFmpeg-opened file or URL without trimming whitespace:
+    /// - preserves the literal path,
+    /// - iteratively strips `file:` / case-insensitive `FILE:` prefixes (so `file:file:clip.mp4`
+    ///   protects `file:file:clip.mp4`, `file:clip.mp4`, and `clip.mp4`), and
+    /// - protects both FFmpeg's verbatim `file:`-stripped path (e.g. `//localhost/...`) and
+    ///   the normalized RFC 8089 local path (`/...` or Windows drive path).
     pub(super) fn push_ffmpeg_path(&mut self, raw: &str) {
-        if let Some(resolved) = resolve_ffmpeg_file_url(raw) {
-            self.files.push(resolved);
+        if raw.is_empty() {
+            return;
         }
-        let literal = PathBuf::from(raw);
-        if self.files.last() != Some(&literal) {
-            self.files.push(literal);
+        self.push_unique_file(PathBuf::from(raw));
+        let mut current = raw;
+        while let Some(rest) = strip_ascii_prefix_ignore_case(current, "file:") {
+            if rest.is_empty() {
+                break;
+            }
+            // FFmpeg's `file:` protocol strips `file:` verbatim (including `//localhost/...`).
+            self.push_unique_file(PathBuf::from(rest));
+            if let Some(after_slashes) = rest.strip_prefix("//") {
+                if let Some(tail) = strip_ascii_prefix_ignore_case(after_slashes, "localhost/") {
+                    if !tail.is_empty() {
+                        let local = format!("/{tail}");
+                        let local = strip_windows_file_url_slash(&local);
+                        if !local.is_empty() && local != "/" {
+                            self.push_unique_file(PathBuf::from(local));
+                        }
+                    }
+                } else if after_slashes.starts_with('/') {
+                    let local = strip_windows_file_url_slash(after_slashes);
+                    if !local.is_empty() && local != "/" {
+                        self.push_unique_file(PathBuf::from(local));
+                    }
+                }
+            }
+            current = rest;
         }
     }
 
-    /// Protect `SourceSpec`-parsed inputs (`Stitch` and `Preview`), falling back to
-    /// segment-by-segment FFmpeg URL resolution when the full input list is partially invalid.
+    fn push_ffmpeg_from_path(&mut self, path: &Path) {
+        if let Some(raw) = path.to_str() {
+            self.push_ffmpeg_path(raw);
+        } else {
+            self.push_unique_file(path.to_path_buf());
+        }
+    }
+
+    /// Protect `SourceSpec`-parsed inputs (`Stitch` and `Preview`), expanding FFmpeg `file:`
+    /// prefixes even after `SourceSpec::parse_inputs` and falling back segment-by-segment when
+    /// the full input list is partially invalid.
     pub(super) fn push_source_inputs(&mut self, inputs: &[String]) {
         if let Ok(spec) = reco_io::SourceSpec::parse_inputs(inputs) {
             for path in spec.file_paths() {
-                self.files.push(path.to_path_buf());
+                self.push_ffmpeg_from_path(path);
             }
-            return;
         }
         for raw in inputs {
-            for seg in raw.split(';') {
-                let seg = seg.trim();
-                if seg.is_empty() {
+            for raw_seg in raw.split(';') {
+                let trimmed = raw_seg.trim();
+                if trimmed.is_empty() {
                     continue;
                 }
-                if let Ok(file_input) = seg.parse::<reco_io::FileInput>() {
-                    self.files.extend(file_input.segments().iter().cloned());
-                } else if let Some(resolved) = resolve_ffmpeg_file_url(seg) {
-                    self.files.push(resolved);
-                    let literal = PathBuf::from(seg);
-                    if self.files.last() != Some(&literal) {
-                        self.files.push(literal);
+                if has_non_file_uri_scheme(trimmed) {
+                    continue;
+                }
+                if let Ok(file_input) = trimmed.parse::<reco_io::FileInput>() {
+                    for path in file_input.segments() {
+                        self.push_ffmpeg_from_path(path);
                     }
-                } else if !has_uri_scheme(seg) {
-                    self.files.push(PathBuf::from(seg));
+                }
+                self.push_ffmpeg_path(trimmed);
+                if raw_seg != trimmed && !has_non_file_uri_scheme(raw_seg) {
+                    self.push_ffmpeg_path(raw_seg);
                 }
             }
         }
     }
 
     /// Protect a directory itself and every path resolving inside it.
-    #[cfg(any(feature = "gstreamer", test))]
     pub(super) fn push_directory(&mut self, dir: impl Into<PathBuf>) {
-        self.directories.push(dir.into());
+        let dir = dir.into();
+        if !dir.as_os_str().is_empty() && !self.directories.contains(&dir) {
+            self.directories.push(dir);
+        }
+    }
+
+    /// Protect a `--model` file or bundle directory (such as NCNN `model.ncnn.{param,bin}`)
+    /// and its sibling `.labels` sidecar (`model.with_extension("labels")`).
+    pub(super) fn push_model(&mut self, model: impl Into<PathBuf>) {
+        let model = model.into();
+        self.push_literal(&model);
+        self.push_directory(&model);
+        if model.is_dir() {
+            self.push_literal(model.join("model.ncnn.param"));
+            self.push_literal(model.join("model.ncnn.bin"));
+        }
+        let labels = model.with_extension("labels");
+        if labels != model {
+            self.push_literal(labels);
+        }
     }
 
     /// Protect a target saved with `save_with_archive` and its sibling atomic temp files.
     pub(super) fn push_atomic_save_target(&mut self, target: impl Into<PathBuf>) {
         let target = target.into();
-        self.files.push(target.clone());
-        self.atomic_save_targets.push(target);
+        self.push_unique_file(target.clone());
+        if !self.atomic_save_targets.contains(&target) {
+            self.atomic_save_targets.push(target);
+        }
     }
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    let head = s.as_bytes().get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix.as_bytes())
+        .then(|| &s[prefix.len()..])
 }
 
 fn strip_windows_file_url_slash(path: &str) -> &str {
@@ -136,53 +203,25 @@ fn strip_windows_file_url_slash(path: &str) -> &str {
     }
 }
 
-fn has_uri_scheme(raw: &str) -> bool {
-    let Some(idx) = raw.find("://") else {
-        return false;
-    };
+fn extract_uri_scheme(raw: &str) -> Option<&str> {
+    let idx = raw.find("://")?;
     if idx < 2 {
-        return false;
+        return None;
     }
     let bytes = &raw.as_bytes()[..idx];
-    bytes[0].is_ascii_alphabetic()
+    if bytes[0].is_ascii_alphabetic()
         && bytes[1..]
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some(&raw[..idx])
+    } else {
+        None
+    }
 }
 
-fn resolve_ffmpeg_file_url(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        let rest = &trimmed[7..];
-        if rest.is_empty()
-            || rest.eq_ignore_ascii_case("localhost")
-            || rest.eq_ignore_ascii_case("localhost/")
-        {
-            return None;
-        }
-        let local = if rest.len() > "localhost/".len()
-            && rest[.."localhost/".len()].eq_ignore_ascii_case("localhost/")
-        {
-            format!("/{}", &rest["localhost/".len()..])
-        } else if rest.starts_with('/') {
-            rest.to_string()
-        } else {
-            // FFmpeg's `file:` protocol strips `file:` verbatim when no authority applies.
-            return Some(PathBuf::from(&trimmed[5..]));
-        };
-        let local = strip_windows_file_url_slash(&local);
-        if local.is_empty() || local == "/" {
-            return None;
-        }
-        return Some(PathBuf::from(local));
-    }
-    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("file:") {
-        let rest = &trimmed[5..];
-        if !rest.is_empty() {
-            return Some(PathBuf::from(rest));
-        }
-    }
-    None
+fn has_non_file_uri_scheme(raw: &str) -> bool {
+    extract_uri_scheme(raw).is_some_and(|scheme| !scheme.eq_ignore_ascii_case("file"))
 }
 
 enum OwnedComponent {
@@ -277,13 +316,89 @@ fn resolve_for_collision(path: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn fold_path_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+fn resolved_paths_equal(first: &Path, second: &Path) -> bool {
+    if first == second {
+        return true;
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        fold_path_components(first) == fold_path_components(second)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+fn resolved_path_starts_with(path: &Path, dir: &Path) -> bool {
+    if path.starts_with(dir) {
+        return true;
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let p = fold_path_components(path);
+        let d = fold_path_components(dir);
+        p.len() >= d.len() && p[..d.len()] == d[..]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+#[cfg(unix)]
+fn is_same_file_nonblocking(first: &Path, second: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // Compare `(st_dev, st_ino)` via `stat(2)` without calling `open(2)` so named pipes
+    // (FIFOs) never block startup validation.
+    let (Ok(a), Ok(b)) = (std::fs::metadata(first), std::fs::metadata(second)) else {
+        return false;
+    };
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn is_same_file_nonblocking(first: &Path, second: &Path) -> bool {
+    same_file::is_same_file(first, second).unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn opened_file_matches_path(file: &std::fs::File, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(a), Ok(b)) = (file.metadata(), std::fs::metadata(other)) else {
+        return false;
+    };
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn opened_file_matches_path(file: &std::fs::File, other: &Path) -> bool {
+    let Ok(cloned) = file.try_clone() else {
+        return false;
+    };
+    let (Ok(a), Ok(b)) = (
+        same_file::Handle::from_file(cloned),
+        same_file::Handle::from_path(other),
+    ) else {
+        return false;
+    };
+    a == b
+}
+
 fn paths_collide(first: &Path, second: &Path) -> bool {
-    if first == second || same_file::is_same_file(first, second).unwrap_or(false) {
+    if first == second || is_same_file_nonblocking(first, second) {
         return true;
     }
     resolve_for_collision(first)
         .zip(resolve_for_collision(second))
-        .is_some_and(|(a, b)| a == b)
+        .is_some_and(|(a, b)| resolved_paths_equal(&a, &b))
 }
 
 fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
@@ -292,7 +407,9 @@ fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
     }
     resolve_for_collision(path)
         .zip(resolve_for_collision(dir))
-        .is_some_and(|(resolved_path, resolved_dir)| resolved_path.starts_with(&resolved_dir))
+        .is_some_and(|(resolved_path, resolved_dir)| {
+            resolved_path_starts_with(&resolved_path, &resolved_dir)
+        })
 }
 
 fn collides_with_atomic_temp_sibling(trace: &Path, target: &Path) -> bool {
@@ -306,7 +423,10 @@ fn collides_with_atomic_temp_sibling(trace: &Path, target: &Path) -> bool {
     let Some(resolved_target_parent) = resolve_for_collision(target_parent) else {
         return false;
     };
-    if resolved_trace.parent() != Some(resolved_target_parent.as_path()) {
+    let Some(trace_parent) = resolved_trace.parent() else {
+        return false;
+    };
+    if !resolved_paths_equal(trace_parent, &resolved_target_parent) {
         return false;
     }
     let Some(trace_name) = resolved_trace.file_name().and_then(|n| n.to_str()) else {
@@ -317,10 +437,21 @@ fn collides_with_atomic_temp_sibling(trace: &Path, target: &Path) -> bool {
         .and_then(|n| n.to_str())
         .unwrap_or("calibration");
     let prefix = format!(".{stem}.");
-    let Some(middle) = trace_name
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let middle = {
+        let folded_name = trace_name.to_lowercase();
+        let folded_prefix = prefix.to_lowercase();
+        folded_name
+            .strip_prefix(&folded_prefix)
+            .and_then(|s| s.strip_suffix(".tmp"))
+            .map(str::to_owned)
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let middle = trace_name
         .strip_prefix(&prefix)
         .and_then(|s| s.strip_suffix(".tmp"))
-    else {
+        .map(str::to_owned);
+    let Some(middle) = middle else {
         return false;
     };
     let Some((pid, seq)) = middle.split_once('.') else {
@@ -369,13 +500,87 @@ fn validate_trace_path(trace: &Path, protected: &ProtectedPaths) -> anyhow::Resu
     Ok(())
 }
 
+fn verify_opened_trace_file(
+    file: std::fs::File,
+    created_new: bool,
+    path: &Path,
+    protected: &ProtectedPaths,
+) -> anyhow::Result<std::fs::File> {
+    let mut collision = None;
+    for other in &protected.files {
+        if opened_file_matches_path(&file, other) {
+            collision = Some(format!(
+                "profiling trace path {} must be distinct from command inputs and outputs ({})",
+                path.display(),
+                other.display()
+            ));
+            break;
+        }
+    }
+    if collision.is_none() {
+        for dir in &protected.directories {
+            if opened_file_matches_path(&file, dir) {
+                collision = Some(format!(
+                    "profiling trace path {} must be distinct from command directory ({})",
+                    path.display(),
+                    dir.display()
+                ));
+                break;
+            }
+        }
+    }
+    if collision.is_none()
+        && let Err(err) = validate_trace_path(path, protected)
+    {
+        collision = Some(err.to_string());
+    }
+    if let Some(message) = collision {
+        // Drop the handle before unlinking so Windows allows deleting a newly created file.
+        drop(file);
+        if created_new {
+            let _ = std::fs::remove_file(path);
+        }
+        bail!("{message}");
+    }
+    Ok(file)
+}
+
+/// Open the profiling trace destination without truncating until post-open identity checks
+/// confirm it does not alias any protected path (closing case-insensitive volume and TOCTOU
+/// gaps).
+fn open_trace_file(path: &Path, protected: &ProtectedPaths) -> anyhow::Result<std::fs::File> {
+    validate_trace_path(path, protected)?;
+    let (file, created_new) = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => (file, true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(false)
+                .open(path)
+                .with_context(|| format!("create profiling trace {}", path.display()))?;
+            (file, false)
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("create profiling trace {}", path.display()));
+        }
+    };
+    let file = verify_opened_trace_file(file, created_new, path, protected)?;
+    if !created_new && file.metadata().is_ok_and(|meta| meta.is_file()) {
+        file.set_len(0)
+            .with_context(|| format!("truncate profiling trace {}", path.display()))?;
+    }
+    Ok(file)
+}
+
 /// Start tracing after argument parsing, composing `ChromeLayer` alongside the
 /// standard `fmt` layer and `LogTracer` bridge so `log::*` diagnostics remain visible.
 pub(super) fn init(json_stdout: bool, protected: &ProtectedPaths) -> anyhow::Result<Guard> {
     let path = trace_path();
-    validate_trace_path(&path, protected)?;
-    let writer = std::fs::File::create(&path)
-        .with_context(|| format!("create profiling trace {}", path.display()))?;
+    let writer = open_trace_file(&path, protected)?;
     let (chrome_layer, flush) = tracing_chrome::ChromeLayerBuilder::new()
         .writer(writer)
         .include_args(true)
@@ -701,49 +906,63 @@ mod tests {
     fn protected_paths_resolve_ffmpeg_urls_and_preserve_literal_file_prefix() {
         let mut protected = super::ProtectedPaths::default();
         protected.push_source_inputs(&[
-            "file://localhost/tmp/a.mp4;FILE:/tmp/b.mp4".to_string(),
+            "file://localhost/tmp/a.mp4;FILE:/tmp/b.mp4;file:file:clip.mp4".to_string(),
             "http://unsupported.invalid/stream".to_string(),
+            "rtsp://user:secret@10.0.0.1/live".to_string(),
         ]);
+        for expected in [
+            "/tmp/a.mp4",
+            "//localhost/tmp/a.mp4",
+            "/tmp/b.mp4",
+            "file:file:clip.mp4",
+            "file:clip.mp4",
+            "clip.mp4",
+        ] {
+            assert!(
+                protected
+                    .files
+                    .contains(&std::path::PathBuf::from(expected)),
+                "missing expected protected input {expected}: {:?}",
+                protected.files
+            );
+        }
         assert!(
-            protected
+            !protected
                 .files
-                .contains(&std::path::PathBuf::from("/tmp/a.mp4"))
-        );
-        assert!(
-            protected
-                .files
-                .contains(&std::path::PathBuf::from("/tmp/b.mp4"))
+                .iter()
+                .any(|p| p.to_string_lossy().contains("secret")),
+            "RTSP credentials must never enter protected path list"
         );
 
         let mut ffmpeg = super::ProtectedPaths::default();
         ffmpeg.push_ffmpeg_path("file://localhost/tmp/out.mp4");
         ffmpeg.push_ffmpeg_path("FILE:/tmp/replay.mp4");
         ffmpeg.push_ffmpeg_path("file:///C:/videos/win.mp4");
-        assert!(
-            ffmpeg
-                .files
-                .contains(&std::path::PathBuf::from("/tmp/out.mp4"))
-        );
-        assert!(
-            ffmpeg
-                .files
-                .contains(&std::path::PathBuf::from("file://localhost/tmp/out.mp4"))
-        );
-        assert!(
-            ffmpeg
-                .files
-                .contains(&std::path::PathBuf::from("/tmp/replay.mp4"))
-        );
-        assert!(
-            ffmpeg
-                .files
-                .contains(&std::path::PathBuf::from("FILE:/tmp/replay.mp4"))
-        );
-        assert!(
-            ffmpeg
-                .files
-                .contains(&std::path::PathBuf::from("C:/videos/win.mp4"))
-        );
+        ffmpeg.push_ffmpeg_path("file:file:nested.mp4");
+        ffmpeg.push_ffmpeg_path("file:clip.mp4 ");
+        ffmpeg.push_ffmpeg_path("match_é.mp4");
+        ffmpeg.push_ffmpeg_path("file:///capture/équipe.mp4");
+        for expected in [
+            "/tmp/out.mp4",
+            "//localhost/tmp/out.mp4",
+            "file://localhost/tmp/out.mp4",
+            "/tmp/replay.mp4",
+            "FILE:/tmp/replay.mp4",
+            "C:/videos/win.mp4",
+            "file:file:nested.mp4",
+            "file:nested.mp4",
+            "nested.mp4",
+            "file:clip.mp4 ",
+            "clip.mp4 ",
+            "match_é.mp4",
+            "/capture/équipe.mp4",
+        ] {
+            assert!(
+                ffmpeg.files.contains(&std::path::PathBuf::from(expected)),
+                "missing expected FFmpeg protected path {expected}: {:?}",
+                ffmpeg.files
+            );
+        }
 
         let mut literal = super::ProtectedPaths::default();
         literal.push_literal("file:match.json");
@@ -751,5 +970,113 @@ mod tests {
             literal.files,
             vec![std::path::PathBuf::from("file:match.json")]
         );
+
+        let mut model = super::ProtectedPaths::default();
+        model.push_model("models/yolo");
+        model.push_model("foo.engine");
+        assert!(
+            model
+                .directories
+                .contains(&std::path::PathBuf::from("models/yolo"))
+        );
+        assert!(
+            model
+                .files
+                .contains(&std::path::PathBuf::from("foo.labels"))
+        );
+    }
+
+    #[test]
+    fn open_trace_file_checks_identity_before_truncating_and_cleans_up_new_collisions() {
+        let dir =
+            std::env::temp_dir().join(format!("reco-profiling-open-verify-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+
+        // Existing non-colliding trace file is truncated cleanly.
+        let trace = dir.join("trace.json");
+        std::fs::write(&trace, b"stale trace contents").unwrap();
+        let protected = super::ProtectedPaths::default();
+        let file = super::open_trace_file(&trace, &protected).unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&trace).unwrap(), b"");
+
+        // Post-open collision on an existing file (`created_new = false`) rejects without
+        // truncating or deleting the protected sentinel.
+        let sentinel = dir.join("Game.mp4");
+        std::fs::write(&sentinel, b"sentinel media bytes").unwrap();
+        let mut prot_existing = super::ProtectedPaths::default();
+        prot_existing.push_literal(&sentinel);
+        let opened_existing = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(false)
+            .open(&sentinel)
+            .unwrap();
+        assert!(
+            super::verify_opened_trace_file(opened_existing, false, &sentinel, &prot_existing)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"sentinel media bytes");
+
+        // Post-open collision on a newly created file (`created_new = true`) unlinks it.
+        let newly_created = dir.join("new-collision.json");
+        let opened_new = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&newly_created)
+            .unwrap();
+        let mut prot_new = super::ProtectedPaths::default();
+        prot_new.push_literal(&newly_created);
+        assert!(
+            super::verify_opened_trace_file(opened_new, true, &newly_created, &prot_new).is_err()
+        );
+        assert!(
+            !newly_created.exists(),
+            "newly created colliding trace file must be removed"
+        );
+
+        // Case-folding helper matches mixed-case paths and subdirectories.
+        assert_eq!(
+            super::fold_path_components(std::path::Path::new("/tmp/Game.mp4")),
+            super::fold_path_components(std::path::Path::new("/TMP/game.mp4"))
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_and_open_do_not_block_on_unix_fifo() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("reco-profiling-fifo-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let fifo = dir.join("camera.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let trace = dir.join("trace.json");
+        let fifo_clone = fifo.clone();
+        let trace_clone = trace.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut protected = super::ProtectedPaths::default();
+            protected.push_literal(&fifo_clone);
+            // Colliding directly with the FIFO must fail promptly without opening it.
+            assert!(super::validate_trace_path(&fifo_clone, &protected).is_err());
+            // Opening a distinct trace file while a FIFO is protected must succeed promptly.
+            let file = super::open_trace_file(&trace_clone, &protected).unwrap();
+            drop(file);
+            let _ = tx.send(());
+        });
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("FIFO validation/open blocked instead of using non-blocking stat");
+        handle.join().unwrap();
+        assert!(trace.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

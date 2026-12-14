@@ -447,14 +447,18 @@ mod tests {
         timer.resolve_slot(&mut enc, slot);
         let sub = gpu.queue().submit(Some(enc.finish()));
         gpu.device().destroy();
-        let _ = gpu.device().poll(wgpu::PollType::Wait {
-            submission_index: Some(sub),
-            timeout: Some(std::time::Duration::from_secs(2)),
-        });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+            let _ = gpu.device().poll(wgpu::PollType::Wait {
+                submission_index: Some(sub),
+                timeout: Some(remaining),
+            });
+        }
         while !gpu.is_device_lost() && std::time::Instant::now() < deadline {
             let _ = gpu.device().poll(wgpu::PollType::Poll);
-            std::thread::yield_now();
+            if !gpu.is_device_lost() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
         assert!(gpu.is_device_lost());
         assert!(timer.collect_ready().is_empty());

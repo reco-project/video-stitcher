@@ -742,6 +742,11 @@ mod tests {
             ("file:///C:/videos/left.mp4", vec!["C:/videos/left.mp4"]),
             (r"C:\videos\left.mp4", vec![r"C:\videos\left.mp4"]),
             ("C:/videos/left.mp4", vec!["C:/videos/left.mp4"]),
+            // Multibyte UTF-8 characters spanning byte index 5 must never panic.
+            ("testé.mp4", vec!["testé.mp4"]),
+            ("match_é.mp4", vec!["match_é.mp4"]),
+            ("file:///capture/équipe.mp4", vec!["/capture/équipe.mp4"]),
+            ("FILE:équipe.mp4", vec!["équipe.mp4"]),
         ] {
             let parsed: FileInput = raw.parse().unwrap();
             let exp: Vec<PathBuf> = expected.into_iter().map(PathBuf::from).collect();

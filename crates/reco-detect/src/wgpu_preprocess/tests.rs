@@ -246,7 +246,9 @@ fn destroyed_device_returns_inference_error_without_panic_or_validation_error() 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while !gpu.is_device_lost() && std::time::Instant::now() < deadline {
         let _ = gpu.device().poll(wgpu::PollType::Poll);
-        std::thread::yield_now();
+        if !gpu.is_device_lost() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
     assert!(gpu.is_device_lost());
 

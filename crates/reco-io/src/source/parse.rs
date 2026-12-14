@@ -80,6 +80,13 @@ pub fn parse_fps_rational(raw: &str) -> Result<(u32, u32), SourceSpecError> {
     Ok((num, den))
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    let head = s.as_bytes().get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix.as_bytes())
+        .then(|| &s[prefix.len()..])
+}
+
 /// Normalize a single trimmed file path segment, expanding local `file://` or
 /// FFmpeg `file:` prefixes into plain local [`PathBuf`]s.
 fn normalize_file_segment(segment: &str) -> Result<PathBuf, SourceSpecError> {
@@ -115,8 +122,7 @@ fn normalize_file_segment(segment: &str) -> Result<PathBuf, SourceSpecError> {
     }
     // FFmpeg's `file:/path` or `file:relative.mp4` syntax (4-char prefix never
     // collides with single-letter Windows drive prefixes like `C:\...`).
-    if segment.len() >= 5 && segment[..5].eq_ignore_ascii_case("file:") {
-        let rest = &segment[5..];
+    if let Some(rest) = strip_ascii_prefix_ignore_case(segment, "file:") {
         if rest.is_empty() {
             return Err(SourceSpecError::InvalidFileUrl);
         }
