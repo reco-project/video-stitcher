@@ -92,6 +92,11 @@ cargo run --release -p reco-cli --features profiling -- stitch left.mp4 right.mp
 - Docs that claim something is enforced, gated, or covered must point at
   the artifact that enforces it (test, CI lane, validation) - otherwise
   the claim does not ship
+- Keep docs and comments durable: write markdown docs at the contract and
+  architecture level (see `docs/README.md`), avoiding volatile internal symbol
+  lists, line numbers, or prose that duplicates code. Code comments explain
+  why (invariants, math, `SAFETY`, platform quirks), not what; update or delete
+  affected comments and READMEs in the same PR when refactoring.
 - Public items need a living consumer: speculative API surface gets cut,
   not kept for later
 - Verify changes actually run - exercise the binary or tests, not just `cargo check`

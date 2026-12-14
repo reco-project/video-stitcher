@@ -17,7 +17,7 @@ Pluggable frame I/O backends + end-to-end orchestration for `reco-core`.
 
 ## Dependencies
 
-Depends on `reco-core`. No other workspace crates. Disable default features to omit wgpu; enable only the required I/O backends. The isolated `reco-io wgpu-free` lanes in `.github/workflows/rust-extended.yml` check this dependency boundary and run host behavior tests.
+Depends on `reco-core` and `reco-interop`. No other workspace crates. Disable default features to omit wgpu; enable only the required I/O backends. The isolated `reco-io wgpu-free` lanes in `.github/workflows/rust-extended.yml` check this dependency boundary and run host behavior tests.
 
 ## Build
 

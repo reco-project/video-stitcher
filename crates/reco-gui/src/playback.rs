@@ -262,15 +262,27 @@ impl Playback {
         // Drift-free target: where the playhead SHOULD be based on wall
         // clock, not based on when the last advance happened.
         let elapsed = now.duration_since(start);
-        let frames_since_start = (elapsed.as_secs_f64() / self.frame_duration.as_secs_f64()) as u64;
-        let target_frame = start_frame + frames_since_start;
+        let frames_since_start = if self.frame_duration.is_zero() {
+            1
+        } else {
+            (elapsed.as_secs_f64() / self.frame_duration.as_secs_f64()) as u64
+        };
+        let target_frame = start_frame.saturating_add(frames_since_start);
 
         if self.frame_index >= target_frame {
             // On schedule or ahead — no advance needed this tick.
             return Ok(false);
         }
 
-        self.advance(false)
+        const MAX_CATCHUP_FRAMES: u64 = 2;
+        let behind = target_frame - self.frame_index;
+        let advanced = self.advance(false)?;
+        if advanced && !self.frame_duration.is_zero() && behind > MAX_CATCHUP_FRAMES {
+            // Drop accumulated stall debt so subsequent ticks pace at 1x instead of
+            // bursting queued frames at the UI timer rate.
+            self.playback_anchor = Some((now, self.frame_index));
+        }
+        Ok(advanced)
     }
 
     /// Pause active playback without discarding the displayed frame.
@@ -614,8 +626,8 @@ mod tests {
         assert_eq!(state.playback.toggle(), PlayState::Playing);
         app.set_playing(true);
         state.preview_dirty = false;
-        // Make all frames due, exercising decode and EOF without waiting for their presentation times.
-        state.playback.playback_anchor = Some((Instant::now() - Duration::from_secs(60), 0));
+        // Drain frames on every tick to exercise decode and EOF without waiting for wall-clock pacing.
+        state.playback.frame_duration = Duration::ZERO;
         let state = Rc::new(RefCell::new(state));
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.get_playing() {
@@ -669,7 +681,7 @@ mod tests {
         assert_eq!(state.playback.toggle(), PlayState::Playing);
         app.set_playing(true);
         state.preview_dirty = false;
-        state.playback.playback_anchor = Some((Instant::now() - Duration::from_secs(60), 0));
+        state.playback.frame_duration = Duration::ZERO;
         let state = Rc::new(RefCell::new(state));
         let deadline = Instant::now() + Duration::from_secs(10);
         while !app.get_status_text().starts_with("Error:") {
@@ -816,5 +828,81 @@ mod tests {
             panic!("expected YUV420P")
         };
         assert_eq!(cameras.len(), 1);
+    }
+
+    #[test]
+    fn stall_reanchors_playback_instead_of_fast_forward_burst() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pacing.mkv");
+        let cfg = reco_io::ffmpeg::encoder::EncoderConfig {
+            encoder_name: Some("ffv1".into()),
+            container: reco_io::output::Container::Mkv,
+            gop_size: Some(1),
+            ..Default::default()
+        };
+        let mut enc = reco_io::ffmpeg::encoder::VideoEncoder::new(
+            &path,
+            64,
+            64,
+            ffmpeg_next::Rational(30, 1),
+            &cfg,
+        )
+        .unwrap();
+        let mut nv12 = vec![128u8; 64 * 64 * 3 / 2];
+        for i in 0..12u8 {
+            nv12[..64 * 64].fill(32 + i * 12);
+            enc.write_nv12_frame(&nv12, None).unwrap();
+        }
+        enc.finish().unwrap();
+
+        let cleanup = reco_io::DecoderCleanup::default();
+        let mut playback = Playback::new();
+        playback
+            .open(&[FileInput::single(path)], None, FrameSync::ZERO, &cleanup)
+            .unwrap();
+        assert_eq!(playback.toggle(), PlayState::Playing);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let start_frame = playback.frame_index();
+
+        // Small 1-frame jitter preserves the original drift-free anchor.
+        let jitter_anchor = Instant::now() - (playback.frame_duration + Duration::from_millis(2));
+        playback.playback_anchor = Some((jitter_anchor, start_frame));
+        while !playback.tick().unwrap() {
+            assert!(Instant::now() < deadline, "decoder did not yield frame");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(playback.frame_index(), start_frame + 1);
+        assert_eq!(
+            playback.playback_anchor,
+            Some((jitter_anchor, start_frame)),
+            "1-frame jitter must keep the drift-free anchor"
+        );
+
+        // A large stall (>2 frames behind) must advance one frame and re-anchor so
+        // immediate subsequent ticks do not burst through queued frames.
+        let stalled_frame = playback.frame_index();
+        let stalled_anchor = Instant::now() - Duration::from_secs(1);
+        playback.playback_anchor = Some((stalled_anchor, stalled_frame));
+        while !playback.tick().unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "decoder did not yield stalled frame"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(playback.frame_index(), stalled_frame + 1);
+        assert_ne!(
+            playback.playback_anchor,
+            Some((stalled_anchor, stalled_frame)),
+            "stall must re-anchor playback clock"
+        );
+        for _ in 0..5 {
+            assert!(
+                !playback.tick().unwrap(),
+                "must not burst queued frames immediately after stall recovery"
+            );
+        }
+        assert_eq!(playback.frame_index(), stalled_frame + 1);
     }
 }

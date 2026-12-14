@@ -935,6 +935,56 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
             .coverage_max_fov_degrees(),
         None
     );
+
+    // Interactive framing edits with constrained look enabled must defer coverage
+    // rebuilds instead of blocking every slider tick on Controller::new.
+    state.use_constrained_look = true;
+    state.coverage_reclamp_after = None;
+    state
+        .bridge
+        .as_mut()
+        .unwrap()
+        .session_mut()
+        .prepare_coverage()
+        .unwrap();
+    assert!(state.edit_calibration(app, |cal| cal.framing.roll = 0.08));
+    assert_eq!(
+        state
+            .bridge
+            .as_ref()
+            .unwrap()
+            .session()
+            .coverage_max_fov_degrees(),
+        None,
+        "framing slider tick must not synchronously rebuild coverage"
+    );
+    assert!(state.coverage_reclamp_after.is_some());
+    assert!(!state.resolve_camera());
+    assert_eq!(
+        state
+            .bridge
+            .as_ref()
+            .unwrap()
+            .session()
+            .coverage_max_fov_degrees(),
+        None,
+        "debounce window must skip coverage rebuild during active drags"
+    );
+    state.coverage_reclamp_after = Some(Instant::now() - Duration::from_millis(1));
+    let _ = state.resolve_camera();
+    assert!(state.coverage_reclamp_after.is_none());
+    assert!(
+        state
+            .bridge
+            .as_ref()
+            .unwrap()
+            .session()
+            .coverage_max_fov_degrees()
+            .is_some(),
+        "coverage must rebuild once after the debounce window expires"
+    );
+    state.use_constrained_look = false;
+    assert!(state.edit_calibration(app, |cal| cal.framing.roll = 0.0));
     state.use_constrained_look = true;
     // A recording sink must not change interactive camera acceptance or editing.
     {
