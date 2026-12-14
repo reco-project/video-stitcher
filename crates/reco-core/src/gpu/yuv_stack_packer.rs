@@ -1,6 +1,6 @@
 //! GPU YUV420P stacked-video packer with optional downscale and triple-buffered readback.
 
-use super::{GpuContext, staging_ring::StagingRing};
+use super::{GpuContext, GpuError, staging_ring::StagingRing};
 use crate::render::renderer::{video_plane, video_sampler};
 use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
@@ -108,14 +108,15 @@ pub enum StackedPackSource<'a> {
     },
 }
 
-/// Packed YUV420P atlas readback split into tightly packed Y/U/V planes.
-pub struct StackedAtlas {
+/// Borrowed packed YUV420P atlas planes backed by the packer's staging ring.
+#[derive(Debug, Clone, Copy)]
+pub struct StackedAtlas<'a> {
     /// Y plane, `width * height` bytes.
-    pub y: Vec<u8>,
+    pub y: &'a [u8],
     /// U plane, `(width / 2) * (height / 2)` bytes.
-    pub u: Vec<u8>,
+    pub u: &'a [u8],
     /// V plane, `(width / 2) * (height / 2)` bytes.
-    pub v: Vec<u8>,
+    pub v: &'a [u8],
     /// Atlas Y-plane width.
     pub width: u32,
     /// Atlas Y-plane height.
@@ -139,6 +140,74 @@ pub struct YuvStackPacker {
     dummy_v_view: wgpu::TextureView,
 }
 
+fn checked_atlas_layout(
+    layout: StackGridLayout,
+    output: OutputTileSize,
+    max_buffer_size: u64,
+    max_storage_binding: u64,
+) -> Result<(u32, u32, usize), PackerError> {
+    if output.width == 0
+        || !output.width.is_multiple_of(8)
+        || output.height == 0
+        || !output.height.is_multiple_of(2)
+    {
+        return Err(PackerError::InvalidDimensions(format!(
+            "output tile dimensions must be nonzero with width divisible by 8 and even height, got {}x{}",
+            output.width, output.height
+        )));
+    }
+    let _slots = layout.rows.checked_mul(layout.cols).ok_or_else(|| {
+        PackerError::InvalidDimensions(format!(
+            "atlas grid slot count {}x{} overflows u32",
+            layout.rows, layout.cols
+        ))
+    })?;
+    let atlas_w = output.width.checked_mul(layout.cols).ok_or_else(|| {
+        PackerError::InvalidDimensions(format!(
+            "atlas width {} * {} overflows u32",
+            output.width, layout.cols
+        ))
+    })?;
+    let atlas_h = output.height.checked_mul(layout.rows).ok_or_else(|| {
+        PackerError::InvalidDimensions(format!(
+            "atlas height {} * {} overflows u32",
+            output.height, layout.rows
+        ))
+    })?;
+    let y_plane_bytes = atlas_w.checked_mul(atlas_h).ok_or_else(|| {
+        PackerError::InvalidDimensions(format!(
+            "atlas Y plane size {atlas_w}x{atlas_h} overflows u32"
+        ))
+    })?;
+    let uv_plane_bytes = (atlas_w / 2).checked_mul(atlas_h / 2).ok_or_else(|| {
+        PackerError::InvalidDimensions(format!(
+            "atlas UV plane size {}x{} overflows u32",
+            atlas_w / 2,
+            atlas_h / 2
+        ))
+    })?;
+    let atlas_bytes_u32 = uv_plane_bytes
+        .checked_mul(2)
+        .and_then(|uv2| y_plane_bytes.checked_add(uv2))
+        .ok_or_else(|| {
+            PackerError::InvalidDimensions(format!(
+                "atlas buffer size for {atlas_w}x{atlas_h} overflows u32"
+            ))
+        })?;
+    let limit = max_buffer_size.min(max_storage_binding);
+    if u64::from(atlas_bytes_u32) > limit {
+        return Err(PackerError::InvalidDimensions(format!(
+            "atlas buffer size {atlas_bytes_u32} bytes for {atlas_w}x{atlas_h} exceeds GPU limit {limit} bytes"
+        )));
+    }
+    let atlas_bytes = usize::try_from(atlas_bytes_u32).map_err(|_| {
+        PackerError::InvalidDimensions(format!(
+            "atlas buffer size {atlas_bytes_u32} bytes exceeds host usize"
+        ))
+    })?;
+    Ok((y_plane_bytes, uv_plane_bytes, atlas_bytes))
+}
+
 impl YuvStackPacker {
     /// Create a packer for a given layout, output tile size, and source format.
     pub fn new(
@@ -147,17 +216,14 @@ impl YuvStackPacker {
         output: OutputTileSize,
         source_format: SourceFormat,
     ) -> Result<Self, PackerError> {
-        if output.width == 0
-            || !output.width.is_multiple_of(8)
-            || output.height == 0
-            || !output.height.is_multiple_of(2)
-        {
-            return Err(PackerError::InvalidDimensions(format!(
-                "output tile dimensions must be nonzero with width divisible by 8 and even height, got {}x{}",
-                output.width, output.height
-            )));
-        }
         let dev = gpu.device();
+        let limits = dev.limits();
+        let (y_plane_bytes, uv_plane_bytes, atlas_bytes) = checked_atlas_layout(
+            layout,
+            output,
+            limits.max_buffer_size,
+            u64::from(limits.max_storage_buffer_binding_size),
+        )?;
         let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("yuv420p_stack_pack"),
             source: wgpu::ShaderSource::Wgsl(
@@ -212,10 +278,6 @@ impl YuvStackPacker {
                 cache: None,
             })
         });
-        let (atlas_w, atlas_h) = (output.width * layout.cols, output.height * layout.rows);
-        let y_plane_bytes = atlas_w * atlas_h;
-        let uv_plane_bytes = (atlas_w / 2) * (atlas_h / 2);
-        let atlas_bytes = (y_plane_bytes + 2 * uv_plane_bytes) as usize;
         let mk_buf = |size, usage| {
             dev.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -386,39 +448,51 @@ impl YuvStackPacker {
         self.ring.record_submission(submission);
     }
 
-    fn split_opt(&self, bytes: Option<&[u8]>) -> Option<StackedAtlas> {
-        let b = bytes?;
-        let (width, height) = self.atlas_dims();
-        let (y_end, uv_len) = (self.y_plane_bytes as usize, self.uv_plane_bytes as usize);
+    fn split_atlas(
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        y_plane_bytes: u32,
+        uv_plane_bytes: u32,
+    ) -> StackedAtlas<'_> {
+        let (y_end, uv_len) = (y_plane_bytes as usize, uv_plane_bytes as usize);
         let u_end = y_end + uv_len;
-        Some(StackedAtlas {
-            y: b[..y_end].to_vec(),
-            u: b[y_end..u_end].to_vec(),
-            v: b[u_end..u_end + uv_len].to_vec(),
+        StackedAtlas {
+            y: &bytes[..y_end],
+            u: &bytes[y_end..u_end],
+            v: &bytes[u_end..u_end + uv_len],
             width,
             height,
-        })
+        }
     }
 
-    /// Poll for the frame two submits ago; returns `None` during the 2-frame warmup.
-    pub fn poll_ready(&mut self, gpu: &GpuContext) -> Option<StackedAtlas> {
-        let bytes = self
+    /// Poll for the frame two submits ago; returns `Ok(None)` during the 2-frame warmup.
+    ///
+    /// Returned plane slices borrow directly from the internal staging ring without
+    /// copying or allocating per frame.
+    pub fn poll_ready(&mut self, gpu: &GpuContext) -> Result<Option<StackedAtlas<'_>>, GpuError> {
+        let (width, height) = self.atlas_dims();
+        let (y_bytes, uv_bytes) = (self.y_plane_bytes, self.uv_plane_bytes);
+        Ok(self
             .ring
-            .poll_ready(gpu)
-            .ok()
-            .flatten()
-            .map(|(b, ())| b.to_vec());
-        self.split_opt(bytes.as_deref())
+            .poll_ready(gpu)?
+            .map(|(bytes, ())| Self::split_atlas(bytes, width, height, y_bytes, uv_bytes)))
     }
 
-    pub(crate) fn read_oldest(&mut self, gpu: &GpuContext) -> Option<StackedAtlas> {
-        let bytes = self
+    pub(crate) fn read_oldest(
+        &mut self,
+        gpu: &GpuContext,
+    ) -> Result<Option<StackedAtlas<'_>>, GpuError> {
+        let (width, height) = self.atlas_dims();
+        let (y_bytes, uv_bytes) = (self.y_plane_bytes, self.uv_plane_bytes);
+        Ok(self
             .ring
-            .flush_next(gpu)
-            .ok()
-            .flatten()
-            .map(|(b, ())| b.to_vec());
-        self.split_opt(bytes.as_deref())
+            .flush_next(gpu)?
+            .map(|(bytes, ())| Self::split_atlas(bytes, width, height, y_bytes, uv_bytes)))
+    }
+
+    pub(crate) fn discard_pending(&mut self) {
+        self.ring.discard_pending();
     }
 }
 
@@ -441,6 +515,62 @@ mod tests {
             w * px.len() as u32,
         );
         t.create_view(&Default::default())
+    }
+
+    #[test]
+    fn checked_atlas_layout_rejects_overflow_and_gpu_limit_excess() {
+        let layout = StackGridLayout::vstack(8, 8, 2).unwrap();
+        // Valid layout within limits succeeds.
+        assert_eq!(
+            checked_atlas_layout(layout, OutputTileSize::unscaled(8, 8), 1024, 1024).unwrap(),
+            (128, 32, 192)
+        );
+        // Width/height multiplication overflow.
+        assert!(matches!(
+            checked_atlas_layout(
+                StackGridLayout::grid(8, 8, u32::MAX, 1).unwrap(),
+                OutputTileSize::unscaled(8, 2),
+                u64::MAX,
+                u64::MAX,
+            ),
+            Err(PackerError::InvalidDimensions(_))
+        ));
+        // Plane byte count overflow (65536 * 65536 exceeds u32).
+        assert!(matches!(
+            checked_atlas_layout(
+                StackGridLayout::vstack(8, 8, 2).unwrap(),
+                OutputTileSize::unscaled(65_536, 32_768),
+                u64::MAX,
+                u64::MAX,
+            ),
+            Err(PackerError::InvalidDimensions(_))
+        ));
+        // Total atlas bytes exceeds GPU storage binding limit.
+        assert!(matches!(
+            checked_atlas_layout(layout, OutputTileSize::unscaled(8, 8), 1024, 128),
+            Err(PackerError::InvalidDimensions(_))
+        ));
+        // Total atlas bytes exceeds GPU max buffer size.
+        assert!(matches!(
+            checked_atlas_layout(layout, OutputTileSize::unscaled(8, 8), 128, 1024),
+            Err(PackerError::InvalidDimensions(_))
+        ));
+    }
+
+    #[test]
+    fn split_atlas_borrows_ring_bytes_without_copying() {
+        let mut backing = Vec::with_capacity(64 + 16 + 16);
+        backing.extend((0u8..64).map(|i| i.wrapping_add(1)));
+        backing.extend((0u8..16).map(|i| i.wrapping_add(100)));
+        backing.extend((0u8..16).map(|i| i.wrapping_add(200)));
+        let atlas = YuvStackPacker::split_atlas(&backing, 8, 8, 64, 16);
+        assert_eq!((atlas.width, atlas.height), (8, 8));
+        assert_eq!(atlas.y, &backing[..64]);
+        assert_eq!(atlas.u, &backing[64..80]);
+        assert_eq!(atlas.v, &backing[80..96]);
+        assert_eq!(atlas.y.as_ptr(), backing.as_ptr());
+        assert_eq!(atlas.u.as_ptr(), unsafe { backing.as_ptr().add(64) });
+        assert_eq!(atlas.v.as_ptr(), unsafe { backing.as_ptr().add(80) });
     }
 
     #[test]
@@ -470,26 +600,28 @@ mod tests {
         };
         let layout = StackGridLayout::vstack(8, 8, 2).unwrap();
         let r8 = |w, h, v| plane(&gpu, w, h, wgpu::TextureFormat::R8Unorm, &[v]);
-        let check = |a: &StackedAtlas, top: [u8; 3], bot: [u8; 3]| {
+        let check = |a: &StackedAtlas<'_>, top: [u8; 3], bot: [u8; 3]| {
             assert_eq!((a.width, a.height), (8, 16));
             for (p, x, y, split) in [
-                (&a.y, top[0], bot[0], 64),
-                (&a.u, top[1], bot[1], 16),
-                (&a.v, top[2], bot[2], 16),
+                (a.y, top[0], bot[0], 64),
+                (a.u, top[1], bot[1], 16),
+                (a.v, top[2], bot[2], 16),
             ] {
                 assert!(p[..split].iter().all(|&v| v == x) && p[split..].iter().all(|&v| v == y));
             }
         };
-        let pump = |p: &mut YuvStackPacker,
-                    f: &dyn Fn(&mut wgpu::CommandEncoder, &YuvStackPacker)|
-         -> StackedAtlas {
+        let pump_and_check = |p: &mut YuvStackPacker,
+                              f: &dyn Fn(&mut wgpu::CommandEncoder, &YuvStackPacker),
+                              top: [u8; 3],
+                              bot: [u8; 3]| {
             for _ in 0..8 {
                 let mut enc = gpu.device().create_command_encoder(&Default::default());
                 f(&mut enc, p);
                 p.copy_to_staging(&mut enc);
                 gpu.queue().submit(Some(enc.finish()));
-                if let Some(a) = p.poll_ready(&gpu) {
-                    return a;
+                if let Some(a) = p.poll_ready(&gpu).unwrap() {
+                    check(&a, top, bot);
+                    return;
                 }
             }
             panic!("packer never produced frame")
@@ -519,11 +651,12 @@ mod tests {
                 r8(s / 2, s / 2, bot[1]),
                 r8(s / 2, s / 2, bot[2]),
             );
-            check(
-                &pump(&mut p, &|e, pk| {
+            pump_and_check(
+                &mut p,
+                &|e, pk| {
                     pk.pack_tile(&gpu, e, 0, &ly, &lu, &lv);
                     pk.pack_tile(&gpu, e, 1, &ry, &ru, &rv);
-                }),
+                },
                 top,
                 bot,
             );
@@ -543,15 +676,48 @@ mod tests {
             r8(8, 8, 150),
             plane(&gpu, 4, 4, wgpu::TextureFormat::Rg8Unorm, &[160, 170]),
         );
-        check(
-            &pump(&mut p, &|e, pk| {
+        pump_and_check(
+            &mut p,
+            &|e, pk| {
                 pk.pack_tile_from_views(&gpu, e, 0, StackedPackSource::Nv12 { y: &ly, uv: &luv });
                 pk.pack_tile_from_views(&gpu, e, 1, StackedPackSource::Nv12 { y: &ry, uv: &ruv });
-            }),
+            },
             [50, 60, 70],
             [150, 160, 170],
         );
-        while p.read_oldest(&gpu).is_some() {}
+        while p.read_oldest(&gpu).unwrap().is_some() {}
+        // Verify FIFO ordering across full 3-slot staging ring wraparound and flush.
+        let mut observed = Vec::new();
+        let seq: Vec<u8> = (10..17).map(|i| i * 10).collect();
+        for &val in &seq {
+            let ty = r8(8, 8, val);
+            let tuv = plane(&gpu, 4, 4, wgpu::TextureFormat::Rg8Unorm, &[128, 128]);
+            let by = r8(8, 8, val.wrapping_add(5));
+            let buv = plane(&gpu, 4, 4, wgpu::TextureFormat::Rg8Unorm, &[128, 128]);
+            let mut enc = gpu.device().create_command_encoder(&Default::default());
+            p.pack_tile_from_views(
+                &gpu,
+                &mut enc,
+                0,
+                StackedPackSource::Nv12 { y: &ty, uv: &tuv },
+            );
+            p.pack_tile_from_views(
+                &gpu,
+                &mut enc,
+                1,
+                StackedPackSource::Nv12 { y: &by, uv: &buv },
+            );
+            p.copy_to_staging(&mut enc);
+            gpu.queue().submit(Some(enc.finish()));
+            if let Some(a) = p.poll_ready(&gpu).unwrap() {
+                observed.push((a.y[0], a.y[64]));
+            }
+        }
+        while let Some(a) = p.read_oldest(&gpu).unwrap() {
+            observed.push((a.y[0], a.y[64]));
+        }
+        let expected: Vec<(u8, u8)> = seq.iter().map(|&v| (v, v.wrapping_add(5))).collect();
+        assert_eq!(observed, expected);
         for (full_range, [yc, uc, vc], exp) in [
             (false, [940u16, 960, 512], [235u8, 240, 128]),
             (true, [1023, 1023, 512], [255, 255, 128]),
@@ -582,9 +748,9 @@ mod tests {
             }
             p.copy_to_staging(&mut enc);
             gpu.queue().submit(Some(enc.finish()));
-            let a = p.read_oldest(&gpu).unwrap();
+            let a = p.read_oldest(&gpu).unwrap().unwrap();
             assert!(
-                [&a.y, &a.u, &a.v]
+                [a.y, a.u, a.v]
                     .into_iter()
                     .zip(exp)
                     .all(|(pl, c)| pl.iter().all(|&v| v == c))

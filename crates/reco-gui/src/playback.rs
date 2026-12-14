@@ -433,20 +433,37 @@ mod tests {
                 &cleanup,
             )
             .unwrap();
-        let FrameSet::Yuv420p(before) = playback.decoded_selection().unwrap() else {
-            panic!("YUV420P")
-        };
-        let before = before[0].clone();
+        enum HostCam0 {
+            Yuv420p(std::sync::Arc<reco_core::source::Yuv420pData>),
+            Nv12(std::sync::Arc<reco_core::source::Nv12Data>),
+            P010(std::sync::Arc<reco_core::source::P010Data>),
+        }
+        impl HostCam0 {
+            fn from_frame(frame: &FrameSet) -> Self {
+                match frame {
+                    FrameSet::Yuv420p(c) => Self::Yuv420p(c[0].clone()),
+                    FrameSet::Nv12(c) => Self::Nv12(c[0].clone()),
+                    FrameSet::P010(c) => Self::P010(c[0].clone()),
+                    _ => panic!("expected host FrameSet"),
+                }
+            }
+            fn same_as(&self, frame: &FrameSet) -> bool {
+                match (self, frame) {
+                    (Self::Yuv420p(a), FrameSet::Yuv420p(b)) => std::sync::Arc::ptr_eq(a, &b[0]),
+                    (Self::Nv12(a), FrameSet::Nv12(b)) => std::sync::Arc::ptr_eq(a, &b[0]),
+                    (Self::P010(a), FrameSet::P010(b)) => std::sync::Arc::ptr_eq(a, &b[0]),
+                    _ => false,
+                }
+            }
+        }
+        let before = HostCam0::from_frame(playback.decoded_selection().unwrap());
         for target in [20, 8, 14] {
             playback.seek_frame(target).unwrap();
             assert_eq!(playback.frame_index(), 1);
             assert_eq!(playback.requested_frame(), target);
             assert!(playback.is_seeking());
             assert_eq!(playback.state(), PlayState::Paused);
-            let FrameSet::Yuv420p(current) = playback.decoded_selection().unwrap() else {
-                panic!("YUV420P")
-            };
-            assert!(std::sync::Arc::ptr_eq(&before, &current[0]));
+            assert!(before.same_as(playback.decoded_selection().unwrap()));
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         while !playback.poll_seek().unwrap() {
@@ -455,10 +472,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(playback.frame_index(), 1, "decoding is not presentation");
-        let FrameSet::Yuv420p(current) = playback.decoded_selection().unwrap() else {
-            panic!("YUV420P")
-        };
-        assert!(std::sync::Arc::ptr_eq(&before, &current[0]));
+        assert!(before.same_as(playback.decoded_selection().unwrap()));
         assert!(
             !playback.poll_seek().unwrap(),
             "hold only one ready replacement"
@@ -476,15 +490,21 @@ mod tests {
         assert_eq!(playback.frame_index(), 15);
         let mut oracle = reco_io::FileSource::open_host(&[input], FrameSync::ZERO, false).unwrap();
         oracle.seek(14).unwrap();
-        let FrameSet::Yuv420p(expected) = oracle.next_frame().unwrap().unwrap().images else {
-            panic!("YUV420P")
-        };
-        let FrameSet::Yuv420p(actual) = playback.decoded_selection().unwrap() else {
-            panic!("YUV420P")
-        };
-        assert_eq!(actual[0].y, expected[0].y);
-        assert_eq!(actual[0].u, expected[0].u);
-        assert_eq!(actual[0].v, expected[0].v);
+        match (
+            oracle.next_frame().unwrap().unwrap().images,
+            playback.decoded_selection().unwrap(),
+        ) {
+            (FrameSet::Yuv420p(expected), FrameSet::Yuv420p(actual)) => {
+                assert_eq!(actual[0].y, expected[0].y);
+                assert_eq!(actual[0].u, expected[0].u);
+                assert_eq!(actual[0].v, expected[0].v);
+            }
+            (FrameSet::Nv12(expected), FrameSet::Nv12(actual)) => {
+                assert_eq!(actual[0].y, expected[0].y);
+                assert_eq!(actual[0].uv, expected[0].uv);
+            }
+            _ => panic!("mismatched or unexpected host frame format"),
+        }
 
         playback.toggle();
         playback.playback_anchor = Some((Instant::now() - Duration::from_secs(60), 0));
@@ -533,15 +553,31 @@ mod tests {
     fn interleaved_seek_readiness_and_presentation_keep_exact_camera_order_and_pixels() {
         use std::hash::{Hash, Hasher};
         fn fingerprint(frame: &FrameSet) -> u64 {
-            let FrameSet::Yuv420p(cameras) = frame else {
-                panic!("YUV420P")
-            };
             let mut hash = std::collections::hash_map::DefaultHasher::new();
-            for camera in cameras {
-                camera.size.hash(&mut hash);
-                camera.y.hash(&mut hash);
-                camera.u.hash(&mut hash);
-                camera.v.hash(&mut hash);
+            match frame {
+                FrameSet::Yuv420p(cameras) => {
+                    for camera in cameras {
+                        camera.size.hash(&mut hash);
+                        camera.y.hash(&mut hash);
+                        camera.u.hash(&mut hash);
+                        camera.v.hash(&mut hash);
+                    }
+                }
+                FrameSet::Nv12(cameras) => {
+                    for camera in cameras {
+                        camera.size.hash(&mut hash);
+                        camera.y.hash(&mut hash);
+                        camera.uv.hash(&mut hash);
+                    }
+                }
+                FrameSet::P010(cameras) => {
+                    for camera in cameras {
+                        camera.size.hash(&mut hash);
+                        camera.y.hash(&mut hash);
+                        camera.uv.hash(&mut hash);
+                    }
+                }
+                _ => panic!("expected host FrameSet"),
             }
             hash.finish()
         }
@@ -734,10 +770,11 @@ mod tests {
     #[ignore = "requires RECO_PLAYBACK_TEST_VIDEO pointing to a short, multi-frame video"]
     fn file_replacement_preserves_playback_on_first_frame_failure() {
         fn first_y(playback: &Playback) -> &[u8] {
-            let FrameSet::Yuv420p(cameras) = playback.decoded_selection().unwrap() else {
-                panic!("expected YUV420P")
-            };
-            &cameras[0].y
+            match playback.decoded_selection().unwrap() {
+                FrameSet::Yuv420p(cameras) => &cameras[0].y,
+                FrameSet::Nv12(cameras) => &cameras[0].y,
+                _ => panic!("expected 8-bit host FrameSet"),
+            }
         }
         let path = std::path::PathBuf::from(std::env::var("RECO_PLAYBACK_TEST_VIDEO").unwrap());
         let input = FileInput::single(path.clone());
@@ -821,10 +858,13 @@ mod tests {
             .seek_frame(playback.total_frames().unwrap() / 2)
             .unwrap();
         assert!(playback.advance_blocking().unwrap());
-        let FrameSet::Yuv420p(cameras) = playback.decoded_selection().unwrap() else {
-            panic!("expected YUV420P")
+        let camera_count = match playback.decoded_selection().unwrap() {
+            FrameSet::Yuv420p(cameras) => cameras.len(),
+            FrameSet::Nv12(cameras) => cameras.len(),
+            FrameSet::P010(cameras) => cameras.len(),
+            _ => panic!("expected host FrameSet"),
         };
-        assert_eq!(cameras.len(), 1);
+        assert_eq!(camera_count, 1);
     }
 
     #[test]

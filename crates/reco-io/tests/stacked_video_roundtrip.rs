@@ -53,18 +53,36 @@ fn next_unpacked(
     let Some(frame) = src.next_frame()? else {
         return Ok(None);
     };
-    let FrameSet::Yuv420p(streams) = frame.images else {
-        panic!("expected host Yuv420p")
-    };
-    let data =
-        Arc::try_unwrap(streams.into_iter().next().unwrap()).unwrap_or_else(|a| (*a).clone());
-    let yuv = Yuv420pFrame {
-        width: data.size.0,
-        height: data.size.1,
-        y: data.y,
-        u: data.u,
-        v: data.v,
-        timestamp_us: frame.pts_us.unwrap_or(0),
+    let yuv = match frame.images {
+        FrameSet::Yuv420p(streams) => {
+            let data = Arc::try_unwrap(streams.into_iter().next().unwrap())
+                .unwrap_or_else(|a| (*a).clone());
+            Yuv420pFrame {
+                width: data.size.0,
+                height: data.size.1,
+                y: data.y,
+                u: data.u,
+                v: data.v,
+                timestamp_us: frame.pts_us.unwrap_or(0),
+            }
+        }
+        FrameSet::Nv12(streams) => {
+            let data = &streams[0];
+            let (u, v): (Vec<u8>, Vec<u8>) = data
+                .uv
+                .chunks_exact(2)
+                .map(|pair| (pair[0], pair[1]))
+                .unzip();
+            Yuv420pFrame {
+                width: data.size.0,
+                height: data.size.1,
+                y: data.y.clone(),
+                u,
+                v,
+                timestamp_us: frame.pts_us.unwrap_or(0),
+            }
+        }
+        _ => panic!("expected host Yuv420p or Nv12"),
     };
     Ok(Some(unpack_yuv420p(layout, &yuv).unwrap()))
 }
@@ -464,6 +482,115 @@ fn stacked_file_source_matches_unpacked_stitch_and_supports_mid_write_and_exact_
         assert!(
             (mean(&s[0].y) - (32 + 4 * target) as f64).abs() <= 2.5,
             "seek({target})"
+        );
+    }
+}
+
+#[test]
+fn direct_two_camera_nv12_replay_preserves_camera_order_chroma_and_range() {
+    use reco_core::source::Nv12Data;
+    use std::collections::VecDeque;
+
+    struct DirectNv12Source {
+        frames: VecDeque<SourceFrame>,
+        total: u64,
+        full_range: bool,
+    }
+    impl FrameSource for DirectNv12Source {
+        fn info(&self) -> SourceInfo {
+            SourceInfo {
+                layout: StreamLayout::separate(vec![(TILE_W, TILE_H); 2]),
+                fps: 30.0,
+                fps_rational: Some((30, 1)),
+                total_frames: Some(self.total),
+            }
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            Ok(self.frames.pop_front())
+        }
+        fn is_exhausted(&self) -> bool {
+            self.frames.is_empty()
+        }
+        fn is_full_range(&self) -> bool {
+            self.full_range
+        }
+    }
+    impl ReplaySource for DirectNv12Source {
+        fn replay_color_metadata(&self) -> ColorMetadata {
+            ColorMetadata::default()
+        }
+    }
+
+    let make_nv12 = |y_val: u8, u_val: u8, v_val: u8| -> Arc<Nv12Data> {
+        let (w, h) = (TILE_W as usize, TILE_H as usize);
+        let mut uv = Vec::with_capacity(w * (h / 2));
+        for _ in 0..(w / 2) * (h / 2) {
+            uv.push(u_val);
+            uv.push(v_val);
+        }
+        Arc::new(Nv12Data {
+            size: (TILE_W, TILE_H),
+            y: vec![y_val; w * h],
+            uv,
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = GridLayout::vstack(TILE_W, TILE_H, 2).unwrap();
+    for full_range in [false, true] {
+        // Distinct luma and opposite U/V chroma per camera catch camera swaps or U/V swaps.
+        let cam0 = make_nv12(80, 64, 200);
+        let cam1 = make_nv12(180, 200, 64);
+        let frames: VecDeque<SourceFrame> = (0..3i64)
+            .map(|i| SourceFrame {
+                images: FrameSet::Nv12(vec![Arc::clone(&cam0), Arc::clone(&cam1)]),
+                pts_us: Some(i * 33_333),
+                capture: None,
+            })
+            .collect();
+        let replay_path = dir.path().join(format!("nv12-direct-{full_range}.mkv"));
+        let mut cfg = encoder_config(Container::Mkv);
+        cfg.full_range = !full_range; // Must be overridden by source.is_full_range().
+        let total = frames.len() as u64;
+        let mut rec = ReplayRecordingSource::wrap(
+            Box::new(DirectNv12Source {
+                frames,
+                total,
+                full_range,
+            }),
+            &replay_path,
+            cfg,
+        )
+        .unwrap();
+        let mut pulled = 0;
+        while let Some(f) = rec.next_frame().unwrap() {
+            assert!(matches!(f.images, FrameSet::Nv12(ref c) if c.len() == 2));
+            pulled += 1;
+        }
+        assert_eq!(pulled, 3);
+        rec.finish().unwrap();
+
+        let mut reopened = open_stacked(&replay_path, false).unwrap();
+        assert_eq!(reopened.is_full_range(), full_range);
+        let tiles = next_unpacked(&mut reopened, &layout).unwrap().unwrap();
+        assert_eq!(tiles.len(), 2);
+        assert!(
+            (mean(&tiles[0].y) - 80.0).abs() <= 4.0
+                && (mean(&tiles[0].u) - 64.0).abs() <= 4.0
+                && (mean(&tiles[0].v) - 200.0).abs() <= 4.0,
+            "camera 0 NV12 mismatch (full_range={full_range}): y={} u={} v={}",
+            mean(&tiles[0].y),
+            mean(&tiles[0].u),
+            mean(&tiles[0].v),
+        );
+        assert!(
+            (mean(&tiles[1].y) - 180.0).abs() <= 4.0
+                && (mean(&tiles[1].u) - 200.0).abs() <= 4.0
+                && (mean(&tiles[1].v) - 64.0).abs() <= 4.0,
+            "camera 1 NV12 mismatch (full_range={full_range}): y={} u={} v={}",
+            mean(&tiles[1].y),
+            mean(&tiles[1].u),
+            mean(&tiles[1].v),
         );
     }
 }

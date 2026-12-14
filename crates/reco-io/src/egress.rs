@@ -29,6 +29,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ffmpeg::{Rational, Rescale, codec, format, sys};
+use reco_core::sink::PacingTracker;
 
 use crate::ffmpeg::encoder::EncodeError;
 use crate::ffmpeg::encoder::container::{ContainerPolicy, OutputColor, apply_video_codec_tag};
@@ -595,20 +596,29 @@ struct MediaPacer {
 }
 
 impl MediaPacer {
-    fn pace(&mut self, pts_us: i64, shared: &SharedQueue) -> Result<(), EncodeError> {
+    fn pace(
+        &mut self,
+        pts_us: i64,
+        shared: &SharedQueue,
+        pacing: Option<&PacingTracker>,
+    ) -> Result<(), EncodeError> {
         let (start, first_pts) = *self.origin.get_or_insert((Instant::now(), pts_us));
         let target_us = pts_us.saturating_sub(first_pts).max(0) as u64;
         let target = start + Duration::from_micros(target_us);
-        while let Some(remaining) = target.checked_duration_since(Instant::now()) {
-            if remaining.is_zero() {
-                break;
-            }
+        while target > Instant::now() {
             if shared.is_cancelled() {
                 return Err(EncodeError::Cancelled);
             }
             if shared.state.lock().unwrap().closed {
                 return Ok(());
             }
+            let Some(remaining) = target.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let _guard = pacing.map(PacingTracker::begin_sleep);
             thread::sleep(remaining.min(Duration::from_millis(20)));
         }
         Ok(())
@@ -623,6 +633,7 @@ pub struct LiveEgress {
     finish_timeout: Duration,
     pace_media: bool,
     pacer: MediaPacer,
+    pacing: Option<PacingTracker>,
 }
 
 impl LiveEgress {
@@ -705,12 +716,18 @@ impl LiveEgress {
             finish_timeout: options.network_timeout,
             pace_media: options.pace_media,
             pacer: MediaPacer::default(),
+            pacing: options.pace_media.then(PacingTracker::new),
         }
     }
 
     /// Observe egress state without locking or blocking packet delivery.
     pub fn monitor(&self) -> StreamMonitor {
         self.shared.monitor.clone()
+    }
+
+    /// Shared pacing sleep interval tracker when media-clock pacing is enabled.
+    pub(crate) fn pacing_tracker(&self) -> Option<PacingTracker> {
+        self.pacing.clone()
     }
 
     /// Whether the worker has already terminated (failed, cancelled, or finished).
@@ -723,7 +740,7 @@ impl LiveEgress {
         if !self.pace_media || self.is_closed() {
             return Ok(());
         }
-        self.pacer.pace(pts_us, &self.shared)
+        self.pacer.pace(pts_us, &self.shared, self.pacing.as_ref())
     }
 
     /// Enqueue a video packet without blocking. Drops and awaits the next keyframe on overflow.
@@ -1085,6 +1102,11 @@ impl PacketTee {
         self.monitor.clone()
     }
 
+    /// Shared pacing sleep interval tracker when live egress pacing is active.
+    pub(crate) fn pacing_tracker(&self) -> Option<PacingTracker> {
+        self.live.as_ref().and_then(LiveEgress::pacing_tracker)
+    }
+
     /// Write one video packet locally (synchronous) and tee a clone to live egress (non-blocking).
     pub fn write_video(
         &mut self,
@@ -1160,6 +1182,14 @@ impl PacketDestination {
             Self::Local(_) => None,
             Self::Tee(tee) => Some(tee.monitor()),
             Self::LiveOnly(live) => Some(live.monitor()),
+        }
+    }
+
+    pub(crate) fn pacing_tracker(&self) -> Option<PacingTracker> {
+        match self {
+            Self::Local(_) => None,
+            Self::Tee(tee) => tee.pacing_tracker(),
+            Self::LiveOnly(live) => live.pacing_tracker(),
         }
     }
 

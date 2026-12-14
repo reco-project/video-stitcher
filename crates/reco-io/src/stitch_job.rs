@@ -402,8 +402,10 @@ pub struct StitchResult {
     pub completion: RunCompletion,
     /// Total frames rendered and submitted to sinks.
     pub frames_processed: u64,
-    /// Total wall-clock elapsed time for the job.
+    /// Total wall-clock elapsed time for the job (startup + stitching + finalization + probe).
     pub elapsed: Duration,
+    /// Wall-clock time spent in initialization and setup before frame processing began.
+    pub startup_elapsed: Duration,
     /// Active GPU adapter name or `"software (CPU)"`.
     pub gpu_name: String,
     /// Active FFmpeg encoder name.
@@ -419,7 +421,12 @@ pub struct StitchResult {
 impl StitchResult {
     /// Average frames per second across the entire job duration.
     pub fn fps(&self) -> f64 {
-        self.frames_processed as f64 / self.elapsed.as_secs_f64()
+        let secs = self.elapsed.as_secs_f64();
+        if secs > 0.0 {
+            self.frames_processed as f64 / secs
+        } else {
+            0.0
+        }
     }
 }
 
@@ -605,6 +612,11 @@ pub fn run_stitch_job(
     }
     session.telemetry_mut().set_gpu_name(gpu_name.clone());
     session.telemetry_mut().set_decode_mode(decode_mode.clone());
+    let realtime_deadline =
+        is_realtime_deadline(opened.is_live(), config.stream_url.as_deref(), &output);
+    session
+        .telemetry_mut()
+        .set_realtime_deadline(realtime_deadline);
 
     let live_audio = opened.audio();
     let audio_camera_fps = match audio_mode {
@@ -770,6 +782,7 @@ pub fn run_stitch_job(
         source = Box::new(ReplayRecordingSource::with_encoder(source, encoder));
     }
 
+    let startup_elapsed = start.elapsed();
     let run_result = session.run(
         source.as_mut(),
         frame_limit,
@@ -814,6 +827,7 @@ pub fn run_stitch_job(
         completion,
         frames_processed: frame_count,
         elapsed: start.elapsed(),
+        startup_elapsed,
         gpu_name,
         encoder_name: enc_name,
         decode_mode,
@@ -972,6 +986,10 @@ struct DeliveryPlan {
     output_color_mode: OutputColorMode,
     encoder_color: ColorMetadata,
     delivery_matrix: YuvMatrix,
+}
+
+fn is_realtime_deadline(source_is_live: bool, stream_url: Option<&str>, output: &Path) -> bool {
+    source_is_live || stream_url.is_some() || crate::output::is_network_destination(output)
 }
 
 fn resolve_delivery_plan(
@@ -2064,5 +2082,39 @@ mod tests {
             err.to_string().contains("output_color_mode"),
             "unexpected hook error: {err}"
         );
+    }
+
+    #[test]
+    fn realtime_deadline_enables_for_srt_rtmp_stream_url_and_live_sources() {
+        // File-to-SRT / RTMP / UDP streaming uses paced live egress and requires live deadlines.
+        for url in [
+            "srt://127.0.0.1:9000",
+            "rtmp://live.example.com/app/key",
+            "rtmps://live.example.com/app/key",
+            "udp://127.0.0.1:5000",
+        ] {
+            assert!(
+                is_realtime_deadline(false, None, Path::new(url)),
+                "expected realtime_deadline for {url}"
+            );
+        }
+        // Local file outputs with offline sources keep offline batch semantics.
+        for local in ["/tmp/match.mp4", "match.mkv", "file:///tmp/match.mp4"] {
+            assert!(
+                !is_realtime_deadline(false, None, Path::new(local)),
+                "unexpected realtime_deadline for local output {local}"
+            );
+        }
+        // Secondary stream_url or live source enables real-time deadlines even for local files.
+        assert!(is_realtime_deadline(
+            false,
+            Some("rtmp://live.example.com/app/key"),
+            Path::new("/tmp/match.mp4")
+        ));
+        assert!(is_realtime_deadline(
+            true,
+            None,
+            Path::new("/tmp/match.mp4")
+        ));
     }
 }

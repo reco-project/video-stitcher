@@ -1244,3 +1244,73 @@ fn rtmps_rejects_untrusted_certificate_before_sending_media() {
         "TLS handshake was not exercised on server: {log}"
     );
 }
+
+#[test]
+fn media_pacer_excludes_queue_mutex_contention_from_pacing_tracker() {
+    use reco_core::sink::PacingTracker;
+
+    use super::{MediaPacer, QueueState, SharedQueue, StreamMonitor};
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(SharedQueue {
+        state: Mutex::new(QueueState::new(4)),
+        cvar: Condvar::new(),
+        monitor: StreamMonitor::new(StreamStatus::Live),
+        interrupted: None,
+        stop: Arc::clone(&stop),
+        finish_deadline: FinishDeadline::new(),
+    });
+    let tracker = PacingTracker::new();
+    let mut pacer = MediaPacer::default();
+    // Anchor origin at pts = 0.
+    pacer.pace(0, &shared, Some(&tracker)).unwrap();
+
+    let worker_shared = Arc::clone(&shared);
+    let worker_tracker = tracker.clone();
+    let t_start = Instant::now();
+    let handle = std::thread::spawn(move || {
+        // 200 ms target spans multiple 20 ms sleep chunks.
+        pacer.pace(200_000, &worker_shared, Some(&worker_tracker))
+    });
+
+    // Wait until the first 20 ms sleep chunk begins.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tracker.overlap(t_start, Instant::now()).is_zero() {
+        assert!(Instant::now() < deadline, "pacer never entered first sleep");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Hold `shared.state` across the chunk boundary so the pacer blocks on mutex acquisition
+    // between chunk 1 and chunk 2. The sleep guard must drop BEFORE waiting on the mutex.
+    let lock_guard = shared.state.lock().unwrap();
+    let chunk_drop_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let p0 = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        let p1 = Instant::now();
+        if tracker.overlap(p0, p1).is_zero() {
+            break;
+        }
+        assert!(
+            Instant::now() < chunk_drop_deadline,
+            "PacingSleepGuard stayed active across shared.state.lock() contention"
+        );
+    }
+
+    // Keep holding the lock for 25 ms and verify none of this contention is credited as pacing.
+    let contend_start = Instant::now();
+    std::thread::sleep(Duration::from_millis(25));
+    let contend_end = Instant::now();
+    assert_eq!(
+        tracker.overlap(contend_start, contend_end),
+        Duration::ZERO,
+        "mutex contention between pacing chunks must never be counted as pacing sleep"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    drop(lock_guard);
+    assert!(matches!(
+        handle.join().unwrap(),
+        Err(EncodeError::Cancelled)
+    ));
+}

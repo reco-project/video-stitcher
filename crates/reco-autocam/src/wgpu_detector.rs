@@ -58,6 +58,10 @@ impl Detector for WgpuPreprocessingDetector {
         "wgpu-preprocess"
     }
 
+    fn execution_provider(&self) -> &str {
+        self.inner.execution_provider()
+    }
+
     fn detect(
         &mut self,
         camera: CameraIndex,

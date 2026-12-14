@@ -388,6 +388,10 @@ impl Detector for TrtGpuDetector {
         "tensorrt-native"
     }
 
+    fn execution_provider(&self) -> &str {
+        "TensorRT (native)"
+    }
+
     fn prefers_cuda_nv12(&self) -> bool {
         true
     }

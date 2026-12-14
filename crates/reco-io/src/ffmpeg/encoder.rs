@@ -21,7 +21,7 @@ use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{context::Context as ScalingContext, flag::Flags as ScalingFlags};
 use ffmpeg::util::frame::video::Video as VideoFrame;
 use ffmpeg::{Rational, Rescale, codec, encoder};
-use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+use reco_core::sink::{OutputFrame, OutputSink, PacingTracker, PixelFormat, SinkError, SinkInput};
 use thiserror::Error;
 
 use audio::AudioPassthrough;
@@ -1376,6 +1376,10 @@ impl OutputSink for VideoEncoder {
 
     fn expected_dims(&self) -> Option<(u32, u32)> {
         Some(self.dimensions())
+    }
+
+    fn pacing_tracker(&self) -> Option<PacingTracker> {
+        self.destination.pacing_tracker()
     }
 
     fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {

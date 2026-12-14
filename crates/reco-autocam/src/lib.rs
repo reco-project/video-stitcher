@@ -311,8 +311,9 @@ fn attach_control(
     let person = resolve_class_id(names, &["person"]);
     let roi_player = roi_player_class(names);
     log::info!(
-        "Autocam: {} detector, ball={ball}, person={person:?}",
-        detector.name()
+        "Autocam: {} detector (provider={}), ball={ball}, person={person:?}",
+        detector.name(),
+        detector.execution_provider(),
     );
 
     let filter = match roi_player {

@@ -409,6 +409,9 @@ impl FrameSource for RtspSource {
         #[cfg(not(all(feature = "gpu", target_os = "linux")))]
         false
     }
+    fn is_live(&self) -> bool {
+        true
+    }
     #[cfg(feature = "gpu")]
     fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
         #[cfg(target_os = "linux")]

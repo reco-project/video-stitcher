@@ -138,7 +138,7 @@ impl Detector for Probe {
 
 struct ReplayProbe(Arc<Mutex<Vec<[u8; 2]>>>);
 impl StackedReplayGpuRecorder for ReplayProbe {
-    fn record_atlas(&mut self, atlas: &StackedAtlas) {
+    fn record_atlas(&mut self, atlas: &StackedAtlas<'_>) {
         self.0.lock().unwrap().push([atlas.y[0], atlas.y[128 * 96]]);
     }
 }

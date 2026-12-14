@@ -16,7 +16,7 @@ use crate::ffmpeg::{
 use crate::{DecoderCleanup, FileInput};
 
 mod decode;
-use decode::{Backend, DecodeInputs};
+use decode::{Backend, DecodeInputs, HostFormat};
 
 #[cfg(all(test, feature = "gpu", any(target_os = "windows", target_os = "macos")))]
 mod native_tests;
@@ -111,6 +111,7 @@ struct Probe {
     exact_counts: Vec<Vec<Option<u64>>>,
     seekable: Vec<bool>,
     is_10bit: Vec<bool>,
+    host_nv12: Vec<bool>,
     #[cfg(feature = "gpu")]
     pixel_formats: Vec<reco_core::render::renderer::GpuPixelFormat>,
     #[cfg(feature = "gpu")]
@@ -120,6 +121,20 @@ struct Probe {
 impl Probe {
     fn all_10bit(&self) -> bool {
         !self.is_10bit.is_empty() && self.is_10bit.iter().all(|&b| b)
+    }
+
+    fn all_host_nv12(&self) -> bool {
+        !self.host_nv12.is_empty() && self.host_nv12.iter().all(|&b| b)
+    }
+
+    fn host_format(&self, allow_p010: bool) -> HostFormat {
+        if allow_p010 && self.all_10bit() {
+            HostFormat::P010
+        } else if self.all_host_nv12() {
+            HostFormat::Nv12
+        } else {
+            HostFormat::Yuv420p
+        }
     }
 
     fn open(
@@ -172,6 +187,8 @@ impl Probe {
         let mut rotations = vec![decoder.rotation()];
         let mut is_10bit = Vec::with_capacity(inputs.len());
         is_10bit.push(decoder.is_10bit());
+        let mut host_nv12 = Vec::with_capacity(inputs.len());
+        host_nv12.push(decoder.prefers_host_nv12());
         #[cfg(feature = "gpu")]
         let first_pixel_format = decoder.pixel_format();
         #[cfg(feature = "gpu")]
@@ -204,6 +221,7 @@ impl Probe {
             info.layout = StreamLayout::separate(sizes.clone());
             rotations.push(decoder.rotation());
             is_10bit.push(decoder.is_10bit());
+            host_nv12.push(decoder.prefers_host_nv12());
             #[cfg(feature = "gpu")]
             {
                 let mut decoder = decoder;
@@ -255,6 +273,7 @@ impl Probe {
             exact_counts: probed.exact_counts,
             seekable,
             is_10bit,
+            host_nv12,
             #[cfg(feature = "gpu")]
             pixel_formats,
             #[cfg(feature = "gpu")]
@@ -323,8 +342,8 @@ fn probe_camera_native(
 }
 
 impl FileSource {
-    /// Probe and open host delivery (10-bit P010 when all cameras are 10-bit, else YUV420P)
-    /// for one or more cameras.
+    /// Probe and open host delivery (10-bit P010 when all cameras are 10-bit, NV12 when
+    /// hardware-decoded 8-bit, else YUV420P) for one or more cameras.
     pub fn open_host(
         inputs: &[FileInput],
         sync: FrameSync,
@@ -346,21 +365,21 @@ impl FileSource {
             #[cfg(feature = "gpu")]
             None,
         )?;
-        let p010 = allow_p010 && probe.all_10bit();
+        let format = probe.host_format(allow_p010);
         Ok(Self::new(
             inputs,
             sync,
             probe,
             Backend::Host {
                 software_decode,
-                p010,
+                format,
             },
         ))
     }
 
     /// Probe and select native zero-copy delivery for the supplied GPU and inputs,
-    /// falling back to host delivery (10-bit P010 when supported, else YUV420P) when
-    /// interop is unavailable.
+    /// falling back to host delivery (10-bit P010 when supported, NV12 for hardware-decoded
+    /// 8-bit, else YUV420P) when interop is unavailable.
     #[cfg(feature = "gpu")]
     pub fn open(
         inputs: &[FileInput],
@@ -372,10 +391,10 @@ impl FileSource {
             .device()
             .features()
             .contains(reco_core::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
-        let p010 = allow_p010 && probe.all_10bit();
+        let format = probe.host_format(allow_p010);
         let backend = Backend::native(gpu, &probe).unwrap_or(Backend::Host {
             software_decode: false,
-            p010,
+            format,
         });
         Ok(Self::new(inputs, sync, probe, backend))
     }
@@ -574,6 +593,11 @@ impl FrameSource for FileSource {
 
     fn is_gpu_resident(&self) -> bool {
         !self.inputs.backend.is_host()
+    }
+
+    #[cfg(feature = "gpu")]
+    fn input_format(&self) -> reco_core::render::renderer::InputFormat {
+        self.inputs.backend.input_format()
     }
 
     #[cfg(feature = "gpu")]

@@ -180,6 +180,12 @@ pub trait Detector: Send {
     /// Short human-readable backend name (e.g. `"ort-cuda"`, `"ncnn"`).
     fn name(&self) -> &'static str;
 
+    /// Active inference execution provider (e.g. `"TensorRT"`, `"CUDA"`, `"CoreML"`,
+    /// `"DirectML"`, `"NCNN (CPU)"`, `"CPU (fallback)"`, or `"CPU"`).
+    fn execution_provider(&self) -> &str {
+        self.name()
+    }
+
     /// Prefer CUDA NV12 pointers over wgpu textures when the source offers both.
     fn prefers_cuda_nv12(&self) -> bool {
         false

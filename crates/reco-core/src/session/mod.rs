@@ -40,7 +40,7 @@ use crate::source::StreamLayout;
 use crate::stitch::Executor;
 #[cfg(feature = "gpu")]
 use crate::stitch::{GpuExecutor, GpuExecutorConfig};
-use crate::telemetry::{SinkTelemetry, TelemetryCollector, TelemetrySink, TelemetrySnapshot};
+use crate::telemetry::{SinkHealth, TelemetryCollector, TelemetrySink, TelemetrySnapshot};
 
 /// Unified CPU/GPU stitching session owning execution, coverage, AI control,
 /// preview presentation, lookahead scheduling, and output sink fan-out.
@@ -82,8 +82,9 @@ pub struct Session {
     pub(crate) frame_count: u64,
     pub(crate) session_start: Option<Instant>,
     pub(crate) telemetry: TelemetryCollector,
+    pub(crate) synced_sink_epoch: u64,
     telemetry_sink: Option<(Box<dyn TelemetrySink>, u64)>,
-    pub(crate) retired_sinks: Vec<SinkTelemetry>,
+    pub(crate) retired_sinks: Vec<sinks::RetiredSink>,
     pub(crate) delivery_delay_frames: u32,
     pub(crate) delivery_color: YuvColor,
 
@@ -134,6 +135,7 @@ impl Session {
             frame_count: 0,
             session_start: None,
             telemetry: TelemetryCollector::new(),
+            synced_sink_epoch: 0,
             telemetry_sink: None,
             retired_sinks: Vec::new(),
             delivery_delay_frames: 0,
@@ -324,8 +326,14 @@ impl Session {
         let (width, height) = self.delivery_dims();
         sinks::validate_sink(self.delivery_format(), (width, height), sink.as_ref())
             .map_err(SessionError::Config)?;
-        if self.sinks.is_empty() {
-            self.retired_sinks.clear();
+        if self.sinks.is_empty() && !self.retired_sinks.is_empty() {
+            let had_unexpired = self.retired_sinks.iter().any(|r| !r.rolling_expired);
+            for retired in self.retired_sinks.drain(..) {
+                self.telemetry.accumulate_retired_sink(&retired.telemetry);
+            }
+            if had_unexpired {
+                self.telemetry.reset_rolling_window();
+            }
         }
         #[cfg(feature = "gpu")]
         if self.executor.gpu().is_some() {
@@ -335,7 +343,12 @@ impl Session {
             self.delivery_pool
                 .ensure_capacity(queue_depth.saturating_add(4));
         }
-        self.sinks.push(sinks::SinkRunner::new(sink, options));
+        self.sync_sink_windows();
+        self.sinks.push(sinks::SinkRunner::new(
+            sink,
+            options,
+            self.synced_sink_epoch,
+        ));
         Ok(())
     }
 
@@ -349,7 +362,18 @@ impl Session {
     /// Attach a detector, clearing cached detections and capture-time history.
     pub fn set_detector(&mut self, detector: Box<dyn Detector>) {
         self.clear_detection_cache();
+        self.telemetry.set_detector(
+            detector.name().to_string(),
+            detector.execution_provider().to_string(),
+        );
         self.detector = Some(detector);
+    }
+
+    /// Active detector backend name and execution provider, if attached.
+    pub fn detector_info(&self) -> Option<(&str, &str)> {
+        self.detector
+            .as_deref()
+            .map(|d| (d.name(), d.execution_provider()))
     }
 
     /// Replace the post-inference detection filter and clear cached detections.
@@ -400,18 +424,63 @@ impl Session {
 
     /// Snapshot of session telemetry, per-sink stats, bottleneck, and health.
     pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        let stale_windows = self.synced_sink_epoch != self.telemetry.window_epoch();
         let mut sinks = Vec::with_capacity(self.retired_sinks.len() + self.sinks.len());
-        sinks.extend(self.retired_sinks.iter().cloned());
+        for retired in &self.retired_sinks {
+            sinks.push(retired.telemetry.clone());
+        }
         sinks.extend(self.sinks.iter().map(sinks::SinkRunner::telemetry));
+        if stale_windows {
+            for sink in &mut sinks {
+                sink.avg_consume_ms = 0.0;
+                sink.backpressure_recent = false;
+            }
+        }
         let delay = self
             .delivery_delay_frames
             .saturating_add(u32::try_from(self.active_lookahead_frames).unwrap_or(u32::MAX));
         self.telemetry.snapshot_for_session(sinks, delay)
     }
 
+    pub(super) fn sync_sink_windows(&mut self) {
+        let epoch = self.telemetry.window_epoch();
+        if self.synced_sink_epoch != epoch {
+            self.synced_sink_epoch = epoch;
+            for sink in &mut self.sinks {
+                sink.reset_rolling_window(epoch);
+            }
+            for retired in &mut self.retired_sinks {
+                retired.telemetry.avg_consume_ms = 0.0;
+                retired.telemetry.backpressure_recent = false;
+                retired.rolling_expired = true;
+            }
+        }
+    }
+
+    /// Expire rolling encode/backpressure metrics on retired `Finished` sinks once rendering
+    /// resumes after `finish_sinks()`, resetting the rolling telemetry window once so stale
+    /// pre-finish queue stalls and deadline misses never bleed into resumed preview/recording
+    /// while preserving all lifetime counters and the immediate post-`finish_sinks()` snapshot.
+    pub(super) fn expire_finished_sinks(&mut self) {
+        let mut expired_any = false;
+        for retired in &mut self.retired_sinks {
+            if retired.telemetry.health == SinkHealth::Finished && !retired.rolling_expired {
+                retired.telemetry.avg_consume_ms = 0.0;
+                retired.telemetry.backpressure_recent = false;
+                retired.rolling_expired = true;
+                expired_any = true;
+            }
+        }
+        if expired_any {
+            self.telemetry.reset_rolling_window();
+            self.sync_sink_windows();
+        }
+    }
+
     /// Set the nominal FPS used to compute fixed `pipeline_delay_ms` for manual loops.
     pub fn set_nominal_fps(&mut self, fps: f64) {
         self.telemetry.set_nominal_fps(fps);
+        self.sync_sink_windows();
     }
 
     /// Mutable access to the telemetry collector for backend/encoder/decode labels.

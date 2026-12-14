@@ -47,13 +47,9 @@ pub(crate) const UNIFIED_HOST_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 #[cfg(any(feature = "gpu", test))]
 pub(crate) fn discrete_vram_budget_bytes(free_vram: u64, total_vram: u64) -> usize {
     let total_based = (total_vram as f64 * DISCRETE_BUDGET_FRACTION) as u64;
-    let budget = if free_vram >= total_vram / 8 {
-        free_vram
-            .saturating_sub(DISCRETE_FREE_RESERVE_BYTES)
-            .min(total_based)
-    } else {
-        total_based
-    };
+    let budget = free_vram
+        .saturating_sub(DISCRETE_FREE_RESERVE_BYTES)
+        .min(total_based);
     usize::try_from(budget).unwrap_or(usize::MAX)
 }
 
@@ -175,9 +171,36 @@ mod tests {
         );
         let disc16 = discrete_vram_budget_bytes(14 * GIB, 16 * GIB);
         assert!(disc16 == (16.0 * GIB as f64 * 0.70) as usize && disc16 > idle16 * 2);
+        // Low free VRAM must clamp to actual available headroom rather than jumping back
+        // to the total-VRAM cap (which triggers PCIe thrashing when another app holds VRAM).
+        assert_eq!(discrete_vram_budget_bytes(0, 5_520_000_000), 0);
         assert_eq!(
-            discrete_vram_budget_bytes(0, 5_520_000_000),
-            (5_520_000_000f64 * 0.70) as usize
+            discrete_vram_budget_bytes(DISCRETE_FREE_RESERVE_BYTES, 12 * GIB),
+            0
+        );
+        assert_eq!(
+            discrete_vram_budget_bytes(DISCRETE_FREE_RESERVE_BYTES - 1, 12 * GIB),
+            0
+        );
+        // Strictly below total/8 (1.5 GiB on 12 GiB): must stay bounded by free - 512 MiB.
+        assert_eq!(
+            discrete_vram_budget_bytes(GIB, 12 * GIB),
+            (GIB - DISCRETE_FREE_RESERVE_BYTES) as usize
+        );
+        // Monotonic across the total/8 boundary (no upward jump when free drops below 1/8).
+        let eighth = 12 * GIB / 8;
+        let below_eighth = discrete_vram_budget_bytes(eighth - 1, 12 * GIB);
+        let at_eighth = discrete_vram_budget_bytes(eighth, 12 * GIB);
+        assert!(below_eighth <= at_eighth);
+        assert_eq!(
+            below_eighth,
+            (eighth - 1 - DISCRETE_FREE_RESERVE_BYTES) as usize
+        );
+        // Zero total caps to zero; free > total still caps at 70% of total.
+        assert_eq!(discrete_vram_budget_bytes(4 * GIB, 0), 0);
+        assert_eq!(
+            discrete_vram_budget_bytes(20 * GIB, 12 * GIB),
+            (12.0 * GIB as f64 * DISCRETE_BUDGET_FRACTION) as usize
         );
     }
 }

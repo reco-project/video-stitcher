@@ -61,6 +61,7 @@ fn test_source(
         GstreamerSource {
             kind,
             info,
+            live: true,
             interrupted: Arc::new(AtomicBool::new(false)),
         },
         inputs,

@@ -126,6 +126,16 @@ impl<const N: usize, M> StagingRing<N, M> {
         }
     }
 
+    pub(crate) fn discard_pending(&mut self) {
+        for slot in &mut self.meta {
+            *slot = None;
+        }
+        for sub in &mut self.submissions {
+            *sub = None;
+        }
+        self.pending = 0;
+    }
+
     fn read_oldest(
         &mut self,
         gpu: &GpuContext,

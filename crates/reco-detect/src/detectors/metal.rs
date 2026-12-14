@@ -32,6 +32,7 @@ enum InferenceBackend {
     OrtSession {
         session: ort::session::Session,
         input_size: u32,
+        execution_provider: String,
     },
 }
 
@@ -100,12 +101,17 @@ impl MetalYoloDetector {
             (InferenceBackend::CoreMlNative(coreml), input_size, labels)
         } else {
             // ORT with CoreML EP fallback (uses shared session builder).
-            let (session, input_size, labels) =
-                crate::ort_session::create_ort_session(path, labels)?;
+            let crate::ort_session::CreatedOrtSession {
+                session,
+                input_size,
+                labels,
+                placement,
+            } = crate::ort_session::create_ort_session(path, labels)?;
             (
                 InferenceBackend::OrtSession {
                     session,
                     input_size,
+                    execution_provider: placement.label,
                 },
                 input_size,
                 labels,
@@ -149,6 +155,7 @@ impl InferenceBackend {
             Self::OrtSession {
                 session,
                 input_size,
+                ..
             } => {
                 reco_core::profile_scope!("metal_ort_inference");
                 let sz = *input_size as i64;
@@ -174,6 +181,15 @@ impl InferenceBackend {
 impl Detector for MetalYoloDetector {
     fn name(&self) -> &'static str {
         "metal-coreml"
+    }
+
+    fn execution_provider(&self) -> &str {
+        match &self.backend {
+            InferenceBackend::CoreMlNative(_) => "CoreML (native)",
+            InferenceBackend::OrtSession {
+                execution_provider, ..
+            } => execution_provider,
+        }
     }
 
     fn detect(

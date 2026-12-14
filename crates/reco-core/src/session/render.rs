@@ -72,6 +72,7 @@ impl Session {
             }
         };
         self.frame_count += 1;
+        self.expire_finished_sinks();
         self.rgba_frame = rgba;
         Ok(&self.rgba_frame)
     }
@@ -131,6 +132,8 @@ impl Session {
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
+        self.sync_sink_windows();
+        self.expire_finished_sinks();
         let t0 = Instant::now();
         let timing = self.render_frame_timed(frame, pose, pts_us)?;
         self.record_direct_render(timing, t0.elapsed());
@@ -205,6 +208,7 @@ impl Session {
             readback,
             submit: sub.work,
             sink_wait: sub.wait,
+            pacing_wait: sub.pacing_wait,
             ..Default::default()
         })
     }
@@ -217,6 +221,8 @@ impl Session {
         pose: RenderPose,
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
+        self.sync_sink_windows();
+        self.expire_finished_sinks();
         let t0 = Instant::now();
         let timing = self.render_frame_imported_nv12_timed(cameras, pose, pts_us)?;
         self.record_direct_render(timing, t0.elapsed());
@@ -355,6 +361,7 @@ impl Session {
             readback,
             submit: sub.work,
             sink_wait: sub.wait,
+            pacing_wait: sub.pacing_wait,
             ..Default::default()
         })
     }
@@ -457,6 +464,8 @@ impl Session {
         present_view: Option<&wgpu::TextureView>,
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
+        self.sync_sink_windows();
+        self.expire_finished_sinks();
         let total_t0 = Instant::now();
         let matrix = effective_delivery_matrix(frame.camera(0).1.color, self.output_color_mode());
         self.ensure_gpu_delivery_matrix(matrix)?;
@@ -485,6 +494,7 @@ impl Session {
             self.active_lookahead_frames = 0;
             self.delivery_delay_frames = 0;
             self.render_to_view(frame, pose, view)?;
+            self.expire_finished_sinks();
             return Ok(());
         }
         self.submit_preview_render(frame, pose, Some(view), pts_us)
@@ -552,8 +562,18 @@ impl Session {
     pub fn clear_stacked_gpu_recorder(&mut self) {
         if let Some(ref mut recorder) = self.stacked_gpu_recorder {
             if let (Some(packer), Some(exec)) = (&mut self.stacked_packer, self.executor.gpu()) {
-                while let Some(atlas) = packer.read_oldest(&exec.gpu) {
-                    recorder.record_atlas(&atlas);
+                loop {
+                    match packer.read_oldest(&exec.gpu) {
+                        Ok(Some(atlas)) => recorder.record_atlas(&atlas),
+                        Ok(None) => break,
+                        Err(err) => {
+                            log::warn!(
+                                "GPU stacked replay flush readback failed; discarding remaining buffered frames: {err}"
+                            );
+                            packer.discard_pending();
+                            break;
+                        }
+                    }
                 }
             }
             recorder.flush();
@@ -605,10 +625,16 @@ impl Session {
         }
         {
             crate::profile_scope!("replay_poll_and_record");
-            if let Some(atlas) = packer.poll_ready(gpu)
-                && let Some(ref mut rec) = self.stacked_gpu_recorder
-            {
-                rec.record_atlas(&atlas);
+            match packer.poll_ready(gpu) {
+                Ok(Some(atlas)) => {
+                    if let Some(ref mut rec) = self.stacked_gpu_recorder {
+                        rec.record_atlas(&atlas);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    log::warn!("GPU stacked replay readback failed; dropping frame: {err}");
+                }
             }
         }
     }

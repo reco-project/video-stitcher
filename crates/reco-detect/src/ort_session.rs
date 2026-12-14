@@ -201,17 +201,247 @@ fn reco_cache_dir(subdir: &str) -> PathBuf {
     dir
 }
 
+/// Per-provider graph node count assigned by ONNX Runtime after model load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderNodeCount {
+    /// Normalized provider name (e.g. `"TensorRT"`, `"CUDA"`, `"CoreML"`, `"DirectML"`, `"CPU"`).
+    pub(crate) provider: String,
+    /// Number of graph nodes assigned to this provider.
+    pub(crate) nodes: usize,
+}
+
+/// Classification of how ONNX Runtime placed model graph nodes relative to requested GPU EPs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlacementKind {
+    /// All assigned nodes placed on one or more accelerated (non-CPU) execution providers.
+    AcceleratedOnly,
+    /// Nodes split across accelerated EP(s) and `CPU` (partial CPU fallback).
+    MixedWithCpuFallback,
+    /// All assigned nodes placed on `CPU` despite registered or failed GPU EP(s).
+    FullCpuFallback,
+    /// Pure CPU placement with no requested or failed GPU EP.
+    CpuOnly,
+    /// Post-load graph assignment info was unavailable; summary reflects registered providers only.
+    RegisteredOnly,
+}
+
+/// Structured post-load ORT execution provider placement summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EpPlacementSummary {
+    /// All post-load assigned providers with non-zero node counts (including `"CPU"` in mixed graphs).
+    pub(crate) assigned: Vec<ProviderNodeCount>,
+    /// Placement classification (pure GPU, mixed GPU+CPU partial fallback, full CPU fallback, CPU-only, or registered-only).
+    pub(crate) kind: PlacementKind,
+    /// Human-readable label exposed via `Detector::execution_provider()` and telemetry.
+    pub(crate) label: String,
+}
+
+/// Created ORT session along with validated input metadata and execution provider placement summary.
+pub(crate) struct CreatedOrtSession {
+    pub(crate) session: Session,
+    pub(crate) input_size: u32,
+    pub(crate) labels: Vec<String>,
+    pub(crate) placement: EpPlacementSummary,
+}
+
+fn normalize_ort_ep_name(raw: &str) -> String {
+    match raw {
+        "TensorrtExecutionProvider" | "NvTensorRTRTXExecutionProvider" | "TensorRT" => {
+            "TensorRT".to_string()
+        }
+        "CUDAExecutionProvider" | "CUDA" => "CUDA".to_string(),
+        "CoreMLExecutionProvider" | "CoreML" => "CoreML".to_string(),
+        "DmlExecutionProvider" | "DirectML" => "DirectML".to_string(),
+        "CPUExecutionProvider" | "CPU" => "CPU".to_string(),
+        other => other
+            .strip_suffix("ExecutionProvider")
+            .filter(|trimmed| !trimmed.is_empty())
+            .unwrap_or(other)
+            .to_string(),
+    }
+}
+
+/// Query per-EP graph node counts assigned by ONNX Runtime after model load.
+///
+/// Requires `session.record_ep_graph_assignment_info = "1"` on the session builder.
+fn assigned_execution_providers(session: &Session) -> Result<Vec<(String, usize)>, ort::Error> {
+    use ort::AsPointer;
+    use std::ffi::CStr;
+
+    let api = ort::api();
+    let mut subgraphs_ptr: *const *const ort::sys::OrtEpAssignedSubgraph = std::ptr::null();
+    let mut num_subgraphs: usize = 0;
+    // SAFETY: `session.ptr()` is a valid live `OrtSession` handle and the output pointers are
+    // valid stack locals. Returned array and subgraph handles are owned by `session` and must
+    // not be freed.
+    let status = unsafe {
+        (api.Session_GetEpGraphAssignmentInfo)(
+            session.ptr(),
+            &mut subgraphs_ptr,
+            &mut num_subgraphs,
+        )
+    };
+    // SAFETY: `status` was returned by `Session_GetEpGraphAssignmentInfo`.
+    unsafe { ort::Error::result_from_status(status)? };
+    if num_subgraphs == 0 || subgraphs_ptr.is_null() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: `Session_GetEpGraphAssignmentInfo` succeeded and returned `num_subgraphs` pointers
+    // valid for the lifetime of `session`.
+    let subgraphs = unsafe { std::slice::from_raw_parts(subgraphs_ptr, num_subgraphs) };
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for &sg in subgraphs {
+        if sg.is_null() {
+            continue;
+        }
+        let mut ep_name_ptr: *const std::ffi::c_char = std::ptr::null();
+        // SAFETY: `sg` is a valid non-null `OrtEpAssignedSubgraph` owned by `session`.
+        let status = unsafe { (api.EpAssignedSubgraph_GetEpName)(sg, &mut ep_name_ptr) };
+        // SAFETY: `status` was returned by `EpAssignedSubgraph_GetEpName`.
+        unsafe { ort::Error::result_from_status(status)? };
+        if ep_name_ptr.is_null() {
+            continue;
+        }
+        // SAFETY: `ep_name_ptr` is a NUL-terminated UTF-8 string owned by `sg` (do not free).
+        let ep_name = unsafe { CStr::from_ptr(ep_name_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        let mut nodes_ptr: *const *const ort::sys::OrtEpAssignedNode = std::ptr::null();
+        let mut num_nodes: usize = 0;
+        // SAFETY: `sg` is a valid non-null `OrtEpAssignedSubgraph` owned by `session`.
+        let status =
+            unsafe { (api.EpAssignedSubgraph_GetNodes)(sg, &mut nodes_ptr, &mut num_nodes) };
+        // SAFETY: `status` was returned by `EpAssignedSubgraph_GetNodes`.
+        unsafe { ort::Error::result_from_status(status)? };
+        let normalized = normalize_ort_ep_name(&ep_name);
+        if let Some((_, existing)) = counts.iter_mut().find(|(n, _)| n == &normalized) {
+            *existing += num_nodes;
+        } else {
+            counts.push((normalized, num_nodes));
+        }
+    }
+    Ok(counts)
+}
+
+fn canonical_ep_sort_key(provider: &str) -> (u8, &str) {
+    let rank = match provider {
+        "TensorRT" => 0,
+        "CUDA" => 1,
+        "CoreML" => 2,
+        "DirectML" => 3,
+        "CPU" => u8::MAX,
+        _ => 4,
+    };
+    (rank, provider)
+}
+
+/// Summarize effective ORT execution provider placement from post-load graph assignment info,
+/// preserving all assigned providers and node counts (including `CPU` nodes in mixed GPU+CPU
+/// graphs) and falling back to explicitly labeled registered providers when assignment info is
+/// unavailable.
+pub(crate) fn summarize_ep_placement(
+    assigned: Option<&[(String, usize)]>,
+    report: &AiProbeResult,
+) -> EpPlacementSummary {
+    let mut registered_accel: Vec<&str> = report
+        .providers
+        .iter()
+        .map(String::as_str)
+        .filter(|p| *p != "CPU")
+        .collect();
+    registered_accel.sort_by_key(|p| canonical_ep_sort_key(p));
+    registered_accel.dedup();
+    if let Some(eps) = assigned {
+        let mut accel: Vec<ProviderNodeCount> = Vec::new();
+        let mut cpu_nodes = 0usize;
+        for (raw_ep, nodes) in eps {
+            if *nodes == 0 {
+                continue;
+            }
+            let normalized = normalize_ort_ep_name(raw_ep);
+            if normalized == "CPU" {
+                cpu_nodes += *nodes;
+            } else if let Some(existing) = accel.iter_mut().find(|p| p.provider == normalized) {
+                existing.nodes += *nodes;
+            } else {
+                accel.push(ProviderNodeCount {
+                    provider: normalized,
+                    nodes: *nodes,
+                });
+            }
+        }
+        accel.sort_by(|a, b| {
+            canonical_ep_sort_key(&a.provider).cmp(&canonical_ep_sort_key(&b.provider))
+        });
+        let mut all_assigned = accel;
+        let has_accel = !all_assigned.is_empty();
+        if cpu_nodes > 0 {
+            all_assigned.push(ProviderNodeCount {
+                provider: "CPU".to_string(),
+                nodes: cpu_nodes,
+            });
+        }
+        if !all_assigned.is_empty() {
+            let (kind, label) = match (has_accel, cpu_nodes > 0) {
+                (true, false) => (
+                    PlacementKind::AcceleratedOnly,
+                    all_assigned
+                        .iter()
+                        .map(|p| p.provider.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" + "),
+                ),
+                (true, true) => {
+                    let breakdown = all_assigned
+                        .iter()
+                        .map(|p| format!("{}={}", p.provider, p.nodes))
+                        .collect::<Vec<_>>()
+                        .join(" + ");
+                    (
+                        PlacementKind::MixedWithCpuFallback,
+                        format!("{breakdown} (partial CPU fallback)"),
+                    )
+                }
+                (false, true) => {
+                    if !registered_accel.is_empty() || !report.errors.is_empty() {
+                        (PlacementKind::FullCpuFallback, "CPU (fallback)".to_string())
+                    } else {
+                        (PlacementKind::CpuOnly, "CPU".to_string())
+                    }
+                }
+                (false, false) => unreachable!("checked !all_assigned.is_empty()"),
+            };
+            return EpPlacementSummary {
+                assigned: all_assigned,
+                kind,
+                label,
+            };
+        }
+    }
+    let (kind, label) = if !registered_accel.is_empty() {
+        (
+            PlacementKind::RegisteredOnly,
+            format!("{} (registered)", registered_accel.join(" + ")),
+        )
+    } else if !report.errors.is_empty() {
+        (PlacementKind::FullCpuFallback, "CPU (fallback)".to_string())
+    } else {
+        (PlacementKind::CpuOnly, "CPU".to_string())
+    };
+    EpPlacementSummary {
+        assigned: Vec::new(),
+        kind,
+        label,
+    }
+}
+
 /// Create an ORT session for host-memory input with platform-specific providers and CPU fallback.
 ///
 /// CUDA-memory detectors use a separate checked entry point into the same builder.
-///
-/// Returns `(session, input_size, labels)` where `input_size` is extracted
-/// from the model's BCHW input shape and `labels` are auto-detected from
-/// the model's `names` metadata (or `fallback_labels` if provided).
 pub(crate) fn create_ort_session(
     model_path: &Path,
     fallback_labels: Vec<String>,
-) -> Result<(Session, u32, Vec<String>), SessionError> {
+) -> Result<CreatedOrtSession, SessionError> {
     create_session(model_path, fallback_labels, false)
 }
 
@@ -219,7 +449,7 @@ pub(crate) fn create_ort_session(
 pub(crate) fn create_cuda_ort_session(
     model_path: &Path,
     fallback_labels: Vec<String>,
-) -> Result<(Session, u32, Vec<String>), SessionError> {
+) -> Result<CreatedOrtSession, SessionError> {
     create_session(model_path, fallback_labels, true)
 }
 
@@ -370,8 +600,15 @@ fn create_session(
     model_path: &Path,
     fallback_labels: Vec<String>,
     cuda_input: bool,
-) -> Result<(Session, u32, Vec<String>), SessionError> {
-    let (mut builder, _) = session_builder(cuda_input, Some(model_path))?;
+) -> Result<CreatedOrtSession, SessionError> {
+    let (mut builder, report) = session_builder(cuda_input, Some(model_path))?;
+    builder = match builder.with_config_entry("session.record_ep_graph_assignment_info", "1") {
+        Ok(b) => b,
+        Err(err) => {
+            log::debug!("ORT: could not enable EP graph assignment recording: {err}");
+            err.recover()
+        }
+    };
     let session = {
         // ORT model loading registers custom-op domains in a global registry.
         // Serialize our loads to avoid registration races, never inference.
@@ -379,6 +616,64 @@ fn create_session(
         let _load = MODEL_LOAD.lock().unwrap_or_else(|e| e.into_inner());
         builder.commit_from_file(model_path)?
     };
+    let assigned = match assigned_execution_providers(&session) {
+        Ok(eps) if !eps.is_empty() => {
+            let summary = eps
+                .iter()
+                .map(|(ep, nodes)| format!("{ep}={nodes} nodes"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            log::info!("ORT: graph assignment: {summary}");
+            Some(eps)
+        }
+        Ok(_) => None,
+        Err(err) => {
+            log::debug!("ORT: could not query EP graph assignment info: {err}");
+            None
+        }
+    };
+    let placement = summarize_ep_placement(assigned.as_deref(), &report);
+    match placement.kind {
+        PlacementKind::FullCpuFallback => {
+            let registered_gpu: Vec<&str> = report
+                .providers
+                .iter()
+                .map(String::as_str)
+                .filter(|p| *p != "CPU")
+                .collect();
+            if !registered_gpu.is_empty() {
+                log::warn!(
+                    "ORT: registered GPU execution provider(s) ({}) received 0 graph nodes; running inference on CPU",
+                    registered_gpu.join(", ")
+                );
+            } else {
+                log::warn!(
+                    "ORT: all compiled GPU execution providers failed ({}); running inference on CPU",
+                    report.errors.join("; ")
+                );
+            }
+        }
+        PlacementKind::MixedWithCpuFallback => {
+            let breakdown = placement
+                .assigned
+                .iter()
+                .map(|p| format!("{}={} nodes", p.provider, p.nodes))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let cpu_nodes: usize = placement
+                .assigned
+                .iter()
+                .filter(|p| p.provider == "CPU")
+                .map(|p| p.nodes)
+                .sum();
+            let total_nodes: usize = placement.assigned.iter().map(|p| p.nodes).sum();
+            log::warn!(
+                "ORT: partial CPU fallback ({cpu_nodes}/{total_nodes} graph nodes on CPU): {breakdown}"
+            );
+        }
+        PlacementKind::AcceleratedOnly | PlacementKind::CpuOnly | PlacementKind::RegisteredOnly => {
+        }
+    }
 
     // Extract input size from model metadata (BCHW layout).
     if session.inputs().len() != 1 || session.outputs().len() != 1 {
@@ -416,7 +711,12 @@ fn create_session(
         fallback_labels
     };
 
-    Ok((session, input_size, labels))
+    Ok(CreatedOrtSession {
+        session,
+        input_size,
+        labels,
+        placement,
+    })
 }
 
 #[cfg(test)]
@@ -453,5 +753,280 @@ mod tests {
         // ONNX Runtime 1.24.4. Keep ort's C API target at 24 unless the
         // bundled runtimes are upgraded in lockstep.
         assert_eq!(ort::MINOR_VERSION, 24);
+    }
+
+    #[test]
+    fn summarize_ep_placement_covers_pure_gpu_full_cpu_fallback_and_mixed_gpu_cpu() {
+        let trt_cuda_report = AiProbeResult {
+            providers: vec!["TensorRT".into(), "CUDA".into(), "CPU".into()],
+            errors: Vec::new(),
+        };
+
+        // (a) Pure GPU placement (single GPU EP and multi-EP GPU placement).
+        let pure_cuda = summarize_ep_placement(
+            Some(&[("CUDAExecutionProvider".into(), 10)]),
+            &AiProbeResult {
+                providers: vec!["CUDA".into(), "CPU".into()],
+                errors: vec!["TensorRT: missing nvinfer".into()],
+            },
+        );
+        assert_eq!(pure_cuda.kind, PlacementKind::AcceleratedOnly);
+        assert_eq!(pure_cuda.label, "CUDA");
+        assert_eq!(
+            pure_cuda.assigned,
+            vec![ProviderNodeCount {
+                provider: "CUDA".into(),
+                nodes: 10,
+            }]
+        );
+
+        let pure_multi = summarize_ep_placement(
+            Some(&[
+                ("TensorrtExecutionProvider".into(), 2),
+                ("CUDAExecutionProvider".into(), 8),
+            ]),
+            &trt_cuda_report,
+        );
+        assert_eq!(pure_multi.kind, PlacementKind::AcceleratedOnly);
+        assert_eq!(pure_multi.label, "TensorRT + CUDA");
+        assert_eq!(
+            pure_multi.assigned,
+            vec![
+                ProviderNodeCount {
+                    provider: "TensorRT".into(),
+                    nodes: 2,
+                },
+                ProviderNodeCount {
+                    provider: "CUDA".into(),
+                    nodes: 8,
+                },
+            ]
+        );
+
+        // (b) Pure CPU fallback (registered GPU EP received 0 nodes, or all GPU EPs failed).
+        let silent_cpu_fallback = summarize_ep_placement(
+            Some(&[
+                ("CUDAExecutionProvider".into(), 0),
+                ("CPUExecutionProvider".into(), 12),
+            ]),
+            &trt_cuda_report,
+        );
+        assert_eq!(silent_cpu_fallback.kind, PlacementKind::FullCpuFallback);
+        assert_eq!(silent_cpu_fallback.label, "CPU (fallback)");
+        assert_eq!(
+            silent_cpu_fallback.assigned,
+            vec![ProviderNodeCount {
+                provider: "CPU".into(),
+                nodes: 12,
+            }]
+        );
+
+        let failed_gpu_fallback = summarize_ep_placement(
+            Some(&[("CPU".into(), 5)]),
+            &AiProbeResult {
+                providers: vec!["CPU".into()],
+                errors: vec!["TensorRT: missing".into(), "CUDA: failed".into()],
+            },
+        );
+        assert_eq!(failed_gpu_fallback.kind, PlacementKind::FullCpuFallback);
+        assert_eq!(failed_gpu_fallback.label, "CPU (fallback)");
+        assert_eq!(
+            failed_gpu_fallback.assigned,
+            vec![ProviderNodeCount {
+                provider: "CPU".into(),
+                nodes: 5,
+            }]
+        );
+
+        // Pure CPU build with no GPU provider failures.
+        let pure_cpu = summarize_ep_placement(
+            Some(&[("CPU".into(), 5)]),
+            &AiProbeResult {
+                providers: vec!["CPU".into()],
+                errors: Vec::new(),
+            },
+        );
+        assert_eq!(pure_cpu.kind, PlacementKind::CpuOnly);
+        assert_eq!(pure_cpu.label, "CPU");
+        assert_eq!(
+            pure_cpu.assigned,
+            vec![ProviderNodeCount {
+                provider: "CPU".into(),
+                nodes: 5,
+            }]
+        );
+
+        // (c) Mixed GPU + CPU placement preserves all providers and exact node counts,
+        //     surfacing partial CPU fallback without claiming full CPU fallback or hiding CPU.
+        let mixed = summarize_ep_placement(
+            Some(&[
+                ("CPUExecutionProvider".into(), 2),
+                ("TensorrtExecutionProvider".into(), 1),
+                ("CUDAExecutionProvider".into(), 3),
+                ("CUDAExecutionProvider".into(), 1),
+            ]),
+            &trt_cuda_report,
+        );
+        assert_eq!(mixed.kind, PlacementKind::MixedWithCpuFallback);
+        assert_eq!(
+            mixed.label,
+            "TensorRT=1 + CUDA=4 + CPU=2 (partial CPU fallback)"
+        );
+        assert_ne!(mixed.label, "CPU (fallback)");
+        assert_eq!(
+            mixed.assigned,
+            vec![
+                ProviderNodeCount {
+                    provider: "TensorRT".into(),
+                    nodes: 1,
+                },
+                ProviderNodeCount {
+                    provider: "CUDA".into(),
+                    nodes: 4,
+                },
+                ProviderNodeCount {
+                    provider: "CPU".into(),
+                    nodes: 2,
+                },
+            ]
+        );
+
+        // Assignment info unavailable: label honestly as registered rather than active.
+        let registered_only = summarize_ep_placement(None, &trt_cuda_report);
+        assert_eq!(registered_only.kind, PlacementKind::RegisteredOnly);
+        assert_eq!(registered_only.label, "TensorRT + CUDA (registered)");
+        assert!(registered_only.assigned.is_empty());
+
+        assert_eq!(
+            normalize_ort_ep_name("TensorrtExecutionProvider"),
+            "TensorRT"
+        );
+        assert_eq!(normalize_ort_ep_name("CUDAExecutionProvider"), "CUDA");
+        assert_eq!(normalize_ort_ep_name("CoreMLExecutionProvider"), "CoreML");
+        assert_eq!(normalize_ort_ep_name("DmlExecutionProvider"), "DirectML");
+        assert_eq!(normalize_ort_ep_name("CPUExecutionProvider"), "CPU");
+    }
+
+    #[test]
+    fn ep_placement_summary_canonicalizes_accelerator_ordering() {
+        let report_trt_first = AiProbeResult {
+            providers: vec!["TensorRT".into(), "CUDA".into(), "CPU".into()],
+            errors: Vec::new(),
+        };
+        let report_cuda_first = AiProbeResult {
+            providers: vec!["CUDA".into(), "TensorRT".into(), "CPU".into()],
+            errors: Vec::new(),
+        };
+
+        // Reversed [CUDA, TensorRT] vs [TensorRT, CUDA] produce identical labels and vectors.
+        let a = summarize_ep_placement(
+            Some(&[
+                ("CUDAExecutionProvider".into(), 8),
+                ("TensorrtExecutionProvider".into(), 2),
+            ]),
+            &report_cuda_first,
+        );
+        let b = summarize_ep_placement(
+            Some(&[
+                ("TensorrtExecutionProvider".into(), 2),
+                ("CUDAExecutionProvider".into(), 8),
+            ]),
+            &report_trt_first,
+        );
+        assert_eq!(a.kind, PlacementKind::AcceleratedOnly);
+        assert_eq!(a.label, "TensorRT + CUDA");
+        assert_eq!(a.label, b.label);
+        assert_eq!(a.assigned, b.assigned);
+        assert_eq!(
+            a.assigned,
+            vec![
+                ProviderNodeCount {
+                    provider: "TensorRT".into(),
+                    nodes: 2,
+                },
+                ProviderNodeCount {
+                    provider: "CUDA".into(),
+                    nodes: 8,
+                },
+            ]
+        );
+
+        // Mixed GPU + CPU permutations also match identically, with CPU always last.
+        let mixed_a = summarize_ep_placement(
+            Some(&[
+                ("CPUExecutionProvider".into(), 3),
+                ("CUDAExecutionProvider".into(), 7),
+                ("TensorrtExecutionProvider".into(), 4),
+            ]),
+            &report_cuda_first,
+        );
+        let mixed_b = summarize_ep_placement(
+            Some(&[
+                ("TensorrtExecutionProvider".into(), 4),
+                ("CPUExecutionProvider".into(), 3),
+                ("CUDAExecutionProvider".into(), 7),
+            ]),
+            &report_trt_first,
+        );
+        assert_eq!(mixed_a.kind, PlacementKind::MixedWithCpuFallback);
+        assert_eq!(
+            mixed_a.label,
+            "TensorRT=4 + CUDA=7 + CPU=3 (partial CPU fallback)"
+        );
+        assert_eq!(mixed_a.label, mixed_b.label);
+        assert_eq!(mixed_a.assigned, mixed_b.assigned);
+
+        // Full canonical precedence: TensorRT -> CUDA -> CoreML -> DirectML -> others lex -> CPU.
+        let full = summarize_ep_placement(
+            Some(&[
+                ("ROCMExecutionProvider".into(), 1),
+                ("CPUExecutionProvider".into(), 2),
+                ("DmlExecutionProvider".into(), 3),
+                ("OpenVINOExecutionProvider".into(), 4),
+                ("CoreMLExecutionProvider".into(), 5),
+                ("CUDAExecutionProvider".into(), 6),
+                ("TensorrtExecutionProvider".into(), 7),
+            ]),
+            &report_trt_first,
+        );
+        let providers: Vec<&str> = full.assigned.iter().map(|p| p.provider.as_str()).collect();
+        assert_eq!(
+            providers,
+            vec![
+                "TensorRT", "CUDA", "CoreML", "DirectML", "OpenVINO", "ROCM", "CPU"
+            ]
+        );
+
+        // Registered-only fallback also canonicalizes provider order.
+        let reg_a = summarize_ep_placement(None, &report_cuda_first);
+        let reg_b = summarize_ep_placement(None, &report_trt_first);
+        assert_eq!(reg_a.label, "TensorRT + CUDA (registered)");
+        assert_eq!(reg_a.label, reg_b.label);
+    }
+
+    #[test]
+    fn post_load_ep_graph_assignment_reports_real_ort_nodes() {
+        if ort_runtime_available().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("identity.onnx");
+        std::fs::write(&model, provider_tests::IDENTITY).unwrap();
+        let created = create_ort_session(&model, Vec::new()).unwrap();
+        let assigned = assigned_execution_providers(&created.session).unwrap();
+        assert!(
+            !assigned.is_empty(),
+            "ORT 1.24 should report post-load graph assignment when enabled"
+        );
+        assert!(
+            !created.placement.assigned.is_empty(),
+            "EpPlacementSummary should preserve post-load provider node counts"
+        );
+        assert_ne!(
+            created.placement.kind,
+            PlacementKind::RegisteredOnly,
+            "expected post-load assigned EP rather than pre-load registered fallback, got {}",
+            created.placement.label
+        );
     }
 }
