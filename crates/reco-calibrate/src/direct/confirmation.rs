@@ -6,8 +6,30 @@ use super::{
     solver::Control,
     support,
 };
-use crate::{CalibrationAssessment, OverlapCheck};
+use crate::{CalibrationAssessment, OverlapBand, OverlapCheck, ReviewDiagnostics, ReviewGate};
 use reco_core::calibration::Calibration;
+
+const MIN_PASSING_MATCHES: usize = 20;
+const MIN_BAND_MATCHES: usize = 4;
+const MIN_POPULATED_BANDS: usize = 2;
+const MAX_PASSING_MEDIAN_PX: f64 = 1.25;
+const MAX_PASSING_P95_PX: f64 = 4.0;
+const MIN_CHECKED_MATCHES: usize = 5;
+const MIN_INFORMATIVE_MATCHES: usize = 15;
+const MAX_CHECKED_MEDIAN_PX: f64 = 2.0;
+const MAX_CHECKED_P95_PX: f64 = 12.0;
+const MAX_AGGREGATE_MEDIAN_PX: f64 = 1.25;
+const MAX_AGGREGATE_P95_PX: f64 = 3.5;
+const MAX_BAND_MEDIAN_PX: f64 = 4.5;
+const MAX_BAND_P95_PX: f64 = 12.0;
+const FAIL_CHECKED_MEDIAN_PX: f64 = 4.5;
+const FAIL_AGGREGATE_MEDIAN_PX: f64 = 3.0;
+const FAIL_AGGREGATE_P95_WITH_MEDIAN_PX: f64 = 6.0;
+const FAIL_AGGREGATE_P95_PX: f64 = 10.0;
+const FAIL_BAND_MEDIAN_PX: f64 = 8.0;
+
+const OVERLAP_BANDS: [OverlapBand; 3] =
+    [OverlapBand::Upper, OverlapBand::Middle, OverlapBand::Lower];
 
 pub(super) struct CheckedFrame {
     pub(super) summary: OverlapCheck,
@@ -111,8 +133,24 @@ fn median_of(mut values: Vec<f64>) -> Option<f64> {
     })
 }
 
+fn populated_bands(check: &OverlapCheck) -> usize {
+    check
+        .bands
+        .iter()
+        .filter(|&&n| n >= MIN_BAND_MATCHES)
+        .count()
+}
+
 fn has_vertical_spread(check: &OverlapCheck) -> bool {
-    check.matches >= 20 && check.bands.iter().filter(|&&n| n >= 4).count() >= 2
+    check.matches >= MIN_PASSING_MATCHES && populated_bands(check) >= MIN_POPULATED_BANDS
+}
+
+fn pair_passes(check: &OverlapCheck) -> bool {
+    has_vertical_spread(check)
+        && check
+            .median_pixels
+            .is_some_and(|x| x <= MAX_PASSING_MEDIAN_PX)
+        && check.p95_pixels.is_some_and(|x| x <= MAX_PASSING_P95_PX)
 }
 
 pub(super) fn assess_frames(frames: &[CheckedFrame]) -> Result<CalibrationAssessment, String> {
@@ -125,20 +163,59 @@ pub(super) fn assess_frames(frames: &[CheckedFrame]) -> Result<CalibrationAssess
     let min_band_frames = frames.len().min(2);
     for band in 0..3 {
         let vals: Vec<f64> = frames.iter().filter_map(|f| f.band_medians[band]).collect();
-        if vals.len() >= min_band_frames && median_of(vals).is_some_and(|m| m > 8.0) {
+        if vals.len() >= min_band_frames && median_of(vals).is_some_and(|m| m > FAIL_BAND_MEDIAN_PX)
+        {
             return Err("independent images contradict the fitted alignment".into());
         }
     }
     if matches!(base, CalibrationAssessment::Confirmed) {
-        let bad_band = (0..3).any(|band| {
-            let meds: Vec<f64> = frames.iter().filter_map(|f| f.band_medians[band]).collect();
-            let p95s: Vec<f64> = frames.iter().filter_map(|f| f.band_p95s[band]).collect();
-            (meds.len() >= min_band_frames && median_of(meds).is_some_and(|m| m > 4.5))
-                || (p95s.len() >= min_band_frames && median_of(p95s).is_some_and(|p| p > 12.0))
-        });
-        if bad_band {
+        let mut band_gates = Vec::new();
+        for (band_idx, band) in OVERLAP_BANDS.into_iter().enumerate() {
+            let meds: Vec<f64> = frames
+                .iter()
+                .filter_map(|f| f.band_medians[band_idx])
+                .collect();
+            let med_count = meds.len();
+            if med_count >= min_band_frames
+                && let Some(median_pixels) = median_of(meds)
+                && median_pixels > MAX_BAND_MEDIAN_PX
+            {
+                band_gates.push(ReviewGate::BandMedianExceeded {
+                    band,
+                    median_pixels,
+                    max_median_pixels: MAX_BAND_MEDIAN_PX,
+                    contributing_pairs: med_count,
+                    total_pairs: frames.len(),
+                });
+            }
+            let p95s: Vec<f64> = frames
+                .iter()
+                .filter_map(|f| f.band_p95s[band_idx])
+                .collect();
+            let p95_count = p95s.len();
+            if p95_count >= min_band_frames
+                && let Some(p95_pixels) = median_of(p95s)
+                && p95_pixels > MAX_BAND_P95_PX
+            {
+                band_gates.push(ReviewGate::BandP95Exceeded {
+                    band,
+                    p95_pixels,
+                    max_p95_pixels: MAX_BAND_P95_PX,
+                    contributing_pairs: p95_count,
+                    total_pairs: frames.len(),
+                });
+            }
+        }
+        if !band_gates.is_empty() {
+            let passing_pairs = summaries.iter().filter(|c| pair_passes(c)).count();
+            let diagnostics = ReviewDiagnostics {
+                passing_pairs,
+                total_pairs: frames.len(),
+                failing_gates: band_gates,
+            };
             return Ok(CalibrationAssessment::NeedsReview {
-                reason: "Independent overlap checks show elevated error in one vertical band; inspect the seam before applying.".into(),
+                reason: diagnostics.format_reason(),
+                diagnostics,
             });
         }
     }
@@ -147,49 +224,178 @@ pub(super) fn assess_frames(frames: &[CheckedFrame]) -> Result<CalibrationAssess
 
 pub(super) fn assess(checks: &[OverlapCheck]) -> Result<CalibrationAssessment, String> {
     // Apply contradiction and worst-frame checks down to sparse frames (>= 5 matches).
-    let checked: Vec<&OverlapCheck> = checks.iter().filter(|c| c.matches >= 5).collect();
+    let checked: Vec<(usize, &OverlapCheck)> = checks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.matches >= MIN_CHECKED_MATCHES)
+        .collect();
     if checked
         .iter()
-        .any(|c| c.median_pixels.is_some_and(|x| x > 4.5))
+        .any(|(_, c)| c.median_pixels.is_some_and(|x| x > FAIL_CHECKED_MEDIAN_PX))
     {
         return Err("independent images contradict the fitted alignment".into());
     }
-    let informative: Vec<&OverlapCheck> = checks.iter().filter(|c| c.matches >= 15).collect();
+    let informative: Vec<(usize, &OverlapCheck)> = checks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.matches >= MIN_INFORMATIVE_MATCHES)
+        .collect();
     let stats_pool = if informative.is_empty() {
         &checked
     } else {
         &informative
     };
-    let med_of_medians = median_of(stats_pool.iter().filter_map(|c| c.median_pixels).collect());
-    let med_of_p95 = median_of(stats_pool.iter().filter_map(|c| c.p95_pixels).collect());
-    if med_of_medians.is_some_and(|m| m > 3.0)
-        || (med_of_p95.is_some_and(|p| p > 6.0)
-            && (med_of_medians.is_some_and(|m| m > 1.25) || med_of_p95.is_some_and(|p| p > 10.0)))
+    let med_of_medians = median_of(
+        stats_pool
+            .iter()
+            .filter_map(|(_, c)| c.median_pixels)
+            .collect(),
+    );
+    let med_of_p95 = median_of(
+        stats_pool
+            .iter()
+            .filter_map(|(_, c)| c.p95_pixels)
+            .collect(),
+    );
+    if med_of_medians.is_some_and(|m| m > FAIL_AGGREGATE_MEDIAN_PX)
+        || (med_of_p95.is_some_and(|p| p > FAIL_AGGREGATE_P95_WITH_MEDIAN_PX)
+            && (med_of_medians.is_some_and(|m| m > MAX_AGGREGATE_MEDIAN_PX)
+                || med_of_p95.is_some_and(|p| p > FAIL_AGGREGATE_P95_PX)))
     {
         return Err("independent images contradict the fitted alignment".into());
     }
 
-    let passing = checks
-        .iter()
-        .filter(|c| {
-            has_vertical_spread(c)
-                && c.median_pixels.is_some_and(|x| x <= 1.25)
-                && c.p95_pixels.is_some_and(|x| x <= 4.0)
-        })
-        .count();
+    let passing = checks.iter().filter(|c| pair_passes(c)).count();
 
     if !checks.is_empty()
-        && checked.iter().all(|c| {
-            c.median_pixels.is_some_and(|x| x <= 2.0) && c.p95_pixels.is_some_and(|p| p <= 12.0)
+        && checked.iter().all(|(_, c)| {
+            c.median_pixels.is_some_and(|x| x <= MAX_CHECKED_MEDIAN_PX)
+                && c.p95_pixels.is_some_and(|p| p <= MAX_CHECKED_P95_PX)
         })
-        && med_of_medians.is_some_and(|m| m <= 1.25)
-        && med_of_p95.is_some_and(|p| p <= 3.5)
+        && med_of_medians.is_some_and(|m| m <= MAX_AGGREGATE_MEDIAN_PX)
+        && med_of_p95.is_some_and(|p| p <= MAX_AGGREGATE_P95_PX)
         && passing * 2 > checks.len()
     {
         Ok(CalibrationAssessment::Confirmed)
     } else {
+        let mut failing_gates = Vec::new();
+        if checks.is_empty() {
+            failing_gates.push(ReviewGate::NoVerificationPairs);
+        } else {
+            let majority_passed = passing * 2 > checks.len();
+            if !majority_passed {
+                failing_gates.push(ReviewGate::MajorityNotPassing {
+                    passing_pairs: passing,
+                    total_pairs: checks.len(),
+                });
+                for (idx, c) in checks.iter().enumerate() {
+                    if pair_passes(c) {
+                        continue;
+                    }
+                    let pair = idx + 1;
+                    if c.matches < MIN_PASSING_MATCHES {
+                        failing_gates.push(ReviewGate::InsufficientMatches {
+                            pair,
+                            matches: c.matches,
+                            min_matches: MIN_PASSING_MATCHES,
+                        });
+                    } else {
+                        let bands_ok = populated_bands(c);
+                        if bands_ok < MIN_POPULATED_BANDS {
+                            failing_gates.push(ReviewGate::InsufficientBandCoverage {
+                                pair,
+                                bands: c.bands,
+                                populated_bands: bands_ok,
+                                min_bands: MIN_POPULATED_BANDS,
+                                min_matches_per_band: MIN_BAND_MATCHES,
+                            });
+                        }
+                    }
+                    if let Some(m) = c.median_pixels
+                        && m > MAX_PASSING_MEDIAN_PX
+                    {
+                        let limit = if c.matches >= MIN_CHECKED_MATCHES && m > MAX_CHECKED_MEDIAN_PX
+                        {
+                            MAX_CHECKED_MEDIAN_PX
+                        } else {
+                            MAX_PASSING_MEDIAN_PX
+                        };
+                        failing_gates.push(ReviewGate::PairMedianExceeded {
+                            pair,
+                            matches: c.matches,
+                            median_pixels: m,
+                            max_median_pixels: limit,
+                        });
+                    }
+                    if let Some(p) = c.p95_pixels
+                        && p > MAX_PASSING_P95_PX
+                    {
+                        let limit = if c.matches >= MIN_CHECKED_MATCHES && p > MAX_CHECKED_P95_PX {
+                            MAX_CHECKED_P95_PX
+                        } else {
+                            MAX_PASSING_P95_PX
+                        };
+                        failing_gates.push(ReviewGate::PairP95Exceeded {
+                            pair,
+                            matches: c.matches,
+                            p95_pixels: p,
+                            max_p95_pixels: limit,
+                        });
+                    }
+                }
+            } else {
+                // Majority passed, so inspect any checked-pair veto (>2.0 px median or >12.0 px p95).
+                for &(idx, c) in &checked {
+                    let pair = idx + 1;
+                    if let Some(m) = c.median_pixels
+                        && m > MAX_CHECKED_MEDIAN_PX
+                    {
+                        failing_gates.push(ReviewGate::PairMedianExceeded {
+                            pair,
+                            matches: c.matches,
+                            median_pixels: m,
+                            max_median_pixels: MAX_CHECKED_MEDIAN_PX,
+                        });
+                    }
+                    if let Some(p) = c.p95_pixels
+                        && p > MAX_CHECKED_P95_PX
+                    {
+                        failing_gates.push(ReviewGate::PairP95Exceeded {
+                            pair,
+                            matches: c.matches,
+                            p95_pixels: p,
+                            max_p95_pixels: MAX_CHECKED_P95_PX,
+                        });
+                    }
+                }
+            }
+            if let Some(m) = med_of_medians
+                && m > MAX_AGGREGATE_MEDIAN_PX
+            {
+                failing_gates.push(ReviewGate::AggregateMedianExceeded {
+                    median_pixels: m,
+                    max_median_pixels: MAX_AGGREGATE_MEDIAN_PX,
+                    pool_pairs: stats_pool.len(),
+                });
+            }
+            if let Some(p) = med_of_p95
+                && p > MAX_AGGREGATE_P95_PX
+            {
+                failing_gates.push(ReviewGate::AggregateP95Exceeded {
+                    p95_pixels: p,
+                    max_p95_pixels: MAX_AGGREGATE_P95_PX,
+                    pool_pairs: stats_pool.len(),
+                });
+            }
+        }
+        let diagnostics = ReviewDiagnostics {
+            passing_pairs: passing,
+            total_pairs: checks.len(),
+            failing_gates,
+        };
         Ok(CalibrationAssessment::NeedsReview {
-            reason: "Independent overlap checks lack sufficient coverage or precision; inspect the seam before applying.".into()
+            reason: diagnostics.format_reason(),
+            diagnostics,
         })
     }
 }
@@ -372,5 +578,304 @@ mod tests {
             assess_frames(&[frame(None), frame(None), frame(Some(5.2))]).unwrap(),
             CalibrationAssessment::Confirmed
         );
+    }
+
+    #[test]
+    fn needs_review_diagnostics_identify_exact_failing_gate_and_thresholds() {
+        let good = OverlapCheck {
+            matches: 24,
+            bands: [8, 8, 8],
+            median_pixels: Some(0.4),
+            p95_pixels: Some(0.9),
+        };
+
+        // 1. No verification pairs.
+        match assess(&[]).unwrap() {
+            CalibrationAssessment::NeedsReview {
+                reason,
+                diagnostics,
+            } => {
+                assert_eq!(diagnostics.passing_pairs, 0);
+                assert_eq!(diagnostics.total_pairs, 0);
+                assert_eq!(
+                    diagnostics.failing_gates,
+                    vec![ReviewGate::NoVerificationPairs]
+                );
+                assert!(reason.contains("0 available"), "{reason}");
+            }
+            other => panic!("expected NeedsReview, got {other:?}"),
+        }
+
+        // 2. Insufficient matches (19 < 20 required) on 2 of 3 pairs -> majority fails.
+        let low_matches = OverlapCheck {
+            matches: 19,
+            bands: [6, 7, 6],
+            median_pixels: Some(0.2),
+            p95_pixels: Some(0.5),
+        };
+        match assess(&[good.clone(), low_matches.clone(), low_matches]).unwrap() {
+            CalibrationAssessment::NeedsReview {
+                reason,
+                diagnostics,
+            } => {
+                assert_eq!((diagnostics.passing_pairs, diagnostics.total_pairs), (1, 3));
+                assert!(
+                    diagnostics
+                        .failing_gates
+                        .contains(&ReviewGate::MajorityNotPassing {
+                            passing_pairs: 1,
+                            total_pairs: 3,
+                        })
+                );
+                assert!(
+                    diagnostics
+                        .failing_gates
+                        .contains(&ReviewGate::InsufficientMatches {
+                            pair: 2,
+                            matches: 19,
+                            min_matches: 20,
+                        })
+                );
+                assert!(
+                    diagnostics
+                        .failing_gates
+                        .contains(&ReviewGate::InsufficientMatches {
+                            pair: 3,
+                            matches: 19,
+                            min_matches: 20,
+                        })
+                );
+                assert!(
+                    reason.contains("1 of 3 verification pairs passed")
+                        && reason.contains("pair 2 had 19 matches (20 required)")
+                        && reason.contains("pair 3 had 19 matches (20 required)"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected NeedsReview, got {other:?}"),
+        }
+
+        // 3. Insufficient vertical band coverage ([3, 18, 3] has only 1 band >= 4 matches).
+        let concentrated = OverlapCheck {
+            matches: 24,
+            bands: [3, 18, 3],
+            median_pixels: Some(0.2),
+            p95_pixels: Some(0.5),
+        };
+        match assess(&[good.clone(), concentrated.clone(), concentrated]).unwrap() {
+            CalibrationAssessment::NeedsReview {
+                reason,
+                diagnostics,
+            } => {
+                assert_eq!((diagnostics.passing_pairs, diagnostics.total_pairs), (1, 3));
+                assert!(diagnostics.failing_gates.contains(
+                    &ReviewGate::InsufficientBandCoverage {
+                        pair: 2,
+                        bands: [3, 18, 3],
+                        populated_bands: 1,
+                        min_bands: 2,
+                        min_matches_per_band: 4,
+                    }
+                ));
+                assert!(
+                    reason.contains("1/2 vertical bands")
+                        && reason.contains("upper 3, middle 18, lower 3"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected NeedsReview, got {other:?}"),
+        }
+
+        // 4. Sparse high p95 tail veto: 2 good checks + 1 sparse 5-match check with p95 13.0 > 12.0.
+        let sparse_tail = OverlapCheck {
+            matches: 5,
+            bands: [2, 3, 0],
+            median_pixels: Some(0.6),
+            p95_pixels: Some(13.0),
+        };
+        match assess(&[good.clone(), good.clone(), sparse_tail]).unwrap() {
+            CalibrationAssessment::NeedsReview {
+                reason,
+                diagnostics,
+            } => {
+                assert_eq!((diagnostics.passing_pairs, diagnostics.total_pairs), (2, 3));
+                assert_eq!(
+                    diagnostics.failing_gates,
+                    vec![ReviewGate::PairP95Exceeded {
+                        pair: 3,
+                        matches: 5,
+                        p95_pixels: 13.0,
+                        max_p95_pixels: 12.0,
+                    }]
+                );
+                assert!(
+                    reason.contains("2 of 3 verification pairs passed")
+                        && reason.contains(
+                            "pair 3 (5 matches) had p95 error 13.00 px (limit <= 12.00 px)"
+                        ),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected NeedsReview, got {other:?}"),
+        }
+
+        // 5. Aggregate p95 exceeded when individual pairs pass (3.51 <= 4.0, > 3.50 aggregate).
+        let border_p95 = OverlapCheck {
+            matches: 24,
+            bands: [8, 8, 8],
+            median_pixels: Some(0.4),
+            p95_pixels: Some(3.51),
+        };
+        match assess(&[border_p95.clone(), border_p95]).unwrap() {
+            CalibrationAssessment::NeedsReview {
+                reason,
+                diagnostics,
+            } => {
+                assert_eq!((diagnostics.passing_pairs, diagnostics.total_pairs), (2, 2));
+                assert_eq!(
+                    diagnostics.failing_gates,
+                    vec![ReviewGate::AggregateP95Exceeded {
+                        p95_pixels: 3.51,
+                        max_p95_pixels: 3.5,
+                        pool_pairs: 2,
+                    }]
+                );
+                assert!(
+                    reason.contains("aggregate p95 error was 3.51 px (limit <= 3.50 px"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected NeedsReview, got {other:?}"),
+        }
+
+        // 6. Majority fail due to elevated per-pair p95 (1 of 2 passed).
+        let elevated_p95 = OverlapCheck {
+            matches: 24,
+            bands: [8, 8, 8],
+            median_pixels: Some(0.4),
+            p95_pixels: Some(4.5),
+        };
+        match assess(&[good.clone(), elevated_p95]).unwrap() {
+            CalibrationAssessment::NeedsReview {
+                reason,
+                diagnostics,
+            } => {
+                assert_eq!((diagnostics.passing_pairs, diagnostics.total_pairs), (1, 2));
+                assert!(
+                    diagnostics
+                        .failing_gates
+                        .contains(&ReviewGate::MajorityNotPassing {
+                            passing_pairs: 1,
+                            total_pairs: 2,
+                        })
+                );
+                assert!(
+                    diagnostics
+                        .failing_gates
+                        .contains(&ReviewGate::PairP95Exceeded {
+                            pair: 2,
+                            matches: 24,
+                            p95_pixels: 4.5,
+                            max_p95_pixels: 4.0,
+                        })
+                );
+                assert!(
+                    reason.contains("1 of 2 verification pairs passed")
+                        && reason.contains(
+                            "pair 2 (24 matches) had p95 error 4.50 px (limit <= 4.00 px)"
+                        ),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected NeedsReview, got {other:?}"),
+        }
+
+        // 7. Band override (both median on lower band and p95 on upper band).
+        let base_summary = OverlapCheck {
+            matches: 80,
+            bands: [70, 6, 4],
+            median_pixels: Some(0.3),
+            p95_pixels: Some(1.5),
+        };
+        let lower_frames = [
+            CheckedFrame {
+                summary: base_summary.clone(),
+                band_medians: [Some(0.25), Some(0.6), None],
+                band_p95s: [Some(0.8), None, None],
+            },
+            CheckedFrame {
+                summary: base_summary.clone(),
+                band_medians: [Some(0.25), Some(0.6), Some(5.0)],
+                band_p95s: [Some(0.8), None, None],
+            },
+            CheckedFrame {
+                summary: base_summary.clone(),
+                band_medians: [Some(0.25), Some(0.6), Some(5.2)],
+                band_p95s: [Some(0.8), None, None],
+            },
+        ];
+        match assess_frames(&lower_frames).unwrap() {
+            CalibrationAssessment::NeedsReview {
+                reason,
+                diagnostics,
+            } => {
+                assert_eq!((diagnostics.passing_pairs, diagnostics.total_pairs), (3, 3));
+                assert_eq!(
+                    diagnostics.failing_gates,
+                    vec![ReviewGate::BandMedianExceeded {
+                        band: OverlapBand::Lower,
+                        median_pixels: 5.1,
+                        max_median_pixels: 4.5,
+                        contributing_pairs: 2,
+                        total_pairs: 3,
+                    }]
+                );
+                assert!(
+                    reason.contains(
+                        "lower band had median error 5.10 px (limit <= 4.50 px across 2/3 pairs)"
+                    ),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected NeedsReview, got {other:?}"),
+        }
+
+        let upper_tail_frames = [
+            CheckedFrame {
+                summary: base_summary.clone(),
+                band_medians: [Some(0.4), Some(0.5), Some(0.5)],
+                band_p95s: [Some(13.25), None, None],
+            },
+            CheckedFrame {
+                summary: base_summary,
+                band_medians: [Some(0.4), Some(0.5), Some(0.5)],
+                band_p95s: [Some(13.75), None, None],
+            },
+        ];
+        match assess_frames(&upper_tail_frames).unwrap() {
+            CalibrationAssessment::NeedsReview {
+                reason,
+                diagnostics,
+            } => {
+                assert_eq!((diagnostics.passing_pairs, diagnostics.total_pairs), (2, 2));
+                assert_eq!(
+                    diagnostics.failing_gates,
+                    vec![ReviewGate::BandP95Exceeded {
+                        band: OverlapBand::Upper,
+                        p95_pixels: 13.5,
+                        max_p95_pixels: 12.0,
+                        contributing_pairs: 2,
+                        total_pairs: 2,
+                    }]
+                );
+                assert!(
+                    reason.contains(
+                        "upper band had p95 error 13.50 px (limit <= 12.00 px across 2/2 pairs)"
+                    ),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected NeedsReview, got {other:?}"),
+        }
     }
 }

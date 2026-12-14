@@ -547,6 +547,25 @@ impl NativeImporter {
                 pixel_format,
             )?);
         }
+        #[cfg(target_os = "windows")]
+        if self.d3d11_staging.is_none() {
+            self.d3d11_staging = Some(
+                reco_interop::d3d11::D3d11StagingPool::new(gpu, source_sizes, slots, pixel_format)
+                    .map_err(|e| format!("D3D11 staging pool: {e}"))?,
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn bind_d3d11_lookahead_device(
+        &mut self,
+        device: &reco_interop::d3d11::RetainedD3d11Device,
+    ) -> Result<(), String> {
+        if let Some(pool) = self.d3d11_staging.as_mut() {
+            pool.init_with_retained_device(device)
+                .map_err(|e| format!("D3D11 staging pool: {e}"))?;
+        }
         Ok(())
     }
 

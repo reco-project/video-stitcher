@@ -72,8 +72,9 @@ fn application_drop_cancels_export_and_drains_recording() {
             SinkOptions::threaded(2),
         )
         .unwrap();
+    let dir = tempfile::tempdir().unwrap();
     state.bridge = Some(PreviewBridge::for_test_session(session, 64, 48));
-    state.recording_path = Some(PathBuf::from("test-recording.mp4"));
+    state.recording_path = Some(dir.path().join("test-recording.mp4"));
     state.recording_clock = Some(RecordingClock::start());
 
     drop(state);

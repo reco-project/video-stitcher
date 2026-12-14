@@ -132,6 +132,14 @@ impl Backend {
         None
     }
 
+    #[cfg(all(feature = "gpu", target_os = "windows"))]
+    pub(super) fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {
+        if let Self::Native(delivery) = self {
+            return delivery.d3d11_device();
+        }
+        None
+    }
+
     #[cfg_attr(
         feature = "profiling",
         tracing::instrument(skip_all, name = "decode_file_frame")

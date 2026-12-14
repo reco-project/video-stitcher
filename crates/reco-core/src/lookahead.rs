@@ -1,6 +1,5 @@
 //! Checked storage accounting and GPU/unified memory budgets for lookahead scheduling.
 
-#[cfg(any(feature = "gpu", test))]
 pub(crate) fn pool_slots(frames: usize) -> Result<usize, String> {
     if frames == 0 {
         return Ok(2);
@@ -10,7 +9,6 @@ pub(crate) fn pool_slots(frames: usize) -> Result<usize, String> {
         .ok_or_else(|| "lookahead pool capacity overflow".into())
 }
 
-#[cfg(any(feature = "gpu", test))]
 pub(crate) fn image_bytes(sizes: &[(u32, u32)], bytes_per_sample: usize) -> Result<usize, String> {
     sizes.iter().try_fold(0usize, |total, &(w, h)| {
         let y = (w as usize).checked_mul(h as usize);

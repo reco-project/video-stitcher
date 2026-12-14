@@ -14,21 +14,74 @@ fn valid_render_pose(p: RenderPose) -> bool {
         && (1.0..=179.0).contains(&p.fov_degrees)
 }
 
-fn same_geometry(current: &Calibration, updated: &Calibration) -> bool {
-    if current.same_parameters(updated) {
+fn same_coverage_geometry(current: &Calibration, updated: &Calibration) -> bool {
+    if current.lenses != updated.lenses || current.framing != updated.framing {
+        return false;
+    }
+    if current.projection == updated.projection {
         return true;
     }
-    let mut g = updated.clone();
-    if let (Some(old), Some(new)) = (
-        current.projection.camera_rig(),
-        g.projection.camera_rig_mut(),
-    ) {
+    let mut g = updated.projection.clone();
+    if let (Some(old), Some(new)) = (current.projection.camera_rig(), g.camera_rig_mut()) {
         new.blend_width_rad = old.blend_width_rad;
         for (o, n) in old.cameras.iter().zip(new.cameras.iter_mut()) {
             n.seam_bias_rad = o.seam_bias_rad;
         }
     }
-    current.same_parameters(&g)
+    current.projection == g
+}
+
+fn same_aspect(a: &ViewportSize, b: &ViewportSize) -> bool {
+    u64::from(a.width) * u64::from(b.height) == u64::from(b.width) * u64::from(a.height)
+}
+
+fn strip_calibration_metadata(calibration: &Calibration) -> Calibration {
+    let mut stripped = calibration.clone();
+    stripped.metadata = None;
+    stripped.archive.clear();
+    stripped
+}
+
+/// Pre-built coverage state computed off-thread for a specific calibration geometry and viewport aspect.
+pub struct PreparedCoverage {
+    calibration: Calibration,
+    viewport: ViewportSize,
+    outcome: Result<Controller, String>,
+}
+
+impl PreparedCoverage {
+    /// Compute coverage bounds and anchor for `calibration` and `viewport_size`.
+    ///
+    /// Safe to invoke on a background worker thread and install later via
+    /// [`Session::install_coverage`].
+    pub fn build(calibration: &Calibration, viewport_size: &ViewportSize) -> Self {
+        let outcome = Controller::new(calibration, viewport_size);
+        Self {
+            calibration: strip_calibration_metadata(calibration),
+            viewport: viewport_size.clone(),
+            outcome,
+        }
+    }
+
+    /// Constrain a render-space pose against this pre-built coverage off-thread.
+    ///
+    /// Produces the same accepted pose as [`Session::constrain_render_pose`] once
+    /// installed into a session with matching geometry and viewport aspect.
+    pub fn constrain_pose(
+        &self,
+        previous: RenderPose,
+        requested: RenderPose,
+    ) -> Result<RenderPose, SessionError> {
+        if !valid_render_pose(previous) || !valid_render_pose(requested) {
+            return Err(SessionError::Config("invalid interactive pose".into()));
+        }
+        match &self.outcome {
+            Ok(controller) => controller
+                .constrain(previous, requested)
+                .map_err(SessionError::Config),
+            Err(error) => Err(SessionError::Config(error.clone())),
+        }
+    }
 }
 
 impl Session {
@@ -86,9 +139,14 @@ impl Session {
                 "projection kind, camera count, or calibration image dimensions changed",
             ));
         }
-        let tracking_unchanged = same_geometry(current, &calibration)
+        let coverage_unchanged = same_coverage_geometry(current, &calibration);
+        let tracking_unchanged = coverage_unchanged
+            && current.schema_version == calibration.schema_version
+            && current.sync_offset == calibration.sync_offset
+            && current.sync_drift_ppm == calibration.sync_drift_ppm
+            && current.field_roi == calibration.field_roi
             && (self.detection_filter.is_none() || current.same_parameters(&calibration));
-        let rebuilt = if !tracking_unchanged
+        let rebuilt = if !coverage_unchanged
             && eager_coverage
             && (self.coverage_motion.is_some()
                 || (self.constrained_look && self.fixed_render_pose.is_none()))
@@ -100,7 +158,7 @@ impl Session {
         } else {
             None
         };
-        if !tracking_unchanged && !eager_coverage {
+        if !coverage_unchanged && !eager_coverage {
             self.invalidate_preview_coverage();
         }
         self.executor.apply_calibration(calibration);
@@ -108,7 +166,7 @@ impl Session {
             self.coverage_motion = Some(controller);
             self.coverage_error = None;
             self.reset_coverage_clock();
-        } else if !tracking_unchanged {
+        } else if !coverage_unchanged {
             self.coverage_error = None;
         }
         if !tracking_unchanged {
@@ -148,6 +206,46 @@ impl Session {
             .expect("prepared coverage")
             .constrain(previous, requested)
             .map_err(SessionError::Config)
+    }
+
+    /// Whether a usable coverage controller is built and matches the current viewport.
+    ///
+    /// Returns `false` while coverage is unbuilt, stale for the viewport aspect, or
+    /// cached as unavailable for the current geometry.
+    pub fn is_coverage_ready(&self) -> bool {
+        let size = self.executor.viewport_size();
+        self.coverage_motion
+            .as_ref()
+            .is_some_and(|c| c.matches_viewport(size))
+    }
+
+    /// Whether coverage computation failed for the current calibration geometry and is cached.
+    pub fn has_coverage_error(&self) -> bool {
+        self.coverage_error.is_some()
+    }
+
+    /// Install pre-built coverage if its geometry and viewport aspect still match this session.
+    ///
+    /// Returns `true` when installed (including a cached coverage error for the current geometry),
+    /// or `false` if calibration geometry or viewport aspect changed while the build was in flight.
+    pub fn install_coverage(&mut self, prepared: PreparedCoverage) -> bool {
+        if !same_coverage_geometry(self.calibration(), &prepared.calibration)
+            || !same_aspect(self.executor.viewport_size(), &prepared.viewport)
+        {
+            return false;
+        }
+        match prepared.outcome {
+            Ok(controller) => {
+                self.coverage_motion = Some(controller);
+                self.coverage_error = None;
+            }
+            Err(error) => {
+                self.coverage_motion = None;
+                self.coverage_error = Some(error);
+            }
+        }
+        self.reset_coverage_clock();
+        true
     }
 
     /// Prepare coverage for the accepted calibration and viewport, returning its vertical FOV cap.

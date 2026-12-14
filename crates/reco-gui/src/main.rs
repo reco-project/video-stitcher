@@ -13,6 +13,7 @@
 #[cfg(test)]
 mod calibration_edit_tests;
 mod calibration_job;
+mod coverage_worker;
 mod export;
 mod field_editor;
 mod network;
@@ -68,10 +69,11 @@ const COVERAGE_RECLAMP_DEBOUNCE: Duration = Duration::from_millis(180);
 const FOV_MIN: f32 = 1.0;
 const FOV_MAX: f32 = 150.0;
 
-/// Fitted calibration with the assessment and optical source for each camera.
+/// Fitted calibration with the assessment, verification checks, and optical source for each camera.
 struct CalibrationOutput {
     calibration: Calibration,
     assessment: reco_calibrate::CalibrationAssessment,
+    overlap_checks: Vec<reco_calibrate::OverlapCheck>,
     total_matches: usize,
     left_lens_profile: Option<LensProfileInfo>,
     right_lens_profile: Option<LensProfileInfo>,
@@ -188,6 +190,15 @@ impl AutoloadSpec {
 }
 
 /// Application state shared between Slint callbacks.
+#[derive(Clone, Copy, PartialEq)]
+struct ClampedPoseKey {
+    current: reco_core::geometry::RenderPose,
+    target: reco_core::geometry::RenderPose,
+    constrained: bool,
+    coverage_generation: u64,
+    cap_bits: Option<u32>,
+}
+
 struct AppState {
     left_path: Option<PathBuf>,
     right_path: Option<PathBuf>,
@@ -205,6 +216,8 @@ struct AppState {
     recording_clock: Option<RecordingClock>,
     recording_error: Option<String>,
     recording_path: Option<PathBuf>,
+    /// True only when `start_recording` actually opened/created `recording_path` on disk.
+    recording_owns_file: bool,
     recording_frames: u64,
     /// Owns a calibration worker and the document it was started for.
     calibration_job: Option<calibration_job::PendingCalibration>,
@@ -242,8 +255,18 @@ struct AppState {
     /// A changed frame or control needs rendering even while playback is paused.
     preview_dirty: bool,
     /// Deferred coverage re-clamp deadline after an interactive calibration edit
-    /// invalidated coverage, avoiding synchronous `Controller::new` rebuilds per drag tick.
+    /// invalidated coverage, avoiding eager background builds per drag tick.
     coverage_reclamp_after: Option<Instant>,
+    /// Bounded single-thread worker building preview coverage off the UI thread.
+    coverage_worker: coverage_worker::CoverageWorker,
+    /// Monotonic counter incremented whenever preview coverage state changes.
+    coverage_generation: u64,
+    /// Generation for which a background coverage build is already in flight.
+    coverage_build_requested_gen: Option<u64>,
+    /// Cached pose+coverage state from the last completed constraint to skip redundant checks.
+    last_clamped_pose: Option<ClampedPoseKey>,
+    /// Whether the most recent pose constraint succeeded under the active coverage policy.
+    last_constraint_ok: bool,
     coverage_error_reported: bool,
     /// Interrupt flag for a running export. Set to true when the user
     /// clicks Cancel; the stitch job checks it between frames and aborts.
@@ -528,6 +551,23 @@ fn displayed_image_height(width: f32, height: f32, image: (u32, u32)) -> f32 {
     height.min(width * image.1 as f32 / image.0 as f32)
 }
 
+fn same_coverage_geometry(a: &Calibration, b: &Calibration) -> bool {
+    if a.lenses != b.lenses || a.framing != b.framing {
+        return false;
+    }
+    if a.projection == b.projection {
+        return true;
+    }
+    let mut g = b.projection.clone();
+    if let (Some(old), Some(new)) = (a.projection.camera_rig(), g.camera_rig_mut()) {
+        new.blend_width_rad = old.blend_width_rad;
+        for (o, n) in old.cameras.iter().zip(new.cameras.iter_mut()) {
+            n.seam_bias_rad = o.seam_bias_rad;
+        }
+    }
+    a.projection == g
+}
+
 impl Drop for AppState {
     fn drop(&mut self) {
         self.shutdown();
@@ -537,6 +577,7 @@ impl Drop for AppState {
 impl AppState {
     fn shutdown(&mut self) {
         self.export_interrupted.store(true, Ordering::Relaxed);
+        self.coverage_worker.shutdown();
         self.unload_pipeline();
         // An active export owns the cleanup scope for its suspended preview.
         if let Some(worker) = self.export_thread.take() {
@@ -561,6 +602,7 @@ impl AppState {
             recording_clock: None,
             recording_error: None,
             recording_path: None,
+            recording_owns_file: false,
             recording_frames: 0,
             calibration_job: None,
             review_calibration: None,
@@ -582,6 +624,11 @@ impl AppState {
             pose: preview_pose_control(None),
             preview_dirty: false,
             coverage_reclamp_after: None,
+            coverage_worker: coverage_worker::CoverageWorker::new(),
+            coverage_generation: 0,
+            coverage_build_requested_gen: None,
+            last_clamped_pose: None,
+            last_constraint_ok: true,
             coverage_error_reported: false,
             export_interrupted: Arc::new(AtomicBool::new(false)),
             export_thread: None,
@@ -614,6 +661,7 @@ impl AppState {
         self.pose = preview_pose_control(None);
         self.preview_dirty = false;
         self.coverage_reclamp_after = None;
+        self.invalidate_coverage_state();
         self.coverage_error_reported = false;
         self.poll_shared_gpu();
     }
@@ -666,8 +714,86 @@ impl AppState {
         self.pose = preview_pose_control(None);
         self.preview_dirty = false;
         self.coverage_reclamp_after = None;
+        self.invalidate_coverage_state();
         self.coverage_error_reported = false;
         self.poll_shared_gpu();
+    }
+
+    /// Discard any pending unaccepted calibration review card and clear its UI notice.
+    pub(crate) fn clear_review_calibration(&mut self, app: &RecoApp) {
+        self.review_calibration = None;
+        app.set_calibration_needs_review(false);
+        app.set_calibration_review_summary("".into());
+    }
+
+    /// Replace or append a video input slot, resetting any stale preview and review card.
+    fn select_video_input(
+        &mut self,
+        app: Option<&RecoApp>,
+        left: bool,
+        input: reco_io::FileInput,
+        label: String,
+    ) {
+        let first = input.first().to_path_buf();
+        let current_path = if left {
+            &self.left_path
+        } else {
+            &self.right_path
+        };
+        let path_changed = current_path.as_ref() != Some(&first);
+        if path_changed {
+            self.unload_pipeline();
+            if let Some(app) = app {
+                self.sync_unloaded_preview_ui(app);
+                app.set_status_text("File changed - re-calibrate or load calibration".into());
+            }
+        }
+        self.review_calibration = None;
+        if let Some(app) = app {
+            self.clear_review_calibration(app);
+            if left {
+                app.set_left_path(label.into());
+            } else {
+                app.set_right_path(label.into());
+            }
+        }
+        if left {
+            self.user_settings.push_left(first.clone());
+            self.left_input = Some(input);
+            self.left_path = Some(first);
+        } else {
+            self.user_settings.push_right(first.clone());
+            self.right_input = Some(input);
+            self.right_path = Some(first);
+        }
+        if let Some(app) = app {
+            sync_recent_paths(&self.user_settings, app);
+        }
+    }
+
+    /// Clear one video input slot and any stale review card tied to the previous videos.
+    fn clear_video_input(&mut self, app: Option<&RecoApp>, left: bool) {
+        self.unload_pipeline();
+        if left {
+            self.left_path = None;
+            self.left_input = None;
+        } else {
+            self.right_path = None;
+            self.right_input = None;
+        }
+        self.review_calibration = None;
+        if let Some(app) = app {
+            self.clear_review_calibration(app);
+            if left {
+                app.set_left_path("".into());
+                app.set_status_text("Left video cleared. Calibration preserved.".into());
+            } else {
+                app.set_right_path("".into());
+                app.set_status_text("Right video cleared. Calibration preserved.".into());
+            }
+            self.sync_unloaded_preview_ui(app);
+            sync_segments(self, app);
+        }
     }
 
     /// Synchronize UI properties after the active preview pipeline has been
@@ -804,6 +930,9 @@ impl AppState {
             return false;
         };
         edit(&mut draft);
+        if self.editor_calibration() == Some(&draft) {
+            return true;
+        }
         match self.apply_calibration(draft) {
             Ok(()) => self.finish_calibration_edit(app),
             Err(error) => {
@@ -822,7 +951,10 @@ impl AppState {
         &mut self,
         calibration: Calibration,
     ) -> Result<(), reco_core::session::SessionError> {
+        let mut geometry_changed = false;
         if let Some(bridge) = self.bridge.as_mut() {
+            geometry_changed =
+                !same_coverage_geometry(bridge.session().calibration(), &calibration);
             let previous_framing = &bridge.session().calibration().framing;
             let world = (previous_framing.tilt != calibration.framing.tilt
                 || previous_framing.roll != calibration.framing.roll)
@@ -846,15 +978,15 @@ impl AppState {
         self.calibration = Some(calibration);
         self.displayed_view = None;
         self.preview_dirty = true;
-        let coverage_invalidated = self
-            .bridge
-            .as_ref()
-            .is_some_and(|bridge| bridge.session().coverage_max_fov_degrees().is_none());
-        if self.use_constrained_look && coverage_invalidated {
-            self.coverage_reclamp_after = Some(Instant::now() + COVERAGE_RECLAMP_DEBOUNCE);
-        } else {
-            self.coverage_reclamp_after = None;
-            self.clamp_targets();
+        if geometry_changed {
+            self.invalidate_coverage_state();
+            if self.use_constrained_look {
+                self.coverage_reclamp_after = Some(Instant::now() + COVERAGE_RECLAMP_DEBOUNCE);
+            } else {
+                self.coverage_reclamp_after = None;
+            }
+        } else if self.coverage_reclamp_after.is_none() {
+            self.clamp_targets_nonblocking();
         }
         Ok(())
     }
@@ -1220,6 +1352,17 @@ impl AppState {
         let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
         let path = folder.join(format!("reco_recording_{epoch}.mp4"));
 
+        if self.use_constrained_look {
+            self.coverage_reclamp_after = None;
+            let _ = self.poll_coverage_worker();
+            if !self.clamp_targets() || !self.can_deliver_recording_frame() {
+                return Err(
+                    "Coverage is unavailable for the current calibration; fix geometry or disable constrained look before recording."
+                        .into(),
+                );
+            }
+        }
+
         let source_color = self.playback.color_metadata();
         let config = reco_io::ffmpeg::encoder::EncoderConfig {
             codec: Some(codec.parse::<reco_io::output::Codec>()?),
@@ -1244,13 +1387,13 @@ impl AppState {
                 .session_mut()
                 .set_nominal_fps(f64::from(fps_r.0) / f64::from(fps_r.1));
         }
-        bridge
-            .session_mut()
-            .add_sink(
-                Box::new(encoder),
-                reco_core::session::SinkOptions::threaded(4),
-            )
-            .map_err(|e| format!("Failed to attach recording sink: {e}"))?;
+        if let Err(e) = bridge.session_mut().add_sink(
+            Box::new(encoder),
+            reco_core::session::SinkOptions::threaded(4),
+        ) {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("Failed to attach recording sink: {e}"));
+        }
 
         log::info!(
             "Recording started: {} ({enc_name}, {codec}/{quality})",
@@ -1262,12 +1405,14 @@ impl AppState {
         self.recording_clock = Some(RecordingClock::start());
         self.recording_error = None;
         self.recording_path = Some(path.clone());
+        self.recording_owns_file = true;
         self.recording_frames = 0;
         Ok(path)
     }
 
     fn stop_recording(&mut self) -> Option<Result<(PathBuf, u64), String>> {
         let path = self.recording_path.take();
+        let owns_file = std::mem::replace(&mut self.recording_owns_file, false);
         let clock = self.recording_clock.take();
         self.recording_error = None;
 
@@ -1275,17 +1420,32 @@ impl AppState {
         if let Some(mut clock) = clock
             && !self.lens_preview_active
             && clock.elapsed_since_last() >= Duration::from_millis(50)
-            && let Some(frame) = self.playback.preview()
-            && let Some(bridge) = self.bridge.as_mut()
-            && bridge.session().has_sinks()
+            && self.playback.preview().is_some()
+            && self
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.session().has_sinks())
         {
-            let pose = self.pose.current_pose();
-            match bridge
-                .session_mut()
-                .render_prepared_frame(frame, pose, Some(clock.next_pts_us()))
-            {
-                Ok(()) => self.recording_frames += 1,
-                Err(e) => finish_err = Some(e.to_string()),
+            if self.use_constrained_look && !self.can_deliver_recording_frame() {
+                self.coverage_reclamp_after = None;
+                let _ = self.poll_coverage_worker();
+                let _ = self.clamp_targets();
+            }
+            if self.can_deliver_recording_frame() {
+                let pose = self.pose.current_pose();
+                if let Some(frame) = self.playback.preview()
+                    && let Some(bridge) = self.bridge.as_mut()
+                    && bridge.session().has_sinks()
+                {
+                    match bridge.session_mut().render_prepared_frame(
+                        frame,
+                        pose,
+                        Some(clock.next_pts_us()),
+                    ) {
+                        Ok(()) => self.recording_frames += 1,
+                        Err(e) => finish_err = Some(e.to_string()),
+                    }
+                }
             }
         }
 
@@ -1302,8 +1462,23 @@ impl AppState {
         let path = path?;
         Some(match finish_err {
             Some(err) => {
+                if frames == 0 && owns_file {
+                    let _ = std::fs::remove_file(&path);
+                }
                 log::error!("Recording stopped with error ({frames} frames): {err}");
                 Err(err)
+            }
+            None if frames == 0 => {
+                if owns_file {
+                    let _ = std::fs::remove_file(&path);
+                    log::warn!(
+                        "Recording stopped with 0 frames; removed empty output {}",
+                        path.display()
+                    );
+                } else {
+                    log::warn!("Recording stopped with 0 frames");
+                }
+                Err("No frames were recorded.".into())
             }
             None => {
                 log::info!("Recording stopped: {frames} frames to {}", path.display());
@@ -1318,6 +1493,106 @@ impl AppState {
                 .bridge
                 .as_ref()
                 .is_some_and(|bridge| bridge.session().has_sinks())
+    }
+
+    /// Whether the active pose is certified for recording delivery under constrained look.
+    fn can_deliver_recording_frame(&self) -> bool {
+        if !self.use_constrained_look {
+            return true;
+        }
+        let Some(bridge) = self.bridge.as_ref() else {
+            return false;
+        };
+        let session = bridge.session();
+        if !self.last_constraint_ok || !session.is_coverage_ready() {
+            return false;
+        }
+        let key = ClampedPoseKey {
+            current: self.pose.current_pose(),
+            target: self.pose.target_pose(),
+            constrained: true,
+            coverage_generation: self.coverage_generation,
+            cap_bits: session.coverage_max_fov_degrees().map(f32::to_bits),
+        };
+        self.last_clamped_pose == Some(key)
+    }
+
+    fn invalidate_coverage_state(&mut self) {
+        self.coverage_worker.invalidate();
+        self.coverage_generation = self.coverage_generation.wrapping_add(1);
+        self.coverage_build_requested_gen = None;
+        self.last_clamped_pose = None;
+        self.last_constraint_ok = false;
+    }
+
+    fn schedule_coverage_build(&mut self) {
+        if !self.use_constrained_look {
+            return;
+        }
+        let Some(bridge) = self.bridge.as_ref() else {
+            return;
+        };
+        if bridge.session().is_coverage_ready() || bridge.session().has_coverage_error() {
+            self.coverage_build_requested_gen = None;
+            return;
+        }
+        if self.coverage_build_requested_gen == Some(self.coverage_generation) {
+            return;
+        }
+        let (width, height) = bridge.viewport_size();
+        let cal = bridge.session().calibration();
+        let pose = self.pose.target_pose();
+        self.coverage_worker
+            .request(cal, ViewportSize { width, height }, pose);
+        self.coverage_build_requested_gen = Some(self.coverage_generation);
+    }
+
+    fn poll_coverage_worker(&mut self) -> bool {
+        let done = match self.coverage_worker.poll() {
+            coverage_worker::CoveragePoll::Pending => return false,
+            coverage_worker::CoveragePoll::WorkerPanicked => {
+                log::warn!(
+                    "Coverage worker panicked during in-flight request; clearing pending state"
+                );
+                self.coverage_build_requested_gen = None;
+                return false;
+            }
+            coverage_worker::CoveragePoll::Ready(done) => *done,
+        };
+        let installed = self
+            .bridge
+            .as_mut()
+            .is_some_and(|bridge| bridge.session_mut().install_coverage(done.prepared));
+        if !installed {
+            return false;
+        }
+        self.coverage_generation = self.coverage_generation.wrapping_add(1);
+        self.coverage_build_requested_gen = None;
+        self.last_clamped_pose = None;
+        if self.use_constrained_look {
+            if let Some(fitted) = done.fitted_pose
+                && self.pose.current_pose() == done.requested_pose
+                && self.pose.target_pose() == done.requested_pose
+                && let Some(bridge) = self.bridge.as_mut()
+            {
+                let session = bridge.session_mut();
+                session.set_constrained_look(true);
+                self.pose.set_pose(fitted);
+                self.coverage_error_reported = false;
+                self.last_constraint_ok = true;
+                self.last_clamped_pose = Some(ClampedPoseKey {
+                    current: fitted,
+                    target: fitted,
+                    constrained: true,
+                    coverage_generation: self.coverage_generation,
+                    cap_bits: session.coverage_max_fov_degrees().map(f32::to_bits),
+                });
+            } else {
+                self.clamp_targets();
+            }
+        }
+        self.preview_dirty = true;
+        true
     }
 
     fn is_coverage_clamp_deferred(&mut self) -> bool {
@@ -1338,9 +1613,21 @@ impl AppState {
             log::error!("Preview preparation failed: {e}");
             return None;
         }
-        if !self.lens_preview_active && !self.is_coverage_clamp_deferred() && !self.clamp_targets()
-        {
-            return None;
+        if !self.lens_preview_active {
+            let _ = self.poll_coverage_worker();
+            // Never emit a quick-recorded frame with an unconstrained or unverified pose
+            // (including after a view reset or while coverage is deferred/rebuilding).
+            if self.is_recording()
+                && self.use_constrained_look
+                && !self.can_deliver_recording_frame()
+            {
+                self.coverage_reclamp_after = None;
+                if !self.clamp_targets() {
+                    return None;
+                }
+            } else if !self.is_coverage_clamp_deferred() && !self.clamp_targets_nonblocking() {
+                return None;
+            }
         }
         let frame = self.playback.preview()?;
 
@@ -1368,7 +1655,8 @@ impl AppState {
 
         let pose = self.pose.current_pose();
         let recording = self.is_recording();
-        let pts_us = if recording {
+        let deliver_recording = recording && self.can_deliver_recording_frame();
+        let pts_us = if deliver_recording {
             self.recording_clock
                 .as_mut()
                 .map(RecordingClock::next_pts_us)
@@ -1377,15 +1665,20 @@ impl AppState {
         };
         let bridge = self.bridge.as_mut()?;
 
-        match bridge.render_frame(frame, pose, pts_us) {
+        let render_result = if deliver_recording {
+            bridge.render_frame(frame, pose, pts_us)
+        } else {
+            bridge.render_preview_only(frame, pose)
+        };
+        match render_result {
             Ok(img) => {
-                if recording && pts_us.is_some() {
+                if deliver_recording && pts_us.is_some() {
                     self.recording_frames += 1;
                 }
                 Some(img)
             }
             Err(e) => {
-                if recording {
+                if deliver_recording {
                     log::error!("Recording render error: {e}");
                     self.recording_clock = None;
                     self.recording_error = Some(e.to_string());
@@ -1405,7 +1698,7 @@ impl AppState {
         let height = displayed_image_height(width, height, bridge.viewport_size());
         self.coverage_reclamp_after = None;
         self.pose.apply_drag(dx_px, dy_px, height);
-        self.clamp_targets();
+        self.clamp_targets_nonblocking();
         // Paused playback still needs a redraw after input.
         self.preview_dirty = true;
     }
@@ -1415,7 +1708,7 @@ impl AppState {
         self.coverage_reclamp_after = None;
         self.pose
             .apply_intent(ControlIntent::DeltaFovDeg(delta_deg));
-        self.clamp_targets();
+        self.clamp_targets_nonblocking();
         self.preview_dirty = true;
     }
 
@@ -1423,17 +1716,18 @@ impl AppState {
     fn set_fov(&mut self, fov_deg: f32) {
         self.coverage_reclamp_after = None;
         self.pose.apply_intent(ControlIntent::SetFovDeg(fov_deg));
-        self.clamp_targets();
+        self.clamp_targets_nonblocking();
         self.preview_dirty = true;
     }
 
     /// Refit input after geometry changes, reporting whether a redraw is needed.
     fn resolve_camera(&mut self) -> bool {
-        if self.is_coverage_clamp_deferred() {
-            return false;
-        }
         let before = self.pose.current_pose();
-        self.clamp_targets();
+        let installed = self.poll_coverage_worker();
+        if self.is_coverage_clamp_deferred() {
+            return installed;
+        }
+        self.clamp_targets_nonblocking();
         let after = self.pose.current_pose();
 
         let yaw_changed = (before.yaw - after.yaw).abs() > f32::EPSILON;
@@ -1442,7 +1736,7 @@ impl AppState {
 
         // FOV rides the pose into every render_frame call, so no cached
         // push is needed here - the render can never see a stale value.
-        yaw_changed || pitch_changed || fov_changed
+        installed || yaw_changed || pitch_changed || fov_changed
     }
 
     fn set_sync_offset(&mut self, app: &RecoApp, frames: i32) -> bool {
@@ -1562,6 +1856,7 @@ impl AppState {
         }
 
         self.cancel_calibration();
+        self.clear_review_calibration(app);
         if left {
             self.left_path = Some(first);
             app.set_left_path(label.into());
@@ -1577,7 +1872,30 @@ impl AppState {
     fn reset_view(&mut self) {
         self.coverage_reclamp_after = None;
         self.pose = preview_pose_control(self.bridge.as_ref().map(|bridge| bridge.session()));
+        self.last_clamped_pose = None;
+        self.last_constraint_ok = false;
         self.preview_dirty = true;
+    }
+
+    /// Fit input through coverage when already ready, or schedule a background build
+    /// without blocking the UI thread.
+    fn clamp_targets_nonblocking(&mut self) -> bool {
+        let Some(bridge) = self.bridge.as_ref() else {
+            return false;
+        };
+        let session = bridge.session();
+        if !self.use_constrained_look || session.is_coverage_ready() || session.has_coverage_error()
+        {
+            return self.clamp_targets();
+        }
+        self.schedule_coverage_build();
+        // Keep pending unconstrained user input out of current_pose while
+        // quick recording is active; render_current resolves coverage before
+        // emitting a recorded frame.
+        if !self.is_recording() {
+            self.pose.set_pose(self.pose.target_pose());
+        }
+        true
     }
 
     /// Accept the render-space input through the session, discarding blocked deltas.
@@ -1586,6 +1904,23 @@ impl AppState {
             return false;
         };
         let session = bridge.session_mut();
+        let resolved = !self.use_constrained_look
+            || session.is_coverage_ready()
+            || session.has_coverage_error();
+        let cap_bits = session.coverage_max_fov_degrees().map(f32::to_bits);
+        let key = ClampedPoseKey {
+            current: self.pose.current_pose(),
+            target: self.pose.target_pose(),
+            constrained: self.use_constrained_look,
+            coverage_generation: self.coverage_generation,
+            cap_bits,
+        };
+        let unprinted_cached_error =
+            self.use_constrained_look && cap_bits.is_none() && !self.coverage_error_reported;
+        if resolved && !unprinted_cached_error && self.last_clamped_pose == Some(key) {
+            session.set_constrained_look(self.use_constrained_look);
+            return true;
+        }
         session.set_constrained_look(self.use_constrained_look);
         let result = self.pose.constrain(session);
         if let Err(error) = result {
@@ -1595,11 +1930,22 @@ impl AppState {
                     .push(Severity::Error, "Coverage unavailable", error.to_string());
                 self.coverage_error_reported = true;
             }
-            // Valid geometry remains editable even when no covered viewport exists.
+            self.last_constraint_ok = false;
+            // Valid geometry remains editable even when no covered viewport exists;
+            // recording delivery is gated separately by `can_deliver_recording_frame`.
             self.pose.set_pose(self.pose.target_pose());
         } else {
             self.coverage_error_reported = false;
+            self.last_constraint_ok = true;
         }
+        let updated_cap_bits = session.coverage_max_fov_degrees().map(f32::to_bits);
+        self.last_clamped_pose = Some(ClampedPoseKey {
+            current: self.pose.current_pose(),
+            target: self.pose.target_pose(),
+            constrained: self.use_constrained_look,
+            coverage_generation: self.coverage_generation,
+            cap_bits: updated_cap_bits,
+        });
         true
     }
 
@@ -2302,37 +2648,10 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                     };
-                    let first = input.first().to_path_buf();
+                    let label = input_label(&input);
+                    let app = app_weak.upgrade();
                     let mut s = state_ref.borrow_mut();
-                    let current_path = if left { &s.left_path } else { &s.right_path };
-                    if current_path.as_ref() != Some(&first) {
-                        s.unload_pipeline();
-                        if let Some(app) = app_weak.upgrade() {
-                            s.sync_unloaded_preview_ui(&app);
-                            app.set_status_text(
-                                "File changed - re-calibrate or load calibration".into(),
-                            );
-                        }
-                    }
-                    if let Some(app) = app_weak.upgrade() {
-                        if left {
-                            app.set_left_path(input_label(&input).into());
-                        } else {
-                            app.set_right_path(input_label(&input).into());
-                        }
-                    }
-                    if left {
-                        s.user_settings.push_left(first.clone());
-                        s.left_input = Some(input);
-                        s.left_path = Some(first);
-                    } else {
-                        s.user_settings.push_right(first.clone());
-                        s.right_input = Some(input);
-                        s.right_path = Some(first);
-                    }
-                    if let Some(app) = app_weak.upgrade() {
-                        sync_recent_paths(&s.user_settings, &app);
-                    }
+                    s.select_video_input(app.as_ref(), left, input, label);
                     drop(s);
                     try_init_and_update(state_ref, app_weak);
                 },
@@ -2372,36 +2691,11 @@ fn main() -> anyhow::Result<()> {
         let state_ref = Rc::clone(&state);
         move |entry: slint::SharedString| {
             let path = PathBuf::from(entry.as_str());
+            let label = display_name(&path);
+            let input = reco_io::FileInput::single(path);
+            let app = app_weak.upgrade();
             let mut s = state_ref.borrow_mut();
-            let current_path = if left { &s.left_path } else { &s.right_path };
-            if current_path.as_ref() != Some(&path) {
-                s.unload_pipeline();
-                if let Some(app) = app_weak.upgrade() {
-                    s.sync_unloaded_preview_ui(&app);
-                    app.set_status_text("File changed — re-calibrate or load calibration".into());
-                }
-            }
-            if let Some(app) = app_weak.upgrade() {
-                if left {
-                    app.set_left_path(display_name(&path).into());
-                } else {
-                    app.set_right_path(display_name(&path).into());
-                }
-            }
-            // try_init and the segment list read *_input, not *_path (#328).
-            let input = Some(reco_io::FileInput::single(path.clone()));
-            if left {
-                s.user_settings.push_left(path.clone());
-                s.left_input = input;
-                s.left_path = Some(path);
-            } else {
-                s.user_settings.push_right(path.clone());
-                s.right_input = input;
-                s.right_path = Some(path);
-            }
-            if let Some(app) = app_weak.upgrade() {
-                sync_recent_paths(&s.user_settings, &app);
-            }
+            s.select_video_input(app.as_ref(), left, input, label);
             drop(s);
             try_init_and_update(&state_ref, &app_weak);
         }
@@ -2434,26 +2728,9 @@ fn main() -> anyhow::Result<()> {
         let app_weak = app.as_weak();
         let state_ref = Rc::clone(&state);
         move || {
+            let app = app_weak.upgrade();
             let mut s = state_ref.borrow_mut();
-            s.unload_pipeline();
-            if left {
-                s.left_path = None;
-                s.left_input = None;
-            } else {
-                s.right_path = None;
-                s.right_input = None;
-            }
-            if let Some(app) = app_weak.upgrade() {
-                if left {
-                    app.set_left_path("".into());
-                    app.set_status_text("Left video cleared. Calibration preserved.".into());
-                } else {
-                    app.set_right_path("".into());
-                    app.set_status_text("Right video cleared. Calibration preserved.".into());
-                }
-                s.sync_unloaded_preview_ui(&app);
-                sync_segments(&s, &app);
-            }
+            s.clear_video_input(app.as_ref(), left);
         }
     };
     app.on_clear_left(clear_video(true));
@@ -2468,7 +2745,9 @@ fn main() -> anyhow::Result<()> {
         s.calibration = None;
         s.cal_baseline = None;
         s.lens_profile_ids = [None, None];
+        s.review_calibration = None;
         if let Some(app) = app_weak.upgrade() {
+            s.clear_review_calibration(&app);
             app.set_cal_dirty(false);
             app.set_lens_dirty(false);
             app.set_calibration_path("".into());
@@ -2499,7 +2778,9 @@ fn main() -> anyhow::Result<()> {
                     s.right_path = first;
                 }
                 s.unload_pipeline();
+                s.review_calibration = None;
                 if let Some(app) = app_weak.upgrade() {
+                    s.clear_review_calibration(&app);
                     if left {
                         app.set_left_path(label.into());
                     } else {
@@ -2701,6 +2982,7 @@ fn main() -> anyhow::Result<()> {
         let mut s = state_ref.borrow_mut();
         if let Some(app) = app_weak.upgrade() {
             app.set_calibration_needs_review(false);
+            app.set_calibration_review_summary("".into());
         }
         if let Some((output, snapshot)) = s.review_calibration.take() {
             if snapshot.matches(&s)
@@ -2766,6 +3048,7 @@ fn main() -> anyhow::Result<()> {
         };
         app.set_calibrating(true);
         app.set_calibration_needs_review(false);
+        app.set_calibration_review_summary("".into());
         app.set_calibration_step("Starting...".into());
         app.set_status_text("Auto-calibrating...".into());
 
@@ -2844,6 +3127,7 @@ fn main() -> anyhow::Result<()> {
                     Ok(CalibrationOutput {
                         calibration: r.calibration,
                         assessment: r.assessment,
+                        overlap_checks: r.overlap_checks,
                         total_matches: r.total_matches,
                         left_lens_profile: r.left_lens_profile,
                         right_lens_profile: r.right_lens_profile,
@@ -3343,11 +3627,10 @@ fn main() -> anyhow::Result<()> {
         let mut s = state_ref.borrow_mut();
         s.use_constrained_look = new_value;
         s.coverage_reclamp_after = None;
-        // When re-enabling, apply the clamp to the current target so
-        // the camera snaps back inside coverage instead of waiting for
-        // the next pan/zoom input.
+        // When re-enabling, apply the clamp if coverage is ready or start
+        // building coverage in the background without stalling the UI thread.
         if new_value {
-            s.clamp_targets();
+            s.clamp_targets_nonblocking();
         }
         s.preview_dirty = true;
     });
@@ -4167,11 +4450,21 @@ fn main() -> anyhow::Result<()> {
             // not need vsync alignment. When playback is active we
             // nudge Slint to keep redrawing so BeforeRendering fires
             // even if nothing marked the window dirty yet.
+            let coverage_installed = s.poll_coverage_worker();
+            if coverage_installed
+                && let Some(app) = app_weak.upgrade()
+            {
+                crate::toast::sync_to_ui(&s.toasts, &app);
+            }
             let reclamp_due = s
                 .coverage_reclamp_after
                 .is_some_and(|deadline| Instant::now() >= deadline);
+            if reclamp_due {
+                s.coverage_reclamp_after = None;
+                s.schedule_coverage_build();
+            }
             if let Some(app) = app_weak.upgrade()
-                && (app.get_playing() || s.preview_dirty || reclamp_due)
+                && (app.get_playing() || s.preview_dirty || coverage_installed)
             {
                 app.window().request_redraw();
             }
@@ -4214,8 +4507,17 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
         let area_h = (app.get_preview_area_height().max(240.0) as u32).min(1080);
         let (cur_w, cur_h) = bridge.viewport_size();
         if area_w.abs_diff(cur_w) > 16 || area_h.abs_diff(cur_h) > 16 {
-            match bridge.resize(area_w, area_h) {
-                Ok(()) => s.preview_dirty = true,
+            let resize_res = bridge.resize(area_w, area_h);
+            let coverage_ready = bridge.session().is_coverage_ready();
+            match resize_res {
+                Ok(()) => {
+                    s.preview_dirty = true;
+                    if !coverage_ready {
+                        s.coverage_reclamp_after = None;
+                        s.invalidate_coverage_state();
+                        s.schedule_coverage_build();
+                    }
+                }
                 Err(error) => app.set_status_text(format!("Cannot resize preview: {error}").into()),
             }
         }
@@ -4406,8 +4708,11 @@ fn load_calibration_and_update(
     let had_bridge = s.bridge.is_some();
     match s.load_calibration(path.clone()) {
         Ok(ready) => {
+            s.review_calibration = None;
             s.user_settings.push_calibration(path.clone());
             if let Some(app) = app_weak.upgrade() {
+                app.set_calibration_needs_review(false);
+                app.set_calibration_review_summary("".into());
                 app.set_calibration_path(display_name(&path).into());
                 app.set_cal_dirty(false);
                 app.set_lens_dirty(false);
@@ -4598,6 +4903,31 @@ fn classify_init_error(err: &str) -> (String, String) {
     }
 }
 
+/// Format an actionable review summary combining the failing gate reason with per-pair metrics.
+fn format_calibration_review_summary(
+    reason: &str,
+    checks: &[reco_calibrate::OverlapCheck],
+) -> String {
+    if checks.is_empty() {
+        return reason.to_string();
+    }
+    let pairs: Vec<String> = checks
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| match (c.median_pixels, c.p95_pixels) {
+            (Some(med), Some(p95)) => {
+                format!(
+                    "#{} {}m (med {med:.2}, p95 {p95:.2} px)",
+                    idx + 1,
+                    c.matches
+                )
+            }
+            _ => format!("#{} {}m", idx + 1, c.matches),
+        })
+        .collect();
+    format!("{reason}\nPairs: {}", pairs.join(" | "))
+}
+
 /// Handle a calibration result from the background thread.
 fn handle_calibration_result(
     result: CalibrationResult,
@@ -4612,16 +4942,23 @@ fn handle_calibration_result(
     match result {
         Ok(output) => {
             let confirmed = output.assessment == reco_calibrate::CalibrationAssessment::Confirmed;
-            if let reco_calibrate::CalibrationAssessment::NeedsReview { reason } =
-                &output.assessment
+            let review_summary = match &output.assessment {
+                reco_calibrate::CalibrationAssessment::NeedsReview { reason, .. } => Some((
+                    reason.clone(),
+                    format_calibration_review_summary(reason, &output.overlap_checks),
+                )),
+                reco_calibrate::CalibrationAssessment::Confirmed => None,
+            };
+            if let Some((reason, summary)) = &review_summary
                 && !explicit_preview
             {
                 state
                     .toasts
-                    .push(Severity::Warn, "Calibration needs review", reason.clone());
+                    .push(Severity::Warn, "Calibration needs review", summary.clone());
                 if let Some(app) = app_weak.upgrade() {
                     app.set_calibration_needs_review(true);
-                    app.set_status_text("Candidate ready. Preview it before saving.".into());
+                    app.set_calibration_review_summary(summary.clone().into());
+                    app.set_status_text(format!("Review calibration: {reason}").into());
                     crate::toast::sync_to_ui(&state.toasts, &app);
                 }
                 state.review_calibration =
@@ -4702,10 +5039,18 @@ fn handle_calibration_result(
                         crate::toast::sync_to_ui(&state.toasts, &app);
 
                         if !confirmed {
+                            let preview_body = review_summary
+                                .as_ref()
+                                .map(|(reason, _)| {
+                                    format!("{reason} Use Save to accept this candidate.")
+                                })
+                                .unwrap_or_else(|| {
+                                    "Inspect the seam and use Save to accept this candidate.".into()
+                                });
                             state.toasts.push(
                                 Severity::Warn,
                                 "Unsaved calibration preview",
-                                "Inspect the seam and use Save to accept this candidate.",
+                                preview_body,
                             );
                             crate::toast::sync_to_ui(&state.toasts, &app);
                         }

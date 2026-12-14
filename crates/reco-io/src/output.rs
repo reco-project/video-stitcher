@@ -7,16 +7,30 @@
 use std::fmt;
 use std::str::FromStr;
 
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn is_network_destination(path: &std::path::Path) -> bool {
-    path.to_str()
-        .is_some_and(|value| value.contains("://") && !value.starts_with("file://"))
+    const NETWORK_SCHEMES: &[&str] = &[
+        "rtmp://", "rtmps://", "srt://", "rtsp://", "rtsps://", "udp://", "tcp://", "rtp://",
+        "http://", "https://",
+    ];
+    path.to_str().is_some_and(|value| {
+        NETWORK_SCHEMES
+            .iter()
+            .any(|scheme| starts_with_ascii_ci(value, scheme))
+    })
 }
 
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn is_rtmp_destination(path: &std::path::Path) -> bool {
-    path.to_str()
-        .is_some_and(|value| value.starts_with("rtmp://") || value.starts_with("rtmps://"))
+    path.to_str().is_some_and(|value| {
+        starts_with_ascii_ci(value, "rtmp://") || starts_with_ascii_ci(value, "rtmps://")
+    })
 }
 
 /// Video codec for the output stream.
@@ -287,5 +301,620 @@ pub enum AudioMode {
 impl Default for AudioMode {
     fn default() -> Self {
         Self::CopyFrom(0)
+    }
+}
+
+/// Whether `path` starts with an FFmpeg protocol prefix (such as `file:`, `tee:`,
+/// `pipe:`, or `subfile,...:`) rather than a plain local filesystem path.
+///
+/// Mirrors FFmpeg's `libavformat/avio.c` scheme parsing so Windows drive letters
+/// (`C:\...`, `C:/...`) and paths with colons after a directory separator
+/// (`/tmp/12:30/out.mp4`, `./12:30.mp4`) remain valid plain local paths.
+pub fn has_ffmpeg_protocol_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    // Single-letter Windows drive prefix (`C:\...`, `C:/...`, `C:file.mp4`).
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    // FFmpeg's `subfile,,options,,:path` protocol uses commas before the colon.
+    if starts_with_ascii_ci(path, "subfile,") && path.contains(':') {
+        return true;
+    }
+    let scheme_len = bytes
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        .count();
+    scheme_len >= 2 && bytes.get(scheme_len) == Some(&b':')
+}
+
+/// Iteratively strip FFmpeg's `file:` protocol prefix(es) from a local filesystem path
+/// so collision checks inspect the underlying filesystem target.
+pub fn local_ffmpeg_path(path: &std::path::Path) -> &std::path::Path {
+    let Some(mut s) = path.to_str() else {
+        return path;
+    };
+    while starts_with_ascii_ci(s, "file:") {
+        // `starts_with_ascii_ci` guarantees the first 5 bytes are ASCII `"file:"`.
+        s = &s[5..];
+    }
+    std::path::Path::new(s)
+}
+
+/// Return every `file:`-stripped path stage for `path` (from the literal path through
+/// each stripped ASCII case-insensitive `file:` prefix) so input collision checks
+/// protect both literal `file:...` files and every FFmpeg-resolved stage.
+pub fn local_ffmpeg_path_variants(path: &std::path::Path) -> Vec<&std::path::Path> {
+    let mut variants = vec![path];
+    let Some(mut s) = path.to_str() else {
+        return variants;
+    };
+    while starts_with_ascii_ci(s, "file:") {
+        // `starts_with_ascii_ci` guarantees the first 5 bytes are ASCII `"file:"`.
+        s = &s[5..];
+        variants.push(std::path::Path::new(s));
+    }
+    variants
+}
+
+/// Reject local FFmpeg output destinations that carry an FFmpeg protocol prefix
+/// (including `file:`, nested `file:file:`, `tee:`, `pipe:`, or `subfile,...:`)
+/// so FFmpeg cannot resolve a different target than path validation and
+/// [`OutputOpenTransaction`] inspect.
+pub fn validate_local_ffmpeg_destination(path: &std::path::Path) -> Result<(), String> {
+    let Some(s) = path.to_str() else {
+        return Err(format!("output path is not UTF-8: {}", path.display()));
+    };
+    if s.contains('\0') {
+        return Err("output path contains NUL".into());
+    }
+    if has_ffmpeg_protocol_prefix(s) {
+        return Err(format!(
+            "local output path must not include an FFmpeg protocol prefix: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ffmpeg")]
+fn filenames_match(
+    first: Option<&std::ffi::OsStr>,
+    second: Option<&std::ffi::OsStr>,
+    case_insensitive: bool,
+) -> bool {
+    let (Some(a), Some(b)) = (first, second) else {
+        return false;
+    };
+    if a == b {
+        return true;
+    }
+    if case_insensitive {
+        match (a.to_str(), b.to_str()) {
+            (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+fn paths_collide_with_case(
+    first: &std::path::Path,
+    second: &std::path::Path,
+    case_insensitive: bool,
+) -> bool {
+    if first == second || same_file::is_same_file(first, second).unwrap_or(false) {
+        return true;
+    }
+    fn resolved_parent(path: &std::path::Path) -> Option<std::path::PathBuf> {
+        std::path::absolute(path)
+            .ok()?
+            .parent()?
+            .canonicalize()
+            .ok()
+    }
+    filenames_match(first.file_name(), second.file_name(), case_insensitive)
+        && resolved_parent(first).is_some_and(|dir| Some(dir) == resolved_parent(second))
+}
+
+/// Whether two local filesystem paths refer to the same file (existing or to-be-created).
+///
+/// Uses case-insensitive filename comparison for not-yet-created destinations in the same
+/// parent directory on Windows and macOS.
+#[cfg(feature = "ffmpeg")]
+pub fn paths_collide(first: &std::path::Path, second: &std::path::Path) -> bool {
+    paths_collide_with_case(
+        first,
+        second,
+        cfg!(any(target_os = "windows", target_os = "macos")),
+    )
+}
+
+/// Validate that a local filesystem output path has an existing parent directory,
+/// is not an existing directory or dangling symlink, and is valid UTF-8 without NULs.
+pub fn validate_local_destination(path: &std::path::Path) -> Result<(), String> {
+    let Some(s) = path.to_str() else {
+        return Err(format!("output path is not UTF-8: {}", path.display()));
+    };
+    if s.contains('\0') {
+        return Err("output path contains NUL".into());
+    }
+    if path.is_symlink() && !path.exists() {
+        return Err("output symlink has no accessible target".into());
+    }
+    if path.is_dir() {
+        return Err(format!("output path is a directory: {}", path.display()));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if !parent.exists() {
+            return Err(format!(
+                "output parent directory does not exist: {}",
+                parent.display()
+            ));
+        }
+        if !parent.is_dir() {
+            return Err(format!(
+                "output parent path is not a directory: {}",
+                parent.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct StagedDestination {
+    /// Filesystem path to restore on rollback (the destination itself, or the
+    /// resolved regular-file target when the destination is a symlink).
+    target_path: std::path::PathBuf,
+    backup: Option<std::path::PathBuf>,
+    existed_before: bool,
+}
+
+/// Transactional guard for opening one or more local output files without
+/// truncating or losing pre-existing files if any sibling open fails.
+///
+/// Validates all destinations and checks writability without truncation before
+/// staging same-directory backups for pre-existing regular files (including
+/// resolved targets of symlinks). Any backup failure aborts before opening or
+/// truncating any file. Call [`Self::commit`] once all outputs have opened
+/// cleanly to delete the backups before encoding begins, or drop/call
+/// [`Self::rollback`] after closing all opened output handles to restore every
+/// pre-existing file byte-for-byte and remove any partial newly created files.
+pub struct OutputOpenTransaction {
+    entries: Vec<StagedDestination>,
+    committed: bool,
+}
+
+impl OutputOpenTransaction {
+    /// Validate writability of every local path without truncating existing files,
+    /// then stage same-directory backups for pre-existing regular files and symlink targets.
+    pub fn begin(paths: &[&std::path::Path]) -> Result<Self, String> {
+        use std::fs::{self, OpenOptions};
+        use std::io::ErrorKind;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+        let next_backup_path = |target: &Path| -> PathBuf {
+            let parent = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("output");
+            let pid = std::process::id();
+            loop {
+                let seq = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
+                let candidate = parent.join(format!(".{name}.reco-bak-{pid}-{seq}"));
+                if !candidate.exists() {
+                    return candidate;
+                }
+            }
+        };
+
+        let mut unique: Vec<&Path> = Vec::with_capacity(paths.len());
+        for &path in paths {
+            if !unique.contains(&path) {
+                unique.push(path);
+            }
+        }
+
+        // Phase 1: validate every path and verify writability without truncating any file.
+        for &path in &unique {
+            validate_local_destination(path)?;
+            match fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    if meta.is_dir() || path.is_dir() {
+                        return Err(format!("output path is a directory: {}", path.display()));
+                    }
+                    OpenOptions::new().write(true).open(path).map_err(|e| {
+                        format!("output path is not writable ({}): {e}", path.display())
+                    })?;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    let parent = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    let pid = std::process::id();
+                    let probe = loop {
+                        let seq = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
+                        let candidate = parent.join(format!(".reco-probe-{pid}-{seq}"));
+                        match OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&candidate)
+                        {
+                            Ok(file) => {
+                                drop(file);
+                                break candidate;
+                            }
+                            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                            Err(err) => {
+                                return Err(format!(
+                                    "output directory is not writable ({}): {err}",
+                                    parent.display()
+                                ));
+                            }
+                        }
+                    };
+                    let _ = fs::remove_file(&probe);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot access output path ({}): {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+
+        // Phase 2: stage same-directory backups for pre-existing regular files and
+        // symlink targets. Never ignore backup errors (including PermissionDenied).
+        let mut tx = Self {
+            entries: Vec::with_capacity(unique.len()),
+            committed: false,
+        };
+        for &path in &unique {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    let backup = next_backup_path(path);
+                    if let Err(e) = fs::rename(path, &backup) {
+                        tx.rollback();
+                        return Err(format!(
+                            "cannot stage output backup ({}): {e}",
+                            path.display()
+                        ));
+                    }
+                    tx.entries.push(StagedDestination {
+                        target_path: path.to_path_buf(),
+                        backup: Some(backup),
+                        existed_before: true,
+                    });
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = match fs::canonicalize(path) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            tx.rollback();
+                            return Err(format!(
+                                "cannot resolve output symlink ({}): {e}",
+                                path.display()
+                            ));
+                        }
+                    };
+                    let target_meta = match fs::metadata(&target) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            tx.rollback();
+                            return Err(format!(
+                                "cannot inspect output symlink target ({}): {e}",
+                                target.display()
+                            ));
+                        }
+                    };
+                    if target_meta.is_file() {
+                        #[cfg(unix)]
+                        {
+                            let backup = next_backup_path(&target);
+                            // Rename the original inode aside so sibling hard links are never
+                            // exposed to truncation and rollback restores the exact inode
+                            // (`open(dangling_symlink, O_CREAT)` creates a fresh inode at `target`).
+                            if let Err(e) = fs::rename(&target, &backup) {
+                                tx.rollback();
+                                return Err(format!(
+                                    "cannot stage output backup for symlink target ({}): {e}",
+                                    target.display()
+                                ));
+                            }
+                            tx.entries.push(StagedDestination {
+                                target_path: target,
+                                backup: Some(backup),
+                                existed_before: true,
+                            });
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            // Windows cannot create through a dangling symlink and stable std
+                            // does not expose NTFS link counts, so copy-backup would expose
+                            // sibling hard links to truncation. Reject before touching any file.
+                            tx.rollback();
+                            return Err(format!(
+                                "refusing to overwrite existing symlink target ({}): pass the target path directly",
+                                target.display()
+                            ));
+                        }
+                    } else {
+                        // Special non-regular target (e.g. /dev/null).
+                        tx.entries.push(StagedDestination {
+                            target_path: target,
+                            backup: None,
+                            existed_before: true,
+                        });
+                    }
+                }
+                Ok(_) => {
+                    // Non-regular special device (e.g. /dev/null, /dev/full, FIFO).
+                    tx.entries.push(StagedDestination {
+                        target_path: path.to_path_buf(),
+                        backup: None,
+                        existed_before: true,
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    tx.entries.push(StagedDestination {
+                        target_path: path.to_path_buf(),
+                        backup: None,
+                        existed_before: false,
+                    });
+                }
+                Err(e) => {
+                    tx.rollback();
+                    return Err(format!(
+                        "cannot inspect output path ({}): {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Ok(tx)
+    }
+
+    /// Commit the open transaction, discarding backups of overwritten files.
+    pub fn commit(mut self) {
+        self.committed = true;
+        for entry in &mut self.entries {
+            if let Some(backup) = entry.backup.take() {
+                let _ = std::fs::remove_file(&backup);
+            }
+        }
+    }
+
+    /// Roll back opened outputs, removing newly created files and restoring backups.
+    ///
+    /// Callers must drop any open file/muxer handles for the staged paths before
+    /// calling this method so Windows releases file locks prior to rename/delete.
+    pub fn rollback(mut self) {
+        self.restore_all();
+        self.committed = true;
+    }
+
+    fn restore_all(&mut self) {
+        for entry in self.entries.iter_mut().rev() {
+            if let Some(backup) = entry.backup.take() {
+                let _ = std::fs::remove_file(&entry.target_path);
+                if let Err(e) = std::fs::rename(&backup, &entry.target_path) {
+                    log::warn!(
+                        "failed to restore previous output {} from {}: {e}",
+                        entry.target_path.display(),
+                        backup.display()
+                    );
+                }
+            } else if !entry.existed_before {
+                let _ = std::fs::remove_file(&entry.target_path);
+            }
+        }
+    }
+}
+
+impl Drop for OutputOpenTransaction {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.restore_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn paths_collide_handles_case_insensitive_missing_destinations_and_file_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("match.mkv");
+        let upper = dir.path().join("MATCH.mkv");
+        assert!(paths_collide_with_case(&lower, &upper, true));
+        assert!(!paths_collide_with_case(&lower, &upper, false));
+
+        let cal = dir.path().join("cal.json");
+        let prefixed = std::path::PathBuf::from(format!("file:{}", cal.display()));
+        let nested = std::path::PathBuf::from(format!("file:FILE:{}", cal.display()));
+        assert_eq!(local_ffmpeg_path(&prefixed), cal.as_path());
+        assert_eq!(local_ffmpeg_path(&nested), cal.as_path());
+        assert!(paths_collide(local_ffmpeg_path(&prefixed), &cal));
+        assert!(paths_collide(local_ffmpeg_path(&nested), &cal));
+
+        let variants = local_ffmpeg_path_variants(std::path::Path::new("file:file:clip.mp4"));
+        assert_eq!(
+            variants,
+            vec![
+                std::path::Path::new("file:file:clip.mp4"),
+                std::path::Path::new("file:clip.mp4"),
+                std::path::Path::new("clip.mp4"),
+            ]
+        );
+    }
+
+    #[test]
+    fn local_ffmpeg_destination_rejects_protocol_prefixes_and_allows_plain_paths() {
+        for bad in [
+            "file:cal.json",
+            "FILE:cal.json",
+            "file:file:cal.json",
+            "file:///tmp/cal.json",
+            "FILE:///tmp/cal.json",
+            "tee:cal.json",
+            "tee:///tmp/cal.json",
+            "TEE:///tmp/cal.json",
+            "tee:[f=mp4]cal.json|rtmp://example.com/live/key",
+            "pipe:1",
+            "subfile,,start,0,end,100,,:cal.json",
+        ] {
+            assert!(
+                has_ffmpeg_protocol_prefix(bad),
+                "expected protocol prefix for {bad}"
+            );
+            assert!(
+                validate_local_ffmpeg_destination(std::path::Path::new(bad)).is_err(),
+                "expected local destination rejection for {bad}"
+            );
+            #[cfg(feature = "ffmpeg")]
+            assert!(
+                !is_network_destination(std::path::Path::new(bad)),
+                "protocol-prefixed local path {bad} must not be treated as a network URL"
+            );
+        }
+
+        assert!(
+            validate_local_ffmpeg_destination(std::path::Path::new("bad\0path.mp4")).is_err(),
+            "embedded NUL must be rejected"
+        );
+
+        for good in [
+            "out.mp4",
+            "/tmp/12:30/out.mp4",
+            "./12:30.mp4",
+            "C:\\videos\\match.mp4",
+            "C:/videos/match.mp4",
+            // Multi-byte UTF-8 characters straddling byte indices 5 and 8 must never panic.
+            "1234567é.mp4",
+            "1234é.mp4",
+            "ééé.mp4",
+        ] {
+            let p = std::path::Path::new(good);
+            assert!(
+                !has_ffmpeg_protocol_prefix(good),
+                "unexpected protocol prefix for {good}"
+            );
+            assert_eq!(local_ffmpeg_path(p), p);
+            assert_eq!(local_ffmpeg_path_variants(p), vec![p]);
+            assert!(
+                validate_local_ffmpeg_destination(p).is_ok(),
+                "expected plain local path {good} to be allowed"
+            );
+            #[cfg(feature = "ffmpeg")]
+            assert!(
+                !is_network_destination(p),
+                "plain UTF-8 local path {good} must not be treated as a network URL"
+            );
+        }
+
+        #[cfg(feature = "ffmpeg")]
+        for net in [
+            "rtmp://a.rtmp.youtube.com/live2/key",
+            "RTMPS://example.com/app/key",
+            "srt://127.0.0.1:9000",
+            "rtsp://127.0.0.1:8554/stream",
+            "rtsps://127.0.0.1:8322/stream",
+            "udp://127.0.0.1:5000",
+            "tcp://127.0.0.1:5000",
+            "rtp://127.0.0.1:5004",
+            "http://example.com/ingest",
+            "https://example.com/ingest",
+        ] {
+            assert!(
+                is_network_destination(std::path::Path::new(net)),
+                "expected network URL for {net}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_transaction_backs_up_symlink_targets_and_rejects_backup_permission_denied() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Existing hard-linked symlink target survives byte-for-byte on rollback,
+        // keeps the symlink intact, and never truncates the sibling hard link.
+        let target = dir.path().join("real_events.jsonl");
+        let sibling_hardlink = dir.path().join("sibling_events.jsonl");
+        let link = dir.path().join("events_link.jsonl");
+        std::fs::write(&target, b"{\"kind\":\"original\"}\n").unwrap();
+        std::fs::hard_link(&target, &sibling_hardlink).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let orig_ino = std::fs::metadata(&target).unwrap().ino();
+
+        let tx = OutputOpenTransaction::begin(&[&link]).unwrap();
+        std::fs::write(&link, b"truncated").unwrap();
+        // Even while the transaction is open, the sibling hard link must remain intact.
+        assert_eq!(
+            std::fs::read(&sibling_hardlink).unwrap(),
+            b"{\"kind\":\"original\"}\n"
+        );
+        tx.rollback();
+
+        assert!(link.is_symlink(), "symlink must remain a symlink");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"{\"kind\":\"original\"}\n"
+        );
+        assert_eq!(std::fs::read(&link).unwrap(), b"{\"kind\":\"original\"}\n");
+        assert_eq!(
+            std::fs::read(&sibling_hardlink).unwrap(),
+            b"{\"kind\":\"original\"}\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().ino(),
+            orig_ino,
+            "rollback must restore the original inode shared with the hard link"
+        );
+        assert_eq!(
+            std::fs::metadata(&sibling_hardlink).unwrap().ino(),
+            orig_ino
+        );
+
+        // 2. Writable file inside a read-only parent directory cannot be backed up:
+        // transaction must fail without truncating the file (when enforced by OS permissions).
+        let ro_dir = dir.path().join("ro_dir");
+        std::fs::create_dir(&ro_dir).unwrap();
+        let existing = ro_dir.join("existing.mp4");
+        std::fs::write(&existing, b"precious-export").unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let probe = ro_dir.join(".perm_check");
+        let can_write_dir = std::fs::File::create(&probe).is_ok();
+        if can_write_dir {
+            let _ = std::fs::remove_file(&probe);
+        } else {
+            let err = OutputOpenTransaction::begin(&[&existing])
+                .err()
+                .expect("backup PermissionDenied must fail transaction");
+            assert!(
+                err.contains("cannot stage output backup"),
+                "unexpected backup error: {err}"
+            );
+            assert_eq!(std::fs::read(&existing).unwrap(), b"precious-export");
+        }
+        let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
     }
 }

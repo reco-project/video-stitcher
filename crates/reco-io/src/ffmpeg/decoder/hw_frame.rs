@@ -204,6 +204,29 @@ impl SharedHwDevice {
     pub fn backend(&self) -> DecodeBackend {
         self.backend
     }
+
+    /// Retained COM handle to the `ID3D11Device` owned by this shared D3D11VA hardware
+    /// device context, allowing lookahead staging textures to be allocated upfront before frame 0.
+    #[cfg(all(feature = "gpu", target_os = "windows"))]
+    pub(crate) fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {
+        if self.backend != DecodeBackend::D3d11va || self.device_ref.is_null() {
+            return None;
+        }
+        // SAFETY: `self.device_ref` is a live `AVBufferRef` wrapping an `AVHWDeviceContext`
+        // whose `hwctx` points to FFmpeg's `AVD3D11VADeviceContext` (`ID3D11Device *device`
+        // is its first field at offset 0).
+        unsafe {
+            let ctx = (*self.device_ref).data as *const ffi::AVHWDeviceContext;
+            if ctx.is_null()
+                || (*ctx).type_ != ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
+                || (*ctx).hwctx.is_null()
+            {
+                return None;
+            }
+            let raw_device = *((*ctx).hwctx as *const *mut std::ffi::c_void);
+            reco_core::source::RetainedD3d11Device::from_raw(raw_device)
+        }
+    }
 }
 
 impl Drop for SharedHwDevice {

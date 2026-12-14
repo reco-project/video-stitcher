@@ -28,7 +28,8 @@ pub mod video;
 pub use error::CalibrateError;
 pub use types::{
     CalibrationAssessment, CalibrationConfig, CalibrationProgress, CalibrationResult,
-    CalibrationStep, LensProfileInfo, LensProfileSummary, LumaFrame, OverlapCheck, ProfileSource,
+    CalibrationStep, LensProfileInfo, LensProfileSummary, LumaFrame, OverlapBand, OverlapCheck,
+    ProfileSource, ReviewDiagnostics, ReviewGate,
 };
 
 /// Fit synchronized luma images using supplied optics where available and estimate missing optics.

@@ -307,6 +307,10 @@ impl FrameSource for OpenedSource {
     fn is_exhausted(&self) -> bool {
         self.as_source().is_exhausted()
     }
+    #[cfg(all(feature = "gpu", target_os = "windows"))]
+    fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {
+        self.as_source().d3d11_device()
+    }
     fn start_decoding(&mut self) {
         self.as_source_mut().start_decoding();
     }

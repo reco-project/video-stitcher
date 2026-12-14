@@ -375,6 +375,13 @@ impl Playback {
         self.decoded.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_preview_for_test(&mut self, frame: PreviewFrame) {
+        self.decoded = None;
+        self.preview = Some((frame, 0));
+        self.state = PlayState::Paused;
+    }
+
     pub fn frame_index(&self) -> u64 {
         self.frame_index
     }

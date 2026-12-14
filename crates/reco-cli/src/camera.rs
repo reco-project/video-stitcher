@@ -102,11 +102,53 @@ pub(crate) fn run_camera(
     let capture_fps = cam_config.fps;
     #[cfg(feature = "autocam")]
     let tracking_mode = helpers::parse_tracking_mode(tracking)?;
-    // Reject FFmpeg network URLs as output to prevent data exfiltration (#64).
+    // Reject FFmpeg network URLs and protocol-prefixed local destinations upfront before
+    // opening anything, checking distinctness after stripping any nested `file:` prefixes.
     anyhow::ensure!(
         !output.contains("://"),
         "Output path looks like a network URL. Only local file paths are supported.",
     );
+    let output_raw = Path::new(output);
+    let output_norm = reco_io::output::local_ffmpeg_path(output_raw);
+    let calibration_path = Path::new(calibration);
+    anyhow::ensure!(
+        !reco_io::output::paths_collide(output_norm, calibration_path),
+        "calibration and output paths must be distinct",
+    );
+    reco_io::output::validate_local_ffmpeg_destination(output_raw).map_err(anyhow::Error::msg)?;
+    reco_io::output::validate_local_destination(output_raw).map_err(anyhow::Error::msg)?;
+    let output_path = output_raw;
+
+    let replay_fs_path = if let Some(rp) = replay_path {
+        anyhow::ensure!(
+            !rp.contains("://"),
+            "Replay path looks like a network URL. Only local file paths are supported.",
+        );
+        let rp_raw = Path::new(rp);
+        let rp_norm = reco_io::output::local_ffmpeg_path(rp_raw);
+        anyhow::ensure!(
+            !reco_io::output::paths_collide(rp_norm, output_norm)
+                && !reco_io::output::paths_collide(rp_norm, calibration_path),
+            "calibration, replay and output paths must be distinct",
+        );
+        reco_io::output::validate_local_ffmpeg_destination(rp_raw).map_err(anyhow::Error::msg)?;
+        reco_io::output::validate_local_destination(rp_raw).map_err(anyhow::Error::msg)?;
+        Some(rp_raw)
+    } else {
+        None
+    };
+
+    let out_quality: reco_io::output::Quality = quality.parse().map_err(anyhow::Error::msg)?;
+    let out_codec = codec
+        .map(str::parse)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let out_format: reco_io::output::Container = if let Some(c) = container {
+        c.parse()
+            .map_err(|e: String| anyhow::anyhow!("{e} (expected mp4, fmp4, mkv, mov, or flv)"))?
+    } else {
+        reco_io::output::Container::for_output(output_path.to_str().unwrap_or(output))
+    };
 
     let mut cal = reco_core::calibration::Calibration::from_file(Path::new(calibration))?;
     if let Some(b) = blend {
@@ -214,13 +256,63 @@ pub(crate) fn run_camera(
         height
     );
 
+    if session.constrained_look() {
+        session.prepare_coverage()?;
+    }
+
+    // Configure lookahead budget before opening any output file.
+    if lookahead > 0.0 && ai_tracking {
+        let frames = (lookahead * capture_fps as f64).round() as usize;
+        let budget = if use_nvmm {
+            reco_io::lookahead::native_image_budget(
+                session.gpu().expect("GPU capture session"),
+                lookahead_memory_bytes,
+            )
+        } else {
+            reco_io::lookahead::image_budget(lookahead_memory_bytes)
+        }
+        .map_err(anyhow::Error::msg)?;
+        session.set_lookahead(frames, budget);
+    }
+
+    reco_io::init();
+    let enc_config = reco_io::ffmpeg::encoder::EncoderConfig {
+        encoder_name,
+        device: encoder_device,
+        codec: out_codec,
+        quality: quality_value.map_or(out_quality, reco_io::output::Quality::Value),
+        preset,
+        container: out_format,
+        gop_size: Some(60),
+        stream_url: stream_url.map(|s| s.to_string()),
+        interrupted: Some(interrupted.clone()),
+        low_latency: true,
+        ..Default::default()
+    };
+
+    let (enc_w, enc_h) = session.delivery_dims();
+    if (enc_w, enc_h) != (width, height) {
+        log::info!(
+            "Encoder delivery dimensions adjusted from {width}x{height} to {enc_w}x{enc_h} for {:?} alignment",
+            session.delivery_format()
+        );
+    }
+    // Prepare primary and replay codecs in memory before opening capture or creating output files.
+    let prepared_primary = reco_io::ffmpeg::encoder::VideoEncoder::prepare_rendered(
+        output_path,
+        enc_w,
+        enc_h,
+        (capture_fps as i32, 1),
+        &enc_config,
+    )?;
+
     // Replay recording on live cams. Live capture
     // runs through `session.render_frame` → CPU-upload render
     // path; the GPU pack tap in `render_frame` reads from the
     // renderer's internal plane textures (populated by
     // `queue.write_texture` on each frame), so replay works
     // regardless of whether the source is NV12 or I420.
-    if let Some(replay_path) = replay_path {
+    let prepared_replay = if let Some(replay_path) = replay_fs_path {
         let (out_w, out_h, is_scaled) = if let Some((w, h)) = replay_scale {
             (w, h, true)
         } else if capture_width > 1920 {
@@ -261,57 +353,84 @@ pub(crate) fn run_camera(
             fps: Some((capture_fps as i32, 1)),
             ..Default::default()
         };
-        let recorder = reco_io::stacked_video::replay::session_gpu_recorder(
-            std::path::Path::new(replay_path),
+        let prepared = reco_io::stacked_video::replay::GpuAtlasRecorder::prepare(
+            replay_path,
             encoder_config,
             atlas_w,
             atlas_h,
+            replay_scale.is_some(),
         )
-        .map_err(|e| anyhow::anyhow!("open GPU replay recorder: {e}"))?;
-        session.set_stacked_gpu_recorder(recorder);
-        log::info!("GPU replay recording: {out_w}x{out_h} tiles, {atlas_w}x{atlas_h} atlas");
-    }
-
-    reco_io::init();
-    let out_quality: reco_io::output::Quality = quality.parse().map_err(anyhow::Error::msg)?;
-    let out_codec = codec
-        .map(str::parse)
-        .transpose()
-        .map_err(anyhow::Error::msg)?;
-    let out_format: reco_io::output::Container = if let Some(c) = container {
-        c.parse()
-            .map_err(|e: String| anyhow::anyhow!("{e} (expected mp4, fmp4, mkv, mov, or flv)"))?
+        .map_err(|e| anyhow::anyhow!("prepare GPU replay recorder: {e}"))?;
+        Some((replay_path, prepared, out_w, out_h, atlas_w, atlas_h))
     } else {
-        reco_io::output::Container::for_output(output)
-    };
-    let enc_config = reco_io::ffmpeg::encoder::EncoderConfig {
-        encoder_name,
-        device: encoder_device,
-        codec: out_codec,
-        quality: quality_value.map_or(out_quality, reco_io::output::Quality::Value),
-        preset,
-        container: out_format,
-        gop_size: Some(60),
-        stream_url: stream_url.map(|s| s.to_string()),
-        interrupted: Some(interrupted.clone()),
-        low_latency: true,
-        ..Default::default()
+        None
     };
 
-    let (enc_w, enc_h) = session.delivery_dims();
-    if (enc_w, enc_h) != (width, height) {
-        log::info!(
-            "Encoder delivery dimensions adjusted from {width}x{height} to {enc_w}x{enc_h} for {:?} alignment",
-            session.delivery_format()
-        );
+    // Snapshot sink for live preview (gameday panel): validate directory before opening video files.
+    let snapshot_writer = snapshot_dir
+        .map(|dir| SnapshotWriter::new(Path::new(dir), snapshot_interval))
+        .transpose()?;
+
+    // Open capture source and admit lookahead storage before creating or truncating any output file.
+    let mut cam_config = cam_config;
+    cam_config.pixel_format = if use_nvmm {
+        GstreamerPixelFormat::Nvmm
+    } else if use_nv12_capture {
+        GstreamerPixelFormat::Nv12
+    } else {
+        GstreamerPixelFormat::I420
+    };
+    let mut source = SourceSpec::gstreamer(cam_config)
+        .open(SourceOpenOptions::batch().with_interrupted(interrupted.clone()))?;
+    if let Err(err) = session.prepare_lookahead(&source) {
+        let _ = source.stop();
+        return Err(err.into());
     }
-    let encoder = reco_io::ffmpeg::encoder::VideoEncoder::open_rendered(
-        Path::new(output),
-        enc_w,
-        enc_h,
-        (capture_fps as i32, 1),
-        &enc_config,
-    )?;
+
+    // Open replay and primary outputs transactionally so any failure preserves existing files.
+    let mut local_destinations = vec![output_path];
+    if let Some((rp, ..)) = &prepared_replay {
+        local_destinations.push(rp);
+    }
+    let output_tx = reco_io::output::OutputOpenTransaction::begin(&local_destinations)
+        .map_err(anyhow::Error::msg)?;
+
+    let opened_replay = match prepared_replay {
+        Some((rp, prepared, out_w, out_h, atlas_w, atlas_h)) => {
+            match reco_io::stacked_video::replay::GpuAtlasRecorder::open_prepared(
+                prepared, atlas_w, atlas_h,
+            ) {
+                Ok(recorder) => {
+                    log::info!(
+                        "GPU replay recording: {out_w}x{out_h} tiles, {atlas_w}x{atlas_h} atlas -> {}",
+                        rp.display()
+                    );
+                    Some(recorder)
+                }
+                Err(e) => {
+                    let _ = source.stop();
+                    output_tx.rollback();
+                    return Err(anyhow::anyhow!("open GPU replay recorder: {e}"));
+                }
+            }
+        }
+        None => None,
+    };
+
+    let encoder = match prepared_primary.open(output_path, &enc_config) {
+        Ok(encoder) => encoder,
+        Err(e) => {
+            drop(opened_replay);
+            let _ = source.stop();
+            output_tx.rollback();
+            return Err(e.into());
+        }
+    };
+    output_tx.commit();
+
+    if let Some(recorder) = opened_replay {
+        session.set_stacked_gpu_recorder(recorder);
+    }
     println!("Encoder: {}", encoder.encoder_name());
     let stream_monitor = encoder.stream_monitor();
 
@@ -321,11 +440,8 @@ pub(crate) fn run_camera(
         reco_core::session::SinkOptions::threaded(2),
     )?;
 
-    // Snapshot sink for live preview (gameday panel): writes a JPEG
-    // every N frames on a background thread. Inline delivery - its
-    // consume never blocks the frame loop.
-    if let Some(dir) = snapshot_dir {
-        let writer = SnapshotWriter::new(Path::new(dir), snapshot_interval)?;
+    // Snapshot sink inline delivery - its consume never blocks the frame loop.
+    if let (Some(dir), Some(writer)) = (snapshot_dir, snapshot_writer) {
         session.add_sink(
             Box::new(writer),
             reco_core::session::SinkOptions::inline_lossy(),
@@ -343,29 +459,6 @@ pub(crate) fn run_camera(
     let summary = helpers::ProgressReporter::new(30);
 
     let capture_result = helpers::run_capture(&mut session, |session| {
-        if lookahead > 0.0 && ai_tracking {
-            let frames = (lookahead * capture_fps as f64).round() as usize;
-            let budget = if use_nvmm {
-                reco_io::lookahead::native_image_budget(
-                    session.gpu().expect("GPU capture session"),
-                    lookahead_memory_bytes,
-                )
-            } else {
-                reco_io::lookahead::image_budget(lookahead_memory_bytes)
-            }
-            .map_err(anyhow::Error::msg)?;
-            session.set_lookahead(frames, budget);
-        }
-        let mut cam_config = cam_config;
-        cam_config.pixel_format = if use_nvmm {
-            GstreamerPixelFormat::Nvmm
-        } else if use_nv12_capture {
-            GstreamerPixelFormat::Nv12
-        } else {
-            GstreamerPixelFormat::I420
-        };
-        let mut source = SourceSpec::gstreamer(cam_config)
-            .open(SourceOpenOptions::batch().with_interrupted(interrupted.clone()))?;
         if use_nvmm {
             println!("Starting NVMM capture...");
         }
@@ -511,7 +604,7 @@ pub(crate) fn run_live_calibrate(
 
     eprintln!("Calibration complete: {} matches", result.total_matches,);
 
-    if let reco_calibrate::CalibrationAssessment::NeedsReview { reason } = &result.assessment {
+    if let reco_calibrate::CalibrationAssessment::NeedsReview { reason, .. } = &result.assessment {
         let report = crate::calibrate::review_report_path(Path::new(output_path));
         std::fs::write(&report, serde_json::to_string_pretty(&result)?)?;
         anyhow::bail!(
@@ -582,4 +675,186 @@ pub(crate) fn run_live_calibrate(
     println!("{summary}");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reco_core::calibration::{Calibration, Framing, Lens};
+    use reco_core::projection::CameraRig;
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl TempDirGuard {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("reco-camera-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_stereo_cal_file(dir: &Path) -> std::path::PathBuf {
+        let cal = Calibration::new(
+            vec![Lens::flat(640, 360), Lens::flat(640, 360)],
+            CameraRig::dual_yaw(0.7, 0.05),
+            Framing {
+                yaw: 0.0,
+                tilt: 0.0,
+                roll: 0.0,
+            },
+        );
+        let path = dir.join("cal.json");
+        cal.to_file(&path).unwrap();
+        path
+    }
+
+    fn base_camera_config<'a>(
+        cal: &'a str,
+        output: &'a str,
+        replay_path: Option<&'a str>,
+    ) -> CameraRunConfig<'a> {
+        CameraRunConfig {
+            cam_config: GstreamerConfig {
+                width: 640,
+                height: 360,
+                fps: 30,
+                left_device: "/dev/video99".into(),
+                right_device: "/dev/video98".into(),
+                synchronization: None,
+                pixel_format: GstreamerPixelFormat::I420,
+            },
+            calibration: cal,
+            output,
+            width: 640,
+            height: 360,
+            blend: None,
+            encoder_name: Some("libx264".into()),
+            encoder_device: None,
+            codec: Some("h264"),
+            quality: "fast",
+            end_time: None,
+            max_frames: Some(1),
+            model_path: None,
+            detection_interval: 1,
+            snapshot_dir: None,
+            snapshot_interval: 30,
+            lookahead: 0.0,
+            lookahead_memory_bytes: None,
+            quality_value: None,
+            preset: Some("ultrafast".into()),
+            container: Some("mp4"),
+            tracking: "ball",
+            unconstrained: false,
+            replay_path,
+            replay_scale: None,
+            stream_url: None,
+            use_nvmm: false,
+        }
+    }
+
+    #[test]
+    fn camera_preflight_failures_preserve_existing_primary_and_replay_files() {
+        let dir = TempDirGuard::new("preflight");
+        let cal_path = test_stereo_cal_file(dir.path());
+        let cal_str = cal_path.to_str().unwrap();
+        let primary = dir.path().join("primary.mp4");
+        let replay = dir.path().join("replay.mkv");
+        std::fs::write(&primary, b"existing-primary-bytes").unwrap();
+        std::fs::write(&replay, b"existing-replay-bytes").unwrap();
+        let primary_str = primary.to_str().unwrap();
+        let replay_str = replay.to_str().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1. Primary in missing parent directory leaves existing replay untouched.
+        let missing_primary = dir.path().join("no_such_dir").join("out.mp4");
+        let err = run_camera(
+            base_camera_config(cal_str, missing_primary.to_str().unwrap(), Some(replay_str)),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("parent directory"), "{err}");
+        assert_eq!(std::fs::read(&replay).unwrap(), b"existing-replay-bytes");
+
+        // 2. Primary and replay colliding path rejected before touching file.
+        let err = run_camera(
+            base_camera_config(cal_str, primary_str, Some(primary_str)),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("distinct"), "{err}");
+        assert_eq!(std::fs::read(&primary).unwrap(), b"existing-primary-bytes");
+
+        // 2b. FFmpeg protocol prefixes (`file:`, nested `file:file:`, `tee:`) are rejected
+        // cleanly without touching the calibration or sibling files.
+        let original_cal = std::fs::read(&cal_path).unwrap();
+        for bad_path in [
+            format!("file:{cal_str}"),
+            format!("file:file:{cal_str}"),
+            format!("tee:{cal_str}"),
+        ] {
+            let err = run_camera(
+                base_camera_config(cal_str, &bad_path, Some(replay_str)),
+                &stop,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("distinct") || err.to_string().contains("protocol prefix"),
+                "unexpected error for --output {bad_path}: {err}"
+            );
+            assert_eq!(std::fs::read(&cal_path).unwrap(), original_cal);
+
+            let err = run_camera(
+                base_camera_config(cal_str, primary_str, Some(&bad_path)),
+                &stop,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("distinct") || err.to_string().contains("protocol prefix"),
+                "unexpected error for --replay {bad_path}: {err}"
+            );
+            assert_eq!(std::fs::read(&cal_path).unwrap(), original_cal);
+        }
+
+        // 3. Invalid primary codec rejected before touching primary or replay.
+        let mut bad_codec = base_camera_config(cal_str, primary_str, Some(replay_str));
+        bad_codec.codec = Some("not-a-codec");
+        let err = run_camera(bad_codec, &stop).unwrap_err();
+        assert!(err.to_string().contains("unknown codec"), "{err}");
+        assert_eq!(std::fs::read(&primary).unwrap(), b"existing-primary-bytes");
+        assert_eq!(std::fs::read(&replay).unwrap(), b"existing-replay-bytes");
+
+        // 4. Primary encoder preparation failure (e.g. non-existent named encoder)
+        // must fail before opening or truncating either replay or primary.
+        let mut bad_enc = base_camera_config(cal_str, primary_str, Some(replay_str));
+        bad_enc.encoder_name = Some("nonexistent_test_encoder".into());
+        let err = run_camera(bad_enc, &stop).unwrap_err();
+        assert!(
+            err.to_string().contains("nonexistent_test_encoder")
+                || err.to_string().contains("not found")
+                || err.to_string().contains("GPU"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), b"existing-primary-bytes");
+        assert_eq!(std::fs::read(&replay).unwrap(), b"existing-replay-bytes");
+
+        // 5. GStreamer source open failure (e.g. invalid/nonexistent camera device)
+        // must fail AFTER codec preflight and BEFORE opening/truncating primary or replay.
+        let err = run_camera(
+            base_camera_config(cal_str, primary_str, Some(replay_str)),
+            &stop,
+        )
+        .unwrap_err();
+        let _ = err;
+        assert_eq!(std::fs::read(&primary).unwrap(), b"existing-primary-bytes");
+        assert_eq!(std::fs::read(&replay).unwrap(), b"existing-replay-bytes");
+    }
 }

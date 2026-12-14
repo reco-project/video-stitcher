@@ -149,7 +149,7 @@ fn publish_result(
     accept_unconfirmed: bool,
     metadata: reco_core::calibration::CalibrationMetadata,
 ) -> anyhow::Result<()> {
-    if let reco_calibrate::CalibrationAssessment::NeedsReview { reason } = &result.assessment
+    if let reco_calibrate::CalibrationAssessment::NeedsReview { reason, .. } = &result.assessment
         && !accept_unconfirmed
     {
         // A report retains the candidate without publishing it as an active calibration.
@@ -260,6 +260,11 @@ mod tests {
             frames_used: 1,
             assessment: CalibrationAssessment::NeedsReview {
                 reason: "insufficient evidence".into(),
+                diagnostics: reco_calibrate::ReviewDiagnostics {
+                    passing_pairs: 0,
+                    total_pairs: 0,
+                    failing_gates: vec![reco_calibrate::ReviewGate::NoVerificationPairs],
+                },
             },
             overlap_checks: vec![],
             left_lens_profile: None,

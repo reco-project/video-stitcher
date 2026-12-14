@@ -154,7 +154,7 @@ impl P010Data {
 }
 
 #[cfg(all(feature = "gpu", target_os = "windows"))]
-pub use reco_interop::d3d11::D3d11CameraFrame;
+pub use reco_interop::d3d11::{D3d11CameraFrame, RetainedD3d11Device};
 #[cfg(target_os = "linux")]
 pub use reco_interop::dmabuf::{
     DmaBufFrame, DmaBufFrameInfo, DmaBufOrigin, DmaBufPlane, DmaBufTiling,
@@ -292,15 +292,19 @@ impl NativeFrameSet {
     pub(crate) fn retained_image_bytes(&self) -> Result<usize, String> {
         match self {
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios")))]
-            Self::Metal(frames) => frames.iter().try_fold(0usize, |total, frame| {
-                let bytes = frame.data_size();
-                if bytes == 0 {
-                    return Err("retained Metal image byte size unavailable".into());
+            Self::Metal(frames) => {
+                let mut specs = Vec::with_capacity(frames.len());
+                for frame in frames {
+                    let (format, _) = frame.video_layout().map_err(|e| e.to_string())?;
+                    specs.push((
+                        frame.width(),
+                        frame.height(),
+                        format.bytes_per_sample(),
+                        frame.data_size(),
+                    ));
                 }
-                total
-                    .checked_add(bytes)
-                    .ok_or_else(|| "retained image byte size overflow".into())
-            }),
+                metal_retained_image_bytes(&specs)
+            }
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             Self::Cuda(_) => Ok(0),
             #[cfg(target_os = "linux")]
@@ -309,6 +313,26 @@ impl NativeFrameSet {
             Self::D3d11(_) => Ok(0),
         }
     }
+}
+
+#[cfg(any(
+    all(feature = "gpu", any(target_os = "macos", target_os = "ios")),
+    test
+))]
+pub(crate) fn metal_retained_image_bytes(
+    frames: &[(u32, u32, usize, usize)],
+) -> Result<usize, String> {
+    frames
+        .iter()
+        .try_fold(0usize, |total, &(w, h, bps, data_size)| {
+            if data_size == 0 {
+                return Err("retained Metal image byte size unavailable".into());
+            }
+            let logical = crate::lookahead::image_bytes(&[(w, h)], bps)?;
+            total
+                .checked_add(logical)
+                .ok_or_else(|| "retained image byte size overflow".into())
+        })
 }
 
 /// One image per physical stream in projection order.
@@ -413,17 +437,17 @@ impl FrameSet {
         match self {
             Self::Yuv420p(frames) => frames
                 .iter()
-                .flat_map(|f| [f.y.capacity(), f.u.capacity(), f.v.capacity()])
+                .flat_map(|f| [f.y.len(), f.u.len(), f.v.len()])
                 .try_fold(0, sum)
                 .ok_or_else(|| "retained image byte size overflow".into()),
             Self::Nv12(frames) => frames
                 .iter()
-                .flat_map(|f| [f.y.capacity(), f.uv.capacity()])
+                .flat_map(|f| [f.y.len(), f.uv.len()])
                 .try_fold(0, sum)
                 .ok_or_else(|| "retained image byte size overflow".into()),
             Self::P010(frames) => frames
                 .iter()
-                .flat_map(|f| [f.y.capacity(), f.uv.capacity()])
+                .flat_map(|f| [f.y.len(), f.uv.len()])
                 .try_fold(0usize, |total, samples| {
                     samples
                         .checked_mul(std::mem::size_of::<u16>())
@@ -895,6 +919,13 @@ pub trait FrameSource: Send {
         false
     }
 
+    /// Optional retained D3D11 decode device backing D3D11VA frames so lookahead staging
+    /// textures can be allocated eagerly during [`crate::Session::prepare_lookahead`].
+    #[cfg(all(feature = "gpu", target_os = "windows"))]
+    fn d3d11_device(&self) -> Option<RetainedD3d11Device> {
+        None
+    }
+
     /// Begin data flow after probing metadata and initializing GPU resources.
     fn start_decoding(&mut self) {}
 }
@@ -990,5 +1021,21 @@ mod tests {
             .validate(1, true)
             .is_err()
         );
+    }
+
+    #[test]
+    fn metal_retained_image_bytes_matches_preflight_despite_iosurface_padding() {
+        let sizes = [(1920, 1080), (1920, 1080)];
+        for bps in [1usize, 2usize] {
+            let preflight = crate::lookahead::image_bytes(&sizes, bps).unwrap();
+            // Simulate Apple Silicon IOSurface 256-byte row-stride and 16 KiB page padding.
+            let padded_surface = (preflight / 2) + 65_536;
+            let specs = [
+                (1920, 1080, bps, padded_surface),
+                (1920, 1080, bps, padded_surface),
+            ];
+            assert_eq!(metal_retained_image_bytes(&specs).unwrap(), preflight);
+        }
+        assert!(metal_retained_image_bytes(&[(1920, 1080, 1, 0)]).is_err());
     }
 }
