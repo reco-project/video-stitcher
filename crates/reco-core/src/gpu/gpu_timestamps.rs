@@ -46,7 +46,13 @@ enum SlotState {
     ReadyToResolve,
     /// `resolve_query_set` + staging copy + `map_buffer_on_submit` scheduled; awaiting
     /// readback non-blockingly.
-    Mapping(Receiver<Result<(), wgpu::BufferAsyncError>>),
+    Mapping {
+        rx: Receiver<Result<(), wgpu::BufferAsyncError>>,
+        /// True when resolving a previously completed deferred pass (`ReadyToResolve`);
+        /// if the piggybacked command encoder is dropped unsubmitted, the slot returns
+        /// to `ReadyToResolve` instead of discarding its captured ticks.
+        from_deferred: bool,
+    },
     /// Failed or lost slot; buffer is never reused.
     Retired,
 }
@@ -168,6 +174,7 @@ impl<const N: usize> GpuPassTimer<N> {
 
     /// Whether any submitted timestamp slots are still awaiting completion, resolution,
     /// or readback.
+    #[cfg(test)]
     pub(crate) fn has_in_flight(&self) -> bool {
         !self.in_flight.is_empty()
             || !self.awaiting_pass.is_empty()
@@ -295,7 +302,7 @@ impl<const N: usize> GpuPassTimer<N> {
             self.slots[slot] = SlotState::AwaitingPass(rx);
             self.awaiting_pass.push_back(slot);
         } else {
-            self.encode_resolve_and_map(encoder, slot);
+            self.encode_resolve_and_map(encoder, slot, false);
         }
     }
 
@@ -304,11 +311,16 @@ impl<const N: usize> GpuPassTimer<N> {
             if !matches!(self.slots[slot], SlotState::ReadyToResolve) {
                 continue;
             }
-            self.encode_resolve_and_map(encoder, slot);
+            self.encode_resolve_and_map(encoder, slot, true);
         }
     }
 
-    fn encode_resolve_and_map(&mut self, encoder: &mut wgpu::CommandEncoder, slot: usize) {
+    fn encode_resolve_and_map(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: usize,
+        from_deferred: bool,
+    ) {
         let base = (slot * 2) as u32;
         let resolve_offset = (slot as u64) * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
         // Clear the 16-byte resolve slice first so an unwritten query never leaks stale
@@ -335,13 +347,19 @@ impl<const N: usize> GpuPassTimer<N> {
         encoder.map_buffer_on_submit(&self.staging[slot], wgpu::MapMode::Read, .., move |r| {
             let _ = tx.send(r);
         });
-        self.slots[slot] = SlotState::Mapping(rx);
+        self.slots[slot] = SlotState::Mapping { rx, from_deferred };
         self.in_flight.push_back(slot);
     }
 
     fn accept_ticks(&mut self, slot: usize, start: u64, end: u64) -> Option<f64> {
-        // Reject unwritten `(0, 0)` counter pairs and inverted `(positive, 0)` pairs.
-        if start == 0 && end == 0 {
+        // Reject unwritten zero endpoints, Metal's `MTLCounterErrorValue` (`u64::MAX`),
+        // and inverted pairs before mutating `last_ticks` so invalid hardware samples
+        // cannot overwrite history and allow a subsequent stale repeat through.
+        if start == 0 || end == 0 || start == u64::MAX || end == u64::MAX || end < start {
+            return None;
+        }
+        let duration_ms = (end - start) as f64 * f64::from(self.timestamp_period_ns) / 1_000_000.0;
+        if !duration_ms.is_finite() {
             return None;
         }
         // Reject exact repeats of an earlier hardware `(start, end)` pair on the same slot.
@@ -349,9 +367,7 @@ impl<const N: usize> GpuPassTimer<N> {
             return None;
         }
         self.last_ticks[slot] = Some((start, end));
-        (end >= start)
-            .then(|| (end - start) as f64 * f64::from(self.timestamp_period_ns) / 1_000_000.0)
-            .filter(|ms| ms.is_finite())
+        Some(duration_ms)
     }
 
     /// Non-blockingly collect all ready timestamp pairs in FIFO order and emit tracing
@@ -368,8 +384,8 @@ impl<const N: usize> GpuPassTimer<N> {
         }
         let mut collected = Vec::new();
         while let Some(&slot) = self.in_flight.front() {
-            let status = match &self.slots[slot] {
-                SlotState::Mapping(rx) => rx.try_recv(),
+            let (status, from_deferred) = match &self.slots[slot] {
+                SlotState::Mapping { rx, from_deferred } => (rx.try_recv(), *from_deferred),
                 SlotState::Idle
                 | SlotState::Encoded
                 | SlotState::AwaitingPass(_)
@@ -415,12 +431,17 @@ impl<const N: usize> GpuPassTimer<N> {
                 Err(TryRecvError::Disconnected) => {
                     // Command buffer was dropped before `queue.submit` (or teardown dropped
                     // the callback); `map_async` never mapped the buffer, so do not `unmap()`.
+                    // Preserve already-completed deferred passes so a later encoder or flush
+                    // can still resolve their hardware timestamps.
                     self.in_flight.pop_front();
-                    self.slots[slot] = if self.disabled {
-                        SlotState::Retired
+                    if self.disabled {
+                        self.slots[slot] = SlotState::Retired;
+                    } else if from_deferred {
+                        self.slots[slot] = SlotState::ReadyToResolve;
+                        self.ready_to_resolve.push_back(slot);
                     } else {
-                        SlotState::Idle
-                    };
+                        self.slots[slot] = SlotState::Idle;
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
             }
@@ -431,7 +452,7 @@ impl<const N: usize> GpuPassTimer<N> {
                 SlotState::Idle
                 | SlotState::Encoded
                 | SlotState::ReadyToResolve
-                | SlotState::Mapping(_)
+                | SlotState::Mapping { .. }
                 | SlotState::Retired => {
                     self.awaiting_pass.pop_front();
                     continue;
@@ -462,17 +483,20 @@ impl<const N: usize> GpuPassTimer<N> {
         collected
     }
 
-    /// Collect all ready timestamps, and in deferred mode (Metal) submit and wait on a
-    /// tiny resolve-only command buffer for any passes that have already finished on the
-    /// GPU. Intended only for synchronous readbacks and end-of-stream drains, never for
-    /// the streaming hot path.
+    /// Wait for any submitted passes and pending mappings to complete, then in deferred
+    /// mode (Metal) submit and wait on a tiny resolve-only command buffer so no final
+    /// pass samples are lost. Intended only for synchronous readbacks, end-of-stream
+    /// drains, and teardown, never for the streaming hot path.
     pub(crate) fn flush_ready(&mut self) -> Vec<f64> {
         let mut collected = self.collect_ready();
         if self.disabled || self.gpu.is_device_lost() {
             return collected;
         }
-        if self.has_in_flight() {
-            let _ = self.gpu.device().poll(wgpu::PollType::Poll);
+        if !self.in_flight.is_empty() || !self.awaiting_pass.is_empty() {
+            let _ = self.gpu.device().poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
             collected.extend(self.collect_ready());
         }
         if !self.deferred_resolve
@@ -717,19 +741,99 @@ mod tests {
             return;
         };
         assert!(timer.accept_ticks(0, 0, 0).is_none());
+        assert!(timer.accept_ticks(0, 0, 1500).is_none());
         assert!(timer.accept_ticks(0, 1000, 0).is_none());
+        assert!(timer.accept_ticks(0, 1000, u64::MAX).is_none());
+        assert!(timer.accept_ticks(0, u64::MAX, u64::MAX).is_none());
         let first = timer
             .accept_ticks(0, 1000, 1500)
             .expect("fresh nonzero pair accepted");
         assert!(first > 0.0);
+        // Invalid/inverted pairs must not overwrite `last_ticks` history.
+        assert!(timer.accept_ticks(0, 2000, 1500).is_none());
         assert!(
             timer.accept_ticks(0, 1000, 1500).is_none(),
-            "exact repeat of prior slot ticks must be rejected as stale"
+            "exact repeat of prior slot ticks must remain rejected after inverted pair"
         );
         let next = timer
             .accept_ticks(0, 2000, 2600)
             .expect("subsequent fresh pair on same slot accepted");
         assert!(next > 0.0);
+    }
+
+    #[test]
+    fn gpu_pass_timer_unsubmitted_piggyback_preserves_ready_deferred_sample() {
+        let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
+            return;
+        };
+        let errors = capture_uncaptured_errors(gpu.device());
+        let Some(mut timer) = GpuPassTimer::<4>::new_with_deferred_resolve(
+            &gpu,
+            GpuPassKind::YuvConvert,
+            "deferred_unsubmitted_piggyback",
+            true,
+        ) else {
+            return;
+        };
+        let work = NonEmptyCompute::new(gpu.device());
+
+        // Submit pass 0 and wait for it to retire to `ReadyToResolve`.
+        let slot0 = timer.try_begin_slot().expect("slot 0 available");
+        let mut enc0 = gpu.device().create_command_encoder(&Default::default());
+        work.dispatch(&mut enc0, Some(timer.compute_timestamp_writes(slot0)));
+        timer.finish_pass(&mut enc0, Some(slot0));
+        let sub0 = gpu.queue().submit(Some(enc0.finish()));
+        gpu.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(sub0),
+                timeout: None,
+            })
+            .unwrap();
+        assert!(timer.collect_ready().is_empty());
+
+        // Piggyback slot 0's resolve onto a second encoder, then drop that encoder unsubmitted.
+        let slot1 = timer.try_begin_slot().expect("slot 1 available");
+        {
+            let mut enc1 = gpu.device().create_command_encoder(&Default::default());
+            work.dispatch(&mut enc1, Some(timer.compute_timestamp_writes(slot1)));
+            timer.finish_pass(&mut enc1, Some(slot1));
+            // Drop `enc1` without submitting.
+        }
+        assert!(timer.collect_ready().is_empty());
+        // Slot 0 must remain recoverable and flush with its real pass duration.
+        let samples = timer.flush_ready();
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0].is_finite() && samples[0] >= 0.0);
+        assert!(!timer.has_in_flight());
+        assert!(errors.lock().unwrap().is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn gpu_pass_timer_flush_ready_drains_in_flight_deferred_pass_without_prior_wait() {
+        let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
+            return;
+        };
+        let errors = capture_uncaptured_errors(gpu.device());
+        let Some(mut timer) = GpuPassTimer::<4>::new_with_deferred_resolve(
+            &gpu,
+            GpuPassKind::YuvConvert,
+            "deferred_direct_flush",
+            true,
+        ) else {
+            return;
+        };
+        let work = NonEmptyCompute::new(gpu.device());
+        let slot = timer.try_begin_slot().expect("slot 0 available");
+        let mut enc = gpu.device().create_command_encoder(&Default::default());
+        work.dispatch(&mut enc, Some(timer.compute_timestamp_writes(slot)));
+        timer.finish_pass(&mut enc, Some(slot));
+        let _sub = gpu.queue().submit(Some(enc.finish()));
+        // Flush immediately without a caller-side `device.poll(Wait)`.
+        let samples = timer.flush_ready();
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0].is_finite() && samples[0] >= 0.0);
+        assert!(!timer.has_in_flight());
+        assert!(errors.lock().unwrap().is_empty(), "{errors:?}");
     }
 
     #[test]

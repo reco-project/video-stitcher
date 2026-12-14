@@ -974,20 +974,6 @@ impl GpuExecutor {
         flush_stitch_timer(&self.stitch_timer);
     }
 
-    #[cfg(feature = "profiling")]
-    fn poll_and_collect_stitch_timestamps(&self) {
-        let has_in_flight = self
-            .stitch_timer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(GpuPassTimer::has_in_flight);
-        if has_in_flight {
-            let _ = self.gpu.device().poll(wgpu::PollType::Poll);
-            collect_stitch_timer(&self.stitch_timer);
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn convert_delivery(
         &mut self,
@@ -1592,7 +1578,10 @@ fn upload_p010_planes(
 #[cfg(feature = "profiling")]
 impl Drop for GpuExecutor {
     fn drop(&mut self) {
-        self.poll_and_collect_stitch_timestamps();
+        self.flush_stitch_timestamps();
+        if let Some(delivery) = self.delivery.as_mut() {
+            delivery.flush_timestamps();
+        }
     }
 }
 
@@ -2259,7 +2248,8 @@ mod tests {
             assert!(!timer.has_in_flight());
         }
 
-        // Preview-only submission without a delivery converter collects on converterless flush.
+        // Preview-only submission without a delivery converter collects on converterless flush
+        // even without a preliminary caller-side `device.poll(Wait)`.
         let frames = FrameSet::Nv12(vec![Arc::new(Nv12Data {
             size: (64, 36),
             y,
@@ -2271,13 +2261,7 @@ mod tests {
         let cmd = exec
             .draw_preview(&preview, RenderPose::default(), None)
             .unwrap();
-        let sub = gpu.queue().submit(Some(cmd));
-        gpu.device()
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(sub),
-                timeout: None,
-            })
-            .unwrap();
+        let _sub = gpu.queue().submit(Some(cmd));
         assert!(
             exec.flush_delivery_into(|n| vec![0u8; n])
                 .unwrap()

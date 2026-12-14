@@ -346,6 +346,15 @@ impl YuvConverter {
         res
     }
 
+    /// Flush any pending compute timestamp samples (used on teardown so deferred Metal
+    /// passes are not lost when an executor is dropped without a final delivery flush).
+    #[cfg(feature = "profiling")]
+    pub(crate) fn flush_timestamps(&mut self) {
+        if let Some(timer) = self.compute_timer.as_mut() {
+            let _ = timer.flush_ready();
+        }
+    }
+
     fn ensure_bind_group(
         &mut self,
         gpu: &GpuContext,
