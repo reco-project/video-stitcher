@@ -380,6 +380,12 @@ impl YuvStackPacker {
         self.ring.enqueue_copy(encoder, &self.atlas_buffer, ());
     }
 
+    /// Record the queue submission index for the most recent [`Self::copy_to_staging`]
+    /// so readback waits only for that slot's GPU work.
+    pub(crate) fn record_submission(&mut self, submission: wgpu::SubmissionIndex) {
+        self.ring.record_submission(submission);
+    }
+
     fn split_opt(&self, bytes: Option<&[u8]>) -> Option<StackedAtlas> {
         let b = bytes?;
         let (width, height) = self.atlas_dims();

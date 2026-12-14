@@ -2,6 +2,8 @@
 
 pub use reco_interop::gpu::{GpuContext, GpuError, SurfaceInfo};
 
+#[cfg(feature = "profiling")]
+pub(crate) mod gpu_timestamps;
 pub(crate) mod importer;
 pub(crate) mod staging_ring;
 pub mod yuv_converter;

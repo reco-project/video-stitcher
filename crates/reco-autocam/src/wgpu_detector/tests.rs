@@ -61,8 +61,7 @@ fn declared_cameras_share_one_model_tensor_and_invalid_frames_do_not_reach_infer
         Box::new(InputProbe {
             calls: calls.clone(),
         }),
-        gpu.device().clone(),
-        gpu.queue().clone(),
+        gpu.clone(),
         8,
         sizes.clone(),
     )

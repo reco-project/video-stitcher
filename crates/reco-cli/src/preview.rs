@@ -51,6 +51,8 @@ const FOV_DEFAULT: f32 = 75.0;
 const FRAME_SKIP_COUNT: usize = 30;
 /// Number of seconds to seek on `[`/`]` key press.
 const SEEK_STEP_SECS: f64 = 5.0;
+/// Filename written in the working directory when pressing `S` to save adjusted calibration.
+pub(crate) const ADJUSTED_CALIBRATION_PATH: &str = "calibration_adjusted.json";
 
 /// Strictly monotonic wall-clock presentation timestamp generator for interactive recording.
 struct RecordingClock {
@@ -800,7 +802,7 @@ impl ApplicationHandler for App {
                             }
                             PhysicalKey::Code(KeyCode::KeyS) => {
                                 // Save calibration
-                                let path = std::path::Path::new("calibration_adjusted.json");
+                                let path = std::path::Path::new(ADJUSTED_CALIBRATION_PATH);
                                 let mut source_footage: Vec<String> = self
                                     .spec
                                     .file_paths()

@@ -246,7 +246,10 @@ impl NativeDelivery {
         match &self.kind {
             #[cfg(target_os = "linux")]
             DeliveryKind::Cuda { pools, .. } => {
-                let Some(mut lease) = pools[camera].acquire(&stop.signal) else {
+                let Some(mut lease) = ({
+                    reco_core::profile_scope!("cuda_lease_acquire");
+                    pools[camera].acquire(&stop.signal)
+                }) else {
                     return Ok(None);
                 };
                 let frame = decoder
@@ -351,9 +354,11 @@ impl NativeDelivery {
             .iter()
             .zip(frames)
             .map(|(pool, frame)| {
-                let mut lease = pool.try_acquire().ok_or_else(|| {
-                    "RTSP native delivery still in use by the consumer".to_string()
-                })?;
+                let mut lease = {
+                    reco_core::profile_scope!("cuda_lease_acquire");
+                    pool.try_acquire()
+                }
+                .ok_or_else(|| "RTSP native delivery still in use by the consumer".to_string())?;
                 cuda_stage(frame, &mut lease).map_err(|e| e.to_string())?;
                 Ok(lease)
             })
@@ -408,25 +413,31 @@ fn cuda_stage(frame: &GpuFrame, lease: &mut CudaLease) -> Result<(), DecodeError
     let stage = || {
         cuda_ensure_context()?;
         let width = dst.width as usize * frame.pixel_format.bytes_per_sample();
-        let copies = cuda_2d_copy(
-            dst.y_ptr,
-            dst.y_pitch,
-            frame.y_ptr,
-            frame.y_pitch,
-            width,
-            dst.height as usize,
-        )
-        .and_then(|()| {
+        let copies = {
+            reco_core::profile_scope!("cuda_stage_copy");
             cuda_2d_copy(
-                dst.uv_ptr,
-                dst.uv_pitch,
-                frame.uv_ptr,
-                frame.uv_pitch,
+                dst.y_ptr,
+                dst.y_pitch,
+                frame.y_ptr,
+                frame.y_pitch,
                 width,
-                dst.height as usize / 2,
+                dst.height as usize,
             )
-        });
-        let completed = cuda_synchronize();
+            .and_then(|()| {
+                cuda_2d_copy(
+                    dst.uv_ptr,
+                    dst.uv_pitch,
+                    frame.uv_ptr,
+                    frame.uv_pitch,
+                    width,
+                    dst.height as usize / 2,
+                )
+            })
+        };
+        let completed = {
+            reco_core::profile_scope!("cuda_stage_sync");
+            cuda_synchronize()
+        };
         copies.and(completed)
     };
     stage().map_err(|e| DecodeError::ConversionError(format!("CUDA staging: {e}")))

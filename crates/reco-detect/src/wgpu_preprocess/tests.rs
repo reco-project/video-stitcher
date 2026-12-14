@@ -2,6 +2,7 @@
 
 use super::*;
 use reco_core::gpu::GpuContext;
+use std::sync::{Arc, Mutex};
 
 fn gpu() -> Option<GpuContext> {
     match GpuContext::new_blocking() {
@@ -15,6 +16,27 @@ fn gpu() -> Option<GpuContext> {
         }
         Err(error) => panic!("GPU required: {error}"),
     }
+}
+
+fn dedicated_gpu() -> Option<GpuContext> {
+    let base = gpu()?;
+    match base.with_limits_blocking(base.device().limits()) {
+        Ok(dedicated) => Some(dedicated),
+        Err(error) if std::env::var_os("RECO_REQUIRE_GPU").is_none() => {
+            eprintln!("dedicated GPU unavailable: {error}");
+            None
+        }
+        Err(error) => panic!("dedicated GPU required: {error}"),
+    }
+}
+
+fn capture_uncaptured_errors(device: &wgpu::Device) -> Arc<Mutex<Vec<String>>> {
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&errors);
+    device.on_uncaptured_error(Arc::new(move |err| {
+        sink.lock().unwrap().push(err.to_string());
+    }));
+    errors
 }
 
 fn plane(gpu: &GpuContext, size: (u32, u32), uv: bool) -> wgpu::TextureView {
@@ -125,13 +147,7 @@ fn changing_shapes_rotation_and_bit_depth_match_pixels_and_reuse_storage() {
             for rotation in [0, 180, 0] {
                 preprocess.tensor.fill(-99.0);
                 let tensor = preprocess
-                    .preprocess(
-                        gpu.device(),
-                        gpu.queue(),
-                        (&planes[0], &planes[1]),
-                        (w, h),
-                        rotation,
-                    )
+                    .preprocess(&gpu, (&planes[0], &planes[1]), (w, h), rotation)
                     .unwrap();
                 assert_eq!(tensor.as_ptr(), tensor_ptr);
                 // Independent scalar oracle, including asymmetric integer padding.
@@ -196,21 +212,85 @@ fn malformed_inputs_fail_before_submission_and_valid_input_still_works() {
     for (size, rotation) in [((0, 4), 0), ((3, 4), 0), ((4, 6), 0), ((6, 4), 90)] {
         assert!(
             preprocess
-                .preprocess(gpu.device(), gpu.queue(), (&y, &uv), size, rotation)
+                .preprocess(&gpu, (&y, &uv), size, rotation)
                 .is_err()
         );
         assert!(preprocess.tensor.iter().all(|&v| v == -99.0));
     }
+    assert!(preprocess.preprocess(&gpu, (&y, &y), (6, 4), 0).is_err());
     assert!(
         preprocess
-            .preprocess(gpu.device(), gpu.queue(), (&y, &y), (6, 4), 0)
-            .is_err()
-    );
-    assert!(
-        preprocess
-            .preprocess(gpu.device(), gpu.queue(), (&y, &uv), (6, 4), 0)
+            .preprocess(&gpu, (&y, &uv), (6, 4), 0)
             .unwrap()
             .iter()
             .all(|v| (0.0..=1.0).contains(v))
     );
+}
+
+#[test]
+fn destroyed_device_returns_inference_error_without_panic_or_validation_error() {
+    let Some(gpu) = dedicated_gpu() else { return };
+    let errors = capture_uncaptured_errors(gpu.device());
+    let mut preprocess = WgpuPreprocessor::new(gpu.device(), 8).unwrap();
+    let y = plane(&gpu, (6, 4), false);
+    let uv = plane(&gpu, (3, 2), true);
+
+    assert!(preprocess.preprocess(&gpu, (&y, &uv), (6, 4), 0).is_ok());
+
+    gpu.device().destroy();
+    let first = preprocess.preprocess(&gpu, (&y, &uv), (6, 4), 0);
+    assert!(
+        matches!(first, Err(DetectorError::InferenceFailed(_))),
+        "expected InferenceFailed after device destroy, got {first:?}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !gpu.is_device_lost() && std::time::Instant::now() < deadline {
+        let _ = gpu.device().poll(wgpu::PollType::Poll);
+        if !gpu.is_device_lost() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    assert!(gpu.is_device_lost());
+
+    // Once device loss is observed, subsequent calls fail immediately without touching wgpu.
+    let second = preprocess.preprocess(&gpu, (&y, &uv), (6, 4), 0);
+    assert!(
+        matches!(second, Err(DetectorError::InferenceFailed(_))),
+        "expected InferenceFailed on lost device, got {second:?}"
+    );
+    assert!(errors.lock().unwrap().is_empty(), "{errors:?}");
+}
+
+#[test]
+fn failed_mapping_replaces_staging_buffer_so_retry_succeeds() {
+    let Some(gpu) = dedicated_gpu() else { return };
+    let errors = capture_uncaptured_errors(gpu.device());
+    let mut preprocess = WgpuPreprocessor::new(gpu.device(), 8).unwrap();
+    let y = plane(&gpu, (6, 4), false);
+    let uv = plane(&gpu, (3, 2), true);
+
+    assert!(preprocess.preprocess(&gpu, (&y, &uv), (6, 4), 0).is_ok());
+
+    let poisoned = preprocess.staging_buffer.clone();
+    {
+        // Induce a backend mapping failure while the device stays alive: wgpu's frontend
+        // marks `map_context` mapped before `wgpu-core` fails the map and delivers `Err`.
+        let _scope = gpu.device().push_error_scope(wgpu::ErrorFilter::Validation);
+        preprocess.staging_buffer.destroy();
+        let failed = preprocess.preprocess(&gpu, (&y, &uv), (6, 4), 0);
+        assert!(
+            matches!(failed, Err(DetectorError::InferenceFailed(_))),
+            "expected InferenceFailed on poisoned buffer, got {failed:?}"
+        );
+    }
+    assert_ne!(
+        preprocess.staging_buffer, poisoned,
+        "failed mapping must replace the staging buffer instead of returning it to circulation"
+    );
+
+    // Retry outside the validation error scope: must succeed cleanly without panicking
+    // with `Buffer is already mapped` and without uncaptured validation errors.
+    let retry = preprocess.preprocess(&gpu, (&y, &uv), (6, 4), 0).unwrap();
+    assert!(retry.iter().all(|v| (0.0..=1.0).contains(v)));
+    assert!(errors.lock().unwrap().is_empty(), "{errors:?}");
 }

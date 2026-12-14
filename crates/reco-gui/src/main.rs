@@ -18,6 +18,8 @@ mod field_editor;
 mod network;
 mod playback;
 mod preview;
+#[cfg(feature = "profiling")]
+mod profiling;
 mod settings;
 #[cfg(test)]
 mod shutdown_tests;
@@ -1882,18 +1884,41 @@ fn sync_segments(state: &AppState, app: &RecoApp) {
     ))));
 }
 
-/// Install the standard tracing subscriber + log bridge.
+/// Keeps any active profiling trace writer open until the GUI exits.
+#[must_use]
+struct TracingGuard {
+    #[cfg(feature = "profiling")]
+    _chrome: Option<profiling::Guard>,
+}
+
+/// Install the standard tracing subscriber + log bridge (plus opt-in Chrome trace
+/// when compiled with `--features profiling` and `RECO_TRACE_PATH` is set).
 ///
 /// Bridges `log::*` calls
 /// from reco-core / reco-io / reco-calibrate into tracing so user bug
 /// reports arrive as one structured event stream instead of two
 /// loggers writing to the same stderr.
-fn init_tracing() {
+fn init_tracing() -> TracingGuard {
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
     let _ = tracing_log::LogTracer::init();
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,ort::logging=warn"));
+    let make_filter = || {
+        EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new("info,ort::logging=warn"))
+    };
+    #[cfg(feature = "profiling")]
+    let (chrome_layer, guard) = match profiling::maybe_layer() {
+        Some((layer, guard)) => (
+            Some(layer),
+            TracingGuard {
+                _chrome: Some(guard),
+            },
+        ),
+        None => (None, TracingGuard { _chrome: None }),
+    };
+    #[cfg(not(feature = "profiling"))]
+    let (chrome_layer, guard): (Option<tracing_subscriber::layer::Identity>, TracingGuard) =
+        (None, TracingGuard {});
 
     // In release builds, write logs to a file so bug reports have context.
     // Debug builds just use stderr.
@@ -1927,47 +1952,56 @@ fn init_tracing() {
             #[cfg(target_os = "windows")]
             {
                 let _ = tracing_subscriber::registry()
-                    .with(filter)
+                    .with(chrome_layer)
                     .with(
                         fmt::layer()
                             .with_target(true)
                             .with_level(true)
                             .with_ansi(false)
-                            .with_writer(file),
+                            .with_writer(file)
+                            .with_filter(make_filter()),
                     )
                     .try_init();
                 eprintln!("Log file: {}", log_path.display());
-                return;
+                return guard;
             }
             #[cfg(not(target_os = "windows"))]
             {
                 let file = std::sync::Mutex::new(file);
                 let _ = tracing_subscriber::registry()
-                    .with(filter)
+                    .with(chrome_layer)
                     .with(
                         fmt::layer()
                             .with_target(true)
                             .with_level(true)
                             .with_ansi(false)
-                            .with_writer(file),
+                            .with_writer(file)
+                            .with_filter(make_filter()),
                     )
                     .with(
                         fmt::layer()
                             .with_target(true)
                             .with_level(true)
-                            .with_writer(std::io::stderr),
+                            .with_writer(std::io::stderr)
+                            .with_filter(make_filter()),
                     )
                     .try_init();
                 eprintln!("Log file: {}", log_path.display());
-                return;
+                return guard;
             }
         }
     }
 
     let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt::layer().with_target(true).with_level(true))
+        .with(chrome_layer)
+        .with(
+            fmt::layer()
+                .with_target(true)
+                .with_level(true)
+                .with_filter(make_filter()),
+        )
         .try_init();
+    guard
 }
 
 /// Platform-appropriate log file path.
@@ -2062,7 +2096,7 @@ fn select_preview_gpu() -> anyhow::Result<Option<GpuContext>> {
 }
 
 fn main() -> anyhow::Result<()> {
-    init_tracing();
+    let _tracing_guard = init_tracing();
     install_panic_hook();
     reco_io::init();
 
@@ -4161,6 +4195,7 @@ fn main() -> anyhow::Result<()> {
 /// Advance playback and render from Slint's `BeforeRendering` notifier.
 /// Returns `true` when a frame was submitted; display cadence depends on the backend.
 fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoApp>) -> bool {
+    reco_core::profile_scope!("vsync_render_tick");
     let mut s = state.borrow_mut();
     if s.is_exporting() {
         return false;

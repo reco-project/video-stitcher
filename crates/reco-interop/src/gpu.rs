@@ -14,6 +14,9 @@
 //!
 //! Override backend selection with `WGPU_BACKEND=vulkan|dx12|metal|gl`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use thiserror::Error;
 
 /// Errors that can occur during GPU initialization or readback.
@@ -113,6 +116,7 @@ pub struct GpuContext {
     pub(crate) adapter_info: wgpu::AdapterInfo,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
+    device_lost: Arc<AtomicBool>,
 }
 
 impl GpuContext {
@@ -220,6 +224,14 @@ impl GpuContext {
         };
         let (device, queue) = Self::request_device(&adapter, &adapter_info, &desc).await?;
         log::debug!("Device created successfully");
+        let device_lost = Arc::new(AtomicBool::new(false));
+        {
+            let lost = Arc::clone(&device_lost);
+            device.set_device_lost_callback(move |reason, message| {
+                lost.store(true, Ordering::Release);
+                log::warn!("GPU device lost ({reason:?}): {message}");
+            });
+        }
 
         Ok(Self {
             instance,
@@ -227,6 +239,7 @@ impl GpuContext {
             adapter_info,
             device,
             queue,
+            device_lost,
         })
     }
 
@@ -598,6 +611,15 @@ impl GpuContext {
         }
     }
 
+    /// Whether the underlying `wgpu::Device` has reported device loss or destruction.
+    ///
+    /// Callers holding mapped staging buffers check this before reading back so a
+    /// map callback that completed right before device loss does not dereference
+    /// destroyed GPU buffers.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
     /// Whether this GPU context supports Linux Vulkan DMA-BUF import with explicit DRM format modifiers.
     pub fn supports_dmabuf_zero_copy(&self) -> bool {
         #[cfg(target_os = "linux")]
@@ -687,13 +709,16 @@ pub fn wait_for_reads(device: &wgpu::Device) -> Result<(), String> {
     }
 }
 
-/// Enable only video formats supported by the adapter. Native P010 is
-/// needed for Windows D3D11VA imports. Other backends use 16-bit planes.
+/// Enable only optional features supported by the adapter: video plane
+/// formats (native P010 on Windows D3D11VA; 16-bit planes elsewhere) and,
+/// in `profiling` builds, hardware timestamp queries for GPU pass profiling.
 fn video_texture_features(supported: wgpu::Features) -> wgpu::Features {
-    let formats = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::TEXTURE_FORMAT_NV12;
+    let features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::TEXTURE_FORMAT_NV12;
     #[cfg(target_os = "windows")]
-    let formats = formats | wgpu::Features::TEXTURE_FORMAT_P010;
-    supported & formats
+    let features = features | wgpu::Features::TEXTURE_FORMAT_P010;
+    #[cfg(feature = "profiling")]
+    let features = features | wgpu::Features::TIMESTAMP_QUERY;
+    supported & features
 }
 
 /// Clamp each limit field to what the adapter actually supports.
@@ -962,12 +987,21 @@ mod tests {
         use wgpu::Features;
 
         assert_eq!(video_texture_features(Features::empty()), Features::empty());
-        for format in [
+        for feature in [
             Features::TEXTURE_FORMAT_16BIT_NORM,
             Features::TEXTURE_FORMAT_NV12,
         ] {
-            assert_eq!(video_texture_features(format), format);
+            assert_eq!(video_texture_features(feature), feature);
         }
+        let expected_ts = if cfg!(feature = "profiling") {
+            Features::TIMESTAMP_QUERY
+        } else {
+            Features::empty()
+        };
+        assert_eq!(
+            video_texture_features(Features::TIMESTAMP_QUERY),
+            expected_ts
+        );
         let p010 = Features::TEXTURE_FORMAT_P010;
         let expected = if cfg!(target_os = "windows") {
             p010
@@ -975,7 +1009,7 @@ mod tests {
             Features::empty()
         };
         assert_eq!(
-            video_texture_features(p010 | Features::TIMESTAMP_QUERY),
+            video_texture_features(p010 | Features::PIPELINE_STATISTICS_QUERY),
             expected
         );
     }

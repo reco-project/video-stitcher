@@ -512,10 +512,11 @@ pub(crate) fn run_live_calibrate(
     eprintln!("Calibration complete: {} matches", result.total_matches,);
 
     if let reco_calibrate::CalibrationAssessment::NeedsReview { reason } = &result.assessment {
-        let report = format!("{output_path}.review.json");
+        let report = crate::calibrate::review_report_path(Path::new(output_path));
         std::fs::write(&report, serde_json::to_string_pretty(&result)?)?;
         anyhow::bail!(
-            "{reason} Candidate retained in {report}; current calibration was not changed."
+            "{reason} Candidate retained in {}; current calibration was not changed.",
+            report.display()
         );
     }
 

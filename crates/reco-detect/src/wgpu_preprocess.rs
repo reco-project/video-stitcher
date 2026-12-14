@@ -5,6 +5,7 @@
 
 use crate::letterbox::Letterbox;
 use reco_core::detect::detector::DetectorError;
+use reco_core::gpu::GpuContext;
 use std::borrow::Cow;
 
 #[cfg(test)]
@@ -217,12 +218,7 @@ impl WgpuPreprocessor {
             mapped_at_creation: false,
         });
 
-        let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("detect_staging"),
-            size: tensor_bytes as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let staging_buffer = Self::create_staging_buffer(device, tensor_bytes);
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("detect_uniforms"),
@@ -243,13 +239,21 @@ impl WgpuPreprocessor {
         })
     }
 
+    fn create_staging_buffer(device: &wgpu::Device, tensor_bytes: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("detect_staging"),
+            size: tensor_bytes as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
     /// Preprocess NV12 views into a float32 CHW tensor on CPU.
     ///
-    /// Accepts full Y/UV views of NV12 or P010 planes on `device`, using the supplied source size and 0/180-degree rotation. Plane aspects and device identity are the caller's responsibility. The returned slice borrows reusable storage until the next call. Layout and readback failures return an error before inference.
+    /// Accepts full Y/UV views of NV12 or P010 planes on `gpu`, using the supplied source size and 0/180-degree rotation. Plane aspects and device identity are the caller's responsibility. The returned slice borrows reusable storage until the next call. Layout, device-loss, and readback failures return an error before inference.
     pub fn preprocess(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        gpu: &GpuContext,
         (y_view, uv_view): (&wgpu::TextureView, &wgpu::TextureView),
         size: (u32, u32),
         rotation: i32,
@@ -281,6 +285,13 @@ impl WgpuPreprocessor {
                 "invalid NV12/P010 source layout or rotation".into(),
             ));
         }
+        if gpu.is_device_lost() {
+            return Err(DetectorError::InferenceFailed(
+                "wgpu tensor readback: GPU device lost".into(),
+            ));
+        }
+        let device = gpu.device();
+        let queue = gpu.queue();
         let uniforms = Uniforms {
             src_w: size.0,
             src_h: size.1,
@@ -293,79 +304,118 @@ impl WgpuPreprocessor {
             scale: layout.scale,
             flip180: u32::from(rotation == 180),
         };
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        let submission = {
+            reco_core::profile_scope!("wgpu_preprocess_submit");
+            queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("detect_preprocess_bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(y_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(uv_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.output_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("detect_preprocess"),
-                timestamp_writes: None,
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("detect_preprocess_bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(y_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(uv_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.output_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(
-                self.input_size.div_ceil(16),
-                self.input_size.div_ceil(16),
-                1,
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("detect_preprocess"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(
+                    self.input_size.div_ceil(16),
+                    self.input_size.div_ceil(16),
+                    1,
+                );
+            }
+            encoder.copy_buffer_to_buffer(
+                &self.output_buffer,
+                0,
+                &self.staging_buffer,
+                0,
+                self.tensor_bytes as u64,
             );
-        }
-        encoder.copy_buffer_to_buffer(
-            &self.output_buffer,
-            0,
-            &self.staging_buffer,
-            0,
-            self.tensor_bytes as u64,
-        );
-        queue.submit(std::iter::once(encoder.finish()));
+            queue.submit(std::iter::once(encoder.finish()))
+        };
 
-        let slice = self.staging_buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let mapped = device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| e.to_string())
-            .and_then(|_| rx.recv().map_err(|e| e.to_string()))
-            .and_then(|result| result.map_err(|e| e.to_string()));
-        if let Err(error) = mapped {
-            self.staging_buffer.unmap();
-            return Err(DetectorError::InferenceFailed(format!(
-                "wgpu tensor readback: {error}"
-            )));
-        }
+        {
+            reco_core::profile_scope!("wgpu_preprocess_readback");
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.staging_buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+            let poll_res = device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            });
+            let map_err = match poll_res {
+                Err(error) => {
+                    // Cancel/unmap only while Waiting (`Empty`) or Active (`Ok(Ok(()))`)
+                    // on a live device; a completed `Err`, closed channel, or lost device
+                    // leaves the buffer Idle/destroyed in wgpu.
+                    if !gpu.is_device_lost()
+                        && matches!(
+                            rx.try_recv(),
+                            Err(std::sync::mpsc::TryRecvError::Empty) | Ok(Ok(()))
+                        )
+                    {
+                        self.staging_buffer.unmap();
+                    }
+                    Some(error.to_string())
+                }
+                Ok(_) => match rx.recv() {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error.to_string()),
+                    Err(error) => Some(error.to_string()),
+                },
+            };
+            if let Some(error) = map_err {
+                if !gpu.is_device_lost() {
+                    // A failed `map_async` in wgpu 28 can leave `wgpu-core` Idle while
+                    // the frontend `map_context` stays populated; recreate the staging
+                    // buffer so a subsequent retry cannot panic with `Buffer is already mapped`.
+                    self.staging_buffer = Self::create_staging_buffer(device, self.tensor_bytes);
+                }
+                return Err(DetectorError::InferenceFailed(format!(
+                    "wgpu tensor readback: {error}"
+                )));
+            }
+            if gpu.is_device_lost() {
+                return Err(DetectorError::InferenceFailed(
+                    "wgpu tensor readback: GPU device lost".into(),
+                ));
+            }
 
-        let data = slice.get_mapped_range();
-        self.tensor.copy_from_slice(bytemuck::cast_slice(&data));
-        drop(data);
-        self.staging_buffer.unmap();
+            let data = self.staging_buffer.slice(..).get_mapped_range();
+            self.tensor.copy_from_slice(bytemuck::cast_slice(&data));
+            drop(data);
+            if !gpu.is_device_lost() {
+                self.staging_buffer.unmap();
+            }
+        }
         Ok(&self.tensor)
     }
 

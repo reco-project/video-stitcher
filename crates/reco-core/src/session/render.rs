@@ -65,7 +65,10 @@ impl Session {
                 let cmd = self.gpu_exec().render_frame_set(frames, pose)?;
                 self.pack_replay_from_pipeline();
                 let gpu = self.gpu_exec_ref();
-                crate::gpu::readback_rgba_sync(&gpu.gpu, gpu.render_target(), Some(cmd))?
+                let rgba =
+                    crate::gpu::readback_rgba_sync(&gpu.gpu, gpu.render_target(), Some(cmd))?;
+                gpu.collect_stitch_timestamps();
+                rgba
             }
         };
         self.frame_count += 1;
@@ -169,26 +172,32 @@ impl Session {
         let rgba = self.stitch_cpu_rgba(frame, pose)?;
         let stitch = stitch_t0.elapsed();
         let convert_t0 = Instant::now();
+        let nv12_len = crate::sink::DeliveryFormat::Nv12
+            .frame_bytes(width, height)
+            .unwrap_or(0);
+        let mut nv12 = self.delivery_pool.checkout(nv12_len);
         crate::render::nv12_cpu::rgba_to_nv12_with_color_into(
             &rgba,
             render_width,
             width,
             height,
             self.delivery_color,
-            &mut self.cpu_nv12,
+            &mut nv12,
         )?;
         let readback = convert_t0.elapsed();
-        let sub = super::sinks::deliver_frame(
-            &mut self.sinks,
-            &mut self.retired_sinks,
-            crate::sink::OutputFrame {
-                data: &self.cpu_nv12,
+        let sub = if self.sinks.is_empty() {
+            self.delivery_pool.recycle(nv12);
+            super::sinks::SubmitTiming::default()
+        } else {
+            let owned = super::sinks::OwnedOutputFrame {
+                data: self.delivery_pool.share(nv12),
                 width,
                 height,
                 format: crate::sink::PixelFormat::Nv12,
                 pts_us,
-            },
-        )?;
+            };
+            super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &owned)?
+        };
         self.rgba_frame = rgba;
         self.frame_count += 1;
         Ok(FrameTiming {
@@ -236,6 +245,10 @@ impl Session {
         Ok(timing)
     }
 
+    #[cfg_attr(
+        feature = "profiling",
+        tracing::instrument(skip_all, name = "session_render_native")
+    )]
     #[cfg(all(
         feature = "gpu",
         any(
@@ -265,6 +278,10 @@ impl Session {
         Ok(timing)
     }
 
+    #[cfg_attr(
+        feature = "profiling",
+        tracing::instrument(skip_all, name = "session_render_staged")
+    )]
     #[cfg(feature = "gpu")]
     pub(super) fn render_staged_frame_timed(
         &mut self,
@@ -307,14 +324,27 @@ impl Session {
     ) -> Result<FrameTiming, SessionError> {
         self.delivery_delay_frames = crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES;
         let t0 = Instant::now();
+        let pool = &self.delivery_pool;
         let output = self
             .executor
             .gpu_mut()
             .expect("GPU executor")
-            .convert_delivery(render_commands, pts_us)?;
+            .convert_delivery_into(render_commands, pts_us, |len| pool.checkout(len))?;
         let readback = t0.elapsed();
-        let sub = if let Some(frame) = output {
-            super::sinks::deliver_frame(&mut self.sinks, &mut self.retired_sinks, frame)?
+        let sub = if let Some(out) = output {
+            if self.sinks.is_empty() {
+                self.delivery_pool.recycle(out.data);
+                SubmitTiming::default()
+            } else {
+                let frame = super::sinks::OwnedOutputFrame {
+                    data: self.delivery_pool.share(out.data),
+                    width: out.dims.0,
+                    height: out.dims.1,
+                    format: out.format.pixel_format(),
+                    pts_us: out.pts_us,
+                };
+                super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &frame)?
+            }
         } else {
             SubmitTiming::default()
         };
@@ -383,7 +413,9 @@ impl Session {
     ) -> Result<wgpu::SubmissionIndex, SessionError> {
         let gpu = self.try_gpu()?;
         let cmd = gpu.draw_preview(frame, pose, Some(view))?;
-        Ok(gpu.gpu.queue().submit(Some(cmd)))
+        let sub = gpu.gpu.queue().submit(Some(cmd));
+        gpu.collect_stitch_timestamps();
+        Ok(sub)
     }
 
     /// Render a single prepared camera through KB4 lens undistortion into a fresh texture.
@@ -568,7 +600,8 @@ impl Session {
         {
             crate::profile_scope!("replay_copy_to_staging");
             packer.copy_to_staging(&mut enc);
-            gpu.queue().submit(Some(enc.finish()));
+            let sub = gpu.queue().submit(Some(enc.finish()));
+            packer.record_submission(sub);
         }
         {
             crate::profile_scope!("replay_poll_and_record");

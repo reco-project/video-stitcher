@@ -22,14 +22,13 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Install the standard tracing subscriber for the non-profiling path.
+/// Install the standard tracing subscriber without Chrome trace recording.
 ///
 /// Routes legacy `log::*` macro calls from reco-core / reco-io /
 /// reco-calibrate into the tracing pipeline so a single structured
 /// source of truth carries every event. Reads `RUST_LOG` for level
 /// filtering; defaults to `info` if unset (or `warn` on stderr when
 /// `json_stdout` is true so stdout remains pure JSON).
-#[cfg(not(feature = "profiling"))]
 fn init_tracing(json_stdout: bool) {
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
@@ -660,19 +659,112 @@ fn parse_wxh(s: &str) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
+#[cfg(feature = "profiling")]
+fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
+    let mut protected = profiling::ProtectedPaths::default();
+    match command {
+        Commands::Stitch {
+            inputs,
+            calibration,
+            output,
+            model,
+            replay,
+            events,
+            trajectory,
+            panner_config,
+            ..
+        } => {
+            protected.push_source_inputs(inputs);
+            protected.push_literal(calibration);
+            protected.push_ffmpeg_path(output);
+            if let Some(replay) = replay {
+                protected.push_ffmpeg_path(replay);
+            }
+            if let Some(model) = model {
+                protected.push_model(model);
+            }
+            for opt in [events, trajectory, panner_config].into_iter().flatten() {
+                protected.push_literal(opt);
+            }
+        }
+        Commands::Preview {
+            inputs,
+            calibration,
+            ..
+        } => {
+            protected.push_source_inputs(inputs);
+            protected.push_literal(calibration);
+            protected.push_atomic_save_target(preview::ADJUSTED_CALIBRATION_PATH);
+        }
+        #[cfg(feature = "gstreamer")]
+        Commands::Camera {
+            left_device,
+            right_device,
+            calibration,
+            output,
+            model,
+            snapshot_dir,
+            replay,
+            live_calibrate,
+            left_lens_profile,
+            right_lens_profile,
+            ..
+        } => {
+            protected.push_literal(left_device);
+            protected.push_literal(right_device);
+            if *live_calibrate {
+                let cal = std::path::Path::new(calibration);
+                protected.push_atomic_save_target(cal);
+                protected.push_literal(calibrate::review_report_path(cal));
+            } else {
+                protected.push_literal(calibration);
+            }
+            protected.push_ffmpeg_path(output);
+            if let Some(replay) = replay {
+                protected.push_ffmpeg_path(replay);
+            }
+            if let Some(dir) = snapshot_dir {
+                let dir = std::path::Path::new(dir);
+                protected.push_directory(dir);
+                protected.push_literal(dir.join(snapshot::SNAPSHOT_FILE));
+                protected.push_literal(dir.join(snapshot::SNAPSHOT_TMP_FILE));
+            }
+            if let Some(model) = model {
+                protected.push_model(model);
+            }
+            for opt in [left_lens_profile, right_lens_profile]
+                .into_iter()
+                .flatten()
+            {
+                protected.push_literal(opt);
+            }
+        }
+        Commands::Calibrate(args) => args.collect_protected_paths(&mut protected),
+        Commands::Info { .. } => {}
+    }
+    protected
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     #[cfg(target_os = "linux")]
     quiet_libva_info_by_default();
 
-    // When profiling, tracing-subscriber is owned by the chrome layer
-    // (one global subscriber per process). Otherwise, install our fmt
-    // subscriber + log bridge for normal structured output.
+    // When profiling is compiled in, attach ChromeLayer alongside the fmt
+    // subscriber + log bridge for trace-worthy commands (skipping `reco info`
+    // so capability queries never dump trace files into CWD).
+    let json_stdout = matches!(cli.command, Commands::Info { json: true });
     #[cfg(feature = "profiling")]
-    let _profiling_guard = profiling::init()?;
+    let _profiling_guard = if matches!(cli.command, Commands::Info { .. }) {
+        init_tracing(json_stdout);
+        None
+    } else {
+        let protected = command_protected_paths(&cli.command);
+        Some(profiling::init(json_stdout, &protected)?)
+    };
     #[cfg(not(feature = "profiling"))]
-    init_tracing(matches!(cli.command, Commands::Info { json: true }));
+    init_tracing(json_stdout);
     install_panic_hook();
 
     // Set up Ctrl-C handler so stitch can finalize the output file

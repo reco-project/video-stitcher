@@ -573,7 +573,7 @@ fn sink_runner_fanout_error_policies_backpressure_and_validation() {
     // Pre-enqueue malformed frames must be rejected without poisoning threaded delivery.
     {
         let (sink, cap, fin) = TestSink::new("strict");
-        let mut runner = sinks::SinkRunner::new(Box::new(sink), SinkOptions::threaded(2), W, H);
+        let mut runner = sinks::SinkRunner::new(Box::new(sink), SinkOptions::threaded(2));
         let valid_len = (W * H * 3 / 2) as usize;
         let valid_buf = vec![77u8; valid_len];
         for bad in [
@@ -1928,4 +1928,75 @@ fn preconfigured_cpu_color_and_gpu_mid_recording_tonemap_switch_preserve_deliver
         let pts: Vec<Option<i64>> = cap.lock().unwrap().iter().map(|f| f.2).collect();
         assert_eq!(pts, vec![Some(0), Some(1), Some(2), Some(3)]);
     }
+}
+
+#[test]
+fn cpu_render_frame_reuses_full_sized_nv12_pool_buffer() {
+    struct PtrSink(Arc<Mutex<Vec<(usize, usize)>>>);
+    impl OutputSink for PtrSink {
+        fn name(&self) -> &str {
+            "ptr-sink"
+        }
+        fn wants(&self) -> crate::sink::SinkInput {
+            crate::sink::SinkInput::CpuBytes(crate::sink::PixelFormat::Nv12)
+        }
+        fn consume(&mut self, frame: crate::sink::OutputFrame<'_>) -> Result<(), SinkError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((frame.data.as_ptr() as usize, frame.data.len()));
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let mut session = stereo_session();
+    let (dw, dh) = session.delivery_dims();
+    let expected_len = crate::sink::DeliveryFormat::Nv12
+        .frame_bytes(dw, dh)
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    session
+        .add_sink(
+            Box::new(PtrSink(Arc::clone(&seen))),
+            SinkOptions::inline_lossy(),
+        )
+        .unwrap();
+    let img = Arc::new(Yuv420pData {
+        size: (W, H),
+        y: vec![120; (W * H) as usize],
+        u: vec![128; (W * H / 4) as usize],
+        v: vec![128; (W * H / 4) as usize],
+    });
+    let frame = FrameSet::Yuv420p(vec![img.clone(), img]);
+    session
+        .render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    session
+        .render_frame(&frame, RenderPose::default(), Some(1))
+        .unwrap();
+    session.finish().unwrap();
+
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], (recorded[1].0, expected_len));
+    let mut recycled = session.delivery_pool.checkout(expected_len);
+    assert_eq!(recycled.as_ptr() as usize, recorded[0].0);
+    assert_eq!(recycled.len(), expected_len);
+    // Matching-size checkout preserves the recycled payload without truncating or re-zeroing.
+    assert!(recycled.iter().any(|&b| b != 0));
+    recycled.fill(0xA5);
+    session.delivery_pool.recycle(recycled);
+
+    let reused = session.delivery_pool.checkout(expected_len);
+    assert_eq!(reused.as_ptr() as usize, recorded[0].0);
+    assert_eq!(reused.len(), expected_len);
+    assert!(reused.iter().all(|&b| b == 0xA5));
+
+    // Contrast with `checkout(0)`, which truncates the buffer and forces a full re-zero on resize.
+    session.delivery_pool.recycle(reused);
+    let truncated = session.delivery_pool.checkout(0);
+    assert!(truncated.is_empty());
 }

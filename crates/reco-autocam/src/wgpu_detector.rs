@@ -7,6 +7,7 @@
 
 use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
 use reco_core::geometry::CameraIndex;
+use reco_core::gpu::GpuContext;
 use reco_detect::wgpu_preprocess::WgpuPreprocessor;
 
 #[cfg(test)]
@@ -20,8 +21,7 @@ mod tests;
 pub struct WgpuPreprocessingDetector {
     inner: Box<dyn Detector>,
     preprocessor: WgpuPreprocessor,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    gpu: GpuContext,
     source_sizes: Vec<(u32, u32)>,
 }
 
@@ -30,8 +30,7 @@ impl WgpuPreprocessingDetector {
     /// Rejects empty/odd source dimensions and unsupported model tensor sizes.
     pub fn new(
         inner: Box<dyn Detector>,
-        device: wgpu::Device,
-        queue: wgpu::Queue,
+        gpu: GpuContext,
         input_size: u32,
         source_sizes: Vec<(u32, u32)>,
     ) -> Result<Self, DetectorError> {
@@ -44,12 +43,11 @@ impl WgpuPreprocessingDetector {
                 "wgpu detection requires nonzero, even camera dimensions".into(),
             ));
         }
-        let preprocessor = WgpuPreprocessor::new(&device, input_size)?;
+        let preprocessor = WgpuPreprocessor::new(gpu.device(), input_size)?;
         Ok(Self {
             inner,
             preprocessor,
-            device,
-            queue,
+            gpu,
             source_sizes,
         })
     }
@@ -80,8 +78,7 @@ impl Detector for WgpuPreprocessingDetector {
                 }
                 let input_size = self.preprocessor.input_size();
                 let tensor = self.preprocessor.preprocess(
-                    &self.device,
-                    &self.queue,
+                    &self.gpu,
                     (y_view, uv_view),
                     (*width, *height),
                     *rotation,

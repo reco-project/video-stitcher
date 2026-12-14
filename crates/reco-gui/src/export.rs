@@ -361,6 +361,10 @@ pub fn run_export(
     if autocam_active && !autocam.model_path.is_empty() {
         protected_inputs.push(PathBuf::from(&autocam.model_path));
     }
+    #[cfg(feature = "profiling")]
+    if let Some(trace_path) = crate::profiling::active_trace_path() {
+        protected_inputs.push(trace_path);
+    }
     let replay = replay_enabled.then(|| {
         let replay_path = output.with_extension("replay.mkv");
         log::info!("Replay recording: {}", replay_path.display());
