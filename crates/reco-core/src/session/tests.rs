@@ -2441,10 +2441,13 @@ fn session_reuse_resets_source_liveness_and_paced_sink_excludes_sleep_from_worke
 
 #[test]
 fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
+    use std::sync::mpsc;
+
     struct ConfigurablePacingSink {
         encode_sleep: Duration,
         pacing_sleep: Duration,
         last_wait: Duration,
+        pacing_entered_tx: Option<mpsc::Sender<()>>,
     }
     impl OutputSink for ConfigurablePacingSink {
         fn name(&self) -> &str {
@@ -2463,6 +2466,9 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
             }
             if !self.pacing_sleep.is_zero() {
                 let t0 = Instant::now();
+                if let Some(tx) = self.pacing_entered_tx.take() {
+                    let _ = tx.send(());
+                }
                 std::thread::sleep(self.pacing_sleep);
                 self.last_wait = t0.elapsed();
             }
@@ -2485,6 +2491,7 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
                 encode_sleep: Duration::from_millis(100),
                 pacing_sleep: Duration::ZERO,
                 last_wait: Duration::ZERO,
+                pacing_entered_tx: None,
             }),
             SinkOptions::threaded(1),
         )
@@ -2513,9 +2520,12 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
         snap_a.avg_sink_wait_ms
     );
 
-    // (b) When the queue wait comes from actual last_pacing_wait(), the session stays Healthy
-    //     with 0 deadline misses and 0 backpressure stalls.
+    // (b) Deterministically wait until the worker has popped frame 0 and entered its 25 ms
+    //     pacing sleep before filling the depth-1 queue with frames 1 and 2, so frame 2 is
+    //     guaranteed to block on actual pacing sleep rather than worker startup jitter.
+    let (entered_tx, entered_rx) = mpsc::channel();
     let mut paced = stereo_session();
+    paced.set_nominal_fps(60.0);
     paced.telemetry_mut().set_realtime_deadline(true);
     paced
         .add_sink(
@@ -2523,22 +2533,31 @@ fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
                 encode_sleep: Duration::ZERO,
                 pacing_sleep: Duration::from_millis(25),
                 last_wait: Duration::ZERO,
+                pacing_entered_tx: Some(entered_tx),
             }),
             SinkOptions::threaded(1),
         )
         .unwrap();
-    let mut src_b = TestSource::from_frames(
-        (0..4)
-            .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
-            .collect(),
-    );
-    src_b.fps = 60.0;
-    paced.run(&mut src_b, u64::MAX, &stop, None).unwrap();
+    let frame = yuv_frame(&[80, 120], false);
+    paced
+        .render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should enter frame 0 pacing sleep");
+    // Frame 1 fills the depth-1 channel; frame 2 blocks until frame 0's 25 ms pacing sleep ends.
+    paced
+        .render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    paced
+        .render_frame(&frame, RenderPose::default(), Some(33_333))
+        .unwrap();
     paced.finish_sinks().unwrap();
     let snap_b = paced.telemetry_snapshot();
     assert_eq!(snap_b.health.status, SessionHealthStatus::Healthy);
     assert_eq!(snap_b.health.deadline_misses, 0);
     assert_eq!(snap_b.backpressure_stalls, 0);
+    assert_eq!(snap_b.avg_sink_wait_ms, 0.0);
     assert!(snap_b.avg_encode_worker_ms < 5.0);
 }
 
@@ -2637,6 +2656,28 @@ fn inflight_threaded_sink_job_from_prior_epoch_does_not_pollute_new_fps_window()
 #[cfg(feature = "gpu")]
 #[test]
 fn prepared_preview_render_syncs_sink_window_epochs() {
+    struct SleepToggleSink {
+        sleep_ms: Arc<std::sync::atomic::AtomicU64>,
+    }
+    impl OutputSink for SleepToggleSink {
+        fn name(&self) -> &str {
+            "rec"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            let ms = self.sleep_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
     let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
         return;
     };
@@ -2645,14 +2686,15 @@ fn prepared_preview_render_syncs_sink_window_epochs() {
         crate::render::renderer::InputFormat::Yuv420p,
         crate::gpu::OutputFormat::Rgba8Unorm,
     );
-    let (sink, _, _) = TestSink::new("rec");
-    s.add_sink(Box::new(sink), SinkOptions::threaded(2))
-        .unwrap();
-
-    // Mutate telemetry directly via telemetry_mut() to create an unsynced epoch before rendering.
-    s.telemetry_mut().set_nominal_fps(60.0);
-    s.telemetry_mut().set_realtime_deadline(true);
-    assert_ne!(s.synced_sink_epoch, s.telemetry.window_epoch());
+    let sleep_ms = Arc::new(std::sync::atomic::AtomicU64::new(25));
+    s.set_nominal_fps(30.0);
+    s.add_sink(
+        Box::new(SleepToggleSink {
+            sleep_ms: Arc::clone(&sleep_ms),
+        }),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
 
     let prepared = s
         .prepare_preview_frame(
@@ -2661,8 +2703,30 @@ fn prepared_preview_render_syncs_sink_window_epochs() {
             &[0, 0],
         )
         .unwrap();
-    // Pump 3 prepared renders so the 2-frame delivery ring emits at least one frame to the sink.
+    // Pump 3 prepared renders at 30 fps so the 2-frame delivery ring emits a 25 ms sample.
     for i in 0..3i64 {
+        s.render_prepared_frame(&prepared, RenderPose::default(), Some(i * 33_333))
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while s.telemetry_snapshot().sinks[0].frames_consumed < 1 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        s.telemetry_snapshot().avg_encode_worker_ms >= 20.0,
+        "expected ~25 ms pre-switch encode average"
+    );
+
+    // Mutate telemetry directly via telemetry_mut() to create an unsynced epoch before rendering.
+    s.telemetry_mut().set_nominal_fps(60.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    assert_ne!(s.synced_sink_epoch, s.telemetry.window_epoch());
+
+    // Switch sink to fast post-sync work and verify render_prepared_frame syncs epochs and
+    // clears stale 25 ms pre-switch samples without assuming hardware GPU draw latency.
+    sleep_ms.store(0, Ordering::Relaxed);
+    for i in 3..6i64 {
         s.render_prepared_frame(&prepared, RenderPose::default(), Some(i * 16_667))
             .unwrap();
     }
@@ -2673,6 +2737,10 @@ fn prepared_preview_render_syncs_sink_window_epochs() {
     );
     s.finish_sinks().unwrap();
     let snap = s.telemetry_snapshot();
-    assert!(snap.sinks[0].frames_consumed >= 1);
-    assert_eq!(snap.health.status, SessionHealthStatus::Healthy);
+    assert!(snap.sinks[0].frames_consumed >= 4);
+    assert!(
+        snap.avg_encode_worker_ms < 10.0,
+        "stale 25 ms pre-switch encode samples leaked past prepared-render epoch sync: {}",
+        snap.avg_encode_worker_ms
+    );
 }
