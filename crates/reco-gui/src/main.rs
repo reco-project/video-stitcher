@@ -216,6 +216,8 @@ struct AppState {
     recording_clock: Option<RecordingClock>,
     recording_error: Option<String>,
     recording_path: Option<PathBuf>,
+    /// True only when `start_recording` actually opened/created `recording_path` on disk.
+    recording_owns_file: bool,
     recording_frames: u64,
     /// Owns a calibration worker and the document it was started for.
     calibration_job: Option<calibration_job::PendingCalibration>,
@@ -600,6 +602,7 @@ impl AppState {
             recording_clock: None,
             recording_error: None,
             recording_path: None,
+            recording_owns_file: false,
             recording_frames: 0,
             calibration_job: None,
             review_calibration: None,
@@ -1384,13 +1387,13 @@ impl AppState {
                 .session_mut()
                 .set_nominal_fps(f64::from(fps_r.0) / f64::from(fps_r.1));
         }
-        bridge
-            .session_mut()
-            .add_sink(
-                Box::new(encoder),
-                reco_core::session::SinkOptions::threaded(4),
-            )
-            .map_err(|e| format!("Failed to attach recording sink: {e}"))?;
+        if let Err(e) = bridge.session_mut().add_sink(
+            Box::new(encoder),
+            reco_core::session::SinkOptions::threaded(4),
+        ) {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("Failed to attach recording sink: {e}"));
+        }
 
         log::info!(
             "Recording started: {} ({enc_name}, {codec}/{quality})",
@@ -1402,12 +1405,14 @@ impl AppState {
         self.recording_clock = Some(RecordingClock::start());
         self.recording_error = None;
         self.recording_path = Some(path.clone());
+        self.recording_owns_file = true;
         self.recording_frames = 0;
         Ok(path)
     }
 
     fn stop_recording(&mut self) -> Option<Result<(PathBuf, u64), String>> {
         let path = self.recording_path.take();
+        let owns_file = std::mem::replace(&mut self.recording_owns_file, false);
         let clock = self.recording_clock.take();
         self.recording_error = None;
 
@@ -1457,18 +1462,22 @@ impl AppState {
         let path = path?;
         Some(match finish_err {
             Some(err) => {
-                if frames == 0 {
+                if frames == 0 && owns_file {
                     let _ = std::fs::remove_file(&path);
                 }
                 log::error!("Recording stopped with error ({frames} frames): {err}");
                 Err(err)
             }
             None if frames == 0 => {
-                let _ = std::fs::remove_file(&path);
-                log::warn!(
-                    "Recording stopped with 0 frames; removed empty output {}",
-                    path.display()
-                );
+                if owns_file {
+                    let _ = std::fs::remove_file(&path);
+                    log::warn!(
+                        "Recording stopped with 0 frames; removed empty output {}",
+                        path.display()
+                    );
+                } else {
+                    log::warn!("Recording stopped with 0 frames");
+                }
                 Err("No frames were recorded.".into())
             }
             None => {

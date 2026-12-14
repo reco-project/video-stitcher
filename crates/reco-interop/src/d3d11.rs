@@ -29,10 +29,10 @@ use crate::gpu::GpuContext;
 
 use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, S_OK};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BOX, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query,
-    ID3D11Texture2D,
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BOX, D3D11_CREATE_DEVICE_SINGLETHREADED,
+    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Multithread, ID3D11Query, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -51,23 +51,32 @@ pub struct RetainedD3d11Device {
     device: ID3D11Device,
 }
 
-// SAFETY: D3D11 devices are free-threaded COM objects and this wrapper only holds
-// a refcounted COM interface pointer.
+// SAFETY: `RetainedD3d11Device::from_raw` rejects devices created with
+// `D3D11_CREATE_DEVICE_SINGLETHREADED`, so the retained `ID3D11Device` is
+// thread-safe (free-threaded) for COM refcounting and device methods.
 unsafe impl Send for RetainedD3d11Device {}
 unsafe impl Sync for RetainedD3d11Device {}
 
 impl RetainedD3d11Device {
-    /// Retain a COM reference to a live `ID3D11Device*` without taking ownership
-    /// of the caller's reference. Returns `None` if `raw` is null.
+    /// Retain a COM reference to a live, thread-safe `ID3D11Device*` without taking
+    /// ownership of the caller's reference. Returns `None` if `raw` is null or if
+    /// the device was created with `D3D11_CREATE_DEVICE_SINGLETHREADED`.
     ///
     /// # Safety
-    /// When non-null, `raw` must be a valid `ID3D11Device` COM interface pointer.
+    /// When non-null, `raw` must be a valid `ID3D11Device` COM interface pointer
+    /// whose creation flags can be queried from the calling thread and that is safe
+    /// to share across threads when `D3D11_CREATE_DEVICE_SINGLETHREADED` is not set.
     pub unsafe fn from_raw(raw: *mut c_void) -> Option<Self> {
-        (!raw.is_null()).then(|| {
-            let borrowed = std::mem::ManuallyDrop::new(unsafe { ID3D11Device::from_raw(raw) });
-            Self {
-                device: ID3D11Device::clone(&borrowed),
-            }
+        if raw.is_null() {
+            return None;
+        }
+        let borrowed = std::mem::ManuallyDrop::new(unsafe { ID3D11Device::from_raw(raw) });
+        let flags = unsafe { borrowed.GetCreationFlags() };
+        if (flags & D3D11_CREATE_DEVICE_SINGLETHREADED.0) != 0 {
+            return None;
+        }
+        Some(Self {
+            device: ID3D11Device::clone(&borrowed),
         })
     }
 }

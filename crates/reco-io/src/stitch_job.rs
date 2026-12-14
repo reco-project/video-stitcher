@@ -927,13 +927,21 @@ fn validate_paths(
         })
         .collect();
 
-    let mut sources = config.protected_inputs.clone();
-    if let StitchInput::Spec(spec) = input {
-        sources.extend(
-            spec.file_paths()
+    let mut sources: Vec<PathBuf> = config
+        .protected_inputs
+        .iter()
+        .flat_map(|p| {
+            crate::output::local_ffmpeg_path_variants(p)
                 .into_iter()
-                .map(|p| crate::output::local_ffmpeg_path(p).to_owned()),
-        );
+                .map(Path::to_path_buf)
+        })
+        .collect();
+    if let StitchInput::Spec(spec) = input {
+        sources.extend(spec.file_paths().into_iter().flat_map(|p| {
+            crate::output::local_ffmpeg_path_variants(p)
+                .into_iter()
+                .map(Path::to_path_buf)
+        }));
     }
     if let CalibrationInput::File(path) = calibration {
         sources.push(path.clone());
@@ -2779,11 +2787,12 @@ mod tests {
         );
         assert_all_intact("metadata_comment NUL via VideoEncoder::open_rendered");
 
-        // 5b. Protocol-prefixed local outputs (`file:file:...`, `tee:...`) are rejected
-        // cleanly without touching existing primary, replay, or events files.
+        // 5b. Protocol-prefixed local outputs (`file:file:...`, `tee:...`, `tee:///...`) are
+        // rejected cleanly without touching existing primary, replay, or events files.
         for bad_out in [
             format!("file:file:{}", primary.display()),
             format!("tee:{}", primary.display()),
+            format!("tee:///{}", primary.display()),
         ] {
             let err = run_stitch_job(
                 make_source(),
@@ -2799,6 +2808,21 @@ mod tests {
                 "unexpected protocol-prefixed output error for {bad_out}: {err}"
             );
             assert_all_intact(&format!("protocol prefix output {bad_out}"));
+        }
+
+        // 5c. Nested `file:file:` input segments protect every stripped stage (`file:clip.mp4`
+        // as well as `clip.mp4`) from colliding with a local destination such as `--events`.
+        {
+            let nested_input = PathBuf::from("file:file:clip.mp4");
+            let mut cfg = base_cfg();
+            cfg.protected_inputs = vec![nested_input];
+            cfg.events_path = Some(PathBuf::from("./file:clip.mp4"));
+            let err = validate_paths(&primary, &make_source(), &stereo_cal(64, 32).into(), &cfg)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("distinct"),
+                "expected collision with intermediate file:-stripped input stage, got: {err}"
+            );
         }
 
         // 6. Transaction rollback restores all pre-existing files and deletes newly created partial

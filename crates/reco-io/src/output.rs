@@ -7,25 +7,30 @@
 use std::fmt;
 use std::str::FromStr;
 
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn is_network_destination(path: &std::path::Path) -> bool {
-    let Some(value) = path.to_str() else {
-        return false;
-    };
-    let bytes = value.as_bytes();
-    let scheme_len = bytes
-        .iter()
-        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        .count();
-    scheme_len >= 2
-        && value[scheme_len..].starts_with("://")
-        && !value[..scheme_len].eq_ignore_ascii_case("file")
+    const NETWORK_SCHEMES: &[&str] = &[
+        "rtmp://", "rtmps://", "srt://", "rtsp://", "rtsps://", "udp://", "tcp://", "rtp://",
+        "http://", "https://",
+    ];
+    path.to_str().is_some_and(|value| {
+        NETWORK_SCHEMES
+            .iter()
+            .any(|scheme| starts_with_ascii_ci(value, scheme))
+    })
 }
 
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn is_rtmp_destination(path: &std::path::Path) -> bool {
-    path.to_str()
-        .is_some_and(|value| value.starts_with("rtmp://") || value.starts_with("rtmps://"))
+    path.to_str().is_some_and(|value| {
+        starts_with_ascii_ci(value, "rtmp://") || starts_with_ascii_ci(value, "rtmps://")
+    })
 }
 
 /// Video codec for the output stream.
@@ -312,7 +317,7 @@ pub fn has_ffmpeg_protocol_prefix(path: &str) -> bool {
         return false;
     }
     // FFmpeg's `subfile,,options,,:path` protocol uses commas before the colon.
-    if path.len() >= 8 && path[..8].eq_ignore_ascii_case("subfile,") && path.contains(':') {
+    if starts_with_ascii_ci(path, "subfile,") && path.contains(':') {
         return true;
     }
     let scheme_len = bytes
@@ -328,10 +333,27 @@ pub fn local_ffmpeg_path(path: &std::path::Path) -> &std::path::Path {
     let Some(mut s) = path.to_str() else {
         return path;
     };
-    while s.len() >= 5 && s[..5].eq_ignore_ascii_case("file:") {
+    while starts_with_ascii_ci(s, "file:") {
+        // `starts_with_ascii_ci` guarantees the first 5 bytes are ASCII `"file:"`.
         s = &s[5..];
     }
     std::path::Path::new(s)
+}
+
+/// Return every `file:`-stripped path stage for `path` (from the literal path through
+/// each stripped ASCII case-insensitive `file:` prefix) so input collision checks
+/// protect both literal `file:...` files and every FFmpeg-resolved stage.
+pub fn local_ffmpeg_path_variants(path: &std::path::Path) -> Vec<&std::path::Path> {
+    let mut variants = vec![path];
+    let Some(mut s) = path.to_str() else {
+        return variants;
+    };
+    while starts_with_ascii_ci(s, "file:") {
+        // `starts_with_ascii_ci` guarantees the first 5 bytes are ASCII `"file:"`.
+        s = &s[5..];
+        variants.push(std::path::Path::new(s));
+    }
+    variants
 }
 
 /// Reject local FFmpeg output destinations that carry an FFmpeg protocol prefix
@@ -598,29 +620,36 @@ impl OutputOpenTransaction {
                         }
                     };
                     if target_meta.is_file() {
-                        let backup = next_backup_path(&target);
-                        // On Unix, rename the original inode aside so sibling hard links are
-                        // never exposed to truncation and rollback restores the exact inode
-                        // (`open(dangling_symlink, O_CREAT)` creates a fresh inode at `target`).
-                        // On Windows, copy instead because `CreateFile` fails on dangling symlinks.
                         #[cfg(unix)]
-                        let stage_res = fs::rename(&target, &backup);
+                        {
+                            let backup = next_backup_path(&target);
+                            // Rename the original inode aside so sibling hard links are never
+                            // exposed to truncation and rollback restores the exact inode
+                            // (`open(dangling_symlink, O_CREAT)` creates a fresh inode at `target`).
+                            if let Err(e) = fs::rename(&target, &backup) {
+                                tx.rollback();
+                                return Err(format!(
+                                    "cannot stage output backup for symlink target ({}): {e}",
+                                    target.display()
+                                ));
+                            }
+                            tx.entries.push(StagedDestination {
+                                target_path: target,
+                                backup: Some(backup),
+                                existed_before: true,
+                            });
+                        }
                         #[cfg(not(unix))]
-                        let stage_res = fs::copy(&target, &backup).map(|_| ()).inspect_err(|_| {
-                            let _ = fs::remove_file(&backup);
-                        });
-                        if let Err(e) = stage_res {
+                        {
+                            // Windows cannot create through a dangling symlink and stable std
+                            // does not expose NTFS link counts, so copy-backup would expose
+                            // sibling hard links to truncation. Reject before touching any file.
                             tx.rollback();
                             return Err(format!(
-                                "cannot stage output backup for symlink target ({}): {e}",
+                                "refusing to overwrite existing symlink target ({}): pass the target path directly",
                                 target.display()
                             ));
                         }
-                        tx.entries.push(StagedDestination {
-                            target_path: target,
-                            backup: Some(backup),
-                            existed_before: true,
-                        });
                     } else {
                         // Special non-regular target (e.g. /dev/null).
                         tx.entries.push(StagedDestination {
@@ -722,6 +751,16 @@ mod tests {
         assert_eq!(local_ffmpeg_path(&nested), cal.as_path());
         assert!(paths_collide(local_ffmpeg_path(&prefixed), &cal));
         assert!(paths_collide(local_ffmpeg_path(&nested), &cal));
+
+        let variants = local_ffmpeg_path_variants(std::path::Path::new("file:file:clip.mp4"));
+        assert_eq!(
+            variants,
+            vec![
+                std::path::Path::new("file:file:clip.mp4"),
+                std::path::Path::new("file:clip.mp4"),
+                std::path::Path::new("clip.mp4"),
+            ]
+        );
     }
 
     #[test]
@@ -733,6 +772,8 @@ mod tests {
             "file:///tmp/cal.json",
             "FILE:///tmp/cal.json",
             "tee:cal.json",
+            "tee:///tmp/cal.json",
+            "TEE:///tmp/cal.json",
             "tee:[f=mp4]cal.json|rtmp://example.com/live/key",
             "pipe:1",
             "subfile,,start,0,end,100,,:cal.json",
@@ -763,22 +804,41 @@ mod tests {
             "./12:30.mp4",
             "C:\\videos\\match.mp4",
             "C:/videos/match.mp4",
+            // Multi-byte UTF-8 characters straddling byte indices 5 and 8 must never panic.
+            "1234567é.mp4",
+            "1234é.mp4",
+            "ééé.mp4",
         ] {
+            let p = std::path::Path::new(good);
             assert!(
                 !has_ffmpeg_protocol_prefix(good),
                 "unexpected protocol prefix for {good}"
             );
+            assert_eq!(local_ffmpeg_path(p), p);
+            assert_eq!(local_ffmpeg_path_variants(p), vec![p]);
             assert!(
-                validate_local_ffmpeg_destination(std::path::Path::new(good)).is_ok(),
+                validate_local_ffmpeg_destination(p).is_ok(),
                 "expected plain local path {good} to be allowed"
+            );
+            #[cfg(feature = "ffmpeg")]
+            assert!(
+                !is_network_destination(p),
+                "plain UTF-8 local path {good} must not be treated as a network URL"
             );
         }
 
         #[cfg(feature = "ffmpeg")]
         for net in [
             "rtmp://a.rtmp.youtube.com/live2/key",
-            "rtmps://example.com/app/key",
+            "RTMPS://example.com/app/key",
             "srt://127.0.0.1:9000",
+            "rtsp://127.0.0.1:8554/stream",
+            "rtsps://127.0.0.1:8322/stream",
+            "udp://127.0.0.1:5000",
+            "tcp://127.0.0.1:5000",
+            "rtp://127.0.0.1:5004",
+            "http://example.com/ingest",
+            "https://example.com/ingest",
         ] {
             assert!(
                 is_network_destination(std::path::Path::new(net)),

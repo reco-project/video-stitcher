@@ -1595,8 +1595,9 @@ fn release_preview_resources_drains_recording_and_drops_bridge() {
     state.calibration = Some(cal.clone());
     state.cal_baseline = Some(cal.clone());
     state.left_input = Some(reco_io::FileInput::single(PathBuf::from("left.mp4")));
+    let dir = tempfile::tempdir().unwrap();
     state.bridge = Some(probe_bridge(finished.clone(), dropped.clone()));
-    state.recording_path = Some(PathBuf::from("recording.mp4"));
+    state.recording_path = Some(dir.path().join("recording.mp4"));
     state.recording_clock = Some(RecordingClock::start());
     state.displayed_view = Some((
         ViewportSize {
@@ -1641,7 +1642,7 @@ fn init_preview_drops_previous_bridge_before_opening_replacement_and_syncs_ui() 
     state.cal_baseline = Some(accepted.clone());
     state.left_input = Some(reco_io::FileInput::single(missing.clone()));
     state.bridge = Some(probe_bridge(finished.clone(), dropped.clone()));
-    state.recording_path = Some(PathBuf::from("active.mp4"));
+    state.recording_path = Some(dir.path().join("active.mp4"));
     state.recording_clock = Some(RecordingClock::start());
 
     let mut invalid_lens = accepted.clone();
@@ -1676,7 +1677,7 @@ fn init_preview_drops_previous_bridge_before_opening_replacement_and_syncs_ui() 
     let finished = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicBool::new(false));
     state.bridge = Some(probe_bridge(finished.clone(), dropped.clone()));
-    state.recording_path = Some(PathBuf::from("active.mp4"));
+    state.recording_path = Some(dir.path().join("active.mp4"));
     state.recording_clock = Some(RecordingClock::start());
     let mut replacement = accepted.clone();
     replacement.framing.roll = 0.15;
@@ -2515,6 +2516,26 @@ fn reset_view_reclamps_before_trailing_recording_frame_and_start_stop_guards_hol
     assert!(
         !started_path.exists(),
         "0-frame recording must delete its empty output file"
+    );
+
+    // 2b. stop_recording with 0 frames must NEVER delete a file it did not create
+    // (when recording_owns_file is false, e.g. synthetic state or pre-existing path).
+    let unowned_path = rec_dir.path().join("unrelated.mp4");
+    std::fs::write(&unowned_path, b"keep-me").unwrap();
+    state_zero.recording_path = Some(unowned_path.clone());
+    state_zero.recording_clock = Some(RecordingClock::start());
+    assert!(!state_zero.recording_owns_file);
+    let unowned_stop = state_zero
+        .stop_recording()
+        .expect("stop_recording must return result");
+    assert!(
+        matches!(unowned_stop, Err(ref msg) if msg.contains("No frames")),
+        "expected 0-frame error, got {unowned_stop:?}"
+    );
+    assert_eq!(
+        std::fs::read(&unowned_path).unwrap(),
+        b"keep-me",
+        "stop_recording must not unlink a file it did not open"
     );
 
     // 3. reset_view invalidates `last_constraint_ok` and re-clamps before trailing delivery.
