@@ -421,12 +421,7 @@ impl Session {
         let stale_windows = self.synced_sink_epoch != self.telemetry.window_epoch();
         let mut sinks = Vec::with_capacity(self.retired_sinks.len() + self.sinks.len());
         for retired in &self.retired_sinks {
-            let mut snap = retired.telemetry.clone();
-            if snap.health == SinkHealth::Finished && self.frame_count > retired.retired_at_frame {
-                snap.avg_consume_ms = 0.0;
-                snap.backpressure_recent = false;
-            }
-            sinks.push(snap);
+            sinks.push(retired.telemetry.clone());
         }
         sinks.extend(self.sinks.iter().map(sinks::SinkRunner::telemetry));
         if stale_windows {
@@ -451,18 +446,28 @@ impl Session {
             for retired in &mut self.retired_sinks {
                 retired.telemetry.avg_consume_ms = 0.0;
                 retired.telemetry.backpressure_recent = false;
+                retired.rolling_expired = true;
             }
         }
     }
 
     /// Expire rolling encode/backpressure metrics on retired `Finished` sinks once rendering
-    /// resumes after `finish_sinks()`, so encoder-less preview never inherits stale sink stalls.
+    /// resumes after `finish_sinks()`, resetting the rolling telemetry window once so stale
+    /// pre-finish queue stalls and deadline misses never bleed into resumed preview/recording
+    /// while preserving all lifetime counters and the immediate post-`finish_sinks()` snapshot.
     pub(super) fn expire_finished_sinks(&mut self) {
+        let mut expired_any = false;
         for retired in &mut self.retired_sinks {
-            if retired.telemetry.health == SinkHealth::Finished {
+            if retired.telemetry.health == SinkHealth::Finished && !retired.rolling_expired {
                 retired.telemetry.avg_consume_ms = 0.0;
                 retired.telemetry.backpressure_recent = false;
+                retired.rolling_expired = true;
+                expired_any = true;
             }
+        }
+        if expired_any {
+            self.telemetry.reset_rolling_window();
+            self.sync_sink_windows();
         }
     }
 
@@ -559,12 +564,7 @@ impl Session {
                 format: out.format.pixel_format(),
                 pts_us: out.pts_us,
             };
-            sinks::deliver_owned_frame(
-                &mut self.sinks,
-                &mut self.retired_sinks,
-                &frame,
-                self.frame_count,
-            )?;
+            sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &frame)?;
         }
         Ok(())
     }
@@ -575,7 +575,7 @@ impl Session {
         #[cfg(feature = "gpu")]
         let delivery_result = self.flush_gpu_delivery();
 
-        let result = sinks::finish_all(&mut self.sinks, &mut self.retired_sinks, self.frame_count);
+        let result = sinks::finish_all(&mut self.sinks, &mut self.retired_sinks);
         if delivery_result.is_err() {
             #[cfg(feature = "gpu")]
             if let Some(exec) = self.executor.gpu_mut() {

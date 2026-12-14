@@ -1052,19 +1052,18 @@ pub(crate) fn validate_sink(
     Ok(())
 }
 
-/// Retired sink snapshot paired with the session frame count at retirement so its
-/// final rolling metrics remain visible immediately after `finish_sinks()` and expire
-/// once rendering resumes.
+/// Retired sink snapshot paired with its rolling-expiration state so final rolling
+/// metrics remain visible immediately after `finish_sinks()` and expire once rendering
+/// resumes.
 pub(crate) struct RetiredSink {
     pub(crate) telemetry: SinkTelemetry,
-    pub(crate) retired_at_frame: u64,
+    pub(crate) rolling_expired: bool,
 }
 
 pub(crate) fn deliver_owned_frame(
     sinks: &mut Vec<SinkRunner>,
     retired: &mut Vec<RetiredSink>,
     frame: &OwnedOutputFrame,
-    current_frame: u64,
 ) -> Result<SubmitTiming, SinkError> {
     let mut total = SubmitTiming::default();
     let mut i = 0;
@@ -1093,7 +1092,7 @@ pub(crate) fn deliver_owned_frame(
                     snap.last_error.get_or_insert_with(|| e.to_string());
                     retired.push(RetiredSink {
                         telemetry: snap,
-                        retired_at_frame: current_frame,
+                        rolling_expired: false,
                     });
                 }
             },
@@ -1105,7 +1104,6 @@ pub(crate) fn deliver_owned_frame(
 pub(crate) fn finish_all(
     sinks: &mut Vec<SinkRunner>,
     retired: &mut Vec<RetiredSink>,
-    current_frame: u64,
 ) -> Result<(), SinkError> {
     let mut first_abort: Option<SinkError> = None;
     for sink in sinks.iter_mut() {
@@ -1118,7 +1116,7 @@ pub(crate) fn finish_all(
         }
         retired.push(RetiredSink {
             telemetry: sink.telemetry(),
-            retired_at_frame: current_frame,
+            rolling_expired: false,
         });
     }
     sinks.clear();
@@ -1203,9 +1201,9 @@ mod tests {
             format: PixelFormat::Nv12,
             pts_us: Some(0),
         };
-        deliver_owned_frame(&mut sinks, &mut retired, &frame, 0).unwrap();
+        deliver_owned_frame(&mut sinks, &mut retired, &frame).unwrap();
         drop(frame);
-        finish_all(&mut sinks, &mut retired, 1).unwrap();
+        finish_all(&mut sinks, &mut retired).unwrap();
 
         for cap in [&seen_t1, &seen_t2, &seen_in] {
             let entries = cap.lock().unwrap();

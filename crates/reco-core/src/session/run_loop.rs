@@ -235,6 +235,7 @@ impl Session {
         self.telemetry.set_nominal_fps(fps);
         self.telemetry.set_source_live(source.is_live());
         self.sync_sink_windows();
+        self.expire_finished_sinks();
         #[cfg(feature = "gpu")]
         if self.executor.gpu().is_some() {
             self.gpu_pixel_format = source.gpu_pixel_format();
@@ -663,7 +664,6 @@ impl Session {
         timing.sink_wait = render.sink_wait;
         timing.pacing_wait = render.pacing_wait;
         timing.total += frame_t0.elapsed();
-        self.expire_finished_sinks();
         self.telemetry.record_frame(timing);
         self.publish_telemetry(false);
         if let Some(cb) = on_progress.as_mut() {

@@ -116,7 +116,6 @@ impl Session {
 
     fn record_direct_render(&mut self, mut timing: FrameTiming, total: Duration) {
         self.active_lookahead_frames = 0;
-        self.expire_finished_sinks();
         timing.total = total;
         self.telemetry.record_frame(timing);
         self.publish_telemetry(false);
@@ -134,6 +133,7 @@ impl Session {
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
         self.sync_sink_windows();
+        self.expire_finished_sinks();
         let t0 = Instant::now();
         let timing = self.render_frame_timed(frame, pose, pts_us)?;
         self.record_direct_render(timing, t0.elapsed());
@@ -199,12 +199,7 @@ impl Session {
                 format: crate::sink::PixelFormat::Nv12,
                 pts_us,
             };
-            super::sinks::deliver_owned_frame(
-                &mut self.sinks,
-                &mut self.retired_sinks,
-                &owned,
-                self.frame_count,
-            )?
+            super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &owned)?
         };
         self.rgba_frame = rgba;
         self.frame_count += 1;
@@ -227,6 +222,7 @@ impl Session {
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
         self.sync_sink_windows();
+        self.expire_finished_sinks();
         let t0 = Instant::now();
         let timing = self.render_frame_imported_nv12_timed(cameras, pose, pts_us)?;
         self.record_direct_render(timing, t0.elapsed());
@@ -353,12 +349,7 @@ impl Session {
                     format: out.format.pixel_format(),
                     pts_us: out.pts_us,
                 };
-                super::sinks::deliver_owned_frame(
-                    &mut self.sinks,
-                    &mut self.retired_sinks,
-                    &frame,
-                    self.frame_count,
-                )?
+                super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &frame)?
             }
         } else {
             SubmitTiming::default()
@@ -474,6 +465,7 @@ impl Session {
         pts_us: Option<i64>,
     ) -> Result<(), SessionError> {
         self.sync_sink_windows();
+        self.expire_finished_sinks();
         let total_t0 = Instant::now();
         let matrix = effective_delivery_matrix(frame.camera(0).1.color, self.output_color_mode());
         self.ensure_gpu_delivery_matrix(matrix)?;

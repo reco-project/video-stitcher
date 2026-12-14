@@ -343,7 +343,7 @@ impl TelemetryCollector {
         self.window_epoch
     }
 
-    fn reset_rolling_window(&mut self) {
+    pub(crate) fn reset_rolling_window(&mut self) {
         self.ring = [FrameRecord::default(); TELEMETRY_WINDOW];
         self.ring_head = 0;
         self.ring_len = 0;

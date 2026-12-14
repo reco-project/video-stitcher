@@ -2938,25 +2938,26 @@ fn finished_encoder_rolling_metrics_preserve_final_snapshot_and_expire_on_resume
     s.set_nominal_fps(60.0);
     s.telemetry_mut().set_realtime_deadline(true);
     s.set_telemetry_sink(Box::new(CaptureTelemetry(Arc::clone(&captured))), 100);
-    // Depth-2 queue accepts 2 frames without render-thread backpressure, so only the
-    // threaded worker's 25 ms avg_consume_ms (> 16.67 ms period) triggers Degraded + Sink.
+    // Depth-1 queue with 4 frames @ 25 ms each forces genuine render-thread queue
+    // backpressure (`sink_wait > 0`) AND deadline misses (`> 16.67 ms` at 60 fps).
     s.add_sink(
         Box::new(SlowEncoderSink {
             sleep: Duration::from_millis(25),
         }),
-        SinkOptions::threaded(2),
+        SinkOptions::threaded(1),
     )
     .unwrap();
 
     let frame = yuv_frame(&[80, 120], false);
-    s.render_frame(&frame, RenderPose::default(), Some(0))
-        .unwrap();
-    s.render_frame(&frame, RenderPose::default(), Some(16_667))
-        .unwrap();
+    for i in 0..4i64 {
+        s.render_frame(&frame, RenderPose::default(), Some(i * 16_667))
+            .unwrap();
+    }
     s.finish_sinks().unwrap();
 
     // (a) Immediately after finish_sinks(), both the emitted final TelemetrySink snapshot
-    //     and telemetry_snapshot() preserve the finished encoder's metrics and Degraded/Sink state.
+    //     and telemetry_snapshot() preserve the finished encoder's metrics, backpressure,
+    //     deadline misses, and Degraded/Sink state.
     let emitted_final = captured
         .lock()
         .unwrap()
@@ -2970,7 +2971,27 @@ fn finished_encoder_rolling_metrics_preserve_final_snapshot_and_expire_on_resume
     ] {
         assert_eq!(snap.sinks.len(), 1, "{label}");
         assert_eq!(snap.sinks[0].health, SinkHealth::Finished, "{label}");
-        assert_eq!(snap.sinks[0].frames_consumed, 2, "{label}");
+        assert_eq!(snap.sinks[0].frames_consumed, 4, "{label}");
+        assert!(
+            snap.backpressure_stalls >= 1,
+            "{label}: expected genuine queue backpressure stalls, got {}",
+            snap.backpressure_stalls
+        );
+        assert!(
+            snap.backpressure_ms > 0.0,
+            "{label}: expected genuine queue backpressure_ms > 0, got {}",
+            snap.backpressure_ms
+        );
+        assert!(
+            snap.avg_sink_wait_ms > 0.0,
+            "{label}: expected rolling avg_sink_wait_ms > 0, got {}",
+            snap.avg_sink_wait_ms
+        );
+        assert!(
+            snap.deadline_miss_pct > 0.0,
+            "{label}: expected rolling deadline_miss_pct > 0, got {}",
+            snap.deadline_miss_pct
+        );
         assert!(
             snap.sinks[0].avg_consume_ms >= 18.0,
             "{label}: expected preserved ~25 ms avg_consume_ms, got {}",
@@ -2984,23 +3005,183 @@ fn finished_encoder_rolling_metrics_preserve_final_snapshot_and_expire_on_resume
         assert_eq!(snap.health.status, SessionHealthStatus::Degraded, "{label}");
         assert_eq!(snap.bottleneck, PipelineBottleneck::Sink, "{label}");
     }
+    let expected_stalls = snap_after_finish.backpressure_stalls;
+    let expected_bp_ms = snap_after_finish.backpressure_ms;
 
-    // (b) Resuming rendering at the exact same 60 fps and realtime deadline mode (without
-    //     changing FPS/deadline or attaching a new sink) expires the retired Finished encoder's
-    //     rolling metrics while preserving its lifetime counters.
-    for i in 2..5i64 {
+    // (b) Resuming sink-free rendering via submit_frame() (which does not record a new
+    //     FrameTiming sample) resets the stale rolling window while keeping lifetime counters.
+    s.submit_frame(&frame, 1.0 / 60.0).unwrap();
+    let snap_after_submit = s.telemetry_snapshot();
+    assert!(snap_after_submit.realtime_deadline);
+    assert_eq!(snap_after_submit.frames_processed, 4);
+    assert_eq!(snap_after_submit.backpressure_stalls, expected_stalls);
+    assert_eq!(snap_after_submit.backpressure_ms, expected_bp_ms);
+    assert_eq!(snap_after_submit.sinks[0].frames_consumed, 4);
+    assert_eq!(snap_after_submit.sinks[0].avg_consume_ms, 0.0);
+    assert!(!snap_after_submit.sinks[0].backpressure_recent);
+    assert_eq!(snap_after_submit.avg_sink_wait_ms, 0.0);
+    assert_eq!(snap_after_submit.deadline_miss_pct, 0.0);
+    assert_eq!(snap_after_submit.avg_encode_worker_ms, 0.0);
+    assert_eq!(
+        snap_after_submit.health.status,
+        SessionHealthStatus::Healthy
+    );
+    assert_ne!(snap_after_submit.bottleneck, PipelineBottleneck::Sink);
+
+    // (c) Continued direct render_frame() calls stay Healthy and preserve lifetime counters.
+    for i in 4..7i64 {
         s.render_frame(&frame, RenderPose::default(), Some(i * 16_667))
             .unwrap();
     }
     let snap_resumed = s.telemetry_snapshot();
     assert!(snap_resumed.realtime_deadline);
-    assert_eq!(snap_resumed.frames_processed, 5);
+    assert_eq!(snap_resumed.frames_processed, 7);
+    assert_eq!(snap_resumed.backpressure_stalls, expected_stalls);
+    assert_eq!(snap_resumed.backpressure_ms, expected_bp_ms);
     assert_eq!(snap_resumed.sinks.len(), 1);
     assert_eq!(snap_resumed.sinks[0].health, SinkHealth::Finished);
-    assert_eq!(snap_resumed.sinks[0].frames_consumed, 2);
+    assert_eq!(snap_resumed.sinks[0].frames_consumed, 4);
     assert_eq!(snap_resumed.sinks[0].avg_consume_ms, 0.0);
     assert!(!snap_resumed.sinks[0].backpressure_recent);
+    assert_eq!(snap_resumed.avg_sink_wait_ms, 0.0);
     assert_eq!(snap_resumed.avg_encode_worker_ms, 0.0);
     assert_eq!(snap_resumed.health.status, SessionHealthStatus::Healthy);
     assert_ne!(snap_resumed.bottleneck, PipelineBottleneck::Sink);
+}
+
+#[test]
+#[cfg(feature = "gpu")]
+fn present_preview_frame_after_stalled_recording_expires_rolling_history_and_preserves_lifetimes() {
+    use crate::telemetry::{PipelineBottleneck, SinkHealth, TelemetrySink, TelemetrySnapshot};
+
+    let Some(gpu) = gpu_or_skip() else { return };
+
+    struct SlowEncoderSink {
+        sleep: Duration,
+    }
+    impl OutputSink for SlowEncoderSink {
+        fn name(&self) -> &str {
+            "slow_gpu_rec"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            std::thread::sleep(self.sleep);
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    struct CaptureTelemetry(Arc<Mutex<Vec<TelemetrySnapshot>>>);
+    impl TelemetrySink for CaptureTelemetry {
+        fn on_snapshot(&mut self, snapshot: &TelemetrySnapshot) {
+            self.0.lock().unwrap().push(snapshot.clone());
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut s = gpu_session(
+        &gpu,
+        crate::render::renderer::InputFormat::Yuv420p,
+        crate::gpu::OutputFormat::Rgba8Unorm,
+    );
+    s.set_nominal_fps(60.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    s.set_telemetry_sink(Box::new(CaptureTelemetry(Arc::clone(&captured))), 100);
+    s.add_sink(
+        Box::new(SlowEncoderSink {
+            sleep: Duration::from_millis(25),
+        }),
+        SinkOptions::threaded(1),
+    )
+    .unwrap();
+
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST;
+    let target = tex2d(&gpu, W, H, wgpu::TextureFormat::Rgba8Unorm, usage);
+    let view = target.create_view(&Default::default());
+    let frame = s
+        .prepare_preview_frame(yuv_frame(&[90, 170], false), Default::default(), &[0, 0])
+        .unwrap();
+    let pose = rp(0.05, -0.02, 65.0);
+
+    // 6 frames saturate the 2-frame GPU staging ring + depth-1 threaded sink queue,
+    // incurring genuine queue backpressure and deadline misses during recording.
+    for i in 0..6i64 {
+        s.present_preview_frame(&frame, pose, &view, Some(i * 16_667))
+            .unwrap();
+    }
+    s.finish_sinks().unwrap();
+
+    let emitted_final = captured
+        .lock()
+        .unwrap()
+        .last()
+        .expect("finish_sinks must emit final snapshot")
+        .clone();
+    let snap_after_finish = s.telemetry_snapshot();
+    for (label, snap) in [
+        ("emitted final", &emitted_final),
+        ("immediate snapshot", &snap_after_finish),
+    ] {
+        assert_eq!(snap.sinks.len(), 1, "{label}");
+        assert_eq!(snap.sinks[0].health, SinkHealth::Finished, "{label}");
+        assert_eq!(snap.sinks[0].frames_consumed, 6, "{label}");
+        assert!(
+            snap.backpressure_stalls >= 1,
+            "{label}: expected genuine queue backpressure stalls, got {}",
+            snap.backpressure_stalls
+        );
+        assert!(
+            snap.backpressure_ms > 0.0,
+            "{label}: expected genuine queue backpressure_ms > 0, got {}",
+            snap.backpressure_ms
+        );
+        assert!(
+            snap.avg_sink_wait_ms > 0.0,
+            "{label}: expected rolling avg_sink_wait_ms > 0, got {}",
+            snap.avg_sink_wait_ms
+        );
+        assert!(
+            snap.deadline_miss_pct > 0.0,
+            "{label}: expected rolling deadline_miss_pct > 0, got {}",
+            snap.deadline_miss_pct
+        );
+        assert!(
+            snap.avg_encode_worker_ms >= 18.0,
+            "{label}: expected preserved ~25 ms avg_encode_worker_ms, got {}",
+            snap.avg_encode_worker_ms
+        );
+        assert_eq!(snap.health.status, SessionHealthStatus::Degraded, "{label}");
+        assert_eq!(snap.bottleneck, PipelineBottleneck::Sink, "{label}");
+    }
+    let expected_stalls = snap_after_finish.backpressure_stalls;
+    let expected_bp_ms = snap_after_finish.backpressure_ms;
+    let expected_frames = snap_after_finish.frames_processed;
+
+    // Sink-free present_preview_frame() calls must expire stale rolling backpressure
+    // and deadline misses while preserving all lifetime counters.
+    for i in 6..9i64 {
+        s.present_preview_frame(&frame, pose, &view, Some(i * 16_667))
+            .unwrap();
+    }
+    let snap_preview = s.telemetry_snapshot();
+    assert!(snap_preview.realtime_deadline);
+    assert_eq!(snap_preview.frames_processed, expected_frames);
+    assert_eq!(snap_preview.backpressure_stalls, expected_stalls);
+    assert_eq!(snap_preview.backpressure_ms, expected_bp_ms);
+    assert_eq!(snap_preview.sinks.len(), 1);
+    assert_eq!(snap_preview.sinks[0].health, SinkHealth::Finished);
+    assert_eq!(snap_preview.sinks[0].frames_consumed, 6);
+    assert_eq!(snap_preview.sinks[0].avg_consume_ms, 0.0);
+    assert!(!snap_preview.sinks[0].backpressure_recent);
+    assert_eq!(snap_preview.avg_sink_wait_ms, 0.0);
+    assert_eq!(snap_preview.deadline_miss_pct, 0.0);
+    assert_eq!(snap_preview.avg_encode_worker_ms, 0.0);
+    assert_eq!(snap_preview.health.status, SessionHealthStatus::Healthy);
+    assert_ne!(snap_preview.bottleneck, PipelineBottleneck::Sink);
 }
