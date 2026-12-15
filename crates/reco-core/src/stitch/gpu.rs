@@ -898,6 +898,7 @@ impl GpuExecutor {
             pass.draw(0..3, 0..1);
         }
         self.gpu.queue().submit(Some(enc.finish()));
+        frame.mark_d3d11_read()?;
         Ok(output)
     }
 
@@ -2008,21 +2009,21 @@ mod tests {
             return;
         }
 
-        // 1. Host P010 upload into Rgb10a2Unorm -> P010 delivery preserves >500 distinct 10-bit levels
+        // 1. Host P010 upload into Rgb10a2Unorm -> P010 delivery preserves 10-bit precision
         //    for both 10-bit BT.709 SDR and 10-bit BT.2020 HLG without 8-bit truncation.
-        let (w, h) = (512u32, 16u32);
+        //    Span all 877 limited-range 10-bit luma codes (64..=940) across 1024 pixels so
+        //    spec-compliant FLOAT->UNORM10 ROP rounding (D3D12 allows +-0.6 ULP, e.g. AMD
+        //    DX12 rounding down by 0.5 ULP in [0.5, 0.75)) still yields >=700 distinct codes
+        //    (vs <=256 under 8-bit truncation) while every pixel stays within 1 10-bit LSB.
+        let (w, h) = (1024u32, 16u32);
         let cal_mono = Calibration::new(
             vec![Lens::flat(w, h)],
             crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
             Framing::default(),
         );
+        let in_codes: Vec<u16> = (0..w).map(|x| 64 + ((x * 876) / (w - 1)) as u16).collect();
         let ramp_y: Vec<u16> = (0..h)
-            .flat_map(|_| {
-                (0..w).map(|x| {
-                    let code = 64 + ((x * 876) / (w - 1)) as u16;
-                    code << 6
-                })
-            })
+            .flat_map(|_| in_codes.iter().map(|&code| code << 6))
             .collect();
         let neutral_uv = vec![512u16 << 6; (w * h / 2) as usize];
         let ramp_frame = FrameSet::P010(vec![Arc::new(P010Data {
@@ -2066,12 +2067,25 @@ mod tests {
             let mid_row = (h as usize / 2) * (w as usize) * 2;
             let row_slice = &p010[mid_row..mid_row + (w as usize) * 2];
             let mut distinct = std::collections::BTreeSet::new();
-            for px in row_slice.chunks_exact(2) {
-                distinct.insert(u16::from_le_bytes([px[0], px[1]]) >> 6);
+            let mut prev_code = 0u16;
+            let mut max_err = 0u16;
+            for (x, (px, &expected)) in row_slice.chunks_exact(2).zip(&in_codes).enumerate() {
+                let code = u16::from_le_bytes([px[0], px[1]]) >> 6;
+                assert!(
+                    code >= prev_code,
+                    "non-monotonic 10-bit luma ramp at x={x} for {color:?}: {code} < {prev_code}"
+                );
+                prev_code = code;
+                max_err = max_err.max(code.abs_diff(expected));
+                distinct.insert(code);
             }
             assert!(
-                distinct.len() >= 500,
-                "expected >=500 distinct 10-bit luma codes for {color:?}, got {}",
+                max_err <= 1,
+                "expected <=1 10-bit LSB error for {color:?}, got {max_err}"
+            );
+            assert!(
+                distinct.len() >= 700,
+                "expected >=700 distinct 10-bit luma codes for {color:?}, got {}",
                 distinct.len()
             );
         }

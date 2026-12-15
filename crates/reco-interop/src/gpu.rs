@@ -689,9 +689,9 @@ impl GpuContext {
 /// Block until all GPU work submitted before this call completes.
 ///
 /// Used before recycling externally-written native camera memory (Linux
-/// CUDA/DMA-BUF and Windows D3D11 staging) so producers cannot overwrite
-/// surfaces while wgpu reads are still in flight.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+/// CUDA/DMA-BUF) so producers cannot overwrite surfaces while wgpu reads
+/// are still in flight.
+#[cfg(target_os = "linux")]
 pub fn wait_for_reads(device: &wgpu::Device) -> Result<(), String> {
     // No index means the most recent submission at the start of this poll,
     // which includes all reads submitted before the worker received the frame.

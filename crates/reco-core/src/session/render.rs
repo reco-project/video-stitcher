@@ -279,7 +279,18 @@ impl Session {
             .map_err(SessionError::ZeroCopy)?;
         let import_time = t0.elapsed();
         let views = imported.views();
-        let mut timing = self.render_frame_imported_nv12_timed(&views, pose, pts_us)?;
+        let res = self.render_frame_imported_nv12_timed(&views, pose, pts_us);
+        #[cfg(target_os = "windows")]
+        let d3d11_sync = {
+            let crate::source::NativeFrameSet::D3d11(_) = native;
+            self.gpu_exec_ref()
+                .importer
+                .mark_d3d11_sequence_read(seq)
+                .map_err(SessionError::ZeroCopy)
+        };
+        let mut timing = res?;
+        #[cfg(target_os = "windows")]
+        d3d11_sync?;
         timing.stitch += import_time;
         Ok(timing)
     }
@@ -303,8 +314,9 @@ impl Session {
             .gpu_exec()
             .render_staged_slot(slot, pose)
             .map_err(SessionError::ZeroCopy)?;
-        let timing = self.submit_render_output(cmd, pts_us, Duration::ZERO, t0.elapsed())?;
-        if self.stacked_atlas_dims().is_some()
+        let res = self.submit_render_output(cmd, pts_us, Duration::ZERO, t0.elapsed());
+        if res.is_ok()
+            && self.stacked_atlas_dims().is_some()
             && let Some([[ly, lu], [ry, ru]]) =
                 self.gpu_exec_ref().importer.staged_stereo_views(slot)
         {
@@ -313,6 +325,15 @@ impl Session {
                 StackedPackSource::Nv12 { y: &ry, uv: &ru },
             );
         }
+        #[cfg(target_os = "windows")]
+        let d3d11_sync = self
+            .gpu_exec_ref()
+            .importer
+            .mark_d3d11_slot_read(slot)
+            .map_err(SessionError::ZeroCopy);
+        let timing = res?;
+        #[cfg(target_os = "windows")]
+        d3d11_sync?;
         Ok(timing)
     }
 
@@ -421,6 +442,7 @@ impl Session {
         let gpu = self.try_gpu()?;
         let cmd = gpu.draw_preview(frame, pose, Some(view))?;
         let sub = gpu.gpu.queue().submit(Some(cmd));
+        frame.mark_d3d11_read()?;
         gpu.collect_stitch_timestamps();
         Ok(sub)
     }
@@ -475,7 +497,10 @@ impl Session {
             Some(view) => exec.draw_preview_and_present(frame, pose, view)?,
             None => exec.draw_preview(frame, pose, None)?,
         };
-        let timing = self.submit_render_output(cmd, pts_us, Duration::ZERO, stitch_t0.elapsed())?;
+        let res = self.submit_render_output(cmd, pts_us, Duration::ZERO, stitch_t0.elapsed());
+        let d3d11_sync = frame.mark_d3d11_read();
+        let timing = res?;
+        d3d11_sync?;
         self.record_direct_render(timing, total_t0.elapsed());
         Ok(())
     }

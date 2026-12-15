@@ -207,13 +207,28 @@ mod tests {
         let gpu_out: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
         stg.unmap();
         let d64 = d.map(f64::from);
+        // HLSL/DX12 `atan` uses a minimax polynomial approximation (~1.2e-5 ripple on [0, 1],
+        // scaling with d(theta_d)/d(theta) to ~3.7e-5 at theta = 1.47 on AMD DX12, <0.05 px at 4K).
+        let mut max_diff = 0.0_f64;
+        let mut worst = (0.0_f32, 0.0_f32, 0.0_f64);
+        for (&th, &got) in thetas.iter().zip(&gpu_out) {
+            let exp = kb4::theta_d(f64::from(th), &d64);
+            assert!(
+                got.is_finite(),
+                "WGSL KB4 produced non-finite output at theta={th}: got={got} (expected={exp})"
+            );
+            let diff = (f64::from(got) - exp).abs();
+            if diff > max_diff {
+                max_diff = diff;
+                worst = (th, got, exp);
+            }
+        }
         assert!(
-            thetas
-                .iter()
-                .zip(&gpu_out)
-                .all(
-                    |(&th, &got)| (f64::from(got) - kb4::theta_d(f64::from(th), &d64)).abs() < 1e-5
-                )
+            max_diff < 1e-4,
+            "WGSL KB4 diverged from Rust f64 reference: max_diff={max_diff:.3e} at theta={} (got={}, expected={})",
+            worst.0,
+            worst.1,
+            worst.2
         );
     }
 }

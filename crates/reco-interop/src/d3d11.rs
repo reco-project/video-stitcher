@@ -1,4 +1,4 @@
-//! D3D11VA to wgpu zero-copy interop via staging textures.
+//! D3D11VA to wgpu zero-copy interop via staging textures and shared GPU fences.
 //!
 //! Copies FFmpeg's D3D11VA decoded NV12/P010 frames to shared staging textures,
 //! then imports those into wgpu via DX12 shared handles. Eliminates the
@@ -8,38 +8,69 @@
 //!
 //! ```text
 //! D3D11VA decode pool (FFmpeg-owned)
-//!        |  CopySubresourceRegion
+//!        |  CopySubresourceRegion + D3D11 fence Signal (GPU-side)
 //! D3D11 staging texture (SHARED_NTHANDLE, on FFmpeg's D3D11 device)
-//!        |  NT handle -> DX12 OpenSharedHandle
-//! wgpu NV12 texture -> Plane0 (R8Unorm Y) + Plane1 (Rg8Unorm UV)
+//!        |  NT handle -> DX12 OpenSharedHandle + DX12 queue Wait (GPU-side)
+//! wgpu NV12/P010 texture -> Plane0 (R8/R16 Y) + Plane1 (Rg8/Rg16 UV)
 //!        |
-//! stitch render pass
+//! stitch render pass + DX12 queue Signal (GPU-side per-slot reuse fence)
 //! ```
 //!
-//! The staging pool is initialized lazily on the first `stage_frames` call.
-//! It extracts the D3D11 device from the source texture via `GetDevice`,
-//! ensuring staging textures live on the same device as FFmpeg's decode
-//! pool. This avoids cross-device copies which hang on NVIDIA GPUs.
+//! The staging pool is initialized lazily on the first `stage_frames` call
+//! (or eagerly via [`D3d11StagingPool::init_with_retained_device`]). It uses
+//! FFmpeg's D3D11 device so `CopySubresourceRegion` never crosses device
+//! boundaries, which would hang on NVIDIA GPUs. When D3D11.4 shared fences
+//! are unavailable, it falls back to a D3D11 event query and per-slot
+//! `wgpu::SubmissionIndex` waits.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 use crate::format::GpuPixelFormat;
 use crate::gpu::GpuContext;
 
-use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, S_OK};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BOX, D3D11_CREATE_DEVICE_SINGLETHREADED,
-    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_FENCE_FLAG_SHARED, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
     D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Multithread, ID3D11Query, ID3D11Texture2D,
+    ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11Multithread,
+    ID3D11Query, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIResource1;
-use windows::core::Interface;
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent, WaitForSingleObject};
+use windows::core::{Interface, PCWSTR};
+
+/// Cap pinned source batches to stay within FFmpeg's fixed D3D11VA decode pool.
+const MAX_IN_FLIGHT_COPIES: usize = 2;
+
+/// Bounded wait (ms) when draining pending D3D11 copies on teardown.
+const DROP_DRAIN_TIMEOUT_MS: u32 = 5_000;
+
+/// RAII wrapper for a Win32 kernel `HANDLE` (shared NT handle or wait event).
+struct OwnedHandle(HANDLE);
+
+// SAFETY: Win32 kernel handles are process-global identifiers that can be waited on
+// and closed from any thread once ownership is uniquely held here.
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: `OwnedHandle` exclusively owns this live kernel handle.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 /// Retained COM reference to a D3D11 decode device (`ID3D11Device`).
 ///
@@ -81,14 +112,18 @@ impl RetainedD3d11Device {
     }
 }
 
+/// Shared keep-alive pin so `D3d11CameraFrame` can be cloned across async GPU copies.
+struct SharedOwner(#[allow(dead_code)] Mutex<Box<dyn Send>>);
+
 /// One camera's D3D11VA decoded frame: an array texture plus the slice
 /// index within the decode pool.
 ///
 /// Retains the texture and pins the decode slice until staging completes.
+#[derive(Clone)]
 pub struct D3d11CameraFrame {
     pub(crate) texture: Option<ID3D11Texture2D>,
     pub(crate) slice: usize,
-    _owner: Box<dyn Send>,
+    _owner: Arc<SharedOwner>,
 }
 
 impl D3d11CameraFrame {
@@ -107,7 +142,7 @@ impl D3d11CameraFrame {
         Self {
             texture,
             slice,
-            _owner: Box::new(owner),
+            _owner: Arc::new(SharedOwner(Mutex::new(Box::new(owner)))),
         }
     }
 
@@ -184,6 +219,192 @@ fn staging_frame_bytes(
         })
 }
 
+/// Shared per-slot DX12-to-D3D11 read-completion tracker for one [`D3d11StagingPool`].
+#[derive(Clone)]
+pub struct D3d11SlotSync {
+    queue: wgpu::Queue,
+    state: Arc<Mutex<SlotSyncState>>,
+}
+
+struct SlotSyncState {
+    dx12_read_fence: Option<(ID3D12Fence, u64)>,
+    slot_fence_values: Vec<u64>,
+    slot_submissions: Vec<Option<wgpu::SubmissionIndex>>,
+    slot_needs_full_drain: Vec<bool>,
+    slot_generations: Vec<u64>,
+}
+
+impl D3d11SlotSync {
+    fn new(queue: wgpu::Queue, n_slots: usize) -> Self {
+        Self {
+            queue,
+            state: Arc::new(Mutex::new(SlotSyncState {
+                dx12_read_fence: None,
+                slot_fence_values: vec![0; n_slots],
+                slot_submissions: vec![None; n_slots],
+                slot_needs_full_drain: vec![false; n_slots],
+                slot_generations: vec![0; n_slots],
+            })),
+        }
+    }
+
+    /// Record that DX12 work reading `slot` has been submitted on the wgpu queue.
+    pub fn mark_slot_read(&self, slot: usize) -> Result<(), D3d11InteropError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if slot >= state.slot_fence_values.len() {
+            return Err(D3d11InteropError::StagingCopy(
+                "invalid D3D11 staging slot index".into(),
+            ));
+        }
+        state.slot_generations[slot] = state.slot_generations[slot].wrapping_add(1);
+        if let Some((fence, next_value)) = state.dx12_read_fence.as_mut() {
+            *next_value += 1;
+            let value = *next_value;
+            // SAFETY: `queue` is DX12-backed; signaling on `as_raw()` orders after prior submits.
+            let Some(hal_queue) = (unsafe { self.queue.as_hal::<wgpu::hal::api::Dx12>() }) else {
+                state.slot_needs_full_drain[slot] = true;
+                state.slot_fence_values[slot] = 0;
+                return Err(D3d11InteropError::NotDx12);
+            };
+            if let Err(e) = unsafe { hal_queue.as_raw().Signal(&*fence, value) } {
+                state.slot_needs_full_drain[slot] = true;
+                state.slot_fence_values[slot] = 0;
+                return Err(e.into());
+            }
+            state.slot_fence_values[slot] = value;
+            state.slot_submissions[slot] = None;
+        } else {
+            // Submit an empty fence marker while holding the lock so concurrent
+            // readers of the same slot always advance strictly monotonically.
+            let sub = self.queue.submit(std::iter::empty());
+            state.slot_submissions[slot] = Some(sub);
+        }
+        Ok(())
+    }
+}
+
+/// GPU-side D3D11 <-> DX12 shared-fence synchronization state.
+struct SharedFenceSync {
+    context4: ID3D11DeviceContext4,
+    /// D3D11 -> DX12 copy-completion fence (D3D11 signals after copy; DX12 waits).
+    d3d11_copy_fence: ID3D11Fence,
+    dx12_copy_fence: ID3D12Fence,
+    /// DX12 -> D3D11 read-completion fence (D3D11 side; DX12 side lives in `D3d11SlotSync`).
+    d3d11_read_fence: ID3D11Fence,
+    /// Auto-reset Win32 event for sleeping on `d3d11_copy_fence` without CPU spin
+    /// or `ID3D11Multithread` lock contention.
+    copy_event: OwnedHandle,
+    next_copy_value: u64,
+    /// Source frames pinned until `d3d11_copy_fence` reaches their signaled value.
+    in_flight_copies: VecDeque<(u64, Vec<D3d11CameraFrame>)>,
+    /// Source frames whose copy commands were enqueued before a fence `Signal` failure.
+    /// Held until device removal (or leaked on drop while the device is alive) so FFmpeg
+    /// cannot recycle surfaces that the D3D11 command stream may still read.
+    untracked_pins: Vec<Vec<D3d11CameraFrame>>,
+}
+
+impl SharedFenceSync {
+    fn reap_completed(&mut self, device: &ID3D11Device) -> Result<(), D3d11InteropError> {
+        if self.in_flight_copies.is_empty() && self.untracked_pins.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `GetCompletedValue` is free-threaded on `ID3D11Fence` and returns
+        // `u64::MAX` if the D3D11 device was removed.
+        let completed = unsafe { self.d3d11_copy_fence.GetCompletedValue() };
+        if completed == u64::MAX || unsafe { device.GetDeviceRemovedReason() }.is_err() {
+            self.in_flight_copies.clear();
+            self.untracked_pins.clear();
+            return Err(D3d11InteropError::D3d11(
+                "D3D11 device removed while staging frames".into(),
+            ));
+        }
+        while self
+            .in_flight_copies
+            .front()
+            .is_some_and(|&(val, _)| val <= completed)
+        {
+            self.in_flight_copies.pop_front();
+        }
+        Ok(())
+    }
+
+    fn wait_for_copy_value(&self, target: u64, timeout_ms: u32) -> Result<(), D3d11InteropError> {
+        let deadline = (timeout_ms != INFINITE).then(|| {
+            std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms))
+        });
+        loop {
+            // SAFETY: `GetCompletedValue` is free-threaded on `ID3D11Fence`.
+            let completed = unsafe { self.d3d11_copy_fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                return Err(D3d11InteropError::D3d11(
+                    "D3D11 device removed during copy fence wait".into(),
+                ));
+            }
+            if completed >= target {
+                return Ok(());
+            }
+            let wait_ms = match deadline {
+                None => INFINITE,
+                Some(end) => {
+                    let remaining = end.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(D3d11InteropError::StagingCopy(format!(
+                            "D3D11 copy fence wait timed out at {completed} < {target}"
+                        )));
+                    }
+                    u32::try_from(remaining.as_millis())
+                        .unwrap_or(u32::MAX - 1)
+                        .max(1)
+                }
+            };
+            // SAFETY: `copy_event` is an owned auto-reset Win32 event and `d3d11_copy_fence` is live.
+            unsafe {
+                let _ = ResetEvent(self.copy_event.0);
+                self.d3d11_copy_fence
+                    .SetEventOnCompletion(target, self.copy_event.0)?;
+            }
+            let status = unsafe { WaitForSingleObject(self.copy_event.0, wait_ms) };
+            let after = unsafe { self.d3d11_copy_fence.GetCompletedValue() };
+            if after == u64::MAX {
+                return Err(D3d11InteropError::D3d11(
+                    "D3D11 device removed during copy fence wait".into(),
+                ));
+            }
+            if after >= target {
+                return Ok(());
+            }
+            if status != WAIT_OBJECT_0 {
+                return Err(D3d11InteropError::StagingCopy(format!(
+                    "D3D11 copy fence wait did not complete (status {:#x}, completed {after} < {target})",
+                    status.0
+                )));
+            }
+            // A late event from an earlier timed-out target woke the event; keep waiting until
+            // `after >= target` or the overall deadline expires.
+        }
+    }
+
+    fn drain_all(
+        &mut self,
+        device: &ID3D11Device,
+        timeout_ms: u32,
+    ) -> Result<(), D3d11InteropError> {
+        self.reap_completed(device)?;
+        if let Some(&(last_val, _)) = self.in_flight_copies.back() {
+            let res = self.wait_for_copy_value(last_val, timeout_ms);
+            // Release only pins whose completion is confirmed (or all if device was removed).
+            let _ = self.reap_completed(device);
+            return res;
+        }
+        Ok(())
+    }
+}
+
+enum CopySync {
+    SharedFence(SharedFenceSync),
+    EventQuery(ID3D11Query),
+}
+
 /// Lazily-initialized D3D11 staging resources.
 ///
 /// Created on the first `stage_frames` call using the device obtained from
@@ -198,29 +419,113 @@ struct StagingState {
     _wgpu_textures: Vec<wgpu::Texture>,
     y_views: Vec<wgpu::TextureView>,
     uv_views: Vec<wgpu::TextureView>,
-    event_query: ID3D11Query,
+    sync: CopySync,
 }
 
-impl StagingState {
-    fn copy_ready(&self) -> Result<bool, D3d11InteropError> {
-        let mut done = 0i32;
-        let hr = unsafe {
-            (Interface::vtable(&self.context).GetData)(
-                Interface::as_raw(&self.context),
-                Interface::as_raw(&self.event_query),
-                (&mut done as *mut i32).cast::<c_void>(),
-                std::mem::size_of::<i32>() as u32,
-                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-            )
-        };
-        if hr.is_err() {
-            return Err(D3d11InteropError::StagingCopy(format!(
-                "GetData failed: HRESULT {:#x}",
-                hr.0
-            )));
+impl Drop for StagingState {
+    fn drop(&mut self) {
+        if let CopySync::SharedFence(sync) = &mut self.sync {
+            if let Err(e) = sync.drain_all(&self.device, DROP_DRAIN_TIMEOUT_MS) {
+                log::warn!("D3D11VA staging pool drop drain: {e}");
+            }
+            let device_alive = unsafe { self.device.GetDeviceRemovedReason() }.is_ok();
+            if device_alive
+                && (!sync.in_flight_copies.is_empty() || !sync.untracked_pins.is_empty())
+            {
+                log::error!(
+                    "D3D11VA staging pool dropped with {} unconfirmed copy batches on a live device; preserving source pins",
+                    sync.in_flight_copies.len() + sync.untracked_pins.len()
+                );
+                std::mem::forget(std::mem::take(&mut sync.in_flight_copies));
+                std::mem::forget(std::mem::take(&mut sync.untracked_pins));
+            }
         }
-        Ok(hr == S_OK && done != 0)
     }
+}
+
+fn event_query_ready(
+    context: &ID3D11DeviceContext,
+    event_query: &ID3D11Query,
+) -> Result<bool, D3d11InteropError> {
+    let mut done = 0i32;
+    let hr = unsafe {
+        (Interface::vtable(context).GetData)(
+            Interface::as_raw(context),
+            Interface::as_raw(event_query),
+            (&mut done as *mut i32).cast::<c_void>(),
+            std::mem::size_of::<i32>() as u32,
+            D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+        )
+    };
+    if hr.is_err() {
+        return Err(D3d11InteropError::StagingCopy(format!(
+            "GetData failed: HRESULT {:#x}",
+            hr.0
+        )));
+    }
+    Ok(hr == S_OK && done != 0)
+}
+
+/// Create a paired shared D3D11/D3D12 fence on `device5` and `wgpu_device`.
+fn create_shared_fence_pair(
+    device5: &ID3D11Device5,
+    wgpu_device: &wgpu::Device,
+) -> Result<(ID3D11Fence, ID3D12Fence), D3d11InteropError> {
+    use wgpu::hal::api::Dx12;
+
+    let d3d11_fence: ID3D11Fence = unsafe {
+        let mut fence = None;
+        device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence)?;
+        fence.ok_or_else(|| D3d11InteropError::D3d11("CreateFence returned None".into()))?
+    };
+    let shared_handle = OwnedHandle(unsafe {
+        d3d11_fence.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null())?
+    });
+    let dx12_fence: ID3D12Fence = {
+        let hal_device = unsafe {
+            wgpu_device
+                .as_hal::<Dx12>()
+                .ok_or(D3d11InteropError::NotDx12)?
+        };
+        let mut fence: Option<ID3D12Fence> = None;
+        unsafe {
+            hal_device
+                .raw_device()
+                .OpenSharedHandle(shared_handle.0, &mut fence)?;
+        }
+        fence.ok_or_else(|| {
+            D3d11InteropError::D3d11("OpenSharedHandle(ID3D12Fence) returned None".into())
+        })?
+    };
+    Ok((d3d11_fence, dx12_fence))
+}
+
+fn try_create_shared_fence_sync(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    wgpu_device: &wgpu::Device,
+    slot_sync: &D3d11SlotSync,
+) -> Result<SharedFenceSync, D3d11InteropError> {
+    let device5: ID3D11Device5 = device.cast()?;
+    let context4: ID3D11DeviceContext4 = context.cast()?;
+    let (d3d11_copy_fence, dx12_copy_fence) = create_shared_fence_pair(&device5, wgpu_device)?;
+    let (d3d11_read_fence, dx12_read_fence) = create_shared_fence_pair(&device5, wgpu_device)?;
+    let copy_event = OwnedHandle(unsafe { CreateEventW(None, false, false, PCWSTR::null())? });
+    slot_sync
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .dx12_read_fence = Some((dx12_read_fence, 0));
+    Ok(SharedFenceSync {
+        context4,
+        d3d11_copy_fence,
+        dx12_copy_fence,
+        d3d11_read_fence,
+        copy_event,
+        next_copy_value: 0,
+        in_flight_copies: VecDeque::with_capacity(MAX_IN_FLIGHT_COPIES),
+        untracked_pins: Vec::new(),
+    })
 }
 
 /// NV12/P010 staging pool for D3D11VA -> wgpu zero-copy.
@@ -234,13 +539,16 @@ impl StagingState {
 /// `CopySubresourceRegion` never crosses device boundaries, which would
 /// hang on NVIDIA hardware.
 pub struct D3d11StagingPool {
-    /// wgpu device, needed for DX12 shared handle import during lazy init.
+    /// wgpu device and queue, needed for DX12 shared-handle import and GPU-side fence sync.
     wgpu_device: wgpu::Device,
+    wgpu_queue: wgpu::Queue,
     source_sizes: Vec<(u32, u32)>,
     /// Number of complete frame-set slots.
     n_slots: usize,
     /// Per-camera pixel formats (NV12 8-bit or P010 10-bit).
     pixel_formats: Vec<GpuPixelFormat>,
+    /// Shared per-slot DX12 read-completion tracker.
+    slot_sync: D3d11SlotSync,
     /// Lazily initialized on first `stage_frames` call.
     state: Option<StagingState>,
 }
@@ -292,11 +600,33 @@ impl D3d11StagingPool {
 
         Ok(Self {
             wgpu_device: gpu.device().clone(),
+            wgpu_queue: gpu.queue().clone(),
             source_sizes: source_sizes.to_vec(),
             n_slots,
             pixel_formats: pixel_formats.to_vec(),
+            slot_sync: D3d11SlotSync::new(gpu.queue().clone(), n_slots),
             state: None,
         })
+    }
+
+    /// Clone a lightweight handle for notifying this pool when DX12 reads complete on a slot.
+    pub fn slot_sync(&self) -> D3d11SlotSync {
+        self.slot_sync.clone()
+    }
+
+    /// Record that DX12 work reading `slot` has been submitted on the wgpu queue.
+    pub fn mark_slot_read(&self, slot: usize) -> Result<(), D3d11InteropError> {
+        self.slot_sync.mark_slot_read(slot)
+    }
+
+    /// Wait for all in-flight asynchronous D3D11 staging copies to finish and release their sources.
+    pub fn drain_in_flight_copies(&mut self) -> Result<(), D3d11InteropError> {
+        if let Some(state) = self.state.as_mut()
+            && let CopySync::SharedFence(sync) = &mut state.sync
+        {
+            sync.drain_all(&state.device, DROP_DRAIN_TIMEOUT_MS)?;
+        }
+        Ok(())
     }
 
     /// Eagerly allocate staging textures and wgpu DX12 imports on `device`,
@@ -347,17 +677,6 @@ impl D3d11StagingPool {
         let context = unsafe { device.GetImmediateContext()? };
 
         log::info!("D3D11VA staging pool: using FFmpeg's device with multithread protection");
-
-        // Create event query for staging copy synchronization.
-        let query_desc = D3D11_QUERY_DESC {
-            Query: D3D11_QUERY_EVENT,
-            MiscFlags: 0,
-        };
-        let event_query: ID3D11Query = unsafe {
-            let mut query = None;
-            device.CreateQuery(&query_desc, Some(&mut query))?;
-            query.ok_or_else(|| D3d11InteropError::D3d11("CreateQuery returned None".into()))?
-        };
 
         // Create staging textures with shared handles on FFmpeg's device.
         let base_desc = D3D11_TEXTURE2D_DESC {
@@ -422,10 +741,11 @@ impl D3d11StagingPool {
                 })?
             };
 
-            // The NT handle is needed only during DX12 import.
+            // The NT handle is needed only during DX12 import and is closed on drop.
             let dxgi_resource: IDXGIResource1 = staging.cast()?;
-            let handle: HANDLE =
-                unsafe { dxgi_resource.CreateSharedHandle(None, GENERIC_ALL.0, None)? };
+            let handle = OwnedHandle(unsafe {
+                dxgi_resource.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null())?
+            });
 
             // Import into wgpu via DX12 HAL. create_texture_from_hal can panic
             // through wgpu's uncaptured-error handler on a bad/post-OOM device
@@ -433,15 +753,13 @@ impl D3d11StagingPool {
             let import_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 import_d3d11_shared_handle(
                     &self.wgpu_device,
-                    handle,
+                    handle.0,
                     width,
                     height,
                     pixel_format.wgpu_format(),
                 )
             }));
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
+            drop(handle);
             let wgpu_texture = match import_result {
                 Ok(Ok(tex)) => tex,
                 Ok(Err(e)) => return Err(e),
@@ -484,12 +802,39 @@ impl D3d11StagingPool {
             uv_views.push(uv_view);
         }
 
-        log::info!(
-            "D3D11VA staging pool ready: {:?} {:?}, {} frame slots (same-device)",
-            self.source_sizes,
-            self.pixel_formats,
-            self.n_slots
-        );
+        let sync = match try_create_shared_fence_sync(
+            &device,
+            &context,
+            &self.wgpu_device,
+            &self.slot_sync,
+        ) {
+            Ok(fence_sync) => {
+                log::info!(
+                    "D3D11VA staging pool ready: {:?} {:?}, {} frame slots (shared GPU fences)",
+                    self.source_sizes,
+                    self.pixel_formats,
+                    self.n_slots
+                );
+                CopySync::SharedFence(fence_sync)
+            }
+            Err(e) => {
+                log::warn!(
+                    "D3D11VA shared GPU fences unavailable ({e}); falling back to D3D11 event query + per-slot DX12 submission sync"
+                );
+                let query_desc = D3D11_QUERY_DESC {
+                    Query: D3D11_QUERY_EVENT,
+                    MiscFlags: 0,
+                };
+                let event_query: ID3D11Query = unsafe {
+                    let mut query = None;
+                    device.CreateQuery(&query_desc, Some(&mut query))?;
+                    query.ok_or_else(|| {
+                        D3d11InteropError::D3d11("CreateQuery returned None".into())
+                    })?
+                };
+                CopySync::EventQuery(event_query)
+            }
+        };
 
         self.state = Some(StagingState {
             device,
@@ -498,7 +843,7 @@ impl D3d11StagingPool {
             _wgpu_textures: wgpu_textures,
             y_views,
             uv_views,
-            event_query,
+            sync,
         });
 
         Ok(())
@@ -520,15 +865,21 @@ impl D3d11StagingPool {
         Ok(unsafe { source.GetDevice()? } == state.device)
     }
 
-    /// Copy one complete frame set and await GPU completion before releasing its sources.
+    /// Stage one complete frame set into `slot` and synchronize D3D11 <-> DX12 ownership.
     ///
     /// All sources must belong to the same decode device. Source textures may be
     /// decoder-aligned, but only each camera's configured image extent is copied.
+    ///
+    /// With D3D11.4 shared fences, both prior-read slot reuse and D3D11 -> DX12
+    /// handoff execute asynchronously on the GPU, while source slices remain pinned
+    /// until their D3D11 copy fence signals (bounded to `MAX_IN_FLIGHT_COPIES`).
     pub fn stage_frames(
         &mut self,
         frames: &[D3d11CameraFrame],
         slot: usize,
     ) -> Result<(), D3d11InteropError> {
+        use wgpu::hal::api::Dx12;
+
         if slot >= self.n_slots || frames.len() != self.source_sizes.len() {
             return Err(D3d11InteropError::StagingCopy(
                 "invalid frame slot or camera count".into(),
@@ -565,8 +916,104 @@ impl D3d11StagingPool {
                     self.pixel_formats[camera],
                 )?;
             }
-            self.ensure_initialized(&sources[0])?;
-            let state = self.state.as_ref().unwrap();
+            self.ensure_initialized(sources[0])?;
+            let state = self.state.as_mut().unwrap();
+            let max_in_flight = self.n_slots.clamp(1, MAX_IN_FLIGHT_COPIES);
+
+            // 1. Synchronize against DX12's prior read of THIS slot only (never stalling
+            //    on fresh slots or unrelated in-flight DX12 frames), and bound pinned sources.
+            loop {
+                let drain_gen = {
+                    let s = self
+                        .slot_sync
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    s.slot_needs_full_drain[slot].then_some(s.slot_generations[slot])
+                };
+                let Some(seen_gen) = drain_gen else {
+                    break;
+                };
+                self.wgpu_device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .map_err(|e| {
+                        D3d11InteropError::StagingCopy(format!("DX12 slot drain wait failed: {e}"))
+                    })?;
+                let mut s = self
+                    .slot_sync
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if s.slot_generations[slot] == seen_gen {
+                    s.slot_needs_full_drain[slot] = false;
+                    s.slot_submissions[slot] = None;
+                    break;
+                }
+            }
+            match &mut state.sync {
+                CopySync::SharedFence(sync) => {
+                    sync.reap_completed(&state.device)?;
+                    while sync.in_flight_copies.len() >= max_in_flight {
+                        let oldest = sync.in_flight_copies.front().expect("non-empty").0;
+                        sync.wait_for_copy_value(oldest, INFINITE)?;
+                        sync.reap_completed(&state.device)?;
+                    }
+                    let required_read = self
+                        .slot_sync
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .slot_fence_values[slot];
+                    if required_read > 0 {
+                        let completed_read = sync.d3d11_read_fence.GetCompletedValue();
+                        if completed_read == u64::MAX {
+                            return Err(D3d11InteropError::D3d11(
+                                "DX12/D3D11 read fence reports device removed".into(),
+                            ));
+                        }
+                        if completed_read < required_read {
+                            // GPU-side wait on D3D11 queue until DX12 finishes reading `slot`.
+                            sync.context4.Wait(&sync.d3d11_read_fence, required_read)?;
+                        }
+                    }
+                }
+                CopySync::EventQuery(_) => loop {
+                    let pending = {
+                        let s = self
+                            .slot_sync
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        s.slot_submissions[slot]
+                            .clone()
+                            .map(|sub| (sub, s.slot_generations[slot]))
+                    };
+                    let Some((sub, seen_gen)) = pending else {
+                        break;
+                    };
+                    self.wgpu_device
+                        .poll(wgpu::PollType::Wait {
+                            submission_index: Some(sub),
+                            timeout: None,
+                        })
+                        .map_err(|e| {
+                            D3d11InteropError::StagingCopy(format!(
+                                "DX12 slot submission wait failed: {e}"
+                            ))
+                        })?;
+                    let mut s = self
+                        .slot_sync
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if s.slot_generations[slot] == seen_gen {
+                        s.slot_submissions[slot] = None;
+                        break;
+                    }
+                },
+            }
+
+            // 2. Enqueue per-camera D3D11 texture copies into `slot`.
             for (camera, (&src, frame)) in sources.iter().zip(frames).enumerate() {
                 let (width, height) = self.source_sizes[camera];
                 let region = D3D11_BOX {
@@ -588,12 +1035,39 @@ impl D3d11StagingPool {
                     Some(&region),
                 );
             }
-            state.context.End(&state.event_query);
-            state.context.Flush();
-            // Keep the decoded slices pinned while the query is pending.
-            // The caller publishes the slot only after the complete set is ready.
-            while !state.copy_ready()? {
-                std::thread::yield_now();
+
+            // 3. Hand off staged textures from D3D11 to DX12.
+            match &mut state.sync {
+                CopySync::SharedFence(sync) => {
+                    sync.next_copy_value += 1;
+                    let value = sync.next_copy_value;
+                    if let Err(e) = sync.context4.Signal(&sync.d3d11_copy_fence, value) {
+                        state.context.Flush();
+                        if state.device.GetDeviceRemovedReason().is_ok() {
+                            sync.untracked_pins.push(frames.to_vec());
+                        }
+                        return Err(e.into());
+                    }
+                    state.context.Flush();
+                    // Pin source slices until `d3d11_copy_fence` reaches `value`.
+                    sync.in_flight_copies.push_back((value, frames.to_vec()));
+                    // Enqueue GPU-side wait on wgpu's DX12 queue before any render/compute
+                    // submission can sample `slot`.
+                    let hal_queue = self
+                        .wgpu_queue
+                        .as_hal::<Dx12>()
+                        .ok_or(D3d11InteropError::NotDx12)?;
+                    hal_queue.as_raw().Wait(&sync.dx12_copy_fence, value)?;
+                }
+                CopySync::EventQuery(event_query) => {
+                    state.context.End(&*event_query);
+                    state.context.Flush();
+                    // Keep the decoded slices pinned while the query is pending.
+                    // The caller publishes the slot only after the complete set is ready.
+                    while !event_query_ready(&state.context, event_query)? {
+                        std::thread::yield_now();
+                    }
+                }
             }
         }
 
@@ -625,7 +1099,7 @@ impl D3d11StagingPool {
     }
 }
 
-/// Import a D3D11 shared handle into wgpu as an NV12 texture.
+/// Import a D3D11 shared handle into wgpu as an NV12/P010 texture.
 ///
 /// # Safety
 /// `handle` must be a valid NT shared handle from `CreateSharedHandle`.
@@ -760,6 +1234,7 @@ mod tests {
                     assert!(pool.stage_frames(&[], 0).is_err());
                     assert!(pool.stage_frames(&null_frames, capacity).is_err());
                     assert!(pool.stage_frames(&null_frames, 0).is_err());
+                    assert!(pool.mark_slot_read(capacity).is_err());
                     assert!(pool.state.is_none());
                     assert!(pool.views(0).is_none());
                 }
