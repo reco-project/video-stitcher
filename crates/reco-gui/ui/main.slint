@@ -385,6 +385,7 @@ export component RecoApp inherits Window {
     callback pick-prefs-model();
     callback open-website();
     callback open-forum();
+    callback open-logs-folder();
     callback open-update-page();
     in-out property <bool> prefs-telemetry-enabled: false;
     in-out property <bool> prefs-dark-mode: true;
@@ -2379,7 +2380,7 @@ export component RecoApp inherits Window {
         if root.shortcuts-dialog-open: Rectangle {
 
                 Rectangle {
-                    width: 420px;
+                    width: 460px;
                     height: 400px;
                     background: Theme.bg-surface;
                     border-radius: 12px;
@@ -2450,6 +2451,13 @@ export component RecoApp inherits Window {
                                 text: "Forum";
                                 clicked => {
                                     root.open-forum();
+                                }
+                            }
+
+                            Button {
+                                text: "Open Logs Folder";
+                                clicked => {
+                                    root.open-logs-folder();
                                 }
                             }
 
@@ -2736,7 +2744,17 @@ export component RecoApp inherits Window {
 
                         HorizontalLayout {
                             spacing: 8px;
-                            alignment: end;
+                            Button {
+                                text: "Open Logs Folder";
+                                clicked => {
+                                    root.open-logs-folder();
+                                }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+
                             Button {
                                 text: "Cancel";
                                 clicked => {

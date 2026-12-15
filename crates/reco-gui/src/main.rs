@@ -16,6 +16,7 @@ mod calibration_job;
 mod coverage_worker;
 mod export;
 mod field_editor;
+mod logging;
 mod network;
 mod playback;
 mod preview;
@@ -340,10 +341,19 @@ fn ai_capability_summary() -> (String, bool) {
 use crate::export::ExportOutcome;
 
 fn build_bug_report(state: &AppState, app_weak: &slint::Weak<RecoApp>) -> String {
+    build_bug_report_with_log_path(state, app_weak, logging::log_file_path().as_deref())
+}
+
+fn build_bug_report_with_log_path(
+    state: &AppState,
+    app_weak: &slint::Weak<RecoApp>,
+    log_path: Option<&std::path::Path>,
+) -> String {
     let gpu = state
         .bridge
         .as_ref()
         .and_then(|b| b.session().gpu())
+        .or(state.shared_gpu.as_ref())
         .map(|g| format!("{} ({:?})", g.gpu_name(), g.backend_name()))
         .unwrap_or_else(|| "no GPU context".into());
 
@@ -418,19 +428,16 @@ fn build_bug_report(state: &AppState, app_weak: &slint::Weak<RecoApp>) -> String
         report.push_str(&format!("\n## Files\n- Calibration: {name}\n"));
     }
 
-    if let Some(log_path) = log_file_path()
-        && let Ok(contents) = std::fs::read_to_string(&log_path)
+    if let Some(log_path) = log_path
+        && let Some(tail) = logging::read_log_tail(log_path, 200)
     {
-        let lines: Vec<&str> = contents.lines().collect();
-        let tail = if lines.len() > 200 {
-            &lines[lines.len() - 200..]
-        } else {
-            &lines
-        };
+        let scrubbed = logging::scrub_log_lines_for_bug_report(&tail);
         report.push_str("\n## Log (last 200 lines)\n```\n");
-        for line in tail {
-            report.push_str(line);
-            report.push('\n');
+        if !scrubbed.is_empty() {
+            report.push_str(&scrubbed);
+            if !scrubbed.ends_with('\n') {
+                report.push('\n');
+            }
         }
         report.push_str("```\n");
     }
@@ -2267,15 +2274,13 @@ struct TracingGuard {
 /// loggers writing to the same stderr.
 fn init_tracing() -> TracingGuard {
     #[cfg(not(debug_assertions))]
-    let log_path = log_file_path();
+    let log_path = logging::log_file_path();
     #[cfg(debug_assertions)]
     let log_path = None;
     init_tracing_with_log_path(log_path)
 }
 
-fn init_tracing_with_log_path(
-    #[cfg_attr(debug_assertions, allow(unused_variables))] log_path: Option<PathBuf>,
-) -> TracingGuard {
+fn init_tracing_with_log_path(log_path: Option<PathBuf>) -> TracingGuard {
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
     let make_filter = || {
@@ -2296,33 +2301,17 @@ fn init_tracing_with_log_path(
     let (chrome_layer, guard): (Option<tracing_subscriber::layer::Identity>, TracingGuard) =
         (None, TracingGuard {});
 
-    // In release builds, write logs to a file so bug reports have context.
-    // Debug builds just use stderr.
-    #[cfg(not(debug_assertions))]
     if let Some(log_path) = log_path {
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // Truncate if over 2 MB to prevent unbounded growth, otherwise append
-        // so crash logs survive a restart.
-        if log_path
-            .metadata()
-            .map(|m| m.len() > 2_000_000)
-            .unwrap_or(false)
-        {
-            let _ = std::fs::remove_file(&log_path);
-        }
-        let file_result = std::fs::File::options()
-            .create(true)
-            .append(true)
-            .open(&log_path);
-        if let Err(ref e) = file_result {
+        let writer_result =
+            logging::RotatingLogWriter::open(log_path.clone(), logging::LOG_MAX_BYTES);
+        if let Err(ref e) = writer_result {
             eprintln!(
                 "Warning: could not open log file {}: {e}",
                 log_path.display()
             );
         }
-        if let Ok(file) = file_result {
+        if let Ok(writer) = writer_result {
+            let writer = Mutex::new(writer);
             // Windows: file only (stderr is detached by windows_subsystem="windows").
             // Mac/Linux: file + stderr (user may launch from terminal).
             #[cfg(target_os = "windows")]
@@ -2334,16 +2323,14 @@ fn init_tracing_with_log_path(
                             .with_target(true)
                             .with_level(true)
                             .with_ansi(false)
-                            .with_writer(file)
+                            .with_writer(writer)
                             .with_filter(make_filter()),
                     )
                     .try_init();
-                eprintln!("Log file: {}", log_path.display());
                 return guard;
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let file = std::sync::Mutex::new(file);
                 let _ = tracing_subscriber::registry()
                     .with(chrome_layer)
                     .with(
@@ -2351,7 +2338,7 @@ fn init_tracing_with_log_path(
                             .with_target(true)
                             .with_level(true)
                             .with_ansi(false)
-                            .with_writer(file)
+                            .with_writer(writer)
                             .with_filter(make_filter()),
                     )
                     .with(
@@ -2374,41 +2361,22 @@ fn init_tracing_with_log_path(
             fmt::layer()
                 .with_target(true)
                 .with_level(true)
+                .with_writer(std::io::stderr)
                 .with_filter(make_filter()),
         )
         .try_init();
     guard
 }
 
-/// Platform-appropriate log file path.
-///
-/// - Windows: next to executable (`reco-gui.log`)
-/// - macOS: `~/Library/Logs/reco-gui.log`
-/// - Linux: `~/.local/state/reco/reco-gui.log` (XDG_STATE_HOME)
-fn log_file_path() -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("reco-gui.log")))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var("HOME")
-            .ok()
-            .map(|h| std::path::PathBuf::from(h).join("Library/Logs/reco-gui.log"))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::env::var("XDG_STATE_HOME")
-            .ok()
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| std::path::PathBuf::from(h).join(".local/state"))
-            })
-            .map(|d| d.join("reco/reco-gui.log"))
+#[cfg(target_os = "linux")]
+fn quiet_libva_info_by_default() {
+    if std::env::var_os("LIBVA_MESSAGING_LEVEL").is_none() {
+        // SAFETY: Runs at GUI process startup before tracing, GPU, or FFmpeg
+        // worker threads are spawned. Callers can still opt back into libva
+        // info logs by setting `LIBVA_MESSAGING_LEVEL` explicitly.
+        unsafe {
+            std::env::set_var("LIBVA_MESSAGING_LEVEL", "1");
+        }
     }
 }
 
@@ -2479,6 +2447,8 @@ fn select_preview_gpu() -> anyhow::Result<Option<GpuContext>> {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    quiet_libva_info_by_default();
     let _tracing_guard = init_tracing();
     install_panic_hook();
     reco_io::init();
@@ -2949,6 +2919,20 @@ fn main() -> anyhow::Result<()> {
 
     app.on_open_forum(|| {
         let _ = open::that("https://forum.reco-project.org/");
+    });
+
+    let state_ref = Rc::clone(&state);
+    let app_weak = app.as_weak();
+    app.on_open_logs_folder(move || {
+        if let Err(err) = logging::open_logs_folder_with(logging::log_dir(), |p| open::that(p)) {
+            log::warn!("{err}");
+            let mut s = state_ref.borrow_mut();
+            s.toasts
+                .push(Severity::Warn, "Could not open logs folder", err);
+            if let Some(app) = app_weak.upgrade() {
+                crate::toast::sync_to_ui(&s.toasts, &app);
+            }
+        }
     });
 
     // User-initiated via the toolbar button (`update-available` in main.slint)
@@ -5341,5 +5325,89 @@ mod logging_tests {
             combined.contains("0:"),
             "missing captured backtrace frame in output: {combined}"
         );
+    }
+
+    #[test]
+    fn bug_report_uses_shared_gpu_and_redacts_paths_and_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("reco-gui.log");
+        let prev_path = crate::logging::prev_log_path(&log_path);
+        std::fs::write(
+            &prev_path,
+            "ERROR Prior crash opening C:\\Users\\Charlie\\Videos\\left.mp4 from rtsp://admin:pw@10.0.0.5:554/ch1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &log_path,
+            "INFO Loaded /home/alice/match.mp4 and /Users/bob/cal.json\n\
+             INFO Stream rtmps://live.example.com/app/secret_stream_key\n",
+        )
+        .unwrap();
+
+        let mut state = crate::AppState::new(Default::default());
+        state.calibration_path = Some(std::path::PathBuf::from("/home/alice/matches/stadium.json"));
+
+        let no_gpu_report =
+            crate::build_bug_report_with_log_path(&state, &slint::Weak::default(), Some(&log_path));
+        assert!(
+            no_gpu_report.contains("- GPU: no GPU context\n"),
+            "{no_gpu_report}"
+        );
+        assert!(
+            no_gpu_report.contains("- Calibration: stadium.json\n"),
+            "{no_gpu_report}"
+        );
+        assert!(!no_gpu_report.contains("alice"), "{no_gpu_report}");
+        assert!(!no_gpu_report.contains("bob"), "{no_gpu_report}");
+        assert!(!no_gpu_report.contains("Charlie"), "{no_gpu_report}");
+        assert!(!no_gpu_report.contains("admin:pw"), "{no_gpu_report}");
+        assert!(
+            !no_gpu_report.contains("secret_stream_key"),
+            "{no_gpu_report}"
+        );
+        assert!(
+            no_gpu_report.contains("Prior crash opening <HOME>/Videos\\left.mp4"),
+            "{no_gpu_report}"
+        );
+        assert!(
+            no_gpu_report.contains("rtsp://<redacted>@10.0.0.5:554/ch1"),
+            "{no_gpu_report}"
+        );
+        assert!(
+            no_gpu_report.contains("rtmps://live.example.com/app/<redacted>"),
+            "{no_gpu_report}"
+        );
+        assert!(
+            no_gpu_report.contains("Loaded <HOME>/match.mp4 and <HOME>/cal.json"),
+            "{no_gpu_report}"
+        );
+
+        match reco_core::gpu::GpuContext::new_blocking() {
+            Ok(gpu) => {
+                let expected_gpu =
+                    format!("- GPU: {} ({:?})\n", gpu.gpu_name(), gpu.backend_name());
+                state.shared_gpu = Some(gpu);
+                let gpu_report = crate::build_bug_report_with_log_path(
+                    &state,
+                    &slint::Weak::default(),
+                    Some(&log_path),
+                );
+                assert!(
+                    gpu_report.contains(&expected_gpu),
+                    "expected {expected_gpu:?} in:\n{gpu_report}"
+                );
+                assert!(!gpu_report.contains("no GPU context"), "{gpu_report}");
+            }
+            Err(
+                error @ (reco_core::gpu::GpuError::NoAdapter
+                | reco_core::gpu::GpuError::AdapterRequest(_)),
+            ) => {
+                assert!(
+                    std::env::var("RECO_REQUIRE_GPU").is_err(),
+                    "GPU required: {error}"
+                );
+            }
+            Err(error) => panic!("GPU init: {error}"),
+        }
     }
 }
