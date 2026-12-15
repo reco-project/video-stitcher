@@ -22,7 +22,7 @@ Rate-controlled hardware encoders share one codec-level 1080p30 8-bit baseline (
 - **Default GOP** — Offline exports default to a 2-second keyframe interval (`round(fps × 2)`) unless `--gop` / `gop_size` is explicitly configured.
 - **Offline B-frames (`bf=2`)** — Enabled automatically on non-fragmented local file exports (MP4, MOV, MKV) for H.264/HEVC NVENC and QuickSync, HEVC VideoToolbox, `libx264`, and `libx265` (option invariants covered by `crates/reco-io/src/ffmpeg/encoder/tests/catalog_invariants.rs`; monotonic DTS and `DTS <= PTS` packet ordering covered by `vfr_timing_invalid_pts_rejection_and_b_frame_dts_ordering` in `crates/reco-io/tests/encoder_pipeline.rs`). If a hardware driver rejects B-frames at open time, Reco retries the same encoder with `bf=0` before falling back to the next candidate (`crates/reco-io/src/ffmpeg/encoder.rs`).
 - **Zero-reorder paths (`bf=0`)** — Live RTMP/RTMPS streams, FLV, fragmented MP4 (`Mp4Fragmented`), and low-latency preview/replay recording enforce `bf=0` (`DTS == PTS`). H.264 VideoToolbox, VAAPI, AMF, MediaFoundation, V4L2 M2M, and MediaCodec also emit `bf=0` for driver stability.
-- **AV1 reordering** — AV1 encoders (`av1_nvenc`, `av1_qsv`, `av1_amf`, `av1_vaapi`, `libsvtav1`, `libaom-av1`) manage alt-ref / internal frame reordering natively (`codec-managed`, `bf` omitted).
+- **AV1 reordering** — Software AV1 encoders (`libsvtav1`, `libaom-av1`) manage alt-ref / internal frame reordering natively (`codec-managed`, `bf` omitted). Hardware AV1 encoders (`av1_nvenc`, `av1_qsv`, `av1_amf`, `av1_vaapi`) omit `bf` on offline exports (`offline-codec-managed`) and emit `bf=0` on live/fragmented/low-latency outputs or when retrying an offline open failure (such as short GOPs).
 
 ## Pre-Encode Sampling & Chroma Siting
 
@@ -39,7 +39,7 @@ Rate-controlled hardware encoders share one codec-level 1080p30 8-bit baseline (
 
 ## Video Encoders
 
-Encoders are tried in hardware-first order within each codec.
+Encoders are tried in hardware-first order within each codec (`hevc_mf` is excluded from automatic selection and requires explicit `--encoder hevc_mf`).
 
 <!-- generated:encoders -->
 

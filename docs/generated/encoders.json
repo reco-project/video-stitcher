@@ -291,7 +291,7 @@
       "main10": false,
       "staging_10bit": null,
       "numeric_quality": true,
-      "b_frame_policy": "codec-managed",
+      "b_frame_policy": "offline(codec-managed)",
       "max_width": 8192,
       "max_height": 8192,
       "presets_1080p": "Fast: 5/8M CQ32 (p3) · Bal: 7/11M CQ27 (p4) · High: 12/18M CQ22 (p5)"
@@ -305,7 +305,7 @@
       "main10": false,
       "staging_10bit": null,
       "numeric_quality": true,
-      "b_frame_policy": "codec-managed",
+      "b_frame_policy": "offline(codec-managed)",
       "max_width": 8192,
       "max_height": 8192,
       "presets_1080p": "Fast: Q32 (max 8M) · Bal: Q27 (max 11M) · High: Q22 (max 18M)"
@@ -319,7 +319,7 @@
       "main10": false,
       "staging_10bit": null,
       "numeric_quality": true,
-      "b_frame_policy": "codec-managed",
+      "b_frame_policy": "offline(codec-managed)",
       "max_width": 8192,
       "max_height": 4320,
       "presets_1080p": "CQP 32 / 27 / 22"
@@ -333,7 +333,7 @@
       "main10": false,
       "staging_10bit": null,
       "numeric_quality": true,
-      "b_frame_policy": "codec-managed",
+      "b_frame_policy": "offline(codec-managed)",
       "max_width": 8192,
       "max_height": 8192,
       "presets_1080p": "CQP q_index 140 / 120 / 100"

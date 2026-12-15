@@ -157,7 +157,14 @@ impl EncoderFamily {
                 }
             }
             Self::VideoToolbox => cfg!(target_os = "macos"),
-            Self::Amf | Self::MediaFoundation => cfg!(target_os = "windows"),
+            Self::Amf => cfg!(target_os = "windows"),
+            // Windows HEVC MediaFoundation MFTs can pass `avcodec_open2` and abort on
+            // frame 0 with `E_FAIL (0x80004005)` across rate-control modes; keep `hevc_mf`
+            // selectable via explicit `--encoder hevc_mf` so auto HEVC falls back to
+            // `libx265` when vendor hardware encoders fail.
+            Self::MediaFoundation => {
+                cfg!(target_os = "windows") && media_foundation_auto_allowed(name)
+            }
             Self::Vaapi | Self::V4l2M2m => cfg!(target_os = "linux"),
             Self::MediaCodec => cfg!(target_os = "android"),
             Self::Software => true,
@@ -204,6 +211,10 @@ pub(super) fn vaapi_peer_encoder(name: &str) -> Option<&'static str> {
     }
 }
 
+pub(super) fn media_foundation_auto_allowed(name: &str) -> bool {
+    name != "hevc_mf"
+}
+
 /// Standardized 1080p30 `[fast, balanced, high]` `(target_mbps, maxrate_mbps)` budgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CodecBitrateBudget {
@@ -238,7 +249,10 @@ pub(super) const ALL_BITRATE_BUDGETS: &[CodecBitrateBudget] = &[
 pub(super) enum BFramePolicy {
     /// Up to `n` B-frames on offline exports; `bf=0` on live/low-latency outputs.
     Offline(u32),
-    /// Codec manages internal reordering (AV1); omit `bf`.
+    /// Codec manages internal reordering offline (omit `bf`), with `bf=0` on
+    /// live/low-latency outputs or open-time fallback (e.g. short GOP on hardware AV1).
+    OfflineCodecManaged,
+    /// Codec manages internal reordering natively (software AV1); always omit `bf`.
     CodecManaged,
     /// Always emit `bf=0`.
     Disabled,
@@ -249,14 +263,26 @@ impl BFramePolicy {
         match self {
             Self::Offline(n) if allow_offline_b_frames => Some(n),
             Self::Offline(_) | Self::Disabled => Some(0),
+            Self::OfflineCodecManaged if allow_offline_b_frames => None,
+            Self::OfflineCodecManaged => Some(0),
             Self::CodecManaged => None,
         }
+    }
+
+    pub(super) const fn can_retry_without_bf(self, allow_offline_b_frames: bool) -> bool {
+        allow_offline_b_frames
+            && match self {
+                Self::Offline(n) => n > 0,
+                Self::OfflineCodecManaged => true,
+                Self::CodecManaged | Self::Disabled => false,
+            }
     }
 
     #[cfg(test)]
     pub(super) fn label(self) -> String {
         match self {
             Self::Offline(n) => format!("offline({n})"),
+            Self::OfflineCodecManaged => "offline(codec-managed)".into(),
             Self::CodecManaged => "codec-managed".into(),
             Self::Disabled => "disabled".into(),
         }
@@ -623,7 +649,7 @@ pub(crate) const ALL_ENCODERS: &[EncoderSpec] = &[
             spatial_aq: true,
             temporal_aq: false,
         },
-        BFramePolicy::CodecManaged,
+        BFramePolicy::OfflineCodecManaged,
         (8192, 8192),
     ),
     EncoderSpec::new(
@@ -635,7 +661,7 @@ pub(crate) const ALL_ENCODERS: &[EncoderSpec] = &[
             gq: AV1_CQ,
             profile: None,
         },
-        BFramePolicy::CodecManaged,
+        BFramePolicy::OfflineCodecManaged,
         (8192, 8192),
     ),
     EncoderSpec::new(
@@ -644,7 +670,7 @@ pub(crate) const ALL_ENCODERS: &[EncoderSpec] = &[
         EncoderFamily::Amf,
         StagingMode::Nv12,
         QualityModel::AmfCqp { qp: AV1_CQ },
-        BFramePolicy::CodecManaged,
+        BFramePolicy::OfflineCodecManaged,
         (8192, 4320),
     ),
     EncoderSpec::new(
@@ -657,7 +683,7 @@ pub(crate) const ALL_ENCODERS: &[EncoderSpec] = &[
             use_global_quality: true,
             profile: None,
         },
-        BFramePolicy::CodecManaged,
+        BFramePolicy::OfflineCodecManaged,
         (8192, 8192),
     ),
     EncoderSpec::new(

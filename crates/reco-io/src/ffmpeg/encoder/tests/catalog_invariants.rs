@@ -8,7 +8,7 @@ use ffmpeg_next::{self as ffmpeg, codec, format::Pixel};
 
 use super::super::catalog::{
     ALL_ENCODERS, BFramePolicy, CodecBitrateBudget, EncoderFamily, QualityModel, find_encoder_spec,
-    specs_for_codec, vaapi_peer_encoder, validate_selection,
+    media_foundation_auto_allowed, specs_for_codec, vaapi_peer_encoder, validate_selection,
 };
 use super::super::container::{ContainerPolicy, HVC1_CODEC_TAG, OutputColor};
 use super::super::options::{
@@ -109,6 +109,16 @@ fn catalog_order_staging_and_vaapi_peer_invariants() {
     assert_eq!(vaapi_peer_encoder("hevc_qsv"), Some("hevc_vaapi"));
     assert_eq!(vaapi_peer_encoder("av1_qsv"), Some("av1_vaapi"));
     assert_eq!(vaapi_peer_encoder("h264_nvenc"), None);
+
+    // `hevc_mf` is excluded from automatic selection while remaining usable explicitly.
+    assert!(media_foundation_auto_allowed("h264_mf"));
+    assert!(!media_foundation_auto_allowed("hevc_mf"));
+    assert!(
+        !find_encoder_spec("hevc_mf")
+            .unwrap()
+            .auto_candidate_allowed(BitDepth::Eight)
+    );
+    assert!(validate_selection("hevc_mf", &EncoderConfig::default()).is_ok());
 }
 
 #[test]
@@ -301,14 +311,28 @@ fn bframes_live_mode_gop_and_preset_override() {
                 );
                 assert_eq!(live_opts.get("bf"), Some("0"), "{}", spec.name);
                 assert_eq!(retry_opts.get("bf"), Some("0"), "{}", spec.name);
+                assert!(spec.b_frames.can_retry_without_bf(true), "{}", spec.name);
+                assert!(!spec.b_frames.can_retry_without_bf(false), "{}", spec.name);
+            }
+            BFramePolicy::OfflineCodecManaged => {
+                assert!(spec.is_hardware(), "{}", spec.name);
+                assert_eq!(off_opts.get("bf"), None, "{}", spec.name);
+                assert_eq!(live_opts.get("bf"), Some("0"), "{}", spec.name);
+                assert_eq!(retry_opts.get("bf"), Some("0"), "{}", spec.name);
+                assert!(spec.b_frames.can_retry_without_bf(true), "{}", spec.name);
+                assert!(!spec.b_frames.can_retry_without_bf(false), "{}", spec.name);
             }
             BFramePolicy::Disabled => {
                 assert_eq!(off_opts.get("bf"), Some("0"), "{}", spec.name);
                 assert_eq!(live_opts.get("bf"), Some("0"), "{}", spec.name);
+                assert!(!spec.b_frames.can_retry_without_bf(true), "{}", spec.name);
             }
             BFramePolicy::CodecManaged => {
+                assert!(!spec.is_hardware(), "{}", spec.name);
                 assert_eq!(off_opts.get("bf"), None, "{}", spec.name);
                 assert_eq!(live_opts.get("bf"), None, "{}", spec.name);
+                assert_eq!(retry_opts.get("bf"), None, "{}", spec.name);
+                assert!(!spec.b_frames.can_retry_without_bf(true), "{}", spec.name);
             }
         }
         if let Some(m) = live_opts.get("maxrate") {

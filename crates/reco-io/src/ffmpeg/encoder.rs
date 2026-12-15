@@ -126,27 +126,17 @@ impl EncodeError {
                 codec,
                 ..
             } => {
-                let suggest_hevc = codec == Codec::H264.label() && hevc_fits(width, height);
-                let hevc_suffix = if !suggest_hevc {
-                    ""
-                } else if is_gpu_pack {
-                    ", or select an HEVC replay encoder"
-                } else if scale_requested {
-                    ", or configure an HEVC replay encoder"
-                } else {
-                    " or configure an HEVC replay encoder"
-                };
                 let hint = if is_gpu_pack {
                     format!(
-                        "use --replay-scale WxH so stacked replay fits within {max_width}x{max_height}{hevc_suffix}"
+                        "use --replay-scale WxH so stacked replay fits within {max_width}x{max_height}"
                     )
                 } else if scale_requested {
                     format!(
-                        "--replay-scale is ignored on CPU-resident sources (full stacked size {width}x{height} exceeds {max_width}x{max_height}); enable GPU zero-copy decode to scale replay{hevc_suffix}"
+                        "--replay-scale is ignored on CPU-resident sources (full stacked size {width}x{height} exceeds {max_width}x{max_height}); enable GPU zero-copy decode to scale replay"
                     )
                 } else {
                     format!(
-                        "CPU-resident replay encodes full-size stacked tiles ({width}x{height} exceeds {max_width}x{max_height}); enable GPU zero-copy decode with --replay-scale WxH{hevc_suffix}"
+                        "CPU-resident replay encodes full-size stacked tiles ({width}x{height} exceeds {max_width}x{max_height}); enable GPU zero-copy decode with --replay-scale WxH"
                     )
                 };
                 Self::UnsupportedDimensions {
@@ -577,12 +567,7 @@ impl VideoEncoder {
             let initial_bf = !is_live;
             let mut attempts = Vec::with_capacity(2);
             attempts.push(initial_bf);
-            if candidate.is_hardware
-                && candidate
-                    .b_frames
-                    .effective_bf(initial_bf)
-                    .is_some_and(|bf| bf > 0)
-            {
+            if candidate.is_hardware && candidate.b_frames.can_retry_without_bf(initial_bf) {
                 attempts.push(false);
             }
 
@@ -1905,7 +1890,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_hints_gate_hevc_suggestion_and_bf_retry_eligibility() {
+    fn replay_hints_and_bf_retry_eligibility() {
         let make_err = |width, height, codec| EncodeError::UnsupportedDimensions {
             width,
             height,
@@ -1917,23 +1902,17 @@ mod tests {
         };
 
         for (gpu_pack, scale_req) in [(true, false), (false, false), (false, true)] {
-            let uhd = make_err(3840, 4320, Codec::H264.label())
-                .with_replay_hint(gpu_pack, scale_req)
-                .to_string();
-            assert!(
-                uhd.contains("--replay-scale") && uhd.contains("HEVC"),
-                "{uhd}"
-            );
-
-            let dual_8k = make_err(7680, 8640, Codec::H264.label())
-                .with_replay_hint(gpu_pack, scale_req)
-                .to_string();
-            assert!(
-                dual_8k.contains("--replay-scale") && !dual_8k.contains("HEVC"),
-                "{dual_8k}"
-            );
-            if !gpu_pack {
-                assert!(dual_8k.contains("GPU zero-copy decode"), "{dual_8k}");
+            for (w, h) in [(3840, 4320), (7680, 8640)] {
+                let msg = make_err(w, h, Codec::H264.label())
+                    .with_replay_hint(gpu_pack, scale_req)
+                    .to_string();
+                assert!(
+                    msg.contains("--replay-scale") && !msg.contains("HEVC"),
+                    "{msg}"
+                );
+                if !gpu_pack {
+                    assert!(msg.contains("GPU zero-copy decode"), "{msg}");
+                }
             }
         }
 
@@ -1941,6 +1920,13 @@ mod tests {
             .with_replay_hint(false, false)
             .to_string();
         assert!(hevc_msg.contains("--replay-scale") && !hevc_msg.contains("HEVC replay encoder"));
+
+        assert!(BFramePolicy::Offline(2).can_retry_without_bf(true));
+        assert!(!BFramePolicy::Offline(2).can_retry_without_bf(false));
+        assert!(BFramePolicy::OfflineCodecManaged.can_retry_without_bf(true));
+        assert!(!BFramePolicy::OfflineCodecManaged.can_retry_without_bf(false));
+        assert!(!BFramePolicy::CodecManaged.can_retry_without_bf(true));
+        assert!(!BFramePolicy::Disabled.can_retry_without_bf(true));
 
         assert!(OpenAttemptError::CodecOpen(ffmpeg::Error::InvalidData).is_codec_open());
         assert!(
