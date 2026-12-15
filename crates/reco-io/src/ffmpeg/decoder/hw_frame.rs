@@ -209,23 +209,33 @@ impl SharedHwDevice {
     /// device context, allowing lookahead staging textures to be allocated upfront before frame 0.
     #[cfg(all(feature = "gpu", target_os = "windows"))]
     pub(crate) fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {
-        if self.backend != DecodeBackend::D3d11va || self.device_ref.is_null() {
+        if self.backend != DecodeBackend::D3d11va {
             return None;
         }
-        // SAFETY: `self.device_ref` is a live `AVBufferRef` wrapping an `AVHWDeviceContext`
-        // whose `hwctx` points to FFmpeg's `AVD3D11VADeviceContext` (`ID3D11Device *device`
-        // is its first field at offset 0).
-        unsafe {
-            let ctx = (*self.device_ref).data as *const ffi::AVHWDeviceContext;
-            if ctx.is_null()
-                || (*ctx).type_ != ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
-                || (*ctx).hwctx.is_null()
-            {
-                return None;
-            }
-            let raw_device = *((*ctx).hwctx as *const *mut std::ffi::c_void);
-            reco_core::source::RetainedD3d11Device::from_raw(raw_device)
+        retained_d3d11_device_from_ref(self.device_ref)
+    }
+}
+
+#[cfg(all(feature = "gpu", target_os = "windows"))]
+pub(super) fn retained_d3d11_device_from_ref(
+    device_ref: *mut ffi::AVBufferRef,
+) -> Option<reco_core::source::RetainedD3d11Device> {
+    if device_ref.is_null() {
+        return None;
+    }
+    // SAFETY: `device_ref` is a live `AVBufferRef` wrapping an `AVHWDeviceContext`
+    // whose `hwctx` points to FFmpeg's `AVD3D11VADeviceContext` (`ID3D11Device *device`
+    // is its first field at offset 0).
+    unsafe {
+        let ctx = (*device_ref).data as *const ffi::AVHWDeviceContext;
+        if ctx.is_null()
+            || (*ctx).type_ != ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
+            || (*ctx).hwctx.is_null()
+        {
+            return None;
         }
+        let raw_device = *((*ctx).hwctx as *const *mut std::ffi::c_void);
+        reco_core::source::RetainedD3d11Device::from_raw(raw_device)
     }
 }
 
@@ -238,18 +248,32 @@ impl Drop for SharedHwDevice {
     }
 }
 
-fn create_hw_device_ctx(hw_type: ffi::AVHWDeviceType) -> Result<*mut ffi::AVBufferRef, i32> {
+fn create_hw_device_ctx(
+    hw_type: ffi::AVHWDeviceType,
+    device: Option<&str>,
+) -> Result<*mut ffi::AVBufferRef, i32> {
+    let c_device = match device {
+        Some(dev) => Some(std::ffi::CString::new(dev).map_err(|_| ffi::AVERROR(ffi::EINVAL))?),
+        None => None,
+    };
     let mut device_ref: *mut ffi::AVBufferRef = ptr::null_mut();
-    // SAFETY: `device_ref` is a valid out-pointer; null device/options select defaults.
+    // SAFETY: `device_ref` is a valid out-pointer; `c_device` (when present) is
+    // NUL-terminated and outlives the call.
     let ret = unsafe {
-        ffi::av_hwdevice_ctx_create(&mut device_ref, hw_type, ptr::null(), ptr::null_mut(), 0)
+        ffi::av_hwdevice_ctx_create(
+            &mut device_ref,
+            hw_type,
+            c_device.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            ptr::null_mut(),
+            0,
+        )
     };
     if ret >= 0 {
         return Ok(device_ref);
     }
 
     #[cfg(target_os = "linux")]
-    if hw_type == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI {
+    if device.is_none() && hw_type == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI {
         for path in drm_render_nodes() {
             let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
                 continue;
@@ -295,7 +319,7 @@ fn drm_render_nodes() -> Vec<std::path::PathBuf> {
 /// Create a shared hardware device for multi-decoder use, or `None` if unavailable.
 pub fn create_shared_hw_device() -> Option<SharedHwDevice> {
     for spec in super::catalog::current_platform_paths() {
-        if let Ok(device_ref) = create_hw_device_ctx(spec.hw_device_type) {
+        if let Ok(device_ref) = create_hw_device_ctx(spec.hw_device_type, None) {
             log::info!("Shared hw device created: {}", spec.backend);
             return Some(SharedHwDevice {
                 device_ref,
@@ -306,6 +330,74 @@ pub fn create_shared_hw_device() -> Option<SharedHwDevice> {
         }
     }
     None
+}
+
+/// Create a shared Windows D3D11VA hardware device bound to the exact DXGI
+/// adapter LUID of `gpu`, verifying the resulting `ID3D11Device` LUID before
+/// returning.
+///
+/// Prevents cross-adapter `OpenSharedHandle` failures (`E_HANDLE / 0x80070006`)
+/// on hybrid-graphics laptops where adapter 0 (iGPU) differs from `wgpu`'s
+/// selected DX12 discrete GPU.
+#[cfg(all(feature = "gpu", target_os = "windows"))]
+pub(crate) fn create_shared_d3d11_hw_device_for_gpu(
+    gpu: &reco_core::gpu::GpuContext,
+) -> Result<SharedHwDevice, String> {
+    let target_luid = gpu
+        .dx12_adapter_luid()
+        .ok_or_else(|| "active GPU is not DX12".to_string())?;
+    let adapter_index = reco_interop::d3d11::dxgi_adapter_index_for_luid(target_luid)
+        .map_err(|e| format!("DXGI adapter enumeration failed: {e}"))?
+        .ok_or_else(|| {
+            log::warn!(
+                "No hardware DXGI adapter matches DX12 LUID {target_luid}; \
+                 disabling D3D11VA zero-copy"
+            );
+            format!("no hardware DXGI adapter matches DX12 LUID {target_luid}")
+        })?;
+    let device_str = adapter_index.to_string();
+    let device_ref = create_hw_device_ctx(
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+        Some(&device_str),
+    )
+    .map_err(|ret| {
+        format!(
+            "D3D11VA device creation failed on DXGI adapter {adapter_index} \
+             (LUID {target_luid}, error {ret})"
+        )
+    })?;
+    let shared = SharedHwDevice {
+        device_ref,
+        backend: DecodeBackend::D3d11va,
+        decoder_init: Arc::new(Mutex::new(())),
+    };
+    let retained = shared.d3d11_device().ok_or_else(|| {
+        log::warn!(
+            "D3D11VA device on DXGI adapter {adapter_index} did not expose a \
+             thread-safe ID3D11Device; falling back to host delivery"
+        );
+        "shared D3D11VA device did not expose a thread-safe ID3D11Device".to_string()
+    })?;
+    let actual_luid = retained.adapter_luid().map_err(|e| {
+        log::warn!("Failed to query D3D11VA adapter LUID: {e}");
+        format!("failed to verify D3D11VA adapter LUID: {e}")
+    })?;
+    if actual_luid != target_luid {
+        log::warn!(
+            "D3D11VA device on DXGI adapter {adapter_index} landed on LUID {actual_luid}, \
+             expected DX12 LUID {target_luid}; falling back to host delivery"
+        );
+        return Err(format!(
+            "D3D11VA adapter LUID mismatch (got {actual_luid}, expected {target_luid})"
+        ));
+    }
+    log::info!(
+        "Shared hw device created: {} (DXGI adapter {}, LUID {})",
+        shared.backend,
+        adapter_index,
+        actual_luid
+    );
+    Ok(shared)
 }
 
 pub(super) fn attach_shared_hw_device(
@@ -324,9 +416,36 @@ pub(super) fn attach_shared_hw_device(
 
 pub(super) fn try_hwaccel(
     context: &mut ffmpeg::codec::context::Context,
+    d3d11_adapter_index: Option<u32>,
 ) -> (DecodeBackend, *mut ffi::AVBufferRef) {
+    #[cfg(not(target_os = "windows"))]
+    let _ = d3d11_adapter_index;
     for spec in super::catalog::current_platform_paths() {
-        match create_hw_device_ctx(spec.hw_device_type) {
+        #[cfg(target_os = "windows")]
+        if spec.hw_device_type == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
+            && let Some(adapter_index) = d3d11_adapter_index
+        {
+            let device_str = adapter_index.to_string();
+            match create_hw_device_ctx(spec.hw_device_type, Some(&device_str)) {
+                Ok(device_ref) => {
+                    // SAFETY: `context` owns a live `AVCodecContext` and `device_ref` is valid.
+                    unsafe {
+                        (*context.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(device_ref)
+                    };
+                    log::debug!(
+                        "Hardware decode enabled: {} (DXGI adapter {})",
+                        spec.backend,
+                        adapter_index
+                    );
+                    return (spec.backend, device_ref);
+                }
+                Err(ret) => log::warn!(
+                    "Hardware decode {} on DXGI adapter {adapter_index} failed (error {ret}); trying default adapter",
+                    spec.backend
+                ),
+            }
+        }
+        match create_hw_device_ctx(spec.hw_device_type, None) {
             Ok(device_ref) => {
                 // SAFETY: `context` owns a live `AVCodecContext` and `device_ref` is valid.
                 unsafe { (*context.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(device_ref) };
@@ -352,4 +471,33 @@ pub(super) fn raw_i32_to_pix_fmt(v: i32) -> ffi::AVPixelFormat {
     }
     // SAFETY: `AVPixelFormat` is `#[repr(i32)]`, identical size/alignment to `i32`.
     unsafe { Reinterpret { i: v }.fmt }
+}
+
+#[cfg(all(test, feature = "gpu", target_os = "windows"))]
+mod windows_luid_tests {
+    use super::*;
+
+    #[test]
+    fn shared_d3d11_device_matches_gpu_dx12_luid() {
+        crate::init();
+        let Ok(gpu) = reco_core::gpu::GpuContext::new_blocking() else {
+            return;
+        };
+        if !gpu.is_dx12() || gpu.is_software_adapter() {
+            return;
+        }
+        let expected_luid = gpu
+            .dx12_adapter_luid()
+            .expect("DX12 GPU must report adapter LUID");
+        let shared = create_shared_d3d11_hw_device_for_gpu(&gpu)
+            .expect("shared D3D11VA device bound to DX12 adapter LUID");
+        assert_eq!(shared.backend(), DecodeBackend::D3d11va);
+        let retained = shared
+            .d3d11_device()
+            .expect("shared D3D11VA device must retain ID3D11Device");
+        assert_eq!(
+            retained.adapter_luid().expect("D3D11 adapter LUID"),
+            expected_luid
+        );
+    }
 }

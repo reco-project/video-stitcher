@@ -166,13 +166,21 @@ impl Probe {
             crate::source::validate_input_path(input.first())?;
         }
 
+        #[cfg(all(feature = "gpu", target_os = "windows"))]
+        let d3d11_adapter_index = if software {
+            None
+        } else {
+            resolve_d3d11_adapter_index(gpu)
+        };
+        #[cfg(not(all(feature = "gpu", target_os = "windows")))]
+        let d3d11_adapter_index = None;
+
         let open_first = |input: &FileInput| {
-            VideoDecoder::open_with_options(input.first(), None, software).map_err(|error| {
-                SourceError::Init {
+            VideoDecoder::open_with_options(input.first(), None, software, d3d11_adapter_index)
+                .map_err(|error| SourceError::Init {
                     path: input.first().display().to_string(),
                     reason: error.to_string(),
-                }
-            })
+                })
         };
 
         let decoder = open_first(first)?;
@@ -342,15 +350,39 @@ fn probe_camera_native(
         ));
     }
     #[cfg(target_os = "windows")]
-    if backend == DecodeBackend::D3d11va
-        && !gpu
+    if backend == DecodeBackend::D3d11va {
+        if !gpu
             .device()
             .features()
             .contains(pixel_format.wgpu_format().required_features())
-    {
-        return Err(format!(
-            "camera {camera}: GPU lacks required DX12 shared texture feature for {pixel_format:?}"
-        ));
+        {
+            return Err(format!(
+                "camera {camera}: GPU lacks required DX12 shared texture feature for {pixel_format:?}"
+            ));
+        }
+        if let Some(expected_luid) = gpu.dx12_adapter_luid() {
+            match decoder.d3d11_adapter_luid() {
+                Some(actual_luid) if actual_luid == expected_luid => {}
+                Some(actual_luid) => {
+                    log::warn!(
+                        "Camera {camera} D3D11VA probe landed on adapter LUID {actual_luid}, \
+                         expected DX12 LUID {expected_luid}; falling back to host delivery"
+                    );
+                    return Err(format!(
+                        "camera {camera}: D3D11VA adapter LUID {actual_luid} does not match DX12 GPU LUID {expected_luid}"
+                    ));
+                }
+                None => {
+                    log::warn!(
+                        "Camera {camera} D3D11VA probe could not verify adapter LUID against \
+                         DX12 LUID {expected_luid}; falling back to host delivery"
+                    );
+                    return Err(format!(
+                        "camera {camera}: could not verify D3D11VA adapter LUID"
+                    ));
+                }
+            }
+        }
     }
     decoder
         .probe_native_file_frames()
@@ -399,6 +431,26 @@ fn probe_camera_native(
     Ok(())
 }
 
+#[cfg(all(feature = "gpu", target_os = "windows"))]
+fn resolve_d3d11_adapter_index(gpu: Option<&reco_core::gpu::GpuContext>) -> Option<u32> {
+    let gpu = gpu?;
+    let luid = gpu.dx12_adapter_luid()?;
+    match reco_interop::d3d11::dxgi_adapter_index_for_luid(luid) {
+        Ok(Some(idx)) => Some(idx),
+        Ok(None) => {
+            log::warn!(
+                "No hardware DXGI adapter matches DX12 LUID {luid}; \
+                 using default FFmpeg D3D11VA adapter for host decode"
+            );
+            None
+        }
+        Err(err) => {
+            log::warn!("DXGI adapter enumeration failed for DX12 LUID {luid}: {err}");
+            None
+        }
+    }
+}
+
 #[cfg(feature = "gpu")]
 fn select_open_backend(
     gpu: &reco_core::gpu::GpuContext,
@@ -408,9 +460,14 @@ fn select_open_backend(
     match Backend::native(gpu, probe) {
         Ok(native) => (native, None),
         Err(reason) => {
+            #[cfg(target_os = "windows")]
+            let d3d11_adapter_index = resolve_d3d11_adapter_index(Some(gpu));
+            #[cfg(not(target_os = "windows"))]
+            let d3d11_adapter_index = None;
             let fallback = Backend::Host {
                 software_decode: false,
                 format: host_format,
+                d3d11_adapter_index,
             };
             let warning = probe.any_hw_decoder.then(|| {
                 format!(
@@ -431,7 +488,14 @@ impl FileSource {
         sync: FrameSync,
         software_decode: bool,
     ) -> Result<Self, SourceError> {
-        Self::open_host_inner(inputs, sync, software_decode, true)
+        Self::open_host_inner(
+            inputs,
+            sync,
+            software_decode,
+            true,
+            #[cfg(feature = "gpu")]
+            None,
+        )
     }
 
     pub(crate) fn open_host_inner(
@@ -439,13 +503,22 @@ impl FileSource {
         sync: FrameSync,
         software_decode: bool,
         allow_p010: bool,
+        #[cfg(feature = "gpu")] gpu: Option<&reco_core::gpu::GpuContext>,
     ) -> Result<Self, SourceError> {
+        #[cfg(all(feature = "gpu", target_os = "windows"))]
+        let d3d11_adapter_index = if software_decode {
+            None
+        } else {
+            resolve_d3d11_adapter_index(gpu)
+        };
+        #[cfg(not(all(feature = "gpu", target_os = "windows")))]
+        let d3d11_adapter_index = None;
         let probe = Probe::open(
             inputs,
             sync,
             software_decode,
             #[cfg(feature = "gpu")]
-            None,
+            gpu,
         )?;
         let format = probe.host_format(allow_p010);
         Ok(Self::new(
@@ -455,6 +528,7 @@ impl FileSource {
             Backend::Host {
                 software_decode,
                 format,
+                d3d11_adapter_index,
             },
         ))
     }

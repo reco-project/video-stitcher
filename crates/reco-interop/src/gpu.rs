@@ -96,6 +96,61 @@ pub enum DeviceMemoryInfo {
     },
 }
 
+/// Locally unique identifier (LUID) of a Windows DXGI graphics adapter.
+///
+/// Mirrors Win32 `LUID` (`HighPart`, `LowPart`) as a pure-Rust value type so
+/// callers can compare and log adapter identity across D3D11/DX12 interop
+/// without exposing Win32 FFI types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AdapterLuid {
+    /// Signed high 32 bits (`LUID.HighPart`).
+    pub high: i32,
+    /// Unsigned low 32 bits (`LUID.LowPart`).
+    pub low: u32,
+}
+
+impl AdapterLuid {
+    /// Construct an adapter LUID from its `(high, low)` parts.
+    pub const fn new(high: i32, low: u32) -> Self {
+        Self { high, low }
+    }
+}
+
+impl std::fmt::Display for AdapterLuid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "0x{:08x}{:08x}", self.high as u32, self.low)
+    }
+}
+
+/// One enumerated DXGI adapter entry used to match a DX12 adapter LUID back to
+/// its raw DXGI enumeration index.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DxgiAdapterEntry {
+    /// Raw DXGI enumeration index (`IDXGIFactory1::EnumAdapters1`).
+    pub index: u32,
+    /// Adapter LUID (`DXGI_ADAPTER_DESC1.AdapterLuid`).
+    pub luid: AdapterLuid,
+    /// Whether `DXGI_ADAPTER_FLAG_SOFTWARE` is set (e.g. Microsoft Basic Render Driver / WARP).
+    pub is_software: bool,
+}
+
+/// Find the raw DXGI enumeration index of the hardware adapter matching `target_luid`.
+///
+/// Preserves the raw DXGI index (the value FFmpeg's D3D11VA backend passes via
+/// `atoi(device)` to `IDXGIFactory2::EnumAdapters`) while skipping software/WARP
+/// adapters so hardware decode never binds to a software adapter.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn find_dxgi_adapter_index_by_luid(
+    adapters: &[DxgiAdapterEntry],
+    target_luid: AdapterLuid,
+) -> Option<u32> {
+    adapters
+        .iter()
+        .find(|entry| !entry.is_software && entry.luid == target_luid)
+        .map(|entry| entry.index)
+}
+
 /// Shared GPU context used by all pipeline stages.
 ///
 /// Created once at startup and passed to the pipeline, scene renderer,
@@ -203,10 +258,18 @@ impl GpuContext {
     ) -> Result<Self, GpuError> {
         let adapter_info = adapter.get_info();
         log::info!(
-            "Selected GPU: {} ({:?})",
+            "Selected GPU: {} ({:?}, {:?})",
             adapter_info.name,
-            adapter_info.backend
+            adapter_info.backend,
+            adapter_info.device_type
         );
+        #[cfg(target_os = "windows")]
+        if adapter_info.device_type == wgpu::DeviceType::Cpu {
+            log::warn!(
+                "Selected Windows software GPU adapter ({}); hardware D3D11VA zero-copy is disabled",
+                adapter_info.name
+            );
+        }
 
         let features = video_texture_features(adapter.features());
         if !features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
@@ -593,6 +656,32 @@ impl GpuContext {
         self.adapter_info.backend == wgpu::Backend::Dx12
     }
 
+    /// Whether the selected adapter is a software renderer (e.g. Windows WARP or llvmpipe).
+    pub fn is_software_adapter(&self) -> bool {
+        self.adapter_info.device_type == wgpu::DeviceType::Cpu
+    }
+
+    /// DXGI adapter LUID of the active DirectX 12 device, or `None` on non-DX12
+    /// backends and non-Windows platforms.
+    pub fn dx12_adapter_luid(&self) -> Option<AdapterLuid> {
+        #[cfg(target_os = "windows")]
+        {
+            if self.adapter_info.backend != wgpu::Backend::Dx12 {
+                return None;
+            }
+            // SAFETY: downcast to the DX12 HAL device; the guard borrows
+            // `self.device` for this scope, so `raw_device()` stays valid
+            // across `GetAdapterLuid`.
+            let hal_device = unsafe { self.device.as_hal::<wgpu::hal::api::Dx12>()? };
+            let luid = unsafe { hal_device.raw_device().GetAdapterLuid() };
+            Some(AdapterLuid::new(luid.HighPart, luid.LowPart))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
     /// Whether this GPU context matches the default CUDA device for Linux CUDA/Vulkan zero-copy.
     pub fn supports_cuda_zero_copy(&self) -> bool {
         #[cfg(target_os = "linux")]
@@ -649,7 +738,7 @@ impl GpuContext {
         }
         #[cfg(target_os = "windows")]
         {
-            self.is_dx12()
+            self.is_dx12() && !self.is_software_adapter()
         }
         #[cfg(not(any(
             target_os = "linux",
@@ -1131,5 +1220,59 @@ mod tests {
             host_total: total,
         });
         assert_eq!(oversubscribed, 0);
+    }
+
+    #[test]
+    fn dxgi_adapter_luid_matching_selects_hardware_index_and_skips_software() {
+        let igpu = AdapterLuid::new(0, 0x0001_0a2b);
+        let dgpu = AdapterLuid::new(0, 0x0001_2c3d);
+        let warp = AdapterLuid::new(0, 0x0001_9999);
+        let neg_high = AdapterLuid::new(-1, 0xdead_beef);
+
+        assert_eq!(format!("{dgpu}"), "0x0000000000012c3d");
+        assert_eq!(format!("{neg_high}"), "0xffffffffdeadbeef");
+
+        // Hybrid laptop layout: iGPU at index 0, discrete GPU at index 1, WARP at index 2.
+        let hybrid = [
+            DxgiAdapterEntry {
+                index: 0,
+                luid: igpu,
+                is_software: false,
+            },
+            DxgiAdapterEntry {
+                index: 1,
+                luid: dgpu,
+                is_software: false,
+            },
+            DxgiAdapterEntry {
+                index: 2,
+                luid: warp,
+                is_software: true,
+            },
+        ];
+        assert_eq!(find_dxgi_adapter_index_by_luid(&hybrid, igpu), Some(0));
+        assert_eq!(find_dxgi_adapter_index_by_luid(&hybrid, dgpu), Some(1));
+        assert_eq!(find_dxgi_adapter_index_by_luid(&hybrid, warp), None);
+        assert_eq!(find_dxgi_adapter_index_by_luid(&hybrid, neg_high), None);
+
+        // Even if a software entry appears before a hardware adapter, preserve the raw DXGI index.
+        let sw_first = [
+            DxgiAdapterEntry {
+                index: 0,
+                luid: warp,
+                is_software: true,
+            },
+            DxgiAdapterEntry {
+                index: 1,
+                luid: neg_high,
+                is_software: false,
+            },
+        ];
+        assert_eq!(
+            find_dxgi_adapter_index_by_luid(&sw_first, neg_high),
+            Some(1)
+        );
+        assert_eq!(find_dxgi_adapter_index_by_luid(&sw_first, warp), None);
+        assert_eq!(find_dxgi_adapter_index_by_luid(&[], dgpu), None);
     }
 }

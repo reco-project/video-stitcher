@@ -369,7 +369,13 @@ fn open_files(
                 .features()
                 .contains(reco_core::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
         });
-        crate::FileSource::open_host_inner(inputs, sync, options.software_decode, allow_p010)?
+        crate::FileSource::open_host_inner(
+            inputs,
+            sync,
+            options.software_decode,
+            allow_p010,
+            options.gpu,
+        )?
     };
     #[cfg(not(feature = "gpu"))]
     let mut source = crate::FileSource::open_host(inputs, sync, options.software_decode)?;

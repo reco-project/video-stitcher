@@ -147,13 +147,12 @@ impl NativeDelivery {
                 DecodeBackend::D3d11va => {
                     reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, 1, pixel_formats)
                         .map_err(|e| format!("D3D11 shared textures unavailable: {e}"))?;
-                    crate::ffmpeg::decoder::create_shared_hw_device()
-                        .filter(|d| d.backend() == DecodeBackend::D3d11va)
-                        .ok_or_else(|| "shared D3D11VA hardware device creation failed".to_string())
-                        .map(|d| Self {
+                    crate::ffmpeg::decoder::create_shared_d3d11_hw_device_for_gpu(gpu).map(|d| {
+                        Self {
                             spec,
                             kind: DeliveryKind::D3d11(Mutex::new(d)),
-                        })
+                        }
+                    })
                 }
                 #[cfg(target_os = "macos")]
                 DecodeBackend::VideoToolbox => Ok(Self {
