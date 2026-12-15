@@ -62,6 +62,23 @@ pub struct RtspSource {
     failure: Option<SourceError>,
 }
 
+fn format_rtsp_open_summary(sizes: &[(u32, u32)], fps: (u32, u32), delivery_mode: &str) -> String {
+    let stream_sizes = sizes
+        .iter()
+        .map(|(w, h)| format!("{w}x{h}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let fps_str = if fps.1 == 1 {
+        format!("{}", fps.0)
+    } else {
+        format!("{:.2}", f64::from(fps.0) / f64::from(fps.1))
+    };
+    format!(
+        "RtspSource opened: {} stream(s) [{stream_sizes}] @ {fps_str} fps, delivery={delivery_mode}",
+        sizes.len()
+    )
+}
+
 fn read_error(reason: impl ToString) -> SourceError {
     SourceError::Read {
         reason: reason.to_string(),
@@ -97,8 +114,6 @@ impl RtspSource {
         audio_camera: Option<usize>,
         #[cfg(feature = "gpu")] gpu: Option<&reco_core::gpu::GpuContext>,
     ) -> Result<Self, SourceError> {
-        #[cfg(all(feature = "gpu", not(target_os = "linux")))]
-        let _ = gpu;
         let invalid = |reason: &str| SourceError::Init {
             path: "RTSP capture".into(),
             reason: reason.into(),
@@ -126,13 +141,24 @@ impl RtspSource {
         );
         let audio_slot = Arc::new(Mutex::new(None::<LiveAudio>));
         #[cfg(all(feature = "gpu", target_os = "linux"))]
+        let pre_negotiation_fallback: Option<&'static str> = if config.software_decode {
+            Some("software decode requested")
+        } else if !crate::ffmpeg::decoder::catalog::rtsp_zero_copy_supported_for_count(inputs.len())
+        {
+            Some("camera count unsupported")
+        } else {
+            match gpu {
+                None => Some("no GPU context"),
+                Some(g) if !g.supports_cuda_zero_copy() => {
+                    Some("CUDA zero-copy unavailable on GPU")
+                }
+                Some(_) => None,
+            }
+        };
+        #[cfg(all(feature = "gpu", target_os = "linux"))]
         let barrier = Arc::new(native::NativeBarrier::new(
             inputs.len(),
-            !config.software_decode
-                && crate::ffmpeg::decoder::catalog::rtsp_zero_copy_supported_for_count(
-                    inputs.len(),
-                )
-                && gpu.is_some_and(|g| g.supports_cuda_zero_copy()),
+            pre_negotiation_fallback.is_none(),
             gpu.map_or_else(reco_core::wgpu::Features::empty, |g| g.device().features()),
         ));
 
@@ -196,6 +222,35 @@ impl RtspSource {
             _ => None,
         };
 
+        #[cfg(all(feature = "gpu", target_os = "linux"))]
+        let delivery_mode = if native.is_some() {
+            "CUDA zero-copy".to_string()
+        } else {
+            let reason =
+                pre_negotiation_fallback.unwrap_or("decoder backend or pixel format incompatible");
+            format!("host fallback ({reason})")
+        };
+        #[cfg(not(all(feature = "gpu", target_os = "linux")))]
+        let delivery_mode = {
+            let reason = if config.software_decode {
+                "software decode requested"
+            } else {
+                #[cfg(feature = "gpu")]
+                {
+                    if gpu.is_none() {
+                        "no GPU context"
+                    } else {
+                        "RTSP zero-copy unsupported on this platform"
+                    }
+                }
+                #[cfg(not(feature = "gpu"))]
+                {
+                    "built without GPU support"
+                }
+            };
+            format!("host fallback ({reason})")
+        };
+
         let media_origin_us = metadata.iter().map(|m| m.first_time_us).min().unwrap();
         let shift = metadata
             .iter()
@@ -208,6 +263,11 @@ impl RtspSource {
             .unwrap();
         let wall_shift_us =
             i64::try_from(shift).map_err(|_| invalid("RTSP clock origin overflow"))?;
+
+        log::info!(
+            "{}",
+            format_rtsp_open_summary(&sizes, config.fps, &delivery_mode)
+        );
 
         Ok(Self {
             workers,

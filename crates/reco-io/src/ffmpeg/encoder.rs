@@ -101,6 +101,14 @@ pub enum EncodeError {
     },
 }
 
+fn format_hw_fallback_summary(failed_attempts: &[(&str, String)]) -> String {
+    failed_attempts
+        .iter()
+        .map(|(name, err)| format!("{name}: {err}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn hevc_fits(width: u32, height: u32) -> bool {
     specs_for_codec(Codec::HEVC).any(|spec| width <= spec.max_width && height <= spec.max_height)
 }
@@ -554,13 +562,18 @@ impl VideoEncoder {
         let needs_global_header = policy.requires_global_header() || config.stream_url.is_some();
         let is_live = config.is_live_or_low_latency(path);
         let mut last_err = None;
+        let mut failed_hw_attempts: Vec<(&str, String)> = Vec::new();
 
         for candidate in candidates {
             let Some(codec) = encoder::find_by_name(candidate.name) else {
                 continue;
             };
             if color.has_tags() && codec.id() == codec::Id::HEVC && !HevcColor::available() {
-                last_err = Some(ffmpeg::Error::BsfNotFound.into());
+                let err: EncodeError = ffmpeg::Error::BsfNotFound.into();
+                if !forced_encoder && candidate.is_hardware {
+                    failed_hw_attempts.push((candidate.name, err.to_string()));
+                }
+                last_err = Some(err);
                 continue;
             }
 
@@ -598,7 +611,11 @@ impl VideoEncoder {
                             {
                                 Ok(filter) => Some(filter),
                                 Err(err) => {
-                                    last_err = Some(err.into());
+                                    let err: EncodeError = err.into();
+                                    if !forced_encoder && candidate.is_hardware {
+                                        failed_hw_attempts.push((candidate.name, err.to_string()));
+                                    }
+                                    last_err = Some(err);
                                     break;
                                 }
                             }
@@ -633,6 +650,16 @@ impl VideoEncoder {
                                 }
                             }
                         };
+                        if !forced_encoder
+                            && !candidate.is_hardware
+                            && !failed_hw_attempts.is_empty()
+                        {
+                            let summary = format_hw_fallback_summary(&failed_hw_attempts);
+                            log::warn!(
+                                "Hardware encoders unavailable ({summary}); falling back to software encoder {}",
+                                candidate.name
+                            );
+                        }
                         return Ok(PreparedVideoEncoder {
                             opened,
                             hevc_color,
@@ -678,6 +705,9 @@ impl VideoEncoder {
                                     "Encoder {} failed to open: {e}, trying next...",
                                     candidate.name
                                 );
+                                if candidate.is_hardware {
+                                    failed_hw_attempts.push((candidate.name, e.to_string()));
+                                }
                             }
                             last_err = Some(e);
                             break;
@@ -1935,5 +1965,18 @@ mod tests {
         assert!(
             !OpenAttemptError::Other(EncodeError::Ffmpeg(ffmpeg::Error::Unknown)).is_codec_open()
         );
+    }
+
+    #[test]
+    fn hw_fallback_summary_formats_failed_attempts() {
+        let attempts = vec![
+            ("h264_nvenc", "FFmpeg: Cannot load libcuda.so.1".to_string()),
+            ("h264_vaapi", "FFmpeg: Invalid argument".to_string()),
+        ];
+        assert_eq!(
+            format_hw_fallback_summary(&attempts),
+            "h264_nvenc: FFmpeg: Cannot load libcuda.so.1; h264_vaapi: FFmpeg: Invalid argument"
+        );
+        assert_eq!(format_hw_fallback_summary(&[]), "");
     }
 }
