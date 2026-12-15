@@ -285,3 +285,19 @@ fn mapped_cameras_preserve_missing_capture_and_age_bounds() {
             .all(|p| (0..2).all(|i| p[1][i] >= p[0][i]))
     );
 }
+
+#[test]
+fn rtsp_open_summary_formats_sizes_fps_and_delivery_mode() {
+    assert_eq!(
+        format_rtsp_open_summary(&[(1920, 1080), (1920, 1080)], (30, 1), "CUDA zero-copy"),
+        "RtspSource opened: 2 stream(s) [1920x1080, 1920x1080] @ 30 fps, delivery=CUDA zero-copy"
+    );
+    assert_eq!(
+        format_rtsp_open_summary(
+            &[(3840, 2160)],
+            (30000, 1001),
+            "host fallback (software decode requested)",
+        ),
+        "RtspSource opened: 1 stream(s) [3840x2160] @ 29.97 fps, delivery=host fallback (software decode requested)"
+    );
+}

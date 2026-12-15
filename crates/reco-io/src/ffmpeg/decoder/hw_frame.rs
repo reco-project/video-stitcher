@@ -251,9 +251,12 @@ impl Drop for SharedHwDevice {
 fn create_hw_device_ctx(
     hw_type: ffi::AVHWDeviceType,
     device: Option<&str>,
-) -> Result<*mut ffi::AVBufferRef, i32> {
+) -> Result<*mut ffi::AVBufferRef, ffmpeg::Error> {
     let c_device = match device {
-        Some(dev) => Some(std::ffi::CString::new(dev).map_err(|_| ffi::AVERROR(ffi::EINVAL))?),
+        Some(dev) => Some(
+            std::ffi::CString::new(dev)
+                .map_err(|_| ffmpeg::Error::from(ffi::AVERROR(ffi::EINVAL)))?,
+        ),
         None => None,
     };
     let mut device_ref: *mut ffi::AVBufferRef = ptr::null_mut();
@@ -295,7 +298,7 @@ fn create_hw_device_ctx(
             }
         }
     }
-    Err(ret)
+    Err(ffmpeg::Error::from(ret))
 }
 
 #[cfg(target_os = "linux")]
@@ -360,10 +363,10 @@ pub(crate) fn create_shared_d3d11_hw_device_for_gpu(
         ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
         Some(&device_str),
     )
-    .map_err(|ret| {
+    .map_err(|err| {
         format!(
             "D3D11VA device creation failed on DXGI adapter {adapter_index} \
-             (LUID {target_luid}, error {ret})"
+             (LUID {target_luid}): {err}"
         )
     })?;
     let shared = SharedHwDevice {
@@ -414,12 +417,21 @@ pub(super) fn attach_shared_hw_device(
     (shared.backend, our_ref)
 }
 
+fn format_hw_decode_fallback_summary(failed_attempts: &[(DecodeBackend, String)]) -> String {
+    failed_attempts
+        .iter()
+        .map(|(backend, err)| format!("{backend}: {err}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 pub(super) fn try_hwaccel(
     context: &mut ffmpeg::codec::context::Context,
     d3d11_adapter_index: Option<u32>,
 ) -> (DecodeBackend, *mut ffi::AVBufferRef) {
     #[cfg(not(target_os = "windows"))]
     let _ = d3d11_adapter_index;
+    let mut failed_attempts: Vec<(DecodeBackend, String)> = Vec::new();
     for spec in super::catalog::current_platform_paths() {
         #[cfg(target_os = "windows")]
         if spec.hw_device_type == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
@@ -439,8 +451,8 @@ pub(super) fn try_hwaccel(
                     );
                     return (spec.backend, device_ref);
                 }
-                Err(ret) => log::warn!(
-                    "Hardware decode {} on DXGI adapter {adapter_index} failed (error {ret}); trying default adapter",
+                Err(err) => log::warn!(
+                    "Hardware decode {} on DXGI adapter {adapter_index} failed ({err}); trying default adapter",
                     spec.backend
                 ),
             }
@@ -452,13 +464,18 @@ pub(super) fn try_hwaccel(
                 log::debug!("Hardware decode enabled: {}", spec.backend);
                 return (spec.backend, device_ref);
             }
-            Err(ret) => log::debug!(
-                "Hardware decode {}: not available (error {ret})",
-                spec.backend
-            ),
+            Err(err) => {
+                log::debug!("Hardware decode {}: unavailable ({err})", spec.backend);
+                failed_attempts.push((spec.backend, err.to_string()));
+            }
         }
     }
-    log::info!("No hardware decoder available - using software decode");
+    if failed_attempts.is_empty() {
+        log::warn!("No hardware decoder available; falling back to software decode");
+    } else {
+        let summary = format_hw_decode_fallback_summary(&failed_attempts);
+        log::warn!("Hardware decoders unavailable ({summary}); falling back to software decode");
+    }
     (DecodeBackend::Software, ptr::null_mut())
 }
 
@@ -471,6 +488,32 @@ pub(super) fn raw_i32_to_pix_fmt(v: i32) -> ffi::AVPixelFormat {
     }
     // SAFETY: `AVPixelFormat` is `#[repr(i32)]`, identical size/alignment to `i32`.
     unsafe { Reinterpret { i: v }.fmt }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hw_decode_fallback_summary_and_ffmpeg_error_formatting() {
+        let err = ffmpeg::Error::from(ffi::AVERROR(ffi::ENOENT));
+        let err_str = err.to_string();
+        assert!(!err_str.is_empty());
+        assert!(
+            err_str.parse::<i32>().is_err(),
+            "expected human-readable FFmpeg error, got raw code: {err_str}"
+        );
+
+        let summary = format_hw_decode_fallback_summary(&[
+            (DecodeBackend::Cuda, "Operation not permitted".to_string()),
+            (DecodeBackend::Vaapi, err_str.clone()),
+        ]);
+        assert_eq!(
+            summary,
+            format!("NVDEC (CUDA): Operation not permitted; VA-API: {err_str}")
+        );
+        assert_eq!(format_hw_decode_fallback_summary(&[]), "");
+    }
 }
 
 #[cfg(all(test, feature = "gpu", target_os = "windows"))]

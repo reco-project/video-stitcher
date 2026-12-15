@@ -257,12 +257,7 @@ impl GpuContext {
         limits: wgpu::Limits,
     ) -> Result<Self, GpuError> {
         let adapter_info = adapter.get_info();
-        log::info!(
-            "Selected GPU: {} ({:?}, {:?})",
-            adapter_info.name,
-            adapter_info.backend,
-            adapter_info.device_type
-        );
+        log::info!("{}", format_selected_gpu(&adapter_info));
         #[cfg(target_os = "windows")]
         if adapter_info.device_type == wgpu::DeviceType::Cpu {
             log::warn!(
@@ -287,6 +282,13 @@ impl GpuContext {
         };
         let (device, queue) = Self::request_device(&adapter, &adapter_info, &desc).await?;
         log::debug!("Device created successfully");
+        device.on_uncaptured_error(Arc::new(|err| {
+            log::error!("wgpu uncaptured error: {err}");
+            // Preserve wgpu's default panic behavior so callers using
+            // `catch_unwind` recovery (e.g. VRAM pool / D3D11 staging) still
+            // observe failed allocations or imports.
+            panic!("wgpu uncaptured error: {err}");
+        }));
         let device_lost = Arc::new(AtomicBool::new(false));
         {
             let lost = Arc::clone(&device_lost);
@@ -879,6 +881,19 @@ pub fn wait_for_reads(device: &wgpu::Device) -> Result<(), String> {
     }
 }
 
+fn format_selected_gpu(info: &wgpu::AdapterInfo) -> String {
+    let driver = match (info.driver.trim(), info.driver_info.trim()) {
+        ("", "") => "unknown".to_string(),
+        (d, "") => d.to_string(),
+        ("", di) => di.to_string(),
+        (d, di) => format!("{d} {di}"),
+    };
+    format!(
+        "Selected GPU: {} ({:?}, {:?}, vendor=0x{:04x}, device=0x{:04x}, driver={driver})",
+        info.name, info.backend, info.device_type, info.vendor, info.device,
+    )
+}
+
 /// Enable only optional features supported by the adapter: video plane
 /// formats (native P010 on Windows D3D11VA; 16-bit planes elsewhere) and,
 /// in `profiling` builds, hardware timestamp queries for GPU pass profiling.
@@ -1355,5 +1370,45 @@ mod tests {
         );
         assert_eq!(find_dxgi_adapter_index_by_luid(&sw_first, warp), None);
         assert_eq!(find_dxgi_adapter_index_by_luid(&[], dgpu), None);
+    }
+
+    #[test]
+    fn format_selected_gpu_includes_device_type_ids_and_driver() {
+        let mut info = wgpu::AdapterInfo {
+            name: "NVIDIA GeForce RTX 5070".to_string(),
+            vendor: 0x10de,
+            device: 0x00a1,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            driver: "NVIDIA".to_string(),
+            driver_info: "570.124.04".to_string(),
+            backend: wgpu::Backend::Vulkan,
+            device_pci_bus_id: String::new(),
+            subgroup_min_size: 32,
+            subgroup_max_size: 32,
+            transient_saves_memory: false,
+        };
+        assert_eq!(
+            format_selected_gpu(&info),
+            "Selected GPU: NVIDIA GeForce RTX 5070 (Vulkan, DiscreteGpu, vendor=0x10de, device=0x00a1, driver=NVIDIA 570.124.04)"
+        );
+
+        info.driver_info.clear();
+        assert_eq!(
+            format_selected_gpu(&info),
+            "Selected GPU: NVIDIA GeForce RTX 5070 (Vulkan, DiscreteGpu, vendor=0x10de, device=0x00a1, driver=NVIDIA)"
+        );
+
+        info.driver.clear();
+        info.driver_info = "24.2.1".to_string();
+        assert_eq!(
+            format_selected_gpu(&info),
+            "Selected GPU: NVIDIA GeForce RTX 5070 (Vulkan, DiscreteGpu, vendor=0x10de, device=0x00a1, driver=24.2.1)"
+        );
+
+        info.driver_info.clear();
+        assert_eq!(
+            format_selected_gpu(&info),
+            "Selected GPU: NVIDIA GeForce RTX 5070 (Vulkan, DiscreteGpu, vendor=0x10de, device=0x00a1, driver=unknown)"
+        );
     }
 }
