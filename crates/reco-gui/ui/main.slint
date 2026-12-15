@@ -638,7 +638,7 @@ export component RecoApp inherits Window {
                     // release; clicking opens the download page instead of
                     // auto-opening a browser tab unasked.
                     if root.update-available && root.update-tag != "": Button {
-                        text: root.width > 860px ? "Update available (" + root.update-tag + ")" : "Update (" + root.update-tag + ")";
+                        text: "Update (" + root.update-tag + ")";
                         description: "Open download page for update " + root.update-tag;
                         clicked => {
                             root.open-update-page();

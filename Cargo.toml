@@ -42,12 +42,20 @@ debug = "line-tables-only"
 
 # Third-party crates do not need DWARF sections in local dev/test builds
 # (their symbols still appear in backtraces). Inherited by `[profile.test]`.
+# Explicitly disable implicit `strip = "debuginfo"` so linker stripping does
+# not misalign Mach-O `LINKEDIT` sections in proc-macro dylibs on macOS.
 [profile.dev.package."*"]
 debug = false
+strip = "none"
 
 [profile.release]
 strip = true
 lto = "thin"
+
+# Keep release binaries stripped without stripping host build scripts or
+# proc-macro dylibs (prevents macOS `dyld` `LINKEDIT` alignment rejections).
+[profile.release.build-override]
+strip = "none"
 
 # Coverage integration tests exercise the full numerical workload.
 # Optimize the math without disabling debug assertions or overflow checks.
