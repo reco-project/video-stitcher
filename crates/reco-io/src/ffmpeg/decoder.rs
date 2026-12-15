@@ -44,7 +44,52 @@ use std::ptr;
 use std::sync::Arc;
 #[cfg(target_os = "windows")]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use thiserror::Error;
+
+/// Lock-free cumulative upstream decode, transfer, and conversion counters shared across camera workers.
+#[derive(Debug, Default)]
+pub(crate) struct DecodeCounters {
+    frames_decoded: AtomicU64,
+    decode_ns: AtomicU64,
+    hw_transfer_ns: AtomicU64,
+    convert_ns: AtomicU64,
+}
+
+impl DecodeCounters {
+    #[inline]
+    fn add_frame_decoded(&self) {
+        self.frames_decoded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn add_decode(&self, d: Duration) {
+        let ns = d.as_nanos().min(u64::MAX as u128) as u64;
+        self.decode_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn add_hw_transfer(&self, d: Duration) {
+        let ns = d.as_nanos().min(u64::MAX as u128) as u64;
+        self.hw_transfer_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn add_convert(&self, d: Duration) {
+        let ns = d.as_nanos().min(u64::MAX as u128) as u64;
+        self.convert_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> reco_core::telemetry::UpstreamDecodeStats {
+        reco_core::telemetry::UpstreamDecodeStats {
+            frames_decoded: self.frames_decoded.load(Ordering::Relaxed),
+            decode_ms: self.decode_ns.load(Ordering::Relaxed) as f64 / 1e6,
+            hw_transfer_ms: self.hw_transfer_ns.load(Ordering::Relaxed) as f64 / 1e6,
+            convert_ms: self.convert_ns.load(Ordering::Relaxed) as f64 / 1e6,
+        }
+    }
+}
 
 /// Re-export the canonical YUV frame type from reco-core.
 pub use reco_core::source::Yuv420pFrame;
@@ -319,6 +364,7 @@ pub struct VideoDecoder {
     yuv420p_pool: Vec<Arc<reco_core::source::Yuv420pData>>,
     nv12_pool: Vec<Arc<reco_core::source::Nv12Data>>,
     p010_pool: Vec<Arc<reco_core::source::P010Data>>,
+    counters: Option<Arc<DecodeCounters>>,
     hw_device_ref: OwnedHwDeviceRef,
 }
 
@@ -475,6 +521,7 @@ impl VideoDecoder {
             yuv420p_pool: Vec::new(),
             nv12_pool: Vec::new(),
             p010_pool: Vec::new(),
+            counters: None,
             hw_device_ref,
         })
     }
@@ -577,6 +624,10 @@ impl VideoDecoder {
         self.is_full_range = full_range;
         self.color_metadata = color;
         self.color_metadata_frozen = true;
+    }
+
+    pub(crate) fn set_counters(&mut self, counters: Arc<DecodeCounters>) {
+        self.counters = Some(counters);
     }
 
     pub(crate) fn recording_metadata(&self) -> Result<RecordingMetadata, DecodeError> {
@@ -982,6 +1033,7 @@ impl VideoDecoder {
         let _guard = initialization
             .as_ref()
             .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
+        let decode_t0 = self.counters.is_some().then(Instant::now);
         loop {
             let received = {
                 profile_scope!("video_decode", codec = self.codec_label);
@@ -1033,6 +1085,10 @@ impl VideoDecoder {
                     #[cfg(target_os = "windows")]
                     {
                         self.pending_hw_init = None;
+                    }
+                    if let Some((counters, t0)) = self.counters.as_deref().zip(decode_t0) {
+                        counters.add_frame_decoded();
+                        counters.add_decode(t0.elapsed());
                     }
                     return Ok(true);
                 }
@@ -1298,7 +1354,12 @@ impl VideoDecoder {
         let (w, h) = (self.width as usize, self.height as usize);
         let rotate_180 = self.rotation == 180;
         let full_range = self.is_full_range;
-        let cpu_frame = transfer_if_hw(&self.decoded_frame, &mut self.sw_frame)?;
+        let cpu_frame = transfer_if_hw(
+            &self.decoded_frame,
+            &mut self.sw_frame,
+            self.counters.as_deref(),
+        )?;
+        let convert_t0 = self.counters.is_some().then(Instant::now);
         let frame_format = cpu_frame.format();
         let source = if needs_yuv420p_scale(frame_format) {
             scale_frame(
@@ -1324,6 +1385,9 @@ impl VideoDecoder {
             full_range,
             [&mut self.y_buf, &mut self.u_buf, &mut self.v_buf],
         )?;
+        if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
+            c.add_convert(t0.elapsed());
+        }
 
         Ok(Yuv420pFrame {
             y: self.y_buf.clone(),
@@ -1348,7 +1412,12 @@ impl VideoDecoder {
         let (w, h) = (self.width as usize, self.height as usize);
         let rotate_180 = self.rotation == 180;
         let full_range = self.is_full_range;
-        let cpu_frame = transfer_if_hw(&self.decoded_frame, &mut self.sw_frame)?;
+        let cpu_frame = transfer_if_hw(
+            &self.decoded_frame,
+            &mut self.sw_frame,
+            self.counters.as_deref(),
+        )?;
+        let convert_t0 = self.counters.is_some().then(Instant::now);
         let frame_format = cpu_frame.format();
         let source = if needs_yuv420p_scale(frame_format) {
             scale_frame(
@@ -1382,6 +1451,9 @@ impl VideoDecoder {
                 full_range,
                 [&mut data.y, &mut data.u, &mut data.v],
             )?;
+            if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
+                c.add_convert(t0.elapsed());
+            }
             return Ok(Arc::clone(&self.yuv420p_pool[slot_idx]));
         }
 
@@ -1399,6 +1471,9 @@ impl VideoDecoder {
             full_range,
             [&mut data.y, &mut data.u, &mut data.v],
         )?;
+        if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
+            c.add_convert(t0.elapsed());
+        }
         let arc = Arc::new(data);
         if self.yuv420p_pool.len() < YUV420P_POOL_CAP {
             self.yuv420p_pool.push(Arc::clone(&arc));
@@ -1419,7 +1494,12 @@ impl VideoDecoder {
         let (w, h) = (self.width as usize, self.height as usize);
         let rotate_180 = self.rotation == 180;
         let full_range = self.is_full_range;
-        let cpu_frame = transfer_if_hw(&self.decoded_frame, &mut self.sw_frame)?;
+        let cpu_frame = transfer_if_hw(
+            &self.decoded_frame,
+            &mut self.sw_frame,
+            self.counters.as_deref(),
+        )?;
+        let convert_t0 = self.counters.is_some().then(Instant::now);
         let frame_format = cpu_frame.format();
         let source = if needs_nv12_scale(frame_format) {
             scale_frame(
@@ -1454,6 +1534,9 @@ impl VideoDecoder {
                 &mut data.y,
                 &mut data.uv,
             )?;
+            if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
+                c.add_convert(t0.elapsed());
+            }
             return Ok(Arc::clone(&self.nv12_pool[slot_idx]));
         }
 
@@ -1471,6 +1554,9 @@ impl VideoDecoder {
             &mut data.y,
             &mut data.uv,
         )?;
+        if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
+            c.add_convert(t0.elapsed());
+        }
         let arc = Arc::new(data);
         if self.nv12_pool.len() < NV12_POOL_CAP {
             self.nv12_pool.push(Arc::clone(&arc));
@@ -1486,7 +1572,12 @@ impl VideoDecoder {
     pub(crate) fn extract_p010(&mut self) -> Result<Arc<reco_core::source::P010Data>, DecodeError> {
         const P010_POOL_CAP: usize = 4;
 
-        let cpu_frame = transfer_if_hw(&self.decoded_frame, &mut self.sw_frame)?;
+        let cpu_frame = transfer_if_hw(
+            &self.decoded_frame,
+            &mut self.sw_frame,
+            self.counters.as_deref(),
+        )?;
+        let convert_t0 = self.counters.is_some().then(Instant::now);
 
         let frame_format = cpu_frame.format();
         if !matches!(
@@ -1510,6 +1601,9 @@ impl VideoDecoder {
             let data = Arc::get_mut(&mut self.p010_pool[slot_idx])
                 .expect("exclusive pool slot verified above");
             extract_10bit_p010_into(cpu_frame, w, h, rotate_180, &mut data.y, &mut data.uv)?;
+            if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
+                c.add_convert(t0.elapsed());
+            }
             return Ok(Arc::clone(&self.p010_pool[slot_idx]));
         }
 
@@ -1519,6 +1613,9 @@ impl VideoDecoder {
             uv: Vec::new(),
         };
         extract_10bit_p010_into(cpu_frame, w, h, rotate_180, &mut data.y, &mut data.uv)?;
+        if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
+            c.add_convert(t0.elapsed());
+        }
         let arc = Arc::new(data);
         if self.p010_pool.len() < P010_POOL_CAP {
             self.p010_pool.push(Arc::clone(&arc));
@@ -1530,9 +1627,11 @@ impl VideoDecoder {
 fn transfer_if_hw<'a>(
     decoded: &'a VideoFrame,
     sw_frame: &'a mut VideoFrame,
+    counters: Option<&DecodeCounters>,
 ) -> Result<&'a VideoFrame, DecodeError> {
     if is_hw_frame(decoded) {
         profile_scope!("hw_transfer");
+        let t0 = counters.map(|_| Instant::now());
         // SAFETY: `sw_frame` and `decoded` are live AVFrames owned by the decoder.
         unsafe {
             let ret = ffi::av_hwframe_transfer_data(sw_frame.as_mut_ptr(), decoded.as_ptr(), 0);
@@ -1543,6 +1642,9 @@ fn transfer_if_hw<'a>(
                 )));
             }
             (*sw_frame.as_mut_ptr()).pts = (*decoded.as_ptr()).pts;
+            if let Some((c, t0)) = counters.zip(t0) {
+                c.add_hw_transfer(t0.elapsed());
+            }
             Ok(sw_frame)
         }
     } else {

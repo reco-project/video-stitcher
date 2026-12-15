@@ -748,6 +748,10 @@ impl FrameSource for FileSource {
             self.terminal = Some(Err(error));
         }
     }
+
+    fn upstream_stats(&self) -> Option<reco_core::telemetry::UpstreamDecodeStats> {
+        Some(self.inputs.upstream_stats())
+    }
 }
 
 /// Settings differences for one camera, relative to its first recording.

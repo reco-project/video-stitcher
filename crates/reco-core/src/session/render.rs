@@ -162,8 +162,8 @@ impl Session {
             let matrix = effective_delivery_matrix(gpu.color, gpu.output_color_mode);
             self.ensure_gpu_delivery_matrix(matrix)?;
             let (cmd, upload, stitch) = self.try_gpu_mut()?.render_frame_set_timed(frame, pose)?;
-            let timing = self.submit_render_output(cmd, pts_us, upload, stitch)?;
-            self.pack_replay_from_pipeline();
+            let mut timing = self.submit_render_output(cmd, pts_us, upload, stitch)?;
+            timing.replay = self.pack_replay_from_pipeline();
             return Ok(timing);
         }
 
@@ -245,9 +245,9 @@ impl Session {
         self.ensure_gpu_delivery_matrix(matrix)?;
         let t0 = Instant::now();
         let cmd = self.try_gpu_mut()?.render_imported_views(cameras, pose)?;
-        let timing = self.submit_render_output(cmd, pts_us, Duration::ZERO, t0.elapsed())?;
+        let mut timing = self.submit_render_output(cmd, pts_us, Duration::ZERO, t0.elapsed())?;
         if let [(ly, lu), (ry, ru)] = cameras {
-            self.pack_gpu_stacked_replay_from_views(
+            timing.replay = self.pack_gpu_stacked_replay_from_views(
                 StackedPackSource::Nv12 { y: ly, uv: lu },
                 StackedPackSource::Nv12 { y: ry, uv: ru },
             );
@@ -319,12 +319,13 @@ impl Session {
             .render_staged_slot(slot, pose)
             .map_err(SessionError::ZeroCopy)?;
         let res = self.submit_render_output(cmd, pts_us, Duration::ZERO, t0.elapsed());
+        let mut replay = Duration::ZERO;
         if res.is_ok()
             && self.stacked_atlas_dims().is_some()
             && let Some([[ly, lu], [ry, ru]]) =
                 self.gpu_exec_ref().importer.staged_stereo_views(slot)
         {
-            self.pack_gpu_stacked_replay_from_views(
+            replay = self.pack_gpu_stacked_replay_from_views(
                 StackedPackSource::Nv12 { y: &ly, uv: &lu },
                 StackedPackSource::Nv12 { y: &ry, uv: &ru },
             );
@@ -335,9 +336,10 @@ impl Session {
             .importer
             .mark_d3d11_slot_read(slot)
             .map_err(SessionError::ZeroCopy);
-        let timing = res?;
+        let mut timing = res?;
         #[cfg(target_os = "windows")]
         d3d11_sync?;
+        timing.replay = replay;
         Ok(timing)
     }
 
@@ -626,11 +628,12 @@ impl Session {
         &mut self,
         left: StackedPackSource<'_>,
         right: StackedPackSource<'_>,
-    ) {
+    ) -> Duration {
         crate::profile_scope!("replay_pack_from_views");
         let Some(ref mut packer) = self.stacked_packer else {
-            return;
+            return Duration::ZERO;
         };
+        let t0 = Instant::now();
         let exec = self
             .executor
             .gpu()
@@ -669,13 +672,14 @@ impl Session {
                 }
             }
         }
+        t0.elapsed()
     }
 
     #[cfg(feature = "gpu")]
-    fn pack_replay_from_pipeline(&mut self) {
+    fn pack_replay_from_pipeline(&mut self) -> Duration {
         crate::profile_scope!("replay_drive_pack");
         if self.stacked_packer.is_none() {
-            return;
+            return Duration::ZERO;
         }
         let exec = self
             .executor
@@ -699,8 +703,8 @@ impl Session {
                 StackedPackSource::Nv12 { y: &ly, uv: &lu },
                 StackedPackSource::Nv12 { y: &ry, uv: &ru },
             ),
-            InputFormat::Rgba => return,
+            InputFormat::Rgba => return Duration::ZERO,
         };
-        self.pack_gpu_stacked_replay_from_views(left, right);
+        self.pack_gpu_stacked_replay_from_views(left, right)
     }
 }

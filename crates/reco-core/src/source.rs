@@ -834,6 +834,9 @@ impl SourceInfo {
     }
 }
 
+/// Re-export upstream decode statistics alongside [`FrameSource::upstream_stats`].
+pub use crate::telemetry::UpstreamDecodeStats;
+
 /// Pluggable frame source delivering per-instant [`FrameSet`]s.
 pub trait FrameSource: Send {
     /// Source metadata (layout, frame rate, estimated total frames).
@@ -948,6 +951,17 @@ pub trait FrameSource: Send {
 
     /// Begin data flow after probing metadata and initializing GPU resources.
     fn start_decoding(&mut self) {}
+
+    /// Duration spent in synchronous source-side replay recording during the most recent
+    /// `next_frame` or `try_next_frame` call, resetting the stored value to [`std::time::Duration::ZERO`].
+    fn take_last_replay_duration(&mut self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    /// Optional cumulative upstream decode, hardware transfer, and host conversion counters.
+    fn upstream_stats(&self) -> Option<UpstreamDecodeStats> {
+        None
+    }
 }
 
 #[cfg(test)]

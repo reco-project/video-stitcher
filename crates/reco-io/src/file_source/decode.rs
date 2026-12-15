@@ -18,7 +18,9 @@ use crate::ffmpeg::ColorMetadata;
 use crate::ffmpeg::decoder::catalog::{
     HOST_FILE_MODE_LABEL, HOST_FILE_NV12_MODE_LABEL, HOST_FILE_P010_MODE_LABEL,
 };
-use crate::ffmpeg::decoder::{DecodeBackend, DecodeError, SharedHwDevice, VideoDecoder};
+use crate::ffmpeg::decoder::{
+    DecodeBackend, DecodeCounters, DecodeError, SharedHwDevice, VideoDecoder,
+};
 #[cfg(feature = "gpu")]
 use crate::zero_copy::NativeDelivery;
 
@@ -222,6 +224,7 @@ struct SegmentChain<'a> {
     decoder: Option<VideoDecoder>,
     shared_device: Option<SharedHwDevice>,
     force_software: bool,
+    counters: Arc<DecodeCounters>,
 }
 
 impl<'a> SegmentChain<'a> {
@@ -229,6 +232,7 @@ impl<'a> SegmentChain<'a> {
         input: &'a Input,
         backend: &Backend,
         start_segment: usize,
+        counters: Arc<DecodeCounters>,
     ) -> Result<Self, DecodeError> {
         let mut chain = Self {
             input,
@@ -236,6 +240,7 @@ impl<'a> SegmentChain<'a> {
             decoder: None,
             shared_device: backend.shared_hw_device(),
             force_software: backend.force_software(),
+            counters,
         };
         chain.open_segment(start_segment)?;
         Ok(chain)
@@ -259,6 +264,7 @@ impl<'a> SegmentChain<'a> {
         }
         self.input.validate_segment(&dec)?;
         dec.set_fixed_color(self.input.expected_full_range, self.input.expected_color);
+        dec.set_counters(Arc::clone(&self.counters));
         self.decoder = Some(dec);
         Ok(())
     }
@@ -334,6 +340,7 @@ pub(super) struct DecodeInputs {
     pub(super) backend: Backend,
     sync: FrameSync,
     cameras: Vec<Input>,
+    upstream_counters: Arc<DecodeCounters>,
     #[cfg(test)]
     decoded_frames: AtomicU64,
     #[cfg(test)]
@@ -381,11 +388,16 @@ impl DecodeInputs {
                     }
                 })
                 .collect(),
+            upstream_counters: Arc::new(DecodeCounters::default()),
             #[cfg(test)]
             decoded_frames: AtomicU64::new(0),
             #[cfg(test)]
             sequential_fallbacks: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn upstream_stats(&self) -> reco_core::telemetry::UpstreamDecodeStats {
+        self.upstream_counters.snapshot()
     }
 
     fn can_locate_target(&self, camera: usize, target: u64) -> bool {
@@ -522,7 +534,12 @@ impl DecodeInputs {
         } else {
             (0, 0)
         };
-        let mut chain = SegmentChain::open(input, &self.backend, start_segment)?;
+        let mut chain = SegmentChain::open(
+            input,
+            &self.backend,
+            start_segment,
+            Arc::clone(&self.upstream_counters),
+        )?;
         log::info!(
             "Camera {index} decoder: {} ({}x{})",
             chain.decoder().backend(),

@@ -3965,3 +3965,126 @@ fn gpu_delivery_drain_finalize_ms_and_single_frame_first_output() {
     );
     assert!(post1.first_output_ms.is_some());
 }
+
+#[test]
+fn run_loop_subtracts_source_replay_from_source_wait_and_propagates_upstream_stats() {
+    struct ReplayAndUpstreamSource {
+        remaining: usize,
+        last_replay: Duration,
+        upstream: crate::telemetry::UpstreamDecodeStats,
+        emit_upstream: bool,
+    }
+    impl FrameSource for ReplayAndUpstreamSource {
+        fn info(&self) -> SourceInfo {
+            SourceInfo {
+                layout: StreamLayout::separate(vec![(W, H), (W, H)]),
+                fps: 30.0,
+                fps_rational: Some((30, 1)),
+                total_frames: Some(self.remaining as u64),
+            }
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            if self.remaining == 0 {
+                return Ok(None);
+            }
+            self.remaining -= 1;
+            std::thread::sleep(Duration::from_millis(8));
+            self.last_replay = Duration::from_millis(6);
+            self.upstream.frames_decoded += 2;
+            self.upstream.decode_ms += 3.0;
+            self.upstream.convert_ms += 0.5;
+            Ok(Some(SourceFrame::untimed(yuv_frame(&[100, 140], false))))
+        }
+        fn take_last_replay_duration(&mut self) -> Duration {
+            std::mem::take(&mut self.last_replay)
+        }
+        fn upstream_stats(&self) -> Option<crate::telemetry::UpstreamDecodeStats> {
+            self.emit_upstream.then_some(self.upstream)
+        }
+    }
+
+    let mut source = ReplayAndUpstreamSource {
+        remaining: 3,
+        last_replay: Duration::ZERO,
+        upstream: crate::telemetry::UpstreamDecodeStats::default(),
+        emit_upstream: true,
+    };
+    let mut s = stereo_session();
+    s.run(&mut source, u64::MAX, &AtomicBool::new(false), None)
+        .unwrap();
+    let rep = s.export_report();
+    assert_eq!(rep.frames_rendered, 3);
+    assert_eq!(rep.stages.replay.samples, 3);
+    assert!(
+        (rep.stages.replay.mean_ms - 6.0).abs() < 0.05,
+        "expected ~6ms replay, got {}",
+        rep.stages.replay.mean_ms
+    );
+    assert!(
+        rep.stages.source_wait.mean_ms < rep.stages.replay.mean_ms,
+        "replay should be subtracted from source_wait (src={} ms, replay={} ms)",
+        rep.stages.source_wait.mean_ms,
+        rep.stages.replay.mean_ms
+    );
+    assert_eq!(
+        rep.upstream,
+        Some(crate::telemetry::UpstreamDecodeStats {
+            frames_decoded: 6,
+            decode_ms: 9.0,
+            hw_transfer_ms: 0.0,
+            convert_ms: 1.5,
+        })
+    );
+
+    // Reusing the same cumulative source accumulates only the per-run delta (no double-counting).
+    source.remaining = 2;
+    s.run(&mut source, u64::MAX, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(
+        s.export_report().upstream,
+        Some(crate::telemetry::UpstreamDecodeStats {
+            frames_decoded: 10,
+            decode_ms: 15.0,
+            hw_transfer_ms: 0.0,
+            convert_ms: 2.5,
+        })
+    );
+
+    // Running a second separate source accumulates onto prior session totals.
+    let mut second = ReplayAndUpstreamSource {
+        remaining: 3,
+        last_replay: Duration::ZERO,
+        upstream: crate::telemetry::UpstreamDecodeStats::default(),
+        emit_upstream: true,
+    };
+    s.run(&mut second, u64::MAX, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(
+        s.export_report().upstream,
+        Some(crate::telemetry::UpstreamDecodeStats {
+            frames_decoded: 16,
+            decode_ms: 24.0,
+            hw_transfer_ms: 0.0,
+            convert_ms: 4.0,
+        })
+    );
+
+    // A subsequent source without upstream stats preserves previously accumulated totals.
+    let mut plain = ReplayAndUpstreamSource {
+        remaining: 1,
+        last_replay: Duration::ZERO,
+        upstream: crate::telemetry::UpstreamDecodeStats::default(),
+        emit_upstream: false,
+    };
+    s.run(&mut plain, u64::MAX, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(
+        s.export_report().upstream,
+        Some(crate::telemetry::UpstreamDecodeStats {
+            frames_decoded: 16,
+            decode_ms: 24.0,
+            hw_transfer_ms: 0.0,
+            convert_ms: 4.0,
+        })
+    );
+}
