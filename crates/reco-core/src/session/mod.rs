@@ -94,9 +94,10 @@ pub struct Session {
     #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
     pub(crate) camera_rotations: Vec<i32>,
     #[cfg(feature = "gpu")]
-    pub(crate) gpu_pixel_format: crate::render::renderer::GpuPixelFormat,
+    pub(crate) gpu_pixel_formats: Vec<crate::render::renderer::GpuPixelFormat>,
     #[cfg(feature = "gpu")]
-    pub(crate) admitted_native_lookahead: Option<(usize, crate::render::renderer::GpuPixelFormat)>,
+    pub(crate) admitted_native_lookahead:
+        Option<(usize, Vec<crate::render::renderer::GpuPixelFormat>)>,
 }
 
 impl Session {
@@ -148,7 +149,7 @@ impl Session {
             #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
             camera_rotations: Vec::new(),
             #[cfg(feature = "gpu")]
-            gpu_pixel_format: crate::render::renderer::GpuPixelFormat::Nv12,
+            gpu_pixel_formats: Vec::new(),
             #[cfg(feature = "gpu")]
             admitted_native_lookahead: None,
         }

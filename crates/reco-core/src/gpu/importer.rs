@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::gpu::GpuContext;
 use crate::render::PipelineError;
 use crate::render::color::YuvColor;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 use crate::render::color::YuvSampleFormat;
 use crate::render::renderer::{
     GpuPixelFormat, InputFormat, VideoSampling, rotation_to_orientation, video_bind_group,
@@ -147,7 +147,7 @@ struct VramSlot {
 
 #[cfg(target_os = "linux")]
 struct VramPool {
-    pixel_format: GpuPixelFormat,
+    pixel_formats: Vec<GpuPixelFormat>,
     slots: Vec<VramSlot>,
     free: std::collections::VecDeque<usize>,
 }
@@ -160,18 +160,31 @@ impl VramPool {
         texture_layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         n_slots: usize,
-        pixel_format: GpuPixelFormat,
+        pixel_formats: &[GpuPixelFormat],
     ) -> Result<Self, String> {
-        let vram_bytes =
-            crate::lookahead::image_bytes(source_sizes, pixel_format.bytes_per_sample())?
-                .checked_mul(n_slots)
-                .ok_or("lookahead pool byte size overflow")?;
+        if source_sizes.len() != pixel_formats.len() {
+            return Err(format!(
+                "VramPool camera format count ({}) does not match stream count ({})",
+                pixel_formats.len(),
+                source_sizes.len()
+            ));
+        }
+        if pixel_formats.contains(&GpuPixelFormat::P010)
+            && !gpu
+                .device()
+                .features()
+                .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            return Err(
+                "VramPool P010 lookahead requires GPU TEXTURE_FORMAT_16BIT_NORM support".into(),
+            );
+        }
+        let bps: Vec<usize> = pixel_formats.iter().map(|f| f.bytes_per_sample()).collect();
+        let vram_bytes = crate::lookahead::image_bytes_per_camera(source_sizes, &bps)?
+            .checked_mul(n_slots)
+            .ok_or("lookahead pool byte size overflow")?;
         let vram_mb = vram_bytes as f64 / (1024.0 * 1024.0);
-        let (y_fmt, uv_fmt, device) = (
-            pixel_format.y_format(),
-            pixel_format.uv_format(),
-            gpu.device(),
-        );
+        let device = gpu.device();
         let (mut slots, mut free) = (
             Vec::with_capacity(n_slots),
             std::collections::VecDeque::with_capacity(n_slots),
@@ -180,10 +193,11 @@ impl VramPool {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let textures: Vec<_> = source_sizes
                     .iter()
-                    .map(|&(w, h)| {
+                    .zip(pixel_formats)
+                    .map(|(&(w, h), &fmt)| {
                         [
-                            video_plane(device, w, h, y_fmt),
-                            video_plane(device, w / 2, h / 2, uv_fmt),
+                            video_plane(device, w, h, fmt.y_format()),
+                            video_plane(device, w / 2, h / 2, fmt.uv_format()),
                         ]
                     })
                     .collect();
@@ -217,9 +231,9 @@ impl VramPool {
                 }
             }
         }
-        log::info!("VramPool: {n_slots} per-input {pixel_format:?} slots, ~{vram_mb:.0} MB VRAM");
+        log::info!("VramPool: {n_slots} per-input {pixel_formats:?} slots, ~{vram_mb:.0} MB VRAM");
         Ok(Self {
-            pixel_format,
+            pixel_formats: pixel_formats.to_vec(),
             slots,
             free,
         })
@@ -230,20 +244,35 @@ impl VramPool {
         gpu: &GpuContext,
         slot: usize,
         sources: &[(&wgpu::Texture, &wgpu::Texture)],
-    ) {
+    ) -> Result<(), String> {
         let dst = &self.slots[slot];
-        assert_eq!(sources.len(), dst.textures.len());
+        if sources.len() != dst.textures.len() {
+            return Err(format!(
+                "VRAM pool source count ({}) does not match configured streams ({})",
+                sources.len(),
+                dst.textures.len()
+            ));
+        }
+        for (cam, (&(y, uv), [dy, duv])) in sources.iter().zip(&dst.textures).enumerate() {
+            if (y.size(), uv.size()) != (dy.size(), duv.size())
+                || (y.format(), uv.format()) != (dy.format(), duv.format())
+            {
+                return Err(format!(
+                    "camera {cam} VRAM pool texture layout or format mismatch"
+                ));
+            }
+        }
         let mut enc = gpu
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("vram_pool_copy"),
             });
         for ((y, uv), [dy, duv]) in sources.iter().zip(&dst.textures) {
-            assert_eq!((y.size(), uv.size()), (dy.size(), duv.size()));
             enc.copy_texture_to_texture(y.as_image_copy(), dy.as_image_copy(), dy.size());
             enc.copy_texture_to_texture(uv.as_image_copy(), duv.as_image_copy(), duv.size());
         }
         gpu.queue().submit(Some(enc.finish()));
+        Ok(())
     }
 }
 
@@ -286,9 +315,9 @@ impl PreviewFrame {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum SlotLayout {
-    Owned(InputFormat, GpuPixelFormat),
+    Owned(InputFormat, Vec<GpuPixelFormat>),
     #[cfg(target_os = "windows")]
     D3d11(u64),
 }
@@ -308,12 +337,13 @@ impl PreviewSlot {
         sizes: &[(u32, u32)],
         layout: SlotLayout,
         format: InputFormat,
-        depth: GpuPixelFormat,
+        depths: &[GpuPixelFormat],
     ) -> Self {
         let planar = format == InputFormat::Yuv420p;
         let textures: Vec<_> = sizes
             .iter()
-            .map(|&(w, h)| {
+            .zip(depths)
+            .map(|(&(w, h), &depth)| {
                 let mut planes = vec![
                     video_plane(device, w, h, depth.y_format()),
                     video_plane(
@@ -497,14 +527,14 @@ impl NativeImporter {
         &self,
         sizes: &[(u32, u32)],
         pool_size: usize,
-        pixel_format: GpuPixelFormat,
+        pixel_formats: &[GpuPixelFormat],
     ) -> Result<(), String> {
-        let _ = (sizes, pool_size, pixel_format);
+        let _ = (sizes, pool_size, pixel_formats);
         #[cfg(target_os = "linux")]
         if self
             .vram_pool
             .as_ref()
-            .is_some_and(|p| p.slots.len() != pool_size || p.pixel_format != pixel_format)
+            .is_some_and(|p| p.slots.len() != pool_size || p.pixel_formats != pixel_formats)
         {
             return Err("lookahead pool size or pixel format changed; create a new session".into());
         }
@@ -512,7 +542,7 @@ impl NativeImporter {
         if self
             .d3d11_staging
             .as_ref()
-            .is_some_and(|p| !p.matches(sizes, pool_size, pixel_format))
+            .is_some_and(|p| !p.matches(sizes, pool_size, pixel_formats))
         {
             return Err("D3D11 staging layout changed; create a new session".into());
         }
@@ -526,7 +556,7 @@ impl NativeImporter {
         texture_layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         slots: usize,
-        pixel_format: GpuPixelFormat,
+        pixel_formats: &[GpuPixelFormat],
     ) -> Result<(), String> {
         let _ = (
             gpu,
@@ -534,7 +564,7 @@ impl NativeImporter {
             texture_layout,
             sampler,
             slots,
-            pixel_format,
+            pixel_formats,
         );
         #[cfg(target_os = "linux")]
         if self.vram_pool.is_none() {
@@ -544,13 +574,13 @@ impl NativeImporter {
                 texture_layout,
                 sampler,
                 slots,
-                pixel_format,
+                pixel_formats,
             )?);
         }
         #[cfg(target_os = "windows")]
         if self.d3d11_staging.is_none() {
             self.d3d11_staging = Some(
-                reco_interop::d3d11::D3d11StagingPool::new(gpu, source_sizes, slots, pixel_format)
+                reco_interop::d3d11::D3d11StagingPool::new(gpu, source_sizes, slots, pixel_formats)
                     .map_err(|e| format!("D3D11 staging pool: {e}"))?,
             );
         }
@@ -597,9 +627,16 @@ impl NativeImporter {
         native: &NativeFrameSet,
         sequence: u64,
         lookahead_frames: usize,
-        pixel_format: GpuPixelFormat,
+        pixel_formats: &[GpuPixelFormat],
     ) -> Result<bool, String> {
-        let _ = (gpu, sizes, native, sequence, lookahead_frames, pixel_format);
+        let _ = (
+            gpu,
+            sizes,
+            native,
+            sequence,
+            lookahead_frames,
+            pixel_formats,
+        );
         #[cfg(target_os = "linux")]
         if let NativeFrameSet::DmaBuf(cams) = native
             && !cams.iter().all(|f| f.is_nvmm())
@@ -609,7 +646,7 @@ impl NativeImporter {
         }
         #[cfg(target_os = "windows")]
         if let NativeFrameSet::D3d11(cams) = native {
-            self.stage_d3d11_batch(gpu, sizes, cams, sequence, lookahead_frames, pixel_format)?;
+            self.stage_d3d11_batch(gpu, sizes, cams, sequence, lookahead_frames, pixel_formats)?;
             return Ok(true);
         }
         Ok(false)
@@ -628,9 +665,9 @@ impl NativeImporter {
         native: &NativeFrameSet,
         sequence: u64,
         lookahead_frames: usize,
-        pixel_format: GpuPixelFormat,
+        pixel_formats: &[GpuPixelFormat],
     ) -> Result<Option<usize>, String> {
-        let _ = (gpu, sizes, sequence, lookahead_frames, pixel_format);
+        let _ = (gpu, sizes, sequence, lookahead_frames, pixel_formats);
         match native {
             #[cfg(target_os = "linux")]
             NativeFrameSet::Cuda(cams) => {
@@ -658,7 +695,7 @@ impl NativeImporter {
             }
             #[cfg(target_os = "windows")]
             NativeFrameSet::D3d11(cams) => self
-                .stage_d3d11_batch(gpu, sizes, cams, sequence, lookahead_frames, pixel_format)
+                .stage_d3d11_batch(gpu, sizes, cams, sequence, lookahead_frames, pixel_formats)
                 .map(Some),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             NativeFrameSet::Metal(_) => Ok(None),
@@ -678,7 +715,10 @@ impl NativeImporter {
             .free
             .pop_front()
             .ok_or_else(|| format!("VRAM pool exhausted ({} slots)", pool.slots.len()))?;
-        pool.copy_from_textures(gpu, slot, cameras);
+        if let Err(e) = pool.copy_from_textures(gpu, slot, cameras) {
+            pool.free.push_back(slot);
+            return Err(e);
+        }
         if let Err(e) = reco_interop::gpu::wait_for_reads(gpu.device()) {
             pool.free.push_back(slot);
             return Err(e);
@@ -781,13 +821,15 @@ impl NativeImporter {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn vram_bind_groups(&self, slot: usize) -> Result<&[wgpu::BindGroup], String> {
-        Ok(&self
+    pub(crate) fn vram_slot_for_render(
+        &self,
+        slot: usize,
+    ) -> Result<(&[wgpu::BindGroup], &[GpuPixelFormat]), String> {
+        let pool = self
             .vram_pool
             .as_ref()
-            .ok_or("VRAM lookahead pool not created")?
-            .slots[slot]
-            .bind_groups)
+            .ok_or("VRAM lookahead pool not created")?;
+        Ok((&pool.slots[slot].bind_groups, &pool.pixel_formats))
     }
 
     #[cfg(target_os = "windows")]
@@ -913,6 +955,7 @@ impl NativeImporter {
                     color,
                     0,
                 )?);
+                let depths = vec![GpuPixelFormat::Nv12; sizes.len()];
                 let slot = self.owned_preview_slot(
                     index,
                     gpu.device(),
@@ -920,7 +963,7 @@ impl NativeImporter {
                     sampler,
                     sizes,
                     InputFormat::Yuv420p,
-                    GpuPixelFormat::Nv12,
+                    &depths,
                 );
                 for (planes, img) in slot.textures.iter().zip(images) {
                     for (plane, bytes) in planes.iter().zip([&img.y, &img.u, &img.v]) {
@@ -934,6 +977,7 @@ impl NativeImporter {
                 slot
             }
             FrameSet::Nv12(images) => {
+                let depths = vec![GpuPixelFormat::Nv12; sizes.len()];
                 let slot = self.owned_preview_slot(
                     index,
                     gpu.device(),
@@ -941,7 +985,7 @@ impl NativeImporter {
                     sampler,
                     sizes,
                     InputFormat::Nv12,
-                    GpuPixelFormat::Nv12,
+                    &depths,
                 );
                 for (planes, img) in slot.textures.iter().zip(images) {
                     write_video_plane(gpu, &planes[0], &img.y, planes[0].width());
@@ -961,6 +1005,7 @@ impl NativeImporter {
                     color,
                     0,
                 )?);
+                let depths = vec![GpuPixelFormat::P010; sizes.len()];
                 let slot = self.owned_preview_slot(
                     index,
                     gpu.device(),
@@ -968,7 +1013,7 @@ impl NativeImporter {
                     sampler,
                     sizes,
                     InputFormat::P010,
-                    GpuPixelFormat::P010,
+                    &depths,
                 );
                 for (planes, img) in slot.textures.iter().zip(images) {
                     write_video_plane(
@@ -1000,13 +1045,15 @@ impl NativeImporter {
                 #[cfg(target_os = "linux")]
                 NativeFrameSet::Cuda(images) => {
                     check_count(images.len(), sizes)?;
-                    let fmt = images[0].pixel_format();
+                    let mut formats = Vec::with_capacity(images.len());
                     for (i, img) in images.iter().enumerate() {
-                        if img.device() != gpu.device() || img.pixel_format() != fmt {
+                        if img.device() != gpu.device() {
                             return Err(invalid(format!(
-                                "camera {i} CUDA image device or format does not match"
+                                "camera {i} CUDA image device does not match"
                             )));
                         }
+                        let fmt = img.pixel_format();
+                        formats.push(fmt);
                         sampling[i] = video_sampling(
                             InputFormat::Nv12,
                             fmt,
@@ -1020,7 +1067,7 @@ impl NativeImporter {
                         texture_layout,
                         sampler,
                         sizes,
-                        fmt,
+                        &formats,
                         images.iter().map(|i| i.textures()),
                     )?;
                     gpu.queue().on_submitted_work_done(move || drop(images));
@@ -1030,18 +1077,19 @@ impl NativeImporter {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 NativeFrameSet::Metal(images) => {
                     check_count(images.len(), sizes)?;
-                    let (fmt, _) = images[0].video_layout().map_err(interop_error)?;
-                    validate_copy_format(gpu, fmt)?;
+                    let mut formats = Vec::with_capacity(images.len());
                     for (i, img) in images.iter().enumerate() {
                         let (pf, full_range) = img.video_layout().map_err(interop_error)?;
-                        if pf != fmt || (img.width(), img.height()) != sizes[i] {
+                        validate_copy_format(gpu, pf)?;
+                        if (img.width(), img.height()) != sizes[i] {
                             return Err(invalid(format!(
-                                "camera {i} Metal image format or size does not match"
+                                "camera {i} Metal image size does not match"
                             )));
                         }
+                        formats.push(pf);
                         sampling[i] = video_sampling(
                             InputFormat::Nv12,
-                            fmt,
+                            pf,
                             YuvColor {
                                 full_range,
                                 ..color
@@ -1058,7 +1106,7 @@ impl NativeImporter {
                         texture_layout,
                         sampler,
                         sizes,
-                        fmt,
+                        &formats,
                         imported.textures(),
                     ) {
                         Ok(s) => s,
@@ -1074,12 +1122,10 @@ impl NativeImporter {
                 #[cfg(target_os = "windows")]
                 NativeFrameSet::D3d11(images) => {
                     check_count(images.len(), sizes)?;
-                    let fmt = if color.samples == YuvSampleFormat::P010 {
-                        GpuPixelFormat::P010
-                    } else {
-                        GpuPixelFormat::Nv12
-                    };
-                    for (i, slot_s) in sampling.iter_mut().enumerate() {
+                    let mut formats = Vec::with_capacity(images.len());
+                    for (i, (img, slot_s)) in images.iter().zip(sampling.iter_mut()).enumerate() {
+                        let fmt = img.pixel_format().map_err(interop_error)?;
+                        formats.push(fmt);
                         *slot_s = video_sampling(
                             InputFormat::Nv12,
                             fmt,
@@ -1094,7 +1140,7 @@ impl NativeImporter {
                         sampler,
                         sizes,
                         &images,
-                        fmt,
+                        &formats,
                     )?
                 }
                 #[cfg(target_os = "linux")]
@@ -1106,19 +1152,20 @@ impl NativeImporter {
                             "cannot mix NVMM and non-NVMM DMA-BUF preview frames",
                         ));
                     }
-                    let sf = images[0].info().sample_format;
-                    let fmt = match sf {
-                        YuvSampleFormat::Unorm8 => GpuPixelFormat::Nv12,
-                        YuvSampleFormat::P010 => GpuPixelFormat::P010,
-                    };
-                    validate_copy_format(gpu, fmt)?;
+                    let mut formats = Vec::with_capacity(images.len());
                     for (i, img) in images.iter().enumerate() {
                         let info = img.info();
-                        if info.sample_format != sf || (info.width, info.height) != sizes[i] {
+                        if (info.width, info.height) != sizes[i] {
                             return Err(invalid(format!(
-                                "camera {i} DMA-BUF image format or size does not match"
+                                "camera {i} DMA-BUF image size does not match"
                             )));
                         }
+                        let fmt = match info.sample_format {
+                            YuvSampleFormat::Unorm8 => GpuPixelFormat::Nv12,
+                            YuvSampleFormat::P010 => GpuPixelFormat::P010,
+                        };
+                        validate_copy_format(gpu, fmt)?;
+                        formats.push(fmt);
                         sampling[i] = video_sampling(
                             InputFormat::Nv12,
                             fmt,
@@ -1136,7 +1183,7 @@ impl NativeImporter {
                             texture_layout,
                             sampler,
                             sizes,
-                            fmt,
+                            &formats,
                             imp.iter().map(|(y, uv)| (y, uv)),
                         )?;
                         gpu.queue()
@@ -1151,7 +1198,7 @@ impl NativeImporter {
                             texture_layout,
                             sampler,
                             sizes,
-                            fmt,
+                            &formats,
                             imp.iter().map(|t| (&t.y_texture, &t.uv_texture)),
                         )?;
                         gpu.queue()
@@ -1180,13 +1227,13 @@ impl NativeImporter {
         sampler: &wgpu::Sampler,
         sizes: &[(u32, u32)],
         format: InputFormat,
-        depth: GpuPixelFormat,
+        depths: &[GpuPixelFormat],
     ) -> Arc<PreviewSlot> {
-        let layout = SlotLayout::Owned(format, depth);
+        let layout = SlotLayout::Owned(format, depths.to_vec());
         match &self.preview_slots[index] {
             Some(slot) if slot.layout == layout && slot.sizes == sizes => Arc::clone(slot),
             _ => Arc::new(PreviewSlot::owned(
-                device, layout_bg, sampler, sizes, layout, format, depth,
+                device, layout_bg, sampler, sizes, layout, format, depths,
             )),
         }
     }
@@ -1200,11 +1247,13 @@ impl NativeImporter {
         layout_bg: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         sizes: &[(u32, u32)],
-        format: GpuPixelFormat,
+        formats: &[GpuPixelFormat],
         images: impl ExactSizeIterator<Item = (&'a wgpu::Texture, &'a wgpu::Texture)> + Clone,
     ) -> Result<Arc<PreviewSlot>, PipelineError> {
         check_count(images.len(), sizes)?;
-        for ((y, uv), &(w, h)) in images.clone().zip(sizes) {
+        check_count(formats.len(), sizes)?;
+        for (((y, uv), &(w, h)), &format) in images.clone().zip(sizes).zip(formats) {
+            validate_copy_format(gpu, format)?;
             if y.format() != format.y_format()
                 || uv.format() != format.uv_format()
                 || (y.width(), y.height()) != (w, h)
@@ -1218,7 +1267,6 @@ impl NativeImporter {
                 ));
             }
         }
-        validate_copy_format(gpu, format)?;
         self.ensure_completion(gpu).map_err(interop_error)?;
         let slot = self.owned_preview_slot(
             index,
@@ -1227,7 +1275,7 @@ impl NativeImporter {
             sampler,
             sizes,
             InputFormat::Nv12,
-            format,
+            formats,
         );
         let mut enc = gpu
             .device()
@@ -1331,17 +1379,17 @@ impl NativeImporter {
         cameras: &[reco_interop::d3d11::D3d11CameraFrame],
         sequence: u64,
         lookahead_frames: usize,
-        pixel_format: GpuPixelFormat,
+        pixel_formats: &[GpuPixelFormat],
     ) -> Result<usize, String> {
         let slots = crate::lookahead::pool_slots(lookahead_frames)?;
         if let Some(pool) = self.d3d11_staging.as_ref() {
-            if !pool.matches(sizes, slots, pixel_format) {
+            if !pool.matches(sizes, slots, pixel_formats) {
                 return Err("D3D11 staging layout changed; create a new session".into());
             }
             reco_interop::gpu::wait_for_reads(gpu.device())?;
         } else {
             self.d3d11_staging = Some(
-                reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, slots, pixel_format)
+                reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, slots, pixel_formats)
                     .map_err(|e| format!("D3D11 staging pool: {e}"))?,
             );
         }
@@ -1362,12 +1410,12 @@ impl NativeImporter {
         sampler: &wgpu::Sampler,
         sizes: &[(u32, u32)],
         images: &[crate::source::D3d11CameraFrame],
-        format: GpuPixelFormat,
+        formats: &[GpuPixelFormat],
     ) -> Result<Arc<PreviewSlot>, PipelineError> {
         let mut next = None;
         let (generation, pool, reusing) = match &mut self.d3d11_preview {
             Some((g, p))
-                if p.matches(sizes, self.preview_slots.len(), format)
+                if p.matches(sizes, self.preview_slots.len(), formats)
                     && p.matches_source_device(&images[0]).map_err(interop_error)? =>
             {
                 (*g, p, true)
@@ -1378,7 +1426,7 @@ impl NativeImporter {
                     gpu,
                     sizes,
                     self.preview_slots.len(),
-                    format,
+                    formats,
                 )
                 .map_err(interop_error)?;
                 let (_, p) = next.insert((g, p));

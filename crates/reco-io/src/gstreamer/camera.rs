@@ -393,8 +393,8 @@ impl FrameSource for GstreamerSource {
     }
 
     #[cfg(feature = "gpu")]
-    fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
-        reco_core::render::renderer::GpuPixelFormat::Nv12
+    fn gpu_pixel_formats(&self) -> Vec<reco_core::render::renderer::GpuPixelFormat> {
+        vec![reco_core::render::renderer::GpuPixelFormat::Nv12; self.info.stream_count()]
     }
 
     fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {

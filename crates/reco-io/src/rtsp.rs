@@ -413,12 +413,12 @@ impl FrameSource for RtspSource {
         true
     }
     #[cfg(feature = "gpu")]
-    fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
+    fn gpu_pixel_formats(&self) -> Vec<reco_core::render::renderer::GpuPixelFormat> {
         #[cfg(target_os = "linux")]
         if let Some(native) = &self.native {
-            return native.pixel_format();
+            return native.pixel_formats().to_vec();
         }
-        reco_core::render::renderer::GpuPixelFormat::Nv12
+        vec![reco_core::render::renderer::GpuPixelFormat::Nv12; self.info.stream_count()]
     }
     fn camera_rotations(&self) -> Vec<i32> {
         self.rotations.clone()

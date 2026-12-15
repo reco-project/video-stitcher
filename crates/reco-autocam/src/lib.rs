@@ -201,12 +201,8 @@ fn select_detector(
     source_is_gpu_resident: bool,
 ) -> Result<Option<Box<dyn reco_core::detect::detector::Detector>>, Box<dyn std::error::Error>> {
     let sizes = target.source_sizes();
-    let &first = sizes.first().ok_or("autocam requires input dimensions")?;
-    if source_is_gpu_resident
-        && sizes.iter().any(|size| *size != first)
-        && !cfg!(target_os = "linux")
-    {
-        return Err("native autocam preprocessing requires equal camera dimensions".into());
+    if sizes.is_empty() {
+        return Err("autocam requires input dimensions".into());
     }
     let model_path = config
         .model_path

@@ -1790,7 +1790,7 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
         }
     };
     s.gpu_exec()
-        .create_lookahead_pool(1, crate::render::renderer::GpuPixelFormat::Nv12)
+        .create_lookahead_pool(1, &[crate::render::renderer::GpuPixelFormat::Nv12; 2])
         .unwrap();
     let mut all = Vec::new();
     for staged in [false, true] {
@@ -1850,6 +1850,232 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
         all.extend(cap.lock().unwrap().iter().cloned());
     }
     assert!(all.len() == 8 && all[0].0 != all[1].0 && all[..4] == all[4..]);
+}
+
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+#[test]
+fn mixed_p010_and_nv12_vram_lookahead_replay_and_wgpu_detection() {
+    use crate::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
+    use crate::gpu::yuv_stack_packer::{OutputTileSize, StackGridLayout, StackedAtlas};
+    use crate::render::renderer::GpuPixelFormat;
+    use crate::stitch::test_support::{gpu_or_skip, tex2d};
+
+    let Some(gpu) = gpu_or_skip() else { return };
+    if !gpu
+        .device()
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        return;
+    }
+
+    struct AtlasRecorder(Arc<Mutex<Vec<(u8, u8)>>>);
+    impl StackedReplayGpuRecorder for AtlasRecorder {
+        fn record_atlas(&mut self, a: &StackedAtlas<'_>) {
+            self.0.lock().unwrap().push((a.y[0], a.y[(W * H) as usize]));
+        }
+        fn flush(&mut self) {}
+        fn finish(&mut self) {}
+    }
+
+    struct FormatInspectingDetector(
+        Arc<Mutex<Vec<(usize, wgpu::TextureFormat, wgpu::TextureFormat)>>>,
+    );
+    impl Detector for FormatInspectingDetector {
+        fn name(&self) -> &'static str {
+            "format-inspector"
+        }
+        fn detect(
+            &mut self,
+            camera: usize,
+            frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            let DetectorFrame::WgpuNv12 {
+                y_view,
+                uv_view,
+                width,
+                height,
+                ..
+            } = frame
+            else {
+                panic!("expected WgpuNv12 detector frame");
+            };
+            assert_eq!((*width, *height), (W, H));
+            self.0.lock().unwrap().push((
+                camera,
+                y_view.texture().format(),
+                uv_view.texture().format(),
+            ));
+            Ok(Vec::new())
+        }
+    }
+
+    let usage = wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST
+        | wgpu::TextureUsages::TEXTURE_BINDING;
+
+    for formats in [
+        [GpuPixelFormat::P010, GpuPixelFormat::Nv12],
+        [GpuPixelFormat::Nv12, GpuPixelFormat::P010],
+    ] {
+        let mut s = gpu_session(
+            &gpu,
+            crate::render::renderer::InputFormat::Nv12,
+            crate::gpu::OutputFormat::Rgba8Unorm,
+        );
+        let textures: Vec<[wgpu::Texture; 2]> = formats
+            .iter()
+            .map(|&fmt| {
+                [
+                    tex2d(&gpu, W, H, fmt.y_format(), usage),
+                    tex2d(&gpu, W / 2, H / 2, fmt.uv_format(), usage),
+                ]
+            })
+            .collect();
+
+        let upload = |cam_vals: [(u8, u8, u8); 2]| {
+            for ((pair, &fmt), (y, u, v)) in textures.iter().zip(&formats).zip(cam_vals) {
+                let bps = fmt.bytes_per_sample() as u32;
+                let y_bytes: Vec<u8> = if fmt == GpuPixelFormat::P010 {
+                    // Exact limited-range 8-bit -> 10-bit code scaling (4x << 6 = << 8).
+                    (u16::from(y) << 8).to_le_bytes().repeat((W * H) as usize)
+                } else {
+                    vec![y; (W * H) as usize]
+                };
+                let uv_bytes: Vec<u8> = if fmt == GpuPixelFormat::P010 {
+                    let mut pair_b = Vec::with_capacity(4);
+                    pair_b.extend_from_slice(&(u16::from(u) << 8).to_le_bytes());
+                    pair_b.extend_from_slice(&(u16::from(v) << 8).to_le_bytes());
+                    pair_b.repeat((W * H / 4) as usize)
+                } else {
+                    [u, v].repeat((W * H / 4) as usize)
+                };
+                gpu.queue().write_texture(
+                    pair[0].as_image_copy(),
+                    &y_bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(W * bps),
+                        rows_per_image: None,
+                    },
+                    pair[0].size(),
+                );
+                gpu.queue().write_texture(
+                    pair[1].as_image_copy(),
+                    &uv_bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(W * bps),
+                        rows_per_image: None,
+                    },
+                    pair[1].size(),
+                );
+            }
+        };
+
+        s.gpu_exec().create_lookahead_pool(1, &formats).unwrap();
+        let swapped = [formats[1], formats[0]];
+        assert!(
+            s.gpu_exec_ref()
+                .importer
+                .validate_lookahead_pool(&[(W, H); 2], 1, &swapped)
+                .is_err()
+        );
+        // Staging textures in the wrong camera format order must error cleanly without leaking slots.
+        assert!(
+            s.gpu_exec()
+                .importer
+                .stage_textures_to_pool(
+                    &gpu,
+                    &[
+                        (&textures[1][0], &textures[1][1]),
+                        (&textures[0][0], &textures[0][1]),
+                    ],
+                )
+                .is_err()
+        );
+
+        let detected = Arc::new(Mutex::new(Vec::new()));
+        s.set_detector(Box::new(FormatInspectingDetector(detected.clone())));
+
+        let mut outputs = Vec::new();
+        for staged in [false, true] {
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let (sink, cap, _) = TestSink::new("mixed_vram");
+            s.enable_gpu_stacked_replay(
+                StackGridLayout::vstack(W, H, 2).unwrap(),
+                OutputTileSize::unscaled(W, H),
+            )
+            .unwrap();
+            s.set_stacked_gpu_recorder(Box::new(AtlasRecorder(recorded.clone())));
+            s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+                .unwrap();
+
+            for i in 0..3u8 {
+                let pts = Some(i64::from(i) * 33_333);
+                let cam0 = (64 + i * 24, 96, 176);
+                let cam1 = (180 - i * 16, 168, 104);
+                upload([cam0, cam1]);
+                if staged {
+                    let exec = s.gpu_exec();
+                    let slot = exec
+                        .importer
+                        .stage_textures_to_pool(
+                            &exec.gpu,
+                            &[
+                                (&textures[0][0], &textures[0][1]),
+                                (&textures[1][0], &textures[1][1]),
+                            ],
+                        )
+                        .unwrap()
+                        .unwrap();
+                    // Overwrite source textures to verify staged isolation.
+                    upload([(16, 128, 128), (16, 128, 128)]);
+                    let [[ly, lu], [ry, ru]] =
+                        s.gpu_exec_ref().importer.staged_stereo_views(slot).unwrap();
+                    s.run_wgpu_nv12_detection(&[(ly, lu), (ry, ru)], &[])
+                        .unwrap();
+                    s.current_vram_slot = Some(slot);
+                    s.finish_step_render(
+                        None,
+                        pts,
+                        1.0 / 30.0,
+                        Default::default(),
+                        Instant::now(),
+                        Instant::now(),
+                        &mut None,
+                        None,
+                    )
+                    .unwrap();
+                    s.gpu_exec().importer.release_staged_slot(slot);
+                    s.current_vram_slot = None;
+                } else {
+                    let pose = s.advance_render_pose(1.0 / 30.0).unwrap();
+                    let ly = textures[0][0].create_view(&Default::default());
+                    let lu = textures[0][1].create_view(&Default::default());
+                    let ry = textures[1][0].create_view(&Default::default());
+                    let ru = textures[1][1].create_view(&Default::default());
+                    s.render_frame_imported_nv12(&[(&ly, &lu), (&ry, &ru)], pose, pts)
+                        .unwrap();
+                }
+            }
+            s.clear_stacked_gpu_recorder();
+            s.finish().unwrap();
+            assert_eq!(
+                *recorded.lock().unwrap(),
+                [(64, 180), (88, 164), (112, 148)]
+            );
+            outputs.push(cap.lock().unwrap().clone());
+        }
+        assert_eq!(outputs[0].len(), 3);
+        assert_eq!(outputs[0], outputs[1]);
+        let seen = detected.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        for pair in seen.chunks_exact(2) {
+            assert_eq!(pair[0], (0, formats[0].y_format(), formats[0].uv_format()));
+            assert_eq!(pair[1], (1, formats[1].y_format(), formats[1].uv_format()));
+        }
+    }
 }
 
 #[test]

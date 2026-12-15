@@ -116,7 +116,7 @@ impl Session {
                     .validate(
                         self.source_sizes(),
                         #[cfg(feature = "gpu")]
-                        self.gpu_pixel_format,
+                        &self.gpu_pixel_formats,
                     )
                     .map_err(SessionError::Config)?
             }
@@ -139,8 +139,10 @@ impl Session {
         per_slot: usize,
         required: usize,
     ) -> Result<(), SessionError> {
-        let already_admitted = self.admitted_native_lookahead
-            == Some((lookahead, self.gpu_pixel_format))
+        let already_admitted = self
+            .admitted_native_lookahead
+            .as_ref()
+            .is_some_and(|(n, fmts)| *n == lookahead && *fmts == self.gpu_pixel_formats)
             || self.gpu_exec_ref().importer.has_lookahead_pool();
         if already_admitted {
             return Ok(());
@@ -195,17 +197,19 @@ impl Session {
         #[cfg(not(target_os = "windows"))]
         let _ = source;
         let pool_size = crate::lookahead::pool_slots(lookahead).map_err(SessionError::Config)?;
-        let per_slot = crate::lookahead::image_bytes(
-            self.source_sizes(),
-            self.gpu_pixel_format.bytes_per_sample(),
-        )
-        .map_err(SessionError::Config)?;
+        let bps: Vec<usize> = self
+            .gpu_pixel_formats
+            .iter()
+            .map(|f| f.bytes_per_sample())
+            .collect();
+        let per_slot = crate::lookahead::image_bytes_per_camera(self.source_sizes(), &bps)
+            .map_err(SessionError::Config)?;
         let required = per_slot
             .checked_mul(pool_size)
             .ok_or_else(|| SessionError::Config("lookahead pool byte size overflow".into()))?;
         self.gpu_exec_ref()
             .importer
-            .validate_lookahead_pool(self.source_sizes(), pool_size, self.gpu_pixel_format)
+            .validate_lookahead_pool(self.source_sizes(), pool_size, &self.gpu_pixel_formats)
             .map_err(SessionError::Config)?;
         self.check_native_vram_budget(lookahead, fps, pool_size, per_slot, required)?;
         image_budget.retain(required).map_err(|error| {
@@ -214,9 +218,9 @@ impl Session {
                 "{error}; requested {lookahead} frames, fits at most {max_frames}"
             ))
         })?;
-        let fmt = self.gpu_pixel_format;
+        let formats = self.gpu_pixel_formats.clone();
         self.gpu_exec()
-            .create_lookahead_pool(pool_size, fmt)
+            .create_lookahead_pool(pool_size, &formats)
             .map_err(SessionError::Config)?;
         #[cfg(target_os = "windows")]
         if let Some(device) = source.d3d11_device() {
@@ -224,7 +228,7 @@ impl Session {
                 .bind_d3d11_lookahead_device(&device)
                 .map_err(SessionError::Config)?;
         }
-        self.admitted_native_lookahead = Some((lookahead, fmt));
+        self.admitted_native_lookahead = Some((lookahead, formats));
         Ok(())
     }
 
@@ -263,7 +267,15 @@ impl Session {
             ImageBudget::new(self.lookahead_memory_bytes).map_err(SessionError::Config)?;
         #[cfg(feature = "gpu")]
         if self.executor.gpu().is_some() {
-            self.gpu_pixel_format = source.gpu_pixel_format();
+            let formats = source.gpu_pixel_formats();
+            if formats.len() != self.stream_layout().stream_count() {
+                return Err(SessionError::Config(format!(
+                    "expected {} GPU pixel format(s), got {}",
+                    self.stream_layout().stream_count(),
+                    formats.len()
+                )));
+            }
+            self.gpu_pixel_formats = formats;
         }
         #[cfg(feature = "gpu")]
         if source.is_gpu_resident() {
@@ -273,11 +285,13 @@ impl Session {
             }
             let pool_size =
                 crate::lookahead::pool_slots(lookahead).map_err(SessionError::Config)?;
-            let per_slot = crate::lookahead::image_bytes(
-                self.source_sizes(),
-                self.gpu_pixel_format.bytes_per_sample(),
-            )
-            .map_err(SessionError::Config)?;
+            let bps: Vec<usize> = self
+                .gpu_pixel_formats
+                .iter()
+                .map(|f| f.bytes_per_sample())
+                .collect();
+            let per_slot = crate::lookahead::image_bytes_per_camera(self.source_sizes(), &bps)
+                .map_err(SessionError::Config)?;
             let required = per_slot
                 .checked_mul(pool_size)
                 .ok_or_else(|| SessionError::Config("lookahead image byte size overflow".into()))?;
@@ -291,7 +305,7 @@ impl Session {
                     "{error}; requested {lookahead} frames, budget fits at most {max_frames}"
                 ))
             })?;
-            self.admitted_native_lookahead = Some((lookahead, self.gpu_pixel_format));
+            self.admitted_native_lookahead = Some((lookahead, self.gpu_pixel_formats.clone()));
             return Ok(Some(budget));
         }
         let _ = fps;
@@ -345,7 +359,15 @@ impl Session {
         self.expire_finished_sinks();
         #[cfg(feature = "gpu")]
         if self.executor.gpu().is_some() {
-            self.gpu_pixel_format = source.gpu_pixel_format();
+            let formats = source.gpu_pixel_formats();
+            if formats.len() != self.stream_layout().stream_count() {
+                return Err(SessionError::Config(format!(
+                    "expected {} GPU pixel format(s), got {}",
+                    self.stream_layout().stream_count(),
+                    formats.len()
+                )));
+            }
+            self.gpu_pixel_formats = formats;
             self.delivery_delay_frames = crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES;
             if !source.is_gpu_resident() {
                 self.gpu_exec().importer.clear_staging();
@@ -465,23 +487,24 @@ impl Session {
                             target_os = "ios",
                             target_os = "windows"
                         ))]
-                        if let FrameSet::Native(native) = &images
-                            && let Some(exec) = self.executor.gpu_mut()
-                        {
-                            let t0 = Instant::now();
-                            if exec
-                                .importer
-                                .prepare_immediate(
-                                    &exec.gpu,
-                                    &exec.stream_layout.stream_sizes,
-                                    native,
-                                    seq,
-                                    lookahead,
-                                    self.gpu_pixel_format,
-                                )
-                                .map_err(SessionError::ZeroCopy)?
-                            {
-                                upload = t0.elapsed();
+                        if let FrameSet::Native(native) = &images {
+                            let formats = self.gpu_pixel_formats.clone();
+                            if let Some(exec) = self.executor.gpu_mut() {
+                                let t0 = Instant::now();
+                                if exec
+                                    .importer
+                                    .prepare_immediate(
+                                        &exec.gpu,
+                                        &exec.stream_layout.stream_sizes,
+                                        native,
+                                        seq,
+                                        lookahead,
+                                        &formats,
+                                    )
+                                    .map_err(SessionError::ZeroCopy)?
+                                {
+                                    upload = t0.elapsed();
+                                }
                             }
                         }
                     }

@@ -187,7 +187,10 @@ pub(crate) fn lifetime_test_dmabuf_frame(owner: impl Send + Sync + 'static) -> D
     }
 }
 
-/// Homogeneous native GPU-resident camera images, one per stream in projection order.
+/// Native GPU-resident camera images, one per stream in projection order.
+///
+/// All cameras in a set share one native interop backend while permitting
+/// independent per-camera pixel formats (`Nv12` or `P010`).
 #[cfg(any(
     target_os = "linux",
     all(
@@ -241,18 +244,18 @@ impl NativeFrameSet {
     pub(crate) fn validate(
         &self,
         sizes: &[(u32, u32)],
-        #[cfg(feature = "gpu")] gpu_pixel_format: crate::render::renderer::GpuPixelFormat,
+        #[cfg(feature = "gpu")] gpu_pixel_formats: &[crate::render::renderer::GpuPixelFormat],
     ) -> Result<usize, String> {
         let _ = sizes;
         #[cfg(feature = "gpu")]
-        let _ = gpu_pixel_format;
+        let _ = gpu_pixel_formats;
         match self {
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             Self::Cuda(images) => {
                 for (cam, img) in images.iter().enumerate() {
                     let (y, _) = img.textures();
                     if sizes.get(cam) != Some(&(y.width(), y.height()))
-                        || gpu_pixel_format != img.pixel_format()
+                        || gpu_pixel_formats.get(cam) != Some(&img.pixel_format())
                     {
                         return Err("CUDA image layout does not match the configured source".into());
                     }
@@ -267,7 +270,9 @@ impl NativeFrameSet {
                         return Err("DMA-BUF image dimensions changed".into());
                     }
                     #[cfg(feature = "gpu")]
-                    if info.sample_format != gpu_pixel_format.sample_format() {
+                    if gpu_pixel_formats.get(cam).map(|f| f.sample_format())
+                        != Some(info.sample_format)
+                    {
                         return Err(
                             "DMA-BUF sample format does not match the configured source".into()
                         );
@@ -280,6 +285,12 @@ impl NativeFrameSet {
                 for (cam, img) in images.iter().enumerate() {
                     if sizes.get(cam) != Some(&(img.width(), img.height())) {
                         return Err("Metal image dimensions changed".into());
+                    }
+                    let (pixel_format, _) = img.video_layout().map_err(|e| e.to_string())?;
+                    if gpu_pixel_formats.get(cam) != Some(&pixel_format) {
+                        return Err(
+                            "Metal pixel format does not match the configured source".into()
+                        );
                     }
                 }
                 Ok(images.len())
@@ -860,19 +871,28 @@ pub trait FrameSource: Send {
         }
     }
 
-    /// GPU pixel format for GPU-resident sources (`Nv12` or `P010`).
+    /// Per-stream GPU pixel formats for GPU-resident sources (`Nv12` or `P010`), in stream order.
     #[cfg(feature = "gpu")]
-    fn gpu_pixel_format(&self) -> crate::render::renderer::GpuPixelFormat {
-        crate::render::renderer::GpuPixelFormat::Nv12
+    fn gpu_pixel_formats(&self) -> Vec<crate::render::renderer::GpuPixelFormat> {
+        vec![crate::render::renderer::GpuPixelFormat::Nv12; self.info().stream_count()]
     }
 
-    /// Sample storage format delivered by this source (`Unorm8` or `P010`).
+    /// Sample storage format delivered by homogeneous sources (`Unorm8` or `P010`).
+    ///
+    /// For GPU-resident sources with mixed per-stream formats, per-camera sampling
+    /// derives from `gpu_pixel_formats` and the imported texture formats;
+    /// this returns `P010` only when every stream is `P010`.
     fn sample_format(&self) -> crate::render::color::YuvSampleFormat {
         #[cfg(feature = "gpu")]
-        if self.is_gpu_resident()
-            && self.gpu_pixel_format() == crate::render::renderer::GpuPixelFormat::P010
-        {
-            return crate::render::color::YuvSampleFormat::P010;
+        if self.is_gpu_resident() {
+            let formats = self.gpu_pixel_formats();
+            if !formats.is_empty()
+                && formats
+                    .iter()
+                    .all(|&f| f == crate::render::renderer::GpuPixelFormat::P010)
+            {
+                return crate::render::color::YuvSampleFormat::P010;
+            }
         }
         crate::render::color::YuvSampleFormat::Unorm8
     }

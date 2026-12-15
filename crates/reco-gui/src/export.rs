@@ -463,8 +463,9 @@ pub fn run_export(
                     "sweep" => reco_autocam::TrackingMode::Sweep,
                     _ => reco_autocam::TrackingMode::Field,
                 };
-                let is_10bit =
-                    source.gpu_pixel_format() == reco_core::render::renderer::GpuPixelFormat::P010;
+                let is_10bit = source
+                    .gpu_pixel_formats()
+                    .contains(&reco_core::render::renderer::GpuPixelFormat::P010);
                 let framing = match autocam.framing.as_str() {
                     "frame_all" => reco_autocam::panners::FramingMode::FrameAll,
                     _ => reco_autocam::panners::FramingMode::Action,

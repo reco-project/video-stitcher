@@ -579,7 +579,7 @@ impl GpuExecutor {
         for (cam, d) in cameras.iter().enumerate() {
             upload_planes(&self.gpu, self.upload_textures(cam), d.y, d.uv, None)?;
         }
-        Ok(self.draw_chart(chart, None, self.color))
+        Ok(self.draw_chart(chart, None, self.color, None))
     }
 
     pub(crate) fn render_frame_set(
@@ -607,7 +607,7 @@ impl GpuExecutor {
             self.color
         };
         Ok((
-            self.draw_chart(self.chart_for(pose), None, color),
+            self.draw_chart(self.chart_for(pose), None, color, None),
             upload,
             t1.elapsed(),
         ))
@@ -620,20 +620,22 @@ impl GpuExecutor {
     ) -> Result<wgpu::CommandBuffer, PipelineError> {
         self.check_inputs(cameras.len(), InputFormat::Nv12)?;
         use wgpu::TextureFormat as F;
+        let mut camera_samples = Vec::with_capacity(cameras.len());
         for (cam, (&(y, uv), &(w, h))) in cameras
             .iter()
             .zip(&self.stream_layout.stream_sizes)
             .enumerate()
         {
             let (yt, uvt) = (y.texture(), uv.texture());
-            let uv_sz = match (yt.format(), uvt.format()) {
-                (F::R8Unorm, F::Rg8Unorm) | (F::R16Unorm, F::Rg16Unorm) => Some((w / 2, h / 2)),
-                (F::NV12, F::NV12) | (F::P010, F::P010) if yt == uvt => Some((w, h)),
-                _ => None,
+            let (uv_sz, sample_fmt) = match (yt.format(), uvt.format()) {
+                (F::R8Unorm, F::Rg8Unorm) => (Some((w / 2, h / 2)), YuvSampleFormat::Unorm8),
+                (F::R16Unorm, F::Rg16Unorm) => (Some((w / 2, h / 2)), YuvSampleFormat::P010),
+                (F::NV12, F::NV12) if yt == uvt => (Some((w, h)), YuvSampleFormat::Unorm8),
+                (F::P010, F::P010) if yt == uvt => (Some((w, h)), YuvSampleFormat::P010),
+                _ => (None, YuvSampleFormat::Unorm8),
             };
             if (yt.width(), yt.height()) != (w, h)
                 || uv_sz != Some((uvt.width(), uvt.height()))
-                || yt.format() != cameras[0].0.texture().format()
                 || ![yt, uvt]
                     .into_iter()
                     .all(|t| is_valid_2d(t, wgpu::TextureUsages::TEXTURE_BINDING))
@@ -642,6 +644,7 @@ impl GpuExecutor {
                     reason: format!("camera {cam} requires matching {w}x{h} NV12/P010 plane views"),
                 });
             }
+            camera_samples.push(sample_fmt);
         }
         let dev = self.gpu.device();
         let groups: Vec<_> = cameras
@@ -656,17 +659,11 @@ impl GpuExecutor {
                 )
             })
             .collect();
-        let samples = match cameras[0].0.texture().format() {
-            F::P010 | F::R16Unorm => YuvSampleFormat::P010,
-            _ => YuvSampleFormat::Unorm8,
-        };
         Ok(self.draw_chart(
             self.chart_for(pose),
             Some(&groups),
-            YuvColor {
-                samples,
-                ..self.color
-            },
+            self.color,
+            Some(&camera_samples),
         ))
     }
 
@@ -767,7 +764,7 @@ impl GpuExecutor {
     pub(crate) fn create_lookahead_pool(
         &mut self,
         slots: usize,
-        pixel_format: GpuPixelFormat,
+        pixel_formats: &[GpuPixelFormat],
     ) -> Result<(), String> {
         self.importer.create_lookahead_pool(
             &self.gpu,
@@ -775,7 +772,7 @@ impl GpuExecutor {
             &self.texture_layout,
             &self.sampler,
             slots,
-            pixel_format,
+            pixel_formats,
         )
     }
 
@@ -912,10 +909,16 @@ impl GpuExecutor {
         let _ = (slot, pose);
         #[cfg(target_os = "linux")]
         {
-            let groups = self.importer.vram_bind_groups(slot)?;
+            let (groups, pixel_formats) = self.importer.vram_slot_for_render(slot)?;
             self.check_inputs(groups.len(), InputFormat::Nv12)
                 .map_err(|e| e.to_string())?;
-            Ok(self.draw_chart(self.chart_for(pose), Some(groups), self.color))
+            let camera_samples: Vec<_> = pixel_formats.iter().map(|f| f.sample_format()).collect();
+            Ok(self.draw_chart(
+                self.chart_for(pose),
+                Some(groups),
+                self.color,
+                Some(&camera_samples),
+            ))
         }
         #[cfg(target_os = "windows")]
         {
@@ -1154,13 +1157,17 @@ impl GpuExecutor {
         chart: SphericalMap,
         groups: Option<&[wgpu::BindGroup]>,
         color: YuvColor,
+        camera_samples: Option<&[YuvSampleFormat]>,
     ) -> wgpu::CommandBuffer {
         self.encode_draw_chart_bound(chart, None, |i| {
             let g = groups.map_or_else(|| &self.upload_textures(i).bind_group, |gs| &gs[i]);
+            let samples = camera_samples
+                .and_then(|s| s.get(i).copied())
+                .unwrap_or(color.samples);
             let samp = VideoSampling {
                 format: self.input_format,
                 orientation: self.orientations.get(i).copied().unwrap_or(0),
-                color,
+                color: YuvColor { samples, ..color },
             };
             (g, samp)
         })

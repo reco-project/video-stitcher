@@ -850,16 +850,18 @@ impl VideoDecoder {
     }
 
     #[cfg(feature = "gpu")]
-    pub(crate) fn probe_native_file_frames(&mut self) -> bool {
-        let Some(spec) = catalog::file_zero_copy_path(self.backend) else {
-            return false;
-        };
-        if !matches!(
-            self.decoder.format(),
-            Pixel::YUV420P | Pixel::YUVJ420P | Pixel::NV12 | Pixel::YUV420P10LE | Pixel::P010LE
-        ) {
+    /// Whether this decoder's active codec actually advertises hardware decode for its
+    /// attached hardware backend (as opposed to software-only codecs like FFV1 that open
+    /// with a hardware device attached before falling back to CPU decode).
+    pub(crate) fn supports_hw_backend(&self) -> bool {
+        if self.backend == DecodeBackend::Software {
             return false;
         }
+        let Some(spec) =
+            catalog::current_platform_paths().find(|spec| spec.backend == self.backend)
+        else {
+            return false;
+        };
         let Some(codec) = self.decoder.codec() else {
             return false;
         };
@@ -869,21 +871,58 @@ impl VideoDecoder {
                 let Some(cfg) = ffi::avcodec_get_hw_config(codec.as_ptr(), index).as_ref() else {
                     break;
                 };
-                if cfg.device_type == spec.hw_device_type && cfg.pix_fmt == spec.hw_pix_fmt.into() {
-                    return self
-                        .receive_frame()
-                        .and_then(|ok| {
-                            if ok {
-                                self.require_native(spec.backend, spec.hw_pix_fmt)?;
-                            }
-                            Ok(ok)
-                        })
-                        .inspect_err(|err| log::info!("Native file decode unavailable: {err}"))
-                        .unwrap_or(false);
+                if cfg.device_type == spec.hw_device_type {
+                    return true;
                 }
             }
         }
         false
+    }
+
+    #[cfg(feature = "gpu")]
+    /// Probe whether this decoder actually emits native hardware frames on the current platform.
+    ///
+    /// Returns `Ok(())` on success or a human-readable diagnostic reason on failure.
+    pub(crate) fn probe_native_file_frames(&mut self) -> Result<(), String> {
+        let Some(spec) = catalog::file_zero_copy_path(self.backend) else {
+            return Err(format!("{} has no zero-copy file path", self.backend));
+        };
+        let pix_fmt = self.decoder.format();
+        if !matches!(
+            pix_fmt,
+            Pixel::YUV420P | Pixel::YUVJ420P | Pixel::NV12 | Pixel::YUV420P10LE | Pixel::P010LE
+        ) {
+            return Err(format!(
+                "unsupported decoded pixel format {pix_fmt:?} for native GPU delivery"
+            ));
+        }
+        let Some(codec) = self.decoder.codec() else {
+            return Err("decoder codec metadata unavailable".into());
+        };
+        // SAFETY: FFmpeg owns the static hardware configurations of this codec.
+        unsafe {
+            for index in 0.. {
+                let Some(cfg) = ffi::avcodec_get_hw_config(codec.as_ptr(), index).as_ref() else {
+                    break;
+                };
+                if cfg.device_type == spec.hw_device_type && cfg.pix_fmt == spec.hw_pix_fmt.into() {
+                    return match self.receive_frame() {
+                        Ok(true) => self
+                            .require_native(spec.backend, spec.hw_pix_fmt)
+                            .map_err(|err| err.to_string()),
+                        Ok(false) => {
+                            Err("stream reached EOF before producing a native probe frame".into())
+                        }
+                        Err(err) => Err(format!("native probe decode failed: {err}")),
+                    };
+                }
+            }
+        }
+        Err(format!(
+            "codec {} does not advertise {} hardware output",
+            codec.name(),
+            spec.backend
+        ))
     }
 
     fn classify_read_error(&mut self, error: ffmpeg::Error) -> DecodeError {

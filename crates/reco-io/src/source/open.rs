@@ -280,8 +280,8 @@ impl FrameSource for OpenedSource {
         self.as_source().input_format()
     }
     #[cfg(feature = "gpu")]
-    fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
-        self.as_source().gpu_pixel_format()
+    fn gpu_pixel_formats(&self) -> Vec<reco_core::render::renderer::GpuPixelFormat> {
+        self.as_source().gpu_pixel_formats()
     }
     fn sample_format(&self) -> reco_core::render::color::YuvSampleFormat {
         self.as_source().sample_format()
