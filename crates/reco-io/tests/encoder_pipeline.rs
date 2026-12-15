@@ -817,6 +817,8 @@ fn selected_encoders_preserve_pixels_timing_and_hevc_dimensions() {
             (30, 1),
         );
         timing_roundtrip(name, &[None; 8], (30000, 1001));
+        timing_roundtrip(name, &[None; 4], (2, 1));
+        timing_roundtrip(name, &[None; 3], (1, 1));
         if name.contains("265") || name.starts_with("hevc") {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("hevc_dim.mp4");
