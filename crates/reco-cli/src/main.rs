@@ -204,8 +204,8 @@ enum Commands {
         #[arg(long)]
         end_time: Option<f64>,
 
-        /// Hard cap on the number of output frames.
-        #[arg(long)]
+        /// Hard cap on the number of output frames (must be >= 1).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         max_frames: Option<u64>,
 
         /// Force a specific encoder (e.g., h264_nvenc, hevc_nvenc, libx264). Auto-detects by default.
@@ -265,8 +265,8 @@ enum Commands {
         #[arg(long, value_parser = parse_panini_d)]
         panini_d: Option<f64>,
 
-        /// Fixed panorama horizontal extent in degrees (with `--output-projection panini|equirectangular|cylinder`,
-        /// or paired with `--panorama-vertical-fov`).
+        /// Fixed panorama horizontal extent in degrees; requires `--panorama-vertical-fov`
+        /// (defaults `--output-projection` to `panini` when omitted).
         #[arg(long, requires = "panorama_vertical_fov")]
         panorama_arc: Option<f64>,
 
@@ -277,7 +277,11 @@ enum Commands {
         /// Frame offset for temporal sync between cameras.
         /// Positive: skip N right frames (right started first).
         /// Negative: skip N left frames (left started first).
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            value_parser = clap::value_parser!(i64).range(-100_000..=100_000)
+        )]
         sync_offset: Option<i64>,
 
         /// Path to a YOLO ONNX model for ball detection and auto-panning.
@@ -409,7 +413,11 @@ enum Commands {
         /// Frame offset to sync left/right videos.
         /// Positive: skip N right frames (right started first).
         /// Negative: skip N left frames (left started first).
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            value_parser = clap::value_parser!(i64).range(-100_000..=100_000)
+        )]
         sync_offset: Option<i64>,
 
         /// Angular Voronoi seam blend width in radians (0.0–0.5). 0 = hard cut.
@@ -483,8 +491,8 @@ enum Commands {
         #[arg(long, value_parser = parse_blend)]
         blend: Option<f32>,
 
-        /// Maximum number of frames to capture.
-        #[arg(long)]
+        /// Maximum number of frames to capture (must be >= 1).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         max_frames: Option<u64>,
 
         /// Stop after this many seconds.
@@ -1290,6 +1298,63 @@ mod tests {
                 Cli::try_parse_from(base.into_iter().chain(bad_args.iter().copied())).is_err(),
                 "expected CLI args {bad_args:?} to be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn max_frames_rejects_zero_and_accepts_positive_values() {
+        let stitch_base = [
+            "reco",
+            "stitch",
+            "left.mp4",
+            "right.mp4",
+            "-c",
+            "match.json",
+            "--max-frames",
+        ];
+        assert!(Cli::try_parse_from(stitch_base.into_iter().chain(["0"])).is_err());
+        let parsed = Cli::try_parse_from(stitch_base.into_iter().chain(["1"])).unwrap();
+        let Commands::Stitch { max_frames, .. } = parsed.command else {
+            panic!("wrong command");
+        };
+        assert_eq!(max_frames, Some(1));
+
+        #[cfg(feature = "gstreamer")]
+        {
+            let camera_base = [
+                "reco",
+                "camera",
+                "--left-device",
+                "0",
+                "--right-device",
+                "1",
+                "-c",
+                "match.json",
+                "-o",
+                "out.mp4",
+                "--max-frames",
+            ];
+            assert!(Cli::try_parse_from(camera_base.into_iter().chain(["0"])).is_err());
+            assert!(Cli::try_parse_from(camera_base.into_iter().chain(["1"])).is_ok());
+        }
+    }
+
+    #[test]
+    fn sync_offset_enforces_range_bounds() {
+        for cmd in ["stitch", "preview"] {
+            let base = ["reco", cmd, "left.mp4", "right.mp4", "-c", "match.json"];
+            for bad in ["999999", "100001", "-100001"] {
+                assert!(
+                    Cli::try_parse_from(base.into_iter().chain(["--sync-offset", bad])).is_err(),
+                    "expected {cmd} --sync-offset {bad} to be rejected"
+                );
+            }
+            for good in ["-100000", "0", "100000"] {
+                assert!(
+                    Cli::try_parse_from(base.into_iter().chain(["--sync-offset", good])).is_ok(),
+                    "expected {cmd} --sync-offset {good} to be accepted"
+                );
+            }
         }
     }
 }

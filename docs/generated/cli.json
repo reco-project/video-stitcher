@@ -231,7 +231,7 @@
           "long": "--max-frames",
           "positional": false,
           "required": false,
-          "help": "Hard cap on the number of output frames",
+          "help": "Hard cap on the number of output frames (must be >= 1)",
           "defaults": [],
           "possible_values": []
         },
@@ -367,7 +367,7 @@
           "long": "--panorama-arc",
           "positional": false,
           "required": false,
-          "help": "Fixed panorama horizontal extent in degrees (with `--output-projection panini|equirectangular|cylinder`, or paired with `--panorama-vertical-fov`)",
+          "help": "Fixed panorama horizontal extent in degrees; requires `--panorama-vertical-fov` (defaults `--output-projection` to `panini` when omitted)",
           "defaults": [],
           "possible_values": []
         },

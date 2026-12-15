@@ -75,6 +75,9 @@ impl MetalYoloDetector {
             return Err("Metal detector requires nonempty camera dimensions".into());
         }
         let path = model_path.as_ref();
+        if let Some(msg) = super::uncompiled_coreml_package_error(path) {
+            return Err(msg.into());
+        }
 
         let (backend, input_size, labels) = if path.extension().is_some_and(|ext| ext == "mlmodelc")
             || path.to_str().is_some_and(|s| s.ends_with(".mlmodelc"))

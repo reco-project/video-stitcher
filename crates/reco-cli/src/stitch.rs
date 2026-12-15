@@ -835,6 +835,9 @@ fn report_result(
         if let Some(bench) = &result.benchmark {
             emit_benchmark(bench, benchmark_json_path, protected)?;
         }
+        if result.frames_processed == 0 {
+            anyhow::bail!("stitch cancelled before first frame; no output written");
+        }
         anyhow::bail!(
             "stitch cancelled after {} frames; finalized output: {}",
             result.frames_processed,
@@ -1017,6 +1020,13 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("cancelled after 300 frames; finalized output: output.mp4")
+        );
+        let mut zero_cancel = sample_result(0, 500, 0, 0, 500);
+        zero_cancel.completion = RunCompletion::Cancelled;
+        let err = report_result(&zero_cancel, "output.mp4", None, &empty).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("stitch cancelled before first frame; no output written")
         );
         let zero = format_result_line(&sample_result(0, 0, 0, 0, 0), "out.mp4");
         assert!(zero.contains("0.0 fps") && !zero.contains("inf") && !zero.contains("NaN"));
@@ -1955,16 +1965,20 @@ mod tests {
         run_with(&ok_json, false).unwrap();
         let body = std::fs::read_to_string(&ok_json).unwrap();
         assert!(body.contains("\"schema_version\"") && !body.contains("cl.mp4"));
+        let existing_out = std::fs::read(&co).unwrap();
+        let err = run_with(&cancel_json, true).unwrap_err();
         assert!(
-            run_with(&cancel_json, true)
-                .unwrap_err()
-                .to_string()
-                .contains("stitch cancelled")
+            err.to_string()
+                .contains("stitch cancelled before first frame; no output written"),
+            "{err}"
         );
-        assert!(
-            std::fs::read_to_string(&cancel_json)
-                .unwrap()
-                .contains("\"schema_version\"")
+        let cancel_body = std::fs::read_to_string(&cancel_json).unwrap();
+        assert!(cancel_body.contains("\"schema_version\""));
+        assert!(cancel_body.contains("\"completion\": \"cancelled\""));
+        assert_eq!(
+            std::fs::read(&co).unwrap(),
+            existing_out,
+            "pre-first-frame cancel must restore pre-existing output"
         );
     }
 }
