@@ -429,7 +429,14 @@ impl Session {
                 else {
                     return Ok(false);
                 };
-                self.run_wgpu_nv12_detection(&views, capture_times_us)?;
+                let res = self.run_wgpu_nv12_detection(&views, capture_times_us);
+                let sync = self
+                    .gpu_exec_ref()
+                    .importer
+                    .mark_d3d11_sequence_read(sequence)
+                    .map_err(SessionError::ZeroCopy);
+                res?;
+                sync?;
                 Ok(true)
             }
         }

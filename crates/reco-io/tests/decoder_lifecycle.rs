@@ -785,6 +785,7 @@ fn reordered_bframes_wrong_backend_missing_and_mismatched_segments() {
             dec.seek_pts(0).unwrap();
         }
     }
+    drop(dec);
 
     // Missing segment fails preflight at FileSource & run_stitch_job without creating output.
     let missing_chain = chained(vec![path.clone(), dir.path().join("missing.mp4")]);
@@ -835,6 +836,7 @@ fn reordered_bframes_wrong_backend_missing_and_mismatched_segments() {
             }
         }
     }
+    drop(lost);
 
     let mut dim_mismatch = FileSource::open_host(
         &[chained(vec![path.clone(), smaller])],
@@ -854,6 +856,7 @@ fn reordered_bframes_wrong_backend_missing_and_mismatched_segments() {
         }
     }
     assert_eq!(n, FRAMES);
+    drop(dim_mismatch);
 
     // Sticky decoder open failure clears on seek once the file returns.
     let saved = dir.path().join("saved.mp4");

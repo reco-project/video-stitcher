@@ -391,8 +391,9 @@ impl VideoDecoder {
         let hw_device_ref = OwnedHwDeviceRef(raw_device_ref);
 
         context.set_threading(decoder_threading(backend, context.id(), live));
-        if backend == DecodeBackend::Vaapi {
-            // Reserve extra VA surfaces for frames retained in decode queue / DMA-BUF completion.
+        if matches!(backend, DecodeBackend::Vaapi | DecodeBackend::D3d11va) {
+            // Reserve extra hardware surfaces for frames retained in the decode
+            // queue and async GPU handoff (DMA-BUF / D3D11VA in-flight copies).
             // SAFETY: `context` owns a live `AVCodecContext` before `avcodec_open2`.
             unsafe { (*context.as_mut_ptr()).extra_hw_frames = 8 };
         }

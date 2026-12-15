@@ -313,6 +313,14 @@ impl PreviewFrame {
     pub(crate) fn camera(&self, index: usize) -> (&wgpu::BindGroup, VideoSampling) {
         (&self.slot.bindings[index], self.sampling[index])
     }
+
+    pub(crate) fn mark_d3d11_read(&self) -> Result<(), PipelineError> {
+        #[cfg(target_os = "windows")]
+        if let Some((sync, slot)) = &self.slot.d3d11_sync {
+            sync.mark_slot_read(*slot).map_err(interop_error)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -327,6 +335,8 @@ struct PreviewSlot {
     sizes: Vec<(u32, u32)>,
     textures: Vec<Vec<wgpu::Texture>>,
     bindings: Vec<wgpu::BindGroup>,
+    #[cfg(target_os = "windows")]
+    d3d11_sync: Option<(reco_interop::d3d11::D3d11SlotSync, usize)>,
 }
 
 impl PreviewSlot {
@@ -383,6 +393,8 @@ impl PreviewSlot {
             sizes: sizes.to_vec(),
             textures,
             bindings,
+            #[cfg(target_os = "windows")]
+            d3d11_sync: None,
         }
     }
 }
@@ -637,19 +649,23 @@ impl NativeImporter {
             lookahead_frames,
             pixel_formats,
         );
-        #[cfg(target_os = "linux")]
-        if let NativeFrameSet::DmaBuf(cams) = native
-            && !cams.iter().all(|f| f.is_nvmm())
-        {
-            self.prepared_dmabuf = Some((sequence, Self::import_uncached_dmabuf(gpu, cams)?));
-            return Ok(true);
-        }
         #[cfg(target_os = "windows")]
-        if let NativeFrameSet::D3d11(cams) = native {
+        {
+            let NativeFrameSet::D3d11(cams) = native;
             self.stage_d3d11_batch(gpu, sizes, cams, sequence, lookahead_frames, pixel_formats)?;
-            return Ok(true);
+            Ok(true)
         }
-        Ok(false)
+        #[cfg(not(target_os = "windows"))]
+        {
+            #[cfg(target_os = "linux")]
+            if let NativeFrameSet::DmaBuf(cams) = native
+                && !cams.iter().all(|f| f.is_nvmm())
+            {
+                self.prepared_dmabuf = Some((sequence, Self::import_uncached_dmabuf(gpu, cams)?));
+                return Ok(true);
+            }
+            Ok(false)
+        }
     }
 
     #[cfg(any(
@@ -903,6 +919,24 @@ impl NativeImporter {
         pool.views(pool.slot(sequence))
     }
 
+    #[cfg(target_os = "windows")]
+    pub(crate) fn mark_d3d11_slot_read(&self, slot: usize) -> Result<(), String> {
+        if let Some(pool) = self.d3d11_staging.as_ref() {
+            pool.mark_slot_read(slot)
+                .map_err(|e| format!("D3D11 slot read sync: {e}"))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn mark_d3d11_sequence_read(&self, sequence: u64) -> Result<(), String> {
+        if let Some(pool) = self.d3d11_staging.as_ref() {
+            pool.mark_slot_read(pool.slot(sequence))
+                .map_err(|e| format!("D3D11 slot read sync: {e}"))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish_run(&mut self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
@@ -912,7 +946,15 @@ impl NativeImporter {
             self.last_staged_slot = None;
             res
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(pool) = self.d3d11_staging.as_mut() {
+                pool.drain_in_flight_copies()
+                    .map_err(|e| format!("D3D11 staging drain: {e}"))?;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         Ok(())
     }
 
@@ -1386,7 +1428,6 @@ impl NativeImporter {
             if !pool.matches(sizes, slots, pixel_formats) {
                 return Err("D3D11 staging layout changed; create a new session".into());
             }
-            reco_interop::gpu::wait_for_reads(gpu.device())?;
         } else {
             self.d3d11_staging = Some(
                 reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, slots, pixel_formats)
@@ -1413,12 +1454,12 @@ impl NativeImporter {
         formats: &[GpuPixelFormat],
     ) -> Result<Arc<PreviewSlot>, PipelineError> {
         let mut next = None;
-        let (generation, pool, reusing) = match &mut self.d3d11_preview {
+        let (generation, pool) = match &mut self.d3d11_preview {
             Some((g, p))
                 if p.matches(sizes, self.preview_slots.len(), formats)
                     && p.matches_source_device(&images[0]).map_err(interop_error)? =>
             {
-                (*g, p, true)
+                (*g, p)
             }
             _ => {
                 let g = self.d3d11_next_generation;
@@ -1430,16 +1471,13 @@ impl NativeImporter {
                 )
                 .map_err(interop_error)?;
                 let (_, p) = next.insert((g, p));
-                (g, p, false)
+                (g, p)
             }
         };
         let layout = SlotLayout::D3d11(generation);
         let cached = self.preview_slots[index]
             .as_ref()
             .filter(|s| s.layout == layout);
-        if reusing {
-            reco_interop::gpu::wait_for_reads(gpu.device()).map_err(interop_error)?;
-        }
         pool.stage_frames(images, index).map_err(interop_error)?;
         let slot = cached.cloned().unwrap_or_else(|| {
             let bindings = pool
@@ -1461,6 +1499,7 @@ impl NativeImporter {
                 sizes: sizes.to_vec(),
                 textures: Vec::new(),
                 bindings,
+                d3d11_sync: Some((pool.slot_sync(), index)),
             })
         });
         if let Some(installed) = next {
