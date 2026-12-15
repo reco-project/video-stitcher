@@ -284,6 +284,13 @@ pub struct PreviewFrame {
 }
 
 impl PreviewFrame {
+    /// Displayed dimensions `(width, height)` for `camera` after applying its rotation.
+    pub fn displayed_size(&self, camera: usize) -> Option<(u32, u32)> {
+        let size = *self.slot.sizes.get(camera)?;
+        let orientation = self.sampling.get(camera).map_or(0, |s| s.orientation);
+        Some(crate::render::displayed_stream_size(size, orientation))
+    }
+
     pub(crate) fn validate(
         &self,
         device: &wgpu::Device,
@@ -980,23 +987,18 @@ impl NativeImporter {
 
         let mut sampling =
             vec![video_sampling(InputFormat::Nv12, GpuPixelFormat::Nv12, color, 0)?; sizes.len()];
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "windows"
-        )))]
-        let _ = rotations;
+        let host_sampling = |fmt: InputFormat,
+                             pixel: GpuPixelFormat|
+         -> Result<Vec<VideoSampling>, PipelineError> {
+            (0..sizes.len())
+                .map(|i| video_sampling(fmt, pixel, color, rotations.get(i).copied().unwrap_or(0)))
+                .collect()
+        };
         frames.validate_host_images(sizes).map_err(invalid)?;
 
         let slot = match frames {
             FrameSet::Yuv420p(images) => {
-                sampling.fill(video_sampling(
-                    InputFormat::Yuv420p,
-                    GpuPixelFormat::Nv12,
-                    color,
-                    0,
-                )?);
+                sampling = host_sampling(InputFormat::Yuv420p, GpuPixelFormat::Nv12)?;
                 let depths = vec![GpuPixelFormat::Nv12; sizes.len()];
                 let slot = self.owned_preview_slot(
                     index,
@@ -1019,6 +1021,7 @@ impl NativeImporter {
                 slot
             }
             FrameSet::Nv12(images) => {
+                sampling = host_sampling(InputFormat::Nv12, GpuPixelFormat::Nv12)?;
                 let depths = vec![GpuPixelFormat::Nv12; sizes.len()];
                 let slot = self.owned_preview_slot(
                     index,
@@ -1041,12 +1044,7 @@ impl NativeImporter {
             }
             FrameSet::P010(images) => {
                 validate_copy_format(gpu, GpuPixelFormat::P010)?;
-                sampling.fill(video_sampling(
-                    InputFormat::P010,
-                    GpuPixelFormat::P010,
-                    color,
-                    0,
-                )?);
+                sampling = host_sampling(InputFormat::P010, GpuPixelFormat::P010)?;
                 let depths = vec![GpuPixelFormat::P010; sizes.len()];
                 let slot = self.owned_preview_slot(
                     index,

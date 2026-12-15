@@ -56,6 +56,7 @@ struct PackParams {
     u_plane_u32_offset: u32,
     v_plane_u32_offset: u32,
     sample_encoding: u32,
+    orientation: u32,
 }
 
 /// Source plane layout the packer consumes.
@@ -127,6 +128,7 @@ pub struct StackedAtlas<'a> {
 pub struct YuvStackPacker {
     source_format: SourceFormat,
     full_range: bool,
+    orientations: Vec<u32>,
     pipelines: [wgpu::ComputePipeline; 4], // y, u, v, uv_nv12
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -301,6 +303,7 @@ impl YuvStackPacker {
         Ok(Self {
             source_format,
             full_range: false,
+            orientations: vec![0; layout.capacity() as usize],
             pipelines,
             bind_group_layout,
             sampler: video_sampler(dev),
@@ -334,6 +337,11 @@ impl YuvStackPacker {
         self.full_range = full_range;
     }
 
+    pub(crate) fn set_orientations(&mut self, orientations: &[u32]) {
+        self.orientations.clear();
+        self.orientations.extend_from_slice(orientations);
+    }
+
     /// Dispatch the plane-packing kernels for one tile slot.
     pub fn pack_tile(
         &self,
@@ -365,6 +373,11 @@ impl YuvStackPacker {
             u_plane_u32_offset: self.y_plane_bytes / 4,
             v_plane_u32_offset: (self.y_plane_bytes + self.uv_plane_bytes) / 4,
             sample_encoding: u32::from(p010) * (1 + u32::from(self.full_range)),
+            orientation: self
+                .orientations
+                .get(tile_index as usize)
+                .copied()
+                .unwrap_or(0),
         };
         gpu.queue().write_buffer(
             &self.params_buffers[tile_index as usize],

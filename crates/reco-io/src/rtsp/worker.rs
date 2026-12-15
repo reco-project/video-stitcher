@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ffmpeg_next::{Dictionary, format};
-use reco_core::source::{SourceError, Yuv420pData};
+use reco_core::source::SourceError;
 
 use super::{Image, Metadata, elapsed_us, read_error};
 use crate::ffmpeg::decoder::{DecodeError, VideoDecoder};
@@ -142,19 +142,9 @@ pub(super) fn decode(
                     })
                     .transpose();
             }
-            decoder.next_frame().map(|opt| {
-                opt.map(|f| {
-                    let size = (f.width, f.height);
-                    (
-                        f.timestamp_us,
-                        size,
-                        Image::Host(Arc::new(Yuv420pData {
-                            size,
-                            y: f.y,
-                            u: f.u,
-                            v: f.v,
-                        })),
-                    )
+            decoder.next_raw_yuv420p().map(|opt| {
+                opt.map(|(timestamp_us, data)| {
+                    (timestamp_us, data.size, Image::Host(Arc::new(data)))
                 })
             })
         };

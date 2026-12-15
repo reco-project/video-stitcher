@@ -7,6 +7,72 @@ pub mod planes;
 pub mod renderer;
 pub mod viewport;
 
+/// Convert a clockwise camera rotation in degrees (`0`, `90`, `180`, `270`)
+/// into the shared orientation code (`0=0°`, `1=180°`, `2=90°`, `3=270°`).
+/// SYNC_WITH: `shaders/video_sampling.wgsl` `orient_uv`.
+pub(crate) fn rotation_to_orientation(rotation: i32) -> Result<u32, String> {
+    match rotation.rem_euclid(360) {
+        0 => Ok(0),
+        180 => Ok(1),
+        90 => Ok(2),
+        270 => Ok(3),
+        _ => Err(format!("unsupported camera rotation {rotation}°")),
+    }
+}
+
+/// Convert a shared orientation code (`0=0°`, `1=180°`, `2=90°`, `3=270°`)
+/// back to a clockwise rotation in degrees.
+#[inline]
+pub(crate) const fn orientation_to_rotation(orientation: u32) -> i32 {
+    match orientation {
+        1 => 180,
+        2 => 90,
+        3 => 270,
+        _ => 0,
+    }
+}
+
+/// Displayed stream dimensions after applying an orientation code (`0=0°`, `1=180°`, `2=90°`, `3=270°`).
+#[inline]
+pub(crate) fn displayed_stream_size((w, h): (u32, u32), orientation: u32) -> (u32, u32) {
+    if orientation == 2 || orientation == 3 {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+
+/// Validate per-stream clockwise camera rotations against `layout` and return one orientation code per stream.
+pub(crate) fn validate_camera_rotations(
+    layout: &crate::source::StreamLayout,
+    rotations: &[i32],
+    subsampled: bool,
+) -> Result<Vec<u32>, String> {
+    let codes: Vec<u32> = rotations
+        .iter()
+        .map(|&deg| rotation_to_orientation(deg))
+        .collect::<Result<_, _>>()?;
+    for (cam, binding) in layout.cameras.iter().enumerate() {
+        if let Some(rect) = binding.rect {
+            let ori = codes.get(binding.stream).copied().unwrap_or(0);
+            if (ori == 2 || ori == 3)
+                && let Some(&(w, h)) = layout.stream_sizes.get(binding.stream)
+                && w != h
+            {
+                rect.validate((h, w), subsampled).map_err(|e| {
+                    format!(
+                        "camera {cam} tile incompatible with rotated stream {} ({h}x{w}): {e}",
+                        binding.stream
+                    )
+                })?;
+            }
+        }
+    }
+    Ok((0..layout.stream_sizes.len())
+        .map(|i| codes.get(i).copied().unwrap_or(0))
+        .collect())
+}
+
 /// Errors from GPU pipeline setup, frame validation, and rendering.
 #[cfg(feature = "gpu")]
 #[derive(Debug, Clone, thiserror::Error)]

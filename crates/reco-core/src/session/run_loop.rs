@@ -379,13 +379,7 @@ impl Session {
         let delivery_matrix =
             crate::render::color::effective_delivery_matrix(color, self.output_color_mode());
         self.delivery_color = crate::render::color::YuvColor::delivery(delivery_matrix);
-        // Apply GPU shader rotation ONLY for GPU-resident sources; CPU decoders already rotate.
-        let rotations = if source.is_gpu_resident() {
-            source.camera_rotations()
-        } else {
-            vec![0; self.source_sizes().len()]
-        };
-        self.set_camera_rotations(&rotations)?;
+        self.set_camera_rotations(&source.camera_rotations())?;
         self.clear_detection_cache();
 
         let lookahead = self.lookahead_frames;

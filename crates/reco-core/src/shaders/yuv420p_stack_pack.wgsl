@@ -44,6 +44,18 @@ struct PackParams {
     v_plane_u32_offset: u32,
     // 0: 8-bit UNORM, 1: limited P010, 2: full P010.
     sample_encoding: u32,
+    // Shared orientation code (0=0°, 1=180°, 2=90°, 3=270°).
+    // SYNC_WITH: `shaders/video_sampling.wgsl` `orient_uv`.
+    orientation: u32,
+}
+
+fn orient_uv(uv: vec2<f32>, rot_flag: u32) -> vec2<f32> {
+    switch rot_flag {
+        case 1u: { return vec2<f32>(1.0 - uv.x, 1.0 - uv.y); }
+        case 2u: { return vec2<f32>(uv.y, 1.0 - uv.x); }
+        case 3u: { return vec2<f32>(1.0 - uv.y, uv.x); }
+        default: { return uv; }
+    }
 }
 
 @group(0) @binding(0) var src_y: texture_2d<f32>;
@@ -57,7 +69,9 @@ fn quantize_p010(samples: vec4<f32>, chroma: bool) -> vec4<f32> {
     var code = samples * (65535.0 / 64.0);
     // Aligned samples are integer codes. Recover them before rounding
     // halfway cases to bytes. Retain fractional codes when filtering.
-    if (all(textureDimensions(src_y) == vec2<u32>(params.out_tile_width, params.out_tile_height))) {
+    let src_dims = textureDimensions(src_y);
+    let disp_dims = select(src_dims, src_dims.yx, params.orientation == 2u || params.orientation == 3u);
+    if (all(disp_dims == vec2<u32>(params.out_tile_width, params.out_tile_height))) {
         code = round(code);
     }
     if (params.sample_encoding == 1u) {
@@ -86,13 +100,13 @@ fn pack4(s0: f32, s1: f32, s2: f32, s3: f32, chroma: bool) -> u32 {
 // source texture dims. For 1:1 no-scale cases the filter at a pixel
 // center returns the exact source byte / 255.0.
 fn sample_y(uv: vec2<f32>) -> f32 {
-    return textureSampleLevel(src_y, src_sampler, uv, 0.0).r;
+    return textureSampleLevel(src_y, src_sampler, orient_uv(uv, params.orientation), 0.0).r;
 }
 fn sample_u(uv: vec2<f32>) -> f32 {
-    return textureSampleLevel(src_u, src_sampler, uv, 0.0).r;
+    return textureSampleLevel(src_u, src_sampler, orient_uv(uv, params.orientation), 0.0).r;
 }
 fn sample_v(uv: vec2<f32>) -> f32 {
-    return textureSampleLevel(src_v, src_sampler, uv, 0.0).r;
+    return textureSampleLevel(src_v, src_sampler, orient_uv(uv, params.orientation), 0.0).r;
 }
 
 // Y plane: dispatch (out_tile_width / 4, out_tile_height, 1) with wg size (8, 8, 1).
@@ -195,7 +209,7 @@ fn pack_v(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 fn sample_uv_nv12(uv: vec2<f32>) -> vec2<f32> {
     // Rg8Unorm returns normalized .rg; .r is U sample, .g is V.
-    return textureSampleLevel(src_u, src_sampler, uv, 0.0).rg;
+    return textureSampleLevel(src_u, src_sampler, orient_uv(uv, params.orientation), 0.0).rg;
 }
 
 @compute @workgroup_size(8, 8, 1)

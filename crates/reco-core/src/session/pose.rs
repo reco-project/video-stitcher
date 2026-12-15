@@ -259,20 +259,60 @@ impl Session {
             .validate_host_images(self.source_sizes())
             .map_err(SessionError::Config)?;
         let full_range = self.executor.source_color().full_range;
+        let has_detector = self.detector.is_some();
+        let rotations = self.executor.camera_rotations();
+        let camera_rot = |cam: usize| rotations.get(cam).copied().unwrap_or(0).rem_euclid(360);
+        let mut rotated_yuv420p: Vec<Option<crate::source::Yuv420pData>> = Vec::new();
+        let mut rotated_nv12: Vec<Option<crate::source::Nv12Data>> = Vec::new();
         let p010_scratch: Vec<crate::source::Nv12Data> = match frame {
+            FrameSet::Yuv420p(cams) if has_detector => {
+                rotated_yuv420p = cams
+                    .iter()
+                    .enumerate()
+                    .map(|(c, d)| {
+                        let rot = camera_rot(c);
+                        (rot != 0).then(|| rotate_yuv420p_data(d, rot))
+                    })
+                    .collect();
+                Vec::new()
+            }
+            FrameSet::Nv12(cams) if has_detector => {
+                rotated_nv12 = cams
+                    .iter()
+                    .enumerate()
+                    .map(|(c, d)| {
+                        let rot = camera_rot(c);
+                        (rot != 0).then(|| rotate_nv12_data(d, rot))
+                    })
+                    .collect();
+                Vec::new()
+            }
             FrameSet::P010(cams) => cams
                 .iter()
-                .map(|d| crate::source::Nv12Data {
-                    size: d.size,
-                    y: d.y
-                        .iter()
-                        .map(|&s| crate::render::color::downsample_p010_to_u8(s, full_range, false))
-                        .collect(),
-                    uv: d
-                        .uv
-                        .iter()
-                        .map(|&s| crate::render::color::downsample_p010_to_u8(s, full_range, true))
-                        .collect(),
+                .enumerate()
+                .map(|(c, d)| {
+                    let nv = crate::source::Nv12Data {
+                        size: d.size,
+                        y: d.y
+                            .iter()
+                            .map(|&s| {
+                                crate::render::color::downsample_p010_to_u8(s, full_range, false)
+                            })
+                            .collect(),
+                        uv: d
+                            .uv
+                            .iter()
+                            .map(|&s| {
+                                crate::render::color::downsample_p010_to_u8(s, full_range, true)
+                            })
+                            .collect(),
+                    };
+                    let rot = camera_rot(c);
+                    if has_detector && rot != 0 {
+                        rotate_nv12_data(&nv, rot)
+                    } else {
+                        nv
+                    }
                 })
                 .collect(),
             _ => Vec::new(),
@@ -282,6 +322,7 @@ impl Session {
                 .iter()
                 .enumerate()
                 .map(|(c, d)| {
+                    let d = rotated_yuv420p.get(c).and_then(|r| r.as_ref()).unwrap_or(d);
                     (
                         c,
                         DetectorFrame::Yuv(YuvView {
@@ -297,6 +338,7 @@ impl Session {
                 .iter()
                 .enumerate()
                 .map(|(c, d)| {
+                    let d = rotated_nv12.get(c).and_then(|r| r.as_ref()).unwrap_or(d);
                     (
                         c,
                         DetectorFrame::Yuv(YuvView {
@@ -457,14 +499,13 @@ impl Session {
         capture_times_us: &[i64],
     ) -> Result<bool, SessionError> {
         crate::profile_scope!("detect_wgpu_nv12");
-        if self
-            .camera_rotations
+        let rotations = self.executor.camera_rotations();
+        if rotations
             .iter()
             .any(|&r| !matches!(r.rem_euclid(360), 0 | 180))
         {
             return Err(SessionError::Config(format!(
-                "GPU WgpuNv12 detection only supports 0° and 180° camera rotations (got {:?}°)",
-                self.camera_rotations
+                "GPU WgpuNv12 detection only supports 0° and 180° camera rotations (got {rotations:?}°)"
             )));
         }
         let sizes = self.source_sizes();
@@ -472,12 +513,7 @@ impl Session {
             .iter()
             .enumerate()
             .map(|(cam, (y_view, uv_view))| {
-                let rotation = self
-                    .camera_rotations
-                    .get(cam)
-                    .copied()
-                    .unwrap_or(0)
-                    .rem_euclid(360);
+                let rotation = rotations.get(cam).copied().unwrap_or(0).rem_euclid(360);
                 (
                     cam,
                     DetectorFrame::WgpuNv12 {
@@ -557,5 +593,91 @@ impl Session {
                     .ok(),
             })
             .collect())
+    }
+}
+
+fn rotate_plane(src: &[u8], w: usize, h: usize, rotation: i32) -> Vec<u8> {
+    match rotation.rem_euclid(360) {
+        90 => {
+            let mut dst = Vec::with_capacity(w * h);
+            for dy in 0..w {
+                for dx in 0..h {
+                    dst.push(src[(h - 1 - dx) * w + dy]);
+                }
+            }
+            dst
+        }
+        180 => src.iter().rev().copied().collect(),
+        270 => {
+            let mut dst = Vec::with_capacity(w * h);
+            for dy in 0..w {
+                for dx in 0..h {
+                    dst.push(src[dx * w + (w - 1 - dy)]);
+                }
+            }
+            dst
+        }
+        _ => src.to_vec(),
+    }
+}
+
+fn rotate_nv12_uv(src: &[u8], uw: usize, uh: usize, rotation: i32) -> Vec<u8> {
+    let mut dst = Vec::with_capacity(src.len());
+    match rotation.rem_euclid(360) {
+        90 => {
+            for dy in 0..uw {
+                for dx in 0..uh {
+                    let i = ((uh - 1 - dx) * uw + dy) * 2;
+                    dst.extend_from_slice(&src[i..i + 2]);
+                }
+            }
+        }
+        180 => {
+            for pair in src.chunks_exact(2).rev() {
+                dst.extend_from_slice(pair);
+            }
+        }
+        270 => {
+            for dy in 0..uw {
+                for dx in 0..uh {
+                    let i = (dx * uw + (uw - 1 - dy)) * 2;
+                    dst.extend_from_slice(&src[i..i + 2]);
+                }
+            }
+        }
+        _ => dst.extend_from_slice(src),
+    }
+    dst
+}
+
+fn rotate_yuv420p_data(
+    d: &crate::source::Yuv420pData,
+    rotation: i32,
+) -> crate::source::Yuv420pData {
+    let (w, h) = (d.size.0 as usize, d.size.1 as usize);
+    let size = if matches!(rotation.rem_euclid(360), 90 | 270) {
+        (d.size.1, d.size.0)
+    } else {
+        d.size
+    };
+    crate::source::Yuv420pData {
+        size,
+        y: rotate_plane(&d.y, w, h, rotation),
+        u: rotate_plane(&d.u, w / 2, h / 2, rotation),
+        v: rotate_plane(&d.v, w / 2, h / 2, rotation),
+    }
+}
+
+fn rotate_nv12_data(d: &crate::source::Nv12Data, rotation: i32) -> crate::source::Nv12Data {
+    let (w, h) = (d.size.0 as usize, d.size.1 as usize);
+    let size = if matches!(rotation.rem_euclid(360), 90 | 270) {
+        (d.size.1, d.size.0)
+    } else {
+        d.size
+    };
+    crate::source::Nv12Data {
+        size,
+        y: rotate_plane(&d.y, w, h, rotation),
+        uv: rotate_nv12_uv(&d.uv, w / 2, h / 2, rotation),
     }
 }

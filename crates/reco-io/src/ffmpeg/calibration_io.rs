@@ -70,9 +70,14 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe, CalibrationIoError> {
         .duration_secs()
         .map(|d| (d * fps) as u64)
         .unwrap_or((fps * 60.0) as u64);
+    let (width, height) = if matches!(decoder.rotation().rem_euclid(360), 90 | 270) {
+        (decoder.height(), decoder.width())
+    } else {
+        (decoder.width(), decoder.height())
+    };
     Ok(VideoProbe {
-        width: decoder.width(),
-        height: decoder.height(),
+        width,
+        height,
         fps,
         total_frames,
     })

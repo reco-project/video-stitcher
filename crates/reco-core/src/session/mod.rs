@@ -93,8 +93,6 @@ pub struct Session {
 
     #[cfg(feature = "gpu")]
     pub(crate) current_vram_slot: Option<usize>,
-    #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
-    pub(crate) camera_rotations: Vec<i32>,
     #[cfg(feature = "gpu")]
     pub(crate) gpu_pixel_formats: Vec<crate::render::renderer::GpuPixelFormat>,
     #[cfg(feature = "gpu")]
@@ -148,8 +146,6 @@ impl Session {
             delivery_color,
             #[cfg(feature = "gpu")]
             current_vram_slot: None,
-            #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
-            camera_rotations: Vec::new(),
             #[cfg(feature = "gpu")]
             gpu_pixel_formats: Vec::new(),
             #[cfg(feature = "gpu")]
@@ -297,10 +293,6 @@ impl Session {
     /// Configure clockwise source camera rotations (`0`, `90`, `180`, `270` degrees).
     pub fn set_camera_rotations(&mut self, rotations: &[i32]) -> Result<(), SessionError> {
         self.executor.set_camera_rotations(rotations)?;
-        #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
-        {
-            self.camera_rotations = rotations.to_vec();
-        }
         Ok(())
     }
 
