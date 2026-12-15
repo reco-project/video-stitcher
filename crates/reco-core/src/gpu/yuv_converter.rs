@@ -355,6 +355,11 @@ impl YuvConverter {
         }
     }
 
+    #[cfg(feature = "profiling")]
+    pub(crate) fn timestamp_coverage(&self) -> Option<crate::telemetry::GpuPassTimestampCoverage> {
+        self.compute_timer.as_ref().map(GpuPassTimer::coverage)
+    }
+
     fn ensure_bind_group(
         &mut self,
         gpu: &GpuContext,

@@ -318,6 +318,11 @@ fn attach_control(
     };
     target.set_detection_filter(Some(Box::new(filter)));
     target.set_detector(detector);
+    target
+        .telemetry_mut()
+        .set_model_class(reco_core::telemetry::classify_model_family(
+            &config.model_path,
+        ));
     target.set_detection_interval(config.detection_interval);
 
     match config.tracking_mode {

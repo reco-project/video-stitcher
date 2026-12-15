@@ -115,6 +115,17 @@ impl Session {
         frames: &[(CameraIndex, DetectorFrame<'_>)],
         capture_times_us: &[i64],
     ) -> Result<(), SessionError> {
+        self.run_detection_frames_counted(frames, capture_times_us)
+            .map(|_| ())
+    }
+
+    /// Run detection with capture-time deduplication, returning `true` iff `detector.detect`
+    /// actually executed for at least one camera (not all cameras deduplicated/cached).
+    fn run_detection_frames_counted(
+        &mut self,
+        frames: &[(CameraIndex, DetectorFrame<'_>)],
+        capture_times_us: &[i64],
+    ) -> Result<bool, SessionError> {
         let layout = self.stream_layout();
         let count = self.calibration().projection.camera_count();
         if self.detector.is_some() && layout.is_packed() {
@@ -143,15 +154,16 @@ impl Session {
         }
         let camera_streams: Vec<usize> = (0..count).map(|c| layout.camera_stream(c)).collect();
         let Some(ref mut detector) = self.detector else {
-            return Ok(());
+            return Ok(false);
         };
         self.detected_capture_times.resize(count, None);
-        let (mut out, mut unsupported) = (Vec::new(), None);
+        let (mut out, mut unsupported, mut executed) = (Vec::new(), None, false);
         for (cam, frame) in frames {
             let cap_t = capture_times_us.get(camera_streams[*cam]).copied();
             if cap_t.is_some() && self.detected_capture_times[*cam] == cap_t {
                 continue;
             }
+            executed = true;
             match detector.detect(*cam, frame) {
                 Ok(v) => {
                     self.detected_capture_times[*cam] = cap_t;
@@ -194,7 +206,7 @@ impl Session {
             self.last_detections.extend(mapped);
             self.last_detections.sort_by_key(|d| d.camera);
         }
-        unsupported.map_or(Ok(()), Err)
+        unsupported.map_or(Ok(executed), Err)
     }
 
     pub(crate) fn expire_observations(
@@ -237,7 +249,7 @@ impl Session {
         &mut self,
         frame: &FrameSet,
         capture_times_us: &[i64],
-    ) -> Result<(), SessionError> {
+    ) -> Result<bool, SessionError> {
         if self.detector.is_some() && self.stream_layout().is_packed() {
             return Err(SessionError::Config(
                 "object detection is not supported on frame-packed (stacked) streams".into(),
@@ -318,9 +330,9 @@ impl Session {
                     any(target_os = "macos", target_os = "ios", target_os = "windows")
                 )
             ))]
-            FrameSet::Native(_) => return Ok(()),
+            FrameSet::Native(_) => return Ok(false),
         };
-        self.run_detection_frames(&frames, capture_times_us)
+        self.run_detection_frames_counted(&frames, capture_times_us)
     }
 
     #[cfg(all(
@@ -377,8 +389,7 @@ impl Session {
                         }
                     })
                     .collect();
-                self.run_detection_frames(&frames, capture_times_us)?;
-                Ok(true)
+                self.run_detection_frames_counted(&frames, capture_times_us)
             }
             #[cfg(target_os = "linux")]
             NativeFrameSet::DmaBuf(cams) => {
@@ -388,15 +399,13 @@ impl Session {
                         .enumerate()
                         .map(|(c, f)| (c, DetectorFrame::Nvmm(f)))
                         .collect();
-                    self.run_detection_frames(&frames, capture_times_us)?;
-                    Ok(true)
+                    self.run_detection_frames_counted(&frames, capture_times_us)
                 } else if let Some(views) = self
                     .executor
                     .gpu()
                     .and_then(|e| e.importer.dmabuf_views_for_sequence(sequence))
                 {
-                    self.run_wgpu_nv12_detection(&views, capture_times_us)?;
-                    Ok(true)
+                    self.run_wgpu_nv12_detection(&views, capture_times_us)
                 } else {
                     Ok(false)
                 }
@@ -417,8 +426,7 @@ impl Session {
                         )
                     })
                     .collect();
-                self.run_detection_frames(&frames, capture_times_us)?;
-                Ok(true)
+                self.run_detection_frames_counted(&frames, capture_times_us)
             }
             #[cfg(target_os = "windows")]
             NativeFrameSet::D3d11(_) => {
@@ -435,9 +443,9 @@ impl Session {
                     .importer
                     .mark_d3d11_sequence_read(sequence)
                     .map_err(SessionError::ZeroCopy);
-                res?;
+                let ran = res?;
                 sync?;
-                Ok(true)
+                Ok(ran)
             }
         }
     }
@@ -447,7 +455,7 @@ impl Session {
         &mut self,
         views: &[(wgpu::TextureView, wgpu::TextureView)],
         capture_times_us: &[i64],
-    ) -> Result<(), SessionError> {
+    ) -> Result<bool, SessionError> {
         crate::profile_scope!("detect_wgpu_nv12");
         if self
             .camera_rotations
@@ -482,7 +490,7 @@ impl Session {
                 )
             })
             .collect();
-        self.run_detection_frames(&frames, capture_times_us)
+        self.run_detection_frames_counted(&frames, capture_times_us)
     }
 
     pub(super) fn run_source_detection(
@@ -491,7 +499,7 @@ impl Session {
         sequence: u64,
         capture: Option<&CaptureTiming>,
         frame_seconds: f32,
-    ) -> Result<(Duration, Duration), SessionError> {
+    ) -> Result<(Duration, Duration, bool), SessionError> {
         let expiry_t0 = Instant::now();
         self.expire_observations(capture, frame_seconds)?;
         let expiry = expiry_t0.elapsed();
@@ -511,9 +519,10 @@ impl Session {
             FrameSet::Native(native) => self.detect_native(native, sequence, due, cap_times)?,
             _ => {
                 if due {
-                    self.run_cpu_detection(frame, cap_times)?;
+                    self.run_cpu_detection(frame, cap_times)?
+                } else {
+                    false
                 }
-                due
             }
         };
         Ok((
@@ -523,6 +532,7 @@ impl Session {
             } else {
                 Duration::ZERO
             },
+            ran,
         ))
     }
 

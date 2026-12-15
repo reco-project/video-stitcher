@@ -570,6 +570,16 @@
           "help": "Named panner preset: broadcast (default), action, frame_all",
           "defaults": [],
           "possible_values": []
+        },
+        {
+          "id": "benchmark_json",
+          "short": null,
+          "long": "--benchmark-json",
+          "positional": false,
+          "required": false,
+          "help": "Write the privacy-safe full-session benchmark report JSON to this path",
+          "defaults": [],
+          "possible_values": []
         }
       ]
     },

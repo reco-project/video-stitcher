@@ -402,26 +402,46 @@ pub struct StitchResult {
     pub completion: RunCompletion,
     /// Total frames rendered and submitted to sinks.
     pub frames_processed: u64,
-    /// Total wall-clock elapsed time for the job (startup + stitching + finalization + probe).
+    /// Total end-to-end wall-clock elapsed time (`startup_elapsed + run_elapsed + finalize_elapsed`).
     pub elapsed: Duration,
     /// Wall-clock time spent in initialization and setup before frame processing began.
     pub startup_elapsed: Duration,
+    /// Wall-clock time spent in the active frame-processing loop (`Session::run`).
+    pub run_elapsed: Duration,
+    /// Wall-clock time spent draining GPU delivery, flushing encoders, muxing, and verifying output.
+    pub finalize_elapsed: Duration,
+    /// Time from run start to the first completed output frame, if any frame was rendered.
+    pub first_output_elapsed: Option<Duration>,
     /// Active GPU adapter name or `"software (CPU)"`.
     pub gpu_name: String,
     /// Active FFmpeg encoder name.
     pub encoder_name: String,
     /// Active source decode mode description.
     pub decode_mode: String,
-    /// Final pipeline telemetry snapshot.
+    /// Final live rolling telemetry snapshot.
     pub telemetry: Option<reco_core::telemetry::TelemetrySnapshot>,
+    /// Full-session cumulative telemetry report from `Session`.
+    pub export_report: Option<reco_core::telemetry::ExportReport>,
+    /// Strictly allowlisted, privacy-safe benchmark summary ready for CLI output or clipboard sharing.
+    pub benchmark: Option<crate::benchmark::ExportBenchmarkReport>,
     /// Final live egress state (`None` when live streaming was not requested).
     pub stream_status: Option<StreamStatus>,
 }
 
 impl StitchResult {
-    /// Average frames per second across the entire job duration.
+    /// Average frames per second across the full end-to-end job wall time.
     pub fn fps(&self) -> f64 {
         let secs = self.elapsed.as_secs_f64();
+        if secs > 0.0 {
+            self.frames_processed as f64 / secs
+        } else {
+            0.0
+        }
+    }
+
+    /// Average frames per second across the active frame-processing loop (`run_elapsed`).
+    pub fn run_fps(&self) -> f64 {
+        let secs = self.run_elapsed.as_secs_f64();
         if secs > 0.0 {
             self.frames_processed as f64 / secs
         } else {
@@ -720,6 +740,8 @@ pub fn run_stitch_job(
         )
         .map_err(|e| StitchError::Encoder(e.into_sink_init_error()))?;
         let enc_name = prepared_primary.encoder_name().to_string();
+        let resolved_codec = prepared_primary.codec_label().to_string();
+        let resolved_preset = prepared_primary.resolved_preset().map(str::to_string);
 
         let prepared_replay = match config.replay.take() {
             Some(replay_cfg) => Some(prepare_replay(
@@ -831,10 +853,28 @@ pub fn run_stitch_job(
             None => None,
         };
 
-        Ok((enc_name, stream_monitor, frame_limit, replay_encoder))
+        Ok((
+            enc_name,
+            resolved_codec,
+            resolved_preset,
+            enc_w,
+            enc_h,
+            stream_monitor,
+            frame_limit,
+            replay_encoder,
+        ))
     })();
 
-    let (enc_name, stream_monitor, frame_limit, replay_encoder) = match setup_result {
+    let (
+        enc_name,
+        resolved_codec,
+        resolved_preset,
+        enc_w,
+        enc_h,
+        stream_monitor,
+        frame_limit,
+        replay_encoder,
+    ) = match setup_result {
         Ok(setup) => setup,
         Err(error) => {
             if let Err(finish_error) = session.finish() {
@@ -848,13 +888,72 @@ pub fn run_stitch_job(
         source = Box::new(ReplayRecordingSource::with_encoder(source, encoder));
     }
 
-    let startup_elapsed = start.elapsed();
+    let (input_bit_depth, input_bit_depths) = {
+        #[cfg(feature = "gpu")]
+        let per_cam: Vec<u8> = if source.is_gpu_resident() {
+            source
+                .gpu_pixel_formats()
+                .into_iter()
+                .map(|f| {
+                    if f == reco_core::render::renderer::GpuPixelFormat::P010 {
+                        10
+                    } else {
+                        8
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(feature = "gpu"))]
+        let per_cam: Vec<u8> = Vec::new();
+
+        let has_8 = per_cam.contains(&8);
+        let has_10 = per_cam.contains(&10);
+        if has_8 && has_10 {
+            (None, Some(per_cam))
+        } else if has_10 {
+            (Some(10), None)
+        } else if has_8 {
+            (Some(8), None)
+        } else {
+            let d = match source.sample_format() {
+                reco_core::render::color::YuvSampleFormat::P010 => 10,
+                reco_core::render::color::YuvSampleFormat::Unorm8 => 8,
+            };
+            (Some(d), None)
+        }
+    };
+    let source_is_hdr = source_color.is_hdr() || source_yuv.is_hdr();
+    let input_color_space = crate::benchmark::format_input_color_space(source_yuv, source_is_hdr);
+    let output_color_mode_label = crate::benchmark::format_output_color_mode(
+        source_yuv,
+        source_is_hdr,
+        plan.output_color_mode,
+    );
+    #[cfg(feature = "gpu")]
+    let (gpu_backend, gpu_driver) = session
+        .gpu()
+        .map(|g| {
+            (
+                Some(g.backend_name().to_string()),
+                Some(g.driver_info().to_string()),
+            )
+        })
+        .unwrap_or((None, None));
+    #[cfg(not(feature = "gpu"))]
+    let (gpu_backend, gpu_driver): (Option<String>, Option<String>) = (None, None);
+
+    let run_start = Instant::now();
+    let startup_elapsed = run_start.saturating_duration_since(start);
     let run_result = session.run(
         source.as_mut(),
         frame_limit,
         interrupted,
         hooks.on_progress.take(),
     );
+    let finalize_start = Instant::now();
+    let run_elapsed = finalize_start.saturating_duration_since(run_start);
 
     if let Some(cb) = hooks.on_finalizing.take() {
         cb();
@@ -864,6 +963,7 @@ pub fn run_stitch_job(
     session.clear_stacked_gpu_recorder();
     let finish_result = session.finish();
     let telemetry_snap = session.telemetry_snapshot();
+    let export_report = session.export_report();
     drop(session);
     drop(source);
 
@@ -889,15 +989,71 @@ pub fn run_stitch_job(
     }
     verify_output_non_empty(&output, frame_count)?;
 
+    let job_end = Instant::now();
+    let finalize_elapsed = job_end.saturating_duration_since(finalize_start);
+    let wall_elapsed = job_end.saturating_duration_since(start);
+    let output_file_bytes = (!crate::output::is_network_destination(&output))
+        .then(|| {
+            std::fs::metadata(crate::output::local_ffmpeg_path(&output))
+                .ok()
+                .map(|m| m.len())
+        })
+        .flatten();
+
+    let first_output_elapsed = export_report
+        .first_output_ms
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| Duration::from_secs_f64(ms / 1000.0));
+
+    let benchmark = crate::benchmark::ExportBenchmarkReport::from_export_report(
+        &export_report,
+        crate::benchmark::JobClocks {
+            setup: startup_elapsed,
+            run: run_elapsed,
+            finalize: finalize_elapsed,
+            wall: wall_elapsed,
+        },
+        crate::benchmark::BenchmarkInput {
+            camera_count: info.camera_count(),
+            resolutions: info.stream_sizes().to_vec(),
+            fps,
+            bit_depth: input_bit_depth,
+            bit_depths: input_bit_depths,
+            decode_mode: decode_mode.clone(),
+            color_space: input_color_space,
+        },
+        crate::benchmark::BenchmarkOutput::from_stitch(
+            enc_w,
+            enc_h,
+            resolved_codec,
+            enc_name.clone(),
+            resolved_preset,
+            config.quality,
+            bit_depth,
+            output_color_mode_label,
+            container,
+            completion,
+        ),
+        gpu_backend.as_deref(),
+        gpu_driver.as_deref(),
+        output_file_bytes,
+        config.lookahead_secs,
+    );
+
     Ok(StitchResult {
         completion,
         frames_processed: frame_count,
-        elapsed: start.elapsed(),
+        elapsed: wall_elapsed,
         startup_elapsed,
+        run_elapsed,
+        finalize_elapsed,
+        first_output_elapsed,
         gpu_name,
         encoder_name: enc_name,
         decode_mode,
         telemetry: Some(telemetry_snap),
+        export_report: Some(export_report),
+        benchmark: Some(benchmark),
         stream_status: stream_monitor.map(|m| m.status()),
     })
 }

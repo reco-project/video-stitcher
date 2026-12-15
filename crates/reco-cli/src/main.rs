@@ -11,6 +11,7 @@ mod camera;
 mod docs_export_tests;
 mod helpers;
 mod info;
+mod path_guard;
 mod preview;
 #[cfg(feature = "profiling")]
 mod profiling;
@@ -374,6 +375,10 @@ enum Commands {
         /// Named panner preset: broadcast (default), action, frame_all.
         #[arg(long = "panner-preset")]
         panner_preset: Option<String>,
+
+        /// Write the privacy-safe full-session benchmark report JSON to this path.
+        #[arg(long = "benchmark-json")]
+        benchmark_json: Option<String>,
     },
 
     /// Open an interactive preview window to debug the stitch.
@@ -672,6 +677,7 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
             events,
             trajectory,
             panner_config,
+            benchmark_json,
             ..
         } => {
             protected.push_source_inputs(inputs);
@@ -683,7 +689,10 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
             if let Some(model) = model {
                 protected.push_model(model);
             }
-            for opt in [events, trajectory, panner_config].into_iter().flatten() {
+            for opt in [events, trajectory, panner_config, benchmark_json]
+                .into_iter()
+                .flatten()
+            {
                 protected.push_literal(opt);
             }
         }
@@ -828,6 +837,7 @@ fn main() -> anyhow::Result<()> {
             trajectory,
             panner_config,
             panner_preset,
+            benchmark_json,
         } => {
             let window = reco_io::ProcessingWindow::from_bounds(start_time, end_time)?;
             stitch::run_stitch(
@@ -875,6 +885,7 @@ fn main() -> anyhow::Result<()> {
                     trajectory_path: trajectory.as_deref(),
                     panner_config_path: panner_config.as_deref(),
                     panner_preset: panner_preset.as_deref(),
+                    benchmark_json_path: benchmark_json.as_deref(),
                 },
                 &interrupted,
             )

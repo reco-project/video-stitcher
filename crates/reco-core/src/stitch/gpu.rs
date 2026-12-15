@@ -252,6 +252,8 @@ pub struct GpuExecutor {
     delivery_color: YuvColor,
     #[cfg(feature = "profiling")]
     stitch_timer: Mutex<Option<GpuPassTimer<8>>>,
+    #[cfg(feature = "profiling")]
+    retired_yuv_timestamps: Option<crate::telemetry::GpuPassTimestampCoverage>,
 }
 
 impl GpuExecutor {
@@ -423,6 +425,8 @@ impl GpuExecutor {
             delivery_color: YuvColor::default(),
             #[cfg(feature = "profiling")]
             stitch_timer,
+            #[cfg(feature = "profiling")]
+            retired_yuv_timestamps: None,
         })
     }
 
@@ -517,7 +521,7 @@ impl GpuExecutor {
         if (width, height) != (self.viewport_size.width, self.viewport_size.height) {
             self.render_target.take();
             self.blit_bind_group.take();
-            self.delivery = None;
+            self.clear_delivery();
             self.viewport_size = ViewportSize { width, height };
         }
         Some((width, height))
@@ -939,9 +943,29 @@ impl GpuExecutor {
     pub(crate) fn set_delivery_matrix(&mut self, matrix: YuvMatrix) {
         let d = YuvColor::delivery(matrix);
         if self.delivery_color != d {
-            self.delivery = None;
+            self.clear_delivery();
             self.delivery_color = d;
         }
+    }
+
+    fn clear_delivery(&mut self) {
+        #[cfg(feature = "profiling")]
+        if let Some(delivery) = self.delivery.as_mut() {
+            delivery.flush_timestamps();
+            if let Some(cov) = delivery.timestamp_coverage() {
+                let acc = self.retired_yuv_timestamps.get_or_insert_default();
+                acc.attempted = acc.attempted.saturating_add(cov.attempted);
+                acc.collected = acc.collected.saturating_add(cov.collected);
+                let uncollected = cov
+                    .attempted
+                    .saturating_sub(cov.collected.saturating_add(cov.skipped));
+                acc.skipped = acc
+                    .skipped
+                    .saturating_add(cov.skipped)
+                    .saturating_add(uncollected);
+            }
+        }
+        self.delivery = None;
     }
 
     fn delivery_dims(&self) -> (u32, u32) {
@@ -976,6 +1000,36 @@ impl GpuExecutor {
     pub(crate) fn flush_stitch_timestamps(&self) {
         #[cfg(feature = "profiling")]
         flush_stitch_timer(&self.stitch_timer);
+    }
+
+    #[cfg(feature = "profiling")]
+    pub(crate) fn gpu_timestamp_report(&self) -> Option<crate::telemetry::GpuTimestampReport> {
+        let stitch = self
+            .stitch_timer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(GpuPassTimer::coverage);
+        let active_yuv = self
+            .delivery
+            .as_ref()
+            .and_then(YuvConverter::timestamp_coverage);
+        let yuv_convert = match (self.retired_yuv_timestamps, active_yuv) {
+            (Some(ret), Some(act)) => Some(crate::telemetry::GpuPassTimestampCoverage {
+                attempted: ret.attempted.saturating_add(act.attempted),
+                collected: ret.collected.saturating_add(act.collected),
+                skipped: ret.skipped.saturating_add(act.skipped),
+            }),
+            (Some(ret), None) => Some(ret),
+            (None, Some(act)) => Some(act),
+            (None, None) => None,
+        };
+        (stitch.is_some() || yuv_convert.is_some()).then_some(
+            crate::telemetry::GpuTimestampReport {
+                stitch,
+                yuv_convert,
+            },
+        )
     }
 
     #[cfg(test)]
@@ -1058,7 +1112,7 @@ impl GpuExecutor {
     }
 
     pub(crate) fn discard_delivery(&mut self) {
-        self.delivery = None;
+        self.clear_delivery();
     }
 
     fn video_pipeline(&self, extended: bool) -> &wgpu::RenderPipeline {
@@ -2307,5 +2361,61 @@ mod tests {
             "second stitch pass must not repeat stale ticks from the first pass"
         );
         assert!(!timer.has_in_flight());
+    }
+
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn retired_yuv_converter_timestamps_survive_resize_and_matrix_change() {
+        let Some(gpu) = crate::stitch::test_support::gpu_dedicated_device() else {
+            return;
+        };
+        let cal = Calibration::new(
+            vec![Lens::flat(64, 36)],
+            crate::projection::Cylinder::default(),
+            Framing::default(),
+        );
+        let mut exec = mk_exec(&gpu, cal, (64, 36), vec![(64, 36)], InputFormat::Nv12);
+        exec.retired_yuv_timestamps = Some(crate::telemetry::GpuPassTimestampCoverage {
+            attempted: 3,
+            collected: 2,
+            skipped: 1,
+        });
+        let cov = |e: &GpuExecutor| {
+            e.gpu_timestamp_report()
+                .and_then(|r| r.yuv_convert)
+                .unwrap()
+        };
+        let b = cov(&exec);
+        assert_eq!((b.attempted, b.collected, b.skipped), (3, 2, 1));
+        if !gpu
+            .device()
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            return;
+        }
+        let frames = FrameSet::Nv12(vec![Arc::new(Nv12Data {
+            size: (64, 36),
+            y: vec![128; 64 * 36],
+            uv: vec![128; 64 * 18],
+        })]);
+        let run_one = |e: &mut GpuExecutor, pts: i64| {
+            let cmd = e.render_frame_set(&frames, RenderPose::default()).unwrap();
+            let _ = e
+                .convert_delivery_into(cmd, Some(pts), |n| vec![0; n])
+                .unwrap();
+            while e.flush_delivery_into(|n| vec![0; n]).unwrap().is_some() {}
+        };
+        run_one(&mut exec, 0);
+        let pre = cov(&exec);
+        assert!(pre.attempted >= 4 && exec.resize(96, 54).is_some());
+        let post = cov(&exec);
+        assert_eq!(
+            (post.attempted, post.collected),
+            (pre.attempted, pre.collected)
+        );
+        run_one(&mut exec, 33_333);
+        exec.set_delivery_matrix(YuvMatrix::Bt2020Ncl);
+        assert!(cov(&exec).attempted > post.attempted);
     }
 }

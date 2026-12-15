@@ -1,6 +1,7 @@
 //! Output sink delivery options, unified threaded/inline runner, and fan-out.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -10,7 +11,8 @@ use crate::sink::{
     DeliveryFormat, OutputFrame, OutputSink, PacingTracker, PixelFormat, SinkError, SinkInput,
 };
 use crate::telemetry::{
-    DurationRing, SinkDeliveryKind, SinkHealth, SinkPolicyKind, SinkTelemetry, TELEMETRY_WINDOW,
+    DurationRing, SinkDeliveryKind, SinkExportReport, SinkHealth, SinkPolicyKind, SinkTelemetry,
+    StageAccumulator, TELEMETRY_WINDOW,
 };
 
 const DEFAULT_POOL_CAPACITY: usize = 6;
@@ -204,6 +206,7 @@ struct SinkJob {
 
 struct WorkerMetrics {
     consume_window: DurationRing<TELEMETRY_WINDOW>,
+    consume_total: StageAccumulator,
     window_epoch: u64,
     frames_consumed: u64,
     frames_dropped: u64,
@@ -250,11 +253,41 @@ enum QueueSend {
         work: Duration,
         real_wait: Duration,
         pacing_wait: Duration,
+        raw_wait: Duration,
     },
     Disconnected,
     DisconnectedAfterWait {
         real_wait: Duration,
+        pacing_wait: Duration,
+        raw_wait: Duration,
     },
+}
+
+fn finish_blocked<T>(
+    wait_start: Instant,
+    slot_released_at: Option<Instant>,
+    pacing: &PacingTracker,
+    obs: T,
+    work: Option<Duration>,
+) -> QueueSend {
+    let wait_end = Instant::now();
+    let raw_wait = wait_end.saturating_duration_since(wait_start);
+    let (real_wait, pacing_wait) =
+        attribute_blocked_wait(wait_start, wait_end, slot_released_at, Some(pacing));
+    drop(obs);
+    match work {
+        Some(work) => QueueSend::SentBlocked {
+            work,
+            real_wait,
+            pacing_wait,
+            raw_wait,
+        },
+        None => QueueSend::DisconnectedAfterWait {
+            real_wait,
+            pacing_wait,
+            raw_wait,
+        },
+    }
 }
 
 impl SinkQueue {
@@ -312,11 +345,7 @@ impl SinkQueue {
             if q.receiver_closed {
                 q.waiting_producers -= 1;
                 drop(q);
-                let wait_end = Instant::now();
-                let (real_wait, _) =
-                    attribute_blocked_wait(wait_start, wait_end, None, Some(pacing));
-                drop(obs);
-                return QueueSend::DisconnectedAfterWait { real_wait };
+                return finish_blocked(wait_start, None, pacing, obs, None);
             }
             q.rendezvous = RendezvousSlot::Pending(job);
             self.not_empty.notify_one();
@@ -329,19 +358,13 @@ impl SinkQueue {
             q.rendezvous = RendezvousSlot::Empty;
             self.not_full.notify_one();
             drop(q);
-            let wait_end = Instant::now();
-            let (real_wait, pacing_wait) =
-                attribute_blocked_wait(wait_start, wait_end, slot_released_at, Some(pacing));
-            drop(obs);
-            return if accepted {
-                QueueSend::SentBlocked {
-                    work,
-                    real_wait,
-                    pacing_wait,
-                }
-            } else {
-                QueueSend::DisconnectedAfterWait { real_wait }
-            };
+            return finish_blocked(
+                wait_start,
+                slot_released_at,
+                pacing,
+                obs,
+                accepted.then_some(work),
+            );
         }
 
         if q.items.len() < q.capacity {
@@ -363,27 +386,19 @@ impl SinkQueue {
         }
         q.waiting_producers -= 1;
         let slot_released_at = q.last_slot_released_at.take();
-        let sent = if q.receiver_closed {
-            false
-        } else {
+        let sent = !q.receiver_closed;
+        if sent {
             q.items.push_back(job);
             self.not_empty.notify_one();
-            true
-        };
-        drop(q);
-        let wait_end = Instant::now();
-        let (real_wait, pacing_wait) =
-            attribute_blocked_wait(wait_start, wait_end, slot_released_at, Some(pacing));
-        drop(obs);
-        if sent {
-            QueueSend::SentBlocked {
-                work,
-                real_wait,
-                pacing_wait,
-            }
-        } else {
-            QueueSend::DisconnectedAfterWait { real_wait }
         }
+        drop(q);
+        finish_blocked(
+            wait_start,
+            slot_released_at,
+            pacing,
+            obs,
+            sent.then_some(work),
+        )
     }
 
     fn recv(&self) -> Option<SinkJob> {
@@ -501,9 +516,16 @@ struct ThreadedSink {
     sender: Option<SinkSender>,
     handle: Option<JoinHandle<Result<(), SinkError>>>,
     worker: Arc<Mutex<WorkerMetrics>>,
+    /// Count of jobs dequeued by the worker (incremented before `consume()` starts)
+    /// so `submitted - frames_dequeued` reflects frames actually queued waiting.
+    frames_dequeued: Arc<AtomicU64>,
     queue_capacity: usize,
+    max_queue_depth: usize,
     backpressure_stalls: u64,
-    backpressure_ns: u64,
+    backpressure_ns: u128,
+    pacing_wait_ns: u128,
+    raw_blocked_stalls: u64,
+    raw_blocked_ns: u128,
     last_stall_frame: Option<u64>,
     delivery_format: Option<DeliveryFormat>,
 }
@@ -525,11 +547,13 @@ impl ThreadedSink {
         };
         let worker = Arc::new(Mutex::new(WorkerMetrics {
             consume_window: DurationRing::new(),
+            consume_total: StageAccumulator::new(),
             window_epoch,
             frames_consumed: 0,
             frames_dropped: 0,
             error: None,
         }));
+        let frames_dequeued = Arc::new(AtomicU64::new(0));
         let pacing = sink.pacing_tracker();
         let (sender, receiver) = match pacing.clone() {
             Some(tracker) => {
@@ -548,17 +572,23 @@ impl ThreadedSink {
             }
         };
         let m = Arc::clone(&worker);
+        let dequeued = Arc::clone(&frames_dequeued);
         let handle = thread::Builder::new()
             .name("sink".into())
-            .spawn(move || consume_loop(receiver, sink, fmt, m, pacing))
+            .spawn(move || consume_loop(receiver, sink, fmt, m, dequeued, pacing))
             .expect("spawn sink thread");
         Self {
             sender: Some(sender),
             handle: Some(handle),
             worker,
+            frames_dequeued,
             queue_capacity: queue_depth,
+            max_queue_depth: 0,
             backpressure_stalls: 0,
             backpressure_ns: 0,
+            pacing_wait_ns: 0,
+            raw_blocked_stalls: 0,
+            raw_blocked_ns: 0,
             last_stall_frame: None,
             delivery_format,
         }
@@ -589,14 +619,30 @@ impl ThreadedSink {
         }
     }
 
-    fn record_backpressure(&mut self, wait: Duration, submitted: u64) {
-        if !wait.is_zero() {
-            self.backpressure_ns = self
-                .backpressure_ns
-                .saturating_add(wait.as_nanos().min(u64::MAX as u128) as u64);
+    fn record_blocked(
+        &mut self,
+        real_wait: Duration,
+        pacing_wait: Duration,
+        raw_wait: Duration,
+        submitted: u64,
+    ) {
+        if !raw_wait.is_zero() {
+            self.raw_blocked_stalls += 1;
+            self.raw_blocked_ns = self.raw_blocked_ns.saturating_add(raw_wait.as_nanos());
+        }
+        if !pacing_wait.is_zero() {
+            self.pacing_wait_ns = self.pacing_wait_ns.saturating_add(pacing_wait.as_nanos());
+        }
+        if !real_wait.is_zero() {
+            self.backpressure_ns = self.backpressure_ns.saturating_add(real_wait.as_nanos());
             self.backpressure_stalls += 1;
             self.last_stall_frame = Some(submitted);
         }
+    }
+
+    fn current_queued_depth(&self, submitted: u64) -> usize {
+        let dequeued = self.frames_dequeued.load(Ordering::Acquire);
+        (submitted.saturating_sub(dequeued) as usize).min(self.queue_capacity)
     }
 
     fn submit_owned(
@@ -630,65 +676,63 @@ impl ThreadedSink {
             pts_us: frame.pts_us,
             window_epoch,
         };
-        enum Outcome {
-            Sent(SubmitTiming),
-            Disconnected(Duration),
-        }
-        let outcome = match self.sender.as_ref().expect("checked above") {
-            SinkSender::Unpaced(tx) => match tx.try_send(job) {
-                Ok(()) => Outcome::Sent(SubmitTiming {
-                    work: t0.elapsed(),
-                    wait: Duration::ZERO,
-                    pacing_wait: Duration::ZERO,
-                }),
-                Err(TrySendError::Full(job)) => {
-                    let (work, wt0) = (t0.elapsed(), Instant::now());
-                    let sent = {
-                        crate::profile_scope!("sink_backpressure_wait");
-                        tx.send(job).is_ok()
-                    };
-                    let wait = wt0.elapsed();
-                    if sent {
-                        Outcome::Sent(SubmitTiming {
-                            work,
-                            wait,
-                            pacing_wait: Duration::ZERO,
-                        })
-                    } else {
-                        Outcome::Disconnected(wait)
+        let (sent_work, real_wait, pacing_wait, raw_wait) =
+            match self.sender.as_ref().expect("checked above") {
+                SinkSender::Unpaced(tx) => match tx.try_send(job) {
+                    Ok(()) => (
+                        Some(t0.elapsed()),
+                        Duration::ZERO,
+                        Duration::ZERO,
+                        Duration::ZERO,
+                    ),
+                    Err(TrySendError::Full(job)) => {
+                        let (work, wt0) = (t0.elapsed(), Instant::now());
+                        let sent = {
+                            crate::profile_scope!("sink_backpressure_wait");
+                            tx.send(job).is_ok()
+                        };
+                        let wait = wt0.elapsed();
+                        (sent.then_some(work), wait, Duration::ZERO, wait)
                     }
-                }
-                Err(TrySendError::Disconnected(_)) => Outcome::Disconnected(Duration::ZERO),
-            },
-            SinkSender::Paced { queue, pacing } => match queue.send(job, pacing, t0) {
-                QueueSend::SentImmediate => Outcome::Sent(SubmitTiming {
-                    work: t0.elapsed(),
-                    wait: Duration::ZERO,
-                    pacing_wait: Duration::ZERO,
-                }),
-                QueueSend::SentBlocked {
-                    work,
-                    real_wait,
-                    pacing_wait,
-                } => Outcome::Sent(SubmitTiming {
-                    work,
-                    wait: real_wait,
-                    pacing_wait,
-                }),
-                QueueSend::Disconnected => Outcome::Disconnected(Duration::ZERO),
-                QueueSend::DisconnectedAfterWait { real_wait } => Outcome::Disconnected(real_wait),
-            },
-        };
-        match outcome {
-            Outcome::Sent(timing) => {
-                self.record_backpressure(timing.wait, *submitted);
-                *submitted += 1;
-                Ok(timing)
-            }
-            Outcome::Disconnected(wait) => {
-                self.record_backpressure(wait, *submitted);
-                Err(SubmitError::Fatal(self.join_error()))
-            }
+                    Err(TrySendError::Disconnected(_)) => {
+                        (None, Duration::ZERO, Duration::ZERO, Duration::ZERO)
+                    }
+                },
+                SinkSender::Paced { queue, pacing } => match queue.send(job, pacing, t0) {
+                    QueueSend::SentImmediate => (
+                        Some(t0.elapsed()),
+                        Duration::ZERO,
+                        Duration::ZERO,
+                        Duration::ZERO,
+                    ),
+                    QueueSend::SentBlocked {
+                        work,
+                        real_wait,
+                        pacing_wait,
+                        raw_wait,
+                    } => (Some(work), real_wait, pacing_wait, raw_wait),
+                    QueueSend::Disconnected => {
+                        (None, Duration::ZERO, Duration::ZERO, Duration::ZERO)
+                    }
+                    QueueSend::DisconnectedAfterWait {
+                        real_wait,
+                        pacing_wait,
+                        raw_wait,
+                    } => (None, real_wait, pacing_wait, raw_wait),
+                },
+            };
+        self.record_blocked(real_wait, pacing_wait, raw_wait, *submitted);
+        if let Some(work) = sent_work {
+            *submitted += 1;
+            let depth = self.current_queued_depth(*submitted);
+            self.max_queue_depth = self.max_queue_depth.max(depth);
+            Ok(SubmitTiming {
+                work,
+                wait: real_wait,
+                pacing_wait,
+            })
+        } else {
+            Err(SubmitError::Fatal(self.join_error()))
         }
     }
 
@@ -717,7 +761,7 @@ impl ThreadedSink {
         snap.queue_depth = if finished || failed {
             0
         } else {
-            submitted.saturating_sub(consumed) as usize
+            self.current_queued_depth(submitted)
         };
         snap.queue_capacity = self.queue_capacity;
         snap.avg_consume_ms = avg_ms;
@@ -726,6 +770,68 @@ impl ThreadedSink {
         snap.backpressure_recent = self
             .last_stall_frame
             .is_some_and(|f| submitted.saturating_sub(f) <= TELEMETRY_WINDOW as u64);
+    }
+
+    fn export_report(
+        &self,
+        name: String,
+        policy: SinkPolicyKind,
+        submitted: u64,
+        finished: bool,
+        runner_error: bool,
+    ) -> SinkExportReport {
+        let g = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let (consumed, sink_dropped, consume, worker_failed) = (
+            g.frames_consumed,
+            g.frames_dropped,
+            g.consume_total.to_stats(),
+            g.error.is_some(),
+        );
+        drop(g);
+        let failed = runner_error || worker_failed;
+        let frames_dropped = sink_dropped.saturating_add(if failed {
+            submitted.saturating_sub(consumed)
+        } else {
+            0
+        });
+        SinkExportReport {
+            name,
+            delivery: SinkDeliveryKind::Threaded,
+            error_policy: policy,
+            health: classify_sink_health(failed, policy, finished, frames_dropped),
+            frames_submitted: submitted,
+            frames_consumed: consumed,
+            frames_dropped,
+            queue_capacity: self.queue_capacity,
+            max_queue_depth: self.max_queue_depth,
+            consume,
+            backpressure_stalls: self.backpressure_stalls,
+            backpressure_ms: self.backpressure_ns as f64 / 1e6,
+            pacing_wait_ms: self.pacing_wait_ns as f64 / 1e6,
+            raw_blocked_stalls: self.raw_blocked_stalls,
+            raw_blocked_ms: self.raw_blocked_ns as f64 / 1e6,
+        }
+    }
+}
+
+fn classify_sink_health(
+    failed: bool,
+    policy: SinkPolicyKind,
+    finished: bool,
+    dropped: u64,
+) -> SinkHealth {
+    if failed {
+        if policy == SinkPolicyKind::Detach {
+            SinkHealth::Detached
+        } else {
+            SinkHealth::Failed
+        }
+    } else if finished {
+        SinkHealth::Finished
+    } else if dropped > 0 {
+        SinkHealth::Degraded
+    } else {
+        SinkHealth::Healthy
     }
 }
 
@@ -736,6 +842,8 @@ enum DeliveryMode {
         pacing: Option<PacingTracker>,
         consumed: u64,
         win: Box<DurationRing<TELEMETRY_WINDOW>>,
+        consume_total: StageAccumulator,
+        pacing_wait_ns: u128,
     },
 }
 
@@ -772,6 +880,8 @@ impl SinkRunner {
                     pacing,
                     consumed: 0,
                     win: Box::new(DurationRing::new()),
+                    consume_total: StageAccumulator::new(),
+                    pacing_wait_ns: 0,
                 }
             }
         };
@@ -844,28 +954,18 @@ impl SinkRunner {
                 pacing,
                 consumed,
                 win,
+                consume_total,
+                pacing_wait_ns,
             } => {
                 self.frames_submitted += 1;
-                let seq_before = pacing.as_ref().map_or(0, PacingTracker::sequence);
-                let t0 = Instant::now();
-                let obs = pacing.as_ref().map(|p| p.begin_observation(t0));
-                let res = sink.consume(frame.as_output_frame());
-                let t1 = Instant::now();
-                let elapsed = t1.saturating_duration_since(t0);
-                let pacing_wait = pacing
-                    .as_ref()
-                    .filter(|p| {
-                        let seq_after = p.sequence();
-                        seq_after != seq_before || !seq_after.is_multiple_of(2)
-                    })
-                    .map_or(Duration::ZERO, |p| p.overlap(t0, t1))
-                    .min(elapsed);
-                drop(obs);
-                let work = elapsed.saturating_sub(pacing_wait);
+                let (res, work, pacing_wait) =
+                    consume_timed(sink.as_mut(), frame.as_output_frame(), pacing.as_ref());
+                *pacing_wait_ns = pacing_wait_ns.saturating_add(pacing_wait.as_nanos());
                 match res {
                     Ok(()) => {
                         *consumed += 1;
                         win.push(work);
+                        consume_total.push(work);
                         Ok(SubmitTiming {
                             work,
                             wait: Duration::ZERO,
@@ -924,28 +1024,99 @@ impl SinkRunner {
                 win,
                 ..
             } => {
+                let failed_unconsumed = if self.error.is_some() {
+                    self.frames_submitted.saturating_sub(*consumed)
+                } else {
+                    0
+                };
                 (
                     snap.frames_consumed,
                     snap.frames_dropped,
                     snap.avg_consume_ms,
-                ) = (*consumed, sink.dropped_frames(), win.avg_ms());
+                ) = (
+                    *consumed,
+                    sink.dropped_frames().saturating_add(failed_unconsumed),
+                    win.avg_ms(),
+                );
             }
         }
-        snap.health = if snap.last_error.is_some() {
-            if policy == SinkPolicyKind::Detach {
-                SinkHealth::Detached
-            } else {
-                SinkHealth::Failed
-            }
-        } else if self.finished {
-            SinkHealth::Finished
-        } else if snap.frames_dropped > 0 {
-            SinkHealth::Degraded
-        } else {
-            SinkHealth::Healthy
-        };
+        snap.health = classify_sink_health(
+            snap.last_error.is_some(),
+            policy,
+            self.finished,
+            snap.frames_dropped,
+        );
         snap
     }
+
+    pub(crate) fn export_report(&self) -> SinkExportReport {
+        let policy = match self.on_error {
+            SinkErrorPolicy::Abort => SinkPolicyKind::Abort,
+            SinkErrorPolicy::Detach => SinkPolicyKind::Detach,
+        };
+        match &self.mode {
+            DeliveryMode::Threaded(t) => t.export_report(
+                self.name.clone(),
+                policy,
+                self.frames_submitted,
+                self.finished,
+                self.error.is_some(),
+            ),
+            DeliveryMode::Inline {
+                sink,
+                consumed,
+                consume_total,
+                pacing_wait_ns,
+                ..
+            } => {
+                let failed = self.error.is_some();
+                let frames_dropped = sink.dropped_frames().saturating_add(if failed {
+                    self.frames_submitted.saturating_sub(*consumed)
+                } else {
+                    0
+                });
+                SinkExportReport {
+                    name: self.name.clone(),
+                    delivery: SinkDeliveryKind::Inline,
+                    error_policy: policy,
+                    health: classify_sink_health(failed, policy, self.finished, frames_dropped),
+                    frames_submitted: self.frames_submitted,
+                    frames_consumed: *consumed,
+                    frames_dropped,
+                    queue_capacity: 0,
+                    max_queue_depth: 0,
+                    consume: consume_total.to_stats(),
+                    backpressure_stalls: 0,
+                    backpressure_ms: 0.0,
+                    pacing_wait_ms: *pacing_wait_ns as f64 / 1e6,
+                    raw_blocked_stalls: 0,
+                    raw_blocked_ms: 0.0,
+                }
+            }
+        }
+    }
+}
+
+fn consume_timed(
+    sink: &mut dyn OutputSink,
+    frame: OutputFrame<'_>,
+    pacing: Option<&PacingTracker>,
+) -> (Result<(), SinkError>, Duration, Duration) {
+    let seq_before = pacing.map_or(0, PacingTracker::sequence);
+    let t0 = Instant::now();
+    let obs = pacing.map(|p| p.begin_observation(t0));
+    let res = sink.consume(frame);
+    let t1 = Instant::now();
+    let raw = t1.saturating_duration_since(t0);
+    let pacing_wait = pacing
+        .filter(|p| {
+            let s = p.sequence();
+            s != seq_before || !s.is_multiple_of(2)
+        })
+        .map_or(Duration::ZERO, |p| p.overlap(t0, t1))
+        .min(raw);
+    drop(obs);
+    (res, raw.saturating_sub(pacing_wait), pacing_wait)
 }
 
 fn consume_loop(
@@ -953,6 +1124,7 @@ fn consume_loop(
     mut sink: Box<dyn OutputSink>,
     format: PixelFormat,
     worker: Arc<Mutex<WorkerMetrics>>,
+    frames_dequeued: Arc<AtomicU64>,
     pacing: Option<PacingTracker>,
 ) -> Result<(), SinkError> {
     struct ReceiverCloseGuard<'a>(&'a SinkReceiver);
@@ -966,10 +1138,8 @@ fn consume_loop(
     let _close_guard = ReceiverCloseGuard(&rx);
     let mut err = None;
     while let Some(job) = rx.recv() {
+        frames_dequeued.fetch_add(1, Ordering::Release);
         crate::profile_scope!("sink_consume");
-        let seq_before = pacing.as_ref().map_or(0, PacingTracker::sequence);
-        let t0 = Instant::now();
-        let obs = pacing.as_ref().map(|p| p.begin_observation(t0));
         let frame = OutputFrame {
             data: job.data.as_slice(),
             width: job.width,
@@ -977,28 +1147,17 @@ fn consume_loop(
             format,
             pts_us: job.pts_us,
         };
-        if let Err(e) = sink.consume(frame) {
-            drop(obs);
+        let (res, elapsed, _) = consume_timed(sink.as_mut(), frame, pacing.as_ref());
+        if let Err(e) = res {
             err = Some(e);
             break;
         }
-        let t1 = Instant::now();
-        let raw_elapsed = t1.saturating_duration_since(t0);
-        let pacing_wait = pacing
-            .as_ref()
-            .filter(|p| {
-                let seq_after = p.sequence();
-                seq_after != seq_before || !seq_after.is_multiple_of(2)
-            })
-            .map_or(Duration::ZERO, |p| p.overlap(t0, t1))
-            .min(raw_elapsed);
-        drop(obs);
-        let elapsed = raw_elapsed.saturating_sub(pacing_wait);
         {
             let mut g = worker.lock().unwrap_or_else(|e| e.into_inner());
             if job.window_epoch == g.window_epoch {
                 g.consume_window.push(elapsed);
             }
+            g.consume_total.push(elapsed);
             g.frames_consumed += 1;
             g.frames_dropped = sink.dropped_frames();
         }
@@ -1052,12 +1211,14 @@ pub(crate) fn validate_sink(
     Ok(())
 }
 
-/// Retired sink snapshot paired with its rolling-expiration state so final rolling
-/// metrics remain visible immediately after `finish_sinks()` and expire once rendering
-/// resumes.
+/// Retired sink snapshot paired with its rolling-expiration state and full-session
+/// cumulative report so final rolling metrics remain visible immediately after
+/// `finish_sinks()` and expire once rendering resumes without losing full-run totals.
 pub(crate) struct RetiredSink {
     pub(crate) telemetry: SinkTelemetry,
+    pub(crate) export_report: SinkExportReport,
     pub(crate) rolling_expired: bool,
+    pub(crate) realtime_over_budget: bool,
 }
 
 pub(crate) fn deliver_owned_frame(
@@ -1090,9 +1251,13 @@ pub(crate) fn deliver_owned_frame(
                     let mut snap = detached.telemetry();
                     snap.health = SinkHealth::Detached;
                     snap.last_error.get_or_insert_with(|| e.to_string());
+                    let mut report = detached.export_report();
+                    report.health = SinkHealth::Detached;
                     retired.push(RetiredSink {
                         telemetry: snap,
+                        export_report: report,
                         rolling_expired: false,
+                        realtime_over_budget: false,
                     });
                 }
             },
@@ -1104,6 +1269,7 @@ pub(crate) fn deliver_owned_frame(
 pub(crate) fn finish_all(
     sinks: &mut Vec<SinkRunner>,
     retired: &mut Vec<RetiredSink>,
+    realtime_deadline_period_ms: Option<f64>,
 ) -> Result<(), SinkError> {
     let mut first_abort: Option<SinkError> = None;
     for sink in sinks.iter_mut() {
@@ -1114,9 +1280,18 @@ pub(crate) fn finish_all(
                 log::warn!("Sink '{}' failed to finish: {e}", sink.name);
             }
         }
+        let report = sink.export_report();
+        let realtime_over_budget = realtime_deadline_period_ms.is_some_and(|period_ms| {
+            report.delivery == crate::telemetry::SinkDeliveryKind::Threaded
+                && report.consume.samples > 0
+                && !matches!(report.health, SinkHealth::Detached | SinkHealth::Failed)
+                && report.consume.mean_ms > period_ms
+        });
         retired.push(RetiredSink {
             telemetry: sink.telemetry(),
+            export_report: report,
             rolling_expired: false,
+            realtime_over_budget,
         });
     }
     sinks.clear();
@@ -1203,7 +1378,7 @@ mod tests {
         };
         deliver_owned_frame(&mut sinks, &mut retired, &frame).unwrap();
         drop(frame);
-        finish_all(&mut sinks, &mut retired).unwrap();
+        finish_all(&mut sinks, &mut retired, None).unwrap();
 
         for cap in [&seen_t1, &seen_t2, &seen_in] {
             let entries = cap.lock().unwrap();
@@ -1547,5 +1722,88 @@ mod tests {
         let err = failing.submit_owned(&frame, &mut submitted, 0);
         releaser.join().unwrap();
         assert!(matches!(err, Err(SubmitError::Fatal(_))));
+    }
+
+    #[test]
+    fn queue_depth_excludes_active_worker_frame_and_inline_failure_counts_drop() {
+        struct MockSink {
+            gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+            fail: bool,
+        }
+        impl OutputSink for MockSink {
+            fn name(&self) -> &str {
+                "mock"
+            }
+            fn wants(&self) -> SinkInput {
+                SinkInput::CpuBytes(PixelFormat::Nv12)
+            }
+            fn consume(&mut self, _: OutputFrame<'_>) -> Result<(), SinkError> {
+                if let Some((etx, rrx)) = self.gate.take() {
+                    let _ = etx.send(());
+                    let _ = rrx.recv();
+                }
+                if self.fail {
+                    return Err(SinkError::Consume {
+                        frame_index: Some(0),
+                        reason: "full".into(),
+                    });
+                }
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+        let frame = OwnedOutputFrame {
+            data: SharedFrameBuf::owned(vec![
+                0u8;
+                DeliveryFormat::Nv12.frame_bytes(16, 8).unwrap()
+            ]),
+            width: 16,
+            height: 8,
+            format: PixelFormat::Nv12,
+            pts_us: Some(0),
+        };
+        for cap in [0usize, 1, 2] {
+            let ((etx, erx), (rtx, rrx)) = (mpsc::channel(), mpsc::channel());
+            let mock = MockSink {
+                gate: Some((etx, rrx)),
+                fail: false,
+            };
+            let mut r = SinkRunner::new(Box::new(mock), SinkOptions::threaded(cap), 0);
+            r.deliver_owned(&frame).unwrap();
+            erx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(r.telemetry().queue_depth == 0 && r.telemetry().queue_capacity == cap);
+            for slot in 1..=cap {
+                r.deliver_owned(&frame).unwrap();
+                assert_eq!(r.telemetry().queue_depth, slot);
+            }
+            rtx.send(()).unwrap();
+            r.finish().unwrap();
+            let (s, rep) = (r.telemetry(), r.export_report());
+            let exp = (cap + 1) as u64;
+            assert!(s.queue_depth == 0 && s.frames_consumed == exp && rep.consume.samples == exp);
+            assert!(rep.max_queue_depth <= cap);
+        }
+        let inline_opts = SinkOptions {
+            delivery: SinkDelivery::Inline,
+            on_error: SinkErrorPolicy::Abort,
+        };
+        let mut inline = SinkRunner::new(
+            Box::new(MockSink {
+                gate: None,
+                fail: true,
+            }),
+            inline_opts,
+            0,
+        );
+        assert!(inline.deliver_owned(&frame).is_err());
+        let (s, rep) = (inline.telemetry(), inline.export_report());
+        assert!(s.frames_submitted == 1 && s.frames_consumed == 0 && s.frames_dropped == 1);
+        assert!(
+            s.health == SinkHealth::Failed
+                && rep.frames_dropped == 1
+                && rep.health == SinkHealth::Failed
+        );
     }
 }

@@ -41,7 +41,9 @@ use crate::source::StreamLayout;
 use crate::stitch::Executor;
 #[cfg(feature = "gpu")]
 use crate::stitch::{GpuExecutor, GpuExecutorConfig};
-use crate::telemetry::{SinkHealth, TelemetryCollector, TelemetrySink, TelemetrySnapshot};
+use crate::telemetry::{
+    ExportReport, SinkHealth, TelemetryCollector, TelemetrySink, TelemetrySnapshot,
+};
 
 /// Unified CPU/GPU stitching session owning execution, coverage, AI control,
 /// preview presentation, lookahead scheduling, and output sink fan-out.
@@ -334,9 +336,11 @@ impl Session {
             .map_err(SessionError::Config)?;
         if self.sinks.is_empty() && !self.retired_sinks.is_empty() {
             let had_unexpired = self.retired_sinks.iter().any(|r| !r.rolling_expired);
-            for retired in self.retired_sinks.drain(..) {
-                self.telemetry.accumulate_retired_sink(&retired.telemetry);
-            }
+            let wave = self
+                .retired_sinks
+                .drain(..)
+                .map(|r| (r.telemetry, r.export_report, r.realtime_over_budget));
+            self.telemetry.retire_sink_wave(wave);
             if had_unexpired {
                 self.telemetry.reset_rolling_window();
             }
@@ -395,6 +399,8 @@ impl Session {
     /// Set how often detection runs (`1` = every frame; values `< 1` clamp to `1`).
     pub fn set_detection_interval(&mut self, interval: u64) {
         self.detection_interval = interval.max(1);
+        self.telemetry
+            .set_detection_interval(self.detection_interval);
     }
 
     /// Current detection interval.
@@ -452,6 +458,37 @@ impl Session {
         self.telemetry.snapshot_for_session(sinks, delay)
     }
 
+    /// Full-session cumulative [`ExportReport`] over every frame processed by this session.
+    ///
+    /// Unlike [`Self::telemetry_snapshot`] (which uses a 256-frame rolling ring for live
+    /// interactive health), `export_report` computes exact full-run counts, means, maxima,
+    /// histogram quantiles (`p50`/`p95`/`p99`), and evidence-based parallel bottleneck
+    /// classification across the entire export.
+    pub fn export_report(&self) -> ExportReport {
+        let retired_sinks: Vec<_> = self
+            .retired_sinks
+            .iter()
+            .map(|r| (r.export_report.clone(), r.realtime_over_budget))
+            .collect();
+        let active_sinks: Vec<_> = self
+            .sinks
+            .iter()
+            .map(sinks::SinkRunner::export_report)
+            .collect();
+        let delay = self
+            .delivery_delay_frames
+            .saturating_add(u32::try_from(self.active_lookahead_frames).unwrap_or(u32::MAX));
+        #[cfg(all(feature = "gpu", feature = "profiling"))]
+        let gpu_timestamps = self
+            .executor
+            .gpu()
+            .and_then(|gpu| gpu.gpu_timestamp_report());
+        #[cfg(not(all(feature = "gpu", feature = "profiling")))]
+        let gpu_timestamps = None;
+        self.telemetry
+            .export_report_for_session(retired_sinks, active_sinks, delay, gpu_timestamps)
+    }
+
     pub(super) fn sync_sink_windows(&mut self) {
         let epoch = self.telemetry.window_epoch();
         if self.synced_sink_epoch != epoch {
@@ -506,7 +543,10 @@ impl Session {
     /// Flush pending delivery frames, finalize every attached sink, and detach them
     /// while keeping native preview/import caches alive for further interactive recordings.
     pub fn finish_sinks(&mut self) -> Result<(), SessionError> {
+        let fin_t0 = Instant::now();
+        self.telemetry.freeze_active_run(fin_t0);
         let result = self.drain_and_finish_sinks();
+        self.telemetry.add_finalize_elapsed(fin_t0.elapsed());
         self.publish_telemetry(true);
         self.delivery_delay_frames = 0;
         result
@@ -514,6 +554,8 @@ impl Session {
 
     /// Flush pending delivery frames, finalize all sinks and event output, and finish native run state.
     pub fn finish(&mut self) -> Result<(), SessionError> {
+        let fin_t0 = Instant::now();
+        self.telemetry.freeze_active_run(fin_t0);
         #[cfg(feature = "gpu")]
         let native_result = self.executor.gpu_mut().map_or(Ok(()), |e| {
             e.importer.finish_run().map_err(SessionError::ZeroCopy)
@@ -530,6 +572,36 @@ impl Session {
             .map_err(|e| SinkError::Finish {
                 reason: format!("event output: {e}"),
             });
+        self.telemetry.add_finalize_elapsed(fin_t0.elapsed());
+        #[cfg(all(feature = "gpu", feature = "profiling"))]
+        if let Some(report) = self
+            .executor
+            .gpu()
+            .and_then(|gpu| gpu.gpu_timestamp_report())
+        {
+            if let Some(cov) = report.stitch
+                && cov.skipped > 0
+            {
+                tracing::debug!(
+                    target: "reco::gpu_timing",
+                    attempted = cov.attempted,
+                    collected = cov.collected,
+                    skipped = cov.skipped,
+                    "gpu_stitch_timestamp_coverage"
+                );
+            }
+            if let Some(cov) = report.yuv_convert
+                && cov.skipped > 0
+            {
+                tracing::debug!(
+                    target: "reco::gpu_timing",
+                    attempted = cov.attempted,
+                    collected = cov.collected,
+                    skipped = cov.skipped,
+                    "gpu_yuv_convert_timestamp_coverage"
+                );
+            }
+        }
         self.publish_telemetry(true);
         if native_result.is_err()
             && let Err(error) = &sinks_result
@@ -571,6 +643,7 @@ impl Session {
             };
             if self.sinks.is_empty() {
                 self.delivery_pool.recycle(out.data);
+                self.telemetry.record_output_delivered();
                 continue;
             }
             let frame = sinks::OwnedOutputFrame {
@@ -581,6 +654,7 @@ impl Session {
                 pts_us: out.pts_us,
             };
             sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &frame)?;
+            self.telemetry.record_output_delivered();
         }
         Ok(())
     }
@@ -591,7 +665,11 @@ impl Session {
         #[cfg(feature = "gpu")]
         let delivery_result = self.flush_gpu_delivery();
 
-        let result = sinks::finish_all(&mut self.sinks, &mut self.retired_sinks);
+        let result = sinks::finish_all(
+            &mut self.sinks,
+            &mut self.retired_sinks,
+            self.telemetry.realtime_deadline_period_ms(),
+        );
         if delivery_result.is_err() {
             #[cfg(feature = "gpu")]
             if let Some(exec) = self.executor.gpu_mut() {

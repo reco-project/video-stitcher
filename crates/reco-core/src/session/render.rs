@@ -117,6 +117,7 @@ impl Session {
     fn record_direct_render(&mut self, mut timing: FrameTiming, total: Duration) {
         self.active_lookahead_frames = 0;
         timing.total = total;
+        self.telemetry.record_frame_acquired();
         self.telemetry.record_frame(timing);
         self.publish_telemetry(false);
     }
@@ -135,6 +136,7 @@ impl Session {
         self.sync_sink_windows();
         self.expire_finished_sinks();
         let t0 = Instant::now();
+        self.telemetry.anchor_manual_start(t0);
         let timing = self.render_frame_timed(frame, pose, pts_us)?;
         self.record_direct_render(timing, t0.elapsed());
         Ok(())
@@ -209,6 +211,7 @@ impl Session {
             submit: sub.work,
             sink_wait: sub.wait,
             pacing_wait: sub.pacing_wait,
+            output_delivered: true,
             ..Default::default()
         })
     }
@@ -224,6 +227,7 @@ impl Session {
         self.sync_sink_windows();
         self.expire_finished_sinks();
         let t0 = Instant::now();
+        self.telemetry.anchor_manual_start(t0);
         let timing = self.render_frame_imported_nv12_timed(cameras, pose, pts_us)?;
         self.record_direct_render(timing, t0.elapsed());
         Ok(())
@@ -358,6 +362,7 @@ impl Session {
             .expect("GPU executor")
             .convert_delivery_into(render_commands, pts_us, |len| pool.checkout(len))?;
         let readback = t0.elapsed();
+        let output_delivered = output.is_some();
         let sub = if let Some(out) = output {
             if self.sinks.is_empty() {
                 self.delivery_pool.recycle(out.data);
@@ -383,6 +388,7 @@ impl Session {
             submit: sub.work,
             sink_wait: sub.wait,
             pacing_wait: sub.pacing_wait,
+            output_delivered,
             ..Default::default()
         })
     }
@@ -489,6 +495,7 @@ impl Session {
         self.sync_sink_windows();
         self.expire_finished_sinks();
         let total_t0 = Instant::now();
+        self.telemetry.anchor_manual_start(total_t0);
         let matrix = effective_delivery_matrix(frame.camera(0).1.color, self.output_color_mode());
         self.ensure_gpu_delivery_matrix(matrix)?;
         let stitch_t0 = Instant::now();

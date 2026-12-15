@@ -398,13 +398,29 @@ fn filenames_match(
     }
 }
 
+#[cfg(all(feature = "ffmpeg", unix))]
+fn is_same_file_nonblocking(first: &std::path::Path, second: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // Compare `(st_dev, st_ino)` via `stat(2)` without calling `open(2)` so named pipes
+    // (FIFOs) on either operand never block collision validation.
+    let (Ok(a), Ok(b)) = (std::fs::metadata(first), std::fs::metadata(second)) else {
+        return false;
+    };
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(all(feature = "ffmpeg", not(unix)))]
+fn is_same_file_nonblocking(first: &std::path::Path, second: &std::path::Path) -> bool {
+    same_file::is_same_file(first, second).unwrap_or(false)
+}
+
 #[cfg(feature = "ffmpeg")]
 fn paths_collide_with_case(
     first: &std::path::Path,
     second: &std::path::Path,
     case_insensitive: bool,
 ) -> bool {
-    if first == second || same_file::is_same_file(first, second).unwrap_or(false) {
+    if first == second || is_same_file_nonblocking(first, second) {
         return true;
     }
     fn resolved_parent(path: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -916,5 +932,23 @@ mod tests {
             assert_eq!(std::fs::read(&existing).unwrap(), b"precious-export");
         }
         let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[cfg(all(feature = "ffmpeg", unix))]
+    #[test]
+    fn paths_collide_never_blocks_on_named_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("existing.mp4");
+        let fifo = dir.path().join("model.labels");
+        std::fs::write(&regular, b"video").unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on Unix");
+        assert!(status.success(), "mkfifo failed");
+
+        assert!(!paths_collide(&regular, &fifo));
+        assert!(!paths_collide(&fifo, &regular));
+        assert!(paths_collide(&fifo, &fifo));
     }
 }
