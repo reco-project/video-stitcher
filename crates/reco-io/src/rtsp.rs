@@ -26,6 +26,7 @@ struct Metadata {
     size: (u32, u32),
     full_range: bool,
     color_metadata: crate::ffmpeg::ColorMetadata,
+    codec: Option<&'static str>,
     first_time_us: i64,
     first_arrived_us: i64,
     rotation: i32,
@@ -51,6 +52,7 @@ pub struct RtspSource {
     playout: PlayoutSync<Image>,
     #[cfg(all(feature = "gpu", target_os = "linux"))]
     native: Option<crate::zero_copy::NativeDelivery>,
+    codecs: Vec<Option<&'static str>>,
     rotations: Vec<i32>,
     media_origin_us: i64,
     wall_shift_us: i64,
@@ -169,6 +171,7 @@ impl RtspSource {
         let (color_metadata, matrix) = crate::ffmpeg::ColorMetadata::reconcile(&camera_colors)
             .map_err(|reason| invalid(&reason))?;
         let sizes: Vec<_> = metadata.iter().map(|m| m.size).collect();
+        let codecs: Vec<_> = metadata.iter().map(|m| m.codec).collect();
         let rotations: Vec<_> = metadata.iter().map(|m| m.rotation).collect();
 
         #[cfg(all(feature = "gpu", target_os = "linux"))]
@@ -223,6 +226,7 @@ impl RtspSource {
             playout,
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             native,
+            codecs,
             rotations,
             media_origin_us,
             wall_shift_us,
@@ -245,6 +249,11 @@ impl RtspSource {
 
     pub(crate) fn audio(&self) -> Option<LiveAudio> {
         self.audio.clone()
+    }
+
+    /// Per-stream lowercase input video codec names probed from each RTSP camera.
+    pub(crate) fn stream_codecs(&self) -> &[Option<&'static str>] {
+        &self.codecs
     }
 
     pub(crate) fn decode_mode(&self) -> &'static str {

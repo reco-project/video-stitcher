@@ -174,9 +174,20 @@ struct Input {
     indexed_segments: Vec<Option<u64>>,
     observed_segments: Mutex<Vec<u64>>,
     observed_frames: AtomicU64,
+    /// `(first_aligned_frame, codec_name)` transitions recorded as segments
+    /// emit frames in the current decode generation.
+    observed_codecs: Mutex<Vec<(u64, Option<&'static str>)>>,
 }
 
 impl Input {
+    fn record_observed_codec(&self, aligned_frame: u64, codec: Option<&'static str>) {
+        let mut codecs = self.observed_codecs.lock().unwrap();
+        if codecs.last().is_some_and(|(_, prev)| *prev == codec) {
+            return;
+        }
+        codecs.push((aligned_frame, codec));
+    }
+
     fn mark_non_seekable(&self, camera: usize, reason: &str) {
         if self.seekable.swap(false, Ordering::AcqRel) {
             log::warn!(
@@ -341,6 +352,8 @@ pub(super) struct DecodeInputs {
     sync: FrameSync,
     cameras: Vec<Input>,
     upstream_counters: Arc<DecodeCounters>,
+    consumed_first: AtomicU64,
+    consumed_last: AtomicU64,
     #[cfg(test)]
     decoded_frames: AtomicU64,
     #[cfg(test)]
@@ -385,10 +398,13 @@ impl DecodeInputs {
                         indexed_segments: exact_counts.get(camera).cloned().unwrap_or_default(),
                         observed_segments: Mutex::new(Vec::new()),
                         observed_frames: AtomicU64::new(0),
+                        observed_codecs: Mutex::new(Vec::new()),
                     }
                 })
                 .collect(),
             upstream_counters: Arc::new(DecodeCounters::default()),
+            consumed_first: AtomicU64::new(u64::MAX),
+            consumed_last: AtomicU64::new(0),
             #[cfg(test)]
             decoded_frames: AtomicU64::new(0),
             #[cfg(test)]
@@ -398,6 +414,40 @@ impl DecodeInputs {
 
     pub(super) fn upstream_stats(&self) -> reco_core::telemetry::UpstreamDecodeStats {
         self.upstream_counters.snapshot()
+    }
+
+    pub(super) fn reset_consumed_window(&self) {
+        self.consumed_first.store(u64::MAX, Ordering::Release);
+        self.consumed_last.store(0, Ordering::Release);
+    }
+
+    pub(super) fn record_consumed_frame(&self, aligned_frame: u64) {
+        self.consumed_first
+            .fetch_min(aligned_frame, Ordering::AcqRel);
+        self.consumed_last
+            .fetch_max(aligned_frame, Ordering::AcqRel);
+    }
+
+    /// Resolve per-camera codecs actually consumed during the current window,
+    /// falling back to `fallback` when no frames were delivered yet.
+    pub(super) fn resolved_codecs(&self, fallback: &[Option<&'static str>]) -> Vec<Option<String>> {
+        let first = self.consumed_first.load(Ordering::Acquire);
+        let last = self.consumed_last.load(Ordering::Acquire);
+        if first == u64::MAX || first > last {
+            return fallback.iter().map(|c| c.map(str::to_string)).collect();
+        }
+        self.cameras
+            .iter()
+            .enumerate()
+            .map(|(cam, input)| {
+                let transitions = input.observed_codecs.lock().unwrap();
+                if transitions.is_empty() {
+                    fallback.get(cam).copied().flatten().map(str::to_string)
+                } else {
+                    resolve_window_codecs(&transitions, first, last)
+                }
+            })
+            .collect()
     }
 
     fn can_locate_target(&self, camera: usize, target: u64) -> bool {
@@ -442,6 +492,9 @@ impl DecodeInputs {
         tx: &SyncSender<Message<SourceFrame>>,
         stop: &Cancel,
     ) -> Result<(), SourceError> {
+        for cam in &self.cameras {
+            cam.observed_codecs.lock().unwrap().clear();
+        }
         match &self.backend {
             Backend::Host {
                 format: HostFormat::P010,
@@ -550,6 +603,7 @@ impl DecodeInputs {
             input.mark_non_seekable(index, "I/O context reports non-seekable");
         }
         let mut current_segment = start_segment;
+        let mut recorded_segment: Option<usize> = None;
         let mut segment_frame = 0u64;
         let mut next_raw = 0u64;
         let mut decoded_pos: Option<u64> = None;
@@ -647,6 +701,10 @@ impl DecodeInputs {
                 let Some(frame) = stage(&self.backend, chain.decoder_mut(), index, stop)? else {
                     break;
                 };
+                if recorded_segment != Some(chain.current) {
+                    input.record_observed_codec(aligned_frame, chain.decoder().codec_name());
+                    recorded_segment = Some(chain.current);
+                }
                 Some(frame)
             };
             if tx.send(Ok(Some(frame))).is_err() {
@@ -888,9 +946,57 @@ impl DecodeInputs {
     }
 }
 
+fn resolve_window_codecs(
+    transitions: &[(u64, Option<&'static str>)],
+    first: u64,
+    last: u64,
+) -> Option<String> {
+    if transitions.is_empty() || first > last {
+        return None;
+    }
+    let mut active: Vec<&'static str> = Vec::new();
+    let mut push_unique = |codec: Option<&'static str>| {
+        if let Some(name) = codec
+            && !active.contains(&name)
+        {
+            active.push(name);
+        }
+    };
+    if let Some((_, start_codec)) = transitions.iter().rev().find(|(frame, _)| *frame <= first) {
+        push_unique(*start_codec);
+    }
+    for &(frame, codec) in transitions {
+        if frame > first && frame <= last {
+            push_unique(codec);
+        }
+    }
+    (!active.is_empty()).then(|| active.join("+"))
+}
+
 #[cfg(test)]
 mod locate_tests {
-    use super::locate_segment_in_chain;
+    use super::{locate_segment_in_chain, resolve_window_codecs};
+
+    #[test]
+    fn resolve_window_codecs_tracks_active_segments_and_ignores_unread_prefetch() {
+        let transitions = [(0, Some("h264")), (5, Some("hevc"))];
+        assert_eq!(
+            resolve_window_codecs(&transitions, 0, 2).as_deref(),
+            Some("h264")
+        );
+        assert_eq!(
+            resolve_window_codecs(&transitions, 5, 7).as_deref(),
+            Some("hevc")
+        );
+        assert_eq!(
+            resolve_window_codecs(&transitions, 3, 7).as_deref(),
+            Some("h264+hevc")
+        );
+        assert_eq!(
+            resolve_window_codecs(&[(0, Some("h264")), (5, None)], 5, 7),
+            None
+        );
+    }
 
     #[test]
     fn locates_frames_across_indexed_observed_and_empty_chapters() {

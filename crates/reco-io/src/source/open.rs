@@ -112,6 +112,23 @@ pub struct OpenedSource {
     inner: OpenedSourceInner,
 }
 
+/// Handle for resolving per-stream input codecs after a session finishes.
+#[cfg(feature = "ffmpeg")]
+pub(crate) enum StreamCodecsTracker {
+    Files(crate::file_source::FileCodecsTracker),
+    Static(Vec<Option<String>>),
+}
+
+#[cfg(feature = "ffmpeg")]
+impl StreamCodecsTracker {
+    pub(crate) fn resolve(&self) -> Vec<Option<String>> {
+        match self {
+            Self::Files(tracker) => tracker.resolve(),
+            Self::Static(codecs) => codecs.clone(),
+        }
+    }
+}
+
 enum OpenedSourceInner {
     #[cfg(feature = "ffmpeg")]
     Files(Box<crate::FileSource>),
@@ -222,6 +239,24 @@ impl OpenedSource {
         match &self.inner {
             OpenedSourceInner::Files(s) => s.camera_fps(camera),
             _ => None,
+        }
+    }
+
+    /// Tracker resolving per-stream lowercase video codec names after playback.
+    ///
+    /// For chained [`crate::FileSource`] inputs this reflects the segments
+    /// actually consumed during the run rather than only segment 0.
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn stream_codecs_tracker(&self) -> StreamCodecsTracker {
+        match &self.inner {
+            OpenedSourceInner::Files(s) => StreamCodecsTracker::Files(s.stream_codecs_tracker()),
+            OpenedSourceInner::Rtsp(s) => StreamCodecsTracker::Static(
+                s.stream_codecs()
+                    .iter()
+                    .map(|c| c.map(str::to_string))
+                    .collect(),
+            ),
+            _ => StreamCodecsTracker::Static(Vec::new()),
         }
     }
 

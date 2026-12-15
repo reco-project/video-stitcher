@@ -531,6 +531,17 @@ impl VideoDecoder {
         self.backend
     }
 
+    /// Canonical lowercase FFmpeg video codec name (e.g. `"hevc"`, `"h264"`, `"av1"`),
+    /// or `None` if the stream codec is unset or unknown.
+    pub(crate) fn codec_name(&self) -> Option<&'static str> {
+        let id = self.decoder.id();
+        if id == ffmpeg::codec::Id::None {
+            return None;
+        }
+        let name = id.name().trim();
+        (!name.is_empty() && name != "none" && name != "unknown_codec").then_some(name)
+    }
+
     /// Frame width in pixels.
     pub fn width(&self) -> u32 {
         self.width

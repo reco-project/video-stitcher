@@ -510,6 +510,87 @@ impl GpuContext {
         None
     }
 
+    /// Adapter-matched total VRAM in bytes and unified-memory flag for the
+    /// selected `wgpu` adapter, or `None` for software adapters or unsupported
+    /// backends.
+    ///
+    /// Unlike [`Self::device_memory_info`] on Linux (which queries CUDA free
+    /// memory for lookahead admission), this queries the selected Vulkan
+    /// physical device directly via `vkGetPhysicalDeviceMemoryProperties` so
+    /// multi-GPU and non-NVIDIA adapters never report another device's VRAM.
+    pub fn adapter_vram_info(&self) -> Option<(u64, bool)> {
+        if self.adapter_info.device_type == wgpu::DeviceType::Cpu {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.adapter_info.backend != wgpu::Backend::Vulkan {
+                return None;
+            }
+            // SAFETY: downcast to the Vulkan HAL adapter; the returned guard
+            // borrows the adapter for this scope so the raw Vulkan instance and
+            // physical device stay valid for the memory-properties query.
+            let hal_adapter = unsafe { self.adapter().as_hal::<wgpu::hal::api::Vulkan>()? };
+            let raw_instance = hal_adapter.shared_instance().raw_instance();
+            let phys = hal_adapter.raw_physical_device();
+            // SAFETY: `raw_instance` and `phys` are valid Vulkan handles owned
+            // by `hal_adapter`.
+            let mem_props = unsafe { raw_instance.get_physical_device_memory_properties(phys) };
+            let heap_count =
+                (mem_props.memory_heap_count as usize).min(mem_props.memory_heaps.len());
+            let total_bytes = mem_props.memory_heaps[..heap_count]
+                .iter()
+                .filter(|h| h.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .fold(0u64, |acc, h| acc.saturating_add(h.size));
+            return (total_bytes > 0).then_some((total_bytes, self.has_unified_memory()));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if self.adapter_info.backend != wgpu::Backend::Dx12 {
+                return None;
+            }
+            // SAFETY: downcast to the DX12 HAL adapter; the returned guard
+            // borrows the adapter for this scope so the `&DxgiAdapter` stays
+            // valid for `GetDesc1`.
+            let hal_adapter = unsafe { self.adapter().as_hal::<wgpu::hal::api::Dx12>()? };
+            // SAFETY: `hal_adapter.raw_adapter()` is a valid `IDXGIAdapter3` COM pointer.
+            let desc = unsafe { hal_adapter.raw_adapter().GetDesc1() }.ok()?;
+            let unified = self.has_unified_memory();
+            // Discrete adapters report static hardware VRAM in
+            // `DedicatedVideoMemory`; integrated/UMA adapters often expose only
+            // a small carve-out there and draw from `SharedSystemMemory`.
+            let dedicated = desc.DedicatedVideoMemory as u64;
+            let total_bytes = if unified {
+                dedicated.max(desc.SharedSystemMemory as u64)
+            } else {
+                dedicated
+            };
+            return (total_bytes > 0).then_some((total_bytes, unified));
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            return match self.device_memory_info()? {
+                DeviceMemoryInfo::AppleUnified {
+                    metal_total_bytes,
+                    host_memory,
+                    ..
+                } => {
+                    let total_bytes = host_memory
+                        .map(|(_, host_total)| host_total)
+                        .unwrap_or(metal_total_bytes);
+                    (total_bytes > 0).then_some((total_bytes, true))
+                }
+                DeviceMemoryInfo::Discrete {
+                    total_bytes,
+                    unified_memory,
+                    ..
+                } => (total_bytes > 0).then_some((total_bytes, unified_memory)),
+            };
+        }
+        #[allow(unreachable_code)]
+        None
+    }
+
     /// Best-effort query of `(free, total)` VRAM in bytes for the selected
     /// adapter, or `None` if this backend exposes no budget API.
     ///

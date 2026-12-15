@@ -36,6 +36,18 @@ pub struct StackedGrid {
     pub cameras: usize,
 }
 
+/// Live handle for resolving the per-camera input codecs actually consumed by a [`FileSource`].
+pub(crate) struct FileCodecsTracker {
+    inputs: Arc<DecodeInputs>,
+    fallback: Vec<Option<&'static str>>,
+}
+
+impl FileCodecsTracker {
+    pub(crate) fn resolve(&self) -> Vec<Option<String>> {
+        self.inputs.resolved_codecs(&self.fallback)
+    }
+}
+
 /// Camera-ordered video frames from local files, chained recordings, or a
 /// frame-packed stacked video file.
 ///
@@ -113,6 +125,7 @@ struct Probe {
     exact_counts: Vec<Vec<Option<u64>>>,
     seekable: Vec<bool>,
     is_10bit: Vec<bool>,
+    codecs: Vec<Option<&'static str>>,
     host_nv12: Vec<bool>,
     #[cfg(feature = "gpu")]
     pixel_formats: Vec<reco_core::render::renderer::GpuPixelFormat>,
@@ -196,6 +209,8 @@ impl Probe {
         let mut rotations = vec![decoder.rotation()];
         let mut is_10bit = Vec::with_capacity(inputs.len());
         is_10bit.push(decoder.is_10bit());
+        let mut codecs = Vec::with_capacity(inputs.len());
+        codecs.push(decoder.codec_name());
         let mut host_nv12 = Vec::with_capacity(inputs.len());
         host_nv12.push(decoder.prefers_host_nv12());
         #[cfg(feature = "gpu")]
@@ -233,6 +248,7 @@ impl Probe {
             info.layout = StreamLayout::separate(sizes.clone());
             rotations.push(decoder.rotation());
             is_10bit.push(decoder.is_10bit());
+            codecs.push(decoder.codec_name());
             host_nv12.push(decoder.prefers_host_nv12());
             #[cfg(feature = "gpu")]
             {
@@ -297,6 +313,7 @@ impl Probe {
             exact_counts: probed.exact_counts,
             seekable,
             is_10bit,
+            codecs,
             host_nv12,
             #[cfg(feature = "gpu")]
             pixel_formats,
@@ -573,6 +590,15 @@ impl FileSource {
         self.probe.camera_fps.get(camera).copied().flatten()
     }
 
+    /// Tracker resolving the per-camera codecs actually consumed during a run,
+    /// falling back to the probed initial codecs when zero frames were delivered.
+    pub(crate) fn stream_codecs_tracker(&self) -> FileCodecsTracker {
+        FileCodecsTracker {
+            inputs: Arc::clone(&self.inputs),
+            fallback: self.probe.codecs.clone(),
+        }
+    }
+
     /// Cached per-recording frame-count estimates for a camera, before synchronization.
     pub fn segment_frame_counts(&self, camera: usize) -> Option<&[u64]> {
         self.probe.counts.get(camera)?.as_deref()
@@ -620,6 +646,7 @@ impl FileSource {
             let index = self.current_frame;
             self.current_frame = self.current_frame.saturating_add(1);
             if index >= self.target {
+                self.inputs.record_consumed_frame(index);
                 return Ok(Some(frame));
             }
             if !blocking {
@@ -654,6 +681,7 @@ impl FrameSource for FileSource {
 
     fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
         self.target = frame;
+        self.inputs.reset_consumed_window();
         let short_forward = self.inputs.backend.is_host()
             && frame >= self.current_frame
             && frame - self.current_frame <= (self.probe.info.fps * 10.0) as u64;
