@@ -102,6 +102,7 @@ fn merge_frame_rate(
 struct Probe {
     info: SourceInfo,
     backend: DecodeBackend,
+    any_hw_decoder: bool,
     full_range: bool,
     color: ColorMetadata,
     matrix: YuvMatrix,
@@ -115,7 +116,7 @@ struct Probe {
     #[cfg(feature = "gpu")]
     pixel_formats: Vec<reco_core::render::renderer::GpuPixelFormat>,
     #[cfg(feature = "gpu")]
-    native_eligible: bool,
+    native_fallback_reason: Option<String>,
 }
 
 impl Probe {
@@ -127,6 +128,11 @@ impl Probe {
         !self.host_nv12.is_empty() && self.host_nv12.iter().all(|&b| b)
     }
 
+    /// Resolve homogeneous host pixel format when native GPU delivery is unused or unavailable.
+    ///
+    /// Mixed 10-bit + 8-bit host fallback stays on `HostFormat::Yuv420p` so CPU stitching,
+    /// host `FrameSet` variants, and replay writers remain homogeneous; native GPU delivery
+    /// preserves per-camera `P010` + `Nv12` directly without CPU 10->8 conversion.
     fn host_format(&self, allow_p010: bool) -> HostFormat {
         if allow_p010 && self.all_10bit() {
             HostFormat::P010
@@ -183,6 +189,7 @@ impl Probe {
             total_frames: None,
         };
         let backend = decoder.backend();
+        let mut any_hw_decoder = backend != DecodeBackend::Software;
         let full_range = decoder.is_full_range();
         let mut rotations = vec![decoder.rotation()];
         let mut is_10bit = Vec::with_capacity(inputs.len());
@@ -196,15 +203,18 @@ impl Probe {
         #[cfg(feature = "gpu")]
         pixel_formats.push(first_pixel_format);
         #[cfg(feature = "gpu")]
-        let mut native_eligible = {
+        let mut native_fallback_reason = {
             let mut decoder = decoder;
-            gpu.is_some_and(|gpu| probe_camera_native(&mut decoder, gpu, first_pixel_format, 0))
+            match gpu {
+                Some(gpu) => probe_camera_native(&mut decoder, gpu, first_pixel_format, 0).err(),
+                None => Some("no GPU context supplied".into()),
+            }
         };
         #[cfg(not(feature = "gpu"))]
         drop(decoder);
 
         for (index, input) in inputs[1..].iter().enumerate() {
-            let _ = index;
+            let cam = index + 1;
             let decoder = open_first(input)?;
             if decoder.is_full_range() != full_range {
                 return Err(SourceError::Init {
@@ -222,18 +232,28 @@ impl Probe {
             rotations.push(decoder.rotation());
             is_10bit.push(decoder.is_10bit());
             host_nv12.push(decoder.prefers_host_nv12());
+            let cam_backend = decoder.backend();
+            any_hw_decoder |= cam_backend != DecodeBackend::Software;
             #[cfg(feature = "gpu")]
             {
                 let mut decoder = decoder;
                 let cam_format = decoder.pixel_format();
                 pixel_formats.push(cam_format);
-                native_eligible = native_eligible
-                    && decoder.backend() == backend
-                    && cam_format == first_pixel_format
-                    && gpu.is_some_and(|gpu| {
-                        probe_camera_native(&mut decoder, gpu, first_pixel_format, index + 1)
-                    });
+                if cam_backend != backend {
+                    if native_fallback_reason.is_none() || backend == DecodeBackend::Software {
+                        native_fallback_reason = Some(format!(
+                            "camera {cam} uses {cam_backend} while camera 0 uses {backend}; mixed decode backends cannot share native GPU delivery"
+                        ));
+                    }
+                } else if native_fallback_reason.is_none()
+                    && let Some(gpu) = gpu
+                    && let Err(reason) = probe_camera_native(&mut decoder, gpu, cam_format, cam)
+                {
+                    native_fallback_reason = Some(reason);
+                }
             }
+            #[cfg(not(feature = "gpu"))]
+            let _ = cam;
         }
 
         let probed = probe_recordings_with_first(inputs, &first_segments);
@@ -264,6 +284,7 @@ impl Probe {
         Ok(Self {
             info,
             backend,
+            any_hw_decoder,
             full_range,
             color,
             matrix,
@@ -277,7 +298,7 @@ impl Probe {
             #[cfg(feature = "gpu")]
             pixel_formats,
             #[cfg(feature = "gpu")]
-            native_eligible,
+            native_fallback_reason,
         })
     }
 }
@@ -288,8 +309,16 @@ fn probe_camera_native(
     gpu: &reco_core::gpu::GpuContext,
     pixel_format: reco_core::render::renderer::GpuPixelFormat,
     camera: usize,
-) -> bool {
+) -> Result<(), String> {
     let backend = decoder.backend();
+    if backend == DecodeBackend::Software {
+        return Err(format!("camera {camera} uses software decode"));
+    }
+    let Some(spec) = crate::ffmpeg::decoder::catalog::file_zero_copy_path(backend) else {
+        return Err(format!(
+            "camera {camera}: {backend} has no zero-copy file path on this platform"
+        ));
+    };
     let gpu_ready = match backend {
         #[cfg(target_os = "linux")]
         DecodeBackend::Cuda => gpu.supports_cuda_zero_copy(),
@@ -297,19 +326,45 @@ fn probe_camera_native(
         DecodeBackend::Vaapi => gpu.supports_dmabuf_zero_copy(),
         _ => gpu.supports_zero_copy(),
     };
-    if !gpu_ready || !decoder.probe_native_file_frames() {
-        return false;
+    if !gpu_ready {
+        return Err(format!(
+            "camera {camera}: GPU does not support {backend} zero-copy interop"
+        ));
     }
+    if spec.requires_plane_feature_check
+        && !crate::zero_copy::supports_native_planes(gpu.device().features(), pixel_format)
+    {
+        return Err(format!(
+            "camera {camera}: GPU lacks required plane texture features for {pixel_format:?} (requires TEXTURE_FORMAT_16BIT_NORM for P010)"
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    if backend == DecodeBackend::D3d11va
+        && !gpu
+            .device()
+            .features()
+            .contains(pixel_format.wgpu_format().required_features())
+    {
+        return Err(format!(
+            "camera {camera}: GPU lacks required DX12 shared texture feature for {pixel_format:?}"
+        ));
+    }
+    decoder
+        .probe_native_file_frames()
+        .map_err(|reason| format!("camera {camera}: {reason}"))?;
     #[cfg(target_os = "linux")]
     if backend == DecodeBackend::Vaapi {
         let frame = match decoder.extract_hw_frame() {
             Ok(crate::ffmpeg::decoder::HwFrame::Vaapi(vaapi)) => vaapi.frame,
-            Ok(_) => return false,
+            Ok(_) => {
+                return Err(format!(
+                    "camera {camera}: VAAPI decoder did not produce a VAAPI frame"
+                ));
+            }
             Err(error) => {
-                log::info!(
-                    "VAAPI DRM_PRIME probe failed for camera {camera} ({error}); falling back to host"
-                );
-                return false;
+                return Err(format!(
+                    "camera {camera}: VAAPI DRM_PRIME probe failed ({error})"
+                ));
             }
         };
         let expected_sample = match pixel_format {
@@ -319,26 +374,50 @@ fn probe_camera_native(
             reco_core::render::renderer::GpuPixelFormat::P010 => {
                 reco_core::render::color::YuvSampleFormat::P010
             }
-            _ => return false,
+            other => {
+                return Err(format!(
+                    "camera {camera}: unsupported VAAPI pixel format {other:?}"
+                ));
+            }
         };
         if frame.info().sample_format != expected_sample {
-            log::info!(
-                "VAAPI camera {camera} sample format {:?} != {:?}; falling back to host",
+            return Err(format!(
+                "camera {camera}: VAAPI sample format {:?} != {:?}",
                 frame.info().sample_format,
                 expected_sample
-            );
-            return false;
+            ));
         }
         if let Err(error) = reco_interop::dmabuf::probe_dmabuf_import(gpu, frame.info()) {
-            log::info!(
-                "VAAPI DMA-BUF Vulkan probe failed for camera {camera} ({error}); falling back to host"
-            );
-            return false;
+            return Err(format!(
+                "camera {camera}: VAAPI DMA-BUF Vulkan probe failed ({error})"
+            ));
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (pixel_format, camera);
-    true
+    Ok(())
+}
+
+#[cfg(feature = "gpu")]
+fn select_open_backend(
+    gpu: &reco_core::gpu::GpuContext,
+    probe: &Probe,
+    host_format: HostFormat,
+) -> (Backend, Option<String>) {
+    match Backend::native(gpu, probe) {
+        Ok(native) => (native, None),
+        Err(reason) => {
+            let fallback = Backend::Host {
+                software_decode: false,
+                format: host_format,
+            };
+            let warning = probe.any_hw_decoder.then(|| {
+                format!(
+                    "Native GPU delivery unavailable ({reason}); falling back to {}",
+                    fallback.mode()
+                )
+            });
+            (fallback, warning)
+        }
+    }
 }
 
 impl FileSource {
@@ -392,10 +471,10 @@ impl FileSource {
             .features()
             .contains(reco_core::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
         let format = probe.host_format(allow_p010);
-        let backend = Backend::native(gpu, &probe).unwrap_or(Backend::Host {
-            software_decode: false,
-            format,
-        });
+        let (backend, fallback_warning) = select_open_backend(gpu, &probe, format);
+        if let Some(warning) = fallback_warning {
+            log::warn!("{warning}");
+        }
         Ok(Self::new(inputs, sync, probe, backend))
     }
 
@@ -601,12 +680,17 @@ impl FrameSource for FileSource {
     }
 
     #[cfg(feature = "gpu")]
-    fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
-        self.probe
-            .pixel_formats
-            .first()
-            .copied()
-            .unwrap_or(reco_core::render::renderer::GpuPixelFormat::Nv12)
+    fn gpu_pixel_formats(&self) -> Vec<reco_core::render::renderer::GpuPixelFormat> {
+        if self.is_gpu_resident() {
+            self.probe.pixel_formats.clone()
+        } else {
+            let fmt = if self.inputs.backend.is_host_p010() {
+                reco_core::render::renderer::GpuPixelFormat::P010
+            } else {
+                reco_core::render::renderer::GpuPixelFormat::Nv12
+            };
+            vec![fmt; self.probe.info.stream_count()]
+        }
     }
 
     fn sample_format(&self) -> reco_core::render::color::YuvSampleFormat {
@@ -615,7 +699,12 @@ impl FrameSource for FileSource {
         }
         #[cfg(feature = "gpu")]
         if self.is_gpu_resident()
-            && self.gpu_pixel_format() == reco_core::render::renderer::GpuPixelFormat::P010
+            && !self.probe.pixel_formats.is_empty()
+            && self
+                .probe
+                .pixel_formats
+                .iter()
+                .all(|&f| f == reco_core::render::renderer::GpuPixelFormat::P010)
         {
             return reco_core::render::color::YuvSampleFormat::P010;
         }

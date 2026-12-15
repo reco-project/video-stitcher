@@ -40,9 +40,12 @@ pub(super) enum Backend {
 
 impl Backend {
     #[cfg(feature = "gpu")]
-    pub(super) fn native(gpu: &reco_core::gpu::GpuContext, probe: &super::Probe) -> Option<Self> {
-        if !probe.native_eligible {
-            return None;
+    pub(super) fn native(
+        gpu: &reco_core::gpu::GpuContext,
+        probe: &super::Probe,
+    ) -> Result<Self, String> {
+        if let Some(reason) = &probe.native_fallback_reason {
+            return Err(reason.clone());
         }
         let color = reco_core::render::color::YuvColor {
             full_range: probe.full_range,
@@ -55,7 +58,7 @@ impl Backend {
             gpu,
             probe.backend,
             probe.info.stream_sizes(),
-            probe.pixel_formats[0],
+            &probe.pixel_formats,
             color,
             &probe.rotations,
         )

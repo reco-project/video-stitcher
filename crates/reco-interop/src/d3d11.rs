@@ -110,6 +110,24 @@ impl D3d11CameraFrame {
             _owner: Box::new(owner),
         }
     }
+
+    /// Query the pixel format (`Nv12` or `P010`) of this frame's D3D11 texture.
+    pub fn pixel_format(&self) -> Result<GpuPixelFormat, D3d11InteropError> {
+        let src = self
+            .texture
+            .as_ref()
+            .ok_or_else(|| D3d11InteropError::StagingCopy("null source texture".into()))?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src.GetDesc(&mut desc) };
+        match desc.Format {
+            DXGI_FORMAT_NV12 => Ok(GpuPixelFormat::Nv12),
+            DXGI_FORMAT_P010 => Ok(GpuPixelFormat::P010),
+            other => Err(D3d11InteropError::StagingCopy(format!(
+                "unsupported D3D11 source DXGI format: {}",
+                other.0
+            ))),
+        }
+    }
 }
 
 /// Errors from D3D11VA interop.
@@ -138,19 +156,32 @@ impl From<windows::core::Error> for D3d11InteropError {
     }
 }
 
-/// Checked byte size of one semi-planar 4:2:0 frame set across `sizes`.
-fn staging_frame_bytes(sizes: &[(u32, u32)], bytes_per_sample: usize) -> Result<usize, String> {
-    sizes.iter().try_fold(0usize, |total, &(width, height)| {
-        let y = (width as usize).checked_mul(height as usize);
-        let chroma = (width as usize / 2)
-            .checked_mul(height as usize / 2)
-            .and_then(|n| n.checked_mul(2));
-        y.zip(chroma)
-            .and_then(|(y, uv)| y.checked_add(uv))
-            .and_then(|n| n.checked_mul(bytes_per_sample))
-            .and_then(|n| total.checked_add(n))
-            .ok_or_else(|| "D3D11 staging image byte size overflow".into())
-    })
+/// Checked byte size of one semi-planar 4:2:0 frame set across per-camera extents and formats.
+fn staging_frame_bytes(
+    sizes: &[(u32, u32)],
+    pixel_formats: &[GpuPixelFormat],
+) -> Result<usize, String> {
+    if sizes.len() != pixel_formats.len() {
+        return Err(format!(
+            "camera format count ({}) does not match stream count ({})",
+            pixel_formats.len(),
+            sizes.len()
+        ));
+    }
+    sizes
+        .iter()
+        .zip(pixel_formats)
+        .try_fold(0usize, |total, (&(width, height), &format)| {
+            let y = (width as usize).checked_mul(height as usize);
+            let chroma = (width as usize / 2)
+                .checked_mul(height as usize / 2)
+                .and_then(|n| n.checked_mul(2));
+            y.zip(chroma)
+                .and_then(|(y, uv)| y.checked_add(uv))
+                .and_then(|n| n.checked_mul(format.bytes_per_sample()))
+                .and_then(|n| total.checked_add(n))
+                .ok_or_else(|| "D3D11 staging image byte size overflow".into())
+        })
 }
 
 /// Lazily-initialized D3D11 staging resources.
@@ -208,8 +239,8 @@ pub struct D3d11StagingPool {
     source_sizes: Vec<(u32, u32)>,
     /// Number of complete frame-set slots.
     n_slots: usize,
-    /// Pixel format (NV12 8-bit or P010 10-bit).
-    pixel_format: GpuPixelFormat,
+    /// Per-camera pixel formats (NV12 8-bit or P010 10-bit).
+    pixel_formats: Vec<GpuPixelFormat>,
     /// Lazily initialized on first `stage_frames` call.
     state: Option<StagingState>,
 }
@@ -218,28 +249,19 @@ impl D3d11StagingPool {
     /// Create a staging pool that binds to FFmpeg's D3D11 device either eagerly
     /// via [`Self::init_with_retained_device`] or lazily on the first `stage_frames` call.
     ///
-    /// Validates the backend, dimensions and capacity without allocating textures.
+    /// Validates the backend, dimensions, per-camera formats, and capacity without allocating textures.
     pub fn new(
         gpu: &GpuContext,
         source_sizes: &[(u32, u32)],
         n_slots: usize,
-        pixel_format: GpuPixelFormat,
+        pixel_formats: &[GpuPixelFormat],
     ) -> Result<Self, D3d11InteropError> {
         if !gpu.is_dx12() {
             return Err(D3d11InteropError::NotDx12);
         }
 
-        if !gpu
-            .device()
-            .features()
-            .contains(pixel_format.wgpu_format().required_features())
-        {
-            return Err(D3d11InteropError::StagingCopy(format!(
-                "device does not support shared {pixel_format:?} textures"
-            )));
-        }
-
         if source_sizes.is_empty()
+            || pixel_formats.len() != source_sizes.len()
             || source_sizes
                 .iter()
                 .any(|&(w, h)| w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0)
@@ -247,10 +269,20 @@ impl D3d11StagingPool {
             || n_slots.checked_mul(source_sizes.len()).is_none()
         {
             return Err(D3d11InteropError::StagingCopy(
-                "invalid staging dimensions or capacity".into(),
+                "invalid staging dimensions, formats, or capacity".into(),
             ));
         }
-        staging_frame_bytes(source_sizes, pixel_format.bytes_per_sample())
+
+        let features = gpu.device().features();
+        for (camera, &pixel_format) in pixel_formats.iter().enumerate() {
+            if !features.contains(pixel_format.wgpu_format().required_features()) {
+                return Err(D3d11InteropError::StagingCopy(format!(
+                    "device does not support shared {pixel_format:?} textures for camera {camera}"
+                )));
+            }
+        }
+
+        staging_frame_bytes(source_sizes, pixel_formats)
             .and_then(|bytes| {
                 bytes
                     .checked_mul(n_slots)
@@ -262,7 +294,7 @@ impl D3d11StagingPool {
             wgpu_device: gpu.device().clone(),
             source_sizes: source_sizes.to_vec(),
             n_slots,
-            pixel_format,
+            pixel_formats: pixel_formats.to_vec(),
             state: None,
         })
     }
@@ -328,16 +360,12 @@ impl D3d11StagingPool {
         };
 
         // Create staging textures with shared handles on FFmpeg's device.
-        let dxgi_format = match self.pixel_format {
-            GpuPixelFormat::P010 => DXGI_FORMAT_P010,
-            _ => DXGI_FORMAT_NV12,
-        };
-        let desc = D3D11_TEXTURE2D_DESC {
+        let base_desc = D3D11_TEXTURE2D_DESC {
             Width: 0,
             Height: 0,
             MipLevels: 1,
             ArraySize: 1,
-            Format: dxgi_format,
+            Format: DXGI_FORMAT_NV12,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -355,20 +383,26 @@ impl D3d11StagingPool {
         let mut y_views: Vec<wgpu::TextureView> = Vec::with_capacity(n);
         let mut uv_views: Vec<wgpu::TextureView> = Vec::with_capacity(n);
 
-        let bytes_per_frame =
-            staging_frame_bytes(&self.source_sizes, self.pixel_format.bytes_per_sample())
-                .map_err(D3d11InteropError::StagingCopy)?;
+        let bytes_per_frame = staging_frame_bytes(&self.source_sizes, &self.pixel_formats)
+            .map_err(D3d11InteropError::StagingCopy)?;
         let total_mb = (bytes_per_frame * self.n_slots) as f64 / (1024.0 * 1024.0);
 
         for i in 0..n {
-            let (width, height) = self.source_sizes[i % self.source_sizes.len()];
+            let camera = i % self.source_sizes.len();
+            let (width, height) = self.source_sizes[camera];
+            let pixel_format = self.pixel_formats[camera];
+            let dxgi_format = match pixel_format {
+                GpuPixelFormat::P010 => DXGI_FORMAT_P010,
+                _ => DXGI_FORMAT_NV12,
+            };
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
                 Height: height,
-                ..desc
+                Format: dxgi_format,
+                ..base_desc
             };
             let per_slot_mb =
-                width as f64 * height as f64 * 1.5 * self.pixel_format.bytes_per_sample() as f64
+                width as f64 * height as f64 * 1.5 * pixel_format.bytes_per_sample() as f64
                     / (1024.0 * 1024.0);
             let staging: ID3D11Texture2D = unsafe {
                 let mut tex = None;
@@ -402,7 +436,7 @@ impl D3d11StagingPool {
                     handle,
                     width,
                     height,
-                    self.pixel_format.wgpu_format(),
+                    pixel_format.wgpu_format(),
                 )
             }));
             unsafe {
@@ -423,7 +457,7 @@ impl D3d11StagingPool {
             // Create Y/UV plane views (R8/Rg8 for NV12, R16/Rg16 for P010).
             let y_view = wgpu_texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some(&format!("d3d11_y_{i}")),
-                format: Some(self.pixel_format.y_format()),
+                format: Some(pixel_format.y_format()),
                 dimension: None,
                 aspect: wgpu::TextureAspect::Plane0,
                 base_mip_level: 0,
@@ -434,7 +468,7 @@ impl D3d11StagingPool {
             });
             let uv_view = wgpu_texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some(&format!("d3d11_uv_{i}")),
-                format: Some(self.pixel_format.uv_format()),
+                format: Some(pixel_format.uv_format()),
                 dimension: None,
                 aspect: wgpu::TextureAspect::Plane1,
                 base_mip_level: 0,
@@ -453,7 +487,7 @@ impl D3d11StagingPool {
         log::info!(
             "D3D11VA staging pool ready: {:?} {:?}, {} frame slots (same-device)",
             self.source_sizes,
-            self.pixel_format,
+            self.pixel_formats,
             self.n_slots
         );
 
@@ -528,7 +562,7 @@ impl D3d11StagingPool {
                     &desc,
                     frame.slice,
                     self.source_sizes[camera],
-                    self.pixel_format,
+                    self.pixel_formats[camera],
                 )?;
             }
             self.ensure_initialized(&sources[0])?;
@@ -585,9 +619,9 @@ impl D3d11StagingPool {
         (sequence % self.n_slots as u64) as usize
     }
 
-    /// Whether this staging pool matches the given camera extents, slot count, and pixel format.
-    pub fn matches(&self, sizes: &[(u32, u32)], slots: usize, format: GpuPixelFormat) -> bool {
-        self.source_sizes == sizes && self.n_slots == slots && self.pixel_format == format
+    /// Whether this staging pool matches the given camera extents, slot count, and per-camera pixel formats.
+    pub fn matches(&self, sizes: &[(u32, u32)], slots: usize, formats: &[GpuPixelFormat]) -> bool {
+        self.source_sizes == sizes && self.n_slots == slots && self.pixel_formats == formats
     }
 }
 
@@ -694,24 +728,30 @@ mod tests {
             vec![(1920, 1080), (1280, 720)],
             vec![(1280, 720), (1920, 1080)],
         ] {
-            for format in [GpuPixelFormat::Nv12, GpuPixelFormat::P010] {
+            let mut format_sets = vec![
+                vec![GpuPixelFormat::Nv12; sizes.len()],
+                vec![GpuPixelFormat::P010; sizes.len()],
+            ];
+            if sizes.len() == 2 {
+                format_sets.push(vec![GpuPixelFormat::P010, GpuPixelFormat::Nv12]);
+                format_sets.push(vec![GpuPixelFormat::Nv12, GpuPixelFormat::P010]);
+            }
+            for formats in format_sets {
                 for capacity in [2, 7, 16] {
-                    let mut pool = D3d11StagingPool::new(&gpu, &sizes, capacity, format).unwrap();
+                    let mut pool = D3d11StagingPool::new(&gpu, &sizes, capacity, &formats).unwrap();
                     for sequence in [0, 1, 2, 17, u64::MAX] {
                         assert_eq!(pool.slot(sequence), (sequence % capacity as u64) as usize);
                     }
-                    assert!(pool.matches(&sizes, capacity, format));
-                    assert!(!pool.matches(&sizes, capacity + 1, format));
-                    assert!(!pool.matches(&[(640, 480)], capacity, format));
-                    assert!(!pool.matches(
-                        &sizes,
-                        capacity,
-                        if format == GpuPixelFormat::Nv12 {
-                            GpuPixelFormat::P010
-                        } else {
-                            GpuPixelFormat::Nv12
-                        }
-                    ));
+                    assert!(pool.matches(&sizes, capacity, &formats));
+                    assert!(!pool.matches(&sizes, capacity + 1, &formats));
+                    assert!(!pool.matches(&[(640, 480)], capacity, &formats));
+                    let mut flipped = formats.clone();
+                    flipped[0] = if flipped[0] == GpuPixelFormat::Nv12 {
+                        GpuPixelFormat::P010
+                    } else {
+                        GpuPixelFormat::Nv12
+                    };
+                    assert!(!pool.matches(&sizes, capacity, &flipped));
                     let null_frames: Vec<_> = sizes
                         .iter()
                         .map(|_| unsafe { D3d11CameraFrame::from_raw(std::ptr::null_mut(), 0, ()) })
@@ -726,12 +766,21 @@ mod tests {
             }
         }
         for sizes in [vec![], vec![(0, 1080)], vec![(1920, 1079)]] {
-            assert!(D3d11StagingPool::new(&gpu, &sizes, 2, GpuPixelFormat::Nv12).is_err());
+            let formats = vec![GpuPixelFormat::Nv12; sizes.len()];
+            assert!(D3d11StagingPool::new(&gpu, &sizes, 2, &formats).is_err());
         }
+        assert!(
+            D3d11StagingPool::new(&gpu, &[(1920, 1080); 2], 2, &[GpuPixelFormat::Nv12]).is_err()
+        );
         for capacity in [0, usize::MAX] {
             assert!(
-                D3d11StagingPool::new(&gpu, &[(1920, 1080); 2], capacity, GpuPixelFormat::P010)
-                    .is_err()
+                D3d11StagingPool::new(
+                    &gpu,
+                    &[(1920, 1080); 2],
+                    capacity,
+                    &[GpuPixelFormat::P010; 2]
+                )
+                .is_err()
             );
         }
     }

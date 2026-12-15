@@ -63,7 +63,7 @@ enum DeliveryKind {
     #[cfg(target_os = "linux")]
     Cuda {
         pools: Vec<CudaSlotPool>,
-        format: GpuPixelFormat,
+        formats: Vec<GpuPixelFormat>,
     },
     #[cfg(target_os = "linux")]
     Vaapi,
@@ -88,19 +88,35 @@ impl NativeDelivery {
         gpu: &GpuContext,
         backend: DecodeBackend,
         sizes: &[(u32, u32)],
-        pixel_format: GpuPixelFormat,
+        pixel_formats: &[GpuPixelFormat],
         color: YuvColor,
         rotations: &[i32],
-    ) -> Option<Self> {
-        let spec = file_zero_copy_path(backend)?;
-        if !spec.zero_copy_files.accepts_sizes(sizes) {
-            return None;
+    ) -> Result<Self, String> {
+        if sizes.len() != pixel_formats.len() {
+            return Err(format!(
+                "camera format count ({}) does not match stream count ({})",
+                pixel_formats.len(),
+                sizes.len()
+            ));
         }
-        if spec.requires_plane_feature_check
-            && !supports_native_planes(gpu.device().features(), pixel_format)
-        {
-            log::info!("Native {pixel_format:?} plane textures unavailable");
-            return None;
+        let spec = file_zero_copy_path(backend)
+            .ok_or_else(|| format!("{backend} has no zero-copy file path on this platform"))?;
+        if !spec.zero_copy_files.accepts_sizes(sizes) {
+            return Err(format!(
+                "{backend} zero-copy requires {} (got {} camera(s): {sizes:?})",
+                spec.zero_copy_files.label(),
+                sizes.len()
+            ));
+        }
+        if spec.requires_plane_feature_check {
+            let features = gpu.device().features();
+            for (camera, &pixel_format) in pixel_formats.iter().enumerate() {
+                if !supports_native_planes(features, pixel_format) {
+                    return Err(format!(
+                        "camera {camera}: GPU lacks required plane texture features for {pixel_format:?}"
+                    ));
+                }
+            }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (color, rotations);
@@ -108,51 +124,49 @@ impl NativeDelivery {
         {
             match spec.backend {
                 #[cfg(target_os = "linux")]
-                DecodeBackend::Cuda => cuda_allocate(gpu, sizes, pixel_format, color, rotations)
-                    .inspect_err(|e| log::info!("CUDA shared textures unavailable: {e}"))
-                    .ok()
+                DecodeBackend::Cuda => cuda_allocate(gpu, sizes, pixel_formats, color, rotations)
+                    .map_err(|e| format!("CUDA shared textures unavailable: {e}"))
                     .map(|pools| Self {
                         spec,
                         kind: DeliveryKind::Cuda {
                             pools,
-                            format: pixel_format,
+                            formats: pixel_formats.to_vec(),
                         },
                     }),
                 #[cfg(target_os = "linux")]
                 DecodeBackend::Vaapi => {
                     if !gpu.supports_dmabuf_zero_copy() {
-                        log::info!("VAAPI DMA-BUF Vulkan import unavailable on this GPU");
-                        return None;
+                        return Err("VAAPI DMA-BUF Vulkan import unavailable on this GPU".into());
                     }
-                    Some(Self {
+                    Ok(Self {
                         spec,
                         kind: DeliveryKind::Vaapi,
                     })
                 }
                 #[cfg(target_os = "windows")]
                 DecodeBackend::D3d11va => {
-                    reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, 1, pixel_format)
-                        .inspect_err(|e| log::info!("D3D11 shared textures unavailable: {e}"))
-                        .ok()?;
+                    reco_interop::d3d11::D3d11StagingPool::new(gpu, sizes, 1, pixel_formats)
+                        .map_err(|e| format!("D3D11 shared textures unavailable: {e}"))?;
                     crate::ffmpeg::decoder::create_shared_hw_device()
                         .filter(|d| d.backend() == DecodeBackend::D3d11va)
+                        .ok_or_else(|| "shared D3D11VA hardware device creation failed".to_string())
                         .map(|d| Self {
                             spec,
                             kind: DeliveryKind::D3d11(Mutex::new(d)),
                         })
                 }
                 #[cfg(target_os = "macos")]
-                DecodeBackend::VideoToolbox => Some(Self {
+                DecodeBackend::VideoToolbox => Ok(Self {
                     spec,
                     kind: DeliveryKind::VideoToolbox,
                 }),
-                _ => None,
+                _ => Err(format!("{backend} zero-copy is unsupported on this target")),
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
-            let _ = (gpu, sizes, pixel_format, spec);
-            None
+            let _ = (gpu, sizes, pixel_formats, spec);
+            Err("native zero-copy delivery is unavailable on this target".into())
         }
     }
 
@@ -181,14 +195,12 @@ impl NativeDelivery {
                 "native {pixel_format:?} plane textures unavailable"
             ));
         }
+        let formats = vec![pixel_format; sizes.len()];
         let pools =
-            cuda_allocate(gpu, sizes, pixel_format, color, rotations).map_err(|e| e.to_string())?;
+            cuda_allocate(gpu, sizes, &formats, color, rotations).map_err(|e| e.to_string())?;
         Ok(Self {
             spec,
-            kind: DeliveryKind::Cuda {
-                pools,
-                format: pixel_format,
-            },
+            kind: DeliveryKind::Cuda { pools, formats },
         })
     }
 
@@ -202,9 +214,9 @@ impl NativeDelivery {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn pixel_format(&self) -> GpuPixelFormat {
+    pub(crate) fn pixel_formats(&self) -> &[GpuPixelFormat] {
         match &self.kind {
-            DeliveryKind::Cuda { format, .. } => *format,
+            DeliveryKind::Cuda { formats, .. } => formats,
             DeliveryKind::Vaapi => unreachable!("VAAPI does not enable RTSP zero-copy"),
         }
     }
@@ -378,23 +390,25 @@ impl NativeDelivery {
 fn cuda_allocate(
     gpu: &GpuContext,
     sizes: &[(u32, u32)],
-    format: GpuPixelFormat,
+    formats: &[GpuPixelFormat],
     color: YuvColor,
     rotations: &[i32],
 ) -> Result<Vec<CudaSlotPool>, CudaInteropError> {
     // NVIDIA driver workaround for R16Unorm: see issue #134.
-    let _warmup = (format == GpuPixelFormat::P010)
+    let _warmup = formats
+        .contains(&GpuPixelFormat::P010)
         .then(|| {
             Ok::<_, CudaInteropError>((
-                create_nv12_shared_texture(gpu, 16, 16, Nv12Plane::Y, format)?,
-                create_nv12_shared_texture(gpu, 16, 16, Nv12Plane::Uv, format)?,
+                create_nv12_shared_texture(gpu, 16, 16, Nv12Plane::Y, GpuPixelFormat::P010)?,
+                create_nv12_shared_texture(gpu, 16, 16, Nv12Plane::Uv, GpuPixelFormat::P010)?,
             ))
         })
         .transpose()?;
     sizes
         .iter()
+        .zip(formats)
         .enumerate()
-        .map(|(i, &size)| {
+        .map(|(i, (&size, &format))| {
             CudaSlotPool::new(
                 gpu,
                 size,

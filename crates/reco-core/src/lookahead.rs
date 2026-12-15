@@ -11,16 +11,43 @@ pub(crate) fn pool_slots(frames: usize) -> Result<usize, String> {
 
 pub(crate) fn image_bytes(sizes: &[(u32, u32)], bytes_per_sample: usize) -> Result<usize, String> {
     sizes.iter().try_fold(0usize, |total, &(w, h)| {
-        let y = (w as usize).checked_mul(h as usize);
-        let uv = (w as usize / 2)
-            .checked_mul(h as usize / 2)
-            .and_then(|n| n.checked_mul(2));
-        y.zip(uv)
-            .and_then(|(y, uv)| y.checked_add(uv))
-            .and_then(|n| n.checked_mul(bytes_per_sample))
-            .and_then(|n| total.checked_add(n))
+        single_image_bytes(w, h, bytes_per_sample)?
+            .checked_add(total)
             .ok_or_else(|| "lookahead image byte size overflow".into())
     })
+}
+
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn image_bytes_per_camera(
+    sizes: &[(u32, u32)],
+    bytes_per_sample: &[usize],
+) -> Result<usize, String> {
+    if sizes.len() != bytes_per_sample.len() {
+        return Err(format!(
+            "camera format count ({}) does not match stream count ({})",
+            bytes_per_sample.len(),
+            sizes.len()
+        ));
+    }
+    sizes
+        .iter()
+        .zip(bytes_per_sample)
+        .try_fold(0usize, |total, (&(w, h), &bps)| {
+            single_image_bytes(w, h, bps)?
+                .checked_add(total)
+                .ok_or_else(|| "lookahead image byte size overflow".into())
+        })
+}
+
+fn single_image_bytes(w: u32, h: u32, bytes_per_sample: usize) -> Result<usize, String> {
+    let y = (w as usize).checked_mul(h as usize);
+    let uv = (w as usize / 2)
+        .checked_mul(h as usize / 2)
+        .and_then(|n| n.checked_mul(2));
+    y.zip(uv)
+        .and_then(|(y, uv)| y.checked_add(uv))
+        .and_then(|n| n.checked_mul(bytes_per_sample))
+        .ok_or_else(|| "lookahead image byte size overflow".into())
 }
 
 pub(crate) fn max_frames(per_slot: usize, budget: usize) -> usize {
@@ -123,6 +150,11 @@ mod tests {
             image_bytes(&[(128, 96), (256, 192)], 2).unwrap(),
             (128 * 96 + 256 * 192) * 3
         );
+        assert_eq!(
+            image_bytes_per_camera(&[(128, 96), (256, 192)], &[2, 1]).unwrap(),
+            (128 * 96) * 3 + (256 * 192) * 3 / 2
+        );
+        assert!(image_bytes_per_camera(&[(128, 96), (256, 192)], &[2]).is_err());
         for n in [1, 10, 50] {
             let b = pool_slots(n).unwrap() * 7;
             assert_eq!((max_frames(7, b), max_frames(7, b - 1)), (n, n - 1));

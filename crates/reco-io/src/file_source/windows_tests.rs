@@ -76,7 +76,7 @@ fn d3d11_shared_device_drain_close_and_mixed_extents() {
             let sizes = src.info().stream_sizes().to_vec();
             assert_ne!(sizes[0], sizes[1]);
             let mut staging =
-                D3d11StagingPool::new(&gpu, &sizes, 2, src.gpu_pixel_format()).unwrap();
+                D3d11StagingPool::new(&gpu, &sizes, 2, &src.gpu_pixel_formats()).unwrap();
             let FrameSet::Native(reco_core::source::NativeFrameSet::D3d11(old)) =
                 src.next_frame().unwrap().unwrap().images
             else {

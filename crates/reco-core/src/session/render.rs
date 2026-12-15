@@ -379,7 +379,7 @@ impl Session {
             target_os = "windows"
         ))]
         if let FrameSet::Native(native) = frame {
-            let (lookahead, fmt) = (self.lookahead_frames, self.gpu_pixel_format);
+            let (lookahead, formats) = (self.lookahead_frames, self.gpu_pixel_formats.clone());
             let exec = self.gpu_exec();
             return exec
                 .importer
@@ -389,7 +389,7 @@ impl Session {
                     native,
                     produce_index,
                     lookahead,
-                    fmt,
+                    &formats,
                 )
                 .map_err(SessionError::ZeroCopy);
         }

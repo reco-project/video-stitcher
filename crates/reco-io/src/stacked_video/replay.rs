@@ -329,8 +329,8 @@ impl FrameSource for ReplayRecordingSource {
         self.inner.yuv_color()
     }
     #[cfg(feature = "gpu")]
-    fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
-        self.inner.gpu_pixel_format()
+    fn gpu_pixel_formats(&self) -> Vec<reco_core::render::renderer::GpuPixelFormat> {
+        self.inner.gpu_pixel_formats()
     }
     #[cfg(all(feature = "gpu", target_os = "windows"))]
     fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {

@@ -513,8 +513,9 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
                 };
                 Some(Box::new(move |session, source| {
                     let info = source.info();
-                    let is_10bit = source.gpu_pixel_format()
-                        == reco_core::render::renderer::GpuPixelFormat::P010;
+                    let is_10bit = source
+                        .gpu_pixel_formats()
+                        .contains(&reco_core::render::renderer::GpuPixelFormat::P010);
                     let mut autocam_config = reco_autocam::AutocamConfig::new(&model_path)
                         .with_tracking_mode(tracking_mode)
                         .with_detection_interval(interval)

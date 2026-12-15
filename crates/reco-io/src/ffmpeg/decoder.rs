@@ -850,18 +850,24 @@ impl VideoDecoder {
     }
 
     #[cfg(feature = "gpu")]
-    pub(crate) fn probe_native_file_frames(&mut self) -> bool {
+    /// Probe whether this decoder actually emits native hardware frames on the current platform.
+    ///
+    /// Returns `Ok(())` on success or a human-readable diagnostic reason on failure.
+    pub(crate) fn probe_native_file_frames(&mut self) -> Result<(), String> {
         let Some(spec) = catalog::file_zero_copy_path(self.backend) else {
-            return false;
+            return Err(format!("{} has no zero-copy file path", self.backend));
         };
+        let pix_fmt = self.decoder.format();
         if !matches!(
-            self.decoder.format(),
+            pix_fmt,
             Pixel::YUV420P | Pixel::YUVJ420P | Pixel::NV12 | Pixel::YUV420P10LE | Pixel::P010LE
         ) {
-            return false;
+            return Err(format!(
+                "unsupported decoded pixel format {pix_fmt:?} for native GPU delivery"
+            ));
         }
         let Some(codec) = self.decoder.codec() else {
-            return false;
+            return Err("decoder codec metadata unavailable".into());
         };
         // SAFETY: FFmpeg owns the static hardware configurations of this codec.
         unsafe {
@@ -870,20 +876,23 @@ impl VideoDecoder {
                     break;
                 };
                 if cfg.device_type == spec.hw_device_type && cfg.pix_fmt == spec.hw_pix_fmt.into() {
-                    return self
-                        .receive_frame()
-                        .and_then(|ok| {
-                            if ok {
-                                self.require_native(spec.backend, spec.hw_pix_fmt)?;
-                            }
-                            Ok(ok)
-                        })
-                        .inspect_err(|err| log::info!("Native file decode unavailable: {err}"))
-                        .unwrap_or(false);
+                    return match self.receive_frame() {
+                        Ok(true) => self
+                            .require_native(spec.backend, spec.hw_pix_fmt)
+                            .map_err(|err| err.to_string()),
+                        Ok(false) => {
+                            Err("stream reached EOF before producing a native probe frame".into())
+                        }
+                        Err(err) => Err(format!("native probe decode failed: {err}")),
+                    };
                 }
             }
         }
-        false
+        Err(format!(
+            "codec {} does not advertise {} hardware output",
+            codec.name(),
+            spec.backend
+        ))
     }
 
     fn classify_read_error(&mut self, error: ffmpeg::Error) -> DecodeError {

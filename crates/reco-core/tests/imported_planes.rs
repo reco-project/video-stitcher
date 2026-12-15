@@ -483,10 +483,15 @@ fn imported_planes_match_host_timestamps_residency_ten_bit_and_validation() {
     }
     if has_16 {
         let (y16, uv16) = views(&g, &img((64, 32), 1, 0), GpuPixelFormat::P010);
-        assert!(
-            s.render_frame_imported_nv12(&[(&y, &uv), (&y16, &uv16)], p0, None)
-                .is_err()
-        );
+        // Mismatched Y/UV plane bit-depths on the same camera must still be rejected.
+        for bad in [
+            vec![(&y, &uv16), (&y, &uv)],
+            vec![(&y16, &uv), (&y, &uv)],
+            vec![(&y, &uv), (&y, &uv16)],
+            vec![(&y, &uv), (&y16, &uv)],
+        ] {
+            assert!(s.render_frame_imported_nv12(&bad, p0, None).is_err() && s.frame_count() == 0);
+        }
     }
     assert!(out.lock().unwrap().is_empty());
     for fmt in [InputFormat::Rgba, InputFormat::Yuv420p] {
@@ -534,5 +539,308 @@ fn imported_planes_match_host_timestamps_residency_ten_bit_and_validation() {
         let refs: Vec<_> = pl.iter().map(|(y, uv)| (y, uv)).collect();
         s.render_frame_imported_nv12(&refs, p0, None).unwrap();
         s.finish().unwrap();
+    }
+}
+
+fn exact_p010_views(
+    g: &GpuContext,
+    d: &Nv12Data,
+    full_range: bool,
+) -> (wgpu::TextureView, wgpu::TextureView) {
+    let encode_sample = |v: u8, chroma: bool| -> [u8; 2] {
+        let code: u16 = if !full_range {
+            // Exact limited-range 8-bit -> 10-bit code scaling (4x).
+            u16::from(v) * 4
+        } else if chroma {
+            let delta = (i32::from(v) - 128) * 1023;
+            let rounded = if delta >= 0 {
+                (delta + 127) / 255
+            } else {
+                (delta - 127) / 255
+            };
+            (512 + rounded).clamp(0, 1023) as u16
+        } else {
+            ((u32::from(v) * 1023 + 127) / 255) as u16
+        };
+        (code << 6).to_le_bytes()
+    };
+    let y_bytes: Vec<u8> = d.y.iter().flat_map(|&v| encode_sample(v, false)).collect();
+    let uv_bytes: Vec<u8> = d.uv.iter().flat_map(|&v| encode_sample(v, true)).collect();
+    let (w, h) = d.size;
+    let y = upload(g, w, h, GpuPixelFormat::P010.y_format(), &y_bytes, w * 2);
+    let uv = upload(
+        g,
+        w / 2,
+        h / 2,
+        GpuPixelFormat::P010.uv_format(),
+        &uv_bytes,
+        w * 2,
+    );
+    (
+        y.create_view(&Default::default()),
+        uv.create_view(&Default::default()),
+    )
+}
+
+#[test]
+fn mixed_p010_and_nv12_imported_planes_match_homogeneous_controls_for_8bit_and_10bit_output() {
+    use reco_core::gpu::yuv_stack_packer::StackedAtlas;
+    use reco_core::render::color::{YuvColor, YuvMatrix};
+    use reco_core::session::StackedReplayGpuRecorder;
+
+    let Some(g) = gpu() else { return };
+    if !g
+        .device()
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        return;
+    }
+
+    struct AtlasCapture(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl StackedReplayGpuRecorder for AtlasCapture {
+        fn record_atlas(&mut self, atlas: &StackedAtlas<'_>) {
+            let mut bytes = Vec::with_capacity(atlas.y.len() + atlas.u.len() + atlas.v.len());
+            bytes.extend_from_slice(atlas.y);
+            bytes.extend_from_slice(atlas.u);
+            bytes.extend_from_slice(atlas.v);
+            self.0.lock().unwrap().push(bytes);
+        }
+        fn flush(&mut self) {}
+        fn finish(&mut self) {}
+    }
+
+    let sizes = [(64u32, 32u32); 2];
+    let cam_data = [
+        // Camera 0: saturated warm chroma + ramp luma.
+        Arc::new(Nv12Data {
+            size: sizes[0],
+            y: (0..sizes[0].1)
+                .flat_map(|r| {
+                    (0..sizes[0].0).map(move |c| 24 + ((c * 180 / sizes[0].0 + r * 2) % 200) as u8)
+                })
+                .collect(),
+            uv: [92u8, 210].repeat((sizes[0].0 * sizes[0].1 / 4) as usize),
+        }),
+        // Camera 1: saturated cool chroma + distinct luma ramp.
+        Arc::new(Nv12Data {
+            size: sizes[1],
+            y: (0..sizes[1].1)
+                .flat_map(|r| {
+                    (0..sizes[1].0).map(move |c| 40 + ((r * 160 / sizes[1].1 + c * 2) % 190) as u8)
+                })
+                .collect(),
+            uv: [196u8, 84].repeat((sizes[1].0 * sizes[1].1 / 4) as usize),
+        }),
+    ];
+
+    let poses = [
+        // Pure camera 0 view (`dual_yaw` places camera 0's optical axis at +half yaw).
+        RenderPose {
+            yaw: 0.7,
+            pitch: 0.0,
+            fov_degrees: 30.0,
+        },
+        // Centered across the Voronoi seam strip blending camera 0 and camera 1.
+        RenderPose {
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_degrees: 70.0,
+        },
+        // Pure camera 1 view (`dual_yaw` places camera 1's optical axis at -half yaw).
+        RenderPose {
+            yaw: -0.7,
+            pitch: 0.0,
+            fov_degrees: 30.0,
+        },
+    ];
+
+    for (matrix, full_range) in [
+        (YuvMatrix::Bt709, false),
+        (YuvMatrix::Bt709, true),
+        (YuvMatrix::Bt2020Ncl, false),
+        (YuvMatrix::Bt601, true),
+    ] {
+        let color = YuvColor {
+            matrix,
+            full_range,
+            ..Default::default()
+        };
+
+        // 1. Uniform color patches: zero bilinear-precision difference between R8Unorm and R16Unorm,
+        // proving exact luma/chroma parity with zero brightness or chroma shift on both cameras & seam.
+        let uniform_data = [
+            Arc::new(Nv12Data {
+                size: sizes[0],
+                y: vec![156u8; (sizes[0].0 * sizes[0].1) as usize],
+                uv: [92u8, 210].repeat((sizes[0].0 * sizes[0].1 / 4) as usize),
+            }),
+            Arc::new(Nv12Data {
+                size: sizes[1],
+                y: vec![118u8; (sizes[1].0 * sizes[1].1) as usize],
+                uv: [196u8, 84].repeat((sizes[1].0 * sizes[1].1 / 4) as usize),
+            }),
+        ];
+
+        for (case_name, data_pair, is_uniform) in [
+            ("uniform", &uniform_data, true),
+            ("gradient", &cam_data, false),
+        ] {
+            let nv12_views = [
+                views(&g, &data_pair[0], GpuPixelFormat::Nv12),
+                views(&g, &data_pair[1], GpuPixelFormat::Nv12),
+            ];
+            let p010_views = [
+                exact_p010_views(&g, &data_pair[0], full_range),
+                exact_p010_views(&g, &data_pair[1], full_range),
+            ];
+
+            for out_fmt in [OutputFormat::Rgba8Unorm, OutputFormat::Rgb10a2Unorm] {
+                let run = |fmts: [GpuPixelFormat; 2],
+                           with_replay: bool|
+                 -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+                    let (mut s, cap) =
+                        mk_session(&g, &sizes, InputFormat::Nv12, out_fmt, (128, 72));
+                    s.set_source_color(color);
+                    let replay_cap = Arc::new(Mutex::new(Vec::new()));
+                    if with_replay {
+                        s.enable_gpu_stacked_replay(
+                            StackGridLayout::vstack(64, 32, 2).unwrap(),
+                            OutputTileSize::unscaled(64, 32),
+                        )
+                        .unwrap();
+                        s.set_stacked_gpu_recorder(Box::new(AtlasCapture(replay_cap.clone())));
+                    }
+                    let pair: Vec<_> = (0..2)
+                        .map(|cam| match fmts[cam] {
+                            GpuPixelFormat::Nv12 => (&nv12_views[cam].0, &nv12_views[cam].1),
+                            GpuPixelFormat::P010 => (&p010_views[cam].0, &p010_views[cam].1),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    for (idx, &pose) in poses.iter().enumerate() {
+                        s.render_frame_imported_nv12(&pair, pose, Some(idx as i64 * 33_333))
+                            .unwrap();
+                    }
+                    s.clear_stacked_gpu_recorder();
+                    s.finish().unwrap();
+                    let frames = cap.lock().unwrap().iter().map(|(d, _)| d.clone()).collect();
+                    let atlases = replay_cap.lock().unwrap().clone();
+                    (frames, atlases)
+                };
+
+                let with_replay = out_fmt == OutputFormat::Rgba8Unorm;
+                let (ctrl_nv12, replay_nv12) =
+                    run([GpuPixelFormat::Nv12, GpuPixelFormat::Nv12], with_replay);
+                let (ctrl_p010, replay_p010) =
+                    run([GpuPixelFormat::P010, GpuPixelFormat::P010], with_replay);
+                let (mixed_10_8, replay_10_8) =
+                    run([GpuPixelFormat::P010, GpuPixelFormat::Nv12], with_replay);
+                let (mixed_8_10, replay_8_10) =
+                    run([GpuPixelFormat::Nv12, GpuPixelFormat::P010], with_replay);
+
+                assert_eq!(mixed_10_8.len(), poses.len());
+                assert_eq!(mixed_8_10.len(), poses.len());
+
+                // Bit-exact camera-identity checks on pure single-camera views (frame 0 = cam 0, frame 2 = cam 1):
+                // P010+NV12 matches P010+P010 identically on cam 0 and NV12+NV12 identically on cam 1.
+                assert_eq!(
+                    mixed_10_8[0], ctrl_p010[0],
+                    "{case_name} P010+NV12 cam0 must be bit-exact with P010+P010 ({matrix:?} full={full_range} {out_fmt:?})"
+                );
+                assert_eq!(
+                    mixed_10_8[2], ctrl_nv12[2],
+                    "{case_name} P010+NV12 cam1 must be bit-exact with NV12+NV12 ({matrix:?} full={full_range} {out_fmt:?})"
+                );
+                assert_eq!(
+                    mixed_8_10[0], ctrl_nv12[0],
+                    "{case_name} NV12+P010 cam0 must be bit-exact with NV12+NV12 ({matrix:?} full={full_range} {out_fmt:?})"
+                );
+                assert_eq!(
+                    mixed_8_10[2], ctrl_p010[2],
+                    "{case_name} NV12+P010 cam1 must be bit-exact with P010+P010 ({matrix:?} full={full_range} {out_fmt:?})"
+                );
+
+                // Cross-depth parity against both homogeneous controls (including across the seam at frame 1).
+                for (label, mixed) in [("P010+NV12", &mixed_10_8), ("NV12+P010", &mixed_8_10)] {
+                    for (ctrl_label, ctrl) in [("NV12+NV12", &ctrl_nv12), ("P010+P010", &ctrl_p010)]
+                    {
+                        for (frame_idx, (a, b)) in mixed.iter().zip(ctrl.iter()).enumerate() {
+                            assert_eq!(a.len(), b.len());
+                            match out_fmt {
+                                OutputFormat::Rgba8Unorm => {
+                                    let max_diff = a
+                                        .iter()
+                                        .zip(b.iter())
+                                        .map(|(x, y)| x.abs_diff(*y))
+                                        .max()
+                                        .unwrap_or(0);
+                                    let tol = if is_uniform {
+                                        u8::from(full_range)
+                                    } else {
+                                        // R8Unorm vs R16Unorm bilinear interpolation differs by <= 2 LSB on ramps.
+                                        2
+                                    };
+                                    assert!(
+                                        max_diff <= tol,
+                                        "{case_name} {label} vs {ctrl_label} ({matrix:?} full={full_range} 8-bit frame {frame_idx}): max_diff={max_diff} > {tol}"
+                                    );
+                                }
+                                OutputFormat::Rgb10a2Unorm => {
+                                    let max_code_diff = a
+                                        .chunks_exact(2)
+                                        .zip(b.chunks_exact(2))
+                                        .map(|(x, y)| {
+                                            let cx = u16::from_le_bytes([x[0], x[1]]) >> 6;
+                                            let cy = u16::from_le_bytes([y[0], y[1]]) >> 6;
+                                            cx.abs_diff(cy)
+                                        })
+                                        .max()
+                                        .unwrap_or(0);
+                                    let tol = if is_uniform {
+                                        if full_range { 2 } else { 0 }
+                                    } else {
+                                        // R8Unorm vs R16Unorm bilinear interpolation on steep ramps.
+                                        6
+                                    };
+                                    assert!(
+                                        max_code_diff <= tol,
+                                        "{case_name} {label} vs {ctrl_label} ({matrix:?} full={full_range} 10-bit frame {frame_idx}): max_code_diff={max_code_diff} > {tol}"
+                                    );
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                }
+
+                // GPU stacked replay atlases must match homogeneous controls per tile with zero shift.
+                if with_replay {
+                    assert_eq!(replay_10_8.len(), poses.len());
+                    assert_eq!(replay_8_10.len(), poses.len());
+                    for (label, replay) in
+                        [("P010+NV12", &replay_10_8), ("NV12+P010", &replay_8_10)]
+                    {
+                        for (ctrl_label, ctrl) in
+                            [("NV12+NV12", &replay_nv12), ("P010+P010", &replay_p010)]
+                        {
+                            for (idx, (a, b)) in replay.iter().zip(ctrl.iter()).enumerate() {
+                                let max_diff = a
+                                    .iter()
+                                    .zip(b.iter())
+                                    .map(|(x, y)| x.abs_diff(*y))
+                                    .max()
+                                    .unwrap_or(0);
+                                let tol = u8::from(full_range);
+                                assert!(
+                                    max_diff <= tol,
+                                    "{case_name} replay {label} vs {ctrl_label} ({matrix:?} full={full_range} frame {idx}): max_diff={max_diff} > {tol}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

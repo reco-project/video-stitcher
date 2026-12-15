@@ -18,13 +18,14 @@ fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
                 total_frames: None,
             },
             backend: DecodeBackend::Software,
+            any_hw_decoder: false,
             full_range: false,
             matrix: Default::default(),
             color: Default::default(),
             #[cfg(feature = "gpu")]
             pixel_formats: vec![reco_core::render::renderer::GpuPixelFormat::Nv12; 2],
             #[cfg(feature = "gpu")]
-            native_eligible: false,
+            native_fallback_reason: Some("camera 0 uses software decode".into()),
             rotations: vec![0],
             camera_fps: vec![],
             counts: vec![],
@@ -886,5 +887,252 @@ fn mixed_bit_depth_host_decode_and_one_tick_timestamp_seek() {
             .unwrap_or_else(|| panic!("one-tick seek to frame {target} returned EOF"));
         assert_eq!(decode_index(&f, 0), target as usize);
         assert_eq!(src.inputs.take_seek_stats().1, 0);
+    }
+}
+
+#[test]
+fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics() {
+    use ffmpeg_next as ffmpeg;
+
+    let make_probe = |is_10bit: Vec<bool>, host_nv12: Vec<bool>, any_hw_decoder: bool| Probe {
+        info: SourceInfo {
+            layout: StreamLayout::separate(vec![(64, 64); is_10bit.len()]),
+            fps: 30.0,
+            fps_rational: Some((30, 1)),
+            total_frames: Some(4),
+        },
+        backend: if any_hw_decoder {
+            DecodeBackend::Cuda
+        } else {
+            DecodeBackend::Software
+        },
+        any_hw_decoder,
+        full_range: false,
+        matrix: Default::default(),
+        color: Default::default(),
+        rotations: vec![0; is_10bit.len()],
+        camera_fps: vec![Some(30.0); is_10bit.len()],
+        counts: vec![Some(vec![4]); is_10bit.len()],
+        exact_counts: vec![vec![Some(4)]; is_10bit.len()],
+        seekable: vec![true; is_10bit.len()],
+        is_10bit,
+        host_nv12,
+        #[cfg(feature = "gpu")]
+        pixel_formats: vec![
+            reco_core::render::renderer::GpuPixelFormat::P010,
+            reco_core::render::renderer::GpuPixelFormat::Nv12,
+        ],
+        #[cfg(feature = "gpu")]
+        native_fallback_reason: Some("mixed decode backends".into()),
+    };
+
+    // Host fallback policy: homogeneous 10-bit -> P010 (when allowed), homogeneous HW 8-bit -> NV12,
+    // mixed 10-bit + 8-bit -> homogeneous YUV420P.
+    assert_eq!(
+        make_probe(vec![true, true], vec![false, false], true).host_format(true),
+        HostFormat::P010
+    );
+    assert_eq!(
+        make_probe(vec![true, true], vec![false, false], true).host_format(false),
+        HostFormat::Yuv420p
+    );
+    assert_eq!(
+        make_probe(vec![false, false], vec![true, true], true).host_format(true),
+        HostFormat::Nv12
+    );
+    assert_eq!(
+        make_probe(vec![true, false], vec![false, true], true).host_format(true),
+        HostFormat::Yuv420p
+    );
+    assert_eq!(
+        make_probe(vec![false, true], vec![true, false], true).host_format(true),
+        HostFormat::Yuv420p
+    );
+
+    // Mixed 10-bit + 8-bit with differing limited vs full color range must still be rejected.
+    let dir = tempfile::tempdir().unwrap();
+    let limited_8 = dir.path().join("limited8.mkv");
+    let full_10 = dir.path().join("full10.mkv");
+    write_numbered_mkv(&limited_8, 2, 40);
+
+    crate::init();
+    let (w, h) = (64u32, 64u32);
+    let codec = ffmpeg::encoder::find_by_name("ffv1").expect("ffv1 encoder");
+    let mut out = ffmpeg::format::output(&full_10).unwrap();
+    let mut stream = out.add_stream(codec).unwrap();
+    let mut enc = ffmpeg::codec::context::Context::new_with_codec(codec)
+        .encoder()
+        .video()
+        .unwrap();
+    enc.set_width(w);
+    enc.set_height(h);
+    enc.set_format(ffmpeg::format::Pixel::YUV420P10LE);
+    enc.set_color_range(ffmpeg::util::color::Range::JPEG);
+    enc.set_time_base((1, 30));
+    enc.set_frame_rate(Some((30, 1)));
+    enc.set_gop(1);
+    let mut enc = enc.open().unwrap();
+    stream.set_parameters(&enc);
+    stream.set_time_base((1, 30));
+    out.write_header().unwrap();
+    let stream_tb = out.stream(0).unwrap().time_base();
+    let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P10LE, w, h);
+    for i in 0..2i64 {
+        frame.set_pts(Some(i));
+        enc.send_frame(&frame).unwrap();
+        let mut pkt = ffmpeg::Packet::empty();
+        while enc.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(0);
+            pkt.rescale_ts((1, 30), stream_tb);
+            pkt.write_interleaved(&mut out).unwrap();
+        }
+    }
+    enc.send_eof().unwrap();
+    let mut pkt = ffmpeg::Packet::empty();
+    while enc.receive_packet(&mut pkt).is_ok() {
+        pkt.set_stream(0);
+        pkt.rescale_ts((1, 30), stream_tb);
+        pkt.write_interleaved(&mut out).unwrap();
+    }
+    out.write_trailer().unwrap();
+
+    let err = FileSource::open_host(
+        &[
+            FileInput::single(full_10.clone()),
+            FileInput::single(limited_8.clone()),
+        ],
+        FrameSync::ZERO,
+        true,
+    )
+    .err()
+    .expect("mixed full-range 10-bit and limited-range 8-bit must be rejected");
+    assert!(
+        err.to_string().contains("camera color ranges differ"),
+        "unexpected error: {err}"
+    );
+
+    // Verify fallback warning diagnostics on GPU when hardware decoders are present vs absent.
+    #[cfg(feature = "gpu")]
+    if let Ok(gpu) = reco_core::gpu::GpuContext::new_blocking() {
+        let hw_probe = make_probe(vec![true, false], vec![false, true], true);
+        let (backend, warning) = select_open_backend(&gpu, &hw_probe, HostFormat::Yuv420p);
+        assert!(backend.is_host());
+        let warning = warning.expect("HW native fallback must produce a diagnostic warning");
+        assert!(
+            warning.contains("mixed decode backends") && warning.contains("Host YUV420P"),
+            "unexpected fallback warning: {warning}"
+        );
+
+        let sw_probe = make_probe(vec![true, false], vec![false, false], false);
+        let (backend, warning) = select_open_backend(&gpu, &sw_probe, HostFormat::Yuv420p);
+        assert!(backend.is_host());
+        assert!(
+            warning.is_none(),
+            "software-only inputs should not emit a native HW fallback warning"
+        );
+
+        // Probe mixed 10-bit HEVC + 8-bit H.264 if libx265 is available; use NVDEC-compatible
+        // 256x144 dimensions (>= 144px HEVC minimum) so HW-capable hosts exercise real native
+        // per-camera [P010, Nv12] and [Nv12, P010] GPU delivery end-to-end.
+        if let Some(hevc) = ffmpeg::encoder::find_by_name("libx265") {
+            let (hw_w, hw_h) = (256u32, 144u32);
+            let cam10_mp4 = dir.path().join("cam10_hevc.mp4");
+            let cam8_mp4 = dir.path().join("cam8_h264.mp4");
+            let write_mp4 = |path: &std::path::Path,
+                             codec: ffmpeg::Codec,
+                             pix_fmt: ffmpeg::format::Pixel,
+                             opts: &[(&str, &str)]|
+             -> bool {
+                let mut out = ffmpeg::format::output(path).unwrap();
+                let mut stream = out.add_stream(codec).unwrap();
+                let mut enc = ffmpeg::codec::context::Context::new_with_codec(codec)
+                    .encoder()
+                    .video()
+                    .unwrap();
+                enc.set_width(hw_w);
+                enc.set_height(hw_h);
+                enc.set_format(pix_fmt);
+                enc.set_time_base((1, 30));
+                enc.set_frame_rate(Some((30, 1)));
+                enc.set_gop(4);
+                enc.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+                let mut dict = ffmpeg::Dictionary::new();
+                for &(k, v) in opts {
+                    dict.set(k, v);
+                }
+                let Ok(mut enc) = enc.open_with(dict) else {
+                    return false;
+                };
+                stream.set_parameters(&enc);
+                stream.set_time_base((1, 30));
+                out.write_header().unwrap();
+                let stream_tb = out.stream(0).unwrap().time_base();
+                let mut frame = ffmpeg::frame::Video::new(pix_fmt, hw_w, hw_h);
+                for i in 0..4i64 {
+                    frame.set_pts(Some(i));
+                    enc.send_frame(&frame).unwrap();
+                    let mut pkt = ffmpeg::Packet::empty();
+                    while enc.receive_packet(&mut pkt).is_ok() {
+                        pkt.set_stream(0);
+                        pkt.rescale_ts((1, 30), stream_tb);
+                        pkt.write_interleaved(&mut out).unwrap();
+                    }
+                }
+                enc.send_eof().unwrap();
+                let mut pkt = ffmpeg::Packet::empty();
+                while enc.receive_packet(&mut pkt).is_ok() {
+                    pkt.set_stream(0);
+                    pkt.rescale_ts((1, 30), stream_tb);
+                    pkt.write_interleaved(&mut out).unwrap();
+                }
+                out.write_trailer().unwrap();
+                true
+            };
+            let h264 = ffmpeg::encoder::find_by_name("libx264").expect("libx264 encoder");
+            let wrote_8 = write_mp4(&cam8_mp4, h264, ffmpeg::format::Pixel::YUV420P, FAST_H264);
+            let wrote_10 = write_mp4(
+                &cam10_mp4,
+                hevc,
+                ffmpeg::format::Pixel::YUV420P10LE,
+                &[
+                    ("preset", "ultrafast"),
+                    ("x265-params", "log-level=none:bframes=0"),
+                ],
+            );
+            if wrote_8 && wrote_10 {
+                use reco_core::render::renderer::GpuPixelFormat;
+                for (pair, expected_probe_fmts) in [
+                    (
+                        [
+                            FileInput::single(cam10_mp4.clone()),
+                            FileInput::single(cam8_mp4.clone()),
+                        ],
+                        vec![GpuPixelFormat::P010, GpuPixelFormat::Nv12],
+                    ),
+                    (
+                        [FileInput::single(cam8_mp4), FileInput::single(cam10_mp4)],
+                        vec![GpuPixelFormat::Nv12, GpuPixelFormat::P010],
+                    ),
+                ] {
+                    let mut src = FileSource::open(&pair, &gpu, FrameSync::ZERO).unwrap();
+                    assert_eq!(src.probe.pixel_formats, expected_probe_fmts);
+                    if src.is_gpu_resident() {
+                        assert_eq!(src.gpu_pixel_formats(), expected_probe_fmts);
+                        assert_eq!(
+                            src.sample_format(),
+                            reco_core::render::color::YuvSampleFormat::Unorm8
+                        );
+                        let frame = src.next_frame().unwrap().unwrap();
+                        assert!(matches!(
+                            frame.images,
+                            reco_core::source::FrameSet::Native(_)
+                        ));
+                    } else {
+                        assert_eq!(src.gpu_pixel_formats(), vec![GpuPixelFormat::Nv12; 2]);
+                        assert!(src.next_frame().unwrap().is_some());
+                    }
+                }
+            }
+        }
     }
 }
