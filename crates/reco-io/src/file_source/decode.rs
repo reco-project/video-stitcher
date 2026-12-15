@@ -492,6 +492,18 @@ impl DecodeInputs {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn observed_state(&self, camera: usize) -> (u64, Vec<u64>) {
+        (
+            self.cameras[camera].observed_frames.load(Ordering::Acquire),
+            self.cameras[camera]
+                .observed_segments
+                .lock()
+                .unwrap()
+                .clone(),
+        )
+    }
+
     fn decode_next(&self, decoder: &mut VideoDecoder) -> Result<bool, DecodeError> {
         let received = self.backend.next(decoder)?;
         #[cfg(test)]
@@ -565,7 +577,13 @@ impl DecodeInputs {
         stage: Stage<T>,
         assemble: fn(Vec<T>) -> FrameSet,
     ) -> Result<(), SourceError> {
-        let fast = target != 0
+        let cam_count = self.cameras.len();
+        let needs_seek = (0..cam_count).any(|cam| {
+            self.sync
+                .camera_frame(cam_count, cam, target)
+                .is_some_and(|frame| frame > 0)
+        });
+        let fast = needs_seek
             && self.cameras.iter().enumerate().all(|(cam, input)| {
                 input.seekable.load(Ordering::Acquire) && self.can_locate_target(cam, target)
             });
@@ -636,6 +654,7 @@ impl DecodeInputs {
                     local_frame,
                     is_last,
                     cached,
+                    target == 0,
                     stop,
                     &mut decoder_advanced,
                 ) {
@@ -655,6 +674,15 @@ impl DecodeInputs {
                     decoded_pos = Some(frame);
                     next_raw = frame.saturating_add(1);
                     aligned_frame = target;
+                    if start_segment == 0 && frame == 0 {
+                        // Raw frame 0 was decoded sequentially from segment 0 without seeking,
+                        // so keep tracking observed segment counts for later chained seeks.
+                        if input.observed_frames.load(Ordering::Relaxed) == 0 {
+                            input.observed_frames.store(1, Ordering::Release);
+                        }
+                        segment_frame = 1;
+                        sequential = true;
+                    }
                 }
                 SeekOutcome::Eof => return Ok(()),
                 SeekOutcome::FallbackSequential => {
@@ -733,12 +761,14 @@ impl DecodeInputs {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fast_seek(
         &self,
         decoder: &mut VideoDecoder,
         local_frame: u64,
         is_last_segment: bool,
         cached_index: Option<Option<u64>>,
+        exact_only: bool,
         stop: &Cancel,
         decoder_advanced: &mut bool,
     ) -> Result<SeekOutcome, DecodeError> {
@@ -761,6 +791,13 @@ impl DecodeInputs {
             decoder_advanced,
         )? {
             return Ok(outcome);
+        }
+        // At frame-0 startup with a non-zero `sync_offset`, do not fall back to
+        // approximate timestamp seeking on non-indexed containers (e.g. VFR MKV
+        // with timestamp gaps): landing even one frame off would silently shift
+        // stereo synchronization for the entire export.
+        if exact_only {
+            return Ok(SeekOutcome::FallbackSequential);
         }
         self.seek_timestamp_frame(
             decoder,

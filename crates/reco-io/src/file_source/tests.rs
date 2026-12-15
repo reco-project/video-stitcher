@@ -1269,3 +1269,372 @@ fn mixed_resolution_warnings_deduplicate_for_logging_while_preserving_per_camera
     assert_eq!(logged.len(), 1);
     assert!(logged[0].contains("Camera resolutions differ"));
 }
+
+type Yuv420pSnapshot = Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>;
+
+fn snapshot_yuv420p(frame: &SourceFrame) -> Yuv420pSnapshot {
+    let reco_core::source::FrameSet::Yuv420p(planes) = &frame.images else {
+        panic!("expected host YUV420P planes");
+    };
+    planes
+        .iter()
+        .map(|p| (p.y.clone(), p.u.clone(), p.v.clone()))
+        .collect()
+}
+
+fn drain_sequential_oracle(inputs: &[FileInput], sync: FrameSync) -> (u64, Vec<Yuv420pSnapshot>) {
+    let mut seq = FileSource::open_host(inputs, sync, true).unwrap();
+    for cam in 0..inputs.len() {
+        seq.inputs.set_seekable(cam, false);
+    }
+    let first = seq
+        .next_frame()
+        .unwrap()
+        .expect("oracle must produce aligned frame 0");
+    let (first_decoded, _) = seq.inputs.take_seek_stats();
+    let mut frames = vec![snapshot_yuv420p(&first)];
+    while let Some(frame) = seq.next_frame().unwrap() {
+        frames.push(snapshot_yuv420p(&frame));
+    }
+    (first_decoded, frames)
+}
+
+#[test]
+fn stereo_sync_offset_fast_seeks_at_target_zero_and_matches_sequential() {
+    let dir = tempfile::tempdir().unwrap();
+    const TOTAL: usize = 150;
+    let (left, right) = (dir.path().join("left.mp4"), dir.path().join("right.mp4"));
+    for (path, index_offset) in [(&left, 0usize), (&right, 160usize)] {
+        write_indexed(
+            path,
+            "libx264",
+            TOTAL,
+            15,
+            0,
+            FAST_H264,
+            &[],
+            (1, 30),
+            (30, 1),
+            |i| i as i64,
+            index_offset,
+        );
+    }
+    let inputs = [
+        FileInput::single(left.clone()),
+        FileInput::single(right.clone()),
+    ];
+
+    // Large positive and negative sync offsets (both keyframe-aligned ±90 and mid-GOP ±95)
+    // must fast-seek at target == 0 and match sequential decode pixel-for-pixel.
+    for (offset, drift_ppm) in [
+        (90_i64, 0.0_f64),
+        (-90_i64, 0.0_f64),
+        (95_i64, 0.0_f64),
+        (-95_i64, 0.0_f64),
+        (90_i64, 10_000.0_f64),
+        (-90_i64, -10_000.0_f64),
+    ] {
+        let sync = FrameSync::new(offset, drift_ppm).unwrap();
+        let expected_total = sync.aligned_frame_count(TOTAL as u64, TOTAL as u64);
+        let (seq_first_decoded, expected) = drain_sequential_oracle(&inputs, sync);
+        assert_eq!(expected.len() as u64, expected_total);
+        assert!(
+            seq_first_decoded >= offset.unsigned_abs() + 2,
+            "offset={offset}: sequential oracle unexpectedly decoded only {seq_first_decoded} frames"
+        );
+
+        let mut src = FileSource::open_host(&inputs, sync, true).unwrap();
+        // Lazy start: opening FileSource must not decode before first read or start_decoding.
+        assert_eq!(src.inputs.take_seek_stats(), (0, 0));
+        let codecs = src.stream_codecs_tracker();
+
+        let first = src
+            .next_frame()
+            .unwrap()
+            .expect("fast-seek source must produce aligned frame 0");
+        let (fast_first_decoded, fallbacks) = src.inputs.take_seek_stats();
+        assert_eq!(fallbacks, 0, "offset={offset} drift={drift_ppm}");
+        assert!(
+            fast_first_decoded < 45,
+            "offset={offset} drift={drift_ppm}: expected fast seek at target 0, decoded {fast_first_decoded} (sequential decoded {seq_first_decoded})"
+        );
+        assert_eq!(
+            codecs.resolve(),
+            vec![Some("h264".to_string()), Some("h264".to_string())]
+        );
+
+        let mut actual = vec![snapshot_yuv420p(&first)];
+        while let Some(frame) = src.next_frame().unwrap() {
+            actual.push(snapshot_yuv420p(&frame));
+        }
+        assert_eq!(
+            actual, expected,
+            "offset={offset} drift={drift_ppm}: fast-seek frames diverged from sequential decode"
+        );
+
+        // Backward seek(0) re-uses fast seek, and subsequent short_forward seek(10) stays aligned.
+        let _ = src.inputs.take_seek_stats();
+        src.seek(0).unwrap();
+        let f0 = src.next_frame().unwrap().unwrap();
+        let (reseek_decoded, reseek_fallbacks) = src.inputs.take_seek_stats();
+        assert_eq!(reseek_fallbacks, 0);
+        assert!(
+            reseek_decoded < 45,
+            "offset={offset}: backward seek(0) decoded {reseek_decoded}"
+        );
+        assert_eq!(snapshot_yuv420p(&f0), expected[0]);
+
+        src.seek(10).unwrap();
+        let f10 = src.next_frame().unwrap().unwrap();
+        assert_eq!(snapshot_yuv420p(&f10), expected[10]);
+    }
+
+    // Calling seek(start_frame) before first read must remain lazy (no wasted decode at frame 0).
+    let sync = FrameSync::with_offset(95);
+    let (_, expected_95) = drain_sequential_oracle(&inputs, sync);
+    let mut lazy = FileSource::open_host(&inputs, sync, true).unwrap();
+    lazy.seek(10).unwrap();
+    assert_eq!(lazy.inputs.take_seek_stats(), (0, 0));
+    let f10 = lazy.next_frame().unwrap().unwrap();
+    let (decoded, fallbacks) = lazy.inputs.take_seek_stats();
+    assert_eq!(fallbacks, 0);
+    assert!(decoded < 45, "lazy seek(10) decoded {decoded}");
+    assert_eq!(snapshot_yuv420p(&f10), expected_95[10]);
+
+    // Offset >= clip length must hit clean EOF at target == 0 without error.
+    let mut eof_src =
+        FileSource::open_host(&inputs, FrameSync::with_offset(TOTAL as i64), true).unwrap();
+    assert!(eof_src.next_frame().unwrap().is_none());
+    assert!(eof_src.is_exhausted());
+}
+
+#[test]
+fn stereo_sync_offset_target_zero_fast_seeks_into_chained_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    const SEG_FRAMES: usize = 90;
+    let make_chain = |prefix: &str, base_offset: usize| {
+        let segs: Vec<_> = (0..2)
+            .map(|s| {
+                let path = dir.path().join(format!("{prefix}_seg{s}.mp4"));
+                write_indexed(
+                    &path,
+                    "libx264",
+                    SEG_FRAMES,
+                    15,
+                    0,
+                    FAST_H264,
+                    &[],
+                    (1, 30),
+                    (30, 1),
+                    |i| i as i64,
+                    base_offset + s * SEG_FRAMES,
+                );
+                path
+            })
+            .collect();
+        FileInput::from_segments(segs).unwrap()
+    };
+    let inputs = [make_chain("left", 0), make_chain("right", 200)];
+
+    // +125 jumps camera 1 directly into segment 1 (local frame 35);
+    // -90 jumps camera 0 directly to segment 1 local frame 0.
+    for offset in [125_i64, -90_i64] {
+        let sync = FrameSync::with_offset(offset);
+        let (seq_first_decoded, expected) = drain_sequential_oracle(&inputs, sync);
+        assert_eq!(
+            expected.len(),
+            2 * SEG_FRAMES - offset.unsigned_abs() as usize
+        );
+        assert!(seq_first_decoded >= offset.unsigned_abs() + 2);
+
+        let mut src = FileSource::open_host(&inputs, sync, true).unwrap();
+        let codecs = src.stream_codecs_tracker();
+        let first = src
+            .next_frame()
+            .unwrap()
+            .expect("chained fast-seek must produce aligned frame 0");
+        let (fast_first_decoded, fallbacks) = src.inputs.take_seek_stats();
+        assert_eq!(fallbacks, 0, "chained offset={offset}");
+        assert!(
+            fast_first_decoded < 45,
+            "chained offset={offset}: expected direct segment-1 fast seek, decoded {fast_first_decoded} (sequential decoded {seq_first_decoded})"
+        );
+        assert_eq!(
+            codecs.resolve(),
+            vec![Some("h264".to_string()), Some("h264".to_string())]
+        );
+
+        let mut actual = vec![snapshot_yuv420p(&first)];
+        while let Some(frame) = src.next_frame().unwrap() {
+            actual.push(snapshot_yuv420p(&frame));
+        }
+        assert_eq!(
+            actual, expected,
+            "chained offset={offset}: fast-seek frames diverged from sequential decode"
+        );
+    }
+
+    // Leading camera (target_raw == 0) starts sequentially at segment 0 and must keep
+    // observing frame counts and segment boundaries as it crosses into segment 1.
+    let mut obs = FileSource::open_host(&inputs, FrameSync::with_offset(35), true).unwrap();
+    let mut count = 0u64;
+    while obs.next_frame().unwrap().is_some() {
+        count += 1;
+    }
+    assert_eq!(count, (2 * SEG_FRAMES - 35) as u64);
+    let (_, fallbacks) = obs.inputs.take_seek_stats();
+    assert_eq!(fallbacks, 0);
+    let (obs_frames, obs_segments) = obs.inputs.observed_state(0);
+    assert!(
+        obs_frames >= count && obs_frames <= (2 * SEG_FRAMES) as u64,
+        "unexpected observed_frames={obs_frames} for count={count}"
+    );
+    assert_eq!(obs_segments, vec![SEG_FRAMES as u64]);
+
+    // Runtime FallbackSequential on the delayed camera when fast == true at target == 0
+    // (cam 0 Ready at raw 0, cam 1 falls back to sequential and aligns to raw 20).
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (left_mkv, right_mkv) = (dir.path().join("fb_l.mkv"), dir.path().join("fb_r.mkv"));
+    for (path, offset) in [(&left_mkv, 0usize), (&right_mkv, 50usize)] {
+        write_indexed(
+            path,
+            "libx264",
+            40,
+            10,
+            0,
+            FAST_H264,
+            &[],
+            (1, 30),
+            (30, 1),
+            |i| i as i64,
+            offset,
+        );
+    }
+    let payload = Arc::new(std::fs::read(&right_mkv).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let (t_stop, t_data) = (stop_srv.clone(), payload.clone());
+    let server = std::thread::spawn(move || {
+        let mut hs = Vec::new();
+        while let Ok((mut s, _)) = listener.accept() {
+            if t_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let data = t_data.clone();
+            hs.push(std::thread::spawn(move || {
+                let _ = s.read(&mut [0u8; 4096]);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                if s.write_all(hdr.as_bytes()).is_ok() {
+                    let _ = s.write_all(&data);
+                }
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }));
+        }
+        hs.into_iter().for_each(|h| {
+            let _ = h.join();
+        });
+    });
+
+    let fb_inputs = Arc::new(DecodeInputs::new(
+        &[
+            FileInput::single(left_mkv),
+            FileInput::single(std::path::PathBuf::from(format!("http://{addr}/cam1.mkv"))),
+        ],
+        FrameSync::with_offset(20),
+        Backend::Host {
+            software_decode: true,
+            format: HostFormat::Yuv420p,
+            d3d11_adapter_index: None,
+        },
+        &[true, true],
+        &[],
+        &[],
+        &[],
+        false,
+        Default::default(),
+        &[],
+    ));
+    let wi = fb_inputs.clone();
+    let (stream, worker) = Restartable::new(move |tx, s| wi.run(0, tx, s)).unwrap();
+    let mut pairs = Vec::new();
+    while let Some(f) = stream.receive().unwrap() {
+        pairs.push((decode_index(&f, 0), decode_index(&f, 1)));
+    }
+    drop(stream);
+    worker.join().unwrap();
+    assert_eq!(pairs.len(), 20);
+    for (n, &(l, r)) in pairs.iter().enumerate() {
+        assert_eq!((l, r), (n, 50 + 20 + n));
+    }
+    assert!(!fb_inputs.is_seekable(1));
+    let (_, fb_fallbacks) = fb_inputs.take_seek_stats();
+    assert_eq!(fb_fallbacks, 1);
+
+    stop_srv.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    server.join().unwrap();
+}
+
+#[test]
+fn stereo_sync_offset_target_zero_preserves_exact_sync_on_timestamp_gap_mkv() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_mkv = dir.path().join("left_cfr.mkv");
+    let right_mkv = dir.path().join("right_gap.mkv");
+
+    // Left is 120 CFR frames at 30 fps (90 kHz timebase); right inserts a
+    // 1-frame timestamp gap at frame 10 so raw frame 94 sits at PTS = 95 * 3000.
+    // Approximate timestamp seeking at target == 0 would pair (0, 94) instead
+    // of (0, 95); exact-only startup must fall back sequentially and stay exact.
+    write_indexed(
+        &left_mkv,
+        "libx264",
+        120,
+        10,
+        0,
+        FAST_H264,
+        &[],
+        (1, 90_000),
+        (30, 1),
+        |i| (i as i64) * 3000,
+        0,
+    );
+    write_indexed(
+        &right_mkv,
+        "libx264",
+        120,
+        10,
+        0,
+        FAST_H264,
+        &[],
+        (1, 90_000),
+        (30, 1),
+        |i| ((i + usize::from(i >= 10)) as i64) * 3000,
+        128,
+    );
+
+    let mut src = FileSource::open_host(
+        &[FileInput::single(left_mkv), FileInput::single(right_mkv)],
+        FrameSync::with_offset(95),
+        true,
+    )
+    .unwrap();
+    let mut pairs = Vec::new();
+    while let Some(f) = src.next_frame().unwrap() {
+        pairs.push((decode_index(&f, 0), decode_index(&f, 1)));
+    }
+    assert_eq!(pairs.len(), 25);
+    for (n, &(l, r)) in pairs.iter().enumerate() {
+        assert_eq!(
+            (l, r),
+            (n, 128 + 95 + n),
+            "sync shifted at aligned frame {n}"
+        );
+    }
+}
