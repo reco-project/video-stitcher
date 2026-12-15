@@ -295,7 +295,7 @@
           "long": "--color-preset",
           "positional": false,
           "required": false,
-          "help": "Single-pass color grading preset: none (default), daylight, harsh-sun, night, indoor, or vivid",
+          "help": "Single-pass color grading preset: none (default), daylight, dramatic, or vivid",
           "defaults": [
             "none"
           ],
@@ -703,7 +703,7 @@
           "long": "--color-preset",
           "positional": false,
           "required": false,
-          "help": "Single-pass color grading preset: none (default), daylight, harsh-sun, night, indoor, or vivid",
+          "help": "Single-pass color grading preset: none (default), daylight, dramatic, or vivid",
           "defaults": [
             "none"
           ],

@@ -3121,8 +3121,8 @@ mod tests {
                 OutputColorMode::ToneMapSdr(ToneMapOperator::ReinhardExtended),
             ] {
                 for preset in [
-                    ColorGradePreset::HarshSun,
-                    ColorGradePreset::Night,
+                    ColorGradePreset::Daylight,
+                    ColorGradePreset::Dramatic,
                     ColorGradePreset::Vivid,
                 ] {
                     let grade = ColorGrade::from_preset(preset);
@@ -3177,7 +3177,7 @@ mod tests {
             }
         }
 
-        // 4. 10-bit P010 HLG passthrough with HarshSun preserves 10-bit ramp precision (>500 codes)
+        // 4. 10-bit P010 HLG passthrough with Dramatic preserves 10-bit ramp precision (>500 codes)
         //    and retains HDR highlight headroom above HLG 75% SDR white.
         let (rw, rh) = (1024u32, 16u32);
         let ramp_cal = Calibration::new(
@@ -3212,7 +3212,7 @@ mod tests {
         )))
         .unwrap();
         ex.set_source_color(hlg);
-        ex.set_color_grade(ColorGrade::from_preset(ColorGradePreset::HarshSun))
+        ex.set_color_grade(ColorGrade::from_preset(ColorGradePreset::Dramatic))
             .unwrap();
         let cmd = ex.render_frame_set(&ramp_frame, pose).unwrap();
         let _ = ex.convert_delivery(cmd, Some(0)).unwrap();
