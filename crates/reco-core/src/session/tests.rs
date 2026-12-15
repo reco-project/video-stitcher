@@ -4396,3 +4396,106 @@ fn run_loop_subtracts_source_replay_from_source_wait_and_propagates_upstream_sta
         })
     );
 }
+
+#[test]
+fn detector_error_throttles_track_cameras_independently_and_reset_on_recovery() {
+    use crate::detect::detector::{ChromaPlanes, YuvView};
+    use crate::log_throttle::{LogThrottle, ThrottleEmission};
+
+    struct ScriptedDetector {
+        next_err: Arc<Mutex<[Option<&'static str>; 2]>>,
+    }
+
+    impl Detector for ScriptedDetector {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn detect(
+            &mut self,
+            camera: CameraIndex,
+            _frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            match self.next_err.lock().unwrap()[camera] {
+                Some(msg) => Err(DetectorError::InferenceFailed(msg.into())),
+                None => Ok(Vec::new()),
+            }
+        }
+    }
+
+    let mut s = stereo_session();
+    let next_err = Arc::new(Mutex::new([Some("oom"), None]));
+    s.set_detector(Box::new(ScriptedDetector {
+        next_err: next_err.clone(),
+    }));
+
+    let img = nv12_img((W, H), 16);
+    let make_view = || {
+        DetectorFrame::Yuv(YuvView {
+            y: &img.y,
+            chroma: ChromaPlanes::Nv12 { uv: &img.uv },
+            width: W,
+            height: H,
+        })
+    };
+
+    // Camera 0 fails 3 times while camera 1 succeeds each frame.
+    for tick in 1_i64..=3 {
+        let frames = [(0, make_view()), (1, make_view())];
+        s.run_detection_frames(&frames, &[tick * 10, tick * 10])
+            .unwrap();
+    }
+    assert_eq!(s.detector_error_throttles.len(), 2);
+    assert_eq!(s.detector_error_throttles[1], LogThrottle::new());
+
+    // 4th identical failure on camera 0 would emit occurrence=4, suppressed=1.
+    let mut probe_cam0 = s.detector_error_throttles[0];
+    assert_eq!(
+        probe_cam0.record_args(format_args!(
+            "scripted: {}",
+            DetectorError::InferenceFailed("oom".into())
+        )),
+        Some(ThrottleEmission {
+            occurrence: 4,
+            suppressed: 1,
+        })
+    );
+
+    // Camera 0 succeeds -> its throttle resets.
+    next_err.lock().unwrap()[0] = None;
+    let frames = [(0, make_view()), (1, make_view())];
+    s.run_detection_frames(&frames, &[40, 40]).unwrap();
+    assert_eq!(s.detector_error_throttles[0], LogThrottle::new());
+
+    // Failing again starts fresh at occurrence 1 (so a second identical failure emits occurrence 2).
+    next_err.lock().unwrap()[0] = Some("oom");
+    let frames = [(0, make_view()), (1, make_view())];
+    s.run_detection_frames(&frames, &[50, 50]).unwrap();
+    let mut after_reentry = s.detector_error_throttles[0];
+    assert_eq!(
+        after_reentry.record_args(format_args!(
+            "scripted: {}",
+            DetectorError::InferenceFailed("oom".into())
+        )),
+        Some(ThrottleEmission {
+            occurrence: 2,
+            suppressed: 0,
+        })
+    );
+
+    // Message change resets immediately to occurrence 1 for the new message.
+    next_err.lock().unwrap()[0] = Some("timeout");
+    let frames = [(0, make_view()), (1, make_view())];
+    s.run_detection_frames(&frames, &[60, 60]).unwrap();
+    let mut after_change = s.detector_error_throttles[0];
+    assert_eq!(
+        after_change.record_args(format_args!(
+            "scripted: {}",
+            DetectorError::InferenceFailed("timeout".into())
+        )),
+        Some(ThrottleEmission {
+            occurrence: 2,
+            suppressed: 0,
+        })
+    );
+}

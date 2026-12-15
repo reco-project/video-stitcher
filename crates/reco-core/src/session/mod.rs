@@ -34,6 +34,7 @@ use crate::geometry::{CameraIndex, RenderPose, WorldPose};
 use crate::gpu::GpuContext;
 #[cfg(feature = "gpu")]
 use crate::gpu::yuv_stack_packer::YuvStackPacker;
+use crate::log_throttle::LogThrottle;
 use crate::projection::coverage::controller::Controller;
 use crate::render::color::{OutputColorMode, YuvColor, effective_delivery_matrix};
 use crate::sink::{DeliveryFormat, OutputSink, SinkError};
@@ -73,6 +74,7 @@ pub struct Session {
     pub(crate) last_detections: Vec<MappedDetection>,
     pub(crate) fresh_cameras: Vec<CameraIndex>,
     pub(crate) detected_capture_times: Vec<Option<i64>>,
+    pub(crate) detector_error_throttles: Vec<LogThrottle>,
     pub(crate) ball_tracker: Option<Box<dyn Tracker>>,
     pub(crate) player_tracker: Option<Box<dyn Tracker>>,
     pub(crate) panner: Option<Box<dyn Panner>>,
@@ -128,6 +130,7 @@ impl Session {
             last_detections: Vec::new(),
             fresh_cameras: Vec::new(),
             detected_capture_times: Vec::new(),
+            detector_error_throttles: Vec::new(),
             ball_tracker: None,
             player_tracker: None,
             panner: None,
@@ -615,6 +618,7 @@ impl Session {
         self.last_detections.clear();
         self.fresh_cameras.clear();
         self.detected_capture_times.clear();
+        self.detector_error_throttles.clear();
     }
 
     pub(super) fn anchor_session_start(&mut self) {

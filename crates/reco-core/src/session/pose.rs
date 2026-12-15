@@ -9,6 +9,7 @@ use crate::detect::panner::PanContext;
 use crate::detect::pipeline_event::PipelineEvent;
 use crate::detect::tracker::WorldState;
 use crate::geometry::{CameraIndex, WorldPose};
+use crate::log_throttle::LogThrottle;
 use crate::source::{CaptureTiming, FrameSet};
 
 impl Session {
@@ -157,6 +158,8 @@ impl Session {
             return Ok(false);
         };
         self.detected_capture_times.resize(count, None);
+        self.detector_error_throttles
+            .resize(count, LogThrottle::new());
         let (mut out, mut unsupported, mut executed) = (Vec::new(), None, false);
         for (cam, frame) in frames {
             let cap_t = capture_times_us.get(camera_streams[*cam]).copied();
@@ -166,6 +169,7 @@ impl Session {
             executed = true;
             match detector.detect(*cam, frame) {
                 Ok(v) => {
+                    self.detector_error_throttles[*cam].reset();
                     self.detected_capture_times[*cam] = cap_t;
                     if !self.fresh_cameras.contains(cam) {
                         self.fresh_cameras.push(*cam);
@@ -189,7 +193,15 @@ impl Session {
                             });
                         }
                         error => {
-                            log::warn!("Session detector '{}' {cam:?}: {error}", detector.name())
+                            if let Some(emit) = self.detector_error_throttles[*cam]
+                                .record_args(format_args!("{}: {error}", detector.name()))
+                            {
+                                log::warn!(
+                                    "Session detector '{}' {cam:?}: {error}{}",
+                                    detector.name(),
+                                    emit.suffix()
+                                );
+                            }
                         }
                     }
                 }
