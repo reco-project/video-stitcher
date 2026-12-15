@@ -98,6 +98,7 @@ pub(crate) struct PreviewConfig<'a> {
     /// Overrides the calibration's saved seam blend when set.
     pub(crate) blend_width: Option<f32>,
     pub(crate) rig_tilt_degrees: f32,
+    pub(crate) color_preset: reco_core::render::color::ColorGradePreset,
 }
 
 /// Run the interactive preview window.
@@ -114,6 +115,7 @@ pub(crate) fn run_preview(
         sync_offset,
         blend_width,
         rig_tilt_degrees,
+        color_preset,
     } = *config;
     anyhow::ensure!(
         width > 0 && height > 0,
@@ -224,6 +226,7 @@ pub(crate) fn run_preview(
         last_mouse_pos: None,
         rig_tilt: rig_tilt_degrees.to_radians(),
         rig_roll,
+        color_preset,
         clamp_enabled: true,
         failure: None,
         coverage_error_reported: false,
@@ -269,6 +272,7 @@ struct App {
     last_mouse_pos: Option<(f64, f64)>,
     rig_tilt: f32,
     rig_roll: f32,
+    color_preset: reco_core::render::color::ColorGradePreset,
     /// Whether coverage boundary clamping is active.
     clamp_enabled: bool,
     failure: Option<anyhow::Error>,
@@ -599,6 +603,11 @@ impl App {
         session.set_output_color_mode(reco_core::render::color::OutputColorMode::ToneMapSdr(
             reco_core::render::color::ToneMapOperator::Bt2390,
         ));
+        session
+            .set_color_grade(reco_core::render::color::ColorGrade::from_preset(
+                self.color_preset,
+            ))
+            .context("Set preview color grade")?;
         session.set_nominal_fps(self.fps);
         let initial_world = reco_core::geometry::WorldPose {
             fov_degrees: self.pose.target_pose().fov_degrees,

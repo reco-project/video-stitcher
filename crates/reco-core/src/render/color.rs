@@ -1,9 +1,271 @@
-//! Nonlinear YCbCr matrix/range conversion and single-pass HDR-to-SDR tone-mapping
-//! shared by CPU and GPU render and delivery paths.
+//! Nonlinear YCbCr matrix/range conversion, single-pass HDR-to-SDR tone-mapping,
+//! and linear-light color grading shared by CPU and GPU render and delivery paths.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
 
 pub use reco_interop::format::{
     ColorPrimaries, ColorTransfer, YuvColor, YuvMatrix, YuvSampleFormat,
 };
+
+/// Errors returned when validating [`ColorGrade`] parameters or parsing [`ColorGradePreset`].
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ColorGradeError {
+    /// Unknown preset name passed to [`ColorGradePreset::from_str`].
+    #[error(
+        "unknown color preset {0:?} (expected none, daylight, harsh-sun, night, indoor, or vivid)"
+    )]
+    UnknownPreset(String),
+    /// A parametric grading field is NaN or infinite.
+    #[error("color grade field '{field}' must be finite, got {value}")]
+    NonFinite {
+        /// Name of the invalid field.
+        field: &'static str,
+        /// Invalid value.
+        value: f32,
+    },
+    /// A parametric grading field is outside its valid inclusive range.
+    #[error("color grade field '{field}' out of range [{min}, {max}], got {value}")]
+    OutOfRange {
+        /// Name of the invalid field.
+        field: &'static str,
+        /// Invalid value.
+        value: f32,
+        /// Inclusive minimum.
+        min: f32,
+        /// Inclusive maximum.
+        max: f32,
+    },
+}
+
+/// Named single-pass linear-light color grading presets for common sports lighting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColorGradePreset {
+    /// Identity grade (zero-cost bypass).
+    #[default]
+    None,
+    /// Balanced outdoor pitch punch: mild S-curve contrast, subtle vibrance, gentle highlight headroom.
+    Daylight,
+    /// Strong highlight roll-off/recovery, shadow lift for pitch-side glare/shadows, subtle warmth, controlled contrast.
+    HarshSun,
+    /// Shadow lift, modest exposure boost, warm compensation for cool stadium floodlights, restrained saturation.
+    Night,
+    /// Dehaze contrast boost for hazy gyms/arenas, shadow lift, subtle magenta/warm balance against green fluorescents.
+    Indoor,
+    /// Broadcast look: crisp contrast, boosted vibrance and saturation, protected highlights.
+    Vivid,
+}
+
+impl ColorGradePreset {
+    /// All supported presets in canonical order.
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::None,
+            Self::Daylight,
+            Self::HarshSun,
+            Self::Night,
+            Self::Indoor,
+            Self::Vivid,
+        ]
+    }
+
+    /// Canonical kebab-case preset name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Daylight => "daylight",
+            Self::HarshSun => "harsh-sun",
+            Self::Night => "night",
+            Self::Indoor => "indoor",
+            Self::Vivid => "vivid",
+        }
+    }
+}
+
+impl fmt::Display for ColorGradePreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ColorGradePreset {
+    type Err = ColorGradeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "daylight" => Ok(Self::Daylight),
+            "harsh-sun" => Ok(Self::HarshSun),
+            "night" => Ok(Self::Night),
+            "indoor" => Ok(Self::Indoor),
+            "vivid" => Ok(Self::Vivid),
+            _ => Err(ColorGradeError::UnknownPreset(s.to_owned())),
+        }
+    }
+}
+
+/// Parametric linear-light color grading controls packed into two GPU `vec4<f32>` uniforms.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorGrade {
+    /// Exposure shift in stops (`[-2.0, 2.0]`, default `0.0`).
+    pub exposure_ev: f32,
+    /// Midtone log-S-curve contrast (`[-0.5, 0.5]`, default `0.0`).
+    pub contrast: f32,
+    /// Highlight recovery/boost (`[-1.0, 1.0]`, negative recovers highlights, default `0.0`).
+    pub highlights: f32,
+    /// Shadow lift/crush (`[-1.0, 1.0]`, positive lifts shadows, default `0.0`).
+    pub shadows: f32,
+    /// Uniform linear-light saturation adjustment (`[-1.0, 1.0]`, default `0.0`).
+    pub saturation: f32,
+    /// Adaptive chroma vibrance (`[-1.0, 1.0]`, boosts muted tones while protecting saturated ones, default `0.0`).
+    pub vibrance: f32,
+    /// Warm/cool white-balance shift (`[-1.0, 1.0]`, positive = warmer, default `0.0`).
+    pub temperature: f32,
+    /// Green/magenta white-balance shift (`[-1.0, 1.0]`, positive = magenta, default `0.0`).
+    pub tint: f32,
+}
+
+impl Default for ColorGrade {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl From<ColorGradePreset> for ColorGrade {
+    fn from(preset: ColorGradePreset) -> Self {
+        Self::from_preset(preset)
+    }
+}
+
+impl ColorGrade {
+    /// Identity grade: all parameters zero, compiled out on GPU and bypassed on CPU.
+    pub const IDENTITY: Self = Self {
+        exposure_ev: 0.0,
+        contrast: 0.0,
+        highlights: 0.0,
+        shadows: 0.0,
+        saturation: 0.0,
+        vibrance: 0.0,
+        temperature: 0.0,
+        tint: 0.0,
+    };
+
+    /// Resolve a named [`ColorGradePreset`] into its parametric [`ColorGrade`].
+    pub const fn from_preset(preset: ColorGradePreset) -> Self {
+        match preset {
+            ColorGradePreset::None => Self::IDENTITY,
+            ColorGradePreset::Daylight => Self {
+                exposure_ev: 0.0,
+                contrast: 0.10,
+                highlights: -0.26,
+                shadows: 0.08,
+                saturation: 0.05,
+                vibrance: 0.14,
+                temperature: 0.03,
+                tint: 0.0,
+            },
+            ColorGradePreset::HarshSun => Self {
+                exposure_ev: -0.08,
+                contrast: 0.06,
+                highlights: -0.55,
+                shadows: 0.45,
+                saturation: -0.04,
+                vibrance: 0.12,
+                temperature: 0.08,
+                tint: 0.0,
+            },
+            ColorGradePreset::Night => Self {
+                exposure_ev: 0.30,
+                contrast: 0.08,
+                highlights: -0.25,
+                shadows: 0.50,
+                saturation: -0.06,
+                vibrance: 0.10,
+                temperature: 0.16,
+                tint: 0.04,
+            },
+            ColorGradePreset::Indoor => Self {
+                exposure_ev: 0.12,
+                contrast: 0.22,
+                highlights: -0.15,
+                shadows: 0.18,
+                saturation: 0.04,
+                vibrance: 0.18,
+                temperature: 0.10,
+                tint: 0.14,
+            },
+            ColorGradePreset::Vivid => Self {
+                exposure_ev: 0.05,
+                contrast: 0.20,
+                highlights: -0.22,
+                shadows: 0.10,
+                saturation: 0.22,
+                vibrance: 0.30,
+                temperature: 0.04,
+                tint: 0.0,
+            },
+        }
+    }
+
+    /// Returns `true` when all parameters are zero (exact no-op bypass).
+    #[inline]
+    pub const fn is_identity(&self) -> bool {
+        self.exposure_ev == 0.0
+            && self.contrast == 0.0
+            && self.highlights == 0.0
+            && self.shadows == 0.0
+            && self.saturation == 0.0
+            && self.vibrance == 0.0
+            && self.temperature == 0.0
+            && self.tint == 0.0
+    }
+
+    /// Validate that all parameters are finite and within their documented bounds.
+    pub fn validated(self) -> Result<Self, ColorGradeError> {
+        let check = |field: &'static str, value: f32, min: f32, max: f32| {
+            if !value.is_finite() {
+                return Err(ColorGradeError::NonFinite { field, value });
+            }
+            if !(min..=max).contains(&value) {
+                return Err(ColorGradeError::OutOfRange {
+                    field,
+                    value,
+                    min,
+                    max,
+                });
+            }
+            Ok(())
+        };
+        check("exposure_ev", self.exposure_ev, -2.0, 2.0)?;
+        check("contrast", self.contrast, -0.5, 0.5)?;
+        check("highlights", self.highlights, -1.0, 1.0)?;
+        check("shadows", self.shadows, -1.0, 1.0)?;
+        check("saturation", self.saturation, -1.0, 1.0)?;
+        check("vibrance", self.vibrance, -1.0, 1.0)?;
+        check("temperature", self.temperature, -1.0, 1.0)?;
+        check("tint", self.tint, -1.0, 1.0)?;
+        Ok(self)
+    }
+
+    /// Pack into two `vec4<f32>` uniform vectors: `(grade_tone, grade_color)`.
+    #[cfg(feature = "gpu")]
+    #[inline]
+    pub(crate) const fn gpu_params(self) -> ([f32; 4], [f32; 4]) {
+        (
+            [
+                self.exposure_ev,
+                self.contrast,
+                self.highlights,
+                self.shadows,
+            ],
+            [self.saturation, self.vibrance, self.temperature, self.tint],
+        )
+    }
+}
 
 /// Luminance tone-mapping operator used when converting HDR to SDR.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,30 +307,31 @@ pub(crate) fn yuv_matrix_luma(matrix: YuvMatrix) -> [f32; 3] {
     }
 }
 
-/// Pack source YCbCr decode flags and optional HDR-to-SDR tone-mapping mode into `flags.w`.
+/// Pack source YCbCr decode flags and optional HDR-to-SDR tone-mapping / grading metadata into `flags.w`.
 ///
 /// Bit layout (SYNC_WITH `shaders/video_sampling.wgsl`):
 /// - bit 0: `full_range`
 /// - bits 1..=2: `YuvMatrix` (`0=Bt709`, `1=Bt2020Ncl`, `2=Bt601`)
 /// - bit 3: `YuvSampleFormat::P010`
-/// - bits 4..=5: `ColorTransfer` (`0=Sdr`, `1=Pq`, `2=Hlg`, set only when tone-mapping is active)
-/// - bit 6: `ColorPrimaries::Bt2020` (set only when tone-mapping is active)
+/// - bits 4..=5: `ColorTransfer` (`0=Sdr`, `1=Pq`, `2=Hlg`, set when tone-mapping or grading HDR/wide-gamut)
+/// - bit 6: `ColorPrimaries::Bt2020` (set when tone-mapping or grading HDR/wide-gamut)
 /// - bits 7..=8: tone-map operator (`0=Passthrough`, `1=Bt2390`, `2=ReinhardExtended`)
 #[cfg(feature = "gpu")]
-pub(crate) fn yuv_flags(color: YuvColor, mode: OutputColorMode) -> u32 {
+pub(crate) fn yuv_flags(color: YuvColor, mode: OutputColorMode, graded: bool) -> u32 {
     let base = u32::from(color.full_range)
         | ((color.matrix as u32) << 1)
         | (u32::from(color.samples == YuvSampleFormat::P010) << 3);
+    let color_meta = ((color.transfer as u32) << 4)
+        | (u32::from(color.primaries == ColorPrimaries::Bt2020) << 6);
     match mode {
         OutputColorMode::ToneMapSdr(op) if color.is_hdr() => {
             let op_code = match op {
                 ToneMapOperator::Bt2390 => 1u32,
                 ToneMapOperator::ReinhardExtended => 2u32,
             };
-            base | ((color.transfer as u32) << 4)
-                | (u32::from(color.primaries == ColorPrimaries::Bt2020) << 6)
-                | (op_code << 7)
+            base | color_meta | (op_code << 7)
         }
+        _ if graded && color.is_hdr() => base | color_meta,
         _ => base,
     }
 }
@@ -91,6 +354,11 @@ const BT709_BETA_LIN: f64 = 4.5 * BT709_BETA;
 
 const HDR_PEAK_NITS: f64 = 1000.0;
 const SDR_WHITE_NITS: f64 = 203.0;
+// Precomputed HLG scene-linear value at ITU-R BT.2408 SDR diffuse white (E = 0.75):
+//   HLG_SDR_WHITE = hlg_inv_oetf(0.75)
+const HLG_SDR_WHITE: f64 = 0.264_962_559_786_400_15;
+const PQ_PEAK_LIN: f64 = 10_000.0 / SDR_WHITE_NITS;
+const HLG_PEAK_LIN: f64 = 1.0 / HLG_SDR_WHITE;
 // Precomputed ITU-R BT.2390 constants for HDR_PEAK_NITS = 1000.0, SDR_WHITE_NITS = 203.0:
 //   E_MAX   = pq_oetf(1000.0 / 10_000.0)
 //   MAX_LUM = pq_oetf(203.0 / 10_000.0) / E_MAX
@@ -134,6 +402,17 @@ fn hlg_inv_oetf(e: f64) -> f64 {
 }
 
 #[inline]
+fn hlg_oetf(l: f64) -> f64 {
+    if l <= 0.0 {
+        0.0
+    } else if l <= 1.0 / 12.0 {
+        (3.0 * l).sqrt()
+    } else {
+        (HLG_A * (12.0 * l - HLG_B).max(1e-12).ln() + HLG_C).clamp(0.0, 1.0)
+    }
+}
+
+#[inline]
 fn bt709_eotf(e: f64) -> f64 {
     if e <= 0.0 {
         0.0
@@ -155,17 +434,102 @@ fn bt709_oetf(l: f64) -> f64 {
     }
 }
 
-/// Apply optional HDR-to-SDR tone-mapping and BT.2020-to-BT.709 gamut compression
-/// to nonlinear R'G'B' in `[0, 1]`.
+/// Soft luminance-preserving gamut clip into `[0, peak_lin]`.
+#[inline]
+fn soft_gamut_clip(mut rgb: [f64; 3], luma_w: [f64; 3], peak_lin: f64) -> [f64; 3] {
+    let y = (rgb[0] * luma_w[0] + rgb[1] * luma_w[1] + rgb[2] * luma_w[2]).clamp(0.0, peak_lin);
+    let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+    if min_c < 0.0 {
+        let t = y / (y - min_c).max(1e-7);
+        rgb = rgb.map(|c| y + (c - y) * t);
+    }
+    let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
+    if max_c > peak_lin {
+        let t = (peak_lin - y) / (max_c - y).max(1e-7);
+        rgb = rgb.map(|c| y + (c - y) * t);
+    }
+    rgb.map(|c| c.clamp(0.0, peak_lin))
+}
+
+/// Apply parametric linear-light color grading in normalized linear RGB where `1.0` = SDR white.
+///
+/// Mirrors `apply_color_grade_linear` in `shaders/video_sampling.wgsl`.
+#[inline]
+fn apply_color_grade_linear(
+    mut rgb: [f64; 3],
+    grade: ColorGrade,
+    luma_w: [f64; 3],
+    peak_lin: f64,
+) -> [f64; 3] {
+    // 1. Exposure shift in stops.
+    let exp_gain = f64::from(grade.exposure_ev).exp2();
+    rgb = rgb.map(|c| c * exp_gain);
+
+    // 2. White balance (luminance-normalized von Kries diagonal gains).
+    let temp = f64::from(grade.temperature);
+    let tint = f64::from(grade.tint);
+    if temp != 0.0 || tint != 0.0 {
+        let wb = [
+            (0.25 * temp + 0.08 * tint).exp2(),
+            (-0.18 * tint).exp2(),
+            (-0.25 * temp + 0.08 * tint).exp2(),
+        ];
+        let wb_luma = (wb[0] * luma_w[0] + wb[1] * luma_w[1] + wb[2] * luma_w[2]).max(1e-7);
+        rgb = [
+            rgb[0] * (wb[0] / wb_luma),
+            rgb[1] * (wb[1] / wb_luma),
+            rgb[2] * (wb[2] / wb_luma),
+        ];
+    }
+
+    // 3. Shadows, highlights, and pivoted log-S-curve contrast (strictly monotonic for all valid params).
+    let y = (rgb[0] * luma_w[0] + rgb[1] * luma_w[1] + rgb[2] * luma_w[2]).max(0.0);
+    if y > 1e-9 {
+        let us = y / 0.18;
+        let w_s = 1.0 / (1.0 + us * us);
+        let uh = y / 0.65;
+        let uh2 = uh * uh;
+        let w_h = uh2 / (1.0 + uh2);
+        let sh_stops = f64::from(grade.shadows) * 1.2 * w_s + f64::from(grade.highlights) * w_h;
+        let y_sh = y * sh_stops.exp2();
+        let t = (y_sh / 0.18).log2();
+        let s = t / (1.0 + 0.25 * t * t).sqrt();
+        let total_gain = (sh_stops + f64::from(grade.contrast) * s).exp2();
+        rgb = rgb.map(|c| c * total_gain);
+    }
+
+    // 4. Saturation and adaptive chroma vibrance.
+    let y_c = (rgb[0] * luma_w[0] + rgb[1] * luma_w[1] + rgb[2] * luma_w[2]).max(0.0);
+    let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
+    let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+    let sat_est = (max_c - min_c) / max_c.max(1e-6);
+    let chroma_scale =
+        (1.0 + f64::from(grade.saturation) + f64::from(grade.vibrance) * (1.0 - sat_est)).max(0.0);
+    rgb = rgb.map(|c| y_c + (c - y_c) * chroma_scale);
+
+    // 5. Soft luminance-preserving gamut clip into [0, peak_lin].
+    soft_gamut_clip(rgb, luma_w, peak_lin)
+}
+
+/// Apply optional HDR-to-SDR tone-mapping, BT.2020-to-BT.709 gamut compression,
+/// and linear-light color grading to nonlinear R'G'B' in `[0, 1]`.
 ///
 /// Mirrors `apply_output_color` in `shaders/video_sampling.wgsl`. Returns `rgb`
-/// unchanged for [`OutputColorMode::Passthrough`] or SDR BT.709 inputs.
+/// unchanged for [`OutputColorMode::Passthrough`] (or SDR inputs) with [`ColorGrade::IDENTITY`].
+/// Callers must pass a [`ColorGrade`] already checked with [`ColorGrade::validated`].
 #[inline]
-pub fn apply_output_color(rgb: [f64; 3], color: YuvColor, mode: OutputColorMode) -> [f64; 3] {
-    let OutputColorMode::ToneMapSdr(op) = mode else {
-        return rgb;
+pub(crate) fn apply_output_color(
+    rgb: [f64; 3],
+    color: YuvColor,
+    mode: OutputColorMode,
+    grade: ColorGrade,
+) -> [f64; 3] {
+    let tone_map = match mode {
+        OutputColorMode::ToneMapSdr(op) if color.is_hdr() => Some(op),
+        _ => None,
     };
-    if !color.is_hdr() {
+    let graded = !grade.is_identity();
+    if tone_map.is_none() && !graded {
         return rgb;
     }
 
@@ -173,6 +537,27 @@ pub fn apply_output_color(rgb: [f64; 3], color: YuvColor, mode: OutputColorMode)
         [0.2627, 0.6780, 0.0593]
     } else {
         [0.2126, 0.7152, 0.0722]
+    };
+
+    let Some(op) = tone_map else {
+        let c = rgb.map(|v| v.clamp(0.0, 1.0));
+        return match color.transfer {
+            ColorTransfer::Sdr => {
+                let lin = c.map(bt709_eotf);
+                let out = apply_color_grade_linear(lin, grade, luma_w, 1.0);
+                out.map(|v| bt709_oetf(v.clamp(0.0, 1.0)))
+            }
+            ColorTransfer::Pq => {
+                let lin = c.map(|v| pq_eotf(v) * PQ_PEAK_LIN);
+                let out = apply_color_grade_linear(lin, grade, luma_w, PQ_PEAK_LIN);
+                out.map(|v| pq_oetf((v / PQ_PEAK_LIN).clamp(0.0, 1.0)))
+            }
+            ColorTransfer::Hlg => {
+                let lin = c.map(|v| hlg_inv_oetf(v) * HLG_PEAK_LIN);
+                let out = apply_color_grade_linear(lin, grade, luma_w, HLG_PEAK_LIN);
+                out.map(|v| hlg_oetf((v * HLG_SDR_WHITE).clamp(0.0, 1.0)))
+            }
+        };
     };
 
     // 1. Inverse EOTF into display-referred linear RGB (nits).
@@ -232,16 +617,11 @@ pub fn apply_output_color(rgb: [f64; 3], color: YuvColor, mode: OutputColorMode)
             -0.0181508 * r - 0.1005789 * g + 1.1187297 * b,
         ];
     }
-    let y709 = (0.2126 * rgb_sdr[0] + 0.7152 * rgb_sdr[1] + 0.0722 * rgb_sdr[2]).clamp(0.0, 1.0);
-    let min_c = rgb_sdr[0].min(rgb_sdr[1]).min(rgb_sdr[2]);
-    if min_c < 0.0 {
-        let t = y709 / (y709 - min_c).max(1e-7);
-        rgb_sdr = rgb_sdr.map(|c| y709 + (c - y709) * t);
-    }
-    let max_c = rgb_sdr[0].max(rgb_sdr[1]).max(rgb_sdr[2]);
-    if max_c > 1.0 {
-        let t = (1.0 - y709) / (max_c - y709).max(1e-7);
-        rgb_sdr = rgb_sdr.map(|c| y709 + (c - y709) * t);
+    rgb_sdr = soft_gamut_clip(rgb_sdr, [0.2126, 0.7152, 0.0722], 1.0);
+
+    // 3b. Optional single-pass linear color grade in SDR BT.709 light (no duplicate EOTF/OETF).
+    if graded {
+        rgb_sdr = apply_color_grade_linear(rgb_sdr, grade, [0.2126, 0.7152, 0.0722], 1.0);
     }
 
     // 4. BT.709 OETF into nonlinear SDR R'G'B'.
@@ -556,7 +936,12 @@ pub(crate) mod tests {
         let sample = [0.25, 0.55, 0.85];
         for op in [ToneMapOperator::Bt2390, ToneMapOperator::ReinhardExtended] {
             assert_eq!(
-                apply_output_color(sample, sdr, OutputColorMode::ToneMapSdr(op)),
+                apply_output_color(
+                    sample,
+                    sdr,
+                    OutputColorMode::ToneMapSdr(op),
+                    ColorGrade::IDENTITY
+                ),
                 sample
             );
             assert_eq!(
@@ -588,7 +973,12 @@ pub(crate) mod tests {
 
         for color in hdr_cases {
             assert_eq!(
-                apply_output_color(sample, color, OutputColorMode::Passthrough),
+                apply_output_color(
+                    sample,
+                    color,
+                    OutputColorMode::Passthrough,
+                    ColorGrade::IDENTITY
+                ),
                 sample
             );
             assert_eq!(
@@ -601,11 +991,14 @@ pub(crate) mod tests {
                 assert_eq!(effective_delivery_matrix(color, mode), YuvMatrix::Bt709);
 
                 // Black stays exact black and neutral ramp stays strictly bounded and monotonic.
-                assert_eq!(apply_output_color([0.0; 3], color, mode), [0.0; 3]);
+                assert_eq!(
+                    apply_output_color([0.0; 3], color, mode, ColorGrade::IDENTITY),
+                    [0.0; 3]
+                );
                 let mut prev = -1.0f64;
                 for step in 0..=100 {
                     let v = f64::from(step) / 100.0;
-                    let out = apply_output_color([v; 3], color, mode);
+                    let out = apply_output_color([v; 3], color, mode, ColorGrade::IDENTITY);
                     assert!(
                         out.iter()
                             .all(|&c| c.is_finite() && (0.0..=1.0).contains(&c))
@@ -628,7 +1021,7 @@ pub(crate) mod tests {
 
                 // Out-of-BT.709-gamut BT.2020 primaries stay finite and inside [0, 1].
                 for primary in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
-                    let out = apply_output_color(primary, color, mode);
+                    let out = apply_output_color(primary, color, mode, ColorGrade::IDENTITY);
                     assert!(
                         out.iter()
                             .all(|&c| c.is_finite() && (0.0..=1.0).contains(&c)),
@@ -644,6 +1037,7 @@ pub(crate) mod tests {
             [0.5; 3],
             hlg,
             OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
+            ColorGrade::IDENTITY,
         );
         let expected_mid = bt709_oetf((1000.0 * (1.0f64 / 12.0).powf(1.2)) / SDR_WHITE_NITS);
         assert!(
@@ -667,5 +1061,251 @@ pub(crate) mod tests {
         assert_eq!(downsample_p010_to_u8(1023 << 6, true, false), 255);
         assert_eq!(downsample_p010_to_u8(512 << 6, true, true), 128);
         assert_eq!(downsample_p010_to_u8(1023 << 6, true, true), 255);
+    }
+
+    #[test]
+    fn color_grade_preset_roundtrip_and_validation() {
+        assert_eq!(ColorGradePreset::all().len(), 6);
+        assert_eq!(ColorGradePreset::default(), ColorGradePreset::None);
+        assert_eq!(ColorGrade::default(), ColorGrade::IDENTITY);
+        assert!(ColorGrade::IDENTITY.is_identity());
+
+        for &preset in ColorGradePreset::all() {
+            let name = preset.as_str();
+            assert_eq!(preset.to_string(), name);
+            assert_eq!(name.parse::<ColorGradePreset>().unwrap(), preset);
+
+            let json = serde_json::to_string(&preset).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            assert_eq!(
+                serde_json::from_str::<ColorGradePreset>(&json).unwrap(),
+                preset
+            );
+
+            let grade = ColorGrade::from_preset(preset);
+            assert_eq!(ColorGrade::from(preset), grade);
+            assert_eq!(grade.validated().unwrap(), grade);
+            assert_eq!(grade.is_identity(), preset == ColorGradePreset::None);
+        }
+
+        for bad in ["", "sunny", "HarshSun", "harsh_sun", "auto", "off"] {
+            assert!(
+                bad.parse::<ColorGradePreset>().is_err(),
+                "expected invalid preset {bad:?} to be rejected"
+            );
+        }
+
+        // Validation rejects NaN, +/-Inf, and out-of-range values on every field.
+        type FieldCase = (&'static str, fn(&mut ColorGrade, f32), f32, f32);
+        let cases: &[FieldCase] = &[
+            ("exposure_ev", |g, v| g.exposure_ev = v, -2.01, 2.01),
+            ("contrast", |g, v| g.contrast = v, -0.51, 0.51),
+            ("highlights", |g, v| g.highlights = v, -1.01, 1.01),
+            ("shadows", |g, v| g.shadows = v, -1.01, 1.01),
+            ("saturation", |g, v| g.saturation = v, -1.01, 1.01),
+            ("vibrance", |g, v| g.vibrance = v, -1.01, 1.01),
+            ("temperature", |g, v| g.temperature = v, -1.01, 1.01),
+            ("tint", |g, v| g.tint = v, -1.01, 1.01),
+        ];
+        for &(field, set, lo, hi) in cases {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut g = ColorGrade::IDENTITY;
+                set(&mut g, bad);
+                assert!(
+                    matches!(g.validated(), Err(ColorGradeError::NonFinite { field: f, .. }) if f == field),
+                    "expected NonFinite on {field} for {bad}"
+                );
+            }
+            for bad in [lo, hi] {
+                let mut g = ColorGrade::IDENTITY;
+                set(&mut g, bad);
+                assert!(
+                    matches!(g.validated(), Err(ColorGradeError::OutOfRange { field: f, .. }) if f == field),
+                    "expected OutOfRange on {field} for {bad}"
+                );
+            }
+        }
+
+        // HLG reference white constant and exact OETF/inv-OETF inverse roundtrip.
+        assert!((HLG_SDR_WHITE - hlg_inv_oetf(0.75)).abs() < 1e-12);
+        for step in 0..=100 {
+            let e = f64::from(step) / 100.0;
+            let rt = hlg_oetf(hlg_inv_oetf(e));
+            assert!((rt - e).abs() < 1e-12, "HLG roundtrip drift at {e}: {rt}");
+        }
+
+        #[cfg(feature = "gpu")]
+        {
+            let sdr = YuvColor::default();
+            assert_eq!(yuv_flags(sdr, OutputColorMode::Passthrough, false), 0);
+            assert_eq!(yuv_flags(sdr, OutputColorMode::Passthrough, true), 0);
+
+            let pq = YuvColor {
+                matrix: YuvMatrix::Bt2020Ncl,
+                samples: YuvSampleFormat::P010,
+                transfer: ColorTransfer::Pq,
+                primaries: ColorPrimaries::Bt2020,
+                ..Default::default()
+            };
+            let ungraded = yuv_flags(pq, OutputColorMode::Passthrough, false);
+            let graded = yuv_flags(pq, OutputColorMode::Passthrough, true);
+            assert_eq!((ungraded >> 4) & 0x1f, 0);
+            assert_eq!((graded >> 4) & 3, ColorTransfer::Pq as u32);
+            assert_eq!((graded >> 6) & 1, 1);
+            assert_eq!((graded >> 7) & 3, 0);
+        }
+    }
+
+    #[test]
+    fn color_grade_identity_exactness_bounds_and_directional_checks() {
+        let sdr = YuvColor::default();
+        let pq = YuvColor {
+            matrix: YuvMatrix::Bt2020Ncl,
+            samples: YuvSampleFormat::P010,
+            transfer: ColorTransfer::Pq,
+            primaries: ColorPrimaries::Bt2020,
+            ..Default::default()
+        };
+        let hlg = YuvColor {
+            transfer: ColorTransfer::Hlg,
+            ..pq
+        };
+        let bt2020_sdr = YuvColor {
+            transfer: ColorTransfer::Sdr,
+            ..pq
+        };
+
+        // 1. Identity exactness across SDR, PQ, HLG, and tone-mapped HDR.
+        let sample = [0.23, 0.51, 0.87];
+        for color in [sdr, pq, hlg, bt2020_sdr] {
+            assert_eq!(
+                apply_output_color(
+                    sample,
+                    color,
+                    OutputColorMode::Passthrough,
+                    ColorGrade::IDENTITY
+                ),
+                sample
+            );
+        }
+
+        // 2. Finite [0, 1] bounds, black preservation, and neutral-ramp monotonicity for every preset.
+        let modes = [
+            (sdr, OutputColorMode::Passthrough),
+            (pq, OutputColorMode::Passthrough),
+            (hlg, OutputColorMode::Passthrough),
+            (pq, OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390)),
+            (
+                hlg,
+                OutputColorMode::ToneMapSdr(ToneMapOperator::ReinhardExtended),
+            ),
+        ];
+        for &preset in ColorGradePreset::all() {
+            let grade = ColorGrade::from_preset(preset);
+            for (color, mode) in modes {
+                assert_eq!(apply_output_color([0.0; 3], color, mode, grade), [0.0; 3]);
+                let luma_w = if matches!(mode, OutputColorMode::Passthrough)
+                    && color.primaries == ColorPrimaries::Bt2020
+                {
+                    [0.2627, 0.6780, 0.0593]
+                } else {
+                    [0.2126, 0.7152, 0.0722]
+                };
+                let mut prev_y = -1.0f64;
+                for step in 0..=100 {
+                    let v = f64::from(step) / 100.0;
+                    let out = apply_output_color([v; 3], color, mode, grade);
+                    assert!(
+                        out.iter()
+                            .all(|&c| c.is_finite() && (0.0..=1.0).contains(&c)),
+                        "out-of-bounds output for {preset:?}/{color:?}/{mode:?} at {v}: {out:?}"
+                    );
+                    let y = out[0] * luma_w[0] + out[1] * luma_w[1] + out[2] * luma_w[2];
+                    assert!(
+                        y + 1e-9 >= prev_y,
+                        "luminance inversion for {preset:?}/{color:?}/{mode:?} at {v}: {prev_y} -> {y}"
+                    );
+                    prev_y = y;
+                }
+                for primary in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+                    let out = apply_output_color(primary, color, mode, grade);
+                    assert!(
+                        out.iter()
+                            .all(|&c| c.is_finite() && (0.0..=1.0).contains(&c)),
+                        "out-of-bounds primary for {preset:?}/{color:?}/{mode:?}: {out:?}"
+                    );
+                }
+            }
+        }
+
+        // 3. HDR passthrough preserves specular headroom above SDR white (never hard-clips at 1.0).
+        let pq_sdr_white = pq_oetf(SDR_WHITE_NITS / 10_000.0);
+        let pq_1000_nits = pq_oetf(1000.0 / 10_000.0);
+        let pq_harsh = apply_output_color(
+            [pq_1000_nits; 3],
+            pq,
+            OutputColorMode::Passthrough,
+            ColorGrade::from_preset(ColorGradePreset::HarshSun),
+        );
+        assert!(
+            pq_harsh[1] > pq_sdr_white && pq_harsh[1] < pq_1000_nits,
+            "PQ HarshSun should recover 1000-nit highlight while preserving HDR headroom above SDR white ({pq_sdr_white}): {pq_harsh:?}"
+        );
+        let hlg_harsh = apply_output_color(
+            [0.95; 3],
+            hlg,
+            OutputColorMode::Passthrough,
+            ColorGrade::from_preset(ColorGradePreset::HarshSun),
+        );
+        assert!(
+            hlg_harsh[1] > 0.75 && hlg_harsh[1] < 0.95,
+            "HLG HarshSun should recover 95% highlight while staying above 75% SDR white: {hlg_harsh:?}"
+        );
+
+        // 4. Directional sanity checks on SDR BT.709.
+        let sdr_grade = |rgb: [f64; 3], preset: ColorGradePreset| {
+            apply_output_color(
+                rgb,
+                sdr,
+                OutputColorMode::Passthrough,
+                ColorGrade::from_preset(preset),
+            )
+        };
+        let luma709 = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let chroma = |c: [f64; 3]| c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+
+        // HarshSun: compresses bright highlights, lifts dark shadows, warms neutrals.
+        assert!(luma709(sdr_grade([0.92; 3], ColorGradePreset::HarshSun)) < 0.90);
+        assert!(luma709(sdr_grade([0.20; 3], ColorGradePreset::HarshSun)) > 0.22);
+        let harsh_mid = sdr_grade([0.5; 3], ColorGradePreset::HarshSun);
+        assert!(harsh_mid[0] > harsh_mid[2]);
+
+        // Night: lifts shadows & midtone exposure, warms cool floodlights.
+        assert!(luma709(sdr_grade([0.18; 3], ColorGradePreset::Night)) > 0.23);
+        assert!(luma709(sdr_grade([0.45; 3], ColorGradePreset::Night)) > 0.50);
+        let night_mid = sdr_grade([0.5; 3], ColorGradePreset::Night);
+        assert!(night_mid[0] > night_mid[2]);
+
+        // Indoor: increases dark-mid contrast spread and shifts neutral slightly magenta/warm vs green.
+        let indoor_dark = luma709(sdr_grade([0.22; 3], ColorGradePreset::Indoor));
+        let indoor_mid = luma709(sdr_grade([0.55; 3], ColorGradePreset::Indoor));
+        assert!(
+            (indoor_mid - indoor_dark) > (0.55 - 0.22) + 0.02,
+            "Indoor dark-mid contrast spread did not increase: {indoor_dark}..{indoor_mid}"
+        );
+        let indoor_neutral = sdr_grade([0.5; 3], ColorGradePreset::Indoor);
+        assert!(indoor_neutral[0] > indoor_neutral[1]);
+
+        // Vivid: boosts midtone chroma on muted colors.
+        let muted = [0.55, 0.45, 0.35];
+        assert!(
+            chroma(sdr_grade(muted, ColorGradePreset::Vivid)) > chroma(muted) + 0.05,
+            "Vivid should boost midtone chroma"
+        );
+
+        // Daylight: boosts muted pitch-green vibrance and preserves highlight headroom.
+        let pitch = [0.35, 0.52, 0.34];
+        assert!(chroma(sdr_grade(pitch, ColorGradePreset::Daylight)) > chroma(pitch) + 0.02);
+        assert!(luma709(sdr_grade([0.95; 3], ColorGradePreset::Daylight)) < 0.95);
     }
 }

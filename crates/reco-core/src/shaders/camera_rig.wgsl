@@ -34,9 +34,11 @@ struct CameraRigUniforms {
     rig_meta: vec4<u32>,
     // [blend_width_rad, show_seam_line, 0, 0]
     seam: vec4<f32>,
-    // Current camera's YUV color transfer & sampling flags
+    // Current camera's YUV color transfer, linear grading & sampling flags
     color_scale: vec4<f32>,
     color_offset: vec4<f32>,
+    grade_tone: vec4<f32>,
+    grade_color: vec4<f32>,
     flags: vec4<u32>,
     // StreamLayout UV transform for current camera: [u_scale, v_scale, u_off, v_off]
     uv_xform: vec4<f32>,
@@ -181,7 +183,7 @@ fn fs_main(in: FsVertexOut) -> @location(0) vec4<f32> {
     // maps displayed stream UVs (and RGSS footprints) into raw stored texture space.
     var rgb = sample_video_aa_clamped(mapped_uv, ddx, ddy, u.flags, u.uv_clamp).rgb;
     rgb = apply_color_transfer(rgb, u.color_scale.xyz, u.color_offset.xyz);
-    rgb = apply_output_color(rgb, u.flags.w);
+    rgb = apply_output_color(rgb, u.flags.w, u.grade_tone, u.grade_color);
 
     // Optional debug seam indicator right on the Voronoi bisector (delta ~ 0).
     if u.seam.y > 0.5 && has_second && delta < 0.012 {

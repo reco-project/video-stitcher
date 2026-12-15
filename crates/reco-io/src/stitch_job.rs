@@ -39,7 +39,7 @@ use reco_core::calibration::{Calibration, FrameSync};
 use reco_core::geometry::RenderPose;
 use reco_core::projection::{FitMapRequest, SEAM_OFFSET_RANGE, SphericalMap};
 use reco_core::render::color::{
-    OutputColorMode, ToneMapOperator, YuvColor, YuvMatrix, effective_delivery_matrix,
+    ColorGrade, OutputColorMode, ToneMapOperator, YuvColor, YuvMatrix, effective_delivery_matrix,
 };
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::{FrameProgress, RunCompletion, Session, SessionError, SinkOptions};
@@ -321,6 +321,8 @@ pub struct StitchConfig {
     pub bit_depth: BitDepthPolicy,
     /// HDR-to-SDR tone-mapping policy (`Auto`, `Off`, `Bt2390`, or `Reinhard`).
     pub tone_map: ToneMapPolicy,
+    /// Optional single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
+    pub color_grade: ColorGrade,
     /// Output quality preset or numeric value (`0..=100`).
     pub quality: Quality,
     /// Output container (`None` = inferred from output path / URL).
@@ -506,6 +508,10 @@ pub fn run_stitch_job(
     if config.max_frames == Some(0) {
         return Err(StitchError::Other("max_frames must be at least 1".into()));
     }
+    config
+        .color_grade
+        .validated()
+        .map_err(|e| StitchError::Other(e.to_string()))?;
 
     crate::init();
     let start = Instant::now();
@@ -646,6 +652,10 @@ pub fn run_stitch_job(
 
     session.set_show_seam_line(config.show_seam_line);
     session.set_output_color_mode(plan.output_color_mode);
+    session.set_color_grade(config.color_grade)?;
+    if !config.color_grade.is_identity() {
+        log::info!("Enabled single-pass linear color grading");
+    }
     if let Some(chart) = resolved_chart {
         session.set_output_chart_override(Some(chart))?;
     }
@@ -3786,5 +3796,93 @@ mod tests {
         let bench = res.benchmark.as_ref().expect("benchmark report emitted");
         assert_eq!(bench.input.codec.as_deref(), Some("hevc"));
         assert!(bench.input.codecs.is_none());
+    }
+
+    #[test]
+    fn stitch_job_validates_color_grade_and_applies_preset() {
+        use reco_core::render::color::ColorGradePreset;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("graded.mp4");
+        let interrupted = Arc::new(AtomicBool::new(false));
+
+        // 1. Invalid ColorGrade (NaN and out-of-range) fails fast before opening files.
+        for bad_grade in [
+            ColorGrade {
+                exposure_ev: f32::NAN,
+                ..ColorGrade::IDENTITY
+            },
+            ColorGrade {
+                contrast: 1.5,
+                ..ColorGrade::IDENTITY
+            },
+        ] {
+            let err = run_stitch_job(
+                StitchInput::supplied(SyntheticSource {
+                    size: (64, 64),
+                    frames: 2,
+                    emitted: 0,
+                    nv12: false,
+                    native: false,
+                    fail_at_end: false,
+                    stopped: Arc::new(AtomicBool::new(false)),
+                }),
+                stereo_cal(64, 64).into(),
+                &out,
+                StitchConfig {
+                    cpu_stitch: true,
+                    color_grade: bad_grade,
+                    ..Default::default()
+                },
+                StitchHooks::default(),
+                &interrupted,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("color grade"),
+                "unexpected error for invalid color_grade: {err}"
+            );
+            assert!(!out.exists(), "invalid color_grade must not create output");
+        }
+
+        // 2. Valid preset applies cleanly to the Session and completes export.
+        let expected_grade = ColorGrade::from_preset(ColorGradePreset::Daylight);
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let observed_hook = observed.clone();
+        let res = run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (64, 64),
+                frames: 3,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(64, 64).into(),
+            &out,
+            StitchConfig {
+                cpu_stitch: true,
+                codec: Some(Codec::H264),
+                color_grade: expected_grade,
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 64,
+                    fixed_pose: None,
+                },
+                ..Default::default()
+            },
+            StitchHooks {
+                on_session: Some(Box::new(move |session, _| {
+                    *observed_hook.lock().unwrap() = Some(session.color_grade());
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+            &interrupted,
+        )
+        .unwrap();
+        assert_eq!(res.frames_processed, 3);
+        assert_eq!(*observed.lock().unwrap(), Some(expected_grade));
     }
 }

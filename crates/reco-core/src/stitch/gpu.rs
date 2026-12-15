@@ -16,7 +16,7 @@ use crate::gpu::yuv_converter::{YuvConvertError, YuvConverter};
 use crate::gpu::{GpuContext, readback_rgba_sync};
 use crate::projection::SphericalMap;
 use crate::render::color::{
-    OutputColorMode, YuvColor, YuvMatrix, YuvSampleFormat, effective_delivery_matrix,
+    ColorGrade, OutputColorMode, YuvColor, YuvMatrix, YuvSampleFormat, effective_delivery_matrix,
 };
 use crate::render::planes::Nv12Planes;
 use crate::render::renderer::{
@@ -46,7 +46,7 @@ const LENS_PREVIEW_WGSL: &str = concat!(
     include_str!("../shaders/video_sampling.wgsl"),
     include_str!("../shaders/lens_mapping.wgsl"),
     r#"
-struct LensPreviewUniforms { intrinsics: vec4<f32>, dist: vec4<f32>, flags: vec4<u32>, params: vec4<f32> };
+struct LensPreviewUniforms { intrinsics: vec4<f32>, dist: vec4<f32>, flags: vec4<u32>, params: vec4<f32>, grade_tone: vec4<f32>, grade_color: vec4<f32> };
 @group(0) @binding(0) var t_y: texture_2d<f32>;
 @group(0) @binding(1) var t_u: texture_2d<f32>;
 @group(0) @binding(2) var t_v: texture_2d<f32>;
@@ -65,7 +65,7 @@ struct LensVertexOut { @builtin(position) clip_position: vec4<f32>, @location(0)
     if !(sample_uv.x >= 0.0 && sample_uv.x <= 1.0 && sample_uv.y >= 0.0 && sample_uv.y <= 1.0) {
         return vec4<f32>(0.0);
     }
-    let rgb = apply_output_color(sample_video_aa(sample_uv, ddx, ddy, u.flags).rgb, u.flags.w);
+    let rgb = apply_output_color(sample_video_aa(sample_uv, ddx, ddy, u.flags).rgb, u.flags.w, u.grade_tone, u.grade_color);
     return vec4<f32>(rgb, 1.0);
 }
 "#
@@ -78,17 +78,15 @@ struct LensPreviewUniforms {
     dist: [f32; 4],
     flags: [u32; 4],
     params: [f32; 4],
+    grade_tone: [f32; 4],
+    grade_color: [f32; 4],
 }
 
 struct LensPreviewState {
     shader: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
     uniform: (wgpu::Buffer, wgpu::BindGroup),
-    pipelines: Option<(
-        wgpu::TextureFormat,
-        wgpu::RenderPipeline,
-        Option<wgpu::RenderPipeline>,
-    )>,
+    pipelines: Option<(wgpu::TextureFormat, [Option<wgpu::RenderPipeline>; 4])>,
 }
 
 impl LensPreviewState {
@@ -118,8 +116,9 @@ impl LensPreviewState {
         dev: &wgpu::Device,
         format: wgpu::TextureFormat,
         extended: bool,
+        graded: bool,
     ) -> &wgpu::RenderPipeline {
-        let make = |ext| {
+        let make = |ext, grd| {
             fullscreen_pipeline(
                 dev,
                 "lens_preview_pipeline",
@@ -128,18 +127,15 @@ impl LensPreviewState {
                 ("vs_main", "fs_main"),
                 format,
                 None,
-                video_compilation_options(ext),
+                video_compilation_options(ext, grd),
             )
         };
         if self.pipelines.as_ref().is_none_or(|p| p.0 != format) {
-            self.pipelines = Some((format, make(false), None));
+            self.pipelines = Some((format, [None, None, None, None]));
         }
-        let (_, base, ext) = self.pipelines.as_mut().expect("populated");
-        if extended {
-            ext.get_or_insert_with(|| make(true))
-        } else {
-            base
-        }
+        let (_, slots) = self.pipelines.as_mut().expect("populated");
+        let idx = usize::from(extended) | (usize::from(graded) << 1);
+        slots[idx].get_or_insert_with(|| make(extended, graded))
     }
 }
 
@@ -227,12 +223,13 @@ pub struct GpuExecutor {
     output_format: wgpu::TextureFormat,
     pub(crate) color: YuvColor,
     pub(crate) output_color_mode: OutputColorMode,
+    pub(crate) color_grade: ColorGrade,
     pub(crate) orientations: Vec<u32>,
     pub(crate) show_seam_line: bool,
     output_chart_override: Option<SphericalMap>,
 
     video_pipeline: wgpu::RenderPipeline,
-    extended_pipeline: OnceLock<wgpu::RenderPipeline>,
+    variant_pipelines: [OnceLock<wgpu::RenderPipeline>; 3],
     video_program: GpuProgram,
     video_shader: wgpu::ShaderModule,
     video_layout: wgpu::PipelineLayout,
@@ -349,7 +346,7 @@ impl GpuExecutor {
             (program.vs_entry, program.fs_entry),
             config.output_format,
             Some(program.blend),
-            video_compilation_options(false),
+            video_compilation_options(false, false),
         );
         let sampler = video_sampler(device);
         let (uniform_size, slot_count) = match program.pass {
@@ -402,11 +399,12 @@ impl GpuExecutor {
                 ..Default::default()
             },
             output_color_mode: OutputColorMode::Passthrough,
+            color_grade: ColorGrade::IDENTITY,
             orientations,
             show_seam_line: false,
             output_chart_override: None,
             video_pipeline,
-            extended_pipeline: OnceLock::new(),
+            variant_pipelines: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
             video_program: program,
             video_shader,
             video_layout,
@@ -464,6 +462,21 @@ impl GpuExecutor {
             let matrix = effective_delivery_matrix(self.color, self.output_color_mode);
             self.set_delivery_matrix(matrix);
         }
+    }
+
+    /// Active single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
+    pub fn color_grade(&self) -> ColorGrade {
+        self.color_grade
+    }
+
+    /// Configure single-pass linear color grading (validated before applying).
+    pub fn set_color_grade(&mut self, grade: ColorGrade) -> Result<(), PipelineError> {
+        self.color_grade = grade
+            .validated()
+            .map_err(|e| PipelineError::InvalidConfig {
+                reason: e.to_string(),
+            })?;
+        Ok(())
     }
 
     pub(crate) fn set_output_chart_override(
@@ -860,6 +873,8 @@ impl GpuExecutor {
         }
         let (tex_bg, sampling) = frame.lens_camera(device, camera)?;
         let (w, h) = (lens.width as f32, lens.height as f32);
+        let graded = !self.color_grade.is_identity();
+        let (grade_tone, grade_color) = self.color_grade.gpu_params();
         let uniforms = LensPreviewUniforms {
             intrinsics: [
                 lens.fx as f32 / w,
@@ -868,8 +883,10 @@ impl GpuExecutor {
                 lens.cy as f32 / h,
             ],
             dist: lens.distortion.map(|d| d as f32),
-            flags: sampling.flags(0, self.output_color_mode),
+            flags: sampling.flags(0, self.output_color_mode, graded),
             params: [lens.correction, 0.0, 0.0, 0.0],
+            grade_tone,
+            grade_color,
         };
         let state = self.lens_preview.get_or_insert_with(|| {
             LensPreviewState::new(device, &self.texture_layout, &self.uniform_layout)
@@ -893,7 +910,8 @@ impl GpuExecutor {
         let pipeline = state.pipeline(
             device,
             output_format,
-            sampling.extended(self.output_color_mode),
+            sampling.extended(self.output_color_mode, graded),
+            graded,
         );
         {
             let mut pass = begin_clear_pass(&mut enc, "lens_preview_pass", &view);
@@ -1116,11 +1134,14 @@ impl GpuExecutor {
         self.clear_delivery();
     }
 
-    fn video_pipeline(&self, extended: bool) -> &wgpu::RenderPipeline {
-        if !extended {
-            return &self.video_pipeline;
-        }
-        self.extended_pipeline.get_or_init(|| {
+    fn video_pipeline(&self, extended: bool, graded: bool) -> &wgpu::RenderPipeline {
+        let slot = match (extended, graded) {
+            (false, false) => return &self.video_pipeline,
+            (true, false) => 0,
+            (false, true) => 1,
+            (true, true) => 2,
+        };
+        self.variant_pipelines[slot].get_or_init(|| {
             fullscreen_pipeline(
                 self.gpu.device(),
                 "stitch_render_pipeline",
@@ -1129,7 +1150,7 @@ impl GpuExecutor {
                 (self.video_program.vs_entry, self.video_program.fs_entry),
                 self.output_format,
                 Some(self.video_program.blend),
-                video_compilation_options(true),
+                video_compilation_options(extended, graded),
             )
         })
     }
@@ -1259,6 +1280,8 @@ impl GpuExecutor {
     ) -> wgpu::CommandEncoder {
         let aspect = f64::from(self.viewport_size.width) / f64::from(self.viewport_size.height);
         let target_view = target_view.unwrap_or_else(|| &self.output_target().1);
+        let graded = !self.color_grade.is_identity();
+        let (grade_tone, grade_color) = self.color_grade.gpu_params();
         let draw_count = if chart.validate().is_err() {
             0
         } else if let Projection::CameraRig(rig) = &self.calibration.projection {
@@ -1297,7 +1320,9 @@ impl GpuExecutor {
                     n,
                     rig.blend_width_rad,
                     self.show_seam_line,
-                    samp.flags(i as u32, self.output_color_mode),
+                    grade_tone,
+                    grade_color,
+                    samp.flags(i as u32, self.output_color_mode, graded),
                     uv_xform,
                     uv_clamp,
                     cams_gpu,
@@ -1317,7 +1342,9 @@ impl GpuExecutor {
                 aspect,
                 [1.0, 1.0, 1.0, 0.0],
                 [0.0; 4],
-                samp.flags(0, self.output_color_mode),
+                grade_tone,
+                grade_color,
+                samp.flags(0, self.output_color_mode, graded),
                 uv_xform,
                 uv_clamp,
             );
@@ -1334,7 +1361,8 @@ impl GpuExecutor {
                 label: Some("stitch_frame"),
             });
         let pipeline = self.video_pipeline(
-            (0..self.streams.len()).any(|i| camera(i).1.extended(self.output_color_mode)),
+            (0..self.streams.len()).any(|i| camera(i).1.extended(self.output_color_mode, graded)),
+            graded,
         );
         #[cfg(feature = "profiling")]
         {
@@ -1802,7 +1830,7 @@ mod tests {
                 std::mem::size_of::<crate::projection::camera_rig::CameraRigUniforms>(),
                 std::mem::size_of::<crate::projection::spherical_map::MonoSurfaceUniforms>(),
             ),
-            (64, 96, 656, 320),
+            (96, 96, 688, 352),
         );
 
         let p0 = RenderPose::default();
@@ -2039,10 +2067,10 @@ mod tests {
                 .lens_preview
                 .as_ref()
                 .and_then(|s| s.pipelines.as_ref())
-                .is_some_and(|p| p.2.is_some());
+                .is_some_and(|p| p.1[1].is_some());
             assert_eq!(
                 ext,
-                crate::render::color::yuv_flags(color, OutputColorMode::Passthrough) != 0
+                crate::render::color::yuv_flags(color, OutputColorMode::Passthrough, false) != 0
             );
         }
         gpu.device()
@@ -2280,6 +2308,287 @@ mod tests {
             .unwrap();
         let lens_rgba = readback_rgba_sync(&gpu, &lens_tex, None).unwrap();
         assert!(lens_rgba.iter().any(|&v| v > 0));
+    }
+
+    #[test]
+    fn color_grading_identity_bit_exact_and_cpu_gpu_parity() {
+        use crate::render::color::{
+            ColorGrade, ColorGradePreset, ColorPrimaries, ColorTransfer, ToneMapOperator,
+        };
+        use crate::stitch::CpuExecutor;
+
+        let Some(gpu) = gpu_or_skip() else { return };
+        let (pw, ph) = (64u32, 32u32);
+        let pose = RenderPose::default();
+
+        let stereo_cal = Calibration::new(
+            vec![Lens::flat(pw, ph); 2],
+            crate::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+            Framing::default(),
+        );
+        let mono_cal = Calibration::new(
+            vec![Lens::flat(pw, ph)],
+            crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
+            Framing::default(),
+        );
+
+        // 1. Identity bit-exactness, zero-cost ungraded pipeline bypass, and dynamic Session toggling.
+        for (cal, stream_sizes) in [
+            (stereo_cal.clone(), vec![(pw, ph); 2]),
+            (mono_cal.clone(), vec![(pw, ph)]),
+        ] {
+            let mut g = mk_exec(
+                &gpu,
+                cal.clone(),
+                (pw, ph),
+                stream_sizes.clone(),
+                InputFormat::Nv12,
+            );
+            let cam_img = Arc::new(Nv12Data {
+                size: (pw, ph),
+                y: vec![126u8; (pw * ph) as usize],
+                uv: [96u8, 168u8].repeat((pw * ph / 4) as usize),
+            });
+            let frames = FrameSet::Nv12(vec![cam_img; stream_sizes.len()]);
+
+            let baseline = {
+                let cmd = g.render_frame_set(&frames, pose).unwrap();
+                readback(&g, cmd)
+            };
+            assert!(
+                g.variant_pipelines.iter().all(|p| p.get().is_none()),
+                "identity SDR render must stay on the ungraded baseline pipeline"
+            );
+
+            // Reject invalid parameters at API boundary.
+            let mut bad = ColorGrade::IDENTITY;
+            bad.exposure_ev = f32::NAN;
+            assert!(g.set_color_grade(bad).is_err());
+            assert_eq!(g.color_grade(), ColorGrade::IDENTITY);
+
+            // Enable Daylight grade, verify output changes, then reset to IDENTITY and verify bit-exact match.
+            let daylight = ColorGrade::from_preset(ColorGradePreset::Daylight);
+            g.set_color_grade(daylight).unwrap();
+            assert_eq!(g.color_grade(), daylight);
+            let graded = {
+                let cmd = g.render_frame_set(&frames, pose).unwrap();
+                readback(&g, cmd)
+            };
+            assert_ne!(graded, baseline);
+
+            g.set_color_grade(ColorGrade::IDENTITY).unwrap();
+            let restored = {
+                let cmd = g.render_frame_set(&frames, pose).unwrap();
+                readback(&g, cmd)
+            };
+            assert_eq!(restored, baseline);
+        }
+
+        // 2. SDR 8-bit NV12 CPU vs GPU parity across all non-identity presets on CameraRig + MonoSurface.
+        let sdr_patches: [[u8; 3]; 7] = [
+            [16, 128, 128],  // black
+            [52, 128, 128],  // shadow
+            [126, 128, 128], // midtone
+            [218, 128, 128], // highlight
+            [92, 100, 195],  // warm red jersey
+            [148, 86, 98],   // muted pitch green
+            [84, 190, 114],  // cool blue
+        ];
+        for &preset in &ColorGradePreset::all()[1..] {
+            let grade = ColorGrade::from_preset(preset);
+            for (cal, stream_sizes) in [
+                (stereo_cal.clone(), vec![(pw, ph); 2]),
+                (mono_cal.clone(), vec![(pw, ph)]),
+            ] {
+                let mut g = mk_exec(
+                    &gpu,
+                    cal.clone(),
+                    (pw, ph),
+                    stream_sizes.clone(),
+                    InputFormat::Nv12,
+                );
+                g.set_color_grade(grade).unwrap();
+                let mut c = CpuExecutor::new(cal, vp(pw, ph), stream_sizes.clone(), false).unwrap();
+                c.set_color_grade(grade).unwrap();
+
+                for patch in sdr_patches {
+                    let cam_img = Arc::new(Nv12Data {
+                        size: (pw, ph),
+                        y: vec![patch[0]; (pw * ph) as usize],
+                        uv: [patch[1], patch[2]].repeat((pw * ph / 4) as usize),
+                    });
+                    let frames = FrameSet::Nv12(vec![cam_img.clone(); stream_sizes.len()]);
+                    let cmd = g.render_frame_set(&frames, pose).unwrap();
+                    let gpu_rgba = readback(&g, cmd);
+                    let planes: Vec<_> = (0..stream_sizes.len())
+                        .map(|_| cam_img.as_planes())
+                        .collect();
+                    let cpu_rgba = c.stitch_nv12(&planes, pose).unwrap();
+                    let max_diff = gpu_rgba
+                        .iter()
+                        .zip(&cpu_rgba)
+                        .map(|(&a, &b)| a.abs_diff(b))
+                        .max()
+                        .unwrap_or(0);
+                    assert!(
+                        max_diff <= 1,
+                        "SDR CPU vs GPU grade mismatch for {preset:?} ({} cams) patch {patch:?}: max_diff={max_diff}",
+                        stream_sizes.len()
+                    );
+                }
+            }
+        }
+
+        // 3. 10-bit P010 HDR passthrough (PQ + HLG) and HDR->SDR tone-mapped CPU vs GPU parity.
+        if !gpu
+            .device()
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            return;
+        }
+        let p010_patches: [[u16; 3]; 6] = [
+            [64, 512, 512],  // black
+            [280, 512, 512], // shadow
+            [502, 512, 512], // midtone
+            [760, 512, 512], // HDR highlight
+            [420, 320, 740], // warm red
+            [620, 360, 410], // pitch green
+        ];
+        for transfer in [ColorTransfer::Pq, ColorTransfer::Hlg] {
+            let color = YuvColor {
+                matrix: YuvMatrix::Bt2020Ncl,
+                samples: YuvSampleFormat::P010,
+                transfer,
+                primaries: ColorPrimaries::Bt2020,
+                ..Default::default()
+            };
+            for mode in [
+                OutputColorMode::Passthrough,
+                OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
+                OutputColorMode::ToneMapSdr(ToneMapOperator::ReinhardExtended),
+            ] {
+                for preset in [
+                    ColorGradePreset::HarshSun,
+                    ColorGradePreset::Night,
+                    ColorGradePreset::Vivid,
+                ] {
+                    let grade = ColorGrade::from_preset(preset);
+                    for (cal, stream_sizes) in [
+                        (stereo_cal.clone(), vec![(pw, ph); 2]),
+                        (mono_cal.clone(), vec![(pw, ph)]),
+                    ] {
+                        let mut g = mk_exec(
+                            &gpu,
+                            cal.clone(),
+                            (pw, ph),
+                            stream_sizes.clone(),
+                            InputFormat::P010,
+                        );
+                        g.set_source_color(color);
+                        g.set_output_color_mode(mode);
+                        g.set_color_grade(grade).unwrap();
+
+                        let mut c =
+                            CpuExecutor::new(cal, vp(pw, ph), stream_sizes.clone(), false).unwrap();
+                        c.set_source_color(color);
+                        c.set_output_color_mode(mode);
+                        c.set_color_grade(grade).unwrap();
+
+                        for patch in p010_patches {
+                            let cam_img = Arc::new(P010Data {
+                                size: (pw, ph),
+                                y: vec![patch[0] << 6; (pw * ph) as usize],
+                                uv: [patch[1] << 6, patch[2] << 6].repeat((pw * ph / 4) as usize),
+                            });
+                            let frames = FrameSet::P010(vec![cam_img.clone(); stream_sizes.len()]);
+                            let cmd = g.render_frame_set(&frames, pose).unwrap();
+                            let gpu_rgba = readback(&g, cmd);
+                            let planes: Vec<_> = (0..stream_sizes.len())
+                                .map(|_| cam_img.as_planes())
+                                .collect();
+                            let cpu_rgba = c.stitch_p010(&planes, pose).unwrap();
+                            let max_diff = gpu_rgba
+                                .iter()
+                                .zip(&cpu_rgba)
+                                .map(|(&a, &b)| a.abs_diff(b))
+                                .max()
+                                .unwrap_or(0);
+                            assert!(
+                                max_diff <= 1,
+                                "P010 CPU vs GPU grade mismatch for {transfer:?}/{mode:?}/{preset:?} ({} cams) patch {patch:?}: max_diff={max_diff}",
+                                stream_sizes.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 10-bit P010 HLG passthrough with HarshSun preserves 10-bit ramp precision (>500 codes)
+        //    and retains HDR highlight headroom above HLG 75% SDR white.
+        let (rw, rh) = (1024u32, 16u32);
+        let ramp_cal = Calibration::new(
+            vec![Lens::flat(rw, rh)],
+            crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
+            Framing::default(),
+        );
+        let in_codes: Vec<u16> = (0..rw)
+            .map(|x| 64 + ((x * 876) / (rw - 1)) as u16)
+            .collect();
+        let ramp_y: Vec<u16> = (0..rh)
+            .flat_map(|_| in_codes.iter().map(|&code| code << 6))
+            .collect();
+        let ramp_frame = FrameSet::P010(vec![Arc::new(P010Data {
+            size: (rw, rh),
+            y: ramp_y,
+            uv: vec![512u16 << 6; (rw * rh / 2) as usize],
+        })]);
+        let hlg = YuvColor {
+            matrix: YuvMatrix::Bt2020Ncl,
+            samples: YuvSampleFormat::P010,
+            transfer: ColorTransfer::Hlg,
+            primaries: ColorPrimaries::Bt2020,
+            ..Default::default()
+        };
+        let mut cfg = GpuExecutorConfig::new(ramp_cal, vec![(rw, rh)], InputFormat::P010);
+        cfg.viewport_size = vp(rw, rh);
+        cfg.output_format = wgpu::TextureFormat::Rgb10a2Unorm;
+        let mut ex = GpuExecutor::new(gpu.clone(), cfg).unwrap();
+        ex.set_output_chart_override(Some(SphericalMap::Cylinder(
+            crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
+        )))
+        .unwrap();
+        ex.set_source_color(hlg);
+        ex.set_color_grade(ColorGrade::from_preset(ColorGradePreset::HarshSun))
+            .unwrap();
+        let cmd = ex.render_frame_set(&ramp_frame, pose).unwrap();
+        let _ = ex.convert_delivery(cmd, Some(0)).unwrap();
+        let mut out_bytes = None;
+        while let Some(frame) = ex.flush_delivery().unwrap() {
+            out_bytes = Some(frame.data.to_vec());
+        }
+        let p010 = out_bytes.expect("flushed graded P010 frame");
+        let mid_row = (rh as usize / 2) * (rw as usize) * 2;
+        let row_slice = &p010[mid_row..mid_row + (rw as usize) * 2];
+        let mut distinct = std::collections::BTreeSet::new();
+        let mut prev_code = 0u16;
+        for px in row_slice.chunks_exact(2) {
+            let code = u16::from_le_bytes([px[0], px[1]]) >> 6;
+            assert!(code >= prev_code, "graded 10-bit HLG ramp inverted");
+            prev_code = code;
+            distinct.insert(code);
+        }
+        assert!(
+            distinct.len() >= 500,
+            "expected >=500 distinct 10-bit codes on graded HLG ramp, got {}",
+            distinct.len()
+        );
+        // Peak HLG pixel stays well above 75% SDR white (code ~721) while compressed below 940.
+        assert!(
+            prev_code > 780 && prev_code < 940,
+            "expected graded HLG peak in (780, 940), got {prev_code}"
+        );
     }
 
     #[cfg(feature = "profiling")]

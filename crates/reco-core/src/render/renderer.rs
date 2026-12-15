@@ -40,7 +40,12 @@ pub(crate) struct VideoSampling {
 }
 
 impl VideoSampling {
-    pub(crate) fn flags(self, camera: u32, mode: super::color::OutputColorMode) -> [u32; 4] {
+    pub(crate) fn flags(
+        self,
+        camera: u32,
+        mode: super::color::OutputColorMode,
+        graded: bool,
+    ) -> [u32; 4] {
         let layout = match self.format {
             InputFormat::Yuv420p => 0u32,
             InputFormat::Nv12 | InputFormat::P010 => 1u32,
@@ -50,12 +55,12 @@ impl VideoSampling {
             camera,
             layout,
             self.orientation,
-            super::color::yuv_flags(self.color, mode),
+            super::color::yuv_flags(self.color, mode, graded),
         ]
     }
 
-    pub(crate) fn extended(self, mode: super::color::OutputColorMode) -> bool {
-        self.format != InputFormat::Rgba && super::color::yuv_flags(self.color, mode) != 0
+    pub(crate) fn extended(self, mode: super::color::OutputColorMode, graded: bool) -> bool {
+        self.format != InputFormat::Rgba && super::color::yuv_flags(self.color, mode, graded) != 0
     }
 }
 
@@ -63,13 +68,20 @@ pub(crate) use super::rotation_to_orientation;
 
 pub(crate) fn video_compilation_options(
     extended: bool,
+    color_grading: bool,
 ) -> wgpu::PipelineCompilationOptions<'static> {
+    const NONE: &[(&str, f64)] = &[];
+    const EXT: &[(&str, f64)] = &[("extended_video_color", 1.0)];
+    const GRADE: &[(&str, f64)] = &[("color_grading", 1.0)];
+    const BOTH: &[(&str, f64)] = &[("extended_video_color", 1.0), ("color_grading", 1.0)];
+    let constants = match (extended, color_grading) {
+        (false, false) => NONE,
+        (true, false) => EXT,
+        (false, true) => GRADE,
+        (true, true) => BOTH,
+    };
     wgpu::PipelineCompilationOptions {
-        constants: if extended {
-            &[("extended_video_color", 1.0)]
-        } else {
-            &[]
-        },
+        constants,
         ..Default::default()
     }
 }

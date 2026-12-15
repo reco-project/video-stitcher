@@ -15,7 +15,7 @@ use crate::gpu::GpuError;
 use crate::projection::SphericalMap;
 #[cfg(feature = "gpu")]
 use crate::render::PipelineError;
-use crate::render::color::{OutputColorMode, YuvColor};
+use crate::render::color::{ColorGrade, OutputColorMode, YuvColor};
 use crate::render::planes::Nv12Planes;
 use crate::render::viewport::ViewportSize;
 use crate::source::StreamLayout;
@@ -200,6 +200,24 @@ impl Executor {
             Self::Cpu(c) => c.output_color_mode,
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.output_color_mode,
+        }
+    }
+
+    /// Active single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
+    pub fn color_grade(&self) -> ColorGrade {
+        match self {
+            Self::Cpu(c) => c.color_grade(),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.color_grade(),
+        }
+    }
+
+    /// Configure single-pass linear color grading (validated before applying).
+    pub fn set_color_grade(&mut self, grade: ColorGrade) -> Result<(), StitchError> {
+        match self {
+            Self::Cpu(c) => c.set_color_grade(grade),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.set_color_grade(grade).map_err(StitchError::from),
         }
     }
 

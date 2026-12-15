@@ -32,8 +32,10 @@ fn apply_color_transfer(rgb: vec3<f32>, scale: vec3<f32>, offset: vec3<f32>) -> 
 
 // ---- YUV → RGB conversion ----
 
-// The common SDR pipeline compiles out matrix, range and P010 selection.
+// The common SDR ungraded pipeline compiles out extended YUV conversion,
+// HDR tone-mapping, and linear color grading completely.
 override extended_video_color: bool = false;
+override color_grading: bool = false;
 
 /// Sample the input planes and return nonlinear R'G'B'.
 ///
@@ -295,6 +297,9 @@ const BT709_BETA_LIN: f32 = 0.08124286;
 
 const HDR_PEAK_NITS: f32 = 1000.0;
 const SDR_WHITE_NITS: f32 = 203.0;
+const HLG_SDR_WHITE: f32 = 0.26496256;
+const PQ_PEAK_LIN: f32 = 10000.0 / SDR_WHITE_NITS;
+const HLG_PEAK_LIN: f32 = 1.0 / HLG_SDR_WHITE;
 const BT2390_E_MAX: f32 = 0.7518271;
 const BT2390_MAX_LUM: f32 = 0.77237025;
 const BT2390_KS: f32 = 0.6585554;
@@ -334,6 +339,16 @@ fn hlg_inv_oetf(e: f32) -> f32 {
     return (exp((e - HLG_C) / HLG_A) + HLG_B) / 12.0;
 }
 
+fn hlg_oetf(l: f32) -> f32 {
+    if l <= 0.0 {
+        return 0.0;
+    }
+    if l <= 1.0 / 12.0 {
+        return sqrt(3.0 * l);
+    }
+    return clamp(HLG_A * log(max(12.0 * l - HLG_B, 1e-12)) + HLG_C, 0.0, 1.0);
+}
+
 fn bt709_eotf(e: f32) -> f32 {
     if e <= 0.0 {
         return 0.0;
@@ -354,15 +369,86 @@ fn bt709_oetf(l: f32) -> f32 {
     return clamp(BT709_ALPHA * safe_pow(l, 0.45) - (BT709_ALPHA - 1.0), 0.0, 1.0);
 }
 
-/// Apply optional single-pass HDR-to-SDR tone-mapping and BT.2020-to-BT.709 gamut compression.
+fn soft_gamut_clip(rgb_in: vec3<f32>, luma_w: vec3<f32>, peak_lin: f32) -> vec3<f32> {
+    var rgb = rgb_in;
+    let y = clamp(dot(rgb, luma_w), 0.0, peak_lin);
+    let min_c = min(rgb.r, min(rgb.g, rgb.b));
+    if min_c < 0.0 {
+        let t = y / max(y - min_c, 1e-7);
+        rgb = vec3<f32>(y) + (rgb - vec3<f32>(y)) * t;
+    }
+    let max_c = max(rgb.r, max(rgb.g, rgb.b));
+    if max_c > peak_lin {
+        let t = (peak_lin - y) / max(max_c - y, 1e-7);
+        rgb = vec3<f32>(y) + (rgb - vec3<f32>(y)) * t;
+    }
+    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(peak_lin));
+}
+
+// Single-pass linear-light color grading (SYNC_WITH `render/color.rs`).
+// grade_tone  = [exposure_ev, contrast, highlights, shadows]
+// grade_color = [saturation, vibrance, temperature, tint]
+fn apply_color_grade_linear(
+    rgb_in: vec3<f32>,
+    grade_tone: vec4<f32>,
+    grade_color: vec4<f32>,
+    luma_w: vec3<f32>,
+    peak_lin: f32,
+) -> vec3<f32> {
+    var rgb = rgb_in * exp2(grade_tone.x);
+
+    let temp = grade_color.z;
+    let tint = grade_color.w;
+    if temp != 0.0 || tint != 0.0 {
+        let wb = vec3<f32>(
+            exp2(0.25 * temp + 0.08 * tint),
+            exp2(-0.18 * tint),
+            exp2(-0.25 * temp + 0.08 * tint),
+        );
+        let wb_luma = max(dot(wb, luma_w), 1e-7);
+        rgb = rgb * (wb / wb_luma);
+    }
+
+    let y = max(dot(rgb, luma_w), 0.0);
+    if y > 1e-9 {
+        let us = y / 0.18;
+        let w_s = 1.0 / (1.0 + us * us);
+        let uh = y / 0.65;
+        let uh2 = uh * uh;
+        let w_h = uh2 / (1.0 + uh2);
+        let sh_stops = grade_tone.w * 1.2 * w_s + grade_tone.z * w_h;
+        let y_sh = y * exp2(sh_stops);
+        let t = log2(y_sh / 0.18);
+        let s = t / sqrt(1.0 + 0.25 * t * t);
+        let total_gain = exp2(sh_stops + grade_tone.y * s);
+        rgb = rgb * total_gain;
+    }
+
+    let y_c = max(dot(rgb, luma_w), 0.0);
+    let max_c = max(rgb.r, max(rgb.g, rgb.b));
+    let min_c = min(rgb.r, min(rgb.g, rgb.b));
+    let sat_est = (max_c - min_c) / max(max_c, 1e-6);
+    let chroma_scale = max(0.0, 1.0 + grade_color.x + grade_color.y * (1.0 - sat_est));
+    rgb = vec3<f32>(y_c) + (rgb - vec3<f32>(y_c)) * chroma_scale;
+
+    return soft_gamut_clip(rgb, luma_w, peak_lin);
+}
+
+/// Apply optional single-pass HDR-to-SDR tone-mapping, BT.2020-to-BT.709 gamut compression,
+/// and linear-light color grading.
 ///
-/// Compiled out when `extended_video_color` is false, and skipped when tone-map bits (7..=8) are 0.
-fn apply_output_color(rgb: vec3<f32>, color: u32) -> vec3<f32> {
-    if !extended_video_color {
+/// Compiled out when both `extended_video_color` and `color_grading` are false.
+fn apply_output_color(
+    rgb: vec3<f32>,
+    color: u32,
+    grade_tone: vec4<f32>,
+    grade_color: vec4<f32>,
+) -> vec3<f32> {
+    if !extended_video_color && !color_grading {
         return rgb;
     }
-    let op = (color >> 7u) & 3u;
-    if op == 0u {
+    let op = select(0u, (color >> 7u) & 3u, extended_video_color);
+    if op == 0u && !color_grading {
         return rgb;
     }
 
@@ -370,6 +456,25 @@ fn apply_output_color(rgb: vec3<f32>, color: u32) -> vec3<f32> {
     let is_bt2020 = ((color >> 6u) & 1u) != 0u;
     let luma_w = select(vec3<f32>(0.2126, 0.7152, 0.0722), vec3<f32>(0.2627, 0.6780, 0.0593), is_bt2020);
     let c = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    if op == 0u {
+        if transfer == 1u {
+            let lin = vec3<f32>(pq_eotf(c.r), pq_eotf(c.g), pq_eotf(c.b)) * PQ_PEAK_LIN;
+            let out_lin = apply_color_grade_linear(lin, grade_tone, grade_color, luma_w, PQ_PEAK_LIN);
+            let norm = clamp(out_lin / PQ_PEAK_LIN, vec3<f32>(0.0), vec3<f32>(1.0));
+            return vec3<f32>(pq_oetf(norm.r), pq_oetf(norm.g), pq_oetf(norm.b));
+        } else if transfer == 2u {
+            let lin = vec3<f32>(hlg_inv_oetf(c.r), hlg_inv_oetf(c.g), hlg_inv_oetf(c.b)) * HLG_PEAK_LIN;
+            let out_lin = apply_color_grade_linear(lin, grade_tone, grade_color, luma_w, HLG_PEAK_LIN);
+            let norm = clamp(out_lin * HLG_SDR_WHITE, vec3<f32>(0.0), vec3<f32>(1.0));
+            return vec3<f32>(hlg_oetf(norm.r), hlg_oetf(norm.g), hlg_oetf(norm.b));
+        } else {
+            let lin = vec3<f32>(bt709_eotf(c.r), bt709_eotf(c.g), bt709_eotf(c.b));
+            let out_lin = apply_color_grade_linear(lin, grade_tone, grade_color, luma_w, 1.0);
+            let norm = clamp(out_lin, vec3<f32>(0.0), vec3<f32>(1.0));
+            return vec3<f32>(bt709_oetf(norm.r), bt709_oetf(norm.g), bt709_oetf(norm.b));
+        }
+    }
 
     var rgb_nits: vec3<f32>;
     if transfer == 1u {
@@ -423,16 +528,11 @@ fn apply_output_color(rgb: vec3<f32>, color: u32) -> vec3<f32> {
         );
     }
 
-    let y709 = clamp(dot(rgb_sdr, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    let min_c = min(rgb_sdr.r, min(rgb_sdr.g, rgb_sdr.b));
-    if min_c < 0.0 {
-        let t = y709 / max(y709 - min_c, 1e-7);
-        rgb_sdr = vec3<f32>(y709) + (rgb_sdr - vec3<f32>(y709)) * t;
-    }
-    let max_c = max(rgb_sdr.r, max(rgb_sdr.g, rgb_sdr.b));
-    if max_c > 1.0 {
-        let t = (1.0 - y709) / max(max_c - y709, 1e-7);
-        rgb_sdr = vec3<f32>(y709) + (rgb_sdr - vec3<f32>(y709)) * t;
+    let bt709_luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+    rgb_sdr = soft_gamut_clip(rgb_sdr, bt709_luma, 1.0);
+
+    if color_grading {
+        rgb_sdr = apply_color_grade_linear(rgb_sdr, grade_tone, grade_color, bt709_luma, 1.0);
     }
 
     let clamped = clamp(rgb_sdr, vec3<f32>(0.0), vec3<f32>(1.0));

@@ -13,9 +13,11 @@ struct MonoSurfaceUniforms {
     r0: vec4<f32>,
     r1: vec4<f32>,
     r2: vec4<f32>,
-    // Color transfer & sampling flags
+    // Color transfer, linear grading & sampling flags
     color_scale: vec4<f32>,
     color_offset: vec4<f32>,
+    grade_tone: vec4<f32>,
+    grade_color: vec4<f32>,
     flags: vec4<u32>,
     // StreamLayout UV transform: [u_scale, v_scale, u_off, v_off]
     uv_xform: vec4<f32>,
@@ -79,6 +81,6 @@ fn fs_main(in: FsVertexOut) -> @location(0) vec4<f32> {
         rgb = sample_video_aa_clamped(mapped_clamped, ddx_clamped, ddy_clamped, u.flags, u.uv_clamp).rgb;
     }
     rgb = apply_color_transfer(rgb, u.color_scale.xyz, u.color_offset.xyz);
-    rgb = apply_output_color(rgb, u.flags.w);
+    rgb = apply_output_color(rgb, u.flags.w, u.grade_tone, u.grade_color);
     return vec4<f32>(rgb, 1.0);
 }
