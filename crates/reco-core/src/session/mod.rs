@@ -425,6 +425,11 @@ impl Session {
         self.panner = None;
     }
 
+    /// Whether a dynamic camera panner (AI, sweep, or trajectory) is attached.
+    pub fn has_panner(&self) -> bool {
+        self.panner.is_some()
+    }
+
     /// Attach a structured pipeline event sink.
     pub fn set_event_sink(&mut self, sink: Box<dyn PipelineEventSink>) {
         self.event_sink = Some(sink);

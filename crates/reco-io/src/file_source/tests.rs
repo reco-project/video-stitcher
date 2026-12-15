@@ -33,6 +33,7 @@ fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
             exact_counts: vec![],
             seekable: vec![],
             is_10bit: vec![false; 2],
+            codecs: vec![None; 2],
             host_nv12: vec![false; 2],
         },
         Backend::Host {
@@ -919,6 +920,7 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
         counts: vec![Some(vec![4]); is_10bit.len()],
         exact_counts: vec![vec![Some(4)]; is_10bit.len()],
         seekable: vec![true; is_10bit.len()],
+        codecs: vec![Some("hevc"); is_10bit.len()],
         is_10bit,
         host_nv12,
         #[cfg(feature = "gpu")]

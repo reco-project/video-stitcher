@@ -33,11 +33,17 @@ pub struct BenchmarkSystem {
     pub reco_version: String,
     /// Operating system identifier (`linux`, `macos`, `windows`, ...).
     pub os: String,
+    /// Human-readable OS version string (e.g. `"Ubuntu 24.04.1 LTS"`), if available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
     /// CPU architecture (`x86_64`, `aarch64`, ...).
     pub arch: String,
     /// CPU model string from OS hardware tables, if available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_model: Option<String>,
+    /// Physical CPU core count, if reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_physical_cores: Option<usize>,
     /// Logical CPU threads available to the process.
     pub cpu_logical_cores: usize,
     /// Total installed system RAM in GiB (rounded to 0.1 GiB), if available.
@@ -51,6 +57,12 @@ pub struct BenchmarkSystem {
     /// Active GPU driver info string, if reported by the adapter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_driver: Option<String>,
+    /// Total GPU VRAM (or unified working-set budget) in MiB, if reported by the driver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_mib: Option<u64>,
+    /// Whether the active GPU shares unified memory with the CPU, if reported by the driver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_unified_memory: Option<bool>,
 }
 
 /// Input media summary (no paths, URLs, or stream identifiers).
@@ -62,6 +74,13 @@ pub struct BenchmarkInput {
     pub resolutions: Vec<(u32, u32)>,
     /// Nominal input frame rate (fps).
     pub fps: f64,
+    /// Uniform lowercase input video codec name (e.g. `"hevc"`, `"h264"`, `"av1"`),
+    /// omitted when cameras mix codecs or codec metadata is unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    /// Per-stream lowercase input video codecs when cameras mix codecs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codecs: Option<Vec<String>>,
     /// Uniform input sample bit depth (`8` or `10`), omitted when cameras have mixed bit depths.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bit_depth: Option<u8>,
@@ -81,6 +100,11 @@ pub struct BenchmarkOutput {
     pub width: u32,
     /// Encoded output height in pixels.
     pub height: u32,
+    /// Output view or projection mode (e.g. `"camera (AI)"`, `"camera (fixed)"`,
+    /// `"native panorama"`, `"panini"`, `"equirectangular"`, `"cylinder"`).
+    pub view_mode: String,
+    /// Whether stacked-video replay recording was enabled alongside the primary output.
+    pub replay: bool,
     /// Output video codec label (`"H.264"`, `"HEVC"`, `"AV1"`).
     pub codec: String,
     /// Active FFmpeg encoder name.
@@ -219,6 +243,9 @@ pub struct ExportBenchmarkReport {
     pub ai: Option<BenchmarkAi>,
     /// Full-session clocks, throughput, per-stage latency, and bottleneck evidence.
     pub performance: BenchmarkPerformance,
+    /// Deterministic comparability caveats for this run (omitted when empty).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -229,12 +256,60 @@ pub(crate) struct JobClocks {
     pub(crate) wall: Duration,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(not(any(feature = "ffmpeg", test)), allow(dead_code))]
+pub(crate) struct GpuSystemInfo<'a> {
+    pub(crate) backend: Option<&'a str>,
+    pub(crate) driver: Option<&'a str>,
+    pub(crate) vram_mib: Option<u64>,
+    pub(crate) unified_memory: Option<bool>,
+}
+
+#[cfg(feature = "gpu")]
+#[cfg_attr(not(any(feature = "ffmpeg", test)), allow(dead_code))]
+pub(crate) fn gpu_vram_summary(
+    total_bytes: u64,
+    unified_memory: bool,
+) -> (Option<u64>, Option<bool>) {
+    let mib = total_bytes / (1024 * 1024);
+    ((mib > 0).then_some(mib), Some(unified_memory))
+}
+
+#[cfg_attr(not(any(feature = "ffmpeg", test)), allow(dead_code))]
+pub(crate) fn summarize_input_codecs<S: AsRef<str>>(
+    stream_codecs: &[Option<S>],
+) -> (Option<String>, Option<Vec<String>>) {
+    let normalized: Vec<Option<String>> = stream_codecs
+        .iter()
+        .map(|opt| {
+            opt.as_ref()
+                .and_then(|s| non_empty(s.as_ref()))
+                .map(str::to_ascii_lowercase)
+        })
+        .collect();
+    if normalized.iter().all(Option::is_none) {
+        return (None, None);
+    }
+    let resolved: Vec<String> = normalized
+        .into_iter()
+        .map(|opt| opt.unwrap_or_else(|| "unknown".into()))
+        .collect();
+    if let [first, rest @ ..] = resolved.as_slice()
+        && rest.iter().all(|c| c == first)
+    {
+        return (Some(first.clone()), None);
+    }
+    (None, Some(resolved))
+}
+
 #[cfg(feature = "ffmpeg")]
 impl BenchmarkOutput {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_stitch(
         width: u32,
         height: u32,
+        view_mode: String,
+        replay: bool,
         codec: String,
         encoder: String,
         preset: Option<String>,
@@ -247,6 +322,8 @@ impl BenchmarkOutput {
         Self {
             width,
             height,
+            view_mode,
+            replay,
             codec,
             encoder,
             preset,
@@ -279,8 +356,7 @@ impl ExportBenchmarkReport {
         clocks: JobClocks,
         input: BenchmarkInput,
         mut output: BenchmarkOutput,
-        gpu_backend: Option<&str>,
-        gpu_driver: Option<&str>,
+        gpu: GpuSystemInfo<'_>,
         output_file_bytes: Option<u64>,
         lookahead_secs: f64,
     ) -> Self {
@@ -334,46 +410,49 @@ impl ExportBenchmarkReport {
                 detections_per_frame: r.detections_per_frame,
                 ball_presence_pct: r.ball_presence_pct,
             });
+        let performance = BenchmarkPerformance {
+            frames_acquired: r.frames_acquired,
+            frames_rendered: frames,
+            frames_discarded_lookahead: r.frames_discarded_lookahead,
+            frames_submitted: r.frames_submitted,
+            frames_consumed: r.frames_consumed,
+            frames_dropped: r.frames_dropped,
+            content_duration_s,
+            setup_ms,
+            run_ms,
+            finalize_ms,
+            wall_ms,
+            first_output_ms: r.first_output_ms,
+            run_fps,
+            wall_fps,
+            run_realtime_multiplier: valid_fps.map(|f| run_fps / f),
+            wall_realtime_multiplier: valid_fps.map(|f| wall_fps / f),
+            stages: r.stages.clone(),
+            encode_worker: r.encode_worker.clone(),
+            backpressure_stalls: r.backpressure_stalls,
+            backpressure_ms: r.backpressure_ms,
+            pacing_wait_ms: r.pacing_wait_ms,
+            raw_blocked_stalls: r.raw_blocked_stalls,
+            raw_blocked_ms: r.raw_blocked_ms,
+            bottleneck: r.bottleneck,
+            health_status: r.health.status,
+            recording_unaffected: r.health.recording_unaffected,
+            deadline_misses: r.health.deadline_misses,
+            realtime_deadline: r.realtime_deadline,
+            pipeline_delay_frames: r.pipeline_delay_frames,
+            pipeline_delay_ms: r.pipeline_delay_ms,
+            gpu_timestamps: r.gpu_timestamps,
+            upstream: r.upstream.filter(|u| u.frames_decoded > 0),
+        };
+        let warnings = compute_warnings(&output, ai.as_ref(), &performance);
         Self {
             schema_version: BENCHMARK_REPORT_SCHEMA_VERSION,
-            system: collect_host_system(&r.gpu_name, gpu_backend, gpu_driver),
+            system: collect_host_system(&r.gpu_name, gpu),
             input,
             output,
             ai,
-            performance: BenchmarkPerformance {
-                frames_acquired: r.frames_acquired,
-                frames_rendered: frames,
-                frames_discarded_lookahead: r.frames_discarded_lookahead,
-                frames_submitted: r.frames_submitted,
-                frames_consumed: r.frames_consumed,
-                frames_dropped: r.frames_dropped,
-                content_duration_s,
-                setup_ms,
-                run_ms,
-                finalize_ms,
-                wall_ms,
-                first_output_ms: r.first_output_ms,
-                run_fps,
-                wall_fps,
-                run_realtime_multiplier: valid_fps.map(|f| run_fps / f),
-                wall_realtime_multiplier: valid_fps.map(|f| wall_fps / f),
-                stages: r.stages.clone(),
-                encode_worker: r.encode_worker.clone(),
-                backpressure_stalls: r.backpressure_stalls,
-                backpressure_ms: r.backpressure_ms,
-                pacing_wait_ms: r.pacing_wait_ms,
-                raw_blocked_stalls: r.raw_blocked_stalls,
-                raw_blocked_ms: r.raw_blocked_ms,
-                bottleneck: r.bottleneck,
-                health_status: r.health.status,
-                recording_unaffected: r.health.recording_unaffected,
-                deadline_misses: r.health.deadline_misses,
-                realtime_deadline: r.realtime_deadline,
-                pipeline_delay_frames: r.pipeline_delay_frames,
-                pipeline_delay_ms: r.pipeline_delay_ms,
-                gpu_timestamps: r.gpu_timestamps,
-                upstream: r.upstream.filter(|u| u.frames_decoded > 0),
-            },
+            performance,
+            warnings,
         }
     }
 
@@ -393,22 +472,49 @@ impl ExportBenchmarkReport {
             sys.os,
             sys.arch
         );
-        match (&sys.cpu_model, sys.cpu_logical_cores) {
-            (Some(c), n) => put!(" | {c} ({n} threads)"),
-            (None, n) if n > 0 => put!(" | {n} threads"),
-            _ => {}
+        if let Some(ver) = sys.os_version.as_deref().and_then(non_empty) {
+            put!(" ({ver})");
+        }
+        let cores = match (
+            sys.cpu_physical_cores.filter(|&c| c > 0),
+            sys.cpu_logical_cores,
+        ) {
+            (Some(phys), log) if log > 0 => Some(format!("{phys}C/{log}T")),
+            (Some(phys), _) => Some(format!("{phys}C")),
+            (None, log) if log > 0 => Some(format!("{log} threads")),
+            (None, _) => None,
+        };
+        match (sys.cpu_model.as_deref().and_then(non_empty), cores) {
+            (Some(c), Some(n)) => put!(" | {c} ({n})"),
+            (Some(c), None) => put!(" | {c}"),
+            (None, Some(n)) => put!(" | {n}"),
+            (None, None) => {}
         }
         if let Some(r) = sys.ram_gib {
             put!(" | {r:.1} GiB RAM");
         }
         put!("\nGPU:         {}", sys.gpu_name);
-        if let Some(be) = &sys.gpu_backend {
+        if let Some(be) = sys.gpu_backend.as_deref().and_then(non_empty) {
             match sys.gpu_driver.as_deref().and_then(non_empty) {
                 Some(d) => put!(" ({be}, driver {d})"),
                 None => put!(" ({be})"),
             }
         }
+        match (sys.gpu_vram_mib.filter(|&m| m > 0), sys.gpu_unified_memory) {
+            (Some(mib), Some(true)) => put!(" | {} unified", format_vram_mib(mib)),
+            (Some(mib), _) => put!(" | {} VRAM", format_vram_mib(mib)),
+            (None, Some(true)) => put!(" | unified memory"),
+            (None, _) => {}
+        }
         let res = format_resolutions(inp.camera_count, &inp.resolutions);
+        let codec = match (
+            inp.codec.as_deref().and_then(non_empty),
+            inp.codecs.as_deref(),
+        ) {
+            (Some(c), _) => Some(c.to_string()),
+            (None, Some(cs)) if !cs.is_empty() => Some(format!("mixed {}", cs.join("/"))),
+            (None, _) => None,
+        };
         let depth = match (inp.bit_depth, inp.bit_depths.as_deref()) {
             (Some(d), _) => format!("{d}-bit"),
             (None, Some(ds)) if !ds.is_empty() => {
@@ -418,7 +524,11 @@ impl ExportBenchmarkReport {
             (None, _) => "mixed-bit".to_string(),
         };
         let (fps, ics, idm) = (inp.fps, &inp.color_space, &inp.decode_mode);
-        put!("\nInput:       {res} @ {fps:.2} fps | {depth} {ics} | {idm}");
+        put!("\nInput:       {res} @ {fps:.2} fps | ");
+        if let Some(c) = codec {
+            put!("{c} ");
+        }
+        put!("{depth} {ics} | {idm}");
         put!(
             "\nOutput:      {}x{} {} ({}",
             o.width,
@@ -436,6 +546,12 @@ impl ExportBenchmarkReport {
             o.color_mode,
             o.container
         );
+        if let Some(vm) = non_empty(&o.view_mode) {
+            put!(" | view={vm}");
+        }
+        if o.replay {
+            put!(" | replay=on");
+        }
         if let Some(m) = o.file_size_mib {
             put!(" | {m:.1} MiB");
             if let Some(r) = o.mb_per_min {
@@ -592,8 +708,72 @@ impl ExportBenchmarkReport {
             }
             s.push('\n');
         }
+        if !self.warnings.is_empty() {
+            put!("Warnings:    {}\n", self.warnings.join(" | "));
+        }
         s
     }
+}
+
+fn format_vram_mib(mib: u64) -> String {
+    if mib >= 1024 {
+        format!("{:.1} GiB", mib as f64 / 1024.0)
+    } else {
+        format!("{mib} MiB")
+    }
+}
+
+#[cfg_attr(not(any(feature = "ffmpeg", test)), allow(dead_code))]
+fn compute_warnings(
+    output: &BenchmarkOutput,
+    ai: Option<&BenchmarkAi>,
+    performance: &BenchmarkPerformance,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if performance.setup_ms >= 30_000.0 {
+        let is_tensorrt = ai.is_some_and(|a| {
+            a.execution_provider
+                .to_ascii_lowercase()
+                .contains("tensorrt")
+        });
+        if is_tensorrt {
+            warnings.push(format!(
+                "slow setup ({:.1}s; likely cold TensorRT engine build; wall fps affected)",
+                performance.setup_ms / 1e3
+            ));
+        } else {
+            warnings.push(format!(
+                "slow setup ({:.1}s; wall fps affected)",
+                performance.setup_ms / 1e3
+            ));
+        }
+    }
+    if output.completion == RunCompletion::Cancelled {
+        warnings.push("export cancelled early (partial run)".into());
+    }
+    if performance.frames_rendered == 0 {
+        warnings.push("zero frames rendered".into());
+    }
+    if performance.frames_dropped > 0 {
+        let d = performance.frames_dropped;
+        warnings.push(if d == 1 {
+            "1 dropped frame".into()
+        } else {
+            format!("{d} dropped frames")
+        });
+    }
+    if performance.backpressure_stalls > 0
+        && performance.frames_rendered > 0
+        && (performance.backpressure_stalls as f64 / performance.frames_rendered as f64) > 0.01
+    {
+        let pct =
+            (performance.backpressure_stalls as f64 / performance.frames_rendered as f64) * 100.0;
+        warnings.push(format!(
+            "high encoder backpressure ({} stalls / {pct:.1}% of frames)",
+            performance.backpressure_stalls
+        ));
+    }
+    warnings
 }
 
 fn non_empty(s: &str) -> Option<&str> {
@@ -666,11 +846,24 @@ pub(crate) fn format_output_color_mode(
 }
 
 #[cfg_attr(not(any(feature = "ffmpeg", test)), allow(dead_code))]
-fn collect_host_system(
-    gpu_name: &str,
-    gpu_backend: Option<&str>,
-    gpu_driver: Option<&str>,
-) -> BenchmarkSystem {
+fn format_os_version(name: Option<&str>, version: Option<&str>) -> Option<String> {
+    // Reject strings containing `@`, path separators, or newlines so kernel
+    // build banners (`user@host:/usr/obj/...`) can never leak into reports.
+    fn clean(s: &str) -> Option<&str> {
+        let t = s.trim();
+        (!t.is_empty() && !t.contains(['@', '/', '\\', '\n', '\r'])).then_some(t)
+    }
+    match (name.and_then(clean), version.and_then(clean)) {
+        (Some(n), Some(v)) if v.starts_with(n) => Some(v.to_string()),
+        (Some(n), Some(v)) => Some(format!("{n} {v}")),
+        (None, Some(v)) => Some(v.to_string()),
+        (Some(n), None) => Some(n.to_string()),
+        (None, None) => None,
+    }
+}
+
+#[cfg_attr(not(any(feature = "ffmpeg", test)), allow(dead_code))]
+fn collect_host_system(gpu_name: &str, gpu: GpuSystemInfo<'_>) -> BenchmarkSystem {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
     sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
@@ -678,6 +871,13 @@ fn collect_host_system(
     let cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or_else(|_| sys.cpus().len());
+    // Use `name()` + `os_version()` instead of `long_os_version()`, which on
+    // FreeBSD reads `kern.version` and can embed build user/host/directory.
+    let os_name = if cfg!(target_os = "macos") {
+        Some("macOS".to_string())
+    } else {
+        sysinfo::System::name()
+    };
     BenchmarkSystem {
         reco_version: option_env!("GIT_HASH")
             .filter(|h| !h.is_empty())
@@ -686,18 +886,22 @@ fn collect_host_system(
                 |h| format!("{} ({h})", env!("CARGO_PKG_VERSION")),
             ),
         os: std::env::consts::OS.into(),
+        os_version: format_os_version(os_name.as_deref(), sysinfo::System::os_version().as_deref()),
         arch: std::env::consts::ARCH.into(),
         cpu_model: sys
             .cpus()
             .first()
             .and_then(|c| non_empty(c.brand()))
             .map(Into::into),
+        cpu_physical_cores: sysinfo::System::physical_core_count().filter(|&c| c > 0),
         cpu_logical_cores: cores,
         ram_gib: (mem > 0)
             .then(|| ((mem as f64 / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() / 10.0),
         gpu_name: non_empty(gpu_name).unwrap_or("unknown").into(),
-        gpu_backend: gpu_backend.and_then(non_empty).map(Into::into),
-        gpu_driver: gpu_driver.and_then(non_empty).map(Into::into),
+        gpu_backend: gpu.backend.and_then(non_empty).map(Into::into),
+        gpu_driver: gpu.driver.and_then(non_empty).map(Into::into),
+        gpu_vram_mib: gpu.vram_mib.filter(|&m| m > 0),
+        gpu_unified_memory: gpu.unified_memory,
     }
 }
 
@@ -739,6 +943,8 @@ mod tests {
             camera_count: 2,
             resolutions: vec![(3840, 2160); 2],
             fps: 30.0,
+            codec: Some("hevc".into()),
+            codecs: None,
             bit_depth: Some(8),
             bit_depths: None,
             decode_mode: "GPU zero-copy".into(),
@@ -747,6 +953,8 @@ mod tests {
         let out = BenchmarkOutput {
             width: 1920,
             height: 1080,
+            view_mode: "camera (AI)".into(),
+            replay: false,
             codec: "HEVC".into(),
             encoder: "hevc_nvenc".into(),
             preset: Some("p4".into()),
@@ -763,23 +971,33 @@ mod tests {
             clocks,
             inp,
             out,
-            Some("Vulkan"),
-            Some("560.35"),
+            GpuSystemInfo {
+                backend: Some("Vulkan"),
+                driver: Some("560.35"),
+                vram_mib: Some(12 * 1024),
+                unified_memory: Some(false),
+            },
             Some(150 * 1024 * 1024),
             1.5,
         );
         assert_eq!(b.ai.as_ref().unwrap().model_class, "custom");
         assert_eq!(b.performance.wall_ms, 4850.0);
+        assert!(b.warnings.is_empty());
+        assert_eq!(b.system.gpu_vram_mib, Some(12 * 1024));
+        assert_eq!(b.system.gpu_unified_memory, Some(false));
         let (text, json) = (b.to_shareable_text(), serde_json::to_string(&b).unwrap());
         assert!(
             [secret, "secretuser", "custom_club_ball"]
                 .iter()
                 .all(|s| !text.contains(s) && !json.contains(s))
         );
-        assert!(text.contains("2x 3840x2160 @ 30.00 fps"));
+        assert!(text.contains("2x 3840x2160 @ 30.00 fps | hevc 8-bit SDR (BT.709)"));
+        assert!(text.contains("Test GPU (Vulkan, driver 560.35) | 12.0 GiB VRAM"));
+        assert!(text.contains("| view=camera (AI) | 150.0 MiB"));
         assert!(text.contains("det=1.5/f (4.5/run, p95 5.2)"));
         assert!(text.contains("225.0 export fps (7.50x RT)"));
         assert!(!text.contains("replay=") && !text.contains("Upstream:"));
+        assert!(!text.contains("Warnings:") && !json.contains("\"warnings\""));
         assert!(!json.contains("\"upstream\""));
     }
 
@@ -812,6 +1030,8 @@ mod tests {
             camera_count: 2,
             resolutions: vec![(1920, 1080); 2],
             fps: 30.0,
+            codec: None,
+            codecs: Some(vec!["hevc".into(), "h264".into()]),
             bit_depth: Some(8),
             bit_depths: None,
             decode_mode: "GPU zero-copy".into(),
@@ -820,6 +1040,8 @@ mod tests {
         let mk_output = || BenchmarkOutput {
             width: 1920,
             height: 1080,
+            view_mode: "panini".into(),
+            replay: true,
             codec: "H.264".into(),
             encoder: "libx264".into(),
             preset: None,
@@ -838,13 +1060,29 @@ mod tests {
             clocks,
             mk_input(),
             mk_output(),
-            Some("Vulkan"),
-            None,
+            GpuSystemInfo {
+                backend: Some("Metal"),
+                driver: None,
+                vram_mib: Some(16 * 1024),
+                unified_memory: Some(true),
+            },
             None,
             0.0,
         );
         let zc_text = zc.to_shareable_text();
         let zc_json = serde_json::to_string(&zc).unwrap();
+        assert!(
+            zc_text.contains("Test GPU (Metal) | 16.0 GiB unified"),
+            "{zc_text}"
+        );
+        assert!(
+            zc_text.contains("mixed hevc/h264 8-bit SDR (BT.709)"),
+            "{zc_text}"
+        );
+        assert!(
+            zc_text.contains("| view=panini | replay=on | completed"),
+            "{zc_text}"
+        );
         assert!(zc_text.contains("replay=2.4 (p95 3.1)"), "{zc_text}");
         assert!(
             zc_text.contains("Upstream:    200 frames | decode=1.2 ms/f"),
@@ -854,7 +1092,7 @@ mod tests {
             !zc_text.contains("transfer=") && !zc_text.contains("convert="),
             "{zc_text}"
         );
-        assert!(zc_json.contains("\"replay\"") && zc_json.contains("\"upstream\""));
+        assert!(zc_json.contains("\"replay\":true") && zc_json.contains("\"upstream\""));
 
         // Host fallback: nonzero transfer and convert fields are formatted.
         r.upstream = Some(UpstreamDecodeStats {
@@ -868,8 +1106,10 @@ mod tests {
             clocks,
             mk_input(),
             mk_output(),
-            Some("Vulkan"),
-            None,
+            GpuSystemInfo {
+                backend: Some("Vulkan"),
+                ..Default::default()
+            },
             None,
             0.0,
         );
@@ -879,6 +1119,228 @@ mod tests {
                 "Upstream:    200 frames | decode=1.0 ms/f | transfer=0.8 ms/f | convert=0.4 ms/f"
             ),
             "{host_text}"
+        );
+    }
+
+    #[test]
+    fn warnings_cover_comparability_caveats_and_boundaries() {
+        let mk_input = || BenchmarkInput {
+            camera_count: 1,
+            resolutions: vec![(1920, 1080)],
+            fps: 30.0,
+            codec: Some("h264".into()),
+            codecs: None,
+            bit_depth: Some(8),
+            bit_depths: None,
+            decode_mode: "host".into(),
+            color_space: "SDR (BT.709)".into(),
+        };
+        let mk_output = |completion| BenchmarkOutput {
+            width: 1920,
+            height: 1080,
+            view_mode: "camera (fixed)".into(),
+            replay: false,
+            codec: "H.264".into(),
+            encoder: "libx264".into(),
+            preset: None,
+            quality: "balanced".into(),
+            bit_depth: 8,
+            color_mode: "SDR (BT.709)".into(),
+            container: "mp4".into(),
+            file_size_mib: None,
+            mb_per_min: None,
+            completion,
+        };
+
+        // Boundary just below thresholds: 29.999s setup and exactly 1.0% backpressure produce no warnings.
+        let mut r = TelemetryCollector::new().export_report();
+        r.frames_rendered = 1000;
+        r.frames_acquired = 1000;
+        r.backpressure_stalls = 10;
+        let clean = ExportBenchmarkReport::from_export_report(
+            &r,
+            JobClocks {
+                setup: Duration::from_millis(29_999),
+                run: Duration::from_secs(10),
+                finalize: Duration::from_millis(100),
+                wall: Duration::from_millis(40_099),
+            },
+            mk_input(),
+            mk_output(RunCompletion::Completed),
+            GpuSystemInfo::default(),
+            None,
+            0.0,
+        );
+        assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
+        assert!(!clean.to_shareable_text().contains("Warnings:"));
+        assert!(
+            !serde_json::to_string(&clean)
+                .unwrap()
+                .contains("\"warnings\"")
+        );
+
+        // Slow setup without TensorRT + 1 dropped frame + >1% backpressure.
+        r.frames_dropped = 1;
+        r.backpressure_stalls = 11;
+        let non_trt = ExportBenchmarkReport::from_export_report(
+            &r,
+            JobClocks {
+                setup: Duration::from_secs(30),
+                run: Duration::from_secs(10),
+                finalize: Duration::from_millis(100),
+                wall: Duration::from_millis(40_100),
+            },
+            mk_input(),
+            mk_output(RunCompletion::Completed),
+            GpuSystemInfo::default(),
+            None,
+            0.0,
+        );
+        assert_eq!(non_trt.warnings.len(), 3, "{:?}", non_trt.warnings);
+        assert!(non_trt.warnings[0].contains("30.0s"));
+        assert!(!non_trt.warnings[0].contains("TensorRT"));
+        assert_eq!(non_trt.warnings[1], "1 dropped frame");
+        assert!(non_trt.warnings[2].contains("11 stalls / 1.1%"));
+
+        // Slow setup with case-insensitive TensorRT + cancelled + zero rendered frames + multiple drops.
+        let mut r_trt = TelemetryCollector::new().export_report();
+        r_trt.frames_rendered = 0;
+        r_trt.frames_dropped = 4;
+        r_trt.backpressure_stalls = 5;
+        r_trt.detector_name = Some("ort".into());
+        r_trt.execution_provider = Some("cuda/tensorrt_ep".into());
+        let trt = ExportBenchmarkReport::from_export_report(
+            &r_trt,
+            JobClocks {
+                setup: Duration::from_millis(45_200),
+                run: Duration::ZERO,
+                finalize: Duration::ZERO,
+                wall: Duration::from_millis(45_200),
+            },
+            mk_input(),
+            mk_output(RunCompletion::Cancelled),
+            GpuSystemInfo::default(),
+            None,
+            0.0,
+        );
+        assert_eq!(trt.warnings.len(), 4, "{:?}", trt.warnings);
+        assert!(
+            trt.warnings[0].contains("45.2s") && trt.warnings[0].contains("TensorRT"),
+            "{:?}",
+            trt.warnings
+        );
+        assert!(trt.warnings[1].contains("cancelled"));
+        assert!(trt.warnings[2].contains("zero frames"));
+        assert_eq!(trt.warnings[3], "4 dropped frames");
+        let text = trt.to_shareable_text();
+        assert!(text.contains("Warnings:    "), "{text}");
+        assert!(
+            serde_json::to_string(&trt)
+                .unwrap()
+                .contains("\"warnings\":[")
+        );
+    }
+
+    #[test]
+    fn codec_summary_and_system_formatting_cover_variants() {
+        assert_eq!(summarize_input_codecs::<&str>(&[]), (None, None));
+        assert_eq!(summarize_input_codecs::<&str>(&[None, None]), (None, None));
+        assert_eq!(
+            summarize_input_codecs(&[Some("HEVC"), Some(" hevc ")]),
+            (Some("hevc".into()), None)
+        );
+        assert_eq!(
+            summarize_input_codecs(&[Some("hevc"), Some("H264")]),
+            (None, Some(vec!["hevc".into(), "h264".into()]))
+        );
+        assert_eq!(
+            summarize_input_codecs(&[Some("av1"), None]),
+            (None, Some(vec!["av1".into(), "unknown".into()]))
+        );
+        assert_eq!(
+            format_os_version(Some("Windows"), Some("11 (26200)")).as_deref(),
+            Some("Windows 11 (26200)")
+        );
+        assert_eq!(
+            format_os_version(Some("macOS"), Some("15.4")).as_deref(),
+            Some("macOS 15.4")
+        );
+        assert_eq!(
+            format_os_version(
+                Some("FreeBSD"),
+                Some("FreeBSD 14.1-RELEASE root@buildhost:/usr/obj/usr/src/sys/GENERIC"),
+            )
+            .as_deref(),
+            Some("FreeBSD")
+        );
+
+        #[cfg(feature = "gpu")]
+        {
+            assert_eq!(
+                gpu_vram_summary(12 * 1024 * 1024 * 1024, false),
+                (Some(12 * 1024), Some(false))
+            );
+            assert_eq!(
+                gpu_vram_summary(24 * 1024 * 1024 * 1024, true),
+                (Some(24 * 1024), Some(true))
+            );
+            assert_eq!(gpu_vram_summary(0, false), (None, Some(false)));
+        }
+
+        let mut report = ExportBenchmarkReport::from_export_report(
+            &TelemetryCollector::new().export_report(),
+            JobClocks {
+                setup: Duration::from_millis(10),
+                run: Duration::from_secs(1),
+                finalize: Duration::from_millis(10),
+                wall: Duration::from_millis(1020),
+            },
+            BenchmarkInput {
+                camera_count: 1,
+                resolutions: vec![(1280, 720)],
+                fps: 30.0,
+                codec: None,
+                codecs: None,
+                bit_depth: Some(8),
+                bit_depths: None,
+                decode_mode: "host".into(),
+                color_space: "SDR (BT.709)".into(),
+            },
+            BenchmarkOutput {
+                width: 1280,
+                height: 720,
+                view_mode: "native panorama".into(),
+                replay: false,
+                codec: "H.264".into(),
+                encoder: "libx264".into(),
+                preset: None,
+                quality: "fast".into(),
+                bit_depth: 8,
+                color_mode: "SDR (BT.709)".into(),
+                container: "mp4".into(),
+                file_size_mib: None,
+                mb_per_min: None,
+                completion: RunCompletion::Completed,
+            },
+            GpuSystemInfo::default(),
+            None,
+            0.0,
+        );
+        report.system.os_version = Some("Ubuntu 24.04.1 LTS".into());
+        report.system.cpu_model = Some("Test CPU".into());
+        report.system.cpu_physical_cores = Some(8);
+        report.system.cpu_logical_cores = 16;
+        report.system.gpu_vram_mib = Some(512);
+        report.system.gpu_unified_memory = Some(false);
+        let text = report.to_shareable_text();
+        assert!(
+            text.contains("(Ubuntu 24.04.1 LTS) | Test CPU (8C/16T)"),
+            "{text}"
+        );
+        assert!(text.contains("| 512 MiB VRAM"), "{text}");
+        assert!(
+            text.contains("| view=native panorama | completed"),
+            "{text}"
         );
     }
 
@@ -970,6 +1432,15 @@ mod tests {
             b.ai.as_ref().unwrap().model_class == "custom"
                 && b.output.file_size_mib.is_some_and(|m| m > 0.0)
         );
+        assert_eq!(b.output.view_mode, "camera (AI)");
+        assert!(!b.output.replay);
+        assert!(b.input.codec.is_none() && b.input.codecs.is_none());
+        assert!(
+            b.warnings.iter().all(|w| w.contains("backpressure")),
+            "unexpected warnings: {:?}",
+            b.warnings
+        );
+        assert!(b.system.reco_version.starts_with(env!("CARGO_PKG_VERSION")));
         let (text, json) = (b.to_shareable_text(), serde_json::to_string(b).unwrap());
         let d = dir.path().to_string_lossy();
         let leaks = [

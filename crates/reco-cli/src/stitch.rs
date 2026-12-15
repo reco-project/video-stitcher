@@ -369,12 +369,15 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             height: out_height,
             chart,
         }
+    } else if resolved_native.is_some() {
+        reco_io::OutputGeometry::NativePanorama {
+            max_width: args.max_width,
+        }
     } else {
         reco_io::OutputGeometry::Fixed {
             width: out_width,
             height: out_height,
-            fixed_pose: resolved_native
-                .map(|n| n.perspective_pose().expect("perspective fit yields pose")),
+            fixed_pose: None,
         }
     };
 

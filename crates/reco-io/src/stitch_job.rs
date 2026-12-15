@@ -666,9 +666,11 @@ pub fn run_stitch_job(
         AudioMode::Disabled => fps,
     };
     let file_source = opened.is_seekable();
+    let stream_codecs_tracker = opened.stream_codecs_tracker();
     source = opened.into_frame_source();
     let output_color = YuvColor::delivery(plan.delivery_matrix);
     let start_frame = resolved_window.start_frame();
+    let replay_enabled = config.replay.is_some();
 
     let setup_result = (|| -> Result<_, StitchError> {
         if let Some(hook) = hooks.on_session.take() {
@@ -962,17 +964,30 @@ pub fn run_stitch_job(
         plan.output_color_mode,
     );
     #[cfg(feature = "gpu")]
-    let (gpu_backend, gpu_driver) = session
+    let (gpu_backend, gpu_driver, gpu_vram_mib, gpu_unified_memory) = session
         .gpu()
         .map(|g| {
+            let (vram_mib, unified) = g
+                .adapter_vram_info()
+                .map(|(total_bytes, unified)| {
+                    crate::benchmark::gpu_vram_summary(total_bytes, unified)
+                })
+                .unwrap_or((None, None));
             (
                 Some(g.backend_name().to_string()),
                 Some(g.driver_info().to_string()),
+                vram_mib,
+                unified,
             )
         })
-        .unwrap_or((None, None));
+        .unwrap_or((None, None, None, None));
     #[cfg(not(feature = "gpu"))]
-    let (gpu_backend, gpu_driver): (Option<String>, Option<String>) = (None, None);
+    let (gpu_backend, gpu_driver, gpu_vram_mib, gpu_unified_memory): (
+        Option<String>,
+        Option<String>,
+        Option<u64>,
+        Option<bool>,
+    ) = (None, None, None, None);
 
     let tx_on_progress = pending_tx.clone();
     let mut user_on_progress = hooks.on_progress.take();
@@ -1009,6 +1024,8 @@ pub fn run_stitch_job(
     let finish_result = session.finish();
     let telemetry_snap = session.telemetry_snapshot();
     let export_report = session.export_report();
+    let has_fixed_pose = session.fixed_pose().is_some();
+    let has_panner = session.has_panner();
     drop(session);
     drop(source);
 
@@ -1064,6 +1081,14 @@ pub fn run_stitch_job(
         .filter(|ms| ms.is_finite() && *ms >= 0.0)
         .map(|ms| Duration::from_secs_f64(ms / 1000.0));
 
+    let has_ai =
+        export_report.detector_name.is_some() || export_report.execution_provider.is_some();
+    let view_mode =
+        format_view_mode(&config.geometry, has_fixed_pose, has_ai, has_panner).to_string();
+    let resolved_stream_codecs = stream_codecs_tracker.resolve();
+    let (input_codec, input_codecs) =
+        crate::benchmark::summarize_input_codecs(&resolved_stream_codecs);
+
     let benchmark = crate::benchmark::ExportBenchmarkReport::from_export_report(
         &export_report,
         crate::benchmark::JobClocks {
@@ -1076,6 +1101,8 @@ pub fn run_stitch_job(
             camera_count: info.camera_count(),
             resolutions: info.stream_sizes().to_vec(),
             fps,
+            codec: input_codec,
+            codecs: input_codecs,
             bit_depth: input_bit_depth,
             bit_depths: input_bit_depths,
             decode_mode: decode_mode.clone(),
@@ -1084,6 +1111,8 @@ pub fn run_stitch_job(
         crate::benchmark::BenchmarkOutput::from_stitch(
             enc_w,
             enc_h,
+            view_mode,
+            replay_enabled,
             resolved_codec,
             enc_name.clone(),
             resolved_preset,
@@ -1093,8 +1122,12 @@ pub fn run_stitch_job(
             container,
             completion,
         ),
-        gpu_backend.as_deref(),
-        gpu_driver.as_deref(),
+        crate::benchmark::GpuSystemInfo {
+            backend: gpu_backend.as_deref(),
+            driver: gpu_driver.as_deref(),
+            vram_mib: gpu_vram_mib,
+            unified_memory: gpu_unified_memory,
+        },
         output_file_bytes,
         config.lookahead_secs,
     );
@@ -1296,6 +1329,34 @@ fn resolve_geometry(
                 .validate()
                 .map_err(|e| StitchError::Calibration(e.to_string()))?;
             Ok((width, height, None, Some(chart)))
+        }
+    }
+}
+
+fn format_view_mode(
+    geometry: &OutputGeometry,
+    has_fixed_pose: bool,
+    has_ai: bool,
+    has_panner: bool,
+) -> &'static str {
+    match geometry {
+        OutputGeometry::NativePanorama { .. } => "native panorama",
+        OutputGeometry::Chart { chart, .. } => match chart {
+            SphericalMap::Panini(_) => "panini",
+            SphericalMap::Equirectangular(_) => "equirectangular",
+            SphericalMap::Cylinder(_) => "cylinder",
+            SphericalMap::Perspective(_) => "camera (fixed)",
+        },
+        OutputGeometry::Fixed { .. } => {
+            if has_fixed_pose {
+                "camera (fixed)"
+            } else if has_ai {
+                "camera (AI)"
+            } else if has_panner {
+                "camera (panned)"
+            } else {
+                "camera (fixed)"
+            }
         }
     }
 }
@@ -3488,5 +3549,242 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn benchmark_metadata_plumbs_file_codecs_view_modes_and_replay() {
+        use reco_core::projection::{Equirectangular, Panini};
+
+        assert_eq!(
+            format_view_mode(&OutputGeometry::default(), false, true, true),
+            "camera (AI)"
+        );
+        assert_eq!(
+            format_view_mode(&OutputGeometry::default(), false, false, true),
+            "camera (panned)"
+        );
+        assert_eq!(
+            format_view_mode(&OutputGeometry::default(), false, false, false),
+            "camera (fixed)"
+        );
+        assert_eq!(
+            format_view_mode(&OutputGeometry::default(), true, true, true),
+            "camera (fixed)"
+        );
+        assert_eq!(
+            format_view_mode(
+                &OutputGeometry::NativePanorama { max_width: None },
+                true,
+                true,
+                false
+            ),
+            "native panorama"
+        );
+        assert_eq!(
+            format_view_mode(
+                &OutputGeometry::Chart {
+                    width: 64,
+                    height: 36,
+                    chart: SphericalMap::Panini(Panini::default()),
+                },
+                false,
+                false,
+                false
+            ),
+            "panini"
+        );
+        assert_eq!(
+            format_view_mode(
+                &OutputGeometry::Chart {
+                    width: 64,
+                    height: 36,
+                    chart: SphericalMap::Equirectangular(Equirectangular::default()),
+                },
+                false,
+                false,
+                false
+            ),
+            "equirectangular"
+        );
+        assert_eq!(
+            format_view_mode(
+                &OutputGeometry::Chart {
+                    width: 64,
+                    height: 36,
+                    chart: SphericalMap::Cylinder(Cylinder::default()),
+                },
+                false,
+                false,
+                false
+            ),
+            "cylinder"
+        );
+        assert_eq!(
+            format_view_mode(
+                &OutputGeometry::Chart {
+                    width: 64,
+                    height: 36,
+                    chart: SphericalMap::Perspective(RenderPose::default()),
+                },
+                false,
+                true,
+                true
+            ),
+            "camera (fixed)"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let clip_a = dir.path().join("secret_camera_left.mp4");
+        let clip_b = dir.path().join("secret_camera_right.mp4");
+        let out = dir.path().join("secret_match_panini.mp4");
+        let replay_path = dir.path().join("secret_match_replay.mkv");
+        let interrupted = Arc::new(AtomicBool::new(false));
+
+        // Produce a small real H.264 file first so the second job exercises FileSource codec probing.
+        let seed_src = SyntheticSource {
+            size: (64, 36),
+            frames: 4,
+            emitted: 0,
+            nv12: false,
+            native: false,
+            fail_at_end: false,
+            stopped: Arc::new(AtomicBool::new(false)),
+        };
+        run_stitch_job(
+            StitchInput::supplied(seed_src),
+            stereo_cal(64, 36).into(),
+            &clip_a,
+            StitchConfig {
+                cpu_stitch: true,
+                codec: Some(Codec::H264),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 36,
+                    fixed_pose: None,
+                },
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &interrupted,
+        )
+        .unwrap();
+        std::fs::copy(&clip_a, &clip_b).unwrap();
+
+        let mut replay_cfg = ReplayConfig::new(&replay_path);
+        replay_cfg.encoder.inner.software_only = true;
+        let res = run_stitch_job(
+            SourceSpec::stereo_files(clip_a.as_path(), clip_b.as_path()).into(),
+            stereo_cal(64, 36).into(),
+            &out,
+            StitchConfig {
+                cpu_stitch: true,
+                codec: Some(Codec::H264),
+                geometry: OutputGeometry::Chart {
+                    width: 64,
+                    height: 36,
+                    chart: SphericalMap::Panini(Panini::default()),
+                },
+                replay: Some(replay_cfg),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &interrupted,
+        )
+        .unwrap();
+
+        let bench = res.benchmark.as_ref().expect("benchmark report emitted");
+        assert_eq!(bench.input.codec.as_deref(), Some("h264"));
+        assert!(bench.input.codecs.is_none());
+        assert_eq!(bench.output.view_mode, "panini");
+        assert!(bench.output.replay);
+        assert!(
+            bench.warnings.iter().all(|w| w.contains("backpressure")),
+            "unexpected warnings: {:?}",
+            bench.warnings
+        );
+
+        let text = bench.to_shareable_text();
+        let json = serde_json::to_string(bench).unwrap();
+        assert!(text.contains("h264 8-bit"), "{text}");
+        assert!(text.contains("| view=panini | replay=on |"), "{text}");
+        for leak in [
+            "secret_camera_left",
+            "secret_camera_right",
+            "secret_match_panini",
+            "secret_match_replay",
+            dir.path().to_string_lossy().as_ref(),
+        ] {
+            assert!(
+                !text.contains(leak) && !json.contains(leak),
+                "leaked {leak}"
+            );
+        }
+    }
+
+    #[test]
+    fn benchmark_chained_segment_window_reports_active_segment_codec() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_h264 = dir.path().join("seg0_h264.mp4");
+        let seg_hevc = dir.path().join("seg1_hevc.mp4");
+        let out = dir.path().join("chained_out.mp4");
+        let interrupted = Arc::new(AtomicBool::new(false));
+
+        for (path, codec) in [(&seg_h264, Codec::H264), (&seg_hevc, Codec::HEVC)] {
+            let src = SyntheticSource {
+                size: (64, 64),
+                frames: 6,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            };
+            run_stitch_job(
+                StitchInput::supplied(src),
+                stereo_cal(64, 64).into(),
+                path,
+                StitchConfig {
+                    cpu_stitch: true,
+                    codec: Some(codec),
+                    geometry: OutputGeometry::Fixed {
+                        width: 64,
+                        height: 64,
+                        fixed_pose: None,
+                    },
+                    ..Default::default()
+                },
+                StitchHooks::default(),
+                &interrupted,
+            )
+            .unwrap();
+        }
+
+        let chained = crate::FileInput::from_segments(vec![seg_h264, seg_hevc]).unwrap();
+        let res = run_stitch_job(
+            SourceSpec::files(vec![chained.clone(), chained])
+                .unwrap()
+                .into(),
+            stereo_cal(64, 64).into(),
+            &out,
+            StitchConfig {
+                cpu_stitch: true,
+                codec: Some(Codec::H264),
+                window: ProcessingWindow::from_start(6.0 / 30.0).unwrap(),
+                max_frames: Some(3),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 64,
+                    fixed_pose: None,
+                },
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &interrupted,
+        )
+        .unwrap();
+
+        let bench = res.benchmark.as_ref().expect("benchmark report emitted");
+        assert_eq!(bench.input.codec.as_deref(), Some("hevc"));
+        assert!(bench.input.codecs.is_none());
     }
 }

@@ -461,16 +461,21 @@ pub fn run_export(
     #[cfg(not(feature = "autocam"))]
     let lookahead_secs = 0.0;
 
+    let geometry = if fixed_pose.is_some() {
+        reco_io::OutputGeometry::NativePanorama { max_width: None }
+    } else {
+        reco_io::OutputGeometry::Fixed {
+            width,
+            height,
+            fixed_pose: None,
+        }
+    };
     let config = reco_io::StitchConfig {
         codec: Some(codec),
         quality,
         container: Some(format),
         audio: Some(audio),
-        geometry: reco_io::OutputGeometry::Fixed {
-            width,
-            height,
-            fixed_pose,
-        },
+        geometry,
         stream_url,
         metadata_comment,
         window,
