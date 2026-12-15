@@ -15,7 +15,7 @@ use crate::gpu::GpuError;
 use crate::projection::SphericalMap;
 #[cfg(feature = "gpu")]
 use crate::render::PipelineError;
-use crate::render::color::{ColorGrade, OutputColorMode, YuvColor};
+use crate::render::color::{ColorGrade, ColorMatchMode, OutputColorMode, YuvColor};
 use crate::render::planes::Nv12Planes;
 use crate::render::viewport::ViewportSize;
 use crate::source::StreamLayout;
@@ -164,11 +164,9 @@ impl Executor {
 
     /// Whether source YUV uses full-range (0-255) quantization.
     pub fn set_full_range(&mut self, full_range: bool) {
-        match self {
-            Self::Cpu(c) => c.color.full_range = full_range,
-            #[cfg(feature = "gpu")]
-            Self::Gpu(g) => g.color.full_range = full_range,
-        }
+        let mut color = self.source_color();
+        color.full_range = full_range;
+        self.set_source_color(color);
     }
 
     pub(crate) fn set_source_color(&mut self, color: YuvColor) {
@@ -221,6 +219,24 @@ impl Executor {
         }
     }
 
+    /// Active dynamic inter-camera color matching mode (`Off` or `Auto`).
+    pub fn color_match_mode(&self) -> ColorMatchMode {
+        match self {
+            Self::Cpu(c) => c.color_match_mode(),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.color_match_mode(),
+        }
+    }
+
+    /// Enable or disable dynamic inter-camera exposure and color matching.
+    pub fn set_color_match_mode(&mut self, mode: ColorMatchMode) {
+        match self {
+            Self::Cpu(c) => c.set_color_match_mode(mode),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.set_color_match_mode(mode),
+        }
+    }
+
     /// Configure clockwise camera rotations (`0`, `90`, `180`, `270` degrees).
     pub fn set_camera_rotations(&mut self, rotations: &[i32]) -> Result<(), StitchError> {
         match self {
@@ -265,9 +281,9 @@ impl Executor {
 
     pub(crate) fn apply_calibration(&mut self, calibration: Calibration) {
         match self {
-            Self::Cpu(c) => c.calib = calibration,
+            Self::Cpu(c) => c.apply_calibration(calibration),
             #[cfg(feature = "gpu")]
-            Self::Gpu(g) => g.calibration = calibration,
+            Self::Gpu(g) => g.apply_calibration(calibration),
         }
     }
 }

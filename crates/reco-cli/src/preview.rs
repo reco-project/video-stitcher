@@ -99,6 +99,7 @@ pub(crate) struct PreviewConfig<'a> {
     pub(crate) blend_width: Option<f32>,
     pub(crate) rig_tilt_degrees: f32,
     pub(crate) color_preset: reco_core::render::color::ColorGradePreset,
+    pub(crate) color_match: reco_core::render::color::ColorMatchMode,
 }
 
 /// Run the interactive preview window.
@@ -116,6 +117,7 @@ pub(crate) fn run_preview(
         blend_width,
         rig_tilt_degrees,
         color_preset,
+        color_match,
     } = *config;
     anyhow::ensure!(
         width > 0 && height > 0,
@@ -227,6 +229,7 @@ pub(crate) fn run_preview(
         rig_tilt: rig_tilt_degrees.to_radians(),
         rig_roll,
         color_preset,
+        color_match,
         clamp_enabled: true,
         failure: None,
         coverage_error_reported: false,
@@ -273,6 +276,7 @@ struct App {
     rig_tilt: f32,
     rig_roll: f32,
     color_preset: reco_core::render::color::ColorGradePreset,
+    color_match: reco_core::render::color::ColorMatchMode,
     /// Whether coverage boundary clamping is active.
     clamp_enabled: bool,
     failure: Option<anyhow::Error>,
@@ -608,6 +612,7 @@ impl App {
                 self.color_preset,
             ))
             .context("Set preview color grade")?;
+        session.set_color_match_mode(self.color_match);
         session.set_nominal_fps(self.fps);
         let initial_world = reco_core::geometry::WorldPose {
             fov_degrees: self.pose.target_pose().fov_degrees,

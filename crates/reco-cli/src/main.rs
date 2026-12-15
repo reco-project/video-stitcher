@@ -319,6 +319,10 @@ enum Commands {
         #[arg(long, default_value = "none")]
         color_preset: reco_core::render::color::ColorGradePreset,
 
+        /// Dynamic inter-camera exposure and color matching: off (default) or auto.
+        #[arg(long, default_value = "off")]
+        color_match: reco_core::render::color::ColorMatchMode,
+
         /// Quality preset: fast, balanced, high.
         #[arg(long, default_value = "balanced")]
         quality: String,
@@ -517,6 +521,10 @@ enum Commands {
         /// Single-pass color grading preset: none (default), daylight, harsh-sun, night, indoor, or vivid.
         #[arg(long, default_value = "none")]
         color_preset: reco_core::render::color::ColorGradePreset,
+
+        /// Dynamic inter-camera exposure and color matching: off (default) or auto.
+        #[arg(long, default_value = "off")]
+        color_match: reco_core::render::color::ColorMatchMode,
     },
 
     /// Stitch live camera feeds in real time.
@@ -928,6 +936,7 @@ fn main() -> anyhow::Result<()> {
             bit_depth,
             tone_map,
             color_preset,
+            color_match,
             quality,
             blend,
             seam_offset,
@@ -985,6 +994,7 @@ fn main() -> anyhow::Result<()> {
                     bit_depth,
                     tone_map,
                     color_preset,
+                    color_match,
                     quality: &quality,
                     sync_offset,
                     model_path: model.as_deref(),
@@ -1019,6 +1029,7 @@ fn main() -> anyhow::Result<()> {
             blend,
             rig_tilt,
             color_preset,
+            color_match,
         } => {
             const MAX_DIM: u32 = 8192;
             anyhow::ensure!(
@@ -1038,6 +1049,7 @@ fn main() -> anyhow::Result<()> {
                     blend_width: blend,
                     rig_tilt_degrees: rig_tilt,
                     color_preset,
+                    color_match,
                 },
                 &interrupted,
             )
@@ -1505,6 +1517,42 @@ mod tests {
                 assert!(
                     Cli::try_parse_from(base.into_iter().chain(["--color-preset", bad])).is_err(),
                     "expected {cmd} --color-preset {bad:?} to be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn color_match_parses_all_variants_and_rejects_invalid_values() {
+        use reco_core::render::color::ColorMatchMode;
+
+        for cmd in ["stitch", "preview"] {
+            let base = ["reco", cmd, "left.mp4", "right.mp4", "-c", "match.json"];
+            let default_parsed = Cli::try_parse_from(base).unwrap();
+            let default_mode = match default_parsed.command {
+                Commands::Stitch { color_match, .. } | Commands::Preview { color_match, .. } => {
+                    color_match
+                }
+                _ => panic!("wrong command"),
+            };
+            assert_eq!(default_mode, ColorMatchMode::Off);
+
+            for &mode in ColorMatchMode::all() {
+                let parsed =
+                    Cli::try_parse_from(base.into_iter().chain(["--color-match", mode.as_str()]))
+                        .unwrap();
+                let actual = match parsed.command {
+                    Commands::Stitch { color_match, .. }
+                    | Commands::Preview { color_match, .. } => color_match,
+                    _ => panic!("wrong command"),
+                };
+                assert_eq!(actual, mode);
+            }
+
+            for bad in ["on", "Auto", "manual", ""] {
+                assert!(
+                    Cli::try_parse_from(base.into_iter().chain(["--color-match", bad])).is_err(),
+                    "expected {cmd} --color-match {bad:?} to be rejected"
                 );
             }
         }

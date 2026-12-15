@@ -1,6 +1,7 @@
 //! Rendering subsystem: pixel formats, color conversion, viewport, and frame planes.
 
 pub mod color;
+pub mod color_match;
 pub mod nv12_cpu;
 pub mod planes;
 #[cfg(feature = "gpu")]

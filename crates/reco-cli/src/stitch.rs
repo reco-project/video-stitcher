@@ -71,6 +71,7 @@ pub struct StitchArgs<'a> {
     pub bit_depth: reco_io::output::BitDepthPolicy,
     pub tone_map: reco_io::output::ToneMapPolicy,
     pub color_preset: reco_core::render::color::ColorGradePreset,
+    pub color_match: reco_core::render::color::ColorMatchMode,
     pub quality: &'a str,
     pub sync_offset: Option<i64>,
     pub model_path: Option<&'a str>,
@@ -423,6 +424,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         bit_depth: args.bit_depth,
         tone_map: args.tone_map,
         color_grade: reco_core::render::color::ColorGrade::from_preset(args.color_preset),
+        color_match: args.color_match,
         quality,
         container,
         audio: Some(args.audio_source),
@@ -680,6 +682,7 @@ fn build_export_metadata_comment(
             "blend_width": blend_width,
             "seam_offset": seam_offset,
             "color_preset": args.color_preset.as_str(),
+            "color_match": args.color_match.as_str(),
             "autocam": {
                 "enabled": autocam_enabled,
                 "model_path": tracking_active.then_some(args.model_path).flatten(),
@@ -1066,6 +1069,7 @@ mod tests {
             bit_depth: reco_io::output::BitDepthPolicy::Auto,
             tone_map: reco_io::output::ToneMapPolicy::Auto,
             color_preset: reco_core::render::color::ColorGradePreset::None,
+            color_match: reco_core::render::color::ColorMatchMode::Off,
             quality: "balanced",
             sync_offset: None,
             model_path: None,
@@ -1176,6 +1180,7 @@ mod tests {
         assert!((export["blend_width"].as_f64().unwrap() - 0.08).abs() < 1e-6);
         assert!((export["seam_offset"].as_f64().unwrap() - (-0.125)).abs() < 1e-6);
         assert_eq!(export["color_preset"], "none");
+        assert_eq!(export["color_match"], "off");
         assert_eq!(export["autocam"]["enabled"], false);
         assert!(export["autocam"]["model_path"].is_null());
         assert!(export["autocam"]["tracking_mode"].is_null());
@@ -1185,6 +1190,7 @@ mod tests {
         args.blend = Some(0.15);
         args.seam_offset = Some(0.2);
         args.color_preset = reco_core::render::color::ColorGradePreset::HarshSun;
+        args.color_match = reco_core::render::color::ColorMatchMode::Auto;
         let overridden_raw = build_export_metadata_comment(
             &args,
             &cal,
@@ -1197,6 +1203,7 @@ mod tests {
         assert!((overridden["reco_export"]["blend_width"].as_f64().unwrap() - 0.15).abs() < 1e-6);
         assert!((overridden["reco_export"]["seam_offset"].as_f64().unwrap() - 0.2).abs() < 1e-6);
         assert_eq!(overridden["reco_export"]["color_preset"], "harsh-sun");
+        assert_eq!(overridden["reco_export"]["color_match"], "auto");
     }
 
     #[test]
@@ -1505,6 +1512,7 @@ mod tests {
             bit_depth,
             tone_map,
             color_preset,
+            color_match,
             quality,
             blend,
             seam_offset,
@@ -1564,6 +1572,7 @@ mod tests {
                 bit_depth,
                 tone_map,
                 color_preset,
+                color_match,
                 quality: &quality,
                 sync_offset,
                 model_path: model.as_deref(),
