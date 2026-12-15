@@ -26,12 +26,9 @@ repository = "https://github.com/reco-project/video-stitcher"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 tracing = "0.1"
 # tracing-subscriber + env-filter: structured log output with RUST_LOG-
-# style filtering, feature-gated JSON emit for diagnostic bundles.
-# tracing-log: auto-bridges legacy `log::*` macro calls to tracing so
-# existing call sites in reco-core / reco-io / reco-calibrate keep
-# working while we migrate incrementally. Registered once per binary.
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "tracing-log"] }
-tracing-log = "0.2"
+# style filtering. tracing-log auto-bridges legacy `log::*` macro calls
+# into tracing when a binary calls `try_init()`.
+tracing-subscriber = { version = "0.3", features = ["env-filter", "tracing-log"] }
 
 # Keep `file:line` panic backtraces for workspace crates without emitting
 # hundreds of MiB of full DWARF type/variable tables per dev/test binary.

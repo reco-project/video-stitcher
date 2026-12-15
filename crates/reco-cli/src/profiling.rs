@@ -6,7 +6,7 @@ use anyhow::{Context, bail};
 use tracing::level_filters::LevelFilter;
 use tracing_chrome::FlushGuard;
 use tracing_subscriber::{
-    EnvFilter, Layer, Registry, filter::Targets, fmt, layer::Layered, prelude::*, reload,
+    Layer, Registry, filter::Targets, fmt, layer::Layered, prelude::*, reload,
 };
 
 pub(super) use crate::path_guard::ProtectedPaths;
@@ -171,8 +171,11 @@ fn open_trace_file_with_hook(
 }
 
 /// Start tracing after argument parsing, composing `ChromeLayer` alongside the
-/// standard `fmt` layer and `LogTracer` bridge so `log::*` diagnostics remain visible.
-pub(super) fn init(json_stdout: bool, protected: &ProtectedPaths) -> anyhow::Result<Guard> {
+/// standard `fmt` layer (always on `stderr`) and `LogTracer` bridge.
+pub(super) fn init(
+    verbosity: crate::LogVerbosity,
+    protected: &ProtectedPaths,
+) -> anyhow::Result<Guard> {
     let path = trace_path();
     let writer = open_trace_file(&path, protected)?;
     let (chrome_layer, flush) = tracing_chrome::ChromeLayerBuilder::new()
@@ -186,46 +189,30 @@ pub(super) fn init(json_stdout: bool, protected: &ProtectedPaths) -> anyhow::Res
         .with_default(LevelFilter::INFO)
         .with_target("reco::gpu_timing", LevelFilter::DEBUG);
 
-    let default_filter = if json_stdout {
-        "warn"
-    } else {
-        "info,ort::logging=warn"
-    };
-    let fmt_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+    let fmt_filter = crate::build_env_filter(verbosity);
+    let initial_max_level = <Targets as Layer<Registry>>::max_level_hint(&chrome_filter)
+        .unwrap_or(LevelFilter::TRACE)
+        .max(fmt_filter.max_level_hint().unwrap_or(LevelFilter::TRACE));
 
-    let combined: BoxedLayer = if json_stdout {
-        let fmt_layer = fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_target(true)
-            .with_level(true)
-            .with_filter(fmt_filter);
-        vec![
-            chrome_layer.with_filter(chrome_filter).boxed(),
-            fmt_layer.boxed(),
-        ]
-        .boxed()
-    } else {
-        let fmt_layer = fmt::layer()
-            .with_target(true)
-            .with_level(true)
-            .with_filter(fmt_filter);
-        vec![
-            chrome_layer.with_filter(chrome_filter).boxed(),
-            fmt_layer.boxed(),
-        ]
-        .boxed()
-    };
+    let fmt_layer = fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_target(true)
+        .with_level(true)
+        .with_filter(fmt_filter);
+    let combined: BoxedLayer = vec![
+        chrome_layer.with_filter(chrome_filter).boxed(),
+        fmt_layer.boxed(),
+    ]
+    .boxed();
 
     let (layers_reload, layers_handle) = reload::Layer::new(Some(combined));
-    let (global_filter, filter_handle) = reload::Layer::new(LevelFilter::TRACE);
+    let (global_filter, filter_handle) = reload::Layer::new(initial_max_level);
     let subscriber = tracing_subscriber::registry()
         .with(layers_reload)
         .with(global_filter);
-    tracing::subscriber::set_global_default(subscriber)
+    subscriber
+        .try_init()
         .context("install profiling tracing subscriber")?;
-    // Bridge legacy `log::*` calls into the installed tracing subscriber.
-    let _ = tracing_log::LogTracer::init();
 
     eprintln!(
         "Profiling enabled - trace will be written to {}",
@@ -281,7 +268,17 @@ mod tests {
         std::env::set_current_dir(directory).unwrap();
         // Initialize before the profiler so this destructor runs after its TLS.
         LATE_LOG.with(|_| {});
-        let guard = super::init(false, &super::ProtectedPaths::default()).unwrap();
+        let guard = super::init(
+            crate::LogVerbosity::Default,
+            &super::ProtectedPaths::default(),
+        )
+        .unwrap();
+        let expected_max = if std::env::var_os("RUST_LOG").is_some() {
+            log::LevelFilter::Trace
+        } else {
+            log::LevelFilter::Debug
+        };
+        assert_eq!(log::max_level(), expected_max);
         tracing::info!("main event");
         log::info!("bridged log diagnostic");
         tracing::debug!(
@@ -354,14 +351,19 @@ mod tests {
             let output = child.output().unwrap();
             assert!(output.status.success(), "{output:?}");
             let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                stdout.contains("bridged log diagnostic"),
-                "fmt subscriber silenced log::info!: {stdout}"
+                stderr.contains("bridged log diagnostic"),
+                "fmt subscriber should emit log::info! to stderr: {stderr}"
+            );
+            assert!(
+                !stdout.contains("bridged log diagnostic"),
+                "diagnostic logs must not pollute stdout: {stdout}"
             );
             if rust_log.is_none() {
                 assert!(
-                    !stdout.contains("gpu_stitch_pass"),
-                    "GPU timing debug events should not spam default info stdout: {stdout}"
+                    !stderr.contains("gpu_stitch_pass"),
+                    "GPU timing debug events should not spam default info stderr: {stderr}"
                 );
             }
             if custom_path {

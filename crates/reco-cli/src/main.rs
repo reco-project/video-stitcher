@@ -23,44 +23,89 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Effective CLI log verbosity derived from `-v`/`-q` and command mode when `RUST_LOG` is unset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LogVerbosity {
+    Quiet,
+    Default,
+    Debug,
+    Trace,
+}
+
+impl LogVerbosity {
+    fn from_cli(verbose: u8, quiet: bool, json_stdout: bool) -> Self {
+        if verbose >= 2 {
+            Self::Trace
+        } else if verbose == 1 {
+            Self::Debug
+        } else if quiet || json_stdout {
+            Self::Quiet
+        } else {
+            Self::Default
+        }
+    }
+}
+
+/// Default `EnvFilter` directive string when `RUST_LOG` is unset.
+///
+/// Keeps noisy third-party GPU/inference crates (`ort::logging`, `wgpu_core`,
+/// `wgpu_hal`, `naga`) at `warn` even when `-v`/`-vv` raises Reco crates to
+/// `debug`/`trace`.
+pub(crate) fn default_log_filter(verbosity: LogVerbosity) -> &'static str {
+    match verbosity {
+        LogVerbosity::Quiet => "warn",
+        LogVerbosity::Default => "info,ort::logging=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn",
+        LogVerbosity::Debug => {
+            "info,reco=debug,reco_core=debug,reco_io=debug,reco_interop=debug,\
+             reco_detect=debug,reco_autocam=debug,reco_calibrate=debug,\
+             ort::logging=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn"
+        }
+        LogVerbosity::Trace => {
+            "info,reco=trace,reco_core=trace,reco_io=trace,reco_interop=trace,\
+             reco_detect=trace,reco_autocam=trace,reco_calibrate=trace,\
+             ort::logging=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn"
+        }
+    }
+}
+
+/// Build the CLI `EnvFilter`, preferring an explicit `RUST_LOG` over CLI flags.
+pub(crate) fn build_env_filter(verbosity: LogVerbosity) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_log_filter(verbosity)))
+}
+
 /// Install the standard tracing subscriber without Chrome trace recording.
 ///
-/// Routes legacy `log::*` macro calls from reco-core / reco-io /
-/// reco-calibrate into the tracing pipeline so a single structured
-/// source of truth carries every event. Reads `RUST_LOG` for level
-/// filtering; defaults to `info` if unset (or `warn` on stderr when
-/// `json_stdout` is true so stdout remains pure JSON).
-fn init_tracing(json_stdout: bool) {
-    use tracing_subscriber::{EnvFilter, fmt, prelude::*};
+/// Always writes diagnostic logs to `stderr` so `stdout` stays clean for
+/// progress output and `reco info`. `try_init()` registers `LogTracer` with
+/// the subscriber's `max_level_hint()` so disabled `log::*` calls stay on the
+/// atomic fast path.
+fn init_tracing(verbosity: LogVerbosity) {
+    use tracing_subscriber::{fmt, prelude::*};
 
-    // Bridge legacy `log::*` calls into tracing. Ignores "already set"
-    // errors so tests that construct multiple CLIs don't panic.
-    let _ = tracing_log::LogTracer::init();
+    let filter = build_env_filter(verbosity);
+    let fmt_layer = fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_target(true)
+        .with_level(true);
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt_layer)
+        .try_init();
+}
 
-    let default_filter = if json_stdout {
-        "warn"
-    } else {
-        "info,ort::logging=warn"
-    };
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
-
-    if json_stdout {
-        let fmt_layer = fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_target(true)
-            .with_level(true);
-        let _ = tracing_subscriber::registry()
-            .with(filter)
-            .with(fmt_layer)
-            .try_init();
-    } else {
-        let fmt_layer = fmt::layer().with_target(true).with_level(true);
-        let _ = tracing_subscriber::registry()
-            .with(filter)
-            .with(fmt_layer)
-            .try_init();
-    }
+/// Concise one-line startup banner for processing commands.
+fn format_startup_banner() -> String {
+    let git_suffix = option_env!("GIT_HASH")
+        .filter(|h| !h.is_empty())
+        .map(|h| format!(" ({h})"))
+        .unwrap_or_default();
+    format!(
+        "Reco CLI v{}{git_suffix} ({}/{})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -75,14 +120,16 @@ fn quiet_libva_info_by_default() {
     }
 }
 
-/// Install a panic hook that captures the panic context (location,
-/// payload) as a structured `tracing::error!` event before the default
-/// hook runs. When a user reports a bug post-deployment with a log
-/// file, the panic context is immediately searchable alongside regular
-/// log lines.
+/// Install a panic hook that captures the panic context (thread, location,
+/// payload, backtrace) as a structured `tracing::error!` event before the
+/// default hook runs.
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_owned();
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -94,10 +141,13 @@ fn install_panic_hook() {
         } else {
             "<non-string panic payload>".into()
         };
+        let backtrace = std::backtrace::Backtrace::force_capture();
         tracing::error!(
             target: "panic",
+            thread = %thread,
             location = %location,
             payload = %payload,
+            backtrace = %backtrace,
             "panic caught by tracing panic hook"
         );
         default_hook(info);
@@ -113,6 +163,20 @@ fn install_panic_hook() {
                   Designed for sports filming with open-source hardware flexibility."
 )]
 struct Cli {
+    /// Increase log verbosity (`-v` for debug, `-vv` for trace). Overridden by `RUST_LOG`.
+    #[arg(
+        short = 'v',
+        long = "verbose",
+        action = clap::ArgAction::Count,
+        global = true,
+        conflicts_with = "quiet"
+    )]
+    verbose: u8,
+
+    /// Reduce log output to warnings and errors only. Overridden by `RUST_LOG`.
+    #[arg(short = 'q', long = "quiet", global = true, conflicts_with = "verbose")]
+    quiet: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -762,8 +826,21 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
     protected
 }
 
+fn validate_cli_verbosity(cli: &Cli) -> Result<(), clap::Error> {
+    if cli.quiet && cli.verbose > 0 {
+        return Err(<Cli as clap::CommandFactory>::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "the argument '--quiet' cannot be used with '--verbose'",
+        ));
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Err(err) = validate_cli_verbosity(&cli) {
+        err.exit();
+    }
 
     #[cfg(target_os = "linux")]
     quiet_libva_info_by_default();
@@ -772,17 +849,22 @@ fn main() -> anyhow::Result<()> {
     // subscriber + log bridge for trace-worthy commands (skipping `reco info`
     // so capability queries never dump trace files into CWD).
     let json_stdout = matches!(cli.command, Commands::Info { json: true });
+    let verbosity = LogVerbosity::from_cli(cli.verbose, cli.quiet, json_stdout);
     #[cfg(feature = "profiling")]
     let _profiling_guard = if matches!(cli.command, Commands::Info { .. }) {
-        init_tracing(json_stdout);
+        init_tracing(verbosity);
         None
     } else {
         let protected = command_protected_paths(&cli.command);
-        Some(profiling::init(json_stdout, &protected)?)
+        Some(profiling::init(verbosity, &protected)?)
     };
     #[cfg(not(feature = "profiling"))]
-    init_tracing(json_stdout);
+    init_tracing(verbosity);
     install_panic_hook();
+
+    if !matches!(cli.command, Commands::Info { .. }) {
+        log::info!("{}", format_startup_banner());
+    }
 
     // Set up Ctrl-C handler so stitch can finalize the output file
     let interrupted = Arc::new(AtomicBool::new(false));
@@ -1356,5 +1438,178 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn verbosity_flags_parse_globally_and_reject_conflicts() {
+        let base = [
+            "reco",
+            "stitch",
+            "left.mp4",
+            "right.mp4",
+            "-c",
+            "match.json",
+        ];
+
+        let default = Cli::try_parse_from(base).unwrap();
+        assert_eq!(default.verbose, 0);
+        assert!(!default.quiet);
+        assert_eq!(
+            LogVerbosity::from_cli(default.verbose, default.quiet, false),
+            LogVerbosity::Default
+        );
+
+        let before = Cli::try_parse_from([
+            "reco",
+            "-v",
+            "stitch",
+            "left.mp4",
+            "right.mp4",
+            "-c",
+            "match.json",
+        ])
+        .unwrap();
+        assert_eq!(before.verbose, 1);
+        assert_eq!(
+            LogVerbosity::from_cli(before.verbose, before.quiet, false),
+            LogVerbosity::Debug
+        );
+
+        let after_vv = Cli::try_parse_from(base.into_iter().chain(["-vv"])).unwrap();
+        assert_eq!(after_vv.verbose, 2);
+        assert_eq!(
+            LogVerbosity::from_cli(after_vv.verbose, after_vv.quiet, false),
+            LogVerbosity::Trace
+        );
+
+        let quiet = Cli::try_parse_from(base.into_iter().chain(["--quiet"])).unwrap();
+        assert!(quiet.quiet);
+        assert_eq!(
+            LogVerbosity::from_cli(quiet.verbose, quiet.quiet, false),
+            LogVerbosity::Quiet
+        );
+
+        let info_json = Cli::try_parse_from(["reco", "info", "--json"]).unwrap();
+        assert_eq!(
+            LogVerbosity::from_cli(info_json.verbose, info_json.quiet, true),
+            LogVerbosity::Quiet
+        );
+        let info_json_verbose = Cli::try_parse_from(["reco", "-v", "info", "--json"]).unwrap();
+        assert_eq!(
+            LogVerbosity::from_cli(info_json_verbose.verbose, info_json_verbose.quiet, true),
+            LogVerbosity::Debug
+        );
+
+        assert!(Cli::try_parse_from(["reco", "-v", "-q", "info"]).is_err());
+        assert!(Cli::try_parse_from(base.into_iter().chain(["-v", "-q"])).is_err());
+        for split in [["reco", "-q", "info", "-v"], ["reco", "-v", "info", "-q"]] {
+            let parsed = Cli::try_parse_from(split).unwrap();
+            assert!(
+                validate_cli_verbosity(&parsed).is_err(),
+                "expected split conflict rejection for {split:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn logging_subprocess_helper() {
+        let Ok(mode) = std::env::var("RECO_CLI_LOG_TEST_MODE") else {
+            return;
+        };
+        match mode.as_str() {
+            "default" => {
+                init_tracing(LogVerbosity::Default);
+                assert_eq!(log::max_level(), log::LevelFilter::Info);
+                log::info!("cli_info_marker");
+                log::debug!("cli_debug_marker");
+                log::info!(target: "wgpu_core", "wgpu_core_info_marker");
+                log::info!("{}", format_startup_banner());
+            }
+            "verbose" => {
+                init_tracing(LogVerbosity::Debug);
+                assert_eq!(log::max_level(), log::LevelFilter::Debug);
+                log::debug!("cli_debug_marker");
+                log::info!(target: "wgpu_hal", "wgpu_hal_info_marker");
+            }
+            "quiet" => {
+                init_tracing(LogVerbosity::Quiet);
+                assert_eq!(log::max_level(), log::LevelFilter::Warn);
+                log::info!("cli_info_marker");
+                log::warn!("cli_warn_marker");
+            }
+            "rust_log_override" => {
+                init_tracing(LogVerbosity::Quiet);
+                assert_eq!(log::max_level(), log::LevelFilter::Trace);
+            }
+            "panic_hook" => {
+                init_tracing(LogVerbosity::Default);
+                install_panic_hook();
+                let res = std::thread::Builder::new()
+                    .name("panic-test-worker".into())
+                    .spawn(|| panic!("boom-cli-panic"))
+                    .unwrap()
+                    .join();
+                assert!(res.is_err());
+            }
+            other => panic!("unknown test mode: {other}"),
+        }
+    }
+
+    #[test]
+    fn logging_fastpath_stderr_and_panic_hook() {
+        let run = |mode: &str, rust_log: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "tests::logging_subprocess_helper", "--nocapture"])
+                .env("RECO_CLI_LOG_TEST_MODE", mode)
+                .env_remove("RUST_LOG");
+            if let Some(level) = rust_log {
+                cmd.env("RUST_LOG", level);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{mode} failed: {out:?}");
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+        let (stdout, stderr) = run("default", None);
+        assert!(stderr.contains("cli_info_marker"), "stderr: {stderr}");
+        assert!(
+            stderr.contains(&format!("Reco CLI v{}", env!("CARGO_PKG_VERSION"))),
+            "missing startup banner: {stderr}"
+        );
+        assert!(
+            !stdout.contains("cli_info_marker"),
+            "logs leaked to stdout: {stdout}"
+        );
+        assert!(!stderr.contains("cli_debug_marker"), "stderr: {stderr}");
+        assert!(
+            !stderr.contains("wgpu_core_info_marker"),
+            "stderr: {stderr}"
+        );
+
+        let (stdout, stderr) = run("verbose", None);
+        assert!(stderr.contains("cli_debug_marker"), "stderr: {stderr}");
+        assert!(
+            !stdout.contains("cli_debug_marker"),
+            "debug logs leaked to stdout: {stdout}"
+        );
+        assert!(!stderr.contains("wgpu_hal_info_marker"), "stderr: {stderr}");
+
+        let (_, stderr) = run("quiet", None);
+        assert!(stderr.contains("cli_warn_marker"), "stderr: {stderr}");
+        assert!(!stderr.contains("cli_info_marker"), "stderr: {stderr}");
+
+        let _ = run("rust_log_override", Some("trace"));
+
+        let (_, stderr) = run("panic_hook", None);
+        assert!(stderr.contains("panic-test-worker"), "stderr: {stderr}");
+        assert!(stderr.contains("boom-cli-panic"), "stderr: {stderr}");
+        assert!(stderr.contains("backtrace"), "stderr: {stderr}");
+        assert!(
+            stderr.contains("0:"),
+            "missing captured backtrace frame in stderr: {stderr}"
+        );
     }
 }
