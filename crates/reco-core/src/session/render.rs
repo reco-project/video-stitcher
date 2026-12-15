@@ -553,9 +553,18 @@ impl Session {
         output_size: OutputTileSize,
     ) -> Result<(), SessionError> {
         let gpu = self.executor.gpu().ok_or(SessionError::RequiresGpu)?;
+        let displayed_equal = match gpu.stream_layout.stream_sizes.as_slice() {
+            [l, r] => {
+                let l_ori = gpu.orientations.first().copied().unwrap_or(0);
+                let r_ori = gpu.orientations.get(1).copied().unwrap_or(0);
+                crate::render::displayed_stream_size(*l, l_ori)
+                    == crate::render::displayed_stream_size(*r, r_ori)
+            }
+            _ => false,
+        };
         if gpu.calibration.projection.camera_count() != 2
             || gpu.stream_layout.is_packed()
-            || !matches!(gpu.stream_layout.stream_sizes.as_slice(), [l, r] if l == r)
+            || !displayed_equal
         {
             return Err(SessionError::Config(
                 "GPU stacked replay requires two separate equal-sized camera streams".into(),
@@ -639,6 +648,7 @@ impl Session {
             .gpu()
             .expect("stacked packer implies GPU executor");
         packer.set_full_range(exec.color.full_range);
+        packer.set_orientations(&exec.orientations);
         let gpu = &exec.gpu;
         let mut enc = gpu
             .device()

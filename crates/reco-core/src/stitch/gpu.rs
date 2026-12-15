@@ -20,12 +20,13 @@ use crate::render::color::{
 };
 use crate::render::planes::Nv12Planes;
 use crate::render::renderer::{
-    GpuPixelFormat, InputFormat, RenderError, VideoSampling, rotation_to_orientation,
-    video_bind_group, video_compilation_options, video_plane, video_sampler, video_texture_layout,
-    write_video_plane,
+    GpuPixelFormat, InputFormat, RenderError, VideoSampling, video_bind_group,
+    video_compilation_options, video_plane, video_sampler, video_texture_layout, write_video_plane,
 };
 use crate::render::viewport::ViewportSize;
-use crate::render::{GpuPass, GpuProgram, PipelineError};
+use crate::render::{
+    GpuPass, GpuProgram, PipelineError, displayed_stream_size, validate_camera_rotations,
+};
 use crate::sink::DeliveryFormat;
 #[cfg(test)]
 use crate::sink::OutputFrame;
@@ -226,7 +227,7 @@ pub struct GpuExecutor {
     output_format: wgpu::TextureFormat,
     pub(crate) color: YuvColor,
     pub(crate) output_color_mode: OutputColorMode,
-    orientations: Vec<u32>,
+    pub(crate) orientations: Vec<u32>,
     pub(crate) show_seam_line: bool,
     output_chart_override: Option<SphericalMap>,
 
@@ -479,34 +480,21 @@ impl GpuExecutor {
     }
 
     pub(crate) fn set_camera_rotations(&mut self, rotations: &[i32]) -> Result<(), PipelineError> {
-        let codes: Vec<u32> = rotations
-            .iter()
-            .map(|&deg| {
-                rotation_to_orientation(deg)
-                    .map_err(|reason| PipelineError::InvalidConfig { reason })
-            })
-            .collect::<Result<_, _>>()?;
         let subsampled = matches!(
             self.input_format,
             InputFormat::Yuv420p | InputFormat::Nv12 | InputFormat::P010
         );
-        for (cam, binding) in self.stream_layout.cameras.iter().enumerate() {
-            if let Some(rect) = binding.rect {
-                let ori = codes.get(binding.stream).copied().unwrap_or(0);
-                if (ori == 2 || ori == 3)
-                    && let Some(&(w, h)) = self.stream_layout.stream_sizes.get(binding.stream)
-                    && w != h
-                {
-                    rect.validate((h, w), subsampled).map_err(|e| PipelineError::InvalidConfig {
-                        reason: format!("camera {cam} tile incompatible with rotated stream {} ({h}x{w}): {e}", binding.stream),
-                    })?;
-                }
-            }
-        }
-        for (i, slot) in self.orientations.iter_mut().enumerate() {
-            *slot = codes.get(i).copied().unwrap_or(0);
-        }
+        self.orientations = validate_camera_rotations(&self.stream_layout, rotations, subsampled)
+            .map_err(|reason| PipelineError::InvalidConfig { reason })?;
         Ok(())
+    }
+
+    pub(crate) fn camera_rotations(&self) -> Vec<i32> {
+        self.orientations
+            .iter()
+            .copied()
+            .map(crate::render::orientation_to_rotation)
+            .collect()
     }
 
     pub(crate) fn resize(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
@@ -754,6 +742,19 @@ impl GpuExecutor {
         color: YuvColor,
         rotations: &[i32],
     ) -> Result<PreviewFrame, PipelineError> {
+        #[cfg(target_os = "linux")]
+        let cuda_rotations: Option<Vec<i32>> = match &frames {
+            FrameSet::Native(crate::source::NativeFrameSet::Cuda(images)) => {
+                Some(images.iter().map(|i| i.cuda_frame().rotation).collect())
+            }
+            _ => None,
+        };
+        #[cfg(target_os = "linux")]
+        let effective_rotations = cuda_rotations.as_deref().unwrap_or(rotations);
+        #[cfg(not(target_os = "linux"))]
+        let effective_rotations = rotations;
+        validate_camera_rotations(&self.stream_layout, effective_rotations, true)
+            .map_err(|reason| PipelineError::InvalidConfig { reason })?;
         self.importer.prepare_preview(
             &self.gpu,
             &self.stream_layout.stream_sizes,
@@ -761,7 +762,7 @@ impl GpuExecutor {
             &self.sampler,
             frames,
             color,
-            rotations,
+            effective_rotations,
         )
     }
 
@@ -1246,7 +1247,7 @@ impl GpuExecutor {
             .get(s)
             .copied()
             .unwrap_or((1, 1));
-        let (xf, cl) = b.gpu_uv_transform(if ori == 2 || ori == 3 { (h, w) } else { (w, h) });
+        let (xf, cl) = b.gpu_uv_transform(displayed_stream_size((w, h), ori));
         (s, xf, cl)
     }
 

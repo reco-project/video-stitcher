@@ -1236,3 +1236,292 @@ fn cuda_decode_lookahead_chained_and_seek_smoke() {
     .unwrap();
     assert_eq!(res.frames_processed, 54);
 }
+
+#[test]
+fn four_way_display_rotation_matches_across_host_gpu_and_cpu_stitch() {
+    use reco_core::calibration::{Calibration, Framing, Lens};
+    use reco_core::geometry::RenderPose;
+    use reco_core::projection::Cylinder;
+    use reco_core::render::viewport::ViewportSize;
+    use reco_core::session::{Session, SinkOptions};
+    use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+    use reco_core::stitch::{CpuExecutor, Executor};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+    struct CaptureSink(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl OutputSink for CaptureSink {
+        fn name(&self) -> &str {
+            "capture"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            self.0.lock().unwrap().push(frame.data.to_vec());
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("quad_base.mp4");
+    // Generate a non-square (160x96) asymmetric 4-quadrant video:
+    // TL=Red, TR=Green, BL=Blue, BR=Yellow.
+    let gen_out = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=80x48:r=30:d=0.1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=80x48:r=30:d=0.1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=80x48:r=30:d=0.1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=yellow:s=80x48:r=30:d=0.1",
+            "-filter_complex",
+            "[0:v][1:v]hstack=inputs=2[top];[2:v][3:v]hstack=inputs=2[bot];[top][bot]vstack=inputs=2",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "high",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "12",
+        ])
+        .arg(&base)
+        .output()
+        .expect("ffmpeg generator");
+    assert!(
+        gen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+
+    // Clockwise display rotation -> expected dominant RGB channel per quadrant (TL, TR, BL, BR):
+    // 0=Red, 1=Green, 2=Blue, 3=Yellow (R&G high, B low).
+    let classify = |px: &[u8]| -> usize {
+        let (r, g, b) = (px[0], px[1], px[2]);
+        if r > 180 && g > 180 && b < 80 {
+            3 // Yellow
+        } else if r > 180 && g < 80 && b < 80 {
+            0 // Red
+        } else if g > 100 && r < 80 && b < 80 {
+            1 // Green
+        } else if b > 180 && r < 80 && g < 80 {
+            2 // Blue
+        } else {
+            99
+        }
+    };
+    let (ow, oh) = (80u32, 60u32);
+    let sample_quads = |nv12: &[u8]| -> [usize; 4] {
+        let y_len = (ow * oh) as usize;
+        [
+            (ow / 4, oh / 4),
+            (3 * ow / 4, oh / 4),
+            (ow / 4, 3 * oh / 4),
+            (3 * ow / 4, 3 * oh / 4),
+        ]
+        .map(|(x, y)| {
+            let yv = (f64::from(nv12[(y * ow + x) as usize]) - 16.0) / 219.0;
+            let uv_idx = y_len + ((y / 2) * ow + (x / 2) * 2) as usize;
+            let cb = (f64::from(nv12[uv_idx]) - 128.0) / 224.0;
+            let cr = (f64::from(nv12[uv_idx + 1]) - 128.0) / 224.0;
+            let rgb = [
+                yv + 1.5748 * cr,
+                yv - 0.1873 * cb - 0.4681 * cr,
+                yv + 1.8556 * cb,
+            ]
+            .map(|c| (c * 255.0).round().clamp(0.0, 255.0) as u8);
+            classify(&rgb)
+        })
+    };
+
+    #[cfg(feature = "gpu")]
+    let gpu = reco_core::gpu::GpuContext::new_blocking().ok();
+    let cal = Calibration::new(
+        vec![Lens::flat(160, 96)],
+        Cylinder::symmetric_deg(120.0, 90.0),
+        Framing::default(),
+    );
+    let vp = ViewportSize {
+        width: ow,
+        height: oh,
+    };
+
+    for (disp_rot, cw_rot, exp_quads) in [
+        (0i32, 0i32, [0, 1, 2, 3]),
+        (-90, 90, [2, 0, 3, 1]),
+        (180, 180, [3, 2, 1, 0]),
+        (90, 270, [1, 3, 0, 2]),
+    ] {
+        let path = dir.path().join(format!("rot_{cw_rot}.mp4"));
+        let remux = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-display_rotation",
+                &disp_rot.to_string(),
+                "-i",
+            ])
+            .arg(&base)
+            .args(["-map", "0:v:0", "-c", "copy"])
+            .arg(&path)
+            .output()
+            .expect("ffmpeg remux");
+        assert!(
+            remux.status.success(),
+            "{}",
+            String::from_utf8_lossy(&remux.stderr)
+        );
+        let input = [FileInput::single(path.clone())];
+
+        // 1. CPU stitcher + software FileSource.
+        let mut cpu_src = FileSource::open_host(&input, FrameSync::ZERO, true).unwrap();
+        assert_eq!(cpu_src.camera_rotations(), vec![cw_rot]);
+        let mut cpu_session = Session::with_executor(Executor::Cpu(Box::new(
+            CpuExecutor::new(
+                cal.clone(),
+                vp.clone(),
+                cpu_src.info().layout,
+                cpu_src.is_full_range(),
+            )
+            .unwrap(),
+        )));
+        cpu_session.set_fixed_pose(Some(RenderPose {
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_degrees: 60.0,
+        }));
+        let cpu_cap = Arc::new(Mutex::new(Vec::new()));
+        cpu_session
+            .add_sink(
+                Box::new(CaptureSink(cpu_cap.clone())),
+                SinkOptions::inline_lossy(),
+            )
+            .unwrap();
+        cpu_session
+            .run(&mut cpu_src, 1, &AtomicBool::new(false), None)
+            .unwrap();
+        cpu_session.finish().unwrap();
+        let cpu_rgba = cpu_cap.lock().unwrap()[0].clone();
+        assert_eq!(
+            sample_quads(&cpu_rgba),
+            exp_quads,
+            "CPU stitch wrong quadrants for rotate={cw_rot}"
+        );
+
+        // 2. GPU host-upload (--no-zero-copy) AND GPU default (zero-copy when available).
+        #[cfg(feature = "gpu")]
+        if let Some(ref gpu) = gpu {
+            use reco_core::session::SessionConfig;
+            let mut host_src = FileSource::open_host(&input, FrameSync::ZERO, true).unwrap();
+            assert!(!host_src.is_gpu_resident());
+            let mut host_session = Session::with_gpu(
+                gpu.clone(),
+                SessionConfig {
+                    calibration: cal.clone(),
+                    viewport_size: vp.clone(),
+                    stream_layout: host_src.info().layout,
+                    input_format: host_src.input_format(),
+                    output_format: reco_core::gpu::OutputFormat::Rgba8Unorm,
+                },
+            )
+            .unwrap();
+            host_session.set_fixed_pose(Some(RenderPose {
+                yaw: 0.0,
+                pitch: 0.0,
+                fov_degrees: 60.0,
+            }));
+            let host_cap = Arc::new(Mutex::new(Vec::new()));
+            host_session
+                .add_sink(
+                    Box::new(CaptureSink(host_cap.clone())),
+                    SinkOptions::inline_lossy(),
+                )
+                .unwrap();
+            host_session
+                .run(&mut host_src, 1, &AtomicBool::new(false), None)
+                .unwrap();
+            host_session.finish().unwrap();
+            let host_rgba = host_cap.lock().unwrap()[0].clone();
+            assert_eq!(
+                sample_quads(&host_rgba),
+                exp_quads,
+                "GPU host-upload wrong quadrants for rotate={cw_rot}"
+            );
+            let max_diff = cpu_rgba
+                .iter()
+                .zip(&host_rgba)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(
+                max_diff <= 10,
+                "GPU host vs CPU pixel mismatch at rotate={cw_rot}: max_diff={max_diff}"
+            );
+
+            let mut default_src = FileSource::open(&input, gpu, FrameSync::ZERO).unwrap();
+            let mut default_session = Session::with_gpu(
+                gpu.clone(),
+                SessionConfig {
+                    calibration: cal.clone(),
+                    viewport_size: vp.clone(),
+                    stream_layout: default_src.info().layout,
+                    input_format: default_src.input_format(),
+                    output_format: reco_core::gpu::OutputFormat::Rgba8Unorm,
+                },
+            )
+            .unwrap();
+            default_session.set_fixed_pose(Some(RenderPose {
+                yaw: 0.0,
+                pitch: 0.0,
+                fov_degrees: 60.0,
+            }));
+            let default_cap = Arc::new(Mutex::new(Vec::new()));
+            default_session
+                .add_sink(
+                    Box::new(CaptureSink(default_cap.clone())),
+                    SinkOptions::inline_lossy(),
+                )
+                .unwrap();
+            default_session
+                .run(&mut default_src, 1, &AtomicBool::new(false), None)
+                .unwrap();
+            default_session.finish().unwrap();
+            let default_rgba = default_cap.lock().unwrap()[0].clone();
+            assert_eq!(
+                sample_quads(&default_rgba),
+                exp_quads,
+                "GPU default (zero-copy={}) wrong quadrants for rotate={cw_rot}",
+                default_src.is_gpu_resident()
+            );
+            let max_zc_diff = host_rgba
+                .iter()
+                .zip(&default_rgba)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(
+                max_zc_diff <= 10,
+                "GPU default vs GPU host mismatch at rotate={cw_rot}: max_diff={max_zc_diff}"
+            );
+        }
+    }
+}

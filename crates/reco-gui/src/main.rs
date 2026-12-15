@@ -1660,7 +1660,9 @@ impl AppState {
             let camera = usize::from(
                 self.lens_preview_side == "right" && cal.projection.camera_count() >= 2,
             );
-            let source_size = *bridge.session().source_sizes().get(camera)?;
+            let source_size = frame
+                .displayed_size(camera)
+                .or_else(|| bridge.session().source_sizes().get(camera).copied())?;
             let size = capped_lens_preview_size(source_size, bridge.viewport_size());
             let params = cal.lenses.get(camera)?.clone();
             return match bridge.render_lens_preview(frame, camera, size, &params) {

@@ -206,18 +206,17 @@ impl Executor {
     /// Configure clockwise camera rotations (`0`, `90`, `180`, `270` degrees).
     pub fn set_camera_rotations(&mut self, rotations: &[i32]) -> Result<(), StitchError> {
         match self {
-            Self::Cpu(_) => {
-                for &deg in rotations {
-                    if !matches!(deg.rem_euclid(360), 0 | 90 | 180 | 270) {
-                        return Err(StitchError::InvalidConfig(format!(
-                            "unsupported camera rotation {deg}°"
-                        )));
-                    }
-                }
-                Ok(())
-            }
+            Self::Cpu(c) => c.set_camera_rotations(rotations),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.set_camera_rotations(rotations).map_err(StitchError::from),
+        }
+    }
+
+    pub(crate) fn camera_rotations(&self) -> Vec<i32> {
+        match self {
+            Self::Cpu(c) => c.camera_rotations(),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.camera_rotations(),
         }
     }
 
@@ -1342,6 +1341,10 @@ mod tests {
             let cr = cpu_ex(cal.clone(), vp(160, 90), layout.clone(), false)
                 .stitch_nv12(&[nv12(&up_y, &up_uv)], p)
                 .unwrap();
+            let mut ce = cpu_ex(cal.clone(), vp(160, 90), layout.clone(), false);
+            ce.set_camera_rotations(&[180]).unwrap();
+            assert_eq!(ce.stitch_nv12(&[nv12(&raw_y, &raw_uv)], p).unwrap(), cr);
+            assert!(ce.set_camera_rotations(&[90]).is_err());
             let mut ge = gpu_ex(&gpu, cal, vp(160, 90), layout, InputFormat::Nv12, false);
             ge.set_camera_rotations(&[180]).unwrap();
             let d = Agreement::compare(
@@ -1350,6 +1353,17 @@ mod tests {
                 &cr,
             );
             assert!(d.mean < 3.0 && d.max <= 15 && ge.set_camera_rotations(&[90]).is_err());
+            let stacked_nv12 =
+                crate::source::FrameSet::Nv12(vec![std::sync::Arc::new(crate::source::Nv12Data {
+                    size: (sw, sh),
+                    y: raw_y.clone(),
+                    uv: raw_uv.clone(),
+                })]);
+            assert!(
+                ge.prepare_preview_frame(stacked_nv12, Default::default(), &[90])
+                    .is_err(),
+                "packed preview must reject quarter-turn on non-square stacked stream"
+            );
 
             let tl = StreamLayout {
                 stream_sizes: vec![(256, 256)],
@@ -1397,6 +1411,288 @@ mod tests {
                     .unwrap(),
             );
             assert!(d.mean < 2.0 && d.max <= 12);
+        }
+    }
+
+    #[test]
+    fn four_way_rotations_non_square_asymmetric_quadrants_match_cpu_and_gpu() {
+        // Non-square stored frame (96x64) with 4 distinct quadrant colors:
+        // TL=Red, TR=Green, BL=Blue, BR=Yellow.
+        const SW: u32 = 96;
+        const SH: u32 = 64;
+        const QUAD_YUV: [[u8; 3]; 4] = [
+            [82, 90, 240],  // 0: Red (TL)
+            [145, 54, 34],  // 1: Green (TR)
+            [41, 240, 110], // 2: Blue (BL)
+            [210, 16, 146], // 3: Yellow (BR)
+        ];
+        let quad_idx = |x: u32, y: u32| usize::from(x >= SW / 2) + 2 * usize::from(y >= SH / 2);
+        let mut y_plane = vec![0u8; (SW * SH) as usize];
+        let mut u_plane = vec![0u8; ((SW / 2) * (SH / 2)) as usize];
+        let mut v_plane = vec![0u8; ((SW / 2) * (SH / 2)) as usize];
+        let mut uv_plane = vec![0u8; (SW * (SH / 2)) as usize];
+        for y in 0..SH {
+            for x in 0..SW {
+                y_plane[(y * SW + x) as usize] = QUAD_YUV[quad_idx(x, y)][0];
+            }
+        }
+        for cy in 0..SH / 2 {
+            for cx in 0..SW / 2 {
+                let q = QUAD_YUV[quad_idx(cx * 2, cy * 2)];
+                u_plane[(cy * (SW / 2) + cx) as usize] = q[1];
+                v_plane[(cy * (SW / 2) + cx) as usize] = q[2];
+                uv_plane[(cy * SW + cx * 2) as usize] = q[1];
+                uv_plane[(cy * SW + cx * 2 + 1) as usize] = q[2];
+            }
+        }
+        let mut p010_y: Vec<u16> = y_plane.iter().map(|&v| u16::from(v) << 8).collect();
+        let mut p010_uv: Vec<u16> = uv_plane.iter().map(|&v| u16::from(v) << 8).collect();
+        // Use exact MSB-aligned 10-bit codes (code << 6) matching hardware P010.
+        for v in &mut p010_y {
+            *v &= 0xFFC0;
+        }
+        for v in &mut p010_uv {
+            *v &= 0xFFC0;
+        }
+        let conv = crate::render::color::YuvToRgb::new(YuvColor::default());
+        let expected_rgb: [[u8; 3]; 4] = QUAD_YUV.map(|[yv, uv, vv]| {
+            let rgb = conv.convert(
+                f64::from(yv) / 255.0,
+                f64::from(uv) / 255.0,
+                f64::from(vv) / 255.0,
+            );
+            rgb.map(|c| (c * 255.0).round().clamp(0.0, 255.0) as u8)
+        });
+
+        // Expected quadrant colors (TL, TR, BL, BR) after clockwise display rotation.
+        let expected_quads = [
+            (0i32, [0usize, 1, 2, 3]),
+            (90, [2, 0, 3, 1]),
+            (180, [3, 2, 1, 0]),
+            (270, [1, 3, 0, 2]),
+        ];
+        let cal = Calibration::new(
+            vec![Lens::flat(SW, SH)],
+            Cylinder::symmetric_deg(120.0, 90.0),
+            Framing::default(),
+        );
+        let layout = StreamLayout::separate(vec![(SW, SH)]);
+        let (ow, oh) = (80u32, 60u32);
+        let pose = rp(0.0, 0.0, 60.0);
+        let sample_quads = |img: &[u8]| -> [[u8; 3]; 4] {
+            let pts = [
+                (ow / 4, oh / 4),
+                (3 * ow / 4, oh / 4),
+                (ow / 4, 3 * oh / 4),
+                (3 * ow / 4, 3 * oh / 4),
+            ];
+            pts.map(|(px, py)| {
+                let i = ((py * ow + px) * 4) as usize;
+                [img[i], img[i + 1], img[i + 2]]
+            })
+        };
+
+        let mut cpu_outputs = Vec::new();
+        for (rot, exp_order) in expected_quads {
+            let mut ce = cpu_ex(cal.clone(), vp(ow, oh), layout.clone(), false);
+            ce.set_camera_rotations(&[rot]).unwrap();
+            let cpu_nv12 = ce.stitch_nv12(&[nv12(&y_plane, &uv_plane)], pose).unwrap();
+            let cpu_yuv = ce
+                .stitch_yuv(
+                    &[crate::render::planes::Yuv420pPlanes {
+                        y: &y_plane,
+                        u: &u_plane,
+                        v: &v_plane,
+                    }],
+                    pose,
+                )
+                .unwrap();
+            let cpu_p010 = ce
+                .stitch_p010(
+                    &[crate::render::planes::P010Planes {
+                        y: &p010_y,
+                        uv: &p010_uv,
+                    }],
+                    pose,
+                )
+                .unwrap();
+            assert_eq!(cpu_nv12, cpu_yuv, "CPU NV12 vs YUV420P mismatch at {rot}°");
+            let max_p010 = cpu_nv12
+                .iter()
+                .zip(&cpu_p010)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(
+                max_p010 <= 4,
+                "CPU NV12 vs P010 mismatch at {rot}°: max={max_p010}"
+            );
+
+            let actual = sample_quads(&cpu_nv12);
+            for (q, &exp_idx) in exp_order.iter().enumerate() {
+                let exp = expected_rgb[exp_idx];
+                assert!(
+                    (0..3).all(|c| actual[q][c].abs_diff(exp[c]) <= 4),
+                    "CPU {rot}° quadrant {q}: got {:?}, expected {:?}",
+                    actual[q],
+                    exp
+                );
+            }
+            cpu_outputs.push(cpu_nv12);
+        }
+        for i in 0..cpu_outputs.len() {
+            for j in (i + 1)..cpu_outputs.len() {
+                assert_ne!(cpu_outputs[i], cpu_outputs[j]);
+            }
+        }
+
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = gpu_or_skip() {
+            let nv12_frame =
+                crate::source::FrameSet::Nv12(vec![std::sync::Arc::new(crate::source::Nv12Data {
+                    size: (SW, SH),
+                    y: y_plane.clone(),
+                    uv: uv_plane.clone(),
+                })]);
+            let yuv_frame = crate::source::FrameSet::Yuv420p(vec![std::sync::Arc::new(
+                crate::source::Yuv420pData {
+                    size: (SW, SH),
+                    y: y_plane.clone(),
+                    u: u_plane.clone(),
+                    v: v_plane.clone(),
+                },
+            )]);
+            let p010_frame =
+                crate::source::FrameSet::P010(vec![std::sync::Arc::new(crate::source::P010Data {
+                    size: (SW, SH),
+                    y: p010_y.clone(),
+                    uv: p010_uv.clone(),
+                })]);
+            let has_p010 = gpu
+                .device()
+                .features()
+                .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+            let y_tex = crate::render::renderer::video_plane(
+                gpu.device(),
+                SW,
+                SH,
+                wgpu::TextureFormat::R8Unorm,
+            );
+            let uv_tex = crate::render::renderer::video_plane(
+                gpu.device(),
+                SW / 2,
+                SH / 2,
+                wgpu::TextureFormat::Rg8Unorm,
+            );
+            crate::render::renderer::write_video_plane(&gpu, &y_tex, &y_plane, SW);
+            crate::render::renderer::write_video_plane(&gpu, &uv_tex, &uv_plane, SW);
+            let y_view = y_tex.create_view(&Default::default());
+            let uv_view = uv_tex.create_view(&Default::default());
+
+            for ((rot, _), cpu_ref) in expected_quads.iter().zip(&cpu_outputs) {
+                let mut ge_nv12 = gpu_ex(
+                    &gpu,
+                    cal.clone(),
+                    vp(ow, oh),
+                    layout.clone(),
+                    InputFormat::Nv12,
+                    false,
+                );
+                ge_nv12.set_camera_rotations(&[*rot]).unwrap();
+                let cmd = ge_nv12.render_frame_set(&nv12_frame, pose).unwrap();
+                let gpu_nv12 =
+                    crate::gpu::readback_rgba_sync(&gpu, ge_nv12.render_target(), Some(cmd))
+                        .unwrap();
+                let d = Agreement::compare(&gpu_nv12, cpu_ref);
+                assert!(
+                    d.mean < 2.0 && d.max <= 10,
+                    "GPU host NV12 vs CPU mismatch at {rot}°: mean={} max={}",
+                    d.mean,
+                    d.max
+                );
+
+                // GPU imported-view (zero-copy) path must match GPU host upload and CPU.
+                let cmd_zc = ge_nv12
+                    .render_imported_views(&[(&y_view, &uv_view)], pose)
+                    .unwrap();
+                let gpu_zc =
+                    crate::gpu::readback_rgba_sync(&gpu, ge_nv12.render_target(), Some(cmd_zc))
+                        .unwrap();
+                assert_eq!(
+                    gpu_zc, gpu_nv12,
+                    "GPU zero-copy vs host NV12 mismatch at {rot}°"
+                );
+                let preview = ge_nv12
+                    .prepare_preview_frame(
+                        crate::source::FrameSet::Nv12(vec![std::sync::Arc::new(
+                            crate::source::Nv12Data {
+                                size: (SW, SH),
+                                y: y_plane.clone(),
+                                uv: uv_plane.clone(),
+                            },
+                        )]),
+                        Default::default(),
+                        &[*rot],
+                    )
+                    .unwrap();
+                let expected_disp = if matches!(*rot, 90 | 270) {
+                    (SH, SW)
+                } else {
+                    (SW, SH)
+                };
+                assert_eq!(
+                    preview.displayed_size(0),
+                    Some(expected_disp),
+                    "PreviewFrame::displayed_size mismatch at {rot}°"
+                );
+
+                let mut ge_yuv = gpu_ex(
+                    &gpu,
+                    cal.clone(),
+                    vp(ow, oh),
+                    layout.clone(),
+                    InputFormat::Yuv420p,
+                    false,
+                );
+                ge_yuv.set_camera_rotations(&[*rot]).unwrap();
+                let cmd_yuv = ge_yuv.render_frame_set(&yuv_frame, pose).unwrap();
+                let gpu_yuv =
+                    crate::gpu::readback_rgba_sync(&gpu, ge_yuv.render_target(), Some(cmd_yuv))
+                        .unwrap();
+                let d_yuv = Agreement::compare(&gpu_yuv, cpu_ref);
+                assert!(
+                    d_yuv.mean < 2.0 && d_yuv.max <= 10,
+                    "GPU host YUV420P vs CPU mismatch at {rot}°: mean={} max={}",
+                    d_yuv.mean,
+                    d_yuv.max
+                );
+
+                if has_p010 {
+                    let mut ge_p010 = gpu_ex(
+                        &gpu,
+                        cal.clone(),
+                        vp(ow, oh),
+                        layout.clone(),
+                        InputFormat::P010,
+                        false,
+                    );
+                    ge_p010.set_camera_rotations(&[*rot]).unwrap();
+                    let cmd_p010 = ge_p010.render_frame_set(&p010_frame, pose).unwrap();
+                    let gpu_p010 = crate::gpu::readback_rgba_sync(
+                        &gpu,
+                        ge_p010.render_target(),
+                        Some(cmd_p010),
+                    )
+                    .unwrap();
+                    let d_p010 = Agreement::compare(&gpu_p010, cpu_ref);
+                    assert!(
+                        d_p010.mean < 2.0 && d_p010.max <= 10,
+                        "GPU host P010 vs CPU mismatch at {rot}°: mean={} max={}",
+                        d_p010.mean,
+                        d_p010.max
+                    );
+                }
+            }
         }
     }
 }

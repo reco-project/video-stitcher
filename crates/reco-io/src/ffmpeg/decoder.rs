@@ -1182,6 +1182,60 @@ impl VideoDecoder {
         self.extract_yuv().map(Some)
     }
 
+    /// Decode the next raw coded YUV420P frame without applying stream rotation or retaining a
+    /// decoder pool reference (for live `FrameSource` workers that report `camera_rotations()`
+    /// separately and release frame ownership as soon as downstream drops it).
+    pub(crate) fn next_raw_yuv420p(
+        &mut self,
+    ) -> Result<Option<(i64, reco_core::source::Yuv420pData)>, DecodeError> {
+        if !self.receive_frame()? {
+            return Ok(None);
+        }
+        let timestamp_us = self.frame_timestamp_us()?;
+        let (w, h) = (self.width as usize, self.height as usize);
+        let full_range = self.is_full_range;
+        let cpu_frame = transfer_if_hw(
+            &self.decoded_frame,
+            &mut self.sw_frame,
+            self.counters.as_deref(),
+        )?;
+        let convert_t0 = self.counters.is_some().then(Instant::now);
+        let frame_format = cpu_frame.format();
+        let source = if needs_yuv420p_scale(frame_format) {
+            scale_frame(
+                &mut self.scaler,
+                frame_format,
+                Pixel::YUV420P,
+                self.width,
+                self.height,
+                full_range,
+                self.color_metadata,
+                cpu_frame,
+                &mut self.converted_frame,
+            )?;
+            &self.converted_frame
+        } else {
+            cpu_frame
+        };
+        let mut data = reco_core::source::Yuv420pData {
+            size: (self.width, self.height),
+            y: Vec::new(),
+            u: Vec::new(),
+            v: Vec::new(),
+        };
+        extract_yuv420p_into(
+            source,
+            w,
+            h,
+            full_range,
+            [&mut data.y, &mut data.u, &mut data.v],
+        )?;
+        if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
+            c.add_convert(t0.elapsed());
+        }
+        Ok(Some((timestamp_us, data)))
+    }
+
     /// Decode the next hardware-resident frame (CUDA, VAAPI, D3D11VA, or VideoToolbox).
     #[cfg_attr(
         feature = "profiling",
@@ -1348,11 +1402,11 @@ impl VideoDecoder {
         })
     }
 
-    /// Extract YUV420P planes from `self.decoded_frame`, preserving range and rotation.
+    /// Extract display-oriented YUV420P planes from `self.decoded_frame`,
+    /// applying clockwise stream rotation (`0`, `90`, `180`, `270`).
     pub(crate) fn extract_yuv(&mut self) -> Result<Yuv420pFrame, DecodeError> {
         let timestamp_us = self.frame_timestamp_us()?;
         let (w, h) = (self.width as usize, self.height as usize);
-        let rotate_180 = self.rotation == 180;
         let full_range = self.is_full_range;
         let cpu_frame = transfer_if_hw(
             &self.decoded_frame,
@@ -1381,25 +1435,56 @@ impl VideoDecoder {
             source,
             w,
             h,
-            rotate_180,
             full_range,
             [&mut self.y_buf, &mut self.u_buf, &mut self.v_buf],
         )?;
+        let (y, u, v, width, height) = match self.rotation.rem_euclid(360) {
+            90 => (
+                rotate_plane_u8(&self.y_buf, w, h, 90),
+                rotate_plane_u8(&self.u_buf, w / 2, h / 2, 90),
+                rotate_plane_u8(&self.v_buf, w / 2, h / 2, 90),
+                self.height,
+                self.width,
+            ),
+            180 => (
+                self.y_buf.iter().rev().copied().collect(),
+                self.u_buf.iter().rev().copied().collect(),
+                self.v_buf.iter().rev().copied().collect(),
+                self.width,
+                self.height,
+            ),
+            270 => (
+                rotate_plane_u8(&self.y_buf, w, h, 270),
+                rotate_plane_u8(&self.u_buf, w / 2, h / 2, 270),
+                rotate_plane_u8(&self.v_buf, w / 2, h / 2, 270),
+                self.height,
+                self.width,
+            ),
+            _ => (
+                self.y_buf.clone(),
+                self.u_buf.clone(),
+                self.v_buf.clone(),
+                self.width,
+                self.height,
+            ),
+        };
         if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
             c.add_convert(t0.elapsed());
         }
 
         Ok(Yuv420pFrame {
-            y: self.y_buf.clone(),
-            u: self.u_buf.clone(),
-            v: self.v_buf.clone(),
-            width: self.width,
-            height: self.height,
+            y,
+            u,
+            v,
+            width,
+            height,
             timestamp_us,
         })
     }
 
-    /// Extract tightly packed YUV420P planes into a bounded pooled [`reco_core::source::Yuv420pData`].
+    /// Extract tightly packed YUV420P planes in raw coded orientation into a bounded pooled
+    /// [`reco_core::source::Yuv420pData`] (matching GPU zero-copy; display rotation is
+    /// reported via `rotation()` and applied by the stitcher/renderer).
     ///
     /// Reuses an unreferenced pooled allocation when no downstream strong or weak reference
     /// remains alive, avoiding per-frame plane allocations and clones on host delivery.
@@ -1410,7 +1495,6 @@ impl VideoDecoder {
 
         let size = (self.width, self.height);
         let (w, h) = (self.width as usize, self.height as usize);
-        let rotate_180 = self.rotation == 180;
         let full_range = self.is_full_range;
         let cpu_frame = transfer_if_hw(
             &self.decoded_frame,
@@ -1447,7 +1531,6 @@ impl VideoDecoder {
                 source,
                 w,
                 h,
-                rotate_180,
                 full_range,
                 [&mut data.y, &mut data.u, &mut data.v],
             )?;
@@ -1467,7 +1550,6 @@ impl VideoDecoder {
             source,
             w,
             h,
-            rotate_180,
             full_range,
             [&mut data.y, &mut data.u, &mut data.v],
         )?;
@@ -1481,9 +1563,9 @@ impl VideoDecoder {
         Ok(arc)
     }
 
-    /// Extract tightly packed 8-bit NV12 planes from `self.decoded_frame` directly into a
-    /// bounded pooled [`reco_core::source::Nv12Data`], skipping `swscale` when the host frame
-    /// is already `NV12`, `YUV420P`, `YUVJ420P`, or 10-bit 4:2:0.
+    /// Extract tightly packed 8-bit NV12 planes in raw coded orientation from `self.decoded_frame`
+    /// directly into a bounded pooled [`reco_core::source::Nv12Data`], skipping `swscale` when the
+    /// host frame is already `NV12`, `YUV420P`, `YUVJ420P`, or 10-bit 4:2:0.
     ///
     /// Reuses an unreferenced pooled allocation only when `Arc::get_mut` confirms exclusive
     /// ownership (no live strong or weak references, including GPU upload identity caches).
@@ -1492,7 +1574,6 @@ impl VideoDecoder {
 
         let size = (self.width, self.height);
         let (w, h) = (self.width as usize, self.height as usize);
-        let rotate_180 = self.rotation == 180;
         let full_range = self.is_full_range;
         let cpu_frame = transfer_if_hw(
             &self.decoded_frame,
@@ -1525,15 +1606,7 @@ impl VideoDecoder {
         {
             let data = Arc::get_mut(&mut self.nv12_pool[slot_idx])
                 .expect("exclusive pool slot verified above");
-            extract_nv12_into(
-                source,
-                w,
-                h,
-                rotate_180,
-                full_range,
-                &mut data.y,
-                &mut data.uv,
-            )?;
+            extract_nv12_into(source, w, h, full_range, &mut data.y, &mut data.uv)?;
             if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
                 c.add_convert(t0.elapsed());
             }
@@ -1545,15 +1618,7 @@ impl VideoDecoder {
             y: Vec::new(),
             uv: Vec::new(),
         };
-        extract_nv12_into(
-            source,
-            w,
-            h,
-            rotate_180,
-            full_range,
-            &mut data.y,
-            &mut data.uv,
-        )?;
+        extract_nv12_into(source, w, h, full_range, &mut data.y, &mut data.uv)?;
         if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
             c.add_convert(t0.elapsed());
         }
@@ -1564,8 +1629,8 @@ impl VideoDecoder {
         Ok(arc)
     }
 
-    /// Extract tightly packed MSB-aligned 10-bit P010 planes from `self.decoded_frame`,
-    /// preserving full 10-bit precision and applying 180-degree display rotation on host.
+    /// Extract tightly packed MSB-aligned 10-bit P010 planes in raw coded orientation from
+    /// `self.decoded_frame`, preserving full 10-bit precision.
     ///
     /// Reuses an unreferenced pooled [`reco_core::source::P010Data`] allocation when no
     /// downstream strong or weak reference remains alive, avoiding per-frame large allocations.
@@ -1591,7 +1656,6 @@ impl VideoDecoder {
 
         let size = (self.width, self.height);
         let (w, h) = (self.width as usize, self.height as usize);
-        let rotate_180 = self.rotation == 180;
 
         if let Some(slot_idx) = self
             .p010_pool
@@ -1600,7 +1664,7 @@ impl VideoDecoder {
         {
             let data = Arc::get_mut(&mut self.p010_pool[slot_idx])
                 .expect("exclusive pool slot verified above");
-            extract_10bit_p010_into(cpu_frame, w, h, rotate_180, &mut data.y, &mut data.uv)?;
+            extract_10bit_p010_into(cpu_frame, w, h, &mut data.y, &mut data.uv)?;
             if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
                 c.add_convert(t0.elapsed());
             }
@@ -1612,7 +1676,7 @@ impl VideoDecoder {
             y: Vec::new(),
             uv: Vec::new(),
         };
-        extract_10bit_p010_into(cpu_frame, w, h, rotate_180, &mut data.y, &mut data.uv)?;
+        extract_10bit_p010_into(cpu_frame, w, h, &mut data.y, &mut data.uv)?;
         if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
             c.add_convert(t0.elapsed());
         }
@@ -1914,11 +1978,35 @@ fn interleave_yuv420p10_uv_be(dst: &mut [u16], u_src: &[u8], v_src: &[u8]) {
     }
 }
 
+pub(crate) fn rotate_plane_u8(src: &[u8], w: usize, h: usize, rotation: i32) -> Vec<u8> {
+    match rotation.rem_euclid(360) {
+        90 => {
+            let mut dst = Vec::with_capacity(w * h);
+            for dy in 0..w {
+                for dx in 0..h {
+                    dst.push(src[(h - 1 - dx) * w + dy]);
+                }
+            }
+            dst
+        }
+        270 => {
+            let mut dst = Vec::with_capacity(w * h);
+            for dy in 0..w {
+                for dx in 0..h {
+                    dst.push(src[dx * w + (w - 1 - dy)]);
+                }
+            }
+            dst
+        }
+        180 => src.iter().rev().copied().collect(),
+        _ => src.to_vec(),
+    }
+}
+
 fn extract_10bit_p010_into(
     frame: &VideoFrame,
     w: usize,
     h: usize,
-    rotate_180: bool,
     y: &mut Vec<u16>,
     uv: &mut Vec<u16>,
 ) -> Result<(), DecodeError> {
@@ -2003,16 +2091,6 @@ fn extract_10bit_p010_into(
         }
     }
 
-    if rotate_180 {
-        y.reverse();
-        // Reverse interleaved (U, V) pairs rather than individual u16s so chroma channels stay paired.
-        let pairs = uv.len() / 2;
-        for i in 0..pairs / 2 {
-            let j = pairs - 1 - i;
-            uv.swap(2 * i, 2 * j);
-            uv.swap(2 * i + 1, 2 * j + 1);
-        }
-    }
     Ok(())
 }
 
@@ -2023,7 +2101,7 @@ fn extract_10bit_p010(
     h: usize,
 ) -> Result<(Vec<u16>, Vec<u16>), DecodeError> {
     let (mut y, mut uv) = (Vec::new(), Vec::new());
-    extract_10bit_p010_into(frame, w, h, false, &mut y, &mut uv)?;
+    extract_10bit_p010_into(frame, w, h, &mut y, &mut uv)?;
     Ok((y, uv))
 }
 
@@ -2077,7 +2155,6 @@ fn extract_yuv420p_into(
     frame: &VideoFrame,
     w: usize,
     h: usize,
-    rotate_180: bool,
     full_range: bool,
     output: [&mut Vec<u8>; 3],
 ) -> Result<(), DecodeError> {
@@ -2116,11 +2193,6 @@ fn extract_yuv420p_into(
             u[r * uw..(r + 1) * uw].copy_from_slice(u_plane.row(r));
             v[r * uw..(r + 1) * uw].copy_from_slice(v_plane.row(r));
         }
-    }
-    if rotate_180 {
-        y.reverse();
-        u.reverse();
-        v.reverse();
     }
     Ok(())
 }
@@ -2206,7 +2278,6 @@ fn extract_nv12_into(
     frame: &VideoFrame,
     w: usize,
     h: usize,
-    rotate_180: bool,
     full_range: bool,
     y: &mut Vec<u8>,
     uv: &mut Vec<u8>,
@@ -2329,16 +2400,6 @@ fn extract_nv12_into(
         }
     }
 
-    if rotate_180 {
-        y.reverse();
-        // Reverse interleaved (U, V) byte pairs rather than individual bytes so chroma channels stay paired.
-        let pairs = uv.len() / 2;
-        for i in 0..pairs / 2 {
-            let j = pairs - 1 - i;
-            uv.swap(2 * i, 2 * j);
-            uv.swap(2 * i + 1, 2 * j + 1);
-        }
-    }
     Ok(())
 }
 
@@ -2868,7 +2929,7 @@ pub(crate) mod tests {
             }
         }
 
-        // 1. Direct NV12 extraction with padded stride, sentinel padding bytes, and 180-deg rotation.
+        // 1. Direct NV12 extraction with padded stride and sentinel padding bytes.
         let mut nv12 = VideoFrame::new(Pixel::NV12, 4, 2);
         init_frame_backing(&mut nv12, 0xCC);
         let y_stride = nv12.stride(0);
@@ -2879,14 +2940,9 @@ pub(crate) mod tests {
         assert!(uv_stride >= 4);
 
         let (mut y, mut uv) = (Vec::new(), Vec::new());
-        extract_nv12_into(&nv12, 4, 2, false, false, &mut y, &mut uv).unwrap();
+        extract_nv12_into(&nv12, 4, 2, false, &mut y, &mut uv).unwrap();
         assert_eq!(y, vec![10, 20, 30, 40, 50, 60, 70, 80]);
         assert_eq!(uv, vec![110, 120, 130, 140]);
-
-        // 180-deg rotation reverses luma and swaps (U, V) pairs without flipping U/V order.
-        extract_nv12_into(&nv12, 4, 2, true, false, &mut y, &mut uv).unwrap();
-        assert_eq!(y, vec![80, 70, 60, 50, 40, 30, 20, 10]);
-        assert_eq!(uv, vec![130, 140, 110, 120]);
 
         // 2. YUV420P and YUVJ420P direct interleave fallback produces identical NV12 planes.
         for fmt in [Pixel::YUV420P, Pixel::YUVJ420P] {
@@ -2898,28 +2954,14 @@ pub(crate) mod tests {
             planar.data_mut(1)[0..2].copy_from_slice(&[110, 130]);
             planar.data_mut(2)[0..2].copy_from_slice(&[120, 140]);
 
-            extract_nv12_into(
-                &planar,
-                4,
-                2,
-                false,
-                fmt == Pixel::YUVJ420P,
-                &mut y,
-                &mut uv,
-            )
-            .unwrap();
+            extract_nv12_into(&planar, 4, 2, fmt == Pixel::YUVJ420P, &mut y, &mut uv).unwrap();
             assert_eq!(y, vec![10, 20, 30, 40, 50, 60, 70, 80]);
             assert_eq!(uv, vec![110, 120, 130, 140]);
-
-            extract_nv12_into(&planar, 4, 2, true, fmt == Pixel::YUVJ420P, &mut y, &mut uv)
-                .unwrap();
-            assert_eq!(y, vec![80, 70, 60, 50, 40, 30, 20, 10]);
-            assert_eq!(uv, vec![130, 140, 110, 120]);
         }
 
         // 3. Odd dimensions, non-positive linesize, and unbacked pointers are rejected.
         assert!(matches!(
-            extract_nv12_into(&nv12, 3, 2, false, false, &mut y, &mut uv),
+            extract_nv12_into(&nv12, 3, 2, false, &mut y, &mut uv),
             Err(DecodeError::OddDimensions { .. })
         ));
         let (orig_ls, orig_buf0) = unsafe {
@@ -2927,12 +2969,12 @@ pub(crate) mod tests {
             ((*raw).linesize[0], (*raw).buf[0])
         };
         unsafe { (*nv12.as_mut_ptr()).linesize[0] = -orig_ls };
-        assert!(extract_nv12_into(&nv12, 4, 2, false, false, &mut y, &mut uv).is_err());
+        assert!(extract_nv12_into(&nv12, 4, 2, false, &mut y, &mut uv).is_err());
         unsafe {
             (*nv12.as_mut_ptr()).linesize[0] = orig_ls;
             (*nv12.as_mut_ptr()).buf[0] = ptr::null_mut();
         }
-        assert!(extract_nv12_into(&nv12, 4, 2, false, false, &mut y, &mut uv).is_err());
+        assert!(extract_nv12_into(&nv12, 4, 2, false, &mut y, &mut uv).is_err());
         unsafe { (*nv12.as_mut_ptr()).buf[0] = orig_buf0 };
 
         // 4. Bounded Arc<Nv12Data> pool reuses exclusive slots without aliasing Strong or Weak refs
@@ -2963,16 +3005,55 @@ pub(crate) mod tests {
         assert_eq!(d.uv, vec![110, 120, 130, 140]);
         drop((b, c, d));
 
-        // 5. Pixel equivalence between extract_nv12 and extract_yuv (with and without 180-deg rotation).
-        for rot in [0, 180] {
+        // 5. FrameSource host extraction (extract_nv12 / extract_yuv420p) preserves raw coded
+        //    planes for all 4 rotations while standalone extract_yuv applies clockwise rotation.
+        let expected_display = [
+            (
+                0,
+                (4u32, 2u32),
+                vec![10, 20, 30, 40, 50, 60, 70, 80],
+                vec![110, 130],
+                vec![120, 140],
+            ),
+            (
+                90,
+                (2, 4),
+                vec![50, 10, 60, 20, 70, 30, 80, 40],
+                vec![110, 130],
+                vec![120, 140],
+            ),
+            (
+                180,
+                (4, 2),
+                vec![80, 70, 60, 50, 40, 30, 20, 10],
+                vec![130, 110],
+                vec![140, 120],
+            ),
+            (
+                270,
+                (2, 4),
+                vec![40, 80, 30, 70, 20, 60, 10, 50],
+                vec![130, 110],
+                vec![140, 120],
+            ),
+        ];
+        for (rot, (exp_w, exp_h), exp_y, exp_u, exp_v) in expected_display {
             dec.rotation = rot;
             let nv = dec.extract_nv12().unwrap();
-            let yuv = dec.extract_yuv().unwrap();
-            assert_eq!(nv.y, yuv.y);
-            let deinterleaved_u: Vec<u8> = nv.uv.chunks_exact(2).map(|p| p[0]).collect();
-            let deinterleaved_v: Vec<u8> = nv.uv.chunks_exact(2).map(|p| p[1]).collect();
-            assert_eq!(deinterleaved_u, yuv.u);
-            assert_eq!(deinterleaved_v, yuv.v);
+            let raw_yuv = dec.extract_yuv420p().unwrap();
+            assert_eq!(nv.size, (4, 2));
+            assert_eq!(nv.y, vec![10, 20, 30, 40, 50, 60, 70, 80]);
+            assert_eq!(nv.uv, vec![110, 120, 130, 140]);
+            assert_eq!(raw_yuv.size, (4, 2));
+            assert_eq!(raw_yuv.y, nv.y);
+            assert_eq!(raw_yuv.u, vec![110, 130]);
+            assert_eq!(raw_yuv.v, vec![120, 140]);
+
+            let disp = dec.extract_yuv().unwrap();
+            assert_eq!((disp.width, disp.height), (exp_w, exp_h));
+            assert_eq!(disp.y, exp_y);
+            assert_eq!(disp.u, exp_u);
+            assert_eq!(disp.v, exp_v);
         }
 
         // 6. Codec span label maps common codecs truthfully rather than hardcoding h264.

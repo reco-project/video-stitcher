@@ -115,8 +115,61 @@ impl ReplayWriter {
 pub struct ReplayRecordingSource {
     inner: Box<dyn FrameSource>,
     writer: ReplayWriter,
+    rotations: [i32; 2],
     warned_non_yuv420p: bool,
     last_replay_duration: Duration,
+}
+
+fn validated_replay_rotations(inner: &dyn FrameSource) -> Result<[i32; 2], EncodeError> {
+    let rots = inner.camera_rotations();
+    let pair = [
+        rots.first().copied().unwrap_or(0),
+        rots.get(1).copied().unwrap_or(0),
+    ];
+    for rot in pair {
+        if !matches!(rot.rem_euclid(360), 0 | 90 | 180 | 270) {
+            return Err(EncodeError::InvalidConfig(format!(
+                "unsupported camera rotation {rot}°"
+            )));
+        }
+    }
+    Ok(pair)
+}
+
+fn displayed_tile_size((w, h): (u32, u32), rotation: i32) -> (u32, u32) {
+    if matches!(rotation.rem_euclid(360), 90 | 270) {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+
+fn rotate_yuv420p_frame(frame: Yuv420pFrame, rotation: i32) -> Yuv420pFrame {
+    let rot = rotation.rem_euclid(360);
+    if rot == 0 {
+        return frame;
+    }
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let (uw, uh) = (w / 2, h / 2);
+    // Leave malformed frames unrotated so the stacked encoder reports the mismatch
+    // through its best-effort error path rather than indexing out of bounds.
+    if !w.is_multiple_of(2)
+        || !h.is_multiple_of(2)
+        || frame.y.len() != w.saturating_mul(h)
+        || frame.u.len() != uw.saturating_mul(uh)
+        || frame.v.len() != uw.saturating_mul(uh)
+    {
+        return frame;
+    }
+    let (out_w, out_h) = displayed_tile_size((frame.width, frame.height), rot);
+    Yuv420pFrame {
+        y: crate::ffmpeg::decoder::rotate_plane_u8(&frame.y, w, h, rot),
+        u: crate::ffmpeg::decoder::rotate_plane_u8(&frame.u, uw, uh, rot),
+        v: crate::ffmpeg::decoder::rotate_plane_u8(&frame.v, uw, uh, rot),
+        width: out_w,
+        height: out_h,
+        timestamp_us: frame.timestamp_us,
+    }
 }
 
 impl ReplayRecordingSource {
@@ -154,11 +207,14 @@ impl ReplayRecordingSource {
             )
             .into());
         }
-        let [first, second] = info.stream_sizes() else {
+        let [first_raw, second_raw] = info.stream_sizes() else {
             return Err(
                 EncodeError::InvalidConfig("stacked replay requires two cameras".into()).into(),
             );
         };
+        let rotations = validated_replay_rotations(inner)?;
+        let first = displayed_tile_size(*first_raw, rotations[0]);
+        let second = displayed_tile_size(*second_raw, rotations[1]);
         if second != first {
             return Err(StackError::TileDimensionMismatch {
                 index: 1,
@@ -182,9 +238,15 @@ impl ReplayRecordingSource {
     }
 
     pub(crate) fn with_encoder(inner: Box<dyn FrameSource>, encoder: StackedEncoder) -> Self {
+        let rots = inner.camera_rotations();
+        let rotations = [
+            rots.first().copied().unwrap_or(0),
+            rots.get(1).copied().unwrap_or(0),
+        ];
         Self {
             inner,
             writer: ReplayWriter::new(encoder),
+            rotations,
             warned_non_yuv420p: false,
             last_replay_duration: Duration::ZERO,
         }
@@ -205,23 +267,32 @@ impl ReplayRecordingSource {
             return Duration::ZERO;
         }
         let t0 = Instant::now();
+        let rotations = self.rotations;
         match frame {
             FrameSet::Yuv420p(cams) if cams.len() == 2 => {
-                let to_frame = |c: &reco_core::source::Yuv420pData| Yuv420pFrame {
-                    y: c.y.clone(),
-                    u: c.u.clone(),
-                    v: c.v.clone(),
-                    width: c.size.0,
-                    height: c.size.1,
-                    timestamp_us: 0,
+                let to_frame = |c: &reco_core::source::Yuv420pData, rot: i32| {
+                    rotate_yuv420p_frame(
+                        Yuv420pFrame {
+                            y: c.y.clone(),
+                            u: c.u.clone(),
+                            v: c.v.clone(),
+                            width: c.size.0,
+                            height: c.size.1,
+                            timestamp_us: 0,
+                        },
+                        rot,
+                    )
                 };
-                let (left, right) = (to_frame(&cams[0]), to_frame(&cams[1]));
+                let (left, right) = (
+                    to_frame(&cams[0], rotations[0]),
+                    to_frame(&cams[1], rotations[1]),
+                );
                 self.writer.record_step("Replay recording", |enc| {
                     enc.push(&[Some(&left), Some(&right)])
                 });
             }
             FrameSet::Nv12(cams) if cams.len() == 2 => {
-                let to_frame = |c: &reco_core::source::Nv12Data| {
+                let to_frame = |c: &reco_core::source::Nv12Data, rot: i32| {
                     let pairs = c.uv.len() / 2;
                     let mut u = Vec::with_capacity(pairs);
                     let mut v = Vec::with_capacity(pairs);
@@ -229,23 +300,29 @@ impl ReplayRecordingSource {
                         u.push(pair[0]);
                         v.push(pair[1]);
                     }
-                    Yuv420pFrame {
-                        y: c.y.clone(),
-                        u,
-                        v,
-                        width: c.size.0,
-                        height: c.size.1,
-                        timestamp_us: 0,
-                    }
+                    rotate_yuv420p_frame(
+                        Yuv420pFrame {
+                            y: c.y.clone(),
+                            u,
+                            v,
+                            width: c.size.0,
+                            height: c.size.1,
+                            timestamp_us: 0,
+                        },
+                        rot,
+                    )
                 };
-                let (left, right) = (to_frame(&cams[0]), to_frame(&cams[1]));
+                let (left, right) = (
+                    to_frame(&cams[0], rotations[0]),
+                    to_frame(&cams[1], rotations[1]),
+                );
                 self.writer.record_step("Replay recording", |enc| {
                     enc.push(&[Some(&left), Some(&right)])
                 });
             }
             FrameSet::P010(cams) if cams.len() == 2 => {
                 let full_range = self.inner.is_full_range();
-                let to_frame = |c: &reco_core::source::P010Data| {
+                let to_frame = |c: &reco_core::source::P010Data, rot: i32| {
                     let y: Vec<u8> = c
                         .y
                         .iter()
@@ -264,16 +341,22 @@ impl ReplayRecordingSource {
                             pair[1], full_range, true,
                         ));
                     }
-                    Yuv420pFrame {
-                        y,
-                        u,
-                        v,
-                        width: c.size.0,
-                        height: c.size.1,
-                        timestamp_us: 0,
-                    }
+                    rotate_yuv420p_frame(
+                        Yuv420pFrame {
+                            y,
+                            u,
+                            v,
+                            width: c.size.0,
+                            height: c.size.1,
+                            timestamp_us: 0,
+                        },
+                        rot,
+                    )
                 };
-                let (left, right) = (to_frame(&cams[0]), to_frame(&cams[1]));
+                let (left, right) = (
+                    to_frame(&cams[0], rotations[0]),
+                    to_frame(&cams[1], rotations[1]),
+                );
                 self.writer.record_step("Replay recording", |enc| {
                     enc.push(&[Some(&left), Some(&right)])
                 });
@@ -523,6 +606,7 @@ mod tests {
                     frames_recorded: 0,
                     flush_interval: 1,
                 },
+                rotations: [0, 0],
                 warned_non_yuv420p: false,
                 last_replay_duration: Duration::ZERO,
             };
@@ -659,5 +743,150 @@ mod tests {
         assert_eq!(src.take_last_replay_duration(), Duration::ZERO);
         assert_eq!(src.frames_recorded(), 2);
         assert_eq!(src.upstream_stats(), Some(expected));
+    }
+
+    #[test]
+    fn replay_recording_source_rotates_tiles_and_validates_displayed_dims() {
+        struct RotatedStereoHostSource {
+            remaining: usize,
+            rotations: Vec<i32>,
+            y: Vec<u8>,
+            u: Vec<u8>,
+            v: Vec<u8>,
+        }
+        impl FrameSource for RotatedStereoHostSource {
+            fn info(&self) -> SourceInfo {
+                SourceInfo {
+                    layout: reco_core::source::StreamLayout::separate(vec![(64, 36); 2]),
+                    fps: 30.0,
+                    fps_rational: Some((30, 1)),
+                    total_frames: Some(self.remaining as u64),
+                }
+            }
+            fn camera_rotations(&self) -> Vec<i32> {
+                self.rotations.clone()
+            }
+            fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+                if self.remaining == 0 {
+                    return Ok(None);
+                }
+                self.remaining -= 1;
+                let plane = || {
+                    std::sync::Arc::new(reco_core::source::Yuv420pData {
+                        size: (64, 36),
+                        y: self.y.clone(),
+                        u: self.u.clone(),
+                        v: self.v.clone(),
+                    })
+                };
+                Ok(Some(SourceFrame::untimed(FrameSet::Yuv420p(vec![
+                    plane(),
+                    plane(),
+                ]))))
+            }
+        }
+        impl ReplaySource for RotatedStereoHostSource {}
+
+        // Asymmetric quadrant luma on 64x36: TL=30, TR=90, BL=150, BR=210.
+        let mut y = vec![0u8; 64 * 36];
+        for row in 0..36 {
+            for col in 0..64 {
+                y[row * 64 + col] = match (row < 18, col < 32) {
+                    (true, true) => 30,
+                    (true, false) => 90,
+                    (false, true) => 150,
+                    (false, false) => 210,
+                };
+            }
+        }
+        let u = vec![128u8; 32 * 18];
+        let v = vec![128u8; 32 * 18];
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_cfg = || StackedEncoderConfig {
+            inner: crate::ffmpeg::encoder::EncoderConfig {
+                encoder_name: Some("ffv1".into()),
+                container: crate::output::Container::Mkv,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Mismatched displayed dimensions (90° -> 36x64 vs 0° -> 64x36) must fail preflight.
+        let bad = ReplayRecordingSource::wrap(
+            Box::new(RotatedStereoHostSource {
+                remaining: 1,
+                rotations: vec![90, 0],
+                y: y.clone(),
+                u: u.clone(),
+                v: v.clone(),
+            }),
+            &dir.path().join("bad.mkv"),
+            make_cfg(),
+        );
+        assert!(matches!(
+            bad,
+            Err(StackedEncodeError::Pack(
+                StackError::TileDimensionMismatch { .. }
+            ))
+        ));
+
+        for (rot, expected_tile, expected_quads) in [
+            (90, (36u32, 64u32), [150u8, 30, 210, 90]),
+            (180, (64u32, 36u32), [210u8, 150, 90, 30]),
+            (270, (36u32, 64u32), [90u8, 210, 30, 150]),
+        ] {
+            let path = dir.path().join(format!("replay_rot{rot}.mkv"));
+            let mut src = ReplayRecordingSource::wrap(
+                Box::new(RotatedStereoHostSource {
+                    remaining: 1,
+                    rotations: vec![rot, rot],
+                    y: y.clone(),
+                    u: u.clone(),
+                    v: v.clone(),
+                }),
+                &path,
+                make_cfg(),
+            )
+            .unwrap();
+            assert!(src.next_frame().unwrap().is_some());
+            src.finish().unwrap();
+
+            let mut dec = crate::ffmpeg::decoder::VideoDecoder::open(&path).unwrap();
+            let (_, decoded) = dec.next_raw_yuv420p().unwrap().unwrap();
+            let (tw, th) = expected_tile;
+            assert_eq!(decoded.size, (tw, th * 2));
+            let w = tw as usize;
+            let h = th as usize;
+            for tile in 0..2 {
+                let y0 = tile * h;
+                let sample = |row: usize, col: usize| decoded.y[(y0 + row) * w + col];
+                let got = [
+                    sample(h / 4, w / 4),
+                    sample(h / 4, 3 * w / 4),
+                    sample(3 * h / 4, w / 4),
+                    sample(3 * h / 4, 3 * w / 4),
+                ];
+                assert_eq!(got, expected_quads, "replay tile {tile} mismatch at {rot}°");
+            }
+        }
+
+        // Malformed truncated plane at 90° must disable replay cleanly without panicking.
+        let bad_plane_path = dir.path().join("replay_malformed_rot90.mkv");
+        let mut malformed = ReplayRecordingSource::wrap(
+            Box::new(RotatedStereoHostSource {
+                remaining: 1,
+                rotations: vec![90, 90],
+                y: vec![120; 10], // truncated vs 64*36
+                u: u.clone(),
+                v: v.clone(),
+            }),
+            &bad_plane_path,
+            make_cfg(),
+        )
+        .unwrap();
+        assert!(malformed.next_frame().unwrap().is_some());
+        assert_eq!(malformed.frames_recorded(), 0);
+        malformed.finish().unwrap();
     }
 }

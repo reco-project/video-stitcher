@@ -1576,6 +1576,230 @@ fn gpu_four_way_rotations_and_wgpu_nv12_quarter_turn_rejection() {
 }
 
 #[test]
+fn host_session_run_preview_and_cpu_detection_apply_four_way_rotations() {
+    // Non-square asymmetric 4-quadrant source (W=64, H=48): TL=Red, TR=Green, BL=Blue, BR=Yellow.
+    const SW: u32 = 64;
+    const SH: u32 = 48;
+    const QUAD_YUV: [[u8; 3]; 4] = [[82, 90, 240], [145, 54, 34], [41, 240, 110], [210, 16, 146]];
+    let quad_idx = |x: u32, y: u32| usize::from(x >= SW / 2) + 2 * usize::from(y >= SH / 2);
+    let mut y = vec![0u8; (SW * SH) as usize];
+    let mut uv = vec![0u8; (SW * (SH / 2)) as usize];
+    for py in 0..SH {
+        for px in 0..SW {
+            y[(py * SW + px) as usize] = QUAD_YUV[quad_idx(px, py)][0];
+        }
+    }
+    for cy in 0..SH / 2 {
+        for cx in 0..SW / 2 {
+            let q = QUAD_YUV[quad_idx(cx * 2, cy * 2)];
+            uv[(cy * SW + cx * 2) as usize] = q[1];
+            uv[(cy * SW + cx * 2 + 1) as usize] = q[2];
+        }
+    }
+    let plane = Arc::new(Nv12Data {
+        size: (SW, SH),
+        y,
+        uv,
+    });
+
+    struct RotatedHostSource {
+        frame: Option<FrameSet>,
+        rotation: i32,
+    }
+    impl FrameSource for RotatedHostSource {
+        fn info(&self) -> SourceInfo {
+            SourceInfo {
+                layout: StreamLayout::separate(vec![(SW, SH)]),
+                fps: 30.0,
+                fps_rational: Some((30, 1)),
+                total_frames: Some(1),
+            }
+        }
+        fn camera_rotations(&self) -> Vec<i32> {
+            vec![self.rotation]
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            Ok(self.frame.take().map(|images| SourceFrame {
+                images,
+                pts_us: Some(0),
+                capture: None,
+            }))
+        }
+    }
+
+    type ObservedDetections = Arc<Mutex<Vec<(u32, u32, [u8; 4])>>>;
+    struct InspectDetector(ObservedDetections);
+    impl Detector for InspectDetector {
+        fn name(&self) -> &'static str {
+            "inspect"
+        }
+        fn detect(
+            &mut self,
+            _camera: CameraIndex,
+            frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            let DetectorFrame::Yuv(v) = frame else {
+                return Err(DetectorError::UnsupportedFrameKind);
+            };
+            let (w, h) = (v.width as usize, v.height as usize);
+            let corners = [
+                v.y[(h / 4) * w + (w / 4)],
+                v.y[(h / 4) * w + (3 * w / 4)],
+                v.y[(3 * h / 4) * w + (w / 4)],
+                v.y[(3 * h / 4) * w + (3 * w / 4)],
+            ];
+            self.0.lock().unwrap().push((v.width, v.height, corners));
+            Ok(Vec::new())
+        }
+    }
+
+    let cal = Calibration::new(
+        vec![Lens::flat(SW, SH)],
+        crate::projection::Cylinder::symmetric_deg(120.0, 90.0),
+        Framing::default(),
+    );
+    let layout = StreamLayout::separate(vec![(SW, SH)]);
+    let vp = crate::render::viewport::ViewportSize {
+        width: 64,
+        height: 48,
+    };
+    let expected = [
+        (0i32, (SW, SH), [82u8, 145, 41, 210]),
+        (90, (SH, SW), [41, 82, 210, 145]),
+        (180, (SW, SH), [210, 41, 145, 82]),
+        (270, (SH, SW), [145, 210, 82, 41]),
+    ];
+
+    let mut cpu_runs = Vec::new();
+    for (rot, exp_dims, exp_luma) in expected {
+        // 1. CPU Session::run (host source with camera_rotations() = [rot]) + CPU detection.
+        let mut s = Session::with_executor(Executor::Cpu(Box::new(
+            CpuExecutor::new(cal.clone(), vp.clone(), layout.clone(), false).unwrap(),
+        )));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        s.set_detector(Box::new(InspectDetector(seen.clone())));
+        let (sink, cap, _) = TestSink::new("cpu");
+        s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+            .unwrap();
+        let mut src = RotatedHostSource {
+            frame: Some(FrameSet::Nv12(vec![plane.clone()])),
+            rotation: rot,
+        };
+        s.run(&mut src, 1, &AtomicBool::new(false), None).unwrap();
+        s.finish().unwrap();
+        let got_det = seen.lock().unwrap().clone();
+        assert_eq!(
+            got_det,
+            vec![(exp_dims.0, exp_dims.1, exp_luma)],
+            "CPU detect at {rot}°"
+        );
+        let cpu_nv12 = cap.lock().unwrap()[0].0.clone();
+
+        // Preconfigured executor passed to Session::with_executor + direct submit_frame().
+        let mut pre_exec =
+            CpuExecutor::new(cal.clone(), vp.clone(), layout.clone(), false).unwrap();
+        pre_exec.set_camera_rotations(&[rot]).unwrap();
+        let mut pre_s = Session::with_executor(Executor::Cpu(Box::new(pre_exec)));
+        let pre_seen = Arc::new(Mutex::new(Vec::new()));
+        pre_s.set_detector(Box::new(InspectDetector(pre_seen.clone())));
+        pre_s
+            .submit_frame(&FrameSet::Nv12(vec![plane.clone()]), 1.0 / 30.0)
+            .unwrap();
+        assert_eq!(
+            pre_seen.lock().unwrap().clone(),
+            vec![(exp_dims.0, exp_dims.1, exp_luma)],
+            "preconfigured executor detect at {rot}°"
+        );
+
+        // 2. GPU host-upload Session::run AND host prepare_preview_frame must match CPU.
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = gpu_or_skip() {
+            let mut gs = Session::with_gpu(
+                gpu.clone(),
+                SessionConfig {
+                    calibration: cal.clone(),
+                    viewport_size: vp.clone(),
+                    stream_layout: layout.clone(),
+                    input_format: crate::render::renderer::InputFormat::Nv12,
+                    output_format: crate::gpu::OutputFormat::Rgba8Unorm,
+                },
+            )
+            .unwrap();
+            let (gsink, gcap, _) = TestSink::new("gpu-host");
+            gs.add_sink(Box::new(gsink), SinkOptions::inline_lossy())
+                .unwrap();
+            let mut gsrc = RotatedHostSource {
+                frame: Some(FrameSet::Nv12(vec![plane.clone()])),
+                rotation: rot,
+            };
+            gs.run(&mut gsrc, 1, &AtomicBool::new(false), None).unwrap();
+            gs.finish().unwrap();
+            let gpu_nv12 = gcap.lock().unwrap()[0].0.clone();
+            let max_diff = cpu_nv12
+                .iter()
+                .zip(&gpu_nv12)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(
+                max_diff <= 10,
+                "GPU host Session::run vs CPU Session::run mismatch at {rot}° (max_diff={max_diff})"
+            );
+
+            let prev = gs
+                .prepare_preview_frame(
+                    FrameSet::Nv12(vec![plane.clone()]),
+                    crate::render::color::YuvColor::default(),
+                    &[rot],
+                )
+                .unwrap();
+            let target = tex2d(
+                &gpu,
+                vp.width,
+                vp.height,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+            let view = target.create_view(&Default::default());
+            gs.render_to_view(&prev, RenderPose::default(), &view)
+                .unwrap();
+            let prev_rgba = crate::gpu::readback_rgba_sync(&gpu, &target, None).unwrap();
+            let prev_luma: [u8; 4] = [
+                (vp.width / 4, vp.height / 4),
+                (3 * vp.width / 4, vp.height / 4),
+                (vp.width / 4, 3 * vp.height / 4),
+                (3 * vp.width / 4, 3 * vp.height / 4),
+            ]
+            .map(|(px, py)| {
+                let i = ((py * vp.width + px) * 4) as usize;
+                let (r, g, b) = (
+                    f64::from(prev_rgba[i]),
+                    f64::from(prev_rgba[i + 1]),
+                    f64::from(prev_rgba[i + 2]),
+                );
+                // Limited-range BT.709 Y from RGB matches source quadrant luma.
+                (16.0 + (219.0 / 255.0) * (0.2126 * r + 0.7152 * g + 0.0722 * b))
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            });
+            for (q, (&actual_y, &exp_y)) in prev_luma.iter().zip(&exp_luma).enumerate() {
+                assert!(
+                    actual_y.abs_diff(exp_y) <= 6,
+                    "host prepare_preview_frame quadrant {q} at {rot}°: got Y={actual_y}, expected {exp_y}"
+                );
+            }
+        }
+
+        cpu_runs.push(cpu_nv12);
+    }
+    for i in 0..cpu_runs.len() {
+        for j in (i + 1)..cpu_runs.len() {
+            assert_ne!(cpu_runs[i], cpu_runs[j]);
+        }
+    }
+}
+
+#[test]
 #[cfg(feature = "gpu")]
 fn gpu_p010_session_preserves_format_and_timestamps_through_resize_and_finish() {
     let Some(gpu) = gpu_or_skip() else { return };
@@ -1854,6 +2078,90 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
         all.extend(cap.lock().unwrap().iter().cloned());
     }
     assert!(all.len() == 8 && all[0].0 != all[1].0 && all[..4] == all[4..]);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_stacked_replay_applies_per_stream_orientations() {
+    use crate::gpu::yuv_stack_packer::{OutputTileSize, StackGridLayout, StackedAtlas};
+    let Some(gpu) = gpu_or_skip() else {
+        return;
+    };
+
+    // Asymmetric quadrants on WxH (32x16): TL=40, TR=100, BL=160, BR=220.
+    let mut y = vec![0u8; (W * H) as usize];
+    for r in 0..H as usize {
+        for c in 0..W as usize {
+            y[r * W as usize + c] = match (r < (H / 2) as usize, c < (W / 2) as usize) {
+                (true, true) => 40,
+                (true, false) => 100,
+                (false, true) => 160,
+                (false, false) => 220,
+            };
+        }
+    }
+    let plane = Arc::new(crate::source::Nv12Data {
+        size: (W, H),
+        y,
+        uv: vec![128u8; (W * H / 2) as usize],
+    });
+
+    type CapturedAtlases = Arc<Mutex<Vec<(u32, u32, Vec<u8>)>>>;
+    struct AtlasCapture(CapturedAtlases);
+    impl StackedReplayGpuRecorder for AtlasCapture {
+        fn record_atlas(&mut self, atlas: &StackedAtlas<'_>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((atlas.width, atlas.height, atlas.y.to_vec()));
+        }
+        fn flush(&mut self) {}
+        fn finish(&mut self) {}
+    }
+
+    for (rot, (tw, th), expected) in [
+        (180i32, (W, H), [220u8, 160, 100, 40]),
+        (90, (H, W), [160, 40, 220, 100]),
+        (270, (H, W), [100, 220, 40, 160]),
+    ] {
+        let mut s = gpu_session(
+            &gpu,
+            crate::render::renderer::InputFormat::Nv12,
+            crate::gpu::OutputFormat::Rgba8Unorm,
+        );
+        s.set_camera_rotations(&[rot, rot]).unwrap();
+        s.enable_gpu_stacked_replay(
+            StackGridLayout::vstack(tw, th, 2).unwrap(),
+            OutputTileSize::unscaled(tw, th),
+        )
+        .unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        s.set_stacked_gpu_recorder(Box::new(AtlasCapture(captured.clone())));
+        s.submit_frame(
+            &FrameSet::Nv12(vec![plane.clone(), plane.clone()]),
+            1.0 / 30.0,
+        )
+        .unwrap();
+        s.clear_stacked_gpu_recorder();
+        s.finish().unwrap();
+
+        let frames = captured.lock().unwrap();
+        assert_eq!(frames.len(), 1, "expected 1 replay atlas at {rot}°");
+        let (aw, ah, ref ay) = frames[0];
+        assert_eq!((aw, ah), (tw, th * 2));
+        let (w, h) = (tw as usize, th as usize);
+        for tile in 0..2 {
+            let y0 = tile * h;
+            let sample = |r: usize, c: usize| ay[(y0 + r) * w + c];
+            let got = [
+                sample(h / 4, w / 4),
+                sample(h / 4, 3 * w / 4),
+                sample(3 * h / 4, w / 4),
+                sample(3 * h / 4, 3 * w / 4),
+            ];
+            assert_eq!(got, expected, "GPU replay tile {tile} mismatch at {rot}°");
+        }
+    }
 }
 
 #[cfg(all(feature = "gpu", target_os = "linux"))]

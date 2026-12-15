@@ -599,12 +599,26 @@ pub fn run_stitch_job(
     })?;
     let fps = info.fps;
     let resolved_window = config.window.resolve(fps)?;
-    if config.replay.is_some()
-        && (info.layout.is_packed() || info.stream_sizes().windows(2).any(|p| p[0] != p[1]))
-    {
-        return Err(StitchError::Other(
-            "stacked replay requires separate equal camera dimensions".into(),
-        ));
+    if config.replay.is_some() {
+        let rotations = opened.camera_rotations();
+        let displayed: Vec<(u32, u32)> = info
+            .stream_sizes()
+            .iter()
+            .enumerate()
+            .map(|(i, &sz)| {
+                let rot = rotations.get(i).copied().unwrap_or(0);
+                if matches!(rot.rem_euclid(360), 90 | 270) {
+                    (sz.1, sz.0)
+                } else {
+                    sz
+                }
+            })
+            .collect();
+        if info.layout.is_packed() || displayed.windows(2).any(|p| p[0] != p[1]) {
+            return Err(StitchError::Other(
+                "stacked replay requires separate equal camera dimensions".into(),
+            ));
+        }
     }
 
     let decode_mode = opened.decode_mode().to_string();
@@ -1562,6 +1576,48 @@ impl PreparedReplay {
     }
 }
 
+fn displayed_replay_tile_size(
+    info: &reco_core::source::SourceInfo,
+    rotations: &[i32],
+) -> Result<(u32, u32), StitchError> {
+    if info.layout.is_packed() {
+        return Err(StitchError::Other(
+            "stacked replay requires two cameras with separate equal-sized streams".into(),
+        ));
+    }
+    let [left_raw, right_raw] = info.stream_sizes() else {
+        return Err(StitchError::Other(
+            "stacked replay requires two cameras with separate equal-sized streams".into(),
+        ));
+    };
+    let pair = [
+        rotations.first().copied().unwrap_or(0),
+        rotations.get(1).copied().unwrap_or(0),
+    ];
+    for rot in pair {
+        if !matches!(rot.rem_euclid(360), 0 | 90 | 180 | 270) {
+            return Err(StitchError::Other(format!(
+                "unsupported camera rotation {rot}°"
+            )));
+        }
+    }
+    let disp = |(w, h): (u32, u32), rot: i32| {
+        if matches!(rot.rem_euclid(360), 90 | 270) {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    };
+    let left = disp(*left_raw, pair[0]);
+    let right = disp(*right_raw, pair[1]);
+    if left != right {
+        return Err(StitchError::Other(
+            "stacked replay requires two cameras with separate equal-sized streams".into(),
+        ));
+    }
+    Ok(left)
+}
+
 fn prepare_replay(
     session: &mut Session,
     source: &dyn FrameSource,
@@ -1571,14 +1627,14 @@ fn prepare_replay(
     source_color: crate::ffmpeg::ColorMetadata,
     fps_rational: (i32, i32),
 ) -> Result<PreparedReplay, StitchError> {
-    if session.calibration().projection.camera_count() != 2
-        || info.layout.is_packed()
-        || !matches!(info.stream_sizes(), [left, right] if left == right)
-    {
+    if session.calibration().projection.camera_count() != 2 {
         return Err(StitchError::Other(
             "stacked replay requires two cameras with separate equal-sized streams".into(),
         ));
     }
+    let rotations = source.camera_rotations();
+    #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
+    let displayed_tile = displayed_replay_tile_size(info, &rotations)?;
     if cfg.encoder.inner.encoder_name.is_none() {
         cfg.encoder.inner.encoder_name =
             VideoEncoder::replay_encoder_name(primary_encoder).map(String::from);
@@ -1593,8 +1649,10 @@ fn prepare_replay(
         #[cfg(feature = "gpu")]
         true => {
             use reco_core::gpu::yuv_stack_packer::{OutputTileSize, StackGridLayout};
-            let first_stream = info.stream_sizes()[0];
-            let (tile_w, tile_h) = cfg.scale.unwrap_or(first_stream);
+            session
+                .set_camera_rotations(&rotations)
+                .map_err(|e| StitchError::Other(format!("replay camera rotations: {e}")))?;
+            let (tile_w, tile_h) = cfg.scale.unwrap_or(displayed_tile);
             let layout = StackGridLayout::vstack(tile_w, tile_h, 2).ok_or_else(|| {
                 StitchError::Other(format!(
                     "GPU stacked replay: tile dims {tile_w}x{tile_h} are not YUV420P-aligned (width % 4 == 0, height % 2 == 0)"
@@ -3303,6 +3361,132 @@ mod tests {
                     target.display()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn prepare_replay_uses_displayed_dimensions_for_quarter_turn_gpu_sources() {
+        let info_same = reco_core::source::SourceInfo {
+            layout: reco_core::source::StreamLayout::separate(vec![(128, 64), (128, 64)]),
+            fps: 30.0,
+            fps_rational: Some((30, 1)),
+            total_frames: Some(1),
+        };
+        assert_eq!(
+            displayed_replay_tile_size(&info_same, &[90, 90]).unwrap(),
+            (64, 128)
+        );
+        assert_eq!(
+            displayed_replay_tile_size(&info_same, &[270, 270]).unwrap(),
+            (64, 128)
+        );
+        assert!(displayed_replay_tile_size(&info_same, &[90, 0]).is_err());
+
+        // Different coded sizes that share equal displayed dimensions after rotation are accepted.
+        let info_mixed_coded = reco_core::source::SourceInfo {
+            layout: reco_core::source::StreamLayout::separate(vec![(128, 64), (64, 128)]),
+            fps: 30.0,
+            fps_rational: Some((30, 1)),
+            total_frames: Some(1),
+        };
+        assert_eq!(
+            displayed_replay_tile_size(&info_mixed_coded, &[90, 0]).unwrap(),
+            (64, 128)
+        );
+
+        #[cfg(feature = "gpu")]
+        if let Ok(gpu) = reco_core::gpu::GpuContext::new_blocking() {
+            struct GpuRotatedSource {
+                info: reco_core::source::SourceInfo,
+                rotations: Vec<i32>,
+            }
+            impl FrameSource for GpuRotatedSource {
+                fn info(&self) -> reco_core::source::SourceInfo {
+                    self.info.clone()
+                }
+                fn next_frame(
+                    &mut self,
+                ) -> Result<Option<reco_core::source::SourceFrame>, reco_core::source::SourceError>
+                {
+                    Ok(None)
+                }
+                fn is_gpu_resident(&self) -> bool {
+                    true
+                }
+                fn camera_rotations(&self) -> Vec<i32> {
+                    self.rotations.clone()
+                }
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let replay_path = dir.path().join("gpu_rot90.mkv");
+            let mut session = Session::with_gpu(
+                gpu,
+                reco_core::session::SessionConfig {
+                    calibration: stereo_cal(64, 128),
+                    viewport_size: ViewportSize {
+                        width: 64,
+                        height: 64,
+                    },
+                    stream_layout: info_same.layout.clone(),
+                    input_format: reco_core::render::renderer::InputFormat::Nv12,
+                    output_format: reco_core::gpu::OutputFormat::Rgba8Unorm,
+                },
+            )
+            .unwrap();
+            let mut cfg = ReplayConfig::new(&replay_path);
+            cfg.encoder.inner.encoder_name = Some("libx264".into());
+            cfg.encoder.inner.preset = Some("ultrafast".into());
+            cfg.encoder.inner.container = crate::output::Container::Mkv;
+            let src = GpuRotatedSource {
+                info: info_same.clone(),
+                rotations: vec![90, 90],
+            };
+            let prepared = prepare_replay(
+                &mut session,
+                &src,
+                &info_same,
+                cfg,
+                "libx264",
+                Default::default(),
+                (30, 1),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    prepared,
+                    PreparedReplay::Gpu {
+                        tile_w: 64,
+                        tile_h: 128,
+                        atlas_w: 64,
+                        atlas_h: 256,
+                        ..
+                    }
+                ),
+                "expected swapped unscaled GPU replay dimensions 64x128 (atlas 64x256)"
+            );
+
+            // Mismatched displayed dimensions ([90, 0] on 128x64) must fail prepare_replay.
+            let mut bad_cfg = ReplayConfig::new(dir.path().join("gpu_bad.mkv"));
+            bad_cfg.encoder.inner.encoder_name = Some("libx264".into());
+            bad_cfg.encoder.inner.preset = Some("ultrafast".into());
+            bad_cfg.encoder.inner.container = crate::output::Container::Mkv;
+            let bad_src = GpuRotatedSource {
+                info: info_same.clone(),
+                rotations: vec![90, 0],
+            };
+            assert!(
+                prepare_replay(
+                    &mut session,
+                    &bad_src,
+                    &info_same,
+                    bad_cfg,
+                    "libx264",
+                    Default::default(),
+                    (30, 1),
+                )
+                .is_err()
+            );
         }
     }
 }

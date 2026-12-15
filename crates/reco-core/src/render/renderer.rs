@@ -59,17 +59,7 @@ impl VideoSampling {
     }
 }
 
-/// Convert a clockwise camera rotation in degrees (`0`, `90`, `180`, `270`)
-/// into the WGSL `VideoSampling.orientation` code (`0=0°`, `1=180°`, `2=90°`, `3=270°`).
-pub(crate) fn rotation_to_orientation(rotation: i32) -> Result<u32, String> {
-    match rotation.rem_euclid(360) {
-        0 => Ok(0),
-        180 => Ok(1),
-        90 => Ok(2),
-        270 => Ok(3),
-        _ => Err(format!("unsupported camera rotation {rotation}°")),
-    }
-}
+pub(crate) use super::rotation_to_orientation;
 
 pub(crate) fn video_compilation_options(
     extended: bool,
