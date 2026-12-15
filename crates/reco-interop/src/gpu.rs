@@ -190,7 +190,7 @@ impl GpuContext {
         surface: Option<&wgpu::Surface<'_>>,
     ) -> Result<Self, GpuError> {
         let adapter = Self::request_adapter(&instance, surface).await?;
-        let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        let limits = default_device_limits(&adapter.limits());
         Self::from_adapter(instance, adapter, limits).await
     }
 
@@ -721,6 +721,18 @@ fn video_texture_features(supported: wgpu::Features) -> wgpu::Features {
     supported & features
 }
 
+/// Build the default device limits requested from an adapter.
+///
+/// Starts from `downlevel_defaults()` with the adapter's texture resolution
+/// limits and raises `max_storage_buffer_binding_size` to what the adapter
+/// supports so 8K P010 output buffers (8192x8192x3 = 192 MiB) fit whenever
+/// available, while clamping every field to `supported`.
+fn default_device_limits(supported: &wgpu::Limits) -> wgpu::Limits {
+    let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(supported.clone());
+    limits.max_storage_buffer_binding_size = supported.max_storage_buffer_binding_size;
+    clamp_limits(&limits, supported)
+}
+
 /// Clamp each limit field to what the adapter actually supports.
 ///
 /// For "more is better" limits (max_*), takes the minimum of desired and
@@ -974,12 +986,52 @@ mod tests {
             ctx.device().features(),
             video_texture_features(ctx.adapter().features())
         );
+        assert_eq!(
+            ctx.device().limits().max_storage_buffer_binding_size,
+            ctx.adapter().limits().max_storage_buffer_binding_size
+        );
 
         let shared = ctx.clone();
         assert_eq!(shared.instance(), ctx.instance());
         assert_eq!(shared.adapter(), ctx.adapter());
         assert_eq!(shared.device(), ctx.device());
         assert_eq!(shared.queue(), ctx.queue());
+    }
+
+    #[test]
+    fn default_device_limits_raise_storage_binding_and_clamp_to_adapter() {
+        const P010_8K_BYTES: u32 = 8192 * 8192 * 3; // 192 MiB
+        let downlevel = wgpu::Limits::downlevel_defaults();
+
+        let large_adapter = wgpu::Limits {
+            max_texture_dimension_2d: 16_384,
+            max_storage_buffer_binding_size: 512 << 20,
+            max_buffer_size: 1 << 30,
+            ..downlevel.clone()
+        };
+        let raised = default_device_limits(&large_adapter);
+        assert_eq!(raised.max_storage_buffer_binding_size, 512 << 20);
+        assert!(raised.max_storage_buffer_binding_size >= P010_8K_BYTES);
+        assert_eq!(raised.max_texture_dimension_2d, 16_384);
+        assert_eq!(
+            raised.max_uniform_buffer_binding_size,
+            downlevel.max_uniform_buffer_binding_size
+        );
+
+        let small_adapter = wgpu::Limits {
+            max_texture_dimension_2d: 4096,
+            max_storage_buffer_binding_size: 64 << 20,
+            max_buffer_size: 128 << 20,
+            ..downlevel.clone()
+        };
+        let clamped_small = default_device_limits(&small_adapter);
+        assert_eq!(clamped_small.max_storage_buffer_binding_size, 64 << 20);
+        assert_eq!(clamped_small.max_buffer_size, 128 << 20);
+        assert_eq!(clamped_small.max_texture_dimension_2d, 4096);
+
+        let clamped_desired = clamp_limits(&large_adapter, &small_adapter);
+        assert_eq!(clamped_desired.max_storage_buffer_binding_size, 64 << 20);
+        assert_eq!(clamped_desired.max_buffer_size, 128 << 20);
     }
 
     #[test]

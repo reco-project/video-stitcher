@@ -101,6 +101,10 @@ pub enum EncodeError {
     },
 }
 
+fn hevc_fits(width: u32, height: u32) -> bool {
+    specs_for_codec(Codec::HEVC).any(|spec| width <= spec.max_width && height <= spec.max_height)
+}
+
 impl EncodeError {
     pub(crate) fn into_sink_init_error(self) -> SinkError {
         match self {
@@ -122,23 +126,27 @@ impl EncodeError {
                 codec,
                 ..
             } => {
+                let suggest_hevc = codec == Codec::H264.label() && hevc_fits(width, height);
+                let hevc_suffix = if !suggest_hevc {
+                    ""
+                } else if is_gpu_pack {
+                    ", or select an HEVC replay encoder"
+                } else if scale_requested {
+                    ", or configure an HEVC replay encoder"
+                } else {
+                    " or configure an HEVC replay encoder"
+                };
                 let hint = if is_gpu_pack {
-                    if codec == Codec::H264.label() {
-                        format!(
-                            "use --replay-scale WxH so stacked replay fits within {max_width}x{max_height}, or select an HEVC replay encoder"
-                        )
-                    } else {
-                        format!(
-                            "use --replay-scale WxH so stacked replay fits within {max_width}x{max_height}"
-                        )
-                    }
+                    format!(
+                        "use --replay-scale WxH so stacked replay fits within {max_width}x{max_height}{hevc_suffix}"
+                    )
                 } else if scale_requested {
                     format!(
-                        "--replay-scale is ignored on CPU-resident sources (full stacked size {width}x{height} exceeds {max_width}x{max_height}); enable GPU zero-copy decode to scale replay, or configure an HEVC replay encoder"
+                        "--replay-scale is ignored on CPU-resident sources (full stacked size {width}x{height} exceeds {max_width}x{max_height}); enable GPU zero-copy decode to scale replay{hevc_suffix}"
                     )
                 } else {
                     format!(
-                        "CPU-resident replay encodes full-size stacked tiles ({width}x{height} exceeds {max_width}x{max_height}); enable GPU zero-copy decode with --replay-scale WxH or configure an HEVC replay encoder"
+                        "CPU-resident replay encodes full-size stacked tiles ({width}x{height} exceeds {max_width}x{max_height}); enable GPU zero-copy decode with --replay-scale WxH{hevc_suffix}"
                     )
                 };
                 Self::UnsupportedDimensions {
@@ -225,6 +233,26 @@ struct OpenedVideoEncoder {
     encoder: ffmpeg::encoder::video::Encoder,
     scaler: Option<ScalingContext>,
     hardware_upload: Option<HardwareUpload>,
+}
+
+enum OpenAttemptError {
+    /// `avcodec_open2` failed (eligible for a hardware `bf=0` retry).
+    CodecOpen(ffmpeg::Error),
+    /// Pre-open configuration, hardware upload init, or scaler setup failure.
+    Other(EncodeError),
+}
+
+impl OpenAttemptError {
+    fn is_codec_open(&self) -> bool {
+        matches!(self, Self::CodecOpen(_))
+    }
+
+    fn into_encode_error(self) -> EncodeError {
+        match self {
+            Self::CodecOpen(err) => err.into(),
+            Self::Other(err) => err,
+        }
+    }
 }
 
 /// Validated FFmpeg codec and audio-passthrough state opened without touching the output path.
@@ -547,6 +575,7 @@ impl VideoEncoder {
             }
 
             let attempt_count = attempts.len();
+            let mut offline_bf_err: Option<String> = None;
             for (idx, allow_b_frames) in attempts.into_iter().enumerate() {
                 match Self::try_open_codec(
                     codec,
@@ -561,6 +590,12 @@ impl VideoEncoder {
                     allow_b_frames,
                 ) {
                     Ok(opened) => {
+                        if !forced_encoder && let Some(ref bf_err) = offline_bf_err {
+                            log::warn!(
+                                "Hardware encoder {} failed with offline B-frames ({bf_err}); using bf=0",
+                                candidate.name
+                            );
+                        }
                         let hevc_color = if color.has_tags() && codec.id() == codec::Id::HEVC {
                             match HevcColor::new(&opened.encoder, color.metadata, color.full_range)
                             {
@@ -604,21 +639,38 @@ impl VideoEncoder {
                             audio,
                         });
                     }
-                    Err(e) => {
-                        if idx + 1 < attempt_count && allow_b_frames && candidate.is_hardware {
-                            log::warn!(
-                                "Hardware encoder {} failed with offline B-frames ({e}); retrying with bf=0",
-                                candidate.name
-                            );
-                        } else if forced_encoder {
-                            log::warn!("Encoder {} failed to open: {e}", candidate.name);
+                    Err(attempt_err) => {
+                        let retry_without_bf = idx + 1 < attempt_count
+                            && allow_b_frames
+                            && candidate.is_hardware
+                            && attempt_err.is_codec_open();
+                        let e = attempt_err.into_encode_error();
+                        if retry_without_bf {
+                            if forced_encoder {
+                                log::warn!(
+                                    "Hardware encoder {} failed with offline B-frames ({e}); retrying with bf=0",
+                                    candidate.name
+                                );
+                            } else {
+                                log::debug!(
+                                    "Hardware encoder {} failed with offline B-frames ({e}); retrying with bf=0",
+                                    candidate.name
+                                );
+                                offline_bf_err = Some(e.to_string());
+                            }
+                            last_err = Some(e);
                         } else {
-                            log::debug!(
-                                "Encoder {} failed to open: {e}, trying next...",
-                                candidate.name
-                            );
+                            if forced_encoder {
+                                log::warn!("Encoder {} failed to open: {e}", candidate.name);
+                            } else {
+                                log::debug!(
+                                    "Encoder {} failed to open: {e}, trying next...",
+                                    candidate.name
+                                );
+                            }
+                            last_err = Some(e);
+                            break;
                         }
-                        last_err = Some(e);
                     }
                 }
             }
@@ -699,7 +751,7 @@ impl VideoEncoder {
         height: u32,
         config: &EncoderConfig,
     ) -> Result<Vec<ResolvedCandidate<'a>>, EncodeError> {
-        let mut rejected = None;
+        let mut rejected: Option<(&str, Codec, (u32, u32))> = None;
         let mut supported = Vec::with_capacity(candidates.len());
 
         for candidate in candidates {
@@ -717,8 +769,14 @@ impl VideoEncoder {
             let limit = max_dimensions(candidate.name, codec);
             if width <= limit.0 && height <= limit.1 {
                 supported.push(candidate);
-            } else if rejected.is_none() {
-                rejected = Some((candidate.name, codec, limit));
+            } else {
+                match &mut rejected {
+                    None => rejected = Some((candidate.name, codec, limit)),
+                    Some((_, _, max_limit)) => {
+                        max_limit.0 = max_limit.0.max(limit.0);
+                        max_limit.1 = max_limit.1.max(limit.1);
+                    }
+                }
             }
         }
 
@@ -730,19 +788,30 @@ impl VideoEncoder {
                 config.auto_codec().label().to_string(),
             ));
         };
-        let hint = match codec {
-            Codec::H264 => format!("use --codec hevc or --max-width {max_width}"),
-            Codec::HEVC | Codec::AV1 if width > max_width => format!("use --max-width {max_width}"),
-            Codec::HEVC | Codec::AV1 => {
-                format!("reduce output dimensions to at most {max_width}x{max_height}")
+        let encoder = if config.encoder_name.is_some() {
+            encoder_name.to_string()
+        } else {
+            "auto".to_string()
+        };
+        let hint = if codec == Codec::H264 && hevc_fits(width, height) {
+            if width > max_width {
+                format!("use --codec hevc or --max-width {max_width}")
+            } else {
+                format!(
+                    "use --codec hevc or reduce output dimensions to at most {max_width}x{max_height}"
+                )
             }
+        } else if width > max_width {
+            format!("use --max-width {max_width}")
+        } else {
+            format!("reduce output dimensions to at most {max_width}x{max_height}")
         };
         Err(EncodeError::UnsupportedDimensions {
             width,
             height,
             max_width,
             max_height,
-            encoder: encoder_name.to_string(),
+            encoder,
             codec: codec.label(),
             hint,
         })
@@ -833,10 +902,11 @@ impl VideoEncoder {
         needs_global_header: bool,
         is_live: bool,
         allow_b_frames: bool,
-    ) -> Result<OpenedVideoEncoder, EncodeError> {
+    ) -> Result<OpenedVideoEncoder, OpenAttemptError> {
         let mut enc = codec::context::Context::new_with_codec(codec)
             .encoder()
-            .video()?;
+            .video()
+            .map_err(|e| OpenAttemptError::Other(e.into()))?;
         enc.set_width(width);
         enc.set_height(height);
         enc.set_format(candidate.staging.encoder_pixel_format());
@@ -879,9 +949,12 @@ impl VideoEncoder {
                 height,
                 config.device.as_deref(),
                 candidate.staging.staging_pixel_format(),
-            )?;
+            )
+            .map_err(OpenAttemptError::Other)?;
             // SAFETY: `enc` is a live, unopened encoder context.
-            upload.attach_to_encoder(unsafe { enc.as_mut_ptr() })?;
+            upload
+                .attach_to_encoder(unsafe { enc.as_mut_ptr() })
+                .map_err(OpenAttemptError::Other)?;
             Some(upload)
         } else {
             None
@@ -905,12 +978,13 @@ impl VideoEncoder {
         {
             opts.set("gpu", device);
         }
-        validate_encoder_options(&enc, &opts)?;
-        let encoder = enc.open_with(opts)?;
+        validate_encoder_options(&enc, &opts).map_err(OpenAttemptError::Other)?;
+        let encoder = enc.open_with(opts).map_err(OpenAttemptError::CodecOpen)?;
 
         let scaler = (config.bit_depth == BitDepth::Eight)
             .then(|| Self::build_rgba_scaler(width, height, candidate.staging, color))
-            .transpose()?;
+            .transpose()
+            .map_err(OpenAttemptError::Other)?;
 
         Ok(OpenedVideoEncoder {
             encoder,
@@ -1719,5 +1793,124 @@ mod tests {
         assert_eq!(audio::seconds_to_pts(0.0, Rational(1, 44_100)), 0);
         assert_eq!(audio::seconds_to_pts(-1.0, Rational(1, 44_100)), 0);
         assert_eq!(audio::seconds_to_pts(f64::NAN, Rational(1, 44_100)), 0);
+    }
+
+    fn candidate_from_spec(name: &'static str) -> ResolvedCandidate<'static> {
+        let spec = find_encoder_spec(name).expect("known catalog spec");
+        ResolvedCandidate {
+            name: spec.name,
+            family: spec.family,
+            is_hardware: spec.is_hardware(),
+            staging: spec.staging,
+            b_frames: spec.b_frames,
+        }
+    }
+
+    #[test]
+    fn dimension_preflight_hints_and_auto_encoder_name() {
+        assert!(hevc_fits(3840, 4320) && hevc_fits(8192, 8192));
+        assert!(!hevc_fits(7680, 8640) && !hevc_fits(8194, 4320));
+
+        let auto = |codec| EncoderConfig {
+            codec: Some(codec),
+            ..Default::default()
+        };
+        let forced = EncoderConfig {
+            encoder_name: Some("libx264".into()),
+            ..Default::default()
+        };
+        let check = |names: &[&'static str], (w, h), cfg: &EncoderConfig| {
+            let cands = names.iter().map(|&n| candidate_from_spec(n)).collect();
+            let EncodeError::UnsupportedDimensions {
+                max_width,
+                max_height,
+                encoder,
+                codec,
+                hint,
+                ..
+            } = VideoEncoder::filter_candidates_by_dimensions(cands, w, h, cfg).unwrap_err()
+            else {
+                panic!("expected UnsupportedDimensions for {w}x{h}");
+            };
+            (encoder, (max_width, max_height), codec, hint)
+        };
+
+        let h264 = &["h264_nvenc", "h264_v4l2m2m", "libx264"];
+        let (enc, max, codec, hint) = check(h264, (5120, 2160), &auto(Codec::H264));
+        assert_eq!((enc.as_str(), max, codec), ("auto", (4096, 4096), "H.264"));
+        assert!(hint.contains("--codec hevc") && hint.contains("--max-width 4096"));
+
+        let (enc, max, _, hint) = check(h264, (3840, 4320), &auto(Codec::H264));
+        assert_eq!((enc.as_str(), max), ("auto", (4096, 4096)));
+        assert!(hint.contains("--codec hevc") && !hint.contains("--max-width"));
+
+        let (enc, max, _, hint) = check(h264, (7680, 8640), &auto(Codec::H264));
+        assert_eq!((enc.as_str(), max), ("auto", (4096, 4096)));
+        assert!(!hint.contains("--codec hevc") && hint.contains("--max-width 4096"));
+
+        let (enc, _, _, hint) = check(h264, (3840, 8640), &auto(Codec::H264));
+        assert_eq!(enc, "auto");
+        assert!(
+            !hint.contains("--codec hevc")
+                && !hint.contains("--max-width")
+                && hint.contains("4096x4096")
+        );
+
+        let (enc, _, _, hint) = check(&["libx264"], (5120, 2160), &forced);
+        assert_eq!(enc, "libx264");
+        assert!(hint.contains("--codec hevc"));
+
+        // Auto HEVC reports the maximum limit across rejected candidates (libx265 8192x8192).
+        let hevc = &["hevc_videotoolbox", "libx265"];
+        let (enc, max, codec, hint) = check(hevc, (7680, 8640), &auto(Codec::HEVC));
+        assert_eq!((enc.as_str(), max, codec), ("auto", (8192, 8192), "HEVC"));
+        assert!(!hint.contains("--max-width") && hint.contains("8192x8192"));
+    }
+
+    #[test]
+    fn replay_hints_gate_hevc_suggestion_and_bf_retry_eligibility() {
+        let make_err = |width, height, codec| EncodeError::UnsupportedDimensions {
+            width,
+            height,
+            max_width: 4096,
+            max_height: 4096,
+            encoder: "auto".into(),
+            codec,
+            hint: String::new(),
+        };
+
+        for (gpu_pack, scale_req) in [(true, false), (false, false), (false, true)] {
+            let uhd = make_err(3840, 4320, Codec::H264.label())
+                .with_replay_hint(gpu_pack, scale_req)
+                .to_string();
+            assert!(
+                uhd.contains("--replay-scale") && uhd.contains("HEVC"),
+                "{uhd}"
+            );
+
+            let dual_8k = make_err(7680, 8640, Codec::H264.label())
+                .with_replay_hint(gpu_pack, scale_req)
+                .to_string();
+            assert!(
+                dual_8k.contains("--replay-scale") && !dual_8k.contains("HEVC"),
+                "{dual_8k}"
+            );
+            if !gpu_pack {
+                assert!(dual_8k.contains("GPU zero-copy decode"), "{dual_8k}");
+            }
+        }
+
+        let hevc_msg = make_err(7680, 8640, Codec::HEVC.label())
+            .with_replay_hint(false, false)
+            .to_string();
+        assert!(hevc_msg.contains("--replay-scale") && !hevc_msg.contains("HEVC replay encoder"));
+
+        assert!(OpenAttemptError::CodecOpen(ffmpeg::Error::InvalidData).is_codec_open());
+        assert!(
+            !OpenAttemptError::Other(EncodeError::InvalidConfig("bad opt".into())).is_codec_open()
+        );
+        assert!(
+            !OpenAttemptError::Other(EncodeError::Ffmpeg(ffmpeg::Error::Unknown)).is_codec_open()
+        );
     }
 }
