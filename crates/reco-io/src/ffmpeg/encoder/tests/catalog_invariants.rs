@@ -380,6 +380,71 @@ fn bframes_live_mode_gop_and_preset_override() {
 }
 
 #[test]
+fn media_foundation_hw_encoding_and_videotoolbox_realtime_options() {
+    let offline = EncodeContext::offline_1080p30();
+    let live = EncodeContext {
+        is_live: true,
+        ..offline
+    };
+    let no_bf_offline = EncodeContext {
+        allow_b_frames: false,
+        ..offline
+    };
+
+    for name in ["h264_mf", "hevc_mf"] {
+        for quality in [Quality::default(), Quality::Value(70)] {
+            for ctx in [offline, live] {
+                let opts = build_encoder_opts(name, quality, None, ctx);
+                assert_eq!(
+                    opts.get("hw_encoding"),
+                    Some("1"),
+                    "{name} missing hw_encoding=1"
+                );
+            }
+        }
+    }
+    for name in ["av1_mf", "custom_mf"] {
+        for quality in [Quality::default(), Quality::Value(60)] {
+            assert_eq!(
+                build_encoder_opts(name, quality, None, offline).get("hw_encoding"),
+                Some("1"),
+                "{name} ({quality:?}) missing hw_encoding=1"
+            );
+        }
+    }
+
+    for name in ["h264_videotoolbox", "hevc_videotoolbox"] {
+        for quality in [Quality::default(), Quality::Value(70)] {
+            assert_eq!(
+                build_encoder_opts(name, quality, None, offline).get("realtime"),
+                Some("0"),
+                "{name} offline should set realtime=0"
+            );
+            assert_eq!(
+                build_encoder_opts(name, quality, None, no_bf_offline).get("realtime"),
+                Some("0"),
+                "{name} offline bf-retry should keep realtime=0"
+            );
+            assert_eq!(
+                build_encoder_opts(name, quality, None, live).get("realtime"),
+                Some("1"),
+                "{name} live should set realtime=1"
+            );
+        }
+    }
+    for quality in [Quality::default(), Quality::Value(60)] {
+        assert_eq!(
+            build_encoder_opts("custom_videotoolbox", quality, None, offline).get("realtime"),
+            Some("0")
+        );
+        assert_eq!(
+            build_encoder_opts("custom_videotoolbox", quality, None, live).get("realtime"),
+            Some("1")
+        );
+    }
+}
+
+#[test]
 fn main10_staging_options_and_flv_rtmp_guards() {
     let expected = [
         ("hevc_nvenc", Pixel::P010LE, Pixel::P010LE),
