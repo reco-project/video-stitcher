@@ -35,7 +35,7 @@ pub struct YuvConverter {
     dispatch_x: u32,
     dispatch_y: u32,
     #[cfg(feature = "profiling")]
-    compute_timer: Option<GpuPassTimer<4>>,
+    compute_timer: Option<GpuPassTimer<8>>,
 }
 
 impl YuvConverter {
@@ -231,8 +231,8 @@ impl YuvConverter {
             pass.dispatch_workgroups(self.dispatch_x, self.dispatch_y, 1);
         }
         #[cfg(feature = "profiling")]
-        if let (Some(slot), Some(timer)) = (ts_slot, self.compute_timer.as_mut()) {
-            timer.resolve_slot(&mut enc, slot);
+        if let Some(timer) = self.compute_timer.as_mut() {
+            timer.finish_pass(&mut enc, ts_slot);
         }
         self.ring
             .enqueue_copy(&mut enc, &self.output_buffer, pts_us);
@@ -311,7 +311,11 @@ impl YuvConverter {
             .map_err(|_| YuvConvertError::BufferMapFailed);
         #[cfg(feature = "profiling")]
         if let Some(timer) = self.compute_timer.as_mut() {
-            let _ = timer.collect_ready();
+            if matches!(res, Ok(None)) {
+                let _ = timer.flush_ready();
+            } else {
+                let _ = timer.collect_ready();
+            }
         }
         res
     }
@@ -333,9 +337,22 @@ impl YuvConverter {
             .map_err(|_| YuvConvertError::BufferMapFailed);
         #[cfg(feature = "profiling")]
         if let Some(timer) = self.compute_timer.as_mut() {
-            let _ = timer.collect_ready();
+            if matches!(res, Ok(None)) {
+                let _ = timer.flush_ready();
+            } else {
+                let _ = timer.collect_ready();
+            }
         }
         res
+    }
+
+    /// Flush any pending compute timestamp samples (used on teardown so deferred Metal
+    /// passes are not lost when an executor is dropped without a final delivery flush).
+    #[cfg(feature = "profiling")]
+    pub(crate) fn flush_timestamps(&mut self) {
+        if let Some(timer) = self.compute_timer.as_mut() {
+            let _ = timer.flush_ready();
+        }
     }
 
     fn ensure_bind_group(

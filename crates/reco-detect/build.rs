@@ -74,10 +74,60 @@ fn main() {
         }
     }
 
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && std::env::var_os("CARGO_FEATURE_ORT").is_some()
+        && std::env::var_os("CARGO_FEATURE_LOAD_DYNAMIC").is_none()
+    {
+        link_macos_clang_rt();
+    }
+
     println!("cargo:rerun-if-changed=csrc/tensorrt_wrapper.cpp");
     println!("cargo:rerun-if-changed=csrc/tensorrt_wrapper.h");
     println!("cargo:rerun-if-env-changed=TENSORRT_LIB_DIR");
     println!("cargo:rerun-if-env-changed=CUDA_LIB_DIR");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=NCNN_DIR");
+}
+
+fn find_macos_clang_rt() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("xcrun", &["clang", "-print-resource-dir"]),
+        ("clang", &["-print-resource-dir"]),
+    ];
+    for (program, args) in candidates {
+        let Ok(output) = std::process::Command::new(program).args(*args).output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let dir = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if dir.is_empty() {
+            continue;
+        }
+        let darwin_dir = std::path::PathBuf::from(dir).join("lib").join("darwin");
+        let archive = darwin_dir.join("libclang_rt.osx.a");
+        if archive.is_file() {
+            return Some((darwin_dir, archive));
+        }
+    }
+    None
+}
+
+fn link_macos_clang_rt() {
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    println!("cargo:rerun-if-env-changed=SDKROOT");
+    println!("cargo:rerun-if-env-changed=PATH");
+
+    let Some((darwin_dir, archive)) = find_macos_clang_rt() else {
+        return;
+    };
+    // Prebuilt macOS ONNX Runtime CoreML objects reference `___isPlatformVersionAtLeast`
+    // from Apple's compiler-rt archive when linked against Rust's default macOS 11.0
+    // deployment target. Emit search + `static:-bundle` (not `rustc-link-arg`) so Cargo
+    // propagates it to downstream binaries (`reco-cli`, `reco-gui`) and tests without
+    // bundling `libclang_rt.osx.a` into `libreco_detect.rlib`.
+    println!("cargo:rerun-if-changed={}", archive.display());
+    println!("cargo:rustc-link-search=native={}", darwin_dir.display());
+    println!("cargo:rustc-link-lib=static:-bundle=clang_rt.osx");
 }

@@ -67,7 +67,7 @@ impl Session {
                 let gpu = self.gpu_exec_ref();
                 let rgba =
                     crate::gpu::readback_rgba_sync(&gpu.gpu, gpu.render_target(), Some(cmd))?;
-                gpu.collect_stitch_timestamps();
+                gpu.flush_stitch_timestamps();
                 rgba
             }
         };

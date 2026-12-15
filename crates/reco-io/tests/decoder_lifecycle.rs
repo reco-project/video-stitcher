@@ -518,6 +518,7 @@ fn job_setup_completion_lookahead_and_failed_teardown_order() {
     // 2. Failed-job teardown order: finish -> sink -> core -> source (output closed before drop).
     type Events = Arc<Mutex<Vec<&'static str>>>;
     struct Probe {
+        #[cfg(target_os = "linux")]
         output: Option<PathBuf>,
         events: Events,
         stage: &'static str,
@@ -597,6 +598,7 @@ fn job_setup_completion_lookahead_and_failed_teardown_order() {
             .join(format!("{case}.mp4"));
         let events = Events::default();
         let mk = |stage| Probe {
+            #[cfg(target_os = "linux")]
             output: (case != "hook").then(|| out.clone()),
             events: events.clone(),
             stage,

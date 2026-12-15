@@ -546,6 +546,7 @@ impl VideoEncoder {
                 attempts.push(false);
             }
 
+            let attempt_count = attempts.len();
             for (idx, allow_b_frames) in attempts.into_iter().enumerate() {
                 match Self::try_open_codec(
                     codec,
@@ -604,7 +605,7 @@ impl VideoEncoder {
                         });
                     }
                     Err(e) => {
-                        if idx == 0 && allow_b_frames && candidate.is_hardware {
+                        if idx + 1 < attempt_count && allow_b_frames && candidate.is_hardware {
                             log::warn!(
                                 "Hardware encoder {} failed with offline B-frames ({e}); retrying with bf=0",
                                 candidate.name
