@@ -42,6 +42,7 @@ pub mod geometry;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod lens;
+pub mod log_throttle;
 mod lookahead;
 pub mod pose_control;
 pub mod projection;

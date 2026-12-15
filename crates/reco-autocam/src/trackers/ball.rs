@@ -32,10 +32,10 @@
 //!
 //! # Logging
 //!
-//! Following reco's explicit-decision principle, every state change
-//! emits a log line at `info!` (acquisitions, losses) or `debug!`
-//! (per-frame transitions). Rejection reasons for individual
-//! detections log at `trace!` to keep the normal path quiet.
+//! Following reco's explicit-decision principle, state changes
+//! (acquisitions, reacquisitions, losses) emit at `debug!`. Rejection
+//! reasons for individual detections log at `trace!` to keep the
+//! normal path quiet.
 //!
 //! [`MappedDetection::position`]: reco_core::detect::mapped_detection::MappedDetection::position
 
@@ -192,7 +192,7 @@ impl Tracker for BallTracker {
             self.age_frames = self.age_frames.saturating_add(1);
 
             if was_new_track {
-                log::info!(
+                log::debug!(
                     "BallTracker: acquired yaw={:.3} pitch={:.3} cam={:?} conf={:.2}",
                     pos.yaw,
                     pos.pitch,
@@ -253,7 +253,7 @@ impl Tracker for BallTracker {
             }
             CoastStatus::Lost => {
                 if let Some(last) = self.last.take() {
-                    log::info!(
+                    log::debug!(
                         "BallTracker: track lost after {} coast frames (last yaw={:.3} pitch={:.3})",
                         self.coaster.frames_coasting(),
                         last.yaw,

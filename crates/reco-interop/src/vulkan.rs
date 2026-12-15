@@ -237,7 +237,7 @@ fn create_shared_texture(
                 raw_device.free_memory(device_memory, None);
             })?;
 
-        log::info!(
+        log::debug!(
             "Vulkan image shared with CUDA: {}x{} {:?}, pitch={}",
             width,
             height,

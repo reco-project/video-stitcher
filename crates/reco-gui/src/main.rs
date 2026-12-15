@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use reco_calibrate::{LensProfileInfo, ProfileSource};
 use reco_core::calibration::Calibration;
 use reco_core::gpu::GpuContext;
+use reco_core::log_throttle::LogThrottle;
 use reco_core::pose_control::{ControlIntent, PoseControl, PoseControlConfig};
 use reco_core::render::viewport::ViewportSize;
 
@@ -320,6 +321,8 @@ struct AppState {
     telemetry: Option<telemetry_client::TelemetryClient>,
     /// Retained clipboard handle so X11/Wayland selections persist while the app stays open.
     clipboard: Option<arboard::Clipboard>,
+    render_error_throttle: LogThrottle,
+    playback_tick_error_throttle: LogThrottle,
 }
 
 /// Runtime AI capability summary.
@@ -673,6 +676,8 @@ impl AppState {
             toasts: ToastManager::default(),
             telemetry: None,
             clipboard: None,
+            render_error_throttle: LogThrottle::new(),
+            playback_tick_error_throttle: LogThrottle::new(),
         }
     }
 
@@ -705,6 +710,8 @@ impl AppState {
         self.coverage_reclamp_after = None;
         self.invalidate_coverage_state();
         self.coverage_error_reported = false;
+        self.render_error_throttle.reset();
+        self.playback_tick_error_throttle.reset();
         self.poll_shared_gpu();
     }
 
@@ -758,6 +765,8 @@ impl AppState {
         self.coverage_reclamp_after = None;
         self.invalidate_coverage_state();
         self.coverage_error_reported = false;
+        self.render_error_throttle.reset();
+        self.playback_tick_error_throttle.reset();
         self.poll_shared_gpu();
     }
 
@@ -1289,6 +1298,7 @@ impl AppState {
                 self.show_seam_line = false;
             }
             self.bridge = Some(bridge);
+            self.render_error_throttle.reset();
             self.reset_view();
             return Ok(());
         }
@@ -1652,7 +1662,12 @@ impl AppState {
     fn render_current(&mut self) -> Option<slint::Image> {
         let session = self.bridge.as_mut()?.session_mut();
         if let Err(e) = self.playback.prepare_preview(session) {
-            log::error!("Preview preparation failed: {e}");
+            if let Some(emit) = self
+                .render_error_throttle
+                .record_args(format_args!("Preview preparation failed: {e}"))
+            {
+                log::error!("Preview preparation failed: {e}{}", emit.suffix());
+            }
             return None;
         }
         if !self.lens_preview_active {
@@ -1689,9 +1704,17 @@ impl AppState {
             let size = capped_lens_preview_size(source_size, bridge.viewport_size());
             let params = cal.lenses.get(camera)?.clone();
             return match bridge.render_lens_preview(frame, camera, size, &params) {
-                Ok(img) => Some(img),
+                Ok(img) => {
+                    self.render_error_throttle.reset();
+                    Some(img)
+                }
                 Err(e) => {
-                    log::error!("Lens preview error: {e}");
+                    if let Some(emit) = self
+                        .render_error_throttle
+                        .record_args(format_args!("Lens preview error: {e}"))
+                    {
+                        log::error!("Lens preview error: {e}{}", emit.suffix());
+                    }
                     None
                 }
             };
@@ -1716,6 +1739,7 @@ impl AppState {
         };
         match render_result {
             Ok(img) => {
+                self.render_error_throttle.reset();
                 if deliver_recording && pts_us.is_some() {
                     self.recording_frames += 1;
                 }
@@ -1726,8 +1750,11 @@ impl AppState {
                     log::error!("Recording render error: {e}");
                     self.recording_clock = None;
                     self.recording_error = Some(e.to_string());
-                } else {
-                    log::error!("Render error: {e}");
+                } else if let Some(emit) = self
+                    .render_error_throttle
+                    .record_args(format_args!("Render error: {e}"))
+                {
+                    log::error!("Render error: {e}{}", emit.suffix());
                 }
                 None
             }
@@ -4599,9 +4626,14 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
 
     let camera_changed = s.resolve_camera();
     let video_advanced = match s.playback.tick() {
-        Ok(advanced) => advanced,
+        Ok(advanced) => {
+            s.playback_tick_error_throttle.reset();
+            advanced
+        }
         Err(e) => {
-            log::error!("Playback tick error: {e}");
+            if let Some(emit) = s.playback_tick_error_throttle.record_display(&e) {
+                log::error!("Playback tick error: {e}{}", emit.suffix());
+            }
             if let Some(app) = app_weak.upgrade() {
                 app.set_status_text(format!("Error: {e}").into());
             }
@@ -5424,6 +5456,82 @@ mod logging_tests {
                 );
             }
             Err(error) => panic!("GPU init: {error}"),
+        }
+    }
+
+    #[test]
+    fn tick_error_throttles_reset_on_recovery_and_pipeline_reset() {
+        use reco_core::log_throttle::ThrottleEmission;
+
+        let state = std::rc::Rc::new(std::cell::RefCell::new(crate::AppState::new(
+            Default::default(),
+        )));
+
+        {
+            let mut s = state.borrow_mut();
+            assert!(
+                s.playback_tick_error_throttle
+                    .record_display("decode err")
+                    .is_some()
+            );
+            assert!(
+                s.playback_tick_error_throttle
+                    .record_display("decode err")
+                    .is_some()
+            );
+            assert!(
+                s.playback_tick_error_throttle
+                    .record_display("decode err")
+                    .is_none()
+            );
+        }
+
+        // A successful playback tick resets the playback tick error throttle.
+        assert!(!crate::vsync_render_tick(&state, &slint::Weak::default()));
+        assert_eq!(
+            state
+                .borrow_mut()
+                .playback_tick_error_throttle
+                .record_display("decode err"),
+            Some(ThrottleEmission {
+                occurrence: 1,
+                suppressed: 0,
+            })
+        );
+
+        // Resetting the pipeline clears both render and playback tick throttles.
+        {
+            let mut s = state.borrow_mut();
+            assert!(
+                s.render_error_throttle
+                    .record_display("Render error: lost")
+                    .is_some()
+            );
+            assert!(
+                s.render_error_throttle
+                    .record_display("Render error: lost")
+                    .is_some()
+            );
+            assert!(
+                s.render_error_throttle
+                    .record_display("Render error: lost")
+                    .is_none()
+            );
+            s.reset_pipeline();
+            assert_eq!(
+                s.render_error_throttle.record_display("Render error: lost"),
+                Some(ThrottleEmission {
+                    occurrence: 1,
+                    suppressed: 0,
+                })
+            );
+            assert_eq!(
+                s.playback_tick_error_throttle.record_display("decode err"),
+                Some(ThrottleEmission {
+                    occurrence: 1,
+                    suppressed: 0,
+                })
+            );
         }
     }
 }

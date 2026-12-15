@@ -1,6 +1,7 @@
 //! GPU YUV420P stacked-video packer with optional downscale and triple-buffered readback.
 
 use super::{GpuContext, GpuError, staging_ring::StagingRing};
+use crate::log_throttle::{LogThrottle, ThrottleEmission};
 use crate::render::renderer::{video_plane, video_sampler};
 use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
@@ -124,6 +125,41 @@ pub struct StackedAtlas<'a> {
     pub height: u32,
 }
 
+/// Per-tile throttle state for repeating source-format mismatch errors.
+struct TileMismatchThrottles {
+    per_tile: Vec<LogThrottle>,
+    overflow: LogThrottle,
+}
+
+impl TileMismatchThrottles {
+    fn new(capacity: usize) -> Self {
+        Self {
+            per_tile: vec![LogThrottle::new(); capacity],
+            overflow: LogThrottle::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        tile_index: u32,
+        want: SourceFormat,
+        got: SourceFormat,
+    ) -> Option<ThrottleEmission> {
+        if let Some(throttle) = self.per_tile.get_mut(tile_index as usize) {
+            throttle.record_args(format_args!("{want:?}:{got:?}"))
+        } else {
+            self.overflow
+                .record_args(format_args!("{tile_index}:{want:?}:{got:?}"))
+        }
+    }
+
+    fn reset(&mut self, tile_index: u32) {
+        if let Some(throttle) = self.per_tile.get_mut(tile_index as usize) {
+            throttle.reset();
+        }
+    }
+}
+
 /// GPU-accelerated stacked-video packer with triple-buffered readback.
 pub struct YuvStackPacker {
     source_format: SourceFormat,
@@ -140,6 +176,7 @@ pub struct YuvStackPacker {
     y_plane_bytes: u32,
     uv_plane_bytes: u32,
     dummy_v_view: wgpu::TextureView,
+    mismatch_throttles: TileMismatchThrottles,
 }
 
 fn checked_atlas_layout(
@@ -316,6 +353,7 @@ impl YuvStackPacker {
             uv_plane_bytes,
             dummy_v_view: video_plane(dev, 1, 1, wgpu::TextureFormat::R8Unorm)
                 .create_view(&Default::default()),
+            mismatch_throttles: TileMismatchThrottles::new(layout.capacity() as usize),
         })
     }
 
@@ -428,7 +466,7 @@ impl YuvStackPacker {
 
     /// Pack a tile from an explicit [`StackedPackSource`].
     pub fn pack_tile_from_views(
-        &self,
+        &mut self,
         gpu: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         tile_index: u32,
@@ -436,16 +474,28 @@ impl YuvStackPacker {
     ) {
         match (self.source_format, source) {
             (SourceFormat::Yuv420p, StackedPackSource::Yuv420p { y, u, v }) => {
+                self.mismatch_throttles.reset(tile_index);
                 self.pack_tile(gpu, encoder, tile_index, y, u, v);
             }
             (SourceFormat::Nv12, StackedPackSource::Nv12 { y, uv }) => {
+                self.mismatch_throttles.reset(tile_index);
                 self.pack_tile(gpu, encoder, tile_index, y, uv, &self.dummy_v_view);
             }
-            (want, _) => {
-                debug_assert!(false, "YuvStackPacker: source_format mismatch ({want:?})");
-                log::error!(
-                    "YuvStackPacker: source_format mismatch ({want:?}); skipping tile {tile_index}"
+            (want, got_source) => {
+                let got = match got_source {
+                    StackedPackSource::Yuv420p { .. } => SourceFormat::Yuv420p,
+                    StackedPackSource::Nv12 { .. } => SourceFormat::Nv12,
+                };
+                debug_assert!(
+                    false,
+                    "YuvStackPacker: source_format mismatch (expected {want:?}, got {got:?})"
                 );
+                if let Some(emit) = self.mismatch_throttles.record(tile_index, want, got) {
+                    log::error!(
+                        "YuvStackPacker: source_format mismatch (expected {want:?}, got {got:?}); skipping tile {tile_index}{}",
+                        emit.suffix()
+                    );
+                }
             }
         }
     }
@@ -571,6 +621,50 @@ mod tests {
     }
 
     #[test]
+    fn mismatch_throttles_track_tiles_independently_and_reset_on_recovery() {
+        let mut throttles = TileMismatchThrottles::new(2);
+        let mut tile0_emitted = Vec::new();
+        for _ in 0..8 {
+            if let Some(emit) = throttles.record(0, SourceFormat::Nv12, SourceFormat::Yuv420p) {
+                tile0_emitted.push((emit.occurrence, emit.suppressed));
+            }
+            // Tile 1 succeeding every frame must not reset tile 0's throttle.
+            throttles.reset(1);
+        }
+        assert_eq!(tile0_emitted, vec![(1, 0), (2, 0), (4, 1), (8, 3)]);
+
+        // Tile 0 recovery resets its throttle so a later mismatch logs immediately.
+        throttles.reset(0);
+        assert_eq!(
+            throttles.record(0, SourceFormat::Nv12, SourceFormat::Yuv420p),
+            Some(ThrottleEmission {
+                occurrence: 1,
+                suppressed: 0,
+            })
+        );
+
+        // Out-of-range tile indices fall back without panicking.
+        assert_eq!(
+            throttles.record(9, SourceFormat::Nv12, SourceFormat::Yuv420p),
+            Some(ThrottleEmission {
+                occurrence: 1,
+                suppressed: 0,
+            })
+        );
+        assert_eq!(
+            throttles.record(9, SourceFormat::Nv12, SourceFormat::Yuv420p),
+            Some(ThrottleEmission {
+                occurrence: 2,
+                suppressed: 0,
+            })
+        );
+        assert_eq!(
+            throttles.record(9, SourceFormat::Nv12, SourceFormat::Yuv420p),
+            None
+        );
+    }
+
+    #[test]
     fn split_atlas_borrows_ring_bytes_without_copying() {
         let mut backing = Vec::with_capacity(64 + 16 + 16);
         backing.extend((0u8..64).map(|i| i.wrapping_add(1)));
@@ -624,7 +718,7 @@ mod tests {
             }
         };
         let pump_and_check = |p: &mut YuvStackPacker,
-                              f: &dyn Fn(&mut wgpu::CommandEncoder, &YuvStackPacker),
+                              f: &dyn Fn(&mut wgpu::CommandEncoder, &mut YuvStackPacker),
                               top: [u8; 3],
                               bot: [u8; 3]| {
             for _ in 0..8 {
