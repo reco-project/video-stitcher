@@ -1223,3 +1223,45 @@ fn file_source_populates_upstream_decode_stats() {
     assert_eq!(stats.hw_transfer_ms, 0.0);
     assert!(stats.mean_decode_ms() > 0.0);
 }
+
+#[test]
+fn mixed_resolution_warnings_deduplicate_for_logging_while_preserving_per_camera_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left_64x64.mkv");
+    let right = dir.path().join("right_96x64.mkv");
+    write_numbered_mkv(&left, 2, 40);
+    {
+        let cfg = crate::ffmpeg::encoder::EncoderConfig {
+            encoder_name: Some("ffv1".into()),
+            container: crate::output::Container::Mkv,
+            gop_size: Some(1),
+            ..Default::default()
+        };
+        let mut enc = crate::ffmpeg::encoder::VideoEncoder::new(
+            &right,
+            96,
+            64,
+            ffmpeg_next::Rational(30, 1),
+            &cfg,
+        )
+        .unwrap();
+        let pixels = vec![128u8; 96 * 64 * 3 / 2];
+        for _ in 0..2 {
+            enc.write_nv12_frame(&pixels, None).unwrap();
+        }
+        enc.finish().unwrap();
+    }
+
+    let reports = inspect_recordings(&[FileInput::single(&left), FileInput::single(&right)]);
+    assert_eq!(reports.len(), 2);
+    // Per-camera inspection reports and non-baseline recording_warnings remain intact.
+    assert!(reports[0].warnings[0].contains("Camera resolutions differ"));
+    assert!(reports[1].warnings[0].contains("Camera resolutions differ"));
+    assert!(reports[1].recording_warnings[0].contains("Camera resolutions differ"));
+    assert_eq!(reports[1].different, vec![true]);
+
+    // Logging path deduplicates identical cross-camera warnings to a single line.
+    let logged = unique_report_warnings(&reports);
+    assert_eq!(logged.len(), 1);
+    assert!(logged[0].contains("Camera resolutions differ"));
+}

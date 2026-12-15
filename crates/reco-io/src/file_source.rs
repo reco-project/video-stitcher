@@ -259,7 +259,7 @@ impl Probe {
         }
 
         let probed = probe_recordings_with_first(inputs, &first_segments);
-        for warning in probed.reports.iter().flat_map(|report| &report.warnings) {
+        for warning in unique_report_warnings(&probed.reports) {
             log::warn!("{warning}");
         }
         let mut colors = Vec::with_capacity(inputs.len());
@@ -772,6 +772,17 @@ pub struct RecordingInspection {
 /// Inspect every selected recording independently of decoder initialization.
 pub fn inspect_recordings(inputs: &[FileInput]) -> Vec<RecordingInspection> {
     probe_recordings_with_first(inputs, &[]).reports
+}
+
+/// Deduplicate inspection warnings across per-camera reports in first-seen
+/// order so cross-camera diffs attached to multiple cameras log only once.
+fn unique_report_warnings(reports: &[RecordingInspection]) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::new();
+    reports
+        .iter()
+        .flat_map(|report| report.warnings.iter().map(String::as_str))
+        .filter(|warning| seen.insert(*warning))
+        .collect()
 }
 
 struct ProbedRecordings {

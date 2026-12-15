@@ -601,6 +601,9 @@ fn create_session(
     fallback_labels: Vec<String>,
     cuda_input: bool,
 ) -> Result<CreatedOrtSession, SessionError> {
+    if let Some(msg) = crate::detectors::uncompiled_coreml_package_error(model_path) {
+        return Err(SessionError::UnsupportedModel(msg));
+    }
     let (mut builder, report) = session_builder(cuda_input, Some(model_path))?;
     builder = match builder.with_config_entry("session.record_ep_graph_assignment_info", "1") {
         Ok(b) => b,
@@ -735,6 +738,20 @@ mod tests {
             result.is_err(),
             "loading a nonexistent model should return an error"
         );
+    }
+
+    #[test]
+    fn create_ort_session_rejects_uncompiled_mlpackage_with_compiler_hint() {
+        let err = create_ort_session(Path::new("models/ball.mlpackage"), Vec::new())
+            .err()
+            .expect(".mlpackage must be rejected before entering ORT");
+        assert!(
+            matches!(err, SessionError::UnsupportedModel(_)),
+            "expected UnsupportedModel, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("xcrun coremlcompiler compile"), "{msg}");
+        assert!(msg.contains("ball.mlmodelc"), "{msg}");
     }
 
     #[test]

@@ -503,6 +503,9 @@ pub fn run_stitch_job(
             "encoder device selection requires a named encoder".into(),
         ));
     }
+    if config.max_frames == Some(0) {
+        return Err(StitchError::Other("max_frames must be at least 1".into()));
+    }
 
     crate::init();
     let start = Instant::now();
@@ -607,6 +610,11 @@ pub fn run_stitch_job(
     let decode_mode = opened.decode_mode().to_string();
     apply_seam_overrides(&mut cal, config.blend_width, config.seam_offset);
 
+    // Declare `pending_tx` before `source` and `session` so any unwind drops open
+    // file/muxer handles before transactional rollback deletes or restores outputs.
+    let pending_tx = Arc::new(std::sync::Mutex::new(
+        None::<crate::output::OutputOpenTransaction>,
+    ));
     // Declare `source` before `session` so `session` drops sinks and GPU work before source teardown.
     let mut source;
     let (mut session, gpu_name) = build_session(
@@ -829,7 +837,10 @@ pub fn run_stitch_job(
                 return Err(StitchError::Encoder(e.into_sink_init_error()));
             }
         };
-        output_tx.commit();
+        // Hold the transaction open until the first video frame renders so 0-frame
+        // runs (pre-first-frame cancellation or empty/out-of-range inputs) discard
+        // newly created video-less files and restore any pre-existing outputs.
+        *pending_tx.lock().unwrap() = Some(output_tx);
 
         if let Some(sink) = events_sink {
             session.set_event_sink(Box::new(sink));
@@ -879,6 +890,11 @@ pub fn run_stitch_job(
         Err(error) => {
             if let Err(finish_error) = session.finish() {
                 log::warn!("output finalization also failed: {finish_error}");
+            }
+            drop(session);
+            drop(source);
+            if let Some(tx) = pending_tx.lock().unwrap().take() {
+                tx.rollback();
             }
             return Err(error);
         }
@@ -944,13 +960,28 @@ pub fn run_stitch_job(
     #[cfg(not(feature = "gpu"))]
     let (gpu_backend, gpu_driver): (Option<String>, Option<String>) = (None, None);
 
+    let tx_on_progress = pending_tx.clone();
+    let mut user_on_progress = hooks.on_progress.take();
+    let mut tx_committed = false;
+    let wrapped_progress: ProgressHook = Box::new(move |p| {
+        if !tx_committed && p.frames_completed > 0 {
+            tx_committed = true;
+            if let Some(tx) = tx_on_progress.lock().unwrap().take() {
+                tx.commit();
+            }
+        }
+        if let Some(cb) = user_on_progress.as_mut() {
+            cb(p);
+        }
+    });
+
     let run_start = Instant::now();
     let startup_elapsed = run_start.saturating_duration_since(start);
     let run_result = session.run(
         source.as_mut(),
         frame_limit,
         interrupted,
-        hooks.on_progress.take(),
+        Some(wrapped_progress),
     );
     let finalize_start = Instant::now();
     let run_elapsed = finalize_start.saturating_duration_since(run_start);
@@ -967,32 +998,46 @@ pub fn run_stitch_job(
     drop(session);
     drop(source);
 
-    if run_result.is_err()
-        && let Err(error) = &finish_result
-    {
-        log::warn!("output finalization also failed: {error}");
+    let rollback_uncommitted_outputs = || {
+        if let Some(tx) = pending_tx.lock().unwrap().take() {
+            tx.rollback();
+        }
+    };
+
+    if run_result.is_err() {
+        if let Err(error) = &finish_result {
+            log::warn!("output finalization also failed: {error}");
+        }
+        rollback_uncommitted_outputs();
     }
     let run_result = run_result?;
-    finish_result?;
     let completion = run_result.completion;
     let frame_count = run_result.frames_processed;
 
-    if frame_count == 0
-        && start_frame > 0
-        && frame_limit > 0
-        && completion == RunCompletion::Completed
-    {
-        return Err(StitchError::Other(format!(
-            "no video frames remain at start time ({:.2}s)",
-            config.window.start()
-        )));
+    if frame_count == 0 {
+        rollback_uncommitted_outputs();
+        if let Err(error) = finish_result {
+            log::debug!("ignoring 0-frame finalization error: {error}");
+        }
+        if completion != RunCompletion::Cancelled {
+            return Err(zero_frame_error(
+                start_frame,
+                config.window.start(),
+                effective_sync.offset(),
+            ));
+        }
+    } else {
+        if let Some(tx) = pending_tx.lock().unwrap().take() {
+            tx.commit();
+        }
+        finish_result?;
+        verify_output_non_empty(&output, frame_count)?;
     }
-    verify_output_non_empty(&output, frame_count)?;
 
     let job_end = Instant::now();
     let finalize_elapsed = job_end.saturating_duration_since(finalize_start);
     let wall_elapsed = job_end.saturating_duration_since(start);
-    let output_file_bytes = (!crate::output::is_network_destination(&output))
+    let output_file_bytes = (frame_count > 0 && !crate::output::is_network_destination(&output))
         .then(|| {
             std::fs::metadata(crate::output::local_ffmpeg_path(&output))
                 .ok()
@@ -1158,9 +1203,18 @@ fn load_and_validate_calibration(
                 .frame_sync()
                 .map_err(|e| StitchError::Calibration(e.to_string()))?,
         };
+        const MAX_SYNC_OFFSET_FRAMES: i64 = 100_000;
         match config.sync_offset {
-            Some(offset) => FrameSync::new(offset, base.drift_ppm())
-                .map_err(|e| StitchError::Calibration(e.to_string()))?,
+            Some(offset) => {
+                if !(-MAX_SYNC_OFFSET_FRAMES..=MAX_SYNC_OFFSET_FRAMES).contains(&offset) {
+                    return Err(StitchError::Calibration(format!(
+                        "sync_offset must be in [{}, {}] frames, got {offset}",
+                        -MAX_SYNC_OFFSET_FRAMES, MAX_SYNC_OFFSET_FRAMES
+                    )));
+                }
+                FrameSync::new(offset, base.drift_ppm())
+                    .map_err(|e| StitchError::Calibration(e.to_string()))?
+            }
             None => base,
         }
     } else {
@@ -1590,6 +1644,20 @@ fn prepare_replay(
                 prepared,
             })
         }
+    }
+}
+
+fn zero_frame_error(start_frame: u64, start_secs: f64, sync_offset: i64) -> StitchError {
+    if start_frame > 0 {
+        StitchError::Other(format!(
+            "no video frames remain at start time ({start_secs:.2}s)"
+        ))
+    } else if sync_offset != 0 {
+        StitchError::Other(format!(
+            "no video frames produced (sync offset {sync_offset} exceeds available frames)"
+        ))
+    } else {
+        StitchError::Other("no video frames produced from input".into())
     }
 }
 
@@ -3077,6 +3145,164 @@ mod tests {
             tx.rollback();
             assert!(events_link.is_symlink());
             assert_all_intact("symlinked events rollback");
+        }
+    }
+
+    #[test]
+    fn zero_frame_runs_discard_new_outputs_and_preserve_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let existing = dir.path().join("existing.mp4");
+        std::fs::write(&existing, b"keep-me").unwrap();
+
+        let clip = dir.path().join("short.mp4");
+        {
+            let cfg = EncoderConfig {
+                encoder_name: Some("libx264".into()),
+                preset: Some("ultrafast".into()),
+                ..Default::default()
+            };
+            let mut enc =
+                VideoEncoder::new(&clip, 64, 32, ffmpeg_next::Rational(30, 1), &cfg).unwrap();
+            let y = vec![140u8; 64 * 32];
+            let uv = vec![128u8; 32 * 16];
+            for _ in 0..3 {
+                enc.write_yuv420p_planes(&y, &uv, &uv, None).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+
+        let base_cfg = || StitchConfig {
+            cpu_stitch: true,
+            encoder_name: Some("libx264".into()),
+            preset: Some("ultrafast".into()),
+            geometry: OutputGeometry::Fixed {
+                width: 64,
+                height: 32,
+                fixed_pose: None,
+            },
+            ..Default::default()
+        };
+
+        // 1. max_frames = Some(0) rejected upfront without creating or modifying output.
+        let new_zero_max = dir.path().join("zero_max.mp4");
+        let err = run_stitch_job(
+            SourceSpec::stereo_files(clip.as_path(), clip.as_path()).into(),
+            stereo_cal(64, 32).into(),
+            &new_zero_max,
+            StitchConfig {
+                max_frames: Some(0),
+                ..base_cfg()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("max_frames"), "{err}");
+        assert!(!new_zero_max.exists());
+
+        // 2. Out-of-range sync_offset rejected upfront without touching existing output.
+        let err = run_stitch_job(
+            SourceSpec::stereo_files(clip.as_path(), clip.as_path()).into(),
+            stereo_cal(64, 32).into(),
+            &existing,
+            StitchConfig {
+                sync_offset: Some(999_999),
+                ..base_cfg()
+            },
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("sync_offset"), "{err}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+
+        // 3. In-range sync_offset past clip length produces 0 video frames: returns error,
+        // removes newly created output, and preserves pre-existing output intact.
+        let new_oob_sync = dir.path().join("oob_sync.mp4");
+        for (target, existed) in [(&new_oob_sync, false), (&existing, true)] {
+            let err = run_stitch_job(
+                SourceSpec::stereo_files(clip.as_path(), clip.as_path()).into(),
+                stereo_cal(64, 32).into(),
+                target,
+                StitchConfig {
+                    sync_offset: Some(100),
+                    ..base_cfg()
+                },
+                StitchHooks::default(),
+                &stop,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("sync offset 100"),
+                "unexpected 0-frame sync error: {err}"
+            );
+            if existed {
+                assert_eq!(std::fs::read(target).unwrap(), b"keep-me");
+            } else {
+                assert!(
+                    !target.exists(),
+                    "0-frame sync export left empty file behind at {}",
+                    target.display()
+                );
+            }
+        }
+
+        // 4. Empty supplied source (0 frames, non-cancelled) returns error and removes new output.
+        let new_empty = dir.path().join("empty_src.mp4");
+        let err = run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (64, 32),
+                frames: 0,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(64, 32).into(),
+            &new_empty,
+            base_cfg(),
+            StitchHooks::default(),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("no video frames produced"),
+            "{err}"
+        );
+        assert!(!new_empty.exists());
+
+        // 5. Pre-first-frame cancellation (0 frames rendered) discards new MKV/MP4 outputs
+        // and restores pre-existing outputs while still returning Cancelled + benchmark.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        for (target, existed) in [
+            (dir.path().join("cancel_zero.mkv"), false),
+            (dir.path().join("cancel_zero.mp4"), false),
+            (existing.clone(), true),
+        ] {
+            let res = run_stitch_job(
+                SourceSpec::stereo_files(clip.as_path(), clip.as_path()).into(),
+                stereo_cal(64, 32).into(),
+                &target,
+                base_cfg(),
+                StitchHooks::default(),
+                &cancelled,
+            )
+            .unwrap();
+            assert_eq!(res.completion, RunCompletion::Cancelled);
+            assert_eq!(res.frames_processed, 0);
+            let bench = res.benchmark.expect("cancelled 0-frame benchmark");
+            assert_eq!(bench.output.file_size_mib, None);
+            if existed {
+                assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+            } else {
+                assert!(
+                    !target.exists(),
+                    "pre-first-frame cancel left empty file behind at {}",
+                    target.display()
+                );
+            }
         }
     }
 }

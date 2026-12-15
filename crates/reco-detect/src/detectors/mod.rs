@@ -166,6 +166,30 @@ fn detection_count(shape: &[i64]) -> Result<usize, reco_core::detect::detector::
     ))
 }
 
+/// Return an actionable error when `path` points to an uncompiled CoreML
+/// `.mlpackage` bundle rather than a compiled `.mlmodelc` directory.
+#[cfg(any(feature = "ort", test))]
+pub(crate) fn uncompiled_coreml_package_error(path: &Path) -> Option<String> {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mlpackage"))
+    {
+        return None;
+    }
+    let out_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let compiled = path.with_extension("mlmodelc");
+    Some(format!(
+        "uncompiled CoreML package '{}' is not directly loadable; compile it to '{}' first with: xcrun coremlcompiler compile '{}' '{}'",
+        path.display(),
+        compiled.display(),
+        path.display(),
+        out_dir.display(),
+    ))
+}
+
 /// Read class labels from a sidecar `.labels` file (one name per line).
 ///
 /// If the file doesn't exist, returns an empty vec. Labels are used
@@ -315,6 +339,30 @@ mod tests {
         for &(label, row) in cases {
             let dets = run_postprocess(&[row], 0);
             assert!(dets.is_empty(), "{label} must be filtered, got {dets:?}");
+        }
+    }
+
+    #[test]
+    fn uncompiled_coreml_package_error_guides_compilation() {
+        let nested = uncompiled_coreml_package_error(Path::new("models/ball_v0_960.mlpackage"))
+            .expect(".mlpackage must produce guidance");
+        assert!(nested.contains("ball_v0_960.mlmodelc"), "{nested}");
+        assert!(
+            nested.contains("xcrun coremlcompiler compile 'models/ball_v0_960.mlpackage' 'models'"),
+            "{nested}"
+        );
+
+        let local = uncompiled_coreml_package_error(Path::new("yolo.MLPACKAGE/"))
+            .expect("case-insensitive trailing-slash .mlpackage must produce guidance");
+        assert!(local.contains("yolo.mlmodelc"), "{local}");
+        assert!(local.contains("xcrun coremlcompiler compile"), "{local}");
+        assert!(local.contains("'.'"), "{local}");
+
+        for ok in ["ball.mlmodelc", "yolo.onnx", "ncnn_model_dir"] {
+            assert!(
+                uncompiled_coreml_package_error(Path::new(ok)).is_none(),
+                "unexpected error for {ok}"
+            );
         }
     }
 }
