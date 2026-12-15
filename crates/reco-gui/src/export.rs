@@ -129,8 +129,12 @@ pub fn validate_stream(url: Option<&str>, codec: &str) -> Result<(), String> {
 /// Result published by the export thread.
 #[derive(Debug)]
 pub enum ExportOutcome {
-    /// Finished successfully - carries (frames, output path).
-    Ok(u64, PathBuf),
+    /// Finished successfully — retains the finalized [`reco_io::StitchResult`]
+    /// (including `ExportReport` and privacy-safe `ExportBenchmarkReport`) alongside the output path.
+    Ok {
+        result: Box<reco_io::StitchResult>,
+        output: PathBuf,
+    },
     /// Export was cancelled by the user.
     Cancelled,
     /// Export failed with the structured error.
@@ -244,26 +248,100 @@ pub fn apply_telemetry_snapshot(app: &RecoApp, snap: &reco_core::telemetry::Tele
     app.set_telem_gpu_name(snap.gpu_name.clone().into());
 }
 
+/// Apply a finalized full-session [`ExportReport`](reco_core::telemetry::ExportReport)
+/// to the "Last export" diagnostics UI so post-export stats reflect the entire run
+/// rather than the last 256-frame rolling window.
+pub fn apply_export_report(app: &RecoApp, report: &reco_core::telemetry::ExportReport) {
+    let run_fps = report.run_fps as f32;
+    app.set_telem_fps_avg(run_fps);
+    app.set_telem_fps_recent(run_fps);
+    app.set_telem_source_wait_ms(report.stages.source_wait.mean_ms as f32);
+    app.set_telem_upload_ms(report.stages.upload.mean_ms as f32);
+    app.set_telem_stitch_ms(report.stages.stitch.mean_ms as f32);
+    app.set_telem_readback_ms(report.stages.readback.mean_ms as f32);
+    app.set_telem_submit_ms(report.stages.submit.mean_ms as f32);
+    app.set_telem_sink_wait_ms(report.stages.sink_wait.mean_ms as f32);
+    app.set_telem_total_ms(report.stages.total.mean_ms as f32);
+    app.set_telem_p99_ms(report.stages.total.p99_ms as f32);
+    app.set_telem_detection_ms(report.stages.detection_amortized_ms as f32);
+    app.set_telem_tracking_ms(report.stages.tracking.mean_ms as f32);
+    app.set_telem_encode_ms(
+        report
+            .encode_worker
+            .as_ref()
+            .map_or(0.0, |w| w.mean_ms as f32),
+    );
+    app.set_telem_backpressure_ms(report.backpressure_ms as f32);
+    app.set_telem_delay_ms(report.pipeline_delay_ms as f32);
+    app.set_telem_bottleneck(report.bottleneck.to_string().into());
+    app.set_telem_health_status(report.health.status.to_string().into());
+    app.set_telem_recording_unaffected(report.health.recording_unaffected);
+    app.set_telem_frames_dropped(report.health.sink_frames_dropped.min(i32::MAX as u64) as i32);
+    app.set_telem_ball_pct(report.ball_presence_pct as f32);
+    app.set_telem_det_per_frame(report.detections_per_frame as f32);
+    app.set_telem_gpu_name(report.gpu_name.clone().into());
+}
+
+/// Format the concise GUI status-bar summary using explicit `run_elapsed` and `elapsed` clocks.
+pub fn format_export_completion_summary(
+    result: &reco_io::StitchResult,
+    path: &std::path::Path,
+) -> String {
+    let frames = result.frames_processed;
+    let wall_s = result.elapsed.as_secs_f64();
+    if !result.run_elapsed.is_zero() {
+        let run_s = result.run_elapsed.as_secs_f64();
+        let run_fps = result.run_fps();
+        format!(
+            "Export complete: {frames} frames in {run_s:.1}s export / {wall_s:.1}s wall ({run_fps:.1} export fps) -> {}",
+            path.display()
+        )
+    } else {
+        format!(
+            "Export complete: {frames} frames in {wall_s:.1}s wall -> {}",
+            path.display()
+        )
+    }
+}
+
 /// Clear all export telemetry UI properties before starting a new export.
 pub fn reset_telemetry(app: &RecoApp) {
     let empty = reco_core::telemetry::TelemetryCollector::new().snapshot();
     apply_telemetry_snapshot(app, &empty);
 }
 
-/// Telemetry sink that forwards snapshots to the Slint UI thread.
+/// Telemetry sink that forwards snapshots to the Slint UI thread while the owning export
+/// is still active; late queued callbacks drop silently once the export finishes so they
+/// cannot overwrite the finalized `ExportReport` in "Last export".
 struct ExportTelemetrySink {
     window: slint::Weak<RecoApp>,
+    active: Arc<AtomicBool>,
 }
 
 impl reco_core::telemetry::TelemetrySink for ExportTelemetrySink {
     fn on_snapshot(&mut self, snap: &reco_core::telemetry::TelemetrySnapshot) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
         let snap = snap.clone();
         let weak = self.window.clone();
+        let active = Arc::clone(&self.active);
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
+            if active.load(Ordering::Acquire)
+                && let Some(app) = weak.upgrade()
+                && app.get_export_in_progress()
+            {
                 apply_telemetry_snapshot(&app, &snap);
             }
         });
+    }
+}
+
+struct ActiveTelemetryGuard(Arc<AtomicBool>);
+
+impl Drop for ActiveTelemetryGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -407,6 +485,9 @@ pub fn run_export(
     let telem_weak = app_weak.clone();
     #[cfg(feature = "autocam")]
     let status_weak = app_weak.clone();
+    let telemetry_active = Arc::new(AtomicBool::new(true));
+    let _telemetry_guard = ActiveTelemetryGuard(Arc::clone(&telemetry_active));
+    let telem_active_for_session = Arc::clone(&telemetry_active);
     let hooks = reco_io::StitchHooks {
         on_stream_ready: Some(Box::new(move |monitor| {
             let _ = stream_monitor.set(monitor);
@@ -452,7 +533,10 @@ pub fn run_export(
         on_session: Some(Box::new(move |session, source| {
             let total = estimated_export_frames(&source.info(), window).unwrap_or(0);
             total_frames.store(total, Ordering::Relaxed);
-            let sink = ExportTelemetrySink { window: telem_weak };
+            let sink = ExportTelemetrySink {
+                window: telem_weak,
+                active: telem_active_for_session,
+            };
             session.set_telemetry_sink(Box::new(sink), 30);
 
             #[cfg(feature = "autocam")]
@@ -538,11 +622,15 @@ pub fn run_export(
         interrupted,
     ) {
         Ok(r) => match r.completion {
-            reco_core::session::RunCompletion::Completed => {
-                ExportOutcome::Ok(r.frames_processed, output)
-            }
+            reco_core::session::RunCompletion::Completed => ExportOutcome::Ok {
+                result: Box::new(r),
+                output,
+            },
             reco_core::session::RunCompletion::Cancelled if live && r.frames_processed > 0 => {
-                ExportOutcome::Ok(r.frames_processed, output)
+                ExportOutcome::Ok {
+                    result: Box::new(r),
+                    output,
+                }
             }
             reco_core::session::RunCompletion::Cancelled => ExportOutcome::Cancelled,
         },
@@ -880,7 +968,7 @@ mod tests {
         let _ = release_tx.send(());
         let cancel_latency = peer.join().unwrap();
         assert!(
-            matches!(outcome, ExportOutcome::Cancelled | ExportOutcome::Ok(..)),
+            matches!(outcome, ExportOutcome::Cancelled | ExportOutcome::Ok { .. }),
             "{outcome:?}"
         );
         if cancel_output {
@@ -888,9 +976,14 @@ mod tests {
             assert!(cancel_latency < Duration::from_secs(2));
             assert!(std::fs::metadata(&output).unwrap().len() > 0);
         } else {
-            let ExportOutcome::Ok(frames, path) = outcome else {
+            let ExportOutcome::Ok {
+                result,
+                output: path,
+            } = outcome
+            else {
                 panic!("recording failed");
             };
+            let frames = result.frames_processed;
             assert_eq!(path, output);
             assert_eq!(frames, expected_frames);
             assert!(matches!(
@@ -1178,6 +1271,32 @@ mod tests {
         assert_eq!(
             format_sink_issue(&[detached, failed]),
             "h264_nvenc: failed (disk full)"
+        );
+    }
+
+    #[test]
+    fn gui_export_completion_formats_explicit_export_and_wall_clocks() {
+        use std::time::Duration;
+        let out = PathBuf::from("/tmp/match.mp4");
+        let res = reco_io::StitchResult {
+            completion: reco_core::session::RunCompletion::Completed,
+            frames_processed: 600,
+            elapsed: Duration::from_millis(2750),
+            startup_elapsed: Duration::from_millis(500),
+            run_elapsed: Duration::from_secs(2),
+            finalize_elapsed: Duration::from_millis(250),
+            first_output_elapsed: Some(Duration::from_millis(15)),
+            gpu_name: "Test GPU".into(),
+            encoder_name: "h264_nvenc".into(),
+            decode_mode: "GPU zero-copy".into(),
+            telemetry: None,
+            export_report: None,
+            benchmark: None,
+            stream_status: None,
+        };
+        assert!(
+            format_export_completion_summary(&res, &out)
+                .contains("600 frames in 2.0s export / 2.8s wall (300.0 export fps)")
         );
     }
 }

@@ -396,6 +396,9 @@ impl Session {
             .ok_or_else(|| SessionError::Config("lookahead capacity overflow".into()))?;
 
         let (start, first_output) = (Instant::now(), self.frame_count);
+        self.telemetry.begin_run(start);
+        self.telemetry
+            .set_detection_interval(self.detection_interval);
         let (mut completion, mut prev_pts, mut prev_cap) = (RunCompletion::Completed, None, None);
         let (mut queue, mut produce_count, mut eof) = (VecDeque::<QueuedFrame>::new(), 0u64, false);
         // Parallel deque of future WorldStates so `make_contiguous()` hands a borrowed
@@ -407,7 +410,8 @@ impl Session {
         };
         let mut worlds = VecDeque::<WorldState>::with_capacity(initial_world_cap);
 
-        let result = (|| -> Result<RunResult, SessionError> {
+        #[allow(unused_mut)]
+        let mut result = (|| -> Result<RunResult, SessionError> {
             while (!eof || !queue.is_empty())
                 && self.frame_count < frame_limit
                 && completion != RunCompletion::Cancelled
@@ -436,6 +440,7 @@ impl Session {
                     };
                     let (source_wait, elapsed_ms) =
                         (frame_t0.elapsed(), start.elapsed().as_secs_f64() * 1000.0);
+                    self.telemetry.record_frame_acquired();
                     accept_timing(
                         &mut prev_pts,
                         pts_us,
@@ -510,8 +515,8 @@ impl Session {
                     }
 
                     let detect_res =
-                        (|| -> Result<(WorldState, Duration, Duration), SessionError> {
-                            let (expiry, det) = self.run_source_detection(
+                        (|| -> Result<(WorldState, Duration, bool, Duration), SessionError> {
+                            let (expiry, det, det_ran) = self.run_source_detection(
                                 &images,
                                 seq,
                                 capture.as_ref(),
@@ -524,31 +529,41 @@ impl Session {
                                 self.fresh_cameras.clear();
                                 WorldState::default()
                             };
-                            Ok((world, det, expiry + t0.elapsed()))
+                            Ok((world, det, det_ran, expiry + t0.elapsed()))
                         })();
-                    let make_item =
-                        |detection_count, detections, detection, tracking, total| QueuedFrame {
-                            frame: None,
-                            pts_us,
-                            detection_count,
-                            detections,
-                            elapsed_ms,
-                            timing: FrameTiming {
-                                source_wait,
-                                upload,
-                                detection,
-                                tracking,
-                                total,
-                                ..Default::default()
-                            },
-                            #[cfg(feature = "gpu")]
-                            vram_slot,
-                            retained_bytes,
-                        };
+                    let make_item = |detection_count,
+                                     detections,
+                                     detection,
+                                     detection_ran,
+                                     tracking,
+                                     native_sync,
+                                     total| QueuedFrame {
+                        frame: None,
+                        pts_us,
+                        detection_count,
+                        detections,
+                        elapsed_ms,
+                        timing: FrameTiming {
+                            source_wait,
+                            upload,
+                            detection,
+                            detection_ran,
+                            tracking,
+                            native_sync,
+                            total,
+                            ..Default::default()
+                        },
+                        #[cfg(feature = "gpu")]
+                        vram_slot,
+                        retained_bytes,
+                    };
                     if lookahead > 0 {
                         #[cfg(feature = "gpu")]
-                        let detect_res = finish_native_reads(detect_res, native_reads).0;
-                        let (world, detection, tracking) = match detect_res {
+                        let (detect_res, native_sync) =
+                            finish_native_reads(detect_res, native_reads);
+                        #[cfg(not(feature = "gpu"))]
+                        let native_sync = Duration::ZERO;
+                        let (world, detection, detection_ran, tracking) = match detect_res {
                             Ok(v) => v,
                             Err(error) => {
                                 #[cfg(feature = "gpu")]
@@ -567,7 +582,9 @@ impl Session {
                             self.last_detections.len() as u32,
                             detections,
                             detection,
+                            detection_ran,
                             tracking,
+                            native_sync,
                             frame_t0.elapsed(),
                         );
                         #[cfg(feature = "gpu")]
@@ -582,7 +599,7 @@ impl Session {
                         worlds.push_back(world);
                         produce_count += 1;
                     } else {
-                        let (world, detection, tracking) = detect_res?;
+                        let (world, detection, detection_ran, tracking) = detect_res?;
                         let detections = if self.event_sink.is_some() {
                             self.last_detections.clone()
                         } else {
@@ -592,7 +609,9 @@ impl Session {
                             self.last_detections.len() as u32,
                             detections,
                             detection,
+                            detection_ran,
                             tracking,
+                            Duration::ZERO,
                             Duration::ZERO,
                         );
                         self.consume_queued(
@@ -647,6 +666,10 @@ impl Session {
 
         worlds.clear();
 
+        let discarded = queue.len() as u64;
+        if discarded > 0 {
+            self.telemetry.record_lookahead_discarded(discarded);
+        }
         while let Some(frame) = queue.pop_front() {
             #[cfg(feature = "gpu")]
             if let Some(slot) = frame.vram_slot {
@@ -660,10 +683,12 @@ impl Session {
             && let Err(error) = exec.importer.finish_run()
         {
             if result.is_ok() {
-                return Err(SessionError::ZeroCopy(error));
+                result = Err(SessionError::ZeroCopy(error));
+            } else {
+                log::error!("{error}");
             }
-            log::error!("{error}");
         }
+        self.telemetry.finish_run(start.elapsed());
         result
     }
 
@@ -777,10 +802,12 @@ impl Session {
         let render = render_res?;
         timing.upload += render.upload;
         timing.stitch = render.stitch;
-        timing.readback = render.readback + native_sync;
+        timing.readback = render.readback;
+        timing.native_sync += native_sync;
         timing.submit = render.submit;
         timing.sink_wait = render.sink_wait;
         timing.pacing_wait = render.pacing_wait;
+        timing.output_delivered = render.output_delivered;
         timing.total += frame_t0.elapsed();
         self.telemetry.record_frame(timing);
         self.publish_telemetry(false);

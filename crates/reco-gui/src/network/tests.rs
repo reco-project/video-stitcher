@@ -220,9 +220,10 @@ fn actual_live_preview_then_recording_stops_and_finalizes_audio() {
         &interrupted,
     );
     stop.join().unwrap();
-    let ExportOutcome::Ok(frames, output) = outcome else {
+    let ExportOutcome::Ok { result, output } = outcome else {
         panic!("{outcome:?}");
     };
+    let frames = result.frames_processed;
     assert!(frames >= 5);
     assert_eq!(output, path);
     let mut decoder = reco_io::ffmpeg::decoder::VideoDecoder::open_software(&path).unwrap();

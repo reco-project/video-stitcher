@@ -208,6 +208,7 @@ export component RecoApp inherits Window {
     in-out property <bool> update-available: false;
     in-out property <string> update-tag: "";
     in-out property <string> last-output-path: "";
+    in-out property <bool> has-export-benchmark: false;
 
     // Lens information from the latest fit or manual selection.
     in-out property <string> lens-left-camera: "";
@@ -399,6 +400,7 @@ export component RecoApp inherits Window {
     in-out property <bool> bug-dialog-open: false;
     property <string> bug-user-contact: "";
     callback show-in-folder(string);
+    callback copy-export-benchmark();
     callback toggle-recording(string, string);
     callback pick-recording-folder();
     in-out property <bool> recording: false;
@@ -1914,6 +1916,15 @@ export component RecoApp inherits Window {
                                             color: Theme.text-secondary;
                                             font-size: 12px;
                                         }
+                                        if !root.export-in-progress && root.has-export-benchmark: HorizontalLayout {
+                                            padding-top: 4px;
+                                            Button {
+                                                text: "Copy benchmark";
+                                                clicked => {
+                                                    root.copy-export-benchmark();
+                                                }
+                                            }
+                                        }
                                     }
                                 }  // close stats wrapper (lens-preview gate)
 
@@ -2106,6 +2117,13 @@ export component RecoApp inherits Window {
                         text: root.network-active ? "Stop and save" : "Cancel";
                         clicked => {
                             root.cancel-export();
+                        }
+                    }
+
+                    if !root.export-in-progress && root.has-export-benchmark: Button {
+                        text: "Copy benchmark";
+                        clicked => {
+                            root.copy-export-benchmark();
                         }
                     }
 

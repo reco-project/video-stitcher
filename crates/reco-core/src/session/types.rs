@@ -20,7 +20,8 @@ use crate::stitch::StitchError;
 use thiserror::Error;
 
 /// Why a frame-processing loop stopped successfully.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RunCompletion {
     /// The source ended or the requested frame limit was reached.
     Completed,

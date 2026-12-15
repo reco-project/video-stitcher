@@ -104,6 +104,8 @@ pub struct StitchArgs<'a> {
     pub panner_config_path: Option<&'a str>,
     /// Named panner preset (base config); JSON overlays on top.
     pub panner_preset: Option<&'a str>,
+    /// Optional path to write the privacy-safe full-session benchmark report JSON.
+    pub benchmark_json_path: Option<&'a str>,
 }
 
 const MAX_OUTPUT_DIM: u32 = 8192;
@@ -233,7 +235,6 @@ fn resolve_output_dimensions(
 
 /// Run the stitch subcommand.
 pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow::Result<()> {
-    let command_start = std::time::Instant::now();
     #[cfg(feature = "autocam")]
     let tracking_mode = crate::helpers::parse_tracking_mode(args.tracking_mode)?;
     validate_size_args(&args)?;
@@ -320,16 +321,31 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         args.input_layout,
         cal.projection.camera_count(),
     )?;
-    let protected_inputs: Vec<std::path::PathBuf> = [
+    let mut protected = crate::path_guard::ProtectedPaths::default();
+    for p in [
         Some(args.calibration),
-        args.model_path,
         args.trajectory_path,
         args.panner_config_path,
     ]
     .into_iter()
     .flatten()
-    .map(std::path::PathBuf::from)
-    .collect();
+    {
+        protected.push_literal(p);
+    }
+    if let Some(model) = args.model_path {
+        protected.push_model(model);
+    }
+    let protected_inputs = protected.files.clone();
+    if let Some(bench_path) = args.benchmark_json_path {
+        protected.push_source_inputs(args.inputs);
+        if let Some(events) = args.events_path {
+            protected.push_literal(events);
+        }
+        for p in [Some(args.output), args.replay_path].into_iter().flatten() {
+            protected.push_ffmpeg_path(p);
+        }
+        validate_benchmark_json_destination(Path::new(bench_path), &protected)?;
+    }
 
     let quality = match args.quality_value {
         Some(qv) => reco_io::output::Quality::Value(qv),
@@ -599,8 +615,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         eprintln!("Stream: {:?}", monitor.status());
     }
     let result = result?;
-    let wall_elapsed = command_start.elapsed().max(result.elapsed);
-    report_result(&result, args.output, wall_elapsed)
+    report_result(&result, args.output, args.benchmark_json_path, &protected)
 }
 
 fn build_export_metadata_comment(
@@ -682,61 +697,159 @@ fn rate_fps(frames: u64, elapsed: std::time::Duration) -> f64 {
     }
 }
 
-fn format_result_line(
-    result: &reco_io::StitchResult,
-    output: &str,
-    wall_elapsed: std::time::Duration,
-) -> String {
-    let wall = wall_elapsed.max(result.elapsed);
-    let wall_fps = rate_fps(result.frames_processed, wall);
-    let startup_secs = result.startup_elapsed.as_secs_f64();
-    match &result.telemetry {
-        Some(snap) => format!(
-            "Done: {} frames in {:.1}s stitch / {:.1}s wall ({:.1} stitch / {:.1} wall fps; {:.1}s startup) -> {}",
-            result.frames_processed,
-            snap.elapsed.as_secs_f64(),
-            wall.as_secs_f64(),
-            snap.fps_average,
-            wall_fps,
-            startup_secs,
-            output
-        ),
-        None => format!(
-            "Done: {} frames in {:.1}s wall ({:.1} fps; {:.1}s startup) -> {}",
-            result.frames_processed,
-            wall.as_secs_f64(),
-            wall_fps,
-            startup_secs,
-            output
-        ),
+fn validate_benchmark_json_destination(
+    benchmark_path: &Path,
+    protected: &crate::path_guard::ProtectedPaths,
+) -> anyhow::Result<()> {
+    let raw = benchmark_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("--benchmark-json path is not valid UTF-8"))?;
+    anyhow::ensure!(
+        !raw.trim().is_empty(),
+        "--benchmark-json path must not be empty"
+    );
+    anyhow::ensure!(
+        !raw.contains("://") && !reco_io::output::has_ffmpeg_protocol_prefix(raw),
+        "--benchmark-json must be a local file path, not a URL or protocol path: {raw}"
+    );
+    // Reject existing non-regular files (FIFOs, sockets, devices, directories) via lstat/stat before collision checks.
+    if let Ok(m) = std::fs::symlink_metadata(benchmark_path) {
+        let non_reg = if m.file_type().is_symlink() {
+            std::fs::metadata(benchmark_path).is_ok_and(|t| !t.is_file())
+        } else {
+            !m.is_file()
+        };
+        anyhow::ensure!(
+            !non_reg,
+            "--benchmark-json must refer to a regular file: {raw}"
+        );
     }
+    reco_io::output::validate_local_destination(benchmark_path).map_err(anyhow::Error::msg)?;
+    crate::path_guard::validate_against_protected(benchmark_path, protected, "--benchmark-json")
+}
+
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("benchmark.json");
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let cand = parent.join(format!(
+            ".{name}.reco-tmp-{pid}-{}",
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(f) => break (cand, f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => anyhow::bail!(
+                "failed to create temp benchmark file in {}: {e}",
+                parent.display()
+            ),
+        }
+    };
+    let res = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = res.and_then(|()| std::fs::rename(&tmp, target)) {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::bail!("failed to write benchmark file {}: {e}", target.display());
+    }
+    Ok(())
+}
+
+fn format_result_line(result: &reco_io::StitchResult, output: &str) -> String {
+    let wall = result
+        .elapsed
+        .max(result.startup_elapsed + result.run_elapsed + result.finalize_elapsed);
+    let wall_fps = rate_fps(result.frames_processed, wall);
+    let (setup_s, finalize_s) = (
+        result.startup_elapsed.as_secs_f64(),
+        result.finalize_elapsed.as_secs_f64(),
+    );
+    if !result.run_elapsed.is_zero() {
+        format!(
+            "Done: {} frames in {:.1}s export / {:.1}s wall ({:.1} export / {:.1} wall fps; {:.1}s setup, {:.1}s finalize) -> {}",
+            result.frames_processed,
+            result.run_elapsed.as_secs_f64(),
+            wall.as_secs_f64(),
+            rate_fps(result.frames_processed, result.run_elapsed),
+            wall_fps,
+            setup_s,
+            finalize_s,
+            output
+        )
+    } else {
+        format!(
+            "Done: {} frames in {:.1}s wall ({:.1} fps; {:.1}s setup, {:.1}s finalize) -> {}",
+            result.frames_processed,
+            wall.as_secs_f64(),
+            wall_fps,
+            setup_s,
+            finalize_s,
+            output
+        )
+    }
+}
+
+fn emit_benchmark(
+    bench: &reco_io::ExportBenchmarkReport,
+    benchmark_json_path: Option<&str>,
+    protected: &crate::path_guard::ProtectedPaths,
+) -> anyhow::Result<()> {
+    println!("\n{}", bench.to_shareable_text());
+    if let Some(json_path) = benchmark_json_path {
+        let target = Path::new(json_path);
+        validate_benchmark_json_destination(target, protected)?;
+        let mut json = serde_json::to_string_pretty(bench)?;
+        json.push('\n');
+        write_file_atomic(target, json.as_bytes())?;
+        println!("Benchmark JSON written to {json_path}");
+    }
+    Ok(())
 }
 
 fn report_result(
     result: &reco_io::StitchResult,
     output: &str,
-    wall_elapsed: std::time::Duration,
+    benchmark_json_path: Option<&str>,
+    protected: &crate::path_guard::ProtectedPaths,
 ) -> anyhow::Result<()> {
     let output = if output.contains("://") {
         "network output"
     } else {
         output
     };
-    anyhow::ensure!(
-        result.completion != reco_core::session::RunCompletion::Cancelled,
-        "stitch cancelled after {} frames; finalized output: {}",
-        result.frames_processed,
-        output
-    );
-    println!("\n{}", format_result_line(result, output, wall_elapsed));
-
-    if let Some(snap) = &result.telemetry {
+    if result.completion == reco_core::session::RunCompletion::Cancelled {
+        if let Some(bench) = &result.benchmark {
+            emit_benchmark(bench, benchmark_json_path, protected)?;
+        }
+        anyhow::bail!(
+            "stitch cancelled after {} frames; finalized output: {}",
+            result.frames_processed,
+            output
+        );
+    }
+    println!("\n{}", format_result_line(result, output));
+    if let Some(bench) = &result.benchmark {
+        emit_benchmark(bench, benchmark_json_path, protected)?;
+    } else if let Some(snap) = &result.telemetry {
         let summary = reco_core::telemetry::SessionSummary {
             snapshot: snap.clone(),
         };
         println!("\n{summary}");
     }
-
     Ok(())
 }
 
@@ -864,73 +977,49 @@ mod tests {
     use super::*;
     use reco_core::session::RunCompletion;
 
-    #[test]
-    fn partial_export_is_not_reported_as_command_success() {
-        let mut result = reco_io::StitchResult {
+    fn sample_result(
+        frames: u64,
+        setup_ms: u64,
+        run_ms: u64,
+        fin_ms: u64,
+        wall_ms: u64,
+    ) -> reco_io::StitchResult {
+        use std::time::Duration;
+        reco_io::StitchResult {
             completion: RunCompletion::Completed,
-            frames_processed: 3,
-            elapsed: std::time::Duration::from_secs(1),
-            startup_elapsed: std::time::Duration::from_millis(400),
-            gpu_name: "test".into(),
-            encoder_name: "test".into(),
-            decode_mode: "test".into(),
+            frames_processed: frames,
+            elapsed: Duration::from_millis(wall_ms),
+            startup_elapsed: Duration::from_millis(setup_ms),
+            run_elapsed: Duration::from_millis(run_ms),
+            finalize_elapsed: Duration::from_millis(fin_ms),
+            first_output_elapsed: Some(Duration::from_millis(12)),
+            gpu_name: "software (CPU)".into(),
+            encoder_name: "libx264".into(),
+            decode_mode: "Host YUV420P".into(),
             telemetry: None,
+            export_report: None,
+            benchmark: None,
             stream_status: None,
-        };
-        assert!(report_result(&result, "output.mp4", result.elapsed).is_ok());
-        let line = format_result_line(
-            &result,
-            "output.mp4",
-            std::time::Duration::from_millis(1200),
-        );
-        assert!(
-            line.contains("1.2s wall") && line.contains("0.4s startup"),
-            "{line}"
-        );
-        result.completion = RunCompletion::Cancelled;
-        let error = report_result(&result, "output.mp4", result.elapsed).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("cancelled after 3 frames; finalized output: output.mp4")
-        );
+        }
     }
 
     #[test]
-    fn format_result_line_separates_stitch_wall_and_startup_times() {
-        let mut snap = reco_core::telemetry::TelemetryCollector::new().snapshot();
-        snap.elapsed = std::time::Duration::from_secs(3);
-        snap.fps_average = 300.0;
-        let result = reco_io::StitchResult {
-            completion: RunCompletion::Completed,
-            frames_processed: 900,
-            elapsed: std::time::Duration::from_secs(10),
-            startup_elapsed: std::time::Duration::from_secs(6),
-            gpu_name: "test".into(),
-            encoder_name: "hevc_nvenc".into(),
-            decode_mode: "GPU zero-copy".into(),
-            telemetry: Some(snap),
-            stream_status: None,
-        };
-        let line = format_result_line(&result, "out.mp4", std::time::Duration::from_secs(10));
+    fn partial_export_is_not_reported_as_command_success() {
+        let mut res = sample_result(300, 1_500, 3_000, 500, 5_000);
+        let empty = crate::path_guard::ProtectedPaths::default();
+        assert!(report_result(&res, "output.mp4", None, &empty).is_ok());
         assert_eq!(
-            line,
-            "Done: 900 frames in 3.0s stitch / 10.0s wall (300.0 stitch / 90.0 wall fps; 6.0s startup) -> out.mp4"
+            format_result_line(&res, "out.mp4"),
+            "Done: 300 frames in 3.0s export / 5.0s wall (100.0 export / 60.0 wall fps; 1.5s setup, 0.5s finalize) -> out.mp4"
         );
-        // Zero duration must never emit NaN or inf.
-        let zero = reco_io::StitchResult {
-            elapsed: std::time::Duration::ZERO,
-            startup_elapsed: std::time::Duration::ZERO,
-            telemetry: None,
-            ..result
-        };
-        let zero_line = format_result_line(&zero, "out.mp4", std::time::Duration::ZERO);
+        res.completion = RunCompletion::Cancelled;
+        let err = report_result(&res, "output.mp4", None, &empty).unwrap_err();
         assert!(
-            zero_line.contains("0.0 fps")
-                && !zero_line.contains("inf")
-                && !zero_line.contains("NaN"),
-            "{zero_line}"
+            err.to_string()
+                .contains("cancelled after 300 frames; finalized output: output.mp4")
         );
+        let zero = format_result_line(&sample_result(0, 0, 0, 0, 0), "out.mp4");
+        assert!(zero.contains("0.0 fps") && !zero.contains("inf") && !zero.contains("NaN"));
     }
 
     fn base_stitch_args<'a>(inputs: &'a [String]) -> StitchArgs<'a> {
@@ -978,6 +1067,7 @@ mod tests {
             trajectory_path: None,
             panner_config_path: None,
             panner_preset: None,
+            benchmark_json_path: None,
         }
     }
 
@@ -1419,6 +1509,7 @@ mod tests {
             trajectory,
             panner_config,
             panner_preset,
+            benchmark_json,
         } = parsed.command
         else {
             panic!("expected Stitch subcommand");
@@ -1469,6 +1560,7 @@ mod tests {
                 trajectory_path: trajectory.as_deref(),
                 panner_config_path: panner_config.as_deref(),
                 panner_preset: panner_preset.as_deref(),
+                benchmark_json_path: benchmark_json.as_deref(),
             },
             &Arc::new(AtomicBool::new(false)),
         )
@@ -1750,6 +1842,129 @@ mod tests {
         assert!(
             (y_mean - 100.0).abs() <= 6.0,
             "--start-time 1.7 on 10fps GOP-30 stacked video exported wrong frame (y_mean={y_mean:.1}, expected ~100 for frame 17, not ~32 for frame 0)"
+        );
+    }
+
+    #[test]
+    fn benchmark_json_guards_collisions_clocks_and_cancelled_write() {
+        let dir = TestDir::new("bench-json");
+        let (left, cal, model, out, safe, sub, hard, ncnn) = (
+            dir.join("l.mp4"),
+            dir.join("c.json"),
+            dir.join("m.onnx"),
+            dir.join("o.mp4"),
+            dir.join("b.json"),
+            dir.join("sub"),
+            dir.join("hc.json"),
+            dir.join("ncnn"),
+        );
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&ncnn).unwrap();
+        for p in [&left, &cal, &model] {
+            std::fs::write(p, b"s").unwrap();
+        }
+        std::fs::hard_link(&cal, &hard).unwrap();
+        let labels = model.with_extension("labels");
+        let mut prot = crate::path_guard::ProtectedPaths::default();
+        prot.push_source_inputs(&[format!("file:{}", left.display())]);
+        prot.push_literal(&cal);
+        prot.push_model(&model);
+        prot.push_model(&ncnn);
+        prot.push_ffmpeg_path(out.to_str().unwrap());
+        for bad in [
+            left.as_path(),
+            cal.as_path(),
+            hard.as_path(),
+            model.as_path(),
+            labels.as_path(),
+            ncnn.join("x.bin").as_path(),
+            out.as_path(),
+            sub.as_path(),
+            Path::new("https://example.com/b.json"),
+            Path::new("file:b.json"),
+        ] {
+            assert!(
+                validate_benchmark_json_destination(bad, &prot).is_err(),
+                "{}",
+                bad.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            let (sym, dang, fifo) = (
+                dir.join("sym.json"),
+                dir.join("dang.json"),
+                dir.join("b.fifo"),
+            );
+            std::os::unix::fs::symlink(&left, &sym).unwrap();
+            std::os::unix::fs::symlink(dir.join("missing.json"), &dang).unwrap();
+            for p in [&fifo, &labels] {
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(p)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            assert!(
+                [&sym, &dang, &fifo]
+                    .iter()
+                    .all(|p| validate_benchmark_json_destination(p, &prot).is_err())
+            );
+        }
+        validate_benchmark_json_destination(&safe, &prot).unwrap();
+        write_file_atomic(&safe, b"{\"schema_version\":1}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&safe).unwrap(),
+            "{\"schema_version\":1}\n"
+        );
+        let entries = std::fs::read_dir(&dir.0).unwrap().filter_map(Result::ok);
+        assert!(
+            entries
+                .into_iter()
+                .all(|e| !e.file_name().to_string_lossy().contains(".reco-tmp-"))
+        );
+
+        // End-to-end CLI: reject collision without touching input, write valid JSON on success & cancel.
+        let (cl, cr, cc, co) = (
+            dir.join("cl.mp4"),
+            dir.join("cr.mp4"),
+            dir.join("cc.json"),
+            dir.join("co.mp4"),
+        );
+        write_synthetic_video(&cl, 128, 96, 2, 160);
+        write_synthetic_video(&cr, 128, 96, 2, 180);
+        small_stereo_calibration().to_file(&cc).unwrap();
+        let orig = std::fs::read(&cl).unwrap();
+        let inputs = vec![cl.to_str().unwrap().into(), cr.to_str().unwrap().into()];
+        let run_with = |bench: &Path, cancel: bool| {
+            let mut a = base_stitch_args(&inputs);
+            a.calibration = cc.to_str().unwrap();
+            a.output = co.to_str().unwrap();
+            (a.width, a.height, a.cpu) = (Some(160), Some(96), true);
+            a.benchmark_json_path = Some(bench.to_str().unwrap());
+            run_stitch(a, &Arc::new(AtomicBool::new(cancel)))
+        };
+        let err = run_with(&cl, false).unwrap_err();
+        assert!(
+            err.to_string().contains("--benchmark-json") && std::fs::read(&cl).unwrap() == orig
+        );
+
+        let (ok_json, cancel_json) = (dir.join("ok.json"), dir.join("cancel.json"));
+        run_with(&ok_json, false).unwrap();
+        let body = std::fs::read_to_string(&ok_json).unwrap();
+        assert!(body.contains("\"schema_version\"") && !body.contains("cl.mp4"));
+        assert!(
+            run_with(&cancel_json, true)
+                .unwrap_err()
+                .to_string()
+                .contains("stitch cancelled")
+        );
+        assert!(
+            std::fs::read_to_string(&cancel_json)
+                .unwrap()
+                .contains("\"schema_version\"")
         );
     }
 }

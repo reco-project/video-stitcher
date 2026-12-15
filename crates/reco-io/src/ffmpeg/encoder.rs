@@ -233,6 +233,7 @@ struct OpenedVideoEncoder {
     encoder: ffmpeg::encoder::video::Encoder,
     scaler: Option<ScalingContext>,
     hardware_upload: Option<HardwareUpload>,
+    resolved_preset: Option<String>,
 }
 
 enum OpenAttemptError {
@@ -261,6 +262,7 @@ pub struct PreparedVideoEncoder {
     hevc_color: Option<HevcColor>,
     header_check: Option<HevcHeaderCheck>,
     candidate_name: String,
+    candidate_codec_label: String,
     candidate_family: EncoderFamily,
     candidate_is_hardware: bool,
     candidate_staging: StagingMode,
@@ -276,6 +278,16 @@ impl PreparedVideoEncoder {
     /// Name of the selected FFmpeg encoder (e.g. `"h264_nvenc"`, `"libx264"`).
     pub fn encoder_name(&self) -> &str {
         &self.candidate_name
+    }
+
+    /// Resolved output video codec label (e.g. `"H.264"`, `"HEVC"`, `"AV1"`, or FFmpeg codec name).
+    pub fn codec_label(&self) -> &str {
+        &self.candidate_codec_label
+    }
+
+    /// Resolved FFmpeg encoder preset or speed tier, if configured for this encoder.
+    pub fn resolved_preset(&self) -> Option<&str> {
+        self.opened.resolved_preset.as_deref()
     }
 
     /// Open the muxer or live egress destination for this prepared encoder.
@@ -623,11 +635,25 @@ impl VideoEncoder {
                             validate_rtmp_tee(path_str, &video_params, audio_params.as_ref())
                                 .map_err(EncodeError::InvalidConfig)?;
                         }
+                        let candidate_codec_label = match codec.id() {
+                            codec::Id::H264 => Codec::H264.label().to_string(),
+                            codec::Id::HEVC => Codec::HEVC.label().to_string(),
+                            codec::Id::AV1 => Codec::AV1.label().to_string(),
+                            _ => {
+                                let name = codec.name();
+                                if name.is_empty() {
+                                    "unknown".to_string()
+                                } else {
+                                    name.to_string()
+                                }
+                            }
+                        };
                         return Ok(PreparedVideoEncoder {
                             opened,
                             hevc_color,
                             header_check,
                             candidate_name: candidate.name.to_string(),
+                            candidate_codec_label,
                             candidate_family: candidate.family,
                             candidate_is_hardware: candidate.is_hardware,
                             candidate_staging: candidate.staging,
@@ -979,6 +1005,15 @@ impl VideoEncoder {
             opts.set("gpu", device);
         }
         validate_encoder_options(&enc, &opts).map_err(OpenAttemptError::Other)?;
+        let resolved_preset = opts
+            .get("preset")
+            .map(str::to_string)
+            .or_else(|| opts.get("cpu-used").map(|v| format!("cpu-used={v}")))
+            .or_else(|| {
+                (candidate.family == EncoderFamily::Amf)
+                    .then(|| opts.get("quality").map(str::to_string))
+                    .flatten()
+            });
         let encoder = enc.open_with(opts).map_err(OpenAttemptError::CodecOpen)?;
 
         let scaler = (config.bit_depth == BitDepth::Eight)
@@ -990,6 +1025,7 @@ impl VideoEncoder {
             encoder,
             scaler,
             hardware_upload,
+            resolved_preset,
         })
     }
 
@@ -1041,6 +1077,7 @@ impl VideoEncoder {
             hevc_color,
             header_check,
             candidate_name,
+            candidate_codec_label: _,
             candidate_family,
             candidate_is_hardware,
             candidate_staging,

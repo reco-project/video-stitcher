@@ -21,6 +21,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use super::GpuContext;
+use crate::telemetry::GpuPassTimestampCoverage;
 
 const TIMESTAMP_PAIR_BYTES: u64 = 16;
 
@@ -76,8 +77,9 @@ pub(crate) struct GpuPassTimer<const N: usize> {
     pass_kind: GpuPassKind,
     deferred_resolve: bool,
     disabled: bool,
-    #[cfg(test)]
-    collected_count: usize,
+    attempted: u64,
+    collected: u64,
+    skipped: u64,
     #[cfg(test)]
     collected_samples: Vec<f64>,
     #[cfg(test)]
@@ -163,8 +165,9 @@ impl<const N: usize> GpuPassTimer<N> {
             pass_kind,
             deferred_resolve,
             disabled: false,
-            #[cfg(test)]
-            collected_count: 0,
+            attempted: 0,
+            collected: 0,
+            skipped: 0,
             #[cfg(test)]
             collected_samples: Vec::new(),
             #[cfg(test)]
@@ -181,9 +184,18 @@ impl<const N: usize> GpuPassTimer<N> {
             || !self.ready_to_resolve.is_empty()
     }
 
+    /// Coverage counters (`attempted`, `collected`, `skipped`) for this pass timer.
+    pub(crate) fn coverage(&self) -> GpuPassTimestampCoverage {
+        GpuPassTimestampCoverage {
+            attempted: self.attempted,
+            collected: self.collected,
+            skipped: self.skipped,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn collected_count(&self) -> usize {
-        self.collected_count
+        self.collected as usize
     }
 
     #[cfg(test)]
@@ -198,6 +210,11 @@ impl<const N: usize> GpuPassTimer<N> {
 
     fn retire_all(&mut self) {
         self.disabled = true;
+        let dropped = u64::from(self.pending_encoded.is_some())
+            + self.awaiting_pass.len() as u64
+            + self.ready_to_resolve.len() as u64
+            + self.in_flight.len() as u64;
+        self.skipped += dropped;
         self.pending_encoded = None;
         self.awaiting_pass.clear();
         self.ready_to_resolve.clear();
@@ -212,16 +229,20 @@ impl<const N: usize> GpuPassTimer<N> {
     /// Returns `None` without stalling if the timer was disabled after a mapping failure
     /// or if all slots are still awaiting GPU completion or resolution.
     pub(crate) fn try_begin_slot(&mut self) -> Option<usize> {
+        self.attempted += 1;
         if self.disabled || self.gpu.is_device_lost() {
             self.retire_all();
+            self.skipped += 1;
             return None;
         }
         // Recover cleanly if a previous pass returned early before `resolve_slot`.
         if let Some(abandoned) = self.pending_encoded.take() {
             self.slots[abandoned] = SlotState::Idle;
+            self.skipped += 1;
         }
         let _ = self.collect_ready();
         if self.disabled {
+            self.skipped += 1;
             return None;
         }
         for offset in 0..N {
@@ -233,6 +254,7 @@ impl<const N: usize> GpuPassTimer<N> {
                 return Some(slot);
             }
         }
+        self.skipped += 1;
         None
     }
 
@@ -411,13 +433,15 @@ impl<const N: usize> GpuPassTimer<N> {
                     };
                     if let Some(ms) = self.accept_ticks(slot, start, end) {
                         emit_gpu_timing(self.pass_kind, ms);
+                        self.collected += 1;
                         #[cfg(test)]
                         {
-                            self.collected_count += 1;
                             self.collected_samples.push(ms);
                             self.collected_ticks.push((start, end));
                         }
                         collected.push(ms);
+                    } else {
+                        self.skipped += 1;
                     }
                 }
                 Ok(Err(_)) => {
@@ -427,6 +451,7 @@ impl<const N: usize> GpuPassTimer<N> {
                     self.in_flight.pop_front();
                     self.slots[slot] = SlotState::Retired;
                     self.disabled = true;
+                    self.skipped += 1;
                 }
                 Err(TryRecvError::Disconnected) => {
                     // Command buffer was dropped before `queue.submit` (or teardown dropped
@@ -436,11 +461,13 @@ impl<const N: usize> GpuPassTimer<N> {
                     self.in_flight.pop_front();
                     if self.disabled {
                         self.slots[slot] = SlotState::Retired;
+                        self.skipped += 1;
                     } else if from_deferred {
                         self.slots[slot] = SlotState::ReadyToResolve;
                         self.ready_to_resolve.push_back(slot);
                     } else {
                         self.slots[slot] = SlotState::Idle;
+                        self.skipped += 1;
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -476,6 +503,7 @@ impl<const N: usize> GpuPassTimer<N> {
                     } else {
                         SlotState::Idle
                     };
+                    self.skipped += 1;
                 }
                 Err(TryRecvError::Empty) => break,
             }

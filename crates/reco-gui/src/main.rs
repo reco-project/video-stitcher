@@ -276,6 +276,9 @@ struct AppState {
     export_thread: Option<std::thread::JoinHandle<()>>,
     /// Receives export completion notifications from the worker.
     export_rx: Option<std::sync::mpsc::Receiver<ExportOutcome>>,
+    /// Privacy-safe full-session benchmark retained from the most recent completed export
+    /// for local clipboard sharing ("Copy benchmark").
+    last_export_benchmark: Option<reco_io::ExportBenchmarkReport>,
     export_stream: crate::export::StreamState,
     /// Editor state retained while export releases the preview's GPU resources and decoders.
     export_preview: Option<PreviewBookmark>,
@@ -298,6 +301,8 @@ struct AppState {
     show_seam_line: bool,
     toasts: ToastManager,
     telemetry: Option<telemetry_client::TelemetryClient>,
+    /// Retained clipboard handle so X11/Wayland selections persist while the app stays open.
+    clipboard: Option<arboard::Clipboard>,
 }
 
 /// Runtime AI capability summary.
@@ -633,6 +638,7 @@ impl AppState {
             export_interrupted: Arc::new(AtomicBool::new(false)),
             export_thread: None,
             export_rx: None,
+            last_export_benchmark: None,
             export_stream: crate::export::StreamState::default(),
             export_preview: None,
             cal_baseline: None,
@@ -643,7 +649,20 @@ impl AppState {
             show_seam_line: false,
             toasts: ToastManager::default(),
             telemetry: None,
+            clipboard: None,
         }
+    }
+
+    fn set_clipboard_text(&mut self, text: String) -> Result<(), arboard::Error> {
+        if let Some(cb) = self.clipboard.as_mut()
+            && cb.set_text(text.clone()).is_ok()
+        {
+            return Ok(());
+        }
+        let mut cb = arboard::Clipboard::new()?;
+        cb.set_text(text)?;
+        self.clipboard = Some(cb);
+        Ok(())
     }
 
     fn is_exporting(&self) -> bool {
@@ -4055,6 +4074,8 @@ fn main() -> anyhow::Result<()> {
         app.set_export_error_text("".into());
         app.set_export_in_progress(true);
         app.set_export_progress(0.0);
+        s.last_export_benchmark = None;
+        app.set_has_export_benchmark(false);
         export::reset_telemetry(&app);
         app.set_export_status_text("Initializing…".into());
         app.set_export_dialog_open(false);
@@ -4152,6 +4173,36 @@ fn main() -> anyhow::Result<()> {
 
     let state_ref = Rc::clone(&state);
     let app_weak = app.as_weak();
+    app.on_copy_export_benchmark(move || {
+        let mut s = state_ref.borrow_mut();
+        let Some(ref benchmark) = s.last_export_benchmark else {
+            return;
+        };
+        let text = benchmark.to_shareable_text();
+        match s.set_clipboard_text(text) {
+            Ok(()) => {
+                s.toasts.push(
+                    crate::toast::Severity::Info,
+                    "Benchmark copied",
+                    "Privacy-safe export benchmark copied to clipboard.",
+                );
+            }
+            Err(e) => {
+                log::warn!("Failed to copy export benchmark to clipboard: {e}");
+                s.toasts.push(
+                    crate::toast::Severity::Error,
+                    "Copy failed",
+                    "Could not write benchmark to clipboard.",
+                );
+            }
+        }
+        if let Some(app) = app_weak.upgrade() {
+            crate::toast::sync_to_ui(&s.toasts, &app);
+        }
+    });
+
+    let state_ref = Rc::clone(&state);
+    let app_weak = app.as_weak();
     app.on_submit_bug_report(move |user_message, contact, include_logs| {
         let mut s = state_ref.borrow_mut();
         let msg = user_message.to_string();
@@ -4191,7 +4242,7 @@ fn main() -> anyhow::Result<()> {
             telemetry_client::TelemetryClient::new(cid).bug_report(&report);
         }
 
-        let _ = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(report));
+        let _ = s.set_clipboard_text(report);
 
         s.toasts.push(
             crate::toast::Severity::Info,
@@ -4298,11 +4349,16 @@ fn main() -> anyhow::Result<()> {
                     app.set_export_in_progress(false);
                     app.set_export_progress(0.0);
                     match outcome {
-                        ExportOutcome::Ok(frames, path) => {
+                        ExportOutcome::Ok { result, output: path } => {
+                            let frames = result.frames_processed;
+                            if let Some(ref report) = result.export_report {
+                                export::apply_export_report(&app, report);
+                            }
+                            s.last_export_benchmark = result.benchmark.clone();
+                            app.set_has_export_benchmark(s.last_export_benchmark.is_some());
                             app.set_export_status_text("".into());
                             app.set_status_text(
-                                format!("Export complete: {frames} frames -> {}", path.display(),)
-                                    .into(),
+                                export::format_export_completion_summary(&result, &path).into(),
                             );
                             app.set_last_output_path(path.display().to_string().into());
                             if let Some(ref t) = s.telemetry {

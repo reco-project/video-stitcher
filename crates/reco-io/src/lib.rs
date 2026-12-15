@@ -26,6 +26,7 @@ pub use decoder_cleanup::DecoderCleanup;
 #[cfg(feature = "gstreamer")]
 pub mod gstreamer;
 
+pub mod benchmark;
 pub mod calibration_archive;
 pub mod capabilities;
 pub mod frame_sync;
@@ -60,6 +61,11 @@ pub use file_source::{FileSource, RecordingInspection, StackedGrid, inspect_reco
 pub use source::{
     FileInput, GstreamerConfig, GstreamerPixelFormat, OpenMode, OpenedSource, RtspConfig,
     RtspInput, SourceKind, SourceOpenOptions, SourceSpec, SourceSpecError,
+};
+
+pub use benchmark::{
+    BENCHMARK_REPORT_SCHEMA_VERSION, BenchmarkAi, BenchmarkInput, BenchmarkOutput,
+    BenchmarkPerformance, BenchmarkSystem, ExportBenchmarkReport,
 };
 
 #[cfg(feature = "ffmpeg")]

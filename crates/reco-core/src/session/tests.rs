@@ -1455,7 +1455,11 @@ fn native_detection_dispatch_preserves_ownership_camera_order_and_capture_retrie
         .into_iter()
         .enumerate()
     {
-        assert!(s.detect_native(&native, idx as u64, true, &times).unwrap());
+        // Iteration 2 has both cameras cached at capture time 10, so detector.detect() does not run.
+        assert_eq!(
+            s.detect_native(&native, idx as u64, true, &times).unwrap(),
+            idx != 2
+        );
     }
     assert_eq!(*calls.lock().unwrap(), [0, 1, 0, 0, 1]);
     assert!(weak.iter().all(|o| o.upgrade().is_some()));
@@ -3743,4 +3747,221 @@ fn lookahead_preflight_matches_runtime_accounting_for_overcapacity_host_frames()
         .run(&mut src, u64::MAX, &AtomicBool::new(false), None)
         .unwrap();
     assert_eq!(res.frames_processed, 6);
+}
+
+struct DelayedFinishSink(Duration);
+impl OutputSink for DelayedFinishSink {
+    fn name(&self) -> &str {
+        "delayed_finish"
+    }
+    fn wants(&self) -> SinkInput {
+        SinkInput::CpuBytes(PixelFormat::Nv12)
+    }
+    fn consume(&mut self, _: OutputFrame<'_>) -> Result<(), SinkError> {
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), SinkError> {
+        std::thread::sleep(self.0);
+        Ok(())
+    }
+}
+
+fn run_stereo_n(s: &mut Session, frames: usize, max_frames: u64) -> u64 {
+    s.run(
+        &mut TestSource::stereo(frames),
+        max_frames,
+        &AtomicBool::new(false),
+        None,
+    )
+    .unwrap()
+    .frames_processed
+}
+
+#[test]
+fn export_report_counts_clocks_reattached_sinks_and_native_sync() {
+    let run_la = |src_n, max_n| {
+        let mut s = stereo_session();
+        s.set_detector(Box::new(TestDetector::new(DetCalls::default())));
+        s.set_detection_interval(2);
+        s.set_lookahead(4, usize::MAX);
+        let _ = attach_sink(&mut s, "count", SinkOptions::threaded(2));
+        assert_eq!(
+            run_stereo_n(&mut s, src_n, max_n),
+            src_n.min(max_n as usize) as u64
+        );
+        s.finish().unwrap();
+        s
+    };
+
+    // 1. Lookahead discard on frame limit + subsequent manual render + full EOF drain.
+    let mut s = run_la(12, 5);
+    let r = s.export_report();
+    assert!(r.frames_acquired == 9 && r.frames_rendered == 5 && r.frames_discarded_lookahead == 4);
+    assert!(r.frames_submitted == 5 && r.frames_consumed == 5 && r.detection_invocations == 3);
+    assert_eq!(r.stages.detection_per_invocation.samples, 3);
+    let frame = yuv_frame(&[90, 110], false);
+    s.render_frame(&frame, rp(0.0, 0.0, 60.0), Some(5 * 33_333))
+        .unwrap();
+    let r = s.export_report();
+    assert!(r.frames_acquired == 10 && r.frames_rendered == 6 && r.frames_discarded_lookahead == 4);
+
+    let eof = run_la(10, u64::MAX).export_report();
+    assert!(
+        eof.frames_acquired == 10
+            && eof.frames_rendered == 10
+            && eof.frames_discarded_lookahead == 0
+    );
+    assert!(eof.detection_invocations == 5 && eof.stages.stitch.mean_ms > 0.0);
+    assert!(eof.stages.total.mean_ms >= eof.stages.stitch.mean_ms);
+
+    // 2. Deduplicated capture timestamps do not inflate detection_invocations.
+    let calls = DetCalls::default();
+    let mut d = stereo_session();
+    d.set_detector(Box::new(TestDetector::new(calls.clone())));
+    d.set_detection_interval(1);
+    let caps = [
+        (0, 1_000, 1_000),
+        (33_333, 1_000, 34_333),
+        (66_666, 67_666, 67_666),
+        (99_999, 67_666, 100_999),
+    ];
+    let f = caps.map(|(p, c, a)| {
+        sf(
+            yuv_frame(&[80, 120], false),
+            Some(p),
+            Some(ct(vec![c, c], a, None)),
+        )
+    });
+    run_all(&mut d, f.into()).unwrap();
+    d.finish().unwrap();
+    let dr = d.export_report();
+    assert!(
+        calls.lock().unwrap().len() == 4
+            && dr.frames_rendered == 4
+            && dr.detection_invocations == 2
+    );
+
+    // 3. Delayed sink finalization is captured in finalize_ms outside run_ms.
+    let mut fin = stereo_session();
+    fin.add_sink(
+        Box::new(DelayedFinishSink(Duration::from_millis(45))),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+    run_stereo_n(&mut fin, 4, u64::MAX);
+    let pre = fin.export_report();
+    assert_eq!(pre.finalize_ms, 0.0);
+    fin.finish().unwrap();
+    let post = fin.export_report();
+    assert!(post.finalize_ms >= 35.0 && (post.run_ms - pre.run_ms).abs() < 0.01);
+    assert!(post.frames_rendered == 4 && post.frames_consumed == 4);
+
+    // 4. native_sync remains separate from readback in finish_step_render.
+    let mut ns = stereo_session();
+    let mut prog = None;
+    let ft = crate::telemetry::FrameTiming {
+        native_sync: Duration::from_millis(7),
+        ..Default::default()
+    };
+    ns.finish_step_render(
+        Some(&frame),
+        Some(0),
+        1.0 / 30.0,
+        ft,
+        Instant::now(),
+        Instant::now(),
+        &mut prog,
+        #[cfg(feature = "gpu")]
+        None,
+    )
+    .unwrap();
+    let nr = ns.export_report();
+    assert!((nr.stages.native_sync.mean_ms - 7.0).abs() < 0.01 && nr.stages.readback.mean_ms < 7.0);
+
+    // 5. Reattached sinks accumulate counts, freeze manual run_ms, and reused run() accumulates run_ms.
+    let mut man = stereo_session();
+    man.set_nominal_fps(30.0);
+    let inline = SinkOptions {
+        delivery: SinkDelivery::Inline,
+        on_error: SinkErrorPolicy::Abort,
+    };
+    let _ = attach_sink(&mut man, "rec1", inline);
+    for i in 0..4i64 {
+        man.render_frame(&frame, RenderPose::default(), Some(i * 33_333))
+            .unwrap();
+    }
+    man.finish_sinks().unwrap();
+    let at_fin = man.export_report();
+    assert!(at_fin.first_output_ms.is_some_and(|ms| ms > 0.0) && at_fin.run_ms > 0.0);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!((man.export_report().run_ms - at_fin.run_ms).abs() < 0.001);
+    let _ = attach_sink(&mut man, "rec2", inline);
+    man.render_frame(&frame, RenderPose::default(), Some(4 * 33_333))
+        .unwrap();
+    man.finish_sinks().unwrap();
+    let mr = man.export_report();
+    assert!(
+        mr.frames_rendered == 5
+            && mr.frames_submitted == 5
+            && mr.frames_consumed == 5
+            && mr.sinks.len() == 2
+    );
+
+    let mut reused = stereo_session();
+    let slow = |s: &mut Session| {
+        s.run(
+            &mut TestSource::stereo(2),
+            u64::MAX,
+            &AtomicBool::new(false),
+            Some(Box::new(|_| std::thread::sleep(Duration::from_millis(10)))),
+        )
+        .unwrap();
+    };
+    slow(&mut reused);
+    let r1 = reused.export_report().run_ms;
+    assert!(r1 >= 15.0);
+    slow(&mut reused);
+    assert!(reused.export_report().run_ms >= r1 + 15.0);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_delivery_drain_finalize_ms_and_single_frame_first_output() {
+    let Some(gpu) = gpu_or_skip() else {
+        return;
+    };
+    let new_gpu = || {
+        gpu_session(
+            &gpu,
+            crate::render::renderer::InputFormat::Yuv420p,
+            crate::gpu::OutputFormat::Rgba8Unorm,
+        )
+    };
+    let mut s = new_gpu();
+    s.add_sink(
+        Box::new(DelayedFinishSink(Duration::from_millis(40))),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+    run_stereo_n(&mut s, 5, u64::MAX);
+    let pre = s.export_report();
+    assert!(pre.frames_submitted < 5);
+    s.finish().unwrap();
+    let post = s.export_report();
+    assert!(post.frames_rendered == 5 && post.frames_submitted == 5 && post.frames_consumed == 5);
+    assert!(post.finalize_ms >= 30.0 && (post.run_ms - pre.run_ms).abs() < 0.01);
+
+    let mut one = new_gpu();
+    let _ = attach_sink(&mut one, "single_gpu", SinkOptions::threaded(2));
+    run_stereo_n(&mut one, 1, u64::MAX);
+    let pre1 = one.export_report();
+    assert!(
+        pre1.frames_rendered == 1 && pre1.frames_submitted == 0 && pre1.first_output_ms.is_none()
+    );
+    one.finish().unwrap();
+    let post1 = one.export_report();
+    assert!(
+        post1.frames_rendered == 1 && post1.frames_submitted == 1 && post1.frames_consumed == 1
+    );
+    assert!(post1.first_output_ms.is_some());
 }
