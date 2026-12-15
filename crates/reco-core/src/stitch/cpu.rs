@@ -4,7 +4,7 @@ use crate::calibration::Calibration;
 use crate::geometry::RenderPose;
 use crate::projection::SphericalMap;
 use crate::render::color::{
-    OutputColorMode, YuvColor, YuvSampleFormat, YuvToRgb, apply_output_color,
+    ColorGrade, OutputColorMode, YuvColor, YuvSampleFormat, YuvToRgb, apply_output_color,
 };
 use crate::render::planes::{Nv12Planes, P010Planes, Yuv420pPlanes};
 use crate::render::viewport::ViewportSize;
@@ -34,6 +34,7 @@ pub struct CpuExecutor {
     pub(crate) stream_layout: StreamLayout,
     pub(crate) color: YuvColor,
     pub(crate) output_color_mode: OutputColorMode,
+    pub(crate) color_grade: ColorGrade,
     pub(crate) output_chart_override: Option<SphericalMap>,
     pub(crate) orientations: Vec<u32>,
 }
@@ -66,6 +67,7 @@ impl CpuExecutor {
                 ..Default::default()
             },
             output_color_mode: OutputColorMode::Passthrough,
+            color_grade: ColorGrade::IDENTITY,
             output_chart_override: None,
             orientations,
         })
@@ -89,6 +91,19 @@ impl CpuExecutor {
     /// Configure output colour transfer mode (passthrough or single-pass HDR-to-SDR tone-mapping).
     pub fn set_output_color_mode(&mut self, mode: OutputColorMode) {
         self.output_color_mode = mode;
+    }
+
+    /// Active single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
+    pub fn color_grade(&self) -> ColorGrade {
+        self.color_grade
+    }
+
+    /// Configure single-pass linear color grading (validated before applying).
+    pub fn set_color_grade(&mut self, grade: ColorGrade) -> Result<(), StitchError> {
+        self.color_grade = grade
+            .validated()
+            .map_err(|e| StitchError::InvalidConfig(e.to_string()))?;
+        Ok(())
     }
 
     /// Configure clockwise source camera rotations (`0`, `90`, `180`, `270` degrees).
@@ -178,6 +193,7 @@ impl CpuExecutor {
             chart,
             self.color,
             self.output_color_mode,
+            self.color_grade,
         )
     }
 
@@ -195,6 +211,7 @@ impl CpuExecutor {
             chart,
             self.color,
             self.output_color_mode,
+            self.color_grade,
         )
     }
 
@@ -212,6 +229,7 @@ impl CpuExecutor {
             chart,
             self.color,
             self.output_color_mode,
+            self.color_grade,
         )
     }
 }
@@ -279,6 +297,7 @@ pub(crate) fn stitch_chart_rgba(
     chart: SphericalMap,
     color: YuvColor,
     mode: OutputColorMode,
+    grade: ColorGrade,
 ) -> Result<Vec<u8>, StitchError> {
     let conv = prepare_chart_inputs(
         chart,
@@ -314,6 +333,7 @@ pub(crate) fn stitch_chart_rgba(
         &samplers,
         color,
         mode,
+        grade,
     ))
 }
 
@@ -328,6 +348,7 @@ pub(crate) fn stitch_chart_rgba_yuv420p(
     chart: SphericalMap,
     color: YuvColor,
     mode: OutputColorMode,
+    grade: ColorGrade,
 ) -> Result<Vec<u8>, StitchError> {
     let conv = prepare_chart_inputs(
         chart,
@@ -365,6 +386,7 @@ pub(crate) fn stitch_chart_rgba_yuv420p(
         &samplers,
         color,
         mode,
+        grade,
     ))
 }
 
@@ -379,6 +401,7 @@ pub(crate) fn stitch_chart_rgba_p010(
     chart: SphericalMap,
     color: YuvColor,
     mode: OutputColorMode,
+    grade: ColorGrade,
 ) -> Result<Vec<u8>, StitchError> {
     let conv = prepare_chart_inputs(
         chart,
@@ -414,6 +437,7 @@ pub(crate) fn stitch_chart_rgba_p010(
         &samplers,
         color,
         mode,
+        grade,
     ))
 }
 
@@ -430,6 +454,7 @@ fn stitch_with_chart(
     samplers: &[impl Fn(f64, f64) -> [f64; 3] + Sync],
     color: YuvColor,
     mode: OutputColorMode,
+    grade: ColorGrade,
 ) -> Vec<u8> {
     if let crate::calibration::Projection::CameraRig(rig) = &calib.projection {
         stitch_camera_rig_rgba(
@@ -442,6 +467,7 @@ fn stitch_with_chart(
             samplers,
             color,
             mode,
+            grade,
         )
     } else {
         let in_map = calib
@@ -458,6 +484,7 @@ fn stitch_with_chart(
             samplers,
             color,
             mode,
+            grade,
         )
     }
 }
@@ -615,6 +642,7 @@ fn stitch_camera_rig_rgba(
     samplers: &[impl Fn(f64, f64) -> [f64; 3] + Sync],
     color: YuvColor,
     mode: OutputColorMode,
+    grade: ColorGrade,
 ) -> Vec<u8> {
     stitch_camera_rig_rgba_inner(
         rig,
@@ -626,6 +654,7 @@ fn stitch_camera_rig_rgba(
         samplers,
         color,
         mode,
+        grade,
         true,
     )
 }
@@ -641,6 +670,7 @@ fn stitch_camera_rig_rgba_inner(
     samplers: &[impl Fn(f64, f64) -> [f64; 3] + Sync],
     color: YuvColor,
     mode: OutputColorMode,
+    grade: ColorGrade,
     parallel: bool,
 ) -> Vec<u8> {
     let (out_w, out_h) = (viewport_size.width, viewport_size.height);
@@ -680,7 +710,7 @@ fn stitch_camera_rig_rgba_inner(
             |du, dv| clamped_tap(uv0, clamps[s.camera], du, dv),
             &samplers[binding.stream],
         );
-        apply_output_color(rgb, color, mode)
+        apply_output_color(rgb, color, mode, grade)
     };
 
     render_rows(out_w, out_h, parallel, |px, py| {
@@ -713,6 +743,7 @@ fn stitch_mono_rgba(
     samplers: &[impl Fn(f64, f64) -> [f64; 3] + Sync],
     color: YuvColor,
     mode: OutputColorMode,
+    grade: ColorGrade,
 ) -> Vec<u8> {
     stitch_mono_rgba_inner(
         in_map,
@@ -724,6 +755,7 @@ fn stitch_mono_rgba(
         samplers,
         color,
         mode,
+        grade,
         true,
     )
 }
@@ -739,6 +771,7 @@ fn stitch_mono_rgba_inner(
     samplers: &[impl Fn(f64, f64) -> [f64; 3] + Sync],
     color: YuvColor,
     mode: OutputColorMode,
+    grade: ColorGrade,
     parallel: bool,
 ) -> Vec<u8> {
     let (out_w, out_h) = (viewport_size.width, viewport_size.height);
@@ -823,7 +856,7 @@ fn stitch_mono_rgba_inner(
                 },
                 sampler,
             );
-            apply_output_color(rgb, color, mode)
+            apply_output_color(rgb, color, mode, grade)
         } else {
             [0.0; 3]
         }
@@ -978,6 +1011,7 @@ mod tests {
             }),
             YuvColor::default(),
             OutputColorMode::Passthrough,
+            ColorGrade::IDENTITY,
         )
         .unwrap();
         let (l, r) = (&rgba[(16 * 64 + 8) * 4..], &rgba[(16 * 64 + 55) * 4..]);
@@ -1028,6 +1062,7 @@ mod tests {
             &samplers,
             YuvColor::default(),
             OutputColorMode::Passthrough,
+            ColorGrade::IDENTITY,
             true,
         );
         let seq = stitch_camera_rig_rgba_inner(
@@ -1040,6 +1075,7 @@ mod tests {
             &samplers,
             YuvColor::default(),
             OutputColorMode::Passthrough,
+            ColorGrade::IDENTITY,
             false,
         );
         assert_eq!(par, seq);
@@ -1062,6 +1098,7 @@ mod tests {
             &samplers[..1],
             YuvColor::default(),
             OutputColorMode::Passthrough,
+            ColorGrade::IDENTITY,
             true,
         );
         let mono_seq = stitch_mono_rgba_inner(
@@ -1074,6 +1111,7 @@ mod tests {
             &samplers[..1],
             YuvColor::default(),
             OutputColorMode::Passthrough,
+            ColorGrade::IDENTITY,
             false,
         );
         assert_eq!(mono_par, mono_seq);

@@ -290,6 +290,18 @@
           "possible_values": []
         },
         {
+          "id": "color_preset",
+          "short": null,
+          "long": "--color-preset",
+          "positional": false,
+          "required": false,
+          "help": "Single-pass color grading preset: none (default), daylight, harsh-sun, night, indoor, or vivid",
+          "defaults": [
+            "none"
+          ],
+          "possible_values": []
+        },
+        {
           "id": "quality",
           "short": null,
           "long": "--quality",
@@ -670,6 +682,18 @@
           "help": "Rig tilt in degrees. Rotates the entire scene to compensate for a tilted camera rig, straightening vertical lines at the edges",
           "defaults": [
             "0"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "color_preset",
+          "short": null,
+          "long": "--color-preset",
+          "positional": false,
+          "required": false,
+          "help": "Single-pass color grading preset: none (default), daylight, harsh-sun, night, indoor, or vivid",
+          "defaults": [
+            "none"
           ],
           "possible_values": []
         }

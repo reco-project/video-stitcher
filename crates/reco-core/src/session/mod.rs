@@ -36,7 +36,7 @@ use crate::gpu::GpuContext;
 use crate::gpu::yuv_stack_packer::YuvStackPacker;
 use crate::log_throttle::LogThrottle;
 use crate::projection::coverage::controller::Controller;
-use crate::render::color::{OutputColorMode, YuvColor, effective_delivery_matrix};
+use crate::render::color::{ColorGrade, OutputColorMode, YuvColor, effective_delivery_matrix};
 use crate::sink::{DeliveryFormat, OutputSink, SinkError};
 use crate::source::StreamLayout;
 use crate::stitch::Executor;
@@ -291,6 +291,17 @@ impl Session {
         self.executor.set_output_color_mode(mode);
         let matrix = effective_delivery_matrix(self.executor.source_color(), mode);
         self.delivery_color = YuvColor::delivery(matrix);
+    }
+
+    /// Active single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
+    pub fn color_grade(&self) -> ColorGrade {
+        self.executor.color_grade()
+    }
+
+    /// Configure single-pass linear color grading dynamically without recreating the session.
+    pub fn set_color_grade(&mut self, grade: ColorGrade) -> Result<(), SessionError> {
+        self.executor.set_color_grade(grade)?;
+        Ok(())
     }
 
     /// Configure clockwise source camera rotations (`0`, `90`, `180`, `270` degrees).
