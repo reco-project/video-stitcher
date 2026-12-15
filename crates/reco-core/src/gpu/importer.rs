@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::gpu::GpuContext;
 use crate::render::PipelineError;
 use crate::render::color::YuvColor;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 use crate::render::color::YuvSampleFormat;
 use crate::render::renderer::{
     GpuPixelFormat, InputFormat, VideoSampling, rotation_to_orientation, video_bind_group,

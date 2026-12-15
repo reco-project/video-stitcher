@@ -102,6 +102,7 @@ fn merge_frame_rate(
 struct Probe {
     info: SourceInfo,
     backend: DecodeBackend,
+    #[cfg(feature = "gpu")]
     any_hw_decoder: bool,
     full_range: bool,
     color: ColorMetadata,
@@ -189,7 +190,8 @@ impl Probe {
             total_frames: None,
         };
         let backend = decoder.backend();
-        let mut any_hw_decoder = backend != DecodeBackend::Software;
+        #[cfg(feature = "gpu")]
+        let mut any_hw_decoder = decoder.supports_hw_backend();
         let full_range = decoder.is_full_range();
         let mut rotations = vec![decoder.rotation()];
         let mut is_10bit = Vec::with_capacity(inputs.len());
@@ -232,10 +234,10 @@ impl Probe {
             rotations.push(decoder.rotation());
             is_10bit.push(decoder.is_10bit());
             host_nv12.push(decoder.prefers_host_nv12());
-            let cam_backend = decoder.backend();
-            any_hw_decoder |= cam_backend != DecodeBackend::Software;
             #[cfg(feature = "gpu")]
             {
+                let cam_backend = decoder.backend();
+                any_hw_decoder |= decoder.supports_hw_backend();
                 let mut decoder = decoder;
                 let cam_format = decoder.pixel_format();
                 pixel_formats.push(cam_format);
@@ -284,6 +286,7 @@ impl Probe {
         Ok(Self {
             info,
             backend,
+            #[cfg(feature = "gpu")]
             any_hw_decoder,
             full_range,
             color,

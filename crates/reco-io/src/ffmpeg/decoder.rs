@@ -850,6 +850,36 @@ impl VideoDecoder {
     }
 
     #[cfg(feature = "gpu")]
+    /// Whether this decoder's active codec actually advertises hardware decode for its
+    /// attached hardware backend (as opposed to software-only codecs like FFV1 that open
+    /// with a hardware device attached before falling back to CPU decode).
+    pub(crate) fn supports_hw_backend(&self) -> bool {
+        if self.backend == DecodeBackend::Software {
+            return false;
+        }
+        let Some(spec) =
+            catalog::current_platform_paths().find(|spec| spec.backend == self.backend)
+        else {
+            return false;
+        };
+        let Some(codec) = self.decoder.codec() else {
+            return false;
+        };
+        // SAFETY: FFmpeg owns the static hardware configurations of this codec.
+        unsafe {
+            for index in 0.. {
+                let Some(cfg) = ffi::avcodec_get_hw_config(codec.as_ptr(), index).as_ref() else {
+                    break;
+                };
+                if cfg.device_type == spec.hw_device_type {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "gpu")]
     /// Probe whether this decoder actually emits native hardware frames on the current platform.
     ///
     /// Returns `Ok(())` on success or a human-readable diagnostic reason on failure.

@@ -880,7 +880,7 @@ pub trait FrameSource: Send {
     /// Sample storage format delivered by homogeneous sources (`Unorm8` or `P010`).
     ///
     /// For GPU-resident sources with mixed per-stream formats, per-camera sampling
-    /// derives from [`Self::gpu_pixel_formats`] and the imported texture formats;
+    /// derives from `gpu_pixel_formats` and the imported texture formats;
     /// this returns `P010` only when every stream is `P010`.
     fn sample_format(&self) -> crate::render::color::YuvSampleFormat {
         #[cfg(feature = "gpu")]

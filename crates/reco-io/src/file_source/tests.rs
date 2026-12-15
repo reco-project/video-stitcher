@@ -18,6 +18,7 @@ fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
                 total_frames: None,
             },
             backend: DecodeBackend::Software,
+            #[cfg(feature = "gpu")]
             any_hw_decoder: false,
             full_range: false,
             matrix: Default::default(),
@@ -906,6 +907,7 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
         } else {
             DecodeBackend::Software
         },
+        #[cfg(feature = "gpu")]
         any_hw_decoder,
         full_range: false,
         matrix: Default::default(),
@@ -1031,6 +1033,25 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
             "software-only inputs should not emit a native HW fallback warning"
         );
 
+        // Software-only codecs (FFV1) must not trigger false native-HW fallback warnings
+        // even when opened on a machine that has a hardware decode device available.
+        let ffv1_pair = [
+            FileInput::single(limited_8.clone()),
+            FileInput::single(limited_8.clone()),
+        ];
+        let ffv1_probe = Probe::open(&ffv1_pair, FrameSync::ZERO, false, Some(&gpu)).unwrap();
+        assert!(
+            !ffv1_probe.any_hw_decoder,
+            "FFV1 software-only codec must not report a hardware decoder"
+        );
+        let (ffv1_backend, ffv1_warning) =
+            select_open_backend(&gpu, &ffv1_probe, HostFormat::Yuv420p);
+        assert!(ffv1_backend.is_host());
+        assert!(
+            ffv1_warning.is_none(),
+            "FFV1 software-only codec must not emit a hardware fallback warning: {ffv1_warning:?}"
+        );
+
         // Probe mixed 10-bit HEVC + 8-bit H.264 if libx265 is available; use NVDEC-compatible
         // 256x144 dimensions (>= 144px HEVC minimum) so HW-capable hosts exercise real native
         // per-camera [P010, Nv12] and [Nv12, P010] GPU delivery end-to-end.
@@ -1101,6 +1122,31 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
             );
             if wrote_8 && wrote_10 {
                 use reco_core::render::renderer::GpuPixelFormat;
+                // Establish native capability for homogeneous 10-bit and 8-bit pairs independently;
+                // whenever both homogeneous paths run natively on this host, mixed 10-bit + 8-bit
+                // must also stay native in both camera orders rather than silently falling back.
+                let homo10_native = FileSource::open(
+                    &[
+                        FileInput::single(cam10_mp4.clone()),
+                        FileInput::single(cam10_mp4.clone()),
+                    ],
+                    &gpu,
+                    FrameSync::ZERO,
+                )
+                .unwrap()
+                .is_gpu_resident();
+                let homo8_native = FileSource::open(
+                    &[
+                        FileInput::single(cam8_mp4.clone()),
+                        FileInput::single(cam8_mp4.clone()),
+                    ],
+                    &gpu,
+                    FrameSync::ZERO,
+                )
+                .unwrap()
+                .is_gpu_resident();
+                let native_expected = homo10_native && homo8_native;
+
                 for (pair, expected_probe_fmts) in [
                     (
                         [
@@ -1116,6 +1162,12 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
                 ] {
                     let mut src = FileSource::open(&pair, &gpu, FrameSync::ZERO).unwrap();
                     assert_eq!(src.probe.pixel_formats, expected_probe_fmts);
+                    if native_expected {
+                        assert!(
+                            src.is_gpu_resident(),
+                            "mixed {expected_probe_fmts:?} fell back to host despite native homogeneous 10-bit and 8-bit support"
+                        );
+                    }
                     if src.is_gpu_resident() {
                         assert_eq!(src.gpu_pixel_formats(), expected_probe_fmts);
                         assert_eq!(
