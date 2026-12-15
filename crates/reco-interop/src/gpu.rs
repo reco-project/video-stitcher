@@ -273,11 +273,15 @@ impl GpuContext {
                  10-bit video input (P010/HEVC) will not be available."
             );
         }
-        log::debug!("Requesting device with features: {features:?}");
+        let memory_hints = device_memory_hints(adapter_info.device_type);
+        log::debug!(
+            "Requesting device with features: {features:?}, memory_hints: {memory_hints:?}"
+        );
         let desc = wgpu::DeviceDescriptor {
             label: Some("reco"),
             required_features: features,
             required_limits: clamp_limits(&limits, &adapter.limits()),
+            memory_hints,
             ..Default::default()
         };
         let (device, queue) = Self::request_device(&adapter, &adapter_info, &desc).await?;
@@ -894,6 +898,18 @@ fn format_selected_gpu(info: &wgpu::AdapterInfo) -> String {
     )
 }
 
+/// Select wgpu device allocator memory hints for the adapter type.
+///
+/// Integrated GPUs share system RAM, so [`wgpu::MemoryHints::MemoryUsage`]
+/// prevents `gpu-allocator` from pre-reserving multi-GB blocks during 4K/8K
+/// stitching while discrete GPUs keep [`wgpu::MemoryHints::Performance`].
+fn device_memory_hints(device_type: wgpu::DeviceType) -> wgpu::MemoryHints {
+    match device_type {
+        wgpu::DeviceType::IntegratedGpu => wgpu::MemoryHints::MemoryUsage,
+        _ => wgpu::MemoryHints::Performance,
+    }
+}
+
 /// Enable only optional features supported by the adapter: video plane
 /// formats (native P010 on Windows D3D11VA; 16-bit planes elsewhere) and,
 /// in `profiling` builds, hardware timestamp queries for GPU pass profiling.
@@ -1370,6 +1386,28 @@ mod tests {
         );
         assert_eq!(find_dxgi_adapter_index_by_luid(&sw_first, warp), None);
         assert_eq!(find_dxgi_adapter_index_by_luid(&[], dgpu), None);
+    }
+
+    #[test]
+    fn device_memory_hints_prefers_memory_usage_only_for_integrated_gpus() {
+        assert!(matches!(
+            device_memory_hints(wgpu::DeviceType::IntegratedGpu),
+            wgpu::MemoryHints::MemoryUsage
+        ));
+        for device_type in [
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DeviceType::Cpu,
+            wgpu::DeviceType::VirtualGpu,
+            wgpu::DeviceType::Other,
+        ] {
+            assert!(
+                matches!(
+                    device_memory_hints(device_type),
+                    wgpu::MemoryHints::Performance
+                ),
+                "unexpected memory hints for {device_type:?}"
+            );
+        }
     }
 
     #[test]

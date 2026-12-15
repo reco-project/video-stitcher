@@ -404,7 +404,7 @@ pub(super) fn build_encoder_opts(
     let mut opts = ffmpeg::Dictionary::new();
     let allow_offline_b_frames = ctx.allow_b_frames && !ctx.is_live;
 
-    if let Some(spec) = find_encoder_spec(name) {
+    let family = if let Some(spec) = find_encoder_spec(name) {
         apply_quality_model(
             &mut opts,
             name,
@@ -417,6 +417,7 @@ pub(super) fn build_encoder_opts(
         if let Some(bf) = spec.b_frames.effective_bf(allow_offline_b_frames) {
             opts.set("bf", &bf.to_string());
         }
+        Some(spec.family)
     } else {
         log::info!("Encoder '{name}' has no quality presets configured, using FFmpeg defaults");
         if let Quality::Value(q) = quality {
@@ -425,6 +426,19 @@ pub(super) fn build_encoder_opts(
         if let Some(bf) = BFramePolicy::Disabled.effective_bf(allow_offline_b_frames) {
             opts.set("bf", &bf.to_string());
         }
+        EncoderFamily::from_suffix(name)
+    };
+
+    match family {
+        Some(EncoderFamily::MediaFoundation) => {
+            // FFmpeg's `mfenc` defaults `hw_encoding=0`, which silently falls back to software MFTs.
+            opts.set("hw_encoding", "1");
+        }
+        Some(EncoderFamily::VideoToolbox) => {
+            // Set explicitly because unset `realtime` behaves inconsistently across macOS versions.
+            opts.set("realtime", if ctx.is_live { "1" } else { "0" });
+        }
+        _ => {}
     }
 
     if ctx.bit_depth == BitDepth::Ten {
