@@ -147,6 +147,92 @@ pub struct GpuTimestampReport {
     pub yuv_convert: Option<GpuPassTimestampCoverage>,
 }
 
+/// Privacy-safe cumulative upstream decode, hardware transfer, and host conversion counters.
+///
+/// Counters aggregate work across all individual camera frames decoded by the source (e.g. a
+/// 2-camera stereo source decoding 100 synchronized pairs reports `frames_decoded == 200` and
+/// cumulative wall time summed across all camera decoder threads).
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+pub struct UpstreamDecodeStats {
+    /// Total individual camera frames decoded across all camera streams.
+    pub frames_decoded: u64,
+    /// Cumulative codec demux/decode time summed across camera decoder threads (ms).
+    pub decode_ms: f64,
+    /// Cumulative GPU-to-CPU hardware frame transfer time (`av_hwframe_transfer_data`, ms).
+    pub hw_transfer_ms: f64,
+    /// Cumulative host pixel conversion time (`swscale` and host plane packing, ms).
+    pub convert_ms: f64,
+}
+
+impl UpstreamDecodeStats {
+    /// Mean codec decode time per decoded camera frame (ms), or `0.0` when `frames_decoded == 0`.
+    pub fn mean_decode_ms(&self) -> f64 {
+        if self.frames_decoded > 0 {
+            self.decode_ms / self.frames_decoded as f64
+        } else {
+            0.0
+        }
+    }
+
+    /// Mean GPU-to-CPU hardware transfer time per decoded camera frame (ms), or `0.0` when `frames_decoded == 0`.
+    pub fn mean_hw_transfer_ms(&self) -> f64 {
+        if self.frames_decoded > 0 {
+            self.hw_transfer_ms / self.frames_decoded as f64
+        } else {
+            0.0
+        }
+    }
+
+    /// Mean host pixel conversion time per decoded camera frame (ms), or `0.0` when `frames_decoded == 0`.
+    pub fn mean_convert_ms(&self) -> f64 {
+        if self.frames_decoded > 0 {
+            self.convert_ms / self.frames_decoded as f64
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether all counters are zero.
+    pub fn is_empty(&self) -> bool {
+        self.frames_decoded == 0
+            && self.decode_ms == 0.0
+            && self.hw_transfer_ms == 0.0
+            && self.convert_ms == 0.0
+    }
+
+    /// Return the non-negative delta from an `earlier` cumulative snapshot of the same source.
+    pub fn saturating_sub(self, earlier: Self) -> Self {
+        let sub_ms = |now: f64, prev: f64| {
+            let delta = now - prev;
+            if delta.is_finite() && delta > 0.0 {
+                delta
+            } else {
+                0.0
+            }
+        };
+        Self {
+            frames_decoded: self.frames_decoded.saturating_sub(earlier.frames_decoded),
+            decode_ms: sub_ms(self.decode_ms, earlier.decode_ms),
+            hw_transfer_ms: sub_ms(self.hw_transfer_ms, earlier.hw_transfer_ms),
+            convert_ms: sub_ms(self.convert_ms, earlier.convert_ms),
+        }
+    }
+
+    /// Add `delta` counters into this cumulative total.
+    pub fn accumulate(&mut self, delta: Self) {
+        self.frames_decoded = self.frames_decoded.saturating_add(delta.frames_decoded);
+        if delta.decode_ms.is_finite() && delta.decode_ms > 0.0 {
+            self.decode_ms += delta.decode_ms;
+        }
+        if delta.hw_transfer_ms.is_finite() && delta.hw_transfer_ms > 0.0 {
+            self.hw_transfer_ms += delta.hw_transfer_ms;
+        }
+        if delta.convert_ms.is_finite() && delta.convert_ms > 0.0 {
+            self.convert_ms += delta.convert_ms;
+        }
+    }
+}
+
 /// Map a model file or directory path to an allowlisted standard model family label,
 /// or `"custom"` for any unrecognized name.
 pub fn classify_model_family(path: &Path) -> &'static str {
@@ -240,6 +326,7 @@ pub(crate) struct FrameTiming {
     pub(crate) stitch: Duration,
     pub(crate) readback: Duration,
     pub(crate) native_sync: Duration,
+    pub(crate) replay: Duration,
     pub(crate) submit: Duration,
     pub(crate) sink_wait: Duration,
     pub(crate) pacing_wait: Duration,
@@ -258,6 +345,7 @@ impl FrameTiming {
             .saturating_add(self.stitch)
             .saturating_add(self.readback)
             .saturating_add(self.native_sync)
+            .saturating_add(self.replay)
             .saturating_add(self.submit)
             .saturating_add(self.sink_wait)
             .saturating_add(self.pacing_wait);
@@ -297,6 +385,8 @@ pub enum PipelineBottleneck {
     Readback,
     /// Interop completion wait (`NativeReadGuard::finish`).
     NativeSync,
+    /// Stacked replay packing or encoding.
+    Replay,
     /// Active synchronous sink delivery work.
     Submit,
     /// Healthy live or real-time paced pipeline limited by media clock / arrival cadence.
@@ -308,7 +398,8 @@ pub enum PipelineBottleneck {
 display_enum!(PipelineBottleneck {
     Unknown => "unknown", Source => "source", Sink => "sink", Detection => "detection",
     Tracking => "tracking", Upload => "upload", Stitch => "stitch", Readback => "readback",
-    NativeSync => "native_sync", Submit => "submit", Paced => "paced", Balanced => "balanced",
+    NativeSync => "native_sync", Replay => "replay", Submit => "submit", Paced => "paced",
+    Balanced => "balanced",
 });
 
 /// Delivery mode of an attached output sink.
@@ -442,6 +533,8 @@ pub struct ExportStageTimings {
     pub readback: StageTimingStats,
     /// Native GPU interop completion waits (`NativeReadGuard::finish`) across immediate and lookahead paths.
     pub native_sync: StageTimingStats,
+    /// Stacked replay packing or encoding work (`samples == 0` when replay is inactive).
+    pub replay: StageTimingStats,
     /// Synchronous sink submission/handoff work.
     pub submit: StageTimingStats,
     /// Unpaced blocking backpressure waits on full sink queues.
@@ -584,6 +677,9 @@ pub struct ExportReport {
     /// Optional GPU pass timestamp coverage (populated under `profiling`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_timestamps: Option<GpuTimestampReport>,
+    /// Optional cumulative upstream decode, transfer, and conversion counters from the source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<UpstreamDecodeStats>,
 }
 
 #[derive(Default)]
@@ -603,6 +699,7 @@ struct CumulativeStats {
     /// Order: source_wait, upload, tracking, stitch, readback, native_sync, submit, sink_wait,
     /// pacing_wait, unattributed, total, effective_total.
     stages: [StageAccumulator; 12],
+    replay: StageAccumulator,
     detection_invocations: StageAccumulator,
     detection_sum_ns: u128,
     retired_primary_submitted: u64,
@@ -610,6 +707,7 @@ struct CumulativeStats {
     retired_sink_reports: Vec<SinkExportReport>,
     retired_realtime_encode_over_budget: bool,
     model_class: Option<&'static str>,
+    upstream: Option<UpstreamDecodeStats>,
 }
 
 impl CumulativeStats {
@@ -712,6 +810,20 @@ impl TelemetryCollector {
     /// Record the allowlisted model family label (from [`classify_model_family`]).
     pub fn set_model_class(&mut self, class: &'static str) {
         self.cumulative.model_class = Some(class);
+    }
+
+    /// Accumulate a per-run upstream decode, transfer, and conversion counter delta.
+    ///
+    /// Empty deltas are ignored so subsequent runs on sources without upstream counters
+    /// preserve previously accumulated session totals.
+    pub fn record_upstream_stats(&mut self, delta: UpstreamDecodeStats) {
+        if delta.is_empty() {
+            return;
+        }
+        self.cumulative
+            .upstream
+            .get_or_insert_default()
+            .accumulate(delta);
     }
 
     /// Record the configured detection interval (`1` = every frame).
@@ -907,6 +1019,9 @@ impl TelemetryCollector {
         if timing.detection_ran {
             c.detection_invocations.push(timing.detection);
         }
+        if !timing.replay.is_zero() {
+            c.replay.push(timing.replay);
+        }
         let samples = [
             timing.source_wait,
             timing.upload,
@@ -1017,7 +1132,7 @@ impl TelemetryCollector {
         let target_frame_period_ms = self
             .nominal_period
             .map_or(0.0, |p| (p.as_secs_f64() * 1000.0) as f32);
-        let (mut sums, mut totals) = ([0.0_f64; 11], Vec::with_capacity(self.ring_len));
+        let (mut sums, mut totals) = ([0.0_f64; 12], Vec::with_capacity(self.ring_len));
         let mut eff_total_sum_ms = 0.0_f64;
         let mut recent_deadline_misses = 0u32;
         let mut recent_bp_frames = 0u32;
@@ -1050,6 +1165,7 @@ impl TelemetryCollector {
                 t.stitch,
                 t.readback,
                 t.native_sync,
+                t.replay,
                 t.submit,
                 t.sink_wait,
                 t.pacing_wait,
@@ -1061,7 +1177,7 @@ impl TelemetryCollector {
             totals.push((t.total.as_secs_f64() * 1000.0) as f32);
         }
         let n = self.ring_len.max(1) as f64;
-        let avgs = std::array::from_fn::<f64, 11, _>(|i| sums[i] / n);
+        let avgs = std::array::from_fn::<f64, 12, _>(|i| sums[i] / n);
         let avg_total_ms = totals.iter().sum::<f32>() / totals.len().max(1) as f32;
         let eff_avg_total_ms = eff_total_sum_ms / n;
         let deadline_miss_pct = if self.ring_len > 0 {
@@ -1136,11 +1252,11 @@ impl TelemetryCollector {
         let bottleneck = classify_bottleneck_evidence(&BottleneckInputs {
             frames: self.ring_len as u64,
             stage_ms: [
-                avgs[0], avgs[1], avgs[2], avgs[3], avgs[4], avgs[5], avgs[6], avgs[7],
+                avgs[0], avgs[1], avgs[2], avgs[3], avgs[4], avgs[5], avgs[6], avgs[7], avgs[8],
             ],
             detection_p95_invocation_ms: 0.0,
-            avg_sink_wait_ms: avgs[8],
-            avg_pacing_wait_ms: avgs[9],
+            avg_sink_wait_ms: avgs[9],
+            avg_pacing_wait_ms: avgs[10],
             avg_total_ms: f64::from(avg_total_ms),
             avg_effective_total_ms: eff_avg_total_ms,
             encode_worker_ms: f64::from(active_enc),
@@ -1170,10 +1286,11 @@ impl TelemetryCollector {
             avg_stitch_ms: avgs[4] as f32,
             avg_readback_ms: avgs[5] as f32,
             avg_native_sync_ms: avgs[6] as f32,
-            avg_submit_ms: avgs[7] as f32,
-            avg_sink_wait_ms: avgs[8] as f32,
-            avg_pacing_wait_ms: avgs[9] as f32,
-            avg_unattributed_ms: avgs[10] as f32,
+            avg_replay_ms: avgs[7] as f32,
+            avg_submit_ms: avgs[8] as f32,
+            avg_sink_wait_ms: avgs[9] as f32,
+            avg_pacing_wait_ms: avgs[10] as f32,
+            avg_unattributed_ms: avgs[11] as f32,
             avg_total_ms,
             p99_total_ms,
             avg_encode_worker_ms: if active_enc > 0.0 {
@@ -1236,6 +1353,7 @@ impl TelemetryCollector {
             stitch: s[3].to_stats(),
             readback: s[4].to_stats(),
             native_sync: s[5].to_stats(),
+            replay: c.replay.to_stats(),
             submit: s[6].to_stats(),
             sink_wait: s[7].to_stats(),
             pacing_wait: s[8].to_stats(),
@@ -1340,6 +1458,7 @@ impl TelemetryCollector {
             any_issue || total_dropped > 0 || realtime_over_budget,
         );
 
+        let replay_amortized_ms = c.replay.sum_ns as f64 / frames_rendered.max(1) as f64 / 1e6;
         let bottleneck = classify_bottleneck_evidence(&BottleneckInputs {
             frames: frames_rendered,
             stage_ms: [
@@ -1350,6 +1469,7 @@ impl TelemetryCollector {
                 stages.stitch.mean_ms,
                 stages.readback.mean_ms,
                 stages.native_sync.mean_ms,
+                replay_amortized_ms,
                 stages.submit.mean_ms,
             ],
             detection_p95_invocation_ms: stages.detection_per_invocation.p95_ms,
@@ -1424,6 +1544,7 @@ impl TelemetryCollector {
             execution_provider: self.execution_provider.clone(),
             model_class: c.model_class.map(str::to_string),
             gpu_timestamps,
+            upstream: c.upstream,
         }
     }
 }
@@ -1467,8 +1588,8 @@ fn frame_missed_deadline(timing: FrameTiming, period: Duration) -> bool {
 
 struct BottleneckInputs {
     frames: u64,
-    /// Mean durations (ms) in order: Source, Upload, Detection, Tracking, Stitch, Readback, NativeSync, Submit.
-    stage_ms: [f64; 8],
+    /// Mean durations (ms) in order: Source, Upload, Detection, Tracking, Stitch, Readback, NativeSync, Replay, Submit.
+    stage_ms: [f64; 9],
     detection_p95_invocation_ms: f64,
     avg_sink_wait_ms: f64,
     avg_pacing_wait_ms: f64,
@@ -1490,7 +1611,7 @@ fn classify_bottleneck_evidence(i: &BottleneckInputs) -> PipelineBottleneck {
         return B::Unknown;
     }
 
-    const KINDS: [B; 8] = [
+    const KINDS: [B; 9] = [
         B::Source,
         B::Upload,
         B::Detection,
@@ -1498,9 +1619,10 @@ fn classify_bottleneck_evidence(i: &BottleneckInputs) -> PipelineBottleneck {
         B::Stitch,
         B::Readback,
         B::NativeSync,
+        B::Replay,
         B::Submit,
     ];
-    let main_stages: [(B, f64); 8] = std::array::from_fn(|k| (KINDS[k], i.stage_ms[k]));
+    let main_stages: [(B, f64); 9] = std::array::from_fn(|k| (KINDS[k], i.stage_ms[k]));
     let stage_sum = i.stage_ms.iter().sum::<f64>() + i.avg_sink_wait_ms;
     let denom = if i.avg_effective_total_ms > 0.0 {
         i.avg_effective_total_ms
@@ -1625,6 +1747,8 @@ pub struct TelemetrySnapshot {
     pub avg_readback_ms: f32,
     /// Mean native GPU interop completion wait (ms).
     pub avg_native_sync_ms: f32,
+    /// Mean stacked replay packing or encoding time (ms).
+    pub avg_replay_ms: f32,
     /// Mean active synchronous sink delivery work (ms).
     pub avg_submit_ms: f32,
     /// Mean blocking backpressure wait on full sink queues (ms).
@@ -1738,6 +1862,9 @@ impl fmt::Display for SessionSummary {
         )?;
         if s.avg_native_sync_ms > 0.0 {
             write!(f, " nsync={:.1}", s.avg_native_sync_ms)?;
+        }
+        if s.avg_replay_ms > 0.05 {
+            write!(f, " replay={:.1}", s.avg_replay_ms)?;
         }
         write!(
             f,
@@ -2553,5 +2680,91 @@ mod tests {
         for (p, exp) in families {
             assert_eq!(classify_model_family(Path::new(p)), exp, "{p}");
         }
+    }
+
+    #[test]
+    fn replay_stage_attribution_bottleneck_and_upstream_stats() {
+        let t0 = Instant::now();
+
+        // Inactive replay leaves replay.samples == 0 and omits replay from SessionSummary.
+        let mut inactive = TelemetryCollector::new();
+        inactive.set_gpu_name("Test GPU".into());
+        inactive.record_frame_at(
+            FrameTiming {
+                stitch: Duration::from_millis(4),
+                readback: Duration::from_millis(2),
+                total: Duration::from_millis(7),
+                output_delivered: true,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(7),
+        );
+        let inactive_rep = inactive.export_report();
+        assert_eq!(inactive_rep.stages.replay.samples, 0);
+        assert!(inactive_rep.upstream.is_none());
+        let inactive_snap = inactive.snapshot();
+        assert_eq!(inactive_snap.avg_replay_ms, 0.0);
+        let inactive_summary = format!(
+            "{}",
+            SessionSummary {
+                snapshot: inactive_snap
+            }
+        );
+        assert!(!inactive_summary.contains("replay="), "{inactive_summary}");
+
+        // Active replay subtracts cleanly from unattributed (no double-counting) and
+        // classifies as PipelineBottleneck::Replay when dominant.
+        let mut active = TelemetryCollector::new();
+        active.set_gpu_name("Test GPU".into());
+        for i in 1..=16u64 {
+            active.record_frame_at(
+                FrameTiming {
+                    source_wait: Duration::from_millis(1),
+                    stitch: Duration::from_millis(2),
+                    readback: Duration::from_millis(1),
+                    replay: Duration::from_millis(10),
+                    total: Duration::from_millis(15),
+                    output_delivered: true,
+                    ..Default::default()
+                },
+                t0 + Duration::from_millis(i * 15),
+            );
+        }
+        let stats = UpstreamDecodeStats {
+            frames_decoded: 32,
+            decode_ms: 48.0,
+            hw_transfer_ms: 16.0,
+            convert_ms: 8.0,
+        };
+        active.record_upstream_stats(stats);
+        active.record_upstream_stats(UpstreamDecodeStats::default());
+        let rep = active.export_report();
+        assert_eq!(rep.stages.replay.samples, 16);
+        assert!((rep.stages.replay.mean_ms - 10.0).abs() < 0.01);
+        assert!((rep.stages.unattributed.mean_ms - 1.0).abs() < 0.01);
+        assert_eq!(rep.bottleneck, PipelineBottleneck::Replay);
+        assert_eq!(rep.upstream, Some(stats));
+        assert!((stats.mean_decode_ms() - 1.5).abs() < 1e-9);
+        assert!((stats.mean_hw_transfer_ms() - 0.5).abs() < 1e-9);
+        assert!((stats.mean_convert_ms() - 0.25).abs() < 1e-9);
+        let empty = UpstreamDecodeStats::default();
+        assert_eq!(
+            (
+                empty.mean_decode_ms(),
+                empty.mean_hw_transfer_ms(),
+                empty.mean_convert_ms()
+            ),
+            (0.0, 0.0, 0.0)
+        );
+
+        let snap = active.snapshot();
+        assert!((snap.avg_replay_ms - 10.0).abs() < 0.01);
+        assert!((snap.avg_unattributed_ms - 1.0).abs() < 0.01);
+        assert_eq!(snap.bottleneck, PipelineBottleneck::Replay);
+        let summary = format!("{}", SessionSummary { snapshot: snap });
+        assert!(
+            summary.contains("Bottleneck:  replay") && summary.contains("replay=10.0"),
+            "{summary}"
+        );
     }
 }

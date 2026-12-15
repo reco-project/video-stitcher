@@ -396,6 +396,7 @@ impl Session {
             .ok_or_else(|| SessionError::Config("lookahead capacity overflow".into()))?;
 
         let (start, first_output) = (Instant::now(), self.frame_count);
+        let upstream_before = source.upstream_stats();
         self.telemetry.begin_run(start);
         self.telemetry
             .set_detection_interval(self.detection_interval);
@@ -438,8 +439,10 @@ impl Session {
                         eof = true;
                         continue;
                     };
-                    let (source_wait, elapsed_ms) =
+                    let (raw_source_wait, elapsed_ms) =
                         (frame_t0.elapsed(), start.elapsed().as_secs_f64() * 1000.0);
+                    let replay = source.take_last_replay_duration().min(raw_source_wait);
+                    let source_wait = raw_source_wait.saturating_sub(replay);
                     self.telemetry.record_frame_acquired();
                     accept_timing(
                         &mut prev_pts,
@@ -550,6 +553,7 @@ impl Session {
                             detection_ran,
                             tracking,
                             native_sync,
+                            replay,
                             total,
                             ..Default::default()
                         },
@@ -688,6 +692,13 @@ impl Session {
                 log::error!("{error}");
             }
         }
+        if let Some(upstream_after) = source.upstream_stats() {
+            let delta = match upstream_before {
+                Some(before) => upstream_after.saturating_sub(before),
+                None => upstream_after,
+            };
+            self.telemetry.record_upstream_stats(delta);
+        }
         self.telemetry.finish_run(start.elapsed());
         result
     }
@@ -804,6 +815,7 @@ impl Session {
         timing.stitch = render.stitch;
         timing.readback = render.readback;
         timing.native_sync += native_sync;
+        timing.replay += render.replay;
         timing.submit = render.submit;
         timing.sink_wait = render.sink_wait;
         timing.pacing_wait = render.pacing_wait;

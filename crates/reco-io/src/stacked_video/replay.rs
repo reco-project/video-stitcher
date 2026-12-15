@@ -11,9 +11,10 @@ use reco_core::render::color::YuvMatrix;
 #[cfg(feature = "gpu")]
 use reco_core::session::StackedReplayGpuRecorder as CoreStackedGpuRecorder;
 use reco_core::source::{
-    FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo, Yuv420pFrame,
+    FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo, UpstreamDecodeStats, Yuv420pFrame,
 };
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// A frame source exposing stream colourimetry tags for raw replay recording.
 pub trait ReplaySource: FrameSource {
@@ -115,6 +116,7 @@ pub struct ReplayRecordingSource {
     inner: Box<dyn FrameSource>,
     writer: ReplayWriter,
     warned_non_yuv420p: bool,
+    last_replay_duration: Duration,
 }
 
 impl ReplayRecordingSource {
@@ -184,6 +186,7 @@ impl ReplayRecordingSource {
             inner,
             writer: ReplayWriter::new(encoder),
             warned_non_yuv420p: false,
+            last_replay_duration: Duration::ZERO,
         }
     }
 
@@ -197,10 +200,11 @@ impl ReplayRecordingSource {
         self.writer.frames_recorded
     }
 
-    fn record(&mut self, frame: &FrameSet) {
+    fn record(&mut self, frame: &FrameSet) -> Duration {
         if self.writer.encoder.is_none() {
-            return;
+            return Duration::ZERO;
         }
+        let t0 = Instant::now();
         match frame {
             FrameSet::Yuv420p(cams) if cams.len() == 2 => {
                 let to_frame = |c: &reco_core::source::Yuv420pData| Yuv420pFrame {
@@ -280,8 +284,10 @@ impl ReplayRecordingSource {
                     self.warned_non_yuv420p = true;
                     self.writer.encoder = None;
                 }
+                return Duration::ZERO;
             }
         }
+        t0.elapsed()
     }
 }
 
@@ -290,16 +296,18 @@ impl FrameSource for ReplayRecordingSource {
         self.inner.info()
     }
     fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+        self.last_replay_duration = Duration::ZERO;
         let frame = self.inner.next_frame()?;
         if let Some(ref f) = frame {
-            self.record(&f.images);
+            self.last_replay_duration = self.record(&f.images);
         }
         Ok(frame)
     }
     fn try_next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+        self.last_replay_duration = Duration::ZERO;
         let frame = self.inner.try_next_frame()?;
         if let Some(ref f) = frame {
-            self.record(&f.images);
+            self.last_replay_duration = self.record(&f.images);
         }
         Ok(frame)
     }
@@ -338,6 +346,13 @@ impl FrameSource for ReplayRecordingSource {
     }
     fn camera_rotations(&self) -> Vec<i32> {
         self.inner.camera_rotations()
+    }
+    fn take_last_replay_duration(&mut self) -> Duration {
+        std::mem::take(&mut self.last_replay_duration)
+            .saturating_add(self.inner.take_last_replay_duration())
+    }
+    fn upstream_stats(&self) -> Option<UpstreamDecodeStats> {
+        self.inner.upstream_stats()
     }
 }
 
@@ -509,6 +524,7 @@ mod tests {
                     flush_interval: 1,
                 },
                 warned_non_yuv420p: false,
+                last_replay_duration: Duration::ZERO,
             };
             assert_eq!(src.is_full_range(), full_range);
             assert!(src.try_next_frame().unwrap().is_none() && !src.is_exhausted());
@@ -561,5 +577,87 @@ mod tests {
             );
             assert!(!path.exists());
         }
+    }
+
+    #[test]
+    fn replay_recording_source_times_replay_and_forwards_upstream_stats() {
+        struct StereoHostSource {
+            remaining: usize,
+            upstream: UpstreamDecodeStats,
+        }
+        impl FrameSource for StereoHostSource {
+            fn info(&self) -> SourceInfo {
+                SourceInfo {
+                    layout: reco_core::source::StreamLayout::separate(vec![(64, 36); 2]),
+                    fps: 30.0,
+                    fps_rational: Some((30, 1)),
+                    total_frames: Some(self.remaining as u64),
+                }
+            }
+            fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+                if self.remaining == 0 {
+                    return Ok(None);
+                }
+                self.remaining -= 1;
+                let plane = || {
+                    std::sync::Arc::new(reco_core::source::Yuv420pData {
+                        size: (64, 36),
+                        y: vec![120; 64 * 36],
+                        u: vec![128; 32 * 18],
+                        v: vec![128; 32 * 18],
+                    })
+                };
+                Ok(Some(SourceFrame::untimed(FrameSet::Yuv420p(vec![
+                    plane(),
+                    plane(),
+                ]))))
+            }
+            fn upstream_stats(&self) -> Option<UpstreamDecodeStats> {
+                Some(self.upstream)
+            }
+        }
+        impl ReplaySource for StereoHostSource {}
+
+        let expected = UpstreamDecodeStats {
+            frames_decoded: 6,
+            decode_ms: 4.5,
+            hw_transfer_ms: 0.0,
+            convert_ms: 1.2,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay_timing.mkv");
+        let cfg = StackedEncoderConfig {
+            inner: crate::ffmpeg::encoder::EncoderConfig {
+                encoder_name: Some("ffv1".into()),
+                container: crate::output::Container::Mkv,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut src = ReplayRecordingSource::wrap(
+            Box::new(StereoHostSource {
+                remaining: 3,
+                upstream: expected,
+            }),
+            &path,
+            cfg,
+        )
+        .unwrap();
+        assert_eq!(src.upstream_stats(), Some(expected));
+
+        // First two frames record replay and report nonzero replay duration (reset after take).
+        for _ in 0..2 {
+            assert!(src.next_frame().unwrap().is_some());
+            assert!(src.take_last_replay_duration() > Duration::ZERO);
+            assert_eq!(src.take_last_replay_duration(), Duration::ZERO);
+        }
+        assert_eq!(src.frames_recorded(), 2);
+
+        // After finish(), subsequent frames pass through unrecorded with zero replay time.
+        src.finish().unwrap();
+        assert!(src.next_frame().unwrap().is_some());
+        assert_eq!(src.take_last_replay_duration(), Duration::ZERO);
+        assert_eq!(src.frames_recorded(), 2);
+        assert_eq!(src.upstream_stats(), Some(expected));
     }
 }

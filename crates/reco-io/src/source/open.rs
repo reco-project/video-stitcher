@@ -314,6 +314,12 @@ impl FrameSource for OpenedSource {
     fn start_decoding(&mut self) {
         self.as_source_mut().start_decoding();
     }
+    fn take_last_replay_duration(&mut self) -> std::time::Duration {
+        self.as_source_mut().take_last_replay_duration()
+    }
+    fn upstream_stats(&self) -> Option<reco_core::telemetry::UpstreamDecodeStats> {
+        self.as_source().upstream_stats()
+    }
 }
 
 pub(super) fn open_spec(

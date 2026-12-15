@@ -1188,3 +1188,38 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
         }
     }
 }
+
+#[test]
+fn file_source_populates_upstream_decode_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left.mkv");
+    let right = dir.path().join("right.mkv");
+    write_numbered_mkv(&left, 4, 40);
+    write_numbered_mkv(&right, 4, 80);
+
+    let mut src = FileSource::open_host(
+        &[FileInput::single(&left), FileInput::single(&right)],
+        FrameSync::ZERO,
+        true,
+    )
+    .unwrap();
+    let mut pairs = 0u64;
+    while src.next_frame().unwrap().is_some() {
+        pairs += 1;
+    }
+    assert_eq!(pairs, 4);
+    let stats = src
+        .upstream_stats()
+        .expect("FileSource reports upstream stats");
+    assert_eq!(stats.frames_decoded, 8);
+    assert!(
+        stats.decode_ms > 0.0,
+        "expected nonzero decode_ms: {stats:?}"
+    );
+    assert!(
+        stats.convert_ms > 0.0,
+        "expected nonzero convert_ms on host path: {stats:?}"
+    );
+    assert_eq!(stats.hw_transfer_ms, 0.0);
+    assert!(stats.mean_decode_ms() > 0.0);
+}

@@ -16,7 +16,7 @@ use reco_core::render::color::{
 use reco_core::session::RunCompletion;
 use reco_core::telemetry::{
     ExportReport, ExportStageTimings, GpuTimestampReport, PipelineBottleneck, SessionHealthStatus,
-    StageTimingStats, classify_model_family,
+    StageTimingStats, UpstreamDecodeStats, classify_model_family,
 };
 use serde::Serialize;
 
@@ -198,6 +198,9 @@ pub struct BenchmarkPerformance {
     /// Optional GPU pass timestamp coverage (populated under `profiling`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_timestamps: Option<GpuTimestampReport>,
+    /// Optional cumulative upstream decode, transfer, and conversion counters from the source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<UpstreamDecodeStats>,
 }
 
 /// Privacy-safe export benchmark report.
@@ -369,6 +372,7 @@ impl ExportBenchmarkReport {
                 pipeline_delay_frames: r.pipeline_delay_frames,
                 pipeline_delay_ms: r.pipeline_delay_ms,
                 gpu_timestamps: r.gpu_timestamps,
+                upstream: r.upstream.filter(|u| u.frames_decoded > 0),
             },
         }
     }
@@ -535,6 +539,9 @@ impl ExportBenchmarkReport {
                 ));
             }
             if lbl == "wait" {
+                if st.replay.samples > 0 {
+                    parts.push(format_stage("replay", &st.replay));
+                }
                 parts.push(format!("sub={:.1}", st.submit.mean_ms));
             }
             if lbl == "other" && st.pacing_wait.mean_ms > 0.005 {
@@ -550,25 +557,41 @@ impl ExportBenchmarkReport {
             "\nStages (ms): {} | total={tm:.1} (p50 {t50:.1}, p95 {t95:.1}, p99 {t99:.1})\n",
             parts.join(" | ")
         );
-        if let Some(w) = &p.encode_worker {
-            let (m, p50, p95, p99) = (w.mean_ms, w.p50_ms, w.p95_ms, w.p99_ms);
+        if p.encode_worker.is_some() || p.backpressure_stalls > 0 || p.pacing_wait_ms > 0.0 {
+            if let Some(w) = &p.encode_worker {
+                let (m, p50, p95, p99) = (w.mean_ms, w.p50_ms, w.p95_ms, w.p99_ms);
+                put!(
+                    "Worker (ms): mean={m:.1} (p50 {p50:.1}, p95 {p95:.1}, p99 {p99:.1}) | backpressure: "
+                );
+            } else {
+                put!("Backpressure: ");
+            }
             put!(
-                "Worker (ms): mean={m:.1} (p50 {p50:.1}, p95 {p95:.1}, p99 {p99:.1}) | backpressure: "
+                "{} stalls / {:.1} ms",
+                p.backpressure_stalls,
+                p.backpressure_ms
             );
-        } else if p.backpressure_stalls > 0 || p.pacing_wait_ms > 0.0 {
-            put!("Backpressure: ");
-        } else {
-            return s;
+            if p.pacing_wait_ms > 0.0 {
+                put!(" | pacing: {:.1} ms", p.pacing_wait_ms);
+            }
+            s.push('\n');
         }
-        put!(
-            "{} stalls / {:.1} ms",
-            p.backpressure_stalls,
-            p.backpressure_ms
-        );
-        if p.pacing_wait_ms > 0.0 {
-            put!(" | pacing: {:.1} ms", p.pacing_wait_ms);
+        if let Some(u) = &p.upstream
+            && u.frames_decoded > 0
+        {
+            put!(
+                "Upstream:    {} frames | decode={:.1} ms/f",
+                u.frames_decoded,
+                u.mean_decode_ms()
+            );
+            if u.hw_transfer_ms > 0.0 {
+                put!(" | transfer={:.1} ms/f", u.mean_hw_transfer_ms());
+            }
+            if u.convert_ms > 0.0 {
+                put!(" | convert={:.1} ms/f", u.mean_convert_ms());
+            }
+            s.push('\n');
         }
-        s.push('\n');
         s
     }
 }
@@ -756,6 +779,107 @@ mod tests {
         assert!(text.contains("2x 3840x2160 @ 30.00 fps"));
         assert!(text.contains("det=1.5/f (4.5/run, p95 5.2)"));
         assert!(text.contains("225.0 export fps (7.50x RT)"));
+        assert!(!text.contains("replay=") && !text.contains("Upstream:"));
+        assert!(!json.contains("\"upstream\""));
+    }
+
+    #[test]
+    fn benchmark_report_formats_and_serializes_replay_and_upstream() {
+        let mut r = TelemetryCollector::new().export_report();
+        (r.frames_acquired, r.frames_rendered) = (100, 100);
+        r.gpu_name = "Test GPU".into();
+        r.stages.replay = StageTimingStats {
+            samples: 100,
+            mean_ms: 2.4,
+            p50_ms: 2.3,
+            p95_ms: 3.1,
+            p99_ms: 3.5,
+            max_ms: 4.0,
+        };
+        r.upstream = Some(UpstreamDecodeStats {
+            frames_decoded: 200,
+            decode_ms: 240.0,
+            hw_transfer_ms: 0.0,
+            convert_ms: 0.0,
+        });
+        let clocks = JobClocks {
+            setup: Duration::from_millis(100),
+            run: Duration::from_secs(1),
+            finalize: Duration::from_millis(50),
+            wall: Duration::from_millis(1150),
+        };
+        let mk_input = || BenchmarkInput {
+            camera_count: 2,
+            resolutions: vec![(1920, 1080); 2],
+            fps: 30.0,
+            bit_depth: Some(8),
+            bit_depths: None,
+            decode_mode: "GPU zero-copy".into(),
+            color_space: "SDR (BT.709)".into(),
+        };
+        let mk_output = || BenchmarkOutput {
+            width: 1920,
+            height: 1080,
+            codec: "H.264".into(),
+            encoder: "libx264".into(),
+            preset: None,
+            quality: "balanced".into(),
+            bit_depth: 8,
+            color_mode: "SDR (BT.709)".into(),
+            container: "mp4".into(),
+            file_size_mib: None,
+            mb_per_min: None,
+            completion: RunCompletion::Completed,
+        };
+
+        // Zero-copy: replay shown, upstream decode shown, zero transfer/convert omitted.
+        let zc = ExportBenchmarkReport::from_export_report(
+            &r,
+            clocks,
+            mk_input(),
+            mk_output(),
+            Some("Vulkan"),
+            None,
+            None,
+            0.0,
+        );
+        let zc_text = zc.to_shareable_text();
+        let zc_json = serde_json::to_string(&zc).unwrap();
+        assert!(zc_text.contains("replay=2.4 (p95 3.1)"), "{zc_text}");
+        assert!(
+            zc_text.contains("Upstream:    200 frames | decode=1.2 ms/f"),
+            "{zc_text}"
+        );
+        assert!(
+            !zc_text.contains("transfer=") && !zc_text.contains("convert="),
+            "{zc_text}"
+        );
+        assert!(zc_json.contains("\"replay\"") && zc_json.contains("\"upstream\""));
+
+        // Host fallback: nonzero transfer and convert fields are formatted.
+        r.upstream = Some(UpstreamDecodeStats {
+            frames_decoded: 200,
+            decode_ms: 200.0,
+            hw_transfer_ms: 160.0,
+            convert_ms: 80.0,
+        });
+        let host = ExportBenchmarkReport::from_export_report(
+            &r,
+            clocks,
+            mk_input(),
+            mk_output(),
+            Some("Vulkan"),
+            None,
+            None,
+            0.0,
+        );
+        let host_text = host.to_shareable_text();
+        assert!(
+            host_text.contains(
+                "Upstream:    200 frames | decode=1.0 ms/f | transfer=0.8 ms/f | convert=0.4 ms/f"
+            ),
+            "{host_text}"
+        );
     }
 
     #[cfg(feature = "ffmpeg")]
