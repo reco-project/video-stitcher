@@ -2494,6 +2494,7 @@ fn main() -> anyhow::Result<()> {
     quiet_libva_info_by_default();
     let _tracing_guard = init_tracing();
     install_panic_hook();
+    reco_io::system::raise_open_file_limit(4096);
     reco_io::init();
 
     let mut gpu = select_preview_gpu()?;
@@ -3152,6 +3153,7 @@ fn main() -> anyhow::Result<()> {
         // (PathBuf, channel, AtomicBool, Weak) cross the boundary.
         let app_weak_bg = app_weak.clone();
         std::thread::spawn(move || {
+            let _sleep_guard = reco_io::system::SleepInhibitor::acquire("Reco GUI calibration");
             let app_weak_progress = app_weak_bg.clone();
             let config = reco_calibrate::CalibrationConfig {
                 num_frames: cal_frames,
@@ -4129,6 +4131,7 @@ fn main() -> anyhow::Result<()> {
         let output_for_thread = output.clone();
         let calibration_path = s.calibration_path.clone();
         let handle = std::thread::spawn(move || {
+            let _sleep_guard = reco_io::system::SleepInhibitor::acquire("Reco GUI export");
             // Close the preview connections before opening output inputs, off the UI thread.
             drop(preview_cleanup);
             let outcome = crate::export::run_export(

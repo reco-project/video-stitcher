@@ -885,6 +885,7 @@ fn main() -> anyhow::Result<()> {
     #[cfg(not(feature = "profiling"))]
     init_tracing(verbosity);
     install_panic_hook();
+    reco_io::system::raise_open_file_limit(4096);
 
     if !matches!(cli.command, Commands::Info { .. }) {
         log::info!("{}", format_startup_banner());
@@ -955,6 +956,7 @@ fn main() -> anyhow::Result<()> {
             benchmark_json,
         } => {
             let window = reco_io::ProcessingWindow::from_bounds(start_time, end_time)?;
+            let _sleep_guard = reco_io::system::SleepInhibitor::acquire("Reco CLI export");
             stitch::run_stitch(
                 stitch::StitchArgs {
                     inputs: &inputs,
@@ -1145,7 +1147,10 @@ fn main() -> anyhow::Result<()> {
             )
         }
 
-        Commands::Calibrate(args) => calibrate::run_calibrate(args, &interrupted),
+        Commands::Calibrate(args) => {
+            let _sleep_guard = reco_io::system::SleepInhibitor::acquire("Reco CLI calibration");
+            calibrate::run_calibrate(args, &interrupted)
+        }
 
         Commands::Info { json } => info::run_info(json),
     }

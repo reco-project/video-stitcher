@@ -39,6 +39,7 @@ mod live_sync;
 pub mod lookahead;
 pub mod output;
 pub mod source;
+pub mod system;
 pub mod window;
 
 #[cfg(feature = "ffmpeg")]
