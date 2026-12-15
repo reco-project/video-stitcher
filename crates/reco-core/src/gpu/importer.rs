@@ -1363,7 +1363,7 @@ impl NativeImporter {
             .get_or_insert_with(reco_interop::dmabuf::DmaBufTextureCache::new);
         for (cam, f) in cameras.iter().enumerate() {
             cache
-                .ensure_imported(gpu, f.info())
+                .ensure_imported(gpu, f)
                 .map_err(|e| format!("camera {cam} NVMM DMA-BUF import: {e}"))?;
         }
         Ok(cameras
@@ -1384,7 +1384,7 @@ impl NativeImporter {
             .iter()
             .enumerate()
             .map(|(c, f)| {
-                reco_interop::dmabuf::import_dmabuf(gpu, f.info())
+                reco_interop::dmabuf::import_dmabuf(gpu, f)
                     .map_err(|e| format!("camera {c} DMA-BUF import: {e}"))
             })
             .collect()

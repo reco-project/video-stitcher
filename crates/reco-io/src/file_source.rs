@@ -439,7 +439,7 @@ fn probe_camera_native(
                 expected_sample
             ));
         }
-        if let Err(error) = reco_interop::dmabuf::probe_dmabuf_import(gpu, frame.info()) {
+        if let Err(error) = reco_interop::dmabuf::probe_dmabuf_import(gpu, &frame) {
             return Err(format!(
                 "camera {camera}: VAAPI DMA-BUF Vulkan probe failed ({error})"
             ));

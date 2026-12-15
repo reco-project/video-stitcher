@@ -405,7 +405,7 @@ pub fn create_nv12_shared_texture(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{
         Once,
@@ -423,7 +423,9 @@ mod tests {
         fn log(&self, record: &log::Record<'_>) {
             if self.enabled(record.metadata()) {
                 eprintln!("{}: {}", record.target(), record.args());
-                if (record.level() == log::Level::Error && record.target().starts_with("wgpu"))
+                if (record.level() == log::Level::Error
+                    && (record.target().starts_with("wgpu")
+                        || format!("{}", record.args()).contains("VALIDATION")))
                     || record.target().contains("reco_interop::cuda")
                 {
                     self.0.fetch_add(1, Ordering::Relaxed);
@@ -434,12 +436,16 @@ mod tests {
         fn flush(&self) {}
     }
 
-    fn capture_validation_errors() {
+    pub(crate) fn capture_validation_errors() {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
             log::set_logger(&VALIDATION).unwrap();
             log::set_max_level(log::LevelFilter::Warn);
         });
+    }
+
+    pub(crate) fn validation_error_count() -> usize {
+        VALIDATION.0.load(Ordering::Relaxed)
     }
 
     #[test]
