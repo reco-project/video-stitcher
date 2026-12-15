@@ -23,6 +23,22 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Hint NVIDIA Optimus hybrid-graphics drivers on Windows to select the
+/// high-performance GPU so DX12 and D3D11VA bind to the discrete adapter.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static NvOptimusEnablement: u32 = 1;
+
+/// Hint AMD PowerXpress / Switchable Graphics drivers on Windows to select the
+/// high-performance GPU so DX12 and D3D11VA bind to the discrete adapter.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 /// Effective CLI log verbosity derived from `-v`/`-q` and command mode when `RUST_LOG` is unset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LogVerbosity {

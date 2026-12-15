@@ -146,7 +146,7 @@ fn gpu_ready_for_decode_path(id: &str, gpu: &reco_core::gpu::GpuContext) -> bool
     match id {
         "linux-cuda" => gpu.supports_cuda_zero_copy(),
         "linux-vaapi" => gpu.supports_dmabuf_zero_copy(),
-        "windows-d3d11va" => gpu.is_dx12(),
+        "windows-d3d11va" => gpu.is_dx12() && !gpu.is_software_adapter(),
         "macos-videotoolbox" => gpu.is_metal(),
         _ => false,
     }

@@ -38,6 +38,7 @@ fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
         Backend::Host {
             software_decode: true,
             format: HostFormat::Yuv420p,
+            d3d11_adapter_index: None,
         },
     );
     source.stream = Some(Restartable::from_receiver(rx));
@@ -357,6 +358,7 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
         Backend::Host {
             software_decode: true,
             format: HostFormat::Yuv420p,
+            d3d11_adapter_index: None,
         },
         &[true],
         &[],

@@ -48,6 +48,22 @@ use crate::playback::{PlayState, Playback};
 use crate::preview::PreviewBridge;
 use crate::toast::{Severity, ToastManager};
 
+/// Hint NVIDIA Optimus hybrid-graphics drivers on Windows to select the
+/// high-performance GPU so DX12 and D3D11VA bind to the discrete adapter.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static NvOptimusEnablement: u32 = 1;
+
+/// Hint AMD PowerXpress / Switchable Graphics drivers on Windows to select the
+/// high-performance GPU so DX12 and D3D11VA bind to the discrete adapter.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 slint::include_modules!();
 
 /// Default preview viewport dimensions (used before the first

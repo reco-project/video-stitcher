@@ -21,6 +21,10 @@ pub use hw_frame::D3d11Frame;
 pub use hw_frame::VaapiFrame;
 #[cfg(all(target_os = "macos", feature = "gpu"))]
 pub use hw_frame::VtFrame;
+#[cfg(all(feature = "gpu", target_os = "windows"))]
+pub(crate) use hw_frame::create_shared_d3d11_hw_device_for_gpu;
+#[cfg(all(feature = "gpu", target_os = "windows"))]
+use hw_frame::retained_d3d11_device_from_ref;
 #[cfg(feature = "gpu")]
 pub use hw_frame::{GpuFrame, HwFrame};
 pub use hw_frame::{SharedHwDevice, create_shared_hw_device};
@@ -376,12 +380,12 @@ impl VideoDecoder {
     ///
     /// Set `RECO_NO_HWACCEL=1` to force software decode.
     pub fn open(path: &Path) -> Result<Self, DecodeError> {
-        Self::open_with_options(path, None, false)
+        Self::open_with_options(path, None, false, None)
     }
 
     /// Open a video file with software decode forced (never touches a GPU).
     pub fn open_software(path: &Path) -> Result<Self, DecodeError> {
-        Self::open_with_options(path, None, true)
+        Self::open_with_options(path, None, true, None)
     }
 
     /// Open a video file attached to a pre-created shared hardware device (e.g. D3D11VA).
@@ -389,17 +393,18 @@ impl VideoDecoder {
         path: &Path,
         shared: &SharedHwDevice,
     ) -> Result<Self, DecodeError> {
-        Self::open_with_options(path, Some(shared), false)
+        Self::open_with_options(path, Some(shared), false, None)
     }
 
     pub(crate) fn open_with_options(
         path: &Path,
         shared: Option<&SharedHwDevice>,
         force_software: bool,
+        d3d11_adapter_index: Option<u32>,
     ) -> Result<Self, DecodeError> {
         crate::init();
         let ictx = input(path)?;
-        Self::from_input_context(ictx, shared, force_software, false)
+        Self::from_input_context(ictx, shared, force_software, false, d3d11_adapter_index)
     }
 
     pub(crate) fn from_live_input(
@@ -407,7 +412,7 @@ impl VideoDecoder {
         software: bool,
         audio: Option<super::live_audio::LiveAudio>,
     ) -> Result<Self, DecodeError> {
-        let mut dec = Self::from_input_context(input, None, software, true)?;
+        let mut dec = Self::from_input_context(input, None, software, true, None)?;
         dec.live_audio = audio;
         Ok(dec)
     }
@@ -417,6 +422,7 @@ impl VideoDecoder {
         shared_device: Option<&SharedHwDevice>,
         force_software: bool,
         live: bool,
+        d3d11_adapter_index: Option<u32>,
     ) -> Result<Self, DecodeError> {
         let stream = ictx
             .streams()
@@ -432,7 +438,7 @@ impl VideoDecoder {
             } else if let Some(shared) = shared_device {
                 attach_shared_hw_device(&mut context, shared)
             } else {
-                try_hwaccel(&mut context)
+                try_hwaccel(&mut context, d3d11_adapter_index)
             };
         let hw_device_ref = OwnedHwDeviceRef(raw_device_ref);
 
@@ -618,6 +624,16 @@ impl VideoDecoder {
 
     pub(crate) fn shared_hw_device(&self) -> Option<SharedHwDevice> {
         SharedHwDevice::from_device_ref(self.hw_device_ref.as_ptr(), self.backend)
+    }
+
+    #[cfg(all(feature = "gpu", target_os = "windows"))]
+    pub(crate) fn d3d11_adapter_luid(&self) -> Option<reco_interop::gpu::AdapterLuid> {
+        if self.backend != DecodeBackend::D3d11va {
+            return None;
+        }
+        retained_d3d11_device_from_ref(self.hw_device_ref.as_ptr())?
+            .adapter_luid()
+            .ok()
     }
 
     pub(crate) fn set_fixed_color(&mut self, full_range: bool, color: super::ColorMetadata) {
@@ -3100,7 +3116,7 @@ pub(crate) mod tests {
         let failures = Arc::new(AtomicUsize::new(0));
         let (_guard, ictx) =
             open_fake_gvfs_input(data, ffmpeg::error::ESPIPE, Arc::clone(&failures));
-        let mut dec = VideoDecoder::from_input_context(ictx, None, true, false).unwrap();
+        let mut dec = VideoDecoder::from_input_context(ictx, None, true, false, None).unwrap();
         assert!(dec.is_seekable());
         for _ in 0..6 {
             assert!(dec.next_frame().unwrap().is_some());

@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 use crate::format::GpuPixelFormat;
-use crate::gpu::GpuContext;
+use crate::gpu::{AdapterLuid, DxgiAdapterEntry, GpuContext, find_dxgi_adapter_index_by_luid};
 
 use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -43,7 +43,10 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIResource1;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+    IDXGIDevice, IDXGIFactory1, IDXGIResource1,
+};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent, WaitForSingleObject};
 use windows::core::{Interface, PCWSTR};
 
@@ -110,6 +113,64 @@ impl RetainedD3d11Device {
             device: ID3D11Device::clone(&borrowed),
         })
     }
+
+    /// Query the DXGI adapter LUID of this retained D3D11 device.
+    pub fn adapter_luid(&self) -> Result<AdapterLuid, D3d11InteropError> {
+        d3d11_device_adapter_luid(&self.device)
+    }
+}
+
+/// Enumerate DXGI adapters via `IDXGIFactory1::EnumAdapters1` and return the
+/// raw DXGI index of the hardware adapter matching `target_luid`.
+///
+/// The returned index matches the numeric device string (`"0"`, `"1"`, ...)
+/// that FFmpeg's D3D11VA backend passes via `atoi(device)` to
+/// `IDXGIFactory2::EnumAdapters`. Software/WARP adapters are skipped.
+pub fn dxgi_adapter_index_for_luid(
+    target_luid: AdapterLuid,
+) -> Result<Option<u32>, D3d11InteropError> {
+    // SAFETY: `CreateDXGIFactory1` creates a fresh COM `IDXGIFactory1` instance.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
+        .map_err(|e| D3d11InteropError::Dxgi(format!("CreateDXGIFactory1: {e}")))?;
+    let mut entries = Vec::new();
+    for index in 0u32.. {
+        // SAFETY: `factory` is a live `IDXGIFactory1` and `index` enumerates sequentially.
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(e) => {
+                return Err(D3d11InteropError::Dxgi(format!(
+                    "IDXGIFactory1::EnumAdapters1({index}): {e}"
+                )));
+            }
+        };
+        // SAFETY: `adapter` is a live `IDXGIAdapter1` returned by `EnumAdapters1`.
+        let desc = unsafe { adapter.GetDesc1() }
+            .map_err(|e| D3d11InteropError::Dxgi(format!("IDXGIAdapter1::GetDesc1: {e}")))?;
+        let is_software = DXGI_ADAPTER_FLAG(desc.Flags as i32).contains(DXGI_ADAPTER_FLAG_SOFTWARE);
+        entries.push(DxgiAdapterEntry {
+            index,
+            luid: AdapterLuid::new(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart),
+            is_software,
+        });
+    }
+    Ok(find_dxgi_adapter_index_by_luid(&entries, target_luid))
+}
+
+fn d3d11_device_adapter_luid(device: &ID3D11Device) -> Result<AdapterLuid, D3d11InteropError> {
+    let dxgi_device: IDXGIDevice = device
+        .cast()
+        .map_err(|e| D3d11InteropError::Dxgi(format!("QueryInterface(IDXGIDevice): {e}")))?;
+    // SAFETY: `dxgi_device` is a live COM interface backed by `device`.
+    let adapter = unsafe { dxgi_device.GetAdapter() }
+        .map_err(|e| D3d11InteropError::Dxgi(format!("IDXGIDevice::GetAdapter: {e}")))?;
+    // SAFETY: `adapter` is a live `IDXGIAdapter` returned by `GetAdapter`.
+    let desc = unsafe { adapter.GetDesc() }
+        .map_err(|e| D3d11InteropError::Dxgi(format!("IDXGIAdapter::GetDesc: {e}")))?;
+    Ok(AdapterLuid::new(
+        desc.AdapterLuid.HighPart,
+        desc.AdapterLuid.LowPart,
+    ))
 }
 
 /// Shared keep-alive pin so `D3d11CameraFrame` can be cloned across async GPU copies.
@@ -542,6 +603,8 @@ pub struct D3d11StagingPool {
     /// wgpu device and queue, needed for DX12 shared-handle import and GPU-side fence sync.
     wgpu_device: wgpu::Device,
     wgpu_queue: wgpu::Queue,
+    /// DXGI adapter LUID of `wgpu_device`; FFmpeg's D3D11 decode device must match it.
+    dx12_adapter_luid: AdapterLuid,
     source_sizes: Vec<(u32, u32)>,
     /// Number of complete frame-set slots.
     n_slots: usize,
@@ -567,6 +630,12 @@ impl D3d11StagingPool {
         if !gpu.is_dx12() {
             return Err(D3d11InteropError::NotDx12);
         }
+        if gpu.is_software_adapter() {
+            return Err(D3d11InteropError::Dxgi(
+                "DX12 adapter is a software renderer (WARP); D3D11VA zero-copy requires a hardware GPU".into(),
+            ));
+        }
+        let dx12_adapter_luid = gpu.dx12_adapter_luid().ok_or(D3d11InteropError::NotDx12)?;
 
         if source_sizes.is_empty()
             || pixel_formats.len() != source_sizes.len()
@@ -601,6 +670,7 @@ impl D3d11StagingPool {
         Ok(Self {
             wgpu_device: gpu.device().clone(),
             wgpu_queue: gpu.queue().clone(),
+            dx12_adapter_luid,
             source_sizes: source_sizes.to_vec(),
             n_slots,
             pixel_formats: pixel_formats.to_vec(),
@@ -666,6 +736,22 @@ impl D3d11StagingPool {
     }
 
     fn init_with_device(&mut self, device: ID3D11Device) -> Result<(), D3d11InteropError> {
+        // Verify FFmpeg's D3D11 device lives on the same DXGI adapter as wgpu's
+        // DX12 device before attempting OpenSharedHandle (cross-adapter NT handles
+        // fail with E_HANDLE / 0x80070006 on hybrid-graphics laptops).
+        let d3d11_luid = d3d11_device_adapter_luid(&device)?;
+        if d3d11_luid != self.dx12_adapter_luid {
+            log::warn!(
+                "D3D11VA staging pool adapter LUID mismatch: D3D11 device is {d3d11_luid}, \
+                 DX12 render device is {}; cross-adapter shared handles are unsupported",
+                self.dx12_adapter_luid
+            );
+            return Err(D3d11InteropError::Dxgi(format!(
+                "D3D11 decode adapter LUID ({d3d11_luid}) does not match DX12 render adapter LUID ({})",
+                self.dx12_adapter_luid
+            )));
+        }
+
         // Enable multithread protection on FFmpeg's device. FFmpeg's decode
         // threads and our staging thread share the immediate context. D3D11
         // immediate contexts are single-threaded by default; this adds an
@@ -1319,5 +1405,77 @@ mod tests {
                 assert!(validate_source(&bad, 0, (1920, 1080), format).is_err());
             }
         }
+    }
+
+    #[test]
+    fn dxgi_luid_roundtrip_and_mismatch_guard() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11CreateDevice,
+        };
+
+        let Some(gpu) = crate::gpu::test_support::gpu_or_skip() else {
+            return;
+        };
+        if !gpu.is_dx12() {
+            return;
+        }
+        let dx12_luid = gpu
+            .dx12_adapter_luid()
+            .expect("DX12 context must report adapter LUID");
+        if gpu.is_software_adapter() {
+            assert!(!gpu.supports_zero_copy());
+            assert_eq!(dxgi_adapter_index_for_luid(dx12_luid).unwrap(), None);
+            assert!(D3d11StagingPool::new(&gpu, &[(64, 64)], 1, &[GpuPixelFormat::Nv12]).is_err());
+            return;
+        }
+
+        let index = dxgi_adapter_index_for_luid(dx12_luid)
+            .expect("DXGI enumeration")
+            .expect("hardware DXGI adapter matching DX12 LUID");
+        assert_eq!(
+            dxgi_adapter_index_for_luid(AdapterLuid::new(i32::MAX, u32::MAX))
+                .expect("DXGI enumeration for bogus LUID"),
+            None
+        );
+
+        // Create a D3D11 device on the matched DXGI adapter index and verify LUID parity.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.expect("CreateDXGIFactory1");
+        let adapter = unsafe { factory.EnumAdapters1(index) }.expect("EnumAdapters1(index)");
+        let mut device = None;
+        unsafe {
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                Default::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .expect("D3D11CreateDevice on matched adapter");
+        }
+        let device = device.expect("D3D11 device");
+        assert_eq!(
+            d3d11_device_adapter_luid(&device).expect("D3D11 adapter LUID"),
+            dx12_luid
+        );
+
+        // Defense-in-depth: staging pool rejects a D3D11 device whose LUID differs from DX12.
+        let mut pool =
+            D3d11StagingPool::new(&gpu, &[(64, 64)], 1, &[GpuPixelFormat::Nv12]).unwrap();
+        pool.dx12_adapter_luid = AdapterLuid::new(
+            dx12_luid.high.wrapping_add(1),
+            dx12_luid.low.wrapping_add(1),
+        );
+        let err = pool
+            .init_with_device(device)
+            .expect_err("mismatched adapter LUID must fail before OpenSharedHandle");
+        assert!(
+            matches!(err, D3d11InteropError::Dxgi(ref msg) if msg.contains("does not match DX12 render adapter LUID")),
+            "unexpected error: {err}"
+        );
     }
 }

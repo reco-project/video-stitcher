@@ -35,6 +35,7 @@ pub(super) enum Backend {
     Host {
         software_decode: bool,
         format: HostFormat,
+        d3d11_adapter_index: Option<u32>,
     },
     #[cfg(feature = "gpu")]
     Native(NativeDelivery),
@@ -137,6 +138,17 @@ impl Backend {
         None
     }
 
+    fn d3d11_adapter_index(&self) -> Option<u32> {
+        match self {
+            Self::Host {
+                d3d11_adapter_index,
+                ..
+            } => *d3d11_adapter_index,
+            #[cfg(feature = "gpu")]
+            Self::Native(_) => None,
+        }
+    }
+
     #[cfg(all(feature = "gpu", target_os = "windows"))]
     pub(super) fn d3d11_device(&self) -> Option<reco_core::source::RetainedD3d11Device> {
         if let Self::Native(delivery) = self {
@@ -223,6 +235,7 @@ struct SegmentChain<'a> {
     current: usize,
     decoder: Option<VideoDecoder>,
     shared_device: Option<SharedHwDevice>,
+    d3d11_adapter_index: Option<u32>,
     force_software: bool,
     counters: Arc<DecodeCounters>,
 }
@@ -239,6 +252,7 @@ impl<'a> SegmentChain<'a> {
             current: start_segment,
             decoder: None,
             shared_device: backend.shared_hw_device(),
+            d3d11_adapter_index: backend.d3d11_adapter_index(),
             force_software: backend.force_software(),
             counters,
         };
@@ -255,6 +269,7 @@ impl<'a> SegmentChain<'a> {
             path,
             self.shared_device.as_ref(),
             self.force_software,
+            self.d3d11_adapter_index,
         )?;
         if self.shared_device.is_none() {
             self.shared_device = dec.shared_hw_device();
