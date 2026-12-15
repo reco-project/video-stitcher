@@ -46,8 +46,8 @@ reco-autocam = { path = "../reco-autocam", optional = true, default-features = f
 slint = { version = "~1.15", default-features = false, features = ["std", "backend-winit", "renderer-femtovg-wgpu", "renderer-software", "accessibility", "compat-1-2", "unstable-wgpu-28"] }
 rfd = "0.15"
 pollster = "1.0"
-# M2 tracing migration: tracing-subscriber replaces env_logger.
-# tracing-log bridges legacy `log::*` calls to the tracing pipeline.
+# tracing-subscriber (with its `tracing-log` feature) bridges `log::*`
+# macro calls from library crates into a single structured stream.
 log = "0.4"
 anyhow = "1"
 arboard = { version = "3", default-features = false }
@@ -58,7 +58,6 @@ uuid = { version = "1", features = ["v4"] }
 serde_json = "1"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-tracing-log = { workspace = true }
 tracing-chrome = { version = "0.7", optional = true }
 
 # DirectML EP (Windows-only, see reco-detect/src/ort_session.rs) needs the

@@ -99,10 +99,12 @@ mod tests {
         };
         let guard = crate::init_tracing();
         if mode == "unset" || mode == "existing" {
+            assert_eq!(log::max_level(), log::LevelFilter::Info);
             assert!(guard._chrome.is_none());
             assert!(super::active_trace_path().is_none());
             return;
         }
+        assert_eq!(log::max_level(), log::LevelFilter::Debug);
         assert!(guard._chrome.is_some());
         assert!(super::active_trace_path().is_some());
         reco_core::profile_scope!("preview_render_frame");

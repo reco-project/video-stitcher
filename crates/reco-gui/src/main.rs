@@ -2266,9 +2266,18 @@ struct TracingGuard {
 /// reports arrive as one structured event stream instead of two
 /// loggers writing to the same stderr.
 fn init_tracing() -> TracingGuard {
+    #[cfg(not(debug_assertions))]
+    let log_path = log_file_path();
+    #[cfg(debug_assertions)]
+    let log_path = None;
+    init_tracing_with_log_path(log_path)
+}
+
+fn init_tracing_with_log_path(
+    #[cfg_attr(debug_assertions, allow(unused_variables))] log_path: Option<PathBuf>,
+) -> TracingGuard {
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
-    let _ = tracing_log::LogTracer::init();
     let make_filter = || {
         EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| EnvFilter::new("info,ort::logging=warn"))
@@ -2290,7 +2299,7 @@ fn init_tracing() -> TracingGuard {
     // In release builds, write logs to a file so bug reports have context.
     // Debug builds just use stderr.
     #[cfg(not(debug_assertions))]
-    if let Some(log_path) = log_file_path() {
+    if let Some(log_path) = log_path {
         if let Some(parent) = log_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -2403,12 +2412,16 @@ fn log_file_path() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Panic hook: emit panic location + payload as a `tracing::error!`
-/// before the default hook runs, so a user-reported log file contains
-/// the panic context alongside surrounding events.
+/// Panic hook: emit panic thread, location, payload, and backtrace as a
+/// `tracing::error!` before the default hook runs, so a user-reported log file
+/// contains the panic context alongside surrounding events.
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_owned();
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -2420,10 +2433,13 @@ fn install_panic_hook() {
         } else {
             "<non-string panic payload>".into()
         };
+        let backtrace = std::backtrace::Backtrace::force_capture();
         tracing::error!(
             target: "panic",
+            thread = %thread,
             location = %location,
             payload = %payload,
+            backtrace = %backtrace,
             "panic caught by tracing panic hook"
         );
         default_hook(info);
@@ -5261,4 +5277,69 @@ pub(crate) fn headless_workspace() -> (
     let app = RecoApp::new().unwrap();
     app.show().unwrap();
     (app, window)
+}
+
+#[cfg(test)]
+mod logging_tests {
+    #[test]
+    fn gui_logging_subprocess_helper() {
+        let Ok(mode) = std::env::var("RECO_GUI_LOG_TEST_MODE") else {
+            return;
+        };
+        let log_path = std::env::var_os("RECO_GUI_LOG_TEST_FILE").map(std::path::PathBuf::from);
+        let _guard = crate::init_tracing_with_log_path(log_path);
+        match mode.as_str() {
+            "default" => {
+                assert_eq!(log::max_level(), log::LevelFilter::Info);
+            }
+            "panic_hook" => {
+                crate::install_panic_hook();
+                let res = std::thread::Builder::new()
+                    .name("gui-panic-worker".into())
+                    .spawn(|| panic!("boom-gui-panic"))
+                    .unwrap()
+                    .join();
+                assert!(res.is_err());
+            }
+            other => panic!("unknown test mode: {other}"),
+        }
+    }
+
+    #[test]
+    fn gui_logging_fastpath_and_panic_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |mode: &str| {
+            let log_file = dir.path().join(format!("gui-{mode}.log"));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "logging_tests::gui_logging_subprocess_helper",
+                    "--nocapture",
+                ])
+                .env("RECO_GUI_LOG_TEST_MODE", mode)
+                .env("RECO_GUI_LOG_TEST_FILE", &log_file)
+                .env_remove("RUST_LOG")
+                .env_remove("RECO_TRACE_PATH")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{mode} failed: {out:?}");
+            let file_text = std::fs::read_to_string(&log_file).unwrap_or_default();
+            format!(
+                "{}{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+                file_text
+            )
+        };
+
+        let _ = run("default");
+        let combined = run("panic_hook");
+        assert!(combined.contains("gui-panic-worker"), "output: {combined}");
+        assert!(combined.contains("boom-gui-panic"), "output: {combined}");
+        assert!(combined.contains("backtrace"), "output: {combined}");
+        assert!(
+            combined.contains("0:"),
+            "missing captured backtrace frame in output: {combined}"
+        );
+    }
 }

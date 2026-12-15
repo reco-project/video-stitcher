@@ -41,10 +41,8 @@ reco-io = { path = "../reco-io", features = ["ffmpeg"] }
 reco-autocam = { path = "../reco-autocam", optional = true, default-features = false }
 reco-calibrate = { path = "../reco-calibrate", features = ["io"] }
 clap = { version = "4", features = ["derive"] }
-# M2 tracing migration (deep-review-2026-04-18): tracing-subscriber replaces
-# env_logger. tracing-log bridges existing `log::*` macro calls in
-# reco-core / reco-io / reco-calibrate to the tracing pipeline so user
-# bug-report logs have a single structured source of truth.
+# tracing-subscriber (with its `tracing-log` feature) bridges `log::*`
+# macro calls from library crates into a single structured stream.
 log = "0.4"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -53,7 +51,6 @@ pollster = "1.0"
 winit = "0.30"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-tracing-log = { workspace = true }
 tracing-chrome = { version = "0.7", optional = true }
 ctrlc = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg"], optional = true }
