@@ -36,7 +36,9 @@ use crate::gpu::GpuContext;
 use crate::gpu::yuv_stack_packer::YuvStackPacker;
 use crate::log_throttle::LogThrottle;
 use crate::projection::coverage::controller::Controller;
-use crate::render::color::{ColorGrade, OutputColorMode, YuvColor, effective_delivery_matrix};
+use crate::render::color::{
+    ColorGrade, ColorMatchMode, OutputColorMode, YuvColor, effective_delivery_matrix,
+};
 use crate::sink::{DeliveryFormat, OutputSink, SinkError};
 use crate::source::StreamLayout;
 use crate::stitch::Executor;
@@ -302,6 +304,16 @@ impl Session {
     pub fn set_color_grade(&mut self, grade: ColorGrade) -> Result<(), SessionError> {
         self.executor.set_color_grade(grade)?;
         Ok(())
+    }
+
+    /// Active dynamic inter-camera color matching mode (`Off` or `Auto`).
+    pub fn color_match_mode(&self) -> ColorMatchMode {
+        self.executor.color_match_mode()
+    }
+
+    /// Enable or disable dynamic inter-camera exposure and color matching without recreating the session.
+    pub fn set_color_match_mode(&mut self, mode: ColorMatchMode) {
+        self.executor.set_color_match_mode(mode);
     }
 
     /// Configure clockwise source camera rotations (`0`, `90`, `180`, `270` degrees).

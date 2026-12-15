@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+pub use super::color_match::{ColorMatchError, ColorMatchMode};
 pub use reco_interop::format::{
     ColorPrimaries, ColorTransfer, YuvColor, YuvMatrix, YuvSampleFormat,
 };

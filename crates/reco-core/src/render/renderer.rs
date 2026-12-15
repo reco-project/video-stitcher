@@ -133,9 +133,10 @@ pub(crate) fn write_video_plane(
 }
 
 pub(crate) fn video_texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let stage = wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
     let texture_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility: stage,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension: wgpu::TextureViewDimension::D2,
@@ -151,7 +152,7 @@ pub(crate) fn video_texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayo
             texture_entry(2),
             wgpu::BindGroupLayoutEntry {
                 binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: stage,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },

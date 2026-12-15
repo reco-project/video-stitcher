@@ -302,6 +302,18 @@
           "possible_values": []
         },
         {
+          "id": "color_match",
+          "short": null,
+          "long": "--color-match",
+          "positional": false,
+          "required": false,
+          "help": "Dynamic inter-camera exposure and color matching: off (default) or auto",
+          "defaults": [
+            "off"
+          ],
+          "possible_values": []
+        },
+        {
           "id": "quality",
           "short": null,
           "long": "--quality",
@@ -694,6 +706,18 @@
           "help": "Single-pass color grading preset: none (default), daylight, harsh-sun, night, indoor, or vivid",
           "defaults": [
             "none"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "color_match",
+          "short": null,
+          "long": "--color-match",
+          "positional": false,
+          "required": false,
+          "help": "Dynamic inter-camera exposure and color matching: off (default) or auto",
+          "defaults": [
+            "off"
           ],
           "possible_values": []
         }

@@ -1,10 +1,16 @@
 //! CPU software stitching backend: validated calibration and float spherical gather.
 
-use crate::calibration::Calibration;
+use std::sync::Mutex;
+
+use crate::calibration::{Calibration, Framing, Lens};
 use crate::geometry::RenderPose;
 use crate::projection::SphericalMap;
 use crate::render::color::{
     ColorGrade, OutputColorMode, YuvColor, YuvSampleFormat, YuvToRgb, apply_output_color,
+};
+use crate::render::color_match::{
+    CameraColorTransform, ColorMatchMode, ColorMatchSolver, DEFAULT_UPDATE_INTERVAL, OverlapTable,
+    VALID_Y_MAX, VALID_Y_MIN, apply_color_transfer_f64, rgb_to_yuv_f64,
 };
 use crate::render::planes::{Nv12Planes, P010Planes, Yuv420pPlanes};
 use crate::render::viewport::ViewportSize;
@@ -27,6 +33,107 @@ const RGSS_OFFSETS: [(f64, f64); 4] = [
     (0.375, 0.125),
 ];
 
+pub(crate) struct CpuColorMatchState {
+    mode: ColorMatchMode,
+    update_interval: u32,
+    frames_since_gather: u32,
+    warm_started: bool,
+    cached_key: Option<(Vec<crate::projection::RigCamera>, Vec<Lens>, Framing)>,
+    table: OverlapTable,
+    solver: ColorMatchSolver,
+}
+
+impl CpuColorMatchState {
+    fn new(cam_count: usize) -> Self {
+        Self {
+            mode: ColorMatchMode::Off,
+            update_interval: DEFAULT_UPDATE_INTERVAL,
+            frames_since_gather: 0,
+            warm_started: false,
+            cached_key: None,
+            table: OverlapTable::empty(cam_count),
+            solver: ColorMatchSolver::new(cam_count),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.warm_started = false;
+        self.frames_since_gather = 0;
+        self.solver.reset();
+    }
+
+    fn set_mode(&mut self, mode: ColorMatchMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.reset();
+        }
+    }
+
+    fn invalidate_calibration(&mut self) {
+        self.cached_key = None;
+        self.reset();
+    }
+
+    fn prepare_transforms(
+        &mut self,
+        rig: &crate::projection::CameraRig,
+        calib: &Calibration,
+        layout: &StreamLayout,
+        disp_sizes: &[(u32, u32)],
+        samplers: &[impl Fn(f64, f64) -> [f64; 3]],
+    ) -> Vec<CameraColorTransform> {
+        let cam_count = rig.cameras.len();
+        if self.mode == ColorMatchMode::Off || cam_count < 2 {
+            return vec![CameraColorTransform::IDENTITY; cam_count];
+        }
+        let key_hit = self.cached_key.as_ref().is_some_and(|(cams, lenses, fr)| {
+            *cams == rig.cameras && *lenses == calib.lenses && *fr == calib.framing
+        });
+        if !key_hit {
+            self.table = OverlapTable::from_calibration(calib);
+            self.cached_key = Some((rig.cameras.clone(), calib.lenses.clone(), calib.framing));
+            self.solver = ColorMatchSolver::new(self.table.cam_count());
+            self.reset();
+        }
+        if self.table.is_empty() {
+            return vec![CameraColorTransform::IDENTITY; cam_count];
+        }
+        let due = !self.warm_started || self.frames_since_gather >= self.update_interval;
+        if due {
+            let mut samples = vec![[0.0f32; 4]; self.table.total_slots()];
+            for (c, &(base, count)) in self.table.camera_ranges().iter().enumerate() {
+                if count == 0 || c >= layout.cameras.len() {
+                    continue;
+                }
+                let binding = layout.cameras[c];
+                let disp = disp_sizes[binding.stream];
+                let sampler = &samplers[binding.stream];
+                for local_idx in 0..count {
+                    let slot = base + local_idx;
+                    let local_uv = self.table.sample_uvs()[slot];
+                    let mapped =
+                        binding.map_uv(f64::from(local_uv[0]), f64::from(local_uv[1]), disp);
+                    let rgb = sampler(mapped[0], mapped[1]);
+                    let yuv = rgb_to_yuv_f64(rgb);
+                    let y = yuv[0] as f32;
+                    let valid = if (VALID_Y_MIN..=VALID_Y_MAX).contains(&y) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    samples[slot] = [y, yuv[1] as f32, yuv[2] as f32, valid];
+                }
+            }
+            self.solver.update_from_samples(&self.table, &samples);
+            self.warm_started = true;
+            self.frames_since_gather = 0;
+        } else {
+            self.frames_since_gather = self.frames_since_gather.saturating_add(1);
+        }
+        self.solver.transforms().to_vec()
+    }
+}
+
 /// CPU software backend: pure Rust, wgpu-free.
 pub struct CpuExecutor {
     pub(crate) calib: Calibration,
@@ -37,6 +144,8 @@ pub struct CpuExecutor {
     pub(crate) color_grade: ColorGrade,
     pub(crate) output_chart_override: Option<SphericalMap>,
     pub(crate) orientations: Vec<u32>,
+    color_match_mode: ColorMatchMode,
+    color_match: Mutex<CpuColorMatchState>,
 }
 
 impl CpuExecutor {
@@ -58,6 +167,7 @@ impl CpuExecutor {
             .validate(calib.projection.camera_count(), true)
             .map_err(StitchError::InvalidConfig)?;
         let orientations = vec![0; stream_layout.stream_sizes.len()];
+        let cam_count = calib.projection.camera_count();
         Ok(Self {
             calib,
             viewport_size,
@@ -70,6 +180,8 @@ impl CpuExecutor {
             color_grade: ColorGrade::IDENTITY,
             output_chart_override: None,
             orientations,
+            color_match_mode: ColorMatchMode::Off,
+            color_match: Mutex::new(CpuColorMatchState::new(cam_count)),
         })
     }
 
@@ -85,7 +197,13 @@ impl CpuExecutor {
 
     /// Configure source YUV colourimetry, matrix, range, and sample storage.
     pub fn set_source_color(&mut self, color: YuvColor) {
-        self.color = color;
+        if self.color != color {
+            self.color = color;
+            self.color_match
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
+        }
     }
 
     /// Configure output colour transfer mode (passthrough or single-pass HDR-to-SDR tone-mapping).
@@ -106,10 +224,43 @@ impl CpuExecutor {
         Ok(())
     }
 
+    /// Active dynamic inter-camera color matching mode (`Off` or `Auto`).
+    pub fn color_match_mode(&self) -> ColorMatchMode {
+        self.color_match_mode
+    }
+
+    /// Enable or disable dynamic inter-camera exposure and color matching dynamically.
+    ///
+    /// Resets smoothed solver state to identity whenever the mode changes.
+    pub fn set_color_match_mode(&mut self, mode: ColorMatchMode) {
+        if self.color_match_mode != mode {
+            self.color_match_mode = mode;
+            self.color_match
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_mode(mode);
+        }
+    }
+
+    pub(crate) fn apply_calibration(&mut self, calibration: Calibration) {
+        self.calib = calibration;
+        self.color_match
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_calibration();
+    }
+
     /// Configure clockwise source camera rotations (`0`, `90`, `180`, `270` degrees).
     pub fn set_camera_rotations(&mut self, rotations: &[i32]) -> Result<(), StitchError> {
-        self.orientations = validate_camera_rotations(&self.stream_layout, rotations, true)
+        let new_orientations = validate_camera_rotations(&self.stream_layout, rotations, true)
             .map_err(StitchError::InvalidConfig)?;
+        if self.orientations != new_orientations {
+            self.orientations = new_orientations;
+            self.color_match
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
+        }
         Ok(())
     }
 
@@ -179,6 +330,10 @@ impl CpuExecutor {
         self.stitch_chart_p010(planes, chart)
     }
 
+    fn active_color_match(&self) -> Option<&Mutex<CpuColorMatchState>> {
+        (self.color_match_mode != ColorMatchMode::Off).then_some(&self.color_match)
+    }
+
     pub(crate) fn stitch_chart_nv12(
         &self,
         planes: &[Nv12Planes<'_>],
@@ -194,6 +349,7 @@ impl CpuExecutor {
             self.color,
             self.output_color_mode,
             self.color_grade,
+            self.active_color_match(),
         )
     }
 
@@ -212,6 +368,7 @@ impl CpuExecutor {
             self.color,
             self.output_color_mode,
             self.color_grade,
+            self.active_color_match(),
         )
     }
 
@@ -230,6 +387,7 @@ impl CpuExecutor {
             self.color,
             self.output_color_mode,
             self.color_grade,
+            self.active_color_match(),
         )
     }
 }
@@ -298,6 +456,7 @@ pub(crate) fn stitch_chart_rgba(
     color: YuvColor,
     mode: OutputColorMode,
     grade: ColorGrade,
+    color_match: Option<&Mutex<CpuColorMatchState>>,
 ) -> Result<Vec<u8>, StitchError> {
     let conv = prepare_chart_inputs(
         chart,
@@ -334,6 +493,7 @@ pub(crate) fn stitch_chart_rgba(
         color,
         mode,
         grade,
+        color_match,
     ))
 }
 
@@ -349,6 +509,7 @@ pub(crate) fn stitch_chart_rgba_yuv420p(
     color: YuvColor,
     mode: OutputColorMode,
     grade: ColorGrade,
+    color_match: Option<&Mutex<CpuColorMatchState>>,
 ) -> Result<Vec<u8>, StitchError> {
     let conv = prepare_chart_inputs(
         chart,
@@ -387,6 +548,7 @@ pub(crate) fn stitch_chart_rgba_yuv420p(
         color,
         mode,
         grade,
+        color_match,
     ))
 }
 
@@ -402,6 +564,7 @@ pub(crate) fn stitch_chart_rgba_p010(
     color: YuvColor,
     mode: OutputColorMode,
     grade: ColorGrade,
+    color_match: Option<&Mutex<CpuColorMatchState>>,
 ) -> Result<Vec<u8>, StitchError> {
     let conv = prepare_chart_inputs(
         chart,
@@ -438,6 +601,7 @@ pub(crate) fn stitch_chart_rgba_p010(
         color,
         mode,
         grade,
+        color_match,
     ))
 }
 
@@ -455,6 +619,7 @@ fn stitch_with_chart(
     color: YuvColor,
     mode: OutputColorMode,
     grade: ColorGrade,
+    color_match: Option<&Mutex<CpuColorMatchState>>,
 ) -> Vec<u8> {
     if let crate::calibration::Projection::CameraRig(rig) = &calib.projection {
         stitch_camera_rig_rgba(
@@ -468,6 +633,7 @@ fn stitch_with_chart(
             color,
             mode,
             grade,
+            color_match,
         )
     } else {
         let in_map = calib
@@ -643,6 +809,7 @@ fn stitch_camera_rig_rgba(
     color: YuvColor,
     mode: OutputColorMode,
     grade: ColorGrade,
+    color_match: Option<&Mutex<CpuColorMatchState>>,
 ) -> Vec<u8> {
     stitch_camera_rig_rgba_inner(
         rig,
@@ -655,6 +822,7 @@ fn stitch_camera_rig_rgba(
         color,
         mode,
         grade,
+        color_match,
         true,
     )
 }
@@ -671,6 +839,7 @@ fn stitch_camera_rig_rgba_inner(
     color: YuvColor,
     mode: OutputColorMode,
     grade: ColorGrade,
+    color_match: Option<&Mutex<CpuColorMatchState>>,
     parallel: bool,
 ) -> Vec<u8> {
     let (out_w, out_h) = (viewport_size.width, viewport_size.height);
@@ -684,6 +853,16 @@ fn stitch_camera_rig_rgba_inner(
         .enumerate()
         .map(|(i, &sz)| displayed_stream_size(sz, orientations.get(i).copied().unwrap_or(0)))
         .collect();
+    let color_transforms: Option<Vec<CameraColorTransform>> = color_match.and_then(|cm| {
+        let transforms = cm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prepare_transforms(rig, calib, layout, &disp_sizes, samplers);
+        transforms
+            .iter()
+            .any(|t| !t.is_identity())
+            .then_some(transforms)
+    });
     let clamps: Vec<[f64; 4]> = layout
         .cameras
         .iter()
@@ -691,7 +870,7 @@ fn stitch_camera_rig_rgba_inner(
         .collect();
     let (dx_ndc, dy_ndc) = (0.5 / f64::from(out_w), -0.5 / f64::from(out_h));
 
-    let sample_cam = |s: crate::projection::camera_rig::RigSample, ndc: [f64; 2]| -> [f64; 3] {
+    let sample_raw = |s: crate::projection::camera_rig::RigSample, ndc: [f64; 2]| -> [f64; 3] {
         let binding = layout.cameras[s.camera];
         let disp = disp_sizes[binding.stream];
         let uv0 = binding.map_uv(s.uv[0], s.uv[1], disp);
@@ -702,34 +881,60 @@ fn stitch_camera_rig_rgba_inner(
                 .map(|uv| binding.map_uv(uv[0], uv[1], disp))
         };
         let sub = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0], a[1] - b[1]);
-        let rgb = sample_rgss(
+        sample_rgss(
             uv0,
             finite_diff(ndc, [dx_ndc, 0.0], project, sub, uv0),
             finite_diff(ndc, [0.0, dy_ndc], project, sub, uv0),
             (f64::from(disp.0), f64::from(disp.1)),
             |du, dv| clamped_tap(uv0, clamps[s.camera], du, dv),
             &samplers[binding.stream],
-        );
-        apply_output_color(rgb, color, mode, grade)
+        )
     };
 
-    render_rows(out_w, out_h, parallel, |px, py| {
-        let ndc = viewport_size.pixel_ndc(px, py);
-        match prep_chart.ndc_to_ray(ndc).map(|ray| prep_rig.eval_ray(ray)) {
-            Some(crate::projection::camera_rig::RigEval::Single(s)) => sample_cam(s, ndc),
-            Some(crate::projection::camera_rig::RigEval::Blend { samples, count }) => {
-                let mut acc = [0.0; 3];
-                for &s in &samples[..count] {
-                    let c = sample_cam(s, ndc);
-                    for k in 0..3 {
-                        acc[k] += c[k] * s.weight;
+    if let Some(transforms) = color_transforms.as_deref() {
+        let sample_cam = |s: crate::projection::camera_rig::RigSample, ndc: [f64; 2]| -> [f64; 3] {
+            let rgb = apply_color_transfer_f64(sample_raw(s, ndc), transforms[s.camera]);
+            apply_output_color(rgb, color, mode, grade)
+        };
+        render_rows(out_w, out_h, parallel, |px, py| {
+            let ndc = viewport_size.pixel_ndc(px, py);
+            match prep_chart.ndc_to_ray(ndc).map(|ray| prep_rig.eval_ray(ray)) {
+                Some(crate::projection::camera_rig::RigEval::Single(s)) => sample_cam(s, ndc),
+                Some(crate::projection::camera_rig::RigEval::Blend { samples, count }) => {
+                    let mut acc = [0.0; 3];
+                    for &s in &samples[..count] {
+                        let c = sample_cam(s, ndc);
+                        for k in 0..3 {
+                            acc[k] += c[k] * s.weight;
+                        }
                     }
+                    acc
                 }
-                acc
+                _ => [0.0; 3],
             }
-            _ => [0.0; 3],
-        }
-    })
+        })
+    } else {
+        let sample_cam = |s: crate::projection::camera_rig::RigSample, ndc: [f64; 2]| -> [f64; 3] {
+            apply_output_color(sample_raw(s, ndc), color, mode, grade)
+        };
+        render_rows(out_w, out_h, parallel, |px, py| {
+            let ndc = viewport_size.pixel_ndc(px, py);
+            match prep_chart.ndc_to_ray(ndc).map(|ray| prep_rig.eval_ray(ray)) {
+                Some(crate::projection::camera_rig::RigEval::Single(s)) => sample_cam(s, ndc),
+                Some(crate::projection::camera_rig::RigEval::Blend { samples, count }) => {
+                    let mut acc = [0.0; 3];
+                    for &s in &samples[..count] {
+                        let c = sample_cam(s, ndc);
+                        for k in 0..3 {
+                            acc[k] += c[k] * s.weight;
+                        }
+                    }
+                    acc
+                }
+                _ => [0.0; 3],
+            }
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1012,6 +1217,7 @@ mod tests {
             YuvColor::default(),
             OutputColorMode::Passthrough,
             ColorGrade::IDENTITY,
+            None,
         )
         .unwrap();
         let (l, r) = (&rgba[(16 * 64 + 8) * 4..], &rgba[(16 * 64 + 55) * 4..]);
@@ -1063,6 +1269,7 @@ mod tests {
             YuvColor::default(),
             OutputColorMode::Passthrough,
             ColorGrade::IDENTITY,
+            None,
             true,
         );
         let seq = stitch_camera_rig_rgba_inner(
@@ -1076,6 +1283,7 @@ mod tests {
             YuvColor::default(),
             OutputColorMode::Passthrough,
             ColorGrade::IDENTITY,
+            None,
             false,
         );
         assert_eq!(par, seq);

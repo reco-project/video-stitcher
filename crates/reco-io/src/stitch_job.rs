@@ -39,7 +39,8 @@ use reco_core::calibration::{Calibration, FrameSync};
 use reco_core::geometry::RenderPose;
 use reco_core::projection::{FitMapRequest, SEAM_OFFSET_RANGE, SphericalMap};
 use reco_core::render::color::{
-    ColorGrade, OutputColorMode, ToneMapOperator, YuvColor, YuvMatrix, effective_delivery_matrix,
+    ColorGrade, ColorMatchMode, OutputColorMode, ToneMapOperator, YuvColor, YuvMatrix,
+    effective_delivery_matrix,
 };
 use reco_core::render::viewport::ViewportSize;
 use reco_core::session::{FrameProgress, RunCompletion, Session, SessionError, SinkOptions};
@@ -323,6 +324,8 @@ pub struct StitchConfig {
     pub tone_map: ToneMapPolicy,
     /// Optional single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
     pub color_grade: ColorGrade,
+    /// Dynamic inter-camera exposure and color matching (`ColorMatchMode::Off` = disabled).
+    pub color_match: ColorMatchMode,
     /// Output quality preset or numeric value (`0..=100`).
     pub quality: Quality,
     /// Output container (`None` = inferred from output path / URL).
@@ -655,6 +658,13 @@ pub fn run_stitch_job(
     session.set_color_grade(config.color_grade)?;
     if !config.color_grade.is_identity() {
         log::info!("Enabled single-pass linear color grading");
+    }
+    session.set_color_match_mode(config.color_match);
+    if config.color_match != ColorMatchMode::Off {
+        log::info!(
+            "Enabled dynamic inter-camera color matching ({})",
+            config.color_match
+        );
     }
     if let Some(chart) = resolved_chart {
         session.set_output_chart_override(Some(chart))?;
@@ -3884,5 +3894,50 @@ mod tests {
         .unwrap();
         assert_eq!(res.frames_processed, 3);
         assert_eq!(*observed.lock().unwrap(), Some(expected_grade));
+    }
+
+    #[test]
+    fn stitch_job_wires_color_match_mode_to_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("matched.mp4");
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let observed_hook = observed.clone();
+
+        let res = run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (64, 64),
+                frames: 3,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(64, 64).into(),
+            &out,
+            StitchConfig {
+                cpu_stitch: true,
+                codec: Some(Codec::H264),
+                color_match: ColorMatchMode::Auto,
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 64,
+                    fixed_pose: None,
+                },
+                ..Default::default()
+            },
+            StitchHooks {
+                on_session: Some(Box::new(move |session, _| {
+                    *observed_hook.lock().unwrap() = Some(session.color_match_mode());
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+            &interrupted,
+        )
+        .unwrap();
+        assert_eq!(res.frames_processed, 3);
+        assert_eq!(*observed.lock().unwrap(), Some(ColorMatchMode::Auto));
     }
 }
