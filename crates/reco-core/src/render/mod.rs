@@ -1,5 +1,6 @@
 //! Rendering subsystem: pixel formats, color conversion, viewport, and frame planes.
 
+pub(crate) mod adaptive_color;
 pub mod color;
 pub mod color_match;
 pub mod nv12_cpu;

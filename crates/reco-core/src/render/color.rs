@@ -15,7 +15,7 @@ pub use reco_interop::format::{
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ColorGradeError {
     /// Unknown preset name passed to [`ColorGradePreset::from_str`].
-    #[error("unknown color preset {0:?} (expected none, daylight, dramatic, or vivid)")]
+    #[error("unknown color preset {0:?} (expected none, daylight, dramatic, vivid, or auto)")]
     UnknownPreset(String),
     /// A parametric grading field is NaN or infinite.
     #[error("color grade field '{field}' must be finite, got {value}")]
@@ -53,12 +53,20 @@ pub enum ColorGradePreset {
     Dramatic,
     /// Broadcast punch: crisp contrast and boosted vibrance/saturation with protected highlights.
     Vivid,
+    /// Live scene lighting auto-classification with smooth temporal grade adaptation.
+    Auto,
 }
 
 impl ColorGradePreset {
     /// All supported presets in canonical order.
     pub const fn all() -> &'static [Self] {
-        &[Self::None, Self::Daylight, Self::Dramatic, Self::Vivid]
+        &[
+            Self::None,
+            Self::Daylight,
+            Self::Dramatic,
+            Self::Vivid,
+            Self::Auto,
+        ]
     }
 
     /// Canonical kebab-case preset name.
@@ -68,6 +76,53 @@ impl ColorGradePreset {
             Self::Daylight => "daylight",
             Self::Dramatic => "dramatic",
             Self::Vivid => "vivid",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Fixed parametric [`ColorGrade`] for static presets, or `None` for [`Self::Auto`].
+    pub const fn static_grade(self) -> Option<ColorGrade> {
+        match self {
+            Self::None => Some(ColorGrade::IDENTITY),
+            Self::Daylight => Some(ColorGrade {
+                exposure_ev: 0.0,
+                contrast: 0.10,
+                highlights: -0.26,
+                shadows: 0.08,
+                saturation: 0.05,
+                vibrance: 0.14,
+                temperature: 0.03,
+                tint: 0.0,
+            }),
+            Self::Dramatic => Some(ColorGrade {
+                exposure_ev: -0.18,
+                contrast: 0.25,
+                highlights: -0.54,
+                shadows: 0.14,
+                saturation: 0.04,
+                vibrance: 0.16,
+                temperature: 0.02,
+                tint: 0.0,
+            }),
+            Self::Vivid => Some(ColorGrade {
+                exposure_ev: 0.0,
+                contrast: 0.15,
+                highlights: -0.38,
+                shadows: 0.10,
+                saturation: 0.12,
+                vibrance: 0.20,
+                temperature: 0.03,
+                tint: 0.0,
+            }),
+            Self::Auto => None,
+        }
+    }
+
+    /// Convert this preset into a [`ColorGradeMode`].
+    pub const fn mode(self) -> ColorGradeMode {
+        match self.static_grade() {
+            Some(grade) => ColorGradeMode::Static(grade),
+            None => ColorGradeMode::Auto,
         }
     }
 }
@@ -87,8 +142,52 @@ impl FromStr for ColorGradePreset {
             "daylight" => Ok(Self::Daylight),
             "dramatic" => Ok(Self::Dramatic),
             "vivid" => Ok(Self::Vivid),
+            "auto" => Ok(Self::Auto),
             _ => Err(ColorGradeError::UnknownPreset(s.to_owned())),
         }
+    }
+}
+
+/// Single-pass linear-light color grading mode.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ColorGradeMode {
+    /// Fixed parametric linear-light grade (`ColorGrade::IDENTITY` = zero-cost bypass).
+    Static(ColorGrade),
+    /// Live scene lighting auto-classification with smooth temporal grade adaptation.
+    Auto,
+}
+
+impl Default for ColorGradeMode {
+    fn default() -> Self {
+        Self::Static(ColorGrade::IDENTITY)
+    }
+}
+
+impl From<ColorGrade> for ColorGradeMode {
+    fn from(grade: ColorGrade) -> Self {
+        Self::Static(grade)
+    }
+}
+
+impl From<ColorGradePreset> for ColorGradeMode {
+    fn from(preset: ColorGradePreset) -> Self {
+        preset.mode()
+    }
+}
+
+impl ColorGradeMode {
+    /// Validate any embedded static [`ColorGrade`] parameters.
+    pub fn validated(self) -> Result<Self, ColorGradeError> {
+        match self {
+            Self::Static(grade) => grade.validated().map(Self::Static),
+            Self::Auto => Ok(Self::Auto),
+        }
+    }
+
+    /// Returns `true` when grading is guaranteed to be an exact identity bypass.
+    #[inline]
+    pub const fn is_identity(self) -> bool {
+        matches!(self, Self::Static(g) if g.is_identity())
     }
 }
 
@@ -120,12 +219,6 @@ impl Default for ColorGrade {
     }
 }
 
-impl From<ColorGradePreset> for ColorGrade {
-    fn from(preset: ColorGradePreset) -> Self {
-        Self::from_preset(preset)
-    }
-}
-
 impl ColorGrade {
     /// Identity grade: all parameters zero, compiled out on GPU and bypassed on CPU.
     pub const IDENTITY: Self = Self {
@@ -138,43 +231,6 @@ impl ColorGrade {
         temperature: 0.0,
         tint: 0.0,
     };
-
-    /// Resolve a named [`ColorGradePreset`] into its parametric [`ColorGrade`].
-    pub const fn from_preset(preset: ColorGradePreset) -> Self {
-        match preset {
-            ColorGradePreset::None => Self::IDENTITY,
-            ColorGradePreset::Daylight => Self {
-                exposure_ev: 0.0,
-                contrast: 0.10,
-                highlights: -0.26,
-                shadows: 0.08,
-                saturation: 0.05,
-                vibrance: 0.14,
-                temperature: 0.03,
-                tint: 0.0,
-            },
-            ColorGradePreset::Dramatic => Self {
-                exposure_ev: -0.18,
-                contrast: 0.25,
-                highlights: -0.54,
-                shadows: 0.14,
-                saturation: 0.04,
-                vibrance: 0.16,
-                temperature: 0.02,
-                tint: 0.0,
-            },
-            ColorGradePreset::Vivid => Self {
-                exposure_ev: 0.0,
-                contrast: 0.15,
-                highlights: -0.38,
-                shadows: 0.10,
-                saturation: 0.12,
-                vibrance: 0.20,
-                temperature: 0.03,
-                tint: 0.0,
-            },
-        }
-    }
 
     /// Returns `true` when all parameters are zero (exact no-op bypass).
     #[inline]
@@ -346,8 +402,13 @@ fn pq_eotf(e: f64) -> f64 {
     (num / den).powf(1.0 / PQ_M1)
 }
 
+#[cfg(test)]
+pub(crate) const SDR_WHITE_NITS_F64: f64 = SDR_WHITE_NITS;
+#[cfg(test)]
+pub(crate) const HLG_SDR_WHITE_F64: f64 = HLG_SDR_WHITE;
+
 #[inline]
-fn pq_oetf(l: f64) -> f64 {
+pub(crate) fn pq_oetf(l: f64) -> f64 {
     if l <= 0.0 {
         return 0.0;
     }
@@ -367,7 +428,7 @@ fn hlg_inv_oetf(e: f64) -> f64 {
 }
 
 #[inline]
-fn hlg_oetf(l: f64) -> f64 {
+pub(crate) fn hlg_oetf(l: f64) -> f64 {
     if l <= 0.0 {
         0.0
     } else if l <= 1.0 / 12.0 {
@@ -389,7 +450,7 @@ fn bt709_eotf(e: f64) -> f64 {
 }
 
 #[inline]
-fn bt709_oetf(l: f64) -> f64 {
+pub(crate) fn bt709_oetf(l: f64) -> f64 {
     if l <= 0.0 {
         0.0
     } else if l < BT709_BETA {
@@ -474,6 +535,38 @@ fn apply_color_grade_linear(
 
     // 5. Soft luminance-preserving gamut clip into [0, peak_lin].
     soft_gamut_clip(rgb, luma_w, peak_lin)
+}
+
+/// Convert nonlinear R'G'B' in `[0, 1]` to SDR-white-normalized BT.709 linear RGB
+/// (`1.0` = SDR diffuse white), returning `(rgb_linear, max_nonlinear)`.
+///
+/// Mirrors `shaders/scene_lighting_gather.wgsl` so CPU and GPU adaptive lighting
+/// analysis stay identical across SDR, PQ, HLG, BT.709, and BT.2020 sources.
+#[inline]
+pub(crate) fn nonlinear_rgb_to_scene_linear(rgb: [f64; 3], color: YuvColor) -> ([f32; 3], f32) {
+    let c = rgb.map(|v| v.clamp(0.0, 1.0));
+    let max_nl = c[0].max(c[1]).max(c[2]) as f32;
+    let mut lin = match color.transfer {
+        ColorTransfer::Sdr => c.map(bt709_eotf),
+        ColorTransfer::Pq => c.map(|v| pq_eotf(v) * PQ_PEAK_LIN),
+        ColorTransfer::Hlg => c.map(|v| hlg_inv_oetf(v) * HLG_PEAK_LIN),
+    };
+    if color.primaries == ColorPrimaries::Bt2020 {
+        let [r, g, b] = lin;
+        let y = (0.2627 * r + 0.6780 * g + 0.0593 * b).max(0.0);
+        let mut rgb709 = [
+            1.6604910 * r - 0.5876411 * g - 0.0728499 * b,
+            -0.1245505 * r + 1.1328999 * g - 0.0083494 * b,
+            -0.0181508 * r - 0.1005789 * g + 1.1187297 * b,
+        ];
+        let min_c = rgb709[0].min(rgb709[1]).min(rgb709[2]);
+        if min_c < 0.0 {
+            let t = y / (y - min_c).max(1e-7);
+            rgb709 = rgb709.map(|v| (y + (v - y) * t).max(0.0));
+        }
+        lin = rgb709;
+    }
+    ([lin[0] as f32, lin[1] as f32, lin[2] as f32], max_nl)
 }
 
 /// Apply optional HDR-to-SDR tone-mapping, BT.2020-to-BT.709 gamut compression,
@@ -1030,10 +1123,20 @@ pub(crate) mod tests {
 
     #[test]
     fn color_grade_preset_roundtrip_and_validation() {
-        assert_eq!(ColorGradePreset::all().len(), 4);
+        assert_eq!(ColorGradePreset::all().len(), 5);
         assert_eq!(ColorGradePreset::default(), ColorGradePreset::None);
         assert_eq!(ColorGrade::default(), ColorGrade::IDENTITY);
+        assert_eq!(
+            ColorGradeMode::default(),
+            ColorGradeMode::Static(ColorGrade::IDENTITY)
+        );
         assert!(ColorGrade::IDENTITY.is_identity());
+        assert!(ColorGradeMode::default().is_identity());
+        assert!(!ColorGradeMode::Auto.is_identity());
+        assert_eq!(
+            ColorGradeMode::Auto.validated().unwrap(),
+            ColorGradeMode::Auto
+        );
 
         for &preset in ColorGradePreset::all() {
             let name = preset.as_str();
@@ -1047,10 +1150,21 @@ pub(crate) mod tests {
                 preset
             );
 
-            let grade = ColorGrade::from_preset(preset);
-            assert_eq!(ColorGrade::from(preset), grade);
-            assert_eq!(grade.validated().unwrap(), grade);
-            assert_eq!(grade.is_identity(), preset == ColorGradePreset::None);
+            let mode = preset.mode();
+            assert_eq!(ColorGradeMode::from(preset), mode);
+            assert_eq!(mode.validated().unwrap(), mode);
+            match preset.static_grade() {
+                Some(grade) => {
+                    assert_ne!(preset, ColorGradePreset::Auto);
+                    assert_eq!(mode, ColorGradeMode::Static(grade));
+                    assert_eq!(grade.validated().unwrap(), grade);
+                    assert_eq!(grade.is_identity(), preset == ColorGradePreset::None);
+                }
+                None => {
+                    assert_eq!(preset, ColorGradePreset::Auto);
+                    assert_eq!(mode, ColorGradeMode::Auto);
+                }
+            }
         }
 
         for bad in [
@@ -1061,7 +1175,7 @@ pub(crate) mod tests {
             "indoor",
             "balanced",
             "Dramatic",
-            "auto",
+            "Auto",
             "off",
         ] {
             assert!(
@@ -1176,7 +1290,9 @@ pub(crate) mod tests {
             ),
         ];
         for &preset in ColorGradePreset::all() {
-            let grade = ColorGrade::from_preset(preset);
+            let Some(grade) = preset.static_grade() else {
+                continue;
+            };
             for (color, mode) in modes {
                 assert_eq!(apply_output_color([0.0; 3], color, mode, grade), [0.0; 3]);
                 let luma_w = if matches!(mode, OutputColorMode::Passthrough)
@@ -1220,7 +1336,7 @@ pub(crate) mod tests {
             [pq_1000_nits; 3],
             pq,
             OutputColorMode::Passthrough,
-            ColorGrade::from_preset(ColorGradePreset::Dramatic),
+            ColorGradePreset::Dramatic.static_grade().unwrap(),
         );
         assert!(
             pq_dramatic[1] > pq_sdr_white && pq_dramatic[1] < pq_1000_nits,
@@ -1230,7 +1346,7 @@ pub(crate) mod tests {
             [0.95; 3],
             hlg,
             OutputColorMode::Passthrough,
-            ColorGrade::from_preset(ColorGradePreset::Dramatic),
+            ColorGradePreset::Dramatic.static_grade().unwrap(),
         );
         assert!(
             hlg_dramatic[1] > 0.75 && hlg_dramatic[1] < 0.95,
@@ -1243,7 +1359,7 @@ pub(crate) mod tests {
                 rgb,
                 sdr,
                 OutputColorMode::Passthrough,
-                ColorGrade::from_preset(preset),
+                preset.static_grade().unwrap(),
             )
         };
         let luma709 = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
@@ -1267,5 +1383,30 @@ pub(crate) mod tests {
         let pitch = [0.35, 0.52, 0.34];
         assert!(chroma(sdr_grade(pitch, ColorGradePreset::Daylight)) > chroma(pitch) + 0.02);
         assert!(luma709(sdr_grade([0.95; 3], ColorGradePreset::Daylight)) < 0.95);
+    }
+
+    #[test]
+    fn nonlinear_rgb_to_scene_linear_preserves_bt2020_luminance_for_wide_gamut() {
+        let bt2020_pq = YuvColor {
+            matrix: YuvMatrix::Bt2020Ncl,
+            samples: YuvSampleFormat::P010,
+            transfer: ColorTransfer::Pq,
+            primaries: ColorPrimaries::Bt2020,
+            ..Default::default()
+        };
+        // Wide-gamut BT.2020 linear [0, 0, 0.8] (SDR-white-normalized) maps to negative R/G
+        // in BT.709; gamut compression must preserve exact BT.2020 luminance (~0.04744)
+        // instead of inflating it to ~0.0646 via per-channel clamping.
+        let b_pq = pq_oetf(0.8 / PQ_PEAK_LIN);
+        let (lin709, _max_nl) = nonlinear_rgb_to_scene_linear([0.0, 0.0, b_pq], bt2020_pq);
+        assert!(lin709.iter().all(|&v| v >= 0.0 && v.is_finite()));
+        let expected_y = 0.0593 * 0.8;
+        let actual_y = 0.2126 * f64::from(lin709[0])
+            + 0.7152 * f64::from(lin709[1])
+            + 0.0722 * f64::from(lin709[2]);
+        assert!(
+            (actual_y - expected_y).abs() < 1e-3,
+            "expected preserved BT.2020 luma {expected_y:.5}, got {actual_y:.5} (lin709={lin709:?})"
+        );
     }
 }

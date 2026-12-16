@@ -315,7 +315,7 @@ enum Commands {
         #[arg(long, default_value = "auto")]
         tone_map: reco_io::output::ToneMapPolicy,
 
-        /// Single-pass color grading preset: none (default), daylight, dramatic, or vivid.
+        /// Single-pass color grading preset: none (default), daylight, dramatic, vivid, or auto.
         #[arg(long, default_value = "none")]
         color_preset: reco_core::render::color::ColorGradePreset,
 
@@ -518,7 +518,7 @@ enum Commands {
         #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         rig_tilt: f32,
 
-        /// Single-pass color grading preset: none (default), daylight, dramatic, or vivid.
+        /// Single-pass color grading preset: none (default), daylight, dramatic, vivid, or auto.
         #[arg(long, default_value = "none")]
         color_preset: reco_core::render::color::ColorGradePreset,
 
