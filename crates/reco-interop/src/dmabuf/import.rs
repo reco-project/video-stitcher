@@ -5,8 +5,11 @@
 //! `VK_EXT_external_memory_dma_buf`, `VK_EXT_queue_family_foreign`, and (for
 //! VAAPI) `VK_EXT_image_drm_format_modifier`.
 //!
-//! Each imported DMA-BUF plane is kept as a raw `VkImage` + `VkDeviceMemory`
-//! (`initialLayout = UNDEFINED`, `TRANSFER_SRC` usage) and copied on the GPU
+//! Shared-BO `DrmModifier` frames are imported as a single non-disjoint
+//! multi-planar `VkImage` (`G8_B8R8_2PLANE_420_UNORM` /
+//! `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`), while separate-BO, `Linear`,
+//! and `Optimal` frames use one raw `VkImage` per plane (`initialLayout =
+//! UNDEFINED`, `TRANSFER_SRC` usage). Imported planes are copied on the GPU
 //! via `vkCmdCopyImage` into wgpu-owned destination textures inside a single
 //! `wgpu::Queue::submit` (`pre_transit -> raw_copy -> post_transit`):
 //!
@@ -43,6 +46,7 @@ struct CachedDrmModifier {
     plane_count: u32,
     tiling_features: vk::FormatFeatureFlags,
     importable: bool,
+    dedicated_only: bool,
     max_extent: vk::Extent3D,
 }
 
@@ -125,17 +129,16 @@ struct CachedImport {
     vk_device: vk::Device,
     queue_family: u32,
     queue: wgpu::Queue,
-    raw: Option<RawPlanePair>,
+    raw: Option<RawDmaBufSource>,
     textures: DmaBufTextures,
 }
 
 impl CachedImport {
-    fn raw_images(&self) -> (vk::Image, vk::Image) {
-        let pair = self
-            .raw
+    fn raw_images(&self) -> RawSourceImages {
+        self.raw
             .as_ref()
-            .expect("CachedImport raw planes live until Drop");
-        (pair.y.image, pair.uv.image)
+            .expect("CachedImport raw planes live until Drop")
+            .images()
     }
 }
 
@@ -237,12 +240,10 @@ impl DmaBufTextureCache {
             && entry.identity == identity
             && entry.vk_device == vk_device
         {
-            let (src_y, src_uv) = entry.raw_images();
             copy_dmabuf_to_textures(
                 gpu,
                 entry.queue_family,
-                src_y,
-                src_uv,
+                entry.raw_images(),
                 &entry.textures,
                 info.width,
                 info.height,
@@ -254,21 +255,19 @@ impl DmaBufTextureCache {
         }
 
         crate::profile_scope!("dmabuf_cache_miss");
-        let (raw_pair, textures, queue_family, vk_device) = prepare_import_resources(gpu, info)?;
+        let (raw_source, textures, queue_family, vk_device) = prepare_import_resources(gpu, info)?;
         let entry = CachedImport {
             identity,
             vk_device,
             queue_family,
             queue: gpu.queue.clone(),
-            raw: Some(raw_pair),
+            raw: Some(raw_source),
             textures,
         };
-        let (src_y, src_uv) = entry.raw_images();
         copy_dmabuf_to_textures(
             gpu,
             entry.queue_family,
-            src_y,
-            src_uv,
+            entry.raw_images(),
             &entry.textures,
             info.width,
             info.height,
@@ -365,31 +364,66 @@ fn import_dmabuf_with_submission(
             "GPU device lost before DMA-BUF import".into(),
         ));
     }
-    let (raw_pair, textures, queue_family, _vk_device) = prepare_import_resources(gpu, info)?;
-    let (src_y, src_uv) = (raw_pair.y.image, raw_pair.uv.image);
+    let (raw_source, textures, queue_family, _vk_device) = prepare_import_resources(gpu, info)?;
+    let src_images = raw_source.images();
     let submission = copy_dmabuf_to_textures(
         gpu,
         queue_family,
-        src_y,
-        src_uv,
+        src_images,
         &textures,
         info.width,
         info.height,
         true,
         frame.clone(),
-        Some(raw_pair),
+        Some(raw_source),
     )?;
     Ok((textures, submission))
+}
+
+fn same_dmabuf_bo(y_fd: i32, uv_fd: i32) -> Result<bool, DmaBufImportError> {
+    if y_fd == uv_fd {
+        return Ok(true);
+    }
+    let (y_dev, y_ino) = stat_fd(y_fd)?;
+    let (uv_dev, uv_ino) = stat_fd(uv_fd)?;
+    Ok(y_ino != 0 && y_dev == uv_dev && y_ino == uv_ino)
+}
+
+fn ranges_overlap(a_start: u64, a_size: u64, b_start: u64, b_size: u64) -> bool {
+    let a_end = a_start.saturating_add(a_size);
+    let b_end = b_start.saturating_add(b_size);
+    a_start < b_end && b_start < a_end
 }
 
 fn prepare_import_resources(
     gpu: &GpuContext,
     info: &DmaBufFrameInfo,
-) -> Result<(RawPlanePair, DmaBufTextures, u32, vk::Device), DmaBufImportError> {
+) -> Result<(RawDmaBufSource, DmaBufTextures, u32, vk::Device), DmaBufImportError> {
     let (y_fmt, uv_fmt) = validate_frame_formats(gpu, info)?;
     validate_extensions(gpu, info)?;
+    if info.y.fd < 0 {
+        return Err(DmaBufImportError::UnsupportedLayout(format!(
+            "dmabuf_y: invalid DMA-BUF fd {}",
+            info.y.fd
+        )));
+    }
+    if info.uv.fd < 0 {
+        return Err(DmaBufImportError::UnsupportedLayout(format!(
+            "dmabuf_uv: invalid DMA-BUF fd {}",
+            info.uv.fd
+        )));
+    }
+    let shared_bo = same_dmabuf_bo(info.y.fd, info.uv.fd)?;
+    let shared_drm_modifier = match (shared_bo, info.y.tiling, info.uv.tiling) {
+        (true, DmaBufTiling::DrmModifier(y_mod), DmaBufTiling::DrmModifier(uv_mod))
+            if y_mod == uv_mod =>
+        {
+            Some(y_mod)
+        }
+        _ => None,
+    };
 
-    let (raw_pair, queue_family, vk_device) = unsafe {
+    let (raw_source, queue_family, vk_device) = unsafe {
         let hal_device = gpu
             .device
             .as_hal::<Vulkan>()
@@ -400,52 +434,80 @@ fn prepare_import_resources(
         let queue_family = hal_device.queue_family_index();
         let vk_device = raw_device.handle();
 
-        // Enforce VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-drmFormatModifier-02264/02265
-        // on every direct import using cached per-device modifier capabilities.
-        if let DmaBufTiling::DrmModifier(modifier) = info.y.tiling {
-            validate_drm_modifier(
+        let source = if let Some(modifier) = shared_drm_modifier {
+            let vk_format = multiplanar_vk_format(info.sample_format);
+            let external_dedicated_only = validate_drm_modifier(
                 instance,
                 physical,
-                wgpu_format_to_vk(y_fmt),
+                vk_format,
                 modifier,
+                2,
                 info.width,
                 info.height,
             )?;
-        }
-        if let DmaBufTiling::DrmModifier(modifier) = info.uv.tiling {
-            validate_drm_modifier(
+            let plane = prepare_multiplanar_drm_modifier(
+                &gpu.device,
+                instance,
+                raw_device,
+                physical,
+                info,
+                vk_format,
+                modifier,
+                external_dedicated_only,
+            )?;
+            RawDmaBufSource::MultiPlanar(plane)
+        } else {
+            let y_dedicated_only = validate_plane_format_support(
+                instance,
+                physical,
+                wgpu_format_to_vk(y_fmt),
+                info.y.tiling,
+                info.width,
+                info.height,
+            )?;
+            let uv_dedicated_only = validate_plane_format_support(
                 instance,
                 physical,
                 wgpu_format_to_vk(uv_fmt),
-                modifier,
+                info.uv.tiling,
                 info.width / 2,
                 info.height / 2,
             )?;
-        }
 
-        let y = prepare_plane(
-            &gpu.device,
-            instance,
-            raw_device,
-            physical,
-            &info.y,
-            info.width,
-            info.height,
-            y_fmt,
-            "dmabuf_y",
-        )?;
-        let uv = prepare_plane(
-            &gpu.device,
-            instance,
-            raw_device,
-            physical,
-            &info.uv,
-            info.width / 2,
-            info.height / 2,
-            uv_fmt,
-            "dmabuf_uv",
-        )?;
-        (RawPlanePair { y, uv }, queue_family, vk_device)
+            let (y, (y_off, y_size)) = prepare_plane(
+                &gpu.device,
+                instance,
+                raw_device,
+                physical,
+                &info.y,
+                info.width,
+                info.height,
+                y_fmt,
+                y_dedicated_only,
+                "dmabuf_y",
+            )?;
+            let (uv, (uv_off, uv_size)) = prepare_plane(
+                &gpu.device,
+                instance,
+                raw_device,
+                physical,
+                &info.uv,
+                info.width / 2,
+                info.height / 2,
+                uv_fmt,
+                uv_dedicated_only,
+                "dmabuf_uv",
+            )?;
+            if shared_bo && ranges_overlap(y_off, y_size, uv_off, uv_size) {
+                return Err(DmaBufImportError::UnsupportedLayout(format!(
+                    "shared DMA-BUF plane memory ranges overlap: Y [{y_off}..{}) vs UV [{uv_off}..{})",
+                    y_off.saturating_add(y_size),
+                    uv_off.saturating_add(uv_size),
+                )));
+            }
+            RawDmaBufSource::Separate { y, uv }
+        };
+        (source, queue_family, vk_device)
     };
 
     let scopes = WgpuErrorScopes::push(&gpu.device);
@@ -455,7 +517,7 @@ fn prepare_import_resources(
     scopes.check()?;
 
     Ok((
-        raw_pair,
+        raw_source,
         DmaBufTextures {
             y_texture,
             uv_texture,
@@ -584,19 +646,18 @@ unsafe fn physical_device_uuids(
     (id_props.device_uuid, id_props.driver_uuid)
 }
 
-unsafe fn query_drm_modifier_caps(
+unsafe fn list_drm_format_modifiers(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     vk_format: vk::Format,
-    modifier: u64,
-) -> Result<Option<CachedDrmModifier>, DmaBufImportError> {
+) -> Vec<vk::DrmFormatModifierPropertiesEXT> {
     let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default();
     let mut fmt_props = vk::FormatProperties2::default().push_next(&mut mod_list);
     unsafe {
         instance.get_physical_device_format_properties2(physical, vk_format, &mut fmt_props);
     }
     if mod_list.drm_format_modifier_count == 0 {
-        return Ok(None);
+        return Vec::new();
     }
     let mut modifiers = vec![
         vk::DrmFormatModifierPropertiesEXT::default();
@@ -608,7 +669,57 @@ unsafe fn query_drm_modifier_caps(
     unsafe {
         instance.get_physical_device_format_properties2(physical, vk_format, &mut fmt_props);
     }
+    modifiers
+}
 
+unsafe fn query_dmabuf_image_format_props(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    vk_format: vk::Format,
+    tiling: vk::ImageTiling,
+    usage: vk::ImageUsageFlags,
+    modifier: Option<u64>,
+) -> Result<Option<(vk::ExternalMemoryProperties, vk::Extent3D)>, DmaBufImportError> {
+    let mut mod_info = modifier.map(|m| {
+        vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+            .drm_format_modifier(m)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+    });
+    let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(vk_format)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(tiling)
+        .usage(usage)
+        .push_next(&mut ext_info);
+    if let Some(mod_info) = mod_info.as_mut() {
+        query = query.push_next(mod_info);
+    }
+    let mut ext_props = vk::ExternalImageFormatProperties::default();
+    let mut img_props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+    match unsafe {
+        instance.get_physical_device_image_format_properties2(physical, &query, &mut img_props)
+    } {
+        Ok(()) => {
+            let max_extent = img_props.image_format_properties.max_extent;
+            Ok(Some((ext_props.external_memory_properties, max_extent)))
+        }
+        Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(None),
+        Err(err) => Err(DmaBufImportError::Vulkan(format!(
+            "vkGetPhysicalDeviceImageFormatProperties2({vk_format:?}, {tiling:?}, modifier={modifier:?}): {err:?}"
+        ))),
+    }
+}
+
+unsafe fn query_drm_modifier_caps(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    vk_format: vk::Format,
+    modifier: u64,
+    expected_plane_count: u32,
+) -> Result<Option<CachedDrmModifier>, DmaBufImportError> {
+    let modifiers = unsafe { list_drm_format_modifiers(instance, physical, vk_format) };
     let Some(entry) = modifiers
         .iter()
         .find(|props| props.drm_format_modifier == modifier)
@@ -618,68 +729,63 @@ unsafe fn query_drm_modifier_caps(
     let plane_count = entry.drm_format_modifier_plane_count;
     let tiling_features = entry.drm_format_modifier_tiling_features;
 
-    if plane_count != 1 || !tiling_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC) {
+    if plane_count != expected_plane_count
+        || !tiling_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC)
+    {
         return Ok(Some(CachedDrmModifier {
             plane_count,
             tiling_features,
             importable: false,
+            dedicated_only: false,
             max_extent: vk::Extent3D::default(),
         }));
     }
 
-    let mut mod_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-        .drm_format_modifier(modifier)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE);
-    let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let query = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(vk_format)
-        .ty(vk::ImageType::TYPE_2D)
-        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(vk::ImageUsageFlags::TRANSFER_SRC)
-        .push_next(&mut mod_info)
-        .push_next(&mut ext_info);
-    let mut ext_props = vk::ExternalImageFormatProperties::default();
-    let mut img_props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
-    let (importable, max_extent) = unsafe {
-        match instance.get_physical_device_image_format_properties2(
+    let (importable, dedicated_only, max_extent) = match unsafe {
+        query_dmabuf_image_format_props(
+            instance,
             physical,
-            &query,
-            &mut img_props,
-        ) {
-            Ok(()) => {
-                let max_extent = img_props.image_format_properties.max_extent;
-                let importable = ext_props
-                    .external_memory_properties
-                    .external_memory_features
-                    .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE);
-                (importable, max_extent)
-            }
-            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => (false, vk::Extent3D::default()),
-            Err(err) => {
-                return Err(DmaBufImportError::Vulkan(format!(
-                    "vkGetPhysicalDeviceImageFormatProperties2({vk_format:?}, modifier={modifier:#x}): {err:?}"
-                )));
-            }
-        }
+            vk_format,
+            vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
+            vk::ImageUsageFlags::TRANSFER_SRC,
+            Some(modifier),
+        )?
+    } {
+        Some((ext_mem, max_extent)) => (
+            ext_mem
+                .external_memory_features
+                .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+                && ext_mem
+                    .compatible_handle_types
+                    .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
+            ext_mem
+                .external_memory_features
+                .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY),
+            max_extent,
+        ),
+        None => (false, false, vk::Extent3D::default()),
     };
 
     Ok(Some(CachedDrmModifier {
         plane_count,
         tiling_features,
         importable,
+        dedicated_only,
         max_extent,
     }))
 }
 
+/// Validate DRM modifier support and return whether `VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT`
+/// is required for DMA-BUF imports of this `(format, modifier)`.
 unsafe fn validate_drm_modifier(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     vk_format: vk::Format,
     modifier: u64,
+    expected_plane_count: u32,
     width: u32,
     height: u32,
-) -> Result<(), DmaBufImportError> {
+) -> Result<bool, DmaBufImportError> {
     if modifier == DRM_FORMAT_MOD_INVALID {
         return Err(DmaBufImportError::UnsupportedLayout(
             "DRM_FORMAT_MOD_INVALID cannot be imported".into(),
@@ -698,7 +804,15 @@ unsafe fn validate_drm_modifier(
     let caps = match cached {
         Some(val) => val,
         None => {
-            let val = unsafe { query_drm_modifier_caps(instance, physical, vk_format, modifier) }?;
+            let val = unsafe {
+                query_drm_modifier_caps(
+                    instance,
+                    physical,
+                    vk_format,
+                    modifier,
+                    expected_plane_count,
+                )
+            }?;
             let mut guard = cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -714,9 +828,9 @@ unsafe fn validate_drm_modifier(
             "DRM modifier {modifier:#x} is not supported for {vk_format:?}"
         )));
     };
-    if caps.plane_count != 1 {
+    if caps.plane_count != expected_plane_count {
         return Err(DmaBufImportError::UnsupportedLayout(format!(
-            "DRM modifier {modifier:#x} for {vk_format:?} requires {} memory planes (only single-plane modifiers are supported)",
+            "DRM modifier {modifier:#x} for {vk_format:?} requires {} memory planes (expected {expected_plane_count})",
             caps.plane_count
         )));
     }
@@ -740,7 +854,96 @@ unsafe fn validate_drm_modifier(
             caps.max_extent.width, caps.max_extent.height
         )));
     }
-    Ok(())
+    Ok(caps.dedicated_only)
+}
+
+/// Validate non-modifier DMA-BUF importability and return whether
+/// `VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT` is required.
+unsafe fn validate_non_modifier_dmabuf(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    vk_format: vk::Format,
+    tiling: vk::ImageTiling,
+    width: u32,
+    height: u32,
+) -> Result<bool, DmaBufImportError> {
+    let props = unsafe {
+        query_dmabuf_image_format_props(
+            instance,
+            physical,
+            vk_format,
+            tiling,
+            vk::ImageUsageFlags::TRANSFER_SRC,
+            None,
+        )?
+    };
+    let Some((ext_mem, max_extent)) = props else {
+        return Err(DmaBufImportError::UnsupportedLayout(format!(
+            "{vk_format:?} with tiling {tiling:?} does not support DMA-BUF import"
+        )));
+    };
+    let importable = ext_mem
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+        && ext_mem
+            .compatible_handle_types
+            .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    if !importable {
+        return Err(DmaBufImportError::UnsupportedLayout(format!(
+            "{vk_format:?} with tiling {tiling:?} is not DMA-BUF importable"
+        )));
+    }
+    if width > max_extent.width || height > max_extent.height {
+        return Err(DmaBufImportError::UnsupportedLayout(format!(
+            "plane {width}x{height} exceeds max extent {}x{} for {vk_format:?} ({tiling:?})",
+            max_extent.width, max_extent.height
+        )));
+    }
+    Ok(ext_mem
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY))
+}
+
+unsafe fn validate_plane_format_support(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    vk_format: vk::Format,
+    tiling: DmaBufTiling,
+    width: u32,
+    height: u32,
+) -> Result<bool, DmaBufImportError> {
+    match tiling {
+        DmaBufTiling::DrmModifier(modifier) => unsafe {
+            validate_drm_modifier(instance, physical, vk_format, modifier, 1, width, height)
+        },
+        DmaBufTiling::Linear => unsafe {
+            validate_non_modifier_dmabuf(
+                instance,
+                physical,
+                vk_format,
+                vk::ImageTiling::LINEAR,
+                width,
+                height,
+            )
+        },
+        DmaBufTiling::Optimal => unsafe {
+            validate_non_modifier_dmabuf(
+                instance,
+                physical,
+                vk_format,
+                vk::ImageTiling::OPTIMAL,
+                width,
+                height,
+            )
+        },
+    }
+}
+
+fn multiplanar_vk_format(sample_format: YuvSampleFormat) -> vk::Format {
+    match sample_format {
+        YuvSampleFormat::Unorm8 => vk::Format::G8_B8R8_2PLANE_420_UNORM,
+        YuvSampleFormat::P010 => vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+    }
 }
 
 fn wgpu_format_to_vk(format: wgpu::TextureFormat) -> vk::Format {
@@ -783,31 +986,115 @@ impl Drop for RawDmaBufPlane {
     }
 }
 
-/// Owns the imported raw Y and UV DMA-BUF planes as a pair.
-struct RawPlanePair {
-    y: RawDmaBufPlane,
-    uv: RawDmaBufPlane,
+/// Owns the imported raw Vulkan DMA-BUF image(s) for a frame.
+enum RawDmaBufSource {
+    /// Two separate single-plane images (separate BOs, or `Linear`/`Optimal`).
+    Separate {
+        y: RawDmaBufPlane,
+        uv: RawDmaBufPlane,
+    },
+    /// One non-disjoint 2-plane image (shared-BO `DrmModifier` NV12/P010).
+    MultiPlanar(RawDmaBufPlane),
 }
 
+impl RawDmaBufSource {
+    fn images(&self) -> RawSourceImages {
+        match self {
+            Self::Separate { y, uv } => RawSourceImages::Separate {
+                y: y.image,
+                uv: uv.image,
+            },
+            Self::MultiPlanar(plane) => RawSourceImages::MultiPlanar(plane.image),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RawSourceImages {
+    Separate { y: vk::Image, uv: vk::Image },
+    MultiPlanar(vk::Image),
+}
+
+fn query_dmabuf_lseek_size(fd: i32) -> u64 {
+    unsafe {
+        let size = libc::lseek(fd, 0, libc::SEEK_END);
+        if size >= 0 {
+            let _ = libc::lseek(fd, 0, libc::SEEK_SET);
+            size as u64
+        } else {
+            0
+        }
+    }
+}
+
+struct ValidatedPlaneImage {
+    pending: RawDmaBufPlane,
+    bind_offset: u64,
+    linear_subresource_size: Option<u64>,
+    mem_reqs: vk::MemoryRequirements,
+    requires_dedicated_allocation: bool,
+    prefers_dedicated_allocation: bool,
+}
+
+unsafe fn query_image_memory_requirements(
+    raw_device: &ash::Device,
+    vk_image: vk::Image,
+) -> (vk::MemoryRequirements, bool, bool) {
+    let req_info = vk::ImageMemoryRequirementsInfo2::default().image(vk_image);
+    let mut dedicated_reqs = vk::MemoryDedicatedRequirements::default();
+    let mut mem_reqs2 = vk::MemoryRequirements2::default().push_next(&mut dedicated_reqs);
+    unsafe {
+        raw_device.get_image_memory_requirements2(&req_info, &mut mem_reqs2);
+    }
+    (
+        mem_reqs2.memory_requirements,
+        dedicated_reqs.requires_dedicated_allocation == vk::TRUE,
+        dedicated_reqs.prefers_dedicated_allocation == vk::TRUE,
+    )
+}
+
+fn validate_bind_offset_alignment(
+    bind_offset: u64,
+    alignment: u64,
+    label: &'static str,
+) -> Result<(), DmaBufImportError> {
+    // Validate memoryOffset alignment before allocating or binding
+    // (VUID-vkBindImageMemory-memoryOffset-01048).
+    if alignment != 0 && !bind_offset.is_multiple_of(alignment) {
+        return Err(DmaBufImportError::UnsupportedLayout(format!(
+            "{label}: bind offset {bind_offset} is not aligned to required alignment {alignment}"
+        )));
+    }
+    Ok(())
+}
+
+/// Import `src_fd` into a `VkDeviceMemory` and bind it to `pending.image` at `bind_offset`.
+///
+/// Validates alignment, backing BO size, optional `Linear` subresource size,
+/// and `VUID-VkMemoryDedicatedAllocateInfo-image-02964` before allocating or
+/// binding memory. Returns `(pending, mem_reqs.size)`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn prepare_plane(
-    device: &wgpu::Device,
+unsafe fn import_dmabuf_memory_and_bind(
     instance: &ash::Instance,
     raw_device: &ash::Device,
     physical_device: vk::PhysicalDevice,
-    plane: &DmaBufPlane,
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
+    mut pending: RawDmaBufPlane,
+    src_fd: i32,
+    explicit_object_size: u64,
+    bind_offset: u64,
+    linear_subresource_size: Option<u64>,
+    mem_reqs: vk::MemoryRequirements,
+    requires_dedicated_allocation: bool,
+    prefers_dedicated_allocation: bool,
+    external_dedicated_only: bool,
+    prefer_dedicated: bool,
+    multiplanar_shared_bo: bool,
     label: &'static str,
-) -> Result<RawDmaBufPlane, DmaBufImportError> {
-    if plane.fd < 0 {
-        return Err(DmaBufImportError::UnsupportedLayout(format!(
-            "{label}: invalid DMA-BUF fd {}",
-            plane.fd
-        )));
-    }
-    let dup_fd = unsafe { libc::fcntl(plane.fd, libc::F_DUPFD_CLOEXEC, 0) };
+) -> Result<(RawDmaBufPlane, u64), DmaBufImportError> {
+    let vk_image = pending.image;
+    validate_bind_offset_alignment(bind_offset, mem_reqs.alignment, label)?;
+
+    let dup_fd = unsafe { libc::fcntl(src_fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup_fd < 0 {
         return Err(DmaBufImportError::DupFd(std::io::Error::last_os_error()));
     }
@@ -815,6 +1102,244 @@ unsafe fn prepare_plane(
     let owned_fd = unsafe { OwnedFd::from_raw_fd(dup_fd) };
     let fd = owned_fd.as_raw_fd();
 
+    // Intersect image memory type bits with DMA-BUF fd compatible memory types
+    // (VUID-VkMemoryAllocateInfo-memoryTypeIndex-00648).
+    let ext_fd_device = ash::khr::external_memory_fd::Device::new(instance, raw_device);
+    let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+    unsafe {
+        ext_fd_device.get_memory_fd_properties(
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+            fd,
+            &mut fd_props,
+        )
+    }
+    .map_err(|e| {
+        DmaBufImportError::Vulkan(format!(
+            "{label}: vkGetMemoryFdPropertiesKHR(fd={fd}): {e:?}"
+        ))
+    })?;
+    let compatible_bits = mem_reqs.memory_type_bits & fd_props.memory_type_bits;
+
+    let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+    let memory_type_index = (0..mem_props.memory_type_count)
+        .find(|&i| (compatible_bits & (1 << i)) != 0)
+        .ok_or_else(|| {
+            DmaBufImportError::Vulkan(format!(
+                "{label}: no compatible memory type (image={:#x}, fd={:#x})",
+                mem_reqs.memory_type_bits, fd_props.memory_type_bits
+            ))
+        })?;
+
+    let dmabuf_lseek = query_dmabuf_lseek_size(fd);
+    let bo_size = if explicit_object_size > 0 {
+        explicit_object_size
+    } else if dmabuf_lseek > 0 {
+        dmabuf_lseek
+    } else {
+        mem_reqs.size
+    };
+
+    if let Some(linear_size) = linear_subresource_size {
+        let linear_end = bind_offset.checked_add(linear_size).ok_or_else(|| {
+            DmaBufImportError::UnsupportedLayout(format!(
+                "{label}: linear plane offset + subresource size overflow"
+            ))
+        })?;
+        if bo_size < linear_end {
+            return Err(DmaBufImportError::UnsupportedLayout(format!(
+                "{label}: DMA-BUF size {bo_size} smaller than linear subresource end {linear_end}"
+            )));
+        }
+    }
+
+    let required_end = bind_offset.checked_add(mem_reqs.size).ok_or_else(|| {
+        DmaBufImportError::UnsupportedLayout(format!("{label}: bind offset + size overflow"))
+    })?;
+    if bo_size < required_end {
+        return Err(DmaBufImportError::Vulkan(format!(
+            "{label}: DMA-BUF size {bo_size} smaller than required {required_end} (offset={bind_offset}, mem_reqs={})",
+            mem_reqs.size
+        )));
+    }
+
+    // Vulkan forbids VkMemoryDedicatedAllocateInfo with non-zero bind memoryOffset
+    // (VUID-vkBindImageMemory-memory-02628) and requires allocationSize == mem_reqs.size
+    // (VUID-VkMemoryDedicatedAllocateInfo-image-02964). Per Vulkan external memory rules,
+    // VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT may require dedicated allocation even
+    // when VkMemoryDedicatedRequirements::requiresDedicatedAllocation is false.
+    let requires_dedicated = requires_dedicated_allocation || external_dedicated_only;
+    let wants_dedicated = prefers_dedicated_allocation || prefer_dedicated;
+    let (use_dedicated, alloc_size) = if requires_dedicated {
+        if bind_offset != 0 {
+            return Err(DmaBufImportError::UnsupportedLayout(format!(
+                "{label}: driver requires dedicated allocation but bind_offset={bind_offset}"
+            )));
+        }
+        (true, mem_reqs.size)
+    } else if wants_dedicated
+        && bind_offset == 0
+        && (multiplanar_shared_bo || bo_size == mem_reqs.size)
+    {
+        (true, mem_reqs.size)
+    } else {
+        (false, bo_size)
+    };
+
+    let mut import_info = vk::ImportMemoryFdInfoKHR::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+        .fd(fd);
+    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(vk_image);
+    // Keep import_info chained after dedicated_info when dedicated is enabled
+    // (alloc -> dedicated -> import) for embedded drivers that inspect dedicated->pNext.
+    let mut alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(alloc_size)
+        .memory_type_index(memory_type_index)
+        .push_next(&mut import_info);
+    if use_dedicated {
+        alloc_info = alloc_info.push_next(&mut dedicated_info);
+    }
+
+    log::trace!(
+        "DMA-BUF import {label}: alloc={alloc_size} (bo={bo_size}, lseek={dmabuf_lseek}, req={}) offset={bind_offset} align={} dedicated={use_dedicated} memType={memory_type_index} imgBits={:#x} fdBits={:#x}",
+        mem_reqs.size,
+        mem_reqs.alignment,
+        mem_reqs.memory_type_bits,
+        fd_props.memory_type_bits,
+    );
+
+    // Transfer fd ownership out of `OwnedFd` before `vkAllocateMemory`:
+    // Vulkan consumes (closes) the fd on successful import, and some drivers
+    // also close it on certain error paths; ignoring `EBADF` via `libc::close`
+    // avoids panicking on a double-close while preventing fd leaks on failure.
+    let raw_fd = owned_fd.into_raw_fd();
+    let device_memory = unsafe { raw_device.allocate_memory(&alloc_info, None) }.map_err(|e| {
+        let _ = unsafe { libc::close(raw_fd) };
+        DmaBufImportError::Vulkan(format!("{label}: vkAllocateMemory(fd={raw_fd}): {e:?}"))
+    })?;
+    pending.memory = device_memory;
+
+    unsafe { raw_device.bind_image_memory(vk_image, device_memory, bind_offset) }
+        .map_err(|e| DmaBufImportError::Vulkan(format!("{label}: vkBindImageMemory: {e:?}")))?;
+
+    Ok((pending, mem_reqs.size))
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn prepare_multiplanar_drm_modifier(
+    device: &wgpu::Device,
+    instance: &ash::Instance,
+    raw_device: &ash::Device,
+    physical_device: vk::PhysicalDevice,
+    info: &DmaBufFrameInfo,
+    vk_format: vk::Format,
+    modifier: u64,
+    external_dedicated_only: bool,
+) -> Result<RawDmaBufPlane, DmaBufImportError> {
+    if modifier == DRM_FORMAT_MOD_INVALID {
+        return Err(DmaBufImportError::UnsupportedLayout(
+            "DRM_FORMAT_MOD_INVALID cannot be imported".into(),
+        ));
+    }
+    if info.y.pitch == 0 || info.uv.pitch == 0 {
+        return Err(DmaBufImportError::UnsupportedLayout(
+            "dmabuf_multiplanar: DRM modifier planes require non-zero row pitch".into(),
+        ));
+    }
+
+    let mut external_info = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    // Per Vulkan spec (VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267..02269),
+    // `size`, `array_pitch`, and `depth_pitch` MUST be 0 for single-layer 2D modifier imports.
+    let plane_layouts = [
+        vk::SubresourceLayout {
+            offset: info.y.offset,
+            size: 0,
+            row_pitch: info.y.pitch,
+            array_pitch: 0,
+            depth_pitch: 0,
+        },
+        vk::SubresourceLayout {
+            offset: info.uv.offset,
+            size: 0,
+            row_pitch: info.uv.pitch,
+            array_pitch: 0,
+            depth_pitch: 0,
+        },
+    ];
+    let mut modifier_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+        .drm_format_modifier(modifier)
+        .plane_layouts(&plane_layouts);
+
+    // Non-disjoint multi-planar image: both planes share one DMA-BUF BO bound at offset 0.
+    let image_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk_format)
+        .extent(vk::Extent3D {
+            width: info.width,
+            height: info.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .push_next(&mut external_info)
+        .push_next(&mut modifier_info);
+
+    let vk_image = unsafe { raw_device.create_image(&image_info, None) }.map_err(|e| {
+        DmaBufImportError::Vulkan(format!("dmabuf_multiplanar: vkCreateImage: {e:?}"))
+    })?;
+    let pending = RawDmaBufPlane {
+        device: device.clone(),
+        image: vk_image,
+        memory: vk::DeviceMemory::null(),
+    };
+
+    let explicit_size = match (info.y.object_size, info.uv.object_size) {
+        (0, 0) => 0,
+        (y, 0) => y,
+        (0, uv) => uv,
+        (y, uv) => y.min(uv),
+    };
+    let (mem_reqs, requires_dedicated_allocation, prefers_dedicated_allocation) =
+        unsafe { query_image_memory_requirements(raw_device, vk_image) };
+    let (plane, _mem_size) = unsafe {
+        import_dmabuf_memory_and_bind(
+            instance,
+            raw_device,
+            physical_device,
+            pending,
+            info.y.fd,
+            explicit_size,
+            0,
+            None,
+            mem_reqs,
+            requires_dedicated_allocation,
+            prefers_dedicated_allocation,
+            external_dedicated_only,
+            false,
+            true,
+            "dmabuf_multiplanar",
+        )
+    }?;
+    Ok(plane)
+}
+
+/// Create the external `VkImage` for a single plane and run all pre-FD layout and
+/// alignment checks (`Linear` pitch / subresource offset and `memoryOffset` alignment).
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_and_validate_plane_image(
+    device: &wgpu::Device,
+    raw_device: &ash::Device,
+    plane: &DmaBufPlane,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    label: &'static str,
+) -> Result<ValidatedPlaneImage, DmaBufImportError> {
     let vk_format = wgpu_format_to_vk(format);
     let mut external_info = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -881,131 +1406,105 @@ unsafe fn prepare_plane(
 
     let vk_image = unsafe { raw_device.create_image(&image_info, None) }
         .map_err(|e| DmaBufImportError::Vulkan(format!("{label}: vkCreateImage: {e:?}")))?;
-    let mut pending = RawDmaBufPlane {
+    let pending = RawDmaBufPlane {
         device: device.clone(),
         image: vk_image,
         memory: vk::DeviceMemory::null(),
     };
 
-    // Query image memory + dedicated allocation requirements.
-    let req_info = vk::ImageMemoryRequirementsInfo2::default().image(vk_image);
-    let mut dedicated_reqs = vk::MemoryDedicatedRequirements::default();
-    let mut mem_reqs2 = vk::MemoryRequirements2::default().push_next(&mut dedicated_reqs);
-    unsafe {
-        raw_device.get_image_memory_requirements2(&req_info, &mut mem_reqs2);
-    }
-    let mem_reqs = mem_reqs2.memory_requirements;
-
-    // Intersect image memory type bits with DMA-BUF fd compatible memory types
-    // (VUID-VkMemoryAllocateInfo-memoryTypeIndex-00648).
-    let ext_fd_device = ash::khr::external_memory_fd::Device::new(instance, raw_device);
-    let mut fd_props = vk::MemoryFdPropertiesKHR::default();
-    unsafe {
-        ext_fd_device.get_memory_fd_properties(
-            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
-            fd,
-            &mut fd_props,
-        )
-    }
-    .map_err(|e| {
-        DmaBufImportError::Vulkan(format!(
-            "{label}: vkGetMemoryFdPropertiesKHR(fd={fd}): {e:?}"
-        ))
-    })?;
-    let compatible_bits = mem_reqs.memory_type_bits & fd_props.memory_type_bits;
-
-    let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
-    let memory_type_index = (0..mem_props.memory_type_count)
-        .find(|&i| (compatible_bits & (1 << i)) != 0)
-        .ok_or_else(|| {
-            DmaBufImportError::Vulkan(format!(
-                "{label}: no compatible memory type (image={:#x}, fd={:#x})",
-                mem_reqs.memory_type_bits, fd_props.memory_type_bits
+    let (bind_offset, linear_subresource_size) = if matches!(plane.tiling, DmaBufTiling::Linear) {
+        let layout = unsafe {
+            raw_device.get_image_subresource_layout(
+                vk_image,
+                vk::ImageSubresource {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    array_layer: 0,
+                },
+            )
+        };
+        if plane.pitch != 0 && plane.pitch != layout.row_pitch {
+            return Err(DmaBufImportError::UnsupportedLayout(format!(
+                "{label}: linear pitch {} does not match Vulkan row_pitch {}",
+                plane.pitch, layout.row_pitch
+            )));
+        }
+        // Vulkan addresses linear pixels at `bind_offset + layout.offset`.
+        let adjusted_bind_offset = plane.offset.checked_sub(layout.offset).ok_or_else(|| {
+            DmaBufImportError::UnsupportedLayout(format!(
+                "{label}: linear plane offset {} smaller than Vulkan subresource offset {}",
+                plane.offset, layout.offset
             ))
         })?;
-
-    let dmabuf_lseek = unsafe {
-        let size = libc::lseek(fd, 0, libc::SEEK_END);
-        if size >= 0 {
-            let _ = libc::lseek(fd, 0, libc::SEEK_SET);
-            size as u64
-        } else {
-            0
-        }
-    };
-    let alloc_size = if plane.object_size > 0 {
-        plane.object_size
-    } else if dmabuf_lseek > 0 {
-        dmabuf_lseek
+        let end_from_bind = layout.offset.checked_add(layout.size).ok_or_else(|| {
+            DmaBufImportError::UnsupportedLayout(format!("{label}: linear subresource overflow"))
+        })?;
+        (adjusted_bind_offset, Some(end_from_bind))
     } else {
-        mem_reqs.size
+        (bind_offset, None)
     };
-    let required_end = bind_offset.saturating_add(mem_reqs.size);
-    if alloc_size < required_end {
-        return Err(DmaBufImportError::Vulkan(format!(
-            "{label}: DMA-BUF size {alloc_size} smaller than required {required_end} (offset={bind_offset}, mem_reqs={})",
-            mem_reqs.size
-        )));
-    }
 
-    // Vulkan forbids VkMemoryDedicatedAllocateInfo with non-zero bind memoryOffset
-    // (VUID-vkBindImageMemory-memory-02628). For DrmModifier, bind_offset is always 0.
-    let use_dedicated = bind_offset == 0
-        && (dedicated_reqs.requires_dedicated_allocation == vk::TRUE
-            || dedicated_reqs.prefers_dedicated_allocation == vk::TRUE
-            || matches!(plane.tiling, DmaBufTiling::Optimal));
-    if dedicated_reqs.requires_dedicated_allocation == vk::TRUE && !use_dedicated {
-        return Err(DmaBufImportError::Vulkan(format!(
-            "{label}: driver requires dedicated allocation but bind_offset={bind_offset}"
-        )));
-    }
+    let (mem_reqs, requires_dedicated_allocation, prefers_dedicated_allocation) =
+        unsafe { query_image_memory_requirements(raw_device, vk_image) };
+    validate_bind_offset_alignment(bind_offset, mem_reqs.alignment, label)?;
 
-    let mut import_info = vk::ImportMemoryFdInfoKHR::default()
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-        .fd(fd);
-    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(vk_image);
-    // Keep import_info chained after dedicated_info when dedicated is enabled
-    // (alloc -> dedicated -> import) for embedded drivers that inspect dedicated->pNext.
-    let mut alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(alloc_size)
-        .memory_type_index(memory_type_index)
-        .push_next(&mut import_info);
-    if use_dedicated {
-        alloc_info = alloc_info.push_next(&mut dedicated_info);
-    }
-
-    log::trace!(
-        "DMA-BUF import {label}: {width}x{height} {format:?} tiling={:?} alloc={alloc_size} (lseek={dmabuf_lseek}, req={}) offset={bind_offset} dedicated={use_dedicated} memType={memory_type_index} imgBits={:#x} fdBits={:#x}",
-        plane.tiling,
-        mem_reqs.size,
-        mem_reqs.memory_type_bits,
-        fd_props.memory_type_bits,
-    );
-
-    // Transfer fd ownership out of `OwnedFd` before `vkAllocateMemory`:
-    // Vulkan consumes (closes) the fd on successful import, and some drivers
-    // also close it on certain error paths; ignoring `EBADF` via `libc::close`
-    // avoids panicking on a double-close while preventing fd leaks on failure.
-    let raw_fd = owned_fd.into_raw_fd();
-    let device_memory = unsafe { raw_device.allocate_memory(&alloc_info, None) }.map_err(|e| {
-        let _ = unsafe { libc::close(raw_fd) };
-        DmaBufImportError::Vulkan(format!("{label}: vkAllocateMemory(fd={raw_fd}): {e:?}"))
-    })?;
-    pending.memory = device_memory;
-
-    unsafe { raw_device.bind_image_memory(vk_image, device_memory, bind_offset) }
-        .map_err(|e| DmaBufImportError::Vulkan(format!("{label}: vkBindImageMemory: {e:?}")))?;
-
-    Ok(pending)
+    Ok(ValidatedPlaneImage {
+        pending,
+        bind_offset,
+        linear_subresource_size,
+        mem_reqs,
+        requires_dedicated_allocation,
+        prefers_dedicated_allocation,
+    })
 }
 
-/// Allocate a wgpu-owned Vulkan destination texture whose pixels will be
-/// completely populated by raw `vkCmdCopyImage`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn prepare_plane(
+    device: &wgpu::Device,
+    instance: &ash::Instance,
+    raw_device: &ash::Device,
+    physical_device: vk::PhysicalDevice,
+    plane: &DmaBufPlane,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    external_dedicated_only: bool,
+    label: &'static str,
+) -> Result<(RawDmaBufPlane, (u64, u64)), DmaBufImportError> {
+    let validated = unsafe {
+        create_and_validate_plane_image(device, raw_device, plane, width, height, format, label)
+    }?;
+    let bind_offset = validated.bind_offset;
+    let (bound, mem_size) = unsafe {
+        import_dmabuf_memory_and_bind(
+            instance,
+            raw_device,
+            physical_device,
+            validated.pending,
+            plane.fd,
+            plane.object_size,
+            bind_offset,
+            validated.linear_subresource_size,
+            validated.mem_reqs,
+            validated.requires_dedicated_allocation,
+            validated.prefers_dedicated_allocation,
+            external_dedicated_only,
+            matches!(plane.tiling, DmaBufTiling::Optimal),
+            false,
+            label,
+        )
+    }?;
+    Ok((bound, (bind_offset, mem_size)))
+}
+
+/// Allocate a standard wgpu-owned destination texture whose pixels will be
+/// populated by raw `vkCmdCopyImage`.
 ///
-/// Uses `hal::Device::create_texture` + `Device::create_texture_from_hal` so
-/// wgpu owns and frees the GPU memory normally while setting `init = false`
-/// (preventing wgpu-core from zero-clearing the texture on first shader/copy
-/// read after our raw `vkCmdCopyImage` populates every pixel).
+/// Created via [`wgpu::Device::create_texture`] with `TEXTURE_BINDING`,
+/// `COPY_DST`, and `COPY_SRC`; [`copy_dmabuf_to_textures`] runs a 1x1 tracked
+/// `copy_buffer_to_texture` before the first raw copy so wgpu's
+/// `TextureInitTracker` initializes the texture before `vkCmdCopyImage`
+/// overwrites every pixel.
 fn allocate_destination_texture(
     gpu: &GpuContext,
     width: u32,
@@ -1037,12 +1536,12 @@ fn allocate_destination_texture(
 /// unwinds after handing commands to Vulkan.
 struct SubmitRetirementGuard {
     queue: wgpu::Queue,
-    payload: Option<(DmaBufFrame, Option<RawPlanePair>)>,
+    payload: Option<(DmaBufFrame, Option<RawDmaBufSource>)>,
     submitted: bool,
 }
 
 impl SubmitRetirementGuard {
-    fn new(queue: wgpu::Queue, frame: DmaBufFrame, raw: Option<RawPlanePair>) -> Self {
+    fn new(queue: wgpu::Queue, frame: DmaBufFrame, raw: Option<RawDmaBufSource>) -> Self {
         Self {
             queue,
             payload: Some((frame, raw)),
@@ -1080,14 +1579,13 @@ impl Drop for SubmitRetirementGuard {
 fn copy_dmabuf_to_textures(
     gpu: &GpuContext,
     queue_family: u32,
-    src_y: vk::Image,
-    src_uv: vk::Image,
+    src: RawSourceImages,
     dst: &DmaBufTextures,
     width: u32,
     height: u32,
     initialize_dst: bool,
     frame_lease: DmaBufFrame,
-    retire_on_done: Option<RawPlanePair>,
+    retire_on_done: Option<RawDmaBufSource>,
 ) -> Result<wgpu::SubmissionIndex, DmaBufImportError> {
     if gpu.is_device_lost() {
         return Err(DmaBufImportError::Vulkan(
@@ -1149,7 +1647,7 @@ fn copy_dmabuf_to_textures(
             }),
     );
 
-    // 2. Acquire raw DMA-BUF images from VK_QUEUE_FAMILY_FOREIGN_EXT, copy full
+    // 2. Acquire raw DMA-BUF image(s) from VK_QUEUE_FAMILY_FOREIGN_EXT, copy full
     // planes on GPU into destination textures, and release back to foreign queue.
     let mut raw_copy = gpu
         .device
@@ -1163,13 +1661,14 @@ fn copy_dmabuf_to_textures(
         base_array_layer: 0,
         layer_count: 1,
     };
-    let color_layers = vk::ImageSubresourceLayers {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
+    let subresource_layers = |aspect_mask| vk::ImageSubresourceLayers {
+        aspect_mask,
         mip_level: 0,
         base_array_layer: 0,
         layer_count: 1,
     };
-    let acquire_barriers = [src_y, src_uv].map(|image| {
+    let color_layers = subresource_layers(vk::ImageAspectFlags::COLOR);
+    let make_acquire = |image| {
         vk::ImageMemoryBarrier::default()
             // Per Vulkan spec, srcAccessMask MUST be empty on queue-family acquire barriers.
             .src_access_mask(vk::AccessFlags::empty())
@@ -1180,8 +1679,8 @@ fn copy_dmabuf_to_textures(
             .dst_queue_family_index(queue_family)
             .image(image)
             .subresource_range(color_range)
-    });
-    let release_barriers = [src_y, src_uv].map(|image| {
+    };
+    let make_release = |image| {
         vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_READ)
             // Per Vulkan spec, dstAccessMask MUST be empty on queue-family release barriers.
@@ -1192,9 +1691,37 @@ fn copy_dmabuf_to_textures(
             .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
             .image(image)
             .subresource_range(color_range)
-    });
+    };
+    let (
+        src_y,
+        src_uv,
+        y_src_aspect,
+        uv_src_aspect,
+        acquire_barriers,
+        release_barriers,
+        barrier_count,
+    ) = match src {
+        RawSourceImages::Separate { y, uv } => (
+            y,
+            uv,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageAspectFlags::COLOR,
+            [make_acquire(y), make_acquire(uv)],
+            [make_release(y), make_release(uv)],
+            2,
+        ),
+        RawSourceImages::MultiPlanar(image) => (
+            image,
+            image,
+            vk::ImageAspectFlags::PLANE_0,
+            vk::ImageAspectFlags::PLANE_1,
+            [make_acquire(image), vk::ImageMemoryBarrier::default()],
+            [make_release(image), vk::ImageMemoryBarrier::default()],
+            1,
+        ),
+    };
     let y_region = vk::ImageCopy {
-        src_subresource: color_layers,
+        src_subresource: subresource_layers(y_src_aspect),
         src_offset: vk::Offset3D::default(),
         dst_subresource: color_layers,
         dst_offset: vk::Offset3D::default(),
@@ -1205,7 +1732,7 @@ fn copy_dmabuf_to_textures(
         },
     };
     let uv_region = vk::ImageCopy {
-        src_subresource: color_layers,
+        src_subresource: subresource_layers(uv_src_aspect),
         src_offset: vk::Offset3D::default(),
         dst_subresource: color_layers,
         dst_offset: vk::Offset3D::default(),
@@ -1237,7 +1764,7 @@ fn copy_dmabuf_to_textures(
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
-                    &acquire_barriers,
+                    &acquire_barriers[..barrier_count],
                 );
                 {
                     let Some(dst_y_guard) = dst.y_texture.as_hal::<Vulkan>() else {
@@ -1272,7 +1799,7 @@ fn copy_dmabuf_to_textures(
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
-                    &release_barriers,
+                    &release_barriers[..barrier_count],
                 );
                 true
             })
@@ -1358,9 +1885,11 @@ mod tests {
         let Some(gpu) = crate::gpu::test_support::gpu_or_skip() else {
             return;
         };
-        let Ok(producer_gpu) = GpuContext::new_blocking() else {
+        if !gpu.is_vulkan() {
             return;
-        };
+        }
+        let producer_gpu = GpuContext::new_blocking()
+            .expect("producer GpuContext::new_blocking() failed unexpectedly");
         let Some(y_plane) =
             export_dmabuf_plane(&producer_gpu, 64, 32, wgpu::TextureFormat::R8Unorm, 1, 0x11)
                 .expect("Y DMA-BUF export should not fail unexpectedly")
@@ -1487,6 +2016,22 @@ mod tests {
         assert!(ImportIdentity::read(&sample_info(-1, -1, 64, 32, DmaBufTiling::Optimal)).is_err());
     }
 
+    #[test]
+    fn shared_bo_and_range_overlap_helpers() {
+        let first = tempfile::tempfile().unwrap();
+        let dup_first = first.try_clone().unwrap();
+        let second = tempfile::tempfile().unwrap();
+
+        assert!(same_dmabuf_bo(first.as_raw_fd(), first.as_raw_fd()).unwrap());
+        assert!(same_dmabuf_bo(first.as_raw_fd(), dup_first.as_raw_fd()).unwrap());
+        assert!(!same_dmabuf_bo(first.as_raw_fd(), second.as_raw_fd()).unwrap());
+
+        assert!(ranges_overlap(0, 65536, 0, 131072));
+        assert!(ranges_overlap(0, 65536, 32768, 65536));
+        assert!(!ranges_overlap(0, 65536, 65536, 32768));
+        assert!(!ranges_overlap(65536, 32768, 0, 65536));
+    }
+
     struct ExportedPlane {
         backing: RawDmaBufPlane,
         fd: OwnedFd,
@@ -1513,49 +2058,12 @@ mod tests {
         expected
     }
 
-    fn upload_to_exported_plane(
+    fn upload_to_exported_image(
         producer_gpu: &GpuContext,
         image: vk::Image,
-        width: u32,
-        height: u32,
-        format: wgpu::TextureFormat,
-        bpp: u32,
         initial: bool,
-        seed: u8,
-    ) -> Vec<u8> {
-        let expected = build_pattern(width, height, bpp, seed);
-        let staging_tex = producer_gpu
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("dmabuf_test_producer_staging"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-        producer_gpu.queue.write_texture(
-            staging_tex.as_image_copy(),
-            &expected,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * bpp),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let staging_vk = unsafe { staging_tex.as_hal::<Vulkan>().unwrap().raw_handle() };
+        copies: &[(&wgpu::Texture, vk::ImageAspectFlags, u32, u32)],
+    ) {
         let queue_family = unsafe { producer_gpu.device.as_hal::<Vulkan>() }
             .unwrap()
             .queue_family_index();
@@ -1568,11 +2076,13 @@ mod tests {
                 });
         pre_transit.transition_resources(
             std::iter::empty(),
-            std::iter::once(wgpu::TextureTransition {
-                texture: &staging_tex,
-                selector: None,
-                state: wgpu::TextureUses::COPY_SRC,
-            }),
+            copies
+                .iter()
+                .map(|&(texture, _, _, _)| wgpu::TextureTransition {
+                    texture,
+                    selector: None,
+                    state: wgpu::TextureUses::COPY_SRC,
+                }),
         );
 
         let mut encoder =
@@ -1588,8 +2098,8 @@ mod tests {
             base_array_layer: 0,
             layer_count: 1,
         };
-        let color_layers = vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
+        let layers = |aspect_mask| vk::ImageSubresourceLayers {
+            aspect_mask,
             mip_level: 0,
             base_array_layer: 0,
             layer_count: 1,
@@ -1625,17 +2135,6 @@ mod tests {
             .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
             .image(image)
             .subresource_range(color_range);
-        let region = vk::ImageCopy {
-            src_subresource: color_layers,
-            src_offset: vk::Offset3D::default(),
-            dst_subresource: color_layers,
-            dst_offset: vk::Offset3D::default(),
-            extent: vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            },
-        };
         {
             let hal_device = unsafe { producer_gpu.device.as_hal::<Vulkan>() }.unwrap();
             let raw_device = hal_device.raw_device();
@@ -1651,14 +2150,28 @@ mod tests {
                         &[],
                         &[to_dst],
                     );
-                    raw_device.cmd_copy_image(
-                        cmd,
-                        staging_vk,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[region],
-                    );
+                    for &(staging, dst_aspect, width, height) in copies {
+                        let region = vk::ImageCopy {
+                            src_subresource: layers(vk::ImageAspectFlags::COLOR),
+                            src_offset: vk::Offset3D::default(),
+                            dst_subresource: layers(dst_aspect),
+                            dst_offset: vk::Offset3D::default(),
+                            extent: vk::Extent3D {
+                                width,
+                                height,
+                                depth: 1,
+                            },
+                        };
+                        let staging_vk = staging.as_hal::<Vulkan>().unwrap().raw_handle();
+                        raw_device.cmd_copy_image(
+                            cmd,
+                            staging_vk,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[region],
+                        );
+                    }
                     raw_device.cmd_pipeline_barrier(
                         cmd,
                         vk::PipelineStageFlags::TRANSFER,
@@ -1681,8 +2194,81 @@ mod tests {
                 timeout: None,
             })
             .unwrap();
-        drop(staging_tex);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_to_exported_plane(
+        producer_gpu: &GpuContext,
+        image: vk::Image,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        bpp: u32,
+        initial: bool,
+        seed: u8,
+    ) -> Vec<u8> {
+        let expected = build_pattern(width, height, bpp, seed);
+        let staging_tex =
+            create_staging_with_data(producer_gpu, width, height, format, bpp, &expected);
+        upload_to_exported_image(
+            producer_gpu,
+            image,
+            initial,
+            &[(&staging_tex, vk::ImageAspectFlags::COLOR, width, height)],
+        );
         expected
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn create_exported_dmabuf_image(
+        producer_gpu: &GpuContext,
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        raw_device: &ash::Device,
+        vk_format: vk::Format,
+        width: u32,
+        height: u32,
+        vk_tiling: vk::ImageTiling,
+        modifier: Option<u64>,
+        ext_features: vk::ExternalMemoryFeatureFlags,
+    ) -> Result<(RawDmaBufPlane, OwnedFd), String> {
+        let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mod_slice = [modifier.unwrap_or(0)];
+        let mut mod_list_info =
+            vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&mod_slice);
+        let mut img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk_tiling)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_img_info);
+        if modifier.is_some() {
+            img_info = img_info.push_next(&mut mod_list_info);
+        }
+        let image = unsafe { raw_device.create_image(&img_info, None) }
+            .map_err(|e| format!("vkCreateImage failed: {e:?}"))?;
+        let mut backing = RawDmaBufPlane {
+            device: producer_gpu.device.clone(),
+            image,
+            memory: vk::DeviceMemory::null(),
+        };
+        let (memory, fd) = unsafe {
+            bind_and_export_dmabuf_memory(instance, physical, raw_device, image, ext_features)
+        }?;
+        backing.memory = memory;
+        Ok((backing, fd))
     }
 
     fn export_dmabuf_plane(
@@ -1718,10 +2304,11 @@ mod tests {
                     physical,
                     vk_format,
                     DRM_FORMAT_MOD_LINEAR,
+                    1,
                     width,
                     height,
                 ) {
-                    Ok(()) => true,
+                    Ok(_) => true,
                     Err(
                         DmaBufImportError::UnsupportedLayout(_)
                         | DmaBufImportError::MissingExtension(_)
@@ -1735,47 +2322,24 @@ mod tests {
                 false
             };
 
-            let (vk_tiling, tiling) = if use_drm_modifier {
+            let (vk_tiling, tiling, modifier) = if use_drm_modifier {
                 (
                     vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
                     DmaBufTiling::DrmModifier(DRM_FORMAT_MOD_LINEAR),
+                    Some(DRM_FORMAT_MOD_LINEAR),
                 )
             } else {
-                (vk::ImageTiling::LINEAR, DmaBufTiling::Linear)
+                (vk::ImageTiling::LINEAR, DmaBufTiling::Linear, None)
             };
 
-            let mut mod_query = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-                .drm_format_modifier(DRM_FORMAT_MOD_LINEAR)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE);
-            let mut ext_query = vk::PhysicalDeviceExternalImageFormatInfo::default()
-                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-            let mut fmt_query = vk::PhysicalDeviceImageFormatInfo2::default()
-                .format(vk_format)
-                .ty(vk::ImageType::TYPE_2D)
-                .tiling(vk_tiling)
-                .usage(usage)
-                .push_next(&mut ext_query);
-            if use_drm_modifier {
-                fmt_query = fmt_query.push_next(&mut mod_query);
-            }
-            let mut ext_props = vk::ExternalImageFormatProperties::default();
-            let mut img_props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
-            match instance.get_physical_device_image_format_properties2(
-                physical,
-                &fmt_query,
-                &mut img_props,
-            ) {
-                Ok(()) => {}
-                Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => return Ok(None),
-                Err(err) => {
-                    return Err(format!(
-                        "get_physical_device_image_format_properties2 failed: {err:?}"
-                    ));
-                }
-            }
-            let ext_features = ext_props
-                .external_memory_properties
-                .external_memory_features;
+            let Some((ext_mem, _)) = query_dmabuf_image_format_props(
+                instance, physical, vk_format, vk_tiling, usage, modifier,
+            )
+            .map_err(|err| format!("{err}"))?
+            else {
+                return Ok(None);
+            };
+            let ext_features = ext_mem.external_memory_features;
             if !ext_features.contains(
                 vk::ExternalMemoryFeatureFlags::EXPORTABLE
                     | vk::ExternalMemoryFeatureFlags::IMPORTABLE,
@@ -1783,108 +2347,32 @@ mod tests {
                 return Ok(None);
             }
 
-            let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-            let mod_list = [DRM_FORMAT_MOD_LINEAR];
-            let mut mod_list_info = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
-                .drm_format_modifiers(&mod_list);
-            let mut img_info = vk::ImageCreateInfo::default()
-                .image_type(vk::ImageType::TYPE_2D)
-                .format(vk_format)
-                .extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                })
-                .mip_levels(1)
-                .array_layers(1)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .tiling(vk_tiling)
-                .usage(usage)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                .initial_layout(vk::ImageLayout::UNDEFINED)
-                .push_next(&mut ext_img_info);
-            if use_drm_modifier {
-                img_info = img_info.push_next(&mut mod_list_info);
-            }
-            let image = raw_device
-                .create_image(&img_info, None)
-                .map_err(|e| format!("vkCreateImage failed: {e:?}"))?;
-            let mut backing = RawDmaBufPlane {
-                device: producer_gpu.device.clone(),
-                image,
-                memory: vk::DeviceMemory::null(),
-            };
-
-            let req_info = vk::ImageMemoryRequirementsInfo2::default().image(image);
-            let mut dedicated_reqs = vk::MemoryDedicatedRequirements::default();
-            let mut mem_reqs2 = vk::MemoryRequirements2::default().push_next(&mut dedicated_reqs);
-            raw_device.get_image_memory_requirements2(&req_info, &mut mem_reqs2);
-            let mem_reqs = mem_reqs2.memory_requirements;
-
-            let mem_props = instance.get_physical_device_memory_properties(physical);
-            let mem_type = (0..mem_props.memory_type_count)
-                .find(|&i| {
-                    let props = mem_props.memory_types[i as usize].property_flags;
-                    (mem_reqs.memory_type_bits & (1 << i)) != 0
-                        && props.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                })
-                .or_else(|| {
-                    (0..mem_props.memory_type_count)
-                        .find(|&i| (mem_reqs.memory_type_bits & (1 << i)) != 0)
-                })
-                .ok_or_else(|| "no compatible Vulkan memory type for exported plane".to_owned())?;
-
-            let mut export_info = vk::ExportMemoryAllocateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-            let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
-            let use_dedicated = dedicated_reqs.requires_dedicated_allocation == vk::TRUE
-                || dedicated_reqs.prefers_dedicated_allocation == vk::TRUE
-                || ext_features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
-            let mut alloc_info = vk::MemoryAllocateInfo::default()
-                .allocation_size(mem_reqs.size)
-                .memory_type_index(mem_type)
-                .push_next(&mut export_info);
-            if use_dedicated {
-                alloc_info = alloc_info.push_next(&mut dedicated_info);
-            }
-            let memory = raw_device
-                .allocate_memory(&alloc_info, None)
-                .map_err(|e| format!("vkAllocateMemory failed: {e:?}"))?;
-            backing.memory = memory;
-            raw_device
-                .bind_image_memory(image, memory, 0)
-                .map_err(|e| format!("vkBindImageMemory failed: {e:?}"))?;
-
+            let (backing, fd) = create_exported_dmabuf_image(
+                producer_gpu,
+                instance,
+                physical,
+                raw_device,
+                vk_format,
+                width,
+                height,
+                vk_tiling,
+                modifier,
+                ext_features,
+            )?;
             let aspect = if use_drm_modifier {
                 vk::ImageAspectFlags::MEMORY_PLANE_0_EXT
             } else {
                 vk::ImageAspectFlags::COLOR
             };
             let layout = raw_device.get_image_subresource_layout(
-                image,
+                backing.image,
                 vk::ImageSubresource {
                     aspect_mask: aspect,
                     mip_level: 0,
                     array_layer: 0,
                 },
             );
-
-            let ext_fd = ash::khr::external_memory_fd::Device::new(instance, raw_device);
-            let fd_raw = ext_fd
-                .get_memory_fd(
-                    &vk::MemoryGetFdInfoKHR::default()
-                        .memory(memory)
-                        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
-                )
-                .map_err(|e| format!("vkGetMemoryFdKHR failed: {e:?}"))?;
-            (
-                backing,
-                OwnedFd::from_raw_fd(fd_raw),
-                layout.offset,
-                layout.row_pitch,
-                tiling,
-            )
+            (backing, fd, layout.offset, layout.row_pitch, tiling)
         };
 
         let expected = upload_to_exported_plane(
@@ -1993,9 +2481,11 @@ mod tests {
         let Some(gpu) = crate::gpu::test_support::gpu_or_skip() else {
             return;
         };
-        let Ok(producer_gpu) = GpuContext::new_blocking() else {
+        if !gpu.is_vulkan() {
             return;
-        };
+        }
+        let producer_gpu = GpuContext::new_blocking()
+            .expect("producer GpuContext::new_blocking() failed unexpectedly");
         let (width, height) = (128, 64);
         let Some(mut y_plane) = export_dmabuf_plane(
             &producer_gpu,
@@ -2222,6 +2712,716 @@ mod tests {
             crate::vulkan::tests::validation_error_count() - validation_before,
             0,
             "Vulkan validation layer reported errors during DMA-BUF import"
+        );
+    }
+
+    fn create_staging_with_data(
+        producer_gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        bpp: u32,
+        data: &[u8],
+    ) -> wgpu::Texture {
+        let tex = producer_gpu
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("dmabuf_test_producer_staging"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        producer_gpu.queue.write_texture(
+            tex.as_image_copy(),
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * bpp),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        tex
+    }
+
+    unsafe fn bind_and_export_dmabuf_memory(
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        raw_device: &ash::Device,
+        image: vk::Image,
+        ext_features: vk::ExternalMemoryFeatureFlags,
+    ) -> Result<(vk::DeviceMemory, OwnedFd), String> {
+        let req_info = vk::ImageMemoryRequirementsInfo2::default().image(image);
+        let mut dedicated_reqs = vk::MemoryDedicatedRequirements::default();
+        let mut mem_reqs2 = vk::MemoryRequirements2::default().push_next(&mut dedicated_reqs);
+        unsafe {
+            raw_device.get_image_memory_requirements2(&req_info, &mut mem_reqs2);
+        }
+        let mem_reqs = mem_reqs2.memory_requirements;
+
+        let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
+        let mem_type = (0..mem_props.memory_type_count)
+            .find(|&i| {
+                let props = mem_props.memory_types[i as usize].property_flags;
+                (mem_reqs.memory_type_bits & (1 << i)) != 0
+                    && props.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .or_else(|| {
+                (0..mem_props.memory_type_count)
+                    .find(|&i| (mem_reqs.memory_type_bits & (1 << i)) != 0)
+            })
+            .ok_or_else(|| "no compatible Vulkan memory type for exported plane".to_owned())?;
+
+        let mut export_info = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let use_dedicated = dedicated_reqs.requires_dedicated_allocation == vk::TRUE
+            || dedicated_reqs.prefers_dedicated_allocation == vk::TRUE
+            || ext_features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
+        let mut alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(mem_reqs.size)
+            .memory_type_index(mem_type)
+            .push_next(&mut export_info);
+        if use_dedicated {
+            alloc_info = alloc_info.push_next(&mut dedicated_info);
+        }
+        let memory = unsafe { raw_device.allocate_memory(&alloc_info, None) }
+            .map_err(|e| format!("vkAllocateMemory failed: {e:?}"))?;
+        if let Err(e) = unsafe { raw_device.bind_image_memory(image, memory, 0) } {
+            unsafe { raw_device.free_memory(memory, None) };
+            return Err(format!("vkBindImageMemory failed: {e:?}"));
+        }
+        let ext_fd = ash::khr::external_memory_fd::Device::new(instance, raw_device);
+        let fd_raw = match unsafe {
+            ext_fd.get_memory_fd(
+                &vk::MemoryGetFdInfoKHR::default()
+                    .memory(memory)
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
+            )
+        } {
+            Ok(fd) => fd,
+            Err(e) => {
+                unsafe { raw_device.free_memory(memory, None) };
+                return Err(format!("vkGetMemoryFdKHR failed: {e:?}"));
+            }
+        };
+        Ok((memory, unsafe { OwnedFd::from_raw_fd(fd_raw) }))
+    }
+
+    /// Independently query Vulkan for non-modifier DMA-BUF import support for an NV12
+    /// `(R8_UNORM, R8G8_UNORM)` pair without calling production validators.
+    ///
+    /// Checks physical-device extension advertisement and logical-device enablement before
+    /// querying `DMA_BUF_EXT` or creating a probe image. Returns `Ok(None)` only when the
+    /// adapter genuinely lacks required extensions or non-modifier DMA-BUF import support,
+    /// `Ok(Some((y_row_pitch, y_layout_offset, y_alignment)))` when supported, and `Err` on
+    /// unexpected Vulkan failures.
+    fn probe_non_modifier_nv12_props(
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        vk_tiling: vk::ImageTiling,
+    ) -> Result<Option<(u64, u64, u64)>, String> {
+        unsafe {
+            let Some(hal_device) = gpu.device.as_hal::<Vulkan>() else {
+                return Ok(None);
+            };
+            let instance = hal_device.shared_instance().raw_instance();
+            let physical = hal_device.raw_physical_device();
+            let raw_device = hal_device.raw_device();
+
+            let advertised = instance
+                .enumerate_device_extension_properties(physical)
+                .map_err(|err| format!("vkEnumerateDeviceExtensionProperties failed: {err:?}"))?;
+            let has_advertised = |name: &std::ffi::CStr| {
+                advertised
+                    .iter()
+                    .any(|ext| ext.extension_name_as_c_str().ok() == Some(name))
+            };
+            let required = [
+                ash::khr::external_memory_fd::NAME,
+                ash::ext::external_memory_dma_buf::NAME,
+                ash::ext::queue_family_foreign::NAME,
+            ];
+            if !required.iter().all(|name| has_advertised(name)) {
+                return Ok(None);
+            }
+            let enabled = hal_device.enabled_device_extensions();
+            for name in required {
+                if !enabled.contains(&name) {
+                    return Err(format!(
+                        "required DMA-BUF extension {:?} is advertised by adapter but not enabled on GpuContext",
+                        name
+                    ));
+                }
+            }
+            for (vk_format, w, h) in [
+                (vk::Format::R8_UNORM, width, height),
+                (vk::Format::R8G8_UNORM, width / 2, height / 2),
+            ] {
+                let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let query = vk::PhysicalDeviceImageFormatInfo2::default()
+                    .format(vk_format)
+                    .ty(vk::ImageType::TYPE_2D)
+                    .tiling(vk_tiling)
+                    .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+                    .push_next(&mut ext_info);
+                let mut ext_props = vk::ExternalImageFormatProperties::default();
+                let mut img_props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+                match instance.get_physical_device_image_format_properties2(
+                    physical,
+                    &query,
+                    &mut img_props,
+                ) {
+                    Ok(()) => {
+                        let max_extent = img_props.image_format_properties.max_extent;
+                        let ext_mem = ext_props.external_memory_properties;
+                        let importable = ext_mem
+                            .external_memory_features
+                            .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+                            && ext_mem
+                                .compatible_handle_types
+                                .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                        if !importable || w > max_extent.width || h > max_extent.height {
+                            return Ok(None);
+                        }
+                    }
+                    Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => return Ok(None),
+                    Err(err) => {
+                        return Err(format!(
+                            "vkGetPhysicalDeviceImageFormatProperties2({vk_format:?}, {vk_tiling:?}): {err:?}"
+                        ));
+                    }
+                }
+            }
+            let mut ext = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let img_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::R8_UNORM)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk_tiling)
+                .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut ext);
+            let img = raw_device
+                .create_image(&img_info, None)
+                .map_err(|err| format!("vkCreateImage probe failed: {err:?}"))?;
+            let alignment = raw_device.get_image_memory_requirements(img).alignment;
+            let (row_pitch, layout_offset) = if vk_tiling == vk::ImageTiling::LINEAR {
+                let layout = raw_device.get_image_subresource_layout(
+                    img,
+                    vk::ImageSubresource {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        array_layer: 0,
+                    },
+                );
+                (layout.row_pitch, layout.offset)
+            } else {
+                (0, 0)
+            };
+            raw_device.destroy_image(img, None);
+            Ok(Some((row_pitch, layout_offset, alignment)))
+        }
+    }
+
+    struct ExportedMultiPlanarFrame {
+        backing: RawDmaBufPlane,
+        fd: OwnedFd,
+        y_offset: u64,
+        y_pitch: u64,
+        uv_offset: u64,
+        uv_pitch: u64,
+        width: u32,
+        height: u32,
+        sample_format: YuvSampleFormat,
+        modifier: u64,
+        expected_y: Vec<u8>,
+        expected_uv: Vec<u8>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_to_exported_multiplanar(
+        producer_gpu: &GpuContext,
+        image: vk::Image,
+        width: u32,
+        height: u32,
+        sample_format: YuvSampleFormat,
+        initial: bool,
+        y_seed: u8,
+        uv_seed: u8,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let (y_fmt, y_bpp, uv_fmt, uv_bpp) = match sample_format {
+            YuvSampleFormat::Unorm8 => (
+                wgpu::TextureFormat::R8Unorm,
+                1,
+                wgpu::TextureFormat::Rg8Unorm,
+                2,
+            ),
+            YuvSampleFormat::P010 => (
+                wgpu::TextureFormat::R16Unorm,
+                2,
+                wgpu::TextureFormat::Rg16Unorm,
+                4,
+            ),
+        };
+        let expected_y = build_pattern(width, height, y_bpp, y_seed);
+        let expected_uv = build_pattern(width / 2, height / 2, uv_bpp, uv_seed);
+        let y_staging =
+            create_staging_with_data(producer_gpu, width, height, y_fmt, y_bpp, &expected_y);
+        let uv_staging = create_staging_with_data(
+            producer_gpu,
+            width / 2,
+            height / 2,
+            uv_fmt,
+            uv_bpp,
+            &expected_uv,
+        );
+        upload_to_exported_image(
+            producer_gpu,
+            image,
+            initial,
+            &[
+                (&y_staging, vk::ImageAspectFlags::PLANE_0, width, height),
+                (
+                    &uv_staging,
+                    vk::ImageAspectFlags::PLANE_1,
+                    width / 2,
+                    height / 2,
+                ),
+            ],
+        );
+        (expected_y, expected_uv)
+    }
+
+    fn export_multiplanar_dmabuf(
+        producer_gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        sample_format: YuvSampleFormat,
+        y_seed: u8,
+        uv_seed: u8,
+    ) -> Result<Option<ExportedMultiPlanarFrame>, String> {
+        const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+        if !supports_drm_modifier_import(producer_gpu) {
+            return Ok(None);
+        }
+        let vk_format = multiplanar_vk_format(sample_format);
+        let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+
+        let (backing, fd, y_layout, uv_layout, modifier) = unsafe {
+            let Some(hal_device) = producer_gpu.device.as_hal::<Vulkan>() else {
+                return Ok(None);
+            };
+            let instance = hal_device.shared_instance().raw_instance();
+            let physical = hal_device.raw_physical_device();
+            let raw_device = hal_device.raw_device();
+
+            let modifiers = list_drm_format_modifiers(instance, physical, vk_format);
+            let required_features =
+                vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+            let mut candidates: Vec<u64> = modifiers
+                .iter()
+                .filter(|props| {
+                    props.drm_format_modifier_plane_count == 2
+                        && props
+                            .drm_format_modifier_tiling_features
+                            .contains(required_features)
+                })
+                .map(|props| props.drm_format_modifier)
+                .collect();
+            candidates.sort_by_key(|&m| u8::from(m != DRM_FORMAT_MOD_LINEAR));
+
+            let mut selected = None;
+            for candidate in candidates {
+                let Some((ext_mem, _)) = query_dmabuf_image_format_props(
+                    instance,
+                    physical,
+                    vk_format,
+                    vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
+                    usage,
+                    Some(candidate),
+                )
+                .map_err(|err| format!("{err}"))?
+                else {
+                    continue;
+                };
+                if ext_mem.external_memory_features.contains(
+                    vk::ExternalMemoryFeatureFlags::EXPORTABLE
+                        | vk::ExternalMemoryFeatureFlags::IMPORTABLE,
+                ) && ext_mem
+                    .compatible_handle_types
+                    .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                {
+                    selected = Some((candidate, ext_mem.external_memory_features));
+                    break;
+                }
+            }
+            let Some((modifier, ext_features)) = selected else {
+                return Ok(None);
+            };
+
+            let (backing, fd) = create_exported_dmabuf_image(
+                producer_gpu,
+                instance,
+                physical,
+                raw_device,
+                vk_format,
+                width,
+                height,
+                vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
+                Some(modifier),
+                ext_features,
+            )?;
+            let y_layout = raw_device.get_image_subresource_layout(
+                backing.image,
+                vk::ImageSubresource {
+                    aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+                    mip_level: 0,
+                    array_layer: 0,
+                },
+            );
+            let uv_layout = raw_device.get_image_subresource_layout(
+                backing.image,
+                vk::ImageSubresource {
+                    aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+                    mip_level: 0,
+                    array_layer: 0,
+                },
+            );
+            (backing, fd, y_layout, uv_layout, modifier)
+        };
+
+        let (expected_y, expected_uv) = upload_to_exported_multiplanar(
+            producer_gpu,
+            backing.image,
+            width,
+            height,
+            sample_format,
+            true,
+            y_seed,
+            uv_seed,
+        );
+        Ok(Some(ExportedMultiPlanarFrame {
+            backing,
+            fd,
+            y_offset: y_layout.offset,
+            y_pitch: y_layout.row_pitch,
+            uv_offset: uv_layout.offset,
+            uv_pitch: uv_layout.row_pitch,
+            width,
+            height,
+            sample_format,
+            modifier,
+            expected_y,
+            expected_uv,
+        }))
+    }
+
+    #[test]
+    #[ignore = "requires a GPU backend"]
+    fn shared_bo_drm_modifier_multiplanar_preserves_y_and_uv_pixels() {
+        crate::vulkan::tests::capture_validation_errors();
+        let validation_before = crate::vulkan::tests::validation_error_count();
+
+        let Some(gpu) = crate::gpu::test_support::gpu_or_skip() else {
+            return;
+        };
+        if !gpu.is_vulkan() {
+            return;
+        }
+        let producer_gpu = GpuContext::new_blocking()
+            .expect("producer GpuContext::new_blocking() failed unexpectedly");
+        let (width, height) = (128, 64);
+
+        let verify_format = |sample_format: YuvSampleFormat,
+                             y_bpp: u32,
+                             uv_bpp: u32,
+                             y_seed: u8,
+                             uv_seed: u8| {
+            let Some(mut exported) = export_multiplanar_dmabuf(
+                &producer_gpu,
+                width,
+                height,
+                sample_format,
+                y_seed,
+                uv_seed,
+            )
+            .expect("multiplanar DMA-BUF export failed unexpectedly") else {
+                eprintln!(
+                    "skipping shared-BO multiplanar {:?} roundtrip on {}: format/modifier unavailable",
+                    sample_format, gpu.adapter_info.name
+                );
+                return;
+            };
+            assert!(
+                exported.uv_offset > exported.y_offset,
+                "expected distinct UV offset inside shared multiplanar BO"
+            );
+
+            // Also duplicate the fd to verify `fstat` inode matching catches dup'd FDs.
+            let dup_raw = unsafe { libc::fcntl(exported.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            assert!(dup_raw >= 0, "fcntl(F_DUPFD_CLOEXEC) failed");
+            let dup_uv_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+            let make_info = |uv_fd: i32| DmaBufFrameInfo {
+                width: exported.width,
+                height: exported.height,
+                sample_format: exported.sample_format,
+                y: DmaBufPlane {
+                    fd: exported.fd.as_raw_fd(),
+                    offset: exported.y_offset,
+                    pitch: exported.y_pitch,
+                    object_size: 0,
+                    tiling: DmaBufTiling::DrmModifier(exported.modifier),
+                },
+                uv: DmaBufPlane {
+                    fd: uv_fd,
+                    offset: exported.uv_offset,
+                    pitch: exported.uv_pitch,
+                    object_size: 0,
+                    tiling: DmaBufTiling::DrmModifier(exported.modifier),
+                },
+                origin: DmaBufOrigin::Vaapi,
+            };
+
+            for uv_fd in [exported.fd.as_raw_fd(), dup_uv_fd.as_raw_fd()] {
+                // SAFETY: `exported` and `dup_uv_fd` outlive the GPU wait below.
+                let frame = unsafe { DmaBufFrame::new(make_info(uv_fd), ()) };
+                probe_dmabuf_import(&gpu, &frame).expect("multiplanar probe should succeed");
+                let textures =
+                    import_dmabuf(&gpu, &frame).expect("multiplanar import should succeed");
+                assert_eq!(
+                    readback_texture(&gpu, &textures.y_texture, y_bpp),
+                    exported.expected_y,
+                    "Y plane mismatch for shared-BO multiplanar {sample_format:?}"
+                );
+                assert_eq!(
+                    readback_texture(&gpu, &textures.uv_texture, uv_bpp),
+                    exported.expected_uv,
+                    "UV plane mismatch for shared-BO multiplanar {sample_format:?}"
+                );
+            }
+
+            // Exercise DmaBufTextureCache (miss + producer rewrite + hit) on multiplanar BO.
+            let info = make_info(exported.fd.as_raw_fd());
+            let frame = unsafe { DmaBufFrame::new(info, ()) };
+            let mut cache = DmaBufTextureCache::new();
+            cache
+                .ensure_imported(&gpu, &frame)
+                .expect("multiplanar cache miss should succeed");
+            assert_eq!(
+                readback_texture(&gpu, &cache.get(&info).y_texture, y_bpp),
+                exported.expected_y
+            );
+            assert_eq!(
+                readback_texture(&gpu, &cache.get(&info).uv_texture, uv_bpp),
+                exported.expected_uv
+            );
+            let (new_y, new_uv) = upload_to_exported_multiplanar(
+                &producer_gpu,
+                exported.backing.image,
+                exported.width,
+                exported.height,
+                exported.sample_format,
+                false,
+                y_seed.wrapping_add(0x31),
+                uv_seed.wrapping_add(0x47),
+            );
+            exported.expected_y = new_y;
+            exported.expected_uv = new_uv;
+            cache
+                .ensure_imported(&gpu, &frame)
+                .expect("multiplanar cache hit should succeed");
+            assert_eq!(
+                readback_texture(&gpu, &cache.get(&info).y_texture, y_bpp),
+                exported.expected_y
+            );
+            assert_eq!(
+                readback_texture(&gpu, &cache.get(&info).uv_texture, uv_bpp),
+                exported.expected_uv
+            );
+            drop(cache);
+            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            let _ = producer_gpu
+                .device
+                .poll(wgpu::PollType::wait_indefinitely());
+            drop(dup_uv_fd);
+            drop(exported);
+        };
+
+        verify_format(YuvSampleFormat::Unorm8, 1, 2, 0x19, 0xA4);
+        if gpu
+            .device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            verify_format(YuvSampleFormat::P010, 2, 4, 0x3D, 0xC2);
+        }
+
+        assert_eq!(
+            crate::vulkan::tests::validation_error_count() - validation_before,
+            0,
+            "Vulkan validation layer reported errors during shared-BO multiplanar import"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU backend"]
+    fn linear_dmabuf_pitch_mismatch_returns_unsupported_layout() {
+        crate::vulkan::tests::capture_validation_errors();
+        let validation_before = crate::vulkan::tests::validation_error_count();
+
+        let Some(gpu) = crate::gpu::test_support::gpu_or_skip() else {
+            return;
+        };
+        if !gpu.is_vulkan() {
+            return;
+        }
+        let (width, height) = (128, 64);
+        let Some((row_pitch, _, _)) =
+            probe_non_modifier_nv12_props(&gpu, width, height, vk::ImageTiling::LINEAR)
+                .expect("independent Linear DMA-BUF probe failed unexpectedly")
+        else {
+            eprintln!(
+                "skipping Linear pitch mismatch test on {}: adapter does not support non-modifier Linear DMA-BUF",
+                gpu.adapter_info.name
+            );
+            return;
+        };
+        let plane = DmaBufPlane {
+            fd: -1,
+            offset: 0,
+            pitch: row_pitch + 64,
+            object_size: 0,
+            tiling: DmaBufTiling::Linear,
+        };
+        let res = unsafe {
+            let hal_device = gpu.device.as_hal::<Vulkan>().expect("Vulkan backend");
+            create_and_validate_plane_image(
+                &gpu.device,
+                hal_device.raw_device(),
+                &plane,
+                width,
+                height,
+                wgpu::TextureFormat::R8Unorm,
+                "dmabuf_y",
+            )
+        };
+        match res {
+            Err(DmaBufImportError::UnsupportedLayout(msg)) => {
+                assert!(
+                    msg.contains("linear pitch"),
+                    "expected linear pitch mismatch message, got: {msg}"
+                );
+            }
+            Err(other) => {
+                panic!("expected UnsupportedLayout for Linear pitch mismatch, got: {other:?}")
+            }
+            Ok(_) => panic!("padded Linear pitch mismatch must fail"),
+        }
+
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(
+            crate::vulkan::tests::validation_error_count() - validation_before,
+            0,
+            "Vulkan validation layer reported errors during Linear pitch mismatch test"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU backend"]
+    fn unaligned_dmabuf_offset_returns_unsupported_layout() {
+        crate::vulkan::tests::capture_validation_errors();
+        let validation_before = crate::vulkan::tests::validation_error_count();
+
+        let Some(gpu) = crate::gpu::test_support::gpu_or_skip() else {
+            return;
+        };
+        if !gpu.is_vulkan() {
+            return;
+        }
+        let (width, height) = (128, 64);
+        let mut selected = None;
+        for (tiling, vk_tiling) in [
+            (DmaBufTiling::Linear, vk::ImageTiling::LINEAR),
+            (DmaBufTiling::Optimal, vk::ImageTiling::OPTIMAL),
+        ] {
+            if let Some((_, layout_offset, align)) =
+                probe_non_modifier_nv12_props(&gpu, width, height, vk_tiling)
+                    .expect("independent non-modifier DMA-BUF probe failed unexpectedly")
+                && align > 1
+            {
+                selected = Some((tiling, layout_offset));
+                break;
+            }
+        }
+        let Some((tiling, layout_offset)) = selected else {
+            eprintln!(
+                "skipping unaligned offset test on {}: adapter does not support non-modifier DMA-BUF with alignment > 1",
+                gpu.adapter_info.name
+            );
+            return;
+        };
+
+        let plane = DmaBufPlane {
+            fd: -1,
+            offset: layout_offset + 1,
+            pitch: 0,
+            object_size: 0,
+            tiling,
+        };
+        let res = unsafe {
+            let hal_device = gpu.device.as_hal::<Vulkan>().expect("Vulkan backend");
+            create_and_validate_plane_image(
+                &gpu.device,
+                hal_device.raw_device(),
+                &plane,
+                width,
+                height,
+                wgpu::TextureFormat::R8Unorm,
+                "dmabuf_y",
+            )
+        };
+        match res {
+            Err(DmaBufImportError::UnsupportedLayout(msg)) => {
+                assert!(
+                    msg.contains("not aligned"),
+                    "expected alignment error message, got: {msg}"
+                );
+            }
+            Err(other) => {
+                panic!("expected UnsupportedLayout for unaligned offset, got: {other:?}")
+            }
+            Ok(_) => panic!("unaligned plane.offset must fail"),
+        }
+
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(
+            crate::vulkan::tests::validation_error_count() - validation_before,
+            0,
+            "Vulkan validation layer reported errors during unaligned offset test"
         );
     }
 }

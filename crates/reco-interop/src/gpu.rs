@@ -327,12 +327,19 @@ impl GpuContext {
         Ok(adapter.request_device(desc).await?)
     }
 
-    /// Open the Vulkan HAL device with `VK_EXT_external_memory_dma_buf`,
-    /// `VK_EXT_image_drm_format_modifier`, and optional `VK_EXT_queue_family_foreign`
+    /// Open the Vulkan HAL device with Linux DMA-BUF external-memory extensions
     /// enabled when the physical device advertises them.
     ///
-    /// Returns `None` if the adapter is not Vulkan or does not support DRM
-    /// format modifier DMA-BUF import, allowing the caller to use standard
+    /// Enables `VK_KHR_external_memory_fd` and `VK_EXT_external_memory_dma_buf`
+    /// together with `VK_EXT_queue_family_foreign` (required by DMA-BUF import
+    /// for foreign-queue ownership transfers, including on drivers without DRM
+    /// format modifiers such as Jetson NVMM) and, independently,
+    /// `VK_EXT_image_drm_format_modifier` (plus `VK_KHR_image_format_list` when
+    /// advertised, required on Vulkan < 1.2).
+    ///
+    /// Returns `None` if the adapter is not Vulkan or does not advertise the
+    /// base DMA-BUF extensions together with either `VK_EXT_queue_family_foreign`
+    /// or DRM format modifiers, allowing the caller to use standard
     /// `adapter.request_device()`.
     #[cfg(target_os = "linux")]
     fn request_vulkan_dmabuf_device(
@@ -360,28 +367,14 @@ impl GpuContext {
                 })
             };
 
-            let has_fd = supports(ash::khr::external_memory_fd::NAME);
-            let has_dmabuf = supports(ash::ext::external_memory_dma_buf::NAME);
-            let has_modifier = supports(ash::ext::image_drm_format_modifier::NAME);
-            let needs_format_list = api_version < vk::API_VERSION_1_2;
-            let has_format_list = supports(ash::khr::image_format_list::NAME);
-            let has_foreign = supports(ash::ext::queue_family_foreign::NAME);
-
-            if !(has_fd && has_dmabuf && has_modifier && (!needs_format_list || has_format_list)) {
-                return None;
-            }
-
-            let mut extra: Vec<&'static CStr> = vec![
-                ash::khr::external_memory_fd::NAME,
-                ash::ext::external_memory_dma_buf::NAME,
-                ash::ext::image_drm_format_modifier::NAME,
-            ];
-            if has_format_list {
-                extra.push(ash::khr::image_format_list::NAME);
-            }
-            if has_foreign {
-                extra.push(ash::ext::queue_family_foreign::NAME);
-            }
+            let extra = select_dmabuf_device_extensions(DmaBufExtensionSupport {
+                has_fd: supports(ash::khr::external_memory_fd::NAME),
+                has_dmabuf: supports(ash::ext::external_memory_dma_buf::NAME),
+                has_foreign: supports(ash::ext::queue_family_foreign::NAME),
+                has_modifier: supports(ash::ext::image_drm_format_modifier::NAME),
+                needs_format_list: api_version < vk::API_VERSION_1_2,
+                has_format_list: supports(ash::khr::image_format_list::NAME),
+            })?;
 
             // SAFETY: every extension pushed in `extra` was verified against
             // `vkEnumerateDeviceExtensionProperties`, none add feature structs,
@@ -403,7 +396,7 @@ impl GpuContext {
                 Ok(open) => open,
                 Err(error) => {
                     log::warn!(
-                        "Vulkan HAL open with DRM modifier extensions failed ({error}); falling back to default request_device"
+                        "Vulkan HAL open with DMA-BUF extensions failed ({error}); falling back to default request_device"
                     );
                     return None;
                 }
@@ -860,6 +853,49 @@ impl GpuContext {
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
     }
+}
+
+/// Advertised Linux Vulkan DMA-BUF device extension capabilities.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+struct DmaBufExtensionSupport {
+    has_fd: bool,
+    has_dmabuf: bool,
+    has_foreign: bool,
+    has_modifier: bool,
+    needs_format_list: bool,
+    has_format_list: bool,
+}
+
+/// Select the Linux Vulkan DMA-BUF device extensions to enable during HAL open.
+///
+/// Decouples `VK_EXT_queue_family_foreign` (needed by all DMA-BUF imports,
+/// including Jetson NVMM drivers without DRM format modifiers) from
+/// `VK_EXT_image_drm_format_modifier`.
+#[cfg(target_os = "linux")]
+fn select_dmabuf_device_extensions(
+    support: DmaBufExtensionSupport,
+) -> Option<Vec<&'static std::ffi::CStr>> {
+    let modifier_ready =
+        support.has_modifier && (!support.needs_format_list || support.has_format_list);
+    if !(support.has_fd && support.has_dmabuf && (support.has_foreign || modifier_ready)) {
+        return None;
+    }
+
+    let mut extra = vec![
+        ash::khr::external_memory_fd::NAME,
+        ash::ext::external_memory_dma_buf::NAME,
+    ];
+    if support.has_foreign {
+        extra.push(ash::ext::queue_family_foreign::NAME);
+    }
+    if modifier_ready {
+        extra.push(ash::ext::image_drm_format_modifier::NAME);
+        if support.has_format_list {
+            extra.push(ash::khr::image_format_list::NAME);
+        }
+    }
+    Some(extra)
 }
 
 /// Block until all GPU work submitted before this call completes.
@@ -1407,6 +1443,119 @@ mod tests {
                 ),
                 "unexpected memory hints for {device_type:?}"
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_device_extension_selection_decouples_foreign_queue_from_modifiers() {
+        let fd = ash::khr::external_memory_fd::NAME;
+        let dmabuf = ash::ext::external_memory_dma_buf::NAME;
+        let foreign = ash::ext::queue_family_foreign::NAME;
+        let modifier = ash::ext::image_drm_format_modifier::NAME;
+        let format_list = ash::khr::image_format_list::NAME;
+
+        // Foreign queue without DRM modifiers (e.g. Jetson NVMM): still opens HAL with foreign queue.
+        assert_eq!(
+            select_dmabuf_device_extensions(DmaBufExtensionSupport {
+                has_fd: true,
+                has_dmabuf: true,
+                has_foreign: true,
+                has_modifier: false,
+                needs_format_list: false,
+                has_format_list: true,
+            }),
+            Some(vec![fd, dmabuf, foreign])
+        );
+
+        // DRM modifiers without foreign queue: opens HAL with modifier extensions only.
+        assert_eq!(
+            select_dmabuf_device_extensions(DmaBufExtensionSupport {
+                has_fd: true,
+                has_dmabuf: true,
+                has_foreign: false,
+                has_modifier: true,
+                needs_format_list: false,
+                has_format_list: false,
+            }),
+            Some(vec![fd, dmabuf, modifier])
+        );
+        assert_eq!(
+            select_dmabuf_device_extensions(DmaBufExtensionSupport {
+                has_fd: true,
+                has_dmabuf: true,
+                has_foreign: false,
+                has_modifier: true,
+                needs_format_list: true,
+                has_format_list: true,
+            }),
+            Some(vec![fd, dmabuf, modifier, format_list])
+        );
+        assert_eq!(
+            select_dmabuf_device_extensions(DmaBufExtensionSupport {
+                has_fd: true,
+                has_dmabuf: true,
+                has_foreign: false,
+                has_modifier: true,
+                needs_format_list: true,
+                has_format_list: false,
+            }),
+            None
+        );
+
+        // Both foreign queue and DRM modifiers: enables all supported extensions.
+        assert_eq!(
+            select_dmabuf_device_extensions(DmaBufExtensionSupport {
+                has_fd: true,
+                has_dmabuf: true,
+                has_foreign: true,
+                has_modifier: true,
+                needs_format_list: false,
+                has_format_list: true,
+            }),
+            Some(vec![fd, dmabuf, foreign, modifier, format_list])
+        );
+        // Vulkan < 1.2 without image_format_list still enables foreign queue when available.
+        assert_eq!(
+            select_dmabuf_device_extensions(DmaBufExtensionSupport {
+                has_fd: true,
+                has_dmabuf: true,
+                has_foreign: true,
+                has_modifier: true,
+                needs_format_list: true,
+                has_format_list: false,
+            }),
+            Some(vec![fd, dmabuf, foreign])
+        );
+
+        // Missing base extensions or neither foreign nor modifier: falls back to default device open.
+        for support in [
+            DmaBufExtensionSupport {
+                has_fd: false,
+                has_dmabuf: true,
+                has_foreign: true,
+                has_modifier: true,
+                needs_format_list: false,
+                has_format_list: true,
+            },
+            DmaBufExtensionSupport {
+                has_fd: true,
+                has_dmabuf: false,
+                has_foreign: true,
+                has_modifier: true,
+                needs_format_list: false,
+                has_format_list: true,
+            },
+            DmaBufExtensionSupport {
+                has_fd: true,
+                has_dmabuf: true,
+                has_foreign: false,
+                has_modifier: false,
+                needs_format_list: false,
+                has_format_list: true,
+            },
+        ] {
+            assert_eq!(select_dmabuf_device_extensions(support), None);
         }
     }
 
