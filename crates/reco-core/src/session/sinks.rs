@@ -200,6 +200,7 @@ struct SinkJob {
     data: SharedFrameBuf,
     width: u32,
     height: u32,
+    format: PixelFormat,
     pts_us: Option<i64>,
     window_epoch: u64,
 }
@@ -528,6 +529,7 @@ struct ThreadedSink {
     raw_blocked_ns: u128,
     last_stall_frame: Option<u64>,
     delivery_format: Option<DeliveryFormat>,
+    prefers_yuv420p: bool,
 }
 
 impl Drop for ThreadedSink {
@@ -540,8 +542,9 @@ impl Drop for ThreadedSink {
 impl ThreadedSink {
     fn spawn(sink: Box<dyn OutputSink>, queue_depth: usize, window_epoch: u64) -> Self {
         let SinkInput::CpuBytes(fmt) = sink.wants();
+        let prefers_yuv420p = sink.prefers_yuv420p();
         let delivery_format = match fmt {
-            PixelFormat::Nv12 => Some(DeliveryFormat::Nv12),
+            PixelFormat::Nv12 | PixelFormat::Yuv420p => Some(DeliveryFormat::Nv12),
             PixelFormat::P010 => Some(DeliveryFormat::P010),
             PixelFormat::Rgba8 => None,
         };
@@ -575,7 +578,7 @@ impl ThreadedSink {
         let dequeued = Arc::clone(&frames_dequeued);
         let handle = thread::Builder::new()
             .name("sink".into())
-            .spawn(move || consume_loop(receiver, sink, fmt, m, dequeued, pacing))
+            .spawn(move || consume_loop(receiver, sink, m, dequeued, pacing))
             .expect("spawn sink thread");
         Self {
             sender: Some(sender),
@@ -591,6 +594,7 @@ impl ThreadedSink {
             raw_blocked_ns: 0,
             last_stall_frame: None,
             delivery_format,
+            prefers_yuv420p,
         }
     }
 
@@ -658,13 +662,17 @@ impl ThreadedSink {
                 reason: "sink already finished".into(),
             }));
         }
-        if !self.delivery_format.is_some_and(|f| {
-            frame.format == f.pixel_format()
-                && f.frame_bytes(frame.width, frame.height) == Some(frame.data.as_slice().len())
-        }) {
+        let valid_format = self.delivery_format.is_some_and(|f| {
+            let fmt_ok = frame.format == f.pixel_format()
+                || (self.prefers_yuv420p
+                    && f == DeliveryFormat::Nv12
+                    && frame.format == PixelFormat::Yuv420p);
+            fmt_ok && f.frame_bytes(frame.width, frame.height) == Some(frame.data.as_slice().len())
+        });
+        if !valid_format {
             return Err(SubmitError::Rejected(SinkError::Consume {
                 frame_index: None,
-                reason: "threaded delivery requires tightly packed, even-sized NV12 or P010 frames"
+                reason: "threaded delivery requires tightly packed, even-sized NV12, YUV420P, or P010 frames"
                     .into(),
             }));
         }
@@ -673,6 +681,7 @@ impl ThreadedSink {
             data: frame.data.clone(),
             width: frame.width,
             height: frame.height,
+            format: frame.format,
             pts_us: frame.pts_us,
             window_epoch,
         };
@@ -853,6 +862,7 @@ pub(crate) struct SinkRunner {
     on_error: SinkErrorPolicy,
     name: String,
     expected_dims: Option<(u32, u32)>,
+    prefers_yuv420p: bool,
     window_epoch: u64,
     frames_submitted: u64,
     finished: bool,
@@ -863,6 +873,7 @@ impl SinkRunner {
     pub(crate) fn new(sink: Box<dyn OutputSink>, options: SinkOptions, window_epoch: u64) -> Self {
         let name = sink.name().to_string();
         let expected_dims = sink.expected_dims();
+        let prefers_yuv420p = sink.prefers_yuv420p();
         let mode = match options.delivery {
             SinkDelivery::Threaded { queue_depth } => {
                 log::info!("Sink '{name}': threaded delivery, queue depth {queue_depth}");
@@ -890,6 +901,7 @@ impl SinkRunner {
             on_error: options.on_error,
             name,
             expected_dims,
+            prefers_yuv420p,
             window_epoch,
             frames_submitted: 0,
             finished: false,
@@ -903,6 +915,10 @@ impl SinkRunner {
 
     pub(crate) fn expected_dims(&self) -> Option<(u32, u32)> {
         self.expected_dims
+    }
+
+    pub(crate) fn prefers_yuv420p(&self) -> bool {
+        self.prefers_yuv420p
     }
 
     pub(crate) fn reset_rolling_window(&mut self, epoch: u64) {
@@ -1122,7 +1138,6 @@ fn consume_timed(
 fn consume_loop(
     rx: SinkReceiver,
     mut sink: Box<dyn OutputSink>,
-    format: PixelFormat,
     worker: Arc<Mutex<WorkerMetrics>>,
     frames_dequeued: Arc<AtomicU64>,
     pacing: Option<PacingTracker>,
@@ -1144,7 +1159,7 @@ fn consume_loop(
             data: job.data.as_slice(),
             width: job.width,
             height: job.height,
-            format,
+            format: job.format,
             pts_us: job.pts_us,
         };
         let (res, elapsed, _) = consume_timed(sink.as_mut(), frame, pacing.as_ref());

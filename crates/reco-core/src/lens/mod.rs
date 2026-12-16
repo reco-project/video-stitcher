@@ -13,7 +13,8 @@ pub fn sensor_domain_margin(lens: &Lens) -> f64 {
 pub(crate) use kb4::kb4_forward_scale;
 
 pub(crate) mod kb4 {
-    /// Evaluate `θ_d = θ * (1 + k₁θ² + k₂θ⁴ + k₃θ⁶ + k₄θ⁸)`. SYNC_WITH `shaders/lens_mapping.wgsl`.
+    /// Evaluate `θ_d = θ * (1 + k₁θ² + k₂θ⁴ + k₃θ⁶ + k₄θ⁸)`.
+    /// SYNC_WITH `shaders/lens_mapping.wgsl` and `stitch/cpu/tile_plan.rs` (`FastCamera`).
     #[inline]
     pub fn theta_d(theta: f64, d: &[f64; 4]) -> f64 {
         let t2 = theta * theta;
@@ -22,7 +23,7 @@ pub(crate) mod kb4 {
     }
 
     #[inline]
-    pub(super) fn theta_d_prime(theta: f64, d: &[f64; 4]) -> f64 {
+    pub(crate) fn theta_d_prime(theta: f64, d: &[f64; 4]) -> f64 {
         let t2 = theta * theta;
         let t4 = t2 * t2;
         1.0 + 3.0 * d[0] * t2 + 5.0 * d[1] * t4 + 7.0 * d[2] * t4 * t2 + 9.0 * d[3] * t4 * t4

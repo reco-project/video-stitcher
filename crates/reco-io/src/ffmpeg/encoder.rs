@@ -1455,12 +1455,32 @@ impl VideoEncoder {
                         let (u_stride, v_stride) =
                             (self.yuv_frame.stride(1), self.yuv_frame.stride(2));
                         let (cw, ch) = (w / 2, h / 2);
-                        for row in 0..ch {
-                            let src_row = &uv_src[row * w..row * w + w];
-                            for col in 0..cw {
-                                self.yuv_frame.data_mut(1)[row * u_stride + col] = src_row[col * 2];
-                                self.yuv_frame.data_mut(2)[row * v_stride + col] =
-                                    src_row[col * 2 + 1];
+                        {
+                            let u_dst = self.yuv_frame.data_mut(1);
+                            for (src_row, dst_row) in uv_src
+                                .chunks_exact(w)
+                                .take(ch)
+                                .zip(u_dst.chunks_exact_mut(u_stride))
+                            {
+                                for (d, pair) in
+                                    dst_row[..cw].iter_mut().zip(src_row.chunks_exact(2))
+                                {
+                                    *d = pair[0];
+                                }
+                            }
+                        }
+                        {
+                            let v_dst = self.yuv_frame.data_mut(2);
+                            for (src_row, dst_row) in uv_src
+                                .chunks_exact(w)
+                                .take(ch)
+                                .zip(v_dst.chunks_exact_mut(v_stride))
+                            {
+                                for (d, pair) in
+                                    dst_row[..cw].iter_mut().zip(src_row.chunks_exact(2))
+                                {
+                                    *d = pair[1];
+                                }
                             }
                         }
                     }
@@ -1653,6 +1673,10 @@ impl OutputSink for VideoEncoder {
         SinkInput::CpuBytes(self.input_pixel_format())
     }
 
+    fn prefers_yuv420p(&self) -> bool {
+        self.yuv_frame.format() == Pixel::YUV420P
+    }
+
     fn expected_dims(&self) -> Option<(u32, u32)> {
         Some(self.dimensions())
     }
@@ -1664,6 +1688,24 @@ impl OutputSink for VideoEncoder {
     fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
         let res = match frame.format {
             PixelFormat::Nv12 => self.write_nv12_frame(frame.data, frame.pts_us),
+            PixelFormat::Yuv420p => {
+                let y_len = (self.width as usize).saturating_mul(self.height as usize);
+                let uv_len = y_len / 4;
+                let expected = y_len + 2 * uv_len;
+                if frame.data.len() != expected {
+                    Err(EncodeError::FrameSizeMismatch {
+                        expected,
+                        actual: frame.data.len(),
+                    })
+                } else {
+                    self.write_yuv420p_planes(
+                        &frame.data[..y_len],
+                        &frame.data[y_len..y_len + uv_len],
+                        &frame.data[y_len + uv_len..],
+                        frame.pts_us,
+                    )
+                }
+            }
             PixelFormat::Rgba8 => self.write_frame(frame.data, frame.pts_us),
             PixelFormat::P010 => self.write_p010_frame(frame.data, frame.pts_us),
         };
@@ -1984,5 +2026,63 @@ mod tests {
             "h264_nvenc: FFmpeg: Cannot load libcuda.so.1; h264_vaapi: FFmpeg: Invalid argument"
         );
         assert_eq!(format_hw_fallback_summary(&[]), "");
+    }
+
+    #[test]
+    fn software_encoder_prefers_yuv420p_and_encodes_planar_and_nv12() {
+        crate::init();
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h) = (64u32, 32u32);
+        let y_len = (w * h) as usize;
+        let uv_len = y_len / 4;
+
+        let mut y = vec![0u8; y_len];
+        for (i, b) in y.iter_mut().enumerate() {
+            *b = 20 + ((i * 7) % 200) as u8;
+        }
+        let u = vec![96u8; uv_len];
+        let v = vec![160u8; uv_len];
+
+        let mut planar = Vec::with_capacity(y_len + uv_len * 2);
+        planar.extend_from_slice(&y);
+        planar.extend_from_slice(&u);
+        planar.extend_from_slice(&v);
+
+        let mut nv12 = Vec::with_capacity(y_len + uv_len * 2);
+        nv12.extend_from_slice(&y);
+        for i in 0..uv_len {
+            nv12.push(u[i]);
+            nv12.push(v[i]);
+        }
+
+        let cfg = EncoderConfig {
+            software_only: true,
+            preset: Some("ultrafast".into()),
+            ..Default::default()
+        };
+
+        for (tag, fmt, payload) in [
+            ("planar", PixelFormat::Yuv420p, &planar),
+            ("nv12", PixelFormat::Nv12, &nv12),
+        ] {
+            let out_path = dir.path().join(format!("{tag}.mp4"));
+            let mut enc = VideoEncoder::new(&out_path, w, h, Rational(30, 1), &cfg).unwrap();
+            assert!(
+                enc.prefers_yuv420p(),
+                "software encoder should prefer planar YUV420P"
+            );
+            for f in 0..3i64 {
+                enc.consume(OutputFrame {
+                    data: payload,
+                    width: w,
+                    height: h,
+                    format: fmt,
+                    pts_us: Some(f * 33_333),
+                })
+                .unwrap();
+            }
+            OutputSink::finish(&mut enc).unwrap();
+            assert!(std::fs::metadata(&out_path).unwrap().len() > 0);
+        }
     }
 }

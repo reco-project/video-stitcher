@@ -29,7 +29,7 @@ use reco_core::source::{FrameSet, FrameSource, SourceError, SourceInfo};
 ```
 
 - **`FrameSource`** (`reco_core::source`) — Pulls synchronized `FrameSet` variants (`Yuv420p`, `Nv12`, `P010`, plus platform-gated `Native(NativeFrameSet)` carrying `Cuda`, `DmaBuf`, `Metal`, or `D3d11`) and exposes `input_format()`, `sample_format()`, `yuv_color()`, `camera_rotations()`, and `seek()`.
-- **`OutputSink`** (`reco_core::sink`) — Consumes `OutputFrame<'_>` carrying `PixelFormat` (`Nv12`, `P010`, or `Rgba8`, declared via `wants() -> SinkInput::CpuBytes(...)`) and implements `finish()`. `Session::add_sink` delivers packed `Nv12` (8-bit) or `P010` (10-bit) frames and rejects `Rgba8` sinks at attach time (`validate_sink` in `crates/reco-core/src/session/sinks.rs`).
+- **`OutputSink`** (`reco_core::sink`) — Consumes `OutputFrame<'_>` carrying `PixelFormat` (`Nv12`, `Yuv420p`, `P010`, or `Rgba8`, declared via `wants() -> SinkInput::CpuBytes(...)`) and implements `finish()`. `Session::add_sink` delivers packed `Nv12` (8-bit) or `P010` (10-bit) frames and rejects `Rgba8` sinks at attach time (`validate_sink` in `crates/reco-core/src/session/sinks.rs`); on CPU sessions, sinks may opt into planar `Yuv420p` delivery via `prefers_yuv420p()` (negotiated automatically when every attached sink opts in).
 
 ### `Session` (Unified Pull, Push, and Preview Pipeline)
 

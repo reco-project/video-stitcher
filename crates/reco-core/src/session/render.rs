@@ -172,42 +172,59 @@ impl Session {
             .map_err(SessionError::Config)?;
         self.anchor_session_start();
         let (width, height) = self.delivery_dims();
-        let render_width = self.executor.viewport_size().width;
-        let stitch_t0 = Instant::now();
-        let rgba = self.stitch_cpu_rgba(frame, pose)?;
-        let stitch = stitch_t0.elapsed();
-        let convert_t0 = Instant::now();
-        let nv12_len = crate::sink::DeliveryFormat::Nv12
+        let pixel_format = if !self.sinks.is_empty()
+            && self
+                .sinks
+                .iter()
+                .all(super::sinks::SinkRunner::prefers_yuv420p)
+        {
+            crate::sink::PixelFormat::Yuv420p
+        } else {
+            crate::sink::PixelFormat::Nv12
+        };
+        let frame_len = crate::sink::DeliveryFormat::Nv12
             .frame_bytes(width, height)
-            .unwrap_or(0);
-        let mut nv12 = self.delivery_pool.checkout(nv12_len);
-        crate::render::nv12_cpu::rgba_to_nv12_with_color_into(
-            &rgba,
-            render_width,
-            width,
-            height,
-            self.delivery_color,
-            &mut nv12,
-        )?;
-        let readback = convert_t0.elapsed();
+            .ok_or_else(|| {
+                SessionError::Config(format!(
+                    "output dimensions {width}x{height} are invalid for 4:2:0 delivery"
+                ))
+            })?;
+        let mut out = self.delivery_pool.checkout(frame_len);
+        let stitch_t0 = Instant::now();
+        {
+            #[allow(clippy::infallible_destructuring_match)]
+            let cpu = match &mut self.executor {
+                Executor::Cpu(cpu) => cpu,
+                #[cfg(feature = "gpu")]
+                Executor::Gpu(_) => unreachable!("routed from CPU arm"),
+            };
+            cpu.render_delivery_into(
+                frame,
+                pose,
+                (width, height),
+                self.delivery_color,
+                pixel_format,
+                &mut out,
+            )?;
+        }
+        let stitch = stitch_t0.elapsed();
         let sub = if self.sinks.is_empty() {
-            self.delivery_pool.recycle(nv12);
+            self.delivery_pool.recycle(out);
             super::sinks::SubmitTiming::default()
         } else {
             let owned = super::sinks::OwnedOutputFrame {
-                data: self.delivery_pool.share(nv12),
+                data: self.delivery_pool.share(out),
                 width,
                 height,
-                format: crate::sink::PixelFormat::Nv12,
+                format: pixel_format,
                 pts_us,
             };
             super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &owned)?
         };
-        self.rgba_frame = rgba;
         self.frame_count += 1;
         Ok(FrameTiming {
             stitch,
-            readback,
+            readback: Duration::ZERO,
             submit: sub.work,
             sink_wait: sub.wait,
             pacing_wait: sub.pacing_wait,

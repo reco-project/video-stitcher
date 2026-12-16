@@ -82,6 +82,8 @@ pub enum PixelFormat {
     Rgba8,
     /// NV12: Y plane followed by interleaved UV plane.
     Nv12,
+    /// Planar 8-bit 4:2:0: tightly packed Y, then U, then V planes.
+    Yuv420p,
     /// Tightly packed P010LE.
     P010,
 }
@@ -298,6 +300,14 @@ pub trait OutputSink: Send {
     fn name(&self) -> &str;
     /// Declared input residency and pixel format.
     fn wants(&self) -> SinkInput;
+    /// Whether this sink also accepts tightly packed planar [`PixelFormat::Yuv420p`]
+    /// (`Y`, then `U`, then `V`) in addition to its baseline [`Self::wants`] format.
+    ///
+    /// Sessions on the CPU backend may deliver planar `Yuv420p` when every attached sink
+    /// opts in, avoiding unnecessary UV interleaving and deinterleaving before software encoding.
+    fn prefers_yuv420p(&self) -> bool {
+        false
+    }
     /// Fixed `(width, height)` expected by this sink, or `None` if size-agnostic.
     fn expected_dims(&self) -> Option<(u32, u32)> {
         None

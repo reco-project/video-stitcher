@@ -218,7 +218,12 @@ impl Session {
         self.gpu_exec_ref().gpu.gpu_name()
     }
 
-    /// Packed CPU pixel format delivered to attached sinks.
+    /// Baseline 4:2:0 delivery contract (8-bit `Nv12` or 10-bit `P010`) used for alignment
+    /// and sink validation.
+    ///
+    /// On CPU sessions, frames may be delivered in planar [`crate::sink::PixelFormat::Yuv420p`]
+    /// instead of interleaved `Nv12` when every attached sink opts in via
+    /// [`OutputSink::prefers_yuv420p`].
     pub fn delivery_format(&self) -> DeliveryFormat {
         match &self.executor {
             Executor::Cpu(_) => DeliveryFormat::Nv12,
