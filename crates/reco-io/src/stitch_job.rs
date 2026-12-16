@@ -39,7 +39,7 @@ use reco_core::calibration::{Calibration, FrameSync};
 use reco_core::geometry::RenderPose;
 use reco_core::projection::{FitMapRequest, SEAM_OFFSET_RANGE, SphericalMap};
 use reco_core::render::color::{
-    ColorGrade, ColorMatchMode, OutputColorMode, ToneMapOperator, YuvColor, YuvMatrix,
+    ColorGradeMode, ColorMatchMode, OutputColorMode, ToneMapOperator, YuvColor, YuvMatrix,
     effective_delivery_matrix,
 };
 use reco_core::render::viewport::ViewportSize;
@@ -322,8 +322,8 @@ pub struct StitchConfig {
     pub bit_depth: BitDepthPolicy,
     /// HDR-to-SDR tone-mapping policy (`Auto`, `Off`, `Bt2390`, or `Reinhard`).
     pub tone_map: ToneMapPolicy,
-    /// Optional single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
-    pub color_grade: ColorGrade,
+    /// Single-pass linear color grading mode (`Static(ColorGrade::IDENTITY)` = disabled).
+    pub color_grade: ColorGradeMode,
     /// Dynamic inter-camera exposure and color matching (`ColorMatchMode::Off` = disabled).
     pub color_match: ColorMatchMode,
     /// Output quality preset or numeric value (`0..=100`).
@@ -655,9 +655,15 @@ pub fn run_stitch_job(
 
     session.set_show_seam_line(config.show_seam_line);
     session.set_output_color_mode(plan.output_color_mode);
-    session.set_color_grade(config.color_grade)?;
-    if !config.color_grade.is_identity() {
-        log::info!("Enabled single-pass linear color grading");
+    session.set_color_grade_mode(config.color_grade)?;
+    match config.color_grade {
+        ColorGradeMode::Auto => {
+            log::info!("Enabled adaptive single-pass linear color grading (auto)");
+        }
+        ColorGradeMode::Static(g) if !g.is_identity() => {
+            log::info!("Enabled single-pass linear color grading");
+        }
+        ColorGradeMode::Static(_) => {}
     }
     session.set_color_match_mode(config.color_match);
     if config.color_match != ColorMatchMode::Off {
@@ -3810,7 +3816,7 @@ mod tests {
 
     #[test]
     fn stitch_job_validates_color_grade_and_applies_preset() {
-        use reco_core::render::color::ColorGradePreset;
+        use reco_core::render::color::{ColorGrade, ColorGradePreset};
 
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("graded.mp4");
@@ -3841,7 +3847,7 @@ mod tests {
                 &out,
                 StitchConfig {
                     cpu_stitch: true,
-                    color_grade: bad_grade,
+                    color_grade: ColorGradeMode::Static(bad_grade),
                     ..Default::default()
                 },
                 StitchHooks::default(),
@@ -3855,8 +3861,8 @@ mod tests {
             assert!(!out.exists(), "invalid color_grade must not create output");
         }
 
-        // 2. Valid preset applies cleanly to the Session and completes export.
-        let expected_grade = ColorGrade::from_preset(ColorGradePreset::Daylight);
+        // 2. Valid static preset applies cleanly to the Session and completes export.
+        let expected_grade = ColorGradePreset::Daylight.static_grade().unwrap();
         let observed = Arc::new(std::sync::Mutex::new(None));
         let observed_hook = observed.clone();
         let res = run_stitch_job(
@@ -3874,7 +3880,7 @@ mod tests {
             StitchConfig {
                 cpu_stitch: true,
                 codec: Some(Codec::H264),
-                color_grade: expected_grade,
+                color_grade: ColorGradePreset::Daylight.mode(),
                 geometry: OutputGeometry::Fixed {
                     width: 64,
                     height: 64,
@@ -3894,6 +3900,46 @@ mod tests {
         .unwrap();
         assert_eq!(res.frames_processed, 3);
         assert_eq!(*observed.lock().unwrap(), Some(expected_grade));
+
+        // 3. Auto adaptive preset wires ColorGradeMode::Auto to the Session and completes export.
+        let out_auto = dir.path().join("auto_graded.mp4");
+        let observed_mode = Arc::new(std::sync::Mutex::new(None));
+        let observed_mode_hook = observed_mode.clone();
+        let res_auto = run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (64, 64),
+                frames: 3,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(64, 64).into(),
+            &out_auto,
+            StitchConfig {
+                cpu_stitch: true,
+                codec: Some(Codec::H264),
+                color_grade: ColorGradePreset::Auto.mode(),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 64,
+                    fixed_pose: None,
+                },
+                ..Default::default()
+            },
+            StitchHooks {
+                on_session: Some(Box::new(move |session, _| {
+                    *observed_mode_hook.lock().unwrap() = Some(session.color_grade_mode());
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+            &interrupted,
+        )
+        .unwrap();
+        assert_eq!(res_auto.frames_processed, 3);
+        assert_eq!(*observed_mode.lock().unwrap(), Some(ColorGradeMode::Auto));
     }
 
     #[test]

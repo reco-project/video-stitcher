@@ -15,8 +15,12 @@ use crate::gpu::importer::{NativeImporter, PreviewFrame};
 use crate::gpu::yuv_converter::{YuvConvertError, YuvConverter};
 use crate::gpu::{GpuContext, readback_rgba_sync};
 use crate::projection::SphericalMap;
+use crate::render::adaptive_color::{
+    AdaptiveColorController, DEFAULT_UPDATE_INTERVAL as ADAPTIVE_UPDATE_INTERVAL, SceneSampleTable,
+};
 use crate::render::color::{
-    ColorGrade, OutputColorMode, YuvColor, YuvMatrix, YuvSampleFormat, effective_delivery_matrix,
+    ColorGrade, ColorGradeMode, OutputColorMode, YuvColor, YuvMatrix, YuvSampleFormat,
+    effective_delivery_matrix,
 };
 use crate::render::color_match::{
     CameraColorTransform, ColorMatchMode, ColorMatchSolver, DEFAULT_UPDATE_INTERVAL, OverlapTable,
@@ -176,21 +180,27 @@ const COLOR_MATCH_GATHER_WGSL: &str = concat!(
     include_str!("../shaders/color_match_gather.wgsl"),
 );
 
+const SCENE_LIGHTING_GATHER_WGSL: &str = concat!(
+    include_str!("../shaders/video_sampling.wgsl"),
+    include_str!("../shaders/scene_lighting_gather.wgsl"),
+);
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
-struct ColorMatchGatherUniforms {
+struct SampleGatherUniforms {
     flags: [u32; 4],
     uv_xform: [f32; 4],
     uv_clamp: [f32; 4],
     range: [u32; 4],
 }
 
-struct ColorMatchPendingReadback {
+struct PendingGatherReadback {
     rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     generation: u64,
 }
 
-struct GpuColorMatchResources {
+struct GpuSampleGatherResources {
+    label: &'static str,
     shader: wgpu::ShaderModule,
     gather_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
@@ -201,18 +211,20 @@ struct GpuColorMatchResources {
     staging_buffer: wgpu::Buffer,
     staging_bytes: usize,
     camera_bgs: [wgpu::BindGroup; crate::projection::camera_rig::MAX_GPU_CAMERAS],
-    pending: Option<ColorMatchPendingReadback>,
+    pending: Option<PendingGatherReadback>,
 }
 
-impl GpuColorMatchResources {
+impl GpuSampleGatherResources {
     fn new(
         device: &wgpu::Device,
         texture_layout: &wgpu::BindGroupLayout,
-        table: &OverlapTable,
+        label: &'static str,
+        wgsl: &'static str,
+        sample_uvs: &[[f32; 2]],
     ) -> Self {
-        let shader = wgsl_module(device, "color_match_gather", COLOR_MATCH_GATHER_WGSL);
+        let shader = wgsl_module(device, label, wgsl);
         let gather_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("color_match_gather_layout"),
+            label: Some(label),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -246,22 +258,19 @@ impl GpuColorMatchResources {
                 },
             ],
         });
-        let pipeline_layout = pipeline_layout(
-            device,
-            "color_match_gather_pipeline_layout",
-            &[texture_layout, &gather_layout],
-        );
+        let pipeline_layout = pipeline_layout(device, label, &[texture_layout, &gather_layout]);
         let uniform_bufs = std::array::from_fn(|i| {
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("color_match_gather_uniform_{i}")),
-                size: std::mem::size_of::<ColorMatchGatherUniforms>() as u64,
+                label: Some(&format!("{label}_uniform_{i}")),
+                size: std::mem::size_of::<SampleGatherUniforms>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         });
         let (uv_buffer, out_buffer, staging_buffer, staging_bytes, camera_bgs) =
-            Self::build_table_buffers(device, &gather_layout, &uniform_bufs, table);
+            Self::build_table_buffers(device, label, &gather_layout, &uniform_bufs, sample_uvs);
         Self {
+            label,
             shader,
             gather_layout,
             pipeline_layout,
@@ -278,9 +287,10 @@ impl GpuColorMatchResources {
 
     fn build_table_buffers(
         device: &wgpu::Device,
+        label: &'static str,
         gather_layout: &wgpu::BindGroupLayout,
         uniform_bufs: &[wgpu::Buffer; crate::projection::camera_rig::MAX_GPU_CAMERAS],
-        table: &OverlapTable,
+        sample_uvs: &[[f32; 2]],
     ) -> (
         wgpu::Buffer,
         wgpu::Buffer,
@@ -289,23 +299,23 @@ impl GpuColorMatchResources {
         [wgpu::BindGroup; crate::projection::camera_rig::MAX_GPU_CAMERAS],
     ) {
         use wgpu::util::DeviceExt;
-        let uv_bytes: &[u8] = bytemuck::cast_slice(table.sample_uvs());
+        let uv_bytes: &[u8] = bytemuck::cast_slice(sample_uvs);
         let uv_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("color_match_sample_uvs"),
+            label: Some(&format!("{label}_uvs")),
             contents: uv_bytes,
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let staging_bytes = table.total_slots() * std::mem::size_of::<[f32; 4]>();
+        let staging_bytes = sample_uvs.len() * std::mem::size_of::<[f32; 4]>();
         let out_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("color_match_out_samples"),
+            label: Some(&format!("{label}_out")),
             size: staging_bytes as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let staging_buffer = create_color_match_staging(device, staging_bytes);
+        let staging_buffer = create_gather_staging(device, label, staging_bytes);
         let camera_bgs = std::array::from_fn(|i| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("color_match_gather_bg_{i}")),
+                label: Some(&format!("{label}_bg_{i}")),
                 layout: gather_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -332,10 +342,16 @@ impl GpuColorMatchResources {
         )
     }
 
-    fn rebuild_table(&mut self, device: &wgpu::Device, table: &OverlapTable) {
+    fn rebuild_table(&mut self, device: &wgpu::Device, sample_uvs: &[[f32; 2]]) {
         self.pending = None;
         let (uv_buffer, out_buffer, staging_buffer, staging_bytes, camera_bgs) =
-            Self::build_table_buffers(device, &self.gather_layout, &self.uniform_bufs, table);
+            Self::build_table_buffers(
+                device,
+                self.label,
+                &self.gather_layout,
+                &self.uniform_bufs,
+                sample_uvs,
+            );
         self.uv_buffer = uv_buffer;
         self.out_buffer = out_buffer;
         self.staging_buffer = staging_buffer;
@@ -347,7 +363,7 @@ impl GpuColorMatchResources {
         if need_std && self.pipelines[0].is_none() {
             self.pipelines[0] = Some(device.create_compute_pipeline(
                 &wgpu::ComputePipelineDescriptor {
-                    label: Some("color_match_gather_pipeline"),
+                    label: Some(&format!("{}_pipeline", self.label)),
                     layout: Some(&self.pipeline_layout),
                     module: &self.shader,
                     entry_point: Some("main"),
@@ -359,7 +375,7 @@ impl GpuColorMatchResources {
         if need_ext && self.pipelines[1].is_none() {
             self.pipelines[1] = Some(device.create_compute_pipeline(
                 &wgpu::ComputePipelineDescriptor {
-                    label: Some("color_match_gather_pipeline_ext"),
+                    label: Some(&format!("{}_pipeline_ext", self.label)),
                     layout: Some(&self.pipeline_layout),
                     module: &self.shader,
                     entry_point: Some("main"),
@@ -369,20 +385,72 @@ impl GpuColorMatchResources {
             ));
         }
     }
+
+    /// Poll a pending async staging readback and return gathered samples if ready and matching `generation`.
+    fn poll_pending(
+        &mut self,
+        gpu: &GpuContext,
+        generation: u64,
+        expected_bytes: usize,
+    ) -> Option<Vec<[f32; 4]>> {
+        self.pending.as_ref()?;
+        if gpu.is_device_lost() {
+            self.pending = None;
+            return None;
+        }
+        let _ = gpu.device().poll(wgpu::PollType::Poll);
+        let recv = self.pending.as_ref().expect("checked above").rx.try_recv();
+        match recv {
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Ok(Ok(())) => {
+                let pending = self.pending.take().expect("checked above");
+                if gpu.is_device_lost() {
+                    return None;
+                }
+                let mut gathered = None;
+                {
+                    let mapped = self.staging_buffer.slice(..).get_mapped_range();
+                    if pending.generation == generation
+                        && mapped.len() == self.staging_bytes
+                        && self.staging_bytes == expected_bytes
+                    {
+                        gathered = Some(bytemuck::cast_slice::<u8, [f32; 4]>(&mapped).to_vec());
+                    }
+                }
+                if !gpu.is_device_lost() {
+                    self.staging_buffer.unmap();
+                }
+                gathered
+            }
+            Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                if !gpu.is_device_lost() {
+                    self.staging_buffer =
+                        create_gather_staging(gpu.device(), self.label, self.staging_bytes);
+                }
+                None
+            }
+        }
+    }
 }
 
-fn create_color_match_staging(device: &wgpu::Device, byte_len: usize) -> wgpu::Buffer {
+fn create_gather_staging(
+    device: &wgpu::Device,
+    label: &'static str,
+    byte_len: usize,
+) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("color_match_staging"),
+        label: Some(&format!("{label}_staging")),
         size: byte_len as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     })
 }
 
-fn color_match_compute_supported(
+fn compute_gather_supported(
     device: &wgpu::Device,
-    table: &OverlapTable,
+    camera_ranges: &[(usize, usize)],
+    total_slots: usize,
 ) -> Result<(), String> {
     let limits = device.limits();
     if limits.max_compute_workgroup_size_x < 64
@@ -404,26 +472,25 @@ fn color_match_compute_supported(
             limits.max_storage_buffers_per_shader_stage
         ));
     }
-    let max_groups = table
-        .camera_ranges()
+    let max_groups = camera_ranges
         .iter()
         .map(|&(_, count)| (count as u32).div_ceil(64))
         .max()
         .unwrap_or(0);
     if max_groups > limits.max_compute_workgroups_per_dimension {
         return Err(format!(
-            "overlap gather dispatch {max_groups} exceeds max_compute_workgroups_per_dimension {}",
+            "sample gather dispatch {max_groups} exceeds max_compute_workgroups_per_dimension {}",
             limits.max_compute_workgroups_per_dimension
         ));
     }
-    let out_bytes = table.total_slots() * std::mem::size_of::<[f32; 4]>();
-    let points_bytes = table.total_slots() * std::mem::size_of::<[f32; 2]>();
+    let out_bytes = total_slots * std::mem::size_of::<[f32; 4]>();
+    let points_bytes = total_slots * std::mem::size_of::<[f32; 2]>();
     let max_bytes = out_bytes.max(points_bytes);
     if max_bytes as u64 > limits.max_buffer_size
         || max_bytes as u32 > limits.max_storage_buffer_binding_size
     {
         return Err(format!(
-            "overlap gather buffer {max_bytes} B exceeds device limits (max_buffer_size={}, max_storage_buffer_binding_size={})",
+            "sample gather buffer {max_bytes} B exceeds device limits (max_buffer_size={}, max_storage_buffer_binding_size={})",
             limits.max_buffer_size, limits.max_storage_buffer_binding_size
         ));
     }
@@ -436,12 +503,13 @@ struct GpuColorMatchState {
     frames_since_gather: u32,
     warm_started: bool,
     generation: u64,
+    last_preview_frame_id: Option<u64>,
     cached_key: Option<(Vec<crate::projection::RigCamera>, Vec<Lens>, Framing)>,
     cached_sampling: [Option<(YuvColor, u32, u32)>; crate::projection::camera_rig::MAX_GPU_CAMERAS],
     unsupported_logged: bool,
     table: OverlapTable,
     solver: ColorMatchSolver,
-    gpu: Option<GpuColorMatchResources>,
+    gpu: Option<GpuSampleGatherResources>,
 }
 
 impl GpuColorMatchState {
@@ -452,6 +520,7 @@ impl GpuColorMatchState {
             frames_since_gather: 0,
             warm_started: false,
             generation: 0,
+            last_preview_frame_id: None,
             cached_key: None,
             cached_sampling: [None; crate::projection::camera_rig::MAX_GPU_CAMERAS],
             unsupported_logged: false,
@@ -465,6 +534,7 @@ impl GpuColorMatchState {
         self.generation = self.generation.wrapping_add(1);
         self.warm_started = false;
         self.frames_since_gather = 0;
+        self.last_preview_frame_id = None;
         self.solver.reset();
     }
 
@@ -492,46 +562,88 @@ impl GpuColorMatchState {
     }
 
     fn poll_pending(&mut self, gpu: &GpuContext) {
-        let Some(res) = self.gpu.as_mut() else {
+        let expected = self.table.total_slots() * std::mem::size_of::<[f32; 4]>();
+        let Some(samples) = self
+            .gpu
+            .as_mut()
+            .and_then(|res| res.poll_pending(gpu, self.generation, expected))
+        else {
             return;
         };
-        if res.pending.is_none() {
+        self.solver.update_from_samples(&self.table, &samples);
+    }
+}
+
+struct GpuAdaptiveColorState {
+    mode: ColorGradeMode,
+    update_interval: u32,
+    frames_since_gather: u32,
+    initial_sync_attempted: bool,
+    generation: u64,
+    last_preview_frame_id: Option<u64>,
+    cached_key: Option<(Projection, Vec<Lens>, Framing)>,
+    cached_sampling: [Option<(YuvColor, u32, u32)>; crate::projection::camera_rig::MAX_GPU_CAMERAS],
+    unsupported_logged: bool,
+    table: SceneSampleTable,
+    controller: AdaptiveColorController,
+    gpu: Option<GpuSampleGatherResources>,
+}
+
+impl GpuAdaptiveColorState {
+    fn new(cam_count: usize) -> Self {
+        Self {
+            mode: ColorGradeMode::default(),
+            update_interval: ADAPTIVE_UPDATE_INTERVAL,
+            frames_since_gather: 0,
+            initial_sync_attempted: false,
+            generation: 0,
+            last_preview_frame_id: None,
+            cached_key: None,
+            cached_sampling: [None; crate::projection::camera_rig::MAX_GPU_CAMERAS],
+            unsupported_logged: false,
+            table: SceneSampleTable::empty(cam_count),
+            controller: AdaptiveColorController::new(),
+            gpu: None,
+        }
+    }
+
+    fn active_grade(&self) -> ColorGrade {
+        match self.mode {
+            ColorGradeMode::Static(grade) => grade,
+            ColorGradeMode::Auto => self.controller.grade(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.initial_sync_attempted = false;
+        self.frames_since_gather = 0;
+        self.last_preview_frame_id = None;
+        self.controller.reset();
+    }
+
+    fn set_mode(&mut self, mode: ColorGradeMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.reset();
+        }
+    }
+
+    fn invalidate_calibration(&mut self) {
+        self.cached_key = None;
+        self.reset();
+    }
+
+    fn poll_pending(&mut self, gpu: &GpuContext) {
+        let expected = self.table.total_slots() * std::mem::size_of::<[f32; 4]>();
+        let Some(samples) = self
+            .gpu
+            .as_mut()
+            .and_then(|res| res.poll_pending(gpu, self.generation, expected))
+        else {
             return;
-        }
-        if gpu.is_device_lost() {
-            res.pending = None;
-            return;
-        }
-        let _ = gpu.device().poll(wgpu::PollType::Poll);
-        let recv = res.pending.as_ref().expect("checked above").rx.try_recv();
-        match recv {
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Ok(Ok(())) => {
-                let pending = res.pending.take().expect("checked above");
-                if !gpu.is_device_lost() {
-                    let mapped = res.staging_buffer.slice(..).get_mapped_range();
-                    let expected = self.table.total_slots() * std::mem::size_of::<[f32; 4]>();
-                    if pending.generation == self.generation
-                        && mapped.len() == res.staging_bytes
-                        && res.staging_bytes == expected
-                    {
-                        let samples: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
-                        self.solver.update_from_samples(&self.table, samples);
-                    }
-                    drop(mapped);
-                    if !gpu.is_device_lost() {
-                        res.staging_buffer.unmap();
-                    }
-                }
-            }
-            Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                res.pending = None;
-                if !gpu.is_device_lost() {
-                    res.staging_buffer =
-                        create_color_match_staging(gpu.device(), res.staging_bytes);
-                }
-            }
-        }
+        };
+        self.controller.update_from_samples(&self.table, &samples);
     }
 }
 
@@ -590,7 +702,6 @@ pub struct GpuExecutor {
     output_format: wgpu::TextureFormat,
     pub(crate) color: YuvColor,
     pub(crate) output_color_mode: OutputColorMode,
-    pub(crate) color_grade: ColorGrade,
     pub(crate) orientations: Vec<u32>,
     pub(crate) show_seam_line: bool,
     output_chart_override: Option<SphericalMap>,
@@ -606,6 +717,7 @@ pub struct GpuExecutor {
     uniform_slots: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     rig_cache: Mutex<Option<CachedRigGpu>>,
     color_match: Mutex<GpuColorMatchState>,
+    adaptive_color: Mutex<GpuAdaptiveColorState>,
     streams: Vec<StreamUpload>,
     render_target: OnceLock<(wgpu::Texture, wgpu::TextureView)>,
     blit_pipeline: OnceLock<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
@@ -768,7 +880,6 @@ impl GpuExecutor {
                 ..Default::default()
             },
             output_color_mode: OutputColorMode::Passthrough,
-            color_grade: ColorGrade::IDENTITY,
             orientations,
             show_seam_line: false,
             output_chart_override: None,
@@ -783,6 +894,7 @@ impl GpuExecutor {
             uniform_slots,
             rig_cache: Mutex::new(None),
             color_match: Mutex::new(GpuColorMatchState::new(cam_count)),
+            adaptive_color: Mutex::new(GpuAdaptiveColorState::new(cam_count)),
             streams,
             render_target: OnceLock::new(),
             blit_pipeline: OnceLock::new(),
@@ -821,10 +933,7 @@ impl GpuExecutor {
     pub(crate) fn set_source_color(&mut self, color: YuvColor) {
         if self.color != color {
             self.color = color;
-            self.color_match
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reset();
+            self.reset_temporal_color();
         }
         if self.delivery.is_none() {
             let matrix = effective_delivery_matrix(self.color, self.output_color_mode);
@@ -841,18 +950,51 @@ impl GpuExecutor {
     }
 
     /// Active single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
+    ///
+    /// In [`ColorGradeMode::Auto`], returns the most recently adapted grade.
     pub fn color_grade(&self) -> ColorGrade {
-        self.color_grade
+        self.adaptive_color
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_grade()
     }
 
-    /// Configure single-pass linear color grading (validated before applying).
+    /// Configure a fixed single-pass linear color grade (validated before applying).
     pub fn set_color_grade(&mut self, grade: ColorGrade) -> Result<(), PipelineError> {
-        self.color_grade = grade
-            .validated()
-            .map_err(|e| PipelineError::InvalidConfig {
-                reason: e.to_string(),
-            })?;
+        self.set_color_grade_mode(ColorGradeMode::Static(grade))
+    }
+
+    /// Active single-pass linear color grading mode (`Static` or `Auto`).
+    pub fn color_grade_mode(&self) -> ColorGradeMode {
+        self.adaptive_color
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mode
+    }
+
+    /// Configure single-pass linear color grading mode (`Static` or `Auto`).
+    pub fn set_color_grade_mode(&mut self, mode: ColorGradeMode) -> Result<(), PipelineError> {
+        let mode = mode.validated().map_err(|e| PipelineError::InvalidConfig {
+            reason: e.to_string(),
+        })?;
+        self.adaptive_color
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_mode(mode);
         Ok(())
+    }
+
+    /// Reset temporal history and pending GPU readbacks for adaptive color grading and
+    /// dynamic inter-camera color matching.
+    pub fn reset_temporal_color(&mut self) {
+        self.color_match
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+        self.adaptive_color
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
     }
 
     /// Active dynamic inter-camera color matching mode (`Off` or `Auto`).
@@ -876,6 +1018,10 @@ impl GpuExecutor {
     pub(crate) fn apply_calibration(&mut self, calibration: Calibration) {
         self.calibration = calibration;
         self.color_match
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_calibration();
+        self.adaptive_color
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .invalidate_calibration();
@@ -904,10 +1050,7 @@ impl GpuExecutor {
                 .map_err(|reason| PipelineError::InvalidConfig { reason })?;
         if self.orientations != new_orientations {
             self.orientations = new_orientations;
-            self.color_match
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reset();
+            self.reset_temporal_color();
         }
         Ok(())
     }
@@ -1223,7 +1366,9 @@ impl GpuExecutor {
             self.validate_target(view)?;
         }
         Ok(self
-            .encode_draw_chart_bound(self.chart_for(pose), target, |i| frame.camera(i))
+            .encode_draw_chart_bound(self.chart_for(pose), target, Some(frame.id()), |i| {
+                frame.camera(i)
+            })
             .finish())
     }
 
@@ -1236,7 +1381,9 @@ impl GpuExecutor {
         frame.validate(self.gpu.device(), &self.stream_layout.stream_sizes)?;
         self.validate_target(present_view)?;
         let mut encoder =
-            self.encode_draw_chart_bound(self.chart_for(pose), None, |i| frame.camera(i));
+            self.encode_draw_chart_bound(self.chart_for(pose), None, Some(frame.id()), |i| {
+                frame.camera(i)
+            });
         let (rt, _) = self.output_target();
         let dst = present_view.texture();
         if dst.format() == rt.format()
@@ -1283,8 +1430,9 @@ impl GpuExecutor {
         }
         let (tex_bg, sampling) = frame.lens_camera(device, camera)?;
         let (w, h) = (lens.width as f32, lens.height as f32);
-        let graded = !self.color_grade.is_identity();
-        let (grade_tone, grade_color) = self.color_grade.gpu_params();
+        let active_grade = self.color_grade();
+        let graded = !active_grade.is_identity();
+        let (grade_tone, grade_color) = active_grade.gpu_params();
         let uniforms = LensPreviewUniforms {
             intrinsics: [
                 lens.fx as f32 / w,
@@ -1646,7 +1794,7 @@ impl GpuExecutor {
         color: YuvColor,
         camera_samples: Option<&[YuvSampleFormat]>,
     ) -> wgpu::CommandBuffer {
-        self.encode_draw_chart_bound(chart, None, |i| {
+        self.encode_draw_chart_bound(chart, None, None, |i| {
             let g = groups.map_or_else(|| &self.upload_textures(i).bind_group, |gs| &gs[i]);
             let samples = camera_samples
                 .and_then(|s| s.get(i).copied())
@@ -1682,101 +1830,18 @@ impl GpuExecutor {
         (s, xf, cl)
     }
 
-    fn prepare_color_match<'a>(
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_sample_gather<'a>(
         &self,
-        rig: &crate::projection::CameraRig,
-        cam_count: usize,
+        res: &mut GpuSampleGatherResources,
+        camera_ranges: &[(usize, usize)],
+        total_slots: usize,
+        active_cams: usize,
+        generation: u64,
+        sync_warm_start: bool,
+        include_color_meta: bool,
         camera: &impl Fn(usize) -> (&'a wgpu::BindGroup, VideoSampling),
-    ) -> [CameraColorTransform; crate::projection::camera_rig::MAX_GPU_CAMERAS] {
-        let mut guard = self.color_match.lock().unwrap_or_else(|e| e.into_inner());
-        let state = &mut *guard;
-        if state.mode == ColorMatchMode::Off || cam_count < 2 {
-            return [CameraColorTransform::IDENTITY;
-                crate::projection::camera_rig::MAX_GPU_CAMERAS];
-        }
-
-        let key_hit = state.cached_key.as_ref().is_some_and(|(cams, lenses, fr)| {
-            *cams == rig.cameras
-                && *lenses == self.calibration.lenses
-                && *fr == self.calibration.framing
-        });
-        if !key_hit {
-            state.table = OverlapTable::from_calibration(&self.calibration);
-            state.cached_key = Some((
-                rig.cameras.clone(),
-                self.calibration.lenses.clone(),
-                self.calibration.framing,
-            ));
-            state.cached_sampling = [None; crate::projection::camera_rig::MAX_GPU_CAMERAS];
-            state.unsupported_logged = false;
-            state.solver = ColorMatchSolver::new(state.table.cam_count());
-            state.reset();
-            if state.table.is_empty() {
-                state.gpu = None;
-            } else if let Err(reason) =
-                color_match_compute_supported(self.gpu.device(), &state.table)
-            {
-                state.gpu = None;
-                if !state.unsupported_logged {
-                    log::warn!(
-                        "Dynamic GPU color matching unavailable on this adapter ({reason}); using identity"
-                    );
-                    state.unsupported_logged = true;
-                }
-                return [CameraColorTransform::IDENTITY;
-                    crate::projection::camera_rig::MAX_GPU_CAMERAS];
-            } else if let Some(res) = state.gpu.as_mut() {
-                res.rebuild_table(self.gpu.device(), &state.table);
-            }
-        }
-
-        if state.table.is_empty() {
-            return [CameraColorTransform::IDENTITY;
-                crate::projection::camera_rig::MAX_GPU_CAMERAS];
-        }
-
-        // Prepared preview frames can supply per-frame color/rotation/layout
-        // independently of executor setters; reset EMA + generation on change.
-        let active_cams = cam_count.min(state.table.camera_ranges().len());
-        let mut effective_sampling = [None; crate::projection::camera_rig::MAX_GPU_CAMERAS];
-        for (i, slot) in effective_sampling.iter_mut().enumerate().take(active_cams) {
-            let s = self.stream_layout.camera_stream(i);
-            let samp = camera(s).1;
-            *slot = Some((samp.color, samp.orientation, samp.format as u32));
-        }
-        if state.cached_sampling != effective_sampling {
-            state.cached_sampling = effective_sampling;
-            state.reset();
-        }
-
-        if state.gpu.is_none() {
-            if let Err(reason) = color_match_compute_supported(self.gpu.device(), &state.table) {
-                if !state.unsupported_logged {
-                    log::warn!(
-                        "Dynamic GPU color matching unavailable on this adapter ({reason}); using identity"
-                    );
-                    state.unsupported_logged = true;
-                }
-                return [CameraColorTransform::IDENTITY;
-                    crate::projection::camera_rig::MAX_GPU_CAMERAS];
-            }
-            state.gpu = Some(GpuColorMatchResources::new(
-                self.gpu.device(),
-                &self.texture_layout,
-                &state.table,
-            ));
-        }
-
-        // Complete any ready async staging readback before deciding whether to dispatch again.
-        state.poll_pending(&self.gpu);
-
-        let sync_warm_start = !state.warm_started;
-        let periodic_due = state.warm_started && state.frames_since_gather >= state.update_interval;
-        if !sync_warm_start && !periodic_due {
-            state.frames_since_gather = state.frames_since_gather.saturating_add(1);
-            return state.transforms_array();
-        }
-
+    ) -> Option<Vec<[f32; 4]>> {
         let dev = self.gpu.device();
         let queue = self.gpu.queue();
         let mut need_std = false;
@@ -1785,13 +1850,13 @@ impl GpuExecutor {
             crate::projection::camera_rig::MAX_GPU_CAMERAS] = [None; 4];
 
         for (i, slot) in dispatches.iter_mut().enumerate().take(active_cams) {
-            let (_, count) = state.table.camera_ranges()[i];
+            let (_, count) = camera_ranges[i];
             if count == 0 {
                 continue;
             }
             let s = self.stream_layout.camera_stream(i);
             let samp = camera(s).1;
-            let extended = samp.extended(OutputColorMode::Passthrough, false);
+            let extended = samp.extended(OutputColorMode::Passthrough, include_color_meta);
             if extended {
                 need_ext = true;
             } else {
@@ -1800,34 +1865,18 @@ impl GpuExecutor {
             *slot = Some((s, extended, (count as u32).div_ceil(64)));
         }
 
-        let generation = state.generation;
-        let total_slots = state.table.total_slots();
-        let expected_bytes = total_slots * std::mem::size_of::<[f32; 4]>();
-        let camera_ranges: [(usize, usize); crate::projection::camera_rig::MAX_GPU_CAMERAS] =
-            std::array::from_fn(|i| {
-                state
-                    .table
-                    .camera_ranges()
-                    .get(i)
-                    .copied()
-                    .unwrap_or((0, 0))
-            });
-
-        let Some(res) = state.gpu.as_mut() else {
-            return state.transforms_array();
-        };
         if res.pending.is_some() {
             if sync_warm_start {
                 res.pending = None;
                 if !self.gpu.is_device_lost() {
-                    res.staging_buffer = create_color_match_staging(dev, res.staging_bytes);
+                    res.staging_buffer = create_gather_staging(dev, res.label, res.staging_bytes);
                 }
             } else {
-                return state.transforms_array();
+                return None;
             }
         }
         if self.gpu.is_device_lost() {
-            return state.transforms_array();
+            return None;
         }
 
         res.ensure_pipelines(dev, need_std, need_ext);
@@ -1836,8 +1885,8 @@ impl GpuExecutor {
                 let samp = camera(s).1;
                 let (_, uv_xform, uv_clamp) = self.camera_uv(i, samp.orientation);
                 let (base, count) = camera_ranges[i];
-                let u = ColorMatchGatherUniforms {
-                    flags: samp.flags(i as u32, OutputColorMode::Passthrough, false),
+                let u = SampleGatherUniforms {
+                    flags: samp.flags(i as u32, OutputColorMode::Passthrough, include_color_meta),
                     uv_xform,
                     uv_clamp,
                     range: [base as u32, count as u32, 0, 0],
@@ -1847,11 +1896,11 @@ impl GpuExecutor {
         }
 
         let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("color_match_gather"),
+            label: Some(res.label),
         });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("color_match_gather_pass"),
+                label: Some(res.label),
                 timestamp_writes: None,
             });
             for (i, slot) in dispatches.iter().enumerate().take(active_cams) {
@@ -1881,6 +1930,7 @@ impl GpuExecutor {
                 let _ = tx.send(r);
             });
 
+        let expected_bytes = total_slots * std::mem::size_of::<[f32; 4]>();
         let can_sync_poll = !cfg!(target_arch = "wasm32")
             && self.gpu.adapter().get_info().backend != wgpu::Backend::BrowserWebGpu;
         if sync_warm_start && can_sync_poll {
@@ -1892,7 +1942,7 @@ impl GpuExecutor {
                     })
                     .is_ok();
             let map_ok = poll_ok && matches!(rx.recv(), Ok(Ok(())));
-            let mut gathered: Option<Vec<[f32; 4]>> = None;
+            let mut gathered = None;
             if map_ok && !self.gpu.is_device_lost() {
                 let mapped = res.staging_buffer.slice(..).get_mapped_range();
                 if mapped.len() == res.staging_bytes && res.staging_bytes == expected_bytes {
@@ -1903,8 +1953,156 @@ impl GpuExecutor {
                     res.staging_buffer.unmap();
                 }
             } else if !self.gpu.is_device_lost() {
-                res.staging_buffer = create_color_match_staging(dev, res.staging_bytes);
+                res.staging_buffer = create_gather_staging(dev, res.label, res.staging_bytes);
             }
+            gathered
+        } else {
+            res.pending = Some(PendingGatherReadback { rx, generation });
+            None
+        }
+    }
+
+    fn prepare_color_match<'a>(
+        &self,
+        rig: &crate::projection::CameraRig,
+        cam_count: usize,
+        preview_frame_id: Option<u64>,
+        camera: &impl Fn(usize) -> (&'a wgpu::BindGroup, VideoSampling),
+    ) -> [CameraColorTransform; crate::projection::camera_rig::MAX_GPU_CAMERAS] {
+        let mut guard = self.color_match.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        if state.mode == ColorMatchMode::Off || cam_count < 2 {
+            return [CameraColorTransform::IDENTITY;
+                crate::projection::camera_rig::MAX_GPU_CAMERAS];
+        }
+
+        let key_hit = state.cached_key.as_ref().is_some_and(|(cams, lenses, fr)| {
+            *cams == rig.cameras
+                && *lenses == self.calibration.lenses
+                && *fr == self.calibration.framing
+        });
+        if !key_hit {
+            state.table = OverlapTable::from_calibration(&self.calibration);
+            state.cached_key = Some((
+                rig.cameras.clone(),
+                self.calibration.lenses.clone(),
+                self.calibration.framing,
+            ));
+            state.cached_sampling = [None; crate::projection::camera_rig::MAX_GPU_CAMERAS];
+            state.unsupported_logged = false;
+            state.solver = ColorMatchSolver::new(state.table.cam_count());
+            state.reset();
+            if state.table.is_empty() {
+                state.gpu = None;
+            } else if let Err(reason) = compute_gather_supported(
+                self.gpu.device(),
+                state.table.camera_ranges(),
+                state.table.total_slots(),
+            ) {
+                state.gpu = None;
+                if !state.unsupported_logged {
+                    log::warn!(
+                        "Dynamic GPU color matching unavailable on this adapter ({reason}); using identity"
+                    );
+                    state.unsupported_logged = true;
+                }
+                return [CameraColorTransform::IDENTITY;
+                    crate::projection::camera_rig::MAX_GPU_CAMERAS];
+            } else if let Some(res) = state.gpu.as_mut() {
+                res.rebuild_table(self.gpu.device(), state.table.sample_uvs());
+            }
+        }
+
+        if state.table.is_empty() {
+            return [CameraColorTransform::IDENTITY;
+                crate::projection::camera_rig::MAX_GPU_CAMERAS];
+        }
+
+        // Prepared preview frames can supply per-frame color/rotation/layout
+        // independently of executor setters; reset EMA + generation on change.
+        let active_cams = cam_count.min(state.table.camera_ranges().len());
+        let mut effective_sampling = [None; crate::projection::camera_rig::MAX_GPU_CAMERAS];
+        for (i, slot) in effective_sampling.iter_mut().enumerate().take(active_cams) {
+            let s = self.stream_layout.camera_stream(i);
+            let samp = camera(s).1;
+            *slot = Some((samp.color, samp.orientation, samp.format as u32));
+        }
+        if state.cached_sampling != effective_sampling {
+            state.cached_sampling = effective_sampling;
+            state.reset();
+        }
+
+        if state.gpu.is_none() {
+            if let Err(reason) = compute_gather_supported(
+                self.gpu.device(),
+                state.table.camera_ranges(),
+                state.table.total_slots(),
+            ) {
+                if !state.unsupported_logged {
+                    log::warn!(
+                        "Dynamic GPU color matching unavailable on this adapter ({reason}); using identity"
+                    );
+                    state.unsupported_logged = true;
+                }
+                return [CameraColorTransform::IDENTITY;
+                    crate::projection::camera_rig::MAX_GPU_CAMERAS];
+            }
+            state.gpu = Some(GpuSampleGatherResources::new(
+                self.gpu.device(),
+                &self.texture_layout,
+                "color_match_gather",
+                COLOR_MATCH_GATHER_WGSL,
+                state.table.sample_uvs(),
+            ));
+        }
+
+        // Complete any ready async staging readback before deciding whether to dispatch again.
+        state.poll_pending(&self.gpu);
+
+        // Redrawing the same prepared preview frame (e.g. panning while paused) must not
+        // advance the gather cadence or re-incorporate the same frame into the EMA.
+        if preview_frame_id.is_some() && preview_frame_id == state.last_preview_frame_id {
+            return state.transforms_array();
+        }
+
+        let sync_warm_start = !state.warm_started;
+        let periodic_due = state.warm_started && state.frames_since_gather >= state.update_interval;
+        if !sync_warm_start && !periodic_due {
+            state.last_preview_frame_id = preview_frame_id;
+            state.frames_since_gather = state.frames_since_gather.saturating_add(1);
+            return state.transforms_array();
+        }
+
+        let generation = state.generation;
+        let total_slots = state.table.total_slots();
+        let camera_ranges: [(usize, usize); crate::projection::camera_rig::MAX_GPU_CAMERAS] =
+            std::array::from_fn(|i| {
+                state
+                    .table
+                    .camera_ranges()
+                    .get(i)
+                    .copied()
+                    .unwrap_or((0, 0))
+            });
+
+        let Some(res) = state.gpu.as_mut() else {
+            return state.transforms_array();
+        };
+        if !sync_warm_start && res.pending.is_some() {
+            return state.transforms_array();
+        }
+        state.last_preview_frame_id = preview_frame_id;
+        let gathered = self.dispatch_sample_gather(
+            res,
+            &camera_ranges,
+            total_slots,
+            active_cams,
+            generation,
+            sync_warm_start,
+            false,
+            camera,
+        );
+        if !self.gpu.is_device_lost() {
             state.warm_started = true;
             state.frames_since_gather = 0;
             if let Some(samples) = gathered {
@@ -1912,27 +2110,176 @@ impl GpuExecutor {
                 let solver = &mut state.solver;
                 solver.update_from_samples(table, &samples);
             }
-        } else {
-            res.pending = Some(ColorMatchPendingReadback { rx, generation });
-            state.warm_started = true;
-            state.frames_since_gather = 0;
+        }
+        state.transforms_array()
+    }
+
+    fn prepare_adaptive_color<'a>(
+        &self,
+        cam_count: usize,
+        preview_frame_id: Option<u64>,
+        camera: &impl Fn(usize) -> (&'a wgpu::BindGroup, VideoSampling),
+    ) -> ColorGrade {
+        let mut guard = self
+            .adaptive_color
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        match state.mode {
+            ColorGradeMode::Static(grade) => return grade,
+            ColorGradeMode::Auto => {}
         }
 
-        state.transforms_array()
+        let key_hit = state.cached_key.as_ref().is_some_and(|(proj, lenses, fr)| {
+            *proj == self.calibration.projection
+                && *lenses == self.calibration.lenses
+                && *fr == self.calibration.framing
+        });
+        if !key_hit {
+            state.table = SceneSampleTable::from_calibration(&self.calibration);
+            state.cached_key = Some((
+                self.calibration.projection.clone(),
+                self.calibration.lenses.clone(),
+                self.calibration.framing,
+            ));
+            state.cached_sampling = [None; crate::projection::camera_rig::MAX_GPU_CAMERAS];
+            state.unsupported_logged = false;
+            state.reset();
+            if state.table.is_empty() {
+                state.gpu = None;
+            } else if let Err(reason) = compute_gather_supported(
+                self.gpu.device(),
+                state.table.camera_ranges(),
+                state.table.total_slots(),
+            ) {
+                state.gpu = None;
+                if !state.unsupported_logged {
+                    log::warn!(
+                        "Adaptive GPU color grading unavailable on this adapter ({reason}); using identity"
+                    );
+                    state.unsupported_logged = true;
+                }
+                return ColorGrade::IDENTITY;
+            } else if let Some(res) = state.gpu.as_mut() {
+                res.rebuild_table(self.gpu.device(), state.table.sample_uvs());
+            }
+        }
+
+        if state.table.is_empty() {
+            return ColorGrade::IDENTITY;
+        }
+
+        // Prepared preview frames can supply per-frame color/rotation/layout
+        // independently of executor setters; reset EMA + generation on change.
+        let active_cams = cam_count
+            .min(state.table.camera_ranges().len())
+            .min(crate::projection::camera_rig::MAX_GPU_CAMERAS);
+        let mut effective_sampling = [None; crate::projection::camera_rig::MAX_GPU_CAMERAS];
+        for (i, slot) in effective_sampling.iter_mut().enumerate().take(active_cams) {
+            let s = self.stream_layout.camera_stream(i);
+            let samp = camera(s).1;
+            *slot = Some((samp.color, samp.orientation, samp.format as u32));
+        }
+        if state.cached_sampling != effective_sampling {
+            state.cached_sampling = effective_sampling;
+            state.reset();
+        }
+
+        if state.gpu.is_none() {
+            if let Err(reason) = compute_gather_supported(
+                self.gpu.device(),
+                state.table.camera_ranges(),
+                state.table.total_slots(),
+            ) {
+                if !state.unsupported_logged {
+                    log::warn!(
+                        "Adaptive GPU color grading unavailable on this adapter ({reason}); using identity"
+                    );
+                    state.unsupported_logged = true;
+                }
+                return ColorGrade::IDENTITY;
+            }
+            state.gpu = Some(GpuSampleGatherResources::new(
+                self.gpu.device(),
+                &self.texture_layout,
+                "scene_lighting_gather",
+                SCENE_LIGHTING_GATHER_WGSL,
+                state.table.sample_uvs(),
+            ));
+        }
+
+        state.poll_pending(&self.gpu);
+
+        // Redrawing the same prepared preview frame (e.g. panning while paused) must not
+        // advance the gather cadence or re-incorporate the same frame into the EMA.
+        if preview_frame_id.is_some() && preview_frame_id == state.last_preview_frame_id {
+            return state.controller.grade();
+        }
+
+        // Block synchronously at most once on the very first frame; if frame 0 is rejected
+        // (e.g. all-black fade-in), retry asynchronously on subsequent frames until an
+        // initial valid estimate is established, then settle into the periodic cadence.
+        let sync_warm_start = !state.initial_sync_attempted;
+        let retry_until_estimate = !state.controller.has_estimate();
+        let periodic_due = state.frames_since_gather >= state.update_interval;
+        if !sync_warm_start && !retry_until_estimate && !periodic_due {
+            state.last_preview_frame_id = preview_frame_id;
+            state.frames_since_gather = state.frames_since_gather.saturating_add(1);
+            return state.controller.grade();
+        }
+
+        let generation = state.generation;
+        let total_slots = state.table.total_slots();
+        let camera_ranges: [(usize, usize); crate::projection::camera_rig::MAX_GPU_CAMERAS] =
+            std::array::from_fn(|i| {
+                state
+                    .table
+                    .camera_ranges()
+                    .get(i)
+                    .copied()
+                    .unwrap_or((0, 0))
+            });
+
+        let Some(res) = state.gpu.as_mut() else {
+            return state.controller.grade();
+        };
+        if !sync_warm_start && res.pending.is_some() {
+            return state.controller.grade();
+        }
+        state.last_preview_frame_id = preview_frame_id;
+        let gathered = self.dispatch_sample_gather(
+            res,
+            &camera_ranges,
+            total_slots,
+            active_cams,
+            generation,
+            sync_warm_start,
+            true,
+            camera,
+        );
+        if !self.gpu.is_device_lost() {
+            state.initial_sync_attempted = true;
+            state.frames_since_gather = 0;
+            if let Some(samples) = gathered {
+                let table = &state.table;
+                let controller = &mut state.controller;
+                controller.update_from_samples(table, &samples);
+            }
+        }
+        state.controller.grade()
     }
 
     fn encode_draw_chart_bound<'a>(
         &self,
         chart: SphericalMap,
         target_view: Option<&wgpu::TextureView>,
+        preview_frame_id: Option<u64>,
         camera: impl Fn(usize) -> (&'a wgpu::BindGroup, VideoSampling),
     ) -> wgpu::CommandEncoder {
         let aspect = f64::from(self.viewport_size.width) / f64::from(self.viewport_size.height);
         let target_view = target_view.unwrap_or_else(|| &self.output_target().1);
-        let graded = !self.color_grade.is_identity();
-        let (grade_tone, grade_color) = self.color_grade.gpu_params();
-        let draw_count = if chart.validate().is_err() {
-            0
+        let (draw_count, graded) = if chart.validate().is_err() {
+            (0, false)
         } else if let Projection::CameraRig(rig) = &self.calibration.projection {
             let (cam_count, cams_gpu) = {
                 let mut g = self.rig_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1959,7 +2306,10 @@ impl GpuExecutor {
                 cam_count.min(self.uniform_slots.len()),
                 chart.gpu_uniforms(aspect),
             );
-            let color_transforms = self.prepare_color_match(rig, n, &camera);
+            let active_grade = self.prepare_adaptive_color(n, preview_frame_id, &camera);
+            let graded = !active_grade.is_identity();
+            let (grade_tone, grade_color) = active_grade.gpu_params();
+            let color_transforms = self.prepare_color_match(rig, n, preview_frame_id, &camera);
             for (i, (buf, _)) in self.uniform_slots.iter().take(n).enumerate() {
                 let s = self.stream_layout.camera_stream(i);
                 let samp = camera(s).1;
@@ -1983,9 +2333,12 @@ impl GpuExecutor {
                     .queue()
                     .write_buffer(buf, 0, bytemuck::bytes_of(&u));
             }
-            n
+            (n, graded)
         } else {
             let in_map = self.calibration.projection.mono_map().expect("mono");
+            let active_grade = self.prepare_adaptive_color(1, preview_frame_id, &camera);
+            let graded = !active_grade.is_identity();
+            let (grade_tone, grade_color) = active_grade.gpu_params();
             let samp = camera(self.stream_layout.camera_stream(0)).1;
             let (_, uv_xform, uv_clamp) = self.camera_uv(0, samp.orientation);
             let u = in_map.mono_gpu_uniforms(
@@ -2003,7 +2356,7 @@ impl GpuExecutor {
             self.gpu
                 .queue()
                 .write_buffer(&self.uniform_slots[0].0, 0, bytemuck::bytes_of(&u));
-            1
+            (1, graded)
         };
 
         let mut enc = self
@@ -3019,7 +3372,7 @@ mod tests {
             assert_eq!(g.color_grade(), ColorGrade::IDENTITY);
 
             // Enable Daylight grade, verify output changes, then reset to IDENTITY and verify bit-exact match.
-            let daylight = ColorGrade::from_preset(ColorGradePreset::Daylight);
+            let daylight = ColorGradePreset::Daylight.static_grade().unwrap();
             g.set_color_grade(daylight).unwrap();
             assert_eq!(g.color_grade(), daylight);
             let graded = {
@@ -3046,8 +3399,10 @@ mod tests {
             [148, 86, 98],   // muted pitch green
             [84, 190, 114],  // cool blue
         ];
-        for &preset in &ColorGradePreset::all()[1..] {
-            let grade = ColorGrade::from_preset(preset);
+        for &preset in ColorGradePreset::all() {
+            let Some(grade) = preset.static_grade().filter(|g| !g.is_identity()) else {
+                continue;
+            };
             for (cal, stream_sizes) in [
                 (stereo_cal.clone(), vec![(pw, ph); 2]),
                 (mono_cal.clone(), vec![(pw, ph)]),
@@ -3125,7 +3480,7 @@ mod tests {
                     ColorGradePreset::Dramatic,
                     ColorGradePreset::Vivid,
                 ] {
-                    let grade = ColorGrade::from_preset(preset);
+                    let grade = preset.static_grade().unwrap();
                     for (cal, stream_sizes) in [
                         (stereo_cal.clone(), vec![(pw, ph); 2]),
                         (mono_cal.clone(), vec![(pw, ph)]),
@@ -3212,7 +3567,7 @@ mod tests {
         )))
         .unwrap();
         ex.set_source_color(hlg);
-        ex.set_color_grade(ColorGrade::from_preset(ColorGradePreset::Dramatic))
+        ex.set_color_grade(ColorGradePreset::Dramatic.static_grade().unwrap())
             .unwrap();
         let cmd = ex.render_frame_set(&ramp_frame, pose).unwrap();
         let _ = ex.convert_delivery(cmd, Some(0)).unwrap();
@@ -3581,6 +3936,229 @@ mod tests {
             assert!(
                 p010_max_diff <= 3,
                 "P010 GPU vs CPU color-match parity exceeded 3/255: max_diff={p010_max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_color_grading_gpu_cpu_parity_zero_overhead_and_reset() {
+        use crate::stitch::CpuExecutor;
+        use crate::stitch::test_support::rp;
+
+        let Some(gpu) = gpu_or_skip() else {
+            return;
+        };
+        let (pw, ph) = (128u32, 96u32);
+        let pose = rp(0.0, 0.0, 75.0);
+        let stereo_cal = calib(pw, ph);
+        let mono_cal = Calibration::new(
+            vec![Lens::flat(pw, ph)],
+            crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
+            Framing::default(),
+        );
+
+        // Build a synthetic NV12 frame with distinct sky (top rows) and turf (bottom rows).
+        let make_scene_nv12 = |sky_yuv: [u8; 3], field_yuv: [u8; 3]| -> Arc<Nv12Data> {
+            let split_row = ph / 3;
+            let mut y = vec![0u8; (pw * ph) as usize];
+            for row in 0..ph {
+                let yv = if row < split_row {
+                    sky_yuv[0]
+                } else {
+                    field_yuv[0]
+                };
+                let start = (row * pw) as usize;
+                y[start..start + pw as usize].fill(yv);
+            }
+            let mut uv = vec![128u8; (pw * ph / 2) as usize];
+            for crow in 0..(ph / 2) {
+                let (cu, cv) = if crow * 2 < split_row {
+                    (sky_yuv[1], sky_yuv[2])
+                } else {
+                    (field_yuv[1], field_yuv[2])
+                };
+                let start = (crow * pw) as usize;
+                for px in uv[start..start + pw as usize].chunks_exact_mut(2) {
+                    px[0] = cu;
+                    px[1] = cv;
+                }
+            }
+            Arc::new(Nv12Data {
+                size: (pw, ph),
+                y,
+                uv,
+            })
+        };
+
+        // Bright daylight sky (bright blue-white) + sunlit green pitch.
+        let day_cam = make_scene_nv12([212, 142, 118], [136, 98, 108]);
+        // Night floodlit: dark sky + brightly lit pitch.
+        let night_cam = make_scene_nv12([22, 128, 128], [132, 108, 114]);
+
+        for (label, cal, stream_sizes) in [
+            ("stereo", stereo_cal, vec![(pw, ph); 2]),
+            ("mono_cylinder", mono_cal, vec![(pw, ph)]),
+        ] {
+            let mut g = mk_exec(
+                &gpu,
+                cal.clone(),
+                (pw, ph),
+                stream_sizes.clone(),
+                InputFormat::Nv12,
+            );
+            let mut c = CpuExecutor::new(cal, vp(pw, ph), stream_sizes.clone(), false).unwrap();
+
+            let day_frames = FrameSet::Nv12(vec![day_cam.clone(); stream_sizes.len()]);
+            let day_planes: Vec<_> = (0..stream_sizes.len())
+                .map(|_| day_cam.as_planes())
+                .collect();
+            let night_frames = FrameSet::Nv12(vec![night_cam.clone(); stream_sizes.len()]);
+            let night_planes: Vec<_> = (0..stream_sizes.len())
+                .map(|_| night_cam.as_planes())
+                .collect();
+
+            // 1. Static/Off path has zero adaptive GPU compute allocations.
+            assert_eq!(g.color_grade_mode(), ColorGradeMode::default());
+            assert_eq!(c.color_grade_mode(), ColorGradeMode::default());
+            let _ = {
+                let cmd = g.render_frame_set(&day_frames, pose).unwrap();
+                readback(&g, cmd)
+            };
+            assert!(
+                g.adaptive_color.lock().unwrap().gpu.is_none(),
+                "{label}: Static/None mode must not allocate adaptive GPU compute resources"
+            );
+
+            // 2. Auto mode warm-starts on frame 0 and matches CPU within <= 2/255 LSB.
+            g.set_color_grade_mode(ColorGradeMode::Auto).unwrap();
+            c.set_color_grade_mode(ColorGradeMode::Auto).unwrap();
+            assert_eq!(g.color_grade_mode(), ColorGradeMode::Auto);
+            assert_eq!(c.color_grade_mode(), ColorGradeMode::Auto);
+
+            let gpu_day = {
+                let cmd = g.render_frame_set(&day_frames, pose).unwrap();
+                readback(&g, cmd)
+            };
+            let cpu_day = c.stitch_nv12(&day_planes, pose).unwrap();
+            let g_day_grade = g.color_grade();
+            let c_day_grade = c.color_grade();
+            assert!(
+                !g_day_grade.is_identity(),
+                "{label}: frame-0 Auto warm-start must apply non-identity grade"
+            );
+            assert!(
+                (g_day_grade.highlights - c_day_grade.highlights).abs() < 0.02,
+                "{label}: GPU vs CPU daylight grade diverged: gpu={g_day_grade:?}, cpu={c_day_grade:?}"
+            );
+            let day_max_diff = gpu_day
+                .iter()
+                .zip(&cpu_day)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                day_max_diff <= 2,
+                "{label}: GPU vs CPU adaptive daylight parity exceeded 2/255: max_diff={day_max_diff}"
+            );
+
+            // 3. reset_temporal_color() re-arms warm-start so a seek into night immediately adapts.
+            g.reset_temporal_color();
+            c.reset_temporal_color();
+            assert_eq!(g.color_grade(), ColorGrade::IDENTITY);
+            assert_eq!(c.color_grade(), ColorGrade::IDENTITY);
+
+            let gpu_night = {
+                let cmd = g.render_frame_set(&night_frames, pose).unwrap();
+                readback(&g, cmd)
+            };
+            let cpu_night = c.stitch_nv12(&night_planes, pose).unwrap();
+            let g_night_grade = g.color_grade();
+            let c_night_grade = c.color_grade();
+            assert!(
+                g_night_grade.highlights < g_day_grade.highlights - 0.10,
+                "{label}: night warm-start after reset must compress highlights more than daylight: day={g_day_grade:?}, night={g_night_grade:?}"
+            );
+            assert!(
+                (g_night_grade.highlights - c_night_grade.highlights).abs() < 0.02,
+                "{label}: GPU vs CPU night grade diverged: gpu={g_night_grade:?}, cpu={c_night_grade:?}"
+            );
+            let night_max_diff = gpu_night
+                .iter()
+                .zip(&cpu_night)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                night_max_diff <= 2,
+                "{label}: GPU vs CPU adaptive night parity exceeded 2/255: max_diff={night_max_diff}"
+            );
+
+            // 4. All-black frame-0 fade-in retries immediately without waiting 15 frames.
+            let black_cam = make_scene_nv12([0, 128, 128], [0, 128, 128]);
+            let black_frames = FrameSet::Nv12(vec![black_cam.clone(); stream_sizes.len()]);
+            let black_planes: Vec<_> = (0..stream_sizes.len())
+                .map(|_| black_cam.as_planes())
+                .collect();
+            g.reset_temporal_color();
+            c.reset_temporal_color();
+            let _ = {
+                let cmd = g.render_frame_set(&black_frames, pose).unwrap();
+                readback(&g, cmd)
+            };
+            let _ = c.stitch_nv12(&black_planes, pose).unwrap();
+            assert_eq!(g.color_grade(), ColorGrade::IDENTITY);
+            assert_eq!(c.color_grade(), ColorGrade::IDENTITY);
+
+            // Frame 1 (valid daylight): CPU adapts immediately; GPU dispatches async retry
+            // and completes on the next draw without a 15-frame delay.
+            let _ = c.stitch_nv12(&day_planes, pose).unwrap();
+            assert!(
+                !c.color_grade().is_identity(),
+                "{label}: CPU must retry immediately after black frame 0"
+            );
+            let _ = {
+                let cmd = g.render_frame_set(&day_frames, pose).unwrap();
+                readback(&g, cmd)
+            };
+            let _ = g.gpu.device().poll(wgpu::PollType::wait_indefinitely());
+            let _ = {
+                let cmd = g.render_frame_set(&day_frames, pose).unwrap();
+                readback(&g, cmd)
+            };
+            assert!(
+                !g.color_grade().is_identity(),
+                "{label}: GPU must retry asynchronously after black frame 0 without waiting 15 frames"
+            );
+
+            // 5. Redrawing the same PreviewFrame (panning while paused) must not advance cadence.
+            let preview_frame = g
+                .prepare_preview_frame(
+                    FrameSet::Nv12(vec![night_cam.clone(); stream_sizes.len()]),
+                    YuvColor::default(),
+                    &vec![0; stream_sizes.len()],
+                )
+                .unwrap();
+            let first_cmd = g.draw_preview(&preview_frame, pose, None).unwrap();
+            let _ = readback(&g, first_cmd);
+            let grade_after_first = g.color_grade();
+            let counter_after_first = g.adaptive_color.lock().unwrap().frames_since_gather;
+            for step in 1..=20 {
+                let panned = RenderPose {
+                    yaw: step as f32 * 0.02,
+                    ..pose
+                };
+                let cmd = g.draw_preview(&preview_frame, panned, None).unwrap();
+                let _ = readback(&g, cmd);
+            }
+            assert_eq!(
+                g.adaptive_color.lock().unwrap().frames_since_gather,
+                counter_after_first,
+                "{label}: paused preview redraws must not advance gather cadence"
+            );
+            assert_eq!(
+                g.color_grade(),
+                grade_after_first,
+                "{label}: paused preview redraws must not drift adaptive grade"
             );
         }
     }

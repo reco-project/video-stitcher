@@ -37,7 +37,8 @@ use crate::gpu::yuv_stack_packer::YuvStackPacker;
 use crate::log_throttle::LogThrottle;
 use crate::projection::coverage::controller::Controller;
 use crate::render::color::{
-    ColorGrade, ColorMatchMode, OutputColorMode, YuvColor, effective_delivery_matrix,
+    ColorGrade, ColorGradeMode, ColorMatchMode, OutputColorMode, YuvColor,
+    effective_delivery_matrix,
 };
 use crate::sink::{DeliveryFormat, OutputSink, SinkError};
 use crate::source::StreamLayout;
@@ -296,14 +297,33 @@ impl Session {
     }
 
     /// Active single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
+    ///
+    /// In [`ColorGradeMode::Auto`], returns the most recently adapted grade.
     pub fn color_grade(&self) -> ColorGrade {
         self.executor.color_grade()
     }
 
-    /// Configure single-pass linear color grading dynamically without recreating the session.
+    /// Configure a fixed single-pass linear color grade dynamically without recreating the session.
     pub fn set_color_grade(&mut self, grade: ColorGrade) -> Result<(), SessionError> {
         self.executor.set_color_grade(grade)?;
         Ok(())
+    }
+
+    /// Active single-pass linear color grading mode (`Static` or `Auto`).
+    pub fn color_grade_mode(&self) -> ColorGradeMode {
+        self.executor.color_grade_mode()
+    }
+
+    /// Configure single-pass linear color grading mode (`Static` or `Auto`) dynamically.
+    pub fn set_color_grade_mode(&mut self, mode: ColorGradeMode) -> Result<(), SessionError> {
+        self.executor.set_color_grade_mode(mode)?;
+        Ok(())
+    }
+
+    /// Reset temporal history and pending GPU readbacks for adaptive color grading and
+    /// dynamic inter-camera color matching (e.g. after timeline seeks).
+    pub fn reset_temporal_color(&mut self) {
+        self.executor.reset_temporal_color();
     }
 
     /// Active dynamic inter-camera color matching mode (`Off` or `Auto`).

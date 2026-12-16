@@ -276,14 +276,22 @@ impl VramPool {
     }
 }
 
+static NEXT_PREVIEW_FRAME_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Prepared camera images owning a preview slot on the GPU for zero-reupload redraws.
 pub struct PreviewFrame {
+    id: u64,
     device: wgpu::Device,
     slot: Arc<PreviewSlot>,
     sampling: Vec<VideoSampling>,
 }
 
 impl PreviewFrame {
+    /// Monotonic identity unique to each prepared preview frame upload/import.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Displayed dimensions `(width, height)` for `camera` after applying its rotation.
     pub fn displayed_size(&self, camera: usize) -> Option<(u32, u32)> {
         let size = *self.slot.sizes.get(camera)?;
@@ -1252,6 +1260,7 @@ impl NativeImporter {
         };
         self.preview_slots[index] = Some(Arc::clone(&slot));
         Ok(PreviewFrame {
+            id: NEXT_PREVIEW_FRAME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             device: gpu.device().clone(),
             slot,
             sampling,

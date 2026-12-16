@@ -15,7 +15,7 @@ use crate::gpu::GpuError;
 use crate::projection::SphericalMap;
 #[cfg(feature = "gpu")]
 use crate::render::PipelineError;
-use crate::render::color::{ColorGrade, ColorMatchMode, OutputColorMode, YuvColor};
+use crate::render::color::{ColorGrade, ColorGradeMode, ColorMatchMode, OutputColorMode, YuvColor};
 use crate::render::planes::Nv12Planes;
 use crate::render::viewport::ViewportSize;
 use crate::source::StreamLayout;
@@ -202,6 +202,8 @@ impl Executor {
     }
 
     /// Active single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
+    ///
+    /// In [`ColorGradeMode::Auto`], returns the most recently adapted grade.
     pub fn color_grade(&self) -> ColorGrade {
         match self {
             Self::Cpu(c) => c.color_grade(),
@@ -210,12 +212,39 @@ impl Executor {
         }
     }
 
-    /// Configure single-pass linear color grading (validated before applying).
+    /// Configure a fixed single-pass linear color grade (validated before applying).
     pub fn set_color_grade(&mut self, grade: ColorGrade) -> Result<(), StitchError> {
         match self {
             Self::Cpu(c) => c.set_color_grade(grade),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.set_color_grade(grade).map_err(StitchError::from),
+        }
+    }
+
+    /// Active single-pass linear color grading mode (`Static` or `Auto`).
+    pub fn color_grade_mode(&self) -> ColorGradeMode {
+        match self {
+            Self::Cpu(c) => c.color_grade_mode(),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.color_grade_mode(),
+        }
+    }
+
+    /// Configure single-pass linear color grading mode (`Static` or `Auto`).
+    pub fn set_color_grade_mode(&mut self, mode: ColorGradeMode) -> Result<(), StitchError> {
+        match self {
+            Self::Cpu(c) => c.set_color_grade_mode(mode),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.set_color_grade_mode(mode).map_err(StitchError::from),
+        }
+    }
+
+    /// Reset temporal state for both adaptive color grading and dynamic color matching.
+    pub fn reset_temporal_color(&mut self) {
+        match self {
+            Self::Cpu(c) => c.reset_temporal_color(),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.reset_temporal_color(),
         }
     }
 

@@ -2,11 +2,15 @@
 
 use std::sync::Mutex;
 
-use crate::calibration::{Calibration, Framing, Lens};
+use crate::calibration::{Calibration, Framing, Lens, Projection};
 use crate::geometry::RenderPose;
 use crate::projection::SphericalMap;
+use crate::render::adaptive_color::{
+    AdaptiveColorController, DEFAULT_UPDATE_INTERVAL as ADAPTIVE_UPDATE_INTERVAL, SceneSampleTable,
+};
 use crate::render::color::{
-    ColorGrade, OutputColorMode, YuvColor, YuvSampleFormat, YuvToRgb, apply_output_color,
+    ColorGrade, ColorGradeMode, OutputColorMode, YuvColor, YuvSampleFormat, YuvToRgb,
+    apply_output_color, nonlinear_rgb_to_scene_linear,
 };
 use crate::render::color_match::{
     CameraColorTransform, ColorMatchMode, ColorMatchSolver, DEFAULT_UPDATE_INTERVAL, OverlapTable,
@@ -134,6 +138,88 @@ impl CpuColorMatchState {
     }
 }
 
+pub(crate) struct CpuAdaptiveColorState {
+    update_interval: u32,
+    frames_since_gather: u32,
+    cached_key: Option<(Projection, Vec<Lens>, Framing)>,
+    table: SceneSampleTable,
+    controller: AdaptiveColorController,
+}
+
+impl CpuAdaptiveColorState {
+    fn new(cam_count: usize) -> Self {
+        Self {
+            update_interval: ADAPTIVE_UPDATE_INTERVAL,
+            frames_since_gather: 0,
+            cached_key: None,
+            table: SceneSampleTable::empty(cam_count),
+            controller: AdaptiveColorController::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.frames_since_gather = 0;
+        self.controller.reset();
+    }
+
+    fn invalidate_calibration(&mut self) {
+        self.cached_key = None;
+        self.reset();
+    }
+
+    fn prepare_grade(
+        &mut self,
+        calib: &Calibration,
+        layout: &StreamLayout,
+        disp_sizes: &[(u32, u32)],
+        samplers: &[impl Fn(f64, f64) -> [f64; 3]],
+        color: YuvColor,
+    ) -> ColorGrade {
+        let key_hit = self.cached_key.as_ref().is_some_and(|(proj, lenses, fr)| {
+            *proj == calib.projection && *lenses == calib.lenses && *fr == calib.framing
+        });
+        if !key_hit {
+            self.table = SceneSampleTable::from_calibration(calib);
+            self.cached_key = Some((
+                calib.projection.clone(),
+                calib.lenses.clone(),
+                calib.framing,
+            ));
+            self.reset();
+        }
+        if self.table.is_empty() {
+            return ColorGrade::IDENTITY;
+        }
+        let due =
+            !self.controller.has_estimate() || self.frames_since_gather >= self.update_interval;
+        if due {
+            let mut samples = vec![[0.0f32; 4]; self.table.total_slots()];
+            for (c, &(base, count)) in self.table.camera_ranges().iter().enumerate() {
+                if count == 0 || c >= layout.cameras.len() {
+                    continue;
+                }
+                let binding = layout.cameras[c];
+                let disp = disp_sizes[binding.stream];
+                let sampler = &samplers[binding.stream];
+                for local_idx in 0..count {
+                    let slot = base + local_idx;
+                    let local_uv = self.table.sample_uvs()[slot];
+                    let mapped =
+                        binding.map_uv(f64::from(local_uv[0]), f64::from(local_uv[1]), disp);
+                    let rgb = sampler(mapped[0], mapped[1]);
+                    let (lin, max_nl) = nonlinear_rgb_to_scene_linear(rgb, color);
+                    samples[slot] = [lin[0], lin[1], lin[2], max_nl];
+                }
+            }
+            self.controller.update_from_samples(&self.table, &samples);
+            self.frames_since_gather = 0;
+        } else {
+            self.frames_since_gather = self.frames_since_gather.saturating_add(1);
+        }
+        self.controller.grade()
+    }
+}
+
 /// CPU software backend: pure Rust, wgpu-free.
 pub struct CpuExecutor {
     pub(crate) calib: Calibration,
@@ -141,7 +227,8 @@ pub struct CpuExecutor {
     pub(crate) stream_layout: StreamLayout,
     pub(crate) color: YuvColor,
     pub(crate) output_color_mode: OutputColorMode,
-    pub(crate) color_grade: ColorGrade,
+    color_grade_mode: ColorGradeMode,
+    adaptive_color: Mutex<CpuAdaptiveColorState>,
     pub(crate) output_chart_override: Option<SphericalMap>,
     pub(crate) orientations: Vec<u32>,
     color_match_mode: ColorMatchMode,
@@ -177,7 +264,8 @@ impl CpuExecutor {
                 ..Default::default()
             },
             output_color_mode: OutputColorMode::Passthrough,
-            color_grade: ColorGrade::IDENTITY,
+            color_grade_mode: ColorGradeMode::default(),
+            adaptive_color: Mutex::new(CpuAdaptiveColorState::new(cam_count)),
             output_chart_override: None,
             orientations,
             color_match_mode: ColorMatchMode::Off,
@@ -199,10 +287,7 @@ impl CpuExecutor {
     pub fn set_source_color(&mut self, color: YuvColor) {
         if self.color != color {
             self.color = color;
-            self.color_match
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reset();
+            self.reset_temporal_color();
         }
     }
 
@@ -212,16 +297,55 @@ impl CpuExecutor {
     }
 
     /// Active single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
+    ///
+    /// In [`ColorGradeMode::Auto`], returns the most recently adapted grade.
     pub fn color_grade(&self) -> ColorGrade {
-        self.color_grade
+        match self.color_grade_mode {
+            ColorGradeMode::Static(grade) => grade,
+            ColorGradeMode::Auto => self
+                .adaptive_color
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .controller
+                .grade(),
+        }
     }
 
-    /// Configure single-pass linear color grading (validated before applying).
+    /// Configure a fixed single-pass linear color grade (validated before applying).
     pub fn set_color_grade(&mut self, grade: ColorGrade) -> Result<(), StitchError> {
-        self.color_grade = grade
+        self.set_color_grade_mode(ColorGradeMode::Static(grade))
+    }
+
+    /// Active single-pass linear color grading mode (`Static` or `Auto`).
+    pub fn color_grade_mode(&self) -> ColorGradeMode {
+        self.color_grade_mode
+    }
+
+    /// Configure single-pass linear color grading mode (`Static` or `Auto`).
+    pub fn set_color_grade_mode(&mut self, mode: ColorGradeMode) -> Result<(), StitchError> {
+        let mode = mode
             .validated()
             .map_err(|e| StitchError::InvalidConfig(e.to_string()))?;
+        if self.color_grade_mode != mode {
+            self.color_grade_mode = mode;
+            self.adaptive_color
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
+        }
         Ok(())
+    }
+
+    /// Reset temporal history for both adaptive color grading and dynamic color matching.
+    pub fn reset_temporal_color(&mut self) {
+        self.color_match
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+        self.adaptive_color
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
     }
 
     /// Active dynamic inter-camera color matching mode (`Off` or `Auto`).
@@ -248,6 +372,10 @@ impl CpuExecutor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .invalidate_calibration();
+        self.adaptive_color
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_calibration();
     }
 
     /// Configure clockwise source camera rotations (`0`, `90`, `180`, `270` degrees).
@@ -256,10 +384,7 @@ impl CpuExecutor {
             .map_err(StitchError::InvalidConfig)?;
         if self.orientations != new_orientations {
             self.orientations = new_orientations;
-            self.color_match
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reset();
+            self.reset_temporal_color();
         }
         Ok(())
     }
@@ -334,11 +459,19 @@ impl CpuExecutor {
         (self.color_match_mode != ColorMatchMode::Off).then_some(&self.color_match)
     }
 
+    fn grade_inputs(&self) -> (ColorGrade, Option<&Mutex<CpuAdaptiveColorState>>) {
+        match self.color_grade_mode {
+            ColorGradeMode::Static(grade) => (grade, None),
+            ColorGradeMode::Auto => (ColorGrade::IDENTITY, Some(&self.adaptive_color)),
+        }
+    }
+
     pub(crate) fn stitch_chart_nv12(
         &self,
         planes: &[Nv12Planes<'_>],
         chart: SphericalMap,
     ) -> Result<Vec<u8>, StitchError> {
+        let (grade, adaptive) = self.grade_inputs();
         stitch_chart_rgba(
             planes,
             &self.stream_layout,
@@ -348,7 +481,8 @@ impl CpuExecutor {
             chart,
             self.color,
             self.output_color_mode,
-            self.color_grade,
+            grade,
+            adaptive,
             self.active_color_match(),
         )
     }
@@ -358,6 +492,7 @@ impl CpuExecutor {
         planes: &[Yuv420pPlanes<'_>],
         chart: SphericalMap,
     ) -> Result<Vec<u8>, StitchError> {
+        let (grade, adaptive) = self.grade_inputs();
         stitch_chart_rgba_yuv420p(
             planes,
             &self.stream_layout,
@@ -367,7 +502,8 @@ impl CpuExecutor {
             chart,
             self.color,
             self.output_color_mode,
-            self.color_grade,
+            grade,
+            adaptive,
             self.active_color_match(),
         )
     }
@@ -377,6 +513,7 @@ impl CpuExecutor {
         planes: &[P010Planes<'_>],
         chart: SphericalMap,
     ) -> Result<Vec<u8>, StitchError> {
+        let (grade, adaptive) = self.grade_inputs();
         stitch_chart_rgba_p010(
             planes,
             &self.stream_layout,
@@ -386,7 +523,8 @@ impl CpuExecutor {
             chart,
             self.color,
             self.output_color_mode,
-            self.color_grade,
+            grade,
+            adaptive,
             self.active_color_match(),
         )
     }
@@ -456,6 +594,7 @@ pub(crate) fn stitch_chart_rgba(
     color: YuvColor,
     mode: OutputColorMode,
     grade: ColorGrade,
+    adaptive_color: Option<&Mutex<CpuAdaptiveColorState>>,
     color_match: Option<&Mutex<CpuColorMatchState>>,
 ) -> Result<Vec<u8>, StitchError> {
     let conv = prepare_chart_inputs(
@@ -493,6 +632,7 @@ pub(crate) fn stitch_chart_rgba(
         color,
         mode,
         grade,
+        adaptive_color,
         color_match,
     ))
 }
@@ -509,6 +649,7 @@ pub(crate) fn stitch_chart_rgba_yuv420p(
     color: YuvColor,
     mode: OutputColorMode,
     grade: ColorGrade,
+    adaptive_color: Option<&Mutex<CpuAdaptiveColorState>>,
     color_match: Option<&Mutex<CpuColorMatchState>>,
 ) -> Result<Vec<u8>, StitchError> {
     let conv = prepare_chart_inputs(
@@ -548,6 +689,7 @@ pub(crate) fn stitch_chart_rgba_yuv420p(
         color,
         mode,
         grade,
+        adaptive_color,
         color_match,
     ))
 }
@@ -564,6 +706,7 @@ pub(crate) fn stitch_chart_rgba_p010(
     color: YuvColor,
     mode: OutputColorMode,
     grade: ColorGrade,
+    adaptive_color: Option<&Mutex<CpuAdaptiveColorState>>,
     color_match: Option<&Mutex<CpuColorMatchState>>,
 ) -> Result<Vec<u8>, StitchError> {
     let conv = prepare_chart_inputs(
@@ -601,6 +744,7 @@ pub(crate) fn stitch_chart_rgba_p010(
         color,
         mode,
         grade,
+        adaptive_color,
         color_match,
     ))
 }
@@ -619,8 +763,26 @@ fn stitch_with_chart(
     color: YuvColor,
     mode: OutputColorMode,
     grade: ColorGrade,
+    adaptive_color: Option<&Mutex<CpuAdaptiveColorState>>,
     color_match: Option<&Mutex<CpuColorMatchState>>,
 ) -> Vec<u8> {
+    let active_grade = if let Some(ac) = adaptive_color {
+        let disp_sizes: Vec<(u32, u32)> = layout
+            .stream_sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &sz)| displayed_stream_size(sz, orientations.get(i).copied().unwrap_or(0)))
+            .collect();
+        ac.lock().unwrap_or_else(|e| e.into_inner()).prepare_grade(
+            calib,
+            layout,
+            &disp_sizes,
+            samplers,
+            color,
+        )
+    } else {
+        grade
+    };
     if let crate::calibration::Projection::CameraRig(rig) = &calib.projection {
         stitch_camera_rig_rgba(
             rig,
@@ -632,7 +794,7 @@ fn stitch_with_chart(
             samplers,
             color,
             mode,
-            grade,
+            active_grade,
             color_match,
         )
     } else {
@@ -650,7 +812,7 @@ fn stitch_with_chart(
             samplers,
             color,
             mode,
-            grade,
+            active_grade,
         )
     }
 }
@@ -1217,6 +1379,7 @@ mod tests {
             YuvColor::default(),
             OutputColorMode::Passthrough,
             ColorGrade::IDENTITY,
+            None,
             None,
         )
         .unwrap();

@@ -430,6 +430,9 @@ impl App {
             eprintln!("Seek failed: {e}");
             return;
         }
+        if let Some(session) = self.session.as_mut() {
+            session.reset_temporal_color();
+        }
         if !self.step_frame() {
             return;
         }
@@ -608,9 +611,7 @@ impl App {
             reco_core::render::color::ToneMapOperator::Bt2390,
         ));
         session
-            .set_color_grade(reco_core::render::color::ColorGrade::from_preset(
-                self.color_preset,
-            ))
+            .set_color_grade_mode(self.color_preset.mode())
             .context("Set preview color grade")?;
         session.set_color_match_mode(self.color_match);
         session.set_nominal_fps(self.fps);

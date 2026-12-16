@@ -423,7 +423,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         codec,
         bit_depth: args.bit_depth,
         tone_map: args.tone_map,
-        color_grade: reco_core::render::color::ColorGrade::from_preset(args.color_preset),
+        color_grade: args.color_preset.mode(),
         color_match: args.color_match,
         quality,
         container,
@@ -1204,6 +1204,18 @@ mod tests {
         assert!((overridden["reco_export"]["seam_offset"].as_f64().unwrap() - 0.2).abs() < 1e-6);
         assert_eq!(overridden["reco_export"]["color_preset"], "dramatic");
         assert_eq!(overridden["reco_export"]["color_match"], "auto");
+
+        args.color_preset = reco_core::render::color::ColorGradePreset::Auto;
+        let auto_raw = build_export_metadata_comment(
+            &args,
+            &cal,
+            Some(native),
+            None,
+            native.width,
+            native.height,
+        );
+        let auto_doc: serde_json::Value = serde_json::from_str(&auto_raw).unwrap();
+        assert_eq!(auto_doc["reco_export"]["color_preset"], "auto");
     }
 
     #[test]
