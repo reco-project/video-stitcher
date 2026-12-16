@@ -386,49 +386,37 @@ fn soft_gamut_clip(rgb_in: vec3<f32>, luma_w: vec3<f32>, peak_lin: f32) -> vec3<
 }
 
 // Single-pass linear-light color grading (SYNC_WITH `render/color.rs`).
-// grade_tone  = [exposure_ev, contrast, highlights, shadows]
-// grade_color = [saturation, vibrance, temperature, tint]
+// grade_gain_contrast = [gain_r, gain_g, gain_b, contrast]
+// grade_tone_chroma   = [highlights, 1.2 * shadows, 1.0 + saturation, vibrance]
 fn apply_color_grade_linear(
     rgb_in: vec3<f32>,
-    grade_tone: vec4<f32>,
-    grade_color: vec4<f32>,
+    grade_gain_contrast: vec4<f32>,
+    grade_tone_chroma: vec4<f32>,
     luma_w: vec3<f32>,
     peak_lin: f32,
 ) -> vec3<f32> {
-    var rgb = rgb_in * exp2(grade_tone.x);
-
-    let temp = grade_color.z;
-    let tint = grade_color.w;
-    if temp != 0.0 || tint != 0.0 {
-        let wb = vec3<f32>(
-            exp2(0.25 * temp + 0.08 * tint),
-            exp2(-0.18 * tint),
-            exp2(-0.25 * temp + 0.08 * tint),
-        );
-        let wb_luma = max(dot(wb, luma_w), 1e-7);
-        rgb = rgb * (wb / wb_luma);
-    }
+    var rgb = rgb_in * grade_gain_contrast.xyz;
 
     let y = max(dot(rgb, luma_w), 0.0);
+    var y_c = y;
     if y > 1e-9 {
         let us = y / 0.18;
         let w_s = 1.0 / (1.0 + us * us);
         let uh = y / 0.65;
         let uh2 = uh * uh;
         let w_h = uh2 / (1.0 + uh2);
-        let sh_stops = grade_tone.w * 1.2 * w_s + grade_tone.z * w_h;
-        let y_sh = y * exp2(sh_stops);
-        let t = log2(y_sh / 0.18);
+        let sh_stops = grade_tone_chroma.y * w_s + grade_tone_chroma.x * w_h;
+        let t = log2(us) + sh_stops;
         let s = t / sqrt(1.0 + 0.25 * t * t);
-        let total_gain = exp2(sh_stops + grade_tone.y * s);
+        let total_gain = exp2(sh_stops + grade_gain_contrast.w * s);
         rgb = rgb * total_gain;
+        y_c = y * total_gain;
     }
 
-    let y_c = max(dot(rgb, luma_w), 0.0);
     let max_c = max(rgb.r, max(rgb.g, rgb.b));
     let min_c = min(rgb.r, min(rgb.g, rgb.b));
     let sat_est = (max_c - min_c) / max(max_c, 1e-6);
-    let chroma_scale = max(0.0, 1.0 + grade_color.x + grade_color.y * (1.0 - sat_est));
+    let chroma_scale = max(0.0, grade_tone_chroma.z + grade_tone_chroma.w * (1.0 - sat_est));
     rgb = vec3<f32>(y_c) + (rgb - vec3<f32>(y_c)) * chroma_scale;
 
     return soft_gamut_clip(rgb, luma_w, peak_lin);
@@ -441,8 +429,8 @@ fn apply_color_grade_linear(
 fn apply_output_color(
     rgb: vec3<f32>,
     color: u32,
-    grade_tone: vec4<f32>,
-    grade_color: vec4<f32>,
+    grade_gain_contrast: vec4<f32>,
+    grade_tone_chroma: vec4<f32>,
 ) -> vec3<f32> {
     if !extended_video_color && !color_grading {
         return rgb;
@@ -460,17 +448,17 @@ fn apply_output_color(
     if op == 0u {
         if transfer == 1u {
             let lin = vec3<f32>(pq_eotf(c.r), pq_eotf(c.g), pq_eotf(c.b)) * PQ_PEAK_LIN;
-            let out_lin = apply_color_grade_linear(lin, grade_tone, grade_color, luma_w, PQ_PEAK_LIN);
+            let out_lin = apply_color_grade_linear(lin, grade_gain_contrast, grade_tone_chroma, luma_w, PQ_PEAK_LIN);
             let norm = clamp(out_lin / PQ_PEAK_LIN, vec3<f32>(0.0), vec3<f32>(1.0));
             return vec3<f32>(pq_oetf(norm.r), pq_oetf(norm.g), pq_oetf(norm.b));
         } else if transfer == 2u {
             let lin = vec3<f32>(hlg_inv_oetf(c.r), hlg_inv_oetf(c.g), hlg_inv_oetf(c.b)) * HLG_PEAK_LIN;
-            let out_lin = apply_color_grade_linear(lin, grade_tone, grade_color, luma_w, HLG_PEAK_LIN);
+            let out_lin = apply_color_grade_linear(lin, grade_gain_contrast, grade_tone_chroma, luma_w, HLG_PEAK_LIN);
             let norm = clamp(out_lin * HLG_SDR_WHITE, vec3<f32>(0.0), vec3<f32>(1.0));
             return vec3<f32>(hlg_oetf(norm.r), hlg_oetf(norm.g), hlg_oetf(norm.b));
         } else {
             let lin = vec3<f32>(bt709_eotf(c.r), bt709_eotf(c.g), bt709_eotf(c.b));
-            let out_lin = apply_color_grade_linear(lin, grade_tone, grade_color, luma_w, 1.0);
+            let out_lin = apply_color_grade_linear(lin, grade_gain_contrast, grade_tone_chroma, luma_w, 1.0);
             let norm = clamp(out_lin, vec3<f32>(0.0), vec3<f32>(1.0));
             return vec3<f32>(bt709_oetf(norm.r), bt709_oetf(norm.g), bt709_oetf(norm.b));
         }
@@ -532,7 +520,7 @@ fn apply_output_color(
     rgb_sdr = soft_gamut_clip(rgb_sdr, bt709_luma, 1.0);
 
     if color_grading {
-        rgb_sdr = apply_color_grade_linear(rgb_sdr, grade_tone, grade_color, bt709_luma, 1.0);
+        rgb_sdr = apply_color_grade_linear(rgb_sdr, grade_gain_contrast, grade_tone_chroma, bt709_luma, 1.0);
     }
 
     let clamped = clamp(rgb_sdr, vec3<f32>(0.0), vec3<f32>(1.0));

@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -272,18 +273,116 @@ impl ColorGrade {
         Ok(self)
     }
 
-    /// Pack into two `vec4<f32>` uniform vectors: `(grade_tone, grade_color)`.
+    /// Prepare per-frame linear-light grading gains and pre-scaled tone/chroma controls
+    /// for the active source colourimetry and output mode.
+    #[inline]
+    pub(crate) fn prepare(self, color: YuvColor, mode: OutputColorMode) -> PreparedColorGrade {
+        PreparedColorGrade::new(self, color, mode)
+    }
+}
+
+const BT709_LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
+const BT2020_LUMA: [f64; 3] = [0.2627, 0.6780, 0.0593];
+
+/// Resolve the linear-light luma weights used inside `apply_color_grade_linear`.
+///
+/// BT.2020 passthrough (including SDR wide gamut) grades in BT.2020; tone-mapped
+/// HDR-to-SDR outputs convert to BT.709 before grading.
+#[inline]
+const fn grading_luma_weights(color: YuvColor, mode: OutputColorMode) -> [f64; 3] {
+    let tone_map_sdr = matches!(mode, OutputColorMode::ToneMapSdr(_)) && color.is_hdr();
+    if matches!(color.primaries, ColorPrimaries::Bt2020) && !tone_map_sdr {
+        BT2020_LUMA
+    } else {
+        BT709_LUMA
+    }
+}
+
+/// Precomputed per-frame linear-light color grading coefficients in `f64`.
+///
+/// Hoists exposure and luminance-normalized white-balance gains plus tone/chroma
+/// scale factors out of the per-pixel loop on both CPU and GPU while preserving
+/// the exact [`ColorGrade::is_identity`] bypass decision.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreparedColorGrade {
+    is_identity: bool,
+    gain: [f64; 3],
+    contrast: f64,
+    highlights: f64,
+    shadows_scaled: f64,
+    sat_base: f64,
+    vibrance: f64,
+}
+
+impl PreparedColorGrade {
+    /// Precompute grading gains and scaled controls for `(color, mode)`.
+    #[inline]
+    pub(crate) fn new(grade: ColorGrade, color: YuvColor, mode: OutputColorMode) -> Self {
+        if grade.is_identity() {
+            return Self {
+                is_identity: true,
+                gain: [1.0; 3],
+                contrast: 0.0,
+                highlights: 0.0,
+                shadows_scaled: 0.0,
+                sat_base: 1.0,
+                vibrance: 0.0,
+            };
+        }
+        let exp_gain = f64::from(grade.exposure_ev).exp2();
+        let temp = f64::from(grade.temperature);
+        let tint = f64::from(grade.tint);
+        let gain = if temp != 0.0 || tint != 0.0 {
+            let luma_w = grading_luma_weights(color, mode);
+            let wb = [
+                (0.25 * temp + 0.08 * tint).exp2(),
+                (-0.18 * tint).exp2(),
+                (-0.25 * temp + 0.08 * tint).exp2(),
+            ];
+            let wb_luma = (wb[0] * luma_w[0] + wb[1] * luma_w[1] + wb[2] * luma_w[2]).max(1e-7);
+            [
+                exp_gain * (wb[0] / wb_luma),
+                exp_gain * (wb[1] / wb_luma),
+                exp_gain * (wb[2] / wb_luma),
+            ]
+        } else {
+            [exp_gain; 3]
+        };
+        Self {
+            is_identity: false,
+            gain,
+            contrast: f64::from(grade.contrast),
+            highlights: f64::from(grade.highlights),
+            shadows_scaled: f64::from(grade.shadows) * 1.2,
+            sat_base: 1.0 + f64::from(grade.saturation),
+            vibrance: f64::from(grade.vibrance),
+        }
+    }
+
+    /// Returns `true` when the original [`ColorGrade`] was exact identity.
+    #[inline]
+    pub(crate) const fn is_identity(self) -> bool {
+        self.is_identity
+    }
+
+    /// Pack into two `vec4<f32>` uniform vectors:
+    /// `(grade_gain_contrast, grade_tone_chroma)`.
     #[cfg(feature = "gpu")]
     #[inline]
-    pub(crate) const fn gpu_params(self) -> ([f32; 4], [f32; 4]) {
+    pub(crate) fn gpu_params(self) -> ([f32; 4], [f32; 4]) {
         (
             [
-                self.exposure_ev,
-                self.contrast,
-                self.highlights,
-                self.shadows,
+                self.gain[0] as f32,
+                self.gain[1] as f32,
+                self.gain[2] as f32,
+                self.contrast as f32,
             ],
-            [self.saturation, self.vibrance, self.temperature, self.tint],
+            [
+                self.highlights as f32,
+                self.shadows_scaled as f32,
+                self.sat_base as f32,
+                self.vibrance as f32,
+            ],
         )
     }
 }
@@ -460,6 +559,87 @@ pub(crate) fn bt709_oetf(l: f64) -> f64 {
     }
 }
 
+const BT709_LUT_SEGMENTS: usize = 1024;
+const BT709_LUT_LEN: usize = BT709_LUT_SEGMENTS + 1;
+const BT709_EOTF_LUT_SCALE: f64 = BT709_LUT_SEGMENTS as f64 / (1.0 - BT709_BETA_LIN);
+const BT709_OETF_LUT_SCALE: f64 = BT709_LUT_SEGMENTS as f64 / (1.0 - BT709_BETA);
+
+static BT709_EOTF_LUT: OnceLock<[f32; BT709_LUT_LEN]> = OnceLock::new();
+static BT709_OETF_LUT: OnceLock<[f32; BT709_LUT_LEN]> = OnceLock::new();
+
+#[inline]
+fn bt709_eotf_lut() -> &'static [f32; BT709_LUT_LEN] {
+    BT709_EOTF_LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            if i == BT709_LUT_SEGMENTS {
+                1.0
+            } else {
+                let e = BT709_BETA_LIN
+                    + (i as f64 / BT709_LUT_SEGMENTS as f64) * (1.0 - BT709_BETA_LIN);
+                bt709_eotf(e) as f32
+            }
+        })
+    })
+}
+
+#[inline]
+fn bt709_oetf_lut() -> &'static [f32; BT709_LUT_LEN] {
+    BT709_OETF_LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            if i == BT709_LUT_SEGMENTS {
+                1.0
+            } else {
+                let l = BT709_BETA + (i as f64 / BT709_LUT_SEGMENTS as f64) * (1.0 - BT709_BETA);
+                bt709_oetf(l) as f32
+            }
+        })
+    })
+}
+
+#[inline]
+fn bt709_eotf_with_lut(lut: &[f32; BT709_LUT_LEN], e: f64) -> f64 {
+    if e <= 0.0 {
+        0.0
+    } else if e < BT709_BETA_LIN {
+        e / 4.5
+    } else if e >= 1.0 {
+        1.0
+    } else {
+        let pos = (e - BT709_BETA_LIN) * BT709_EOTF_LUT_SCALE;
+        let idx = pos as usize;
+        if idx >= BT709_LUT_SEGMENTS {
+            f64::from(lut[BT709_LUT_SEGMENTS])
+        } else {
+            let frac = pos - idx as f64;
+            let y0 = f64::from(lut[idx]);
+            let y1 = f64::from(lut[idx + 1]);
+            y0 + (y1 - y0) * frac
+        }
+    }
+}
+
+#[inline]
+fn bt709_oetf_with_lut(lut: &[f32; BT709_LUT_LEN], l: f64) -> f64 {
+    if l <= 0.0 {
+        0.0
+    } else if l < BT709_BETA {
+        4.5 * l
+    } else if l >= 1.0 {
+        1.0
+    } else {
+        let pos = (l - BT709_BETA) * BT709_OETF_LUT_SCALE;
+        let idx = pos as usize;
+        if idx >= BT709_LUT_SEGMENTS {
+            f64::from(lut[BT709_LUT_SEGMENTS])
+        } else {
+            let frac = pos - idx as f64;
+            let y0 = f64::from(lut[idx]);
+            let y1 = f64::from(lut[idx + 1]);
+            y0 + (y1 - y0) * frac
+        }
+    }
+}
+
 /// Soft luminance-preserving gamut clip into `[0, peak_lin]`.
 #[inline]
 fn soft_gamut_clip(mut rgb: [f64; 3], luma_w: [f64; 3], peak_lin: f64) -> [f64; 3] {
@@ -483,57 +663,42 @@ fn soft_gamut_clip(mut rgb: [f64; 3], luma_w: [f64; 3], peak_lin: f64) -> [f64; 
 #[inline]
 fn apply_color_grade_linear(
     mut rgb: [f64; 3],
-    grade: ColorGrade,
+    grade: PreparedColorGrade,
     luma_w: [f64; 3],
     peak_lin: f64,
 ) -> [f64; 3] {
-    // 1. Exposure shift in stops.
-    let exp_gain = f64::from(grade.exposure_ev).exp2();
-    rgb = rgb.map(|c| c * exp_gain);
+    // 1. Precomputed exposure and luminance-normalized von Kries white-balance diagonal gains.
+    rgb = [
+        rgb[0] * grade.gain[0],
+        rgb[1] * grade.gain[1],
+        rgb[2] * grade.gain[2],
+    ];
 
-    // 2. White balance (luminance-normalized von Kries diagonal gains).
-    let temp = f64::from(grade.temperature);
-    let tint = f64::from(grade.tint);
-    if temp != 0.0 || tint != 0.0 {
-        let wb = [
-            (0.25 * temp + 0.08 * tint).exp2(),
-            (-0.18 * tint).exp2(),
-            (-0.25 * temp + 0.08 * tint).exp2(),
-        ];
-        let wb_luma = (wb[0] * luma_w[0] + wb[1] * luma_w[1] + wb[2] * luma_w[2]).max(1e-7);
-        rgb = [
-            rgb[0] * (wb[0] / wb_luma),
-            rgb[1] * (wb[1] / wb_luma),
-            rgb[2] * (wb[2] / wb_luma),
-        ];
-    }
-
-    // 3. Shadows, highlights, and pivoted log-S-curve contrast (strictly monotonic for all valid params).
+    // 2. Shadows, highlights, and pivoted log-S-curve contrast (strictly monotonic for all valid params).
     let y = (rgb[0] * luma_w[0] + rgb[1] * luma_w[1] + rgb[2] * luma_w[2]).max(0.0);
+    let mut y_c = y;
     if y > 1e-9 {
         let us = y / 0.18;
         let w_s = 1.0 / (1.0 + us * us);
         let uh = y / 0.65;
         let uh2 = uh * uh;
         let w_h = uh2 / (1.0 + uh2);
-        let sh_stops = f64::from(grade.shadows) * 1.2 * w_s + f64::from(grade.highlights) * w_h;
-        let y_sh = y * sh_stops.exp2();
-        let t = (y_sh / 0.18).log2();
+        let sh_stops = grade.shadows_scaled * w_s + grade.highlights * w_h;
+        let t = us.log2() + sh_stops;
         let s = t / (1.0 + 0.25 * t * t).sqrt();
-        let total_gain = (sh_stops + f64::from(grade.contrast) * s).exp2();
+        let total_gain = (sh_stops + grade.contrast * s).exp2();
         rgb = rgb.map(|c| c * total_gain);
+        y_c = y * total_gain;
     }
 
-    // 4. Saturation and adaptive chroma vibrance.
-    let y_c = (rgb[0] * luma_w[0] + rgb[1] * luma_w[1] + rgb[2] * luma_w[2]).max(0.0);
+    // 3. Saturation and adaptive chroma vibrance.
     let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
     let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
     let sat_est = (max_c - min_c) / max_c.max(1e-6);
-    let chroma_scale =
-        (1.0 + f64::from(grade.saturation) + f64::from(grade.vibrance) * (1.0 - sat_est)).max(0.0);
+    let chroma_scale = (grade.sat_base + grade.vibrance * (1.0 - sat_est)).max(0.0);
     rgb = rgb.map(|c| y_c + (c - y_c) * chroma_scale);
 
-    // 5. Soft luminance-preserving gamut clip into [0, peak_lin].
+    // 4. Soft luminance-preserving gamut clip into [0, peak_lin].
     soft_gamut_clip(rgb, luma_w, peak_lin)
 }
 
@@ -574,13 +739,13 @@ pub(crate) fn nonlinear_rgb_to_scene_linear(rgb: [f64; 3], color: YuvColor) -> (
 ///
 /// Mirrors `apply_output_color` in `shaders/video_sampling.wgsl`. Returns `rgb`
 /// unchanged for [`OutputColorMode::Passthrough`] (or SDR inputs) with [`ColorGrade::IDENTITY`].
-/// Callers must pass a [`ColorGrade`] already checked with [`ColorGrade::validated`].
+/// Callers must pass a [`PreparedColorGrade`] built from a validated [`ColorGrade`] for `(color, mode)`.
 #[inline]
-pub(crate) fn apply_output_color(
+pub(crate) fn apply_output_color_prepared(
     rgb: [f64; 3],
     color: YuvColor,
     mode: OutputColorMode,
-    grade: ColorGrade,
+    grade: PreparedColorGrade,
 ) -> [f64; 3] {
     let tone_map = match mode {
         OutputColorMode::ToneMapSdr(op) if color.is_hdr() => Some(op),
@@ -592,18 +757,20 @@ pub(crate) fn apply_output_color(
     }
 
     let luma_w = if color.primaries == ColorPrimaries::Bt2020 {
-        [0.2627, 0.6780, 0.0593]
+        BT2020_LUMA
     } else {
-        [0.2126, 0.7152, 0.0722]
+        BT709_LUMA
     };
 
     let Some(op) = tone_map else {
         let c = rgb.map(|v| v.clamp(0.0, 1.0));
         return match color.transfer {
             ColorTransfer::Sdr => {
-                let lin = c.map(bt709_eotf);
+                let eotf = bt709_eotf_lut();
+                let oetf = bt709_oetf_lut();
+                let lin = c.map(|v| bt709_eotf_with_lut(eotf, v));
                 let out = apply_color_grade_linear(lin, grade, luma_w, 1.0);
-                out.map(|v| bt709_oetf(v.clamp(0.0, 1.0)))
+                out.map(|v| bt709_oetf_with_lut(oetf, v.clamp(0.0, 1.0)))
             }
             ColorTransfer::Pq => {
                 let lin = c.map(|v| pq_eotf(v) * PQ_PEAK_LIN);
@@ -627,7 +794,10 @@ pub(crate) fn apply_output_color(
             let gain = if ys > 0.0 { ys.powf(0.2) } else { 0.0 };
             scene.map(|c| c * (HDR_PEAK_NITS * gain))
         }
-        ColorTransfer::Sdr => rgb.map(|c| bt709_eotf(c.clamp(0.0, 1.0)) * SDR_WHITE_NITS),
+        ColorTransfer::Sdr => {
+            let eotf = bt709_eotf_lut();
+            rgb.map(|c| bt709_eotf_with_lut(eotf, c.clamp(0.0, 1.0)) * SDR_WHITE_NITS)
+        }
     };
 
     // 2. Luminance-preserving tone-mapping into normalized SDR linear light (1.0 = SDR white).
@@ -675,15 +845,27 @@ pub(crate) fn apply_output_color(
             -0.0181508 * r - 0.1005789 * g + 1.1187297 * b,
         ];
     }
-    rgb_sdr = soft_gamut_clip(rgb_sdr, [0.2126, 0.7152, 0.0722], 1.0);
+    rgb_sdr = soft_gamut_clip(rgb_sdr, BT709_LUMA, 1.0);
 
     // 3b. Optional single-pass linear color grade in SDR BT.709 light (no duplicate EOTF/OETF).
     if graded {
-        rgb_sdr = apply_color_grade_linear(rgb_sdr, grade, [0.2126, 0.7152, 0.0722], 1.0);
+        rgb_sdr = apply_color_grade_linear(rgb_sdr, grade, BT709_LUMA, 1.0);
     }
 
     // 4. BT.709 OETF into nonlinear SDR R'G'B'.
-    rgb_sdr.map(|c| bt709_oetf(c.clamp(0.0, 1.0)))
+    let oetf = bt709_oetf_lut();
+    rgb_sdr.map(|c| bt709_oetf_with_lut(oetf, c.clamp(0.0, 1.0)))
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn apply_output_color(
+    rgb: [f64; 3],
+    color: YuvColor,
+    mode: OutputColorMode,
+    grade: ColorGrade,
+) -> [f64; 3] {
+    apply_output_color_prepared(rgb, color, mode, grade.prepare(color, mode))
 }
 
 /// Downsample an MSB-aligned 10-bit P010 sample (`code << 6`) to an 8-bit sample,
@@ -1408,5 +1590,159 @@ pub(crate) mod tests {
             (actual_y - expected_y).abs() < 1e-3,
             "expected preserved BT.2020 luma {expected_y:.5}, got {actual_y:.5} (lin709={lin709:?})"
         );
+    }
+
+    #[test]
+    fn bt709_transfer_luts_and_prepared_sdr_grade_match_analytic_reference() {
+        // 1. Identity preservation: tiny non-zero parameters must NOT collapse to identity.
+        let tiny = ColorGrade {
+            exposure_ev: 1e-7,
+            ..ColorGrade::IDENTITY
+        };
+        assert!(!tiny.is_identity());
+        assert!(
+            !tiny
+                .prepare(YuvColor::default(), OutputColorMode::Passthrough)
+                .is_identity()
+        );
+        assert!(
+            ColorGrade::IDENTITY
+                .prepare(YuvColor::default(), OutputColorMode::Passthrough)
+                .is_identity()
+        );
+
+        // 2. Dense sweep accuracy, exact endpoints/toes, and monotonicity for both BT.709 LUTs.
+        let eotf_lut = bt709_eotf_lut();
+        let oetf_lut = bt709_oetf_lut();
+        assert_eq!(bt709_eotf_with_lut(eotf_lut, -0.1), 0.0);
+        assert_eq!(bt709_eotf_with_lut(eotf_lut, 0.0), 0.0);
+        assert_eq!(bt709_eotf_with_lut(eotf_lut, 1.0), 1.0);
+        assert_eq!(bt709_eotf_with_lut(eotf_lut, 1.1), 1.0);
+        assert_eq!(bt709_oetf_with_lut(oetf_lut, -0.1), 0.0);
+        assert_eq!(bt709_oetf_with_lut(oetf_lut, 0.0), 0.0);
+        assert_eq!(bt709_oetf_with_lut(oetf_lut, 1.0), 1.0);
+        assert_eq!(bt709_oetf_with_lut(oetf_lut, 1.1), 1.0);
+
+        let steps = 100_000u32;
+        let mut max_eotf_err = 0.0f64;
+        let mut max_oetf_err = 0.0f64;
+        let mut prev_eotf = -1.0f64;
+        let mut prev_oetf = -1.0f64;
+        for i in 0..=steps {
+            let x = f64::from(i) / f64::from(steps);
+            let e_lut = bt709_eotf_with_lut(eotf_lut, x);
+            let e_ref = bt709_eotf(x);
+            assert!(e_lut >= prev_eotf, "EOTF LUT inverted at {x}");
+            prev_eotf = e_lut;
+            max_eotf_err = max_eotf_err.max((e_lut - e_ref).abs());
+
+            let o_lut = bt709_oetf_with_lut(oetf_lut, x);
+            let o_ref = bt709_oetf(x);
+            assert!(o_lut >= prev_oetf, "OETF LUT inverted at {x}");
+            prev_oetf = o_lut;
+            max_oetf_err = max_oetf_err.max((o_lut - o_ref).abs());
+        }
+        // Check midpoints of every LUT segment explicitly (where linear interpolation error peaks).
+        for seg in 0..BT709_LUT_SEGMENTS {
+            let frac = (seg as f64 + 0.5) / BT709_LUT_SEGMENTS as f64;
+            let e = BT709_BETA_LIN + frac * (1.0 - BT709_BETA_LIN);
+            max_eotf_err =
+                max_eotf_err.max((bt709_eotf_with_lut(eotf_lut, e) - bt709_eotf(e)).abs());
+            let l = BT709_BETA + frac * (1.0 - BT709_BETA);
+            max_oetf_err =
+                max_oetf_err.max((bt709_oetf_with_lut(oetf_lut, l) - bt709_oetf(l)).abs());
+        }
+        assert!(
+            max_eotf_err <= 2.6e-7,
+            "BT.709 EOTF LUT max abs error {max_eotf_err:.3e} exceeded 2.6e-7"
+        );
+        assert!(
+            max_oetf_err <= 1.6e-5,
+            "BT.709 OETF LUT max abs error {max_oetf_err:.3e} exceeded 1.6e-5"
+        );
+
+        // 3. Full 65^3 RGB grid x all 3 non-identity presets vs exact analytic reference.
+        let analytic_sdr_grade = |rgb: [f64; 3], grade: ColorGrade| -> [f64; 3] {
+            let mut lin = rgb.map(|v| bt709_eotf(v.clamp(0.0, 1.0)));
+            let exp_gain = f64::from(grade.exposure_ev).exp2();
+            lin = lin.map(|c| c * exp_gain);
+            let temp = f64::from(grade.temperature);
+            let tint = f64::from(grade.tint);
+            if temp != 0.0 || tint != 0.0 {
+                let wb = [
+                    (0.25 * temp + 0.08 * tint).exp2(),
+                    (-0.18 * tint).exp2(),
+                    (-0.25 * temp + 0.08 * tint).exp2(),
+                ];
+                let wb_luma =
+                    (wb[0] * BT709_LUMA[0] + wb[1] * BT709_LUMA[1] + wb[2] * BT709_LUMA[2])
+                        .max(1e-7);
+                lin = [
+                    lin[0] * (wb[0] / wb_luma),
+                    lin[1] * (wb[1] / wb_luma),
+                    lin[2] * (wb[2] / wb_luma),
+                ];
+            }
+            let y =
+                (lin[0] * BT709_LUMA[0] + lin[1] * BT709_LUMA[1] + lin[2] * BT709_LUMA[2]).max(0.0);
+            if y > 1e-9 {
+                let us = y / 0.18;
+                let w_s = 1.0 / (1.0 + us * us);
+                let uh = y / 0.65;
+                let uh2 = uh * uh;
+                let w_h = uh2 / (1.0 + uh2);
+                let sh_stops =
+                    f64::from(grade.shadows) * 1.2 * w_s + f64::from(grade.highlights) * w_h;
+                let y_sh = y * sh_stops.exp2();
+                let t = (y_sh / 0.18).log2();
+                let s = t / (1.0 + 0.25 * t * t).sqrt();
+                let total_gain = (sh_stops + f64::from(grade.contrast) * s).exp2();
+                lin = lin.map(|c| c * total_gain);
+            }
+            let y_c =
+                (lin[0] * BT709_LUMA[0] + lin[1] * BT709_LUMA[1] + lin[2] * BT709_LUMA[2]).max(0.0);
+            let max_c = lin[0].max(lin[1]).max(lin[2]);
+            let min_c = lin[0].min(lin[1]).min(lin[2]);
+            let sat_est = (max_c - min_c) / max_c.max(1e-6);
+            let chroma_scale =
+                (1.0 + f64::from(grade.saturation) + f64::from(grade.vibrance) * (1.0 - sat_est))
+                    .max(0.0);
+            lin = lin.map(|c| y_c + (c - y_c) * chroma_scale);
+            soft_gamut_clip(lin, BT709_LUMA, 1.0).map(|v| bt709_oetf(v.clamp(0.0, 1.0)))
+        };
+
+        let sdr = YuvColor::default();
+        for preset in [
+            ColorGradePreset::Daylight,
+            ColorGradePreset::Dramatic,
+            ColorGradePreset::Vivid,
+        ] {
+            let grade = preset.static_grade().unwrap();
+            let prepared = grade.prepare(sdr, OutputColorMode::Passthrough);
+            let mut max_grid_err = 0.0f64;
+            for r in 0..=64u32 {
+                let rf = f64::from(r) / 64.0;
+                for g in 0..=64u32 {
+                    let gf = f64::from(g) / 64.0;
+                    for b in 0..=64u32 {
+                        let bf = f64::from(b) / 64.0;
+                        let fast = apply_output_color_prepared(
+                            [rf, gf, bf],
+                            sdr,
+                            OutputColorMode::Passthrough,
+                            prepared,
+                        );
+                        let exact = analytic_sdr_grade([rf, gf, bf], grade);
+                        for ch in 0..3 {
+                            max_grid_err = max_grid_err.max((fast[ch] - exact[ch]).abs());
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_grid_err <= 2e-5,
+                "65^3 SDR grade max error for {preset:?} was {max_grid_err:.3e} (> 2e-5)"
+            );
+        }
     }
 }
