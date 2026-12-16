@@ -15,9 +15,7 @@ pub use reco_interop::format::{
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ColorGradeError {
     /// Unknown preset name passed to [`ColorGradePreset::from_str`].
-    #[error(
-        "unknown color preset {0:?} (expected none, daylight, harsh-sun, night, indoor, or vivid)"
-    )]
+    #[error("unknown color preset {0:?} (expected none, daylight, dramatic, or vivid)")]
     UnknownPreset(String),
     /// A parametric grading field is NaN or infinite.
     #[error("color grade field '{field}' must be finite, got {value}")]
@@ -48,29 +46,19 @@ pub enum ColorGradePreset {
     /// Identity grade (zero-cost bypass).
     #[default]
     None,
-    /// Balanced outdoor pitch punch: mild S-curve contrast, subtle vibrance, gentle highlight headroom.
+    /// Clean everyday look: mild S-curve contrast, subtle vibrance, gentle highlight headroom.
     Daylight,
-    /// Strong highlight roll-off/recovery, shadow lift for pitch-side glare/shadows, subtle warmth, controlled contrast.
-    HarshSun,
-    /// Shadow lift, modest exposure boost, warm compensation for cool stadium floodlights, restrained saturation.
-    Night,
-    /// Dehaze contrast boost for hazy gyms/arenas, shadow lift, subtle magenta/warm balance against green fluorescents.
-    Indoor,
-    /// Broadcast look: crisp contrast, boosted vibrance and saturation, protected highlights.
+    /// Deeper HDR-polarizer look: tames midday glare and floodlight haze with strong highlight
+    /// compression, crisp contrast, denser midtones, and controlled shadow detail.
+    Dramatic,
+    /// Broadcast punch: crisp contrast and boosted vibrance/saturation with protected highlights.
     Vivid,
 }
 
 impl ColorGradePreset {
     /// All supported presets in canonical order.
     pub const fn all() -> &'static [Self] {
-        &[
-            Self::None,
-            Self::Daylight,
-            Self::HarshSun,
-            Self::Night,
-            Self::Indoor,
-            Self::Vivid,
-        ]
+        &[Self::None, Self::Daylight, Self::Dramatic, Self::Vivid]
     }
 
     /// Canonical kebab-case preset name.
@@ -78,9 +66,7 @@ impl ColorGradePreset {
         match self {
             Self::None => "none",
             Self::Daylight => "daylight",
-            Self::HarshSun => "harsh-sun",
-            Self::Night => "night",
-            Self::Indoor => "indoor",
+            Self::Dramatic => "dramatic",
             Self::Vivid => "vivid",
         }
     }
@@ -99,9 +85,7 @@ impl FromStr for ColorGradePreset {
         match s {
             "none" => Ok(Self::None),
             "daylight" => Ok(Self::Daylight),
-            "harsh-sun" => Ok(Self::HarshSun),
-            "night" => Ok(Self::Night),
-            "indoor" => Ok(Self::Indoor),
+            "dramatic" => Ok(Self::Dramatic),
             "vivid" => Ok(Self::Vivid),
             _ => Err(ColorGradeError::UnknownPreset(s.to_owned())),
         }
@@ -169,44 +153,24 @@ impl ColorGrade {
                 temperature: 0.03,
                 tint: 0.0,
             },
-            ColorGradePreset::HarshSun => Self {
-                exposure_ev: -0.08,
-                contrast: 0.06,
-                highlights: -0.55,
-                shadows: 0.45,
-                saturation: -0.04,
-                vibrance: 0.12,
-                temperature: 0.08,
+            ColorGradePreset::Dramatic => Self {
+                exposure_ev: -0.18,
+                contrast: 0.25,
+                highlights: -0.54,
+                shadows: 0.14,
+                saturation: 0.04,
+                vibrance: 0.16,
+                temperature: 0.02,
                 tint: 0.0,
             },
-            ColorGradePreset::Night => Self {
-                exposure_ev: 0.30,
-                contrast: 0.08,
-                highlights: -0.25,
-                shadows: 0.50,
-                saturation: -0.06,
-                vibrance: 0.10,
-                temperature: 0.16,
-                tint: 0.04,
-            },
-            ColorGradePreset::Indoor => Self {
-                exposure_ev: 0.12,
-                contrast: 0.22,
-                highlights: -0.15,
-                shadows: 0.18,
-                saturation: 0.04,
-                vibrance: 0.18,
-                temperature: 0.10,
-                tint: 0.14,
-            },
             ColorGradePreset::Vivid => Self {
-                exposure_ev: 0.05,
-                contrast: 0.20,
-                highlights: -0.22,
+                exposure_ev: 0.0,
+                contrast: 0.15,
+                highlights: -0.38,
                 shadows: 0.10,
-                saturation: 0.22,
-                vibrance: 0.30,
-                temperature: 0.04,
+                saturation: 0.12,
+                vibrance: 0.20,
+                temperature: 0.03,
                 tint: 0.0,
             },
         }
@@ -1066,7 +1030,7 @@ pub(crate) mod tests {
 
     #[test]
     fn color_grade_preset_roundtrip_and_validation() {
-        assert_eq!(ColorGradePreset::all().len(), 6);
+        assert_eq!(ColorGradePreset::all().len(), 4);
         assert_eq!(ColorGradePreset::default(), ColorGradePreset::None);
         assert_eq!(ColorGrade::default(), ColorGrade::IDENTITY);
         assert!(ColorGrade::IDENTITY.is_identity());
@@ -1089,7 +1053,17 @@ pub(crate) mod tests {
             assert_eq!(grade.is_identity(), preset == ColorGradePreset::None);
         }
 
-        for bad in ["", "sunny", "HarshSun", "harsh_sun", "auto", "off"] {
+        for bad in [
+            "",
+            "sunny",
+            "harsh-sun",
+            "night",
+            "indoor",
+            "balanced",
+            "Dramatic",
+            "auto",
+            "off",
+        ] {
             assert!(
                 bad.parse::<ColorGradePreset>().is_err(),
                 "expected invalid preset {bad:?} to be rejected"
@@ -1242,25 +1216,25 @@ pub(crate) mod tests {
         // 3. HDR passthrough preserves specular headroom above SDR white (never hard-clips at 1.0).
         let pq_sdr_white = pq_oetf(SDR_WHITE_NITS / 10_000.0);
         let pq_1000_nits = pq_oetf(1000.0 / 10_000.0);
-        let pq_harsh = apply_output_color(
+        let pq_dramatic = apply_output_color(
             [pq_1000_nits; 3],
             pq,
             OutputColorMode::Passthrough,
-            ColorGrade::from_preset(ColorGradePreset::HarshSun),
+            ColorGrade::from_preset(ColorGradePreset::Dramatic),
         );
         assert!(
-            pq_harsh[1] > pq_sdr_white && pq_harsh[1] < pq_1000_nits,
-            "PQ HarshSun should recover 1000-nit highlight while preserving HDR headroom above SDR white ({pq_sdr_white}): {pq_harsh:?}"
+            pq_dramatic[1] > pq_sdr_white && pq_dramatic[1] < pq_1000_nits,
+            "PQ Dramatic should recover 1000-nit highlight while preserving HDR headroom above SDR white ({pq_sdr_white}): {pq_dramatic:?}"
         );
-        let hlg_harsh = apply_output_color(
+        let hlg_dramatic = apply_output_color(
             [0.95; 3],
             hlg,
             OutputColorMode::Passthrough,
-            ColorGrade::from_preset(ColorGradePreset::HarshSun),
+            ColorGrade::from_preset(ColorGradePreset::Dramatic),
         );
         assert!(
-            hlg_harsh[1] > 0.75 && hlg_harsh[1] < 0.95,
-            "HLG HarshSun should recover 95% highlight while staying above 75% SDR white: {hlg_harsh:?}"
+            hlg_dramatic[1] > 0.75 && hlg_dramatic[1] < 0.95,
+            "HLG Dramatic should recover 95% highlight while staying above 75% SDR white: {hlg_dramatic:?}"
         );
 
         // 4. Directional sanity checks on SDR BT.709.
@@ -1275,34 +1249,19 @@ pub(crate) mod tests {
         let luma709 = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
         let chroma = |c: [f64; 3]| c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
 
-        // HarshSun: compresses bright highlights, lifts dark shadows, warms neutrals.
-        assert!(luma709(sdr_grade([0.92; 3], ColorGradePreset::HarshSun)) < 0.90);
-        assert!(luma709(sdr_grade([0.20; 3], ColorGradePreset::HarshSun)) > 0.22);
-        let harsh_mid = sdr_grade([0.5; 3], ColorGradePreset::HarshSun);
-        assert!(harsh_mid[0] > harsh_mid[2]);
+        // Dramatic: pulls bright highlights down strongly, deepens midtones, gently warms neutrals.
+        assert!(luma709(sdr_grade([0.92; 3], ColorGradePreset::Dramatic)) < 0.89);
+        assert!(luma709(sdr_grade([0.50; 3], ColorGradePreset::Dramatic)) < 0.49);
+        let dramatic_mid = sdr_grade([0.5; 3], ColorGradePreset::Dramatic);
+        assert!(dramatic_mid[0] > dramatic_mid[2]);
 
-        // Night: lifts shadows & midtone exposure, warms cool floodlights.
-        assert!(luma709(sdr_grade([0.18; 3], ColorGradePreset::Night)) > 0.23);
-        assert!(luma709(sdr_grade([0.45; 3], ColorGradePreset::Night)) > 0.50);
-        let night_mid = sdr_grade([0.5; 3], ColorGradePreset::Night);
-        assert!(night_mid[0] > night_mid[2]);
-
-        // Indoor: increases dark-mid contrast spread and shifts neutral slightly magenta/warm vs green.
-        let indoor_dark = luma709(sdr_grade([0.22; 3], ColorGradePreset::Indoor));
-        let indoor_mid = luma709(sdr_grade([0.55; 3], ColorGradePreset::Indoor));
-        assert!(
-            (indoor_mid - indoor_dark) > (0.55 - 0.22) + 0.02,
-            "Indoor dark-mid contrast spread did not increase: {indoor_dark}..{indoor_mid}"
-        );
-        let indoor_neutral = sdr_grade([0.5; 3], ColorGradePreset::Indoor);
-        assert!(indoor_neutral[0] > indoor_neutral[1]);
-
-        // Vivid: boosts midtone chroma on muted colors.
+        // Vivid: boosts midtone chroma on muted colors while keeping highlights protected.
         let muted = [0.55, 0.45, 0.35];
         assert!(
-            chroma(sdr_grade(muted, ColorGradePreset::Vivid)) > chroma(muted) + 0.05,
+            chroma(sdr_grade(muted, ColorGradePreset::Vivid)) > chroma(muted) + 0.03,
             "Vivid should boost midtone chroma"
         );
+        assert!(luma709(sdr_grade([0.95; 3], ColorGradePreset::Vivid)) < 0.95);
 
         // Daylight: boosts muted pitch-green vibrance and preserves highlight headroom.
         let pitch = [0.35, 0.52, 0.34];

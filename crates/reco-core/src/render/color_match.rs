@@ -487,6 +487,7 @@ struct PairStats {
     std_a: [f64; 3],
     mean_b: [f64; 3],
     std_b: [f64; 3],
+    cov: [f64; 3],
 }
 
 /// Stateful symmetric midpoint solver with bounded EMA temporal smoothing.
@@ -610,14 +611,36 @@ impl ColorMatchSolver {
         let mut solved_offset = vec![[0.0f32; 3]; n];
 
         for ch in 0..3 {
-            // 1. Solve zero-mean log-gain across pairs with sufficient texture variance.
+            // 1. Solve zero-mean log-gain via symmetric paired-OLS onto the midpoint `m = 0.5 * (a + b)`:
+            //      g_a = Cov(a, m) / Var(a) = 0.5 * (1 + cov / var_a)
+            //      g_b = Cov(b, m) / Var(b) = 0.5 * (1 + cov / var_b)
+            //    `g_a / g_b` recovers exact affine gain (`b = k*a + d => g_a / g_b = k`), is strictly
+            //    antisymmetric in log space under `a <-> b`, and shrinks toward 1.0 weighted by `r^2`
+            //    when parallax or glare noise weakens sample correlation.
             let mut gain_edges: Vec<(usize, usize, f64, f64)> = Vec::new();
             for ps in pair_stats {
                 if ps.std_a[ch] >= min_stds[ch] && ps.std_b[ch] >= min_stds[ch] {
-                    let ratio = ps.std_b[ch] / ps.std_a[ch];
-                    let log_ratio = ratio.ln();
+                    // Keep the edge present even when `cov <= 0` (`log_ratio = 0`, minimal weight)
+                    // so multi-camera graph connectivity does not jump discontinuously across
+                    // zero covariance.
+                    let (r2, log_ratio) = if ps.cov[ch] > 0.0 {
+                        let var_a = ps.std_a[ch] * ps.std_a[ch];
+                        let var_b = ps.std_b[ch] * ps.std_b[ch];
+                        let g_a = 0.5 * (1.0 + ps.cov[ch] / var_a);
+                        let g_b = 0.5 * (1.0 + ps.cov[ch] / var_b);
+                        let r = (ps.cov[ch] / (ps.std_a[ch] * ps.std_b[ch])).clamp(0.0, 1.0);
+                        let r2 = r * r;
+                        (r2, r2 * (g_a / g_b).ln())
+                    } else {
+                        (0.0, 0.0)
+                    };
                     if log_ratio.is_finite() {
-                        gain_edges.push((ps.cam_a, ps.cam_b, ps.count as f64, log_ratio));
+                        gain_edges.push((
+                            ps.cam_a,
+                            ps.cam_b,
+                            ps.count as f64 * r2.max(1e-3),
+                            log_ratio,
+                        ));
                     }
                 }
             }
@@ -834,6 +857,7 @@ fn compute_pair_stats(
     let mut sum_b = [0.0f64; 3];
     let mut sum_a2 = [0.0f64; 3];
     let mut sum_b2 = [0.0f64; 3];
+    let mut sum_ab = [0.0f64; 3];
     let mut count = 0usize;
 
     for &(a, b) in &valid_pairs {
@@ -847,6 +871,7 @@ fn compute_pair_stats(
             sum_b[ch] += b[ch];
             sum_a2[ch] += a[ch] * a[ch];
             sum_b2[ch] += b[ch] * b[ch];
+            sum_ab[ch] += a[ch] * b[ch];
         }
     }
 
@@ -859,6 +884,7 @@ fn compute_pair_stats(
     let mut mean_b = [0.0f64; 3];
     let mut std_a = [0.0f64; 3];
     let mut std_b = [0.0f64; 3];
+    let mut cov = [0.0f64; 3];
     for ch in 0..3 {
         mean_a[ch] = sum_a[ch] * inv;
         mean_b[ch] = sum_b[ch] * inv;
@@ -866,6 +892,7 @@ fn compute_pair_stats(
         let var_b = (sum_b2[ch] * inv - mean_b[ch] * mean_b[ch]).max(0.0);
         std_a[ch] = var_a.sqrt();
         std_b[ch] = var_b.sqrt();
+        cov[ch] = sum_ab[ch] * inv - mean_a[ch] * mean_b[ch];
     }
 
     Some(PairStats {
@@ -876,6 +903,7 @@ fn compute_pair_stats(
         std_a,
         mean_b,
         std_b,
+        cov,
     })
 }
 
@@ -1342,5 +1370,103 @@ mod tests {
                 "cam {i} corrected mean {corr} diverged from 0.56: {ti:?}"
             );
         }
+    }
+
+    #[test]
+    fn uncorrelated_variance_mismatch_keeps_unit_scale() {
+        // Equal mean luma (0.50), different per-camera standard deviations (0.04 vs 0.08),
+        // and orthogonal/uncorrelated fluctuations (`cov == 0`): std-ratio would invent a
+        // 2x contrast swing and clip bright highlights; paired OLS keeps scale at 1.0 with
+        // zero offset.
+        let n = 64usize;
+        let sa: Vec<[f32; 4]> = (0..n)
+            .map(|i| {
+                let d = if (i / 2) % 2 == 0 { 0.04 } else { -0.04 };
+                [0.50 + d, 0.0, 0.0, 1.0]
+            })
+            .collect();
+        let sb: Vec<[f32; 4]> = (0..n)
+            .map(|i| {
+                let d = if i % 2 == 0 { 0.08 } else { -0.08 };
+                [0.50 + d, 0.0, 0.0, 1.0]
+            })
+            .collect();
+
+        let mut solver = ColorMatchSolver::new(2);
+        assert!(solver.update_from_pairs(&[(0, 1, &sa, &sb)]));
+        let t0 = solver.transform(0);
+        let t1 = solver.transform(1);
+        assert!(
+            (t0.scale[0] - 1.0).abs() < 1e-4 && (t1.scale[0] - 1.0).abs() < 1e-4,
+            "uncorrelated variance should not drive gain: t0={t0:?}, t1={t1:?}"
+        );
+        assert!(
+            t0.offset[0].abs() < 1e-4 && t1.offset[0].abs() < 1e-4,
+            "equal means should keep zero offset: t0={t0:?}, t1={t1:?}"
+        );
+    }
+
+    #[test]
+    fn three_camera_chain_continuous_across_zero_covariance() {
+        // 3-camera chain A-B-C where A-B has a clean 1.5x gain ratio and B-C crosses
+        // zero covariance (`r` from -0.01 to 0.0 to +0.01). Graph connectivity must stay
+        // invariant so camera scales do not jump discontinuously across `cov == 0`.
+        let n = 64usize;
+        let ab_a: Vec<[f32; 4]> = (0..n)
+            .map(|i| {
+                let t = (i as f32 / (n - 1) as f32) - 0.5;
+                [0.45 + 0.16 * t, 0.0, 0.0, 1.0]
+            })
+            .collect();
+        let ab_b: Vec<[f32; 4]> = ab_a
+            .iter()
+            .map(|p| [0.45 + 1.5 * (p[0] - 0.45), 0.0, 0.0, 1.0])
+            .collect();
+
+        let solve_for_bc_corr = |corr_mix: f32| -> [f32; 3] {
+            let bc_b: Vec<[f32; 4]> = (0..n)
+                .map(|i| {
+                    let u = if (i / 2) % 2 == 0 { 1.0 } else { -1.0 };
+                    [0.50 + 0.04 * u, 0.0, 0.0, 1.0]
+                })
+                .collect();
+            let bc_c: Vec<[f32; 4]> = (0..n)
+                .map(|i| {
+                    let u = if (i / 2) % 2 == 0 { 1.0 } else { -1.0 };
+                    let v = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    [0.50 + 0.08 * (corr_mix * u + v), 0.0, 0.0, 1.0]
+                })
+                .collect();
+            let mut solver = ColorMatchSolver::new(3);
+            assert!(solver.update_from_pairs(&[(0, 1, &ab_a, &ab_b), (1, 2, &bc_b, &bc_c)]));
+            [
+                solver.transform(0).scale[0],
+                solver.transform(1).scale[0],
+                solver.transform(2).scale[0],
+            ]
+        };
+
+        let s_neg = solve_for_bc_corr(-0.01);
+        let s_zero = solve_for_bc_corr(0.0);
+        let s_pos = solve_for_bc_corr(0.01);
+        for cam in 0..3 {
+            assert!(
+                (s_neg[cam] - s_zero[cam]).abs() < 1e-4,
+                "cam {cam} jumped between neg and zero cov: {s_neg:?} vs {s_zero:?}"
+            );
+            assert!(
+                (s_pos[cam] - s_zero[cam]).abs() < 1e-3,
+                "cam {cam} jumped across zero cov: {s_zero:?} vs {s_pos:?}"
+            );
+        }
+        // A-B still preserves the 1.5x ratio while B and C agree when B-C is uncorrelated.
+        assert!(
+            ((s_zero[0] / s_zero[1]) - 1.5).abs() < 1e-3,
+            "A/B scale ratio should recover 1.5: {s_zero:?}"
+        );
+        assert!(
+            (s_zero[1] - s_zero[2]).abs() < 1e-4,
+            "uncorrelated B-C should keep matching scale: {s_zero:?}"
+        );
     }
 }

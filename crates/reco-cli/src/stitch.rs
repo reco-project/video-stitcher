@@ -1189,7 +1189,7 @@ mod tests {
         // Explicit CLI overrides for blend and seam_offset take precedence over calibration values.
         args.blend = Some(0.15);
         args.seam_offset = Some(0.2);
-        args.color_preset = reco_core::render::color::ColorGradePreset::HarshSun;
+        args.color_preset = reco_core::render::color::ColorGradePreset::Dramatic;
         args.color_match = reco_core::render::color::ColorMatchMode::Auto;
         let overridden_raw = build_export_metadata_comment(
             &args,
@@ -1202,7 +1202,7 @@ mod tests {
         let overridden: serde_json::Value = serde_json::from_str(&overridden_raw).unwrap();
         assert!((overridden["reco_export"]["blend_width"].as_f64().unwrap() - 0.15).abs() < 1e-6);
         assert!((overridden["reco_export"]["seam_offset"].as_f64().unwrap() - 0.2).abs() < 1e-6);
-        assert_eq!(overridden["reco_export"]["color_preset"], "harsh-sun");
+        assert_eq!(overridden["reco_export"]["color_preset"], "dramatic");
         assert_eq!(overridden["reco_export"]["color_match"], "auto");
     }
 

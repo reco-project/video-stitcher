@@ -315,7 +315,7 @@ enum Commands {
         #[arg(long, default_value = "auto")]
         tone_map: reco_io::output::ToneMapPolicy,
 
-        /// Single-pass color grading preset: none (default), daylight, harsh-sun, night, indoor, or vivid.
+        /// Single-pass color grading preset: none (default), daylight, dramatic, or vivid.
         #[arg(long, default_value = "none")]
         color_preset: reco_core::render::color::ColorGradePreset,
 
@@ -518,7 +518,7 @@ enum Commands {
         #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         rig_tilt: f32,
 
-        /// Single-pass color grading preset: none (default), daylight, harsh-sun, night, indoor, or vivid.
+        /// Single-pass color grading preset: none (default), daylight, dramatic, or vivid.
         #[arg(long, default_value = "none")]
         color_preset: reco_core::render::color::ColorGradePreset,
 
@@ -1513,7 +1513,15 @@ mod tests {
                 assert_eq!(actual, preset);
             }
 
-            for bad in ["sunny", "HarshSun", "harsh_sun", ""] {
+            for bad in [
+                "sunny",
+                "harsh-sun",
+                "night",
+                "indoor",
+                "balanced",
+                "Dramatic",
+                "",
+            ] {
                 assert!(
                     Cli::try_parse_from(base.into_iter().chain(["--color-preset", bad])).is_err(),
                     "expected {cmd} --color-preset {bad:?} to be rejected"
