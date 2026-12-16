@@ -53,7 +53,7 @@ const LENS_PREVIEW_WGSL: &str = concat!(
     include_str!("../shaders/video_sampling.wgsl"),
     include_str!("../shaders/lens_mapping.wgsl"),
     r#"
-struct LensPreviewUniforms { intrinsics: vec4<f32>, dist: vec4<f32>, flags: vec4<u32>, params: vec4<f32>, grade_tone: vec4<f32>, grade_color: vec4<f32> };
+struct LensPreviewUniforms { intrinsics: vec4<f32>, dist: vec4<f32>, flags: vec4<u32>, params: vec4<f32>, grade_gain_contrast: vec4<f32>, grade_tone_chroma: vec4<f32> };
 @group(0) @binding(0) var t_y: texture_2d<f32>;
 @group(0) @binding(1) var t_u: texture_2d<f32>;
 @group(0) @binding(2) var t_v: texture_2d<f32>;
@@ -72,7 +72,7 @@ struct LensVertexOut { @builtin(position) clip_position: vec4<f32>, @location(0)
     if !(sample_uv.x >= 0.0 && sample_uv.x <= 1.0 && sample_uv.y >= 0.0 && sample_uv.y <= 1.0) {
         return vec4<f32>(0.0);
     }
-    let rgb = apply_output_color(sample_video_aa(sample_uv, ddx, ddy, u.flags).rgb, u.flags.w, u.grade_tone, u.grade_color);
+    let rgb = apply_output_color(sample_video_aa(sample_uv, ddx, ddy, u.flags).rgb, u.flags.w, u.grade_gain_contrast, u.grade_tone_chroma);
     return vec4<f32>(rgb, 1.0);
 }
 "#
@@ -85,8 +85,8 @@ struct LensPreviewUniforms {
     dist: [f32; 4],
     flags: [u32; 4],
     params: [f32; 4],
-    grade_tone: [f32; 4],
-    grade_color: [f32; 4],
+    grade_gain_contrast: [f32; 4],
+    grade_tone_chroma: [f32; 4],
 }
 
 struct LensPreviewState {
@@ -1432,7 +1432,9 @@ impl GpuExecutor {
         let (w, h) = (lens.width as f32, lens.height as f32);
         let active_grade = self.color_grade();
         let graded = !active_grade.is_identity();
-        let (grade_tone, grade_color) = active_grade.gpu_params();
+        let (grade_gain_contrast, grade_tone_chroma) = active_grade
+            .prepare(sampling.color, self.output_color_mode)
+            .gpu_params();
         let uniforms = LensPreviewUniforms {
             intrinsics: [
                 lens.fx as f32 / w,
@@ -1443,8 +1445,8 @@ impl GpuExecutor {
             dist: lens.distortion.map(|d| d as f32),
             flags: sampling.flags(0, self.output_color_mode, graded),
             params: [lens.correction, 0.0, 0.0, 0.0],
-            grade_tone,
-            grade_color,
+            grade_gain_contrast,
+            grade_tone_chroma,
         };
         let state = self.lens_preview.get_or_insert_with(|| {
             LensPreviewState::new(device, &self.texture_layout, &self.uniform_layout)
@@ -2308,11 +2310,13 @@ impl GpuExecutor {
             );
             let active_grade = self.prepare_adaptive_color(n, preview_frame_id, &camera);
             let graded = !active_grade.is_identity();
-            let (grade_tone, grade_color) = active_grade.gpu_params();
             let color_transforms = self.prepare_color_match(rig, n, preview_frame_id, &camera);
             for (i, (buf, _)) in self.uniform_slots.iter().take(n).enumerate() {
                 let s = self.stream_layout.camera_stream(i);
                 let samp = camera(s).1;
+                let (grade_gain_contrast, grade_tone_chroma) = active_grade
+                    .prepare(samp.color, self.output_color_mode)
+                    .gpu_params();
                 let (_, uv_xform, uv_clamp) = self.camera_uv(i, samp.orientation);
                 let u = crate::projection::camera_rig::CameraRigUniforms::for_camera(
                     chart_u,
@@ -2322,8 +2326,8 @@ impl GpuExecutor {
                     self.show_seam_line,
                     color_transforms[i].scale_vec4(),
                     color_transforms[i].offset_vec4(),
-                    grade_tone,
-                    grade_color,
+                    grade_gain_contrast,
+                    grade_tone_chroma,
                     samp.flags(i as u32, self.output_color_mode, graded),
                     uv_xform,
                     uv_clamp,
@@ -2338,8 +2342,10 @@ impl GpuExecutor {
             let in_map = self.calibration.projection.mono_map().expect("mono");
             let active_grade = self.prepare_adaptive_color(1, preview_frame_id, &camera);
             let graded = !active_grade.is_identity();
-            let (grade_tone, grade_color) = active_grade.gpu_params();
             let samp = camera(self.stream_layout.camera_stream(0)).1;
+            let (grade_gain_contrast, grade_tone_chroma) = active_grade
+                .prepare(samp.color, self.output_color_mode)
+                .gpu_params();
             let (_, uv_xform, uv_clamp) = self.camera_uv(0, samp.orientation);
             let u = in_map.mono_gpu_uniforms(
                 &self.calibration.framing,
@@ -2347,8 +2353,8 @@ impl GpuExecutor {
                 aspect,
                 [1.0, 1.0, 1.0, 0.0],
                 [0.0; 4],
-                grade_tone,
-                grade_color,
+                grade_gain_contrast,
+                grade_tone_chroma,
                 samp.flags(0, self.output_color_mode, graded),
                 uv_xform,
                 uv_clamp,
@@ -4160,6 +4166,234 @@ mod tests {
                 grade_after_first,
                 "{label}: paused preview redraws must not drift adaptive grade"
             );
+        }
+    }
+
+    #[test]
+    fn prepared_frame_and_lens_preview_use_per_frame_bt2020_grading_weights() {
+        use crate::render::color::{
+            ColorGrade, ColorPrimaries, ColorTransfer, ToneMapOperator, apply_output_color,
+            yuv_to_rgb,
+        };
+
+        let Some(gpu) = gpu_or_skip() else {
+            return;
+        };
+        let (pw, ph) = (64u32, 32u32);
+        let pose = RenderPose::default();
+        let stereo_cal = Calibration::new(
+            vec![Lens::flat(pw, ph); 2],
+            crate::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+            Framing::default(),
+        );
+        let mono_cal = Calibration::new(
+            vec![Lens::flat(pw, ph)],
+            crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
+            Framing::default(),
+        );
+
+        // Maximal temperature + tint shift makes BT.2020 vs BT.709 WB normalization
+        // visibly distinct (~4 codes at bright neutral).
+        let grade = ColorGrade {
+            temperature: 1.0,
+            tint: 1.0,
+            ..ColorGrade::IDENTITY
+        };
+        let bt2020_sdr = YuvColor {
+            matrix: YuvMatrix::Bt2020Ncl,
+            full_range: false,
+            samples: YuvSampleFormat::Unorm8,
+            transfer: ColorTransfer::Sdr,
+            primaries: ColorPrimaries::Bt2020,
+        };
+        let patch_yuv = [196u8, 128u8, 128u8];
+        let patch_rgb = yuv_to_rgb(
+            f64::from(patch_yuv[0]) / 255.0,
+            f64::from(patch_yuv[1]) / 255.0,
+            f64::from(patch_yuv[2]) / 255.0,
+            bt2020_sdr,
+        );
+
+        // Sanity: BT.2020 Passthrough grading weights produce measurably different RGB than BT.709.
+        let exp_pass_bt2020 =
+            apply_output_color(patch_rgb, bt2020_sdr, OutputColorMode::Passthrough, grade)
+                .map(|c| (c * 255.0).round() as u8);
+        let wrong_pass_bt709 = apply_output_color(
+            patch_rgb,
+            YuvColor::default(),
+            OutputColorMode::Passthrough,
+            grade,
+        )
+        .map(|c| (c * 255.0).round() as u8);
+        assert!(
+            exp_pass_bt2020
+                .iter()
+                .zip(wrong_pass_bt709)
+                .any(|(&a, b)| a.abs_diff(b) >= 2),
+            "test patch must separate BT.2020 ({exp_pass_bt2020:?}) from BT.709 ({wrong_pass_bt709:?}) grading weights"
+        );
+
+        let center_px = |rgba: &[u8]| -> [u8; 3] {
+            let idx = (((ph / 2) * pw + (pw / 2)) * 4) as usize;
+            assert_eq!(rgba[idx + 3], 255, "center pixel must be opaque");
+            [rgba[idx], rgba[idx + 1], rgba[idx + 2]]
+        };
+
+        let cam_img = Arc::new(Nv12Data {
+            size: (pw, ph),
+            y: vec![patch_yuv[0]; (pw * ph) as usize],
+            uv: [patch_yuv[1], patch_yuv[2]].repeat((pw * ph / 4) as usize),
+        });
+
+        for mode in [
+            OutputColorMode::Passthrough,
+            OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
+        ] {
+            let expected = apply_output_color(patch_rgb, bt2020_sdr, mode, grade)
+                .map(|c| (c * 255.0).round() as u8);
+
+            for (label, cal, stream_sizes) in [
+                ("stereo", stereo_cal.clone(), vec![(pw, ph); 2]),
+                ("mono", mono_cal.clone(), vec![(pw, ph)]),
+            ] {
+                // Keep executor.color = BT.709 default while prepared preview carries BT.2020!
+                let mut g = mk_exec(
+                    &gpu,
+                    cal.clone(),
+                    (pw, ph),
+                    stream_sizes.clone(),
+                    InputFormat::Nv12,
+                );
+                assert_eq!(g.color, YuvColor::default());
+                g.set_output_color_mode(mode);
+                g.set_color_grade(grade).unwrap();
+
+                let preview = g
+                    .prepare_preview_frame(
+                        FrameSet::Nv12(vec![cam_img.clone(); stream_sizes.len()]),
+                        bt2020_sdr,
+                        &vec![0; stream_sizes.len()],
+                    )
+                    .unwrap();
+                let preview_cmd = g.draw_preview(&preview, pose, None).unwrap();
+                let preview_rgba = readback(&g, preview_cmd);
+                let got_preview = center_px(&preview_rgba);
+                let preview_diff = got_preview
+                    .iter()
+                    .zip(expected)
+                    .map(|(&a, b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    preview_diff <= 1,
+                    "draw_preview {label}/{mode:?} BT.2020 parity failed: got={got_preview:?}, expected={expected:?}"
+                );
+
+                let lens_tex = g
+                    .render_lens_preview(
+                        &preview,
+                        0,
+                        (pw, ph),
+                        &cal.lenses[0],
+                        wgpu::TextureFormat::Rgba8Unorm,
+                    )
+                    .unwrap();
+                let lens_rgba = readback_rgba_sync(&gpu, &lens_tex, None).unwrap();
+                let got_lens = center_px(&lens_rgba);
+                let lens_diff = got_lens
+                    .iter()
+                    .zip(expected)
+                    .map(|(&a, b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    lens_diff <= 1,
+                    "render_lens_preview {label}/{mode:?} BT.2020 parity failed: got={got_lens:?}, expected={expected:?}"
+                );
+            }
+        }
+
+        // Also cover P010 PQ BT.2020 prepared frame + lens preview on an executor with BT.709 default.
+        if gpu
+            .device()
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            let bt2020_pq = YuvColor {
+                matrix: YuvMatrix::Bt2020Ncl,
+                full_range: false,
+                samples: YuvSampleFormat::P010,
+                transfer: ColorTransfer::Pq,
+                primaries: ColorPrimaries::Bt2020,
+            };
+            let pq_code = [540u16, 512u16, 512u16];
+            let unorm = |c: u16| f64::from(c << 6) / 65535.0;
+            let pq_rgb = yuv_to_rgb(
+                unorm(pq_code[0]),
+                unorm(pq_code[1]),
+                unorm(pq_code[2]),
+                bt2020_pq,
+            );
+            let pq_img = Arc::new(P010Data {
+                size: (pw, ph),
+                y: vec![pq_code[0] << 6; (pw * ph) as usize],
+                uv: [pq_code[1] << 6, pq_code[2] << 6].repeat((pw * ph / 4) as usize),
+            });
+
+            for mode in [
+                OutputColorMode::Passthrough,
+                OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
+            ] {
+                let expected = apply_output_color(pq_rgb, bt2020_pq, mode, grade)
+                    .map(|c| (c * 255.0).round() as u8);
+                let mut g = mk_exec(
+                    &gpu,
+                    stereo_cal.clone(),
+                    (pw, ph),
+                    vec![(pw, ph); 2],
+                    InputFormat::Nv12,
+                );
+                assert_eq!(g.color, YuvColor::default());
+                g.set_output_color_mode(mode);
+                g.set_color_grade(grade).unwrap();
+
+                let preview = g
+                    .prepare_preview_frame(
+                        FrameSet::P010(vec![pq_img.clone(), pq_img.clone()]),
+                        bt2020_pq,
+                        &[0, 0],
+                    )
+                    .unwrap();
+                let preview_cmd = g.draw_preview(&preview, pose, None).unwrap();
+                let preview_rgba = readback(&g, preview_cmd);
+                let got_preview = center_px(&preview_rgba);
+                assert!(
+                    got_preview
+                        .iter()
+                        .zip(expected)
+                        .all(|(&a, b)| a.abs_diff(b) <= 1),
+                    "P010 draw_preview {mode:?} parity failed: got={got_preview:?}, expected={expected:?}"
+                );
+
+                let lens_tex = g
+                    .render_lens_preview(
+                        &preview,
+                        0,
+                        (pw, ph),
+                        &stereo_cal.lenses[0],
+                        wgpu::TextureFormat::Rgba8Unorm,
+                    )
+                    .unwrap();
+                let lens_rgba = readback_rgba_sync(&gpu, &lens_tex, None).unwrap();
+                let got_lens = center_px(&lens_rgba);
+                assert!(
+                    got_lens
+                        .iter()
+                        .zip(expected)
+                        .all(|(&a, b)| a.abs_diff(b) <= 1),
+                    "P010 render_lens_preview {mode:?} parity failed: got={got_lens:?}, expected={expected:?}"
+                );
+            }
         }
     }
 }
