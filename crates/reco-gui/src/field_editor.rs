@@ -2,7 +2,7 @@
 
 use super::{AppState, PreviewBookmark, RecoApp};
 use reco_core::{
-    calibration::FieldRoi, geometry::RenderPose, projection::SourcePoint,
+    calibration::FieldCorners, geometry::RenderPose, projection::SourcePoint,
     render::viewport::ViewportSize,
 };
 use slint::{ComponentHandle, Model};
@@ -14,16 +14,16 @@ pub(super) struct FieldEditor {
 }
 
 impl FieldEditor {
-    fn region(&self) -> Result<FieldRoi, String> {
+    fn region(&self) -> Result<FieldCorners, String> {
         let corners = self.corners.as_slice().try_into().map_err(|_| {
             format!(
                 "Select {} more corners around the field",
                 4 - self.corners.len()
             )
         })?;
-        let roi = FieldRoi { corners };
+        let roi = FieldCorners { corners };
         let mut cal = self.bookmark.calibration.clone();
-        cal.field_roi = Some(roi.clone());
+        cal.field_corners = Some(roi.clone());
         cal.field_boundary().map_err(|e| e.to_string())?;
         Ok(roi)
     }
@@ -61,7 +61,7 @@ pub(super) fn sync(state: &mut AppState, app: &RecoApp) {
         state
             .calibration
             .as_ref()
-            .is_some_and(|c| c.field_roi.is_some()),
+            .is_some_and(|c| c.field_corners.is_some()),
     );
     let region = editor.map(FieldEditor::region);
     app.set_field_can_apply(region.as_ref().is_some_and(Result::is_ok));
@@ -94,7 +94,7 @@ pub(super) fn sync(state: &mut AppState, app: &RecoApp) {
     {
         let corners = editor
             .map(|e| e.corners.as_slice())
-            .or_else(|| cal.field_roi.as_ref().map(|r| r.corners.as_slice()))
+            .or_else(|| cal.field_corners.as_ref().map(|r| r.corners.as_slice()))
             .unwrap_or(&[]);
         for corner in corners {
             let p = cal
@@ -106,7 +106,7 @@ pub(super) fn sync(state: &mut AppState, app: &RecoApp) {
             ys.push(p[1] as f32);
         }
         let mut draft = cal.clone();
-        draft.field_roi = region.and_then(Result::ok);
+        draft.field_corners = region.and_then(Result::ok);
         if let Ok(Some(boundary)) = draft.field_boundary() {
             let points = boundary.outline(cal, &size, pose);
             for (i, p) in points.iter().enumerate() {
@@ -165,7 +165,7 @@ pub(super) fn install(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         };
         let corners = bookmark
             .calibration
-            .field_roi
+            .field_corners
             .as_ref()
             .map(|r| r.corners.to_vec())
             .unwrap_or_default();
@@ -218,7 +218,7 @@ pub(super) fn install(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
                 sync(&mut state, &app);
                 return;
             };
-            if !state.edit_calibration(&app, |c| c.field_roi = Some(roi)) {
+            if !state.edit_calibration(&app, |c| c.field_corners = Some(roi)) {
                 return;
             }
         }
@@ -244,7 +244,7 @@ pub(super) fn install(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
             return;
         };
         let mut state = shared.borrow_mut();
-        state.edit_calibration(&app, |c| c.field_roi = None);
+        state.edit_calibration(&app, |c| c.field_corners = None);
         sync(&mut state, &app);
     });
 }
@@ -362,7 +362,7 @@ mod tests {
         let state = state.borrow();
         let cal = state.calibration.as_ref().unwrap();
         assert_eq!(
-            cal.field_roi.as_ref().unwrap().corners.as_slice(),
+            cal.field_corners.as_ref().unwrap().corners.as_slice(),
             selected.as_slice()
         );
         cal.validate().unwrap();
@@ -388,7 +388,7 @@ mod tests {
                 .calibration
                 .as_ref()
                 .unwrap()
-                .field_roi
+                .field_corners
                 .is_none()
         );
         app.invoke_reset_field_draft();
@@ -409,7 +409,7 @@ mod tests {
                 .calibration
                 .as_ref()
                 .unwrap()
-                .field_roi
+                .field_corners
                 .is_none()
         );
     }

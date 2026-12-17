@@ -13,7 +13,7 @@ Reco is structured as modular Rust crates (`edition = "2024"`, MSRV **1.92**). M
 
 ### Calibration & Geometry
 
-- **`Calibration`** (`reco_core::calibration`) — Schema v3 document (`from_file`, `to_file`, `validate`, `map_source_point`). Splits into `lenses: Vec<Lens>`, `projection: Projection` (`CameraRig`, `Panini`, `Equirectangular`, `Cylinder`), `framing: Framing` (`yaw`, `tilt`, `roll`), plus optional `sync_offset`, `field_roi`, `metadata`, and `archive` (up to 32 snapshots; atomic archive saving lives in `reco_io::calibration_archive::save_with_archive`). Unknown fields are rejected.
+- **`Calibration`** (`reco_core::calibration`) — Schema v3 document (`from_file`, `to_file`, `validate`, `map_source_point`). Splits into `lenses: Vec<Lens>`, `projection: Projection` (`CameraRig`, `Panini`, `Equirectangular`, `Cylinder`), `framing: Framing` (`yaw`, `tilt`, `roll`), plus optional `sync_offset`, `field_corners`, `metadata`, and `archive` (up to 32 snapshots; atomic archive saving lives in `reco_io::calibration_archive::save_with_archive`). Unknown fields are rejected.
 - **`WorldPose` / `RenderPose`** (`reco_core::geometry`) — Camera orientation and field of view (`yaw`, `pitch`, `fov_degrees`). Output dimensions live separately in `ViewportSize { width, height }` (`reco_core::render::viewport`).
 
 ### GPU Context & Executors

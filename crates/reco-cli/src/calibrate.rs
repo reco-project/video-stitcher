@@ -1,8 +1,8 @@
 //! CLI arguments and publication policy for the shared video-calibration workflow.
 
 use reco_calibrate::{
-    CalibrationConfig,
-    video::{CalibrateVideosOptions, calibrate_videos},
+    CalibrationConfig, FieldCornerConstraints, FramingOverride,
+    video::{CalibrateVideosOptions, SourceCoord, VideoFieldCorners, calibrate_videos},
 };
 use std::{path::Path, sync::atomic::AtomicBool};
 
@@ -45,6 +45,43 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 0.0)]
     skip_end: f64,
 
+    /// Optional field corners for automatic rig leveling and blind optical refinement.
+    /// Accepts either a JSON file path (`FieldCornerConstraints`) or four inline source-pixel
+    /// coordinates ordered far_left;far_right;near_right;near_left (`cam:x,y;cam:x,y;cam:x,y;cam:x,y`).
+    #[arg(long)]
+    field_corners: Option<String>,
+
+    /// Optional interior point on the far touchline (`cam:x,y` in source pixels) to tighten
+    /// blind outer-wing focal length and radial distortion. Requires `--field-corners`.
+    #[arg(long, requires = "field_corners")]
+    field_far_mid: Option<String>,
+
+    /// Optional interior point on the near touchline (`cam:x,y` in source pixels) to tighten
+    /// blind outer-wing focal length and radial distortion. Requires `--field-corners`.
+    #[arg(long, requires = "field_corners")]
+    field_near_mid: Option<String>,
+
+    /// Treat `--field-corners` as an interior field rectangle (e.g. half-pitch or penalty box)
+    /// used only for leveling and optical refinement, without saving it as `field_corners` in the
+    /// output document. Requires `--field-corners`.
+    #[arg(long, requires = "field_corners")]
+    partial_field: bool,
+
+    /// Manual rig tilt override in degrees (positive tilts down toward the field).
+    /// Overrides field-corner and IMU leveling when supplied.
+    #[arg(long, allow_hyphen_values = true)]
+    rig_tilt: Option<f64>,
+
+    /// Manual rig roll override in degrees.
+    /// Overrides field-corner and IMU leveling when supplied.
+    #[arg(long, allow_hyphen_values = true)]
+    rig_roll: Option<f64>,
+
+    /// Manual rig yaw override in degrees (rotates azimuth 0 horizontally).
+    /// Overrides field-corner yaw when supplied.
+    #[arg(long, allow_hyphen_values = true)]
+    rig_yaw: Option<f64>,
+
     /// Save a candidate even when independent checks require visual review. Invalid fits still fail.
     #[arg(long)]
     accept_unconfirmed: bool,
@@ -69,6 +106,11 @@ impl Args {
         if let Some(ref p) = self.right_profile {
             protected.push_literal(p);
         }
+        if let Some(ref spec) = self.field_corners
+            && !is_inline_field_corners(spec)
+        {
+            protected.push_literal(spec);
+        }
     }
 }
 
@@ -79,13 +121,166 @@ pub(crate) fn review_report_path(output: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(report)
 }
 
+/// Parse a single `cam:x,y` source-pixel coordinate (e.g. `0:120.5,400`).
+fn parse_pixel_coord(raw: &str) -> anyhow::Result<SourceCoord> {
+    let trimmed = raw.trim();
+    let (cam_str, xy_str) = trimmed.split_once(':').ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid pixel coordinate '{trimmed}'; expected 'cam:x,y' (e.g. '0:120,400')"
+        )
+    })?;
+    let camera: usize = cam_str.trim().parse().map_err(|_| {
+        anyhow::anyhow!("invalid camera index '{cam_str}' in '{trimmed}'; expected 0 or 1")
+    })?;
+    let (x_str, y_str) = xy_str.split_once(',').ok_or_else(|| {
+        anyhow::anyhow!("invalid pixel coordinate '{trimmed}'; expected 'cam:x,y'")
+    })?;
+    let x: f64 = x_str
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid x coordinate '{x_str}' in '{trimmed}'"))?;
+    let y: f64 = y_str
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid y coordinate '{y_str}' in '{trimmed}'"))?;
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+        anyhow::bail!("pixel coordinates in '{trimmed}' must be finite and non-negative");
+    }
+    Ok(SourceCoord::Pixel {
+        camera,
+        pixel: [x, y],
+    })
+}
+
+/// Classify `--field-corners` as inline coordinates vs. a JSON file path.
+/// Existing file paths (even if they contain `;`) are always treated as files.
+fn is_inline_field_corners(spec: &str) -> bool {
+    !Path::new(spec).exists() && spec.contains(';')
+}
+
+/// Parse `--field-corners` (JSON file or inline `cam:x,y;...`) plus optional touchline midpoints.
+fn parse_field_corners(
+    spec: Option<&str>,
+    far_mid: Option<&str>,
+    near_mid: Option<&str>,
+    partial_field: bool,
+) -> anyhow::Result<Option<VideoFieldCorners>> {
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    let mut corners = if is_inline_field_corners(spec) {
+        let parts: Vec<&str> = spec.split(';').collect();
+        if parts.len() != 4 {
+            anyhow::bail!(
+                "--field-corners inline format requires exactly 4 semicolon-separated 'cam:x,y' points \
+                 (ordered far_left;far_right;near_right;near_left), got {}",
+                parts.len()
+            );
+        }
+        VideoFieldCorners {
+            corners: [
+                parse_pixel_coord(parts[0])?,
+                parse_pixel_coord(parts[1])?,
+                parse_pixel_coord(parts[2])?,
+                parse_pixel_coord(parts[3])?,
+            ],
+            far_mid: None,
+            near_mid: None,
+            is_full_field: !partial_field,
+        }
+    } else {
+        let json = std::fs::read_to_string(Path::new(spec))
+            .map_err(|e| anyhow::anyhow!("cannot read --field-corners file '{spec}': {e}"))?;
+        let parsed: FieldCornerConstraints = serde_json::from_str(&json)
+            .map_err(|e| anyhow::anyhow!("invalid --field-corners JSON '{spec}': {e}"))?;
+        let mut v = VideoFieldCorners::from(parsed);
+        if partial_field {
+            v.is_full_field = false;
+        }
+        v
+    };
+    if let Some(raw) = far_mid {
+        corners.far_mid = Some(parse_pixel_coord(raw)?);
+    }
+    if let Some(raw) = near_mid {
+        corners.near_mid = Some(parse_pixel_coord(raw)?);
+    }
+    Ok(Some(corners))
+}
+
+fn parse_framing_override(args: &Args) -> anyhow::Result<FramingOverride> {
+    let to_rad = |flag: &str, deg: Option<f64>| -> anyhow::Result<Option<f64>> {
+        match deg {
+            Some(v) if v.is_finite() => Ok(Some(v.to_radians())),
+            Some(v) => anyhow::bail!("{flag} must be finite, got {v}"),
+            None => Ok(None),
+        }
+    };
+    Ok(FramingOverride {
+        yaw: to_rad("--rig-yaw", args.rig_yaw)?,
+        tilt: to_rad("--rig-tilt", args.rig_tilt)?,
+        roll: to_rad("--rig-roll", args.rig_roll)?,
+    })
+}
+
+/// Resolve a path to a comparable absolute key (canonicalizing existing parents even if the
+/// target file has not been created yet) so input/output aliasing checks catch relative paths.
+fn normalized_path_key(path: &Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let base = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canon_parent) = std::fs::canonicalize(base) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Reject `--field-corners <file>` when it aliases the calibration output or review report path
+/// so hand-authored corner constraints are never overwritten during publication.
+fn check_field_corners_output_collision(spec: Option<&str>, output: &Path) -> anyhow::Result<()> {
+    let Some(spec) = spec else {
+        return Ok(());
+    };
+    if is_inline_field_corners(spec) {
+        return Ok(());
+    }
+    let input_key = normalized_path_key(Path::new(spec));
+    let output_key = normalized_path_key(output);
+    let report = review_report_path(output);
+    let report_key = normalized_path_key(&report);
+    if input_key == output_key || input_key == report_key {
+        anyhow::bail!(
+            "--field-corners input file '{spec}' collides with calibration output '{}' or review report '{}'; \
+             choose a distinct --output path",
+            output.display(),
+            report.display()
+        );
+    }
+    Ok(())
+}
+
 /// Fit through the same workflow as the desktop consumer.
 pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Result<()> {
+    check_field_corners_output_collision(args.field_corners.as_deref(), Path::new(&args.output))?;
     let load = |path: Option<&str>| -> anyhow::Result<_> {
         path.map(|path| reco_calibrate::lens_database::load_from_file(Path::new(path)))
             .transpose()
             .map_err(Into::into)
     };
+    let field_corners = parse_field_corners(
+        args.field_corners.as_deref(),
+        args.field_far_mid.as_deref(),
+        args.field_near_mid.as_deref(),
+        args.partial_field,
+    )?;
+    let framing_override = parse_framing_override(&args)?;
     let result = calibrate_videos(
         Path::new(&args.left),
         Path::new(&args.right),
@@ -98,6 +293,8 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
                 skip_end_secs: args.skip_end,
             }),
             sync_offset: args.sync_offset,
+            field_corners,
+            framing_override,
         },
         &mut |progress| eprintln!("[{}] {}", progress.step, progress.detail),
         interrupted,
@@ -178,11 +375,17 @@ fn print_results(result: &reco_calibrate::CalibrationResult, output: &str, total
         .camera_rig()
         .expect("stereo calibration produces a CameraRig projection");
     eprintln!(
-        "  framing: yaw={:.4}, tilt={:.4}, roll={:.4} rad",
+        "  framing: yaw={:.4} ({:.2} deg), tilt={:.4} ({:.2} deg), roll={:.4} ({:.2} deg)",
         result.calibration.framing.yaw,
+        result.calibration.framing.yaw.to_degrees(),
         result.calibration.framing.tilt,
+        result.calibration.framing.tilt.to_degrees(),
         result.calibration.framing.roll,
+        result.calibration.framing.roll.to_degrees(),
     );
+    if result.calibration.field_corners.is_some() {
+        eprintln!("  field_corners: set (4 corners)");
+    }
     for (idx, cam) in rig.cameras.iter().enumerate() {
         eprintln!(
             "  camera[{idx}]: rot=[{:.5}, {:.5}, {:.5}] rad, seam_bias={:.4} rad",
@@ -318,6 +521,13 @@ mod tests {
         assert_eq!(second_saved.archive[0].metadata, Some(meta1));
         assert_eq!(second_saved.archive[0].framing.roll, prior_roll);
 
+        let backup = directory.join("calibration.json.bak");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "original document"
+        );
+
+        std::fs::remove_file(backup).unwrap();
         std::fs::remove_file(output).unwrap();
         std::fs::remove_file(report).unwrap();
         std::fs::remove_dir(directory).unwrap();
@@ -347,5 +557,110 @@ mod tests {
             Some("right:right.json".into())
         );
         assert_eq!(lens_profile_id(None, None), None);
+    }
+
+    #[test]
+    fn field_corners_and_rig_override_flags_parse_and_reject_bad_inputs() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Command {
+            #[command(flatten)]
+            args: Args,
+        }
+        let parsed = Command::try_parse_from([
+            "calibrate",
+            "left.mp4",
+            "right.mp4",
+            "--field-corners",
+            "0:120.5,400;1:3700,410;1:3500,1900;0:250,1880",
+            "--field-far-mid",
+            "1:1920,405",
+            "--field-near-mid",
+            "0:1800,1890",
+            "--rig-tilt",
+            "18.5",
+            "--rig-roll",
+            "-2.25",
+            "--rig-yaw",
+            "-4.0",
+        ])
+        .unwrap()
+        .args;
+        let fc = parse_field_corners(
+            parsed.field_corners.as_deref(),
+            parsed.field_far_mid.as_deref(),
+            parsed.field_near_mid.as_deref(),
+            parsed.partial_field,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(fc.is_full_field);
+        let partial = parse_field_corners(parsed.field_corners.as_deref(), None, None, true)
+            .unwrap()
+            .unwrap();
+        assert!(!partial.is_full_field);
+        assert_eq!(
+            fc.corners[0],
+            SourceCoord::Pixel {
+                camera: 0,
+                pixel: [120.5, 400.0]
+            }
+        );
+        assert_eq!(
+            fc.far_mid,
+            Some(SourceCoord::Pixel {
+                camera: 1,
+                pixel: [1920.0, 405.0]
+            })
+        );
+        assert_eq!(
+            fc.near_mid,
+            Some(SourceCoord::Pixel {
+                camera: 0,
+                pixel: [1800.0, 1890.0]
+            })
+        );
+        let ov = parse_framing_override(&parsed).unwrap();
+        assert!((ov.tilt.unwrap() - 18.5_f64.to_radians()).abs() < 1e-12);
+        assert!((ov.roll.unwrap() - (-2.25_f64).to_radians()).abs() < 1e-12);
+        assert!((ov.yaw.unwrap() - (-4.0_f64).to_radians()).abs() < 1e-12);
+
+        // --field-far-mid requires --field-corners.
+        assert!(
+            Command::try_parse_from([
+                "calibrate",
+                "left.mp4",
+                "right.mp4",
+                "--field-far-mid",
+                "0:100,100"
+            ])
+            .is_err()
+        );
+        // Inline specs with != 4 corners or bad syntax fail cleanly.
+        assert!(parse_field_corners(Some("0:10,20;1:30,40"), None, None, false).is_err());
+        assert!(parse_pixel_coord("0:-1,20").is_err());
+        assert!(parse_pixel_coord("bad").is_err());
+
+        // --field-corners file colliding with --output or its review report is rejected.
+        let dir = std::env::temp_dir().join(format!(
+            "reco-calibrate-collision-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("match.json");
+        std::fs::write(&out, "{}").unwrap();
+        assert!(check_field_corners_output_collision(Some(out.to_str().unwrap()), &out).is_err());
+        let report = review_report_path(&out);
+        std::fs::write(&report, "{}").unwrap();
+        assert!(
+            check_field_corners_output_collision(Some(report.to_str().unwrap()), &out).is_err()
+        );
+        let separate = dir.join("corners.json");
+        std::fs::write(&separate, "{}").unwrap();
+        assert!(
+            check_field_corners_output_collision(Some(separate.to_str().unwrap()), &out).is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

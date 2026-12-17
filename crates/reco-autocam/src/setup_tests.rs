@@ -1,7 +1,7 @@
 //! Selected detector metadata drives one tracking and ROI policy.
 
 use super::*;
-use reco_core::calibration::{Calibration, FieldRoi, Framing, Lens};
+use reco_core::calibration::{Calibration, FieldCorners, Framing, Lens};
 use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
 use reco_core::projection::{Cylinder, SourcePoint};
 use reco_core::render::viewport::ViewportSize;
@@ -58,7 +58,7 @@ fn loaded_detector_drives_tracking_and_roi_without_another_model_load() {
         Cylinder::default(),
         Framing::default(),
     );
-    cal.field_roi = Some(FieldRoi {
+    cal.field_corners = Some(FieldCorners {
         corners: [[0.4, 0.2], [0.6, 0.2], [0.6, 0.8], [0.4, 0.8]].map(|position| SourcePoint {
             camera: 0,
             position,

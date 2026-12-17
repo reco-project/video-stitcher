@@ -15,6 +15,7 @@
 //! valid optical domain.
 
 use super::kernel::Stage;
+use crate::field_corners::{FieldCornerConstraints, solver_residual_count, solver_residuals};
 use basin::{
     BoxConstraints, CostFunction, DenseMatrix, Executor, Jacobian, Residual, RobustLeastSquares,
     SoftL1Loss, TerminationReason, Trf,
@@ -38,6 +39,8 @@ const PINCUSHION_ANGLES: [f64; 5] = [0.25, 0.55, 0.85, 1.05, 1.25];
 const PINCUSHION_SLACK: f64 = 0.01;
 const PINCUSHION_BARRIER_WEIGHT: f64 = 400.0;
 const PINCUSHION_TERMS_PER_CAM: usize = PINCUSHION_ANGLES.len();
+const FIELD_ORTHO_WEIGHT: f64 = 2.0;
+const FIELD_TOUCHLINE_WEIGHT: f64 = 3.0;
 const SEPARATION_RAD: [f64; 2] = [0.10, 2.90];
 
 /// Cancellation and deadline handle shared across all calibration stages.
@@ -269,6 +272,7 @@ struct Model<'a> {
     pool: &'a rayon::ThreadPool,
     control: &'a Control<'a>,
     spec: SolveSpec,
+    field_corners: Option<&'a FieldCornerConstraints>,
     lower: Vec<f64>,
     upper: Vec<f64>,
     pincushion_baseline: [[f64; PINCUSHION_TERMS_PER_CAM]; 2],
@@ -283,6 +287,7 @@ impl<'a> Model<'a> {
         stage: &'a Stage,
         pool: &'a rayon::ThreadPool,
         spec: SolveSpec,
+        field_corners: Option<&'a FieldCornerConstraints>,
         control: &'a Control<'a>,
     ) -> Result<Self, String> {
         control.check()?;
@@ -330,6 +335,7 @@ impl<'a> Model<'a> {
             pool,
             control,
             spec,
+            field_corners,
             lower,
             upper,
             pincushion_baseline,
@@ -351,6 +357,10 @@ impl<'a> Model<'a> {
         self.spec.has_free_optics()
     }
 
+    fn has_field_corners(&self) -> bool {
+        self.spec.mode == PriorMode::Blind && self.field_corners.is_some()
+    }
+
     fn regularizers_per_frame(&self) -> usize {
         let prior_terms = match self.spec.mode {
             PriorMode::PlacementOnly => PLACEMENT,
@@ -369,6 +379,11 @@ impl<'a> Model<'a> {
                 0
             }
             + if self.spec.has_free_optics() { 2 } else { 0 }
+            + if self.has_field_corners() {
+                self.field_corners.map_or(0, solver_residual_count)
+            } else {
+                0
+            }
     }
 
     fn residual_len(&self) -> usize {
@@ -403,6 +418,16 @@ impl<'a> Model<'a> {
                 return Ok(vec![f64::NAN; self.residual_len()]);
             }
             Some(m)
+        } else {
+            None
+        };
+
+        let field_terms = if self.has_field_corners() {
+            let fc = self.field_corners.expect("checked in has_field_corners");
+            let Some(terms) = solver_residuals(&cal, fc)? else {
+                return Ok(vec![f64::NAN; self.residual_len()]);
+            };
+            Some(terms)
         } else {
             None
         };
@@ -508,6 +533,17 @@ impl<'a> Model<'a> {
             }
             if let Some(cushion) = cushion {
                 values.extend(cushion);
+            }
+            if let Some([ortho, far_bow, near_bow]) = field_terms {
+                if let Some(o) = ortho {
+                    values.push(o * FIELD_ORTHO_WEIGHT * scale);
+                }
+                if let Some(f) = far_bow {
+                    values.push(f * FIELD_TOUCHLINE_WEIGHT * scale);
+                }
+                if let Some(n) = near_bow {
+                    values.push(n * FIELD_TOUCHLINE_WEIGHT * scale);
+                }
             }
         }
         if values.iter().any(|v| !v.is_finite()) {
@@ -625,11 +661,13 @@ pub(crate) struct Solution {
 }
 
 /// Solve a prepared photometric stage using unified 15-parameter `basin::Trf`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_native(
     seed: Calibration,
     mut x: Vec<f64>,
     spec: SolveSpec,
     stage: &Stage,
+    field_corners: Option<&FieldCornerConstraints>,
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
 ) -> Result<Solution, String> {
@@ -646,7 +684,7 @@ pub(crate) fn solve_native(
     if !spec.difference_step.is_finite() || !(0.000002..=0.01).contains(&spec.difference_step) {
         return Err("invalid numerical difference step".into());
     }
-    let model = Model::new(seed, stage, pool, spec, control)?;
+    let model = Model::new(seed, stage, pool, spec, field_corners, control)?;
     if x.iter()
         .zip(&spec.lower)
         .zip(&spec.upper)
@@ -660,6 +698,14 @@ pub(crate) fn solve_native(
     let init_cal = decode_parameters(&model.seed, &x)?;
     if sensor_margin(&init_cal)? < 0.0 {
         return Err("initial optics do not cover both sensors".into());
+    }
+    if model.has_field_corners() {
+        let fc = model.field_corners.expect("checked in has_field_corners");
+        if solver_residuals(&init_cal, fc)?.is_none() {
+            return Err(
+                "field corners are not valid on the coarse overlap alignment (check corner order [far_left, far_right, near_right, near_left] and camera indices)".into(),
+            );
+        }
     }
     let started = Instant::now();
     let problem = RobustLeastSquares::new(&model, SoftL1Loss).with_scale(0.3);

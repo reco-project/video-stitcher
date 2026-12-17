@@ -236,6 +236,46 @@ impl Calibration {
         }
     }
 
+    /// Unproject a normalized source observation into a unit rig-space ray on `S²`
+    /// (independent of [`crate::calibration::Framing`]).
+    pub fn unproject_source_ray_rig(
+        &self,
+        point: SourcePoint,
+    ) -> Result<Vector3<f64>, SourceMapError> {
+        if point.camera >= self.lenses.len() || point.camera >= self.projection.camera_count() {
+            return Err(SourceMapError::InvalidCamera);
+        }
+        if point
+            .position
+            .iter()
+            .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+        {
+            return Err(SourceMapError::InvalidPoint);
+        }
+        let ray = match &self.projection {
+            Projection::CameraRig(rig) => {
+                let cam = &rig.cameras[point.camera];
+                let ray_cam = camera_rig::NormalizedKb4::from_lens(&self.lenses[point.camera])
+                    .unproject_uv(point.position)
+                    .ok_or(SourceMapError::NoDirection)?;
+                cam.r_rig_to_cam().transpose() * ray_cam
+            }
+            _ => {
+                let raw = self
+                    .projection
+                    .mono_map()
+                    .expect("non-rig projection is mono");
+                raw.prepare(1.0)
+                    .and_then(|m| m.uv_to_ray(point.position))
+                    .ok_or(SourceMapError::NoDirection)?
+            }
+        };
+        if !ray.iter().all(|v| v.is_finite()) {
+            return Err(SourceMapError::NoDirection);
+        }
+        ray.try_normalize(1e-12).ok_or(SourceMapError::NoDirection)
+    }
+
     /// Map a normalized source-image point to world-reference yaw/pitch on `S²`.
     ///
     /// Stack-only (zero heap allocations) for high-frequency detection mapping.

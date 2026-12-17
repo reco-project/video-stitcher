@@ -4,6 +4,7 @@ use super::kernel::{Pair, Stage, normalize, sample, validate_layout};
 use super::matching::Image;
 use super::solver::{Control, N, Solution, SolveSpec, photometric_soft_l1_cost, solve_native};
 use super::support::{balance_vertical_bands, select_patches};
+use crate::field_corners::FieldCornerConstraints;
 use reco_core::calibration::Calibration;
 
 pub(crate) struct FitStages {
@@ -69,17 +70,20 @@ pub(crate) fn coarse_cached(
         estimate_optics,
         &[8.0, 4.0, 2.0, 0.7],
         true,
+        None,
         pool,
         control,
     )
 }
 
-/// Fine alignment (`sigma = [2.0, 0.7]`) with optional bounded supplied-profile trim.
+/// Fine alignment (`sigma = [2.0, 0.7]`) with optional blind field-corner constraints
+/// and optional bounded supplied-profile trim.
 pub(crate) fn refine_cached(
     seed: Calibration,
     cache: &mut BlurCache<'_>,
     patches: &[Vec<[f64; 2]>],
     estimate_optics: [bool; 2],
+    field_corners: Option<&FieldCornerConstraints>,
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
 ) -> Result<FitStages, String> {
@@ -90,6 +94,7 @@ pub(crate) fn refine_cached(
         estimate_optics,
         &[2.0, 0.7],
         false,
+        field_corners,
         pool,
         control,
     )?;
@@ -187,7 +192,8 @@ fn maybe_refine_supplied_optics(
             })?)
         };
         let stage_ref = stage.as_ref().unwrap_or(&stage1_fine);
-        let result = match solve_native(fixed_cal.clone(), x, spec, stage_ref, pool, control) {
+        let result = match solve_native(fixed_cal.clone(), x, spec, stage_ref, None, pool, control)
+        {
             Ok(solution) if solution.success => solution,
             Err(_) => {
                 control.check()?;
@@ -217,7 +223,8 @@ fn maybe_refine_supplied_optics(
         return Ok(None);
     }
 
-    let candidate = match solve_native(fixed_cal.clone(), x, spec, &stage_fine, pool, control) {
+    let candidate = match solve_native(fixed_cal.clone(), x, spec, &stage_fine, None, pool, control)
+    {
         Ok(solution) if solution.success => solution,
         Err(_) => {
             control.check()?;
@@ -281,6 +288,7 @@ fn fit_pass(
     estimate_optics: [bool; 2],
     sigmas: &[f64],
     is_coarse: bool,
+    field_corners: Option<&FieldCornerConstraints>,
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
 ) -> Result<FitStages, String> {
@@ -314,7 +322,7 @@ fn fit_pass(
                 return Err("insufficient textured fitting patches".into());
             }
         }
-        let result = solve_native(seed.clone(), x, spec, &stage, pool, control)?;
+        let result = solve_native(seed.clone(), x, spec, &stage, field_corners, pool, control)?;
         if !result.success && !is_coarse {
             return Err(format!(
                 "direct refinement at blur {sigma} did not converge after {} iterations: {}",
@@ -535,6 +543,7 @@ mod tests {
                 &mut cache,
                 &patches,
                 [false; 2],
+                None,
                 &pool,
                 control,
             )

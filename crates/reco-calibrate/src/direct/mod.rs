@@ -10,7 +10,7 @@ mod solver;
 mod support;
 mod workflow;
 
-use crate::{CalibrateError, CalibrationResult, LumaFrame};
+use crate::{CalibrateError, CalibrationResult, FieldCornerConstraints, LumaFrame};
 use reco_core::calibration::{Calibration, Framing, Lens};
 use reco_core::projection::CameraRig;
 use solver::Control;
@@ -23,23 +23,29 @@ pub(crate) use intake::ANALYSIS_SIDE;
 pub(crate) fn calibrate(
     frames: &[(LumaFrame, LumaFrame)],
     profiles: [Option<&Lens>; 2],
+    field_corners: Option<&FieldCornerConstraints>,
     interrupted: &AtomicBool,
 ) -> Result<CalibrationResult, CalibrateError> {
-    calibrate_with_progress(frames, profiles, interrupted, &mut |_| {})
+    calibrate_with_progress(frames, profiles, field_corners, interrupted, &mut |_| {})
 }
 
 pub(crate) fn calibrate_with_progress(
     frames: &[(LumaFrame, LumaFrame)],
     profiles: [Option<&Lens>; 2],
+    field_corners: Option<&FieldCornerConstraints>,
     interrupted: &AtomicBool,
     on_status: &mut dyn FnMut(String),
 ) -> Result<CalibrationResult, CalibrateError> {
-    run(frames, profiles, interrupted, on_status).map_err(CalibrateError::Alignment)
+    if let Some(fc) = field_corners {
+        fc.validate(2)?;
+    }
+    run(frames, profiles, field_corners, interrupted, on_status).map_err(CalibrateError::Alignment)
 }
 
 fn run(
     frames: &[(LumaFrame, LumaFrame)],
     profiles: [Option<&Lens>; 2],
+    field_corners: Option<&FieldCornerConstraints>,
     interrupted: &AtomicBool,
     on_status: &mut dyn FnMut(String),
 ) -> Result<CalibrationResult, String> {
@@ -126,7 +132,15 @@ fn run(
     // once using frames[1] and verify strictly against the remaining unused frames (never
     // leaking the fitting frame into confirmation).
     match run_with_fit_index(
-        frames, 0, &seed, optics, &pool, &control, started, on_status,
+        frames,
+        0,
+        &seed,
+        optics,
+        field_corners,
+        &pool,
+        &control,
+        started,
+        on_status,
     ) {
         Ok(result) => Ok(result),
         Err(first_err) => {
@@ -138,7 +152,15 @@ fn run(
                 on_status("Retrying alignment on frame pair 2".into());
                 control.check()?;
                 run_with_fit_index(
-                    frames, 1, &seed, optics, &pool, &control, started, on_status,
+                    frames,
+                    1,
+                    &seed,
+                    optics,
+                    field_corners,
+                    &pool,
+                    &control,
+                    started,
+                    on_status,
                 )
             } else {
                 Err(first_err)
@@ -153,6 +175,7 @@ fn run_with_fit_index(
     fit_idx: usize,
     seed: &Calibration,
     optics: [bool; 2],
+    field_corners: Option<&FieldCornerConstraints>,
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
     started: Instant,
@@ -167,14 +190,40 @@ fn run_with_fit_index(
     let images = prepare(&frames[fit_idx])?;
     let prepared_at = started.elapsed();
     let initial_lenses = seed.lenses.clone();
-    let proposal = workflow::fit(seed.clone(), &images, optics, pool, control, on_status)?;
+    let proposal = workflow::fit(
+        seed.clone(),
+        &images,
+        optics,
+        field_corners,
+        pool,
+        control,
+        on_status,
+    )?;
     drop(images);
     let solution = proposal
         .refinement
         .last()
         .ok_or("missing final calibration")?;
-    let calibration = solution.calibration.clone();
+    let mut calibration = solution.calibration.clone();
     calibration.validate().map_err(|e| e.to_string())?;
+    if let Some(fc) = field_corners {
+        let leveling = crate::field_corners::level_framing_from_field_corners(&calibration, fc)
+            .map_err(|e| e.to_string())?;
+        log::info!(
+            "Field-corner rig framing: yaw={:.2} deg, tilt={:.2} deg, roll={:.2} deg (ortho_err={:.2} deg, far_bow={:?}, near_bow={:?})",
+            leveling.framing.yaw.to_degrees(),
+            leveling.framing.tilt.to_degrees(),
+            leveling.framing.roll.to_degrees(),
+            leveling.orthogonality_error_rad.to_degrees(),
+            leveling.far_mid_bow_rad.map(f64::to_degrees),
+            leveling.near_mid_bow_rad.map(f64::to_degrees),
+        );
+        calibration.framing = leveling.framing;
+        if fc.is_full_field {
+            calibration.field_corners = Some(fc.corners.clone());
+        }
+        calibration.validate().map_err(|e| e.to_string())?;
+    }
     let fitting_at = started.elapsed();
 
     let mut seen_left = vec![frames[fit_idx].0.timestamp_us];
@@ -284,10 +333,10 @@ mod tests {
     fn cancellation_and_malformed_input_never_produce_a_calibration() {
         let mut noop = |_| {};
         assert_eq!(
-            run(&[], [None, None], &AtomicBool::new(true), &mut noop).unwrap_err(),
+            run(&[], [None, None], None, &AtomicBool::new(true), &mut noop).unwrap_err(),
             "calibration cancelled"
         );
-        assert!(run(&[], [None, None], &AtomicBool::new(false), &mut noop).is_err());
+        assert!(run(&[], [None, None], None, &AtomicBool::new(false), &mut noop).is_err());
         let frame = LumaFrame {
             width: 64,
             height: 64,
@@ -300,6 +349,7 @@ mod tests {
             run(
                 &[(malformed, frame.clone())],
                 [None, None],
+                None,
                 &AtomicBool::new(false),
                 &mut noop,
             )
@@ -309,6 +359,7 @@ mod tests {
             run(
                 &vec![(frame.clone(), frame.clone()); 17],
                 [None, None],
+                None,
                 &AtomicBool::new(false),
                 &mut noop,
             )
@@ -323,6 +374,7 @@ mod tests {
             run(
                 &[(frame.clone(), frame.clone()), (larger, frame.clone())],
                 [None, None],
+                None,
                 &AtomicBool::new(false),
                 &mut noop,
             )
@@ -333,6 +385,7 @@ mod tests {
             run(
                 &[(frame.clone(), frame)],
                 [None, None],
+                None,
                 &AtomicBool::new(false),
                 &mut noop,
             )
@@ -410,6 +463,7 @@ mod tests {
         let res = run(
             &frames,
             [Some(&lens), Some(&lens)],
+            None,
             &AtomicBool::new(false),
             &mut |msg| statuses.push(msg),
         )

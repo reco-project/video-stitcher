@@ -84,7 +84,7 @@ impl Calibration {
     ///
     /// Rebuild after changing corners, optics, projection, framing or blending. `None` means no region. Four supported, distinct observations may be supplied in any order; all four must be vertices of a nondegenerate convex region. Corners need not share the hemisphere centered on their mean ray. The document's observation order is preserved.
     pub fn field_boundary(&self) -> Result<Option<FieldBoundary>, CalibrationError> {
-        let Some(roi) = &self.field_roi else {
+        let Some(field) = &self.field_corners else {
             return Ok(None);
         };
         let invalid = |reason: &str| CalibrationError::InvalidFieldRegion(reason.into());
@@ -93,7 +93,7 @@ impl Calibration {
         }
         let input = PreparedInput::new(self);
         let mut rays = [Vector3::zeros(); 4];
-        for (ray, point) in rays.iter_mut().zip(roi.corners) {
+        for (ray, point) in rays.iter_mut().zip(field.corners) {
             if !valid_point(point.position) {
                 return Err(invalid("corners must be within their source images"));
             }

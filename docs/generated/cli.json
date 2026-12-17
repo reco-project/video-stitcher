@@ -814,6 +814,79 @@
           "possible_values": []
         },
         {
+          "id": "field_corners",
+          "short": null,
+          "long": "--field-corners",
+          "positional": false,
+          "required": false,
+          "help": "Optional field corners for automatic rig leveling and blind optical refinement. Accepts either a JSON file path (`FieldCornerConstraints`) or four inline source-pixel coordinates ordered far_left;far_right;near_right;near_left (`cam:x,y;cam:x,y;cam:x,y;cam:x,y`)",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "field_far_mid",
+          "short": null,
+          "long": "--field-far-mid",
+          "positional": false,
+          "required": false,
+          "help": "Optional interior point on the far touchline (`cam:x,y` in source pixels) to tighten blind outer-wing focal length and radial distortion. Requires `--field-corners`",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "field_near_mid",
+          "short": null,
+          "long": "--field-near-mid",
+          "positional": false,
+          "required": false,
+          "help": "Optional interior point on the near touchline (`cam:x,y` in source pixels) to tighten blind outer-wing focal length and radial distortion. Requires `--field-corners`",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "partial_field",
+          "short": null,
+          "long": "--partial-field",
+          "positional": false,
+          "required": false,
+          "help": "Treat `--field-corners` as an interior field rectangle (e.g. half-pitch or penalty box) used only for leveling and optical refinement, without saving it as `field_corners` in the output document. Requires `--field-corners`",
+          "defaults": [],
+          "possible_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "id": "rig_tilt",
+          "short": null,
+          "long": "--rig-tilt",
+          "positional": false,
+          "required": false,
+          "help": "Manual rig tilt override in degrees (positive tilts down toward the field). Overrides field-corner and IMU leveling when supplied",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "rig_roll",
+          "short": null,
+          "long": "--rig-roll",
+          "positional": false,
+          "required": false,
+          "help": "Manual rig roll override in degrees. Overrides field-corner and IMU leveling when supplied",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "rig_yaw",
+          "short": null,
+          "long": "--rig-yaw",
+          "positional": false,
+          "required": false,
+          "help": "Manual rig yaw override in degrees (rotates azimuth 0 horizontally). Overrides field-corner yaw when supplied",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
           "id": "accept_unconfirmed",
           "short": null,
           "long": "--accept-unconfirmed",

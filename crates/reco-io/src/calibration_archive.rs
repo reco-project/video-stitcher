@@ -116,11 +116,66 @@ fn load_existing_for_archive(path: &Path) -> Result<Option<Calibration>, Calibra
             source,
         }),
         Err(err) => {
+            let backup = preserve_unparseable_backup(path)?;
             log::warn!(
-                "Existing calibration at {} could not be archived ({err}); overwriting without archiving prior contents",
-                path.display()
+                "Existing calibration at {} could not be archived ({err}); preserved backup at {} before overwriting",
+                path.display(),
+                backup.display()
             );
             Ok(None)
+        }
+    }
+}
+
+/// Copy an existing unparseable or incompatible calibration file to a non-clobbering
+/// sibling `.bak` path before overwriting it so prior history is never silently lost.
+fn preserve_unparseable_backup(path: &Path) -> Result<std::path::PathBuf, CalibrationSaveError> {
+    let raw = std::fs::read(path).map_err(|source| CalibrationSaveError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("calibration");
+    let mut seq = 0u32;
+    loop {
+        let name = if seq == 0 {
+            format!("{stem}.bak")
+        } else {
+            format!("{stem}.bak.{seq}")
+        };
+        let candidate = parent.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                if let Err(source) = file.write_all(&raw).and_then(|()| file.sync_all()) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(CalibrationSaveError::Io {
+                        path: candidate.display().to_string(),
+                        source,
+                    });
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                seq = seq.saturating_add(1);
+                continue;
+            }
+            Err(source) => {
+                return Err(CalibrationSaveError::Io {
+                    path: candidate.display().to_string(),
+                    source,
+                });
+            }
         }
     }
 }
@@ -206,7 +261,7 @@ fn format_unix_secs_utc(unix_secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reco_core::calibration::{FieldRoi, Framing, Lens};
+    use reco_core::calibration::{FieldCorners, Framing, Lens};
     use reco_core::projection::{CameraRig, SourcePoint};
 
     fn valid_cal() -> Calibration {
@@ -256,7 +311,7 @@ mod tests {
         v1.framing.roll = 0.01;
         v1.sync_offset = -12;
         v1.sync_drift_ppm = -37.7;
-        v1.field_roi = Some(FieldRoi {
+        v1.field_corners = Some(FieldCorners {
             corners: [[1.0 / 11.0, 0.3], [0.7, 0.3], [0.7, 0.7], [1.0 / 11.0, 0.7]].map(
                 |position| SourcePoint {
                     camera: 0,
@@ -303,8 +358,8 @@ mod tests {
             (&m2.saved_at, &Some(m1))
         );
         assert_eq!(
-            (&loaded.archive[0].lenses, &loaded.archive[0].field_roi),
-            (&v1.lenses, &v1.field_roi)
+            (&loaded.archive[0].lenses, &loaded.archive[0].field_corners),
+            (&v1.lenses, &v1.field_corners)
         );
         assert_eq!(
             (&loaded.archive[1].archived_at, &loaded.archive[1].metadata),
@@ -382,6 +437,21 @@ mod tests {
         let recovered =
             save_with_archive(&valid_cal(), &corrupt, metadata_now(None, vec![])).unwrap();
         assert_eq!(Calibration::from_file(&corrupt).unwrap(), recovered);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("corrupt.json.bak")).unwrap(),
+            "not json"
+        );
+
+        let incompat = dir.path().join("legacy_field_roi.json");
+        let legacy_json = r#"{"schema_version":3,"field_roi":null,"archive":[{"sync_offset":5}]}"#;
+        std::fs::write(&incompat, legacy_json).unwrap();
+        let replaced =
+            save_with_archive(&valid_cal(), &incompat, metadata_now(None, vec![])).unwrap();
+        assert_eq!(Calibration::from_file(&incompat).unwrap(), replaced);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("legacy_field_roi.json.bak")).unwrap(),
+            legacy_json
+        );
 
         let subdir = dir.path().join("as_dir.json");
         std::fs::create_dir(&subdir).unwrap();

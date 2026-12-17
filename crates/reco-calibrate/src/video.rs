@@ -26,11 +26,13 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use reco_core::calibration::Lens;
+use reco_core::calibration::{FieldCorners, Lens};
+use reco_core::projection::SourcePoint;
 use reco_io::ffmpeg::calibration_io::{self, CalibrationIoError};
 
 use crate::audio_sync::{self, DriftProbe};
 use crate::error::CalibrateError;
+use crate::field_corners::{FieldCornerConstraints, FramingOverride};
 use crate::pipeline::{CalibrationPipeline, VideoInfo};
 use crate::types::{CalibrationConfig, CalibrationProgress, CalibrationResult, CalibrationStep};
 
@@ -39,6 +41,85 @@ const AUDIO_SYNC_SAMPLE_RATE: u32 = 16_000;
 const INITIAL_LOCK_WINDOW_SECS: f64 = 60.0;
 const DRIFT_PROBE_WINDOW_SECS: f64 = 15.0;
 const LOW_SNR_RETRY_PSR: f64 = 12.0;
+
+/// One source-camera coordinate supplied to [`calibrate_videos`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SourceCoord {
+    /// Normalized `[0, 1]` texture coordinate.
+    Normalized(SourcePoint),
+    /// Full-resolution source pixel `(camera, [x, y])` converted via `[(x + 0.5) / w, (y + 0.5) / h]`.
+    Pixel {
+        /// Camera index (`0` = left, `1` = right).
+        camera: usize,
+        /// Pixel coordinates `[x, y]` in `[0, width) x [0, height)`.
+        pixel: [f64; 2],
+    },
+}
+
+impl SourceCoord {
+    fn resolve(self, label: &str, source_dims: &[[u32; 2]]) -> Result<SourcePoint, CalibrateError> {
+        match self {
+            Self::Normalized(pt) => {
+                crate::field_corners::validate_source_point(label, pt, source_dims.len())?;
+                Ok(pt)
+            }
+            Self::Pixel { camera, pixel } => {
+                crate::field_corners::pixel_to_source_point(label, camera, pixel, source_dims)
+            }
+        }
+    }
+}
+
+/// Optional field-corner coordinates for [`calibrate_videos`].
+///
+/// Corners are ordered `[far_left, far_right, near_right, near_left]` around any
+/// visible axis-aligned rectangle on the field plane.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoFieldCorners {
+    /// Four corners ordered `[far_left, far_right, near_right, near_left]`.
+    pub corners: [SourceCoord; 4],
+    /// Optional interior point along the far touchline (`far_left -> far_right`).
+    pub far_mid: Option<SourceCoord>,
+    /// Optional interior point along the near touchline (`near_left -> near_right`).
+    pub near_mid: Option<SourceCoord>,
+    /// Whether `corners` represent the full field perimeter (saved to `Calibration::field_corners`).
+    pub is_full_field: bool,
+}
+
+impl VideoFieldCorners {
+    fn resolve(&self, source_dims: &[[u32; 2]]) -> Result<FieldCornerConstraints, CalibrateError> {
+        let names = ["far_left", "far_right", "near_right", "near_left"];
+        let corners = [
+            self.corners[0].resolve(names[0], source_dims)?,
+            self.corners[1].resolve(names[1], source_dims)?,
+            self.corners[2].resolve(names[2], source_dims)?,
+            self.corners[3].resolve(names[3], source_dims)?,
+        ];
+        Ok(FieldCornerConstraints {
+            corners: FieldCorners { corners },
+            far_mid: self
+                .far_mid
+                .map(|c| c.resolve("far_mid", source_dims))
+                .transpose()?,
+            near_mid: self
+                .near_mid
+                .map(|c| c.resolve("near_mid", source_dims))
+                .transpose()?,
+            is_full_field: self.is_full_field,
+        })
+    }
+}
+
+impl From<FieldCornerConstraints> for VideoFieldCorners {
+    fn from(fc: FieldCornerConstraints) -> Self {
+        Self {
+            corners: fc.corners.corners.map(SourceCoord::Normalized),
+            far_mid: fc.far_mid.map(SourceCoord::Normalized),
+            near_mid: fc.near_mid.map(SourceCoord::Normalized),
+            is_full_field: fc.is_full_field,
+        }
+    }
+}
 
 /// Options for [`calibrate_videos`]. Missing optics are estimated from footage.
 /// A single supplied lens is preserved strictly; when both profiles are supplied,
@@ -54,6 +135,10 @@ pub struct CalibrateVideosOptions {
     pub right_params: Option<Lens>,
     /// Manual sync offset in frames. Auto-detects via audio (or native gyro fallback) if `None`.
     pub sync_offset: Option<i64>,
+    /// Optional field-corner constraints for automatic rig leveling and blind optical refinement.
+    pub field_corners: Option<VideoFieldCorners>,
+    /// Optional manual framing overrides applied after field-corner / IMU leveling.
+    pub framing_override: FramingOverride,
 }
 
 /// Errors from [`calibrate_videos`]. `Clone + Send + Sync` so a
@@ -341,6 +426,7 @@ pub fn calibrate_videos(
 
     let config = options.config.unwrap_or_default();
     config.validate()?;
+    options.framing_override.validate()?;
 
     check_interrupted(interrupted)?;
     CalibrationProgress::emit(
@@ -371,8 +457,20 @@ pub fn calibrate_videos(
         total_frames: right_probe.total_frames,
     };
 
+    let source_dims = [
+        [left_probe.width, left_probe.height],
+        [right_probe.width, right_probe.height],
+    ];
+    let resolved_field_corners = options
+        .field_corners
+        .as_ref()
+        .map(|fc| fc.resolve(&source_dims))
+        .transpose()?;
+
     let mut pipeline = CalibrationPipeline::new(left_info, right_info, config)?;
     pipeline.set_profiles(options.left_params, options.right_params);
+    pipeline.set_field_corners(resolved_field_corners);
+    pipeline.set_framing_override(options.framing_override);
 
     // Always extract IMU gravity (accel/quaternions) regardless of whether sync_offset
     // is manually supplied or audio sync succeeds.
@@ -400,7 +498,7 @@ pub fn calibrate_videos(
             Err(CalibrateVideosError::Cancelled) => return Err(CalibrateVideosError::Cancelled),
             Err(audio_err) => {
                 check_interrupted(interrupted)?;
-                if let Some(frames) = pipeline.apply_gyro_sync_fallback() {
+                if let Some(frames) = pipeline.apply_gyro_sync_fallback(interrupted, on_progress) {
                     log::info!(
                         "Audio sync unavailable; fell back to native IMU gyro sync ({frames} frames)"
                     );
@@ -410,6 +508,7 @@ pub fn calibrate_videos(
                         format!("Synchronized via IMU gyro fallback ({frames} frames)"),
                     );
                 } else {
+                    check_interrupted(interrupted)?;
                     return Err(audio_err);
                 }
             }
@@ -490,10 +589,6 @@ pub fn calibrate_videos(
     let analysis_dims = [
         [frame_pairs[0].0.width, frame_pairs[0].0.height],
         [frame_pairs[0].1.width, frame_pairs[0].1.height],
-    ];
-    let source_dims = [
-        [left_probe.width, left_probe.height],
-        [right_probe.width, right_probe.height],
     ];
     rescale_calibration_to_sources(&mut result.calibration, analysis_dims, source_dims)
         .map_err(|e| CalibrateVideosError::Calibrate(CalibrateError::Alignment(e)))?;
@@ -953,6 +1048,7 @@ mod tests {
                 left_params: Some(lens.clone()),
                 right_params: Some(lens.clone()),
                 sync_offset: Some(0),
+                ..Default::default()
             },
             &mut |p| events.push((p.step, p.detail.clone())),
             &interrupted,
@@ -1010,6 +1106,7 @@ mod tests {
                 left_params: Some(lens.clone()),
                 right_params: Some(lens.clone()),
                 sync_offset: Some(0),
+                ..Default::default()
             },
             &mut |p| {
                 cancel_steps.push(p.step);
@@ -1050,6 +1147,7 @@ mod tests {
                 left_params: Some(lens.clone()),
                 right_params: Some(lens),
                 sync_offset: Some(0),
+                ..Default::default()
             },
             &mut |p| {
                 opt_steps.push(p.step);

@@ -599,6 +599,7 @@ pub(crate) fn run_live_calibrate(
     let result = reco_calibrate::calibrate(
         &pairs,
         [left_params.as_ref(), right_params.as_ref()],
+        None,
         interrupted,
     )?;
 
@@ -613,7 +614,7 @@ pub(crate) fn run_live_calibrate(
         );
     }
 
-    // Preserve field_roi and rig tilt/roll from any existing calibration
+    // Preserve field_corners and rig tilt/roll from any existing calibration
     // file at the output path - current or legacy 'match' shape alike.
     // Re-calibrating must never silently discard hand-tuned framing, so
     // the extraction goes through a raw Value (schema-agnostic) and an
@@ -622,13 +623,13 @@ pub(crate) fn run_live_calibrate(
     if let Ok(existing) = std::fs::read_to_string(output_path) {
         match serde_json::from_str::<serde_json::Value>(&existing) {
             Ok(prev) => {
-                if let Some(roi) = prev.get("field_roi").filter(|r| !r.is_null()) {
+                if let Some(roi) = prev.get("field_corners").filter(|r| !r.is_null()) {
                     match serde_json::from_value(roi.clone()) {
                         Ok(roi) => {
-                            cal.field_roi = Some(roi);
-                            eprintln!("Preserved existing field_roi");
+                            cal.field_corners = Some(roi);
+                            eprintln!("Preserved existing field_corners");
                         }
-                        Err(e) => eprintln!("WARNING: existing field_roi NOT preserved: {e}"),
+                        Err(e) => eprintln!("WARNING: existing field_corners NOT preserved: {e}"),
                     }
                 }
                 // Current shape stores tilt/roll under framing; the legacy
@@ -639,6 +640,10 @@ pub(crate) fn run_live_calibrate(
                         .and_then(serde_json::Value::as_f64)
                         .filter(|v| v.abs() > 1e-6)
                 };
+                if let Some(yaw) = angle("/framing/yaw", "rig_yaw") {
+                    cal.framing.yaw = yaw;
+                    eprintln!("Preserved existing rig yaw ({:.1} deg)", yaw.to_degrees());
+                }
                 if let Some(tilt) = angle("/framing/tilt", "rig_tilt") {
                     cal.framing.tilt = tilt;
                     eprintln!("Preserved existing rig tilt ({:.1} deg)", tilt.to_degrees());
@@ -650,7 +655,7 @@ pub(crate) fn run_live_calibrate(
             }
             Err(e) => eprintln!(
                 "WARNING: existing calibration at {output_path} is unreadable ({e}); \
-                 its field_roi and rig tilt/roll are NOT preserved"
+                 its field_corners and rig tilt/roll are NOT preserved"
             ),
         }
     }

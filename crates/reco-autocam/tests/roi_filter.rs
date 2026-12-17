@@ -1,7 +1,7 @@
 //! Source-attached field policy for completed detections, independent of detector backend.
 
 use reco_autocam::{RoiAnchor, RoiFilter};
-use reco_core::calibration::{Calibration, FieldRoi, Framing, Lens};
+use reco_core::calibration::{Calibration, FieldCorners, Framing, Lens};
 use reco_core::detect::detector::Detection;
 use reco_core::projection::{Cylinder, SourcePoint};
 
@@ -15,7 +15,7 @@ fn calibration() -> Calibration {
             roll: 0.0,
         },
     );
-    cal.field_roi = Some(FieldRoi {
+    cal.field_corners = Some(FieldCorners {
         corners: [[0.4, 0.2], [0.6, 0.2], [0.6, 0.8], [0.4, 0.8]].map(|position| SourcePoint {
             camera: 0,
             position,
@@ -80,12 +80,12 @@ fn accepted_document_changes_replace_cached_geometry_and_none_disables_policy() 
     let mut boxes = vec![detection(0, 0.7)];
     policy.retain(&cal, &mut boxes).unwrap();
     assert_eq!(boxes.len(), 1);
-    for corner in &mut cal.field_roi.as_mut().unwrap().corners {
+    for corner in &mut cal.field_corners.as_mut().unwrap().corners {
         corner.position[1] *= 0.5;
     }
     policy.retain(&cal, &mut boxes).unwrap();
     assert!(boxes.is_empty());
-    cal.field_roi = None;
+    cal.field_corners = None;
     boxes.push(detection(0, 0.7));
     policy.retain(&cal, &mut boxes).unwrap();
     assert_eq!(boxes.len(), 1);
@@ -101,11 +101,11 @@ fn malformed_regions_error_and_unsupported_observations_are_rejected() {
     boxes[3].center_x = -0.1;
     policy.retain(&cal, &mut boxes).unwrap();
     assert_eq!(boxes.len(), 1);
-    let corners = &mut cal.field_roi.as_mut().unwrap().corners;
+    let corners = &mut cal.field_corners.as_mut().unwrap().corners;
     corners.swap(1, 2);
     policy.retain(&cal, &mut boxes).unwrap();
     assert_eq!(boxes.len(), 1);
-    let corners = &mut cal.field_roi.as_mut().unwrap().corners;
+    let corners = &mut cal.field_corners.as_mut().unwrap().corners;
     corners[1] = corners[0];
     assert!(policy.retain(&cal, &mut boxes).is_err());
     assert_eq!(

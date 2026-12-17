@@ -144,7 +144,7 @@ impl Session {
             && current.schema_version == calibration.schema_version
             && current.sync_offset == calibration.sync_offset
             && current.sync_drift_ppm == calibration.sync_drift_ppm
-            && current.field_roi == calibration.field_roi
+            && current.field_corners == calibration.field_corners
             && (self.detection_filter.is_none() || current.same_parameters(&calibration));
         let rebuilt = if !coverage_unchanged
             && eager_coverage
