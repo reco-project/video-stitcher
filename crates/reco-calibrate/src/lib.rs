@@ -14,6 +14,7 @@
 mod audio_sync;
 mod direct;
 mod error;
+mod field_corners;
 pub mod lens_database;
 #[cfg(any(feature = "io", test))]
 mod pipeline;
@@ -26,6 +27,10 @@ mod types;
 pub mod video;
 
 pub use error::CalibrateError;
+pub use field_corners::{
+    FieldCornerConstraints, FieldLeveling, FramingOverride, level_framing_from_field_corners,
+    level_framing_from_rays,
+};
 pub use types::{
     CalibrationAssessment, CalibrationConfig, CalibrationProgress, CalibrationResult,
     CalibrationStep, LensProfileInfo, LensProfileSummary, LumaFrame, OverlapBand, OverlapCheck,
@@ -37,10 +42,13 @@ pub use types::{
 /// Images must represent each lens's complete reference image. Resizing is supported; cropping requires updated intrinsics.
 /// All pairs for each camera must share valid tightly packed luma dimensions. Work is bounded to 16 pairs and a 60-second native deadline.
 /// Cancellation is checked throughout native work. The returned assessment controls automatic application, not lens certification.
+/// When `field_corners` is supplied, blind optical fitting adds vanishing-direction orthogonality
+/// and optional touchline coplanarity residuals, and final rig framing is derived from the field plane.
 pub fn calibrate(
     frames: &[(LumaFrame, LumaFrame)],
     profiles: [Option<&reco_core::calibration::Lens>; 2],
+    field_corners: Option<&FieldCornerConstraints>,
     interrupted: &std::sync::atomic::AtomicBool,
 ) -> Result<CalibrationResult, CalibrateError> {
-    direct::calibrate(frames, profiles, interrupted)
+    direct::calibrate(frames, profiles, field_corners, interrupted)
 }

@@ -14,7 +14,7 @@ src/
   projection/     - S² CameraRig, SphericalMap (Panini/Equirectangular/Cylinder), coverage controller, field ROI
   lens/           - KB4 fisheye model, single-camera lens preview
   stitch/         - Projection-agnostic CPU/GPU stitch executors + agreement tests
-  calibration.rs  - Schema v3 Calibration (lenses, projection, framing, field ROI, archive schema)
+  calibration.rs  - Schema v3 Calibration (lenses, projection, framing, field corners, archive schema)
   pose_control.rs - Interactive render-space pose control and intent dispatch
   source.rs       - FrameSource trait, FrameSet / NativeFrameSet, StreamLayout, CaptureTiming
   sink.rs         - OutputSink trait, OutputFrame, DeliveryFormat

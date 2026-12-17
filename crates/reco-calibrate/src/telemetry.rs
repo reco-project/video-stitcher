@@ -11,7 +11,7 @@ use std::path::Path;
 #[cfg(feature = "io")]
 use std::sync::Arc;
 #[cfg(feature = "io")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Maximum allowed disagreement between left and right gravity vectors rotated
 /// into rig space (`R_rig2cam[i]^T * g_cam[i]`). Consumer MEMS accelerometers
@@ -28,6 +28,19 @@ pub(crate) struct TelemetryData {
     pub(crate) gyro: Vec<ImuSample>,
     /// Accelerometer samples (m/s^2, timestamped).
     pub(crate) accel: Vec<ImuSample>,
+    /// True when a `max_fraction < 1.0` cap stopped parsing before EOF.
+    #[cfg(feature = "io")]
+    pub(crate) truncated_by_cap: bool,
+    /// Total metadata sample groups decoded by `telemetry_parser` during this scan.
+    #[cfg(feature = "io")]
+    pub(crate) parsed_samples: usize,
+    /// Total timeline duration (seconds) covered by decoded metadata sample groups.
+    #[cfg(feature = "io")]
+    pub(crate) parsed_duration_secs: f64,
+    /// True when the metadata stream emitted `GroupId::Quaternion` attitude groups
+    /// (e.g., DJI / Xtra EIS-only streams that carry no hardware accelerometer or gyro).
+    #[cfg(feature = "io")]
+    pub(crate) has_quaternion: bool,
 }
 
 /// A single 3-axis IMU sample with timestamp.
@@ -60,8 +73,8 @@ const TELEMETRY_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::fr
 
 /// Extract telemetry data from a video file (native gyro and raw accelerometer).
 ///
-/// `max_fraction` caps how far into the file (`0.005..=1.0`) metadata tracks are scanned so
-/// multi-hour match recordings only parse the initial window needed for gravity and gyro sync.
+/// `max_fraction` caps how far into the file (`0.002..=1.0`) metadata tracks are scanned so
+/// multi-hour match recordings only parse the initial window needed for gravity or gyro sync.
 /// `on_progress` receives throttled, monotonically increasing scan percentages (`1..=99`) during
 /// long scans.
 #[cfg(feature = "io")]
@@ -220,14 +233,19 @@ fn extract_from_reader<R: std::io::Read + std::io::Seek>(
     let cancel = Arc::new(AtomicBool::new(interrupted.load(Ordering::Relaxed)));
     let cancel_cb = Arc::clone(&cancel);
     let stop_at = if max_fraction.is_finite() {
-        max_fraction.clamp(0.005, 1.0)
+        max_fraction.clamp(0.002, 1.0)
     } else {
         1.0
     };
-    // Trailer-based formats (e.g. Insta360) seek to EOF first, emitting progress ≈ 1.0
-    // on the initial callback. Record the first callback to avoid tripping `stop_at` on them.
-    let first_seen = AtomicBool::new(false);
+    // Trailer-based formats (e.g. Insta360) seek to EOF first, emitting progress >= 0.5
+    // on the initial callback; leave them uncapped. For regular MP4/MOV tracks (including
+    // faststart files whose `moov` atom sits before `mdat`), measure the scan span relative
+    // to the first sample's file position so `stop_at` never trips on sample 0 alone.
+    const UNSET_PROGRESS_BITS: u64 = u64::MAX;
+    let first_progress_bits = AtomicU64::new(UNSET_PROGRESS_BITS);
     let trailer_format = AtomicBool::new(false);
+    let truncated_by_cap = Arc::new(AtomicBool::new(false));
+    let truncated_cb = Arc::clone(&truncated_by_cap);
     let progress_state = std::cell::RefCell::new((on_progress, std::time::Instant::now(), 0u8));
     let input = telemetry_parser::Input::from_stream_with_options(
         &mut buffered,
@@ -238,16 +256,45 @@ fn extract_from_reader<R: std::io::Read + std::io::Seek>(
                 cancel_cb.store(true, Ordering::Relaxed);
                 return;
             }
-            if !first_seen.swap(true, Ordering::Relaxed) && progress >= 0.5 {
-                trailer_format.store(true, Ordering::Relaxed);
+            if !progress.is_finite() {
+                return;
+            }
+            let clamped_progress = progress.clamp(0.0, 1.0);
+            let mut first_bits = first_progress_bits.load(Ordering::Relaxed);
+            if first_bits == UNSET_PROGRESS_BITS {
+                let candidate = clamped_progress.to_bits();
+                if first_progress_bits
+                    .compare_exchange(
+                        UNSET_PROGRESS_BITS,
+                        candidate,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    if clamped_progress >= 0.5 {
+                        trailer_format.store(true, Ordering::Relaxed);
+                    }
+                    first_bits = candidate;
+                } else {
+                    first_bits = first_progress_bits.load(Ordering::Relaxed);
+                }
             }
             let is_trailer = trailer_format.load(Ordering::Relaxed);
-            if stop_at < 1.0 && !is_trailer && progress >= stop_at {
+            let first_progress = f64::from_bits(first_bits);
+            let effective_stop = (first_progress + stop_at).min(1.0);
+            if stop_at < 1.0
+                && !is_trailer
+                && effective_stop < 1.0
+                && clamped_progress >= effective_stop
+            {
+                truncated_cb.store(true, Ordering::Relaxed);
                 cancel_cb.store(true, Ordering::Relaxed);
                 return;
             }
-            if !is_trailer && progress.is_finite() && progress > 0.0 {
-                let normalized = (progress / stop_at).clamp(0.0, 0.99);
+            if !is_trailer && clamped_progress > first_progress {
+                let span = (effective_stop - first_progress).max(1e-6);
+                let normalized = ((clamped_progress - first_progress) / span).clamp(0.0, 0.99);
                 let pct = (normalized * 100.0).floor() as u8;
                 if let Ok(mut state) = progress_state.try_borrow_mut() {
                     let (ref mut cb, ref mut last_emit, ref mut last_pct) = *state;
@@ -276,13 +323,17 @@ fn extract_from_reader<R: std::io::Read + std::io::Seek>(
         return Err(TelemetryError::Cancelled);
     }
     let camera_type = input.camera_type();
-    let data = extract_from_input(&input);
+    let mut data = extract_from_input(&input);
+    data.truncated_by_cap = truncated_by_cap.load(Ordering::Relaxed);
 
     log::info!(
-        "telemetry: {} - {} native gyro, {} accel",
+        "telemetry: {} - {} native gyro, {} accel ({} metadata groups, {:.1}s, capped={})",
         camera_type,
         data.gyro.len(),
         data.accel.len(),
+        data.parsed_samples,
+        data.parsed_duration_secs,
+        data.truncated_by_cap,
     );
 
     Ok(data)
@@ -324,11 +375,40 @@ fn extract_from_input(input: &telemetry_parser::Input) -> TelemetryData {
         });
     }
 
+    let (parsed_samples, parsed_duration_secs, has_quaternion) =
+        input.samples.as_deref().map_or((0, 0.0, false), |s| {
+            let dur_ms: f64 = s
+                .iter()
+                .map(|info| {
+                    if info.duration_ms.is_finite() {
+                        info.duration_ms.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .sum();
+            let span_ms = match (s.first(), s.last()) {
+                (Some(a), Some(b)) if a.timestamp_ms.is_finite() && b.timestamp_ms.is_finite() => {
+                    (b.timestamp_ms - a.timestamp_ms).max(0.0)
+                }
+                _ => 0.0,
+            };
+            let has_quat = s.iter().any(|info| {
+                info.tag_map.as_ref().is_some_and(|m| {
+                    m.contains_key(&telemetry_parser::tags_impl::GroupId::Quaternion)
+                })
+            });
+            (s.len(), dur_ms.max(span_ms) / 1000.0, has_quat)
+        });
     let has_native_gyro = !gyro.is_empty();
     TelemetryData {
         has_native_gyro,
         gyro,
         accel,
+        truncated_by_cap: false,
+        parsed_samples,
+        parsed_duration_secs,
+        has_quaternion,
     }
 }
 
@@ -841,12 +921,24 @@ mod tests {
     use super::*;
     use reco_core::projection::RigCamera;
 
-    fn make_gyro_data(samples: Vec<ImuSample>) -> TelemetryData {
+    fn make_telemetry_data(gyro: Vec<ImuSample>, accel: Vec<ImuSample>) -> TelemetryData {
         TelemetryData {
-            has_native_gyro: !samples.is_empty(),
-            gyro: samples,
-            accel: vec![],
+            has_native_gyro: !gyro.is_empty(),
+            gyro,
+            accel,
+            #[cfg(feature = "io")]
+            truncated_by_cap: false,
+            #[cfg(feature = "io")]
+            parsed_samples: 0,
+            #[cfg(feature = "io")]
+            parsed_duration_secs: 0.0,
+            #[cfg(feature = "io")]
+            has_quaternion: false,
         }
+    }
+
+    fn make_gyro_data(samples: Vec<ImuSample>) -> TelemetryData {
+        make_telemetry_data(samples, vec![])
     }
 
     #[test]
@@ -962,10 +1054,9 @@ mod tests {
 
     #[test]
     fn camera_gravity_cam_frame_maps_accel_and_returns_none_without_accel() {
-        let with_accel = TelemetryData {
-            has_native_gyro: false,
-            gyro: vec![],
-            accel: vec![
+        let with_accel = make_telemetry_data(
+            vec![],
+            vec![
                 ImuSample {
                     t: 0.0,
                     x: 9.81,
@@ -974,15 +1065,11 @@ mod tests {
                 };
                 50
             ],
-        };
+        );
         let g = camera_gravity_cam_frame(&with_accel, 0.0).unwrap();
         assert!((g - Vector3::new(0.0, -1.0, 0.0)).norm() < 1e-6);
 
-        let no_accel = TelemetryData {
-            has_native_gyro: false,
-            gyro: vec![],
-            accel: vec![],
-        };
+        let no_accel = make_telemetry_data(vec![], vec![]);
         assert!(camera_gravity_cam_frame(&no_accel, 0.0).is_none());
     }
 
@@ -1111,11 +1198,7 @@ mod tests {
         }];
         let extracted = extract_accel_from_samples(&samples, false, |io| io);
         assert_eq!(extracted.len(), 100);
-        let data = TelemetryData {
-            has_native_gyro: false,
-            gyro: vec![],
-            accel: extracted,
-        };
+        let data = make_telemetry_data(vec![], extracted);
         let g = camera_gravity_cam_frame(&data, 0.2)
             .expect("accel-only telemetry must yield camera gravity vector");
         assert!(

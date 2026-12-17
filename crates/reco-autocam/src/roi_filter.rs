@@ -98,7 +98,7 @@ impl DetectionFilter for RoiFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reco_core::calibration::{CalibrationMetadata, FieldRoi, Framing, Lens};
+    use reco_core::calibration::{CalibrationMetadata, FieldCorners, Framing, Lens};
     use reco_core::projection::Cylinder;
 
     #[test]
@@ -108,7 +108,7 @@ mod tests {
             Cylinder::default(),
             Framing::default(),
         );
-        cal.field_roi = Some(FieldRoi {
+        cal.field_corners = Some(FieldCorners {
             corners: [[0.4, 0.2], [0.6, 0.2], [0.6, 0.8], [0.4, 0.8]].map(|position| SourcePoint {
                 camera: 0,
                 position,

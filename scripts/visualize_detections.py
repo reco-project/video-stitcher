@@ -58,7 +58,7 @@ def load_calibration(cal_path):
     try:
         with open(cal_path) as f:
             cal = json.load(f)
-        corners = (cal.get("field_roi") or {}).get("corners", [])
+        corners = (cal.get("field_corners") or {}).get("corners", [])
         left, right = ([p["position"] for p in corners if p["camera"] == camera] or None for camera in (0, 1))
         sync_offset = int(cal.get("sync_offset", 0))
         sync_drift_ppm = float(cal.get("sync_drift_ppm", 0.0))

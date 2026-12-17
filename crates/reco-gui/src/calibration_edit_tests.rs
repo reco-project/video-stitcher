@@ -375,7 +375,7 @@ fn inputs_follow_calibration_without_duplicating_mono_frames() {
 fn region_apply_is_unsaved_even_without_a_writable_path() {
     slint::platform::set_platform(Box::new(HeadlessPlatform)).unwrap();
     let app = RecoApp::new().unwrap();
-    let roi = reco_core::calibration::FieldRoi {
+    let roi = reco_core::calibration::FieldCorners {
         corners: [[0.3, 0.3], [0.7, 0.3], [0.7, 0.7], [0.3, 0.7]].map(|position| {
             reco_core::projection::SourcePoint {
                 camera: 0,
@@ -388,9 +388,9 @@ fn region_apply_is_unsaved_even_without_a_writable_path() {
         state.calibration = Some(calibration());
         state.calibration_path = path;
         app.set_cal_dirty(false);
-        assert!(state.edit_calibration(&app, |cal| cal.field_roi = Some(roi.clone())));
+        assert!(state.edit_calibration(&app, |cal| cal.field_corners = Some(roi.clone())));
         assert_eq!(
-            state.calibration.as_ref().unwrap().field_roi,
+            state.calibration.as_ref().unwrap().field_corners,
             Some(roi.clone())
         );
         assert!(app.get_has_roi());
@@ -441,7 +441,7 @@ fn region_changes_persist_only_when_explicitly_saved() {
     state.calibration = Some(calibration());
     state.calibration_path = Some(path.clone());
     app.set_lens_dirty(true);
-    let roi = reco_core::calibration::FieldRoi {
+    let roi = reco_core::calibration::FieldCorners {
         corners: [[0.3, 0.3], [0.7, 0.3], [0.7, 0.7], [0.3, 0.7]].map(|position| {
             reco_core::projection::SourcePoint {
                 camera: 0,
@@ -449,7 +449,7 @@ fn region_changes_persist_only_when_explicitly_saved() {
             }
         }),
     };
-    assert!(state.edit_calibration(&app, |cal| cal.field_roi = Some(roi.clone())));
+    assert!(state.edit_calibration(&app, |cal| cal.field_corners = Some(roi.clone())));
     assert!(app.get_cal_dirty());
     assert!(app.get_lens_dirty());
     assert!(!path.exists());
@@ -458,11 +458,11 @@ fn region_changes_persist_only_when_explicitly_saved() {
         Calibration::from_file(&path).unwrap(),
         state.calibration.clone().unwrap()
     );
-    assert!(state.edit_calibration(&app, |cal| cal.field_roi = None));
+    assert!(state.edit_calibration(&app, |cal| cal.field_corners = None));
     assert!(app.get_cal_dirty());
     state.save_calibration().unwrap();
     assert!(!app.get_has_roi());
-    assert_eq!(Calibration::from_file(&path).unwrap().field_roi, None);
+    assert_eq!(Calibration::from_file(&path).unwrap().field_corners, None);
     std::fs::remove_file(path).unwrap();
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::calibration::{FieldRoi, Framing, Lens};
+use crate::calibration::{FieldCorners, Framing, Lens};
 use crate::geometry::WorldPose;
 
 fn calibrations() -> [Calibration; 2] {
@@ -59,12 +59,12 @@ fn corner_orders() -> Vec<[usize; 4]> {
 fn all_corner_orders_preserve_membership_outline_and_source_observations() {
     for mut cal in calibrations() {
         let pose = region(&mut cal);
-        let original = cal.field_roi.as_ref().unwrap().corners;
+        let original = cal.field_corners.as_ref().unwrap().corners;
         let baseline = cal.field_boundary().unwrap().unwrap();
         let outline = baseline.outline(&cal, &SIZE, pose);
         for order in corner_orders() {
             let corners = order.map(|i| original[i]);
-            cal.field_roi = Some(FieldRoi { corners });
+            cal.field_corners = Some(FieldCorners { corners });
             cal.validate().unwrap();
             let boundary = cal.field_boundary().unwrap().unwrap();
             for y in 1..10 {
@@ -89,16 +89,15 @@ fn all_corner_orders_preserve_membership_outline_and_source_observations() {
             }));
             let restored: Calibration = serde_json::from_str(&cal.to_json_pretty()).unwrap();
             restored.validate().unwrap();
-            assert_eq!(restored.field_roi.unwrap().corners, corners);
+            assert_eq!(restored.field_corners.unwrap().corners, corners);
         }
     }
 }
 
 #[test]
 fn touchline_camera_accepts_wide_field_and_contains_ground_points() {
-    // A 105 x 68 m pitch, with the camera 2 m high and 1 m inside the
-    // near touchline. The near corners are slightly behind the camera,
-    // so the field spans more than 180 degrees of horizontal bearing.
+    // Near corners sit slightly behind the camera, so the field spans
+    // more than 180 degrees of horizontal bearing.
     let mut cal = Calibration::new(
         vec![Lens::flat(4096, 2048)],
         crate::projection::Cylinder {
@@ -135,7 +134,7 @@ fn touchline_camera_accepts_wide_field_and_contains_ground_points() {
     );
     for order in corner_orders() {
         let corners = order.map(|i| corners[i]);
-        cal.field_roi = Some(FieldRoi { corners });
+        cal.field_corners = Some(FieldCorners { corners });
         cal.validate().unwrap();
         let boundary = cal.field_boundary().unwrap().unwrap();
         for corner in corners {
@@ -161,7 +160,7 @@ fn region(cal: &mut Calibration) -> RenderPose {
         pitch: 0.0,
         fov_degrees: 65.0,
     });
-    cal.field_roi = Some(FieldRoi {
+    cal.field_corners = Some(FieldCorners {
         corners: [[0.2, 0.25], [0.8, 0.25], [0.8, 0.75], [0.2, 0.75]].map(|p| {
             cal.pick_source_point(&SIZE, pose, p)
                 .expect("supported corner")
@@ -263,9 +262,9 @@ fn calibrated_membership_and_ownership_match_the_rendered_region() {
 fn corners_are_source_attached_and_both_windings_work() {
     for mut cal in calibrations() {
         region(&mut cal);
-        let original = cal.field_roi.clone();
-        let point = cal.field_roi.as_ref().unwrap().corners[0];
-        cal.field_roi.as_mut().unwrap().corners.reverse();
+        let original = cal.field_corners.clone();
+        let point = cal.field_corners.as_ref().unwrap().corners[0];
+        cal.field_corners.as_mut().unwrap().corners.reverse();
         assert!(cal.field_boundary().unwrap().unwrap().contains(point));
         cal.framing.roll += 0.25;
         cal.framing.tilt -= 0.13;
@@ -285,11 +284,11 @@ fn corners_are_source_attached_and_both_windings_work() {
                     .all(|v| v.is_finite() && (-1e-8..=1.0 + 1e-8).contains(v))
             );
         }
-        cal.field_roi.as_mut().unwrap().corners.reverse();
-        assert_eq!(cal.field_roi, original);
+        cal.field_corners.as_mut().unwrap().corners.reverse();
+        assert_eq!(cal.field_corners, original);
         let restored: Calibration = serde_json::from_str(&cal.to_json_pretty()).unwrap();
         restored.validate().unwrap();
-        assert_eq!(restored.field_roi, cal.field_roi);
+        assert_eq!(restored.field_corners, cal.field_corners);
     }
 }
 
@@ -297,11 +296,11 @@ fn corners_are_source_attached_and_both_windings_work() {
 fn bad_regions_never_turn_into_unfiltered_or_clamped_regions() {
     let mut cal = calibrations()[0].clone();
     let pose = region(&mut cal);
-    let good = cal.field_roi.clone();
+    let good = cal.field_corners.clone();
     let interior = cal.pick_source_point(&SIZE, pose, [0.55, 0.55]).unwrap();
     for case in 0..6 {
-        cal.field_roi = good.clone();
-        let corners = &mut cal.field_roi.as_mut().unwrap().corners;
+        cal.field_corners = good.clone();
+        let corners = &mut cal.field_corners.as_mut().unwrap().corners;
         match case {
             0 => corners[0] = interior,
             1 => corners[1] = corners[0],
@@ -313,7 +312,7 @@ fn bad_regions_never_turn_into_unfiltered_or_clamped_regions() {
         assert!(cal.field_boundary().is_err(), "case {case}");
     }
     for raw in [r#"{"left":[],"right":[]}"#, r#"{"corners":[]}"#] {
-        assert!(serde_json::from_str::<FieldRoi>(raw).is_err());
+        assert!(serde_json::from_str::<FieldCorners>(raw).is_err());
     }
 }
 
@@ -334,7 +333,7 @@ fn collinear_and_antipodal_selections_have_no_convex_quadrilateral() {
         [[0.0, 0.5], [1.0, 0.5], [0.3, 0.7], [0.7, 0.7]],
     ] {
         for order in corner_orders() {
-            cal.field_roi = Some(FieldRoi {
+            cal.field_corners = Some(FieldCorners {
                 corners: order.map(|i| SourcePoint {
                     camera: 0,
                     position: positions[i],
@@ -348,7 +347,7 @@ fn collinear_and_antipodal_selections_have_no_convex_quadrilateral() {
 #[test]
 fn a_straight_view_edge_is_not_replaced_by_a_raw_image_chord() {
     let mut cal = calibrations()[1].clone();
-    cal.field_roi = Some(FieldRoi {
+    cal.field_corners = Some(FieldCorners {
         corners: [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]].map(|position| SourcePoint {
             camera: 0,
             position,
@@ -376,7 +375,7 @@ fn geometric_camera_ownership_does_not_inherit_render_depth_clipping() {
     let rig = cal.projection.camera_rig_mut().unwrap();
     rig.cameras[0].rotation = [0.0, -0.3, 0.0];
     rig.cameras[1].rotation = [0.0, 0.3, 0.0];
-    cal.field_roi = Some(FieldRoi {
+    cal.field_corners = Some(FieldCorners {
         corners: [
             [0.499, 0.499],
             [0.501, 0.499],
@@ -402,7 +401,7 @@ fn geometric_camera_ownership_does_not_inherit_render_depth_clipping() {
 fn ownership_follows_blending_not_a_field_halfway_split() {
     let mut cal = calibrations()[0].clone();
     let pose = region(&mut cal);
-    let original_corners = cal.field_roi.clone();
+    let original_corners = cal.field_corners.clone();
     cal.projection.camera_rig_mut().unwrap().cameras[0].seam_bias_rad = -0.2;
     let hard = cal.field_boundary().unwrap().unwrap();
     let maps = cal.surface_maps(&SIZE, pose);
@@ -430,7 +429,7 @@ fn ownership_follows_blending_not_a_field_halfway_split() {
         "changing the stitch blend must move camera ownership"
     );
     assert_eq!(
-        cal.field_roi, original_corners,
+        cal.field_corners, original_corners,
         "field geometry is a separate concern"
     );
 }
@@ -557,7 +556,7 @@ fn right_only_zero_weight_blend_point_is_picked_and_owned() {
     // both contain and own that point on camera 1.
     let [u, v] = picked.position;
     let d = 0.01;
-    cal.field_roi = Some(FieldRoi {
+    cal.field_corners = Some(FieldCorners {
         corners: [
             [u - d, v - d],
             [u + d, v - d],
@@ -601,7 +600,7 @@ fn wide_360_rig_owns_observations_beyond_180_degrees() {
     };
     let mut cal = Calibration::new(vec![lens; 4], rig, Framing::default());
     // Four corners around camera 1's center.
-    cal.field_roi = Some(FieldRoi {
+    cal.field_corners = Some(FieldCorners {
         corners: [
             SourcePoint {
                 camera: 1,

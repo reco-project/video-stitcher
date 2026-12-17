@@ -46,6 +46,7 @@ fn calibrate_videos_confirms_real_decoded_overlap() {
                     skip_start_secs: expected.skip_start_secs,
                     skip_end_secs: expected.skip_end_secs,
                 }),
+                ..Default::default()
             },
             &mut |p| eprintln!("[test] {}: {}", p.step, p.detail),
             &interrupted,

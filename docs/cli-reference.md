@@ -49,6 +49,11 @@ reco calibrate left.mp4 right.mp4 -o match.json
 reco calibrate left.mp4 right.mp4 \
   --left-profile lens.json --right-profile lens.json \
   --sync-offset 0 --skip-start 10 --skip-end 10 --frames 6 -o match.json
+
+# Optional field-corner leveling (and blind touchline straightening) without IMU
+reco calibrate left.mp4 right.mp4 \
+  --field-corners "0:120,400;1:3700,410;1:3500,1900;0:250,1880" \
+  --field-far-mid "1:1920,405" -o match.json
 ```
 
 <!-- generated:cli:calibrate -->

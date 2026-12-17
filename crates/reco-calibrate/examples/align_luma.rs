@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cal.as_ref().and_then(|c| c.lenses.first()),
             cal.as_ref().and_then(|c| c.lenses.get(1)),
         ],
+        None,
         &AtomicBool::new(false),
     )?;
     eprintln!(

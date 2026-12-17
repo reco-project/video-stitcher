@@ -552,10 +552,14 @@ pub struct Framing {
     pub roll: f64,
 }
 
-/// Four field-boundary observations defining a convex perimeter in calibrated ray space.
+/// Four field-corner observations in source-image space.
+///
+/// Ordered `[far_left, far_right, near_right, near_left]` when used for
+/// rig leveling; convex boundary checks (`Calibration::field_boundary`)
+/// accept any corner order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FieldRoi {
+pub struct FieldCorners {
     /// Four source observations forming the field perimeter.
     pub corners: [crate::projection::SourcePoint; 4],
 }
@@ -600,9 +604,9 @@ pub struct ArchivedCalibration {
     /// Relative inter-camera clock drift in ppm.
     #[serde(default)]
     pub sync_drift_ppm: f64,
-    /// Optional four-corner detection region.
+    /// Optional four-corner field perimeter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub field_roi: Option<FieldRoi>,
+    pub field_corners: Option<FieldCorners>,
 }
 
 impl ArchivedCalibration {
@@ -617,7 +621,7 @@ impl ArchivedCalibration {
             framing: cal.framing,
             sync_offset: cal.sync_offset,
             sync_drift_ppm: cal.sync_drift_ppm,
-            field_roi: cal.field_roi.clone(),
+            field_corners: cal.field_corners.clone(),
         }
     }
 }
@@ -641,9 +645,9 @@ pub struct Calibration {
     /// Relative inter-camera clock drift in ppm (camera 1 relative to camera 0).
     #[serde(default)]
     pub sync_drift_ppm: f64,
-    /// Optional four-corner detection region.
-    #[serde(default)]
-    pub field_roi: Option<FieldRoi>,
+    /// Optional four-corner field perimeter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_corners: Option<FieldCorners>,
     /// Provenance metadata recorded on save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<CalibrationMetadata>,
@@ -662,7 +666,7 @@ impl Calibration {
             framing,
             sync_offset: 0,
             sync_drift_ppm: 0.0,
-            field_roi: None,
+            field_corners: None,
             metadata: None,
             archive: Vec::new(),
         }
@@ -681,7 +685,7 @@ impl Calibration {
             && self.framing == other.framing
             && self.sync_offset == other.sync_offset
             && self.sync_drift_ppm == other.sync_drift_ppm
-            && self.field_roi == other.field_roi
+            && self.field_corners == other.field_corners
     }
 
     /// Load and validate a calibration from a JSON file.
@@ -843,7 +847,7 @@ mod tests {
         };
         full.sync_offset = 67;
         full.sync_drift_ppm = -37.7;
-        full.field_roi = Some(FieldRoi {
+        full.field_corners = Some(FieldCorners {
             corners: [[1.0 / 11.0, 0.3], [0.7, 0.3], [0.7, 0.7], [1.0 / 11.0, 0.7]].map(
                 |position| crate::projection::SourcePoint {
                     camera: 0,
@@ -895,7 +899,7 @@ mod tests {
             ("/projection", "blend_width_rad", "blend_wdith"),
             ("/projection/cameras/0", "rotation", "rotaton"),
             ("/framing", "roll", "rol"),
-            ("/field_roi", "corners", "coners"),
+            ("/field_corners", "corners", "coners"),
         ] {
             let mut v = serde_json::to_value(&full).unwrap();
             let map = v.pointer_mut(obj).unwrap().as_object_mut().unwrap();
@@ -911,7 +915,7 @@ mod tests {
         }
         let raw = serde_json::to_string(&full).unwrap();
         let corners_json =
-            serde_json::to_string(&full.field_roi.as_ref().unwrap().corners).unwrap();
+            serde_json::to_string(&full.field_corners.as_ref().unwrap().corners).unwrap();
         for (field, first) in [
             ("schema_version", "0"),
             ("correction", "0"),

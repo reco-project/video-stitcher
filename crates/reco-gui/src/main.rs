@@ -3168,6 +3168,7 @@ fn main() -> anyhow::Result<()> {
                     left_params: existing_left_params,
                     right_params: existing_right_params,
                     sync_offset,
+                    ..Default::default()
                 },
                 &mut |progress| {
                     let step_name = format!("{:?}", progress.step);
@@ -4888,7 +4889,7 @@ fn update_preview_ui(
                 app.set_has_roi(
                     s.calibration
                         .as_ref()
-                        .and_then(|c| c.field_roi.as_ref())
+                        .and_then(|c| c.field_corners.as_ref())
                         .is_some(),
                 );
                 sync_frame_display(&app, s.playback.frame_index(), total, fps);

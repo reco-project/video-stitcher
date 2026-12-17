@@ -4,6 +4,7 @@ use super::matching::{Image, measure};
 use super::preparation::{BlurCache, coarse_cached, refine_cached};
 use super::solver::{Control, Solution};
 use super::support::{balance_vertical_bands, select_patches};
+use crate::field_corners::FieldCornerConstraints;
 use reco_core::calibration::Calibration;
 use std::time::{Duration, Instant};
 
@@ -17,10 +18,12 @@ pub(crate) struct Proposal {
 }
 
 /// Align an image pair using direct pixel overlap discovery and multi-scale TRF refinement.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fit(
     seed: Calibration,
     images: &[Image; 2],
     optics: [bool; 2],
+    field_corners: Option<&FieldCornerConstraints>,
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
     on_status: &mut dyn FnMut(String),
@@ -47,7 +50,15 @@ pub(crate) fn fit(
             idx + 1
         ));
         control.check()?;
-        match evaluate_start(start, images, &mut cache, optics, pool, control) {
+        match evaluate_start(
+            start,
+            images,
+            &mut cache,
+            optics,
+            field_corners,
+            pool,
+            control,
+        ) {
             Ok(proposal) => {
                 let rmse = proposal.training_rmse;
                 let is_better = best.as_ref().is_none_or(|prev| rmse < prev.training_rmse);
@@ -68,11 +79,13 @@ pub(crate) fn fit(
     best.ok_or(last_error)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_start(
     start: Calibration,
     images: &[Image; 2],
     cache: &mut BlurCache<'_>,
     optics: [bool; 2],
+    field_corners: Option<&FieldCornerConstraints>,
     pool: &rayon::ThreadPool,
     control: &Control<'_>,
 ) -> Result<Proposal, String> {
@@ -108,7 +121,15 @@ fn evaluate_start(
     let balanced =
         balance_vertical_bands(accepted, images[0].dimensions()[1], |p| p[p.len() / 2][1]);
     let fitting_patches = balanced.len();
-    let refined = refine_cached(coarse_cal, cache, &balanced, optics, pool, control)?;
+    let refined = refine_cached(
+        coarse_cal,
+        cache,
+        &balanced,
+        optics,
+        field_corners,
+        pool,
+        control,
+    )?;
     control.check()?;
     Ok(Proposal {
         refinement: refined.stages,

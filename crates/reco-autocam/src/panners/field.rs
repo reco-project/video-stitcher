@@ -1730,7 +1730,7 @@ mod tests {
         use crate::roi_filter::{RoiAnchor, RoiFilter};
         use crate::trackers::{BallTracker, ClassProvider};
         use reco_core::Session;
-        use reco_core::calibration::FieldRoi;
+        use reco_core::calibration::FieldCorners;
         use reco_core::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
         use reco_core::detect::pipeline_event::{PipelineEvent, PipelineEventSink};
         use reco_core::projection::SourcePoint;
@@ -1792,12 +1792,12 @@ mod tests {
             }
         }
 
-        let roi_on_camera = |camera: usize| FieldRoi {
+        let roi_on_camera = |camera: usize| FieldCorners {
             corners: [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]
                 .map(|position| SourcePoint { camera, position }),
         };
         let mut cal1 = cal();
-        cal1.field_roi = Some(roi_on_camera(0));
+        cal1.field_corners = Some(roi_on_camera(0));
         cal1.validate().unwrap();
 
         let (w, h) = (64, 36);
@@ -1864,7 +1864,7 @@ mod tests {
         // Phase 2: hot-swap mid-game to cal2 with shifted framing and ROI moved to camera 1.
         let mut cal2 = cal1.clone();
         cal2.framing.yaw += 0.35;
-        cal2.field_roi = Some(roi_on_camera(1));
+        cal2.field_corners = Some(roi_on_camera(1));
         core.update_calibration(cal2).unwrap();
         assert!(core.last_detections().is_empty());
 
