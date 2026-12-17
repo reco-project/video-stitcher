@@ -579,6 +579,65 @@ fn bt1886_inv_eotf(l: f64) -> f64 {
     }
 }
 
+/// Smooth quadratic highlight desaturation knee for linear channels exceeding SDR white (`1.0`).
+///
+/// C1-continuous with zero derivative at `peak == 1.0` (SYNC_WITH `shaders/video_sampling.wgsl`).
+const HIGHLIGHT_DESAT_KNEE: f64 = 12.0;
+
+/// Common-space BT.709 gamut and highlight mapping from source-primary SDR-white-normalized
+/// linear light into BT.709 `[0, 1]^3` (SYNC_WITH `shaders/video_sampling.wgsl`).
+///
+/// 1. In-gamut pixels (`0 <= rgb709 <= 1`) pass through unchanged.
+/// 2. Negative BT.709 excursions (`min < 0`, wide-gamut BT.2020 colors only) project
+///    linearly toward the non-negative BT.2020 source vector so warm reds keep `B == 0`
+///    instead of shifting toward magenta.
+/// 3. Linear channels exceeding `1.0` roll smoothly toward white via `d^2 / (d^2 + K)`,
+///    avoiding both hard peak-normalization clipping and steep gamut-corner jumps.
+#[inline]
+fn map_to_bt709_sdr(rgb_src: [f64; 3], is_bt2020: bool) -> [f64; 3] {
+    let rgb709 = if is_bt2020 {
+        let [r, g, b] = rgb_src;
+        [
+            1.6604910 * r - 0.5876411 * g - 0.0728499 * b,
+            -0.1245505 * r + 1.1328999 * g - 0.0083494 * b,
+            -0.0181508 * r - 0.1005789 * g + 1.1187297 * b,
+        ]
+    } else {
+        rgb_src
+    };
+
+    let rgb_pos = if rgb709[0].min(rgb709[1]).min(rgb709[2]) < 0.0 {
+        let anchor = rgb_src.map(|c| c.max(0.0));
+        let mut alpha = 0.0f64;
+        for i in 0..3 {
+            let d = anchor[i] - rgb709[i];
+            if rgb709[i] < 0.0 && d > 1e-7 {
+                alpha = alpha.max(-rgb709[i] / d);
+            }
+        }
+        let alpha = alpha.clamp(0.0, 1.0);
+        [
+            (rgb709[0] + alpha * (anchor[0] - rgb709[0])).max(0.0),
+            (rgb709[1] + alpha * (anchor[1] - rgb709[1])).max(0.0),
+            (rgb709[2] + alpha * (anchor[2] - rgb709[2])).max(0.0),
+        ]
+    } else {
+        rgb709
+    };
+
+    let peak = rgb_pos[0].max(rgb_pos[1]).max(rgb_pos[2]);
+    if peak <= 1.0 {
+        return rgb_pos.map(|c| c.clamp(0.0, 1.0));
+    }
+    let d = peak - 1.0;
+    let d2 = d * d;
+    let g_desat = d2 / (d2 + HIGHLIGHT_DESAT_KNEE);
+    rgb_pos.map(|c| {
+        let norm = c / peak;
+        (norm + g_desat * (1.0 - norm)).clamp(0.0, 1.0)
+    })
+}
+
 const BT709_LUT_SEGMENTS: usize = 1024;
 const BT709_LUT_LEN: usize = BT709_LUT_SEGMENTS + 1;
 const BT709_EOTF_LUT_SCALE: f64 = BT709_LUT_SEGMENTS as f64 / (1.0 - BT709_BETA_LIN);
@@ -805,22 +864,21 @@ pub(crate) fn apply_output_color_prepared(
         };
     };
 
-    // 1. Inverse EOTF into display-referred linear RGB (nits).
-    let rgb_nits = match color.transfer {
-        ColorTransfer::Pq => rgb.map(|c| pq_eotf(c.clamp(0.0, 1.0)) * 10_000.0),
-        ColorTransfer::Hlg => {
-            let scene = rgb.map(|c| hlg_inv_oetf(c.clamp(0.0, 1.0)));
-            let ys = scene[0] * luma_w[0] + scene[1] * luma_w[1] + scene[2] * luma_w[2];
-            let gain = if ys > 0.0 { ys.powf(0.2) } else { 0.0 };
-            scene.map(|c| c * (HDR_PEAK_NITS * gain))
-        }
-        ColorTransfer::Sdr => rgb.map(|c| bt1886_eotf(c) * SDR_WHITE_NITS),
-    };
-
-    // 2. Luminance-preserving tone-mapping into normalized SDR linear light (1.0 = SDR white).
-    let mut rgb_sdr = if color.transfer == ColorTransfer::Sdr {
-        rgb_nits.map(|c| c / SDR_WHITE_NITS)
+    // 1. Inverse EOTF + luminance-based tone-mapping into source-primary SDR linear light.
+    let c = rgb.map(|v| v.clamp(0.0, 1.0));
+    let rgb_src_sdr = if color.transfer == ColorTransfer::Sdr {
+        c.map(bt1886_eotf)
     } else {
+        let rgb_nits = match color.transfer {
+            ColorTransfer::Pq => c.map(|v| pq_eotf(v) * 10_000.0),
+            ColorTransfer::Hlg => {
+                let scene = c.map(hlg_inv_oetf);
+                let ys = scene[0] * luma_w[0] + scene[1] * luma_w[1] + scene[2] * luma_w[2];
+                let gain = if ys > 0.0 { ys.powf(0.2) } else { 0.0 };
+                scene.map(|v| v * (HDR_PEAK_NITS * gain))
+            }
+            ColorTransfer::Sdr => unreachable!(),
+        };
         let y_in = rgb_nits[0] * luma_w[0] + rgb_nits[1] * luma_w[1] + rgb_nits[2] * luma_w[2];
         if y_in <= 0.0 {
             [0.0; 3]
@@ -828,18 +886,18 @@ pub(crate) fn apply_output_color_prepared(
             let scale = match op {
                 ToneMapOperator::Bt2390 => {
                     let e1 = (pq_oetf((y_in / 10_000.0).min(1.0)) / BT2390_E_MAX).clamp(0.0, 1.0);
-                    let e2 = if e1 < BT2390_KS {
-                        e1
+                    if e1 < BT2390_KS {
+                        1.0 / SDR_WHITE_NITS
                     } else {
                         let t = ((e1 - BT2390_KS) / (1.0 - BT2390_KS)).clamp(0.0, 1.0);
                         let t2 = t * t;
                         let t3 = t2 * t;
-                        (2.0 * t3 - 3.0 * t2 + 1.0) * BT2390_KS
+                        let e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * BT2390_KS
                             + (t3 - 2.0 * t2 + t) * (1.0 - BT2390_KS)
-                            + (-2.0 * t3 + 3.0 * t2) * BT2390_MAX_LUM
-                    };
-                    let y_out_nits = pq_eotf(e2 * BT2390_E_MAX) * 10_000.0;
-                    (y_out_nits / y_in) / SDR_WHITE_NITS
+                            + (-2.0 * t3 + 3.0 * t2) * BT2390_MAX_LUM;
+                        let y_out_nits = pq_eotf(e2 * BT2390_E_MAX) * 10_000.0;
+                        (y_out_nits / y_in) / SDR_WHITE_NITS
+                    }
                 }
                 ToneMapOperator::ReinhardExtended => {
                     let l_in = y_in / SDR_WHITE_NITS;
@@ -849,20 +907,13 @@ pub(crate) fn apply_output_color_prepared(
                     l_out / y_in
                 }
             };
-            rgb_nits.map(|c| c * scale)
+            rgb_nits.map(|v| v * scale)
         }
     };
 
-    // 3. BT.2020 -> BT.709 linear matrix (ITU-R BT.2087) + soft luminance-preserving gamut clip.
-    if color.primaries == ColorPrimaries::Bt2020 {
-        let [r, g, b] = rgb_sdr;
-        rgb_sdr = [
-            1.6604910 * r - 0.5876411 * g - 0.0728499 * b,
-            -0.1245505 * r + 1.1328999 * g - 0.0083494 * b,
-            -0.0181508 * r - 0.1005789 * g + 1.1187297 * b,
-        ];
-    }
-    rgb_sdr = soft_gamut_clip(rgb_sdr, BT709_LUMA, 1.0);
+    // 2. Common-space BT.709 gamut & smooth C1 highlight mapping into [0, 1]^3.
+    let is_bt2020 = color.primaries == ColorPrimaries::Bt2020;
+    let mut rgb_sdr = map_to_bt709_sdr(rgb_src_sdr, is_bt2020);
 
     // 3b. Optional single-pass linear color grade in SDR BT.709 light (no duplicate EOTF/OETF).
     if graded {
@@ -1355,6 +1406,161 @@ pub(crate) mod tests {
         assert_eq!(downsample_p010_to_u8(1023 << 6, true, false), 255);
         assert_eq!(downsample_p010_to_u8(512 << 6, true, true), 128);
         assert_eq!(downsample_p010_to_u8(1023 << 6, true, true), 255);
+    }
+
+    #[test]
+    fn gamut_and_highlight_mapping_invariants_continuity_and_primary_equivalence() {
+        let pq_bt2020 = YuvColor {
+            matrix: YuvMatrix::Bt2020Ncl,
+            samples: YuvSampleFormat::P010,
+            transfer: ColorTransfer::Pq,
+            primaries: ColorPrimaries::Bt2020,
+            ..Default::default()
+        };
+        let pq_bt709 = YuvColor {
+            matrix: YuvMatrix::Bt709,
+            primaries: ColorPrimaries::Bt709,
+            ..pq_bt2020
+        };
+        let hlg_bt2020 = YuvColor {
+            transfer: ColorTransfer::Hlg,
+            ..pq_bt2020
+        };
+        let sdr_bt2020 = YuvColor {
+            transfer: ColorTransfer::Sdr,
+            ..pq_bt2020
+        };
+
+        // 1. Saturated warm BT.2020 red-orange colors keep R > G > B (never flip B > G into magenta).
+        for nits in [[80.0, 3.4, 0.0], [302.4, 13.3, 0.0], [600.0, 25.0, 0.0]] {
+            let pq_in = nits.map(|n| pq_oetf(n / 10_000.0));
+            for op in [ToneMapOperator::Bt2390, ToneMapOperator::ReinhardExtended] {
+                let out = apply_output_color(
+                    pq_in,
+                    pq_bt2020,
+                    OutputColorMode::ToneMapSdr(op),
+                    ColorGrade::IDENTITY,
+                );
+                assert!(
+                    out.iter()
+                        .all(|&c| c.is_finite() && (0.0..=1.0).contains(&c)),
+                    "non-finite/oob output for {nits:?} / {op:?}: {out:?}"
+                );
+                assert!(
+                    out[0] > out[1] && out[1] > out[2],
+                    "warm BT.2020 red {nits:?} / {op:?} shifted toward magenta (expected R > G > B): {out:?}"
+                );
+            }
+        }
+        let sdr_out = apply_output_color(
+            [0.85, 0.25, 0.0],
+            sdr_bt2020,
+            OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
+            ColorGrade::IDENTITY,
+        );
+        assert!(
+            sdr_out[0] > sdr_out[1] && sdr_out[1] > sdr_out[2] && sdr_out[2] < 1e-4,
+            "BT.2020 SDR warm red shifted toward magenta: {sdr_out:?}"
+        );
+
+        // 2. Fixed-chromaticity highlight ramp preserves gradation under both BT.2390 and Reinhard.
+        let r300 = apply_output_color(
+            [300.0, 30.0, 30.0].map(|n| pq_oetf(n / 10_000.0)),
+            pq_bt709,
+            OutputColorMode::ToneMapSdr(ToneMapOperator::ReinhardExtended),
+            ColorGrade::IDENTITY,
+        );
+        let r1000 = apply_output_color(
+            [1000.0, 100.0, 100.0].map(|n| pq_oetf(n / 10_000.0)),
+            pq_bt709,
+            OutputColorMode::ToneMapSdr(ToneMapOperator::ReinhardExtended),
+            ColorGrade::IDENTITY,
+        );
+        assert!(
+            r1000[1] > r300[1] + 0.05 && r1000[2] > r300[2] + 0.05,
+            "Reinhard collapsed highlight detail: 300 nits={r300:?}, 1000 nits={r1000:?}"
+        );
+
+        // 3. Equivalent in-gamut colors encoded in BT.709 vs BT.2020 produce matching SDR output.
+        let eq709 = apply_output_color(
+            [1.0, 200.0, 1.0].map(|n| pq_oetf(n / 10_000.0)),
+            pq_bt709,
+            OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
+            ColorGrade::IDENTITY,
+        );
+        let eq2020 = apply_output_color(
+            [66.5273, 183.9885, 18.5147].map(|n| pq_oetf(n / 10_000.0)),
+            pq_bt2020,
+            OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
+            ColorGrade::IDENTITY,
+        );
+        for ch in 0..3 {
+            assert!(
+                (eq709[ch] - eq2020[ch]).abs() < 1e-3,
+                "primary-dependent drift on ch {ch}: BT.709={eq709:?}, BT.2020={eq2020:?}"
+            );
+        }
+
+        // 4. Multi-chroma PQ and HLG luma ramps across limited-range 10-bit P010 stay continuous.
+        let chroma_pairs = [(666, 541), (535, 467), (418, 446), (612, 396), (485, 426)];
+        for color in [pq_bt2020, hlg_bt2020] {
+            for op in [ToneMapOperator::Bt2390, ToneMapOperator::ReinhardExtended] {
+                for &(cb_code, cr_code) in &chroma_pairs {
+                    let cb = (f64::from(cb_code) - 512.0) / 896.0;
+                    let cr = (f64::from(cr_code) - 512.0) / 896.0;
+                    let mut prev: Option<[i32; 3]> = None;
+                    for y_code in 64..=940 {
+                        let y = (f64::from(y_code) - 64.0) / 876.0;
+                        let rgb_in = [
+                            (y + 1.4746 * cr).clamp(0.0, 1.0),
+                            (y - 0.164_553_13 * cb - 0.571_353_13 * cr).clamp(0.0, 1.0),
+                            (y + 1.8814 * cb).clamp(0.0, 1.0),
+                        ];
+                        let out = apply_output_color(
+                            rgb_in,
+                            color,
+                            OutputColorMode::ToneMapSdr(op),
+                            ColorGrade::IDENTITY,
+                        );
+                        let u8_rgb = out.map(|v| (v * 255.0).round() as i32);
+                        if let Some(p) = prev {
+                            let jump = (0..3).map(|i| (u8_rgb[i] - p[i]).abs()).max().unwrap_or(0);
+                            assert!(
+                                jump <= 12,
+                                "discontinuous ramp jump of {jump} LSB for {:?}/{op:?} Cb={cb_code},Cr={cr_code} at Y={y_code}: {p:?} -> {u8_rgb:?}",
+                                color.transfer
+                            );
+                        }
+                        prev = Some(u8_rgb);
+                    }
+                }
+            }
+        }
+
+        // 5. Extreme 10,000-nit primaries remain strictly bounded and finite.
+        for extreme in [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ] {
+            for op in [ToneMapOperator::Bt2390, ToneMapOperator::ReinhardExtended] {
+                let out = apply_output_color(
+                    extreme,
+                    pq_bt2020,
+                    OutputColorMode::ToneMapSdr(op),
+                    ColorGrade::IDENTITY,
+                );
+                assert!(
+                    out.iter()
+                        .all(|&c| c.is_finite() && (0.0..=1.0).contains(&c)),
+                    "extreme primary {extreme:?} / {op:?} out of bounds: {out:?}"
+                );
+            }
+        }
     }
 
     #[test]
