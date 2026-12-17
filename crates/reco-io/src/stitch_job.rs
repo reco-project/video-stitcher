@@ -1479,13 +1479,19 @@ fn resolve_delivery_plan(
     }
 
     let tone_mapped = source_is_hdr && matches!(output_color_mode, OutputColorMode::ToneMapSdr(_));
-    let encoder_color = if tone_mapped {
+    let mut encoder_color = if tone_mapped {
         ColorMetadata::sdr_bt709()
     } else if source_color.is_empty() && bit_depth == BitDepth::Ten {
         ColorMetadata::from_yuv_color(source_yuv)
     } else {
         source_color.fallback_from_yuv_color(source_yuv)
     };
+    if !tone_mapped
+        && (!config.color_grade.is_identity() || config.color_match != ColorMatchMode::Off)
+    {
+        // Pixel grading or dynamic exposure matching invalidates source MaxCLL/MaxFALL.
+        encoder_color.hdr_static = encoder_color.hdr_static.without_content_light();
+    }
     let delivery_matrix = effective_delivery_matrix(source_yuv, output_color_mode);
 
     Ok(DeliveryPlan {
@@ -2300,6 +2306,7 @@ mod tests {
             primaries: Some(Primaries::BT2020),
             transfer: Some(TransferCharacteristic::ARIB_STD_B67),
             space: Some(Space::BT2020NCL),
+            ..Default::default()
         };
         let hdr_yuv = YuvColor {
             matrix: YuvMatrix::Bt2020Ncl,
@@ -2497,6 +2504,49 @@ mod tests {
         assert_eq!(p.bit_depth, BitDepth::Ten);
         assert_eq!(p.output_color_mode, OutputColorMode::Passthrough);
         assert_eq!(p.encoder_color, hdr_meta);
+
+        // Static HDR metadata policy: preserved on ungraded passthrough, clli dropped when graded
+        // or color-matched, and completely stripped on HDR->SDR tone-mapping.
+        let mut hdr_with_static = hdr_meta;
+        hdr_with_static.hdr_static = crate::ffmpeg::HdrStaticMetadata::test_populated();
+        let p_pass = resolve_delivery_plan(
+            hdr_with_static,
+            hdr_yuv,
+            &StitchConfig::default(),
+            Container::Mp4,
+            mp4,
+            true,
+        )
+        .unwrap();
+        assert_eq!(p_pass.encoder_color.hdr_static, hdr_with_static.hdr_static);
+        let p_graded = resolve_delivery_plan(
+            hdr_with_static,
+            hdr_yuv,
+            &StitchConfig {
+                color_grade: ColorGradeMode::Auto,
+                ..Default::default()
+            },
+            Container::Mp4,
+            mp4,
+            true,
+        )
+        .unwrap();
+        assert!(p_graded.encoder_color.hdr_static.has_mastering_display());
+        assert!(!p_graded.encoder_color.hdr_static.has_content_light());
+        assert!(p_graded.encoder_color.hdr_static.has_ambient_viewing());
+        let p_tm = resolve_delivery_plan(
+            hdr_with_static,
+            hdr_yuv,
+            &StitchConfig {
+                tone_map: ToneMapPolicy::Bt2390,
+                ..Default::default()
+            },
+            Container::Mp4,
+            mp4,
+            true,
+        )
+        .unwrap();
+        assert!(p_tm.encoder_color.hdr_static.is_empty());
         let p_forced = resolve_delivery_plan(
             sdr_meta,
             sdr_yuv,

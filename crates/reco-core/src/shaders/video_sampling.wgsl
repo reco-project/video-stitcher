@@ -369,6 +369,15 @@ fn bt709_oetf(l: f32) -> f32 {
     return clamp(BT709_ALPHA * safe_pow(l, 0.45) - (BT709_ALPHA - 1.0), 0.0, 1.0);
 }
 
+// Reference zero-black ITU-R BT.1886 EOTF / inverse EOTF for display-referred SDR output.
+fn bt1886_eotf(e: f32) -> f32 {
+    return safe_pow(clamp(e, 0.0, 1.0), 2.4);
+}
+
+fn bt1886_inv_eotf(l: f32) -> f32 {
+    return clamp(safe_pow(clamp(l, 0.0, 1.0), 1.0 / 2.4), 0.0, 1.0);
+}
+
 fn soft_gamut_clip(rgb_in: vec3<f32>, luma_w: vec3<f32>, peak_lin: f32) -> vec3<f32> {
     var rgb = rgb_in;
     let y = clamp(dot(rgb, luma_w), 0.0, peak_lin);
@@ -473,7 +482,7 @@ fn apply_output_color(
         let gain = safe_pow(ys, 0.2);
         rgb_nits = scene * (HDR_PEAK_NITS * gain);
     } else {
-        rgb_nits = vec3<f32>(bt709_eotf(c.r), bt709_eotf(c.g), bt709_eotf(c.b)) * SDR_WHITE_NITS;
+        rgb_nits = vec3<f32>(bt1886_eotf(c.r), bt1886_eotf(c.g), bt1886_eotf(c.b)) * SDR_WHITE_NITS;
     }
 
     var rgb_sdr: vec3<f32>;
@@ -523,6 +532,11 @@ fn apply_output_color(
         rgb_sdr = apply_color_grade_linear(rgb_sdr, grade_gain_contrast, grade_tone_chroma, bt709_luma, 1.0);
     }
 
+    // Encode display-referred linear SDR via inverse BT.1886 (gamma 1/2.4) per ITU-R BT.2390.
     let clamped = clamp(rgb_sdr, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec3<f32>(bt709_oetf(clamped.r), bt709_oetf(clamped.g), bt709_oetf(clamped.b));
+    return vec3<f32>(
+        bt1886_inv_eotf(clamped.r),
+        bt1886_inv_eotf(clamped.g),
+        bt1886_inv_eotf(clamped.b),
+    );
 }

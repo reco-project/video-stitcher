@@ -246,6 +246,7 @@ fn pack_unpack_and_replay_color_range_and_hlg_preservation() {
         primaries: Some(Primaries::BT2020),
         transfer: Some(TransferCharacteristic::ARIB_STD_B67),
         space: Some(Space::BT2020NCL),
+        ..Default::default()
     };
     let mut cfg = encoder_config(Container::Mkv);
     cfg.inner.color_metadata = metadata;

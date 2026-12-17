@@ -118,8 +118,11 @@ impl HardwareUpload {
             if ret < 0 {
                 return Err(ffmpeg::Error::from(ret).into());
             }
+            let ret = ffmpeg::sys::av_frame_copy_props(frame.as_mut_ptr(), source.as_ptr());
+            if ret < 0 {
+                return Err(ffmpeg::Error::from(ret).into());
+            }
         }
-        frame.set_pts(source.pts());
         Ok(frame)
     }
 }

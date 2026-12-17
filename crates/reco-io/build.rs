@@ -101,7 +101,16 @@ fn emit_git_metadata() {
     }
 }
 
+fn emit_ffmpeg_version_cfgs() {
+    println!("cargo:rustc-check-cfg=cfg(ffmpeg_7_0)");
+    println!("cargo:rerun-if-env-changed=DEP_FFMPEG_FFMPEG_7_0");
+    if std::env::var_os("DEP_FFMPEG_FFMPEG_7_0").is_some_and(|v| !v.is_empty()) {
+        println!("cargo:rustc-cfg=ffmpeg_7_0");
+    }
+}
+
 fn main() {
     emit_git_metadata();
+    emit_ffmpeg_version_cfgs();
     println!("cargo:rerun-if-changed=build.rs");
 }

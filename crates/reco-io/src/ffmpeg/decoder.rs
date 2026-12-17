@@ -32,8 +32,8 @@ use hw_frame::{attach_shared_hw_device, is_hw_frame, raw_i32_to_pix_fmt, try_hwa
 
 pub(crate) use probe::{RecordingMetadata, probe_recording};
 use probe::{
-    is_plausible_rate, pick_frame_rate, recording_metadata_from_context, stream_color,
-    stream_rotation,
+    is_plausible_rate, pick_frame_rate, probe_hdr_frame_side_data_from_path,
+    recording_metadata_from_context, stream_color, stream_rotation,
 };
 
 use ffmpeg::Rescale;
@@ -404,7 +404,16 @@ impl VideoDecoder {
     ) -> Result<Self, DecodeError> {
         crate::init();
         let ictx = input(path)?;
-        Self::from_input_context(ictx, shared, force_software, false, d3d11_adapter_index)
+        let mut dec =
+            Self::from_input_context(ictx, shared, force_software, false, d3d11_adapter_index)?;
+        if dec.is_seekable() && dec.color_metadata.needs_hdr_sei_probe() {
+            dec.color_metadata.hdr_static = dec
+                .color_metadata
+                .hdr_static
+                .or(probe_hdr_frame_side_data_from_path(path));
+            dec.color_metadata = dec.color_metadata.normalized();
+        }
+        Ok(dec)
     }
 
     pub(crate) fn from_live_input(
@@ -658,7 +667,9 @@ impl VideoDecoder {
     }
 
     pub(crate) fn recording_metadata(&self) -> Result<RecordingMetadata, DecodeError> {
-        recording_metadata_from_context(&self.input)
+        let mut meta = recording_metadata_from_context(&self.input)?;
+        meta.color = meta.color.or(self.color_metadata);
+        Ok(meta)
     }
 
     fn mark_non_seekable(&mut self, reason: &str) {
@@ -1024,20 +1035,23 @@ impl VideoDecoder {
         &mut self,
         frame_color: super::ColorMetadata,
     ) -> Result<(), DecodeError> {
-        let previous = self.last_frame_color.unwrap_or_default();
+        // Validate only VUI colourimetry tags; per-frame static SEI (e.g. mdcv/clli on IDR only)
+        // legitimately disappears on non-keyframe pictures and must not abort decoding.
+        let frame_vui = frame_color.vui_only();
+        let opened_vui = self.color_metadata.vui_only();
+        let previous = self.last_frame_color.unwrap_or_default().vui_only();
         let changed = || {
             format!(
-                "decoded color metadata changed under a fixed source description (opening: {}; previous frame: {previous}; frame: {frame_color})",
-                self.color_metadata
+                "decoded color metadata changed under a fixed source description (opening: {opened_vui}; previous frame: {previous}; frame: {frame_vui})",
             )
         };
         // Once a frame carries explicit tags, subsequent frames cannot drop them until seek.
-        if frame_color != previous && frame_color.or(previous) != frame_color {
+        if frame_vui != previous && frame_vui.or(previous) != frame_vui {
             return Err(DecodeError::ConversionError(changed()));
         }
-        let effective = frame_color.or(self.color_metadata);
-        if effective != self.color_metadata {
-            match self.color_metadata.matches_description(effective) {
+        let effective = frame_vui.or(opened_vui);
+        if effective != opened_vui {
+            match opened_vui.matches_description(effective) {
                 Ok(true) => {}
                 Ok(false) => return Err(DecodeError::ConversionError(changed())),
                 Err(reason) => {
@@ -1048,7 +1062,7 @@ impl VideoDecoder {
                 }
             }
         }
-        self.last_frame_color = Some(frame_color);
+        self.last_frame_color = Some(frame_vui);
         Ok(())
     }
 
@@ -2695,9 +2709,19 @@ pub(crate) mod tests {
             primaries: Some(Primaries::BT2020),
             transfer: Some(TransferCharacteristic::ARIB_STD_B67),
             space: Some(Space::BT2020NCL),
+            ..Default::default()
         };
         dec.color_metadata = tagged;
         dec.validate_frame_color(ColorMetadata::default()).unwrap();
+        // Disappearing per-frame static SEI (e.g. mdcv/clli on IDR only) must not abort decoding.
+        let mut with_sei = tagged;
+        with_sei.hdr_static = crate::ffmpeg::HdrStaticMetadata::test_populated();
+        dec.color_metadata = with_sei;
+        dec.last_frame_color = None;
+        dec.validate_frame_color(with_sei).unwrap();
+        dec.validate_frame_color(tagged).unwrap();
+        dec.color_metadata = tagged;
+        dec.last_frame_color = None;
         dec.validate_frame_color(tagged).unwrap();
         assert!(dec.validate_frame_color(ColorMetadata::default()).is_err());
         dec.seek_pts(0).unwrap();

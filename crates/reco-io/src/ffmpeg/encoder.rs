@@ -622,10 +622,14 @@ impl VideoEncoder {
                         } else {
                             None
                         };
-                        let video_params = match &hevc_color {
+                        let mut video_params = match &hevc_color {
                             Some(filter) => filter.parameters()?,
                             None => codec::Parameters::from(&opened.encoder),
                         };
+                        color
+                            .metadata
+                            .hdr_static
+                            .apply_to_codec_parameters(&mut video_params);
                         let header_check = (codec.id() == codec::Id::HEVC)
                             .then(|| HevcHeaderCheck::new(&opened.encoder))
                             .transpose()?;
@@ -973,6 +977,7 @@ impl VideoEncoder {
                 ffmpeg::color::Range::MPEG
             });
         }
+        color.metadata.hdr_static.apply_to_encoder_context(&mut enc);
         enc.set_frame_rate(Some(fps));
         enc.set_time_base(encoder_timing::TIME_BASE);
         let fps_f64 = f64::from(fps.0) / f64::from(fps.1);
@@ -1245,6 +1250,7 @@ impl VideoEncoder {
             (*yuv_frame.as_mut_ptr()).chroma_location =
                 ffmpeg::sys::AVChromaLocation::AVCHROMA_LOC_LEFT;
         }
+        color.metadata.hdr_static.apply_to_frame(&mut yuv_frame);
 
         let timeline = Timeline::new(fps);
         let reorder_dts = if matches!(candidate_family, EncoderFamily::Nvenc | EncoderFamily::Qsv) {

@@ -13,7 +13,7 @@ mod hevc_color;
 mod hw_upload;
 pub(crate) mod live_audio;
 
-pub use color::ColorMetadata;
+pub use color::{ColorMetadata, HdrStaticMetadata};
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};

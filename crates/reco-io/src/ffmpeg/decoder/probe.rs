@@ -1,7 +1,7 @@
 //! Single-segment container and stream metadata inspection.
 
 use super::{DecodeError, ffmpeg, is_full_range, raw_i32_to_pix_fmt};
-use crate::ffmpeg::ColorMetadata;
+use crate::ffmpeg::{ColorMetadata, HdrStaticMetadata};
 use ffmpeg::Rescale;
 use ffmpeg::ffi;
 use ffmpeg::format::{Pixel, input};
@@ -16,8 +16,48 @@ pub(super) fn stream_color(stream: &ffmpeg::Stream<'_>) -> (bool, ColorMetadata)
     let format = Pixel::from(raw_i32_to_pix_fmt(raw.format));
     (
         is_full_range(format, raw.color_range.into()),
-        ColorMetadata::from_raw(raw.color_primaries, raw.color_trc, raw.color_space),
+        ColorMetadata::from_stream(stream),
     )
+}
+
+/// Probe up to the first decoded video frame for in-band HDR SEI side data (`mdcv`, `clli`, `amve`)
+/// when the container header lacks stream-level static HDR metadata.
+fn probe_hdr_frame_side_data(
+    context: &mut ffmpeg::format::context::Input,
+    video_index: usize,
+) -> HdrStaticMetadata {
+    let Some(stream) = context.stream(video_index) else {
+        return HdrStaticMetadata::default();
+    };
+    let Ok(codec_ctx) = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+    else {
+        return HdrStaticMetadata::default();
+    };
+    let Ok(mut decoder) = codec_ctx.decoder().video() else {
+        return HdrStaticMetadata::default();
+    };
+    let mut frame = ffmpeg::frame::Video::empty();
+    let mut seen_video_packets = 0usize;
+    for (s, packet) in context.packets() {
+        if s.index() != video_index {
+            continue;
+        }
+        seen_video_packets += 1;
+        if decoder.send_packet(&packet).is_err() {
+            break;
+        }
+        if decoder.receive_frame(&mut frame).is_ok() {
+            return HdrStaticMetadata::from_frame(&frame);
+        }
+        if seen_video_packets >= 64 {
+            break;
+        }
+    }
+    let _ = decoder.send_eof();
+    if decoder.receive_frame(&mut frame).is_ok() {
+        return HdrStaticMetadata::from_frame(&frame);
+    }
+    HdrStaticMetadata::default()
 }
 
 /// Container metadata for chain compatibility checks, without decoding frames.
@@ -148,11 +188,32 @@ pub(super) fn recording_metadata_from_context(
     })
 }
 
+/// Probe up to the first decoded video frame at `path` for in-band HDR SEI side data.
+pub(super) fn probe_hdr_frame_side_data_from_path(path: &Path) -> HdrStaticMetadata {
+    let Ok(mut context) = input(path) else {
+        return HdrStaticMetadata::default();
+    };
+    let Some(video_index) = context.streams().best(Type::Video).map(|s| s.index()) else {
+        return HdrStaticMetadata::default();
+    };
+    probe_hdr_frame_side_data(&mut context, video_index)
+}
+
 /// Read one recording independently for chain compatibility checks.
 pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeError> {
     crate::init();
-    let context = input(path)?;
-    recording_metadata_from_context(&context)
+    let mut context = input(path)?;
+    let mut meta = recording_metadata_from_context(&context)?;
+    if meta.color.needs_hdr_sei_probe()
+        && let Some(video_index) = context.streams().best(Type::Video).map(|s| s.index())
+    {
+        let frame_hdr = probe_hdr_frame_side_data(&mut context, video_index);
+        if !frame_hdr.is_empty() {
+            meta.color.hdr_static = meta.color.hdr_static.or(frame_hdr);
+            meta.color = meta.color.normalized();
+        }
+    }
+    Ok(meta)
 }
 
 fn video_frame_count(stream: &ffmpeg::Stream<'_>, container_duration: i64) -> Option<u64> {

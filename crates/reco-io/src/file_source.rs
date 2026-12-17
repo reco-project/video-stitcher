@@ -287,26 +287,38 @@ impl Probe {
             log::warn!("{warning}");
         }
         let mut colors = Vec::with_capacity(inputs.len());
+        let mut all_segment_colors = Vec::new();
         for (cam, chain_res) in probed.chain_colors.into_iter().enumerate() {
-            let (cam_range, cam_color) = chain_res.map_err(|(path, reason)| SourceError::Init {
-                path: path.display().to_string(),
-                reason,
-            })?;
+            let (cam_range, cam_segments) =
+                chain_res.map_err(|(path, reason)| SourceError::Init {
+                    path: path.display().to_string(),
+                    reason,
+                })?;
             if cam_range != full_range {
                 return Err(SourceError::Init {
                     path: inputs[cam].first().display().to_string(),
                     reason: "camera color ranges differ; mixed full-range and limited-range inputs are not supported".into(),
                 });
             }
+            let (cam_color, _) =
+                ColorMetadata::reconcile(&cam_segments).map_err(|reason| SourceError::Init {
+                    path: inputs[cam].first().display().to_string(),
+                    reason,
+                })?;
             colors.push(cam_color);
+            all_segment_colors.extend(cam_segments);
         }
 
         info.total_frames = frame_set_count(&probed.counts, sync);
-        let (color, matrix) =
+        let (mut color, matrix) =
             ColorMetadata::reconcile(&colors).map_err(|reason| SourceError::Init {
                 path: first.first().display().to_string(),
                 reason,
             })?;
+        // Reconcile static HDR side data across every segment of every camera together so
+        // conflicts in one camera chain are never revived by another camera.
+        color.hdr_static = crate::ffmpeg::HdrStaticMetadata::reconcile(&all_segment_colors);
+        let color = color.normalized();
         Ok(Self {
             info,
             backend,
@@ -887,10 +899,12 @@ fn unique_report_warnings(reports: &[RecordingInspection]) -> Vec<&str> {
         .collect()
 }
 
+type ChainColorResult = Result<(bool, Vec<ColorMetadata>), (std::path::PathBuf, String)>;
+
 struct ProbedRecordings {
     counts: Vec<Option<Vec<u64>>>,
     exact_counts: Vec<Vec<Option<u64>>>,
-    chain_colors: Vec<Result<(bool, ColorMetadata), (std::path::PathBuf, String)>>,
+    chain_colors: Vec<ChainColorResult>,
     reports: Vec<RecordingInspection>,
 }
 
@@ -910,9 +924,7 @@ fn probe_recordings_with_first(
             let mut issues = RecordingInspection::default();
             let mut baseline = None;
             let mut cam_exact = Vec::with_capacity(input.len());
-            let mut cam_color: Option<
-                Result<(bool, ColorMetadata), (std::path::PathBuf, String)>,
-            > = None;
+            let mut cam_color: Option<ChainColorResult> = None;
             let first_path = input.first();
 
             let seg_counts: Option<Vec<u64>> = input
@@ -932,8 +944,10 @@ fn probe_recordings_with_first(
                             if index == 0 {
                                 issues.first_size = Some(m.size);
                                 issues.first_rate = m.rate.map(|r| (r.0, r.1));
-                                cam_color = Some(Ok((m.full_range, m.color)));
-                            } else if let Some(Ok((ref full_range, ref mut color))) = cam_color {
+                                cam_color = Some(Ok((m.full_range, vec![m.color])));
+                            } else if let Some(Ok((ref full_range, ref mut seg_colors))) = cam_color
+                            {
+                                let first_color = seg_colors[0];
                                 if m.full_range != *full_range {
                                     cam_color = Some(Err((
                                         path.clone(),
@@ -945,13 +959,13 @@ fn probe_recordings_with_first(
                                         ),
                                     )));
                                 } else {
-                                    match color.matches_description(m.color) {
-                                        Ok(true) => *color = color.or(m.color),
+                                    match first_color.matches_description(m.color) {
+                                        Ok(true) => seg_colors.push(m.color),
                                         Ok(false) => {
                                             cam_color = Some(Err((
                                                 path.clone(),
                                                 format!(
-                                                    "chained segment {}: format conversion: segment color metadata differ ({}: {color}; {}: {})",
+                                                    "chained segment {}: format conversion: segment color metadata differ ({}: {first_color}; {}: {})",
                                                     path.display(),
                                                     first_path.display(),
                                                     path.display(),
@@ -1032,7 +1046,9 @@ fn probe_recordings_with_first(
                 .into_iter()
                 .collect();
             exact_counts.push(cam_exact);
-            chain_colors.push(cam_color.unwrap_or_else(|| Ok((false, ColorMetadata::default()))));
+            chain_colors.push(
+                cam_color.unwrap_or_else(|| Ok((false, vec![ColorMetadata::default()]))),
+            );
             reports.push(issues);
             cameras.push(baseline);
             seg_counts
