@@ -5311,6 +5311,7 @@ version = "0.5.4"
 dependencies = [
  "crossbeam-channel",
  "ffmpeg-next",
+ "ffmpeg-sys-next",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",

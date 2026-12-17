@@ -143,6 +143,7 @@ mod tests {
                 primaries: None,
                 transfer: None,
                 space: Some(ffmpeg::color::Space::BT709),
+                ..Default::default()
             },
             Some(false),
             ffmpeg::color::Primaries::Unspecified,
@@ -163,6 +164,7 @@ mod tests {
                     primaries: Some(ffmpeg::color::Primaries::BT2020),
                     transfer: Some(transfer),
                     space: Some(ffmpeg::color::Space::BT2020NCL),
+                    ..Default::default()
                 },
                 Some(false),
                 ffmpeg::color::Primaries::BT2020,

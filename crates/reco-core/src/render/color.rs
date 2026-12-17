@@ -559,6 +559,26 @@ pub(crate) fn bt709_oetf(l: f64) -> f64 {
     }
 }
 
+/// Reference zero-black ITU-R BT.1886 EOTF for display-referred SDR luminance.
+#[inline]
+fn bt1886_eotf(e: f64) -> f64 {
+    if e <= 0.0 {
+        0.0
+    } else {
+        e.clamp(0.0, 1.0).powf(2.4)
+    }
+}
+
+/// Reference zero-black inverse ITU-R BT.1886 EOTF for display-referred SDR encoding.
+#[inline]
+fn bt1886_inv_eotf(l: f64) -> f64 {
+    if l <= 0.0 {
+        0.0
+    } else {
+        l.clamp(0.0, 1.0).powf(1.0 / 2.4).clamp(0.0, 1.0)
+    }
+}
+
 const BT709_LUT_SEGMENTS: usize = 1024;
 const BT709_LUT_LEN: usize = BT709_LUT_SEGMENTS + 1;
 const BT709_EOTF_LUT_SCALE: f64 = BT709_LUT_SEGMENTS as f64 / (1.0 - BT709_BETA_LIN);
@@ -794,10 +814,7 @@ pub(crate) fn apply_output_color_prepared(
             let gain = if ys > 0.0 { ys.powf(0.2) } else { 0.0 };
             scene.map(|c| c * (HDR_PEAK_NITS * gain))
         }
-        ColorTransfer::Sdr => {
-            let eotf = bt709_eotf_lut();
-            rgb.map(|c| bt709_eotf_with_lut(eotf, c.clamp(0.0, 1.0)) * SDR_WHITE_NITS)
-        }
+        ColorTransfer::Sdr => rgb.map(|c| bt1886_eotf(c) * SDR_WHITE_NITS),
     };
 
     // 2. Luminance-preserving tone-mapping into normalized SDR linear light (1.0 = SDR white).
@@ -852,9 +869,8 @@ pub(crate) fn apply_output_color_prepared(
         rgb_sdr = apply_color_grade_linear(rgb_sdr, grade, BT709_LUMA, 1.0);
     }
 
-    // 4. BT.709 OETF into nonlinear SDR R'G'B'.
-    let oetf = bt709_oetf_lut();
-    rgb_sdr.map(|c| bt709_oetf_with_lut(oetf, c.clamp(0.0, 1.0)))
+    // 4. Inverse BT.1886 (gamma 1/2.4) into nonlinear display-referred SDR R'G'B'.
+    rgb_sdr.map(bt1886_inv_eotf)
 }
 
 #[cfg(test)]
@@ -1271,7 +1287,7 @@ pub(crate) mod tests {
             }
         }
 
-        // BT.2390 leaves HLG 50% midtones (~50.7 nits, below KS) untouched relative to BT.709 OETF.
+        // BT.2390 leaves HLG 50% midtones (~50.7 nits, below KS) linear before inverse BT.1886 encoding.
         let hlg = hdr_cases[1];
         let mid = apply_output_color(
             [0.5; 3],
@@ -1279,11 +1295,49 @@ pub(crate) mod tests {
             OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
             ColorGrade::IDENTITY,
         );
-        let expected_mid = bt709_oetf((1000.0 * (1.0f64 / 12.0).powf(1.2)) / SDR_WHITE_NITS);
+        let expected_mid = bt1886_inv_eotf((1000.0 * (1.0f64 / 12.0).powf(1.2)) / SDR_WHITE_NITS);
         assert!(
             (mid[0] - expected_mid).abs() < 1e-5,
             "{mid:?} vs {expected_mid}"
         );
+
+        // External ITU-R BT.1886 / zscale reference vectors below BT.2390 knee (KS ~ 88.2 nits).
+        let pq = hdr_cases[0];
+        for (rel_lin, expected_sdr) in [
+            (0.00_f64, 0.0000_f64),
+            (0.01_f64, 0.1468_f64),
+            (0.05_f64, 0.2870_f64),
+            (0.18_f64, 0.4894_f64),
+        ] {
+            let pq_code = pq_oetf((rel_lin * SDR_WHITE_NITS) / 10_000.0);
+            let out = apply_output_color(
+                [pq_code; 3],
+                pq,
+                OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
+                ColorGrade::IDENTITY,
+            );
+            assert!(
+                (out[0] - expected_sdr).abs() < 5e-4,
+                "PQ rel_lin={rel_lin} -> {} (expected ~{expected_sdr})",
+                out[0]
+            );
+        }
+
+        // Wide-gamut BT.2020 SDR neutral ramp round-trips cleanly without gamma shift.
+        let bt2020_sdr = hdr_cases[2];
+        for v in [0.05_f64, 0.18, 0.5, 0.85] {
+            let out = apply_output_color(
+                [v; 3],
+                bt2020_sdr,
+                OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390),
+                ColorGrade::IDENTITY,
+            );
+            assert!(
+                (out[0] - v).abs() < 1e-6,
+                "BT.2020 SDR neutral {v} shifted to {}",
+                out[0]
+            );
+        }
 
         // Precomputed BT.2390 constants match pq_oetf evaluation to f64 precision.
         let e_max = pq_oetf(HDR_PEAK_NITS / 10_000.0);

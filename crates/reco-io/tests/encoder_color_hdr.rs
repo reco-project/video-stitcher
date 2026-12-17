@@ -21,9 +21,9 @@ use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkInput};
 use reco_core::source::FrameSource;
 #[cfg(feature = "gpu")]
 use reco_io::ReplayConfig;
-use reco_io::ffmpeg::ColorMetadata;
 use reco_io::ffmpeg::decoder::VideoDecoder;
 use reco_io::ffmpeg::encoder::{EncodeError, EncoderConfig, VideoEncoder};
+use reco_io::ffmpeg::{ColorMetadata, HdrStaticMetadata};
 #[cfg(feature = "gpu")]
 use reco_io::output::Codec;
 use reco_io::output::{BitDepth, BitDepthPolicy, Container, Quality, ToneMapPolicy};
@@ -36,12 +36,14 @@ const HLG_META: ColorMetadata = ColorMetadata {
     primaries: Some(Primaries::BT2020),
     transfer: Some(Transfer::ARIB_STD_B67),
     space: Some(Space::BT2020NCL),
+    hdr_static: HdrStaticMetadata::empty(),
 };
 
 const PQ_META: ColorMetadata = ColorMetadata {
     primaries: Some(Primaries::BT2020),
     transfer: Some(Transfer::SMPTE2084),
     space: Some(Space::BT2020NCL),
+    hdr_static: HdrStaticMetadata::empty(),
 };
 
 const HLG_TAGS: &[&str] = &[
@@ -421,6 +423,7 @@ fn rendered_vs_raw_color_labeling_swscale_matrices_and_hdr_container_boxes() {
         primaries: Some(Primaries::BT2020),
         transfer: Some(Transfer::ARIB_STD_B67),
         space: None,
+        ..Default::default()
     };
     let p = dir.path().join("partial_hdr.mp4");
     let mut sink = VideoEncoder::open_rendered(
@@ -588,6 +591,7 @@ fn p010_config(transfer: Transfer) -> EncoderConfig {
             primaries: Some(Primaries::BT2020),
             transfer: Some(transfer),
             space: Some(Space::BT2020NCL),
+            ..Default::default()
         },
         ..Default::default()
     }
@@ -1538,5 +1542,166 @@ fn explicit_main10_vaapi_upload() {
         },
         "hevc_vaapi",
         b"hev1",
+    );
+}
+
+#[test]
+fn hdr10_static_metadata_survives_file_probe_and_mp4_passthrough_encode() {
+    if !software_main10_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("hdr10_in.mp4");
+    run_cmd(
+        Command::new("ffmpeg").args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x408040:s=128x128:r=30:d=0.1",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "log-level=error:hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=850,203",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+            src_path.to_str().unwrap(),
+        ]),
+    );
+
+    let source = FileSource::open_host(
+        &[FileInput::single(&src_path)],
+        reco_core::calibration::FrameSync::ZERO,
+        true,
+    )
+    .expect("open HDR10 source");
+    let probed = source.color_metadata();
+    assert!(probed.is_hdr());
+    assert!(
+        probed.hdr_static.has_mastering_display(),
+        "expected mdcv from HDR10 source"
+    );
+    assert!(
+        probed.hdr_static.has_content_light(),
+        "expected clli from HDR10 source"
+    );
+
+    let out_path = dir.path().join("hdr10_out.mp4");
+    let mut cfg = p010_config(Transfer::SMPTE2084);
+    cfg.software_only = true;
+    cfg.color_metadata = probed;
+    let mut enc = VideoEncoder::open_rendered(&out_path, 128, 128, (30, 1), &cfg)
+        .expect("open 10-bit HEVC encoder");
+    let y = vec![512u16 << 6; 128 * 128];
+    let uv = vec![512u16 << 6; 128 * 64];
+    let mut p010 = Vec::with_capacity((y.len() + uv.len()) * 2);
+    for &sample in y.iter().chain(uv.iter()) {
+        p010.extend_from_slice(&sample.to_ne_bytes());
+    }
+    for i in 0..3i64 {
+        enc.consume(OutputFrame {
+            data: &p010,
+            width: 128,
+            height: 128,
+            pts_us: Some(i * 33_333),
+            format: PixelFormat::P010,
+        })
+        .expect("deliver P010 frame");
+    }
+    OutputSink::finish(&mut enc).expect("finish HDR10 output");
+
+    // Verify container-level mdcv + clli survive on the emitted MP4 stream.
+    let probe_out = String::from_utf8(run_cmd(Command::new("ffprobe").args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream_side_data",
+        out_path.to_str().unwrap(),
+    ])))
+    .unwrap();
+    assert!(
+        probe_out.contains("Mastering display metadata"),
+        "expected mdcv on output stream, got:\n{probe_out}"
+    );
+    assert!(
+        probe_out.contains("Content light level metadata"),
+        "expected clli on output stream, got:\n{probe_out}"
+    );
+    assert!(
+        probe_out.contains("max_content=850") && probe_out.contains("max_average=203"),
+        "expected MaxCLL=850 MaxFALL=203 on output stream, got:\n{probe_out}"
+    );
+
+    // Re-probing the emitted MP4 captures container-level mdcv + clli directly.
+    let reopened = FileSource::open_host(
+        &[FileInput::single(&out_path)],
+        reco_core::calibration::FrameSync::ZERO,
+        true,
+    )
+    .expect("reopen emitted HDR10 MP4");
+    assert_eq!(reopened.color_metadata().hdr_static, probed.hdr_static);
+
+    // Chained segments with conflicting MaxCLL (850 vs 1100) must drop clli while keeping mdcv,
+    // even when a second camera still carries MaxCLL=850.
+    let src_1100 = dir.path().join("hdr10_in_1100.mp4");
+    run_cmd(
+        Command::new("ffmpeg").args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x408040:s=128x128:r=30:d=0.1",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "log-level=error:hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1100,203",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+            src_1100.to_str().unwrap(),
+        ]),
+    );
+    let chained = FileSource::open_host(
+        &[
+            FileInput::from_segments(vec![src_path.clone(), src_1100.clone()]).unwrap(),
+            FileInput::from_segments(vec![src_path.clone(), src_path.clone()]).unwrap(),
+        ],
+        reco_core::calibration::FrameSync::ZERO,
+        true,
+    )
+    .expect("open chained HDR10 stereo source");
+    let chained_hdr = chained.color_metadata().hdr_static;
+    assert!(
+        chained_hdr.has_mastering_display(),
+        "matching mdcv should survive chained conflict"
+    );
+    assert!(
+        !chained_hdr.has_content_light(),
+        "conflicting MaxCLL across chained segments must drop clli"
     );
 }
