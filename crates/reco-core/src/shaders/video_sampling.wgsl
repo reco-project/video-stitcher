@@ -378,6 +378,60 @@ fn bt1886_inv_eotf(l: f32) -> f32 {
     return clamp(safe_pow(clamp(l, 0.0, 1.0), 1.0 / 2.4), 0.0, 1.0);
 }
 
+// Smooth quadratic highlight desaturation knee for linear channels exceeding SDR white (1.0).
+// C1-continuous with zero derivative at `peak == 1.0` (SYNC_WITH `render/color.rs`).
+const HIGHLIGHT_DESAT_KNEE: f32 = 12.0;
+
+// Common-space BT.709 gamut & highlight mapping from source-primary SDR-white-normalized
+// linear light into BT.709 `[0, 1]^3` (SYNC_WITH `render/color.rs`).
+//
+// 1. In-gamut pixels (`0 <= rgb709 <= 1`) pass through unchanged.
+// 2. Negative BT.709 excursions (`min < 0`, wide-gamut BT.2020 colors only) project
+//    linearly toward the non-negative BT.2020 source vector so warm reds keep `B == 0`
+//    instead of shifting toward magenta.
+// 3. Linear channels exceeding `1.0` roll smoothly toward white via `d^2 / (d^2 + K)`,
+//    avoiding both hard peak-normalization clipping and steep gamut-corner jumps.
+fn map_to_bt709_sdr(rgb_src: vec3<f32>, is_bt2020: bool) -> vec3<f32> {
+    var rgb709 = rgb_src;
+    if is_bt2020 {
+        rgb709 = vec3<f32>(
+            1.6604910 * rgb_src.r - 0.5876411 * rgb_src.g - 0.0728499 * rgb_src.b,
+            -0.1245505 * rgb_src.r + 1.1328999 * rgb_src.g - 0.0083494 * rgb_src.b,
+            -0.0181508 * rgb_src.r - 0.1005789 * rgb_src.g + 1.1187297 * rgb_src.b,
+        );
+    }
+
+    var rgb_pos = rgb709;
+    if min(rgb709.r, min(rgb709.g, rgb709.b)) < 0.0 {
+        let anchor = max(rgb_src, vec3<f32>(0.0));
+        var alpha = 0.0;
+        let dr = anchor.r - rgb709.r;
+        if rgb709.r < 0.0 && dr > 1e-7 {
+            alpha = max(alpha, -rgb709.r / dr);
+        }
+        let dg = anchor.g - rgb709.g;
+        if rgb709.g < 0.0 && dg > 1e-7 {
+            alpha = max(alpha, -rgb709.g / dg);
+        }
+        let db = anchor.b - rgb709.b;
+        if rgb709.b < 0.0 && db > 1e-7 {
+            alpha = max(alpha, -rgb709.b / db);
+        }
+        alpha = clamp(alpha, 0.0, 1.0);
+        rgb_pos = max(rgb709 + alpha * (anchor - rgb709), vec3<f32>(0.0));
+    }
+
+    let peak = max(rgb_pos.r, max(rgb_pos.g, rgb_pos.b));
+    if peak <= 1.0 {
+        return clamp(rgb_pos, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let d = peak - 1.0;
+    let d2 = d * d;
+    let g_desat = d2 / (d2 + HIGHLIGHT_DESAT_KNEE);
+    let rgb_norm = rgb_pos / peak;
+    return clamp(rgb_norm + g_desat * (vec3<f32>(1.0) - rgb_norm), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn soft_gamut_clip(rgb_in: vec3<f32>, luma_w: vec3<f32>, peak_lin: f32) -> vec3<f32> {
     var rgb = rgb_in;
     let y = clamp(dot(rgb, luma_w), 0.0, peak_lin);
@@ -473,60 +527,50 @@ fn apply_output_color(
         }
     }
 
-    var rgb_nits: vec3<f32>;
-    if transfer == 1u {
-        rgb_nits = vec3<f32>(pq_eotf(c.r), pq_eotf(c.g), pq_eotf(c.b)) * 10000.0;
-    } else if transfer == 2u {
-        let scene = vec3<f32>(hlg_inv_oetf(c.r), hlg_inv_oetf(c.g), hlg_inv_oetf(c.b));
-        let ys = dot(scene, luma_w);
-        let gain = safe_pow(ys, 0.2);
-        rgb_nits = scene * (HDR_PEAK_NITS * gain);
-    } else {
-        rgb_nits = vec3<f32>(bt1886_eotf(c.r), bt1886_eotf(c.g), bt1886_eotf(c.b)) * SDR_WHITE_NITS;
-    }
-
-    var rgb_sdr: vec3<f32>;
+    var rgb_src_sdr: vec3<f32>;
     if transfer == 0u {
-        rgb_sdr = rgb_nits / SDR_WHITE_NITS;
+        rgb_src_sdr = vec3<f32>(bt1886_eotf(c.r), bt1886_eotf(c.g), bt1886_eotf(c.b));
     } else {
+        var rgb_nits: vec3<f32>;
+        if transfer == 1u {
+            rgb_nits = vec3<f32>(pq_eotf(c.r), pq_eotf(c.g), pq_eotf(c.b)) * 10000.0;
+        } else {
+            let scene = vec3<f32>(hlg_inv_oetf(c.r), hlg_inv_oetf(c.g), hlg_inv_oetf(c.b));
+            let ys = dot(scene, luma_w);
+            let gain = safe_pow(ys, 0.2);
+            rgb_nits = scene * (HDR_PEAK_NITS * gain);
+        }
         let y_in = dot(rgb_nits, luma_w);
         if y_in <= 0.0 {
-            rgb_sdr = vec3<f32>(0.0);
+            rgb_src_sdr = vec3<f32>(0.0);
         } else {
             var scale: f32;
             if op == 1u {
                 let e1 = clamp(pq_oetf(min(y_in / 10000.0, 1.0)) / BT2390_E_MAX, 0.0, 1.0);
-                var e2 = e1;
-                if e1 >= BT2390_KS {
+                if e1 < BT2390_KS {
+                    scale = 1.0 / SDR_WHITE_NITS;
+                } else {
                     let t = clamp((e1 - BT2390_KS) / (1.0 - BT2390_KS), 0.0, 1.0);
                     let t2 = t * t;
                     let t3 = t2 * t;
-                    e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * BT2390_KS
+                    let e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * BT2390_KS
                         + (t3 - 2.0 * t2 + t) * (1.0 - BT2390_KS)
                         + (-2.0 * t3 + 3.0 * t2) * BT2390_MAX_LUM;
+                    let y_out_nits = pq_eotf(e2 * BT2390_E_MAX) * 10000.0;
+                    scale = (y_out_nits / y_in) / SDR_WHITE_NITS;
                 }
-                let y_out_nits = pq_eotf(e2 * BT2390_E_MAX) * 10000.0;
-                scale = (y_out_nits / y_in) / SDR_WHITE_NITS;
             } else {
                 let l_in = y_in / SDR_WHITE_NITS;
                 let l_white = HDR_PEAK_NITS / SDR_WHITE_NITS;
                 let l_out = clamp(l_in * (1.0 + l_in / (l_white * l_white)) / (1.0 + l_in), 0.0, 1.0);
                 scale = l_out / y_in;
             }
-            rgb_sdr = rgb_nits * scale;
+            rgb_src_sdr = rgb_nits * scale;
         }
     }
 
-    if is_bt2020 {
-        rgb_sdr = vec3<f32>(
-            1.6604910 * rgb_sdr.r - 0.5876411 * rgb_sdr.g - 0.0728499 * rgb_sdr.b,
-            -0.1245505 * rgb_sdr.r + 1.1328999 * rgb_sdr.g - 0.0083494 * rgb_sdr.b,
-            -0.0181508 * rgb_sdr.r - 0.1005789 * rgb_sdr.g + 1.1187297 * rgb_sdr.b,
-        );
-    }
-
+    var rgb_sdr = map_to_bt709_sdr(rgb_src_sdr, is_bt2020);
     let bt709_luma = vec3<f32>(0.2126, 0.7152, 0.0722);
-    rgb_sdr = soft_gamut_clip(rgb_sdr, bt709_luma, 1.0);
 
     if color_grading {
         rgb_sdr = apply_color_grade_linear(rgb_sdr, grade_gain_contrast, grade_tone_chroma, bt709_luma, 1.0);

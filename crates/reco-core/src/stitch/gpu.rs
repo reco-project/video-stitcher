@@ -3192,7 +3192,7 @@ mod tests {
             crate::projection::CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
             Framing::default(),
         );
-        let patches: [[u16; 3]; 8] = [
+        let patches: [[u16; 3]; 14] = [
             [64, 512, 512],  // black
             [300, 512, 512], // shadow
             [502, 512, 512], // midtone
@@ -3201,6 +3201,12 @@ mod tests {
             [385, 221, 920], // saturated red
             [680, 180, 220], // saturated green
             [240, 910, 480], // saturated blue
+            [271, 657, 533], // near-boundary in-gamut blue
+            [280, 666, 541], // saturated blue gamut edge
+            [698, 228, 257], // bright out-of-gamut green-cyan edge
+            [564, 533, 452], // near-zero residual in-gamut cyan
+            [611, 485, 426], // bright out-of-gamut green edge
+            [674, 612, 396], // high-luma HLG cyan-blue edge
         ];
         let pose = RenderPose::default();
 
