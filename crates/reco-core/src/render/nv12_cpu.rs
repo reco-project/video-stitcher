@@ -1,7 +1,13 @@
-//! CPU RGBA -> NV12 conversion mirroring `shaders/rgba_to_nv12.wgsl`.
+//! CPU RGBA/RGB -> NV12 & YUV420P conversion mirroring `shaders/rgba_to_nv12.wgsl`.
 
 use super::color::YuvColor;
 use thiserror::Error;
+
+/// Minimum output pixels before parallelizing standalone `rgba_to_nv12_with_color_into`.
+const PARALLEL_PIXEL_THRESHOLD: usize = 65_536;
+
+/// Row stripe height for parallel conversion (must be even for 4:2:0 chroma pairs).
+const STRIPE_ROWS: usize = 32;
 
 /// Errors from CPU NV12 conversion.
 #[derive(Debug, Clone, Error)]
@@ -27,6 +33,280 @@ pub enum Nv12CpuError {
 /// NV12-legal dimensions for a viewport: width floored to a multiple of 4, height to 2.
 pub const fn nv12_dims(width: u32, height: u32) -> (u32, u32) {
     (width & !3, height & !1)
+}
+
+/// Pre-folded Q16 integer matrix coefficients for fast 8-bit RGB -> 8-bit YUV420 packing.
+#[derive(Clone, Copy)]
+struct FoldedYuvEncode {
+    y_off: i32,
+    yr: i32,
+    yg: i32,
+    yb: i32,
+    /// Chroma coefficients pre-divided by `8 * 255` in Q16 for the 6-tap `[1,2,1] x [1,1]` sum.
+    cb_r8: i32,
+    cb_g8: i32,
+    cb_b8: i32,
+    cr_r8: i32,
+    cr_g8: i32,
+    cr_b8: i32,
+}
+
+impl FoldedYuvEncode {
+    #[inline]
+    fn new(color: YuvColor) -> Self {
+        let ([kr, kg, kb], [cb_r, cb_g, cb_b], [cr_r, cr_g, cr_b]) =
+            super::color::yuv_encode_coefficients(color);
+        let (y_off, y_sc, c_sc) = super::color::yuv_encode_range(color);
+        let q16 = 65536.0_f64;
+        let y_k = f64::from(y_sc) / 255.0 * q16;
+        let c_k = f64::from(c_sc) / (8.0 * 255.0) * q16;
+        Self {
+            y_off: ((f64::from(y_off) + 0.5) * q16).round() as i32,
+            yr: (f64::from(kr) * y_k).round() as i32,
+            yg: (f64::from(kg) * y_k).round() as i32,
+            yb: (f64::from(kb) * y_k).round() as i32,
+            cb_r8: (f64::from(cb_r) * c_k).round() as i32,
+            cb_g8: (f64::from(cb_g) * c_k).round() as i32,
+            cb_b8: (f64::from(cb_b) * c_k).round() as i32,
+            cr_r8: (f64::from(cr_r) * c_k).round() as i32,
+            cr_g8: (f64::from(cr_g) * c_k).round() as i32,
+            cr_b8: (f64::from(cr_b) * c_k).round() as i32,
+        }
+    }
+
+    #[inline]
+    fn y_byte(self, r: u8, g: u8, b: u8) -> u8 {
+        let y =
+            (self.y_off + self.yr * i32::from(r) + self.yg * i32::from(g) + self.yb * i32::from(b))
+                >> 16;
+        y.clamp(0, 255) as u8
+    }
+
+    #[inline]
+    fn uv_bytes_from_sum8(self, sr: u32, sg: u32, sb: u32) -> (u8, u8) {
+        const CHROMA_MID_Q16: i32 = (128 * 65536) + 32768;
+        let (ir, ig, ib) = (sr as i32, sg as i32, sb as i32);
+        let u = ((CHROMA_MID_Q16 + self.cb_r8 * ir + self.cb_g8 * ig + self.cb_b8 * ib) >> 16)
+            .clamp(0, 255) as u8;
+        let v = ((CHROMA_MID_Q16 + self.cr_r8 * ir + self.cr_g8 * ig + self.cr_b8 * ib) >> 16)
+            .clamp(0, 255) as u8;
+        (u, v)
+    }
+}
+
+#[inline]
+fn convert_rgba_stripe_to_nv12(
+    rgba: &[u8],
+    stride_px: usize,
+    width: usize,
+    rows: usize,
+    enc: FoldedYuvEncode,
+    y_plane: &mut [u8],
+    uv_plane: &mut [u8],
+) {
+    debug_assert!(width >= 2 && width.is_multiple_of(2) && rows.is_multiple_of(2));
+    let stride_bytes = stride_px * 4;
+    for pair in 0..(rows / 2) {
+        let r0 = pair * 2;
+        let r1 = r0 + 1;
+        let src0 = &rgba[r0 * stride_bytes..r0 * stride_bytes + width * 4];
+        let src1 = &rgba[r1 * stride_bytes..r1 * stride_bytes + width * 4];
+        let (y0, y1) = y_plane[r0 * width..(r1 + 1) * width].split_at_mut(width);
+        let uv = &mut uv_plane[pair * width..(pair + 1) * width];
+
+        // Luma for both rows (auto-vectorizes cleanly).
+        for col in 0..width {
+            let i = col * 4;
+            y0[col] = enc.y_byte(src0[i], src0[i + 1], src0[i + 2]);
+            y1[col] = enc.y_byte(src1[i], src1[i + 1], src1[i + 2]);
+        }
+
+        // Cosited-left 6-tap chroma `[1, 2, 1]/4 x [1, 1]/2`.
+        // Left edge (x = 0, xp clamped to 0):
+        {
+            let sr = 3 * (u32::from(src0[0]) + u32::from(src1[0]))
+                + u32::from(src0[4])
+                + u32::from(src1[4]);
+            let sg = 3 * (u32::from(src0[1]) + u32::from(src1[1]))
+                + u32::from(src0[5])
+                + u32::from(src1[5]);
+            let sb = 3 * (u32::from(src0[2]) + u32::from(src1[2]))
+                + u32::from(src0[6])
+                + u32::from(src1[6]);
+            let (cu, cv) = enc.uv_bytes_from_sum8(sr, sg, sb);
+            uv[0] = cu;
+            uv[1] = cv;
+        }
+        // Interior even columns (x in 2..width, step 2; x+1 < width guaranteed since width is even).
+        for x in (2..width).step_by(2) {
+            let ip = (x - 1) * 4;
+            let ic = x * 4;
+            let in_ = (x + 1) * 4;
+            let sr = u32::from(src0[ip])
+                + 2 * u32::from(src0[ic])
+                + u32::from(src0[in_])
+                + u32::from(src1[ip])
+                + 2 * u32::from(src1[ic])
+                + u32::from(src1[in_]);
+            let sg = u32::from(src0[ip + 1])
+                + 2 * u32::from(src0[ic + 1])
+                + u32::from(src0[in_ + 1])
+                + u32::from(src1[ip + 1])
+                + 2 * u32::from(src1[ic + 1])
+                + u32::from(src1[in_ + 1]);
+            let sb = u32::from(src0[ip + 2])
+                + 2 * u32::from(src0[ic + 2])
+                + u32::from(src0[in_ + 2])
+                + u32::from(src1[ip + 2])
+                + 2 * u32::from(src1[ic + 2])
+                + u32::from(src1[in_ + 2]);
+            let (cu, cv) = enc.uv_bytes_from_sum8(sr, sg, sb);
+            uv[x] = cu;
+            uv[x + 1] = cv;
+        }
+    }
+}
+
+/// Pack a tightly packed RGB24 stripe (`width * rows * 3` bytes, even `width` & `rows`) into NV12.
+pub(crate) fn pack_rgb_stripe_to_nv12(
+    rgb: &[u8],
+    width: usize,
+    rows: usize,
+    color: YuvColor,
+    y_plane: &mut [u8],
+    uv_plane: &mut [u8],
+) {
+    debug_assert!(width >= 2 && width.is_multiple_of(2) && rows.is_multiple_of(2));
+    let enc = FoldedYuvEncode::new(color);
+    let row_bytes = width * 3;
+    for pair in 0..(rows / 2) {
+        let r0 = pair * 2;
+        let r1 = r0 + 1;
+        let src0 = &rgb[r0 * row_bytes..(r0 + 1) * row_bytes];
+        let src1 = &rgb[r1 * row_bytes..(r1 + 1) * row_bytes];
+        let (y0, y1) = y_plane[r0 * width..(r1 + 1) * width].split_at_mut(width);
+        let uv = &mut uv_plane[pair * width..(pair + 1) * width];
+
+        for col in 0..width {
+            let i = col * 3;
+            y0[col] = enc.y_byte(src0[i], src0[i + 1], src0[i + 2]);
+            y1[col] = enc.y_byte(src1[i], src1[i + 1], src1[i + 2]);
+        }
+
+        {
+            let sr = 3 * (u32::from(src0[0]) + u32::from(src1[0]))
+                + u32::from(src0[3])
+                + u32::from(src1[3]);
+            let sg = 3 * (u32::from(src0[1]) + u32::from(src1[1]))
+                + u32::from(src0[4])
+                + u32::from(src1[4]);
+            let sb = 3 * (u32::from(src0[2]) + u32::from(src1[2]))
+                + u32::from(src0[5])
+                + u32::from(src1[5]);
+            let (cu, cv) = enc.uv_bytes_from_sum8(sr, sg, sb);
+            uv[0] = cu;
+            uv[1] = cv;
+        }
+        for x in (2..width).step_by(2) {
+            let ip = (x - 1) * 3;
+            let ic = x * 3;
+            let in_ = (x + 1) * 3;
+            let sr = u32::from(src0[ip])
+                + 2 * u32::from(src0[ic])
+                + u32::from(src0[in_])
+                + u32::from(src1[ip])
+                + 2 * u32::from(src1[ic])
+                + u32::from(src1[in_]);
+            let sg = u32::from(src0[ip + 1])
+                + 2 * u32::from(src0[ic + 1])
+                + u32::from(src0[in_ + 1])
+                + u32::from(src1[ip + 1])
+                + 2 * u32::from(src1[ic + 1])
+                + u32::from(src1[in_ + 1]);
+            let sb = u32::from(src0[ip + 2])
+                + 2 * u32::from(src0[ic + 2])
+                + u32::from(src0[in_ + 2])
+                + u32::from(src1[ip + 2])
+                + 2 * u32::from(src1[ic + 2])
+                + u32::from(src1[in_ + 2]);
+            let (cu, cv) = enc.uv_bytes_from_sum8(sr, sg, sb);
+            uv[x] = cu;
+            uv[x + 1] = cv;
+        }
+    }
+}
+
+/// Pack a tightly packed RGB24 stripe (`width * rows * 3` bytes, even `width` & `rows`) into planar YUV420P.
+pub(crate) fn pack_rgb_stripe_to_yuv420p(
+    rgb: &[u8],
+    width: usize,
+    rows: usize,
+    color: YuvColor,
+    y_plane: &mut [u8],
+    u_plane: &mut [u8],
+    v_plane: &mut [u8],
+) {
+    debug_assert!(width >= 2 && width.is_multiple_of(2) && rows.is_multiple_of(2));
+    let enc = FoldedYuvEncode::new(color);
+    let row_bytes = width * 3;
+    let cw = width / 2;
+    for pair in 0..(rows / 2) {
+        let r0 = pair * 2;
+        let r1 = r0 + 1;
+        let src0 = &rgb[r0 * row_bytes..(r0 + 1) * row_bytes];
+        let src1 = &rgb[r1 * row_bytes..(r1 + 1) * row_bytes];
+        let (y0, y1) = y_plane[r0 * width..(r1 + 1) * width].split_at_mut(width);
+        let u_row = &mut u_plane[pair * cw..(pair + 1) * cw];
+        let v_row = &mut v_plane[pair * cw..(pair + 1) * cw];
+
+        for col in 0..width {
+            let i = col * 3;
+            y0[col] = enc.y_byte(src0[i], src0[i + 1], src0[i + 2]);
+            y1[col] = enc.y_byte(src1[i], src1[i + 1], src1[i + 2]);
+        }
+
+        {
+            let sr = 3 * (u32::from(src0[0]) + u32::from(src1[0]))
+                + u32::from(src0[3])
+                + u32::from(src1[3]);
+            let sg = 3 * (u32::from(src0[1]) + u32::from(src1[1]))
+                + u32::from(src0[4])
+                + u32::from(src1[4]);
+            let sb = 3 * (u32::from(src0[2]) + u32::from(src1[2]))
+                + u32::from(src0[5])
+                + u32::from(src1[5]);
+            let (cu, cv) = enc.uv_bytes_from_sum8(sr, sg, sb);
+            u_row[0] = cu;
+            v_row[0] = cv;
+        }
+        for c in 1..cw {
+            let x = c * 2;
+            let ip = (x - 1) * 3;
+            let ic = x * 3;
+            let in_ = (x + 1) * 3;
+            let sr = u32::from(src0[ip])
+                + 2 * u32::from(src0[ic])
+                + u32::from(src0[in_])
+                + u32::from(src1[ip])
+                + 2 * u32::from(src1[ic])
+                + u32::from(src1[in_]);
+            let sg = u32::from(src0[ip + 1])
+                + 2 * u32::from(src0[ic + 1])
+                + u32::from(src0[in_ + 1])
+                + u32::from(src1[ip + 1])
+                + 2 * u32::from(src1[ic + 1])
+                + u32::from(src1[in_ + 1]);
+            let sb = u32::from(src0[ip + 2])
+                + 2 * u32::from(src0[ic + 2])
+                + u32::from(src0[in_ + 2])
+                + u32::from(src1[ip + 2])
+                + 2 * u32::from(src1[ic + 2])
+                + u32::from(src1[in_ + 2]);
+            let (cu, cv) = enc.uv_bytes_from_sum8(sr, sg, sb);
+            u_row[c] = cu;
+            v_row[c] = cv;
+        }
+    }
 }
 
 /// Convert sRGB-domain RGBA bytes to BT.709 limited-range NV12.
@@ -68,37 +348,49 @@ pub fn rgba_to_nv12_with_color_into(
     let y_size = w * h;
     out.resize(y_size + y_size / 2, 0);
     let (y_plane, uv_plane) = out.split_at_mut(y_size);
-    let px = |x: usize, y: usize| {
-        let i = (y * stride + x) * 4;
-        [
-            rgba[i] as f32 / 255.0,
-            rgba[i + 1] as f32 / 255.0,
-            rgba[i + 2] as f32 / 255.0,
-        ]
+    let enc = FoldedYuvEncode::new(color);
+
+    let workers = if y_size >= PARALLEL_PIXEL_THRESHOLD {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(h.div_ceil(STRIPE_ROWS))
+    } else {
+        1
     };
-    let ([kr, kg, kb], [cb_r, cb_g, _], [_, cr_g, cr_b]) =
-        super::color::yuv_encode_coefficients(color);
-    let (y_off, y_sc, c_sc) = super::color::yuv_encode_range(color);
-    let q = |v: f32| (v + 0.5).clamp(0.0, 255.0) as u8;
-    for row in 0..h {
-        for col in 0..w {
-            let [r, g, b] = px(col, row);
-            y_plane[row * w + col] = q(y_off + y_sc * (kr * r + kg * g + kb * b));
-        }
-        if row.is_multiple_of(2) {
-            for x in (0..w).step_by(2) {
-                let (xp, xn) = (x.saturating_sub(1), (x + 1).min(w - 1));
-                let (t0, t1, t2) = (px(xp, row), px(x, row), px(xn, row));
-                let (b0, b1, b2) = (px(xp, row + 1), px(x, row + 1), px(xn, row + 1));
-                let [r, g, b] = std::array::from_fn(|k| {
-                    ((t0[k] + 2.0 * t1[k] + t2[k]) + (b0[k] + 2.0 * b1[k] + b2[k])) * 0.125
-                });
-                let uv = (row / 2) * w + x;
-                uv_plane[uv] = q(128.0 + c_sc * (cb_r * r + cb_g * g + 0.5 * b));
-                uv_plane[uv + 1] = q(128.0 + c_sc * (0.5 * r + cr_g * g + cr_b * b));
+
+    if workers <= 1 {
+        convert_rgba_stripe_to_nv12(rgba, stride, w, h, enc, y_plane, uv_plane);
+        return Ok(());
+    }
+
+    let y_chunks = y_plane.chunks_mut(STRIPE_ROWS * w);
+    let uv_chunks = uv_plane.chunks_mut((STRIPE_ROWS / 2) * w);
+    let stripes = std::sync::Mutex::new(y_chunks.zip(uv_chunks).enumerate());
+    let run_worker = || loop {
+        let next = {
+            let mut guard = stripes.lock().unwrap_or_else(|e| e.into_inner());
+            guard.next()
+        };
+        let Some((idx, (y_band, uv_band))) = next else {
+            break;
+        };
+        let start_row = idx * STRIPE_ROWS;
+        let rows = y_band.len() / w;
+        let src = &rgba[start_row * stride * 4..(start_row + rows) * stride * 4];
+        convert_rgba_stripe_to_nv12(src, stride, w, rows, enc, y_band, uv_band);
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..workers.saturating_sub(1) {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, run_worker)
+                .is_err()
+            {
+                break;
             }
         }
-    }
+        run_worker();
+    });
     Ok(())
 }
 
@@ -170,6 +462,67 @@ mod tests {
             ),
             ((1920, 1080), (1920, 1080), (0, 2))
         );
+    }
+
+    #[test]
+    fn parallel_rgba_to_nv12_and_planar_pack_match_scalar() {
+        let (w, h, mut st) = (320usize, 256usize, 0xCAFE_BABEu32);
+        let mut rgba = vec![0u8; w * h * 4];
+        let mut rgb = vec![0u8; w * h * 3];
+        for i in 0..(w * h) {
+            for c in 0..3 {
+                st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let b = (st >> 24) as u8;
+                rgba[i * 4 + c] = b;
+                rgb[i * 3 + c] = b;
+            }
+            rgba[i * 4 + 3] = 255;
+        }
+        let mut par = Vec::new();
+        rgba_to_nv12_with_color_into(
+            &rgba,
+            w as u32,
+            w as u32,
+            h as u32,
+            YuvColor::default(),
+            &mut par,
+        )
+        .unwrap();
+        let mut seq = vec![0u8; w * h * 3 / 2];
+        let (sy, suv) = seq.split_at_mut(w * h);
+        convert_rgba_stripe_to_nv12(
+            &rgba,
+            w,
+            w,
+            h,
+            FoldedYuvEncode::new(YuvColor::default()),
+            sy,
+            suv,
+        );
+        assert_eq!(par, seq);
+
+        let mut nv_from_rgb = vec![0u8; w * h * 3 / 2];
+        let (ry, ruv) = nv_from_rgb.split_at_mut(w * h);
+        pack_rgb_stripe_to_nv12(&rgb, w, h, YuvColor::default(), ry, ruv);
+        assert_eq!(nv_from_rgb, seq);
+
+        let mut y_p = vec![0u8; w * h];
+        let mut u_p = vec![0u8; w * h / 4];
+        let mut v_p = vec![0u8; w * h / 4];
+        pack_rgb_stripe_to_yuv420p(
+            &rgb,
+            w,
+            h,
+            YuvColor::default(),
+            &mut y_p,
+            &mut u_p,
+            &mut v_p,
+        );
+        assert_eq!(y_p, &seq[..w * h]);
+        for i in 0..(w * h / 4) {
+            assert_eq!(u_p[i], seq[w * h + i * 2]);
+            assert_eq!(v_p[i], seq[w * h + i * 2 + 1]);
+        }
     }
 
     #[test]

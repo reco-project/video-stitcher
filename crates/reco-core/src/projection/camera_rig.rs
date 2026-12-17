@@ -302,7 +302,7 @@ pub struct NormalizedKb4 {
     #[cfg(feature = "gpu")]
     pub(crate) correction: f64,
     pub(crate) max_theta: f64,
-    scaled_distortion: [f64; 4],
+    pub(crate) scaled_distortion: [f64; 4],
     inverse: Option<crate::lens::inverse::Inverse>,
 }
 

@@ -289,7 +289,7 @@ const BT2020_LUMA: [f64; 3] = [0.2627, 0.6780, 0.0593];
 /// BT.2020 passthrough (including SDR wide gamut) grades in BT.2020; tone-mapped
 /// HDR-to-SDR outputs convert to BT.709 before grading.
 #[inline]
-const fn grading_luma_weights(color: YuvColor, mode: OutputColorMode) -> [f64; 3] {
+pub(crate) const fn grading_luma_weights(color: YuvColor, mode: OutputColorMode) -> [f64; 3] {
     let tone_map_sdr = matches!(mode, OutputColorMode::ToneMapSdr(_)) && color.is_hdr();
     if matches!(color.primaries, ColorPrimaries::Bt2020) && !tone_map_sdr {
         BT2020_LUMA
@@ -305,13 +305,13 @@ const fn grading_luma_weights(color: YuvColor, mode: OutputColorMode) -> [f64; 3
 /// the exact [`ColorGrade::is_identity`] bypass decision.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PreparedColorGrade {
-    is_identity: bool,
-    gain: [f64; 3],
-    contrast: f64,
-    highlights: f64,
-    shadows_scaled: f64,
-    sat_base: f64,
-    vibrance: f64,
+    pub(crate) is_identity: bool,
+    pub(crate) gain: [f64; 3],
+    pub(crate) contrast: f64,
+    pub(crate) highlights: f64,
+    pub(crate) shadows_scaled: f64,
+    pub(crate) sat_base: f64,
+    pub(crate) vibrance: f64,
 }
 
 impl PreparedColorGrade {
@@ -472,23 +472,23 @@ const BT709_ALPHA: f64 = 1.09929682680944;
 const BT709_BETA: f64 = 0.018053968510807;
 const BT709_BETA_LIN: f64 = 4.5 * BT709_BETA;
 
-const HDR_PEAK_NITS: f64 = 1000.0;
-const SDR_WHITE_NITS: f64 = 203.0;
+pub(crate) const HDR_PEAK_NITS: f64 = 1000.0;
+pub(crate) const SDR_WHITE_NITS: f64 = 203.0;
 // Precomputed HLG scene-linear value at ITU-R BT.2408 SDR diffuse white (E = 0.75):
 //   HLG_SDR_WHITE = hlg_inv_oetf(0.75)
-const HLG_SDR_WHITE: f64 = 0.264_962_559_786_400_15;
-const PQ_PEAK_LIN: f64 = 10_000.0 / SDR_WHITE_NITS;
-const HLG_PEAK_LIN: f64 = 1.0 / HLG_SDR_WHITE;
+pub(crate) const HLG_SDR_WHITE: f64 = 0.264_962_559_786_400_15;
+pub(crate) const PQ_PEAK_LIN: f64 = 10_000.0 / SDR_WHITE_NITS;
+pub(crate) const HLG_PEAK_LIN: f64 = 1.0 / HLG_SDR_WHITE;
 // Precomputed ITU-R BT.2390 constants for HDR_PEAK_NITS = 1000.0, SDR_WHITE_NITS = 203.0:
 //   E_MAX   = pq_oetf(1000.0 / 10_000.0)
 //   MAX_LUM = pq_oetf(203.0 / 10_000.0) / E_MAX
 //   KS      = 1.5 * MAX_LUM - 0.5
-const BT2390_E_MAX: f64 = 0.751_827_096_247_041;
-const BT2390_MAX_LUM: f64 = 0.772_370_248_346_042_2;
-const BT2390_KS: f64 = 0.658_555_372_519_063_4;
+pub(crate) const BT2390_E_MAX: f64 = 0.751_827_096_247_041;
+pub(crate) const BT2390_MAX_LUM: f64 = 0.772_370_248_346_042_2;
+pub(crate) const BT2390_KS: f64 = 0.658_555_372_519_063_4;
 
 #[inline]
-fn pq_eotf(e: f64) -> f64 {
+pub(crate) fn pq_eotf(e: f64) -> f64 {
     if e <= 0.0 {
         return 0.0;
     }
@@ -516,7 +516,7 @@ pub(crate) fn pq_oetf(l: f64) -> f64 {
 }
 
 #[inline]
-fn hlg_inv_oetf(e: f64) -> f64 {
+pub(crate) fn hlg_inv_oetf(e: f64) -> f64 {
     if e <= 0.0 {
         0.0
     } else if e <= 0.5 {
@@ -538,7 +538,7 @@ pub(crate) fn hlg_oetf(l: f64) -> f64 {
 }
 
 #[inline]
-fn bt709_eotf(e: f64) -> f64 {
+pub(crate) fn bt709_eotf(e: f64) -> f64 {
     if e <= 0.0 {
         0.0
     } else if e < BT709_BETA_LIN {
@@ -561,7 +561,7 @@ pub(crate) fn bt709_oetf(l: f64) -> f64 {
 
 /// Reference zero-black ITU-R BT.1886 EOTF for display-referred SDR luminance.
 #[inline]
-fn bt1886_eotf(e: f64) -> f64 {
+pub(crate) fn bt1886_eotf(e: f64) -> f64 {
     if e <= 0.0 {
         0.0
     } else {
@@ -571,7 +571,7 @@ fn bt1886_eotf(e: f64) -> f64 {
 
 /// Reference zero-black inverse ITU-R BT.1886 EOTF for display-referred SDR encoding.
 #[inline]
-fn bt1886_inv_eotf(l: f64) -> f64 {
+pub(crate) fn bt1886_inv_eotf(l: f64) -> f64 {
     if l <= 0.0 {
         0.0
     } else {
@@ -638,8 +638,102 @@ fn map_to_bt709_sdr(rgb_src: [f64; 3], is_bt2020: bool) -> [f64; 3] {
     })
 }
 
+/// `f32` fast-path mirror of [`map_to_bt709_sdr`] for `stitch::cpu::fast_color`.
+#[inline(always)]
+pub(crate) fn map_to_bt709_sdr_f32(rgb_src: [f32; 3], is_bt2020: bool) -> [f32; 3] {
+    let rgb709 = if is_bt2020 {
+        let [r, g, b] = rgb_src;
+        [
+            1.660_491 * r - 0.587_641_1 * g - 0.072_849_9 * b,
+            -0.124_550_5 * r + 1.132_899_9 * g - 0.008_349_4 * b,
+            -0.018_150_8 * r - 0.100_578_9 * g + 1.118_729_7 * b,
+        ]
+    } else {
+        rgb_src
+    };
+
+    let rgb_pos = if rgb709[0].min(rgb709[1]).min(rgb709[2]) < 0.0 {
+        let anchor = [
+            rgb_src[0].max(0.0),
+            rgb_src[1].max(0.0),
+            rgb_src[2].max(0.0),
+        ];
+        let mut alpha = 0.0f32;
+        for i in 0..3 {
+            let d = anchor[i] - rgb709[i];
+            if rgb709[i] < 0.0 && d > 1e-7 {
+                alpha = alpha.max(-rgb709[i] / d);
+            }
+        }
+        let alpha = alpha.clamp(0.0, 1.0);
+        [
+            (rgb709[0] + alpha * (anchor[0] - rgb709[0])).max(0.0),
+            (rgb709[1] + alpha * (anchor[1] - rgb709[1])).max(0.0),
+            (rgb709[2] + alpha * (anchor[2] - rgb709[2])).max(0.0),
+        ]
+    } else {
+        rgb709
+    };
+
+    let peak = rgb_pos[0].max(rgb_pos[1]).max(rgb_pos[2]);
+    if peak <= 1.0 {
+        return [
+            rgb_pos[0].clamp(0.0, 1.0),
+            rgb_pos[1].clamp(0.0, 1.0),
+            rgb_pos[2].clamp(0.0, 1.0),
+        ];
+    }
+    let d = peak - 1.0;
+    let d2 = d * d;
+    let g_desat = d2 / (d2 + HIGHLIGHT_DESAT_KNEE as f32);
+    let inv_peak = 1.0 / peak;
+    [
+        (rgb_pos[0] * inv_peak + g_desat * (1.0 - rgb_pos[0] * inv_peak)).clamp(0.0, 1.0),
+        (rgb_pos[1] * inv_peak + g_desat * (1.0 - rgb_pos[1] * inv_peak)).clamp(0.0, 1.0),
+        (rgb_pos[2] * inv_peak + g_desat * (1.0 - rgb_pos[2] * inv_peak)).clamp(0.0, 1.0),
+    ]
+}
+
+static BT1886_INV_EOTF_LUT: OnceLock<[f32; BT709_LUT_LEN]> = OnceLock::new();
+
+/// Static quartic-knot (`u = l^(1/4)`) inverse BT.1886 table: `l^(1/2.4) = u^(5/3)` is C¹ smooth
+/// across `[0, 1]` with max interpolation error `< 2e-7` and zero per-frame heap allocation.
+#[inline]
+pub(crate) fn bt1886_inv_eotf_lut() -> &'static [f32; BT709_LUT_LEN] {
+    BT1886_INV_EOTF_LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            if i == BT709_LUT_SEGMENTS {
+                1.0
+            } else {
+                let u = i as f64 / BT709_LUT_SEGMENTS as f64;
+                let u2 = u * u;
+                bt1886_inv_eotf(u2 * u2) as f32
+            }
+        })
+    })
+}
+
+#[inline(always)]
+pub(crate) fn bt1886_inv_eotf_with_lut_f32(lut: &[f32; BT709_LUT_LEN], l: f32) -> f32 {
+    if l <= 0.0 || !l.is_finite() {
+        0.0
+    } else if l >= 1.0 {
+        1.0
+    } else {
+        let pos = l.sqrt().sqrt() * (BT709_LUT_SEGMENTS as f32);
+        let idx = pos as usize;
+        if idx >= BT709_LUT_SEGMENTS {
+            lut[BT709_LUT_SEGMENTS]
+        } else {
+            let frac = pos - idx as f32;
+            let y0 = lut[idx];
+            y0 + (lut[idx + 1] - y0) * frac
+        }
+    }
+}
+
 const BT709_LUT_SEGMENTS: usize = 1024;
-const BT709_LUT_LEN: usize = BT709_LUT_SEGMENTS + 1;
+pub(crate) const BT709_LUT_LEN: usize = BT709_LUT_SEGMENTS + 1;
 const BT709_EOTF_LUT_SCALE: f64 = BT709_LUT_SEGMENTS as f64 / (1.0 - BT709_BETA_LIN);
 const BT709_OETF_LUT_SCALE: f64 = BT709_LUT_SEGMENTS as f64 / (1.0 - BT709_BETA);
 
@@ -647,7 +741,7 @@ static BT709_EOTF_LUT: OnceLock<[f32; BT709_LUT_LEN]> = OnceLock::new();
 static BT709_OETF_LUT: OnceLock<[f32; BT709_LUT_LEN]> = OnceLock::new();
 
 #[inline]
-fn bt709_eotf_lut() -> &'static [f32; BT709_LUT_LEN] {
+pub(crate) fn bt709_eotf_lut() -> &'static [f32; BT709_LUT_LEN] {
     BT709_EOTF_LUT.get_or_init(|| {
         std::array::from_fn(|i| {
             if i == BT709_LUT_SEGMENTS {
@@ -662,7 +756,7 @@ fn bt709_eotf_lut() -> &'static [f32; BT709_LUT_LEN] {
 }
 
 #[inline]
-fn bt709_oetf_lut() -> &'static [f32; BT709_LUT_LEN] {
+pub(crate) fn bt709_oetf_lut() -> &'static [f32; BT709_LUT_LEN] {
     BT709_OETF_LUT.get_or_init(|| {
         std::array::from_fn(|i| {
             if i == BT709_LUT_SEGMENTS {
@@ -673,6 +767,52 @@ fn bt709_oetf_lut() -> &'static [f32; BT709_LUT_LEN] {
             }
         })
     })
+}
+
+#[inline(always)]
+pub(crate) fn bt709_eotf_with_lut_f32(lut: &[f32; BT709_LUT_LEN], e: f32) -> f32 {
+    const BETA_LIN_F32: f32 = BT709_BETA_LIN as f32;
+    const SCALE_F32: f32 = BT709_EOTF_LUT_SCALE as f32;
+    if e <= 0.0 || !e.is_finite() {
+        0.0
+    } else if e < BETA_LIN_F32 {
+        e * (1.0 / 4.5)
+    } else if e >= 1.0 {
+        1.0
+    } else {
+        let pos = (e - BETA_LIN_F32) * SCALE_F32;
+        let idx = pos as usize;
+        if idx >= BT709_LUT_SEGMENTS {
+            lut[BT709_LUT_SEGMENTS]
+        } else {
+            let frac = pos - idx as f32;
+            let y0 = lut[idx];
+            y0 + (lut[idx + 1] - y0) * frac
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn bt709_oetf_with_lut_f32(lut: &[f32; BT709_LUT_LEN], l: f32) -> f32 {
+    const BETA_F32: f32 = BT709_BETA as f32;
+    const SCALE_F32: f32 = BT709_OETF_LUT_SCALE as f32;
+    if l <= 0.0 || !l.is_finite() {
+        0.0
+    } else if l < BETA_F32 {
+        4.5 * l
+    } else if l >= 1.0 {
+        1.0
+    } else {
+        let pos = (l - BETA_F32) * SCALE_F32;
+        let idx = pos as usize;
+        if idx >= BT709_LUT_SEGMENTS {
+            lut[BT709_LUT_SEGMENTS]
+        } else {
+            let frac = pos - idx as f32;
+            let y0 = lut[idx];
+            y0 + (lut[idx + 1] - y0) * frac
+        }
+    }
 }
 
 #[inline]

@@ -4499,3 +4499,99 @@ fn detector_error_throttles_track_cameras_independently_and_reset_on_recovery() 
         })
     );
 }
+
+#[test]
+fn cpu_session_negotiates_planar_yuv420p_and_falls_back_to_nv12_for_mixed_sinks() {
+    type CapturedFmt = Arc<Mutex<Vec<(PixelFormat, Vec<u8>)>>>;
+    struct CaptureSink {
+        name: &'static str,
+        prefer_yuv420p: bool,
+        frames: CapturedFmt,
+    }
+    impl OutputSink for CaptureSink {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn prefers_yuv420p(&self) -> bool {
+            self.prefer_yuv420p
+        }
+        fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            self.frames
+                .lock()
+                .unwrap()
+                .push((frame.format, frame.data.to_vec()));
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let mut s = stereo_session();
+    let planar_out = Arc::new(Mutex::new(Vec::new()));
+    let nv12_out = Arc::new(Mutex::new(Vec::new()));
+    let mut y = vec![0u8; (W * H) as usize];
+    for (i, b) in y.iter_mut().enumerate() {
+        *b = 32 + ((i * 13) % 180) as u8;
+    }
+    let u = vec![96u8; ((W / 2) * (H / 2)) as usize];
+    let v = vec![164u8; ((W / 2) * (H / 2)) as usize];
+    let img = Arc::new(Yuv420pData {
+        size: (W, H),
+        y,
+        u,
+        v,
+    });
+    let frame = FrameSet::Yuv420p(vec![img.clone(), img]);
+
+    // 1. Only a planar-preferring sink attached -> receives PixelFormat::Yuv420p.
+    s.add_sink(
+        Box::new(CaptureSink {
+            name: "planar",
+            prefer_yuv420p: true,
+            frames: planar_out.clone(),
+        }),
+        SinkOptions::threaded(4),
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+
+    // 2. Attach an Nv12-only sink alongside -> both receive PixelFormat::Nv12.
+    s.add_sink(
+        Box::new(CaptureSink {
+            name: "nv12",
+            prefer_yuv420p: false,
+            frames: nv12_out.clone(),
+        }),
+        SinkOptions::threaded(4),
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(33_333))
+        .unwrap();
+    s.finish_sinks().unwrap();
+
+    let p_frames = planar_out.lock().unwrap();
+    let n_frames = nv12_out.lock().unwrap();
+    assert_eq!(p_frames.len(), 2);
+    assert_eq!(n_frames.len(), 1);
+    assert_eq!(p_frames[0].0, PixelFormat::Yuv420p);
+    assert_eq!(p_frames[1].0, PixelFormat::Nv12);
+    assert_eq!(n_frames[0].0, PixelFormat::Nv12);
+
+    // Verify planar Y/U/V bytes match NV12 Y and interleaved UV byte-for-byte.
+    let y_len = (W * H) as usize;
+    let uv_len = y_len / 4;
+    let planar_bytes = &p_frames[0].1;
+    let nv12_bytes = &p_frames[1].1;
+    assert_eq!(&planar_bytes[..y_len], &nv12_bytes[..y_len]);
+    let u_plane = &planar_bytes[y_len..y_len + uv_len];
+    let v_plane = &planar_bytes[y_len + uv_len..];
+    for i in 0..uv_len {
+        assert_eq!(u_plane[i], nv12_bytes[y_len + i * 2]);
+        assert_eq!(v_plane[i], nv12_bytes[y_len + i * 2 + 1]);
+    }
+}
