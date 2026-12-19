@@ -5,6 +5,7 @@ mod pose;
 mod render;
 mod run_loop;
 mod sinks;
+mod two_pass;
 mod types;
 
 #[cfg(test)]
@@ -16,7 +17,7 @@ pub use calibration::PreparedCoverage;
 pub use sinks::{SinkDelivery, SinkErrorPolicy, SinkOptions};
 pub use types::{
     FrameProgress, LookaheadMode, LookaheadStrategy, ProgressCallback, RunCompletion, RunPhase,
-    RunResult, SessionError, compute_frame_limit,
+    RunResult, SessionError, StackedReplayHostRecorder, compute_frame_limit,
 };
 #[cfg(feature = "gpu")]
 pub use types::{SessionConfig, StackedReplayGpuRecorder};
@@ -53,9 +54,10 @@ use crate::telemetry::{
 /// Unified CPU/GPU stitching session owning execution, coverage, AI control,
 /// preview presentation, lookahead scheduling, and output sink fan-out.
 pub struct Session {
-    // Drop sinks and GPU replay recorder BEFORE executor/packer so worker threads
+    // Drop sinks and replay recorders BEFORE executor/packer so worker threads
     // and encoders finish before GPU/executor teardown.
     pub(crate) sinks: Vec<sinks::SinkRunner>,
+    pub(crate) stacked_host_recorder: Option<Box<dyn StackedReplayHostRecorder>>,
     #[cfg(feature = "gpu")]
     pub(crate) stacked_gpu_recorder: Option<Box<dyn StackedReplayGpuRecorder>>,
     pub(crate) executor: Executor,
@@ -90,7 +92,6 @@ pub struct Session {
     pub(crate) lookahead_memory_bytes: usize,
     pub(crate) lookahead_mode: LookaheadMode,
     pub(crate) lookahead_strategy: LookaheadStrategy,
-    pub(crate) pending_lookahead_plan: Option<run_loop::LookaheadPlan>,
     pub(crate) frame_count: u64,
     pub(crate) session_start: Option<Instant>,
     pub(crate) telemetry: TelemetryCollector,
@@ -118,6 +119,7 @@ impl Session {
         let delivery_color = YuvColor::delivery(delivery_matrix);
         Self {
             sinks: Vec::new(),
+            stacked_host_recorder: None,
             #[cfg(feature = "gpu")]
             stacked_gpu_recorder: None,
             executor,
@@ -148,7 +150,6 @@ impl Session {
             lookahead_memory_bytes: 0,
             lookahead_mode: LookaheadMode::Auto,
             lookahead_strategy: LookaheadStrategy::Disabled,
-            pending_lookahead_plan: None,
             frame_count: 0,
             session_start: None,
             telemetry: TelemetryCollector::new(),
@@ -418,7 +419,6 @@ impl Session {
         self.active_lookahead_frames = frames;
         self.lookahead_memory_bytes = max_image_bytes;
         self.lookahead_strategy = LookaheadStrategy::Disabled;
-        self.pending_lookahead_plan = None;
         self.telemetry
             .set_lookahead_strategy(LookaheadStrategy::Disabled);
         #[cfg(feature = "gpu")]
@@ -430,7 +430,6 @@ impl Session {
     /// Set the lookahead execution policy (`Auto`, `InMemory`, or `TwoPass`).
     pub fn set_lookahead_mode(&mut self, mode: LookaheadMode) {
         self.lookahead_mode = mode;
-        self.pending_lookahead_plan = None;
         #[cfg(feature = "gpu")]
         {
             self.admitted_native_lookahead = None;

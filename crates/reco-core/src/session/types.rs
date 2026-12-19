@@ -96,6 +96,16 @@ pub struct FrameProgress {
 /// Callback for progress reporting during [`Session::run`](super::Session::run).
 pub type ProgressCallback = Box<dyn FnMut(&FrameProgress) + Send>;
 
+/// Recorder hook for host-memory stacked replay frames (invoked once per rendered frame).
+pub trait StackedReplayHostRecorder: Send {
+    /// Record one rendered host [`FrameSet`](crate::source::FrameSet) to the stacked replay output.
+    fn record_frame(&mut self, frames: &crate::source::FrameSet);
+    /// Best-effort flush of buffered bytes to disk.
+    fn flush(&mut self) {}
+    /// Finalize the recording when detached or when the session ends.
+    fn finish(&mut self) {}
+}
+
 /// Recorder hook for the GPU-packed stacked replay path.
 #[cfg(feature = "gpu")]
 pub trait StackedReplayGpuRecorder: Send {

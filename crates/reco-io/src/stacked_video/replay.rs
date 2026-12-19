@@ -10,6 +10,7 @@ use reco_core::gpu::yuv_stack_packer::StackedAtlas;
 use reco_core::render::color::YuvMatrix;
 #[cfg(feature = "gpu")]
 use reco_core::session::StackedReplayGpuRecorder as CoreStackedGpuRecorder;
+use reco_core::session::StackedReplayHostRecorder as CoreStackedHostRecorder;
 use reco_core::source::{
     FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo, UpstreamDecodeStats, Yuv420pFrame,
 };
@@ -93,7 +94,6 @@ impl ReplayWriter {
         }
     }
 
-    #[cfg(feature = "gpu")]
     fn flush(&mut self, label: &str) {
         if let Some(enc) = self.encoder.as_mut()
             && let Err(e) = enc.flush()
@@ -111,14 +111,204 @@ impl ReplayWriter {
     }
 }
 
+/// Shared host-memory 2-camera YUV replay packer/writer used by both
+/// [`HostReplayRecorder`] and [`ReplayRecordingSource`].
+struct HostReplaySink {
+    writer: ReplayWriter,
+    rotations: [i32; 2],
+    full_range: bool,
+    warned_non_yuv420p: bool,
+}
+
+impl HostReplaySink {
+    fn new(encoder: StackedEncoder, rotations: [i32; 2], full_range: bool) -> Self {
+        Self {
+            writer: ReplayWriter::new(encoder),
+            rotations,
+            full_range,
+            warned_non_yuv420p: false,
+        }
+    }
+
+    fn record(&mut self, frame: &FrameSet) -> Duration {
+        if self.writer.encoder.is_none() {
+            return Duration::ZERO;
+        }
+        let t0 = Instant::now();
+        let rotations = self.rotations;
+        match frame {
+            FrameSet::Yuv420p(cams) if cams.len() == 2 => {
+                let to_frame = |c: &reco_core::source::Yuv420pData, rot: i32| {
+                    rotate_yuv420p_frame(
+                        Yuv420pFrame {
+                            y: c.y.clone(),
+                            u: c.u.clone(),
+                            v: c.v.clone(),
+                            width: c.size.0,
+                            height: c.size.1,
+                            timestamp_us: 0,
+                        },
+                        rot,
+                    )
+                };
+                let (left, right) = (
+                    to_frame(&cams[0], rotations[0]),
+                    to_frame(&cams[1], rotations[1]),
+                );
+                self.writer.record_step("Replay recording", |enc| {
+                    enc.push(&[Some(&left), Some(&right)])
+                });
+            }
+            FrameSet::Nv12(cams) if cams.len() == 2 => {
+                let to_frame = |c: &reco_core::source::Nv12Data, rot: i32| {
+                    let pairs = c.uv.len() / 2;
+                    let mut u = Vec::with_capacity(pairs);
+                    let mut v = Vec::with_capacity(pairs);
+                    for pair in c.uv.chunks_exact(2) {
+                        u.push(pair[0]);
+                        v.push(pair[1]);
+                    }
+                    rotate_yuv420p_frame(
+                        Yuv420pFrame {
+                            y: c.y.clone(),
+                            u,
+                            v,
+                            width: c.size.0,
+                            height: c.size.1,
+                            timestamp_us: 0,
+                        },
+                        rot,
+                    )
+                };
+                let (left, right) = (
+                    to_frame(&cams[0], rotations[0]),
+                    to_frame(&cams[1], rotations[1]),
+                );
+                self.writer.record_step("Replay recording", |enc| {
+                    enc.push(&[Some(&left), Some(&right)])
+                });
+            }
+            FrameSet::P010(cams) if cams.len() == 2 => {
+                let full_range = self.full_range;
+                let to_frame = |c: &reco_core::source::P010Data, rot: i32| {
+                    let y: Vec<u8> = c
+                        .y
+                        .iter()
+                        .map(|&s| {
+                            reco_core::render::color::downsample_p010_to_u8(s, full_range, false)
+                        })
+                        .collect();
+                    let pairs = c.uv.len() / 2;
+                    let mut u = Vec::with_capacity(pairs);
+                    let mut v = Vec::with_capacity(pairs);
+                    for pair in c.uv.chunks_exact(2) {
+                        u.push(reco_core::render::color::downsample_p010_to_u8(
+                            pair[0], full_range, true,
+                        ));
+                        v.push(reco_core::render::color::downsample_p010_to_u8(
+                            pair[1], full_range, true,
+                        ));
+                    }
+                    rotate_yuv420p_frame(
+                        Yuv420pFrame {
+                            y,
+                            u,
+                            v,
+                            width: c.size.0,
+                            height: c.size.1,
+                            timestamp_us: 0,
+                        },
+                        rot,
+                    )
+                };
+                let (left, right) = (
+                    to_frame(&cams[0], rotations[0]),
+                    to_frame(&cams[1], rotations[1]),
+                );
+                self.writer.record_step("Replay recording", |enc| {
+                    enc.push(&[Some(&left), Some(&right)])
+                });
+            }
+            _ => {
+                if !self.warned_non_yuv420p {
+                    log::warn!("replay recording: non-2-tile host YUV frame; disabling recording");
+                    self.warned_non_yuv420p = true;
+                    self.writer.encoder = None;
+                }
+                return Duration::ZERO;
+            }
+        }
+        t0.elapsed()
+    }
+
+    fn flush(&mut self) {
+        self.writer.flush("Replay recording");
+    }
+
+    fn finish(&mut self) -> Result<(), StackedEncodeError> {
+        self.writer.finish("Replay recording")
+    }
+}
+
+/// Session-attached host-memory stacked replay recorder (invoked once per rendered frame).
+pub struct HostReplayRecorder {
+    sink: HostReplaySink,
+}
+
+impl HostReplayRecorder {
+    /// Validate layout and open the replay codec without creating `path`.
+    pub fn prepare(
+        source: &dyn FrameSource,
+        path: &Path,
+        config: StackedEncoderConfig,
+        scale_requested: bool,
+    ) -> Result<(PreparedStackedEncoder, [i32; 2], bool), StackedEncodeError> {
+        let prepared =
+            ReplayRecordingSource::prepare_encoder(source, path, config, scale_requested)?;
+        let rotations = validated_replay_rotations(source)?;
+        Ok((prepared, rotations, source.is_full_range()))
+    }
+
+    /// Open the replay container for a previously prepared host replay recorder.
+    pub fn open_prepared(
+        prepared: PreparedStackedEncoder,
+        rotations: [i32; 2],
+        full_range: bool,
+    ) -> Result<Box<dyn CoreStackedHostRecorder>, StackedEncodeError> {
+        let encoder = prepared.open()?;
+        Ok(Box::new(Self {
+            sink: HostReplaySink::new(encoder, rotations, full_range),
+        }))
+    }
+}
+
+impl CoreStackedHostRecorder for HostReplayRecorder {
+    fn record_frame(&mut self, frames: &FrameSet) {
+        let _ = self.sink.record(frames);
+    }
+
+    fn flush(&mut self) {
+        self.sink.flush();
+    }
+
+    fn finish(&mut self) {
+        if let Err(e) = self.sink.finish() {
+            log::warn!("HostReplayRecorder: finish failed ({e})");
+        }
+    }
+}
+
+impl Drop for HostReplayRecorder {
+    fn drop(&mut self) {
+        <Self as CoreStackedHostRecorder>::finish(self);
+    }
+}
+
 /// Decorator [`FrameSource`] that records 2-camera host YUV420P frames to a stacked replay file.
 pub struct ReplayRecordingSource {
     inner: Box<dyn FrameSource>,
-    writer: ReplayWriter,
-    rotations: [i32; 2],
-    warned_non_yuv420p: bool,
+    sink: HostReplaySink,
     last_replay_duration: Duration,
-    max_frames: u64,
 }
 
 fn validated_replay_rotations(inner: &dyn FrameSource) -> Result<[i32; 2], EncodeError> {
@@ -244,140 +434,26 @@ impl ReplayRecordingSource {
             rots.first().copied().unwrap_or(0),
             rots.get(1).copied().unwrap_or(0),
         ];
+        let full_range = inner.is_full_range();
         Self {
             inner,
-            writer: ReplayWriter::new(encoder),
-            rotations,
-            warned_non_yuv420p: false,
+            sink: HostReplaySink::new(encoder, rotations, full_range),
             last_replay_duration: Duration::ZERO,
-            max_frames: u64::MAX,
         }
-    }
-
-    pub(crate) fn with_frame_limit(mut self, max_frames: u64) -> Self {
-        self.max_frames = max_frames;
-        self
     }
 
     /// Finalize the replay file; subsequent frames pass through unrecorded.
     pub fn finish(&mut self) -> Result<(), StackedEncodeError> {
-        self.writer.finish("Replay recording")
+        self.sink.finish()
     }
 
     /// Number of frames recorded to the replay file.
     pub fn frames_recorded(&self) -> u64 {
-        self.writer.frames_recorded
+        self.sink.writer.frames_recorded
     }
 
     fn record(&mut self, frame: &FrameSet) -> Duration {
-        if self.writer.encoder.is_none() || self.writer.frames_recorded >= self.max_frames {
-            return Duration::ZERO;
-        }
-        let t0 = Instant::now();
-        let rotations = self.rotations;
-        match frame {
-            FrameSet::Yuv420p(cams) if cams.len() == 2 => {
-                let to_frame = |c: &reco_core::source::Yuv420pData, rot: i32| {
-                    rotate_yuv420p_frame(
-                        Yuv420pFrame {
-                            y: c.y.clone(),
-                            u: c.u.clone(),
-                            v: c.v.clone(),
-                            width: c.size.0,
-                            height: c.size.1,
-                            timestamp_us: 0,
-                        },
-                        rot,
-                    )
-                };
-                let (left, right) = (
-                    to_frame(&cams[0], rotations[0]),
-                    to_frame(&cams[1], rotations[1]),
-                );
-                self.writer.record_step("Replay recording", |enc| {
-                    enc.push(&[Some(&left), Some(&right)])
-                });
-            }
-            FrameSet::Nv12(cams) if cams.len() == 2 => {
-                let to_frame = |c: &reco_core::source::Nv12Data, rot: i32| {
-                    let pairs = c.uv.len() / 2;
-                    let mut u = Vec::with_capacity(pairs);
-                    let mut v = Vec::with_capacity(pairs);
-                    for pair in c.uv.chunks_exact(2) {
-                        u.push(pair[0]);
-                        v.push(pair[1]);
-                    }
-                    rotate_yuv420p_frame(
-                        Yuv420pFrame {
-                            y: c.y.clone(),
-                            u,
-                            v,
-                            width: c.size.0,
-                            height: c.size.1,
-                            timestamp_us: 0,
-                        },
-                        rot,
-                    )
-                };
-                let (left, right) = (
-                    to_frame(&cams[0], rotations[0]),
-                    to_frame(&cams[1], rotations[1]),
-                );
-                self.writer.record_step("Replay recording", |enc| {
-                    enc.push(&[Some(&left), Some(&right)])
-                });
-            }
-            FrameSet::P010(cams) if cams.len() == 2 => {
-                let full_range = self.inner.is_full_range();
-                let to_frame = |c: &reco_core::source::P010Data, rot: i32| {
-                    let y: Vec<u8> = c
-                        .y
-                        .iter()
-                        .map(|&s| {
-                            reco_core::render::color::downsample_p010_to_u8(s, full_range, false)
-                        })
-                        .collect();
-                    let pairs = c.uv.len() / 2;
-                    let mut u = Vec::with_capacity(pairs);
-                    let mut v = Vec::with_capacity(pairs);
-                    for pair in c.uv.chunks_exact(2) {
-                        u.push(reco_core::render::color::downsample_p010_to_u8(
-                            pair[0], full_range, true,
-                        ));
-                        v.push(reco_core::render::color::downsample_p010_to_u8(
-                            pair[1], full_range, true,
-                        ));
-                    }
-                    rotate_yuv420p_frame(
-                        Yuv420pFrame {
-                            y,
-                            u,
-                            v,
-                            width: c.size.0,
-                            height: c.size.1,
-                            timestamp_us: 0,
-                        },
-                        rot,
-                    )
-                };
-                let (left, right) = (
-                    to_frame(&cams[0], rotations[0]),
-                    to_frame(&cams[1], rotations[1]),
-                );
-                self.writer.record_step("Replay recording", |enc| {
-                    enc.push(&[Some(&left), Some(&right)])
-                });
-            }
-            _ => {
-                if !self.warned_non_yuv420p {
-                    log::warn!("replay recording: non-2-tile host YUV frame; disabling recording");
-                    self.warned_non_yuv420p = true;
-                    self.writer.encoder = None;
-                }
-                return Duration::ZERO;
-            }
-        }
-        t0.elapsed()
+        self.sink.record(frame)
     }
 }
 
@@ -608,15 +684,17 @@ mod tests {
                     stream_sizes: vec![(2, 2); 2],
                     color: reco_core::render::color::YuvColor::default(),
                 }),
-                writer: ReplayWriter {
-                    encoder: None,
-                    frames_recorded: 0,
-                    flush_interval: 1,
+                sink: HostReplaySink {
+                    writer: ReplayWriter {
+                        encoder: None,
+                        frames_recorded: 0,
+                        flush_interval: 1,
+                    },
+                    rotations: [0, 0],
+                    full_range,
+                    warned_non_yuv420p: false,
                 },
-                rotations: [0, 0],
-                warned_non_yuv420p: false,
                 last_replay_duration: Duration::ZERO,
-                max_frames: u64::MAX,
             };
             assert_eq!(src.is_full_range(), full_range);
             assert!(src.try_next_frame().unwrap().is_none() && !src.is_exhausted());

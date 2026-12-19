@@ -54,8 +54,8 @@ use crate::output::{
     AudioMode, BitDepth, BitDepthPolicy, Codec, Container, Quality, ToneMapPolicy,
 };
 use crate::source::{OpenedSource, SourceOpenOptions, SourceSpec};
-use crate::stacked_video::encoder::{PreparedStackedEncoder, StackedEncoder, StackedEncoderConfig};
-use crate::stacked_video::replay::ReplayRecordingSource;
+use crate::stacked_video::encoder::{PreparedStackedEncoder, StackedEncoderConfig};
+use crate::stacked_video::replay::HostReplayRecorder;
 use crate::window::{ProcessingWindow, ProcessingWindowError};
 
 /// Camera input for [`run_stitch_job`].
@@ -951,15 +951,12 @@ pub fn run_stitch_job(
         session.telemetry_mut().set_encoder_name(enc_name.clone());
         session.add_sink(Box::new(encoder), SinkOptions::threaded(2))?;
 
-        let replay_encoder = match opened_replay {
+        match opened_replay {
             #[cfg(feature = "gpu")]
-            Some(OpenedReplay::Gpu(recorder)) => {
-                session.set_stacked_gpu_recorder(recorder);
-                None
-            }
-            Some(OpenedReplay::Cpu(encoder)) => Some(*encoder),
-            None => None,
-        };
+            Some(OpenedReplay::Gpu(recorder)) => session.set_stacked_gpu_recorder(recorder),
+            Some(OpenedReplay::Cpu(recorder)) => session.set_stacked_host_recorder(recorder),
+            None => {}
+        }
 
         Ok((
             enc_name,
@@ -969,46 +966,24 @@ pub fn run_stitch_job(
             enc_h,
             stream_monitor,
             frame_limit,
-            replay_encoder,
         ))
     })();
 
-    let (
-        enc_name,
-        resolved_codec,
-        resolved_preset,
-        enc_w,
-        enc_h,
-        stream_monitor,
-        frame_limit,
-        replay_encoder,
-    ) = match setup_result {
-        Ok(setup) => setup,
-        Err(error) => {
-            if let Err(finish_error) = session.finish() {
-                log::warn!("output finalization also failed: {finish_error}");
+    let (enc_name, resolved_codec, resolved_preset, enc_w, enc_h, stream_monitor, frame_limit) =
+        match setup_result {
+            Ok(setup) => setup,
+            Err(error) => {
+                if let Err(finish_error) = session.finish() {
+                    log::warn!("output finalization also failed: {finish_error}");
+                }
+                drop(session);
+                drop(source);
+                if let Some(tx) = pending_tx.lock().unwrap().take() {
+                    tx.rollback();
+                }
+                return Err(error);
             }
-            drop(session);
-            drop(source);
-            if let Some(tx) = pending_tx.lock().unwrap().take() {
-                tx.rollback();
-            }
-            return Err(error);
-        }
-    };
-
-    let defer_cpu_replay = replay_encoder.is_some()
-        && session.lookahead_strategy() == reco_core::session::LookaheadStrategy::TwoPass;
-    let mut deferred_replay_encoder = if defer_cpu_replay {
-        replay_encoder
-    } else {
-        if let Some(encoder) = replay_encoder {
-            source = Box::new(
-                ReplayRecordingSource::with_encoder(source, encoder).with_frame_limit(frame_limit),
-            );
-        }
-        None
-    };
+        };
 
     let (input_bit_depth, input_bit_depths) = {
         #[cfg(feature = "gpu")]
@@ -1079,65 +1054,27 @@ pub fn run_stitch_job(
         Option<bool>,
     ) = (None, None, None, None);
 
-    let shared_progress = Arc::new(std::sync::Mutex::new((hooks.on_progress.take(), false)));
-    let make_progress = || -> ProgressHook {
-        let tx_on_progress = pending_tx.clone();
-        let state = Arc::clone(&shared_progress);
-        Box::new(move |p| {
-            let mut guard = state.lock().unwrap();
-            if !guard.1
-                && p.phase != reco_core::session::RunPhase::Analyze
-                && p.frames_completed > 0
-            {
-                guard.1 = true;
-                if let Some(tx) = tx_on_progress.lock().unwrap().take() {
-                    tx.commit();
-                }
+    let mut user_progress = hooks.on_progress.take();
+    let tx_on_progress = pending_tx.clone();
+    let mut outputs_committed = false;
+    let progress_cb: ProgressHook = Box::new(move |p| {
+        if !outputs_committed
+            && p.phase != reco_core::session::RunPhase::Analyze
+            && p.frames_completed > 0
+        {
+            outputs_committed = true;
+            if let Some(tx) = tx_on_progress.lock().unwrap().take() {
+                tx.commit();
             }
-            if let Some(cb) = guard.0.as_mut() {
-                cb(p);
-            }
-        })
-    };
+        }
+        if let Some(cb) = user_progress.as_mut() {
+            cb(p);
+        }
+    });
 
     let run_start = Instant::now();
     let startup_elapsed = run_start.saturating_duration_since(start);
-    let run_result = if let Some(encoder) = deferred_replay_encoder.take() {
-        match session.analyze_lookahead(
-            source.as_mut(),
-            frame_limit,
-            interrupted,
-            Some(make_progress()),
-        ) {
-            Ok(analysis)
-                if analysis.completion == RunCompletion::Completed
-                    && analysis.frames_processed > 0 =>
-            {
-                source = Box::new(
-                    ReplayRecordingSource::with_encoder(source, encoder)
-                        .with_frame_limit(frame_limit),
-                );
-                session.run(
-                    source.as_mut(),
-                    frame_limit,
-                    interrupted,
-                    Some(make_progress()),
-                )
-            }
-            Ok(analysis) => Ok(reco_core::session::RunResult {
-                frames_processed: 0,
-                completion: analysis.completion,
-            }),
-            Err(error) => Err(error),
-        }
-    } else {
-        session.run(
-            source.as_mut(),
-            frame_limit,
-            interrupted,
-            Some(make_progress()),
-        )
-    };
+    let run_result = session.run(source.as_mut(), frame_limit, interrupted, Some(progress_cb));
     let finalize_start = Instant::now();
     let run_elapsed = finalize_start.saturating_duration_since(run_start);
 
@@ -1145,6 +1082,7 @@ pub fn run_stitch_job(
         cb();
     }
 
+    session.clear_stacked_host_recorder();
     #[cfg(feature = "gpu")]
     session.clear_stacked_gpu_recorder();
     let finish_result = session.finish();
@@ -1719,13 +1657,15 @@ enum PreparedReplay {
     Cpu {
         path: PathBuf,
         prepared: PreparedStackedEncoder,
+        rotations: [i32; 2],
+        full_range: bool,
     },
 }
 
 enum OpenedReplay {
     #[cfg(feature = "gpu")]
     Gpu(Box<dyn reco_core::session::StackedReplayGpuRecorder>),
-    Cpu(Box<StackedEncoder>),
+    Cpu(Box<dyn reco_core::session::StackedReplayHostRecorder>),
 }
 
 impl PreparedReplay {
@@ -1758,12 +1698,17 @@ impl PreparedReplay {
                 );
                 Ok(OpenedReplay::Gpu(recorder))
             }
-            Self::Cpu { path, prepared } => {
-                let encoder = prepared
-                    .open()
-                    .map_err(|e| StitchError::Other(format!("replay recording open: {e}")))?;
+            Self::Cpu {
+                path,
+                prepared,
+                rotations,
+                full_range,
+            } => {
+                let recorder =
+                    HostReplayRecorder::open_prepared(prepared, rotations, full_range)
+                        .map_err(|e| StitchError::Other(format!("replay recording open: {e}")))?;
                 log::info!("reco-io: replay pack path = CPU -> {}", path.display());
-                Ok(OpenedReplay::Cpu(Box::new(encoder)))
+                Ok(OpenedReplay::Cpu(recorder))
             }
         }
     }
@@ -1883,16 +1828,14 @@ fn prepare_replay(
             if cfg.scale.is_some() {
                 log::warn!("reco-io: --replay-scale ignored on CPU-resident source");
             }
-            let prepared = ReplayRecordingSource::prepare_encoder(
-                source,
-                &cfg.path,
-                cfg.encoder,
-                cfg.scale.is_some(),
-            )
-            .map_err(|e| StitchError::Other(format!("replay recording prepare: {e}")))?;
+            let (prepared, rotations, full_range) =
+                HostReplayRecorder::prepare(source, &cfg.path, cfg.encoder, cfg.scale.is_some())
+                    .map_err(|e| StitchError::Other(format!("replay recording prepare: {e}")))?;
             Ok(PreparedReplay::Cpu {
                 path: cfg.path,
                 prepared,
+                rotations,
+                full_range,
             })
         }
     }

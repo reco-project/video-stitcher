@@ -54,7 +54,11 @@ impl Session {
             .map_err(SessionError::Config)?;
         self.anchor_session_start();
         let rgba = match &mut self.executor {
-            Executor::Cpu(_) => self.stitch_cpu_rgba(frames, pose)?,
+            Executor::Cpu(_) => {
+                let rgba = self.stitch_cpu_rgba(frames, pose)?;
+                let _ = self.record_host_stacked_replay(frames);
+                rgba
+            }
             #[cfg(feature = "gpu")]
             Executor::Gpu(_) => {
                 if !frames.is_host() {
@@ -64,6 +68,7 @@ impl Session {
                 }
                 let cmd = self.gpu_exec().render_frame_set(frames, pose)?;
                 self.pack_replay_from_pipeline();
+                let _ = self.record_host_stacked_replay(frames);
                 let gpu = self.gpu_exec_ref();
                 let rgba =
                     crate::gpu::readback_rgba_sync(&gpu.gpu, gpu.render_target(), Some(cmd))?;
@@ -163,7 +168,8 @@ impl Session {
             self.ensure_gpu_delivery_matrix(matrix)?;
             let (cmd, upload, stitch) = self.try_gpu_mut()?.render_frame_set_timed(frame, pose)?;
             let mut timing = self.submit_render_output(cmd, pts_us, upload, stitch)?;
-            timing.replay = self.pack_replay_from_pipeline();
+            timing.replay =
+                self.pack_replay_from_pipeline() + self.record_host_stacked_replay(frame);
             return Ok(timing);
         }
 
@@ -221,10 +227,12 @@ impl Session {
             };
             super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &owned)?
         };
+        let replay = self.record_host_stacked_replay(frame);
         self.frame_count += 1;
         Ok(FrameTiming {
             stitch,
             readback: Duration::ZERO,
+            replay,
             submit: sub.work,
             sink_wait: sub.wait,
             pacing_wait: sub.pacing_wait,
@@ -609,6 +617,31 @@ impl Session {
         );
         self.stacked_packer = Some(packer);
         Ok(())
+    }
+
+    /// Attach a host-memory stacked replay recorder (invoked once per rendered frame).
+    pub fn set_stacked_host_recorder(
+        &mut self,
+        recorder: Box<dyn super::StackedReplayHostRecorder>,
+    ) {
+        self.stacked_host_recorder = Some(recorder);
+    }
+
+    /// Flush, finalize, and detach the host-memory stacked replay recorder.
+    pub fn clear_stacked_host_recorder(&mut self) {
+        if let Some(mut recorder) = self.stacked_host_recorder.take() {
+            recorder.flush();
+            recorder.finish();
+        }
+    }
+
+    fn record_host_stacked_replay(&mut self, frames: &FrameSet) -> Duration {
+        let Some(ref mut recorder) = self.stacked_host_recorder else {
+            return Duration::ZERO;
+        };
+        let t0 = Instant::now();
+        recorder.record_frame(frames);
+        t0.elapsed()
     }
 
     /// Attach a GPU-packed stacked replay atlas recorder.
