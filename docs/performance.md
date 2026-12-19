@@ -54,7 +54,7 @@ AI tracking lookahead buffers `N + 1` decoded frames ahead of the virtual camera
 - **Unified memory (Apple Silicon):** Caps against both Metal's working-set headroom (`min(free - 512 MiB, 70% working set)`) and host memory headroom (`min(25% total, 50% available, available - 2 GiB)`).
 - **Host-RAM lookahead:** Caps at `50%` of available RAM (respecting Linux cgroup memory limits) and charges retained frames as they enter the buffer (`crates/reco-io/src/lookahead.rs`, `crates/reco-core/src/session/run_loop.rs`).
 
-When the retained-image allowance is exceeded, Reco fails with an error reporting the budget and maximum fitting frames rather than silently shortening lookahead.
+Under the default `--lookahead-mode auto` policy, when the requested window exceeds the retained-image allowance on a seekable offline input (without live RTMP egress), Reco automatically switches to **two-pass execution** (`two_pass`): Pass 1 decodes with O(1) pixel memory to compute the lookahead trajectory, rewinds the source, and Pass 2 decodes for stitching and encoding. Use `--lookahead-mode in-memory` to require single-pass buffering (failing upfront if the budget is exceeded) or `--lookahead-mode two-pass` to force two-pass execution. Live and non-seekable sources cannot rewind and fail upfront when their retained-image allowance is exceeded rather than silently shortening lookahead. The active strategy (`disabled`, `in_memory`, or `two_pass`) is reported in logs, `ExportReport`, and `ExportBenchmarkReport`.
 
 ## Telemetry & Profiling
 

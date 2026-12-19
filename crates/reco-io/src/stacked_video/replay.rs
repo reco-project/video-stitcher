@@ -118,6 +118,7 @@ pub struct ReplayRecordingSource {
     rotations: [i32; 2],
     warned_non_yuv420p: bool,
     last_replay_duration: Duration,
+    max_frames: u64,
 }
 
 fn validated_replay_rotations(inner: &dyn FrameSource) -> Result<[i32; 2], EncodeError> {
@@ -249,7 +250,13 @@ impl ReplayRecordingSource {
             rotations,
             warned_non_yuv420p: false,
             last_replay_duration: Duration::ZERO,
+            max_frames: u64::MAX,
         }
+    }
+
+    pub(crate) fn with_frame_limit(mut self, max_frames: u64) -> Self {
+        self.max_frames = max_frames;
+        self
     }
 
     /// Finalize the replay file; subsequent frames pass through unrecorded.
@@ -263,7 +270,7 @@ impl ReplayRecordingSource {
     }
 
     fn record(&mut self, frame: &FrameSet) -> Duration {
-        if self.writer.encoder.is_none() {
+        if self.writer.encoder.is_none() || self.writer.frames_recorded >= self.max_frames {
             return Duration::ZERO;
         }
         let t0 = Instant::now();
@@ -609,6 +616,7 @@ mod tests {
                 rotations: [0, 0],
                 warned_non_yuv420p: false,
                 last_replay_duration: Duration::ZERO,
+                max_frames: u64::MAX,
             };
             assert_eq!(src.is_full_range(), full_range);
             assert!(src.try_next_frame().unwrap().is_none() && !src.is_exhausted());

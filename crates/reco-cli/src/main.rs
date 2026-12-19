@@ -387,6 +387,12 @@ enum Commands {
         #[arg(long, default_value_t = 1.5)]
         lookahead: f64,
 
+        /// Lookahead execution policy: auto (default), in-memory, or two-pass.
+        /// `auto` uses in-memory buffering when it fits and falls back to two-pass
+        /// execution on seekable offline inputs when RAM or VRAM is constrained.
+        #[arg(long, default_value = "auto")]
+        lookahead_mode: reco_core::session::LookaheadMode,
+
         /// Override retained lookahead image storage in bytes (not total process memory).
         #[arg(long)]
         lookahead_memory_bytes: Option<usize>,
@@ -949,6 +955,7 @@ fn main() -> anyhow::Result<()> {
             model,
             detection_interval,
             lookahead,
+            lookahead_mode,
             lookahead_memory_bytes,
             tracking,
             quality_value,
@@ -1000,6 +1007,7 @@ fn main() -> anyhow::Result<()> {
                     model_path: model.as_deref(),
                     detection_interval,
                     lookahead,
+                    lookahead_mode,
                     lookahead_memory_bytes,
                     tracking_mode: &tracking,
                     quality_value,

@@ -371,7 +371,7 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
     ));
     let read_target = |target: u64, drain: bool| {
         let wi = inputs.clone();
-        let (stream, worker) = Restartable::new(move |tx, s| wi.run(target, tx, s)).unwrap();
+        let (stream, worker) = Restartable::new(move |tx, s| wi.run(target, false, tx, s)).unwrap();
         let mut out = Vec::new();
         while let Some(f) = stream.receive().unwrap() {
             out.push(plane_luma(&f, 0));
@@ -1562,7 +1562,7 @@ fn stereo_sync_offset_target_zero_fast_seeks_into_chained_segment() {
         &[],
     ));
     let wi = fb_inputs.clone();
-    let (stream, worker) = Restartable::new(move |tx, s| wi.run(0, tx, s)).unwrap();
+    let (stream, worker) = Restartable::new(move |tx, s| wi.run(0, false, tx, s)).unwrap();
     let mut pairs = Vec::new();
     while let Some(f) = stream.receive().unwrap() {
         pairs.push((decode_index(&f, 0), decode_index(&f, 1)));

@@ -932,6 +932,21 @@ pub trait FrameSource: Send {
         })
     }
 
+    /// Position deterministically at an exact aligned frame ordinal for multi-pass processing.
+    ///
+    /// Defaults to [`Self::seek`]; sources whose normal seek may land approximately on
+    /// non-indexed or VFR containers override this to require exact ordinal positioning.
+    fn seek_exact(&mut self, frame: u64) -> Result<(), SourceError> {
+        self.seek(frame)
+    }
+
+    /// Current 0-based aligned frame cursor if this source supports deterministic
+    /// rewinding via [`Self::seek_exact`] for multi-pass processing (`None` for live,
+    /// non-seekable, or one-shot sources).
+    fn seek_position(&self) -> Option<u64> {
+        None
+    }
+
     /// Estimated total number of frame sets, if known.
     fn total_frames(&self) -> Option<u64> {
         None

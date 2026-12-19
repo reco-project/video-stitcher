@@ -15,8 +15,8 @@ use reco_core::render::color::{
 };
 use reco_core::session::RunCompletion;
 use reco_core::telemetry::{
-    ExportReport, ExportStageTimings, GpuTimestampReport, PipelineBottleneck, SessionHealthStatus,
-    StageTimingStats, UpstreamDecodeStats, classify_model_family,
+    ExportReport, ExportStageTimings, GpuTimestampReport, LookaheadStrategy, PipelineBottleneck,
+    SessionHealthStatus, StageTimingStats, UpstreamDecodeStats, classify_model_family,
 };
 use serde::Serialize;
 
@@ -143,6 +143,8 @@ pub struct BenchmarkAi {
     pub detection_interval: u64,
     /// Configured lookahead buffer depth in seconds.
     pub lookahead_secs: f64,
+    /// Active lookahead execution strategy (`disabled`, `in_memory`, or `two_pass`).
+    pub lookahead_strategy: LookaheadStrategy,
     /// Number of rendered frames on which detection ran.
     pub detection_invocations: u64,
     /// Mean mapped detections per rendered output frame.
@@ -219,6 +221,8 @@ pub struct BenchmarkPerformance {
     pub pipeline_delay_frames: u32,
     /// Fixed structural pipeline delay in milliseconds.
     pub pipeline_delay_ms: f64,
+    /// Active lookahead execution strategy (`disabled`, `in_memory`, or `two_pass`).
+    pub lookahead_strategy: LookaheadStrategy,
     /// Optional GPU pass timestamp coverage (populated under `profiling`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_timestamps: Option<GpuTimestampReport>,
@@ -406,6 +410,7 @@ impl ExportBenchmarkReport {
                     .into(),
                 detection_interval: r.detection_interval,
                 lookahead_secs: lookahead_secs.max(0.0),
+                lookahead_strategy: r.lookahead_strategy,
                 detection_invocations: r.detection_invocations,
                 detections_per_frame: r.detections_per_frame,
                 ball_presence_pct: r.ball_presence_pct,
@@ -441,6 +446,7 @@ impl ExportBenchmarkReport {
             realtime_deadline: r.realtime_deadline,
             pipeline_delay_frames: r.pipeline_delay_frames,
             pipeline_delay_ms: r.pipeline_delay_ms,
+            lookahead_strategy: r.lookahead_strategy,
             gpu_timestamps: r.gpu_timestamps,
             upstream: r.upstream.filter(|u| u.frames_decoded > 0),
         };
@@ -575,6 +581,9 @@ impl ExportBenchmarkReport {
                 ai.detection_interval,
                 ai.lookahead_secs
             );
+            if ai.lookahead_strategy != LookaheadStrategy::Disabled {
+                put!(" ({})", ai.lookahead_strategy);
+            }
             if ai.detection_invocations > 0 {
                 put!(
                     " | {} runs ({:.1} det/f, ball {:.0}%)",

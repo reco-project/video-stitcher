@@ -336,6 +336,12 @@ impl FrameSource for OpenedSource {
     fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
         self.as_source_mut().seek(frame)
     }
+    fn seek_exact(&mut self, frame: u64) -> Result<(), SourceError> {
+        self.as_source_mut().seek_exact(frame)
+    }
+    fn seek_position(&self) -> Option<u64> {
+        self.as_source().seek_position()
+    }
     fn total_frames(&self) -> Option<u64> {
         self.as_source().total_frames()
     }

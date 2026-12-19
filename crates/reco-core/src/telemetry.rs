@@ -4,6 +4,8 @@ use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub use crate::lookahead::LookaheadStrategy;
+
 pub(crate) const TELEMETRY_WINDOW: usize = 256;
 
 /// Schema version for [`ExportReport`].
@@ -636,6 +638,8 @@ pub struct ExportReport {
     pub pipeline_delay_frames: u32,
     /// Fixed structural pipeline delay in milliseconds at the nominal source rate.
     pub pipeline_delay_ms: f64,
+    /// Active lookahead execution strategy resolved for this session.
+    pub lookahead_strategy: crate::lookahead::LookaheadStrategy,
     /// Full-session per-stage timing breakdown.
     pub stages: ExportStageTimings,
     /// Full-session overlapped worker consume stats for the heaviest active threaded sink.
@@ -745,6 +749,7 @@ pub struct TelemetryCollector {
     decode_mode: Option<String>,
     detector_name: Option<String>,
     execution_provider: Option<String>,
+    lookahead_strategy: crate::lookahead::LookaheadStrategy,
     cumulative: Box<CumulativeStats>,
 }
 
@@ -782,6 +787,7 @@ impl TelemetryCollector {
             decode_mode: None,
             detector_name: None,
             execution_provider: None,
+            lookahead_strategy: crate::lookahead::LookaheadStrategy::Disabled,
             cumulative: Box::new(CumulativeStats::new()),
         }
     }
@@ -829,6 +835,11 @@ impl TelemetryCollector {
     /// Record the configured detection interval (`1` = every frame).
     pub(crate) fn set_detection_interval(&mut self, interval: u64) {
         self.cumulative.detection_interval = interval.max(1);
+    }
+
+    /// Record the active lookahead execution strategy for telemetry and export reports.
+    pub(crate) fn set_lookahead_strategy(&mut self, strategy: crate::lookahead::LookaheadStrategy) {
+        self.lookahead_strategy = strategy;
     }
 
     /// Set the nominal frame rate used for fixed pipeline delay and frame-period deadlines.
@@ -1278,6 +1289,7 @@ impl TelemetryCollector {
             deadline_miss_pct,
             pipeline_delay_frames,
             pipeline_delay_ms,
+            lookahead_strategy: self.lookahead_strategy,
             bottleneck,
             avg_source_wait_ms: avgs[0] as f32,
             avg_upload_ms: avgs[1] as f32,
@@ -1522,6 +1534,7 @@ impl TelemetryCollector {
                 .nominal_fps
                 .filter(|_| pipeline_delay_frames > 0)
                 .map_or(0.0, |fps| f64::from(pipeline_delay_frames) * 1000.0 / fps),
+            lookahead_strategy: self.lookahead_strategy,
             stages,
             encode_worker,
             backpressure_stalls: bp_stalls,
@@ -1731,6 +1744,8 @@ pub struct TelemetrySnapshot {
     pub pipeline_delay_frames: u32,
     /// Fixed structural pipeline delay in milliseconds at the nominal source rate.
     pub pipeline_delay_ms: f32,
+    /// Active lookahead execution strategy resolved for this session.
+    pub lookahead_strategy: crate::lookahead::LookaheadStrategy,
     /// Primary throughput limiter in the recent rolling window.
     pub bottleneck: PipelineBottleneck,
     /// Mean wait in `FrameSource::next_frame` (ms).
