@@ -11,10 +11,39 @@ runs:
         test "$ID:$VERSION_ID:$(uname -m)" = "ubuntu:24.04:x86_64"
         sudo -A sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
         sudo -A apt-get update
-        sudo -A apt-get install -y build-essential nasm pkg-config clang patchelf jq \
-          libx264-dev libx265-dev libaom-dev libdav1d-dev libgnutls28-dev \
-          libdrm-dev libva-dev libffmpeg-nvenc-dev zlib1g-dev libbz2-dev liblzma-dev \
+        pkgs=(
+          build-essential nasm pkg-config clang patchelf jq
+          libx264-dev libx265-dev libaom-dev libdav1d-dev libgnutls28-dev
+          libdrm-dev libva-dev libffmpeg-nvenc-dev zlib1g-dev libbz2-dev liblzma-dev
           libfontconfig1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+        )
+        sudo -A env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"
+        # Keep pre-installed runtime libraries (and same-source/multiarch siblings) in our
+        # dependency closure aligned with deb-src so exact-version `apt-get source` fetches
+        # succeed after Ubuntu security updates land ahead of runner image rollouts.
+        mapfile -t closure_pkgs < <(
+          awk -F'\t' '
+            NR == FNR { want[$1] = 1; next }
+            $1 == "install ok installed" {
+              bpkg = $2; src = $3;
+              base = bpkg; sub(/:.*/, "", base);
+              if (src == "") src = base;
+              all_src[bpkg] = src;
+              if (base in want) want_src[src] = 1;
+            }
+            END {
+              for (p in all_src) if (all_src[p] in want_src) print p;
+            }
+          ' \
+            <(apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances "${pkgs[@]}" \
+              | grep -E '^[a-z0-9][a-z0-9+.-]*$' | LC_ALL=C sort -u) \
+            <(dpkg-query -W -f='${Status}\t${binary:Package}\t${source:Package}\n') \
+          | LC_ALL=C sort -u
+        )
+        if ((${#closure_pkgs[@]} > 0)); then
+          sudo -A env DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
+            --no-install-recommends -o Dpkg::Options::="--force-confold" "${closure_pkgs[@]}"
+        fi
         fingerprint=$(dpkg-query -W -f='${Package}=${Version}\n' | sha256sum | cut -d' ' -f1)
         echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
         echo "FFMPEG_DIR=$RUNNER_TEMP/reco-ffmpeg-sdk" >> "$GITHUB_ENV"
