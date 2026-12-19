@@ -96,7 +96,7 @@ impl CoreMlModel {
             .to_str()
             .ok_or_else(|| CoreMlError::ModelLoad("invalid path".into()))?;
 
-        unsafe {
+        objc2::rc::autoreleasepool(|_| unsafe {
             let config = MLModelConfiguration::new();
             config.setComputeUnits(MLComputeUnits::All);
 
@@ -132,7 +132,7 @@ impl CoreMlModel {
                 input_shape: shape,
                 input_strides: strides,
             })
-        }
+        })
     }
 
     /// Run inference on a pre-computed float32 CHW tensor.
@@ -144,7 +144,9 @@ impl CoreMlModel {
     /// Returns the output tensor data as a `Vec<f32>` and the number of
     /// detections (second dimension of the output shape).
     pub(crate) fn predict(&self, tensor_ptr: *mut f32) -> Result<(usize, Vec<f32>), CoreMlError> {
-        unsafe {
+        // Drain autoreleased CoreML/Metal/Foundation temporaries after every
+        // synchronous prediction call.
+        objc2::rc::autoreleasepool(|_| unsafe {
             // Wrap the Metal shared buffer as an MLMultiArray (zero-copy).
             let data_ptr = NonNull::new(tensor_ptr as *mut c_void)
                 .ok_or_else(|| CoreMlError::ArrayCreation("null tensor pointer".into()))?;
@@ -181,7 +183,7 @@ impl CoreMlModel {
                 .predictionFromFeatures_error(input_ref)
                 .map_err(|e| CoreMlError::Prediction(nserror_to_string(&e)))?;
 
-            // Extract output tensor.
+            // Extract and validate output tensor contract: [1, N, 6] Float32.
             let output_value: Option<Retained<MLFeatureValue>> =
                 msg_send![&*output, featureValueForName: &*self.output_name];
 
@@ -192,42 +194,66 @@ impl CoreMlModel {
                 CoreMlError::OutputExtraction("output is not MLMultiArray".into())
             })?;
 
-            // Read output data. Shape is [1, N, 6] for YOLO end2end.
-            let out_shape = output_array.shape();
-            let n_detections = if out_shape.count() >= 2 {
-                let num: &NSNumber = &out_shape.objectAtIndex(1);
-                num.integerValue() as usize
-            } else {
-                0
-            };
+            let data_type = output_array.dataType();
+            if data_type != MLMultiArrayDataType::Float32 {
+                return Err(CoreMlError::OutputExtraction(format!(
+                    "expected Float32 output tensor, got {data_type:?}"
+                )));
+            }
 
-            let count = output_array.count() as usize;
-            let mut data = Vec::with_capacity(count);
-            let data_ptr_out = data.as_mut_ptr();
-            // Use AtomicUsize to communicate actual byte count from the closure.
-            let actual_copied = std::sync::atomic::AtomicUsize::new(0);
-            let actual_copied_ref = &actual_copied;
+            let out_shape = output_array.shape();
+            let shape_vec: Vec<i64> = (0..out_shape.count())
+                .map(|i| out_shape.objectAtIndex(i).integerValue() as i64)
+                .collect();
+            let out_strides = output_array.strides();
+            let strides_vec: Vec<i64> = (0..out_strides.count())
+                .map(|i| out_strides.objectAtIndex(i).integerValue() as i64)
+                .collect();
+            let layout = crate::detectors::validate_coreml_output_layout(
+                &shape_vec,
+                &strides_vec,
+                output_array.count() as i64,
+            )
+            .map_err(CoreMlError::OutputExtraction)?;
+
+            if layout.rows == 0 {
+                return Ok((0, Vec::new()));
+            }
+
+            let copied = std::sync::Mutex::new(None::<Result<Vec<f32>, String>>);
+            let copied_ref = &copied;
             let block = RcBlock::new(
                 |bytes: NonNull<c_void>, size: objc2_foundation::NSInteger| {
-                    // SAFETY: Only copy as many f32s as the buffer actually contains,
-                    // capped to what we allocated. Prevents heap overread if the model
-                    // output is smaller than count (e.g. malformed model).
-                    let available = (size as usize) / std::mem::size_of::<f32>();
-                    let to_copy = available.min(count);
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr() as *const f32,
-                        data_ptr_out,
-                        to_copy,
-                    );
-                    actual_copied_ref.store(to_copy, std::sync::atomic::Ordering::Release);
+                    let outcome = usize::try_from(size)
+                        .map_err(|_| format!("negative CoreML output buffer size {size}"))
+                        .and_then(|byte_len| {
+                            // SAFETY: CoreML guarantees `bytes` spans `byte_len` readable bytes
+                            // for the synchronous duration of `getBytesWithHandler`, with every
+                            // logical Float32 element initialized (inter-row padding may be
+                            // uninitialized, so we use `MaybeUninit<u8>`).
+                            let slice = std::slice::from_raw_parts(
+                                bytes.as_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                                byte_len,
+                            );
+                            crate::detectors::copy_coreml_output_bytes(slice, layout)
+                        });
+                    *copied_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
                 },
             );
             output_array.getBytesWithHandler(&block);
             drop(block);
-            let copied = actual_copied.load(std::sync::atomic::Ordering::Acquire);
-            data.set_len(copied);
 
-            Ok((n_detections, data))
-        }
+            let data = copied
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .ok_or_else(|| {
+                    CoreMlError::OutputExtraction(
+                        "CoreML getBytesWithHandler was not invoked".into(),
+                    )
+                })?
+                .map_err(CoreMlError::OutputExtraction)?;
+
+            Ok((layout.rows, data))
+        })
     }
 }

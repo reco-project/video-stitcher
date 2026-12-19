@@ -166,6 +166,10 @@ impl MetalPreprocessPipeline {
     /// `input_size` is the YOLO model's square input dimension (e.g. 1280).
     /// `gpu` provides the Metal device via wgpu's HAL.
     pub(crate) fn new(gpu: &GpuContext, input_size: u32) -> Result<Self, MetalComputeError> {
+        objc2::rc::autoreleasepool(|_| Self::new_inner(gpu, input_size))
+    }
+
+    fn new_inner(gpu: &GpuContext, input_size: u32) -> Result<Self, MetalComputeError> {
         use reco_core::wgpu::hal::api::Metal;
 
         // Extract the raw MTLDevice from wgpu. wgpu-hal 28's metal
@@ -258,83 +262,95 @@ impl MetalPreprocessPipeline {
         if cv_pixel_buffer.is_null() {
             return Err(MetalInteropError::InvalidLayout.into());
         }
-        let format = unsafe { reco_interop::metal::pixel_buffer_format(cv_pixel_buffer) };
-        let full_range = format == 0x34323066 || format == 0x78663230;
-        let params = PreprocessParams::new(size, self.input_size, full_range)
-            .map_err(|e| MetalComputeError::Compute(e.to_string()))?;
-        let (y_plane, uv_plane) = unsafe { self.texture_cache.import_nv12(cv_pixel_buffer, gpu)? };
-        if (y_plane.texture.width(), y_plane.texture.height()) != size {
-            return Err(MetalInteropError::InvalidLayout.into());
-        }
 
-        unsafe {
-            let params_ptr = self.params_buffer.contents() as *mut PreprocessParams;
-            params_ptr.write(params);
-        }
+        // Drain autoreleased MTLCommandBuffer / MTLComputeCommandEncoder objects
+        // created on this thread after each synchronous compute dispatch.
+        let dispatch_result = objc2::rc::autoreleasepool(|_| -> Result<(), MetalComputeError> {
+            let format = unsafe { reco_interop::metal::pixel_buffer_format(cv_pixel_buffer) };
+            let full_range = format == 0x34323066 || format == 0x78663230;
+            let params = PreprocessParams::new(size, self.input_size, full_range)
+                .map_err(|e| MetalComputeError::Compute(e.to_string()))?;
+            let (y_plane, uv_plane) =
+                unsafe { self.texture_cache.import_nv12(cv_pixel_buffer, gpu)? };
+            if (y_plane.texture.width(), y_plane.texture.height()) != size {
+                return Err(MetalInteropError::InvalidLayout.into());
+            }
 
-        // Create command buffer and compute encoder. In metal crate
-        // 0.33, these return borrowed references (CommandBufferRef /
-        // ComputeCommandEncoderRef) directly, no Option.
-        let cmd_buf = self.queue.new_command_buffer();
-        let encoder = cmd_buf.new_compute_command_encoder();
+            unsafe {
+                let params_ptr = self.params_buffer.contents() as *mut PreprocessParams;
+                params_ptr.write(params);
+            }
 
-        encoder.set_compute_pipeline_state(&self.pipeline_state);
+            // Create command buffer and compute encoder. In metal crate
+            // 0.33, these return borrowed references (CommandBufferRef /
+            // ComputeCommandEncoderRef) directly, no Option.
+            let cmd_buf = self.queue.new_command_buffer();
+            let encoder = cmd_buf.new_compute_command_encoder();
 
-        // Extract raw MTLTexture references from wgpu textures via HAL.
-        // The as_hal guards must stay alive while the compute encoder
-        // references the textures.
-        {
-            let y_hal = unsafe {
-                y_plane
-                    .texture
-                    .as_hal::<Metal>()
-                    .ok_or(MetalInteropError::NotMetal)?
+            encoder.set_compute_pipeline_state(&self.pipeline_state);
+
+            // Extract raw MTLTexture references from wgpu textures one at a time
+            // so we never hold two wgpu snatch-lock guards simultaneously.
+            // `y_plane` and `uv_plane` stay alive until after `wait_until_completed`.
+            {
+                let y_hal = unsafe {
+                    y_plane
+                        .texture
+                        .as_hal::<Metal>()
+                        .ok_or(MetalInteropError::NotMetal)?
+                };
+                encoder.set_texture(0, Some(unsafe { y_hal.raw_handle() }));
+            }
+            {
+                let uv_hal = unsafe {
+                    uv_plane
+                        .texture
+                        .as_hal::<Metal>()
+                        .ok_or(MetalInteropError::NotMetal)?
+                };
+                encoder.set_texture(1, Some(unsafe { uv_hal.raw_handle() }));
+            }
+
+            // metal crate's set_buffer takes (index, Option<&BufferRef>, offset).
+            encoder.set_buffer(0, Some(&self.output_buffer), 0);
+            encoder.set_buffer(1, Some(&self.params_buffer), 0);
+
+            // Dispatch threadgroups.
+            let sz = self.input_size as usize;
+            let threadgroups = MTLSize {
+                width: sz.div_ceil(16) as u64,
+                height: sz.div_ceil(16) as u64,
+                depth: 1,
             };
-            let uv_hal = unsafe {
-                uv_plane
-                    .texture
-                    .as_hal::<Metal>()
-                    .ok_or(MetalInteropError::NotMetal)?
+            let threads_per_group = MTLSize {
+                width: 16,
+                height: 16,
+                depth: 1,
             };
+            encoder.dispatch_thread_groups(threadgroups, threads_per_group);
+            encoder.end_encoding();
 
-            // metal crate's set_texture takes (index, Option<&TextureRef>).
-            // raw_handle() returns &metal::Texture which derefs to &TextureRef.
-            encoder.set_texture(0, Some(unsafe { y_hal.raw_handle() }));
-            encoder.set_texture(1, Some(unsafe { uv_hal.raw_handle() }));
-        }
+            // Submit and wait for completion.
+            cmd_buf.commit();
+            cmd_buf.wait_until_completed();
+            if cmd_buf.status() != metal::MTLCommandBufferStatus::Completed {
+                return Err(MetalComputeError::Compute(format!(
+                    "preprocessing command ended with {:?}",
+                    cmd_buf.status()
+                )));
+            }
+            Ok(())
+        });
 
-        // metal crate's set_buffer takes (index, Option<&BufferRef>, offset).
-        encoder.set_buffer(0, Some(&self.output_buffer), 0);
-        encoder.set_buffer(1, Some(&self.params_buffer), 0);
-
-        // Dispatch threadgroups.
-        let sz = self.input_size as usize;
-        let threadgroups = MTLSize {
-            width: sz.div_ceil(16) as u64,
-            height: sz.div_ceil(16) as u64,
-            depth: 1,
-        };
-        let threads_per_group = MTLSize {
-            width: 16,
-            height: 16,
-            depth: 1,
-        };
-        encoder.dispatch_thread_groups(threadgroups, threads_per_group);
-        encoder.end_encoding();
-
-        // Submit and wait for completion.
-        cmd_buf.commit();
-        cmd_buf.wait_until_completed();
-        if cmd_buf.status() != metal::MTLCommandBufferStatus::Completed {
-            return Err(MetalComputeError::Compute(format!(
-                "preprocessing command ended with {:?}",
-                cmd_buf.status()
-            )));
-        }
+        // Evict completed CVMetalTexture wrappers immediately (even on error)
+        // after `y_plane`, `uv_plane`, and `cmd_buf` have been released.
+        self.texture_cache.flush();
+        dispatch_result?;
 
         // SAFETY: The output MTLBuffer has StorageModeShared (unified memory).
         // We have exclusive access after wait_until_completed(). Returning &mut
         // is correct since the caller needs mutation for CoreML's MLMultiArray.
+        let sz = self.input_size as usize;
         let float_count = 3 * sz * sz;
         let result = unsafe {
             std::slice::from_raw_parts_mut(self.output_buffer.contents() as *mut f32, float_count)
