@@ -952,6 +952,17 @@ impl NativeImporter {
         Ok(())
     }
 
+    pub(crate) fn finish_immediate_detect(&mut self, gpu: &GpuContext) -> Result<(), String> {
+        let _ = gpu;
+        #[cfg(target_os = "linux")]
+        if self.prepared_dmabuf.is_some() {
+            let sync = reco_interop::gpu::wait_for_reads(gpu.device());
+            self.prepared_dmabuf = None;
+            return sync;
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish_run(&mut self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {

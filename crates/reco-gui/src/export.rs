@@ -498,6 +498,7 @@ pub fn run_export(
             let _ = stream_monitor.set(monitor);
         })),
         on_progress: Some(Box::new(move |p: &reco_core::session::FrameProgress| {
+            use reco_core::session::RunPhase;
             let frames = p.frames_completed;
             let elapsed = p.elapsed.as_secs_f64();
             let fps = if elapsed > 0.0 {
@@ -506,24 +507,38 @@ pub fn run_export(
                 0.0
             };
             let total = progress_total.load(Ordering::Relaxed);
+            let phase = p.phase;
 
             let weak = progress_weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
                     if total > 0 {
-                        app.set_export_progress((frames as f32 / total as f32).min(1.0));
+                        let frac = (frames as f32 / total as f32).min(1.0);
+                        let overall = match phase {
+                            RunPhase::Standard => frac,
+                            RunPhase::Analyze => frac * 0.5,
+                            RunPhase::Render => 0.5 + frac * 0.5,
+                        };
+                        app.set_export_progress(overall);
                     }
                     let eta = if total > 0 && fps > 0.0 {
-                        let remaining = (total as f64 - frames as f64) / fps;
+                        let remaining = (total as f64 - frames as f64).max(0.0) / fps;
                         let mins = remaining as u64 / 60;
                         let secs = remaining as u64 % 60;
                         format!(" - ~{mins}:{secs:02} remaining")
                     } else {
                         String::new()
                     };
-                    app.set_export_status_text(
-                        format!("Frame {frames} ({fps:.0} fps){eta}").into(),
-                    );
+                    let label = match phase {
+                        RunPhase::Standard => format!("Frame {frames} ({fps:.0} fps){eta}"),
+                        RunPhase::Analyze => {
+                            format!("Pass 1/2: Analyzing frame {frames} ({fps:.0} fps){eta}")
+                        }
+                        RunPhase::Render => {
+                            format!("Pass 2/2: Rendering frame {frames} ({fps:.0} fps){eta}")
+                        }
+                    };
+                    app.set_export_status_text(label.into());
                 }
             });
         })),

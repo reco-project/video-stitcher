@@ -63,6 +63,7 @@ pub struct FileSource {
     probe: Probe,
     current_frame: u64,
     target: u64,
+    exact_start: bool,
     terminal: Option<Result<(), SourceError>>,
 }
 
@@ -647,6 +648,7 @@ impl FileSource {
             probe,
             current_frame: 0,
             target: 0,
+            exact_start: true,
             terminal: None,
         }
     }
@@ -699,7 +701,9 @@ impl FileSource {
         if self.stream.is_none() {
             let inputs = self.inputs.clone();
             let target = self.target;
-            let (stream, worker) = Restartable::new(move |tx, stop| inputs.run(target, tx, stop))?;
+            let exact_only = self.exact_start;
+            let (stream, worker) =
+                Restartable::new(move |tx, stop| inputs.run(target, exact_only, tx, stop))?;
             self.cleanup.set_worker(worker);
             self.stream = Some(stream);
         }
@@ -767,6 +771,7 @@ impl FrameSource for FileSource {
 
     fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
         self.target = frame;
+        self.exact_start = frame == 0;
         self.inputs.reset_consumed_window();
         let short_forward = self.inputs.backend.is_host()
             && frame >= self.current_frame
@@ -776,11 +781,38 @@ impl FrameSource for FileSource {
                 return Ok(());
             }
             let inputs = self.inputs.clone();
-            stream.replace(move |tx, stop| inputs.run(frame, tx, stop));
+            let exact_only = self.exact_start;
+            stream.replace(move |tx, stop| inputs.run(frame, exact_only, tx, stop));
         }
         self.current_frame = frame;
         self.terminal = None;
         Ok(())
+    }
+
+    fn seek_exact(&mut self, frame: u64) -> Result<(), SourceError> {
+        if self.exact_start
+            && self.current_frame == frame
+            && self.target == frame
+            && self.terminal.is_none()
+        {
+            return Ok(());
+        }
+        self.target = frame;
+        self.exact_start = true;
+        self.inputs.reset_consumed_window();
+        if let Some(stream) = &mut self.stream {
+            let inputs = self.inputs.clone();
+            stream.replace(move |tx, stop| inputs.run(frame, true, tx, stop));
+        }
+        self.current_frame = frame;
+        self.terminal = None;
+        Ok(())
+    }
+
+    fn seek_position(&self) -> Option<u64> {
+        self.inputs
+            .all_seekable()
+            .then_some(self.current_frame.max(self.target))
     }
 
     fn is_exhausted(&self) -> bool {

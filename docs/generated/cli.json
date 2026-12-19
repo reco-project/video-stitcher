@@ -450,6 +450,18 @@
           "possible_values": []
         },
         {
+          "id": "lookahead_mode",
+          "short": null,
+          "long": "--lookahead-mode",
+          "positional": false,
+          "required": false,
+          "help": "Lookahead execution policy: auto (default), in-memory, or two-pass. `auto` uses in-memory buffering when it fits and falls back to two-pass execution on seekable offline inputs when RAM or VRAM is constrained",
+          "defaults": [
+            "auto"
+          ],
+          "possible_values": []
+        },
+        {
           "id": "lookahead_memory_bytes",
           "short": null,
           "long": "--lookahead-memory-bytes",

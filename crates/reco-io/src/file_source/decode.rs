@@ -472,6 +472,14 @@ impl DecodeInputs {
             .is_some()
     }
 
+    pub(super) fn all_seekable(&self) -> bool {
+        !self.cameras.is_empty()
+            && self
+                .cameras
+                .iter()
+                .all(|c| c.seekable.load(Ordering::Acquire))
+    }
+
     #[cfg(test)]
     pub(super) fn is_seekable(&self, camera: usize) -> bool {
         self.cameras[camera].seekable.load(Ordering::Acquire)
@@ -516,6 +524,7 @@ impl DecodeInputs {
     pub(super) fn run(
         self: Arc<Self>,
         target: u64,
+        exact_only: bool,
         tx: &SyncSender<Message<SourceFrame>>,
         stop: &Cancel,
     ) -> Result<(), SourceError> {
@@ -528,6 +537,7 @@ impl DecodeInputs {
                 ..
             } => self.collect(
                 target,
+                exact_only,
                 tx,
                 stop,
                 |_, decoder, _, _| Ok(Some(decoder.extract_p010()?)),
@@ -538,6 +548,7 @@ impl DecodeInputs {
                 ..
             } => self.collect(
                 target,
+                exact_only,
                 tx,
                 stop,
                 |_, decoder, _, _| Ok(Some(decoder.extract_nv12()?)),
@@ -548,6 +559,7 @@ impl DecodeInputs {
                 ..
             } => self.collect(
                 target,
+                exact_only,
                 tx,
                 stop,
                 |_, decoder, _, _| Ok(Some(decoder.extract_yuv420p()?)),
@@ -556,6 +568,7 @@ impl DecodeInputs {
             #[cfg(feature = "gpu")]
             Backend::Native(_) => self.collect(
                 target,
+                exact_only,
                 tx,
                 stop,
                 |backend, decoder, camera, stop| {
@@ -572,6 +585,7 @@ impl DecodeInputs {
     fn collect<T: Send + 'static>(
         self: &Arc<Self>,
         target: u64,
+        exact_only: bool,
         tx: &SyncSender<Message<SourceFrame>>,
         stop: &Cancel,
         stage: Stage<T>,
@@ -594,7 +608,7 @@ impl DecodeInputs {
             }
             let inputs = self.clone();
             cameras.spawn(index, move |tx, stop| {
-                inputs.decode(index, target, fast, tx, stop, stage)
+                inputs.decode(index, target, fast, exact_only, tx, stop, stage)
             })?;
         }
         cameras.collect(if fast { 0 } else { target }, tx, |frames| {
@@ -602,11 +616,13 @@ impl DecodeInputs {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decode<T>(
         &self,
         index: usize,
         target: u64,
         fast: bool,
+        exact_only: bool,
         tx: &Sender<Message<Option<T>>>,
         stop: &Cancel,
         stage: Stage<T>,
@@ -654,7 +670,7 @@ impl DecodeInputs {
                     local_frame,
                     is_last,
                     cached,
-                    target == 0,
+                    exact_only || target == 0,
                     stop,
                     &mut decoder_advanced,
                 ) {

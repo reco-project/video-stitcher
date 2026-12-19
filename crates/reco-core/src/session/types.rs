@@ -19,6 +19,8 @@ use crate::source::SourceError;
 use crate::stitch::StitchError;
 use thiserror::Error;
 
+pub use crate::lookahead::{LookaheadMode, LookaheadStrategy};
+
 /// Why a frame-processing loop stopped successfully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,13 +70,27 @@ pub struct SessionConfig {
     pub input_format: InputFormat,
 }
 
+/// Active processing phase reported in [`FrameProgress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunPhase {
+    /// Single-pass processing (`lookahead == 0` or in-memory lookahead).
+    #[default]
+    Standard,
+    /// Two-pass lookahead Pass 1: decoding and AI tracking/panning analysis.
+    Analyze,
+    /// Two-pass lookahead Pass 2: decoding, stitching, and encoding.
+    Render,
+}
+
 /// Progress information passed to [`ProgressCallback`].
 #[derive(Debug, Clone)]
 pub struct FrameProgress {
-    /// Number of frames processed so far.
+    /// Number of frames completed in the active phase.
     pub frames_completed: u64,
     /// Elapsed wall-clock time since the run started.
     pub elapsed: std::time::Duration,
+    /// Active processing phase (`Standard`, `Analyze`, or `Render`).
+    pub phase: RunPhase,
 }
 
 /// Callback for progress reporting during [`Session::run`](super::Session::run).
