@@ -1,0 +1,407 @@
+//! Two-pass lookahead execution for [`Session`]: O(1)-pixel analysis followed by planned render.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use super::Session;
+use super::types::{
+    FrameProgress, ProgressCallback, RunCompletion, RunPhase, RunResult, SessionError,
+};
+use crate::detect::mapped_detection::MappedDetection;
+use crate::detect::pipeline_event::PipelineEvent;
+use crate::detect::tracker::{TrackState, WorldState};
+use crate::geometry::WorldPose;
+use crate::source::{FrameSource, SourceError, SourceFrame};
+use crate::telemetry::FrameTiming;
+
+struct PlannedEventData {
+    detections: Vec<MappedDetection>,
+    world: WorldState,
+    panner_debug: Option<PipelineEvent>,
+}
+
+struct PlannedFrame {
+    world_pose: WorldPose,
+    detection_count: u32,
+    active_tracks: u32,
+    ball_present: bool,
+    world_ms: f64,
+    timing: FrameTiming,
+    event_data: Option<Box<PlannedEventData>>,
+}
+
+struct LookaheadPlan {
+    run_start: Instant,
+    frames: Vec<PlannedFrame>,
+}
+
+struct PendingAnalysis {
+    detection_count: u32,
+    detections: Vec<MappedDetection>,
+    elapsed_ms: f64,
+    timing: FrameTiming,
+}
+
+impl Session {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_two_pass(
+        &mut self,
+        source: &mut dyn FrameSource,
+        rewind_position: u64,
+        lookahead: usize,
+        frame_limit: u64,
+        frame_secs: f32,
+        start: Instant,
+        interrupted: &AtomicBool,
+        on_progress: &mut Option<ProgressCallback>,
+    ) -> Result<RunResult, SessionError> {
+        if interrupted.load(Ordering::Relaxed) {
+            return Ok(RunResult {
+                frames_processed: self.frame_count,
+                completion: RunCompletion::Cancelled,
+            });
+        }
+        let saved_world_pose = self.requested_world_pose;
+        source
+            .seek_exact(rewind_position)
+            .map_err(SessionError::Source)?;
+        let (plan, completion) = match self.run_analysis_pass_inner(
+            source,
+            lookahead,
+            frame_limit,
+            frame_secs,
+            start,
+            interrupted,
+            on_progress,
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.reset_autocam_state();
+                self.requested_world_pose = saved_world_pose;
+                return Err(err);
+            }
+        };
+        if completion == RunCompletion::Cancelled || interrupted.load(Ordering::Relaxed) {
+            self.reset_autocam_state();
+            self.requested_world_pose = saved_world_pose;
+            return Ok(RunResult {
+                frames_processed: self.frame_count,
+                completion: RunCompletion::Cancelled,
+            });
+        }
+        if plan.frames.is_empty() {
+            self.reset_autocam_state();
+            self.requested_world_pose = saved_world_pose;
+            return Ok(RunResult {
+                frames_processed: self.frame_count,
+                completion,
+            });
+        }
+        self.requested_world_pose = saved_world_pose;
+        if let Err(err) = source.seek_exact(rewind_position) {
+            self.reset_autocam_state();
+            return Err(SessionError::Source(err));
+        }
+        self.run_planned_pass_inner(
+            source,
+            plan,
+            frame_limit,
+            frame_secs,
+            interrupted,
+            on_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_analysis_pass_inner(
+        &mut self,
+        source: &mut dyn FrameSource,
+        lookahead: usize,
+        frame_limit: u64,
+        frame_secs: f32,
+        start: Instant,
+        interrupted: &AtomicBool,
+        on_progress: &mut Option<ProgressCallback>,
+    ) -> Result<(LookaheadPlan, RunCompletion), SessionError> {
+        let capacity = lookahead
+            .checked_add(1)
+            .ok_or_else(|| SessionError::Config("lookahead capacity overflow".into()))?;
+        let base_frame_index = self.frame_count;
+        let remaining_limit = frame_limit.saturating_sub(base_frame_index);
+        let phase_start = Instant::now();
+        let (mut completion, mut prev_pts, mut prev_cap) = (RunCompletion::Completed, None, None);
+        let (mut pending, mut produce_count, mut eof) =
+            (VecDeque::<PendingAnalysis>::new(), 0u64, false);
+        let initial_world_cap = capacity.min(256).saturating_mul(2);
+        let mut worlds = VecDeque::<WorldState>::with_capacity(initial_world_cap);
+        let mut planned = Vec::<PlannedFrame>::new();
+
+        let result = (|| -> Result<(LookaheadPlan, RunCompletion), SessionError> {
+            while (!eof || !pending.is_empty())
+                && (planned.len() as u64) < remaining_limit
+                && completion != RunCompletion::Cancelled
+            {
+                if interrupted.load(Ordering::Relaxed) {
+                    completion = RunCompletion::Cancelled;
+                    break;
+                }
+                if !eof && pending.len() < capacity {
+                    let frame_t0 = Instant::now();
+                    let next = {
+                        crate::profile_scope!("wait_decode_pass1");
+                        self.acquire_validated_frame(
+                            source,
+                            frame_t0,
+                            &mut prev_pts,
+                            &mut prev_cap,
+                        )?
+                    };
+                    let Some((
+                        SourceFrame {
+                            images, capture, ..
+                        },
+                        source_wait,
+                        replay,
+                    )) = next
+                    else {
+                        if interrupted.load(Ordering::Relaxed) {
+                            completion = RunCompletion::Cancelled;
+                        }
+                        eof = true;
+                        continue;
+                    };
+                    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+                    let seq = produce_count;
+                    let due = self.detection_due(seq);
+                    #[cfg(feature = "gpu")]
+                    let native_reads = due
+                        .then(|| {
+                            self.executor.gpu().and_then(|e| {
+                                crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
+                            })
+                        })
+                        .flatten();
+                    let upload = if due {
+                        self.prepare_immediate_native(&images, seq)?
+                    } else {
+                        Duration::ZERO
+                    };
+
+                    let detect_res =
+                        (|| -> Result<(WorldState, Duration, bool, Duration), SessionError> {
+                            let (expiry, det, det_ran) = self.run_source_detection(
+                                &images,
+                                seq,
+                                capture.as_ref(),
+                                frame_secs,
+                            )?;
+                            let t0 = Instant::now();
+                            let world = self.update_trackers(seq, elapsed_ms);
+                            Ok((world, det, det_ran, expiry + t0.elapsed()))
+                        })();
+
+                    #[cfg(feature = "gpu")]
+                    let (detect_res, mut native_sync) =
+                        super::run_loop::finish_native_reads(detect_res, native_reads);
+                    #[cfg(not(feature = "gpu"))]
+                    let native_sync = Duration::ZERO;
+                    #[cfg(feature = "gpu")]
+                    if due && let Some(exec) = self.executor.gpu_mut() {
+                        let sync_t0 = Instant::now();
+                        let dmabuf_sync = exec
+                            .importer
+                            .finish_immediate_detect(&exec.gpu)
+                            .map_err(SessionError::ZeroCopy);
+                        native_sync += sync_t0.elapsed();
+                        dmabuf_sync?;
+                    }
+                    // Release decoded image buffers immediately (O(1) pixel memory).
+                    drop(images);
+
+                    let (world, detection, detection_ran, tracking) = detect_res?;
+                    let detections = if self.event_sink.is_some() {
+                        self.last_detections.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    pending.push_back(PendingAnalysis {
+                        detection_count: self.last_detections.len() as u32,
+                        detections,
+                        elapsed_ms,
+                        timing: FrameTiming {
+                            source_wait,
+                            upload,
+                            detection,
+                            detection_ran,
+                            tracking,
+                            native_sync,
+                            replay,
+                            total: frame_t0.elapsed(),
+                            ..Default::default()
+                        },
+                    });
+                    worlds.push_back(world);
+                    produce_count += 1;
+                    continue;
+                }
+
+                let Some(mut oldest) = pending.pop_front() else {
+                    break;
+                };
+                let oldest_world = worlds
+                    .pop_front()
+                    .expect("lookahead world queue stays in lockstep with analysis queue");
+                let futures = worlds.make_contiguous();
+                let pan_idx = base_frame_index + planned.len() as u64;
+                let pan_t0 = Instant::now();
+                let world_pose = self.decide_pose_with_lookahead(
+                    &oldest_world,
+                    futures,
+                    pan_idx,
+                    oldest.elapsed_ms,
+                );
+                let pan_elapsed = pan_t0.elapsed();
+                oldest.timing.tracking += pan_elapsed;
+                oldest.timing.total += pan_elapsed;
+
+                let active_tracks = oldest_world.players.len() as u32;
+                let ball_present = oldest_world
+                    .ball
+                    .as_ref()
+                    .is_some_and(|b| b.state != TrackState::Lost);
+                let event_data = self.event_sink.is_some().then(|| {
+                    let panner_debug = self.panner.as_ref().and_then(|p| p.debug_event(pan_idx));
+                    Box::new(PlannedEventData {
+                        detections: oldest.detections,
+                        world: oldest_world,
+                        panner_debug,
+                    })
+                });
+                planned.push(PlannedFrame {
+                    world_pose,
+                    detection_count: oldest.detection_count,
+                    active_tracks,
+                    ball_present,
+                    world_ms: oldest.elapsed_ms,
+                    timing: oldest.timing,
+                    event_data,
+                });
+                if let Some(cb) = on_progress.as_mut() {
+                    cb(&FrameProgress {
+                        frames_completed: planned.len() as u64,
+                        elapsed: phase_start.elapsed(),
+                        phase: RunPhase::Analyze,
+                    });
+                }
+            }
+            Ok((
+                LookaheadPlan {
+                    run_start: start,
+                    frames: planned,
+                },
+                completion,
+            ))
+        })();
+
+        worlds.clear();
+        let discarded = pending.len() as u64;
+        if discarded > 0 {
+            self.telemetry.record_lookahead_discarded(discarded);
+        }
+        pending.clear();
+        self.finish_gpu_importer_run(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_planned_pass_inner(
+        &mut self,
+        source: &mut dyn FrameSource,
+        plan: LookaheadPlan,
+        frame_limit: u64,
+        frame_secs: f32,
+        interrupted: &AtomicBool,
+        on_progress: &mut Option<ProgressCallback>,
+    ) -> Result<RunResult, SessionError> {
+        let phase_start = Instant::now();
+        let base_frame_index = self.frame_count;
+        let run_start = plan.run_start;
+        let (mut completion, mut prev_pts, mut prev_cap) = (RunCompletion::Completed, None, None);
+
+        let result = (|| -> Result<RunResult, SessionError> {
+            for planned in plan.frames {
+                if self.frame_count >= frame_limit {
+                    break;
+                }
+                if interrupted.load(Ordering::Relaxed) {
+                    completion = RunCompletion::Cancelled;
+                    break;
+                }
+                let frame_t0 = Instant::now();
+                let next = {
+                    crate::profile_scope!("wait_decode_pass2");
+                    self.acquire_validated_frame(source, frame_t0, &mut prev_pts, &mut prev_cap)?
+                };
+                let Some((SourceFrame { images, pts_us, .. }, source_wait, replay)) = next else {
+                    if interrupted.load(Ordering::Relaxed) {
+                        completion = RunCompletion::Cancelled;
+                        break;
+                    }
+                    return Err(SessionError::Source(SourceError::Read {
+                        reason: "source ended earlier on pass 2 than pass 1".into(),
+                    }));
+                };
+                if interrupted.load(Ordering::Relaxed) {
+                    completion = RunCompletion::Cancelled;
+                    break;
+                }
+
+                #[cfg(feature = "gpu")]
+                let native_reads = self.executor.gpu().and_then(|e| {
+                    crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
+                });
+                let upload = self.prepare_immediate_native(&images, self.frame_count)?;
+
+                self.requested_world_pose = planned.world_pose;
+                self.telemetry.record_detections(
+                    planned.detection_count,
+                    planned.active_tracks,
+                    planned.ball_present,
+                );
+                if let Some(ev) = planned.event_data {
+                    self.emit_ai_events_with_debug(
+                        Some(run_start.elapsed().as_secs_f64() * 1000.0),
+                        planned.world_ms,
+                        ev.detections,
+                        Some((ev.world, planned.world_pose)),
+                        ev.panner_debug,
+                    );
+                }
+                let mut timing = planned.timing;
+                timing.source_wait += source_wait;
+                timing.upload += upload;
+                timing.replay += replay;
+                self.finish_step_render(
+                    Some(&images),
+                    pts_us,
+                    frame_secs,
+                    timing,
+                    frame_t0,
+                    phase_start,
+                    base_frame_index,
+                    RunPhase::Render,
+                    on_progress,
+                    #[cfg(feature = "gpu")]
+                    native_reads,
+                )?;
+            }
+            Ok(RunResult {
+                frames_processed: self.frame_count,
+                completion,
+            })
+        })();
+
+        self.finish_gpu_importer_run(result)
+    }
+}

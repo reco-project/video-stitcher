@@ -33,7 +33,7 @@ mod tracking_tests {
 /// Progress reporter that prints frame count and FPS every N frames.
 ///
 /// Reports two rates when driven from the session's own elapsed
-/// clock via [`Self::report_with_elapsed`]:
+/// clock via [`Self::report_phase_with_elapsed`]:
 ///
 /// - **cumulative fps**: frames / elapsed (biased by startup when
 ///   the fallback clock is used; accurate when the session clock
@@ -58,6 +58,7 @@ pub(crate) struct ProgressReporter {
     /// `&mut self` on `report*` (ergonomic in Slint/session
     /// callback closures that capture by value).
     last_checkpoint: Cell<Option<(u64, std::time::Duration)>>,
+    last_phase: Cell<reco_core::session::RunPhase>,
 }
 
 impl ProgressReporter {
@@ -68,6 +69,7 @@ impl ProgressReporter {
             start: std::time::Instant::now(),
             interval,
             last_checkpoint: Cell::new(None),
+            last_phase: Cell::new(reco_core::session::RunPhase::Standard),
         }
     }
 
@@ -85,8 +87,30 @@ impl ProgressReporter {
     /// ```
     /// where the first rate is cumulative and the second is the
     /// recent-window rate since the last report.
+    #[cfg(feature = "gstreamer")]
     pub(crate) fn report_with_elapsed(&self, frame_count: u64, elapsed: std::time::Duration) {
+        self.report_phase_with_elapsed(
+            reco_core::session::RunPhase::Standard,
+            frame_count,
+            elapsed,
+        );
+    }
+
+    pub(crate) fn report_phase_with_elapsed(
+        &self,
+        phase: reco_core::session::RunPhase,
+        frame_count: u64,
+        elapsed: std::time::Duration,
+    ) {
+        use reco_core::session::RunPhase;
         use std::io::Write;
+        if self.last_phase.get() != phase {
+            if self.last_checkpoint.get().is_some() {
+                println!();
+            }
+            self.last_phase.set(phase);
+            self.last_checkpoint.set(None);
+        }
         if frame_count == 0 || !frame_count.is_multiple_of(self.interval) {
             return;
         }
@@ -105,14 +129,16 @@ impl ProgressReporter {
                 let dt = (elapsed - prev_elapsed).as_secs_f64();
                 df / dt
             }
-            // First checkpoint (or monotonic clock skew): recent ==
-            // cumulative. Downstream viewer sees both columns agree
-            // until the second report arrives.
             _ => fps_cum,
         };
         self.last_checkpoint.set(Some((frame_count, elapsed)));
 
-        print!("\rProcessed {frame_count} frames ({fps_cum:.1} / {fps_recent:.1} fps)");
+        let prefix = match phase {
+            RunPhase::Standard => "Processed",
+            RunPhase::Analyze => "Pass 1/2 (analyzing)",
+            RunPhase::Render => "Pass 2/2 (rendering)",
+        };
+        print!("\r{prefix} {frame_count} frames ({fps_cum:.1} / {fps_recent:.1} fps)");
         let _ = std::io::stdout().flush();
     }
 

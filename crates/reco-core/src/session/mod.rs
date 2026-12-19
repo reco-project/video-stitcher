@@ -5,6 +5,7 @@ mod pose;
 mod render;
 mod run_loop;
 mod sinks;
+mod two_pass;
 mod types;
 
 #[cfg(test)]
@@ -15,7 +16,8 @@ pub use crate::gpu::importer::PreviewFrame;
 pub use calibration::PreparedCoverage;
 pub use sinks::{SinkDelivery, SinkErrorPolicy, SinkOptions};
 pub use types::{
-    FrameProgress, ProgressCallback, RunCompletion, RunResult, SessionError, compute_frame_limit,
+    FrameProgress, LookaheadMode, LookaheadStrategy, ProgressCallback, RunCompletion, RunPhase,
+    RunResult, SessionError, StackedReplayHostRecorder, compute_frame_limit,
 };
 #[cfg(feature = "gpu")]
 pub use types::{SessionConfig, StackedReplayGpuRecorder};
@@ -52,9 +54,10 @@ use crate::telemetry::{
 /// Unified CPU/GPU stitching session owning execution, coverage, AI control,
 /// preview presentation, lookahead scheduling, and output sink fan-out.
 pub struct Session {
-    // Drop sinks and GPU replay recorder BEFORE executor/packer so worker threads
+    // Drop sinks and replay recorders BEFORE executor/packer so worker threads
     // and encoders finish before GPU/executor teardown.
     pub(crate) sinks: Vec<sinks::SinkRunner>,
+    pub(crate) stacked_host_recorder: Option<Box<dyn StackedReplayHostRecorder>>,
     #[cfg(feature = "gpu")]
     pub(crate) stacked_gpu_recorder: Option<Box<dyn StackedReplayGpuRecorder>>,
     pub(crate) executor: Executor,
@@ -87,6 +90,8 @@ pub struct Session {
     pub(crate) lookahead_frames: usize,
     pub(crate) active_lookahead_frames: usize,
     pub(crate) lookahead_memory_bytes: usize,
+    pub(crate) lookahead_mode: LookaheadMode,
+    pub(crate) lookahead_strategy: LookaheadStrategy,
     pub(crate) frame_count: u64,
     pub(crate) session_start: Option<Instant>,
     pub(crate) telemetry: TelemetryCollector,
@@ -114,6 +119,7 @@ impl Session {
         let delivery_color = YuvColor::delivery(delivery_matrix);
         Self {
             sinks: Vec::new(),
+            stacked_host_recorder: None,
             #[cfg(feature = "gpu")]
             stacked_gpu_recorder: None,
             executor,
@@ -142,6 +148,8 @@ impl Session {
             lookahead_frames: 0,
             active_lookahead_frames: 0,
             lookahead_memory_bytes: 0,
+            lookahead_mode: LookaheadMode::Auto,
+            lookahead_strategy: LookaheadStrategy::Disabled,
             frame_count: 0,
             session_start: None,
             telemetry: TelemetryCollector::new(),
@@ -410,10 +418,37 @@ impl Session {
         self.lookahead_frames = frames;
         self.active_lookahead_frames = frames;
         self.lookahead_memory_bytes = max_image_bytes;
+        self.lookahead_strategy = LookaheadStrategy::Disabled;
+        self.telemetry
+            .set_lookahead_strategy(LookaheadStrategy::Disabled);
         #[cfg(feature = "gpu")]
         {
             self.admitted_native_lookahead = None;
         }
+    }
+
+    /// Set the lookahead execution policy (`Auto`, `InMemory`, or `TwoPass`).
+    pub fn set_lookahead_mode(&mut self, mode: LookaheadMode) {
+        self.lookahead_mode = mode;
+        #[cfg(feature = "gpu")]
+        {
+            self.admitted_native_lookahead = None;
+        }
+    }
+
+    /// Configured lookahead buffer depth in frames (`0` disables lookahead).
+    pub fn lookahead_frames(&self) -> usize {
+        self.lookahead_frames
+    }
+
+    /// Configured lookahead execution policy.
+    pub fn lookahead_mode(&self) -> LookaheadMode {
+        self.lookahead_mode
+    }
+
+    /// Active lookahead execution strategy resolved by [`Self::prepare_lookahead`] or [`Self::run`].
+    pub fn lookahead_strategy(&self) -> LookaheadStrategy {
+        self.lookahead_strategy
     }
 
     /// Attach a detector, clearing cached detections and capture-time history.
@@ -600,10 +635,13 @@ impl Session {
         result
     }
 
-    /// Flush pending delivery frames, finalize all sinks and event output, and finish native run state.
+    /// Flush pending delivery frames, finalize replay recorders, all sinks and event output, and finish native run state.
     pub fn finish(&mut self) -> Result<(), SessionError> {
         let fin_t0 = Instant::now();
         self.telemetry.freeze_active_run(fin_t0);
+        self.clear_stacked_host_recorder();
+        #[cfg(feature = "gpu")]
+        self.clear_stacked_gpu_recorder();
         #[cfg(feature = "gpu")]
         let native_result = self.executor.gpu_mut().map_or(Ok(()), |e| {
             e.importer.finish_run().map_err(SessionError::ZeroCopy)

@@ -63,6 +63,7 @@ pub struct FileSource {
     probe: Probe,
     current_frame: u64,
     target: u64,
+    exact_start: bool,
     terminal: Option<Result<(), SourceError>>,
 }
 
@@ -283,6 +284,9 @@ impl Probe {
         }
 
         let probed = probe_recordings_with_first(inputs, &first_segments);
+        for (cam_seekable, chain_seekable) in seekable.iter_mut().zip(probed.seekable) {
+            *cam_seekable &= chain_seekable;
+        }
         for warning in unique_report_warnings(&probed.reports) {
             log::warn!("{warning}");
         }
@@ -647,6 +651,7 @@ impl FileSource {
             probe,
             current_frame: 0,
             target: 0,
+            exact_start: true,
             terminal: None,
         }
     }
@@ -695,11 +700,18 @@ impl FileSource {
         self.cleanup.defer_to(cleanup);
     }
 
+    /// Attach a cooperative cancellation flag checked during seeks and decoding.
+    pub fn set_interrupted(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.inputs.set_interrupted(flag);
+    }
+
     fn ensure_started(&mut self) -> Result<(), SourceError> {
         if self.stream.is_none() {
             let inputs = self.inputs.clone();
             let target = self.target;
-            let (stream, worker) = Restartable::new(move |tx, stop| inputs.run(target, tx, stop))?;
+            let exact_only = self.exact_start;
+            let (stream, worker) =
+                Restartable::new(move |tx, stop| inputs.run(target, exact_only, tx, stop))?;
             self.cleanup.set_worker(worker);
             self.stream = Some(stream);
         }
@@ -767,6 +779,7 @@ impl FrameSource for FileSource {
 
     fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
         self.target = frame;
+        self.exact_start = frame == 0;
         self.inputs.reset_consumed_window();
         let short_forward = self.inputs.backend.is_host()
             && frame >= self.current_frame
@@ -776,11 +789,38 @@ impl FrameSource for FileSource {
                 return Ok(());
             }
             let inputs = self.inputs.clone();
-            stream.replace(move |tx, stop| inputs.run(frame, tx, stop));
+            let exact_only = self.exact_start;
+            stream.replace(move |tx, stop| inputs.run(frame, exact_only, tx, stop));
         }
         self.current_frame = frame;
         self.terminal = None;
         Ok(())
+    }
+
+    fn seek_exact(&mut self, frame: u64) -> Result<(), SourceError> {
+        if self.exact_start
+            && self.current_frame == frame
+            && self.target == frame
+            && self.terminal.is_none()
+        {
+            return Ok(());
+        }
+        self.target = frame;
+        self.exact_start = true;
+        self.inputs.reset_consumed_window();
+        if let Some(stream) = &mut self.stream {
+            let inputs = self.inputs.clone();
+            stream.replace(move |tx, stop| inputs.run(frame, true, tx, stop));
+        }
+        self.current_frame = frame;
+        self.terminal = None;
+        Ok(())
+    }
+
+    fn seek_position(&self) -> Option<u64> {
+        self.inputs
+            .all_seekable()
+            .then_some(self.current_frame.max(self.target))
     }
 
     fn is_exhausted(&self) -> bool {
@@ -904,6 +944,7 @@ type ChainColorResult = Result<(bool, Vec<ColorMetadata>), (std::path::PathBuf, 
 struct ProbedRecordings {
     counts: Vec<Option<Vec<u64>>>,
     exact_counts: Vec<Vec<Option<u64>>>,
+    seekable: Vec<bool>,
     chain_colors: Vec<ChainColorResult>,
     reports: Vec<RecordingInspection>,
 }
@@ -915,6 +956,7 @@ fn probe_recordings_with_first(
     let mut reports = Vec::with_capacity(inputs.len());
     let mut cameras = Vec::with_capacity(inputs.len());
     let mut exact_counts = Vec::with_capacity(inputs.len());
+    let mut seekable = Vec::with_capacity(inputs.len());
     let mut chain_colors = Vec::with_capacity(inputs.len());
 
     let counts = inputs
@@ -924,6 +966,7 @@ fn probe_recordings_with_first(
             let mut issues = RecordingInspection::default();
             let mut baseline = None;
             let mut cam_exact = Vec::with_capacity(input.len());
+            let mut cam_seekable = true;
             let mut cam_color: Option<ChainColorResult> = None;
             let first_path = input.first();
 
@@ -1021,9 +1064,11 @@ fn probe_recordings_with_first(
                             }
                             issues.recording_warnings.push(warning);
                             cam_exact.push(m.exact_frames);
+                            cam_seekable &= m.seekable;
                             m.frames
                         }
                         Err(error) => {
+                            cam_seekable = false;
                             if cam_color.as_ref().is_none_or(Result::is_ok) {
                                 cam_color = Some(Err((
                                     path.clone(),
@@ -1046,6 +1091,7 @@ fn probe_recordings_with_first(
                 .into_iter()
                 .collect();
             exact_counts.push(cam_exact);
+            seekable.push(cam_seekable);
             chain_colors.push(
                 cam_color.unwrap_or_else(|| Ok((false, vec![ColorMetadata::default()]))),
             );
@@ -1093,6 +1139,7 @@ fn probe_recordings_with_first(
     ProbedRecordings {
         counts,
         exact_counts,
+        seekable,
         chain_colors,
         reports,
     }

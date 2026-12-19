@@ -27,6 +27,22 @@ impl Session {
         detections: Vec<MappedDetection>,
         decision: Option<(WorldState, WorldPose)>,
     ) {
+        let debug_event = decision.as_ref().and_then(|_| {
+            self.panner
+                .as_ref()
+                .and_then(|p| p.debug_event(self.frame_count))
+        });
+        self.emit_ai_events_with_debug(frame_start_ms, world_ms, detections, decision, debug_event);
+    }
+
+    pub(super) fn emit_ai_events_with_debug(
+        &mut self,
+        frame_start_ms: Option<f64>,
+        world_ms: f64,
+        detections: Vec<MappedDetection>,
+        decision: Option<(WorldState, WorldPose)>,
+        panner_debug: Option<PipelineEvent>,
+    ) {
         let Some(sink) = self.event_sink.as_deref_mut() else {
             return;
         };
@@ -49,11 +65,7 @@ impl Session {
                 ball: world.ball,
             });
             sink.emit(PipelineEvent::PanDecision { frame_index, pose });
-            if let Some(dbg) = self
-                .panner
-                .as_ref()
-                .and_then(|p| p.debug_event(frame_index))
-            {
+            if let Some(dbg) = panner_debug {
                 sink.emit(dbg);
             }
         }
@@ -88,6 +100,22 @@ impl Session {
         );
         self.fresh_cameras.clear();
         world
+    }
+
+    pub(super) fn reset_autocam_state(&mut self) {
+        self.clear_detection_cache();
+        if let Some(f) = &mut self.detection_filter {
+            f.reset();
+        }
+        if let Some(t) = &mut self.ball_tracker {
+            t.reset();
+        }
+        if let Some(t) = &mut self.player_tracker {
+            t.reset();
+        }
+        if let Some(p) = &mut self.panner {
+            p.reset();
+        }
     }
 
     pub(crate) fn decide_pose_with_lookahead(

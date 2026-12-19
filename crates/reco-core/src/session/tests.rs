@@ -2054,6 +2054,8 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
                     Default::default(),
                     Instant::now(),
                     Instant::now(),
+                    0,
+                    RunPhase::Standard,
                     &mut None,
                     None,
                 )
@@ -2355,6 +2357,8 @@ fn mixed_p010_and_nv12_vram_lookahead_replay_and_wgpu_detection() {
                         Default::default(),
                         Instant::now(),
                         Instant::now(),
+                        0,
+                        RunPhase::Standard,
                         &mut None,
                         None,
                     )
@@ -4178,6 +4182,8 @@ fn export_report_counts_clocks_reattached_sinks_and_native_sync() {
         ft,
         Instant::now(),
         Instant::now(),
+        0,
+        RunPhase::Standard,
         &mut prog,
         #[cfg(feature = "gpu")]
         None,
@@ -4594,4 +4600,326 @@ fn cpu_session_negotiates_planar_yuv420p_and_falls_back_to_nv12_for_mixed_sinks(
         assert_eq!(u_plane[i], nv12_bytes[y_len + i * 2]);
         assert_eq!(v_plane[i], nv12_bytes[y_len + i * 2 + 1]);
     }
+}
+
+#[test]
+fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
+    use crate::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
+    use crate::detect::mapped_detection::MappedDetection;
+    use crate::detect::panner::{PanContext, Panner};
+    use crate::detect::pipeline_event::{PipelineEvent, PipelineEventSink};
+    use crate::detect::tracker::{TrackState, TrackedEntity, Tracker, WorldState};
+    use crate::geometry::WorldPose;
+
+    struct SeekableSource {
+        total: u64,
+        cursor: u64,
+        live: bool,
+        seeks: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl SeekableSource {
+        fn new(total: u64, live: bool) -> (Self, Arc<Mutex<Vec<u64>>>) {
+            let seeks = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    total,
+                    cursor: 0,
+                    live,
+                    seeks: seeks.clone(),
+                },
+                seeks,
+            )
+        }
+    }
+
+    impl FrameSource for SeekableSource {
+        fn info(&self) -> SourceInfo {
+            SourceInfo {
+                layout: StreamLayout::separate(vec![(W, H); 2]),
+                fps: 30.0,
+                fps_rational: Some((30, 1)),
+                total_frames: Some(self.total),
+            }
+        }
+        fn is_live(&self) -> bool {
+            self.live
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            if self.cursor >= self.total {
+                return Ok(None);
+            }
+            let i = self.cursor as usize;
+            self.cursor += 1;
+            let l = (40 + (i * 11) % 160) as u8;
+            let r = (70 + (i * 19) % 150) as u8;
+            Ok(Some(SourceFrame::untimed(yuv_frame(&[l, r], false))))
+        }
+        fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
+            self.seeks.lock().unwrap().push(frame);
+            self.cursor = frame;
+            Ok(())
+        }
+        fn seek_position(&self) -> Option<u64> {
+            (!self.live).then_some(self.cursor)
+        }
+    }
+
+    struct LumaDetector;
+    impl Detector for LumaDetector {
+        fn name(&self) -> &'static str {
+            "luma-test"
+        }
+        fn detect(
+            &mut self,
+            camera: usize,
+            frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            let luma = match frame {
+                DetectorFrame::Yuv(y) => y.y[0],
+                _ => return Err(DetectorError::UnsupportedFrameKind),
+            };
+            Ok(vec![Detection {
+                camera,
+                class_id: 0,
+                confidence: 0.9,
+                center_x: 0.25 + (f32::from(luma) / 512.0),
+                center_y: 0.5,
+                width: 0.05,
+                height: 0.05,
+            }])
+        }
+    }
+
+    struct EchoTracker;
+    impl Tracker for EchoTracker {
+        fn update(
+            &mut self,
+            detections: &[MappedDetection],
+            fresh_cameras: &[usize],
+            _timestamp_ms: f64,
+        ) -> Vec<TrackedEntity> {
+            detections
+                .iter()
+                .filter_map(|d| {
+                    let pos = d.position?;
+                    Some(TrackedEntity {
+                        id: d.camera as u64,
+                        class_id: d.class_id,
+                        yaw: pos.yaw,
+                        pitch: pos.pitch,
+                        confidence: d.confidence,
+                        state: if fresh_cameras.contains(&d.camera) {
+                            TrackState::Tracking
+                        } else {
+                            TrackState::Coasting
+                        },
+                        age_frames: 1,
+                        origin: d.camera,
+                    })
+                })
+                .collect()
+        }
+        fn reset(&mut self) {}
+        fn class_id(&self) -> u16 {
+            0
+        }
+    }
+
+    struct FutureMeanPanner {
+        future_lens: Arc<Mutex<Vec<usize>>>,
+    }
+    impl Panner for FutureMeanPanner {
+        fn decide(&mut self, world: &WorldState, ctx: &PanContext<'_>) -> WorldPose {
+            self.decide_with_lookahead(world, &[], ctx)
+        }
+        fn decide_with_lookahead(
+            &mut self,
+            world: &WorldState,
+            future: &[WorldState],
+            _ctx: &PanContext<'_>,
+        ) -> WorldPose {
+            self.future_lens.lock().unwrap().push(future.len());
+            let mut sum = 0.0f32;
+            let mut count = 0usize;
+            for w in std::iter::once(world).chain(future.iter()) {
+                for p in &w.players {
+                    sum += p.yaw;
+                    count += 1;
+                }
+            }
+            WorldPose {
+                yaw: if count > 0 { sum / count as f32 } else { 0.0 },
+                pitch: 0.0,
+                fov_degrees: 60.0,
+            }
+        }
+        fn reset(&mut self) {}
+    }
+
+    struct EventCap(Arc<Mutex<Vec<(u64, WorldPose)>>>);
+    impl PipelineEventSink for EventCap {
+        fn emit(&mut self, event: PipelineEvent) {
+            if let PipelineEvent::PanDecision { frame_index, pose } = event {
+                self.0.lock().unwrap().push((frame_index, pose));
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let run_case = |mode: LookaheadMode, budget: usize, start_frame: u64, limit: u64| {
+        let mut s = stereo_session();
+        s.set_detector(Box::new(LumaDetector));
+        s.set_detection_interval(2);
+        s.set_player_tracker(Box::new(EchoTracker));
+        let future_lens = Arc::new(Mutex::new(Vec::new()));
+        s.set_panner(Box::new(FutureMeanPanner {
+            future_lens: future_lens.clone(),
+        }));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        s.set_event_sink(Box::new(EventCap(events.clone())));
+        s.set_lookahead(4, budget);
+        s.set_lookahead_mode(mode);
+
+        let (sink, captured, _) = TestSink::new("out");
+        s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+            .unwrap();
+
+        let (mut src, seeks) = SeekableSource::new(20, false);
+        if start_frame > 0 {
+            src.seek(start_frame).unwrap();
+            seeks.lock().unwrap().clear();
+        }
+        s.prepare_lookahead(&src).unwrap();
+        let phases = Arc::new(Mutex::new(Vec::new()));
+        let phases_cb = phases.clone();
+        let cb: ProgressCallback = Box::new(move |p| {
+            phases_cb
+                .lock()
+                .unwrap()
+                .push((p.phase, p.frames_completed));
+        });
+        let res = s
+            .run(&mut src, limit, &AtomicBool::new(false), Some(cb))
+            .unwrap();
+        s.finish().unwrap();
+        let report = s.export_report();
+        let snap = s.telemetry_snapshot();
+        (
+            res,
+            s.lookahead_strategy(),
+            report,
+            snap,
+            captured.lock().unwrap().clone(),
+            events.lock().unwrap().clone(),
+            future_lens.lock().unwrap().clone(),
+            phases.lock().unwrap().clone(),
+            seeks.lock().unwrap().clone(),
+        )
+    };
+
+    // Compare InMemory vs Auto (tiny budget -> TwoPass) vs explicit TwoPass with start_frame=3, limit=10.
+    let (res_mem, strat_mem, rep_mem, snap_mem, px_mem, ev_mem, fl_mem, ph_mem, sk_mem) =
+        run_case(LookaheadMode::InMemory, 64 * 1024 * 1024, 3, 10);
+    let (res_auto, strat_auto, rep_auto, snap_auto, px_auto, ev_auto, fl_auto, ph_auto, sk_auto) =
+        run_case(LookaheadMode::Auto, 1, 3, 10);
+    let (res_tp, strat_tp, rep_tp, snap_tp, px_tp, ev_tp, fl_tp, ph_tp, sk_tp) =
+        run_case(LookaheadMode::TwoPass, 64 * 1024 * 1024, 3, 10);
+
+    assert_eq!(res_mem.frames_processed, 10);
+    assert_eq!(res_mem.completion, RunCompletion::Completed);
+    assert_eq!(strat_mem, LookaheadStrategy::InMemory);
+    assert_eq!(rep_mem.lookahead_strategy, LookaheadStrategy::InMemory);
+    assert_eq!(snap_mem.lookahead_strategy, LookaheadStrategy::InMemory);
+    assert!(sk_mem.is_empty());
+    assert!(ph_mem.iter().all(|(p, _)| *p == RunPhase::Standard));
+
+    for (res, strat, rep, snap, px, ev, fl, ph, sk) in [
+        (
+            res_auto, strat_auto, rep_auto, snap_auto, px_auto, ev_auto, fl_auto, ph_auto, sk_auto,
+        ),
+        (
+            res_tp, strat_tp, rep_tp, snap_tp, px_tp, ev_tp, fl_tp, ph_tp, sk_tp,
+        ),
+    ] {
+        assert_eq!(res.frames_processed, 10);
+        assert_eq!(res.completion, RunCompletion::Completed);
+        assert_eq!(strat, LookaheadStrategy::TwoPass);
+        assert_eq!(rep.lookahead_strategy, LookaheadStrategy::TwoPass);
+        assert_eq!(snap.lookahead_strategy, LookaheadStrategy::TwoPass);
+        assert_eq!(
+            rep.frames_discarded_lookahead,
+            rep_mem.frames_discarded_lookahead
+        );
+        assert_eq!(rep.detection_invocations, rep_mem.detection_invocations);
+        assert_eq!(sk, vec![3, 3], "must seek_exact before Pass 1 and Pass 2");
+        assert_eq!(fl, fl_mem, "lookahead window sizes must match in-memory");
+        assert_eq!(ev.len(), ev_mem.len());
+        for ((ai, ap), (bi, bp)) in ev.iter().zip(&ev_mem) {
+            assert_eq!(ai, bi);
+            assert!((ap.yaw - bp.yaw).abs() < 1e-6);
+            assert!((ap.pitch - bp.pitch).abs() < 1e-6);
+        }
+        assert_eq!(
+            px, px_mem,
+            "rendered output pixels must match byte-for-byte"
+        );
+        assert_eq!(
+            ph.iter().filter(|(p, _)| *p == RunPhase::Analyze).count(),
+            10
+        );
+        assert_eq!(
+            ph.iter().filter(|(p, _)| *p == RunPhase::Render).count(),
+            10
+        );
+    }
+
+    // Strict InMemory fails upfront on tiny budget even with a seekable source.
+    let mut strict = stereo_session();
+    strict.set_lookahead(4, 1);
+    strict.set_lookahead_mode(LookaheadMode::InMemory);
+    let (src_seek, _) = SeekableSource::new(10, false);
+    assert!(strict.prepare_lookahead(&src_seek).is_err());
+
+    // Explicit TwoPass fails upfront on a live or non-seekable source.
+    let mut tp_live = stereo_session();
+    tp_live.set_lookahead(4, 64 * 1024 * 1024);
+    tp_live.set_lookahead_mode(LookaheadMode::TwoPass);
+    let (src_live, _) = SeekableSource::new(10, true);
+    assert!(tp_live.prepare_lookahead(&src_live).is_err());
+    assert!(tp_live.prepare_lookahead(&TestSource::stereo(10)).is_err());
+
+    // Cancellation during Pass 1 renders zero frames and skips Pass 2 rewind.
+    let mut cancel_s = stereo_session();
+    cancel_s.set_lookahead(4, 1);
+    cancel_s.set_lookahead_mode(LookaheadMode::Auto);
+    let (mut cancel_src, cancel_seeks) = SeekableSource::new(20, false);
+    let flag = Arc::new(AtomicBool::new(false));
+    let flag_cb = flag.clone();
+    let cb: ProgressCallback = Box::new(move |p| {
+        if p.phase == RunPhase::Analyze && p.frames_completed >= 2 {
+            flag_cb.store(true, Ordering::Relaxed);
+        }
+    });
+    let cancel_res = cancel_s.run(&mut cancel_src, 20, &flag, Some(cb)).unwrap();
+    assert_eq!(cancel_res.completion, RunCompletion::Cancelled);
+    assert_eq!(cancel_res.frames_processed, 0);
+    assert_eq!(*cancel_seeks.lock().unwrap(), vec![0]);
+
+    // Cumulative frame_limit parity: a session already at frame 3 with limit 8 renders 5 more.
+    let mut cum_s = stereo_session();
+    cum_s
+        .run(&mut TestSource::stereo(3), 3, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(cum_s.frame_count(), 3);
+    cum_s.set_lookahead(3, 1);
+    cum_s.set_lookahead_mode(LookaheadMode::Auto);
+    let (mut cum_src, _) = SeekableSource::new(20, false);
+    let cum_res = cum_s
+        .run(&mut cum_src, 8, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(cum_res.frames_processed, 8);
+    assert_eq!(cum_s.frame_count(), 8);
 }

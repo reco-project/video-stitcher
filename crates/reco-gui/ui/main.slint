@@ -3298,11 +3298,11 @@ export component RecoApp inherits Window {
                                         }
                                     }
 
-                                    // Zero disables lookahead. Export validates the image budget.
+                                    // Zero disables lookahead. Auto-falls back to two-pass when memory is constrained.
                         LabeledSlider {
                                         label: "Lookahead (smoothness)";
                                         minimum: 0.0;
-                                        maximum: 2.5;
+                                        maximum: 10.0;
                                         value <=> root.export-lookahead-secs;
                                         suffix: "s";
                                         decimals: 1;

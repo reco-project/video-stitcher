@@ -19,6 +19,8 @@ use crate::source::SourceError;
 use crate::stitch::StitchError;
 use thiserror::Error;
 
+pub use crate::lookahead::{LookaheadMode, LookaheadStrategy};
+
 /// Why a frame-processing loop stopped successfully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,17 +70,41 @@ pub struct SessionConfig {
     pub input_format: InputFormat,
 }
 
+/// Active processing phase reported in [`FrameProgress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunPhase {
+    /// Single-pass processing (`lookahead == 0` or in-memory lookahead).
+    #[default]
+    Standard,
+    /// Two-pass lookahead Pass 1: decoding and AI tracking/panning analysis.
+    Analyze,
+    /// Two-pass lookahead Pass 2: decoding, stitching, and encoding.
+    Render,
+}
+
 /// Progress information passed to [`ProgressCallback`].
 #[derive(Debug, Clone)]
 pub struct FrameProgress {
-    /// Number of frames processed so far.
+    /// Number of frames completed in the active phase.
     pub frames_completed: u64,
-    /// Elapsed wall-clock time since the run started.
+    /// Elapsed wall-clock time since the active phase started.
     pub elapsed: std::time::Duration,
+    /// Active processing phase (`Standard`, `Analyze`, or `Render`).
+    pub phase: RunPhase,
 }
 
 /// Callback for progress reporting during [`Session::run`](super::Session::run).
 pub type ProgressCallback = Box<dyn FnMut(&FrameProgress) + Send>;
+
+/// Recorder hook for host-memory stacked replay frames (invoked once per rendered frame).
+pub trait StackedReplayHostRecorder: Send {
+    /// Record one rendered host [`FrameSet`](crate::source::FrameSet) to the stacked replay output.
+    fn record_frame(&mut self, frames: &crate::source::FrameSet);
+    /// Best-effort flush of buffered bytes to disk.
+    fn flush(&mut self) {}
+    /// Finalize the recording when detached or when the session ends.
+    fn finish(&mut self) {}
+}
 
 /// Recorder hook for the GPU-packed stacked replay path.
 #[cfg(feature = "gpu")]

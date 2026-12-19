@@ -1,4 +1,86 @@
-//! Checked storage accounting and GPU/unified memory budgets for lookahead scheduling.
+//! Checked storage accounting, execution policy, and GPU/unified memory budgets for lookahead scheduling.
+
+use std::fmt;
+use std::str::FromStr;
+
+/// Caller policy controlling how lookahead executes when `lookahead_frames > 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LookaheadMode {
+    /// Use in-memory buffering when it fits within the RAM/VRAM allowance; automatically
+    /// fall back to two-pass execution when memory-constrained and the source can rewind.
+    #[default]
+    Auto,
+    /// Require single-pass in-memory buffering; fail upfront if the requested window
+    /// exceeds the retained-image allowance.
+    InMemory,
+    /// Always use two-pass execution (Pass 1 analysis, rewind, Pass 2 render) with O(1)
+    /// pixel memory; fail upfront if the source is live or cannot rewind.
+    TwoPass,
+}
+
+impl LookaheadMode {
+    /// Canonical lowercase CLI/config token for this mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::InMemory => "in-memory",
+            Self::TwoPass => "two-pass",
+        }
+    }
+}
+
+impl fmt::Display for LookaheadMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LookaheadMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "in-memory" | "in_memory" | "memory" => Ok(Self::InMemory),
+            "two-pass" | "two_pass" | "twopass" => Ok(Self::TwoPass),
+            other => Err(format!(
+                "invalid lookahead mode '{other}' (expected auto, in-memory, or two-pass)"
+            )),
+        }
+    }
+}
+
+/// Active lookahead execution strategy resolved for a session run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LookaheadStrategy {
+    /// Lookahead disabled (`lookahead_frames == 0`).
+    #[default]
+    Disabled,
+    /// Single-pass lookahead retaining `N + 1` decoded frame sets in RAM or VRAM.
+    InMemory,
+    /// Two-pass lookahead: Pass 1 decodes for AI tracking/panning with O(1) pixel
+    /// memory, rewinds the source, and Pass 2 decodes for stitching and encoding.
+    TwoPass,
+}
+
+impl LookaheadStrategy {
+    /// Canonical snake_case label for logs, telemetry, and reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::InMemory => "in_memory",
+            Self::TwoPass => "two_pass",
+        }
+    }
+}
+
+impl fmt::Display for LookaheadStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 pub(crate) fn pool_slots(frames: usize) -> Result<usize, String> {
     if frames == 0 {
@@ -232,5 +314,24 @@ mod tests {
             discrete_vram_budget_bytes(20 * GIB, 12 * GIB),
             (12.0 * GIB as f64 * DISCRETE_BUDGET_FRACTION) as usize
         );
+
+        // Mode parsing/display and strategy labels.
+        for (raw, mode) in [
+            ("auto", LookaheadMode::Auto),
+            ("in-memory", LookaheadMode::InMemory),
+            ("in_memory", LookaheadMode::InMemory),
+            ("memory", LookaheadMode::InMemory),
+            ("two-pass", LookaheadMode::TwoPass),
+            ("two_pass", LookaheadMode::TwoPass),
+        ] {
+            assert_eq!(raw.parse::<LookaheadMode>().unwrap(), mode);
+        }
+        assert!("bogus".parse::<LookaheadMode>().is_err());
+        assert_eq!(LookaheadMode::Auto.to_string(), "auto");
+        assert_eq!(LookaheadMode::InMemory.to_string(), "in-memory");
+        assert_eq!(LookaheadMode::TwoPass.to_string(), "two-pass");
+        assert_eq!(LookaheadStrategy::Disabled.to_string(), "disabled");
+        assert_eq!(LookaheadStrategy::InMemory.to_string(), "in_memory");
+        assert_eq!(LookaheadStrategy::TwoPass.to_string(), "two_pass");
     }
 }

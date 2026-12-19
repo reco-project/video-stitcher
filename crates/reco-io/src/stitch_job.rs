@@ -54,8 +54,8 @@ use crate::output::{
     AudioMode, BitDepth, BitDepthPolicy, Codec, Container, Quality, ToneMapPolicy,
 };
 use crate::source::{OpenedSource, SourceOpenOptions, SourceSpec};
-use crate::stacked_video::encoder::{PreparedStackedEncoder, StackedEncoder, StackedEncoderConfig};
-use crate::stacked_video::replay::ReplayRecordingSource;
+use crate::stacked_video::encoder::{PreparedStackedEncoder, StackedEncoderConfig};
+use crate::stacked_video::replay::HostReplayRecorder;
 use crate::window::{ProcessingWindow, ProcessingWindowError};
 
 /// Camera input for [`run_stitch_job`].
@@ -362,6 +362,8 @@ pub struct StitchConfig {
     pub cpu_stitch: bool,
     /// Lookahead buffer depth in seconds (`0.0` = disabled).
     pub lookahead_secs: f64,
+    /// Lookahead execution policy (`Auto`, `InMemory`, or `TwoPass`).
+    pub lookahead_mode: reco_core::session::LookaheadMode,
     /// Optional retained lookahead image memory allowance override in bytes.
     pub lookahead_memory_bytes: Option<usize>,
     /// Optional JSONL path for [`crate::jsonl_sink::JsonlSink`] pipeline events.
@@ -452,6 +454,15 @@ impl StitchResult {
         } else {
             0.0
         }
+    }
+
+    /// Active lookahead execution strategy resolved for this job.
+    pub fn lookahead_strategy(&self) -> reco_core::session::LookaheadStrategy {
+        self.export_report
+            .as_ref()
+            .map_or(reco_core::session::LookaheadStrategy::Disabled, |r| {
+                r.lookahead_strategy
+            })
     }
 }
 
@@ -733,20 +744,71 @@ pub fn run_stitch_job(
             resolved_window.audio_window_from_frame(audio_start_frame, audio_camera_fps)?;
 
         // Resolve and admit lookahead storage before opening any output file.
-        if config.lookahead_secs > 0.0 {
-            let frames = (config.lookahead_secs * info.fps).round() as usize;
-            let budget = match source.is_gpu_resident() {
-                #[cfg(feature = "gpu")]
-                true => crate::lookahead::native_image_budget(
-                    session.gpu().expect("GPU session"),
-                    config.lookahead_memory_bytes,
-                ),
-                _ => crate::lookahead::image_budget(config.lookahead_memory_bytes),
+        {
+            use reco_core::session::LookaheadMode;
+            let network_egress = config.stream_url.is_some()
+                || crate::output::is_network_destination(&output)
+                || config.replay.as_ref().is_some_and(|r| {
+                    r.encoder.inner.stream_url.is_some()
+                        || crate::output::is_network_destination(&r.path)
+                });
+            let clamp_network_mode = |mode: LookaheadMode| -> Result<LookaheadMode, StitchError> {
+                if !network_egress {
+                    return Ok(mode);
+                }
+                match mode {
+                    LookaheadMode::TwoPass => Err(StitchError::Other(
+                        "two-pass lookahead is incompatible with live network streaming; \
+                         use --lookahead-mode in-memory or reduce --lookahead"
+                            .into(),
+                    )),
+                    LookaheadMode::Auto | LookaheadMode::InMemory => Ok(LookaheadMode::InMemory),
+                }
+            };
+            if config.lookahead_secs > 0.0 {
+                let effective_mode = clamp_network_mode(config.lookahead_mode)?;
+                session.set_lookahead_mode(effective_mode);
+
+                let frames = (config.lookahead_secs * info.fps).round() as usize;
+                let can_auto_fallback = effective_mode == LookaheadMode::Auto
+                    && config.lookahead_memory_bytes.is_none()
+                    && !source.is_live()
+                    && source.seek_position().is_some();
+                let budget = if effective_mode == LookaheadMode::TwoPass {
+                    0
+                } else {
+                    let res = match source.is_gpu_resident() {
+                        #[cfg(feature = "gpu")]
+                        true => crate::lookahead::native_image_budget(
+                            session.gpu().expect("GPU session"),
+                            config.lookahead_memory_bytes,
+                        ),
+                        _ => crate::lookahead::image_budget(config.lookahead_memory_bytes),
+                    };
+                    match res {
+                        Ok(bytes) => bytes,
+                        Err(reason) if can_auto_fallback => {
+                            log::info!(
+                                "Lookahead in-memory budget unavailable ({reason}); using two-pass execution"
+                            );
+                            0
+                        }
+                        Err(reason) => return Err(StitchError::Other(reason)),
+                    }
+                };
+                session.set_lookahead(frames, budget);
+            } else {
+                let effective_mode = clamp_network_mode(session.lookahead_mode())?;
+                session.set_lookahead_mode(effective_mode);
             }
-            .map_err(StitchError::Other)?;
-            session.set_lookahead(frames, budget);
         }
         session.prepare_lookahead(source.as_ref())?;
+        if session.lookahead_strategy() != reco_core::session::LookaheadStrategy::Disabled {
+            log::info!(
+                "Lookahead execution strategy: {}",
+                session.lookahead_strategy()
+            );
+        }
 
         let enc_config = EncoderConfig {
             encoder_name: config.encoder_name.clone(),
@@ -807,7 +869,7 @@ pub fn run_stitch_job(
         };
 
         if file_source && start_frame > 0 {
-            source.seek(start_frame)?;
+            source.seek_exact(start_frame)?;
         }
         source.start_decoding();
 
@@ -896,15 +958,12 @@ pub fn run_stitch_job(
         session.telemetry_mut().set_encoder_name(enc_name.clone());
         session.add_sink(Box::new(encoder), SinkOptions::threaded(2))?;
 
-        let replay_encoder = match opened_replay {
+        match opened_replay {
             #[cfg(feature = "gpu")]
-            Some(OpenedReplay::Gpu(recorder)) => {
-                session.set_stacked_gpu_recorder(recorder);
-                None
-            }
-            Some(OpenedReplay::Cpu(encoder)) => Some(*encoder),
-            None => None,
-        };
+            Some(OpenedReplay::Gpu(recorder)) => session.set_stacked_gpu_recorder(recorder),
+            Some(OpenedReplay::Cpu(recorder)) => session.set_stacked_host_recorder(recorder),
+            None => {}
+        }
 
         Ok((
             enc_name,
@@ -914,37 +973,24 @@ pub fn run_stitch_job(
             enc_h,
             stream_monitor,
             frame_limit,
-            replay_encoder,
         ))
     })();
 
-    let (
-        enc_name,
-        resolved_codec,
-        resolved_preset,
-        enc_w,
-        enc_h,
-        stream_monitor,
-        frame_limit,
-        replay_encoder,
-    ) = match setup_result {
-        Ok(setup) => setup,
-        Err(error) => {
-            if let Err(finish_error) = session.finish() {
-                log::warn!("output finalization also failed: {finish_error}");
+    let (enc_name, resolved_codec, resolved_preset, enc_w, enc_h, stream_monitor, frame_limit) =
+        match setup_result {
+            Ok(setup) => setup,
+            Err(error) => {
+                if let Err(finish_error) = session.finish() {
+                    log::warn!("output finalization also failed: {finish_error}");
+                }
+                drop(session);
+                drop(source);
+                if let Some(tx) = pending_tx.lock().unwrap().take() {
+                    tx.rollback();
+                }
+                return Err(error);
             }
-            drop(session);
-            drop(source);
-            if let Some(tx) = pending_tx.lock().unwrap().take() {
-                tx.rollback();
-            }
-            return Err(error);
-        }
-    };
-
-    if let Some(encoder) = replay_encoder {
-        source = Box::new(ReplayRecordingSource::with_encoder(source, encoder));
-    }
+        };
 
     let (input_bit_depth, input_bit_depths) = {
         #[cfg(feature = "gpu")]
@@ -1015,29 +1061,27 @@ pub fn run_stitch_job(
         Option<bool>,
     ) = (None, None, None, None);
 
+    let mut user_progress = hooks.on_progress.take();
     let tx_on_progress = pending_tx.clone();
-    let mut user_on_progress = hooks.on_progress.take();
-    let mut tx_committed = false;
-    let wrapped_progress: ProgressHook = Box::new(move |p| {
-        if !tx_committed && p.frames_completed > 0 {
-            tx_committed = true;
+    let mut outputs_committed = false;
+    let progress_cb: ProgressHook = Box::new(move |p| {
+        if !outputs_committed
+            && p.phase != reco_core::session::RunPhase::Analyze
+            && p.frames_completed > 0
+        {
+            outputs_committed = true;
             if let Some(tx) = tx_on_progress.lock().unwrap().take() {
                 tx.commit();
             }
         }
-        if let Some(cb) = user_on_progress.as_mut() {
+        if let Some(cb) = user_progress.as_mut() {
             cb(p);
         }
     });
 
     let run_start = Instant::now();
     let startup_elapsed = run_start.saturating_duration_since(start);
-    let run_result = session.run(
-        source.as_mut(),
-        frame_limit,
-        interrupted,
-        Some(wrapped_progress),
-    );
+    let run_result = session.run(source.as_mut(), frame_limit, interrupted, Some(progress_cb));
     let finalize_start = Instant::now();
     let run_elapsed = finalize_start.saturating_duration_since(run_start);
 
@@ -1045,13 +1089,18 @@ pub fn run_stitch_job(
         cb();
     }
 
-    #[cfg(feature = "gpu")]
-    session.clear_stacked_gpu_recorder();
     let finish_result = session.finish();
     let telemetry_snap = session.telemetry_snapshot();
     let export_report = session.export_report();
     let has_fixed_pose = session.fixed_pose().is_some();
     let has_panner = session.has_panner();
+    let effective_lookahead_secs = if config.lookahead_secs > 0.0 {
+        config.lookahead_secs
+    } else if session.lookahead_frames() > 0 && info.fps > 0.0 {
+        session.lookahead_frames() as f64 / info.fps
+    } else {
+        0.0
+    };
     drop(session);
     drop(source);
 
@@ -1155,7 +1204,7 @@ pub fn run_stitch_job(
             unified_memory: gpu_unified_memory,
         },
         output_file_bytes,
-        config.lookahead_secs,
+        effective_lookahead_secs,
     );
 
     Ok(StitchResult {
@@ -1619,13 +1668,15 @@ enum PreparedReplay {
     Cpu {
         path: PathBuf,
         prepared: PreparedStackedEncoder,
+        rotations: [i32; 2],
+        full_range: bool,
     },
 }
 
 enum OpenedReplay {
     #[cfg(feature = "gpu")]
     Gpu(Box<dyn reco_core::session::StackedReplayGpuRecorder>),
-    Cpu(Box<StackedEncoder>),
+    Cpu(Box<dyn reco_core::session::StackedReplayHostRecorder>),
 }
 
 impl PreparedReplay {
@@ -1658,12 +1709,17 @@ impl PreparedReplay {
                 );
                 Ok(OpenedReplay::Gpu(recorder))
             }
-            Self::Cpu { path, prepared } => {
-                let encoder = prepared
-                    .open()
-                    .map_err(|e| StitchError::Other(format!("replay recording open: {e}")))?;
+            Self::Cpu {
+                path,
+                prepared,
+                rotations,
+                full_range,
+            } => {
+                let recorder =
+                    HostReplayRecorder::open_prepared(prepared, rotations, full_range)
+                        .map_err(|e| StitchError::Other(format!("replay recording open: {e}")))?;
                 log::info!("reco-io: replay pack path = CPU -> {}", path.display());
-                Ok(OpenedReplay::Cpu(Box::new(encoder)))
+                Ok(OpenedReplay::Cpu(recorder))
             }
         }
     }
@@ -1783,16 +1839,14 @@ fn prepare_replay(
             if cfg.scale.is_some() {
                 log::warn!("reco-io: --replay-scale ignored on CPU-resident source");
             }
-            let prepared = ReplayRecordingSource::prepare_encoder(
-                source,
-                &cfg.path,
-                cfg.encoder,
-                cfg.scale.is_some(),
-            )
-            .map_err(|e| StitchError::Other(format!("replay recording prepare: {e}")))?;
+            let (prepared, rotations, full_range) =
+                HostReplayRecorder::prepare(source, &cfg.path, cfg.encoder, cfg.scale.is_some())
+                    .map_err(|e| StitchError::Other(format!("replay recording prepare: {e}")))?;
             Ok(PreparedReplay::Cpu {
                 path: cfg.path,
                 prepared,
+                rotations,
+                full_range,
             })
         }
     }
@@ -4035,5 +4089,194 @@ mod tests {
         .unwrap();
         assert_eq!(res.frames_processed, 3);
         assert_eq!(*observed.lock().unwrap(), Some(ColorMatchMode::Auto));
+    }
+
+    #[test]
+    fn two_pass_lookahead_file_source_auto_fallback_replay_and_rtmp_guards() {
+        use reco_core::session::{LookaheadMode, LookaheadStrategy};
+
+        let dir = tempfile::tempdir().unwrap();
+        let clip_a = dir.path().join("cam_a.mp4");
+        let clip_b = dir.path().join("cam_b.mp4");
+        let interrupted = Arc::new(AtomicBool::new(false));
+
+        // Produce a 12-frame stereo H.264 pair at 30 fps.
+        run_stitch_job(
+            StitchInput::supplied(SyntheticSource {
+                size: (64, 36),
+                frames: 12,
+                emitted: 0,
+                nv12: false,
+                native: false,
+                fail_at_end: false,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            stereo_cal(64, 36).into(),
+            &clip_a,
+            StitchConfig {
+                cpu_stitch: true,
+                codec: Some(Codec::H264),
+                preset: Some("ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 36,
+                    fixed_pose: None,
+                },
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &interrupted,
+        )
+        .unwrap();
+        std::fs::copy(&clip_a, &clip_b).unwrap();
+
+        // 1. Auto mode with tiny byte budget falls back to TwoPass on FileSource, respects
+        //    non-zero start window, and records CPU replay exactly once (no Pass-1 duplication).
+        let out = dir.path().join("two_pass.mp4");
+        let replay_path = dir.path().join("two_pass_replay.mkv");
+        let mut replay_cfg = ReplayConfig::new(&replay_path);
+        replay_cfg.encoder.inner.software_only = true;
+        replay_cfg.encoder.inner.preset = Some("ultrafast".into());
+        let res = run_stitch_job(
+            SourceSpec::stereo_files(clip_a.as_path(), clip_b.as_path()).into(),
+            stereo_cal(64, 36).into(),
+            &out,
+            StitchConfig {
+                cpu_stitch: true,
+                codec: Some(Codec::H264),
+                preset: Some("ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 36,
+                    fixed_pose: None,
+                },
+                window: ProcessingWindow::from_bounds(Some(0.1), None).unwrap(),
+                max_frames: Some(5),
+                lookahead_secs: 0.1,
+                lookahead_mode: LookaheadMode::Auto,
+                lookahead_memory_bytes: Some(1),
+                replay: Some(replay_cfg),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &interrupted,
+        )
+        .unwrap();
+        assert_eq!(res.frames_processed, 5);
+        assert_eq!(res.lookahead_strategy(), LookaheadStrategy::TwoPass);
+        assert_eq!(
+            res.export_report.as_ref().unwrap().lookahead_strategy,
+            LookaheadStrategy::TwoPass
+        );
+        assert_eq!(
+            res.benchmark
+                .as_ref()
+                .unwrap()
+                .performance
+                .lookahead_strategy,
+            LookaheadStrategy::TwoPass
+        );
+
+        let count_frames = |path: &std::path::Path| -> u64 {
+            let mut dec =
+                crate::ffmpeg::decoder::VideoDecoder::open_software(path).expect("open video");
+            let mut n = 0u64;
+            while dec.receive_frame().unwrap() {
+                n += 1;
+            }
+            n
+        };
+        assert_eq!(
+            count_frames(&replay_path),
+            5,
+            "CPU replay must record Pass 2 frames only (not double-record Pass 1)"
+        );
+
+        // 1b. InMemory mode with the same frame_limit and lookahead records the exact same replay length.
+        let out_mem = dir.path().join("in_mem.mp4");
+        let replay_mem = dir.path().join("in_mem_replay.mkv");
+        let mut replay_mem_cfg = ReplayConfig::new(&replay_mem);
+        replay_mem_cfg.encoder.inner.software_only = true;
+        replay_mem_cfg.encoder.inner.preset = Some("ultrafast".into());
+        let res_mem = run_stitch_job(
+            SourceSpec::stereo_files(clip_a.as_path(), clip_b.as_path()).into(),
+            stereo_cal(64, 36).into(),
+            &out_mem,
+            StitchConfig {
+                cpu_stitch: true,
+                codec: Some(Codec::H264),
+                preset: Some("ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 36,
+                    fixed_pose: None,
+                },
+                window: ProcessingWindow::from_bounds(Some(0.1), None).unwrap(),
+                max_frames: Some(5),
+                lookahead_secs: 0.1,
+                lookahead_mode: LookaheadMode::InMemory,
+                lookahead_memory_bytes: Some(16 * 1024 * 1024),
+                replay: Some(replay_mem_cfg),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &interrupted,
+        )
+        .unwrap();
+        assert_eq!(res_mem.lookahead_strategy(), LookaheadStrategy::InMemory);
+        assert_eq!(
+            count_frames(&replay_mem),
+            5,
+            "InMemory CPU replay must also stay bounded to frame_limit"
+        );
+
+        // 2. Live network egress (both --stream-url tee and direct rtmp:// output) rejects
+        //    explicit TwoPass and disables Auto two-pass fallback.
+        for (idx, (dest, tee)) in [
+            (
+                dir.path().join("rtmp_tee.mkv"),
+                Some("rtmp://127.0.0.1:1935/live/test".to_string()),
+            ),
+            (PathBuf::from("rtmp://127.0.0.1:1935/live/direct"), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for mode in [LookaheadMode::TwoPass, LookaheadMode::Auto] {
+                let err = run_stitch_job(
+                    SourceSpec::stereo_files(clip_a.as_path(), clip_b.as_path()).into(),
+                    stereo_cal(64, 36).into(),
+                    &dest,
+                    StitchConfig {
+                        cpu_stitch: true,
+                        codec: Some(Codec::H264),
+                        preset: Some("ultrafast".into()),
+                        stream_url: tee.clone(),
+                        geometry: OutputGeometry::Fixed {
+                            width: 64,
+                            height: 36,
+                            fixed_pose: None,
+                        },
+                        lookahead_secs: 0.2,
+                        lookahead_mode: mode,
+                        lookahead_memory_bytes: Some(1),
+                        ..Default::default()
+                    },
+                    StitchHooks::default(),
+                    &interrupted,
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("lookahead") || err.to_string().contains("two-pass"),
+                    "unexpected network lookahead error (case={idx}, mode={mode}): {err}"
+                );
+                if idx == 0 {
+                    assert!(
+                        !dest.exists(),
+                        "rejected RTMP lookahead must not create output file"
+                    );
+                }
+            }
+        }
     }
 }
