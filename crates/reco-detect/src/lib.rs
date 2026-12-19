@@ -79,5 +79,5 @@ pub use probe::{
 #[cfg(feature = "ort")]
 #[doc(hidden)]
 pub fn __fuzz_parse_names_dict_string(names: &str) -> Option<Vec<String>> {
-    detectors::cpu::parse_names_dict_string(names)
+    detectors::names::parse_names_dict_string(names)
 }

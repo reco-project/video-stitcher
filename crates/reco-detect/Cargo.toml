@@ -44,6 +44,7 @@ wgpu = "28"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 
 # ort_session registers the DirectML EP on Windows; without ort's
@@ -79,5 +80,4 @@ objc2-core-ml = { version = "0.3", features = [
 cc = "1"
 
 [dev-dependencies]
-serde_json = "1"
 tempfile = "3"

@@ -344,107 +344,13 @@ impl Detector for CpuYoloDetector {
 pub(crate) fn parse_onnx_names(session: &Session) -> Option<Vec<String>> {
     let metadata = session.metadata().ok()?;
     let names_str = metadata.custom("names")?;
-    parse_names_dict_string(&names_str)
+    super::names::parse_names_dict_string(&names_str)
 }
 
-/// Maximum class count accepted when building a dense label vector.
-///
-/// The ONNX `names` metadata is
-/// attacker-controlled (user-supplied model file). A crafted entry
-/// like `{9999999999: 'ball'}` would drive a multi-GB
-/// `Vec::with_capacity` and a matching loop. Cap the dense index at
-/// a generous ceiling - realistic models top out at ~1200 classes
-/// (LVIS); 10_000 leaves comfortable headroom while rejecting the
-/// OOM primitive.
-const MAX_CLASS_COUNT: usize = 10_000;
-
-/// Pure string parser for Ultralytics-style `names` metadata.
-///
-/// Extracted from [`parse_onnx_names`] so the OOM guard can be
-/// exercised without spinning up an ONNX session.
-pub(crate) fn parse_names_dict_string(names_str: &str) -> Option<Vec<String>> {
-    // Parse Python-dict-style string: {0: 'person', 1: 'bicycle', ...}
-    let inner = names_str.trim().strip_prefix('{')?.strip_suffix('}')?;
-    if inner.is_empty() {
-        return None;
-    }
-
-    let mut labels: Vec<(usize, String)> = inner
-        .split(',')
-        .filter_map(|entry| {
-            let entry = entry.trim();
-            let (idx_str, name) = entry.split_once(':')?;
-            let idx: usize = idx_str.trim().parse().ok()?;
-            let name = name.trim().trim_matches('\'').trim_matches('"').to_string();
-            Some((idx, name))
-        })
-        .collect();
-
-    labels.sort_by_key(|(idx, _)| *idx);
-
-    let max_idx = labels.last()?.0;
-    if max_idx >= MAX_CLASS_COUNT {
-        log::warn!(
-            "parse_onnx_names: max class index {max_idx} exceeds cap {MAX_CLASS_COUNT}; \
-             refusing to build dense label vector (possible malicious model metadata)"
-        );
-        return None;
-    }
-    let mut result = Vec::with_capacity(max_idx + 1);
-    let mut label_iter = labels.into_iter().peekable();
-    for i in 0..=max_idx {
-        if label_iter.peek().is_some_and(|(idx, _)| *idx == i) {
-            result.push(label_iter.next().unwrap().1);
-        } else {
-            result.push(format!("class_{i}"));
-        }
-    }
-
-    log::info!(
-        "Auto-detected {} class labels from model metadata",
-        result.len()
-    );
-    Some(result)
-}
-
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_names_dict_string_valid_and_gap_filling() {
-        assert_eq!(
-            parse_names_dict_string("{0: 'person', 1: 'bicycle', 2: 'car'}").unwrap(),
-            vec!["person", "bicycle", "car"]
-        );
-        assert_eq!(
-            parse_names_dict_string("{0: 'ball', 3: 'goal'}").unwrap(),
-            vec!["ball", "class_1", "class_2", "goal"]
-        );
-        let just_below = MAX_CLASS_COUNT - 1;
-        let labels = parse_names_dict_string(&format!("{{0: 'a', {just_below}: 'b'}}")).unwrap();
-        assert_eq!(labels.len(), MAX_CLASS_COUNT);
-        assert_eq!(labels[0], "a");
-        assert_eq!(labels[just_below], "b");
-    }
-
-    #[test]
-    fn parse_names_dict_string_rejects_malformed_and_oversized_indices() {
-        let at_cap = format!("{{{MAX_CLASS_COUNT}: 'class'}}");
-        for input in [
-            "{}",
-            "[0: 'x']",
-            "random garbage",
-            "{9999999999: 'ball'}",
-            at_cap.as_str(),
-        ] {
-            assert!(
-                parse_names_dict_string(input).is_none(),
-                "expected None for {input}"
-            );
-        }
-    }
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     fn preprocessed_coordinates_match_integer_padding_when_shapes_alternate() {
         let dir = tempfile::tempdir().unwrap();

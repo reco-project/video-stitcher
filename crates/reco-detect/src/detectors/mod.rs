@@ -7,6 +7,8 @@
 pub(crate) mod cpu;
 #[cfg(all(feature = "ort", target_os = "macos"))]
 pub(crate) mod metal;
+#[cfg(any(feature = "ort", test))]
+pub(crate) mod names;
 #[cfg(feature = "ncnn")]
 pub(crate) mod ncnn;
 #[cfg(all(feature = "ort", any(target_os = "linux", target_os = "windows")))]
