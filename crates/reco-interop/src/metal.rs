@@ -35,9 +35,13 @@ type CVMetalTextureCacheRef = *const c_void;
 type CVMetalTextureRef = *mut c_void;
 
 const K_CV_RETURN_SUCCESS: CVReturn = 0;
+/// `kCFNumberFloat64Type` from CoreFoundation `CFNumber.h`.
+const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
 
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
+    static kCVMetalTextureCacheMaximumTextureAgeKey: *const c_void;
+
     fn CVMetalTextureCacheCreate(
         allocator: CFAllocatorRef,
         cache_attributes: CFDictionaryRef,
@@ -74,6 +78,23 @@ unsafe extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    // Only the addresses of these opaque callback tables are passed to CoreFoundation.
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
+
+    fn CFNumberCreate(
+        allocator: CFAllocatorRef,
+        the_type: isize,
+        value_ptr: *const c_void,
+    ) -> *const c_void;
+    fn CFDictionaryCreate(
+        allocator: CFAllocatorRef,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFDictionaryRef;
     fn CFRelease(cf: *const c_void);
 }
 
@@ -264,18 +285,50 @@ impl MetalTextureCache {
             raw_device.as_ptr() as *const c_void
         };
 
+        // Set kCVMetalTextureCacheMaximumTextureAgeKey = 0.0 so flush() evicts
+        // unused IOSurface-backed textures immediately instead of holding up to
+        // CoreVideo's default ~1 s of decoded frames in unified memory.
+        let max_age: f64 = 0.0;
+        let max_age_num = unsafe {
+            CFNumberCreate(
+                std::ptr::null(),
+                K_CF_NUMBER_FLOAT64_TYPE,
+                (&raw const max_age).cast(),
+            )
+        };
+        if max_age_num.is_null() {
+            return Err(MetalInteropError::CacheCreationFailed(-1));
+        }
+        let keys = [unsafe { kCVMetalTextureCacheMaximumTextureAgeKey }];
+        let values = [max_age_num];
+        let cache_attrs = unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks).cast(),
+                std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks).cast(),
+            )
+        };
+        unsafe { CFRelease(max_age_num) };
+        if cache_attrs.is_null() {
+            return Err(MetalInteropError::CacheCreationFailed(-1));
+        }
+
         let mut cache: CVMetalTextureCacheRef = std::ptr::null();
         let ret = unsafe {
             CVMetalTextureCacheCreate(
                 std::ptr::null(), // default allocator
-                std::ptr::null(), // no cache attributes
+                cache_attrs,
                 device_ptr,
                 std::ptr::null(), // no texture attributes
                 &mut cache,
             )
         };
+        unsafe { CFRelease(cache_attrs) };
 
-        if ret != K_CV_RETURN_SUCCESS {
+        if ret != K_CV_RETURN_SUCCESS || cache.is_null() {
             return Err(MetalInteropError::CacheCreationFailed(ret));
         }
 

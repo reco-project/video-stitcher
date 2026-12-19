@@ -168,6 +168,141 @@ fn detection_count(shape: &[i64]) -> Result<usize, reco_core::detect::detector::
     ))
 }
 
+/// Validated `[1, N, 6]` float32 CoreML output tensor layout.
+#[cfg(any(all(feature = "ort", target_os = "macos"), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoreMlOutputLayout {
+    pub(crate) rows: usize,
+    /// Stride in f32 elements between consecutive detection rows (`>= 6` when `rows > 1`).
+    pub(crate) row_stride: usize,
+    /// Minimum backing buffer length in f32 elements required to read all `rows`.
+    pub(crate) required_floats: usize,
+}
+
+/// Validate a CoreML output tensor's shape (`[1, N, 6]`), logical element count,
+/// and strides before copying float32 rows out of `MLMultiArray`.
+#[cfg(any(all(feature = "ort", target_os = "macos"), test))]
+pub(crate) fn validate_coreml_output_layout(
+    shape: &[i64],
+    strides: &[i64],
+    count: i64,
+) -> Result<CoreMlOutputLayout, String> {
+    let [1, rows_i64, 6] = shape else {
+        return Err(format!("expected detector output [1, N, 6], got {shape:?}"));
+    };
+    let rows = usize::try_from(*rows_i64)
+        .map_err(|_| format!("invalid CoreML output row count in shape {shape:?}"))?;
+    let expected_count = rows
+        .checked_mul(6)
+        .ok_or_else(|| format!("CoreML output element count overflow for shape {shape:?}"))?;
+    let count_usize =
+        usize::try_from(count).map_err(|_| format!("negative CoreML output count {count}"))?;
+    if count_usize != expected_count {
+        return Err(format!(
+            "CoreML output count {count} does not match shape {shape:?} (expected {expected_count})"
+        ));
+    }
+    let [_, row_stride_i64, elem_stride_i64] = strides else {
+        return Err(format!(
+            "expected 3D CoreML output strides for [1, N, 6], got {strides:?}"
+        ));
+    };
+    if rows == 0 {
+        return Ok(CoreMlOutputLayout {
+            rows: 0,
+            row_stride: 6,
+            required_floats: 0,
+        });
+    }
+    if *elem_stride_i64 != 1 {
+        return Err(format!(
+            "unsupported non-unit innermost CoreML output stride {strides:?}"
+        ));
+    }
+    let row_stride = if rows == 1 {
+        6
+    } else {
+        let s = usize::try_from(*row_stride_i64)
+            .map_err(|_| format!("invalid CoreML output row stride in {strides:?}"))?;
+        if s < 6 {
+            return Err(format!(
+                "overlapping CoreML output row stride {s} (< 6) in {strides:?}"
+            ));
+        }
+        s
+    };
+    let required_floats = (rows - 1)
+        .checked_mul(row_stride)
+        .and_then(|offset| offset.checked_add(6))
+        .ok_or_else(|| format!("CoreML output backing size overflow for strides {strides:?}"))?;
+    Ok(CoreMlOutputLayout {
+        rows,
+        row_stride,
+        required_floats,
+    })
+}
+
+/// Copy `[1, rows, 6]` float32 rows from a raw byte buffer according to a
+/// validated [`CoreMlOutputLayout`], handling both contiguous and row-padded
+/// Apple Silicon IOSurface-backed buffers without forming `&[u8]` over
+/// uninitialized inter-row padding.
+///
+/// # Safety
+///
+/// The caller must guarantee that for every `row in 0..layout.rows`, the 24
+/// bytes at `row * layout.row_stride * 4 .. row * layout.row_stride * 4 + 24`
+/// within `bytes` are initialized (when `bytes.len() >= layout.required_floats * 4`).
+#[cfg(any(all(feature = "ort", target_os = "macos"), test))]
+pub(crate) unsafe fn copy_coreml_output_bytes(
+    bytes: &[std::mem::MaybeUninit<u8>],
+    layout: CoreMlOutputLayout,
+) -> Result<Vec<f32>, String> {
+    if layout.rows == 0 {
+        return Ok(Vec::new());
+    }
+    let required_bytes = layout
+        .required_floats
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| "CoreML output byte size overflow".to_string())?;
+    if bytes.len() < required_bytes {
+        return Err(format!(
+            "CoreML output buffer too small: got {} bytes, need at least {required_bytes} bytes",
+            bytes.len()
+        ));
+    }
+    let expected_floats = layout.rows * 6;
+    let mut out = vec![0.0f32; expected_floats];
+    let dst_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
+    let src_ptr = bytes.as_ptr().cast::<u8>();
+    let dst_ptr = dst_bytes.as_mut_ptr();
+    if layout.row_stride == 6 {
+        // SAFETY: `bytes.len() >= expected_floats * 4`, all logical bytes are
+        // initialized per caller contract, and `out` is freshly allocated
+        // (disjoint from `bytes`).
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, expected_floats * 4);
+        }
+    } else {
+        let src_row_bytes = layout.row_stride * std::mem::size_of::<f32>();
+        let dst_row_bytes = 6 * std::mem::size_of::<f32>();
+        for row in 0..layout.rows {
+            let src_off = row * src_row_bytes;
+            let dst_off = row * dst_row_bytes;
+            // SAFETY: `src_off + dst_row_bytes <= required_bytes <= bytes.len()`,
+            // active row bytes are initialized per caller contract, and `out` is
+            // disjoint from `bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src_ptr.add(src_off),
+                    dst_ptr.add(dst_off),
+                    dst_row_bytes,
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Return an actionable error when `path` points to an uncompiled CoreML
 /// `.mlpackage` bundle rather than a compiled `.mlmodelc` directory.
 #[cfg(any(feature = "ort", test))]
@@ -366,5 +501,77 @@ mod tests {
                 "unexpected error for {ok}"
             );
         }
+    }
+
+    #[test]
+    fn coreml_output_layout_accepts_contiguous_and_row_padded_buffers() {
+        let empty = validate_coreml_output_layout(&[1, 0, 6], &[0, 6, 1], 0).unwrap();
+        assert_eq!(empty.rows, 0);
+        assert!(
+            unsafe { copy_coreml_output_bytes(&[], empty) }
+                .unwrap()
+                .is_empty()
+        );
+
+        let single = validate_coreml_output_layout(&[1, 1, 6], &[6, 0, 1], 6).unwrap();
+        assert_eq!(single.rows, 1);
+        assert_eq!(single.row_stride, 6);
+        assert_eq!(single.required_floats, 6);
+        let one_row = [1.0f32, 2.0, 3.0, 4.0, 0.9, 0.0];
+        let one_row_uninit: Vec<std::mem::MaybeUninit<u8>> = bytemuck::cast_slice(&one_row)
+            .iter()
+            .copied()
+            .map(std::mem::MaybeUninit::new)
+            .collect();
+        assert_eq!(
+            unsafe { copy_coreml_output_bytes(&one_row_uninit, single) }.unwrap(),
+            one_row
+        );
+
+        // Row-padded layout (e.g. 64-byte IOSurface alignment: stride 16 floats per row)
+        // with genuinely uninitialized padding bytes between rows.
+        let padded = validate_coreml_output_layout(&[1, 2, 6], &[32, 16, 1], 12).unwrap();
+        assert_eq!(padded.rows, 2);
+        assert_eq!(padded.row_stride, 16);
+        assert_eq!(padded.required_floats, 22);
+        let mut backing = vec![std::mem::MaybeUninit::<u8>::uninit(); 32 * 4];
+        let write_row =
+            |dst: &mut [std::mem::MaybeUninit<u8>], start_float: usize, vals: &[f32; 6]| {
+                let src: &[u8] = bytemuck::cast_slice(vals);
+                for (slot, &b) in dst[start_float * 4..start_float * 4 + 24]
+                    .iter_mut()
+                    .zip(src)
+                {
+                    slot.write(b);
+                }
+            };
+        write_row(&mut backing, 0, &[10.0, 20.0, 30.0, 40.0, 0.8, 0.0]);
+        write_row(&mut backing, 16, &[50.0, 60.0, 70.0, 80.0, 0.7, 1.0]);
+        let extracted = unsafe { copy_coreml_output_bytes(&backing, padded) }.unwrap();
+        assert_eq!(
+            extracted,
+            vec![
+                10.0, 20.0, 30.0, 40.0, 0.8, 0.0, 50.0, 60.0, 70.0, 80.0, 0.7, 1.0
+            ]
+        );
+
+        // Short buffer rejected cleanly.
+        assert!(unsafe { copy_coreml_output_bytes(&backing[..21 * 4], padded) }.is_err());
+    }
+
+    #[test]
+    fn coreml_output_layout_rejects_incompatible_shapes_counts_and_strides() {
+        // Non-end2end YOLO shape like [1, 84, 8400] must be rejected.
+        assert!(
+            validate_coreml_output_layout(&[1, 84, 8400], &[705_600, 8400, 1], 705_600).is_err()
+        );
+        assert!(validate_coreml_output_layout(&[2, 5, 6], &[30, 6, 1], 60).is_err());
+        assert!(validate_coreml_output_layout(&[1, -1, 6], &[0, 6, 1], 0).is_err());
+        assert!(validate_coreml_output_layout(&[1, 5, 6], &[30, 6, 1], 24).is_err());
+        assert!(validate_coreml_output_layout(&[1, 5, 6], &[30, 6, 1], -1).is_err());
+        assert!(validate_coreml_output_layout(&[1, 5, 6], &[6, 1], 30).is_err());
+        assert!(validate_coreml_output_layout(&[1, 5, 6], &[30, 6, 2], 30).is_err());
+        assert!(validate_coreml_output_layout(&[1, 5, 6], &[30, 4, 1], 30).is_err());
+        assert!(validate_coreml_output_layout(&[1, 5, 6], &[30, -6, 1], 30).is_err());
     }
 }
