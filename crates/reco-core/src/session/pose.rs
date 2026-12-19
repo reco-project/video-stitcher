@@ -102,6 +102,22 @@ impl Session {
         world
     }
 
+    pub(super) fn reset_autocam_state(&mut self) {
+        self.clear_detection_cache();
+        if let Some(f) = &mut self.detection_filter {
+            f.reset();
+        }
+        if let Some(t) = &mut self.ball_tracker {
+            t.reset();
+        }
+        if let Some(t) = &mut self.player_tracker {
+            t.reset();
+        }
+        if let Some(p) = &mut self.panner {
+            p.reset();
+        }
+    }
+
     pub(crate) fn decide_pose_with_lookahead(
         &mut self,
         world: &WorldState,

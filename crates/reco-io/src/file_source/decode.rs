@@ -2,7 +2,7 @@
 //! keyframe seeking, and backend-specific frame ownership.
 
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::SyncSender,
 };
@@ -367,7 +367,7 @@ pub(super) struct DecodeInputs {
     sync: FrameSync,
     cameras: Vec<Input>,
     upstream_counters: Arc<DecodeCounters>,
-    interrupted: OnceLock<Arc<AtomicBool>>,
+    interrupted: Mutex<Option<Arc<AtomicBool>>>,
     consumed_first: AtomicU64,
     consumed_last: AtomicU64,
     #[cfg(test)]
@@ -419,7 +419,7 @@ impl DecodeInputs {
                 })
                 .collect(),
             upstream_counters: Arc::new(DecodeCounters::default()),
-            interrupted: OnceLock::new(),
+            interrupted: Mutex::new(None),
             consumed_first: AtomicU64::new(u64::MAX),
             consumed_last: AtomicU64::new(0),
             #[cfg(test)]
@@ -434,7 +434,7 @@ impl DecodeInputs {
     }
 
     pub(super) fn set_interrupted(&self, flag: Arc<AtomicBool>) {
-        let _ = self.interrupted.set(flag);
+        *self.interrupted.lock().unwrap() = Some(flag);
     }
 
     #[inline]
@@ -442,7 +442,9 @@ impl DecodeInputs {
         stop.is_cancelled()
             || self
                 .interrupted
-                .get()
+                .lock()
+                .unwrap()
+                .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 

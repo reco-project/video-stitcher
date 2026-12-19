@@ -170,19 +170,7 @@ impl Session {
             self.coverage_error = None;
         }
         if !tracking_unchanged {
-            self.clear_detection_cache();
-            if let Some(f) = &mut self.detection_filter {
-                f.reset();
-            }
-            if let Some(t) = &mut self.ball_tracker {
-                t.reset();
-            }
-            if let Some(t) = &mut self.player_tracker {
-                t.reset();
-            }
-            if let Some(p) = &mut self.panner {
-                p.reset();
-            }
+            self.reset_autocam_state();
             self.requested_world_pose = WorldPose::default();
         }
         Ok(())

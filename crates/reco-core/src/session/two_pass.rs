@@ -62,10 +62,11 @@ impl Session {
                 completion: RunCompletion::Cancelled,
             });
         }
+        let saved_world_pose = self.requested_world_pose;
         source
             .seek_exact(rewind_position)
             .map_err(SessionError::Source)?;
-        let (plan, completion) = self.run_analysis_pass_inner(
+        let (plan, completion) = match self.run_analysis_pass_inner(
             source,
             lookahead,
             frame_limit,
@@ -73,22 +74,35 @@ impl Session {
             start,
             interrupted,
             on_progress,
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.reset_autocam_state();
+                self.requested_world_pose = saved_world_pose;
+                return Err(err);
+            }
+        };
         if completion == RunCompletion::Cancelled || interrupted.load(Ordering::Relaxed) {
+            self.reset_autocam_state();
+            self.requested_world_pose = saved_world_pose;
             return Ok(RunResult {
                 frames_processed: self.frame_count,
                 completion: RunCompletion::Cancelled,
             });
         }
         if plan.frames.is_empty() {
+            self.reset_autocam_state();
+            self.requested_world_pose = saved_world_pose;
             return Ok(RunResult {
                 frames_processed: self.frame_count,
                 completion,
             });
         }
-        source
-            .seek_exact(rewind_position)
-            .map_err(SessionError::Source)?;
+        self.requested_world_pose = saved_world_pose;
+        if let Err(err) = source.seek_exact(rewind_position) {
+            self.reset_autocam_state();
+            return Err(SessionError::Source(err));
+        }
         self.run_planned_pass_inner(
             source,
             plan,
