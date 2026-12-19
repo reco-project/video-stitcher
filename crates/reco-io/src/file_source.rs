@@ -284,6 +284,9 @@ impl Probe {
         }
 
         let probed = probe_recordings_with_first(inputs, &first_segments);
+        for (cam_seekable, chain_seekable) in seekable.iter_mut().zip(probed.seekable) {
+            *cam_seekable &= chain_seekable;
+        }
         for warning in unique_report_warnings(&probed.reports) {
             log::warn!("{warning}");
         }
@@ -936,6 +939,7 @@ type ChainColorResult = Result<(bool, Vec<ColorMetadata>), (std::path::PathBuf, 
 struct ProbedRecordings {
     counts: Vec<Option<Vec<u64>>>,
     exact_counts: Vec<Vec<Option<u64>>>,
+    seekable: Vec<bool>,
     chain_colors: Vec<ChainColorResult>,
     reports: Vec<RecordingInspection>,
 }
@@ -947,6 +951,7 @@ fn probe_recordings_with_first(
     let mut reports = Vec::with_capacity(inputs.len());
     let mut cameras = Vec::with_capacity(inputs.len());
     let mut exact_counts = Vec::with_capacity(inputs.len());
+    let mut seekable = Vec::with_capacity(inputs.len());
     let mut chain_colors = Vec::with_capacity(inputs.len());
 
     let counts = inputs
@@ -956,6 +961,7 @@ fn probe_recordings_with_first(
             let mut issues = RecordingInspection::default();
             let mut baseline = None;
             let mut cam_exact = Vec::with_capacity(input.len());
+            let mut cam_seekable = true;
             let mut cam_color: Option<ChainColorResult> = None;
             let first_path = input.first();
 
@@ -1053,9 +1059,11 @@ fn probe_recordings_with_first(
                             }
                             issues.recording_warnings.push(warning);
                             cam_exact.push(m.exact_frames);
+                            cam_seekable &= m.seekable;
                             m.frames
                         }
                         Err(error) => {
+                            cam_seekable = false;
                             if cam_color.as_ref().is_none_or(Result::is_ok) {
                                 cam_color = Some(Err((
                                     path.clone(),
@@ -1078,6 +1086,7 @@ fn probe_recordings_with_first(
                 .into_iter()
                 .collect();
             exact_counts.push(cam_exact);
+            seekable.push(cam_seekable);
             chain_colors.push(
                 cam_color.unwrap_or_else(|| Ok((false, vec![ColorMetadata::default()]))),
             );
@@ -1125,6 +1134,7 @@ fn probe_recordings_with_first(
     ProbedRecordings {
         counts,
         exact_counts,
+        seekable,
         chain_colors,
         reports,
     }

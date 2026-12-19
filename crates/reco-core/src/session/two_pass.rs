@@ -302,6 +302,7 @@ impl Session {
         on_progress: &mut Option<ProgressCallback>,
     ) -> Result<RunResult, SessionError> {
         let phase_start = Instant::now();
+        let base_frame_index = self.frame_count;
         let run_start = plan.run_start;
         let (mut completion, mut prev_pts, mut prev_cap) = (RunCompletion::Completed, None, None);
 
@@ -361,6 +362,7 @@ impl Session {
                     timing,
                     frame_t0,
                     phase_start,
+                    base_frame_index,
                     RunPhase::Render,
                     on_progress,
                     #[cfg(feature = "gpu")]

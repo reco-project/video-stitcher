@@ -744,52 +744,63 @@ pub fn run_stitch_job(
             resolved_window.audio_window_from_frame(audio_start_frame, audio_camera_fps)?;
 
         // Resolve and admit lookahead storage before opening any output file.
-        if config.lookahead_secs > 0.0 {
+        {
             use reco_core::session::LookaheadMode;
-            let network_egress =
-                config.stream_url.is_some() || crate::output::is_network_destination(&output);
-            if network_egress && config.lookahead_mode == LookaheadMode::TwoPass {
-                return Err(StitchError::Other(
-                    "two-pass lookahead is incompatible with live network streaming; \
-                     use --lookahead-mode in-memory or reduce --lookahead"
-                        .into(),
-                ));
-            }
-            let effective_mode = if network_egress && config.lookahead_mode == LookaheadMode::Auto {
-                LookaheadMode::InMemory
-            } else {
-                config.lookahead_mode
-            };
-            session.set_lookahead_mode(effective_mode);
-
-            let frames = (config.lookahead_secs * info.fps).round() as usize;
-            let can_auto_fallback = effective_mode == LookaheadMode::Auto
-                && config.lookahead_memory_bytes.is_none()
-                && !source.is_live()
-                && source.seek_position().is_some();
-            let budget = if effective_mode == LookaheadMode::TwoPass {
-                0
-            } else {
-                let res = match source.is_gpu_resident() {
-                    #[cfg(feature = "gpu")]
-                    true => crate::lookahead::native_image_budget(
-                        session.gpu().expect("GPU session"),
-                        config.lookahead_memory_bytes,
-                    ),
-                    _ => crate::lookahead::image_budget(config.lookahead_memory_bytes),
-                };
-                match res {
-                    Ok(bytes) => bytes,
-                    Err(reason) if can_auto_fallback => {
-                        log::info!(
-                            "Lookahead in-memory budget unavailable ({reason}); using two-pass execution"
-                        );
-                        0
-                    }
-                    Err(reason) => return Err(StitchError::Other(reason)),
+            let network_egress = config.stream_url.is_some()
+                || crate::output::is_network_destination(&output)
+                || config.replay.as_ref().is_some_and(|r| {
+                    r.encoder.inner.stream_url.is_some()
+                        || crate::output::is_network_destination(&r.path)
+                });
+            let clamp_network_mode = |mode: LookaheadMode| -> Result<LookaheadMode, StitchError> {
+                if !network_egress {
+                    return Ok(mode);
+                }
+                match mode {
+                    LookaheadMode::TwoPass => Err(StitchError::Other(
+                        "two-pass lookahead is incompatible with live network streaming; \
+                         use --lookahead-mode in-memory or reduce --lookahead"
+                            .into(),
+                    )),
+                    LookaheadMode::Auto | LookaheadMode::InMemory => Ok(LookaheadMode::InMemory),
                 }
             };
-            session.set_lookahead(frames, budget);
+            if config.lookahead_secs > 0.0 {
+                let effective_mode = clamp_network_mode(config.lookahead_mode)?;
+                session.set_lookahead_mode(effective_mode);
+
+                let frames = (config.lookahead_secs * info.fps).round() as usize;
+                let can_auto_fallback = effective_mode == LookaheadMode::Auto
+                    && config.lookahead_memory_bytes.is_none()
+                    && !source.is_live()
+                    && source.seek_position().is_some();
+                let budget = if effective_mode == LookaheadMode::TwoPass {
+                    0
+                } else {
+                    let res = match source.is_gpu_resident() {
+                        #[cfg(feature = "gpu")]
+                        true => crate::lookahead::native_image_budget(
+                            session.gpu().expect("GPU session"),
+                            config.lookahead_memory_bytes,
+                        ),
+                        _ => crate::lookahead::image_budget(config.lookahead_memory_bytes),
+                    };
+                    match res {
+                        Ok(bytes) => bytes,
+                        Err(reason) if can_auto_fallback => {
+                            log::info!(
+                                "Lookahead in-memory budget unavailable ({reason}); using two-pass execution"
+                            );
+                            0
+                        }
+                        Err(reason) => return Err(StitchError::Other(reason)),
+                    }
+                };
+                session.set_lookahead(frames, budget);
+            } else {
+                let effective_mode = clamp_network_mode(session.lookahead_mode())?;
+                session.set_lookahead_mode(effective_mode);
+            }
         }
         session.prepare_lookahead(source.as_ref())?;
         if session.lookahead_strategy() != reco_core::session::LookaheadStrategy::Disabled {
@@ -858,11 +869,7 @@ pub fn run_stitch_job(
         };
 
         if file_source && start_frame > 0 {
-            if session.lookahead_strategy() == reco_core::session::LookaheadStrategy::TwoPass {
-                source.seek_exact(start_frame)?;
-            } else {
-                source.seek(start_frame)?;
-            }
+            source.seek_exact(start_frame)?;
         }
         source.start_decoding();
 
@@ -1082,9 +1089,6 @@ pub fn run_stitch_job(
         cb();
     }
 
-    session.clear_stacked_host_recorder();
-    #[cfg(feature = "gpu")]
-    session.clear_stacked_gpu_recorder();
     let finish_result = session.finish();
     let telemetry_snap = session.telemetry_snapshot();
     let export_report = session.export_report();

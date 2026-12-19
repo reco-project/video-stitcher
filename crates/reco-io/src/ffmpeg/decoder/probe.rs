@@ -72,6 +72,7 @@ pub(crate) struct RecordingMetadata {
     pub rotation: i32,
     pub full_range: bool,
     pub color: ColorMetadata,
+    pub seekable: bool,
 }
 
 /// Exact frame count when `stream` provides a complete, strictly monotonic,
@@ -185,6 +186,7 @@ pub(super) fn recording_metadata_from_context(
         rotation: stream_rotation(&stream),
         full_range,
         color,
+        seekable: super::is_input_seekable(context),
     })
 }
 

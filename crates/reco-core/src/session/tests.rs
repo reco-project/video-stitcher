@@ -2054,6 +2054,7 @@ fn nvmm_staged_pixels_survive_capture_reuse() {
                     Default::default(),
                     Instant::now(),
                     Instant::now(),
+                    0,
                     RunPhase::Standard,
                     &mut None,
                     None,
@@ -2356,6 +2357,7 @@ fn mixed_p010_and_nv12_vram_lookahead_replay_and_wgpu_detection() {
                         Default::default(),
                         Instant::now(),
                         Instant::now(),
+                        0,
                         RunPhase::Standard,
                         &mut None,
                         None,
@@ -4180,6 +4182,7 @@ fn export_report_counts_clocks_reattached_sinks_and_native_sync() {
         ft,
         Instant::now(),
         Instant::now(),
+        0,
         RunPhase::Standard,
         &mut prog,
         #[cfg(feature = "gpu")]

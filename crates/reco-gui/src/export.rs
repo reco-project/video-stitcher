@@ -525,7 +525,14 @@ pub fn run_export(
                         let remaining = (total as f64 - frames as f64).max(0.0) / fps;
                         let mins = remaining as u64 / 60;
                         let secs = remaining as u64 % 60;
-                        format!(" - ~{mins}:{secs:02} remaining")
+                        match phase {
+                            RunPhase::Analyze => {
+                                format!(" - ~{mins}:{secs:02} analysis remaining")
+                            }
+                            RunPhase::Standard | RunPhase::Render => {
+                                format!(" - ~{mins}:{secs:02} remaining")
+                            }
+                        }
                     } else {
                         String::new()
                     };

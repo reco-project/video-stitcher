@@ -630,10 +630,13 @@ impl Session {
         result
     }
 
-    /// Flush pending delivery frames, finalize all sinks and event output, and finish native run state.
+    /// Flush pending delivery frames, finalize replay recorders, all sinks and event output, and finish native run state.
     pub fn finish(&mut self) -> Result<(), SessionError> {
         let fin_t0 = Instant::now();
         self.telemetry.freeze_active_run(fin_t0);
+        self.clear_stacked_host_recorder();
+        #[cfg(feature = "gpu")]
+        self.clear_stacked_gpu_recorder();
         #[cfg(feature = "gpu")]
         let native_result = self.executor.gpu_mut().map_or(Ok(()), |e| {
             e.importer.finish_run().map_err(SessionError::ZeroCopy)

@@ -143,8 +143,6 @@ pub struct BenchmarkAi {
     pub detection_interval: u64,
     /// Configured lookahead buffer depth in seconds.
     pub lookahead_secs: f64,
-    /// Active lookahead execution strategy (`disabled`, `in_memory`, or `two_pass`).
-    pub lookahead_strategy: LookaheadStrategy,
     /// Number of rendered frames on which detection ran.
     pub detection_invocations: u64,
     /// Mean mapped detections per rendered output frame.
@@ -410,7 +408,6 @@ impl ExportBenchmarkReport {
                     .into(),
                 detection_interval: r.detection_interval,
                 lookahead_secs: lookahead_secs.max(0.0),
-                lookahead_strategy: r.lookahead_strategy,
                 detection_invocations: r.detection_invocations,
                 detections_per_frame: r.detections_per_frame,
                 ball_presence_pct: r.ball_presence_pct,
@@ -581,9 +578,6 @@ impl ExportBenchmarkReport {
                 ai.detection_interval,
                 ai.lookahead_secs
             );
-            if ai.lookahead_strategy != LookaheadStrategy::Disabled {
-                put!(" ({})", ai.lookahead_strategy);
-            }
             if ai.detection_invocations > 0 {
                 put!(
                     " | {} runs ({:.1} det/f, ball {:.0}%)",
@@ -594,7 +588,11 @@ impl ExportBenchmarkReport {
             }
             s.push('\n');
         }
-        put!("Timing:      {} frames", p.frames_rendered);
+        put!(
+            "Timing:      {} frames | lookahead={}",
+            p.frames_rendered,
+            p.lookahead_strategy
+        );
         if let Some(d) = p.content_duration_s {
             put!(" ({d:.1}s content)");
         }

@@ -706,8 +706,14 @@ impl D3d11StagingPool {
         &mut self,
         device: &RetainedD3d11Device,
     ) -> Result<(), D3d11InteropError> {
-        if self.state.is_some() {
-            return Ok(());
+        if let Some(state) = &self.state {
+            if Interface::as_raw(&state.device) == Interface::as_raw(&device.device) {
+                return Ok(());
+            }
+            // Different D3D11 device (e.g., a new source on a reused Session):
+            // drain pending GPU work and release the prior pool before rebinding.
+            let _ = self.finish_run();
+            self.state = None;
         }
         self.init_with_device(device.device.clone())
     }

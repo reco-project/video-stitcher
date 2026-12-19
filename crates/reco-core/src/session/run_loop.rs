@@ -848,6 +848,7 @@ impl Session {
                             self.frame_count,
                             frame_t0,
                             start,
+                            first_output,
                             frame_secs,
                             false,
                             on_progress,
@@ -874,6 +875,7 @@ impl Session {
                     pan_idx,
                     Instant::now(),
                     start,
+                    first_output,
                     frame_secs,
                     true,
                     on_progress,
@@ -917,6 +919,7 @@ impl Session {
         pan_index: u64,
         frame_t0: Instant,
         start: Instant,
+        base_frame_index: u64,
         frame_secs: f32,
         buffered: bool,
         on_progress: &mut Option<ProgressCallback>,
@@ -956,6 +959,7 @@ impl Session {
             item.timing,
             frame_t0,
             start,
+            base_frame_index,
             RunPhase::Standard,
             on_progress,
             #[cfg(feature = "gpu")]
@@ -979,7 +983,8 @@ impl Session {
         frame_secs: f32,
         mut timing: FrameTiming,
         frame_t0: Instant,
-        start: Instant,
+        phase_start: Instant,
+        base_frame_index: u64,
         phase: RunPhase,
         on_progress: &mut Option<ProgressCallback>,
         #[cfg(feature = "gpu")] native_reads: Option<crate::gpu::importer::NativeReadGuard<'_>>,
@@ -1031,8 +1036,8 @@ impl Session {
         self.publish_telemetry(false);
         if let Some(cb) = on_progress.as_mut() {
             cb(&FrameProgress {
-                frames_completed: self.frame_count,
-                elapsed: start.elapsed(),
+                frames_completed: self.frame_count.saturating_sub(base_frame_index),
+                elapsed: phase_start.elapsed(),
                 phase,
             });
         }

@@ -87,7 +87,7 @@ pub enum RunPhase {
 pub struct FrameProgress {
     /// Number of frames completed in the active phase.
     pub frames_completed: u64,
-    /// Elapsed wall-clock time since the run started.
+    /// Elapsed wall-clock time since the active phase started.
     pub elapsed: std::time::Duration,
     /// Active processing phase (`Standard`, `Analyze`, or `Render`).
     pub phase: RunPhase,
