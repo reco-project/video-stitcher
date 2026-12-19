@@ -93,14 +93,17 @@ impl MetalYoloDetector {
                 [1, 3, input_size as i64, input_size as i64],
             )?;
 
-            log::info!(
-                "MetalYoloDetector: using native CoreML (ANE/GPU), input={input_size}x{input_size}"
-            );
-            let labels = if labels.is_empty() {
-                vec!["ball".into()]
-            } else {
+            let labels = if !labels.is_empty() {
                 labels
+            } else if let Some(names) = super::names::coreml_metadata_names(path) {
+                names
+            } else {
+                vec!["ball".into()]
             };
+            log::info!(
+                "MetalYoloDetector: using native CoreML (ANE/GPU), input={input_size}x{input_size}, {} classes",
+                labels.len()
+            );
             (InferenceBackend::CoreMlNative(coreml), input_size, labels)
         } else {
             // ORT with CoreML EP fallback (uses shared session builder).
