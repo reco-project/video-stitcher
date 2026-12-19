@@ -1094,6 +1094,13 @@ pub fn run_stitch_job(
     let export_report = session.export_report();
     let has_fixed_pose = session.fixed_pose().is_some();
     let has_panner = session.has_panner();
+    let effective_lookahead_secs = if config.lookahead_secs > 0.0 {
+        config.lookahead_secs
+    } else if session.lookahead_frames() > 0 && info.fps > 0.0 {
+        session.lookahead_frames() as f64 / info.fps
+    } else {
+        0.0
+    };
     drop(session);
     drop(source);
 
@@ -1197,7 +1204,7 @@ pub fn run_stitch_job(
             unified_memory: gpu_unified_memory,
         },
         output_file_bytes,
-        config.lookahead_secs,
+        effective_lookahead_secs,
     );
 
     Ok(StitchResult {

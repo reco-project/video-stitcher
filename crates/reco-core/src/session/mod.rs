@@ -436,6 +436,11 @@ impl Session {
         }
     }
 
+    /// Configured lookahead buffer depth in frames (`0` disables lookahead).
+    pub fn lookahead_frames(&self) -> usize {
+        self.lookahead_frames
+    }
+
     /// Configured lookahead execution policy.
     pub fn lookahead_mode(&self) -> LookaheadMode {
         self.lookahead_mode

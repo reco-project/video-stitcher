@@ -2,7 +2,7 @@
 //! keyframe seeking, and backend-specific frame ownership.
 
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::SyncSender,
 };
@@ -367,6 +367,7 @@ pub(super) struct DecodeInputs {
     sync: FrameSync,
     cameras: Vec<Input>,
     upstream_counters: Arc<DecodeCounters>,
+    interrupted: OnceLock<Arc<AtomicBool>>,
     consumed_first: AtomicU64,
     consumed_last: AtomicU64,
     #[cfg(test)]
@@ -418,6 +419,7 @@ impl DecodeInputs {
                 })
                 .collect(),
             upstream_counters: Arc::new(DecodeCounters::default()),
+            interrupted: OnceLock::new(),
             consumed_first: AtomicU64::new(u64::MAX),
             consumed_last: AtomicU64::new(0),
             #[cfg(test)]
@@ -429,6 +431,19 @@ impl DecodeInputs {
 
     pub(super) fn upstream_stats(&self) -> reco_core::telemetry::UpstreamDecodeStats {
         self.upstream_counters.snapshot()
+    }
+
+    pub(super) fn set_interrupted(&self, flag: Arc<AtomicBool>) {
+        let _ = self.interrupted.set(flag);
+    }
+
+    #[inline]
+    fn is_stopped(&self, stop: &Cancel) -> bool {
+        stop.is_cancelled()
+            || self
+                .interrupted
+                .get()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     pub(super) fn reset_consumed_window(&self) {
@@ -603,7 +618,7 @@ impl DecodeInputs {
             });
         let mut cameras = Cameras::new(stop);
         for index in 0..self.cameras.len() {
-            if stop.is_cancelled() {
+            if self.is_stopped(stop) {
                 return Ok(());
             }
             let inputs = self.clone();
@@ -702,7 +717,7 @@ impl DecodeInputs {
                 }
                 SeekOutcome::Eof => return Ok(()),
                 SeekOutcome::FallbackSequential => {
-                    if stop.is_cancelled() {
+                    if self.is_stopped(stop) {
                         return Ok(());
                     }
                     #[cfg(test)]
@@ -720,12 +735,12 @@ impl DecodeInputs {
             }
         }
 
-        while !stop.is_cancelled() {
+        while !self.is_stopped(stop) {
             let Some(want_raw) = self.sync.camera_frame(cam_count, index, aligned_frame) else {
                 break;
             };
             while decoded_pos.is_none_or(|cur| cur < want_raw) {
-                if stop.is_cancelled() {
+                if self.is_stopped(stop) {
                     return Ok(());
                 }
                 if !chain.next_frame(self)? {
@@ -852,7 +867,7 @@ impl DecodeInputs {
         let mut search_end = local_frame;
         let mut need_seek = false;
         'attempt: for _ in 0..MAX_SEEK_ATTEMPTS {
-            if stop.is_cancelled() {
+            if self.is_stopped(stop) {
                 return Ok(Some(SeekOutcome::FallbackSequential));
             }
             let Some((kf_idx, kf_dts)) = decoder.index_keyframe_at_or_before(search_end) else {
@@ -872,7 +887,7 @@ impl DecodeInputs {
 
             // Skip any open-GOP RADL leading frames preceding the keyframe PTS.
             loop {
-                if stop.is_cancelled() {
+                if self.is_stopped(stop) {
                     return Ok(Some(SeekOutcome::FallbackSequential));
                 }
                 *decoder_advanced = true;
@@ -915,7 +930,7 @@ impl DecodeInputs {
                 continue;
             }
             for _ in 0..(local_frame - kf_ordinal) {
-                if stop.is_cancelled() {
+                if self.is_stopped(stop) {
                     return Ok(Some(SeekOutcome::FallbackSequential));
                 }
                 if !self.decode_next(decoder)? {
@@ -952,7 +967,7 @@ impl DecodeInputs {
         let mut prev_landed: Option<i64> = None;
 
         for _ in 0..MAX_SEEK_ATTEMPTS {
-            if stop.is_cancelled() || seek_pts == ffi::AV_NOPTS_VALUE {
+            if self.is_stopped(stop) || seek_pts == ffi::AV_NOPTS_VALUE {
                 return Ok(SeekOutcome::FallbackSequential);
             }
             *decoder_advanced = true;
@@ -993,7 +1008,7 @@ impl DecodeInputs {
             }
             let mut cur_pts = first_pts;
             while cur_pts < stop_threshold {
-                if stop.is_cancelled() {
+                if self.is_stopped(stop) {
                     return Ok(SeekOutcome::FallbackSequential);
                 }
                 if !self.decode_next(decoder)? {

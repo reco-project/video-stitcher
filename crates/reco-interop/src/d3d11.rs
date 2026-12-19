@@ -711,9 +711,12 @@ impl D3d11StagingPool {
                 return Ok(());
             }
             // Different D3D11 device (e.g., a new source on a reused Session):
-            // drain pending GPU work and release the prior pool before rebinding.
-            let _ = self.finish_run();
+            // drain pending D3D11 copies and DX12 reads, drop the prior pool
+            // state, and reset slot_sync so the new fences start cleanly at 0.
+            self.drain_in_flight_copies()?;
+            let _ = self.wgpu_device.poll(wgpu::PollType::wait_indefinitely());
             self.state = None;
+            self.slot_sync = D3d11SlotSync::new(self.wgpu_queue.clone(), self.n_slots);
         }
         self.init_with_device(device.device.clone())
     }

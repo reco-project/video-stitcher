@@ -700,6 +700,11 @@ impl FileSource {
         self.cleanup.defer_to(cleanup);
     }
 
+    /// Attach a cooperative cancellation flag checked during seeks and decoding.
+    pub fn set_interrupted(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.inputs.set_interrupted(flag);
+    }
+
     fn ensure_started(&mut self) -> Result<(), SourceError> {
         if self.stream.is_none() {
             let inputs = self.inputs.clone();

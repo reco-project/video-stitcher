@@ -372,6 +372,14 @@ impl Session {
     ) -> Result<AdmittedLookahead, SessionError> {
         let lookahead = self.lookahead_frames;
         if lookahead == 0 {
+            #[cfg(feature = "gpu")]
+            if let Some(exec) = self.executor.gpu_mut()
+                && exec.importer.has_lookahead_pool()
+            {
+                exec.importer.finish_run().map_err(SessionError::ZeroCopy)?;
+                exec.importer.clear_staging();
+                self.admitted_native_lookahead = None;
+            }
             self.set_active_lookahead_strategy(LookaheadStrategy::Disabled);
             return Ok(AdmittedLookahead::Disabled);
         }
@@ -866,7 +874,7 @@ impl Session {
                     .expect("lookahead world queue stays in lockstep with frame queue");
                 let (retained, frame) = (oldest.retained_bytes, oldest.frame.take());
                 let futures = worlds.make_contiguous();
-                let pan_idx = self.frame_count - first_output;
+                let pan_idx = self.frame_count;
                 self.consume_queued(
                     oldest,
                     oldest_world,

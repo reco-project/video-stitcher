@@ -624,6 +624,7 @@ impl Session {
         &mut self,
         recorder: Box<dyn super::StackedReplayHostRecorder>,
     ) {
+        self.clear_stacked_host_recorder();
         self.stacked_host_recorder = Some(recorder);
     }
 
@@ -647,6 +648,7 @@ impl Session {
     /// Attach a GPU-packed stacked replay atlas recorder.
     #[cfg(feature = "gpu")]
     pub fn set_stacked_gpu_recorder(&mut self, recorder: Box<dyn super::StackedReplayGpuRecorder>) {
+        self.clear_stacked_gpu_recorder();
         self.stacked_gpu_recorder = Some(recorder);
     }
 

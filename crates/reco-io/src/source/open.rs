@@ -431,6 +431,7 @@ fn open_files(
     if let Some(cleanup) = options.cleanup {
         source.defer_cleanup(cleanup);
     }
+    source.set_interrupted(options.interrupted);
     Ok(OpenedSource {
         inner: OpenedSourceInner::Files(Box::new(source)),
     })

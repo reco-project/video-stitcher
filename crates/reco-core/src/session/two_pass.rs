@@ -56,6 +56,12 @@ impl Session {
         interrupted: &AtomicBool,
         on_progress: &mut Option<ProgressCallback>,
     ) -> Result<RunResult, SessionError> {
+        if interrupted.load(Ordering::Relaxed) {
+            return Ok(RunResult {
+                frames_processed: self.frame_count,
+                completion: RunCompletion::Cancelled,
+            });
+        }
         source
             .seek_exact(rewind_position)
             .map_err(SessionError::Source)?;
@@ -68,7 +74,13 @@ impl Session {
             interrupted,
             on_progress,
         )?;
-        if completion == RunCompletion::Cancelled || plan.frames.is_empty() {
+        if completion == RunCompletion::Cancelled || interrupted.load(Ordering::Relaxed) {
+            return Ok(RunResult {
+                frames_processed: self.frame_count,
+                completion: RunCompletion::Cancelled,
+            });
+        }
+        if plan.frames.is_empty() {
             return Ok(RunResult {
                 frames_processed: self.frame_count,
                 completion,
@@ -228,7 +240,7 @@ impl Session {
                     .pop_front()
                     .expect("lookahead world queue stays in lockstep with analysis queue");
                 let futures = worlds.make_contiguous();
-                let pan_idx = planned.len() as u64;
+                let pan_idx = base_frame_index + planned.len() as u64;
                 let pan_t0 = Instant::now();
                 let world_pose = self.decide_pose_with_lookahead(
                     &oldest_world,
@@ -246,10 +258,7 @@ impl Session {
                     .as_ref()
                     .is_some_and(|b| b.state != TrackState::Lost);
                 let event_data = self.event_sink.is_some().then(|| {
-                    let panner_debug = self
-                        .panner
-                        .as_ref()
-                        .and_then(|p| p.debug_event(base_frame_index + pan_idx));
+                    let panner_debug = self.panner.as_ref().and_then(|p| p.debug_event(pan_idx));
                     Box::new(PlannedEventData {
                         detections: oldest.detections,
                         world: oldest_world,
@@ -329,6 +338,10 @@ impl Session {
                         reason: "source ended earlier on pass 2 than pass 1".into(),
                     }));
                 };
+                if interrupted.load(Ordering::Relaxed) {
+                    completion = RunCompletion::Cancelled;
+                    break;
+                }
 
                 #[cfg(feature = "gpu")]
                 let native_reads = self.executor.gpu().and_then(|e| {
