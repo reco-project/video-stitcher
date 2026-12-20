@@ -1108,8 +1108,15 @@ impl DecodeInputs {
                     return Ok(Some(SeekOutcome::FallbackSequential));
                 }
                 *decoder_advanced = true;
-                if !self.decode_next(decoder)? {
-                    return Ok(Some(SeekOutcome::FallbackSequential));
+                match self.decode_next(decoder) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Some(SeekOutcome::FallbackSequential)),
+                    Err(err) if err.is_non_seekable() => return Err(err),
+                    // Hardware decoders such as VideoToolbox reject starting on a
+                    // non-IDR recovery point (e.g. `intra-refresh=1`) after a seek;
+                    // fall back to sequential decode from frame 0.
+                    Err(_) if kf_idx > 0 => return Ok(Some(SeekOutcome::FallbackSequential)),
+                    Err(err) => return Err(err),
                 }
                 let post = decoder.post_seek_packets();
                 if post.saw_discard {
@@ -1195,8 +1202,11 @@ impl DecodeInputs {
                     Ok(SeekOutcome::FallbackSequential)
                 };
             }
-            if !self.decode_next(decoder)? {
-                return Ok(SeekOutcome::FallbackSequential);
+            match self.decode_next(decoder) {
+                Ok(true) => {}
+                Ok(false) => return Ok(SeekOutcome::FallbackSequential),
+                Err(err) if err.is_non_seekable() => return Err(err),
+                Err(_) => return Ok(SeekOutcome::FallbackSequential),
             }
             let Some(first_pts) = decoder.decoded_pts() else {
                 return Ok(SeekOutcome::FallbackSequential);
