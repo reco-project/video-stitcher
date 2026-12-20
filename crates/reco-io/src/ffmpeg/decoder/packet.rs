@@ -138,6 +138,12 @@ pub(crate) struct SegmentCodecConfig {
     pub(crate) color_metadata: ColorMetadata,
     pub(crate) is_10bit: bool,
     pub(crate) seekable: bool,
+    /// Total frame count when the container exposes a complete, monotonic,
+    /// non-discarding `AVIndexEntry` table with zero reorder delay (`video_delay == 0`).
+    pub(crate) indexed_frame_count: Option<u64>,
+    /// `(local_ordinal, dts)` pairs for every `AVINDEX_KEYFRAME` entry when
+    /// `indexed_frame_count.is_some()`.
+    pub(crate) indexed_keyframes: Vec<(u64, i64)>,
 }
 
 // SAFETY: `params` is never mutated after construction; decoders only read it via
@@ -176,6 +182,8 @@ impl SegmentCodecConfig {
         };
         let rotation = stream_rotation(stream);
         let (is_full_range, color_metadata) = stream_color(stream);
+        let (indexed_frame_count, indexed_keyframes) =
+            collect_indexed_keyframes(stream, seekable, unsafe { (*params).video_delay });
         Ok(Self {
             params,
             time_base: stream.time_base(),
@@ -184,6 +192,8 @@ impl SegmentCodecConfig {
             color_metadata,
             is_10bit,
             seekable,
+            indexed_frame_count,
+            indexed_keyframes,
         })
     }
 
@@ -219,12 +229,50 @@ impl Drop for SegmentCodecConfig {
     }
 }
 
+fn collect_indexed_keyframes(
+    stream: &ffmpeg::format::stream::Stream<'_>,
+    seekable: bool,
+    video_delay: i32,
+) -> (Option<u64>, Vec<(u64, i64)>) {
+    if !seekable || video_delay != 0 {
+        return (None, Vec::new());
+    }
+    let Some(total) = super::probe::stream_full_frame_index_count(stream) else {
+        return (None, Vec::new());
+    };
+    // SAFETY: `stream` borrows a live `AVStream`.
+    let st_ptr = unsafe { stream.as_ptr() }.cast_mut();
+    let count = unsafe { ffi::avformat_index_get_entries_count(st_ptr) };
+    if count <= 0 || count as u64 != total {
+        return (None, Vec::new());
+    }
+    let mut prev_ts = i64::MIN;
+    let mut keyframes = Vec::new();
+    for i in 0..count {
+        // SAFETY: `0 <= i < count` and `st_ptr` is live.
+        let Some(entry) = (unsafe { ffi::avformat_index_get_entry(st_ptr, i).as_ref() }) else {
+            return (None, Vec::new());
+        };
+        if entry.timestamp == ffi::AV_NOPTS_VALUE || entry.timestamp < prev_ts {
+            return (None, Vec::new());
+        }
+        prev_ts = entry.timestamp;
+        if (entry.flags() & ffi::AVINDEX_KEYFRAME) != 0 {
+            keyframes.push((i as u64, entry.timestamp));
+        }
+    }
+    (Some(total), keyframes)
+}
+
 /// Single-segment video packet demuxer emitting immutable refcounted [`SharedPacket`]s.
 pub(crate) struct PacketDemuxer {
     input: ffmpeg::format::context::Input,
     video_stream_index: usize,
     config: Arc<SegmentCodecConfig>,
-    prefetched: Option<SharedPacket>,
+    prefetched: Option<(SharedPacket, Option<u64>)>,
+    /// Next expected entry ordinal in `AVStream`'s index when sequential packets
+    /// remain 1:1 with the non-discarding index table (`None` once invalidated).
+    next_index_pos: Option<u64>,
 }
 
 impl PacketDemuxer {
@@ -239,19 +287,27 @@ impl PacketDemuxer {
         let video_stream_index = stream.index();
         let seekable = is_input_seekable(&ictx);
         let config = Arc::new(SegmentCodecConfig::from_stream(&stream, seekable)?);
+        let next_index_pos = config.indexed_frame_count.map(|_| 0);
         Ok((
             Self {
                 input: ictx,
                 video_stream_index,
                 config: Arc::clone(&config),
                 prefetched: None,
+                next_index_pos,
             },
             config,
         ))
     }
 
-    /// Read the next video packet as a refcounted [`SharedPacket`], or `Ok(None)` at EOF.
-    pub(crate) fn next_packet(&mut self) -> Result<Option<SharedPacket>, DecodeError> {
+    /// Read the next video packet as `(SharedPacket, indexed_local_ordinal)`, or `Ok(None)` at EOF.
+    ///
+    /// `indexed_local_ordinal` is `Some(i)` only when the container exposes a complete
+    /// non-discarding zero-delay index and every packet emitted so far matched its
+    /// indexed DTS and keyframe flag without `AV_PKT_FLAG_DISCARD`.
+    pub(crate) fn next_packet(
+        &mut self,
+    ) -> Result<Option<(SharedPacket, Option<u64>)>, DecodeError> {
         if let Some(pkt) = self.prefetched.take() {
             return Ok(Some(pkt));
         }
@@ -261,7 +317,9 @@ impl PacketDemuxer {
             let mut packet = ffmpeg::Packet::empty();
             match packet.read(&mut self.input) {
                 Ok(()) if packet.stream() == self.video_stream_index => {
-                    return SharedPacket::from_packet(&packet).map(Some);
+                    let pkt = SharedPacket::from_packet(&packet)?;
+                    let indexed_local = self.verify_next_index(&pkt);
+                    return Ok(Some((pkt, indexed_local)));
                 }
                 Ok(()) => {}
                 Err(ffmpeg::Error::Eof) => {
@@ -272,6 +330,27 @@ impl PacketDemuxer {
                 }
                 Err(err) => return Err(err.into()),
             }
+        }
+    }
+
+    fn verify_next_index(&mut self, pkt: &SharedPacket) -> Option<u64> {
+        let pos = self.next_index_pos?;
+        let total = self.config.indexed_frame_count?;
+        if pos >= total || pkt.has_discard() {
+            self.next_index_pos = None;
+            return None;
+        }
+        let stream = self.input.stream(self.video_stream_index)?;
+        // SAFETY: `stream` borrows a live `AVStream` and `pos < total <= i32::MAX`.
+        let st_ptr = unsafe { stream.as_ptr() }.cast_mut();
+        let entry = unsafe { ffi::avformat_index_get_entry(st_ptr, pos as i32).as_ref() }?;
+        let expected_key = (entry.flags() & ffi::AVINDEX_KEYFRAME) != 0;
+        if pkt.dts() == Some(entry.timestamp) && pkt.is_key() == expected_key {
+            self.next_index_pos = Some(pos + 1);
+            Some(pos)
+        } else {
+            self.next_index_pos = None;
+            None
         }
     }
 
@@ -287,59 +366,27 @@ impl PacketDemuxer {
         &mut self,
         local_frame: u64,
     ) -> Result<Option<(u64, i64)>, DecodeError> {
-        if local_frame == 0 || !self.config.seekable {
+        if local_frame == 0 {
             return Ok(None);
         }
-        // Skip fast-seek on B-frame / reorder-delay streams so open-GOP leading frames
-        // cannot shift display ordinals; sequential demux from frame 0 stays exact.
-        // SAFETY: `self.config.params` is an immutable live `AVCodecParameters`.
-        let video_delay = unsafe { (*self.config.params).video_delay };
-        if video_delay != 0 {
+        let Some(total) = self.config.indexed_frame_count else {
+            return Ok(None);
+        };
+        if local_frame >= total {
             return Ok(None);
         }
-        let stream = self
-            .input
-            .stream(self.video_stream_index)
-            .ok_or(DecodeError::NoVideoStream)?;
-        if super::probe::stream_full_frame_index_count(&stream)
-            .is_none_or(|total| local_frame >= total)
-        {
-            return Ok(None);
-        }
-        // SAFETY: `stream` borrows a live `AVStream` owned by `self.input`.
-        let st_ptr = unsafe { stream.as_ptr() }.cast_mut();
-        let count = unsafe { ffi::avformat_index_get_entries_count(st_ptr) };
-        if count <= 0 || local_frame >= count as u64 {
-            return Ok(None);
-        }
-        let mut kf_idx: Option<(u64, i64)> = None;
-        for i in (0..=local_frame as i32).rev() {
-            // SAFETY: `0 <= i < count` and `st_ptr` is live.
-            let Some(entry) = (unsafe { ffi::avformat_index_get_entry(st_ptr, i).as_ref() }) else {
-                return Ok(None);
-            };
-            if (entry.flags() & ffi::AVINDEX_KEYFRAME) != 0 {
-                if entry.timestamp != ffi::AV_NOPTS_VALUE {
-                    kf_idx = Some((i as u64, entry.timestamp));
-                }
-                break;
-            }
-        }
-        let Some((kf_ordinal, kf_ts)) = kf_idx else {
+        let pos = self
+            .config
+            .indexed_keyframes
+            .partition_point(|&(kf_ord, _)| kf_ord <= local_frame);
+        let Some(&(kf_ordinal, kf_ts)) = pos
+            .checked_sub(1)
+            .map(|i| &self.config.indexed_keyframes[i])
+        else {
             return Ok(None);
         };
         if kf_ordinal == 0 {
             return Ok(None);
-        }
-        let mut prev_ts = i64::MIN;
-        for i in 0..=kf_ordinal as i32 {
-            let Some(entry) = (unsafe { ffi::avformat_index_get_entry(st_ptr, i).as_ref() }) else {
-                return Ok(None);
-            };
-            if entry.timestamp == ffi::AV_NOPTS_VALUE || entry.timestamp < prev_ts {
-                return Ok(None);
-            }
-            prev_ts = entry.timestamp;
         }
         // SAFETY: `self.input` is live and `video_stream_index` is valid.
         let ret = unsafe {
@@ -353,16 +400,21 @@ impl PacketDemuxer {
         if ret < 0 {
             return Ok(None);
         }
-        let Some(first) = self.next_packet()? else {
+        self.next_index_pos = Some(kf_ordinal);
+        let Some((first, indexed_local)) = self.next_packet()? else {
             return Ok(None);
         };
-        if !first.is_key() || first.has_discard() || first.dts() != Some(kf_ts) {
+        if indexed_local != Some(kf_ordinal)
+            || !first.is_key()
+            || first.has_discard()
+            || first.dts() != Some(kf_ts)
+        {
             return Ok(None);
         }
         let Some(first_pts) = first.pts() else {
             return Ok(None);
         };
-        self.prefetched = Some(first);
+        self.prefetched = Some((first, Some(kf_ordinal)));
         Ok(Some((kf_ordinal, first_pts)))
     }
 }

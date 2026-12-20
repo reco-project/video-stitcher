@@ -176,6 +176,16 @@ pub(crate) enum PacketStep {
     SegmentEof,
 }
 
+/// Next input supplied to [`VideoDecoder::step_packet_decode`].
+pub(crate) enum PacketInput {
+    /// Submit this compressed packet to the decoder.
+    Packet(packet::SharedPacket),
+    /// Real segment end-of-stream: send EOF to drain buffered pictures.
+    Eof,
+    /// Cooperative pause (cancellation or budget yield) without sending EOF.
+    Yield,
+}
+
 /// Whether an FFmpeg seek/read error indicates a non-seekable I/O context
 /// (`ESPIPE`, `EOPNOTSUPP`, `ENOTSUP`, `ENOSYS`, or `EOF` when `pb_seekable == false`).
 pub(crate) fn is_non_seekable_seek_error(error: ffmpeg::Error, pb_seekable: bool) -> bool {
@@ -435,6 +445,7 @@ impl VideoDecoder {
         config: &packet::SegmentCodecConfig,
         shared_device: Option<&SharedHwDevice>,
         force_software: bool,
+        slice_threading: bool,
         d3d11_adapter_index: Option<u32>,
     ) -> Result<Self, DecodeError> {
         crate::init();
@@ -452,6 +463,7 @@ impl VideoDecoder {
             shared_device,
             force_software,
             false,
+            slice_threading,
             d3d11_adapter_index,
         )
     }
@@ -500,6 +512,7 @@ impl VideoDecoder {
             shared_device,
             force_software,
             live,
+            false,
             d3d11_adapter_index,
         )
     }
@@ -518,6 +531,7 @@ impl VideoDecoder {
         shared_device: Option<&SharedHwDevice>,
         force_software: bool,
         live: bool,
+        slice_threading: bool,
         d3d11_adapter_index: Option<u32>,
     ) -> Result<Self, DecodeError> {
         let (backend, raw_device_ref) =
@@ -531,7 +545,7 @@ impl VideoDecoder {
         let hw_device_ref = OwnedHwDeviceRef(raw_device_ref);
 
         let policy = DecodeResourcePolicy::for_backend(backend);
-        context.set_threading(decoder_threading(backend, live));
+        context.set_threading(decoder_threading(backend, live || slice_threading));
         if policy.extra_hw_frames > 0 {
             // Reserve extra hardware surfaces for frames retained in the decode
             // queue and async GPU handoff (DMA-BUF / D3D11VA in-flight copies).
@@ -824,11 +838,16 @@ impl VideoDecoder {
             }
             return Err(err.into());
         }
+        self.flush_decoder();
+        Ok(())
+    }
+
+    /// Flush buffered decoder frames and post-seek tracking state before resuming at a keyframe.
+    pub(crate) fn flush_decoder(&mut self) {
         self.decoder.flush();
         self.eof_sent = false;
         self.post_seek = PostSeekPackets::default();
         self.last_frame_color = None;
-        Ok(())
     }
 
     pub(crate) fn stream_timing(&self) -> Option<StreamTiming> {
@@ -1290,7 +1309,7 @@ impl VideoDecoder {
     /// granularity so leading edit-list discard runs never accumulate in RAM.
     pub(crate) fn step_packet_decode(
         &mut self,
-        next_packet: impl FnOnce() -> Result<Option<packet::SharedPacket>, DecodeError>,
+        next_packet: impl FnOnce() -> Result<PacketInput, DecodeError>,
     ) -> Result<PacketStep, DecodeError> {
         #[cfg(target_os = "windows")]
         let initialization = self.pending_hw_init.clone();
@@ -1307,7 +1326,7 @@ impl VideoDecoder {
             });
         }
         match next_packet()? {
-            Some(pkt) => {
+            PacketInput::Packet(pkt) => {
                 profile_scope!("send_packet");
                 // SAFETY: `self.decoder` is a live `AVCodecContext` and `pkt.as_ptr()`
                 // points to a valid refcounted `AVPacket`.
@@ -1317,10 +1336,11 @@ impl VideoDecoder {
                     return Err(ffmpeg::Error::from(ret).into());
                 }
             }
-            None => {
+            PacketInput::Eof => {
                 self.decoder.send_eof()?;
                 self.eof_sent = true;
             }
+            PacketInput::Yield => {}
         }
         Ok(PacketStep::NeedMore)
     }
