@@ -704,6 +704,13 @@ impl D3d11StagingPool {
         Ok(())
     }
 
+    /// Whether staging textures are already allocated and bound to `device`.
+    pub fn matches_retained_device(&self, device: &RetainedD3d11Device) -> bool {
+        self.state.as_ref().is_some_and(|state| {
+            Interface::as_raw(&state.device) == Interface::as_raw(&device.device)
+        })
+    }
+
     /// Eagerly allocate staging textures and wgpu DX12 imports on `device`,
     /// matching FFmpeg's shared D3D11VA decode device so VRAM allocation runs
     /// during lookahead preflight before opening output files.

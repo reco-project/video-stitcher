@@ -18,6 +18,15 @@ fn mock_source(messages: Vec<Message<AnalysisFrame>>) -> FileSource {
                 total_frames: None,
             },
             backend: DecodeBackend::Software,
+            camera_backends: vec![DecodeBackend::Software; 2],
+            #[cfg(feature = "gpu")]
+            camera_is_chained: vec![false; 2],
+            #[cfg(feature = "gpu")]
+            hw_allowed: false,
+            #[cfg(feature = "gpu")]
+            camera_supports_hw: vec![false; 2],
+            #[cfg(feature = "gpu")]
+            camera_hw_pool_bytes: vec![None; 2],
             #[cfg(feature = "gpu")]
             any_hw_decoder: false,
             full_range: false,
@@ -913,6 +922,22 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
         } else {
             DecodeBackend::Software
         },
+        camera_backends: vec![
+            if any_hw_decoder {
+                DecodeBackend::Cuda
+            } else {
+                DecodeBackend::Software
+            };
+            is_10bit.len()
+        ],
+        #[cfg(feature = "gpu")]
+        camera_is_chained: vec![false; is_10bit.len()],
+        #[cfg(feature = "gpu")]
+        hw_allowed: any_hw_decoder,
+        #[cfg(feature = "gpu")]
+        camera_supports_hw: vec![any_hw_decoder; is_10bit.len()],
+        #[cfg(feature = "gpu")]
+        camera_hw_pool_bytes: vec![None; is_10bit.len()],
         #[cfg(feature = "gpu")]
         any_hw_decoder,
         full_range: false,

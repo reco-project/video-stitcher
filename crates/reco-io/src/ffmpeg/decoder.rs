@@ -1022,6 +1022,53 @@ impl VideoDecoder {
         self.decoded_frame.pts()
     }
 
+    /// Estimate this decoder's GPU working set from FFmpeg's live fixed-size
+    /// `AVHWFramesContext` pool when initialized (`initial_pool_size > 0`),
+    /// returning `None` for dynamic pools or software decoders so callers fall
+    /// back to [`DecodeResourcePolicy::estimate_camera_working_set_bytes`].
+    #[cfg(feature = "gpu")]
+    pub(crate) fn hw_frames_pool_bytes(&self) -> Option<usize> {
+        if self.backend == DecodeBackend::Software || !self.supports_hw_backend() {
+            return None;
+        }
+        // SAFETY: `self.decoder` owns a live `AVCodecContext`.
+        let ctx_ref = unsafe { (*self.decoder.as_ptr()).hw_frames_ctx };
+        if ctx_ref.is_null() {
+            return None;
+        }
+        // SAFETY: `hw_frames_ctx->data` points to an initialized `AVHWFramesContext`.
+        let frames_ctx = unsafe { ((*ctx_ref).data as *const ffi::AVHWFramesContext).as_ref() }?;
+        if frames_ctx.initial_pool_size <= 0 || frames_ctx.width <= 0 || frames_ctx.height <= 0 {
+            return None;
+        }
+        let bps: u64 = match frames_ctx.sw_format {
+            ffi::AVPixelFormat::AV_PIX_FMT_P010LE
+            | ffi::AVPixelFormat::AV_PIX_FMT_P010BE
+            | ffi::AVPixelFormat::AV_PIX_FMT_P016LE
+            | ffi::AVPixelFormat::AV_PIX_FMT_P016BE
+            | ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10LE
+            | ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10BE => 2,
+            ffi::AVPixelFormat::AV_PIX_FMT_NONE => {
+                if self.is_10bit() {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        };
+        let surface_bytes = u64::from(frames_ctx.width as u32)
+            .saturating_mul(u64::from(frames_ctx.height as u32))
+            .saturating_mul(3)
+            / 2;
+        let surface_bytes = surface_bytes.saturating_mul(bps);
+        let policy = DecodeResourcePolicy::for_backend(self.backend);
+        let total = surface_bytes
+            .saturating_mul(frames_ctx.initial_pool_size as u64)
+            .saturating_add(policy.estimated_fixed_bytes_per_camera as u64);
+        usize::try_from(total).ok()
+    }
+
     #[cfg(feature = "gpu")]
     /// Whether this decoder's active codec actually advertises hardware decode for its
     /// attached hardware backend (as opposed to software-only codecs like FFV1 that open

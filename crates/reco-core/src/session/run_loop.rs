@@ -151,6 +151,7 @@ impl Session {
     }
 
     #[cfg(feature = "gpu")]
+    #[allow(clippy::too_many_arguments)]
     fn check_native_vram_budget(
         &mut self,
         source: &dyn FrameSource,
@@ -159,68 +160,93 @@ impl Session {
         pool_size: usize,
         per_slot: usize,
         required: usize,
+        from_prepare: bool,
     ) -> Result<Option<String>, SessionError> {
         let decoder_reserve = source.estimated_decoder_memory_bytes();
         let uses_pool = crate::gpu::importer::NativeImporter::uses_lookahead_pool();
         let has_live_pool = uses_pool && self.gpu_exec_ref().importer.has_lookahead_pool();
-        let prev_reserve = self
-            .admitted_native_lookahead
-            .as_ref()
-            .filter(|(n, fmts, _)| *n == lookahead && *fmts == self.gpu_pixel_formats)
-            .filter(|_| !uses_pool || has_live_pool)
-            .map(|(_, _, reserve)| *reserve);
-        if prev_reserve.is_some_and(|prev| decoder_reserve <= prev) {
-            return Ok(None);
+        let has_allocated_pool =
+            uses_pool && self.gpu_exec_ref().importer.has_allocated_lookahead_pool();
+
+        // Scope cached admission reuse strictly to the single `run()` immediately
+        // following `prepare_lookahead()` (when the caller may have already started
+        // decoders between prepare and run) and only when lookahead, formats, decoder
+        // reserve, and bound D3D11 device still match. Every subsequent prepare or
+        // run re-samples live GPU and host memory.
+        if !from_prepare {
+            #[cfg(target_os = "windows")]
+            let device_matches = !uses_pool
+                || (has_allocated_pool
+                    && self
+                        .gpu_exec_ref()
+                        .importer
+                        .matches_d3d11_device(source.d3d11_device().as_ref()));
+            #[cfg(not(target_os = "windows"))]
+            let device_matches = true;
+
+            if device_matches
+                && let Some(prev) = self.admitted_native_lookahead.as_mut()
+                && prev.prepared_for_next_run
+                && prev.lookahead == lookahead
+                && prev.formats == self.gpu_pixel_formats
+                && decoder_reserve <= prev.decoder_reserve
+                && (!uses_pool || has_live_pool)
+            {
+                prev.prepared_for_next_run = false;
+                return Ok(None);
+            }
         }
         if self.delivery_format() == crate::sink::DeliveryFormat::P010 {
             self.gpu_exec().prepare_delivery()?;
         }
-        if let Some(vram) = crate::gpu::lookahead_memory_budget(&self.gpu_exec_ref().gpu) {
-            // Only credit bytes for a pool whose GPU textures are already allocated
-            // (D3D11 pools may still be lazy/unallocated). Re-apply the full budget
-            // fraction after crediting resident bytes so revalidation matches fresh admission.
-            let resident_pool_bytes = if prev_reserve.is_some()
-                && self.gpu_exec_ref().importer.has_allocated_lookahead_pool()
-            {
-                required
-            } else {
-                0
-            };
-            let usable_bytes = vram.usable_with_resident(resident_pool_bytes);
-            let effective_usable = usable_bytes.saturating_sub(decoder_reserve);
-            if !vram.unified_memory {
-                let total_based =
-                    (vram.total_bytes as f64 * crate::lookahead::DISCRETE_BUDGET_FRACTION) as u64;
-                if (usable_bytes as u64) < total_based {
-                    log::warn!(
-                        "Low free VRAM ({:.2}/{:.2} GB free); capping lookahead budget to {:.2} GB (keeping {:.2} GB reserve)",
-                        vram.reported_free_bytes as f64 / 1e9,
-                        vram.total_bytes as f64 / 1e9,
-                        usable_bytes as f64 / 1e9,
-                        crate::lookahead::DISCRETE_FREE_RESERVE_BYTES as f64 / 1e9,
-                    );
-                }
+        let vram = match crate::gpu::lookahead_memory_budget(&self.gpu_exec_ref().gpu) {
+            Ok(Some(vram)) => vram,
+            Ok(None) => return Ok(None),
+            Err(reason) => return Ok(Some(reason)),
+        };
+        // Credit only bytes actually allocated by a live pool recorded during a prior
+        // admission (never recomputing old pool size with new source formats).
+        let resident_pool_bytes = if has_allocated_pool {
+            self.admitted_native_lookahead
+                .as_ref()
+                .map_or(0, |prev| prev.allocated_bytes)
+        } else {
+            0
+        };
+        let effective_usable = vram.pool_allowance(resident_pool_bytes, decoder_reserve);
+        if !vram.unified_memory {
+            let total_based = (vram.gpu_budget_bytes() as f64
+                * crate::lookahead::DISCRETE_BUDGET_FRACTION) as u64;
+            let raw_pool = vram.pool_allowance(resident_pool_bytes, 0);
+            if (raw_pool as u64) < total_based {
+                log::warn!(
+                    "Low free VRAM ({:.2}/{:.2} GB free); capping lookahead budget to {:.2} GB (keeping {:.2} GB reserve)",
+                    vram.reported_free_bytes as f64 / 1e9,
+                    vram.total_bytes as f64 / 1e9,
+                    raw_pool as f64 / 1e9,
+                    crate::lookahead::DISCRETE_FREE_RESERVE_BYTES as f64 / 1e9,
+                );
             }
-            log::info!(
-                "VRAM budget: {:.2}/{:.2} GB ({:.2} GB free, {:.2} GB decoder reserve -> {:.2} GB usable); lookahead needs {:.2} GB ({pool_size} slots)",
-                usable_bytes as f64 / 1e9,
-                vram.total_bytes as f64 / 1e9,
-                vram.reported_free_bytes as f64 / 1e9,
-                decoder_reserve as f64 / 1e9,
-                effective_usable as f64 / 1e9,
+        }
+        log::info!(
+            "VRAM budget: {:.2}/{:.2} GB ({:.2} GB free, {:.2} GB decoder reserve -> {:.2} GB usable); lookahead needs {:.2} GB ({pool_size} slots)",
+            vram.usable_bytes as f64 / 1e9,
+            vram.total_bytes as f64 / 1e9,
+            vram.reported_free_bytes as f64 / 1e9,
+            decoder_reserve as f64 / 1e9,
+            effective_usable as f64 / 1e9,
+            required as f64 / 1e9,
+        );
+        if required > effective_usable {
+            let fps = fps.max(1.0);
+            let max_n = crate::lookahead::max_frames(per_slot, effective_usable);
+            return Ok(Some(format!(
+                "not enough VRAM for {:.1}s lookahead (max <= {:.1}s; needs {:.1} GB, usable {:.1} GB)",
+                lookahead as f64 / fps,
+                max_n as f64 / fps,
                 required as f64 / 1e9,
-            );
-            if required > effective_usable {
-                let fps = fps.max(1.0);
-                let max_n = crate::lookahead::max_frames(per_slot, effective_usable);
-                return Ok(Some(format!(
-                    "not enough VRAM for {:.1}s lookahead (max <= {:.1}s; needs {:.1} GB, usable {:.1} GB)",
-                    lookahead as f64 / fps,
-                    max_n as f64 / fps,
-                    required as f64 / 1e9,
-                    effective_usable as f64 / 1e9,
-                )));
-            }
+                effective_usable as f64 / 1e9,
+            )));
         }
         Ok(None)
     }
@@ -260,6 +286,7 @@ impl Session {
         lookahead: usize,
         fps: f64,
         image_budget: &mut ImageBudget,
+        from_prepare: bool,
     ) -> Result<Option<String>, SessionError> {
         let pool_size = crate::lookahead::pool_slots(lookahead).map_err(SessionError::Config)?;
         let per_slot = self.native_slot_bytes()?;
@@ -282,9 +309,15 @@ impl Session {
             .importer
             .validate_lookahead_pool(self.source_sizes(), pool_size, &self.gpu_pixel_formats)
             .map_err(SessionError::Config)?;
-        if let Some(reason) =
-            self.check_native_vram_budget(source, lookahead, fps, pool_size, per_slot, required)?
-        {
+        if let Some(reason) = self.check_native_vram_budget(
+            source,
+            lookahead,
+            fps,
+            pool_size,
+            per_slot,
+            required,
+            from_prepare,
+        )? {
             return Ok(Some(reason));
         }
         if let Err(error) = image_budget.retain(required) {
@@ -301,11 +334,17 @@ impl Session {
         if let Some(device) = source.d3d11_device() {
             if let Err(error) = self.gpu_exec().bind_d3d11_lookahead_device(&device) {
                 self.gpu_exec().importer.clear_staging();
+                self.admitted_native_lookahead = None;
                 return Ok(Some(error));
             }
         }
-        self.admitted_native_lookahead =
-            Some((lookahead, formats, source.estimated_decoder_memory_bytes()));
+        self.admitted_native_lookahead = Some(super::AdmittedNativeLookahead {
+            lookahead,
+            formats,
+            decoder_reserve: source.estimated_decoder_memory_bytes(),
+            allocated_bytes: required,
+            prepared_for_next_run: from_prepare,
+        });
         Ok(None)
     }
 
@@ -335,18 +374,25 @@ impl Session {
         source: &dyn FrameSource,
         lookahead: usize,
         fps: f64,
+        from_prepare: bool,
     ) -> Result<InMemoryAdmission, SessionError> {
         #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
         let mut budget = match ImageBudget::new(self.lookahead_memory_bytes) {
             Ok(b) => b,
             Err(reason) => return Ok(InMemoryAdmission::InsufficientMemory(reason)),
         };
+        #[cfg(not(feature = "gpu"))]
+        let _ = from_prepare;
         #[cfg(feature = "gpu")]
         if source.is_gpu_resident() {
             if crate::gpu::importer::NativeImporter::uses_lookahead_pool() {
-                if let Some(reason) =
-                    self.prepare_native_lookahead_pool(source, lookahead, fps, &mut budget)?
-                {
+                if let Some(reason) = self.prepare_native_lookahead_pool(
+                    source,
+                    lookahead,
+                    fps,
+                    &mut budget,
+                    from_prepare,
+                )? {
                     return Ok(InMemoryAdmission::InsufficientMemory(reason));
                 }
                 return Ok(InMemoryAdmission::Fit(budget));
@@ -357,9 +403,15 @@ impl Session {
             let required = per_slot
                 .checked_mul(pool_size)
                 .ok_or_else(|| SessionError::Config("lookahead image byte size overflow".into()))?;
-            if let Some(reason) = self
-                .check_native_vram_budget(source, lookahead, fps, pool_size, per_slot, required)?
-            {
+            if let Some(reason) = self.check_native_vram_budget(
+                source,
+                lookahead,
+                fps,
+                pool_size,
+                per_slot,
+                required,
+                from_prepare,
+            )? {
                 return Ok(InMemoryAdmission::InsufficientMemory(reason));
             }
             let mut preflight = match ImageBudget::new(self.lookahead_memory_bytes) {
@@ -373,11 +425,13 @@ impl Session {
                     "{error}; requested {lookahead} frames, budget fits at most {max_frames}"
                 )));
             }
-            self.admitted_native_lookahead = Some((
+            self.admitted_native_lookahead = Some(super::AdmittedNativeLookahead {
                 lookahead,
-                self.gpu_pixel_formats.clone(),
-                source.estimated_decoder_memory_bytes(),
-            ));
+                formats: self.gpu_pixel_formats.clone(),
+                decoder_reserve: source.estimated_decoder_memory_bytes(),
+                allocated_bytes: 0,
+                prepared_for_next_run: from_prepare,
+            });
             return Ok(InMemoryAdmission::Fit(budget));
         }
         let _ = fps;
@@ -413,40 +467,75 @@ impl Session {
                 "packet-ring lookahead is not supported by this source".into(),
             ));
         }
-        let max_bytes = self.packet_ring_memory_bytes;
+        #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+        let mut max_bytes = self.packet_ring_memory_bytes;
         if max_bytes < crate::lookahead::MIN_PACKET_RING_BYTES {
             return Ok(PacketRingAdmission::Unavailable(format!(
                 "packet-ring lookahead requires at least {} bytes compressed budget, got {max_bytes}",
                 crate::lookahead::MIN_PACKET_RING_BYTES,
             )));
         }
+        // Release any obsolete lookahead pool before sampling GPU/host headroom so
+        // driver memory readings reflect actual available space without crediting
+        // prior pools under new source formats.
+        self.clear_native_lookahead_pool()?;
         #[cfg(feature = "gpu")]
         if self.executor.gpu().is_some() {
             let dual_decoder_reserve = source.estimated_decoder_memory_bytes().saturating_mul(2);
-            if dual_decoder_reserve > 0 {
-                if self.delivery_format() == crate::sink::DeliveryFormat::P010 {
-                    self.gpu_exec().prepare_delivery()?;
-                }
-                if let Some(vram) = crate::gpu::lookahead_memory_budget(&self.gpu_exec_ref().gpu) {
-                    let resident_pool_bytes = if let Some((prev_n, _, _)) =
-                        &self.admitted_native_lookahead
-                        && self.gpu_exec_ref().importer.has_allocated_lookahead_pool()
-                    {
-                        let slots =
-                            crate::lookahead::pool_slots(*prev_n).map_err(SessionError::Config)?;
-                        let per_slot = self.native_slot_bytes()?;
-                        per_slot.saturating_mul(slots)
-                    } else {
-                        0
-                    };
-                    let usable_bytes = vram.usable_with_resident(resident_pool_bytes);
-                    if dual_decoder_reserve > usable_bytes {
-                        return Ok(PacketRingAdmission::Unavailable(format!(
-                            "not enough VRAM for dual-cursor packet-ring decoders (needs {:.1} GB, usable {:.1} GB)",
-                            dual_decoder_reserve as f64 / 1e9,
-                            usable_bytes as f64 / 1e9,
-                        )));
+            let immediate_staging = if cfg!(target_os = "windows") && source.is_gpu_resident() {
+                self.native_slot_bytes()?.saturating_mul(2)
+            } else {
+                0
+            };
+            if self.delivery_format() == crate::sink::DeliveryFormat::P010 {
+                self.gpu_exec().prepare_delivery()?;
+            }
+            // Always evaluate GPU/UMA working-set headroom even when `W == 0`
+            // (e.g. a software source on a unified-memory GPU), because the
+            // compressed packet ring shares physical RAM with the GPU on UMA.
+            let vram = match crate::gpu::lookahead_memory_budget(&self.gpu_exec_ref().gpu) {
+                Ok(Some(vram)) => vram,
+                Ok(None) => return Ok(PacketRingAdmission::Fit(max_bytes)),
+                Err(reason) => return Ok(PacketRingAdmission::Unavailable(reason)),
+            };
+            match vram.packet_ring_headroom(dual_decoder_reserve, immediate_staging) {
+                crate::lookahead::PacketRingHeadroom::Fit { uma_ring_cap } => {
+                    if let Some(uma_cap) = uma_ring_cap {
+                        if uma_cap < crate::lookahead::MIN_PACKET_RING_BYTES {
+                            return Ok(PacketRingAdmission::Unavailable(format!(
+                                "not enough unified host memory headroom for compressed packet ring ({:.1} MiB left after {:.1} GB dual-cursor working set)",
+                                uma_cap as f64 / (1024.0 * 1024.0),
+                                (dual_decoder_reserve + immediate_staging) as f64 / 1e9,
+                            )));
+                        }
+                        max_bytes = max_bytes.min(uma_cap);
                     }
+                }
+                crate::lookahead::PacketRingHeadroom::ExceedsGpu {
+                    required,
+                    gpu_headroom,
+                } => {
+                    return Ok(PacketRingAdmission::Unavailable(format!(
+                        "not enough GPU headroom for dual-cursor packet-ring decoders (needs {:.1} GB, headroom {:.1} GB)",
+                        required as f64 / 1e9,
+                        gpu_headroom as f64 / 1e9,
+                    )));
+                }
+                crate::lookahead::PacketRingHeadroom::ExceedsHost {
+                    required,
+                    host_headroom,
+                } => {
+                    return Ok(PacketRingAdmission::Unavailable(format!(
+                        "not enough unified host memory headroom for dual-cursor packet-ring decoders (needs {:.1} GB, headroom {:.1} GB)",
+                        required as f64 / 1e9,
+                        host_headroom as f64 / 1e9,
+                    )));
+                }
+                crate::lookahead::PacketRingHeadroom::MissingHostMemory => {
+                    return Ok(PacketRingAdmission::Unavailable(
+                        "unified-memory host RAM query failed; cannot admit dual-cursor packet-ring"
+                            .into(),
+                    ));
                 }
             }
         }
@@ -474,7 +563,16 @@ impl Session {
         &mut self,
         source: &dyn FrameSource,
         fps: f64,
+        from_prepare: bool,
     ) -> Result<AdmittedLookahead, SessionError> {
+        // Invalidate any prior one-shot preparation authorization before starting
+        // a new `prepare_lookahead` attempt so a failed second prepare can never
+        // leave stale authorization reusable by a subsequent `run()`, while still
+        // preserving `allocated_bytes` for resident-pool accounting.
+        #[cfg(feature = "gpu")]
+        if from_prepare && let Some(prev) = self.admitted_native_lookahead.as_mut() {
+            prev.prepared_for_next_run = false;
+        }
         let lookahead = self.lookahead_frames;
         if lookahead == 0 {
             #[cfg(feature = "gpu")]
@@ -525,46 +623,52 @@ impl Session {
                 }
                 PacketRingAdmission::Unavailable(reason) => Err(SessionError::Config(reason)),
             },
-            LookaheadPolicy::InMemory => match self.try_admit_in_memory(source, lookahead, fps)? {
-                InMemoryAdmission::Fit(budget) => {
-                    self.set_active_lookahead_mode(LookaheadMode::InMemory);
-                    Ok(AdmittedLookahead::InMemory(budget))
+            LookaheadPolicy::InMemory => {
+                match self.try_admit_in_memory(source, lookahead, fps, from_prepare)? {
+                    InMemoryAdmission::Fit(budget) => {
+                        self.set_active_lookahead_mode(LookaheadMode::InMemory);
+                        Ok(AdmittedLookahead::InMemory(budget))
+                    }
+                    InMemoryAdmission::InsufficientMemory(reason) => {
+                        Err(SessionError::Config(reason))
+                    }
                 }
-                InMemoryAdmission::InsufficientMemory(reason) => Err(SessionError::Config(reason)),
-            },
-            LookaheadPolicy::Auto => match self.try_admit_in_memory(source, lookahead, fps)? {
-                InMemoryAdmission::Fit(budget) => {
-                    self.set_active_lookahead_mode(LookaheadMode::InMemory);
-                    Ok(AdmittedLookahead::InMemory(budget))
-                }
-                InMemoryAdmission::InsufficientMemory(reason) => {
-                    match self.try_admit_packet_ring(source)? {
-                        PacketRingAdmission::Fit(max_bytes) => {
-                            self.clear_native_lookahead_pool()?;
-                            log::info!(
-                                "Lookahead: {reason}; switching to compressed packet-ring execution (cap {:.0} MiB)",
-                                max_bytes as f64 / (1024.0 * 1024.0),
-                            );
-                            self.set_active_lookahead_mode(LookaheadMode::PacketRing);
-                            Ok(AdmittedLookahead::PacketRing { max_bytes })
-                        }
-                        PacketRingAdmission::Unavailable(ring_reason) => {
-                            if let Some(pos) = rewind_position {
+            }
+            LookaheadPolicy::Auto => {
+                match self.try_admit_in_memory(source, lookahead, fps, from_prepare)? {
+                    InMemoryAdmission::Fit(budget) => {
+                        self.set_active_lookahead_mode(LookaheadMode::InMemory);
+                        Ok(AdmittedLookahead::InMemory(budget))
+                    }
+                    InMemoryAdmission::InsufficientMemory(reason) => {
+                        match self.try_admit_packet_ring(source)? {
+                            PacketRingAdmission::Fit(max_bytes) => {
                                 self.clear_native_lookahead_pool()?;
                                 log::info!(
-                                    "Lookahead: {reason} (packet-ring unavailable: {ring_reason}); switching to two-pass execution"
+                                    "Lookahead: {reason}; switching to compressed packet-ring execution (cap {:.0} MiB)",
+                                    max_bytes as f64 / (1024.0 * 1024.0),
                                 );
-                                self.set_active_lookahead_mode(LookaheadMode::TwoPass);
-                                Ok(AdmittedLookahead::TwoPass {
-                                    rewind_position: pos,
-                                })
-                            } else {
-                                Err(SessionError::Config(reason))
+                                self.set_active_lookahead_mode(LookaheadMode::PacketRing);
+                                Ok(AdmittedLookahead::PacketRing { max_bytes })
+                            }
+                            PacketRingAdmission::Unavailable(ring_reason) => {
+                                if let Some(pos) = rewind_position {
+                                    self.clear_native_lookahead_pool()?;
+                                    log::info!(
+                                        "Lookahead: {reason} (packet-ring unavailable: {ring_reason}); switching to two-pass execution"
+                                    );
+                                    self.set_active_lookahead_mode(LookaheadMode::TwoPass);
+                                    Ok(AdmittedLookahead::TwoPass {
+                                        rewind_position: pos,
+                                    })
+                                } else {
+                                    Err(SessionError::Config(reason))
+                                }
                             }
                         }
                     }
                 }
-            },
+            }
         }
     }
 
@@ -605,8 +709,15 @@ impl Session {
     /// Validate lookahead memory/VRAM admission and resolve the active mode
     /// (`Disabled`, `InMemory`, `PacketRing`, or `TwoPass`) before opening output sinks.
     pub fn prepare_lookahead(&mut self, source: &dyn FrameSource) -> Result<(), SessionError> {
+        // Invalidate any prior one-shot preparation authorization before validating
+        // the source so a failed prepare (including invalid FPS/layout) never leaves
+        // stale authorization reusable by a subsequent `run()`.
+        #[cfg(feature = "gpu")]
+        if let Some(prev) = self.admitted_native_lookahead.as_mut() {
+            prev.prepared_for_next_run = false;
+        }
         let fps = self.validate_run_source(source)?;
-        self.admit_lookahead_budget(source, fps)?;
+        self.admit_lookahead_budget(source, fps, true)?;
         Ok(())
     }
 
@@ -766,7 +877,7 @@ impl Session {
         let frame_secs = (1.0 / fps) as f32;
         let lookahead = self.lookahead_frames;
         self.active_lookahead_frames = lookahead;
-        let admitted = self.admit_lookahead_budget(source, fps)?;
+        let admitted = self.admit_lookahead_budget(source, fps, false)?;
 
         self.with_run_telemetry(source, |this, source, start| match admitted {
             AdmittedLookahead::TwoPass { rewind_position } => this.run_two_pass(

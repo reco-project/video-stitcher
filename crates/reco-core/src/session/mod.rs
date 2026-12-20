@@ -52,6 +52,18 @@ use crate::telemetry::{
     ExportReport, SinkHealth, TelemetryCollector, TelemetrySink, TelemetrySnapshot,
 };
 
+/// Recorded native GPU lookahead admission state.
+#[cfg(feature = "gpu")]
+pub(crate) struct AdmittedNativeLookahead {
+    pub(crate) lookahead: usize,
+    pub(crate) formats: Vec<crate::render::renderer::GpuPixelFormat>,
+    pub(crate) decoder_reserve: usize,
+    pub(crate) allocated_bytes: usize,
+    /// True only after `prepare_lookahead` and consumed once by the immediately
+    /// following `run` (when the caller may have already started decoders).
+    pub(crate) prepared_for_next_run: bool,
+}
+
 /// Unified CPU/GPU stitching session owning execution, coverage, AI control,
 /// preview presentation, lookahead scheduling, and output sink fan-out.
 pub struct Session {
@@ -108,8 +120,7 @@ pub struct Session {
     #[cfg(feature = "gpu")]
     pub(crate) gpu_pixel_formats: Vec<crate::render::renderer::GpuPixelFormat>,
     #[cfg(feature = "gpu")]
-    pub(crate) admitted_native_lookahead:
-        Option<(usize, Vec<crate::render::renderer::GpuPixelFormat>, usize)>,
+    pub(crate) admitted_native_lookahead: Option<AdmittedNativeLookahead>,
 }
 
 impl Session {

@@ -1,4 +1,4 @@
-//! Linux process/ancestor memory headroom for one-time admission.
+//! Linux process/ancestor cgroup memory headroom for admission checks.
 //!
 //! Limits are hierarchical: <https://docs.kernel.org/admin-guide/cgroup-v2.html>
 //! Only ancestors visible in the process's cgroup namespace can be inspected.
@@ -6,9 +6,15 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-pub(super) fn available_memory(host_available: u64) -> io::Result<u64> {
+/// Clamp `(host_available, host_total)` bytes against visible Linux cgroup v2/v1
+/// memory limits across the current process's ancestor hierarchy.
+///
+/// Returns `(available, total)` where `available` is bounded by `limit - usage`
+/// and `total` is bounded by the strictest ancestor `limit`.
+pub fn available_and_limit(host_available: u64, host_total: u64) -> io::Result<(u64, u64)> {
     headroom(
         host_available,
+        host_total,
         &std::fs::read_to_string("/proc/self/cgroup")?,
         &std::fs::read_to_string("/proc/self/mountinfo")?,
         |path| std::fs::read_to_string(path),
@@ -17,10 +23,11 @@ pub(super) fn available_memory(host_available: u64) -> io::Result<u64> {
 
 fn headroom(
     mut available: u64,
+    mut total_limit: u64,
     membership: &str,
     mounts: &str,
     read: impl Fn(&Path) -> io::Result<String>,
-) -> io::Result<u64> {
+) -> io::Result<(u64, u64)> {
     let (mut legacy, mut unified) = (None, None);
     for line in membership.lines() {
         let (_, rest) = line.split_once(':').ok_or_else(invalid)?;
@@ -33,7 +40,7 @@ fn headroom(
     }
     // In hybrid setups, the memory controller can belong to the v1 hierarchy.
     let Some((member, v2)) = legacy.map(|p| (p, false)).or(unified.map(|p| (p, true))) else {
-        return Ok(available);
+        return Ok((available, total_limit));
     };
     let member = checked_path(member)?;
     let mut mount = None;
@@ -77,6 +84,7 @@ fn headroom(
                 } else {
                     "memory.usage_in_bytes"
                 }))?;
+                total_limit = total_limit.min(limit);
                 available = available.min(limit.saturating_sub(number(&usage)?));
             }
             Err(error) if v2 && error.kind() == io::ErrorKind::NotFound => {
@@ -97,7 +105,7 @@ fn headroom(
             return Err(invalid());
         }
     }
-    Ok(available)
+    Ok((available, total_limit.max(available)))
 }
 
 fn number(value: &str) -> io::Result<u64> {
@@ -134,41 +142,9 @@ mod tests {
 
     const V2: &str = "34 25 0:29 / /cg rw - cgroup2 cgroup2 rw";
 
-    #[test]
-    #[ignore = "requires a running systemd user manager with memory delegation"]
-    fn live_systemd_memory_limit() {
-        const LIMIT: usize = 256 * 1024 * 1024;
-        if std::env::var_os("RECO_CGROUP_PROBE_CHILD").is_some() {
-            let allowance = super::super::image_budget(None).unwrap();
-            println!("256 MiB cgroup: lookahead allowance {allowance} bytes");
-            assert!(allowance > 0 && allowance <= LIMIT / 2);
-            return;
-        }
-        let status = std::process::Command::new("systemd-run")
-            .args([
-                "--user",
-                "--pipe",
-                "--wait",
-                "--collect",
-                "--quiet",
-                "--property=MemoryMax=268435456",
-                "--setenv=RECO_CGROUP_PROBE_CHILD=1",
-            ])
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "lookahead::cgroup::tests::live_systemd_memory_limit",
-                "--ignored",
-                "--nocapture",
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success(), "cgroup child probe failed: {status}");
-    }
-
-    fn probe(member: &str, mounts: &str, files: &[(&str, &str)]) -> io::Result<u64> {
+    fn probe(member: &str, mounts: &str, files: &[(&str, &str)]) -> io::Result<(u64, u64)> {
         let files: HashMap<_, _> = files.iter().copied().collect();
-        headroom(10_000, member, mounts, |path| {
+        headroom(10_000, 20_000, member, mounts, |path| {
             files
                 .get(path.to_str().unwrap())
                 .map(|s| s.to_string())
@@ -184,11 +160,11 @@ mod tests {
             ("/cg/job/memory.current", "800"),
             ("/cg/cgroup.controllers", "memory cpu"),
         ];
-        assert_eq!(probe("0::/job/child", V2, &files).unwrap(), 200);
+        assert_eq!(probe("0::/job/child", V2, &files).unwrap(), (200, 1000));
         let mut files = files.to_vec();
         files[0].1 = "100";
         files.push(("/cg/job/child/memory.current", "150"));
-        assert_eq!(probe("0::/job/child", V2, &files).unwrap(), 0);
+        assert_eq!(probe("0::/job/child", V2, &files).unwrap(), (0, 100));
     }
 
     #[test]
@@ -197,25 +173,25 @@ mod tests {
             probe(
                 "0::/",
                 V2,
-                &[("/cg/memory.max", "500"), ("/cg/memory.current", "100"),]
+                &[("/cg/memory.max", "500"), ("/cg/memory.current", "100")]
             )
             .unwrap(),
-            400
+            (400, 500)
         );
         assert_eq!(
             probe(
                 "0::/",
                 V2,
-                &[("/cg/memory.max", "50000"), ("/cg/memory.current", "100"),]
+                &[("/cg/memory.max", "50000"), ("/cg/memory.current", "100")]
             )
             .unwrap(),
-            10_000
+            (10_000, 20_000)
         );
         assert_eq!(
             probe("0::/", V2, &[("/cg/cgroup.controllers", "cpu")]).unwrap(),
-            10_000
+            (10_000, 20_000)
         );
-        assert_eq!(probe("2:cpu:/job", "", &[]).unwrap(), 10_000);
+        assert_eq!(probe("2:cpu:/job", "", &[]).unwrap(), (10_000, 20_000));
     }
 
     #[test]
@@ -233,7 +209,7 @@ mod tests {
                 ]
             )
             .unwrap(),
-            100
+            (100, 1000)
         );
     }
 
@@ -250,7 +226,7 @@ mod tests {
                 ]
             )
             .unwrap(),
-            400
+            (400, 500)
         );
     }
 
@@ -276,7 +252,7 @@ mod tests {
             assert!(probe(member, mounts, &files).is_err(), "{member}");
         }
         assert!(
-            headroom(10_000, "0::/", V2, |_| Err(
+            headroom(10_000, 20_000, "0::/", V2, |_| Err(
                 io::ErrorKind::PermissionDenied.into()
             ))
             .is_err()

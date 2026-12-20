@@ -36,94 +36,121 @@ impl From<OutputFormat> for wgpu::TextureFormat {
 /// Snapshot of the lookahead image-memory allowance for a [`GpuContext`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LookaheadMemoryBudget {
-    /// Usable byte allowance for retained lookahead frames.
+    /// Usable byte allowance for retained lookahead frames (before subtracting decoder reserve).
     pub usable_bytes: usize,
     /// Driver-reported free GPU memory (or host-clamped headroom on unified memory) in bytes.
     pub reported_free_bytes: u64,
-    /// Total GPU memory (or physical unified RAM on Apple Silicon) in bytes.
+    /// Total GPU memory (or physical unified RAM on UMA devices) in bytes.
     pub total_bytes: u64,
     /// Whether this adapter shares unified CPU+GPU memory.
     pub unified_memory: bool,
+    /// Raw platform memory snapshot preserved for exact resident-pool revalidation
+    /// and separate packet-ring working-set admission.
+    info: reco_interop::gpu::DeviceMemoryInfo,
 }
 
 /// Compute the lookahead image-memory budget for native GPU-resident frames.
-pub fn lookahead_memory_budget(gpu: &GpuContext) -> Option<LookaheadMemoryBudget> {
-    lookahead_memory_budget_from_info(gpu.device_memory_info()?)
+///
+/// Returns `Ok(None)` when the backend exposes no VRAM budget API (e.g. CPU
+/// adapters), and `Err(...)` when a unified-memory adapter cannot read live
+/// host RAM so callers fail closed instead of bypassing the combined guard.
+pub fn lookahead_memory_budget(gpu: &GpuContext) -> Result<Option<LookaheadMemoryBudget>, String> {
+    let Some(info) = gpu.device_memory_info() else {
+        return Ok(None);
+    };
+    lookahead_memory_budget_from_info(info).map(Some)
 }
 
 fn lookahead_memory_budget_from_info(
     info: reco_interop::gpu::DeviceMemoryInfo,
-) -> Option<LookaheadMemoryBudget> {
-    match info {
-        reco_interop::gpu::DeviceMemoryInfo::AppleUnified {
-            metal_free_bytes,
-            metal_total_bytes,
-            host_memory,
-        } => {
-            let Some((host_available, host_total)) = host_memory else {
-                log::warn!(
-                    "Unified memory host-RAM query failed; skipping Metal working-set budget"
-                );
-                return None;
-            };
-            let usable_bytes = crate::lookahead::unified_memory_budget_bytes(
-                metal_free_bytes,
-                metal_total_bytes,
-                host_available,
-                host_total,
-            );
+) -> Result<LookaheadMemoryBudget, String> {
+    let Some(usable_bytes) = crate::lookahead::lookahead_pool_allowance_bytes(info, 0) else {
+        return Err(
+            "unified-memory host RAM query failed; cannot compute safe lookahead budget".into(),
+        );
+    };
+    let (reported_free_bytes, total_bytes, unified_memory) = match (info.unified_memory, info.host)
+    {
+        (Some(_), Some(host)) => {
             log::info!(
-                "Unified memory lookahead budget: {:.2} GB (host {:.2}/{:.2} GB, Metal {:.2}/{:.2} GB)",
+                "Unified memory lookahead budget: {:.2} GB (host {:.2}/{:.2} GB, GPU {:.2}/{:.2} GB{})",
                 usable_bytes as f64 / 1e9,
-                host_available as f64 / 1e9,
-                host_total as f64 / 1e9,
-                metal_free_bytes as f64 / 1e9,
-                metal_total_bytes as f64 / 1e9,
+                host.available_bytes as f64 / 1e9,
+                host.total_bytes as f64 / 1e9,
+                info.gpu_free_bytes as f64 / 1e9,
+                info.gpu_budget_bytes as f64 / 1e9,
+                host.commit_available_bytes
+                    .map(|c| format!(", commit {:.2} GB avail", c as f64 / 1e9))
+                    .unwrap_or_default(),
             );
-            Some(LookaheadMemoryBudget {
-                usable_bytes,
-                reported_free_bytes: metal_free_bytes.min(host_available),
-                total_bytes: host_total,
-                unified_memory: true,
-            })
+            (
+                info.gpu_free_bytes.min(host.available_bytes),
+                host.total_bytes,
+                true,
+            )
         }
-        reco_interop::gpu::DeviceMemoryInfo::Discrete {
-            free_bytes,
-            total_bytes,
-            unified_memory,
-        } => {
-            let usable_bytes = if unified_memory {
-                crate::lookahead::unified_gpu_budget_bytes(free_bytes, total_bytes)
-            } else {
-                crate::lookahead::discrete_vram_budget_bytes(free_bytes, total_bytes)
-            };
-            Some(LookaheadMemoryBudget {
-                usable_bytes,
-                reported_free_bytes: free_bytes,
-                total_bytes,
-                unified_memory,
-            })
-        }
-    }
+        _ => (info.gpu_free_bytes, info.gpu_budget_bytes, false),
+    };
+    Ok(LookaheadMemoryBudget {
+        usable_bytes,
+        reported_free_bytes,
+        total_bytes,
+        unified_memory,
+        info,
+    })
 }
 
 impl LookaheadMemoryBudget {
-    /// Recompute usable lookahead allowance after crediting `resident_bytes`
-    /// already allocated by a live lookahead pool on the same GPU, preserving
-    /// total-fraction caps identically to fresh admission.
-    pub(crate) fn usable_with_resident(&self, resident_bytes: usize) -> usize {
+    /// Compute usable decoded lookahead pool bytes after crediting `resident_bytes`
+    /// already allocated by a live lookahead pool on the same GPU and reserving
+    /// `decoder_reserve` bytes for active hardware decoders, preserving every GPU
+    /// and unified-memory host constraint identically to fresh admission.
+    pub fn pool_allowance(&self, resident_bytes: usize, decoder_reserve: usize) -> usize {
+        let adjusted = self.info_with_resident(resident_bytes);
+        crate::lookahead::lookahead_pool_allowance_bytes(adjusted, decoder_reserve).unwrap_or(0)
+    }
+
+    /// Evaluate combined working-set headroom for dual-cursor compressed packet-ring
+    /// execution independently of decoded-pool retention fractions.
+    pub(crate) fn packet_ring_headroom(
+        &self,
+        dual_decoder_reserve: usize,
+        staging_bytes: usize,
+    ) -> crate::lookahead::PacketRingHeadroom {
+        crate::lookahead::packet_ring_working_set_headroom(
+            self.info,
+            dual_decoder_reserve,
+            staging_bytes,
+        )
+    }
+
+    /// Driver-reported total GPU memory budget in bytes (distinct from host RAM on UMA).
+    pub(crate) fn gpu_budget_bytes(&self) -> u64 {
+        self.info.gpu_budget_bytes
+    }
+
+    fn info_with_resident(&self, resident_bytes: usize) -> reco_interop::gpu::DeviceMemoryInfo {
         if resident_bytes == 0 {
-            return self.usable_bytes;
+            return self.info;
         }
-        let adjusted_free = self
-            .reported_free_bytes
-            .saturating_add(resident_bytes as u64)
-            .min(self.total_bytes);
-        if self.unified_memory {
-            crate::lookahead::unified_gpu_budget_bytes(adjusted_free, self.total_bytes)
-        } else {
-            crate::lookahead::discrete_vram_budget_bytes(adjusted_free, self.total_bytes)
+        let add = resident_bytes as u64;
+        let mut adjusted = self.info;
+        adjusted.gpu_free_bytes = adjusted
+            .gpu_free_bytes
+            .saturating_add(add)
+            .min(adjusted.gpu_budget_bytes);
+        if adjusted.unified_memory.is_some()
+            && let Some(host) = adjusted.host.as_mut()
+        {
+            host.available_bytes = host
+                .available_bytes
+                .saturating_add(add)
+                .min(host.total_bytes);
+            if let Some(commit) = host.commit_available_bytes.as_mut() {
+                *commit = commit.saturating_add(add);
+            }
         }
+        adjusted
     }
 }
 
@@ -217,28 +244,56 @@ mod tests {
 
     #[test]
     fn shared_gpu_context_and_missing_unified_host_memory() {
+        use reco_interop::gpu::{DeviceMemoryInfo, HostMemory, UnifiedMemoryKind};
+
         assert!(
-            lookahead_memory_budget_from_info(reco_interop::gpu::DeviceMemoryInfo::AppleUnified {
-                metal_free_bytes: 12_000_000_000,
-                metal_total_bytes: 12_700_000_000,
-                host_memory: None,
+            lookahead_memory_budget_from_info(DeviceMemoryInfo {
+                gpu_free_bytes: 12_000_000_000,
+                gpu_budget_bytes: 12_700_000_000,
+                unified_memory: Some(UnifiedMemoryKind::Apple),
+                host: None,
             })
-            .is_none()
+            .is_err()
         );
         // Revalidating a 3 GiB resident pool on a 16 GiB unified GPU (9 GiB remaining free
-        // after allocating the pool) must still enforce the 25% (4 GiB) total cap: 3 GiB pool
-        // plus 2 GiB decoder reserve exceeds 4 GiB.
+        // after allocating the pool) must preserve both the 25% (4 GiB) total cap and the
+        // Apple 2 GiB host reserve / Metal headroom identically to fresh admission.
         const GIB: u64 = 1024 * 1024 * 1024;
-        let igpu =
-            lookahead_memory_budget_from_info(reco_interop::gpu::DeviceMemoryInfo::Discrete {
-                free_bytes: 9 * GIB,
+        let apple = lookahead_memory_budget_from_info(DeviceMemoryInfo {
+            gpu_free_bytes: 2 * GIB,
+            gpu_budget_bytes: 12 * GIB,
+            unified_memory: Some(UnifiedMemoryKind::Apple),
+            host: Some(HostMemory {
+                available_bytes: 9 * GIB,
                 total_bytes: 16 * GIB,
-                unified_memory: true,
-            })
-            .unwrap();
-        let usable = igpu.usable_with_resident((3 * GIB) as usize);
-        assert_eq!(usable, (4 * GIB) as usize);
-        assert!((3 * GIB) as usize > usable.saturating_sub((2 * GIB) as usize));
+                commit_available_bytes: None,
+            }),
+        })
+        .unwrap();
+        // Crediting 3 GiB raises GPU free from 2 -> 5 GiB (G = 4.5 GiB) and host avail from
+        // 9 -> 12 GiB (H = 4 GiB), so pool_allowance(3 GiB, 2 GiB) = min(4.5, 4) - 2 = 2 GiB < 3 GiB.
+        let allowance = apple.pool_allowance((3 * GIB) as usize, (2 * GIB) as usize);
+        assert_eq!(allowance, (2 * GIB) as usize);
+        assert!((3 * GIB) as usize > allowance);
+
+        // Metal constraint stays enforced on revalidation when Metal free is tighter than host RAM.
+        let metal_tight = lookahead_memory_budget_from_info(DeviceMemoryInfo {
+            gpu_free_bytes: GIB,
+            gpu_budget_bytes: 12 * GIB,
+            unified_memory: Some(UnifiedMemoryKind::Apple),
+            host: Some(HostMemory {
+                available_bytes: 10 * GIB,
+                total_bytes: 16 * GIB,
+                commit_available_bytes: None,
+            }),
+        })
+        .unwrap();
+        // Crediting 1 GiB -> Metal free 2 GiB -> G = 1.5 GiB (< host cap 4 GiB).
+        assert_eq!(
+            metal_tight.pool_allowance(GIB as usize, 0),
+            (GIB + 512 * 1024 * 1024) as usize
+        );
+
         let Some(a) = crate::stitch::test_support::gpu_or_skip() else {
             return;
         };

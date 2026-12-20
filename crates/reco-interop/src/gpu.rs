@@ -67,33 +67,42 @@ pub struct SurfaceInfo {
     pub alpha_modes: Vec<wgpu::CompositeAlphaMode>,
 }
 
+/// Raw host physical RAM and optional commit headroom reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMemory {
+    /// Currently available physical RAM in bytes (cgroup-clamped on Linux;
+    /// includes reclaimable standby cache on Windows; Mach-bounded on macOS).
+    pub available_bytes: u64,
+    /// Total physical RAM in bytes (cgroup-clamped on Linux when bounded).
+    pub total_bytes: u64,
+    /// Available OS commit headroom in bytes (Windows `ullAvailPageFile`), when reported.
+    pub commit_available_bytes: Option<u64>,
+}
+
+/// Platform family for unified-memory admission policy selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnifiedMemoryKind {
+    /// Apple Silicon / Metal unified memory (preserves stricter Mach host reserve).
+    Apple,
+    /// Windows DX12 or Linux UMA integrated GPU sharing system RAM.
+    Standard,
+}
+
 /// Raw GPU and host memory readings queried from the platform driver.
 ///
 /// Consumers apply their own retention policies (such as `reco-core`'s
 /// lookahead image-memory budget) on top of these raw snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceMemoryInfo {
-    /// Dedicated GPU (or non-Apple integrated GPU) with driver-reported
-    /// `(free, total)` memory bytes.
-    Discrete {
-        /// Driver-reported free GPU memory in bytes.
-        free_bytes: u64,
-        /// Driver-reported total GPU memory budget in bytes.
-        total_bytes: u64,
-        /// Whether this adapter shares unified CPU+GPU memory.
-        unified_memory: bool,
-    },
-    /// Apple unified-memory GPU (Metal), pairing Metal's working-set headroom
-    /// with live host physical RAM availability from Mach `host_statistics64`.
-    AppleUnified {
-        /// Remaining Metal recommended working-set bytes.
-        metal_free_bytes: u64,
-        /// Total Metal `recommendedMaxWorkingSetSize` in bytes.
-        metal_total_bytes: u64,
-        /// Live `(available, total)` host physical RAM in bytes, or `None` if
-        /// the host memory query failed.
-        host_memory: Option<(u64, u64)>,
-    },
+pub struct DeviceMemoryInfo {
+    /// Remaining GPU memory headroom in bytes (`budget - usage`).
+    pub gpu_free_bytes: u64,
+    /// Driver-reported GPU memory budget / capacity in bytes.
+    pub gpu_budget_bytes: u64,
+    /// Unified-memory policy family when CPU and GPU share physical memory,
+    /// or `None` for discrete GPUs.
+    pub unified_memory: Option<UnifiedMemoryKind>,
+    /// Live host physical RAM reading, when available on the current platform.
+    pub host: Option<HostMemory>,
 }
 
 /// Locally unique identifier (LUID) of a Windows DXGI graphics adapter.
@@ -509,20 +518,20 @@ impl GpuContext {
         }
         #[cfg(target_os = "linux")]
         {
-            if let Some((free_bytes, total_bytes)) = self.linux_adapter_memory_info() {
-                return Some(DeviceMemoryInfo::Discrete {
-                    free_bytes,
-                    total_bytes,
-                    unified_memory: self.has_unified_memory(),
+            if let Some((gpu_free_bytes, gpu_budget_bytes)) = self.linux_adapter_memory_info() {
+                return Some(DeviceMemoryInfo {
+                    gpu_free_bytes,
+                    gpu_budget_bytes,
+                    unified_memory: self
+                        .has_unified_memory()
+                        .then_some(UnifiedMemoryKind::Standard),
+                    host: query_host_memory(),
                 });
             }
         }
         #[cfg(target_os = "windows")]
         {
-            use windows::Win32::Graphics::Dxgi::{
-                DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-            };
+            use windows::Win32::Graphics::Dxgi::DXGI_MEMORY_SEGMENT_GROUP_LOCAL;
             // The DXGI budget API is reachable only through the DX12 backend.
             if self.adapter_info.backend != wgpu::Backend::Dx12 {
                 return None;
@@ -532,46 +541,28 @@ impl GpuContext {
             // `&DxgiAdapter` from raw_adapter() stays valid for the query.
             let hal_adapter = unsafe { self.adapter().as_hal::<wgpu::hal::api::Dx12>()? };
             let dxgi = hal_adapter.raw_adapter();
-            let query = |group: DXGI_MEMORY_SEGMENT_GROUP| -> Option<(u64, u64)> {
-                let info = dxgi.query_video_memory_info(group).ok()?;
-                Some((info.Budget.saturating_sub(info.CurrentUsage), info.Budget))
-            };
-            // wgpu allocates GpuOnly textures against the LOCAL segment. On
-            // discrete GPUs that is dedicated VRAM. On integrated/UMA parts
-            // (e.g. AMD iGPUs) the real budget can live in NON_LOCAL (shared
-            // system RAM), so consult both and keep the larger budget - the
-            // allocation-time catch handles any over-estimate.
-            let local = query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
-            let pair = if self.adapter_info.device_type == wgpu::DeviceType::IntegratedGpu {
-                let non_local = query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
-                match (local, non_local) {
-                    (Some(l), Some(nl)) => Some(if nl.1 > l.1 { nl } else { l }),
-                    (l, None) => l,
-                    (None, nl) => nl,
-                }
-            } else {
-                local
-            };
-            return pair.map(|(free_bytes, total_bytes)| DeviceMemoryInfo::Discrete {
-                free_bytes,
-                total_bytes,
-                unified_memory: self.has_unified_memory(),
+            // WDDM maps both discrete VRAM and UMA/integrated GPU system memory
+            // to `DXGI_MEMORY_SEGMENT_GROUP_LOCAL`.
+            let info = dxgi
+                .query_video_memory_info(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
+                .ok()?;
+            return Some(DeviceMemoryInfo {
+                gpu_free_bytes: info.Budget.saturating_sub(info.CurrentUsage),
+                gpu_budget_bytes: info.Budget,
+                unified_memory: self
+                    .has_unified_memory()
+                    .then_some(UnifiedMemoryKind::Standard),
+                host: query_host_memory(),
             });
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            let (metal_free_bytes, metal_total_bytes, unified) = self.metal_memory_info()?;
-            if unified {
-                return Some(DeviceMemoryInfo::AppleUnified {
-                    metal_free_bytes,
-                    metal_total_bytes,
-                    host_memory: macos_host_memory(),
-                });
-            }
-            return Some(DeviceMemoryInfo::Discrete {
-                free_bytes: metal_free_bytes,
-                total_bytes: metal_total_bytes,
-                unified_memory: false,
+            let (gpu_free_bytes, gpu_budget_bytes, unified) = self.metal_memory_info()?;
+            return Some(DeviceMemoryInfo {
+                gpu_free_bytes,
+                gpu_budget_bytes,
+                unified_memory: unified.then_some(UnifiedMemoryKind::Apple),
+                host: query_host_memory(),
             });
         }
         #[allow(unreachable_code)]
@@ -787,23 +778,16 @@ impl GpuContext {
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            return match self.device_memory_info()? {
-                DeviceMemoryInfo::AppleUnified {
-                    metal_total_bytes,
-                    host_memory,
-                    ..
-                } => {
-                    let total_bytes = host_memory
-                        .map(|(_, host_total)| host_total)
-                        .unwrap_or(metal_total_bytes);
-                    (total_bytes > 0).then_some((total_bytes, true))
-                }
-                DeviceMemoryInfo::Discrete {
-                    total_bytes,
-                    unified_memory,
-                    ..
-                } => (total_bytes > 0).then_some((total_bytes, unified_memory)),
+            let info = self.device_memory_info()?;
+            let unified = info.unified_memory.is_some();
+            let total_bytes = if unified {
+                info.host
+                    .map(|h| h.total_bytes)
+                    .unwrap_or(info.gpu_budget_bytes)
+            } else {
+                info.gpu_budget_bytes
             };
+            return (total_bytes > 0).then_some((total_bytes, unified));
         }
         #[allow(unreachable_code)]
         None
@@ -812,26 +796,21 @@ impl GpuContext {
     /// Best-effort query of `(free, total)` VRAM in bytes for the selected
     /// adapter, or `None` if this backend exposes no budget API.
     ///
-    /// On unified-memory Apple Silicon devices, `free` is additionally clamped
-    /// by live host free+reclaimable RAM from `host_statistics64` so callers
-    /// do not mistake unused GPU working-set headroom for spare physical RAM.
+    /// On unified-memory devices, `free` is additionally clamped by live host
+    /// available physical RAM so callers do not mistake unused GPU working-set
+    /// headroom for spare physical RAM.
     /// Other backends return `None`; callers must fall back to allocation-time
     /// OOM handling when this returns `None`.
     pub fn available_vram(&self) -> Option<(u64, u64)> {
-        match self.device_memory_info()? {
-            DeviceMemoryInfo::Discrete {
-                free_bytes,
-                total_bytes,
-                ..
-            } => Some((free_bytes, total_bytes)),
-            DeviceMemoryInfo::AppleUnified {
-                metal_free_bytes,
-                metal_total_bytes,
-                host_memory,
-            } => {
-                let (host_available, _host_total) = host_memory?;
-                Some((metal_free_bytes.min(host_available), metal_total_bytes))
-            }
+        let info = self.device_memory_info()?;
+        if info.unified_memory.is_some() {
+            let host = info.host?;
+            Some((
+                info.gpu_free_bytes.min(host.available_bytes),
+                info.gpu_budget_bytes,
+            ))
+        } else {
+            Some((info.gpu_free_bytes, info.gpu_budget_bytes))
         }
     }
 
@@ -1365,6 +1344,82 @@ fn macos_host_memory() -> Option<(u64, u64)> {
     Some((available, host_total))
 }
 
+/// Query live host physical RAM and optional commit headroom on the current OS.
+///
+/// - **Linux:** reads `/proc/meminfo` (`MemAvailable`, `MemTotal`) and clamps
+///   both against visible cgroup v2/v1 memory limits (returns `None` when
+///   cgroup resolution fails so callers never silently ignore container caps).
+/// - **Windows:** queries `GlobalMemoryStatusEx` (`ullAvailPhys` which already
+///   includes standby/reclaimable pages, `ullTotalPhys`, and `ullAvailPageFile`
+///   for commit headroom).
+/// - **macOS/iOS:** uses `sysctl(HW_MEMSIZE)` and Mach `host_statistics64`.
+pub fn query_host_memory() -> Option<HostMemory> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let (avail, total) = parse_proc_meminfo(&meminfo)?;
+        let (available_bytes, total_bytes) =
+            crate::cgroup::available_and_limit(avail, total).ok()?;
+        return Some(HostMemory {
+            available_bytes,
+            total_bytes,
+            commit_available_bytes: None,
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `status.dwLength` is initialized to `size_of::<MEMORYSTATUSEX>()`.
+        unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+        if status.ullTotalPhys == 0 {
+            return None;
+        }
+        return Some(HostMemory {
+            available_bytes: status.ullAvailPhys,
+            total_bytes: status.ullTotalPhys,
+            commit_available_bytes: Some(status.ullAvailPageFile),
+        });
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let (available_bytes, total_bytes) = macos_host_memory()?;
+        return Some(HostMemory {
+            available_bytes,
+            total_bytes,
+            commit_available_bytes: None,
+        });
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_meminfo(contents: &str) -> Option<(u64, u64)> {
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    for line in contents.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let value = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        match key {
+            "MemTotal" => total_kib = Some(value),
+            "MemAvailable" => avail_kib = Some(value),
+            _ => {}
+        }
+        if total_kib.is_some() && avail_kib.is_some() {
+            break;
+        }
+    }
+    let total = total_kib?.checked_mul(1024)?;
+    let avail = avail_kib?.checked_mul(1024)?;
+    (total > 0).then_some((avail.min(total), total))
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
@@ -1778,5 +1833,27 @@ mod tests {
             format_selected_gpu(&info),
             "Selected GPU: NVIDIA GeForce RTX 5070 (Vulkan, DiscreteGpu, vendor=0x10de, device=0x00a1, driver=unknown)"
         );
+    }
+
+    #[test]
+    fn parse_proc_meminfo_extracts_total_and_available_bytes() {
+        let sample = "\
+MemTotal:       16384000 kB
+MemFree:         2048000 kB
+MemAvailable:    8192000 kB
+";
+        assert_eq!(
+            parse_proc_meminfo(sample),
+            Some((8_192_000 * 1024, 16_384_000 * 1024))
+        );
+        assert_eq!(
+            parse_proc_meminfo("MemTotal: 1000 kB\nMemAvailable: 2000 kB\n"),
+            Some((1000 * 1024, 1000 * 1024))
+        );
+        assert_eq!(
+            parse_proc_meminfo("MemTotal: 0 kB\nMemAvailable: 0 kB\n"),
+            None
+        );
+        assert_eq!(parse_proc_meminfo("MemFree: 1000 kB\n"), None);
     }
 }

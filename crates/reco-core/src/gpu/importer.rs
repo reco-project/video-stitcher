@@ -576,6 +576,20 @@ impl NativeImporter {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    pub(crate) fn matches_d3d11_device(
+        &self,
+        device: Option<&reco_interop::d3d11::RetainedD3d11Device>,
+    ) -> bool {
+        match device {
+            Some(dev) => self
+                .d3d11_staging
+                .as_ref()
+                .is_some_and(|pool| pool.matches_retained_device(dev)),
+            None => true,
+        }
+    }
+
     pub(crate) fn clear_staging(&mut self) {
         #[cfg(target_os = "linux")]
         {

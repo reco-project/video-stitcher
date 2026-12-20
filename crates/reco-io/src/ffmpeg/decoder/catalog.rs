@@ -307,30 +307,75 @@ impl DecodeResourcePolicy {
         }
     }
 
+    /// Worst-case active surface count per camera across unprobed later segments
+    /// of a chained recording (e.g. a later segment switching to max-ref16 H.264/HEVC).
+    #[cfg(feature = "gpu")]
+    pub(crate) const fn max_chained_surfaces_per_camera(self, backend: DecodeBackend) -> usize {
+        let min_ref16 = match backend {
+            DecodeBackend::Cuda => 21,
+            DecodeBackend::D3d11va => 28,
+            DecodeBackend::Vaapi => 21,
+            DecodeBackend::VideoToolbox => 16,
+            DecodeBackend::Software => 0,
+        };
+        if self.estimated_surfaces_per_camera > min_ref16 {
+            self.estimated_surfaces_per_camera
+        } else {
+            min_ref16
+        }
+    }
+
+    /// Estimate GPU/unified working-set memory (bytes) required by one camera
+    /// decoder for `size`, `is_10bit`, and an explicit `surfaces` count.
+    pub(crate) fn estimate_camera_working_set_bytes_for_surfaces(
+        self,
+        size: (u32, u32),
+        is_10bit: bool,
+        surfaces: usize,
+    ) -> usize {
+        if surfaces == 0 && self.estimated_fixed_bytes_per_camera == 0 {
+            return 0;
+        }
+        let align = u64::from(self.height_alignment.max(2));
+        let (w, h) = size;
+        let bps = if is_10bit { 2u64 } else { 1u64 };
+        let aligned_h = u64::from(h).div_ceil(align).saturating_mul(align);
+        let surface_bytes = u64::from(w).saturating_mul(aligned_h).saturating_mul(3) / 2;
+        let surface_bytes = surface_bytes.saturating_mul(bps);
+        let cam_bytes = surface_bytes
+            .saturating_mul(surfaces as u64)
+            .saturating_add(self.estimated_fixed_bytes_per_camera as u64);
+        usize::try_from(cam_bytes).unwrap_or(usize::MAX)
+    }
+
+    /// Estimate GPU/unified working-set memory (bytes) required by one camera
+    /// decoder for `size` and `is_10bit`.
+    pub(crate) fn estimate_camera_working_set_bytes(
+        self,
+        size: (u32, u32),
+        is_10bit: bool,
+    ) -> usize {
+        self.estimate_camera_working_set_bytes_for_surfaces(
+            size,
+            is_10bit,
+            self.estimated_surfaces_per_camera,
+        )
+    }
+
     /// Estimate GPU/unified working-set memory (bytes) required by concurrent
     /// camera decoders for `sizes` and `is_10bit` flags.
+    #[cfg(test)]
     pub(crate) fn estimate_gpu_working_set_bytes(
         self,
         sizes: &[(u32, u32)],
         is_10bit: &[bool],
     ) -> usize {
-        if self.estimated_surfaces_per_camera == 0 && self.estimated_fixed_bytes_per_camera == 0 {
-            return 0;
-        }
-        let align = u64::from(self.height_alignment.max(2));
-        let mut total = 0u64;
-        for (idx, &(w, h)) in sizes.iter().enumerate() {
+        let mut total = 0usize;
+        for (idx, &size) in sizes.iter().enumerate() {
             let ten_bit = is_10bit.get(idx).copied().unwrap_or(false);
-            let bps = if ten_bit { 2u64 } else { 1u64 };
-            let aligned_h = u64::from(h).div_ceil(align).saturating_mul(align);
-            let surface_bytes = u64::from(w).saturating_mul(aligned_h).saturating_mul(3) / 2;
-            let surface_bytes = surface_bytes.saturating_mul(bps);
-            let cam_bytes = surface_bytes
-                .saturating_mul(self.estimated_surfaces_per_camera as u64)
-                .saturating_add(self.estimated_fixed_bytes_per_camera as u64);
-            total = total.saturating_add(cam_bytes);
+            total = total.saturating_add(self.estimate_camera_working_set_bytes(size, ten_bit));
         }
-        usize::try_from(total).unwrap_or(usize::MAX)
+        total
     }
 }
 
