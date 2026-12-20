@@ -107,7 +107,7 @@ pub struct Session {
     pub(crate) gpu_pixel_formats: Vec<crate::render::renderer::GpuPixelFormat>,
     #[cfg(feature = "gpu")]
     pub(crate) admitted_native_lookahead:
-        Option<(usize, Vec<crate::render::renderer::GpuPixelFormat>)>,
+        Option<(usize, Vec<crate::render::renderer::GpuPixelFormat>, usize)>,
 }
 
 impl Session {

@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
+fn mock_source(messages: Vec<Message<AnalysisFrame>>) -> FileSource {
     let (tx, rx) = std::sync::mpsc::sync_channel(messages.len());
     for m in messages {
         tx.send(m).unwrap();
@@ -40,19 +40,20 @@ fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
             software_decode: true,
             format: HostFormat::Yuv420p,
             d3d11_adapter_index: None,
+            shared_device: None,
         },
     );
     source.stream = Some(Restartable::from_receiver(rx));
     source
 }
 
-fn ok_frame() -> Message<SourceFrame> {
-    Ok(Some(SourceFrame::untimed(
+fn ok_frame() -> Message<AnalysisFrame> {
+    Ok(Some(AnalysisFrame::Frame(SourceFrame::untimed(
         reco_core::source::FrameSet::Yuv420p(vec![]),
-    )))
+    ))))
 }
 
-fn err_msg() -> Message<SourceFrame> {
+fn err_msg() -> Message<AnalysisFrame> {
     Err(SourceError::Read {
         reason: "decode failed".into(),
     })
@@ -360,6 +361,7 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
             software_decode: true,
             format: HostFormat::Yuv420p,
             d3d11_adapter_index: None,
+            shared_device: None,
         },
         &[true],
         &[],
@@ -371,9 +373,10 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
     ));
     let read_target = |target: u64, drain: bool| {
         let wi = inputs.clone();
-        let (stream, worker) = Restartable::new(move |tx, s| wi.run(target, false, tx, s)).unwrap();
+        let (stream, worker) =
+            Restartable::new(move |tx, s| wi.run(target, false, 1, tx, s)).unwrap();
         let mut out = Vec::new();
-        while let Some(f) = stream.receive().unwrap() {
+        while let Some(AnalysisFrame::Frame(f)) = stream.receive().unwrap() {
             out.push(plane_luma(&f, 0));
             if !drain {
                 break;
@@ -1552,6 +1555,7 @@ fn stereo_sync_offset_target_zero_fast_seeks_into_chained_segment() {
             software_decode: true,
             format: HostFormat::Yuv420p,
             d3d11_adapter_index: None,
+            shared_device: None,
         },
         &[true, true],
         &[],
@@ -1562,9 +1566,9 @@ fn stereo_sync_offset_target_zero_fast_seeks_into_chained_segment() {
         &[],
     ));
     let wi = fb_inputs.clone();
-    let (stream, worker) = Restartable::new(move |tx, s| wi.run(0, false, tx, s)).unwrap();
+    let (stream, worker) = Restartable::new(move |tx, s| wi.run(0, false, 1, tx, s)).unwrap();
     let mut pairs = Vec::new();
-    while let Some(f) = stream.receive().unwrap() {
+    while let Some(AnalysisFrame::Frame(f)) = stream.receive().unwrap() {
         pairs.push((decode_index(&f, 0), decode_index(&f, 1)));
     }
     drop(stream);
@@ -1637,4 +1641,88 @@ fn stereo_sync_offset_target_zero_preserves_exact_sync_on_timestamp_gap_mkv() {
             "sync shifted at aligned frame {n}"
         );
     }
+}
+
+#[test]
+fn analysis_stride_skips_non_due_delivery_and_restores_on_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("stride.mp4");
+    write_indexed(
+        &clip,
+        "libx264",
+        12,
+        4,
+        0,
+        FAST_H264,
+        &[],
+        (1, 90_000),
+        (30, 1),
+        |i| i as i64 * 3000,
+        0,
+    );
+
+    let mut src = FileSource::open_host(&[FileInput::single(clip)], FrameSync::ZERO, true).unwrap();
+    src.start_decoding();
+    src.set_analysis_stride(3);
+    src.seek_exact(0).unwrap();
+
+    let mut delivered = Vec::new();
+    let mut skipped = 0usize;
+    let mut total = 0usize;
+    while let Some(item) = src.next_analysis_frame().unwrap() {
+        match item {
+            AnalysisFrame::Frame(frame) => {
+                assert_eq!(total % 3, 0, "unexpected full frame at {total}");
+                delivered.push(decode_index(&frame, 0));
+            }
+            AnalysisFrame::Skipped { .. } => {
+                assert_ne!(
+                    total % 3,
+                    0,
+                    "unexpected skipped frame at due index {total}"
+                );
+                skipped += 1;
+            }
+        }
+        total += 1;
+    }
+    assert_eq!(total, 12);
+    assert_eq!(skipped, 8);
+    assert_eq!(delivered, vec![0, 3, 6, 9]);
+
+    // Restoring stride = 1 and rewinding delivers every frame in full.
+    src.set_analysis_stride(1);
+    src.seek_exact(0).unwrap();
+    let mut pass2 = Vec::new();
+    while let Some(frame) = src.next_frame().unwrap() {
+        pass2.push(decode_index(&frame, 0));
+    }
+    assert_eq!(pass2, (0..12).collect::<Vec<_>>());
+
+    // Mid-stream stride reset without an explicit seek restarts full-frame delivery at the cursor.
+    src.set_analysis_stride(3);
+    src.seek_exact(0).unwrap();
+    assert!(matches!(
+        src.next_analysis_frame().unwrap(),
+        Some(AnalysisFrame::Frame(f)) if decode_index(&f, 0) == 0
+    ));
+    src.set_analysis_stride(1);
+    let next_full = src
+        .next_frame()
+        .unwrap()
+        .expect("frame 1 after stride reset");
+    assert_eq!(decode_index(&next_full, 0), 1);
+
+    // Short forward seek under an active stride resets the stride origin to the seek target.
+    src.set_analysis_stride(3);
+    src.seek_exact(0).unwrap();
+    assert!(matches!(
+        src.next_analysis_frame().unwrap(),
+        Some(AnalysisFrame::Frame(f)) if decode_index(&f, 0) == 0
+    ));
+    src.seek(2).unwrap();
+    assert!(matches!(
+        src.next_analysis_frame().unwrap(),
+        Some(AnalysisFrame::Frame(f)) if decode_index(&f, 0) == 2
+    ));
 }

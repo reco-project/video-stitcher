@@ -223,7 +223,7 @@ impl<T: Send + 'static> Cameras<T> {
         &self,
         mut discard: u64,
         tx: &SyncSender<Message<F>>,
-        assemble: impl Fn(Vec<T>) -> F,
+        assemble: impl Fn(Option<Vec<T>>) -> F,
     ) -> Result<(), SourceError> {
         loop {
             let mut frames = Vec::with_capacity(if discard == 0 {
@@ -232,6 +232,7 @@ impl<T: Send + 'static> Cameras<T> {
                 0
             });
             let mut eof = false;
+            let mut skipped = 0usize;
             for input in &self.receivers {
                 let msg = select_biased! {
                     recv(self.stop.signal) -> _ => return Ok(()),
@@ -241,9 +242,7 @@ impl<T: Send + 'static> Cameras<T> {
                     None => eof = true,
                     Some(_) if discard != 0 => {}
                     Some(Some(frame)) => frames.push(frame),
-                    Some(None) => {
-                        return Err(read_error("camera did not stage the requested frame"));
-                    }
+                    Some(None) => skipped += 1,
                 }
             }
             if eof {
@@ -251,8 +250,17 @@ impl<T: Send + 'static> Cameras<T> {
             }
             if discard != 0 {
                 discard -= 1;
-            } else if tx.send(Ok(Some(assemble(frames)))).is_err() {
-                return Ok(());
+            } else {
+                let payload = if skipped == 0 {
+                    Some(frames)
+                } else if skipped == self.receivers.len() {
+                    None
+                } else {
+                    return Err(read_error("camera did not stage the requested frame"));
+                };
+                if tx.send(Ok(Some(assemble(payload)))).is_err() {
+                    return Ok(());
+                }
             }
         }
     }
@@ -423,14 +431,14 @@ mod tests {
             rx.recv_timeout(t).unwrap();
         }
         stream.replace(|tx, _| {
-            tx.send(Ok(Some(Vec::new()))).unwrap();
+            tx.send(Ok(Some(Some(Vec::new())))).unwrap();
             Ok(())
         });
         released.recv_timeout(t).unwrap();
         disc.recv_timeout(t).unwrap();
         assert!(matches!(stream.try_receive(), Err(MpscTryRecv::Empty)));
         fin.send(()).unwrap();
-        assert!(stream.receive().unwrap().unwrap().is_empty());
+        assert!(stream.receive().unwrap().unwrap().unwrap().is_empty());
         drop(stream);
         worker.join().unwrap();
     }

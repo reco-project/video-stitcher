@@ -361,6 +361,17 @@ impl FrameSource for OpenedSource {
     fn upstream_stats(&self) -> Option<reco_core::telemetry::UpstreamDecodeStats> {
         self.as_source().upstream_stats()
     }
+    fn estimated_decoder_memory_bytes(&self) -> usize {
+        self.as_source().estimated_decoder_memory_bytes()
+    }
+    fn set_analysis_stride(&mut self, stride: usize) {
+        self.as_source_mut().set_analysis_stride(stride);
+    }
+    fn next_analysis_frame(
+        &mut self,
+    ) -> Result<Option<reco_core::source::AnalysisFrame>, SourceError> {
+        self.as_source_mut().next_analysis_frame()
+    }
 }
 
 pub(super) fn open_spec(

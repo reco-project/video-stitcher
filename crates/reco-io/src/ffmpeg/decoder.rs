@@ -14,6 +14,7 @@ mod probe;
 #[cfg(all(target_os = "linux", feature = "gpu"))]
 mod vaapi;
 
+pub(crate) use catalog::DecodeResourcePolicy;
 pub use catalog::{ALL_DECODE_PATHS, CameraTopology, DecodePathSpec, Platform};
 #[cfg(all(target_os = "windows", feature = "gpu"))]
 pub use hw_frame::D3d11Frame;
@@ -23,6 +24,7 @@ pub use hw_frame::VaapiFrame;
 pub use hw_frame::VtFrame;
 #[cfg(all(feature = "gpu", target_os = "windows"))]
 pub(crate) use hw_frame::create_shared_d3d11_hw_device_for_gpu;
+pub(crate) use hw_frame::create_shared_hw_device_for_backend;
 #[cfg(all(feature = "gpu", target_os = "windows"))]
 use hw_frame::retained_d3d11_device_from_ref;
 #[cfg(feature = "gpu")]
@@ -231,22 +233,13 @@ impl std::fmt::Display for DecodeBackend {
     }
 }
 
-fn decoder_threading(
-    backend: DecodeBackend,
-    codec: ffmpeg::codec::Id,
-    live: bool,
-) -> ffmpeg::threading::Config {
+fn decoder_threading(backend: DecodeBackend, live: bool) -> ffmpeg::threading::Config {
     let mut config = ffmpeg::threading::Config::kind(if live {
         ffmpeg::threading::Type::Slice
     } else {
         ffmpeg::threading::Type::Frame
     });
-    config.count = match (backend, codec) {
-        // Keep D3D11VA/VAAPI pools at base size and stay under NVDEC's 32-surface H.264 cap.
-        (DecodeBackend::D3d11va | DecodeBackend::Vaapi, _)
-        | (DecodeBackend::Cuda, ffmpeg::codec::Id::H264) => 1,
-        _ => 0,
-    };
+    config.count = DecodeResourcePolicy::for_backend(backend).thread_count;
     config
 }
 
@@ -445,18 +438,19 @@ impl VideoDecoder {
             if force_software || std::env::var("RECO_NO_HWACCEL").is_ok() {
                 (DecodeBackend::Software, ptr::null_mut())
             } else if let Some(shared) = shared_device {
-                attach_shared_hw_device(&mut context, shared)
+                attach_shared_hw_device(&mut context, shared)?
             } else {
                 try_hwaccel(&mut context, d3d11_adapter_index)
             };
         let hw_device_ref = OwnedHwDeviceRef(raw_device_ref);
 
-        context.set_threading(decoder_threading(backend, context.id(), live));
-        if matches!(backend, DecodeBackend::Vaapi | DecodeBackend::D3d11va) {
+        let policy = DecodeResourcePolicy::for_backend(backend);
+        context.set_threading(decoder_threading(backend, live));
+        if policy.extra_hw_frames > 0 {
             // Reserve extra hardware surfaces for frames retained in the decode
             // queue and async GPU handoff (DMA-BUF / D3D11VA in-flight copies).
             // SAFETY: `context` owns a live `AVCodecContext` before `avcodec_open2`.
-            unsafe { (*context.as_mut_ptr()).extra_hw_frames = 8 };
+            unsafe { (*context.as_mut_ptr()).extra_hw_frames = policy.extra_hw_frames };
         }
         let decoder = context.decoder().video()?;
         let codec_label = codec_span_label(decoder.id());
@@ -2657,16 +2651,17 @@ pub(crate) mod tests {
 
     #[test]
     fn threading_and_non_seekable_error_classification() {
-        for (backend, codec, live, kind, count) in [
-            (DecodeBackend::D3d11va, Id::HEVC, false, Type::Frame, 1),
-            (DecodeBackend::Vaapi, Id::HEVC, false, Type::Frame, 1),
-            (DecodeBackend::Cuda, Id::H264, false, Type::Frame, 1),
-            (DecodeBackend::Cuda, Id::HEVC, false, Type::Frame, 0),
-            (DecodeBackend::Software, Id::H264, false, Type::Frame, 0),
-            (DecodeBackend::Cuda, Id::H264, true, Type::Slice, 1),
-            (DecodeBackend::Software, Id::H264, true, Type::Slice, 0),
+        for (backend, live, kind, count) in [
+            (DecodeBackend::D3d11va, false, Type::Frame, 1),
+            (DecodeBackend::Vaapi, false, Type::Frame, 1),
+            (DecodeBackend::Cuda, false, Type::Frame, 1),
+            (DecodeBackend::VideoToolbox, false, Type::Frame, 1),
+            (DecodeBackend::Software, false, Type::Frame, 0),
+            (DecodeBackend::Cuda, true, Type::Slice, 1),
+            (DecodeBackend::VideoToolbox, true, Type::Slice, 1),
+            (DecodeBackend::Software, true, Type::Slice, 0),
         ] {
-            let cfg = decoder_threading(backend, codec, live);
+            let cfg = decoder_threading(backend, live);
             assert_eq!((cfg.kind, cfg.count), (kind, count));
         }
 

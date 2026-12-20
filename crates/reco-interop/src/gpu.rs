@@ -495,18 +495,24 @@ impl GpuContext {
     /// Best-effort query of raw GPU/host memory readings for the selected adapter,
     /// or `None` if this backend exposes no budget API.
     ///
-    /// - **Linux NVIDIA**: CUDA driver `cuMemGetInfo` (device-wide free/total).
+    /// - **Linux Vulkan**: CUDA `cuMemGetInfo` when the selected Vulkan device
+    ///   UUID matches CUDA device 0 (reflecting combined Vulkan + NVDEC + TRT
+    ///   allocations), otherwise `VK_EXT_memory_budget` on the selected Vulkan
+    ///   adapter's `DEVICE_LOCAL` heaps.
     /// - **Windows DX12**: DXGI `IDXGIAdapter3::QueryVideoMemoryInfo`.
     /// - **macOS/iOS Metal**: Metal `recommendedMaxWorkingSetSize` and
     ///   `currentAllocatedSize`, paired with live host physical RAM from
     ///   `sysctl` + Mach `host_statistics64` on unified-memory devices.
     pub fn device_memory_info(&self) -> Option<DeviceMemoryInfo> {
+        if self.adapter_info.device_type == wgpu::DeviceType::Cpu {
+            return None;
+        }
         #[cfg(target_os = "linux")]
         {
-            if let Ok((free, total)) = crate::cuda::cuda_mem_get_info() {
+            if let Some((free_bytes, total_bytes)) = self.linux_adapter_memory_info() {
                 return Some(DeviceMemoryInfo::Discrete {
-                    free_bytes: free as u64,
-                    total_bytes: total as u64,
+                    free_bytes,
+                    total_bytes,
                     unified_memory: self.has_unified_memory(),
                 });
             }
@@ -570,6 +576,156 @@ impl GpuContext {
         }
         #[allow(unreachable_code)]
         None
+    }
+
+    /// Estimate driver-aligned GPU memory bytes required by a Y+UV optimal
+    /// plane texture pair of dimensions `(width, height)` and `format`, or
+    /// `None` when the backend does not expose pre-allocation layout queries.
+    ///
+    /// Queries `vkGetImageMemoryRequirements` on Linux Vulkan without
+    /// allocating device memory, capturing tile padding missed by packed YUV
+    /// byte counts.
+    pub fn estimate_plane_image_bytes(
+        &self,
+        width: u32,
+        height: u32,
+        format: crate::format::GpuPixelFormat,
+    ) -> Option<u64> {
+        let max_dim = self.max_texture_dimension_2d();
+        if width < 2 || height < 2 || width > max_dim || height > max_dim {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.adapter_info.backend != wgpu::Backend::Vulkan {
+                return None;
+            }
+            use ash::vk;
+            let hal_device = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>()? };
+            let raw_device = hal_device.raw_device();
+            let raw_instance = hal_device.shared_instance().raw_instance();
+            let phys = hal_device.raw_physical_device();
+            let (y_fmt, uv_fmt) = match format {
+                crate::format::GpuPixelFormat::Nv12 => {
+                    (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM)
+                }
+                crate::format::GpuPixelFormat::P010 => {
+                    (vk::Format::R16_UNORM, vk::Format::R16G16_UNORM)
+                }
+            };
+            let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
+            let query_plane = |w: u32, h: u32, vk_format: vk::Format| -> Option<u64> {
+                if w == 0 || h == 0 {
+                    return None;
+                }
+                // Validate format support and extent bounds against Vulkan valid-usage
+                // rules before creating a temporary image.
+                let format_props = unsafe {
+                    raw_instance
+                        .get_physical_device_image_format_properties(
+                            phys,
+                            vk_format,
+                            vk::ImageType::TYPE_2D,
+                            vk::ImageTiling::OPTIMAL,
+                            usage,
+                            vk::ImageCreateFlags::empty(),
+                        )
+                        .ok()?
+                };
+                if w > format_props.max_extent.width || h > format_props.max_extent.height {
+                    return None;
+                }
+                let info = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk_format)
+                    .extent(vk::Extent3D {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED);
+                // SAFETY: `raw_device` is valid for the duration of `hal_device`,
+                // format/extent satisfied `vkGetPhysicalDeviceImageFormatProperties`,
+                // and the temporary `VkImage` is destroyed immediately without binding memory.
+                unsafe {
+                    let img = raw_device.create_image(&info, None).ok()?;
+                    let req = raw_device.get_image_memory_requirements(img);
+                    raw_device.destroy_image(img, None);
+                    Some(req.size)
+                }
+            };
+            let y_bytes = query_plane(width, height, y_fmt)?;
+            let uv_bytes = query_plane(width / 2, height / 2, uv_fmt)?;
+            y_bytes.checked_add(uv_bytes)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = format;
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_adapter_memory_info(&self) -> Option<(u64, u64)> {
+        if self.adapter_info.backend != wgpu::Backend::Vulkan {
+            return None;
+        }
+        use ash::vk;
+        // SAFETY: downcast to the Vulkan HAL adapter; the returned guard
+        // borrows the adapter for this scope.
+        let hal_adapter = unsafe { self.adapter().as_hal::<wgpu::hal::api::Vulkan>()? };
+        let raw_instance = hal_adapter.shared_instance().raw_instance();
+        let phys = hal_adapter.raw_physical_device();
+
+        // Use CUDA `cuMemGetInfo` only when the selected Vulkan adapter UUID
+        // matches CUDA device 0 so hybrid-GPU machines never read another GPU's VRAM.
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+        // SAFETY: `raw_instance` and `phys` are valid Vulkan handles owned by `hal_adapter`.
+        unsafe { raw_instance.get_physical_device_properties2(phys, &mut props) };
+        if crate::cuda::default_cuda_device_uuid().is_ok_and(|cu_uuid| cu_uuid == id.device_uuid)
+            && let Ok((free, total)) = crate::cuda::cuda_mem_get_info()
+        {
+            return Some((free as u64, total as u64));
+        }
+
+        // Fall back to adapter-matched `VK_EXT_memory_budget` on AMD/Intel or
+        // non-primary NVIDIA Vulkan adapters.
+        let has_budget_ext = unsafe { raw_instance.enumerate_device_extension_properties(phys) }
+            .ok()?
+            .iter()
+            .any(|ext| {
+                // SAFETY: `extension_name` is a NUL-terminated Vulkan C string.
+                let name = unsafe { std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) };
+                name == ash::ext::memory_budget::NAME
+            });
+        if !has_budget_ext {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut mem_props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: `VK_EXT_memory_budget` is advertised by `phys`.
+        unsafe { raw_instance.get_physical_device_memory_properties2(phys, &mut mem_props) };
+        let props = mem_props.memory_properties;
+        let heap_count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+        let mut free_bytes = 0u64;
+        let mut total_bytes = 0u64;
+        for (i, heap) in props.memory_heaps[..heap_count].iter().enumerate() {
+            if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                continue;
+            }
+            let heap_budget = budget.heap_budget[i];
+            let heap_usage = budget.heap_usage[i];
+            total_bytes = total_bytes.saturating_add(heap_budget);
+            free_bytes = free_bytes.saturating_add(heap_budget.saturating_sub(heap_usage));
+        }
+        (total_bytes > 0).then_some((free_bytes, total_bytes))
     }
 
     /// Adapter-matched total VRAM in bytes and unified-memory flag for the

@@ -486,34 +486,80 @@ pub unsafe fn cuda_wait_stream(
     }
 }
 
-/// Query (free, total) device memory in bytes via the CUDA driver.
+/// Query (free, total) device memory in bytes for CUDA device 0 via the CUDA driver.
 ///
 /// `free` is the OS-wide free device memory (matches `nvidia-smi`), so
 /// on NVIDIA it reflects the COMBINED footprint of the wgpu/Vulkan
 /// allocations, the NVDEC decode pool, and the TensorRT engine - the
 /// honest budget for sizing the lookahead VRAM pool (a Vulkan-only
 /// `VK_EXT_memory_budget` query would miss the CUDA-side allocations).
-/// Requires a current CUDA context, which this ensures internally.
+/// Temporarily pushes CUDA device 0's retained primary context so the query
+/// always measures device 0 regardless of any other CUDA context active on
+/// the calling thread, then restores the caller's context.
 pub fn cuda_mem_get_info() -> Result<(usize, usize), CudaInteropError> {
     let cuda = cuda()?;
-    cuda_ensure_context()?;
+    let primary_ctx = retain_primary_context(cuda)?;
     let mut free: usize = 0;
     let mut total: usize = 0;
+    // SAFETY: `primary_ctx` is CUDA device 0's live retained primary context.
+    // Push/pop preserves any existing context on the calling thread.
     unsafe {
-        check_cuda(
-            "cuMemGetInfo_v2",
-            (cuda.cu_mem_get_info_v2)(&mut free, &mut total),
-        )?;
+        check_cuda("cuCtxPushCurrent", (cuda.cu_ctx_push_current)(primary_ctx))?;
+        let res = (cuda.cu_mem_get_info_v2)(&mut free, &mut total);
+        let mut popped = std::ptr::null_mut();
+        let pop_res = (cuda.cu_ctx_pop_current)(&mut popped);
+        check_cuda("cuMemGetInfo_v2", res)?;
+        check_cuda("cuCtxPopCurrent", pop_res)?;
     }
     Ok((free, total))
+}
+
+/// Process-wide handle to CUDA device 0's retained primary context.
+///
+/// Retained at most once per process under a mutex so worker threads, seeks,
+/// and repeated sessions never leak `cuDevicePrimaryCtxRetain` refcounts and
+/// never require CUDA 11+ `_v2` release symbols.
+struct PrimaryCudaContext(CUcontext);
+
+// SAFETY: CUDA primary contexts are thread-safe handles once retained.
+unsafe impl Send for PrimaryCudaContext {}
+unsafe impl Sync for PrimaryCudaContext {}
+
+static PRIMARY_CUDA_CTX: OnceLock<PrimaryCudaContext> = OnceLock::new();
+static PRIMARY_CUDA_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn retain_primary_context(cuda: &CudaFunctions) -> Result<CUcontext, CudaInteropError> {
+    if let Some(ctx) = PRIMARY_CUDA_CTX.get() {
+        return Ok(ctx.0);
+    }
+    let _guard = PRIMARY_CUDA_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ctx) = PRIMARY_CUDA_CTX.get() {
+        return Ok(ctx.0);
+    }
+    // SAFETY: `cuInit`, `cuDeviceGet`, and `cuDevicePrimaryCtxRetain` are valid
+    // CUDA driver entry points loaded from libcuda. Serializing initialization
+    // guarantees a single process-wide retain.
+    unsafe {
+        check_cuda("cuInit", (cuda.cu_init)(0))?;
+        let mut device: CUdevice = 0;
+        check_cuda("cuDeviceGet", (cuda.cu_device_get)(&mut device, 0))?;
+        let mut primary_ctx: CUcontext = std::ptr::null_mut();
+        check_cuda(
+            "cuDevicePrimaryCtxRetain",
+            (cuda.cu_device_primary_ctx_retain)(&mut primary_ctx, device),
+        )?;
+        let _ = PRIMARY_CUDA_CTX.set(PrimaryCudaContext(primary_ctx));
+        Ok(primary_ctx)
+    }
 }
 
 /// Ensure a CUDA context is current on this thread.
 ///
 /// FFmpeg's NVDEC backend pushes/pops its CUDA context around decode calls,
 /// which may leave no context current after `avcodec_receive_frame`. This
-/// function retains the primary context for device 0 and sets it as current
-/// if no context is active. Safe to call multiple times (idempotent).
+/// function binds the process-wide retained primary context for device 0 if no
+/// context is active. Safe to call repeatedly across threads without leaking
+/// primary-context references.
 pub fn cuda_ensure_context() -> Result<(), CudaInteropError> {
     let cuda = cuda()?;
     unsafe {
@@ -525,14 +571,7 @@ pub fn cuda_ensure_context() -> Result<(), CudaInteropError> {
         check_cuda("cuCtxGetCurrent", (cuda.cu_ctx_get_current)(&mut ctx))?;
 
         if ctx.is_null() {
-            // No context current — retain and set the primary context
-            let mut device: CUdevice = 0;
-            check_cuda("cuDeviceGet", (cuda.cu_device_get)(&mut device, 0))?;
-            let mut primary_ctx: CUcontext = std::ptr::null_mut();
-            check_cuda(
-                "cuDevicePrimaryCtxRetain",
-                (cuda.cu_device_primary_ctx_retain)(&mut primary_ctx, device),
-            )?;
+            let primary_ctx = retain_primary_context(cuda)?;
             check_cuda("cuCtxSetCurrent", (cuda.cu_ctx_set_current)(primary_ctx))?;
             log::debug!(
                 "CUDA primary context set on thread {:?}",

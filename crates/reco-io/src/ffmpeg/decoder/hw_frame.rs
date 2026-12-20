@@ -1,7 +1,7 @@
 //! Hardware-accelerated frame wrappers, shared hardware device management,
 //! and hwaccel probing/setup.
 
-use super::{DecodeBackend, ffmpeg};
+use super::{DecodeBackend, DecodeError, ffmpeg};
 use ffmpeg::ffi;
 use ffmpeg::util::frame::video::Video as VideoFrame;
 use std::ptr;
@@ -172,14 +172,21 @@ unsafe impl Send for SharedHwDevice {}
 
 impl SharedHwDevice {
     /// Create a new owned reference for another decoder.
-    pub fn new_ref(&self) -> Self {
-        Self {
-            // SAFETY: `self.device_ref` is a valid refcounted `AVBufferRef`.
-            device_ref: unsafe { ffi::av_buffer_ref(self.device_ref) },
+    pub fn try_clone(&self) -> Result<Self, DecodeError> {
+        // SAFETY: `self.device_ref` is a valid refcounted `AVBufferRef`.
+        let cloned = unsafe { ffi::av_buffer_ref(self.device_ref) };
+        if cloned.is_null() {
+            return Err(DecodeError::Ffmpeg(
+                "failed to clone shared hardware device context (av_buffer_ref returned null)"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            device_ref: cloned,
             backend: self.backend,
             #[cfg(target_os = "windows")]
             decoder_init: Arc::clone(&self.decoder_init),
-        }
+        })
     }
 
     /// Wrap an existing refcounted hardware device context for segment reuse.
@@ -319,6 +326,21 @@ fn drm_render_nodes() -> Vec<std::path::PathBuf> {
     nodes
 }
 
+/// Create a shared hardware device for a specific decode backend, or `None` if unavailable.
+pub(crate) fn create_shared_hw_device_for_backend(
+    backend: DecodeBackend,
+) -> Option<SharedHwDevice> {
+    let spec = super::catalog::decode_path_for_current_platform(backend)?;
+    let device_ref = create_hw_device_ctx(spec.hw_device_type, None).ok()?;
+    log::info!("Shared hw device created: {}", spec.backend);
+    Some(SharedHwDevice {
+        device_ref,
+        backend: spec.backend,
+        #[cfg(target_os = "windows")]
+        decoder_init: Arc::new(Mutex::new(())),
+    })
+}
+
 /// Create a shared hardware device for multi-decoder use, or `None` if unavailable.
 pub fn create_shared_hw_device() -> Option<SharedHwDevice> {
     for spec in super::catalog::current_platform_paths() {
@@ -406,15 +428,29 @@ pub(crate) fn create_shared_d3d11_hw_device_for_gpu(
 pub(super) fn attach_shared_hw_device(
     context: &mut ffmpeg::codec::context::Context,
     shared: &SharedHwDevice,
-) -> (DecodeBackend, *mut ffi::AVBufferRef) {
+) -> Result<(DecodeBackend, *mut ffi::AVBufferRef), DecodeError> {
     // SAFETY: `shared.device_ref` is valid and `context` owns a live `AVCodecContext`.
     let our_ref = unsafe { ffi::av_buffer_ref(shared.device_ref) };
-    unsafe { (*context.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(shared.device_ref) };
+    if our_ref.is_null() {
+        return Err(DecodeError::Ffmpeg(
+            "failed to retain shared hardware device context".into(),
+        ));
+    }
+    let ctx_ref = unsafe { ffi::av_buffer_ref(shared.device_ref) };
+    if ctx_ref.is_null() {
+        let mut cleanup = our_ref;
+        // SAFETY: `cleanup` is an owned reference created above.
+        unsafe { ffi::av_buffer_unref(&mut cleanup) };
+        return Err(DecodeError::Ffmpeg(
+            "failed to attach shared hardware device context to decoder".into(),
+        ));
+    }
+    unsafe { (*context.as_mut_ptr()).hw_device_ctx = ctx_ref };
     log::debug!(
         "Hardware decode attached: {} (shared device)",
         shared.backend
     );
-    (shared.backend, our_ref)
+    Ok((shared.backend, our_ref))
 }
 
 fn format_hw_decode_fallback_summary(failed_attempts: &[(DecodeBackend, String)]) -> String {
@@ -441,15 +477,24 @@ pub(super) fn try_hwaccel(
             match create_hw_device_ctx(spec.hw_device_type, Some(&device_str)) {
                 Ok(device_ref) => {
                     // SAFETY: `context` owns a live `AVCodecContext` and `device_ref` is valid.
-                    unsafe {
-                        (*context.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(device_ref)
-                    };
-                    log::debug!(
-                        "Hardware decode enabled: {} (DXGI adapter {})",
-                        spec.backend,
-                        adapter_index
-                    );
-                    return (spec.backend, device_ref);
+                    let ctx_ref = unsafe { ffi::av_buffer_ref(device_ref) };
+                    if ctx_ref.is_null() {
+                        let mut cleanup = device_ref;
+                        // SAFETY: `cleanup` is an owned reference created above.
+                        unsafe { ffi::av_buffer_unref(&mut cleanup) };
+                        log::warn!(
+                            "Hardware decode {} on DXGI adapter {adapter_index} failed (av_buffer_ref returned null); trying default adapter",
+                            spec.backend
+                        );
+                    } else {
+                        unsafe { (*context.as_mut_ptr()).hw_device_ctx = ctx_ref };
+                        log::debug!(
+                            "Hardware decode enabled: {} (DXGI adapter {})",
+                            spec.backend,
+                            adapter_index
+                        );
+                        return (spec.backend, device_ref);
+                    }
                 }
                 Err(err) => log::warn!(
                     "Hardware decode {} on DXGI adapter {adapter_index} failed ({err}); trying default adapter",
@@ -460,7 +505,18 @@ pub(super) fn try_hwaccel(
         match create_hw_device_ctx(spec.hw_device_type, None) {
             Ok(device_ref) => {
                 // SAFETY: `context` owns a live `AVCodecContext` and `device_ref` is valid.
-                unsafe { (*context.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(device_ref) };
+                let ctx_ref = unsafe { ffi::av_buffer_ref(device_ref) };
+                if ctx_ref.is_null() {
+                    let mut cleanup = device_ref;
+                    // SAFETY: `cleanup` is an owned reference created above.
+                    unsafe { ffi::av_buffer_unref(&mut cleanup) };
+                    failed_attempts.push((
+                        spec.backend,
+                        "av_buffer_ref returned null while attaching hw device".into(),
+                    ));
+                    continue;
+                }
+                unsafe { (*context.as_mut_ptr()).hw_device_ctx = ctx_ref };
                 log::debug!("Hardware decode enabled: {}", spec.backend);
                 return (spec.backend, device_ref);
             }

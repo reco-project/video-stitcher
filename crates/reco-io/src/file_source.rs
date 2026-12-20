@@ -5,7 +5,9 @@ use std::sync::{Arc, mpsc::TryRecvError};
 
 use reco_core::calibration::FrameSync;
 use reco_core::render::color::YuvMatrix;
-use reco_core::source::{FrameSource, SourceError, SourceFrame, SourceInfo, StreamLayout};
+use reco_core::source::{
+    AnalysisFrame, FrameSource, SourceError, SourceFrame, SourceInfo, StreamLayout,
+};
 
 use crate::decode_stream::{self, Message, Restartable};
 use crate::decoder_cleanup::DecoderTask;
@@ -57,13 +59,15 @@ impl FileCodecsTracker {
 /// and [`DecoderCleanup`] lifecycle transfer.
 pub struct FileSource {
     // Disconnect the stream before joining its coordinator.
-    stream: Option<Restartable<SourceFrame>>,
+    stream: Option<Restartable<AnalysisFrame>>,
     cleanup: DecoderTask,
     inputs: Arc<DecodeInputs>,
     probe: Probe,
     current_frame: u64,
     target: u64,
     exact_start: bool,
+    analysis_stride: usize,
+    stream_analysis_stride: usize,
     terminal: Option<Result<(), SourceError>>,
 }
 
@@ -484,6 +488,21 @@ fn resolve_d3d11_adapter_index(gpu: Option<&reco_core::gpu::GpuContext>) -> Opti
     }
 }
 
+fn host_shared_hw_device(
+    software_decode: bool,
+    backend: DecodeBackend,
+    d3d11_adapter_index: Option<u32>,
+) -> Option<std::sync::Mutex<crate::ffmpeg::decoder::SharedHwDevice>> {
+    if software_decode || d3d11_adapter_index.is_some() {
+        return None;
+    }
+    let policy = crate::ffmpeg::decoder::DecodeResourcePolicy::for_backend(backend);
+    if !policy.share_hw_device {
+        return None;
+    }
+    crate::ffmpeg::decoder::create_shared_hw_device_for_backend(backend).map(std::sync::Mutex::new)
+}
+
 #[cfg(feature = "gpu")]
 fn select_open_backend(
     gpu: &reco_core::gpu::GpuContext,
@@ -497,10 +516,12 @@ fn select_open_backend(
             let d3d11_adapter_index = resolve_d3d11_adapter_index(Some(gpu));
             #[cfg(not(target_os = "windows"))]
             let d3d11_adapter_index = None;
+            let shared_device = host_shared_hw_device(false, probe.backend, d3d11_adapter_index);
             let fallback = Backend::Host {
                 software_decode: false,
                 format: host_format,
                 d3d11_adapter_index,
+                shared_device,
             };
             let warning = probe.any_hw_decoder.then(|| {
                 format!(
@@ -554,6 +575,8 @@ impl FileSource {
             gpu,
         )?;
         let format = probe.host_format(allow_p010);
+        let shared_device =
+            host_shared_hw_device(software_decode, probe.backend, d3d11_adapter_index);
         Ok(Self::new(
             inputs,
             sync,
@@ -562,6 +585,7 @@ impl FileSource {
                 software_decode,
                 format,
                 d3d11_adapter_index,
+                shared_device,
             },
         ))
     }
@@ -652,6 +676,8 @@ impl FileSource {
             current_frame: 0,
             target: 0,
             exact_start: true,
+            analysis_stride: 1,
+            stream_analysis_stride: 1,
             terminal: None,
         }
     }
@@ -710,17 +736,32 @@ impl FileSource {
             let inputs = self.inputs.clone();
             let target = self.target;
             let exact_only = self.exact_start;
+            let stride = self.analysis_stride;
             let (stream, worker) =
-                Restartable::new(move |tx, stop| inputs.run(target, exact_only, tx, stop))?;
+                Restartable::new(move |tx, stop| inputs.run(target, exact_only, stride, tx, stop))?;
             self.cleanup.set_worker(worker);
             self.stream = Some(stream);
+            self.stream_analysis_stride = stride;
         }
         Ok(())
     }
 
-    fn read(&mut self, blocking: bool) -> Message<SourceFrame> {
+    fn read_analysis(&mut self, blocking: bool) -> Message<AnalysisFrame> {
         if let Some(terminal) = &self.terminal {
             return terminal.clone().map(|_| None);
+        }
+        if let Some(stream) = &mut self.stream
+            && self.stream_analysis_stride != self.analysis_stride
+        {
+            let pos = self.current_frame.max(self.target);
+            let stride = self.analysis_stride;
+            let inputs = self.inputs.clone();
+            self.target = pos;
+            self.current_frame = pos;
+            self.exact_start = true;
+            self.inputs.reset_consumed_window();
+            stream.replace(move |tx, stop| inputs.run(pos, true, stride, tx, stop));
+            self.stream_analysis_stride = stride;
         }
         self.ensure_started()
             .inspect_err(|error| self.terminal = Some(Err(error.clone())))?;
@@ -752,6 +793,16 @@ impl FileSource {
             }
         }
     }
+
+    fn read(&mut self, blocking: bool) -> Message<SourceFrame> {
+        match self.read_analysis(blocking)? {
+            Some(AnalysisFrame::Frame(frame)) => Ok(Some(frame)),
+            Some(AnalysisFrame::Skipped { .. }) => Err(SourceError::Read {
+                reason: "unexpected skipped analysis frame during full frame read".into(),
+            }),
+            None => Ok(None),
+        }
+    }
 }
 
 impl crate::stacked_video::replay::ReplaySource for FileSource {
@@ -781,7 +832,10 @@ impl FrameSource for FileSource {
         self.target = frame;
         self.exact_start = frame == 0;
         self.inputs.reset_consumed_window();
+        let stride = self.analysis_stride;
         let short_forward = self.inputs.backend.is_host()
+            && stride == 1
+            && self.stream_analysis_stride == 1
             && frame >= self.current_frame
             && frame - self.current_frame <= (self.probe.info.fps * 10.0) as u64;
         if let Some(stream) = &mut self.stream {
@@ -790,7 +844,8 @@ impl FrameSource for FileSource {
             }
             let inputs = self.inputs.clone();
             let exact_only = self.exact_start;
-            stream.replace(move |tx, stop| inputs.run(frame, exact_only, tx, stop));
+            stream.replace(move |tx, stop| inputs.run(frame, exact_only, stride, tx, stop));
+            self.stream_analysis_stride = stride;
         }
         self.current_frame = frame;
         self.terminal = None;
@@ -798,10 +853,13 @@ impl FrameSource for FileSource {
     }
 
     fn seek_exact(&mut self, frame: u64) -> Result<(), SourceError> {
+        let stride = self.analysis_stride;
+        let stride_matches = self.stream.is_none() || self.stream_analysis_stride == stride;
         if self.exact_start
             && self.current_frame == frame
             && self.target == frame
             && self.terminal.is_none()
+            && stride_matches
         {
             return Ok(());
         }
@@ -810,7 +868,8 @@ impl FrameSource for FileSource {
         self.inputs.reset_consumed_window();
         if let Some(stream) = &mut self.stream {
             let inputs = self.inputs.clone();
-            stream.replace(move |tx, stop| inputs.run(frame, true, tx, stop));
+            stream.replace(move |tx, stop| inputs.run(frame, true, stride, tx, stop));
+            self.stream_analysis_stride = stride;
         }
         self.current_frame = frame;
         self.terminal = None;
@@ -905,6 +964,19 @@ impl FrameSource for FileSource {
 
     fn upstream_stats(&self) -> Option<reco_core::telemetry::UpstreamDecodeStats> {
         Some(self.inputs.upstream_stats())
+    }
+
+    fn estimated_decoder_memory_bytes(&self) -> usize {
+        crate::ffmpeg::decoder::DecodeResourcePolicy::for_backend(self.probe.backend)
+            .estimate_gpu_working_set_bytes(self.probe.info.stream_sizes(), &self.probe.is_10bit)
+    }
+
+    fn set_analysis_stride(&mut self, stride: usize) {
+        self.analysis_stride = stride.max(1);
+    }
+
+    fn next_analysis_frame(&mut self) -> Message<AnalysisFrame> {
+        self.read_analysis(true)
     }
 }
 

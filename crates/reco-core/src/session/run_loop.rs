@@ -147,57 +147,104 @@ impl Session {
     #[cfg(feature = "gpu")]
     fn check_native_vram_budget(
         &mut self,
+        source: &dyn FrameSource,
         lookahead: usize,
         fps: f64,
         pool_size: usize,
         per_slot: usize,
         required: usize,
     ) -> Result<Option<String>, SessionError> {
-        let already_admitted = self
+        let decoder_reserve = source.estimated_decoder_memory_bytes();
+        let uses_pool = crate::gpu::importer::NativeImporter::uses_lookahead_pool();
+        let has_live_pool = uses_pool && self.gpu_exec_ref().importer.has_lookahead_pool();
+        let prev_reserve = self
             .admitted_native_lookahead
             .as_ref()
-            .is_some_and(|(n, fmts)| *n == lookahead && *fmts == self.gpu_pixel_formats)
-            || self.gpu_exec_ref().importer.has_lookahead_pool();
-        if already_admitted {
+            .filter(|(n, fmts, _)| *n == lookahead && *fmts == self.gpu_pixel_formats)
+            .filter(|_| !uses_pool || has_live_pool)
+            .map(|(_, _, reserve)| *reserve);
+        if prev_reserve.is_some_and(|prev| decoder_reserve <= prev) {
             return Ok(None);
         }
         if self.delivery_format() == crate::sink::DeliveryFormat::P010 {
             self.gpu_exec().prepare_delivery()?;
         }
         if let Some(vram) = crate::gpu::lookahead_memory_budget(&self.gpu_exec_ref().gpu) {
+            // Only credit bytes for a pool whose GPU textures are already allocated
+            // (D3D11 pools may still be lazy/unallocated). Re-apply the full budget
+            // fraction after crediting resident bytes so revalidation matches fresh admission.
+            let resident_pool_bytes = if prev_reserve.is_some()
+                && self.gpu_exec_ref().importer.has_allocated_lookahead_pool()
+            {
+                required
+            } else {
+                0
+            };
+            let usable_bytes = vram.usable_with_resident(resident_pool_bytes);
+            let effective_usable = usable_bytes.saturating_sub(decoder_reserve);
             if !vram.unified_memory {
                 let total_based =
                     (vram.total_bytes as f64 * crate::lookahead::DISCRETE_BUDGET_FRACTION) as u64;
-                if (vram.usable_bytes as u64) < total_based {
+                if (usable_bytes as u64) < total_based {
                     log::warn!(
                         "Low free VRAM ({:.2}/{:.2} GB free); capping lookahead budget to {:.2} GB (keeping {:.2} GB reserve)",
                         vram.reported_free_bytes as f64 / 1e9,
                         vram.total_bytes as f64 / 1e9,
-                        vram.usable_bytes as f64 / 1e9,
+                        usable_bytes as f64 / 1e9,
                         crate::lookahead::DISCRETE_FREE_RESERVE_BYTES as f64 / 1e9,
                     );
                 }
             }
             log::info!(
-                "VRAM budget: {:.2}/{:.2} GB ({:.2} GB free); lookahead needs {:.2} GB ({pool_size} slots)",
-                vram.usable_bytes as f64 / 1e9,
+                "VRAM budget: {:.2}/{:.2} GB ({:.2} GB free, {:.2} GB decoder reserve -> {:.2} GB usable); lookahead needs {:.2} GB ({pool_size} slots)",
+                usable_bytes as f64 / 1e9,
                 vram.total_bytes as f64 / 1e9,
                 vram.reported_free_bytes as f64 / 1e9,
+                decoder_reserve as f64 / 1e9,
+                effective_usable as f64 / 1e9,
                 required as f64 / 1e9,
             );
-            if required > vram.usable_bytes {
+            if required > effective_usable {
                 let fps = fps.max(1.0);
-                let max_n = crate::lookahead::max_frames(per_slot, vram.usable_bytes);
+                let max_n = crate::lookahead::max_frames(per_slot, effective_usable);
                 return Ok(Some(format!(
                     "not enough VRAM for {:.1}s lookahead (max <= {:.1}s; needs {:.1} GB, usable {:.1} GB)",
                     lookahead as f64 / fps,
                     max_n as f64 / fps,
                     required as f64 / 1e9,
-                    vram.usable_bytes as f64 / 1e9,
+                    effective_usable as f64 / 1e9,
                 )));
             }
         }
         Ok(None)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn native_slot_bytes(&self) -> Result<usize, SessionError> {
+        let sizes = self.source_sizes();
+        let formats = &self.gpu_pixel_formats;
+        if sizes.len() != formats.len() {
+            return Err(SessionError::Config(format!(
+                "camera format count ({}) does not match stream count ({})",
+                formats.len(),
+                sizes.len()
+            )));
+        }
+        let gpu = &self.gpu_exec_ref().gpu;
+        let mut total = 0usize;
+        for (&(w, h), &fmt) in sizes.iter().zip(formats) {
+            let logical =
+                crate::lookahead::image_bytes_per_camera(&[(w, h)], &[fmt.bytes_per_sample()])
+                    .map_err(SessionError::Config)?;
+            let physical = gpu
+                .estimate_plane_image_bytes(w, h, fmt)
+                .and_then(|bytes| usize::try_from(bytes).ok())
+                .map_or(logical, |bytes| bytes.max(logical));
+            total = total
+                .checked_add(physical)
+                .ok_or_else(|| SessionError::Config("lookahead image byte size overflow".into()))?;
+        }
+        Ok(total)
     }
 
     #[cfg(feature = "gpu")]
@@ -208,16 +255,8 @@ impl Session {
         fps: f64,
         image_budget: &mut ImageBudget,
     ) -> Result<Option<String>, SessionError> {
-        #[cfg(not(target_os = "windows"))]
-        let _ = source;
         let pool_size = crate::lookahead::pool_slots(lookahead).map_err(SessionError::Config)?;
-        let bps: Vec<usize> = self
-            .gpu_pixel_formats
-            .iter()
-            .map(|f| f.bytes_per_sample())
-            .collect();
-        let per_slot = crate::lookahead::image_bytes_per_camera(self.source_sizes(), &bps)
-            .map_err(SessionError::Config)?;
+        let per_slot = self.native_slot_bytes()?;
         let required = per_slot
             .checked_mul(pool_size)
             .ok_or_else(|| SessionError::Config("lookahead pool byte size overflow".into()))?;
@@ -238,7 +277,7 @@ impl Session {
             .validate_lookahead_pool(self.source_sizes(), pool_size, &self.gpu_pixel_formats)
             .map_err(SessionError::Config)?;
         if let Some(reason) =
-            self.check_native_vram_budget(lookahead, fps, pool_size, per_slot, required)?
+            self.check_native_vram_budget(source, lookahead, fps, pool_size, per_slot, required)?
         {
             return Ok(Some(reason));
         }
@@ -259,7 +298,8 @@ impl Session {
                 return Ok(Some(error));
             }
         }
-        self.admitted_native_lookahead = Some((lookahead, formats));
+        self.admitted_native_lookahead =
+            Some((lookahead, formats, source.estimated_decoder_memory_bytes()));
         Ok(None)
     }
 
@@ -307,18 +347,12 @@ impl Session {
             }
             let pool_size =
                 crate::lookahead::pool_slots(lookahead).map_err(SessionError::Config)?;
-            let bps: Vec<usize> = self
-                .gpu_pixel_formats
-                .iter()
-                .map(|f| f.bytes_per_sample())
-                .collect();
-            let per_slot = crate::lookahead::image_bytes_per_camera(self.source_sizes(), &bps)
-                .map_err(SessionError::Config)?;
+            let per_slot = self.native_slot_bytes()?;
             let required = per_slot
                 .checked_mul(pool_size)
                 .ok_or_else(|| SessionError::Config("lookahead image byte size overflow".into()))?;
-            if let Some(reason) =
-                self.check_native_vram_budget(lookahead, fps, pool_size, per_slot, required)?
+            if let Some(reason) = self
+                .check_native_vram_budget(source, lookahead, fps, pool_size, per_slot, required)?
             {
                 return Ok(InMemoryAdmission::InsufficientMemory(reason));
             }
@@ -333,7 +367,11 @@ impl Session {
                     "{error}; requested {lookahead} frames, budget fits at most {max_frames}"
                 )));
             }
-            self.admitted_native_lookahead = Some((lookahead, self.gpu_pixel_formats.clone()));
+            self.admitted_native_lookahead = Some((
+                lookahead,
+                self.gpu_pixel_formats.clone(),
+                source.estimated_decoder_memory_bytes(),
+            ));
             return Ok(InMemoryAdmission::Fit(budget));
         }
         let _ = fps;
@@ -565,6 +603,44 @@ impl Session {
             }
         }
         Ok(Duration::ZERO)
+    }
+
+    pub(super) fn acquire_validated_analysis_frame(
+        &mut self,
+        source: &mut dyn FrameSource,
+        frame_t0: Instant,
+        prev_pts: &mut Option<Option<i64>>,
+        prev_cap: &mut Option<Option<CaptureTiming>>,
+    ) -> Result<Option<(crate::source::AnalysisFrame, Duration, Duration)>, SessionError> {
+        let Some(frame) = source.next_analysis_frame()? else {
+            return Ok(None);
+        };
+        let raw_source_wait = frame_t0.elapsed();
+        let replay = source.take_last_replay_duration().min(raw_source_wait);
+        let source_wait = raw_source_wait.saturating_sub(replay);
+        self.telemetry.record_frame_acquired();
+        match &frame {
+            crate::source::AnalysisFrame::Frame(src) => {
+                accept_timing(
+                    prev_pts,
+                    src.pts_us,
+                    prev_cap,
+                    src.capture.as_ref(),
+                    self.stream_layout().stream_count(),
+                )?;
+                self.validate_source_frame(&src.images)?;
+            }
+            crate::source::AnalysisFrame::Skipped { pts_us, capture } => {
+                accept_timing(
+                    prev_pts,
+                    *pts_us,
+                    prev_cap,
+                    capture.as_ref(),
+                    self.stream_layout().stream_count(),
+                )?;
+            }
+        }
+        Ok(Some((frame, source_wait, replay)))
     }
 
     pub(super) fn acquire_validated_frame(

@@ -41,27 +41,31 @@ fn macos_available_memory(available: u64, total: u64, used: u64) -> u64 {
 }
 
 /// Choose a native image allowance from GPU memory (clamped by host RAM on
-/// unified-memory systems such as Apple Silicon), falling back to host policy
-/// when unavailable. An explicit override still applies and does not bypass
-/// native admission checks.
+/// unified-memory systems such as Apple Silicon, minus `decoder_reserve_bytes`
+/// for concurrent decoder surfaces), falling back to host policy when
+/// unavailable. An explicit override still applies and does not bypass native
+/// admission checks.
 #[cfg(feature = "gpu")]
 pub fn native_image_budget(
     gpu: &reco_core::gpu::GpuContext,
     explicit_bytes: Option<usize>,
+    decoder_reserve_bytes: usize,
 ) -> Result<usize, String> {
     if let Some(bytes) = explicit_bytes {
         return nonzero(bytes);
     }
     match reco_core::gpu::lookahead_memory_budget(gpu) {
         Some(budget) => {
-            if !budget.unified_memory && budget.usable_bytes == 0 {
+            let usable = budget.usable_bytes.saturating_sub(decoder_reserve_bytes);
+            if !budget.unified_memory && usable == 0 {
                 log::warn!(
-                    "Low free VRAM ({:.2}/{:.2} GB free); no lookahead VRAM budget available",
+                    "Low free VRAM ({:.2}/{:.2} GB free, {:.2} GB decoder reserve); no lookahead VRAM budget available",
                     budget.reported_free_bytes as f64 / 1e9,
                     budget.total_bytes as f64 / 1e9,
+                    decoder_reserve_bytes as f64 / 1e9,
                 );
             }
-            nonzero(budget.usable_bytes)
+            nonzero(usable)
         }
         None => image_budget(None),
     }

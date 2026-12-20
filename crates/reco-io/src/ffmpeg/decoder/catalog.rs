@@ -237,6 +237,103 @@ pub const ALL_DECODE_PATHS: &[DecodePathSpec] = &[
     },
 ];
 
+/// Per-backend hardware decoder resource sizing and sharing policy.
+///
+/// Centralizes thread counts, extra hardware surface reserves, multi-camera
+/// device sharing, and conservative GPU working-set estimation for lookahead
+/// admission so policy is never duplicated across decoder and session modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodeResourcePolicy {
+    /// FFmpeg `AVCodecContext::thread_count` (`0` = automatic for software decode,
+    /// `1` for hardware decoders to prevent frame-threading surface-pool inflation).
+    pub thread_count: usize,
+    /// Extra hardware surfaces requested via `AVCodecContext::extra_hw_frames`.
+    pub extra_hw_frames: i32,
+    /// Whether multi-camera file workers should share one `AVHWDeviceContext`.
+    pub share_hw_device: bool,
+    /// Conservative active surface count per camera (DPB + output + staging)
+    /// used to reserve decoder headroom before sizing lookahead pools.
+    pub estimated_surfaces_per_camera: usize,
+    /// Fixed per-decoder driver/context memory in bytes (excluding surfaces).
+    pub estimated_fixed_bytes_per_camera: usize,
+    /// Row-height alignment in pixels applied by the backend surface allocator.
+    pub height_alignment: u32,
+}
+
+impl DecodeResourcePolicy {
+    /// Return the resource policy for `backend`.
+    pub(crate) const fn for_backend(backend: DecodeBackend) -> Self {
+        match backend {
+            DecodeBackend::Cuda => Self {
+                thread_count: 1,
+                extra_hw_frames: 0,
+                share_hw_device: true,
+                estimated_surfaces_per_camera: 15,
+                estimated_fixed_bytes_per_camera: 160 * 1024 * 1024,
+                height_alignment: 64,
+            },
+            DecodeBackend::D3d11va => Self {
+                thread_count: 1,
+                extra_hw_frames: 8,
+                share_hw_device: true,
+                estimated_surfaces_per_camera: 28,
+                estimated_fixed_bytes_per_camera: 32 * 1024 * 1024,
+                height_alignment: 128,
+            },
+            DecodeBackend::Vaapi => Self {
+                thread_count: 1,
+                extra_hw_frames: 8,
+                share_hw_device: false,
+                estimated_surfaces_per_camera: 20,
+                estimated_fixed_bytes_per_camera: 32 * 1024 * 1024,
+                height_alignment: 64,
+            },
+            DecodeBackend::VideoToolbox => Self {
+                thread_count: 1,
+                extra_hw_frames: 0,
+                share_hw_device: false,
+                estimated_surfaces_per_camera: 10,
+                estimated_fixed_bytes_per_camera: 64 * 1024 * 1024,
+                height_alignment: 16,
+            },
+            DecodeBackend::Software => Self {
+                thread_count: 0,
+                extra_hw_frames: 0,
+                share_hw_device: false,
+                estimated_surfaces_per_camera: 0,
+                estimated_fixed_bytes_per_camera: 0,
+                height_alignment: 2,
+            },
+        }
+    }
+
+    /// Estimate GPU/unified working-set memory (bytes) required by concurrent
+    /// camera decoders for `sizes` and `is_10bit` flags.
+    pub(crate) fn estimate_gpu_working_set_bytes(
+        self,
+        sizes: &[(u32, u32)],
+        is_10bit: &[bool],
+    ) -> usize {
+        if self.estimated_surfaces_per_camera == 0 && self.estimated_fixed_bytes_per_camera == 0 {
+            return 0;
+        }
+        let align = u64::from(self.height_alignment.max(2));
+        let mut total = 0u64;
+        for (idx, &(w, h)) in sizes.iter().enumerate() {
+            let ten_bit = is_10bit.get(idx).copied().unwrap_or(false);
+            let bps = if ten_bit { 2u64 } else { 1u64 };
+            let aligned_h = u64::from(h).div_ceil(align).saturating_mul(align);
+            let surface_bytes = u64::from(w).saturating_mul(aligned_h).saturating_mul(3) / 2;
+            let surface_bytes = surface_bytes.saturating_mul(bps);
+            let cam_bytes = surface_bytes
+                .saturating_mul(self.estimated_surfaces_per_camera as u64)
+                .saturating_add(self.estimated_fixed_bytes_per_camera as u64);
+            total = total.saturating_add(cam_bytes);
+        }
+        usize::try_from(total).unwrap_or(usize::MAX)
+    }
+}
+
 /// Hardware decode candidates for the current build target, in priority order.
 pub fn current_platform_paths() -> impl Iterator<Item = &'static DecodePathSpec> {
     ALL_DECODE_PATHS
@@ -344,6 +441,38 @@ mod tests {
         assert_eq!(backends, vec![DecodeBackend::VideoToolbox]);
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         assert!(backends.is_empty());
+
+        for hw in [
+            DecodeBackend::Cuda,
+            DecodeBackend::D3d11va,
+            DecodeBackend::Vaapi,
+            DecodeBackend::VideoToolbox,
+        ] {
+            let p = DecodeResourcePolicy::for_backend(hw);
+            assert_eq!(p.thread_count, 1, "{hw:?} must default to 1 thread");
+            assert!(p.estimated_surfaces_per_camera > 0);
+        }
+        assert_eq!(
+            DecodeResourcePolicy::for_backend(DecodeBackend::Software).thread_count,
+            0
+        );
+        assert_eq!(
+            DecodeResourcePolicy::for_backend(DecodeBackend::Software)
+                .estimate_gpu_working_set_bytes(&[(7680, 4320); 2], &[true, true]),
+            0
+        );
+        let cuda_8k_stereo = DecodeResourcePolicy::for_backend(DecodeBackend::Cuda)
+            .estimate_gpu_working_set_bytes(&[(7680, 4320); 2], &[true, true]);
+        assert!(
+            (3_000_000_000..=3_600_000_000).contains(&cuda_8k_stereo),
+            "unexpected CUDA 8K10 stereo working set: {cuda_8k_stereo}"
+        );
+        let d3d_8k_stereo = DecodeResourcePolicy::for_backend(DecodeBackend::D3d11va)
+            .estimate_gpu_working_set_bytes(&[(7680, 4320); 2], &[true, true]);
+        assert!(
+            (5_200_000_000..=6_000_000_000).contains(&d3d_8k_stereo),
+            "unexpected D3D11VA 8K10 stereo working set: {d3d_8k_stereo}"
+        );
     }
 
     #[test]

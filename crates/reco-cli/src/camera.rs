@@ -267,6 +267,7 @@ pub(crate) fn run_camera(
             reco_io::lookahead::native_image_budget(
                 session.gpu().expect("GPU capture session"),
                 lookahead_memory_bytes,
+                0,
             )
         } else {
             reco_io::lookahead::image_budget(lookahead_memory_bytes)

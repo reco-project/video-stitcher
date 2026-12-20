@@ -617,6 +617,11 @@ pub struct D3d11StagingPool {
 }
 
 impl D3d11StagingPool {
+    /// Whether shared staging textures have been allocated on the bound D3D11 device.
+    pub fn is_allocated(&self) -> bool {
+        self.state.is_some()
+    }
+
     /// Create a staging pool that binds to FFmpeg's D3D11 device either eagerly
     /// via [`Self::init_with_retained_device`] or lazily on the first `stage_frames` call.
     ///

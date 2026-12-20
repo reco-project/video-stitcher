@@ -538,6 +538,23 @@ impl NativeImporter {
         }
     }
 
+    pub(crate) fn has_allocated_lookahead_pool(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.vram_pool.is_some()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.d3d11_staging
+                .as_ref()
+                .is_some_and(|pool| pool.is_allocated())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn clear_staging(&mut self) {
         #[cfg(target_os = "linux")]
         {

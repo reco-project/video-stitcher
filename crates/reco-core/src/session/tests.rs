@@ -4616,6 +4616,9 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
         cursor: u64,
         live: bool,
         seeks: Arc<Mutex<Vec<u64>>>,
+        stride: usize,
+        stride_origin: u64,
+        skipped_in_analysis: Arc<Mutex<u64>>,
     }
 
     impl SeekableSource {
@@ -4627,6 +4630,9 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
                     cursor: 0,
                     live,
                     seeks: seeks.clone(),
+                    stride: 1,
+                    stride_origin: 0,
+                    skipped_in_analysis: Arc::new(Mutex::new(0)),
                 },
                 seeks,
             )
@@ -4658,10 +4664,31 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
         fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
             self.seeks.lock().unwrap().push(frame);
             self.cursor = frame;
+            self.stride_origin = frame;
             Ok(())
         }
         fn seek_position(&self) -> Option<u64> {
             (!self.live).then_some(self.cursor)
+        }
+        fn set_analysis_stride(&mut self, stride: usize) {
+            self.stride = stride.max(1);
+        }
+        fn next_analysis_frame(
+            &mut self,
+        ) -> Result<Option<crate::source::AnalysisFrame>, SourceError> {
+            if self.cursor >= self.total {
+                return Ok(None);
+            }
+            let offset = self.cursor.saturating_sub(self.stride_origin);
+            if self.stride > 1 && !offset.is_multiple_of(self.stride as u64) {
+                self.cursor += 1;
+                *self.skipped_in_analysis.lock().unwrap() += 1;
+                return Ok(Some(crate::source::AnalysisFrame::Skipped {
+                    pts_us: None,
+                    capture: None,
+                }));
+            }
+            Ok(self.next_frame()?.map(crate::source::AnalysisFrame::Frame))
         }
     }
 
@@ -4804,6 +4831,13 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
         let res = s
             .run(&mut src, limit, &AtomicBool::new(false), Some(cb))
             .unwrap();
+        assert_eq!(src.stride, 1, "analysis stride must be restored after run");
+        if s.lookahead_strategy() == LookaheadStrategy::TwoPass {
+            assert!(
+                *src.skipped_in_analysis.lock().unwrap() > 0,
+                "Pass 1 with detection_interval=2 must skip non-due pixel delivery"
+            );
+        }
         s.finish().unwrap();
         let report = s.export_report();
         let snap = s.telemetry_snapshot();
@@ -4907,6 +4941,10 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
     assert_eq!(cancel_res.completion, RunCompletion::Cancelled);
     assert_eq!(cancel_res.frames_processed, 0);
     assert_eq!(*cancel_seeks.lock().unwrap(), vec![0]);
+    assert_eq!(
+        cancel_src.stride, 1,
+        "analysis stride must reset to 1 after Pass 1 cancellation"
+    );
 
     // Cumulative frame_limit parity: a session already at frame 3 with limit 8 renders 5 more.
     let mut cum_s = stereo_session();

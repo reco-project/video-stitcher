@@ -43,7 +43,7 @@ fn d3d11_shared_device_drain_close_and_mixed_extents() {
         assert_eq!(count, expected);
     };
     std::thread::scope(|s| {
-        let other = shared.new_ref();
+        let other = shared.try_clone().unwrap();
         let w = s.spawn(|| decode(other));
         decode(shared);
         w.join().unwrap();

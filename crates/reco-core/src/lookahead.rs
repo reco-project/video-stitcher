@@ -161,6 +161,14 @@ pub(crate) fn discrete_vram_budget_bytes(free_vram: u64, total_vram: u64) -> usi
 }
 
 #[cfg(any(feature = "gpu", test))]
+pub(crate) fn unified_gpu_budget_bytes(free_bytes: u64, total_bytes: u64) -> usize {
+    let budget = ((total_bytes as f64 * UNIFIED_TOTAL_BUDGET_FRACTION) as u64)
+        .min((free_bytes as f64 * UNIFIED_AVAILABLE_BUDGET_FRACTION) as u64)
+        .min(free_bytes.saturating_sub(DISCRETE_FREE_RESERVE_BYTES));
+    usize::try_from(budget).unwrap_or(usize::MAX)
+}
+
+#[cfg(any(feature = "gpu", test))]
 pub(crate) fn unified_memory_budget_bytes(
     gpu_free: u64,
     gpu_total: u64,
@@ -248,6 +256,12 @@ mod tests {
         b.retain(8).unwrap();
         b.release(20);
         assert_eq!(b.retained, 0);
+        assert_eq!(
+            unified_gpu_budget_bytes(8 * GIB, 16 * GIB),
+            4 * GIB as usize
+        );
+        assert_eq!(unified_gpu_budget_bytes(2 * GIB, 16 * GIB), GIB as usize);
+        assert_eq!(unified_gpu_budget_bytes(256 * 1024 * 1024, 16 * GIB), 0);
 
         let per_8k = image_bytes(&[(7680, 4320); 2], 2).unwrap();
         let typ16 = unified_memory_budget_bytes(12_500_000_000, 12_700_000_000, 6 * GIB, 16 * GIB);

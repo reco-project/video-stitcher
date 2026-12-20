@@ -91,12 +91,39 @@ fn lookahead_memory_budget_from_info(
             free_bytes,
             total_bytes,
             unified_memory,
-        } => Some(LookaheadMemoryBudget {
-            usable_bytes: crate::lookahead::discrete_vram_budget_bytes(free_bytes, total_bytes),
-            reported_free_bytes: free_bytes,
-            total_bytes,
-            unified_memory,
-        }),
+        } => {
+            let usable_bytes = if unified_memory {
+                crate::lookahead::unified_gpu_budget_bytes(free_bytes, total_bytes)
+            } else {
+                crate::lookahead::discrete_vram_budget_bytes(free_bytes, total_bytes)
+            };
+            Some(LookaheadMemoryBudget {
+                usable_bytes,
+                reported_free_bytes: free_bytes,
+                total_bytes,
+                unified_memory,
+            })
+        }
+    }
+}
+
+impl LookaheadMemoryBudget {
+    /// Recompute usable lookahead allowance after crediting `resident_bytes`
+    /// already allocated by a live lookahead pool on the same GPU, preserving
+    /// total-fraction caps identically to fresh admission.
+    pub(crate) fn usable_with_resident(&self, resident_bytes: usize) -> usize {
+        if resident_bytes == 0 {
+            return self.usable_bytes;
+        }
+        let adjusted_free = self
+            .reported_free_bytes
+            .saturating_add(resident_bytes as u64)
+            .min(self.total_bytes);
+        if self.unified_memory {
+            crate::lookahead::unified_gpu_budget_bytes(adjusted_free, self.total_bytes)
+        } else {
+            crate::lookahead::discrete_vram_budget_bytes(adjusted_free, self.total_bytes)
+        }
     }
 }
 
@@ -198,6 +225,20 @@ mod tests {
             })
             .is_none()
         );
+        // Revalidating a 3 GiB resident pool on a 16 GiB unified GPU (9 GiB remaining free
+        // after allocating the pool) must still enforce the 25% (4 GiB) total cap: 3 GiB pool
+        // plus 2 GiB decoder reserve exceeds 4 GiB.
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let igpu =
+            lookahead_memory_budget_from_info(reco_interop::gpu::DeviceMemoryInfo::Discrete {
+                free_bytes: 9 * GIB,
+                total_bytes: 16 * GIB,
+                unified_memory: true,
+            })
+            .unwrap();
+        let usable = igpu.usable_with_resident((3 * GIB) as usize);
+        assert_eq!(usable, (4 * GIB) as usize);
+        assert!((3 * GIB) as usize > usable.saturating_sub((2 * GIB) as usize));
         let Some(a) = crate::stitch::test_support::gpu_or_skip() else {
             return;
         };
