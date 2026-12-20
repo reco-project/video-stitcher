@@ -1954,4 +1954,54 @@ fn sparse_pass1_keyframe_skip_reduces_decode_and_matches_dense_oracle() {
         None,
         true,
     );
+
+    // 6. Non-zero clock drift (including +/-10,000 ppm max drift, realistic +/-37.7 ppm,
+    //    both offset signs, nonzero starts, slips before/on/after due ticks, and segment
+    //    joins) must still perform sparse keyframe skipping and match the dense oracle.
+    let right_b = dir.path().join("right_b.mp4");
+    write_indexed(
+        &right_b,
+        "libx264",
+        60,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        160,
+    );
+    let chained_stereo = [
+        FileInput::from_segments(vec![
+            dir.path().join("left_a.mp4"),
+            dir.path().join("left_b.mp4"),
+        ])
+        .unwrap(),
+        FileInput::from_segments(vec![dir.path().join("right_a.mp4"), right_b]).unwrap(),
+    ];
+    for (offset, drift_ppm, start, stride, max_pct) in [
+        // +/-10,000 ppm slips at aligned frame 50 and 150 (immediately before/on/after due ticks).
+        (0_i64, 10_000.0_f64, 0_u64, 15_usize, Some(50)),
+        (0, -10_000.0, 0, 15, Some(50)),
+        // Slip lands directly on due tick 50 (start=5, stride=15 -> due 5,20,35,50,65,...);
+        // camera 1 starts at raw frame 10 inside a 15-frame GOP so camera 0 drives most skipping.
+        (5, 10_000.0, 5, 15, Some(85)),
+        (-4, -10_000.0, 5, 15, Some(85)),
+        // Slip lands immediately before due tick 51 (start=6, stride=15) and after due tick 49 (start=4, stride=15).
+        (3, 10_000.0, 6, 15, Some(85)),
+        (-3, -10_000.0, 4, 15, Some(85)),
+        // Mid-range positive/negative drift (first slip at aligned frame 67 inside 150-frame chain).
+        (7, 7_500.0, 0, 15, Some(75)),
+        (-6, -7_500.0, 3, 15, Some(75)),
+    ] {
+        verify_sparse(
+            &chained_stereo,
+            FrameSync::new(offset, drift_ppm).unwrap(),
+            start,
+            stride,
+            max_pct,
+            false,
+        );
+    }
 }

@@ -635,9 +635,11 @@ impl CameraRing {
             }
             if let Some(expected_pts) = self.verify_analysis_first_pts {
                 if self.analysis.decoded_raw.is_some() {
-                    let landed_ok = self.analysis.decoder.as_ref().is_some_and(|dec| {
-                        !dec.has_b_frames() && dec.decoded_pts() == Some(expected_pts)
-                    });
+                    let landed_ok = self
+                        .analysis
+                        .decoder
+                        .as_ref()
+                        .is_some_and(|dec| dec.verify_closed_gop_landing(Some(expected_pts)));
                     if landed_ok {
                         self.verify_analysis_first_pts = None;
                     } else {
@@ -651,9 +653,11 @@ impl CameraRing {
             }
             if let Some(expected_pts) = self.verify_render_first_pts {
                 if self.render.decoded_raw.is_some() {
-                    let landed_ok = self.render.decoder.as_ref().is_some_and(|dec| {
-                        !dec.has_b_frames() && dec.decoded_pts() == Some(expected_pts)
-                    });
+                    let landed_ok = self
+                        .render
+                        .decoder
+                        .as_ref()
+                        .is_some_and(|dec| dec.verify_closed_gop_landing(Some(expected_pts)));
                     if landed_ok {
                         self.verify_render_first_pts = None;
                     } else {

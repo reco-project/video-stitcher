@@ -1022,6 +1022,13 @@ impl VideoDecoder {
         self.decoded_frame.pts()
     }
 
+    /// Verify a post-seek decoded picture landed on `expected_pts` with zero B-frame
+    /// reorder delay (rejecting intra-refresh / gradual-recovery streams that suppress
+    /// pictures after the seek packet even when `codecpar.video_delay == 0`).
+    pub(crate) fn verify_closed_gop_landing(&self, expected_pts: Option<i64>) -> bool {
+        expected_pts.is_some() && !self.has_b_frames() && self.decoded_pts() == expected_pts
+    }
+
     /// Estimate this decoder's GPU working set from FFmpeg's live fixed-size
     /// `AVHWFramesContext` pool when initialized (`initial_pool_size > 0`),
     /// returning `None` for dynamic pools or software decoders so callers fall
