@@ -4616,6 +4616,9 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
         cursor: u64,
         live: bool,
         seeks: Arc<Mutex<Vec<u64>>>,
+        stride: usize,
+        stride_origin: u64,
+        skipped_in_analysis: Arc<Mutex<u64>>,
     }
 
     impl SeekableSource {
@@ -4627,6 +4630,9 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
                     cursor: 0,
                     live,
                     seeks: seeks.clone(),
+                    stride: 1,
+                    stride_origin: 0,
+                    skipped_in_analysis: Arc::new(Mutex::new(0)),
                 },
                 seeks,
             )
@@ -4658,10 +4664,31 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
         fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
             self.seeks.lock().unwrap().push(frame);
             self.cursor = frame;
+            self.stride_origin = frame;
             Ok(())
         }
         fn seek_position(&self) -> Option<u64> {
             (!self.live).then_some(self.cursor)
+        }
+        fn set_analysis_stride(&mut self, stride: usize) {
+            self.stride = stride.max(1);
+        }
+        fn next_analysis_frame(
+            &mut self,
+        ) -> Result<Option<crate::source::AnalysisFrame>, SourceError> {
+            if self.cursor >= self.total {
+                return Ok(None);
+            }
+            let offset = self.cursor.saturating_sub(self.stride_origin);
+            if self.stride > 1 && !offset.is_multiple_of(self.stride as u64) {
+                self.cursor += 1;
+                *self.skipped_in_analysis.lock().unwrap() += 1;
+                return Ok(Some(crate::source::AnalysisFrame::Skipped {
+                    pts_us: None,
+                    capture: None,
+                }));
+            }
+            Ok(self.next_frame()?.map(crate::source::AnalysisFrame::Frame))
         }
     }
 
@@ -4804,6 +4831,13 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
         let res = s
             .run(&mut src, limit, &AtomicBool::new(false), Some(cb))
             .unwrap();
+        assert_eq!(src.stride, 1, "analysis stride must be restored after run");
+        if s.lookahead_strategy() == LookaheadStrategy::TwoPass {
+            assert!(
+                *src.skipped_in_analysis.lock().unwrap() > 0,
+                "Pass 1 with detection_interval=2 must skip non-due pixel delivery"
+            );
+        }
         s.finish().unwrap();
         let report = s.export_report();
         let snap = s.telemetry_snapshot();
@@ -4833,7 +4867,11 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
     assert_eq!(strat_mem, LookaheadStrategy::InMemory);
     assert_eq!(rep_mem.lookahead_strategy, LookaheadStrategy::InMemory);
     assert_eq!(snap_mem.lookahead_strategy, LookaheadStrategy::InMemory);
-    assert!(sk_mem.is_empty());
+    assert_eq!(
+        sk_mem,
+        vec![13],
+        "in-memory frame_limit with discarded lookahead must rewind to start_frame + rendered"
+    );
     assert!(ph_mem.iter().all(|(p, _)| *p == RunPhase::Standard));
 
     for (res, strat, rep, snap, px, ev, fl, ph, sk) in [
@@ -4891,7 +4929,7 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
     assert!(tp_live.prepare_lookahead(&src_live).is_err());
     assert!(tp_live.prepare_lookahead(&TestSource::stereo(10)).is_err());
 
-    // Cancellation during Pass 1 renders zero frames and skips Pass 2 rewind.
+    // Cancellation during Pass 1 renders zero frames and rewinds back to rewind_position.
     let mut cancel_s = stereo_session();
     cancel_s.set_lookahead(4, 1);
     cancel_s.set_lookahead_mode(LookaheadMode::Auto);
@@ -4906,7 +4944,11 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
     let cancel_res = cancel_s.run(&mut cancel_src, 20, &flag, Some(cb)).unwrap();
     assert_eq!(cancel_res.completion, RunCompletion::Cancelled);
     assert_eq!(cancel_res.frames_processed, 0);
-    assert_eq!(*cancel_seeks.lock().unwrap(), vec![0]);
+    assert_eq!(*cancel_seeks.lock().unwrap(), vec![0, 0]);
+    assert_eq!(
+        cancel_src.stride, 1,
+        "analysis stride must reset to 1 after Pass 1 cancellation"
+    );
 
     // Cumulative frame_limit parity: a session already at frame 3 with limit 8 renders 5 more.
     let mut cum_s = stereo_session();
@@ -4922,4 +4964,243 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
         .unwrap();
     assert_eq!(cum_res.frames_processed, 8);
     assert_eq!(cum_s.frame_count(), 8);
+}
+
+#[test]
+fn in_memory_and_two_pass_cancel_and_limit_rewind_source_and_reset_trackers() {
+    struct CountingTracker {
+        resets: Arc<Mutex<u32>>,
+        age: u64,
+    }
+    impl Tracker for CountingTracker {
+        fn update(
+            &mut self,
+            _detections: &[MappedDetection],
+            _fresh_cameras: &[usize],
+            _timestamp_ms: f64,
+        ) -> Vec<TrackedEntity> {
+            self.age += 1;
+            vec![TrackedEntity {
+                id: 0,
+                class_id: 0,
+                yaw: 0.0,
+                pitch: 0.0,
+                confidence: 0.9,
+                state: TrackState::Tracking,
+                age_frames: self.age,
+                origin: 0,
+            }]
+        }
+        fn reset(&mut self) {
+            self.age = 0;
+            *self.resets.lock().unwrap() += 1;
+        }
+        fn class_id(&self) -> u16 {
+            0
+        }
+    }
+
+    struct PassThroughPanner;
+    impl Panner for PassThroughPanner {
+        fn decide(&mut self, _world: &WorldState, _ctx: &PanContext<'_>) -> WorldPose {
+            WorldPose::default()
+        }
+        fn reset(&mut self) {}
+    }
+
+    struct SeekableTestSource {
+        info: SourceInfo,
+        total: u64,
+        pos: u64,
+        seek_exact_calls: u32,
+    }
+    impl SeekableTestSource {
+        fn new(total: u64) -> Self {
+            Self {
+                info: SourceInfo {
+                    layout: StreamLayout::separate(vec![(W, H), (W, H)]),
+                    fps: 30.0,
+                    fps_rational: Some((30, 1)),
+                    total_frames: Some(total),
+                },
+                total,
+                pos: 0,
+                seek_exact_calls: 0,
+            }
+        }
+    }
+    impl FrameSource for SeekableTestSource {
+        fn info(&self) -> SourceInfo {
+            self.info.clone()
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            if self.pos >= self.total {
+                return Ok(None);
+            }
+            let idx = self.pos;
+            self.pos += 1;
+            let frame = |bias: u8| Yuv420pData {
+                size: (W, H),
+                y: vec![bias.wrapping_add(idx as u8); (W * H) as usize],
+                u: vec![128; ((W / 2) * (H / 2)) as usize],
+                v: vec![128; ((W / 2) * (H / 2)) as usize],
+            };
+            Ok(Some(SourceFrame {
+                images: FrameSet::Yuv420p(vec![Arc::new(frame(10)), Arc::new(frame(100))]),
+                pts_us: Some((idx as i64) * 33_333),
+                capture: None,
+            }))
+        }
+        fn seek_position(&self) -> Option<u64> {
+            Some(self.pos)
+        }
+        fn seek_exact(&mut self, frame: u64) -> Result<(), SourceError> {
+            self.seek_exact_calls += 1;
+            self.pos = frame.min(self.total);
+            Ok(())
+        }
+    }
+
+    let mut mem_s = stereo_session();
+    let resets = Arc::new(Mutex::new(0u32));
+    mem_s.set_player_tracker(Box::new(CountingTracker {
+        resets: resets.clone(),
+        age: 0,
+    }));
+    mem_s.set_panner(Box::new(PassThroughPanner));
+    mem_s.set_lookahead(10, 64 * 1024 * 1024);
+    mem_s.set_lookahead_mode(LookaheadMode::InMemory);
+    let mut src = SeekableTestSource::new(40);
+    let no_cancel = AtomicBool::new(false);
+    let r1 = mem_s.run(&mut src, 10, &no_cancel, None).unwrap();
+    assert_eq!(r1.frames_processed, 10);
+    assert_eq!(src.seek_position(), Some(10));
+    assert_eq!(*resets.lock().unwrap(), 1);
+    let r2 = mem_s.run(&mut src, 40, &no_cancel, None).unwrap();
+    assert_eq!(r2.frames_processed, 40);
+    assert_eq!(src.seek_position(), Some(40));
+
+    let mut tp_s = stereo_session();
+    let tp_resets = Arc::new(Mutex::new(0u32));
+    tp_s.set_player_tracker(Box::new(CountingTracker {
+        resets: tp_resets.clone(),
+        age: 0,
+    }));
+    tp_s.set_panner(Box::new(PassThroughPanner));
+    tp_s.set_lookahead(10, 64 * 1024 * 1024);
+    tp_s.set_lookahead_mode(LookaheadMode::TwoPass);
+    let mut tp_src = SeekableTestSource::new(40);
+    tp_src.seek_exact(5).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_cb = cancel.clone();
+    let c1 = tp_s
+        .run(
+            &mut tp_src,
+            35,
+            &cancel,
+            Some(Box::new(move |p| {
+                if p.phase == RunPhase::Analyze && p.frames_completed >= 5 {
+                    cancel_cb.store(true, Ordering::Relaxed);
+                }
+            })),
+        )
+        .unwrap();
+    assert_eq!(c1.completion, RunCompletion::Cancelled);
+    assert_eq!(c1.frames_processed, 0);
+    assert_eq!(tp_src.seek_position(), Some(5));
+    cancel.store(false, Ordering::Relaxed);
+    let c2 = tp_s.run(&mut tp_src, 35, &cancel, None).unwrap();
+    assert_eq!(c2.completion, RunCompletion::Completed);
+    assert_eq!(c2.frames_processed, 35);
+
+    let mut zero_s = stereo_session();
+    zero_s.set_lookahead(0, 64 * 1024 * 1024);
+    zero_s.set_lookahead_mode(LookaheadMode::InMemory);
+    let mut zero_src = SeekableTestSource::new(20);
+    let zero_cancel = Arc::new(AtomicBool::new(false));
+    let zero_cb = zero_cancel.clone();
+    let z1 = zero_s
+        .run(
+            &mut zero_src,
+            20,
+            &zero_cancel,
+            Some(Box::new(move |p| {
+                if p.frames_completed >= 3 {
+                    zero_cb.store(true, Ordering::Relaxed);
+                }
+            })),
+        )
+        .unwrap();
+    assert_eq!(z1.completion, RunCompletion::Cancelled);
+    assert_eq!(z1.frames_processed, 3);
+    assert_eq!(zero_src.seek_position(), Some(3));
+    assert_eq!(zero_src.seek_exact_calls, 1);
+    zero_cancel.store(false, Ordering::Relaxed);
+    let z2 = zero_s.run(&mut zero_src, 20, &zero_cancel, None).unwrap();
+    assert_eq!(z2.completion, RunCompletion::Completed);
+    assert_eq!(z2.frames_processed, 20);
+}
+
+#[test]
+#[cfg(feature = "gpu")]
+fn gpu_session_reuse_across_nv12_to_p010_rebuilds_lookahead_pool() {
+    use crate::render::renderer::GpuPixelFormat;
+
+    let Some(gpu) = gpu_or_skip() else { return };
+    if !gpu
+        .device()
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        return;
+    }
+
+    struct NativeFormatSource {
+        formats: Vec<GpuPixelFormat>,
+    }
+    impl FrameSource for NativeFormatSource {
+        fn info(&self) -> SourceInfo {
+            SourceInfo {
+                layout: StreamLayout::separate(vec![(W, H); self.formats.len()]),
+                fps: 30.0,
+                fps_rational: Some((30, 1)),
+                total_frames: Some(5),
+            }
+        }
+        fn is_gpu_resident(&self) -> bool {
+            true
+        }
+        fn gpu_pixel_formats(&self) -> Vec<GpuPixelFormat> {
+            self.formats.clone()
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            Ok(None)
+        }
+    }
+
+    let mut s = gpu_session(
+        &gpu,
+        crate::render::renderer::InputFormat::Nv12,
+        crate::gpu::OutputFormat::Rgba8Unorm,
+    );
+    s.set_lookahead_mode(LookaheadMode::Auto);
+    s.set_lookahead(3, 64 * 1024 * 1024);
+
+    let src_nv12 = NativeFormatSource {
+        formats: vec![GpuPixelFormat::Nv12, GpuPixelFormat::Nv12],
+    };
+    s.prepare_lookahead(&src_nv12).unwrap();
+    assert_eq!(s.lookahead_strategy(), LookaheadStrategy::InMemory);
+
+    let src_p010 = NativeFormatSource {
+        formats: vec![GpuPixelFormat::P010, GpuPixelFormat::P010],
+    };
+    s.prepare_lookahead(&src_p010).unwrap();
+    assert_eq!(s.lookahead_strategy(), LookaheadStrategy::InMemory);
+
+    let src_mixed = NativeFormatSource {
+        formats: vec![GpuPixelFormat::Nv12, GpuPixelFormat::P010],
+    };
+    s.prepare_lookahead(&src_mixed).unwrap();
+    assert_eq!(s.lookahead_strategy(), LookaheadStrategy::InMemory);
 }

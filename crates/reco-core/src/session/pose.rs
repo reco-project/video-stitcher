@@ -102,7 +102,7 @@ impl Session {
         world
     }
 
-    pub(super) fn reset_autocam_state(&mut self) {
+    pub(super) fn reset_speculative_tracking(&mut self) {
         self.clear_detection_cache();
         if let Some(f) = &mut self.detection_filter {
             f.reset();
@@ -113,6 +113,10 @@ impl Session {
         if let Some(t) = &mut self.player_tracker {
             t.reset();
         }
+    }
+
+    pub(super) fn reset_autocam_state(&mut self) {
+        self.reset_speculative_tracking();
         if let Some(p) = &mut self.panner {
             p.reset();
         }

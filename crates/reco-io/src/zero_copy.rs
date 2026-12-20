@@ -4,7 +4,7 @@
 //! hardware devices, and mode labels) is driven directly by
 //! [`crate::ffmpeg::decoder::ALL_DECODE_PATHS`].
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::sync::Mutex;
 
 use reco_core::gpu::GpuContext;
@@ -64,6 +64,7 @@ enum DeliveryKind {
     Cuda {
         pools: Vec<CudaSlotPool>,
         formats: Vec<GpuPixelFormat>,
+        shared_device: Option<Mutex<SharedHwDevice>>,
     },
     #[cfg(target_os = "linux")]
     Vaapi,
@@ -126,12 +127,20 @@ impl NativeDelivery {
                 #[cfg(target_os = "linux")]
                 DecodeBackend::Cuda => cuda_allocate(gpu, sizes, pixel_formats, color, rotations)
                     .map_err(|e| format!("CUDA shared textures unavailable: {e}"))
-                    .map(|pools| Self {
-                        spec,
-                        kind: DeliveryKind::Cuda {
-                            pools,
-                            formats: pixel_formats.to_vec(),
-                        },
+                    .map(|pools| {
+                        let shared_device =
+                            crate::ffmpeg::decoder::create_shared_hw_device_for_backend(
+                                DecodeBackend::Cuda,
+                            )
+                            .map(Mutex::new);
+                        Self {
+                            spec,
+                            kind: DeliveryKind::Cuda {
+                                pools,
+                                formats: pixel_formats.to_vec(),
+                                shared_device,
+                            },
+                        }
                     }),
                 #[cfg(target_os = "linux")]
                 DecodeBackend::Vaapi => {
@@ -199,12 +208,21 @@ impl NativeDelivery {
             cuda_allocate(gpu, sizes, &formats, color, rotations).map_err(|e| e.to_string())?;
         Ok(Self {
             spec,
-            kind: DeliveryKind::Cuda { pools, formats },
+            kind: DeliveryKind::Cuda {
+                pools,
+                formats,
+                shared_device: None,
+            },
         })
     }
 
     pub(crate) fn file_mode(&self) -> &'static str {
         self.spec.file_mode_label.unwrap_or(HOST_FILE_MODE_LABEL)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn backend(&self) -> DecodeBackend {
+        self.spec.backend
     }
 
     #[cfg(target_os = "linux")]
@@ -220,17 +238,18 @@ impl NativeDelivery {
         }
     }
 
-    /// Clone a handle to the shared hardware device when required (Windows D3D11VA).
-    pub(crate) fn shared_hw_device(&self) -> Option<SharedHwDevice> {
-        #[cfg(target_os = "windows")]
-        {
-            let DeliveryKind::D3d11(device) = &self.kind;
-            Some(device.lock().unwrap().new_ref())
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = &self.kind;
-            None
+    /// Clone a handle to the shared hardware device when available (D3D11VA / CUDA).
+    pub(crate) fn shared_hw_device(&self) -> Result<Option<SharedHwDevice>, DecodeError> {
+        match &self.kind {
+            #[cfg(target_os = "windows")]
+            DeliveryKind::D3d11(device) => device.lock().unwrap().try_clone().map(Some),
+            #[cfg(target_os = "linux")]
+            DeliveryKind::Cuda {
+                shared_device: Some(device),
+                ..
+            } => device.lock().unwrap().try_clone().map(Some),
+            #[allow(unreachable_patterns)]
+            _ => Ok(None),
         }
     }
 
