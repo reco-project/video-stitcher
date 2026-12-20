@@ -62,7 +62,10 @@ impl GpuCompletion {
                     if let Err(e) = poll_completion(&device) {
                         result = Err(e);
                     }
+                    #[cfg(target_os = "linux")]
                     drop(work);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = work;
                 }
                 result
             })
@@ -535,6 +538,37 @@ impl NativeImporter {
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             false
+        }
+    }
+
+    pub(crate) fn has_allocated_lookahead_pool(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.vram_pool.is_some()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.d3d11_staging
+                .as_ref()
+                .is_some_and(|pool| pool.is_allocated())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn matches_d3d11_device(
+        &self,
+        device: Option<&reco_interop::d3d11::RetainedD3d11Device>,
+    ) -> bool {
+        match device {
+            Some(dev) => self
+                .d3d11_staging
+                .as_ref()
+                .is_some_and(|pool| pool.matches_retained_device(dev)),
+            None => true,
         }
     }
 

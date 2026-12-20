@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
+fn mock_source(messages: Vec<Message<AnalysisFrame>>) -> FileSource {
     let (tx, rx) = std::sync::mpsc::sync_channel(messages.len());
     for m in messages {
         tx.send(m).unwrap();
@@ -18,6 +18,15 @@ fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
                 total_frames: None,
             },
             backend: DecodeBackend::Software,
+            camera_backends: vec![DecodeBackend::Software; 2],
+            #[cfg(feature = "gpu")]
+            camera_is_chained: vec![false; 2],
+            #[cfg(feature = "gpu")]
+            hw_allowed: false,
+            #[cfg(feature = "gpu")]
+            camera_supports_hw: vec![false; 2],
+            #[cfg(feature = "gpu")]
+            camera_hw_pool_info: vec![None; 2],
             #[cfg(feature = "gpu")]
             any_hw_decoder: false,
             full_range: false,
@@ -27,6 +36,8 @@ fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
             pixel_formats: vec![reco_core::render::renderer::GpuPixelFormat::Nv12; 2],
             #[cfg(feature = "gpu")]
             native_fallback_reason: Some("camera 0 uses software decode".into()),
+            #[cfg(feature = "gpu")]
+            hw_decode_failed: false,
             rotations: vec![0],
             camera_fps: vec![],
             counts: vec![],
@@ -39,20 +50,21 @@ fn mock_source(messages: Vec<Message<SourceFrame>>) -> FileSource {
         Backend::Host {
             software_decode: true,
             format: HostFormat::Yuv420p,
-            d3d11_adapter_index: None,
+            hw_target: crate::ffmpeg::decoder::HwDecodeTarget::default(),
+            shared_device: None,
         },
     );
     source.stream = Some(Restartable::from_receiver(rx));
     source
 }
 
-fn ok_frame() -> Message<SourceFrame> {
-    Ok(Some(SourceFrame::untimed(
+fn ok_frame() -> Message<AnalysisFrame> {
+    Ok(Some(AnalysisFrame::Frame(SourceFrame::untimed(
         reco_core::source::FrameSet::Yuv420p(vec![]),
-    )))
+    ))))
 }
 
-fn err_msg() -> Message<SourceFrame> {
+fn err_msg() -> Message<AnalysisFrame> {
     Err(SourceError::Read {
         reason: "decode failed".into(),
     })
@@ -359,7 +371,8 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
         Backend::Host {
             software_decode: true,
             format: HostFormat::Yuv420p,
-            d3d11_adapter_index: None,
+            hw_target: crate::ffmpeg::decoder::HwDecodeTarget::default(),
+            shared_device: None,
         },
         &[true],
         &[],
@@ -371,9 +384,10 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
     ));
     let read_target = |target: u64, drain: bool| {
         let wi = inputs.clone();
-        let (stream, worker) = Restartable::new(move |tx, s| wi.run(target, false, tx, s)).unwrap();
+        let (stream, worker) =
+            Restartable::new(move |tx, s| wi.run(target, false, 1, tx, s)).unwrap();
         let mut out = Vec::new();
-        while let Some(f) = stream.receive().unwrap() {
+        while let Some(AnalysisFrame::Frame(f)) = stream.receive().unwrap() {
             out.push(plane_luma(&f, 0));
             if !drain {
                 break;
@@ -910,6 +924,22 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
         } else {
             DecodeBackend::Software
         },
+        camera_backends: vec![
+            if any_hw_decoder {
+                DecodeBackend::Cuda
+            } else {
+                DecodeBackend::Software
+            };
+            is_10bit.len()
+        ],
+        #[cfg(feature = "gpu")]
+        camera_is_chained: vec![false; is_10bit.len()],
+        #[cfg(feature = "gpu")]
+        hw_allowed: any_hw_decoder,
+        #[cfg(feature = "gpu")]
+        camera_supports_hw: vec![any_hw_decoder; is_10bit.len()],
+        #[cfg(feature = "gpu")]
+        camera_hw_pool_info: vec![None; is_10bit.len()],
         #[cfg(feature = "gpu")]
         any_hw_decoder,
         full_range: false,
@@ -930,6 +960,8 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
         ],
         #[cfg(feature = "gpu")]
         native_fallback_reason: Some("mixed decode backends".into()),
+        #[cfg(feature = "gpu")]
+        hw_decode_failed: false,
     };
 
     // Host fallback policy: homogeneous 10-bit -> P010 (when allowed), homogeneous HW 8-bit -> NV12,
@@ -1551,7 +1583,8 @@ fn stereo_sync_offset_target_zero_fast_seeks_into_chained_segment() {
         Backend::Host {
             software_decode: true,
             format: HostFormat::Yuv420p,
-            d3d11_adapter_index: None,
+            hw_target: crate::ffmpeg::decoder::HwDecodeTarget::default(),
+            shared_device: None,
         },
         &[true, true],
         &[],
@@ -1562,9 +1595,9 @@ fn stereo_sync_offset_target_zero_fast_seeks_into_chained_segment() {
         &[],
     ));
     let wi = fb_inputs.clone();
-    let (stream, worker) = Restartable::new(move |tx, s| wi.run(0, false, tx, s)).unwrap();
+    let (stream, worker) = Restartable::new(move |tx, s| wi.run(0, false, 1, tx, s)).unwrap();
     let mut pairs = Vec::new();
-    while let Some(f) = stream.receive().unwrap() {
+    while let Some(AnalysisFrame::Frame(f)) = stream.receive().unwrap() {
         pairs.push((decode_index(&f, 0), decode_index(&f, 1)));
     }
     drop(stream);
@@ -1637,4 +1670,151 @@ fn stereo_sync_offset_target_zero_preserves_exact_sync_on_timestamp_gap_mkv() {
             "sync shifted at aligned frame {n}"
         );
     }
+}
+
+#[test]
+fn analysis_stride_skips_non_due_delivery_and_restores_on_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("stride.mp4");
+    write_indexed(
+        &clip,
+        "libx264",
+        12,
+        4,
+        0,
+        FAST_H264,
+        &[],
+        (1, 90_000),
+        (30, 1),
+        |i| i as i64 * 3000,
+        0,
+    );
+
+    let mut src = FileSource::open_host(&[FileInput::single(clip)], FrameSync::ZERO, true).unwrap();
+    src.start_decoding();
+    src.set_analysis_stride(3);
+    src.seek_exact(0).unwrap();
+
+    let mut delivered = Vec::new();
+    let mut skipped = 0usize;
+    let mut total = 0usize;
+    while let Some(item) = src.next_analysis_frame().unwrap() {
+        match item {
+            AnalysisFrame::Frame(frame) => {
+                assert_eq!(total % 3, 0, "unexpected full frame at {total}");
+                delivered.push(decode_index(&frame, 0));
+            }
+            AnalysisFrame::Skipped { .. } => {
+                assert_ne!(
+                    total % 3,
+                    0,
+                    "unexpected skipped frame at due index {total}"
+                );
+                skipped += 1;
+            }
+        }
+        total += 1;
+    }
+    assert_eq!(total, 12);
+    assert_eq!(skipped, 8);
+    assert_eq!(delivered, vec![0, 3, 6, 9]);
+
+    // Restoring stride = 1 and rewinding delivers every frame in full.
+    src.set_analysis_stride(1);
+    src.seek_exact(0).unwrap();
+    let mut pass2 = Vec::new();
+    while let Some(frame) = src.next_frame().unwrap() {
+        pass2.push(decode_index(&frame, 0));
+    }
+    assert_eq!(pass2, (0..12).collect::<Vec<_>>());
+
+    // Mid-stream stride reset without an explicit seek restarts full-frame delivery at the cursor.
+    src.set_analysis_stride(3);
+    src.seek_exact(0).unwrap();
+    assert!(matches!(
+        src.next_analysis_frame().unwrap(),
+        Some(AnalysisFrame::Frame(f)) if decode_index(&f, 0) == 0
+    ));
+    src.set_analysis_stride(1);
+    let next_full = src
+        .next_frame()
+        .unwrap()
+        .expect("frame 1 after stride reset");
+    assert_eq!(decode_index(&next_full, 0), 1);
+
+    // Short forward seek under an active stride resets the stride origin to the seek target.
+    src.set_analysis_stride(3);
+    src.seek_exact(0).unwrap();
+    assert!(matches!(
+        src.next_analysis_frame().unwrap(),
+        Some(AnalysisFrame::Frame(f)) if decode_index(&f, 0) == 0
+    ));
+    src.seek(2).unwrap();
+    assert!(matches!(
+        src.next_analysis_frame().unwrap(),
+        Some(AnalysisFrame::Frame(f)) if decode_index(&f, 0) == 2
+    ));
+}
+
+#[test]
+fn file_source_cancel_seek_resume_and_edit_list_frame_total() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mp4");
+    write_indexed(
+        &clip,
+        "libx264",
+        30,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        10,
+    );
+
+    let mut src =
+        FileSource::open_host(&[FileInput::single(&clip)], FrameSync::ZERO, true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    src.set_interrupted(stop.clone());
+    let mut first_part = Vec::new();
+    for _ in 0..7 {
+        first_part.push(decode_index(&src.next_frame().unwrap().unwrap(), 0));
+    }
+    stop.store(true, Ordering::Relaxed);
+    src.seek_exact(7).unwrap();
+    assert!(!src.is_exhausted());
+    stop.store(false, Ordering::Relaxed);
+    let mut rest = Vec::new();
+    while let Some(f) = src.next_frame().unwrap() {
+        rest.push(decode_index(&f, 0));
+    }
+    assert_eq!(first_part.len() + rest.len(), 30);
+    let combined: Vec<usize> = first_part.into_iter().chain(rest).collect();
+    let expected: Vec<usize> = (10..40).collect();
+    assert_eq!(combined, expected);
+
+    let cut = dir.path().join("acut2.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-ss", "0.2", "-i"])
+        .arg(&clip)
+        .args(["-c", "copy"])
+        .arg(&cut)
+        .status()
+        .expect("ffmpeg edit-list trim");
+    assert!(status.success());
+    let mut cut_src =
+        FileSource::open_host(&[FileInput::single(&cut)], FrameSync::ZERO, true).unwrap();
+    let reported = cut_src.total_frames().unwrap();
+    let mut decoded = 0u64;
+    while cut_src.next_frame().unwrap().is_some() {
+        decoded += 1;
+    }
+    assert_eq!(
+        reported, decoded,
+        "edit-list trimmed clip total_frames must match visible decoded frames"
+    );
 }

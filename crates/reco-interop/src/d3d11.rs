@@ -617,6 +617,11 @@ pub struct D3d11StagingPool {
 }
 
 impl D3d11StagingPool {
+    /// Whether shared staging textures have been allocated on the bound D3D11 device.
+    pub fn is_allocated(&self) -> bool {
+        self.state.is_some()
+    }
+
     /// Create a staging pool that binds to FFmpeg's D3D11 device either eagerly
     /// via [`Self::init_with_retained_device`] or lazily on the first `stage_frames` call.
     ///
@@ -697,6 +702,13 @@ impl D3d11StagingPool {
             sync.drain_all(&state.device, DROP_DRAIN_TIMEOUT_MS)?;
         }
         Ok(())
+    }
+
+    /// Whether staging textures are already allocated and bound to `device`.
+    pub fn matches_retained_device(&self, device: &RetainedD3d11Device) -> bool {
+        self.state.as_ref().is_some_and(|state| {
+            Interface::as_raw(&state.device) == Interface::as_raw(&device.device)
+        })
     }
 
     /// Eagerly allocate staging textures and wgpu DX12 imports on `device`,

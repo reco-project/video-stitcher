@@ -29,6 +29,8 @@ macro_rules! profile_scope {
 #[allow(unused_imports)]
 pub(crate) use profile_scope;
 
+#[cfg(target_os = "linux")]
+pub mod cgroup;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod cuda;
 #[cfg(all(feature = "gpu", target_os = "linux"))]

@@ -12,7 +12,7 @@ use crate::detect::mapped_detection::MappedDetection;
 use crate::detect::pipeline_event::PipelineEvent;
 use crate::detect::tracker::{TrackState, WorldState};
 use crate::geometry::WorldPose;
-use crate::source::{FrameSource, SourceError, SourceFrame};
+use crate::source::{AnalysisFrame, FrameSource, SourceError, SourceFrame};
 use crate::telemetry::FrameTiming;
 
 struct PlannedEventData {
@@ -21,13 +21,48 @@ struct PlannedEventData {
     panner_debug: Option<PipelineEvent>,
 }
 
+/// Compact per-frame Pass 1 timing (`u32` microseconds, saturating at ~71.5 min/frame)
+/// and boolean flags avoiding retention of a full 200-byte `FrameTiming` for every frame
+/// in a long match.
+#[derive(Clone, Copy, Default)]
+struct PlannedTiming {
+    source_wait_us: u32,
+    upload_us: u32,
+    detection_us: u32,
+    tracking_us: u32,
+    native_sync_us: u32,
+    replay_us: u32,
+    total_us: u32,
+    detection_ran: bool,
+    ball_present: bool,
+}
+
+impl PlannedTiming {
+    fn from_duration(d: Duration) -> u32 {
+        u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
+    }
+
+    fn into_frame_timing(self) -> FrameTiming {
+        FrameTiming {
+            source_wait: Duration::from_micros(u64::from(self.source_wait_us)),
+            upload: Duration::from_micros(u64::from(self.upload_us)),
+            detection: Duration::from_micros(u64::from(self.detection_us)),
+            detection_ran: self.detection_ran,
+            tracking: Duration::from_micros(u64::from(self.tracking_us)),
+            native_sync: Duration::from_micros(u64::from(self.native_sync_us)),
+            replay: Duration::from_micros(u64::from(self.replay_us)),
+            total: Duration::from_micros(u64::from(self.total_us)),
+            ..Default::default()
+        }
+    }
+}
+
 struct PlannedFrame {
     world_pose: WorldPose,
+    world_ms: f64,
+    timing: PlannedTiming,
     detection_count: u32,
     active_tracks: u32,
-    ball_present: bool,
-    world_ms: f64,
-    timing: FrameTiming,
     event_data: Option<Box<PlannedEventData>>,
 }
 
@@ -40,7 +75,25 @@ struct PendingAnalysis {
     detection_count: u32,
     detections: Vec<MappedDetection>,
     elapsed_ms: f64,
-    timing: FrameTiming,
+    timing: PlannedTiming,
+}
+
+/// RAII guard restoring full pixel delivery (`stride = 1`) whenever Pass 1 exits.
+struct AnalysisStrideGuard<'a> {
+    source: &'a mut dyn FrameSource,
+}
+
+impl<'a> AnalysisStrideGuard<'a> {
+    fn new(source: &'a mut dyn FrameSource, stride: usize) -> Self {
+        source.set_analysis_stride(stride);
+        Self { source }
+    }
+}
+
+impl Drop for AnalysisStrideGuard<'_> {
+    fn drop(&mut self) {
+        self.source.set_analysis_stride(1);
+    }
 }
 
 impl Session {
@@ -63,28 +116,41 @@ impl Session {
             });
         }
         let saved_world_pose = self.requested_world_pose;
-        source
-            .seek_exact(rewind_position)
-            .map_err(SessionError::Source)?;
-        let (plan, completion) = match self.run_analysis_pass_inner(
-            source,
-            lookahead,
-            frame_limit,
-            frame_secs,
-            start,
-            interrupted,
-            on_progress,
-        ) {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                self.reset_autocam_state();
-                self.requested_world_pose = saved_world_pose;
-                return Err(err);
+        let analysis_stride = if self.detector.is_some() && self.detection_interval > 1 {
+            usize::try_from(self.detection_interval).unwrap_or(1)
+        } else {
+            1
+        };
+        let (plan, completion) = {
+            let guard = AnalysisStrideGuard::new(source, analysis_stride);
+            guard
+                .source
+                .seek_exact(rewind_position)
+                .map_err(SessionError::Source)?;
+            match self.run_analysis_pass_inner(
+                guard.source,
+                lookahead,
+                frame_limit,
+                frame_secs,
+                start,
+                interrupted,
+                on_progress,
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    self.reset_autocam_state();
+                    self.requested_world_pose = saved_world_pose;
+                    let _ = guard.source.seek_exact(rewind_position);
+                    return Err(err);
+                }
             }
         };
         if completion == RunCompletion::Cancelled || interrupted.load(Ordering::Relaxed) {
             self.reset_autocam_state();
             self.requested_world_pose = saved_world_pose;
+            source
+                .seek_exact(rewind_position)
+                .map_err(SessionError::Source)?;
             return Ok(RunResult {
                 frames_processed: self.frame_count,
                 completion: RunCompletion::Cancelled,
@@ -150,21 +216,14 @@ impl Session {
                     let frame_t0 = Instant::now();
                     let next = {
                         crate::profile_scope!("wait_decode_pass1");
-                        self.acquire_validated_frame(
+                        self.acquire_validated_analysis_frame(
                             source,
                             frame_t0,
                             &mut prev_pts,
                             &mut prev_cap,
                         )?
                     };
-                    let Some((
-                        SourceFrame {
-                            images, capture, ..
-                        },
-                        source_wait,
-                        replay,
-                    )) = next
-                    else {
+                    let Some((analysis_frame, source_wait, replay)) = next else {
                         if interrupted.load(Ordering::Relaxed) {
                             completion = RunCompletion::Cancelled;
                         }
@@ -175,52 +234,82 @@ impl Session {
 
                     let seq = produce_count;
                     let due = self.detection_due(seq);
-                    #[cfg(feature = "gpu")]
-                    let native_reads = due
-                        .then(|| {
-                            self.executor.gpu().and_then(|e| {
-                                crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
-                            })
-                        })
-                        .flatten();
-                    let upload = if due {
-                        self.prepare_immediate_native(&images, seq)?
-                    } else {
-                        Duration::ZERO
-                    };
+                    let (upload, native_sync, (world, detection, detection_ran, tracking)) =
+                        match analysis_frame {
+                            AnalysisFrame::Frame(SourceFrame {
+                                images, capture, ..
+                            }) => {
+                                #[cfg(feature = "gpu")]
+                                let native_reads = due
+                                    .then(|| {
+                                        self.executor.gpu().and_then(|e| {
+                                            crate::gpu::importer::NativeImporter::begin_reads(
+                                                &e.gpu, &images,
+                                            )
+                                        })
+                                    })
+                                    .flatten();
+                                let upload = if due {
+                                    self.prepare_immediate_native(&images, seq)?
+                                } else {
+                                    Duration::ZERO
+                                };
 
-                    let detect_res =
-                        (|| -> Result<(WorldState, Duration, bool, Duration), SessionError> {
-                            let (expiry, det, det_ran) = self.run_source_detection(
-                                &images,
-                                seq,
-                                capture.as_ref(),
-                                frame_secs,
-                            )?;
-                            let t0 = Instant::now();
-                            let world = self.update_trackers(seq, elapsed_ms);
-                            Ok((world, det, det_ran, expiry + t0.elapsed()))
-                        })();
+                                let detect_res = (|| -> Result<
+                                    (WorldState, Duration, bool, Duration),
+                                    SessionError,
+                                > {
+                                    let (expiry, det, det_ran) = self.run_source_detection(
+                                        &images,
+                                        seq,
+                                        capture.as_ref(),
+                                        frame_secs,
+                                    )?;
+                                    let t0 = Instant::now();
+                                    let world = self.update_trackers(seq, elapsed_ms);
+                                    Ok((world, det, det_ran, expiry + t0.elapsed()))
+                                })();
 
-                    #[cfg(feature = "gpu")]
-                    let (detect_res, mut native_sync) =
-                        super::run_loop::finish_native_reads(detect_res, native_reads);
-                    #[cfg(not(feature = "gpu"))]
-                    let native_sync = Duration::ZERO;
-                    #[cfg(feature = "gpu")]
-                    if due && let Some(exec) = self.executor.gpu_mut() {
-                        let sync_t0 = Instant::now();
-                        let dmabuf_sync = exec
-                            .importer
-                            .finish_immediate_detect(&exec.gpu)
-                            .map_err(SessionError::ZeroCopy);
-                        native_sync += sync_t0.elapsed();
-                        dmabuf_sync?;
-                    }
-                    // Release decoded image buffers immediately (O(1) pixel memory).
-                    drop(images);
+                                #[cfg(feature = "gpu")]
+                                let (detect_res, mut native_sync) =
+                                    super::run_loop::finish_native_reads(detect_res, native_reads);
+                                #[cfg(not(feature = "gpu"))]
+                                let native_sync = Duration::ZERO;
+                                #[cfg(feature = "gpu")]
+                                if due && let Some(exec) = self.executor.gpu_mut() {
+                                    let sync_t0 = Instant::now();
+                                    let dmabuf_sync = exec
+                                        .importer
+                                        .finish_immediate_detect(&exec.gpu)
+                                        .map_err(SessionError::ZeroCopy);
+                                    native_sync += sync_t0.elapsed();
+                                    dmabuf_sync?;
+                                }
+                                // Release decoded image buffers immediately (O(1) pixel memory).
+                                drop(images);
+                                (upload, native_sync, detect_res?)
+                            }
+                            AnalysisFrame::Skipped { capture, .. } => {
+                                if due {
+                                    return Err(SessionError::Source(SourceError::Read {
+                                        reason: format!(
+                                            "analysis source skipped pixels on due detection frame {seq}"
+                                        ),
+                                    }));
+                                }
+                                let expiry_t0 = Instant::now();
+                                self.expire_observations(capture.as_ref(), frame_secs)?;
+                                let expiry = expiry_t0.elapsed();
+                                let t0 = Instant::now();
+                                let world = self.update_trackers(seq, elapsed_ms);
+                                (
+                                    Duration::ZERO,
+                                    Duration::ZERO,
+                                    (world, Duration::ZERO, false, expiry + t0.elapsed()),
+                                )
+                            }
+                        };
 
-                    let (world, detection, detection_ran, tracking) = detect_res?;
                     let detections = if self.event_sink.is_some() {
                         self.last_detections.clone()
                     } else {
@@ -230,16 +319,16 @@ impl Session {
                         detection_count: self.last_detections.len() as u32,
                         detections,
                         elapsed_ms,
-                        timing: FrameTiming {
-                            source_wait,
-                            upload,
-                            detection,
+                        timing: PlannedTiming {
+                            source_wait_us: PlannedTiming::from_duration(source_wait),
+                            upload_us: PlannedTiming::from_duration(upload),
+                            detection_us: PlannedTiming::from_duration(detection),
+                            tracking_us: PlannedTiming::from_duration(tracking),
+                            native_sync_us: PlannedTiming::from_duration(native_sync),
+                            replay_us: PlannedTiming::from_duration(replay),
+                            total_us: PlannedTiming::from_duration(frame_t0.elapsed()),
                             detection_ran,
-                            tracking,
-                            native_sync,
-                            replay,
-                            total: frame_t0.elapsed(),
-                            ..Default::default()
+                            ball_present: false,
                         },
                     });
                     worlds.push_back(world);
@@ -262,12 +351,13 @@ impl Session {
                     pan_idx,
                     oldest.elapsed_ms,
                 );
-                let pan_elapsed = pan_t0.elapsed();
-                oldest.timing.tracking += pan_elapsed;
-                oldest.timing.total += pan_elapsed;
+                let pan_elapsed_us = PlannedTiming::from_duration(pan_t0.elapsed());
+                oldest.timing.tracking_us =
+                    oldest.timing.tracking_us.saturating_add(pan_elapsed_us);
+                oldest.timing.total_us = oldest.timing.total_us.saturating_add(pan_elapsed_us);
 
                 let active_tracks = oldest_world.players.len() as u32;
-                let ball_present = oldest_world
+                oldest.timing.ball_present = oldest_world
                     .ball
                     .as_ref()
                     .is_some_and(|b| b.state != TrackState::Lost);
@@ -283,7 +373,6 @@ impl Session {
                     world_pose,
                     detection_count: oldest.detection_count,
                     active_tracks,
-                    ball_present,
                     world_ms: oldest.elapsed_ms,
                     timing: oldest.timing,
                     event_data,
@@ -326,6 +415,7 @@ impl Session {
     ) -> Result<RunResult, SessionError> {
         let phase_start = Instant::now();
         let base_frame_index = self.frame_count;
+        let start_seek_pos = source.seek_position();
         let run_start = plan.run_start;
         let (mut completion, mut prev_pts, mut prev_cap) = (RunCompletion::Completed, None, None);
 
@@ -367,7 +457,7 @@ impl Session {
                 self.telemetry.record_detections(
                     planned.detection_count,
                     planned.active_tracks,
-                    planned.ball_present,
+                    planned.timing.ball_present,
                 );
                 if let Some(ev) = planned.event_data {
                     self.emit_ai_events_with_debug(
@@ -378,7 +468,7 @@ impl Session {
                         ev.panner_debug,
                     );
                 }
-                let mut timing = planned.timing;
+                let mut timing = planned.timing.into_frame_timing();
                 timing.source_wait += source_wait;
                 timing.upload += upload;
                 timing.replay += replay;
@@ -402,6 +492,39 @@ impl Session {
             })
         })();
 
-        self.finish_gpu_importer_run(result)
+        let result = self.finish_gpu_importer_run(result);
+        if matches!(
+            result,
+            Ok(RunResult {
+                completion: RunCompletion::Cancelled,
+                ..
+            })
+        ) && let Some(start_pos) = start_seek_pos
+        {
+            let rewind_to =
+                start_pos.saturating_add(self.frame_count.saturating_sub(base_frame_index));
+            // Always rewind on cancellation so a background decoder worker sharing `interrupted`
+            // is torn down cleanly even when the source cursor already equals `rewind_to`.
+            if let Err(err) = source.seek_exact(rewind_to) {
+                log::warn!(
+                    "Failed to rewind seekable source to frame {rewind_to} after Pass-2 cancellation: {err}"
+                );
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planned_frame_stays_compact() {
+        assert!(
+            std::mem::size_of::<PlannedFrame>() <= 80,
+            "PlannedFrame grew to {} bytes",
+            std::mem::size_of::<PlannedFrame>()
+        );
     }
 }

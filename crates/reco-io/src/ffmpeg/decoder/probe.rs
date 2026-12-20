@@ -201,15 +201,115 @@ pub(super) fn probe_hdr_frame_side_data_from_path(path: &Path) -> HdrStaticMetad
     probe_hdr_frame_side_data(&mut context, video_index)
 }
 
+/// Check whether a length-prefixed AVC (`avcC`) or HEVC (`hvcC`) packet starts with an
+/// independent random-access picture (AVC IDR slice type 5 or HEVC BLA/IDR/CRA IRAP 16..=21),
+/// returning `false` on non-IRAP slices (e.g. `intra-refresh=1` recovery points).
+pub(super) fn packet_starts_with_irap(
+    packet: &ffi::AVPacket,
+    is_hevc: bool,
+    nal_length: usize,
+) -> bool {
+    if packet.data.is_null() || packet.size <= 0 || nal_length == 0 {
+        return false;
+    }
+    // SAFETY: `packet` owns `size` initialized bytes for this call.
+    let mut bytes = unsafe { std::slice::from_raw_parts(packet.data, packet.size as usize) };
+    // Skip length-prefixed AUD, SEI or parameter sets before the first VCL slice.
+    while bytes.len() > nal_length {
+        let size = bytes[..nal_length]
+            .iter()
+            .fold(0usize, |v, &b| (v << 8) | b as usize);
+        if size == 0 || size > bytes.len() - nal_length {
+            break;
+        }
+        if is_hevc {
+            match (bytes[nal_length] >> 1) & 0x3f {
+                19..=20 => return true,        // IDR_W_RADL / IDR_N_LP (closed-GOP IDR)
+                0..=9 | 16..=18 | 21 => break, // non-IDR or open-GOP BLA/CRA with RASL
+                _ => bytes = &bytes[nal_length + size..],
+            }
+        } else {
+            match bytes[nal_length] & 31 {
+                5 => return true, // IDR slice
+                1..=4 => break,   // non-IDR VCL slice
+                _ => bytes = &bytes[nal_length + size..],
+            }
+        }
+    }
+    false
+}
+
+/// Extract `(is_hevc, nal_length_size)` when `stream` carries length-prefixed `avcC`/`hvcC`
+/// extradata (MP4/MOV). Returns `None` for Annex-B or other codecs.
+fn avcc_or_hvcc_nal_length(stream: &ffmpeg::Stream<'_>) -> Option<(bool, usize)> {
+    let params = stream.parameters();
+    // SAFETY: `params` owns a live `AVCodecParameters`.
+    let raw = unsafe { &*params.as_ptr() };
+    if raw.extradata.is_null() || raw.extradata_size <= 0 {
+        return None;
+    }
+    // SAFETY: `extradata` points to `extradata_size` initialized bytes.
+    let extra = unsafe { std::slice::from_raw_parts(raw.extradata, raw.extradata_size as usize) };
+    match raw.codec_id {
+        ffi::AVCodecID::AV_CODEC_ID_H264 if extra.len() >= 7 && extra[0] == 1 => {
+            Some((false, ((extra[4] & 3) + 1) as usize))
+        }
+        ffi::AVCodecID::AV_CODEC_ID_HEVC if extra.len() >= 23 && extra[0] == 1 => {
+            Some((true, ((extra[21] & 3) + 1) as usize))
+        }
+        _ => None,
+    }
+}
+
+/// Return `false` when `context` is an MP4/MOV `avcC`/`hvcC` stream whose first video packet
+/// is a non-IDR/non-IRAP slice (such as a stream-copy trimmed `intra-refresh=1` clip whose
+/// leading recovery packets are suppressed by the decoder so `decoded_frames < nb_frames`).
+fn context_first_packet_is_irap(
+    context: &mut ffmpeg::format::context::Input,
+    video_index: usize,
+) -> bool {
+    let Some((is_hevc, nal_length)) = context
+        .stream(video_index)
+        .and_then(|s| avcc_or_hvcc_nal_length(&s))
+    else {
+        return true;
+    };
+    use ffmpeg::packet::Ref as _;
+    for (s, packet) in context.packets() {
+        if s.index() != video_index {
+            continue;
+        }
+        // SAFETY: `packet` is a live demuxed AVPacket.
+        return packet_starts_with_irap(unsafe { &*packet.as_ptr() }, is_hevc, nal_length);
+    }
+    false
+}
+
+/// Demux the first video packet at `path` (without decoding) to verify whether an indexed
+/// `avcC`/`hvcC` recording starts on an independent IDR/IRAP picture.
+pub(crate) fn probe_first_packet_is_irap(path: &Path) -> bool {
+    let Ok(mut context) = input(path) else {
+        return true;
+    };
+    let Some(video_index) = context.streams().best(Type::Video).map(|s| s.index()) else {
+        return true;
+    };
+    context_first_packet_is_irap(&mut context, video_index)
+}
+
 /// Read one recording independently for chain compatibility checks.
 pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeError> {
     crate::init();
     let mut context = input(path)?;
     let mut meta = recording_metadata_from_context(&context)?;
-    if meta.color.needs_hdr_sei_probe()
+    if meta.exact_frames.is_some()
         && let Some(video_index) = context.streams().best(Type::Video).map(|s| s.index())
+        && !context_first_packet_is_irap(&mut context, video_index)
     {
-        let frame_hdr = probe_hdr_frame_side_data(&mut context, video_index);
+        meta.exact_frames = None;
+    }
+    if meta.color.needs_hdr_sei_probe() {
+        let frame_hdr = probe_hdr_frame_side_data_from_path(path);
         if !frame_hdr.is_empty() {
             meta.color.hdr_static = meta.color.hdr_static.or(frame_hdr);
             meta.color = meta.color.normalized();
@@ -218,9 +318,33 @@ pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeEr
     Ok(meta)
 }
 
+fn count_discarded_index_frames(stream: &ffmpeg::Stream<'_>, nb_frames: u64) -> u64 {
+    // SAFETY: `stream` borrows a live `AVStream` owned by its input context.
+    unsafe {
+        let st_ptr = stream.as_ptr().cast_mut();
+        if st_ptr.is_null() {
+            return 0;
+        }
+        let count = ffi::avformat_index_get_entries_count(st_ptr);
+        if count <= 0 || count as u64 != nb_frames {
+            return 0;
+        }
+        let mut discarded = 0u64;
+        for idx in 0..count {
+            let entry = ffi::avformat_index_get_entry(st_ptr, idx);
+            if !entry.is_null() && ((*entry).flags() & ffi::AVINDEX_DISCARD_FRAME) != 0 {
+                discarded += 1;
+            }
+        }
+        discarded
+    }
+}
+
 fn video_frame_count(stream: &ffmpeg::Stream<'_>, container_duration: i64) -> Option<u64> {
     if stream.frames() > 0 {
-        return Some(stream.frames() as u64);
+        let nb = stream.frames() as u64;
+        let visible = nb.saturating_sub(count_discarded_index_frames(stream, nb));
+        return (visible > 0).then_some(visible);
     }
     let rate = pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None)?;
     let tb = stream.time_base();

@@ -477,6 +477,20 @@ impl FrameSet {
     }
 }
 
+/// Result of reading one frame during a pixel-optional analysis pass.
+pub enum AnalysisFrame {
+    /// Full decoded frame delivered for detection.
+    Frame(SourceFrame),
+    /// Frame was advanced on the source timeline without staging, exporting,
+    /// or converting pixels (preserving exact reference-picture decode state).
+    Skipped {
+        /// Optional presentation time in microseconds.
+        pts_us: Option<i64>,
+        /// Optional capture timing.
+        capture: Option<CaptureTiming>,
+    },
+}
+
 /// Source images paired with optional presentation and capture timestamps.
 pub struct SourceFrame {
     /// Shared host images or retained native handles.
@@ -976,6 +990,31 @@ pub trait FrameSource: Send {
     /// Optional cumulative upstream decode, hardware transfer, and host conversion counters.
     fn upstream_stats(&self) -> Option<UpstreamDecodeStats> {
         None
+    }
+
+    /// Estimated GPU/unified memory (bytes) required by this source's own active
+    /// decoder surfaces and staging pools when streaming starts.
+    ///
+    /// Subtracted from driver-reported VRAM headroom during lookahead admission
+    /// so in-memory pools do not overcommit GPU memory ahead of decoder startup.
+    fn estimated_decoder_memory_bytes(&self) -> usize {
+        0
+    }
+
+    /// Configure an optional pixel-delivery cadence for analysis passes.
+    ///
+    /// When `stride > 1`, implementations that decode sequentially may deliver
+    /// pixels only when `(frame_ordinal - start_ordinal) % stride == 0` after the
+    /// next seek or start, emitting [`AnalysisFrame::Skipped`] for intermediate
+    /// frames while still decoding reference pictures normally. `stride <= 1`
+    /// restores full pixel delivery.
+    fn set_analysis_stride(&mut self, _stride: usize) {}
+
+    /// Read the next frame during a pixel-optional analysis pass.
+    ///
+    /// Defaults to [`Self::next_frame`] wrapped in [`AnalysisFrame::Frame`].
+    fn next_analysis_frame(&mut self) -> Result<Option<AnalysisFrame>, SourceError> {
+        Ok(self.next_frame()?.map(AnalysisFrame::Frame))
     }
 }
 

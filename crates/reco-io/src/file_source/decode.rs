@@ -10,7 +10,7 @@ use std::sync::{
 use crossbeam_channel::Sender;
 use ffmpeg_next::ffi;
 use reco_core::calibration::FrameSync;
-use reco_core::source::{FrameSet, SourceError, SourceFrame};
+use reco_core::source::{AnalysisFrame, FrameSet, SourceError, SourceFrame};
 
 use crate::FileInput;
 use crate::decode_stream::{Cameras, Cancel, Message};
@@ -19,7 +19,7 @@ use crate::ffmpeg::decoder::catalog::{
     HOST_FILE_MODE_LABEL, HOST_FILE_NV12_MODE_LABEL, HOST_FILE_P010_MODE_LABEL,
 };
 use crate::ffmpeg::decoder::{
-    DecodeBackend, DecodeCounters, DecodeError, SharedHwDevice, VideoDecoder,
+    DecodeBackend, DecodeCounters, DecodeError, HwDecodeTarget, SharedHwDevice, VideoDecoder,
 };
 #[cfg(feature = "gpu")]
 use crate::zero_copy::NativeDelivery;
@@ -35,7 +35,8 @@ pub(super) enum Backend {
     Host {
         software_decode: bool,
         format: HostFormat,
-        d3d11_adapter_index: Option<u32>,
+        hw_target: HwDecodeTarget,
+        shared_device: Option<Mutex<SharedHwDevice>>,
     },
     #[cfg(feature = "gpu")]
     Native(NativeDelivery),
@@ -130,22 +131,39 @@ impl Backend {
         )
     }
 
-    fn shared_hw_device(&self) -> Option<SharedHwDevice> {
-        #[cfg(feature = "gpu")]
-        if let Self::Native(delivery) = self {
-            return delivery.shared_hw_device();
-        }
-        None
-    }
-
-    fn d3d11_adapter_index(&self) -> Option<u32> {
+    fn shared_hw_device(&self) -> Result<Option<SharedHwDevice>, DecodeError> {
         match self {
             Self::Host {
-                d3d11_adapter_index,
+                shared_device: Some(device),
                 ..
-            } => *d3d11_adapter_index,
+            } => device.lock().unwrap().try_clone().map(Some),
+            Self::Host {
+                shared_device: None,
+                ..
+            } => Ok(None),
             #[cfg(feature = "gpu")]
-            Self::Native(_) => None,
+            Self::Native(delivery) => delivery.shared_hw_device(),
+        }
+    }
+
+    fn hw_target(&self) -> HwDecodeTarget {
+        match self {
+            Self::Host { hw_target, .. } => *hw_target,
+            #[cfg(feature = "gpu")]
+            Self::Native(delivery) => {
+                #[cfg(target_os = "linux")]
+                {
+                    HwDecodeTarget {
+                        d3d11_adapter_index: None,
+                        skip_cuda: delivery.backend() == DecodeBackend::Vaapi,
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = delivery;
+                    HwDecodeTarget::default()
+                }
+            }
         }
     }
 
@@ -246,7 +264,7 @@ struct SegmentChain<'a> {
     current: usize,
     decoder: Option<VideoDecoder>,
     shared_device: Option<SharedHwDevice>,
-    d3d11_adapter_index: Option<u32>,
+    hw_target: HwDecodeTarget,
     force_software: bool,
     counters: Arc<DecodeCounters>,
 }
@@ -262,8 +280,8 @@ impl<'a> SegmentChain<'a> {
             input,
             current: start_segment,
             decoder: None,
-            shared_device: backend.shared_hw_device(),
-            d3d11_adapter_index: backend.d3d11_adapter_index(),
+            shared_device: backend.shared_hw_device()?,
+            hw_target: backend.hw_target(),
             force_software: backend.force_software(),
             counters,
         };
@@ -280,7 +298,7 @@ impl<'a> SegmentChain<'a> {
             path,
             self.shared_device.as_ref(),
             self.force_software,
-            self.d3d11_adapter_index,
+            self.hw_target,
         )?;
         if self.shared_device.is_none() {
             self.shared_device = dec.shared_hw_device();
@@ -437,15 +455,17 @@ impl DecodeInputs {
         *self.interrupted.lock().unwrap() = Some(flag);
     }
 
+    pub(super) fn is_interrupted(&self) -> bool {
+        self.interrupted
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
     #[inline]
     fn is_stopped(&self, stop: &Cancel) -> bool {
-        stop.is_cancelled()
-            || self
-                .interrupted
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        stop.is_cancelled() || self.is_interrupted()
     }
 
     pub(super) fn reset_consumed_window(&self) {
@@ -542,7 +562,8 @@ impl DecodeInputs {
         self: Arc<Self>,
         target: u64,
         exact_only: bool,
-        tx: &SyncSender<Message<SourceFrame>>,
+        delivery_stride: usize,
+        tx: &SyncSender<Message<AnalysisFrame>>,
         stop: &Cancel,
     ) -> Result<(), SourceError> {
         for cam in &self.cameras {
@@ -555,6 +576,7 @@ impl DecodeInputs {
             } => self.collect(
                 target,
                 exact_only,
+                delivery_stride,
                 tx,
                 stop,
                 |_, decoder, _, _| Ok(Some(decoder.extract_p010()?)),
@@ -566,6 +588,7 @@ impl DecodeInputs {
             } => self.collect(
                 target,
                 exact_only,
+                delivery_stride,
                 tx,
                 stop,
                 |_, decoder, _, _| Ok(Some(decoder.extract_nv12()?)),
@@ -577,6 +600,7 @@ impl DecodeInputs {
             } => self.collect(
                 target,
                 exact_only,
+                delivery_stride,
                 tx,
                 stop,
                 |_, decoder, _, _| Ok(Some(decoder.extract_yuv420p()?)),
@@ -586,6 +610,7 @@ impl DecodeInputs {
             Backend::Native(_) => self.collect(
                 target,
                 exact_only,
+                delivery_stride,
                 tx,
                 stop,
                 |backend, decoder, camera, stop| {
@@ -599,11 +624,13 @@ impl DecodeInputs {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect<T: Send + 'static>(
         self: &Arc<Self>,
         target: u64,
         exact_only: bool,
-        tx: &SyncSender<Message<SourceFrame>>,
+        delivery_stride: usize,
+        tx: &SyncSender<Message<AnalysisFrame>>,
         stop: &Cancel,
         stage: Stage<T>,
         assemble: fn(Vec<T>) -> FrameSet,
@@ -618,6 +645,7 @@ impl DecodeInputs {
             && self.cameras.iter().enumerate().all(|(cam, input)| {
                 input.seekable.load(Ordering::Acquire) && self.can_locate_target(cam, target)
             });
+        let stride = delivery_stride.max(1);
         let mut cameras = Cameras::new(stop);
         for index in 0..self.cameras.len() {
             if self.is_stopped(stop) {
@@ -625,11 +653,15 @@ impl DecodeInputs {
             }
             let inputs = self.clone();
             cameras.spawn(index, move |tx, stop| {
-                inputs.decode(index, target, fast, exact_only, tx, stop, stage)
+                inputs.decode(index, target, fast, exact_only, stride, tx, stop, stage)
             })?;
         }
-        cameras.collect(if fast { 0 } else { target }, tx, |frames| {
-            SourceFrame::untimed(assemble(frames))
+        cameras.collect(if fast { 0 } else { target }, tx, |frames| match frames {
+            Some(frames) => AnalysisFrame::Frame(SourceFrame::untimed(assemble(frames))),
+            None => AnalysisFrame::Skipped {
+                pts_us: None,
+                capture: None,
+            },
         })
     }
 
@@ -640,6 +672,7 @@ impl DecodeInputs {
         target: u64,
         fast: bool,
         exact_only: bool,
+        delivery_stride: usize,
         tx: &Sender<Message<Option<T>>>,
         stop: &Cancel,
         stage: Stage<T>,
@@ -772,6 +805,14 @@ impl DecodeInputs {
                 segment_frame = segment_frame.saturating_add(1);
             }
             let frame = if aligned_frame < target {
+                None
+            } else if delivery_stride > 1
+                && !(aligned_frame - target).is_multiple_of(delivery_stride as u64)
+            {
+                if recorded_segment != Some(chain.current) {
+                    input.record_observed_codec(aligned_frame, chain.decoder().codec_name());
+                    recorded_segment = Some(chain.current);
+                }
                 None
             } else {
                 let Some(frame) = stage(&self.backend, chain.decoder_mut(), index, stop)? else {
