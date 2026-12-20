@@ -240,10 +240,11 @@ impl Session {
         if required > effective_usable {
             let fps = fps.max(1.0);
             let max_n = crate::lookahead::max_frames(per_slot, effective_usable);
+            let max_secs = ((max_n as f64 / fps) * 10.0).floor() / 10.0;
             return Ok(Some(format!(
-                "not enough VRAM for {:.1}s lookahead (max <= {:.1}s; needs {:.1} GB, usable {:.1} GB)",
+                "not enough VRAM for {:.1}s lookahead ({lookahead} frames; max <= {:.1}s / {max_n} frames; needs {:.2} GB, usable {:.2} GB)",
                 lookahead as f64 / fps,
-                max_n as f64 / fps,
+                max_secs,
                 required as f64 / 1e9,
                 effective_usable as f64 / 1e9,
             )));
@@ -481,7 +482,7 @@ impl Session {
         self.clear_native_lookahead_pool()?;
         #[cfg(feature = "gpu")]
         if self.executor.gpu().is_some() {
-            let dual_decoder_reserve = source.estimated_decoder_memory_bytes().saturating_mul(2);
+            let dual_decoder_reserve = source.estimated_packet_ring_decoder_memory_bytes();
             let immediate_staging = if cfg!(target_os = "windows") && source.is_gpu_resident() {
                 self.native_slot_bytes()?.saturating_mul(2)
             } else {

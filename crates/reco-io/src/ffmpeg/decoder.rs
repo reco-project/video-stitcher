@@ -464,6 +464,7 @@ impl VideoDecoder {
             force_software,
             false,
             slice_threading,
+            true,
             d3d11_adapter_index,
         )
     }
@@ -513,6 +514,7 @@ impl VideoDecoder {
             force_software,
             live,
             false,
+            false,
             d3d11_adapter_index,
         )
     }
@@ -532,6 +534,7 @@ impl VideoDecoder {
         force_software: bool,
         live: bool,
         slice_threading: bool,
+        packet_ring: bool,
         d3d11_adapter_index: Option<u32>,
     ) -> Result<Self, DecodeError> {
         let (backend, raw_device_ref) =
@@ -546,11 +549,16 @@ impl VideoDecoder {
 
         let policy = DecodeResourcePolicy::for_backend(backend);
         context.set_threading(decoder_threading(backend, live || slice_threading));
-        if policy.extra_hw_frames > 0 {
+        let extra_hw_frames = if packet_ring {
+            policy.packet_ring_extra_hw_frames()
+        } else {
+            policy.extra_hw_frames
+        };
+        if extra_hw_frames > 0 {
             // Reserve extra hardware surfaces for frames retained in the decode
             // queue and async GPU handoff (DMA-BUF / D3D11VA in-flight copies).
             // SAFETY: `context` owns a live `AVCodecContext` before `avcodec_open2`.
-            unsafe { (*context.as_mut_ptr()).extra_hw_frames = policy.extra_hw_frames };
+            unsafe { (*context.as_mut_ptr()).extra_hw_frames = extra_hw_frames };
         }
         let decoder = context.decoder().video()?;
         let codec_label = codec_span_label(decoder.id());
@@ -1048,12 +1056,12 @@ impl VideoDecoder {
         expected_pts.is_some() && !self.has_b_frames() && self.decoded_pts() == expected_pts
     }
 
-    /// Estimate this decoder's GPU working set from FFmpeg's live fixed-size
-    /// `AVHWFramesContext` pool when initialized (`initial_pool_size > 0`),
-    /// returning `None` for dynamic pools or software decoders so callers fall
-    /// back to [`DecodeResourcePolicy::estimate_camera_working_set_bytes`].
+    /// Return `(initial_pool_size, per_surface_bytes)` from FFmpeg's live fixed-size
+    /// `AVHWFramesContext` pool when initialized (`initial_pool_size > 0`), returning
+    /// `None` for dynamic pools or software decoders so callers fall back to
+    /// [`DecodeResourcePolicy::estimate_camera_working_set_bytes_for_surfaces`].
     #[cfg(feature = "gpu")]
-    pub(crate) fn hw_frames_pool_bytes(&self) -> Option<usize> {
+    pub(crate) fn hw_frames_pool_info(&self) -> Option<(usize, usize)> {
         if self.backend == DecodeBackend::Software || !self.supports_hw_backend() {
             return None;
         }
@@ -1087,12 +1095,8 @@ impl VideoDecoder {
             .saturating_mul(u64::from(frames_ctx.height as u32))
             .saturating_mul(3)
             / 2;
-        let surface_bytes = surface_bytes.saturating_mul(bps);
-        let policy = DecodeResourcePolicy::for_backend(self.backend);
-        let total = surface_bytes
-            .saturating_mul(frames_ctx.initial_pool_size as u64)
-            .saturating_add(policy.estimated_fixed_bytes_per_camera as u64);
-        usize::try_from(total).ok()
+        let surface_bytes = usize::try_from(surface_bytes.saturating_mul(bps)).ok()?;
+        Some((frames_ctx.initial_pool_size as usize, surface_bytes))
     }
 
     #[cfg(feature = "gpu")]

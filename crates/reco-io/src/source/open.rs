@@ -364,6 +364,10 @@ impl FrameSource for OpenedSource {
     fn estimated_decoder_memory_bytes(&self) -> usize {
         self.as_source().estimated_decoder_memory_bytes()
     }
+    fn estimated_packet_ring_decoder_memory_bytes(&self) -> usize {
+        self.as_source()
+            .estimated_packet_ring_decoder_memory_bytes()
+    }
     fn set_analysis_stride(&mut self, stride: usize) {
         self.as_source_mut().set_analysis_stride(stride);
     }

@@ -26,7 +26,7 @@ fn mock_source(messages: Vec<Message<AnalysisFrame>>) -> FileSource {
             #[cfg(feature = "gpu")]
             camera_supports_hw: vec![false; 2],
             #[cfg(feature = "gpu")]
-            camera_hw_pool_bytes: vec![None; 2],
+            camera_hw_pool_info: vec![None; 2],
             #[cfg(feature = "gpu")]
             any_hw_decoder: false,
             full_range: false,
@@ -937,7 +937,7 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
         #[cfg(feature = "gpu")]
         camera_supports_hw: vec![any_hw_decoder; is_10bit.len()],
         #[cfg(feature = "gpu")]
-        camera_hw_pool_bytes: vec![None; is_10bit.len()],
+        camera_hw_pool_info: vec![None; is_10bit.len()],
         #[cfg(feature = "gpu")]
         any_hw_decoder,
         full_range: false,

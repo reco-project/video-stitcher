@@ -284,7 +284,7 @@ impl DecodeResourcePolicy {
                 thread_count: 1,
                 extra_hw_frames: 8,
                 share_hw_device: false,
-                estimated_surfaces_per_camera: 20,
+                estimated_surfaces_per_camera: 22,
                 estimated_fixed_bytes_per_camera: 32 * 1024 * 1024,
                 height_alignment: 64,
             },
@@ -307,6 +307,23 @@ impl DecodeResourcePolicy {
         }
     }
 
+    /// Extra hardware surfaces requested for synchronous packet-ring decoders,
+    /// which hold at most one live exported frame per cursor (plus one margin)
+    /// without a buffered `decode_stream` queue.
+    pub(crate) const fn packet_ring_extra_hw_frames(self) -> i32 {
+        if self.extra_hw_frames > 2 {
+            2
+        } else {
+            self.extra_hw_frames
+        }
+    }
+
+    /// Surface count saved per decoder in packet-ring mode relative to buffered streaming.
+    pub(crate) const fn packet_ring_surface_savings(self) -> usize {
+        let diff = self.extra_hw_frames - self.packet_ring_extra_hw_frames();
+        if diff > 0 { diff as usize } else { 0 }
+    }
+
     /// Worst-case active surface count per camera across unprobed later segments
     /// of a chained recording (e.g. a later segment switching to max-ref16 H.264/HEVC).
     #[cfg(feature = "gpu")]
@@ -314,7 +331,7 @@ impl DecodeResourcePolicy {
         let min_ref16 = match backend {
             DecodeBackend::Cuda => 21,
             DecodeBackend::D3d11va => 28,
-            DecodeBackend::Vaapi => 21,
+            DecodeBackend::Vaapi => 22,
             DecodeBackend::VideoToolbox => 16,
             DecodeBackend::Software => 0,
         };
@@ -348,20 +365,6 @@ impl DecodeResourcePolicy {
         usize::try_from(cam_bytes).unwrap_or(usize::MAX)
     }
 
-    /// Estimate GPU/unified working-set memory (bytes) required by one camera
-    /// decoder for `size` and `is_10bit`.
-    pub(crate) fn estimate_camera_working_set_bytes(
-        self,
-        size: (u32, u32),
-        is_10bit: bool,
-    ) -> usize {
-        self.estimate_camera_working_set_bytes_for_surfaces(
-            size,
-            is_10bit,
-            self.estimated_surfaces_per_camera,
-        )
-    }
-
     /// Estimate GPU/unified working-set memory (bytes) required by concurrent
     /// camera decoders for `sizes` and `is_10bit` flags.
     #[cfg(test)]
@@ -373,7 +376,11 @@ impl DecodeResourcePolicy {
         let mut total = 0usize;
         for (idx, &size) in sizes.iter().enumerate() {
             let ten_bit = is_10bit.get(idx).copied().unwrap_or(false);
-            total = total.saturating_add(self.estimate_camera_working_set_bytes(size, ten_bit));
+            total = total.saturating_add(self.estimate_camera_working_set_bytes_for_surfaces(
+                size,
+                ten_bit,
+                self.estimated_surfaces_per_camera,
+            ));
         }
         total
     }
@@ -517,6 +524,16 @@ mod tests {
         assert!(
             (5_200_000_000..=6_000_000_000).contains(&d3d_8k_stereo),
             "unexpected D3D11VA 8K10 stereo working set: {d3d_8k_stereo}"
+        );
+        let d3d_policy = DecodeResourcePolicy::for_backend(DecodeBackend::D3d11va);
+        assert_eq!(d3d_policy.packet_ring_extra_hw_frames(), 2);
+        assert_eq!(d3d_policy.packet_ring_surface_savings(), 6);
+        let vaapi_policy = DecodeResourcePolicy::for_backend(DecodeBackend::Vaapi);
+        assert_eq!(vaapi_policy.packet_ring_extra_hw_frames(), 2);
+        assert_eq!(vaapi_policy.packet_ring_surface_savings(), 6);
+        assert_eq!(
+            DecodeResourcePolicy::for_backend(DecodeBackend::Cuda).packet_ring_surface_savings(),
+            0
         );
     }
 

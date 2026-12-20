@@ -1001,6 +1001,16 @@ pub trait FrameSource: Send {
         0
     }
 
+    /// Estimated combined GPU/unified memory (bytes) required by concurrent
+    /// analysis and render decoders when [`Self::enable_packet_ring`] is active.
+    ///
+    /// Defaults to `2 * estimated_decoder_memory_bytes()`. Sources whose
+    /// synchronous packet-ring decoders allocate fewer queued hardware surfaces
+    /// than buffered streaming decoders override this to match their actual pool.
+    fn estimated_packet_ring_decoder_memory_bytes(&self) -> usize {
+        self.estimated_decoder_memory_bytes().saturating_mul(2)
+    }
+
     /// Configure an optional pixel-delivery cadence for analysis passes.
     ///
     /// When `stride > 1`, implementations that decode sequentially may deliver

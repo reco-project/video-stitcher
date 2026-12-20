@@ -128,7 +128,7 @@ struct Probe {
     #[cfg(feature = "gpu")]
     camera_supports_hw: Vec<bool>,
     #[cfg(feature = "gpu")]
-    camera_hw_pool_bytes: Vec<Option<usize>>,
+    camera_hw_pool_info: Vec<Option<(usize, usize)>>,
     #[cfg(feature = "gpu")]
     any_hw_decoder: bool,
     full_range: bool,
@@ -239,7 +239,7 @@ impl Probe {
         #[cfg(feature = "gpu")]
         camera_supports_hw.push(first_supports_hw);
         #[cfg(feature = "gpu")]
-        let mut camera_hw_pool_bytes = Vec::with_capacity(inputs.len());
+        let mut camera_hw_pool_info = Vec::with_capacity(inputs.len());
         #[cfg(feature = "gpu")]
         let mut any_hw_decoder = first_supports_hw;
         let full_range = decoder.is_full_range();
@@ -263,7 +263,7 @@ impl Probe {
                 Some(gpu) => probe_camera_native(&mut decoder, gpu, first_pixel_format, 0).err(),
                 None => Some("no GPU context supplied".into()),
             };
-            camera_hw_pool_bytes.push(decoder.hw_frames_pool_bytes());
+            camera_hw_pool_info.push(decoder.hw_frames_pool_info());
             res
         };
         #[cfg(not(feature = "gpu"))]
@@ -312,7 +312,7 @@ impl Probe {
                 {
                     native_fallback_reason = Some(reason);
                 }
-                camera_hw_pool_bytes.push(decoder.hw_frames_pool_bytes());
+                camera_hw_pool_info.push(decoder.hw_frames_pool_info());
             }
             #[cfg(not(feature = "gpu"))]
             let _ = cam;
@@ -369,7 +369,7 @@ impl Probe {
             #[cfg(feature = "gpu")]
             camera_supports_hw,
             #[cfg(feature = "gpu")]
-            camera_hw_pool_bytes,
+            camera_hw_pool_info,
             #[cfg(feature = "gpu")]
             any_hw_decoder,
             full_range,
@@ -772,6 +772,116 @@ impl FileSource {
         self.inputs.set_interrupted(flag);
     }
 
+    fn estimate_decoder_memory_bytes(&self, for_packet_ring: bool) -> usize {
+        let mut total = 0usize;
+        for (idx, &size) in self.probe.info.stream_sizes().iter().enumerate() {
+            #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+            let mut backend = self
+                .probe
+                .camera_backends
+                .get(idx)
+                .copied()
+                .unwrap_or(self.probe.backend);
+            #[cfg(feature = "gpu")]
+            let is_chained = self
+                .probe
+                .camera_is_chained
+                .get(idx)
+                .copied()
+                .unwrap_or(false);
+            // Single-segment software-only codecs (e.g. FFV1) do not allocate GPU
+            // decoder pools even when a hardware device context is attached. For
+            // chained inputs when hardware decode is allowed, later unprobed segments
+            // may switch to a hardware-decoded codec (e.g. FFV1 -> H.264), so reserve
+            // a conservative hardware working set instead of 0.
+            #[cfg(feature = "gpu")]
+            let supports_hw = self
+                .probe
+                .camera_supports_hw
+                .get(idx)
+                .copied()
+                .unwrap_or(false);
+            #[cfg(feature = "gpu")]
+            if !supports_hw {
+                if is_chained && self.probe.hw_allowed {
+                    if backend == DecodeBackend::Software {
+                        backend = if self.probe.backend != DecodeBackend::Software {
+                            self.probe.backend
+                        } else {
+                            crate::ffmpeg::decoder::catalog::current_platform_paths()
+                                .next()
+                                .map_or(DecodeBackend::Software, |p| p.backend)
+                        };
+                    }
+                } else {
+                    continue;
+                }
+            }
+            let ten_bit = self.probe.is_10bit.get(idx).copied().unwrap_or(false);
+            let policy = crate::ffmpeg::decoder::DecodeResourcePolicy::for_backend(backend);
+            // Packet-ring decoders request fewer `extra_hw_frames` than buffered streaming
+            // decoders, which only reduces allocations on guaranteed fixed pools (D3D11VA,
+            // or a verified live fixed `AVHWFramesContext` pool with `initial_pool_size > 0`).
+            // Unprobed or dynamic-pool VAAPI (e.g. FFmpeg 9+) keeps its conservative fallback.
+            #[cfg(feature = "gpu")]
+            let probed_ring_savings = if for_packet_ring {
+                policy.packet_ring_surface_savings()
+            } else {
+                0
+            };
+            let policy_ring_savings = if for_packet_ring && backend == DecodeBackend::D3d11va {
+                policy.packet_ring_surface_savings()
+            } else {
+                0
+            };
+            #[cfg(feature = "gpu")]
+            let policy_surfaces = if is_chained {
+                policy
+                    .max_chained_surfaces_per_camera(backend)
+                    .saturating_sub(policy_ring_savings)
+            } else {
+                policy
+                    .estimated_surfaces_per_camera
+                    .saturating_sub(policy_ring_savings)
+            };
+            #[cfg(not(feature = "gpu"))]
+            let policy_surfaces = policy
+                .estimated_surfaces_per_camera
+                .saturating_sub(policy_ring_savings);
+            let policy_bytes = policy.estimate_camera_working_set_bytes_for_surfaces(
+                size,
+                ten_bit,
+                policy_surfaces,
+            );
+            #[cfg(feature = "gpu")]
+            let cam_bytes = match self.probe.camera_hw_pool_info.get(idx).copied().flatten() {
+                Some((pool_surfaces, surface_bytes)) => {
+                    let effective_surfaces = pool_surfaces.saturating_sub(probed_ring_savings);
+                    let probed = effective_surfaces
+                        .saturating_mul(surface_bytes)
+                        .saturating_add(policy.estimated_fixed_bytes_per_camera);
+                    // Only treat `AVHWFramesContext::initial_pool_size` as an exact cap
+                    // on single-segment non-resizable pools (D3D11VA / VAAPI). Chained
+                    // inputs can open later segments with larger reference-frame pools,
+                    // and dynamic/resizable pools (CUDA / VideoToolbox) can grow beyond
+                    // `initial_pool_size`, so keep the conservative max there.
+                    let fixed_single_segment = !is_chained
+                        && matches!(backend, DecodeBackend::D3d11va | DecodeBackend::Vaapi);
+                    if fixed_single_segment {
+                        probed
+                    } else {
+                        probed.max(policy_bytes)
+                    }
+                }
+                None => policy_bytes,
+            };
+            #[cfg(not(feature = "gpu"))]
+            let cam_bytes = policy_bytes;
+            total = total.saturating_add(cam_bytes);
+        }
+        total
+    }
+
     fn ensure_started(&mut self) -> Result<(), SourceError> {
         if self.stream.is_none() {
             let inputs = self.inputs.clone();
@@ -1064,87 +1174,11 @@ impl FrameSource for FileSource {
     }
 
     fn estimated_decoder_memory_bytes(&self) -> usize {
-        let mut total = 0usize;
-        for (idx, &size) in self.probe.info.stream_sizes().iter().enumerate() {
-            #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
-            let mut backend = self
-                .probe
-                .camera_backends
-                .get(idx)
-                .copied()
-                .unwrap_or(self.probe.backend);
-            #[cfg(feature = "gpu")]
-            let is_chained = self
-                .probe
-                .camera_is_chained
-                .get(idx)
-                .copied()
-                .unwrap_or(false);
-            // Single-segment software-only codecs (e.g. FFV1) do not allocate GPU
-            // decoder pools even when a hardware device context is attached. For
-            // chained inputs when hardware decode is allowed, later unprobed segments
-            // may switch to a hardware-decoded codec (e.g. FFV1 -> H.264), so reserve
-            // a conservative hardware working set instead of 0.
-            #[cfg(feature = "gpu")]
-            let supports_hw = self
-                .probe
-                .camera_supports_hw
-                .get(idx)
-                .copied()
-                .unwrap_or(false);
-            #[cfg(feature = "gpu")]
-            if !supports_hw {
-                if is_chained && self.probe.hw_allowed {
-                    if backend == DecodeBackend::Software {
-                        backend = if self.probe.backend != DecodeBackend::Software {
-                            self.probe.backend
-                        } else {
-                            crate::ffmpeg::decoder::catalog::current_platform_paths()
-                                .next()
-                                .map_or(DecodeBackend::Software, |p| p.backend)
-                        };
-                    }
-                } else {
-                    continue;
-                }
-            }
-            let ten_bit = self.probe.is_10bit.get(idx).copied().unwrap_or(false);
-            let policy = crate::ffmpeg::decoder::DecodeResourcePolicy::for_backend(backend);
-            #[cfg(feature = "gpu")]
-            let policy_bytes = if is_chained {
-                policy.estimate_camera_working_set_bytes_for_surfaces(
-                    size,
-                    ten_bit,
-                    policy.max_chained_surfaces_per_camera(backend),
-                )
-            } else {
-                policy.estimate_camera_working_set_bytes(size, ten_bit)
-            };
-            #[cfg(not(feature = "gpu"))]
-            let policy_bytes = policy.estimate_camera_working_set_bytes(size, ten_bit);
-            #[cfg(feature = "gpu")]
-            let cam_bytes = match self.probe.camera_hw_pool_bytes.get(idx).copied().flatten() {
-                Some(probed) => {
-                    // Only treat `AVHWFramesContext::initial_pool_size` as an exact cap
-                    // on single-segment non-resizable pools (D3D11VA / VAAPI). Chained
-                    // inputs can open later segments with larger reference-frame pools,
-                    // and dynamic/resizable pools (CUDA / VideoToolbox) can grow beyond
-                    // `initial_pool_size`, so keep the conservative max there.
-                    let fixed_single_segment = !is_chained
-                        && matches!(backend, DecodeBackend::D3d11va | DecodeBackend::Vaapi);
-                    if fixed_single_segment {
-                        probed
-                    } else {
-                        probed.max(policy_bytes)
-                    }
-                }
-                None => policy_bytes,
-            };
-            #[cfg(not(feature = "gpu"))]
-            let cam_bytes = policy_bytes;
-            total = total.saturating_add(cam_bytes);
-        }
-        total
+        self.estimate_decoder_memory_bytes(false)
+    }
+
+    fn estimated_packet_ring_decoder_memory_bytes(&self) -> usize {
+        self.estimate_decoder_memory_bytes(true).saturating_mul(2)
     }
 
     fn set_analysis_stride(&mut self, stride: usize) {
