@@ -38,6 +38,7 @@ mod live_sync;
 /// Application policy for retained lookahead images.
 pub mod lookahead;
 pub mod output;
+pub mod project;
 pub mod source;
 pub mod system;
 pub mod window;

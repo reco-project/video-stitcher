@@ -180,7 +180,7 @@ fn preserve_unparseable_backup(path: &Path) -> Result<std::path::PathBuf, Calibr
     }
 }
 
-fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
