@@ -132,13 +132,31 @@ impl Session {
                     images, capture, ..
                 }) => {
                     #[cfg(feature = "gpu")]
-                    let native_reads = due
-                        .then(|| {
-                            self.executor.gpu().and_then(|e| {
-                                crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
-                            })
-                        })
-                        .flatten();
+                    let native_reads = if due {
+                        #[cfg(target_os = "linux")]
+                        let cuda_direct = matches!(
+                            images,
+                            crate::source::FrameSet::Native(crate::source::NativeFrameSet::Cuda(_))
+                        ) && self
+                            .detector
+                            .as_ref()
+                            .is_some_and(|d| d.prefers_cuda_nv12());
+                        #[cfg(not(target_os = "linux"))]
+                        let cuda_direct = false;
+                        if cuda_direct {
+                            None
+                        } else {
+                            match self.executor.gpu() {
+                                Some(e) => crate::gpu::importer::NativeImporter::begin_reads(
+                                    &e.gpu, &images,
+                                )
+                                .map_err(SessionError::ZeroCopy)?,
+                                None => None,
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let upload = if due {
                         self.prepare_immediate_native(&images, seq)?
                     } else {
@@ -464,9 +482,11 @@ impl Session {
                 }
 
                 #[cfg(feature = "gpu")]
-                let native_reads = self.executor.gpu().and_then(|e| {
-                    crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
-                });
+                let native_reads = match self.executor.gpu() {
+                    Some(e) => crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
+                        .map_err(SessionError::ZeroCopy)?,
+                    None => None,
+                };
                 let upload = self.prepare_immediate_native(&images, self.frame_count)?;
 
                 self.requested_world_pose = planned.world_pose;

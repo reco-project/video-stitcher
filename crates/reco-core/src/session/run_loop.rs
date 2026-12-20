@@ -894,44 +894,110 @@ impl Session {
                         0
                     };
 
-                    #[cfg(feature = "gpu")]
-                    let native_reads = self.executor.gpu().and_then(|e| {
-                        crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
-                    });
                     let seq = if lookahead == 0 {
                         self.frame_count
                     } else {
                         produce_count
                     };
 
-                    #[cfg(feature = "gpu")]
-                    let (upload, vram_slot) = if lookahead > 0 {
-                        let t0 = Instant::now();
-                        let slot = self.copy_to_vram_pool(&images, seq)?;
-                        (t0.elapsed(), slot)
+                    // Keep exclusive VK_QUEUE_FAMILY_EXTERNAL ownership while CUDA detectors
+                    // read mapped CUDA pointers; acquire into Vulkan only after CUDA detection
+                    // completes and before any Vulkan copy, wgpu detection, or render pass.
+                    #[cfg(all(feature = "gpu", target_os = "linux"))]
+                    let cuda_detect_first = matches!(
+                        images,
+                        FrameSet::Native(crate::source::NativeFrameSet::Cuda(_))
+                    ) && self
+                        .detector
+                        .as_ref()
+                        .is_some_and(|d| d.prefers_cuda_nv12());
+                    #[cfg(not(all(feature = "gpu", target_os = "linux")))]
+                    let cuda_detect_first = false;
+
+                    let (detect_res, upload, native_reads, vram_slot) = if cuda_detect_first {
+                        let detect_res =
+                            (|| -> Result<(WorldState, Duration, bool, Duration), SessionError> {
+                                let (expiry, det, det_ran) = self.run_source_detection(
+                                    &images,
+                                    seq,
+                                    capture.as_ref(),
+                                    frame_secs,
+                                )?;
+                                let t0 = Instant::now();
+                                let world = if lookahead > 0 || self.panner.is_some() {
+                                    self.update_trackers(seq, elapsed_ms)
+                                } else {
+                                    self.fresh_cameras.clear();
+                                    WorldState::default()
+                                };
+                                Ok((world, det, det_ran, expiry + t0.elapsed()))
+                            })();
+                        if let Err(err) = detect_res {
+                            return Err(err);
+                        }
+                        #[cfg(feature = "gpu")]
+                        let native_reads = match self.executor.gpu() {
+                            Some(e) => {
+                                crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
+                                    .map_err(SessionError::ZeroCopy)?
+                            }
+                            None => None,
+                        };
+                        #[cfg(not(feature = "gpu"))]
+                        let native_reads = ();
+                        #[cfg(feature = "gpu")]
+                        let (upload, vram_slot) = if lookahead > 0 {
+                            let t0 = Instant::now();
+                            let slot = self.copy_to_vram_pool(&images, seq)?;
+                            (t0.elapsed(), slot)
+                        } else {
+                            (self.prepare_immediate_native(&images, seq)?, None)
+                        };
+                        #[cfg(not(feature = "gpu"))]
+                        let (upload, vram_slot) = (Duration::ZERO, ());
+                        (detect_res, upload, native_reads, vram_slot)
                     } else {
-                        (self.prepare_immediate_native(&images, seq)?, None)
+                        #[cfg(feature = "gpu")]
+                        let native_reads = match self.executor.gpu() {
+                            Some(e) => {
+                                crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
+                                    .map_err(SessionError::ZeroCopy)?
+                            }
+                            None => None,
+                        };
+                        #[cfg(not(feature = "gpu"))]
+                        let native_reads = ();
+                        #[cfg(feature = "gpu")]
+                        let (upload, vram_slot) = if lookahead > 0 {
+                            let t0 = Instant::now();
+                            let slot = self.copy_to_vram_pool(&images, seq)?;
+                            (t0.elapsed(), slot)
+                        } else {
+                            (self.prepare_immediate_native(&images, seq)?, None)
+                        };
+                        #[cfg(not(feature = "gpu"))]
+                        let (upload, vram_slot) = (Duration::ZERO, ());
+                        let detect_res =
+                            (|| -> Result<(WorldState, Duration, bool, Duration), SessionError> {
+                                let (expiry, det, det_ran) = self.run_source_detection(
+                                    &images,
+                                    seq,
+                                    capture.as_ref(),
+                                    frame_secs,
+                                )?;
+                                let t0 = Instant::now();
+                                let world = if lookahead > 0 || self.panner.is_some() {
+                                    self.update_trackers(seq, elapsed_ms)
+                                } else {
+                                    self.fresh_cameras.clear();
+                                    WorldState::default()
+                                };
+                                Ok((world, det, det_ran, expiry + t0.elapsed()))
+                            })();
+                        (detect_res, upload, native_reads, vram_slot)
                     };
                     #[cfg(not(feature = "gpu"))]
-                    let upload = Duration::ZERO;
-
-                    let detect_res =
-                        (|| -> Result<(WorldState, Duration, bool, Duration), SessionError> {
-                            let (expiry, det, det_ran) = self.run_source_detection(
-                                &images,
-                                seq,
-                                capture.as_ref(),
-                                frame_secs,
-                            )?;
-                            let t0 = Instant::now();
-                            let world = if lookahead > 0 || self.panner.is_some() {
-                                self.update_trackers(seq, elapsed_ms)
-                            } else {
-                                self.fresh_cameras.clear();
-                                WorldState::default()
-                            };
-                            Ok((world, det, det_ran, expiry + t0.elapsed()))
-                        })();
+                    let _ = (native_reads, vram_slot);
                     let make_item = |detection_count,
                                      detections,
                                      detection,

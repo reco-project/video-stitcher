@@ -244,7 +244,7 @@ impl VramPool {
         gpu: &GpuContext,
         slot: usize,
         sources: &[(&wgpu::Texture, &wgpu::Texture)],
-    ) -> Result<(), String> {
+    ) -> Result<wgpu::SubmissionIndex, String> {
         let dst = &self.slots[slot];
         if sources.len() != dst.textures.len() {
             return Err(format!(
@@ -271,8 +271,8 @@ impl VramPool {
             enc.copy_texture_to_texture(y.as_image_copy(), dy.as_image_copy(), dy.size());
             enc.copy_texture_to_texture(uv.as_image_copy(), duv.as_image_copy(), duv.size());
         }
-        gpu.queue().submit(Some(enc.finish()));
-        Ok(())
+        let submission = gpu.queue().submit(Some(enc.finish()));
+        Ok(submission)
     }
 }
 
@@ -417,15 +417,38 @@ impl PreviewSlot {
 /// Pins borrowed native surfaces through GPU read completion, including early errors and unwinding.
 pub(crate) struct NativeReadGuard<'a> {
     #[cfg(target_os = "linux")]
-    device: Option<wgpu::Device>,
+    gpu: Option<GpuContext>,
+    #[cfg(target_os = "linux")]
+    leases: &'a [reco_interop::cuda_lease::CudaLease],
     _frame: PhantomData<&'a FrameSet>,
 }
 
 impl NativeReadGuard<'_> {
+    #[cfg(target_os = "linux")]
+    fn release_and_wait(&mut self) -> Result<(), String> {
+        let Some(gpu) = self.gpu.take() else {
+            return Ok(());
+        };
+        let shared: Vec<&reco_interop::vulkan::SharedTexture> = self
+            .leases
+            .iter()
+            .flat_map(|lease| lease.shared_textures())
+            .collect();
+        let res = reco_interop::vulkan::release_shared_textures_to_external(&gpu, &shared)
+            .map_err(|e| format!("CUDA/Vulkan release barrier: {e}"))
+            .and_then(|sub| reco_interop::gpu::wait_for_submission(&gpu, sub));
+        if res.is_err() {
+            for lease in self.leases {
+                lease.quarantine();
+            }
+        }
+        res
+    }
+
     pub(crate) fn finish(#[allow(unused_mut)] mut self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
-        if let Some(device) = self.device.take() {
-            reco_interop::gpu::wait_for_reads(&device)?;
+        {
+            self.release_and_wait()?;
         }
         Ok(())
     }
@@ -434,9 +457,7 @@ impl NativeReadGuard<'_> {
 impl Drop for NativeReadGuard<'_> {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        if let Some(device) = self.device.take()
-            && let Err(e) = reco_interop::gpu::wait_for_reads(&device)
-        {
+        if let Err(e) = self.release_and_wait() {
             log::error!("{e}");
         }
     }
@@ -646,16 +667,23 @@ impl NativeImporter {
     pub(crate) fn begin_reads<'a>(
         gpu: &GpuContext,
         frame: &'a FrameSet,
-    ) -> Option<NativeReadGuard<'a>> {
+    ) -> Result<Option<NativeReadGuard<'a>>, String> {
         let _ = (gpu, frame);
         #[cfg(target_os = "linux")]
-        if matches!(frame, FrameSet::Native(NativeFrameSet::Cuda(_))) {
-            return Some(NativeReadGuard {
-                device: Some(gpu.device().clone()),
+        if let FrameSet::Native(NativeFrameSet::Cuda(leases)) = frame {
+            let shared: Vec<&reco_interop::vulkan::SharedTexture> = leases
+                .iter()
+                .flat_map(|lease| lease.shared_textures())
+                .collect();
+            reco_interop::vulkan::acquire_shared_textures_from_external(gpu, &shared)
+                .map_err(|e| format!("CUDA/Vulkan acquire barrier: {e}"))?;
+            return Ok(Some(NativeReadGuard {
+                gpu: Some(gpu.clone()),
+                leases,
                 _frame: PhantomData,
-            });
+            }));
         }
-        None
+        Ok(None)
     }
 
     #[cfg(any(
@@ -763,11 +791,14 @@ impl NativeImporter {
             .free
             .pop_front()
             .ok_or_else(|| format!("VRAM pool exhausted ({} slots)", pool.slots.len()))?;
-        if let Err(e) = pool.copy_from_textures(gpu, slot, cameras) {
-            pool.free.push_back(slot);
-            return Err(e);
-        }
-        if let Err(e) = reco_interop::gpu::wait_for_reads(gpu.device()) {
+        let submission = match pool.copy_from_textures(gpu, slot, cameras) {
+            Ok(sub) => sub,
+            Err(e) => {
+                pool.free.push_back(slot);
+                return Err(e);
+            }
+        };
+        if let Err(e) = reco_interop::gpu::wait_for_submission(gpu, submission) {
             pool.free.push_back(slot);
             return Err(e);
         }
@@ -1137,6 +1168,46 @@ impl NativeImporter {
                             img.cuda_frame().rotation,
                         )?;
                     }
+                    // Unwind- and error-safe ownership guard: guarantees acquired CUDA
+                    // leases are either released back to VK_QUEUE_FAMILY_EXTERNAL and
+                    // waited on, or quarantined so producers never reuse them after a
+                    // copy error, device loss, or panic unwind.
+                    struct PreviewCudaGuard<'a> {
+                        gpu: &'a GpuContext,
+                        images: Option<Vec<reco_interop::cuda_lease::CudaLease>>,
+                    }
+                    impl Drop for PreviewCudaGuard<'_> {
+                        fn drop(&mut self) {
+                            let Some(images) = self.images.take() else {
+                                return;
+                            };
+                            let shared: Vec<&reco_interop::vulkan::SharedTexture> =
+                                images.iter().flat_map(|i| i.shared_textures()).collect();
+                            let released =
+                                reco_interop::vulkan::release_shared_textures_to_external(
+                                    self.gpu, &shared,
+                                )
+                                .map_err(|e| e.to_string())
+                                .and_then(|sub| {
+                                    reco_interop::gpu::wait_for_submission(self.gpu, sub)
+                                });
+                            if released.is_err() {
+                                for img in &images {
+                                    img.quarantine();
+                                }
+                            }
+                            drop(images);
+                        }
+                    }
+
+                    let shared: Vec<&reco_interop::vulkan::SharedTexture> =
+                        images.iter().flat_map(|i| i.shared_textures()).collect();
+                    reco_interop::vulkan::acquire_shared_textures_from_external(gpu, &shared)
+                        .map_err(|e| invalid(format!("CUDA/Vulkan acquire barrier: {e}")))?;
+                    let mut guard = PreviewCudaGuard {
+                        gpu,
+                        images: Some(images),
+                    };
                     let slot = self.copy_native_preview(
                         index,
                         gpu,
@@ -1144,9 +1215,36 @@ impl NativeImporter {
                         sampler,
                         sizes,
                         &formats,
-                        images.iter().map(|i| i.textures()),
+                        guard
+                            .images
+                            .as_ref()
+                            .expect("preview CUDA leases live")
+                            .iter()
+                            .map(|i| i.textures()),
                     )?;
-                    gpu.queue().on_submitted_work_done(move || drop(images));
+                    {
+                        let imgs = guard.images.as_ref().expect("preview CUDA leases live");
+                        let shared: Vec<&reco_interop::vulkan::SharedTexture> =
+                            imgs.iter().flat_map(|i| i.shared_textures()).collect();
+                        reco_interop::vulkan::release_shared_textures_to_external(gpu, &shared)
+                            .map_err(|e| invalid(format!("CUDA/Vulkan release barrier: {e}")))?;
+                    }
+                    let images = guard.images.take().expect("disarm preview CUDA guard");
+                    let gpu_for_cb = gpu.clone();
+                    gpu.queue().on_submitted_work_done(move || {
+                        if gpu_for_cb.is_device_lost() {
+                            for img in &images {
+                                img.quarantine();
+                            }
+                        } else {
+                            for img in &images {
+                                if img.is_retired() {
+                                    img.quarantine();
+                                }
+                            }
+                        }
+                        drop(images);
+                    });
                     self.wake_completion(gpu);
                     slot
                 }

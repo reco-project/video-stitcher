@@ -963,7 +963,16 @@ impl VideoDecoder {
 
     pub(crate) fn has_b_frames(&self) -> bool {
         // SAFETY: `self.decoder` owns a live `AVCodecContext`.
-        unsafe { (*self.decoder.as_ptr()).has_b_frames > 0 }
+        let ctx_delay = unsafe { (*self.decoder.as_ptr()).has_b_frames > 0 };
+        let stream_delay = self
+            .input
+            .as_ref()
+            .and_then(|input| input.stream(self.video_stream_index))
+            .is_some_and(|stream| {
+                // SAFETY: `stream.parameters()` borrows live `AVCodecParameters`.
+                unsafe { (*stream.parameters().as_ptr()).video_delay > 0 }
+            });
+        ctx_delay || stream_delay
     }
 
     pub(crate) fn validate_expected_layout(

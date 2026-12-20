@@ -1726,3 +1726,207 @@ fn analysis_stride_skips_non_due_delivery_and_restores_on_rewind() {
         Some(AnalysisFrame::Frame(f)) if decode_index(&f, 0) == 2
     ));
 }
+
+#[test]
+fn sparse_pass1_keyframe_skip_reduces_decode_and_matches_dense_oracle() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_a = dir.path().join("left_a.mp4");
+    let left_b = dir.path().join("left_b.mp4");
+    let right_a = dir.path().join("right_a.mp4");
+    let right_short = dir.path().join("right_short.mp4");
+    let bframes_clip = dir.path().join("bframes.mp4");
+
+    // Closed-GOP 15-frame clips (no B-frames) for exact sparse keyframe jumping.
+    write_indexed(
+        &left_a,
+        "libx264",
+        90,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    write_indexed(
+        &left_b,
+        "libx264",
+        60,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        100,
+    );
+    write_indexed(
+        &right_a,
+        "libx264",
+        90,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        200,
+    );
+    write_indexed(
+        &right_short,
+        "libx264",
+        70,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        300,
+    );
+    // B-frame clip (2 B-frames, no b-adapt) must stay strictly dense with exact parity.
+    write_indexed(
+        &bframes_clip,
+        "libx264",
+        60,
+        15,
+        2,
+        &[
+            ("preset", "superfast"),
+            ("crf", "14"),
+            ("x264-params", "scenecut=0:bframes=2:b-adapt=0"),
+        ],
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        40,
+    );
+
+    let verify_sparse = |inputs: &[FileInput],
+                         sync: FrameSync,
+                         start: u64,
+                         stride: usize,
+                         max_decode_pct: Option<u64>,
+                         expect_dense: bool| {
+        let (_, oracle) = drain_sequential_oracle(inputs, sync);
+        let expected_slice = &oracle[start as usize..];
+
+        let mut src = FileSource::open_host(inputs, sync, true).unwrap();
+        src.set_analysis_stride(stride);
+        if start > 0 {
+            src.seek_exact(start).unwrap();
+        }
+        let mut total = 0usize;
+        let mut delivered = 0usize;
+        let mut skipped = 0usize;
+        while let Some(item) = src.next_analysis_frame().unwrap() {
+            let expected_due = total.is_multiple_of(stride);
+            match item {
+                AnalysisFrame::Frame(frame) => {
+                    assert!(expected_due, "unexpected Frame at offset {total}");
+                    assert_eq!(
+                        snapshot_yuv420p(&frame),
+                        expected_slice[total],
+                        "due frame mismatch at offset {total} (start={start}, stride={stride})"
+                    );
+                    delivered += 1;
+                }
+                AnalysisFrame::Skipped { .. } => {
+                    assert!(!expected_due, "unexpected Skipped at due offset {total}");
+                    skipped += 1;
+                }
+            }
+            total += 1;
+        }
+        assert_eq!(total, expected_slice.len());
+        assert_eq!(delivered + skipped, total);
+        let (decoded, _) = src.inputs.take_seek_stats();
+        let dense_floor = (expected_slice.len() * inputs.len()) as u64;
+        if let Some(pct) = max_decode_pct {
+            assert!(
+                decoded * 100 <= dense_floor * pct,
+                "expected sparse Pass 1 decoded <= {pct}% of dense: decoded={decoded}, dense_floor={dense_floor}"
+            );
+        }
+        if expect_dense {
+            assert!(
+                decoded >= dense_floor,
+                "expected dense Pass 1 without sparse jumps: decoded={decoded}, dense_floor={dense_floor}"
+            );
+        }
+    };
+
+    // 1. Equal-length stereo, stride == GOP (15) with sync_offset = 0, +5, -4 and non-zero start.
+    let stereo = [
+        FileInput::single(left_a.clone()),
+        FileInput::single(right_a.clone()),
+    ];
+    for (offset, start, stride, max_pct) in [
+        (0_i64, 0_u64, 15_usize, Some(25)),
+        (5, 0, 15, Some(45)),
+        (-4, 3, 15, Some(60)),
+        (0, 0, 10, None),
+    ] {
+        verify_sparse(
+            &stereo,
+            FrameSync::new(offset, 0.0).unwrap(),
+            start,
+            stride,
+            max_pct,
+            false,
+        );
+    }
+
+    // 2. Unequal camera lengths (90 vs 70 frames) with stride == 15.
+    let unequal = [
+        FileInput::single(left_a.clone()),
+        FileInput::single(right_short),
+    ];
+    verify_sparse(&unequal, FrameSync::ZERO, 0, 15, Some(30), false);
+
+    // 3. Multi-segment chained input (90 + 60 = 150 frames) with stride == 15.
+    let chained = [FileInput::from_segments(vec![left_a, left_b]).unwrap()];
+    verify_sparse(&chained, FrameSync::ZERO, 0, 15, Some(30), false);
+
+    // 4. B-frame clip stays strictly dense (zero sparse jumps) with exact parity.
+    let bframes = [FileInput::single(bframes_clip)];
+    verify_sparse(&bframes, FrameSync::ZERO, 0, 15, None, true);
+
+    // 5. Intra-refresh clip (`bframes=0`, gradual recovery) fails PTS landing check,
+    //    falls back to dense decoding, and preserves all 90 frames with exact parity.
+    let intra_refresh = dir.path().join("intra_refresh.mp4");
+    write_indexed(
+        &intra_refresh,
+        "libx264",
+        90,
+        15,
+        0,
+        &[
+            ("preset", "ultrafast"),
+            ("crf", "14"),
+            (
+                "x264-params",
+                "intra-refresh=1:keyint=15:scenecut=0:bframes=0:ref=1",
+            ),
+        ],
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        50,
+    );
+    verify_sparse(
+        &[FileInput::single(intra_refresh)],
+        FrameSync::ZERO,
+        0,
+        15,
+        None,
+        true,
+    );
+}
