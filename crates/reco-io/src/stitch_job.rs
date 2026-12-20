@@ -363,7 +363,7 @@ pub struct StitchConfig {
     /// Lookahead buffer depth in seconds (`0.0` = disabled).
     pub lookahead_secs: f64,
     /// Lookahead execution policy (`Auto`, `InMemory`, or `TwoPass`).
-    pub lookahead_mode: reco_core::session::LookaheadMode,
+    pub lookahead_policy: reco_core::session::LookaheadPolicy,
     /// Optional retained lookahead image memory allowance override in bytes.
     pub lookahead_memory_bytes: Option<usize>,
     /// Optional JSONL path for [`crate::jsonl_sink::JsonlSink`] pipeline events.
@@ -457,11 +457,11 @@ impl StitchResult {
     }
 
     /// Active lookahead execution strategy resolved for this job.
-    pub fn lookahead_strategy(&self) -> reco_core::session::LookaheadStrategy {
+    pub fn lookahead_mode(&self) -> reco_core::session::LookaheadMode {
         self.export_report
             .as_ref()
-            .map_or(reco_core::session::LookaheadStrategy::Disabled, |r| {
-                r.lookahead_strategy
+            .map_or(reco_core::session::LookaheadMode::Disabled, |r| {
+                r.lookahead_mode
             })
     }
 }
@@ -812,31 +812,57 @@ pub fn run_stitch_job(
         // Resolve and admit lookahead storage after opening encoders in memory (so
         // encoder and replay GPU allocations are already reflected in free headroom)
         // and still before creating or truncating any output file.
-        {
-            use reco_core::session::LookaheadMode;
-            let clamp_network_mode = |mode: LookaheadMode| -> Result<LookaheadMode, StitchError> {
-                if !network_egress {
-                    return Ok(mode);
-                }
-                match mode {
-                    LookaheadMode::TwoPass => Err(StitchError::Other(
-                        "two-pass lookahead is incompatible with live network streaming; \
-                         use --lookahead-mode in-memory or reduce --lookahead"
-                            .into(),
-                    )),
-                    LookaheadMode::Auto | LookaheadMode::InMemory => Ok(LookaheadMode::InMemory),
-                }
-            };
+        let network_auto_fallback = {
+            use reco_core::session::LookaheadPolicy;
+            let clamp_network_policy =
+                |policy: LookaheadPolicy| -> Result<(LookaheadPolicy, bool), StitchError> {
+                    if !network_egress {
+                        return Ok((policy, false));
+                    }
+                    match policy {
+                        LookaheadPolicy::TwoPass => Err(StitchError::Other(
+                            "two-pass lookahead is incompatible with live network streaming; \
+                             use --lookahead-mode in-memory, packet-ring, or reduce --lookahead"
+                                .into(),
+                        )),
+                        // Single-pass `Auto` on network egress tries `InMemory`, then
+                        // `PacketRing` if supported, never rewinding into `TwoPass`.
+                        LookaheadPolicy::Auto => Ok((LookaheadPolicy::InMemory, true)),
+                        LookaheadPolicy::InMemory => Ok((LookaheadPolicy::InMemory, false)),
+                        LookaheadPolicy::PacketRing => Ok((LookaheadPolicy::PacketRing, false)),
+                    }
+                };
             if config.lookahead_secs > 0.0 {
-                let effective_mode = clamp_network_mode(config.lookahead_mode)?;
-                session.set_lookahead_mode(effective_mode);
+                let (effective_policy, net_auto) = clamp_network_policy(config.lookahead_policy)?;
+                session.set_lookahead_policy(effective_policy);
+
+                let ring_budget = match crate::lookahead::packet_ring_budget(
+                    config.lookahead_memory_bytes,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(reason) if effective_policy == LookaheadPolicy::PacketRing => {
+                        return Err(StitchError::Other(reason));
+                    }
+                    Err(reason) => {
+                        log::info!(
+                            "Lookahead packet-ring budget unavailable ({reason}); disabling packet-ring fallback"
+                        );
+                        0
+                    }
+                };
+                session.set_packet_ring_budget(ring_budget);
 
                 let frames = (config.lookahead_secs * info.fps).round() as usize;
-                let can_auto_fallback = effective_mode == LookaheadMode::Auto
+                let can_auto_fallback = (effective_policy == LookaheadPolicy::Auto || net_auto)
                     && config.lookahead_memory_bytes.is_none()
-                    && !source.is_live()
-                    && source.seek_position().is_some();
-                let budget = if effective_mode == LookaheadMode::TwoPass {
+                    && (source.supports_packet_ring()
+                        || (!network_egress
+                            && !source.is_live()
+                            && source.seek_position().is_some()));
+                let budget = if matches!(
+                    effective_policy,
+                    LookaheadPolicy::TwoPass | LookaheadPolicy::PacketRing
+                ) {
                     0
                 } else {
                     let res = match source.is_gpu_resident() {
@@ -852,7 +878,7 @@ pub fn run_stitch_job(
                         Ok(bytes) => bytes,
                         Err(reason) if can_auto_fallback => {
                             log::info!(
-                                "Lookahead in-memory budget unavailable ({reason}); using two-pass execution"
+                                "Lookahead in-memory budget unavailable ({reason}); using fallback lookahead mode"
                             );
                             0
                         }
@@ -860,23 +886,42 @@ pub fn run_stitch_job(
                     }
                 };
                 session.set_lookahead(frames, budget);
+                net_auto
             } else {
-                let effective_mode = clamp_network_mode(session.lookahead_mode())?;
-                session.set_lookahead_mode(effective_mode);
+                let (effective_policy, net_auto) =
+                    clamp_network_policy(session.lookahead_policy())?;
+                session.set_lookahead_policy(effective_policy);
+                if let Some(explicit) = config.lookahead_memory_bytes {
+                    let ring_budget = match crate::lookahead::packet_ring_budget(Some(explicit)) {
+                        Ok(bytes) => bytes,
+                        Err(reason) if effective_policy == LookaheadPolicy::PacketRing => {
+                            return Err(StitchError::Other(reason));
+                        }
+                        Err(_) => 0,
+                    };
+                    session.set_packet_ring_budget(ring_budget);
+                }
+                net_auto
+            }
+        };
+        if let Err(err) = session.prepare_lookahead(source.as_ref()) {
+            if network_auto_fallback && source.supports_packet_ring() {
+                session.set_lookahead_policy(reco_core::session::LookaheadPolicy::PacketRing);
+                session.prepare_lookahead(source.as_ref())?;
+            } else {
+                return Err(err.into());
             }
         }
-        session.prepare_lookahead(source.as_ref())?;
-        if session.lookahead_strategy() != reco_core::session::LookaheadStrategy::Disabled {
-            log::info!(
-                "Lookahead execution strategy: {}",
-                session.lookahead_strategy()
-            );
+        if session.lookahead_mode() != reco_core::session::LookaheadMode::Disabled {
+            log::info!("Lookahead execution mode: {}", session.lookahead_mode());
         }
 
         if file_source && start_frame > 0 {
             source.seek_exact(start_frame)?;
         }
-        source.start_decoding();
+        if session.lookahead_mode() != reco_core::session::LookaheadMode::PacketRing {
+            source.start_decoding();
+        }
 
         if !file_source {
             for skipped in 0..start_frame {
@@ -4098,7 +4143,7 @@ mod tests {
 
     #[test]
     fn two_pass_lookahead_file_source_auto_fallback_replay_and_rtmp_guards() {
-        use reco_core::session::{LookaheadMode, LookaheadStrategy};
+        use reco_core::session::{LookaheadMode, LookaheadPolicy};
 
         let dir = tempfile::tempdir().unwrap();
         let clip_a = dir.path().join("cam_a.mp4");
@@ -4158,7 +4203,7 @@ mod tests {
                 window: ProcessingWindow::from_bounds(Some(0.1), None).unwrap(),
                 max_frames: Some(5),
                 lookahead_secs: 0.1,
-                lookahead_mode: LookaheadMode::Auto,
+                lookahead_policy: LookaheadPolicy::Auto,
                 lookahead_memory_bytes: Some(1),
                 replay: Some(replay_cfg),
                 ..Default::default()
@@ -4168,18 +4213,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res.frames_processed, 5);
-        assert_eq!(res.lookahead_strategy(), LookaheadStrategy::TwoPass);
+        assert_eq!(res.lookahead_mode(), LookaheadMode::TwoPass);
         assert_eq!(
-            res.export_report.as_ref().unwrap().lookahead_strategy,
-            LookaheadStrategy::TwoPass
+            res.export_report.as_ref().unwrap().lookahead_mode,
+            LookaheadMode::TwoPass
         );
         assert_eq!(
-            res.benchmark
-                .as_ref()
-                .unwrap()
-                .performance
-                .lookahead_strategy,
-            LookaheadStrategy::TwoPass
+            res.benchmark.as_ref().unwrap().performance.lookahead_mode,
+            LookaheadMode::TwoPass
         );
 
         let count_frames = |path: &std::path::Path| -> u64 {
@@ -4219,7 +4260,7 @@ mod tests {
                 window: ProcessingWindow::from_bounds(Some(0.1), None).unwrap(),
                 max_frames: Some(5),
                 lookahead_secs: 0.1,
-                lookahead_mode: LookaheadMode::InMemory,
+                lookahead_policy: LookaheadPolicy::InMemory,
                 lookahead_memory_bytes: Some(16 * 1024 * 1024),
                 replay: Some(replay_mem_cfg),
                 ..Default::default()
@@ -4228,11 +4269,99 @@ mod tests {
             &interrupted,
         )
         .unwrap();
-        assert_eq!(res_mem.lookahead_strategy(), LookaheadStrategy::InMemory);
+        assert_eq!(res_mem.lookahead_mode(), LookaheadMode::InMemory);
         assert_eq!(
             count_frames(&replay_mem),
             5,
             "InMemory CPU replay must also stay bounded to frame_limit"
+        );
+
+        // 1c. PacketRing mode runs single-pass with non-zero start window, bounded replay,
+        //     and reports LookaheadMode::PacketRing across result, export report, and benchmark.
+        let out_pr = dir.path().join("packet_ring.mp4");
+        let replay_pr = dir.path().join("packet_ring_replay.mkv");
+        let mut replay_pr_cfg = ReplayConfig::new(&replay_pr);
+        replay_pr_cfg.encoder.inner.software_only = true;
+        replay_pr_cfg.encoder.inner.preset = Some("ultrafast".into());
+        let res_pr = run_stitch_job(
+            SourceSpec::stereo_files(clip_a.as_path(), clip_b.as_path()).into(),
+            stereo_cal(64, 36).into(),
+            &out_pr,
+            StitchConfig {
+                cpu_stitch: true,
+                codec: Some(Codec::H264),
+                preset: Some("ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 36,
+                    fixed_pose: None,
+                },
+                window: ProcessingWindow::from_bounds(Some(0.1), None).unwrap(),
+                max_frames: Some(5),
+                lookahead_secs: 0.1,
+                lookahead_policy: LookaheadPolicy::PacketRing,
+                lookahead_memory_bytes: Some(16 * 1024 * 1024),
+                replay: Some(replay_pr_cfg),
+                ..Default::default()
+            },
+            StitchHooks::default(),
+            &interrupted,
+        )
+        .unwrap();
+        assert_eq!(res_pr.frames_processed, 5);
+        assert_eq!(res_pr.lookahead_mode(), LookaheadMode::PacketRing);
+        assert_eq!(
+            res_pr.export_report.as_ref().unwrap().lookahead_mode,
+            LookaheadMode::PacketRing
+        );
+        assert_eq!(
+            res_pr
+                .benchmark
+                .as_ref()
+                .unwrap()
+                .performance
+                .lookahead_mode,
+            LookaheadMode::PacketRing
+        );
+        assert_eq!(
+            count_frames(&replay_pr),
+            5,
+            "PacketRing CPU replay must record render cursor frames only"
+        );
+
+        // 1d. Hook-enabled PacketRing (with lookahead_secs=0) still honors explicit
+        //     lookahead_memory_bytes override and rejects a 1-byte ring budget.
+        let hook_err = run_stitch_job(
+            SourceSpec::stereo_files(clip_a.as_path(), clip_b.as_path()).into(),
+            stereo_cal(64, 36).into(),
+            dir.path().join("hook_tiny_ring.mp4"),
+            StitchConfig {
+                cpu_stitch: true,
+                codec: Some(Codec::H264),
+                preset: Some("ultrafast".into()),
+                geometry: OutputGeometry::Fixed {
+                    width: 64,
+                    height: 36,
+                    fixed_pose: None,
+                },
+                lookahead_secs: 0.0,
+                lookahead_memory_bytes: Some(1),
+                ..Default::default()
+            },
+            StitchHooks {
+                on_session: Some(Box::new(|session, _| {
+                    session.set_lookahead(3, 1);
+                    session.set_lookahead_policy(LookaheadPolicy::PacketRing);
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+            &interrupted,
+        )
+        .unwrap_err();
+        assert!(
+            hook_err.to_string().contains("packet-ring"),
+            "expected packet-ring budget rejection, got: {hook_err}"
         );
 
         // 2. Live network egress (both --stream-url tee and direct rtmp:// output) rejects
@@ -4247,7 +4376,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            for mode in [LookaheadMode::TwoPass, LookaheadMode::Auto] {
+            for policy in [LookaheadPolicy::TwoPass, LookaheadPolicy::Auto] {
                 let err = run_stitch_job(
                     SourceSpec::stereo_files(clip_a.as_path(), clip_b.as_path()).into(),
                     stereo_cal(64, 36).into(),
@@ -4263,7 +4392,7 @@ mod tests {
                             fixed_pose: None,
                         },
                         lookahead_secs: 0.2,
-                        lookahead_mode: mode,
+                        lookahead_policy: policy,
                         lookahead_memory_bytes: Some(1),
                         ..Default::default()
                     },
@@ -4273,7 +4402,7 @@ mod tests {
                 .unwrap_err();
                 assert!(
                     err.to_string().contains("lookahead") || err.to_string().contains("two-pass"),
-                    "unexpected network lookahead error (case={idx}, mode={mode}): {err}"
+                    "unexpected network lookahead error (case={idx}, policy={policy}): {err}"
                 );
                 if idx == 0 {
                     assert!(

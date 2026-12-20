@@ -54,7 +54,13 @@ AI tracking lookahead buffers `N + 1` decoded frames ahead of the virtual camera
 - **Unified memory (Apple Silicon):** Caps against both Metal's working-set headroom (`min(free - 512 MiB, 70% working set)`) and host memory headroom (`min(25% total, 50% available, available - 2 GiB)`).
 - **Host-RAM lookahead:** Caps at `50%` of available RAM (respecting Linux cgroup memory limits) and charges retained frames as they enter the buffer (`crates/reco-io/src/lookahead.rs`, `crates/reco-core/src/session/run_loop.rs`).
 
-Under the default `--lookahead-mode auto` policy, when the requested window exceeds the retained-image allowance on a seekable offline input (without live RTMP egress), Reco automatically switches to **two-pass execution** (`two_pass`): Pass 1 decodes with O(1) pixel memory to compute the lookahead trajectory, rewinds the source, and Pass 2 decodes for stitching and encoding. Use `--lookahead-mode in-memory` to require single-pass buffering (failing upfront if the budget is exceeded) or `--lookahead-mode two-pass` to force two-pass execution. Live and non-seekable sources cannot rewind and fail upfront when their retained-image allowance is exceeded rather than silently shortening lookahead. The active strategy (`disabled`, `in_memory`, or `two_pass`) is reported in logs, `ExportReport`, and `ExportBenchmarkReport`.
+Under the default `--lookahead-mode auto` policy, Reco selects the lowest-overhead execution mode that fits the available memory budgets (verified in `crates/reco-core/src/session/tests.rs` and `crates/reco-io/src/packet_ring.rs`):
+
+1. **`in_memory`** — retains `N + 1` decoded frames in VRAM or host RAM for single-decode execution when the window fits within the retained-image allowance (after reserving active decoder working-set memory).
+2. **`packet_ring`** — single-pass compressed packet ring on file sources: demuxes each recording once into refcounted compressed packets bounded in host RAM (capped automatically at `min(50% available RAM, 512 MiB)`), runs a leading analysis cursor and a delayed render cursor without rewinding, and requires VRAM headroom for dual concurrent hardware decoders.
+3. **`two_pass`** — offline seekable fallback (when not streaming to live RTMP egress): Pass 1 decodes with O(1) pixel memory to compute the lookahead trajectory, rewinds the source, and Pass 2 decodes for stitching and encoding.
+
+Use `--lookahead-mode in-memory`, `--lookahead-mode packet-ring`, or `--lookahead-mode two-pass` to require a specific mode upfront. Live and non-seekable sources cannot rewind and fail upfront when single-pass budgets are exceeded rather than silently shortening lookahead. The active mode (`disabled`, `in_memory`, `packet_ring`, or `two_pass`) is reported in logs, `ExportReport`, and `ExportBenchmarkReport`.
 
 ## Telemetry & Profiling
 

@@ -6,77 +6,88 @@ use std::str::FromStr;
 /// Caller policy controlling how lookahead executes when `lookahead_frames > 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LookaheadMode {
-    /// Use in-memory buffering when it fits within the RAM/VRAM allowance; automatically
-    /// fall back to two-pass execution when memory-constrained and the source can rewind.
+pub enum LookaheadPolicy {
+    /// Use in-memory buffering when it fits within the RAM/VRAM allowance; fall back
+    /// to the byte-bounded compressed packet ring when available and within budget,
+    /// then to two-pass execution on seekable offline inputs when constrained.
     #[default]
     Auto,
-    /// Require single-pass in-memory buffering; fail upfront if the requested window
-    /// exceeds the retained-image allowance.
+    /// Require single-pass in-memory decoded frame buffering; fail upfront if the
+    /// requested window exceeds the retained-image allowance.
     InMemory,
+    /// Require single-pass compressed packet-ring buffering (demux once, hold
+    /// compressed packets in RAM, decode with independent analysis and delayed render
+    /// cursors); fail upfront if unsupported or over budget.
+    PacketRing,
     /// Always use two-pass execution (Pass 1 analysis, rewind, Pass 2 render) with O(1)
     /// pixel memory; fail upfront if the source is live or cannot rewind.
     TwoPass,
 }
 
-impl LookaheadMode {
-    /// Canonical lowercase CLI/config token for this mode.
+impl LookaheadPolicy {
+    /// Canonical lowercase CLI/config token for this policy.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::InMemory => "in-memory",
+            Self::PacketRing => "packet-ring",
             Self::TwoPass => "two-pass",
         }
     }
 }
 
-impl fmt::Display for LookaheadMode {
+impl fmt::Display for LookaheadPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl FromStr for LookaheadMode {
+impl FromStr for LookaheadPolicy {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "in-memory" | "in_memory" | "memory" => Ok(Self::InMemory),
+            "packet-ring" | "packet_ring" | "compressed" => Ok(Self::PacketRing),
             "two-pass" | "two_pass" | "twopass" => Ok(Self::TwoPass),
             other => Err(format!(
-                "invalid lookahead mode '{other}' (expected auto, in-memory, or two-pass)"
+                "invalid lookahead mode '{other}' (expected auto, in-memory, packet-ring, or two-pass)"
             )),
         }
     }
 }
 
-/// Active lookahead execution strategy resolved for a session run.
+/// Active lookahead execution mode resolved for a session run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LookaheadStrategy {
+pub enum LookaheadMode {
     /// Lookahead disabled (`lookahead_frames == 0`).
     #[default]
     Disabled,
     /// Single-pass lookahead retaining `N + 1` decoded frame sets in RAM or VRAM.
     InMemory,
+    /// Single-pass lookahead retaining compressed packets in a byte-bounded RAM ring
+    /// with independent analysis and delayed render cursors.
+    PacketRing,
     /// Two-pass lookahead: Pass 1 decodes for AI tracking/panning with O(1) pixel
     /// memory, rewinds the source, and Pass 2 decodes for stitching and encoding.
     TwoPass,
 }
 
-impl LookaheadStrategy {
+impl LookaheadMode {
     /// Canonical snake_case label for logs, telemetry, and reports.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
             Self::InMemory => "in_memory",
+            Self::PacketRing => "packet_ring",
             Self::TwoPass => "two_pass",
         }
     }
 }
 
-impl fmt::Display for LookaheadStrategy {
+impl fmt::Display for LookaheadMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -150,6 +161,11 @@ pub(crate) const UNIFIED_TOTAL_BUDGET_FRACTION: f64 = 0.25;
 pub(crate) const UNIFIED_AVAILABLE_BUDGET_FRACTION: f64 = 0.50;
 #[cfg(any(feature = "gpu", test))]
 pub(crate) const UNIFIED_HOST_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Default host RAM cap for the compressed packet ring when no caller budget is set.
+pub(crate) const DEFAULT_PACKET_RING_BYTES: usize = 256 * 1024 * 1024;
+/// Minimum compressed packet-ring budget required to admit [`LookaheadMode::PacketRing`].
+pub(crate) const MIN_PACKET_RING_BYTES: usize = 1024 * 1024;
 
 #[cfg(any(feature = "gpu", test))]
 pub(crate) fn discrete_vram_budget_bytes(free_vram: u64, total_vram: u64) -> usize {
@@ -329,23 +345,29 @@ mod tests {
             (12.0 * GIB as f64 * DISCRETE_BUDGET_FRACTION) as usize
         );
 
-        // Mode parsing/display and strategy labels.
-        for (raw, mode) in [
-            ("auto", LookaheadMode::Auto),
-            ("in-memory", LookaheadMode::InMemory),
-            ("in_memory", LookaheadMode::InMemory),
-            ("memory", LookaheadMode::InMemory),
-            ("two-pass", LookaheadMode::TwoPass),
-            ("two_pass", LookaheadMode::TwoPass),
+        // Policy parsing/display and resolved mode labels.
+        for (raw, policy) in [
+            ("auto", LookaheadPolicy::Auto),
+            ("in-memory", LookaheadPolicy::InMemory),
+            ("in_memory", LookaheadPolicy::InMemory),
+            ("memory", LookaheadPolicy::InMemory),
+            ("packet-ring", LookaheadPolicy::PacketRing),
+            ("packet_ring", LookaheadPolicy::PacketRing),
+            ("compressed", LookaheadPolicy::PacketRing),
+            ("two-pass", LookaheadPolicy::TwoPass),
+            ("two_pass", LookaheadPolicy::TwoPass),
+            ("twopass", LookaheadPolicy::TwoPass),
         ] {
-            assert_eq!(raw.parse::<LookaheadMode>().unwrap(), mode);
+            assert_eq!(raw.parse::<LookaheadPolicy>().unwrap(), policy);
         }
-        assert!("bogus".parse::<LookaheadMode>().is_err());
-        assert_eq!(LookaheadMode::Auto.to_string(), "auto");
-        assert_eq!(LookaheadMode::InMemory.to_string(), "in-memory");
-        assert_eq!(LookaheadMode::TwoPass.to_string(), "two-pass");
-        assert_eq!(LookaheadStrategy::Disabled.to_string(), "disabled");
-        assert_eq!(LookaheadStrategy::InMemory.to_string(), "in_memory");
-        assert_eq!(LookaheadStrategy::TwoPass.to_string(), "two_pass");
+        assert!("bogus".parse::<LookaheadPolicy>().is_err());
+        assert_eq!(LookaheadPolicy::Auto.to_string(), "auto");
+        assert_eq!(LookaheadPolicy::InMemory.to_string(), "in-memory");
+        assert_eq!(LookaheadPolicy::PacketRing.to_string(), "packet-ring");
+        assert_eq!(LookaheadPolicy::TwoPass.to_string(), "two-pass");
+        assert_eq!(LookaheadMode::Disabled.to_string(), "disabled");
+        assert_eq!(LookaheadMode::InMemory.to_string(), "in_memory");
+        assert_eq!(LookaheadMode::PacketRing.to_string(), "packet_ring");
+        assert_eq!(LookaheadMode::TwoPass.to_string(), "two_pass");
     }
 }

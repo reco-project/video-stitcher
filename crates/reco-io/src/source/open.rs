@@ -372,6 +372,19 @@ impl FrameSource for OpenedSource {
     ) -> Result<Option<reco_core::source::AnalysisFrame>, SourceError> {
         self.as_source_mut().next_analysis_frame()
     }
+    fn supports_packet_ring(&self) -> bool {
+        self.as_source().supports_packet_ring()
+    }
+    fn enable_packet_ring(&mut self, max_compressed_bytes: usize) -> Result<(), SourceError> {
+        self.as_source_mut()
+            .enable_packet_ring(max_compressed_bytes)
+    }
+    fn disable_packet_ring(&mut self) {
+        self.as_source_mut().disable_packet_ring();
+    }
+    fn packet_ring_budget_full(&self) -> bool {
+        self.as_source().packet_ring_budget_full()
+    }
 }
 
 pub(super) fn open_spec(

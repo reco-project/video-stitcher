@@ -1016,6 +1016,31 @@ pub trait FrameSource: Send {
     fn next_analysis_frame(&mut self) -> Result<Option<AnalysisFrame>, SourceError> {
         Ok(self.next_frame()?.map(AnalysisFrame::Frame))
     }
+
+    /// Whether this source supports single-pass dual-cursor compressed packet-ring
+    /// lookahead via [`Self::enable_packet_ring`].
+    fn supports_packet_ring(&self) -> bool {
+        false
+    }
+
+    /// Activate single-pass dual-cursor compressed packet-ring mode capped at
+    /// `max_compressed_bytes`. Once enabled, [`Self::next_analysis_frame`] advances
+    /// the leading analysis cursor while [`Self::next_frame`] advances the delayed
+    /// render cursor from the same packet ring without rewinding.
+    fn enable_packet_ring(&mut self, _max_compressed_bytes: usize) -> Result<(), SourceError> {
+        Err(SourceError::Read {
+            reason: "compressed packet-ring lookahead is not supported by this source".into(),
+        })
+    }
+
+    /// Tear down any active compressed packet-ring state and release its decoders.
+    fn disable_packet_ring(&mut self) {}
+
+    /// Whether an active compressed packet ring has reached its byte budget while
+    /// buffered frames remain for the delayed render cursor to drain.
+    fn packet_ring_budget_full(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

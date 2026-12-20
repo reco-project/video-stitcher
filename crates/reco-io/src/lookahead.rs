@@ -71,6 +71,18 @@ pub fn native_image_budget(
     }
 }
 
+/// Upper bound for automatic host RAM sizing of the compressed packet ring.
+const MAX_AUTO_PACKET_RING_BYTES: usize = 512 * 1024 * 1024;
+
+/// Choose a host RAM cap for compressed packet-ring lookahead, preserving an
+/// explicit caller override and capping automatic sizing at 512 MiB.
+pub fn packet_ring_budget(explicit_bytes: Option<usize>) -> Result<usize, String> {
+    if let Some(bytes) = explicit_bytes {
+        return nonzero(bytes);
+    }
+    Ok(image_budget(None)?.min(MAX_AUTO_PACKET_RING_BYTES))
+}
+
 fn nonzero(bytes: usize) -> Result<usize, String> {
     if bytes == 0 {
         Err("no lookahead image-memory allowance is available; provide an explicit nonzero byte budget or disable lookahead".into())

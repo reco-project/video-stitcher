@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::Session;
 use super::types::{
-    FrameProgress, LookaheadMode, LookaheadStrategy, ProgressCallback, RunCompletion, RunPhase,
+    FrameProgress, LookaheadMode, LookaheadPolicy, ProgressCallback, RunCompletion, RunPhase,
     RunResult, SessionError,
 };
 use crate::detect::mapped_detection::MappedDetection;
@@ -21,9 +21,15 @@ enum InMemoryAdmission {
     InsufficientMemory(String),
 }
 
+enum PacketRingAdmission {
+    Fit(usize),
+    Unavailable(String),
+}
+
 enum AdmittedLookahead {
     Disabled,
     InMemory(ImageBudget),
+    PacketRing { max_bytes: usize },
     TwoPass { rewind_position: u64 },
 }
 
@@ -398,9 +404,70 @@ impl Session {
         Ok(InMemoryAdmission::Fit(budget))
     }
 
-    fn set_active_lookahead_strategy(&mut self, strategy: LookaheadStrategy) {
-        self.lookahead_strategy = strategy;
-        self.telemetry.set_lookahead_strategy(strategy);
+    fn try_admit_packet_ring(
+        &mut self,
+        source: &dyn FrameSource,
+    ) -> Result<PacketRingAdmission, SessionError> {
+        if !source.supports_packet_ring() {
+            return Ok(PacketRingAdmission::Unavailable(
+                "packet-ring lookahead is not supported by this source".into(),
+            ));
+        }
+        let max_bytes = self.packet_ring_memory_bytes;
+        if max_bytes < crate::lookahead::MIN_PACKET_RING_BYTES {
+            return Ok(PacketRingAdmission::Unavailable(format!(
+                "packet-ring lookahead requires at least {} bytes compressed budget, got {max_bytes}",
+                crate::lookahead::MIN_PACKET_RING_BYTES,
+            )));
+        }
+        #[cfg(feature = "gpu")]
+        if self.executor.gpu().is_some() {
+            let dual_decoder_reserve = source.estimated_decoder_memory_bytes().saturating_mul(2);
+            if dual_decoder_reserve > 0 {
+                if self.delivery_format() == crate::sink::DeliveryFormat::P010 {
+                    self.gpu_exec().prepare_delivery()?;
+                }
+                if let Some(vram) = crate::gpu::lookahead_memory_budget(&self.gpu_exec_ref().gpu) {
+                    let resident_pool_bytes = if let Some((prev_n, _, _)) =
+                        &self.admitted_native_lookahead
+                        && self.gpu_exec_ref().importer.has_allocated_lookahead_pool()
+                    {
+                        let slots =
+                            crate::lookahead::pool_slots(*prev_n).map_err(SessionError::Config)?;
+                        let per_slot = self.native_slot_bytes()?;
+                        per_slot.saturating_mul(slots)
+                    } else {
+                        0
+                    };
+                    let usable_bytes = vram.usable_with_resident(resident_pool_bytes);
+                    if dual_decoder_reserve > usable_bytes {
+                        return Ok(PacketRingAdmission::Unavailable(format!(
+                            "not enough VRAM for dual-cursor packet-ring decoders (needs {:.1} GB, usable {:.1} GB)",
+                            dual_decoder_reserve as f64 / 1e9,
+                            usable_bytes as f64 / 1e9,
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(PacketRingAdmission::Fit(max_bytes))
+    }
+
+    fn clear_native_lookahead_pool(&mut self) -> Result<(), SessionError> {
+        #[cfg(feature = "gpu")]
+        if let Some(exec) = self.executor.gpu_mut() {
+            if exec.importer.has_lookahead_pool() {
+                exec.importer.finish_run().map_err(SessionError::ZeroCopy)?;
+            }
+            exec.importer.clear_staging();
+            self.admitted_native_lookahead = None;
+        }
+        Ok(())
+    }
+
+    fn set_active_lookahead_mode(&mut self, mode: LookaheadMode) {
+        self.lookahead_mode = mode;
+        self.telemetry.set_lookahead_mode(mode);
     }
 
     fn admit_lookahead_budget(
@@ -418,7 +485,7 @@ impl Session {
                 exec.importer.clear_staging();
                 self.admitted_native_lookahead = None;
             }
-            self.set_active_lookahead_strategy(LookaheadStrategy::Disabled);
+            self.set_active_lookahead_mode(LookaheadMode::Disabled);
             return Ok(AdmittedLookahead::Disabled);
         }
         #[cfg(feature = "gpu")]
@@ -437,49 +504,64 @@ impl Session {
             .then(|| source.seek_position())
             .flatten();
 
-        match self.lookahead_mode {
-            LookaheadMode::TwoPass => {
+        match self.lookahead_policy {
+            LookaheadPolicy::TwoPass => {
                 let Some(pos) = rewind_position else {
                     return Err(SessionError::Config(
                         "two-pass lookahead requires a seekable, non-live source".into(),
                     ));
                 };
-                #[cfg(feature = "gpu")]
-                if let Some(exec) = self.executor.gpu_mut() {
-                    exec.importer.clear_staging();
-                    self.admitted_native_lookahead = None;
-                }
-                self.set_active_lookahead_strategy(LookaheadStrategy::TwoPass);
+                self.clear_native_lookahead_pool()?;
+                self.set_active_lookahead_mode(LookaheadMode::TwoPass);
                 Ok(AdmittedLookahead::TwoPass {
                     rewind_position: pos,
                 })
             }
-            LookaheadMode::InMemory => match self.try_admit_in_memory(source, lookahead, fps)? {
+            LookaheadPolicy::PacketRing => match self.try_admit_packet_ring(source)? {
+                PacketRingAdmission::Fit(max_bytes) => {
+                    self.clear_native_lookahead_pool()?;
+                    self.set_active_lookahead_mode(LookaheadMode::PacketRing);
+                    Ok(AdmittedLookahead::PacketRing { max_bytes })
+                }
+                PacketRingAdmission::Unavailable(reason) => Err(SessionError::Config(reason)),
+            },
+            LookaheadPolicy::InMemory => match self.try_admit_in_memory(source, lookahead, fps)? {
                 InMemoryAdmission::Fit(budget) => {
-                    self.set_active_lookahead_strategy(LookaheadStrategy::InMemory);
+                    self.set_active_lookahead_mode(LookaheadMode::InMemory);
                     Ok(AdmittedLookahead::InMemory(budget))
                 }
                 InMemoryAdmission::InsufficientMemory(reason) => Err(SessionError::Config(reason)),
             },
-            LookaheadMode::Auto => match self.try_admit_in_memory(source, lookahead, fps)? {
+            LookaheadPolicy::Auto => match self.try_admit_in_memory(source, lookahead, fps)? {
                 InMemoryAdmission::Fit(budget) => {
-                    self.set_active_lookahead_strategy(LookaheadStrategy::InMemory);
+                    self.set_active_lookahead_mode(LookaheadMode::InMemory);
                     Ok(AdmittedLookahead::InMemory(budget))
                 }
                 InMemoryAdmission::InsufficientMemory(reason) => {
-                    if let Some(pos) = rewind_position {
-                        #[cfg(feature = "gpu")]
-                        if let Some(exec) = self.executor.gpu_mut() {
-                            exec.importer.clear_staging();
-                            self.admitted_native_lookahead = None;
+                    match self.try_admit_packet_ring(source)? {
+                        PacketRingAdmission::Fit(max_bytes) => {
+                            self.clear_native_lookahead_pool()?;
+                            log::info!(
+                                "Lookahead: {reason}; switching to compressed packet-ring execution (cap {:.0} MiB)",
+                                max_bytes as f64 / (1024.0 * 1024.0),
+                            );
+                            self.set_active_lookahead_mode(LookaheadMode::PacketRing);
+                            Ok(AdmittedLookahead::PacketRing { max_bytes })
                         }
-                        log::info!("Lookahead: {reason}; switching to two-pass execution");
-                        self.set_active_lookahead_strategy(LookaheadStrategy::TwoPass);
-                        Ok(AdmittedLookahead::TwoPass {
-                            rewind_position: pos,
-                        })
-                    } else {
-                        Err(SessionError::Config(reason))
+                        PacketRingAdmission::Unavailable(ring_reason) => {
+                            if let Some(pos) = rewind_position {
+                                self.clear_native_lookahead_pool()?;
+                                log::info!(
+                                    "Lookahead: {reason} (packet-ring unavailable: {ring_reason}); switching to two-pass execution"
+                                );
+                                self.set_active_lookahead_mode(LookaheadMode::TwoPass);
+                                Ok(AdmittedLookahead::TwoPass {
+                                    rewind_position: pos,
+                                })
+                            } else {
+                                Err(SessionError::Config(reason))
+                            }
+                        }
                     }
                 }
             },
@@ -520,8 +602,8 @@ impl Session {
         Ok(fps)
     }
 
-    /// Validate lookahead memory/VRAM admission and resolve the active strategy
-    /// (`Disabled`, `InMemory`, or `TwoPass`) before opening output sinks.
+    /// Validate lookahead memory/VRAM admission and resolve the active mode
+    /// (`Disabled`, `InMemory`, `PacketRing`, or `TwoPass`) before opening output sinks.
     pub fn prepare_lookahead(&mut self, source: &dyn FrameSource) -> Result<(), SessionError> {
         let fps = self.validate_run_source(source)?;
         self.admit_lookahead_budget(source, fps)?;
@@ -690,6 +772,16 @@ impl Session {
             AdmittedLookahead::TwoPass { rewind_position } => this.run_two_pass(
                 source,
                 rewind_position,
+                lookahead,
+                frame_limit,
+                frame_secs,
+                start,
+                interrupted,
+                &mut on_progress,
+            ),
+            AdmittedLookahead::PacketRing { max_bytes } => this.run_packet_ring(
+                source,
+                max_bytes,
                 lookahead,
                 frame_limit,
                 frame_secs,

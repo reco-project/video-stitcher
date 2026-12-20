@@ -46,6 +46,9 @@ pub mod window;
 mod file_source;
 
 #[cfg(feature = "ffmpeg")]
+mod packet_ring;
+
+#[cfg(feature = "ffmpeg")]
 pub mod rtsp;
 
 #[cfg(feature = "ffmpeg")]

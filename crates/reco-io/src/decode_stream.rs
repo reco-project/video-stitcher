@@ -19,7 +19,7 @@ pub(crate) struct Cancel {
 }
 
 impl Cancel {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (sender, signal) = bounded(0);
         Self {
             sender: Arc::new(Mutex::new(Some(sender))),

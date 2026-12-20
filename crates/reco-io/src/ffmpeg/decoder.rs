@@ -10,6 +10,7 @@ extern crate ffmpeg_next as ffmpeg;
 
 pub mod catalog;
 mod hw_frame;
+pub(crate) mod packet;
 mod probe;
 #[cfg(all(target_os = "linux", feature = "gpu"))]
 mod vaapi;
@@ -162,6 +163,17 @@ impl From<ffmpeg::Error> for DecodeError {
     fn from(e: ffmpeg::Error) -> Self {
         Self::Ffmpeg(e.to_string())
     }
+}
+
+/// Outcome of a single packet-decode step on an external [`packet::SharedPacket`] decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PacketStep {
+    /// A decoded frame is now ready in `self.decoded_frame`.
+    Frame,
+    /// One packet or EOF flush was submitted; caller should step again.
+    NeedMore,
+    /// Current segment drained completely after EOF.
+    SegmentEof,
 }
 
 /// Whether an FFmpeg seek/read error indicates a non-seekable I/O context
@@ -333,7 +345,7 @@ pub struct VideoDecoder {
     converted_frame: VideoFrame,
     decoder: ffmpeg::decoder::Video,
     scaler: Option<ScalingContext>,
-    input: ffmpeg::format::context::Input,
+    input: Option<ffmpeg::format::context::Input>,
     video_stream_index: usize,
     time_base: ffmpeg::Rational,
     eof_sent: bool,
@@ -419,6 +431,31 @@ impl VideoDecoder {
         Ok(dec)
     }
 
+    pub(crate) fn open_from_segment_config(
+        config: &packet::SegmentCodecConfig,
+        shared_device: Option<&SharedHwDevice>,
+        force_software: bool,
+        d3d11_adapter_index: Option<u32>,
+    ) -> Result<Self, DecodeError> {
+        crate::init();
+        let context = config.create_codec_context()?;
+        Self::from_codec_context(
+            None,
+            0,
+            context,
+            config.time_base,
+            config.rotation,
+            config.is_10bit,
+            config.is_full_range,
+            config.color_metadata,
+            config.seekable,
+            shared_device,
+            force_software,
+            false,
+            d3d11_adapter_index,
+        )
+    }
+
     fn from_input_context(
         ictx: ffmpeg::format::context::Input,
         shared_device: Option<&SharedHwDevice>,
@@ -432,8 +469,57 @@ impl VideoDecoder {
             .ok_or(DecodeError::NoVideoStream)?;
         let video_stream_index = stream.index();
         let time_base = stream.time_base();
+        let context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
+        let rotation = stream_rotation(&stream);
+        let is_10bit = {
+            // SAFETY: `stream.parameters()` owns a live `AVCodecParameters`.
+            let fmt_i32 = unsafe { (*stream.parameters().as_ptr()).format };
+            let pix_fmt = raw_i32_to_pix_fmt(fmt_i32);
+            // SAFETY: `av_pix_fmt_desc_get` accepts any AVPixelFormat and returns NULL if unknown.
+            if unsafe { ffi::av_pix_fmt_desc_get(pix_fmt).is_null() } {
+                false
+            } else {
+                matches!(
+                    Pixel::from(pix_fmt),
+                    Pixel::YUV420P10LE | Pixel::YUV420P10BE | Pixel::P010LE | Pixel::P010BE
+                )
+            }
+        };
+        let (is_full_range, color_metadata) = stream_color(&stream);
+        let seekable = is_input_seekable(&ictx);
+        Self::from_codec_context(
+            Some(ictx),
+            video_stream_index,
+            context,
+            time_base,
+            rotation,
+            is_10bit,
+            is_full_range,
+            color_metadata,
+            seekable,
+            shared_device,
+            force_software,
+            live,
+            d3d11_adapter_index,
+        )
+    }
 
-        let mut context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
+    #[allow(clippy::too_many_arguments)]
+    fn from_codec_context(
+        input: Option<ffmpeg::format::context::Input>,
+        video_stream_index: usize,
+        mut context: ffmpeg::codec::context::Context,
+        time_base: ffmpeg::Rational,
+        rotation: i32,
+        is_10bit: bool,
+        is_full_range: bool,
+        color_metadata: super::ColorMetadata,
+        seekable: bool,
+        shared_device: Option<&SharedHwDevice>,
+        force_software: bool,
+        live: bool,
+        d3d11_adapter_index: Option<u32>,
+    ) -> Result<Self, DecodeError> {
         let (backend, raw_device_ref) =
             if force_software || std::env::var("RECO_NO_HWACCEL").is_ok() {
                 (DecodeBackend::Software, ptr::null_mut())
@@ -467,24 +553,6 @@ impl VideoDecoder {
             return Err(DecodeError::OddDimensions { width, height });
         }
 
-        let rotation = stream_rotation(&stream);
-        let is_10bit = {
-            // SAFETY: `stream.parameters()` owns a live `AVCodecParameters`.
-            let fmt_i32 = unsafe { (*stream.parameters().as_ptr()).format };
-            let pix_fmt = raw_i32_to_pix_fmt(fmt_i32);
-            // SAFETY: `av_pix_fmt_desc_get` accepts any AVPixelFormat and returns NULL if unknown.
-            if unsafe { ffi::av_pix_fmt_desc_get(pix_fmt).is_null() } {
-                false
-            } else {
-                matches!(
-                    Pixel::from(pix_fmt),
-                    Pixel::YUV420P10LE | Pixel::YUV420P10BE | Pixel::P010LE | Pixel::P010BE
-                )
-            }
-        };
-
-        let (is_full_range, color_metadata) = stream_color(&stream);
-        let seekable = is_input_seekable(&ictx);
         let y_size = width as usize * height as usize;
         let uv_size = (width as usize / 2) * (height as usize / 2);
 
@@ -501,7 +569,7 @@ impl VideoDecoder {
             converted_frame: VideoFrame::empty(),
             decoder,
             scaler: None,
-            input: ictx,
+            input,
             video_stream_index,
             time_base,
             eof_sent: false,
@@ -603,7 +671,10 @@ impl VideoDecoder {
 
     /// Frame rate as an FFmpeg rational, or `None` if unavailable.
     pub fn frame_rate(&self) -> Option<ffmpeg::Rational> {
-        let stream = self.input.stream(self.video_stream_index);
+        let stream = self
+            .input
+            .as_ref()
+            .and_then(|ictx| ictx.stream(self.video_stream_index));
         let codec_rate = self.decoder.frame_rate();
         let rate = pick_frame_rate(
             stream.as_ref().map(|s| s.rate()),
@@ -627,13 +698,13 @@ impl VideoDecoder {
 
     /// Video duration in seconds, or `None` if unknown.
     pub fn duration_secs(&self) -> Option<f64> {
-        let dur = self.input.duration();
+        let dur = self.input.as_ref()?.duration();
         (dur > 0).then(|| dur as f64 / f64::from(ffi::AV_TIME_BASE))
     }
 
     /// Whether the active input stream supports random seeking.
     pub fn is_seekable(&self) -> bool {
-        self.seekable && is_input_seekable(&self.input)
+        self.seekable && self.input.as_ref().is_some_and(is_input_seekable)
     }
 
     pub(crate) fn shared_hw_device(&self) -> Option<SharedHwDevice> {
@@ -661,7 +732,8 @@ impl VideoDecoder {
     }
 
     pub(crate) fn recording_metadata(&self) -> Result<RecordingMetadata, DecodeError> {
-        let mut meta = recording_metadata_from_context(&self.input)?;
+        let input = self.input.as_ref().ok_or(DecodeError::NoVideoStream)?;
+        let mut meta = recording_metadata_from_context(input)?;
         meta.color = meta.color.or(self.color_metadata);
         Ok(meta)
     }
@@ -722,17 +794,22 @@ impl VideoDecoder {
     /// Returns [`DecodeError::NonSeekable`] when the underlying I/O context does not support
     /// random seeks (`ESPIPE`, `EOPNOTSUPP`, `ENOTSUP`, `ENOSYS`).
     pub fn seek_pts(&mut self, pts: i64) -> Result<(), DecodeError> {
-        let pb_seekable = is_input_seekable(&self.input);
+        let Some(input) = self.input.as_mut() else {
+            return Err(DecodeError::NonSeekable(
+                "packet-fed decoder does not own a seekable I/O context".into(),
+            ));
+        };
+        let pb_seekable = is_input_seekable(input);
         if !self.seekable || !pb_seekable {
             self.mark_non_seekable("I/O context is not seekable");
             return Err(DecodeError::NonSeekable(
                 "underlying I/O context is not seekable".into(),
             ));
         }
-        // SAFETY: `self.input` is live and `self.video_stream_index` belongs to it.
+        // SAFETY: `input` is live and `self.video_stream_index` belongs to it.
         let ret = unsafe {
             ffi::av_seek_frame(
-                self.input.as_mut_ptr(),
+                input.as_mut_ptr(),
                 self.video_stream_index as i32,
                 pts,
                 ffi::AVSEEK_FLAG_BACKWARD,
@@ -755,7 +832,7 @@ impl VideoDecoder {
     }
 
     pub(crate) fn stream_timing(&self) -> Option<StreamTiming> {
-        let stream = self.input.stream(self.video_stream_index)?;
+        let stream = self.input.as_ref()?.stream(self.video_stream_index)?;
         let rate = self.frame_rate()?;
         if rate.0 <= 0 || rate.1 <= 0 || self.time_base.0 <= 0 || self.time_base.1 <= 0 {
             return None;
@@ -790,12 +867,12 @@ impl VideoDecoder {
     }
 
     pub(crate) fn full_frame_index_count(&self) -> Option<u64> {
-        let stream = self.input.stream(self.video_stream_index)?;
+        let stream = self.input.as_ref()?.stream(self.video_stream_index)?;
         probe::stream_full_frame_index_count(&stream)
     }
 
     fn stream_index_entry(&self, idx: i32) -> Option<(i64, bool)> {
-        let stream = self.input.stream(self.video_stream_index)?;
+        let stream = self.input.as_ref()?.stream(self.video_stream_index)?;
         // SAFETY: `stream` borrows a live `AVStream` owned by `self.input`.
         unsafe {
             let st_ptr = stream.as_ptr().cast_mut();
@@ -847,13 +924,16 @@ impl VideoDecoder {
         if self.post_seek.first_pts.is_none() {
             return Ok(false);
         }
+        let Some(input) = self.input.as_mut() else {
+            return Ok(false);
+        };
         let mut fed = 0usize;
         while !self.post_seek.saw_after_kf && !self.eof_sent {
             if fed >= MAX_EXTRA_PACKETS {
                 return Ok(false);
             }
             let mut packet = ffmpeg::Packet::empty();
-            match packet.read(&mut self.input) {
+            match packet.read(input) {
                 Ok(()) if packet.stream() == self.video_stream_index => {
                     self.post_seek.record(&packet);
                     match self.decoder.send_packet(&packet) {
@@ -1015,7 +1095,7 @@ impl VideoDecoder {
             self.mark_non_seekable(&msg);
             return DecodeError::NonSeekable(msg);
         }
-        if let Some(io_err) = avio_error(&self.input)
+        if let Some(io_err) = self.input.as_ref().and_then(avio_error)
             && is_non_seekable_seek_error(io_err, true)
         {
             let msg = io_err.to_string();
@@ -1060,6 +1140,128 @@ impl VideoDecoder {
         Ok(())
     }
 
+    /// Poll `avcodec_receive_frame` once and validate frame layout/color.
+    ///
+    /// Returns `Ok(Some(true))` on a decoded frame, `Ok(Some(false))` on EOF,
+    /// or `Ok(None)` when the decoder needs more input packets (`EAGAIN`).
+    fn poll_decoded_frame(
+        &mut self,
+        decode_t0: Option<Instant>,
+    ) -> Result<Option<bool>, DecodeError> {
+        let received = {
+            profile_scope!("video_decode", codec = self.codec_label);
+            self.decoder.receive_frame(&mut self.decoded_frame)
+        };
+        match received {
+            Ok(()) => {
+                let (w, h) = (self.decoded_frame.width(), self.decoded_frame.height());
+                if self.require_timestamps && (self.width == 0 || self.height == 0) {
+                    if w == 0
+                        || h == 0
+                        || w > reco_core::calibration::MAX_DIM
+                        || h > reco_core::calibration::MAX_DIM
+                        || !w.is_multiple_of(2)
+                        || !h.is_multiple_of(2)
+                    {
+                        return Err(DecodeError::ConversionError(format!(
+                            "invalid initial live image dimensions {w}x{h}"
+                        )));
+                    }
+                    self.width = w;
+                    self.height = h;
+                    self.is_full_range = is_full_range(
+                        self.decoded_frame.format(),
+                        self.decoded_frame.color_range(),
+                    );
+                }
+                let frame_color = super::ColorMetadata::from_frame(&self.decoded_frame);
+                if !self.color_metadata_frozen {
+                    self.color_metadata = self.color_metadata.or(frame_color);
+                    self.color_metadata_frozen = true;
+                }
+                if (w, h) != (self.width, self.height) {
+                    return Err(DecodeError::ConversionError(format!(
+                        "decoded dimensions changed from {}x{} to {w}x{h}",
+                        self.width, self.height
+                    )));
+                }
+                if is_full_range(
+                    self.decoded_frame.format(),
+                    self.decoded_frame.color_range(),
+                ) != self.is_full_range
+                {
+                    return Err(DecodeError::ConversionError(
+                        "decoded color range changed; the source requires a fixed range".into(),
+                    ));
+                }
+                self.validate_frame_color(frame_color)?;
+                #[cfg(target_os = "windows")]
+                {
+                    self.pending_hw_init = None;
+                }
+                if let Some((counters, t0)) = self.counters.as_deref().zip(decode_t0) {
+                    counters.add_frame_decoded();
+                    counters.add_decode(t0.elapsed());
+                }
+                Ok(Some(true))
+            }
+            Err(ffmpeg::Error::Eof) => {
+                #[cfg(target_os = "windows")]
+                {
+                    self.pending_hw_init = None;
+                }
+                Ok(Some(false))
+            }
+            Err(ffmpeg::Error::Other { errno })
+                if errno == ffmpeg::error::EAGAIN && !self.eof_sent =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Perform at most one poll or packet submission on an external [`packet::SharedPacket`] decoder.
+    ///
+    /// Used by packet-ring cursors and preroll to advance decoders at 1-packet
+    /// granularity so leading edit-list discard runs never accumulate in RAM.
+    pub(crate) fn step_packet_decode(
+        &mut self,
+        next_packet: impl FnOnce() -> Result<Option<packet::SharedPacket>, DecodeError>,
+    ) -> Result<PacketStep, DecodeError> {
+        #[cfg(target_os = "windows")]
+        let initialization = self.pending_hw_init.clone();
+        #[cfg(target_os = "windows")]
+        let _guard = initialization
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
+        let decode_t0 = self.counters.is_some().then(Instant::now);
+        if let Some(status) = self.poll_decoded_frame(decode_t0)? {
+            return Ok(if status {
+                PacketStep::Frame
+            } else {
+                PacketStep::SegmentEof
+            });
+        }
+        match next_packet()? {
+            Some(pkt) => {
+                profile_scope!("send_packet");
+                // SAFETY: `self.decoder` is a live `AVCodecContext` and `pkt.as_ptr()`
+                // points to a valid refcounted `AVPacket`.
+                let ret =
+                    unsafe { ffi::avcodec_send_packet(self.decoder.as_mut_ptr(), pkt.as_ptr()) };
+                if ret < 0 {
+                    return Err(ffmpeg::Error::from(ret).into());
+                }
+            }
+            None => {
+                self.decoder.send_eof()?;
+                self.eof_sent = true;
+            }
+        }
+        Ok(PacketStep::NeedMore)
+    }
+
     /// Receive one decoded frame from the active segment into `self.decoded_frame`.
     pub(crate) fn receive_frame(&mut self) -> Result<bool, DecodeError> {
         #[cfg(target_os = "windows")]
@@ -1070,78 +1272,16 @@ impl VideoDecoder {
             .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
         let decode_t0 = self.counters.is_some().then(Instant::now);
         loop {
-            let received = {
-                profile_scope!("video_decode", codec = self.codec_label);
-                self.decoder.receive_frame(&mut self.decoded_frame)
-            };
-            match received {
-                Ok(()) => {
-                    let (w, h) = (self.decoded_frame.width(), self.decoded_frame.height());
-                    if self.require_timestamps && (self.width == 0 || self.height == 0) {
-                        if w == 0
-                            || h == 0
-                            || w > reco_core::calibration::MAX_DIM
-                            || h > reco_core::calibration::MAX_DIM
-                            || !w.is_multiple_of(2)
-                            || !h.is_multiple_of(2)
-                        {
-                            return Err(DecodeError::ConversionError(format!(
-                                "invalid initial live image dimensions {w}x{h}"
-                            )));
-                        }
-                        self.width = w;
-                        self.height = h;
-                        self.is_full_range = is_full_range(
-                            self.decoded_frame.format(),
-                            self.decoded_frame.color_range(),
-                        );
-                    }
-                    let frame_color = super::ColorMetadata::from_frame(&self.decoded_frame);
-                    if !self.color_metadata_frozen {
-                        self.color_metadata = self.color_metadata.or(frame_color);
-                        self.color_metadata_frozen = true;
-                    }
-                    if (w, h) != (self.width, self.height) {
-                        return Err(DecodeError::ConversionError(format!(
-                            "decoded dimensions changed from {}x{} to {w}x{h}",
-                            self.width, self.height
-                        )));
-                    }
-                    if is_full_range(
-                        self.decoded_frame.format(),
-                        self.decoded_frame.color_range(),
-                    ) != self.is_full_range
-                    {
-                        return Err(DecodeError::ConversionError(
-                            "decoded color range changed; the source requires a fixed range".into(),
-                        ));
-                    }
-                    self.validate_frame_color(frame_color)?;
-                    #[cfg(target_os = "windows")]
-                    {
-                        self.pending_hw_init = None;
-                    }
-                    if let Some((counters, t0)) = self.counters.as_deref().zip(decode_t0) {
-                        counters.add_frame_decoded();
-                        counters.add_decode(t0.elapsed());
-                    }
-                    return Ok(true);
-                }
-                Err(ffmpeg::Error::Eof) => {
-                    #[cfg(target_os = "windows")]
-                    {
-                        self.pending_hw_init = None;
-                    }
-                    return Ok(false);
-                }
-                Err(ffmpeg::Error::Other { errno })
-                    if errno == ffmpeg::error::EAGAIN && !self.eof_sent => {}
-                Err(err) => return Err(err.into()),
+            if let Some(status) = self.poll_decoded_frame(decode_t0)? {
+                return Ok(status);
             }
-
             loop {
                 let mut packet = ffmpeg::Packet::empty();
-                match packet.read(&mut self.input) {
+                let read = {
+                    let input = self.input.as_mut().ok_or(DecodeError::NoVideoStream)?;
+                    packet.read(input)
+                };
+                match read {
                     Ok(()) if packet.stream() == self.video_stream_index => {
                         profile_scope!("send_packet");
                         self.post_seek.record(&packet);
@@ -2751,7 +2891,12 @@ pub(crate) mod tests {
 
         // Missing timing does not invent a rate or prevent decoding.
         dec.time_base = (1, 60).into();
-        let mut st = dec.input.stream_mut(dec.video_stream_index).unwrap();
+        let mut st = dec
+            .input
+            .as_mut()
+            .unwrap()
+            .stream_mut(dec.video_stream_index)
+            .unwrap();
         st.set_rate(ffmpeg::Rational(0, 0));
         st.set_avg_frame_rate(ffmpeg::Rational(0, 0));
         dec.decoder.set_frame_rate(None::<ffmpeg::Rational>);

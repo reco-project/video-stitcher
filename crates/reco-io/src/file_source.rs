@@ -17,13 +17,13 @@ use crate::ffmpeg::{
 };
 use crate::{DecoderCleanup, FileInput};
 
-mod decode;
+pub(crate) mod decode;
 use decode::{Backend, DecodeInputs, HostFormat};
 
 #[cfg(all(test, feature = "gpu", any(target_os = "windows", target_os = "macos")))]
 mod native_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(all(test, feature = "gpu", target_os = "windows"))]
 mod windows_tests;
 
@@ -60,6 +60,7 @@ impl FileCodecsTracker {
 pub struct FileSource {
     // Disconnect the stream before joining its coordinator.
     stream: Option<Restartable<AnalysisFrame>>,
+    packet_ring: Option<crate::packet_ring::DualCursorRing>,
     cleanup: DecoderTask,
     inputs: Arc<DecodeInputs>,
     probe: Probe,
@@ -659,6 +660,7 @@ impl FileSource {
         );
         Self {
             stream: None,
+            packet_ring: None,
             cleanup: DecoderTask::default(),
             inputs: Arc::new(DecodeInputs::new(
                 inputs,
@@ -821,14 +823,66 @@ impl FrameSource for FileSource {
     }
 
     fn next_frame(&mut self) -> Message<SourceFrame> {
+        if let Some(ring) = &mut self.packet_ring {
+            if let Some(terminal) = &self.terminal {
+                return terminal.clone().map(|_| None);
+            }
+            let interrupted = self.inputs.interrupted_flag();
+            let frame = ring
+                .next_render_frame(&self.inputs.backend, interrupted.as_deref())
+                .inspect_err(|error| self.terminal = Some(Err(error.clone())))?;
+            if frame.is_some() {
+                let consumed = ring.render_cursor().saturating_sub(1);
+                self.current_frame = ring.render_cursor();
+                self.inputs.record_consumed_frame(consumed);
+                let codecs = ring.render_codecs();
+                self.inputs.record_observed_codecs(consumed, &codecs);
+            } else if !interrupted
+                .as_deref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                self.terminal = Some(Ok(()));
+            }
+            return Ok(frame);
+        }
         self.read(true)
     }
 
     fn try_next_frame(&mut self) -> Message<SourceFrame> {
+        if let Some(ring) = &mut self.packet_ring {
+            if let Some(terminal) = &self.terminal {
+                return terminal.clone().map(|_| None);
+            }
+            let interrupted = self.inputs.interrupted_flag();
+            match ring
+                .try_next_render_frame(&self.inputs.backend, interrupted.as_deref())
+                .inspect_err(|error| self.terminal = Some(Err(error.clone())))?
+            {
+                crate::packet_ring::TryRenderFrame::Frame(frame) => {
+                    let consumed = ring.render_cursor().saturating_sub(1);
+                    self.current_frame = ring.render_cursor();
+                    self.inputs.record_consumed_frame(consumed);
+                    let codecs = ring.render_codecs();
+                    self.inputs.record_observed_codecs(consumed, &codecs);
+                    return Ok(Some(frame));
+                }
+                crate::packet_ring::TryRenderFrame::WouldBlock => return Ok(None),
+                crate::packet_ring::TryRenderFrame::Eof => {
+                    if !interrupted
+                        .as_deref()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        self.terminal = Some(Ok(()));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
         self.read(false)
     }
 
     fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
+        self.packet_ring = None;
         self.target = frame;
         self.exact_start = frame == 0;
         self.inputs.reset_consumed_window();
@@ -853,6 +907,7 @@ impl FrameSource for FileSource {
     }
 
     fn seek_exact(&mut self, frame: u64) -> Result<(), SourceError> {
+        self.packet_ring = None;
         let stride = self.analysis_stride;
         let stride_matches = self.stream.is_none() || self.stream_analysis_stride == stride;
         if self.exact_start
@@ -955,6 +1010,9 @@ impl FrameSource for FileSource {
     }
 
     fn start_decoding(&mut self) {
+        if self.packet_ring.is_some() {
+            return;
+        }
         if self.terminal.is_none()
             && let Err(error) = self.ensure_started()
         {
@@ -973,10 +1031,63 @@ impl FrameSource for FileSource {
 
     fn set_analysis_stride(&mut self, stride: usize) {
         self.analysis_stride = stride.max(1);
+        if let Some(ring) = &mut self.packet_ring {
+            ring.set_analysis_stride(self.analysis_stride);
+        }
     }
 
     fn next_analysis_frame(&mut self) -> Message<AnalysisFrame> {
+        if let Some(ring) = &mut self.packet_ring {
+            let interrupted = self.inputs.interrupted_flag();
+            return ring.next_analysis_frame(&self.inputs.backend, interrupted.as_deref());
+        }
         self.read_analysis(true)
+    }
+
+    fn supports_packet_ring(&self) -> bool {
+        true
+    }
+
+    fn enable_packet_ring(&mut self, max_compressed_bytes: usize) -> Result<(), SourceError> {
+        // Stop and join any single-cursor background worker so hardware surfaces
+        // and CUDA/D3D11 staging leases are released before dual-cursor decoders open.
+        self.stream = None;
+        let _ = self.cleanup.join_now();
+        self.packet_ring = None;
+        let start = self.current_frame.max(self.target);
+        self.target = start;
+        self.current_frame = start;
+        self.exact_start = true;
+        self.terminal = None;
+        self.inputs.reset_consumed_window();
+        self.inputs.clear_observed_codecs();
+        let ring =
+            self.inputs
+                .open_packet_ring(start, max_compressed_bytes, self.analysis_stride)?;
+        self.packet_ring = Some(ring);
+        Ok(())
+    }
+
+    fn disable_packet_ring(&mut self) {
+        if self.packet_ring.take().is_some() {
+            self.target = self.current_frame;
+            self.exact_start = true;
+        }
+    }
+
+    fn packet_ring_budget_full(&self) -> bool {
+        self.packet_ring
+            .as_ref()
+            .is_some_and(crate::packet_ring::DualCursorRing::analysis_budget_full)
+    }
+}
+
+#[cfg(test)]
+impl FileSource {
+    pub(crate) fn packet_ring_peak_bytes(&self) -> usize {
+        self.packet_ring
+            .as_ref()
+            .map_or(0, crate::packet_ring::DualCursorRing::peak_bytes)
     }
 }
 

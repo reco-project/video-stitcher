@@ -1,6 +1,7 @@
 //! Unified stitching session: rendering, preview, tracking, lookahead, and sink delivery.
 
 mod calibration;
+mod packet_ring;
 mod pose;
 mod render;
 mod run_loop;
@@ -16,7 +17,7 @@ pub use crate::gpu::importer::PreviewFrame;
 pub use calibration::PreparedCoverage;
 pub use sinks::{SinkDelivery, SinkErrorPolicy, SinkOptions};
 pub use types::{
-    FrameProgress, LookaheadMode, LookaheadStrategy, ProgressCallback, RunCompletion, RunPhase,
+    FrameProgress, LookaheadMode, LookaheadPolicy, ProgressCallback, RunCompletion, RunPhase,
     RunResult, SessionError, StackedReplayHostRecorder, compute_frame_limit,
 };
 #[cfg(feature = "gpu")]
@@ -90,8 +91,9 @@ pub struct Session {
     pub(crate) lookahead_frames: usize,
     pub(crate) active_lookahead_frames: usize,
     pub(crate) lookahead_memory_bytes: usize,
+    pub(crate) packet_ring_memory_bytes: usize,
+    pub(crate) lookahead_policy: LookaheadPolicy,
     pub(crate) lookahead_mode: LookaheadMode,
-    pub(crate) lookahead_strategy: LookaheadStrategy,
     pub(crate) frame_count: u64,
     pub(crate) session_start: Option<Instant>,
     pub(crate) telemetry: TelemetryCollector,
@@ -148,8 +150,9 @@ impl Session {
             lookahead_frames: 0,
             active_lookahead_frames: 0,
             lookahead_memory_bytes: 0,
-            lookahead_mode: LookaheadMode::Auto,
-            lookahead_strategy: LookaheadStrategy::Disabled,
+            packet_ring_memory_bytes: crate::lookahead::DEFAULT_PACKET_RING_BYTES,
+            lookahead_policy: LookaheadPolicy::Auto,
+            lookahead_mode: LookaheadMode::Disabled,
             frame_count: 0,
             session_start: None,
             telemetry: TelemetryCollector::new(),
@@ -418,22 +421,26 @@ impl Session {
         self.lookahead_frames = frames;
         self.active_lookahead_frames = frames;
         self.lookahead_memory_bytes = max_image_bytes;
-        self.lookahead_strategy = LookaheadStrategy::Disabled;
-        self.telemetry
-            .set_lookahead_strategy(LookaheadStrategy::Disabled);
+        self.lookahead_mode = LookaheadMode::Disabled;
+        self.telemetry.set_lookahead_mode(LookaheadMode::Disabled);
         #[cfg(feature = "gpu")]
         {
             self.admitted_native_lookahead = None;
         }
     }
 
-    /// Set the lookahead execution policy (`Auto`, `InMemory`, or `TwoPass`).
-    pub fn set_lookahead_mode(&mut self, mode: LookaheadMode) {
-        self.lookahead_mode = mode;
+    /// Set the lookahead execution policy (`Auto`, `InMemory`, `PacketRing`, or `TwoPass`).
+    pub fn set_lookahead_policy(&mut self, policy: LookaheadPolicy) {
+        self.lookahead_policy = policy;
         #[cfg(feature = "gpu")]
         {
             self.admitted_native_lookahead = None;
         }
+    }
+
+    /// Set the host RAM cap in bytes for [`LookaheadMode::PacketRing`] compressed packet storage.
+    pub fn set_packet_ring_budget(&mut self, max_bytes: usize) {
+        self.packet_ring_memory_bytes = max_bytes;
     }
 
     /// Configured lookahead buffer depth in frames (`0` disables lookahead).
@@ -442,13 +449,13 @@ impl Session {
     }
 
     /// Configured lookahead execution policy.
-    pub fn lookahead_mode(&self) -> LookaheadMode {
-        self.lookahead_mode
+    pub fn lookahead_policy(&self) -> LookaheadPolicy {
+        self.lookahead_policy
     }
 
-    /// Active lookahead execution strategy resolved by [`Self::prepare_lookahead`] or [`Self::run`].
-    pub fn lookahead_strategy(&self) -> LookaheadStrategy {
-        self.lookahead_strategy
+    /// Active lookahead execution mode resolved by [`Self::prepare_lookahead`] or [`Self::run`].
+    pub fn lookahead_mode(&self) -> LookaheadMode {
+        self.lookahead_mode
     }
 
     /// Attach a detector, clearing cached detections and capture-time history.

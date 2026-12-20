@@ -84,7 +84,7 @@ fn plane_luma(frame: &SourceFrame, cam: usize) -> u8 {
     planes[cam].y[32 * 64 + 32]
 }
 
-fn decode_index(frame: &SourceFrame, cam: usize) -> usize {
+pub(crate) fn decode_index(frame: &SourceFrame, cam: usize) -> usize {
     let reco_core::source::FrameSet::Yuv420p(planes) = &frame.images else {
         panic!("expected host YUV420P planes");
     };
@@ -95,7 +95,7 @@ fn decode_index(frame: &SourceFrame, cam: usize) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_indexed(
+pub(crate) fn write_indexed(
     path: &std::path::Path,
     codec_name: &str,
     frames: usize,

@@ -82,7 +82,7 @@ impl DecoderTask {
     }
 
     /// Join immediately, returning `Err(())` if the worker panicked.
-    #[cfg(feature = "gstreamer")]
+    #[cfg(any(feature = "ffmpeg", feature = "gstreamer"))]
     pub(crate) fn join_now(&mut self) -> Result<(), ()> {
         self.worker
             .take()
