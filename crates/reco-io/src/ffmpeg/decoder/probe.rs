@@ -509,14 +509,14 @@ impl FrameGrid {
         (i128::from(elapsed) * self.divisor - count * self.period).abs() < self.divisor
     }
 
-    // The tail ends at the verified frame count. Allow one small jump
-    // anywhere after the prefix, including before the tail seek landed.
+    // An observed jump must explain the entire duration discrepancy.
+    // Only infer small gaps when the seek landed after the jump.
     fn fits_late_gap(&self, first: i64, tail: &[i64], frames: i64, ticks: i64) -> bool {
-        const MAX_MISSING: i128 = 4;
+        const MAX_UNSEEN_GAP: i128 = 4;
         let frames = i128::from(frames);
         let total = (i128::from(ticks) * self.divisor + self.period / 2) / self.period;
         let missing = total - frames;
-        if !(1..=MAX_MISSING).contains(&missing) || !self.matches(total, ticks as u64) {
+        if missing <= 0 || !self.matches(total, ticks as u64) {
             return false;
         }
         let mut shift = 0;
@@ -525,6 +525,9 @@ impl FrameGrid {
             let elapsed = ts.abs_diff(first);
             if shift == 0 && self.matches(frame, elapsed) {
                 continue;
+            }
+            if i == 0 && missing > MAX_UNSEEN_GAP {
+                return false;
             }
             shift = missing;
             if !self.matches(frame + shift, elapsed) {
@@ -589,23 +592,33 @@ pub(super) fn probe_frame_rate(
     packet_frame_rate(context, &stream, sample, average)
 }
 
-// Reordering can leave the advertised decode duration short of even the
-// last presentation timestamp. Only extrapolate a stable final cadence
-// within the reorder window, never a lone interval across a gap.
-fn reordered_span(tail: &[i64], first: i64, end: i64) -> Option<i64> {
-    let [.., a, b, c, last] = *tail else {
+// Three intervals distinguish a stable cadence from a lone gap. Estimate
+// their joint period so rounding can alternate between adjacent tick counts.
+fn final_cadence(pts: &[i64]) -> Option<FrameGrid> {
+    let [.., a, b, c, last] = *pts else {
         return None;
     };
-    let step = last.checked_sub(c)?;
-    if step <= 0
-        || c.checked_sub(b)? != step
-        || b.checked_sub(a)? != step
-        || end > last
-        || last.checked_sub(end)? > step.saturating_mul(REORDER_TAIL as i64)
-    {
+    let grid = FrameGrid {
+        period: i128::from(last.checked_sub(a)?),
+        divisor: 3,
+    };
+    let stable = [a, b, c, last]
+        .windows(2)
+        .all(|pair| grid.matches(1, pair[1].abs_diff(pair[0])));
+    (grid.period >= grid.divisor && stable).then_some(grid)
+}
+
+// Decode duration can undershoot or overshoot the presentation end.
+// Only extrapolate within the reorder window.
+fn reordered_span(tail: &[i64], first: i64, end: i64) -> Option<i64> {
+    let last = *tail.last()?;
+    let grid = final_cadence(tail)?;
+    let step = ((grid.period + grid.divisor / 2) / grid.divisor) as i64;
+    let estimated_end = last.checked_add(step)?;
+    if estimated_end.abs_diff(end) > (step as u64).saturating_mul(REORDER_TAIL as u64) {
         return None;
     }
-    last.checked_sub(first)?.checked_add(step)
+    estimated_end.checked_sub(first)
 }
 
 // Allow interleaved tracks without letting an input with no video run forever.
@@ -810,7 +823,7 @@ fn packet_frame_rate(
         // must drift by two ticks before their rounding ranges are disjoint.
         let decisive = if let [rate] = candidates.as_slice() {
             let fps = f64::from(*rate);
-            average.is_none_or(|avg| (f64::from(avg) - fps).abs() <= FPS_TOLERANCE)
+            average.is_none_or(|avg| avg == *rate)
                 && intervals as f64 * (1.0 / fps - 1.0 / (fps + FPS_TOLERANCE))
                     >= 2.0 * f64::from(tb)
         } else {
@@ -847,17 +860,23 @@ fn packet_frame_rate(
             }
             let gap_rate = || rates.into_iter().flatten().find(|&rate| explains_gap(rate));
             let measured = intervals as f64 / (span as f64 * f64::from(tb));
+            // Chapter compatibility is a separate decision. Even a small
+            // drift off the prefix grid can change that decision later.
             if !eof
-                && frames > pts.len() as i64
-                && !prefix_rate.is_some_and(|r| matches_stream(&FrameGrid::new(tb, r), 0))
+                && (ticks > 0 || frames > 0)
+                && !prefix_rate.is_some_and(|r| {
+                    average.is_none_or(|avg| avg == r) && matches_stream(&FrameGrid::new(tb, r), 0)
+                })
                 && gap_rate().is_none()
-                && let Some(rate) = duration_rate(ticks)
-                && (f64::from(rate) - prefix_rate.map_or(measured, f64::from)).abs() > FPS_TOLERANCE
-                && let Some(end) = first.checked_add(ticks)
+                && let Some(rate) = duration_rate(ticks).or(average)
+                && !fits(&rate)
             {
+                let Some(end) = first.checked_add(ticks).filter(|&end| end > first) else {
+                    return Resolved(None);
+                };
                 // Seek a few frames early even when the last frame is a keyframe.
                 const SEEK_PREROLL_FRAMES: i64 = 8;
-                let preroll = (ticks / frames).max(1).saturating_mul(SEEK_PREROLL_FRAMES);
+                let preroll = SEEK_PREROLL_FRAMES.rescale(rate.invert(), tb).max(1);
                 let target = end.saturating_sub(preroll);
                 let Some(tail) = tail_pts(&mut sample, stream.index(), target) else {
                     // An exhausted or failed probe cannot confirm either rate.
@@ -866,6 +885,18 @@ fn packet_frame_rate(
                 // A reordered packet can carry a decode interval. Verify the
                 // final frame against observed presentation intervals instead.
                 let last = tail[tail.len() - 1];
+                if exact_frames.is_none() {
+                    // A fragment count cannot establish a rate. Require a
+                    // change of cadence and a verified presentation end.
+                    let Some(grid) = final_cadence(&tail) else {
+                        return Resolved(None);
+                    };
+                    let prefix = prefix_rate.unwrap_or_else(|| ffmpeg::Rational::from(measured));
+                    let unchanged =
+                        FrameGrid::new(tb, prefix).matches(grid.divisor, grid.period as u64);
+                    let verified = !unchanged && last < end && grid.matches(1, end.abs_diff(last));
+                    return Resolved(verified.then_some(rate));
+                }
                 if last < end
                     && tail
                         .windows(2)
@@ -906,6 +937,15 @@ fn packet_frame_rate(
             if ticks > 0
                 && packet_span.is_some_and(|end| end.abs_diff(ticks as u64) <= 1)
                 && let Some(rate) = duration_rate(ticks)
+            {
+                return Resolved(Some(rate));
+            }
+            if complete_eof
+                && reordered
+                && ticks > 0
+                && let Some(end) = first.checked_add(ticks)
+                && let Some(span) = reordered_span(complete, first, end)
+                && let Some(rate) = duration_rate(span)
             {
                 return Resolved(Some(rate));
             }
@@ -1041,6 +1081,28 @@ mod tests {
                 Resolved(Some(R30))
             );
         }
+    }
+
+    #[test]
+    fn fragmented_movie_needs_a_cadence_change_to_confirm_a_conflicting_average() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("constant.mp4");
+        crate::file_source::tests::write_indexed(
+            &path,
+            "libx264",
+            600,
+            60,
+            0,
+            &[],
+            &[("movflags", "frag_keyframe")],
+            (1, 60),
+            (60, 1),
+            |i| i as i64,
+            0,
+        );
+        let mut context = input(&path).unwrap();
+        context.stream_mut(0).unwrap().set_avg_frame_rate(R30);
+        assert_eq!(super::probe_frame_rate(&context, &path), Resolved(None));
     }
 
     #[test]
