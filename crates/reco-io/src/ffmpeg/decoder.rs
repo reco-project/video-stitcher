@@ -27,15 +27,15 @@ pub use hw_frame::VaapiFrame;
 pub use hw_frame::VtFrame;
 #[cfg(all(feature = "gpu", target_os = "windows"))]
 pub(crate) use hw_frame::create_shared_d3d11_hw_device_for_gpu;
-pub(crate) use hw_frame::create_shared_hw_device_for_backend;
 #[cfg(all(feature = "gpu", target_os = "windows"))]
 use hw_frame::retained_d3d11_device_from_ref;
 #[cfg(feature = "gpu")]
 pub use hw_frame::{GpuFrame, HwFrame};
+pub(crate) use hw_frame::{HwDecodeTarget, create_shared_hw_device_for_backend};
 pub use hw_frame::{SharedHwDevice, create_shared_hw_device};
 use hw_frame::{attach_shared_hw_device, is_hw_frame, raw_i32_to_pix_fmt, try_hwaccel};
 
-pub(crate) use probe::{RecordingMetadata, probe_recording};
+pub(crate) use probe::{RecordingMetadata, probe_first_packet_is_irap, probe_recording};
 use probe::{
     is_plausible_rate, pick_frame_rate, probe_hdr_frame_side_data_from_path,
     recording_metadata_from_context, stream_color, stream_rotation,
@@ -401,17 +401,41 @@ impl ffmpeg::packet::Ref for packet::SharedPacket {
     }
 }
 
+/// Reason why native hardware file probing could not deliver GPU frames.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone)]
+pub(crate) enum NativeProbeError {
+    /// Hardware decode itself failed to decode frame 0 (e.g. bitstream exceeds HW limits);
+    /// callers should fall back to software decode rather than host-transfer HW decode.
+    HwDecodeFailed(String),
+    /// Hardware decode succeeded or codec is software-only, but zero-copy interop is unavailable.
+    InteropUnavailable(String),
+}
+
+#[cfg(feature = "gpu")]
+impl NativeProbeError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::HwDecodeFailed(msg) | Self::InteropUnavailable(msg) => msg,
+        }
+    }
+
+    pub(crate) fn is_hw_decode_failed(&self) -> bool {
+        matches!(self, Self::HwDecodeFailed(_))
+    }
+}
+
 impl VideoDecoder {
     /// Open a video file with automatic hardware decode (falling back to software).
     ///
     /// Set `RECO_NO_HWACCEL=1` to force software decode.
     pub fn open(path: &Path) -> Result<Self, DecodeError> {
-        Self::open_with_options(path, None, false, None)
+        Self::open_with_options(path, None, false, HwDecodeTarget::default())
     }
 
     /// Open a video file with software decode forced (never touches a GPU).
     pub fn open_software(path: &Path) -> Result<Self, DecodeError> {
-        Self::open_with_options(path, None, true, None)
+        Self::open_with_options(path, None, true, HwDecodeTarget::default())
     }
 
     /// Open a video file attached to a pre-created shared hardware device (e.g. D3D11VA).
@@ -419,19 +443,18 @@ impl VideoDecoder {
         path: &Path,
         shared: &SharedHwDevice,
     ) -> Result<Self, DecodeError> {
-        Self::open_with_options(path, Some(shared), false, None)
+        Self::open_with_options(path, Some(shared), false, HwDecodeTarget::default())
     }
 
     pub(crate) fn open_with_options(
         path: &Path,
         shared: Option<&SharedHwDevice>,
         force_software: bool,
-        d3d11_adapter_index: Option<u32>,
+        hw_target: HwDecodeTarget,
     ) -> Result<Self, DecodeError> {
         crate::init();
         let ictx = input(path)?;
-        let mut dec =
-            Self::from_input_context(ictx, shared, force_software, false, d3d11_adapter_index)?;
+        let mut dec = Self::from_input_context(ictx, shared, force_software, false, hw_target)?;
         if dec.is_seekable() && dec.color_metadata.needs_hdr_sei_probe() {
             dec.color_metadata.hdr_static = dec
                 .color_metadata
@@ -447,7 +470,8 @@ impl VideoDecoder {
         software: bool,
         audio: Option<super::live_audio::LiveAudio>,
     ) -> Result<Self, DecodeError> {
-        let mut dec = Self::from_input_context(input, None, software, true, None)?;
+        let mut dec =
+            Self::from_input_context(input, None, software, true, HwDecodeTarget::default())?;
         dec.live_audio = audio;
         Ok(dec)
     }
@@ -457,7 +481,7 @@ impl VideoDecoder {
         shared_device: Option<&SharedHwDevice>,
         force_software: bool,
         slice_threading: bool,
-        d3d11_adapter_index: Option<u32>,
+        hw_target: HwDecodeTarget,
     ) -> Result<Self, DecodeError> {
         crate::init();
         let context = config.create_codec_context()?;
@@ -476,7 +500,7 @@ impl VideoDecoder {
             false,
             slice_threading,
             true,
-            d3d11_adapter_index,
+            hw_target,
         )
     }
 
@@ -485,7 +509,7 @@ impl VideoDecoder {
         shared_device: Option<&SharedHwDevice>,
         force_software: bool,
         live: bool,
-        d3d11_adapter_index: Option<u32>,
+        hw_target: HwDecodeTarget,
     ) -> Result<Self, DecodeError> {
         let stream = ictx
             .streams()
@@ -526,7 +550,7 @@ impl VideoDecoder {
             live,
             false,
             false,
-            d3d11_adapter_index,
+            hw_target,
         )
     }
 
@@ -546,7 +570,7 @@ impl VideoDecoder {
         live: bool,
         slice_threading: bool,
         packet_ring: bool,
-        d3d11_adapter_index: Option<u32>,
+        hw_target: HwDecodeTarget,
     ) -> Result<Self, DecodeError> {
         let (backend, raw_device_ref) =
             if force_software || std::env::var("RECO_NO_HWACCEL").is_ok() {
@@ -554,7 +578,7 @@ impl VideoDecoder {
             } else if let Some(shared) = shared_device {
                 attach_shared_hw_device(&mut context, shared)?
             } else {
-                try_hwaccel(&mut context, d3d11_adapter_index)
+                try_hwaccel(&mut context, hw_target)
             };
         let hw_device_ref = OwnedHwDeviceRef(raw_device_ref);
 
@@ -876,6 +900,10 @@ impl VideoDecoder {
         if let Some(vt) = &mut self.vt_async {
             vt.flush(&mut self.decoded_frame);
         }
+        // SAFETY: `decoded_frame` is a valid FFmpeg AVFrame; unref unconditionally so
+        // `decoded_pts()` resets to `None` and any retained HW surface is released even
+        // when `vt_async` is inactive.
+        unsafe { ffi::av_frame_unref(self.decoded_frame.as_mut_ptr()) };
         self.decoder.flush();
         self.eof_sent = false;
         self.post_seek = PostSeekPackets::default();
@@ -1130,6 +1158,12 @@ impl VideoDecoder {
     }
 
     #[cfg(feature = "gpu")]
+    /// Whether this decoder already holds a decoded frame from an earlier probe.
+    pub(crate) fn has_decoded_frame(&self) -> bool {
+        self.decoded_frame.width() > 0
+    }
+
+    #[cfg(feature = "gpu")]
     /// Whether this decoder's active codec actually advertises hardware decode for its
     /// attached hardware backend (as opposed to software-only codecs like FFV1 that open
     /// with a hardware device attached before falling back to CPU decode).
@@ -1163,21 +1197,26 @@ impl VideoDecoder {
     /// Probe whether this decoder actually emits native hardware frames on the current platform.
     ///
     /// Returns `Ok(())` on success or a human-readable diagnostic reason on failure.
-    pub(crate) fn probe_native_file_frames(&mut self) -> Result<(), String> {
+    pub(crate) fn probe_native_file_frames(&mut self) -> Result<(), NativeProbeError> {
         let Some(spec) = catalog::file_zero_copy_path(self.backend) else {
-            return Err(format!("{} has no zero-copy file path", self.backend));
+            return Err(NativeProbeError::InteropUnavailable(format!(
+                "{} has no zero-copy file path",
+                self.backend
+            )));
         };
         let pix_fmt = self.decoder.format();
         if !matches!(
             pix_fmt,
             Pixel::YUV420P | Pixel::YUVJ420P | Pixel::NV12 | Pixel::YUV420P10LE | Pixel::P010LE
         ) {
-            return Err(format!(
+            return Err(NativeProbeError::InteropUnavailable(format!(
                 "unsupported decoded pixel format {pix_fmt:?} for native GPU delivery"
-            ));
+            )));
         }
         let Some(codec) = self.decoder.codec() else {
-            return Err("decoder codec metadata unavailable".into());
+            return Err(NativeProbeError::InteropUnavailable(
+                "decoder codec metadata unavailable".into(),
+            ));
         };
         // SAFETY: FFmpeg owns the static hardware configurations of this codec.
         unsafe {
@@ -1189,20 +1228,22 @@ impl VideoDecoder {
                     return match self.receive_frame() {
                         Ok(true) => self
                             .require_native(spec.backend, spec.hw_pix_fmt)
-                            .map_err(|err| err.to_string()),
-                        Ok(false) => {
-                            Err("stream reached EOF before producing a native probe frame".into())
-                        }
-                        Err(err) => Err(format!("native probe decode failed: {err}")),
+                            .map_err(|err| NativeProbeError::InteropUnavailable(err.to_string())),
+                        Ok(false) => Err(NativeProbeError::InteropUnavailable(
+                            "stream reached EOF before producing a native probe frame".into(),
+                        )),
+                        Err(err) => Err(NativeProbeError::HwDecodeFailed(format!(
+                            "native probe decode failed: {err}"
+                        ))),
                     };
                 }
             }
         }
-        Err(format!(
+        Err(NativeProbeError::InteropUnavailable(format!(
             "codec {} does not advertise {} hardware output",
             codec.name(),
             spec.backend
-        ))
+        )))
     }
 
     fn classify_read_error(&mut self, error: ffmpeg::Error) -> DecodeError {
@@ -1261,10 +1302,29 @@ impl VideoDecoder {
         if let Some(vt) = &mut self.vt_async {
             // SAFETY: both the demuxer and packet ring supply a live AVPacket.
             let raw = unsafe { &*packet.as_ptr() };
+            if vt.is_handoff_pending() {
+                self.decoder.send_packet(packet)?;
+                return Ok(());
+            }
+            if vt.has_changed_sps(raw) {
+                // Midstream SPS change (VUI color range/matrix or resolution switch):
+                // drain already-submitted valid pictures, then hand this packet to FFmpeg's
+                // decoder so color/range/dimension validation matches software exactly.
+                vt.drain_for_handoff((self.width, self.height))?;
+                if vt.is_handoff_complete() {
+                    // SAFETY: `decoded_frame` is a valid FFmpeg AVFrame; unref before dropping
+                    // `vt_async` so `data[3]` cannot dangle after `vt.current` is released.
+                    unsafe { ffi::av_frame_unref(self.decoded_frame.as_mut_ptr()) };
+                    self.vt_async = None;
+                }
+                self.decoder.flush();
+                self.decoder.send_packet(packet)?;
+                return Ok(());
+            }
             if vt.can_start(raw) {
                 return vt.submit(raw);
             }
-            // Non-IRAP start packet (e.g. trimmed `intra-refresh=1` or seek onto a
+            // Non-IDR start packet (e.g. trimmed `intra-refresh=1` or seek onto a
             // gradual recovery point): flush and drop the async session, then hand off
             // cleanly to FFmpeg's live decoder so recovery-point suppression matches FFmpeg.
             vt.flush(&mut self.decoded_frame);
@@ -1277,7 +1337,9 @@ impl VideoDecoder {
 
     fn send_eof(&mut self) -> Result<(), DecodeError> {
         #[cfg(all(target_os = "macos", feature = "gpu"))]
-        if let Some(vt) = &self.vt_async {
+        if let Some(vt) = &self.vt_async
+            && !vt.is_handoff_pending()
+        {
             vt.wait()?;
             self.eof_sent = true;
             return Ok(());
@@ -1303,13 +1365,21 @@ impl VideoDecoder {
                 self.eof_sent,
                 (self.width, self.height),
             )?;
-            if result == Some(true)
-                && let Some((counters, t0)) = self.counters.as_deref().zip(decode_t0)
-            {
-                counters.add_frame_decoded();
-                counters.add_decode(t0.elapsed());
+            if result == Some(true) {
+                if let Some((counters, t0)) = self.counters.as_deref().zip(decode_t0) {
+                    counters.add_frame_decoded();
+                    counters.add_decode(t0.elapsed());
+                }
+                return Ok(Some(true));
             }
-            return Ok(result);
+            if vt.is_handoff_complete() {
+                // SAFETY: `decoded_frame` is a valid FFmpeg AVFrame; unref before dropping
+                // `vt_async` so `data[3]` cannot dangle if FFmpeg returns `EAGAIN`.
+                unsafe { ffi::av_frame_unref(self.decoded_frame.as_mut_ptr()) };
+                self.vt_async = None;
+            } else {
+                return Ok(result);
+            }
         }
         let received = {
             profile_scope!("video_decode", codec = self.codec_label);
@@ -3460,7 +3530,9 @@ pub(crate) mod tests {
         let failures = Arc::new(AtomicUsize::new(0));
         let (_guard, ictx) =
             open_fake_gvfs_input(data, ffmpeg::error::ESPIPE, Arc::clone(&failures));
-        let mut dec = VideoDecoder::from_input_context(ictx, None, true, false, None).unwrap();
+        let mut dec =
+            VideoDecoder::from_input_context(ictx, None, true, false, HwDecodeTarget::default())
+                .unwrap();
         assert!(dec.is_seekable());
         for _ in 0..6 {
             assert!(dec.next_frame().unwrap().is_some());

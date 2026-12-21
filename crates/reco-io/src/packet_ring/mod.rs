@@ -26,8 +26,8 @@ use crate::decode_stream::Cancel;
 use crate::ffmpeg::ColorMetadata;
 use crate::ffmpeg::decoder::packet::{PacketDemuxer, SegmentCodecConfig, SharedPacket};
 use crate::ffmpeg::decoder::{
-    DecodeBackend, DecodeCounters, DecodeError, PacketInput, PacketStep, SharedHwDevice,
-    VideoDecoder,
+    DecodeBackend, DecodeCounters, DecodeError, HwDecodeTarget, PacketInput, PacketStep,
+    SharedHwDevice, VideoDecoder,
 };
 use crate::file_source::decode::{Backend, HostFormat};
 #[cfg(feature = "gpu")]
@@ -140,7 +140,7 @@ struct CameraRing {
     shared_device: Option<SharedHwDevice>,
     initial_force_software: bool,
     sparse_slice_threading: bool,
-    d3d11_adapter_index: Option<u32>,
+    hw_target: HwDecodeTarget,
     counters: Arc<DecodeCounters>,
     demuxer: Option<PacketDemuxer>,
     demux_segment: usize,
@@ -163,7 +163,7 @@ impl CameraRing {
         shared_device: Option<SharedHwDevice>,
         force_software: bool,
         sparse_slice_threading: bool,
-        d3d11_adapter_index: Option<u32>,
+        hw_target: HwDecodeTarget,
         counters: Arc<DecodeCounters>,
     ) -> Result<Self, DecodeError> {
         let mut segment_configs = vec![None; input.len()];
@@ -189,7 +189,7 @@ impl CameraRing {
             shared_device,
             initial_force_software: force_software,
             sparse_slice_threading,
-            d3d11_adapter_index,
+            hw_target,
             counters,
             demuxer: Some(demuxer),
             demux_segment: 0,
@@ -292,7 +292,7 @@ impl CameraRing {
             self.shared_device.as_ref(),
             force_sw,
             slice_threading,
-            self.d3d11_adapter_index,
+            self.hw_target,
         )?;
         if self.shared_device.is_none()
             && crate::ffmpeg::decoder::DecodeResourcePolicy::for_backend(dec.backend())
@@ -491,7 +491,10 @@ impl CameraRing {
         };
         let cur_local = cur_raw - seg_start_raw;
         let skip_until_local = skip_until_raw - seg_start_raw;
-        if next_pkt_local > skip_until_local {
+        // If frame-threaded software decoding already pulled packets past `cur_local`
+        // (e.g. opened at `stride == 1` then switched to `stride > 1`), stay dense so
+        // `ring` never falls ahead of a later flushed/recovered decoder.
+        if next_pkt_local > cur_local || next_pkt_local > skip_until_local {
             return Ok(SkipStep::FallbackDense);
         }
 
@@ -716,9 +719,10 @@ impl CameraRing {
         }
 
         // Verification failed or exceeded budget (e.g. intra-refresh=1): recover densely while
-        // ring cursor still sits at `target_local`.
+        // ring cursor still sits at `ring_local`.
         self.sparse.segment_allowed = false;
-        self.recover_analysis_dense(seg, target_local, target_local, backend, interrupted)
+        let ring_local = self.sparse.next_pkt_local.unwrap_or(target_local);
+        self.recover_analysis_dense(seg, target_local, ring_local, backend, interrupted)
     }
 
     /// Exact dense fallback when closed-GOP landing verification fails or a cadence change
@@ -1090,7 +1094,7 @@ impl DualCursorRing {
                 shared,
                 backend.force_software(),
                 analysis_stride > 1,
-                backend.d3d11_adapter_index(),
+                backend.hw_target(),
                 Arc::clone(counters),
             )
             .map_err(|e| SourceError::Read {

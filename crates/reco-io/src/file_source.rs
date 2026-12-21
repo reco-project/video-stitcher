@@ -146,6 +146,8 @@ struct Probe {
     pixel_formats: Vec<reco_core::render::renderer::GpuPixelFormat>,
     #[cfg(feature = "gpu")]
     native_fallback_reason: Option<String>,
+    #[cfg(feature = "gpu")]
+    hw_decode_failed: bool,
 }
 
 impl Probe {
@@ -194,26 +196,31 @@ impl Probe {
             crate::source::validate_input_path(input.first())?;
         }
 
-        #[cfg(all(feature = "gpu", target_os = "windows"))]
-        let d3d11_adapter_index = if software {
-            None
-        } else {
-            resolve_d3d11_adapter_index(gpu)
-        };
-        #[cfg(not(all(feature = "gpu", target_os = "windows")))]
-        let d3d11_adapter_index = None;
+        let hw_target = resolve_hw_decode_target(
+            software,
+            #[cfg(feature = "gpu")]
+            gpu,
+        );
 
         let open_first = |input: &FileInput| {
-            VideoDecoder::open_with_options(input.first(), None, software, d3d11_adapter_index)
-                .map_err(|error| SourceError::Init {
+            VideoDecoder::open_with_options(input.first(), None, software, hw_target).map_err(
+                |error| SourceError::Init {
                     path: input.first().display().to_string(),
                     reason: error.to_string(),
-                })
+                },
+            )
         };
 
         let decoder = open_first(first)?;
         let mut first_segments = Vec::with_capacity(inputs.len());
-        first_segments.push(decoder.recording_metadata().ok());
+        let mut first_meta = decoder.recording_metadata().ok();
+        if let Some(meta) = first_meta.as_mut()
+            && meta.exact_frames.is_some()
+            && !crate::ffmpeg::decoder::probe_first_packet_is_irap(first.first())
+        {
+            meta.exact_frames = None;
+        }
+        first_segments.push(first_meta);
         let mut seekable = Vec::with_capacity(inputs.len());
         seekable.push(decoder.is_seekable());
         let fps_rational = decoder.frame_rate().map(|r| (r.0, r.1));
@@ -257,14 +264,19 @@ impl Probe {
         #[cfg(feature = "gpu")]
         pixel_formats.push(first_pixel_format);
         #[cfg(feature = "gpu")]
-        let mut native_fallback_reason = {
+        let (mut native_fallback_reason, mut hw_decode_failed) = {
             let mut decoder = decoder;
-            let res = match gpu {
-                Some(gpu) => probe_camera_native(&mut decoder, gpu, first_pixel_format, 0).err(),
-                None => Some("no GPU context supplied".into()),
-            };
+            let (reason, failed) = probe_camera_hw_or_native(
+                &mut decoder,
+                gpu,
+                first_pixel_format,
+                0,
+                software,
+                first_supports_hw,
+                true,
+            );
             camera_hw_pool_info.push(decoder.hw_frames_pool_info());
-            res
+            (reason, failed)
         };
         #[cfg(not(feature = "gpu"))]
         drop(decoder);
@@ -281,7 +293,14 @@ impl Probe {
             let rate = decoder.frame_rate();
             merge_frame_rate(&mut info, rate, input.first())?;
             camera_fps.push(rate.map(|r| f64::from(r.0) / f64::from(r.1)));
-            first_segments.push(decoder.recording_metadata().ok());
+            let mut seg_meta = decoder.recording_metadata().ok();
+            if let Some(meta) = seg_meta.as_mut()
+                && meta.exact_frames.is_some()
+                && !crate::ffmpeg::decoder::probe_first_packet_is_irap(input.first())
+            {
+                meta.exact_frames = None;
+            }
+            first_segments.push(seg_meta);
             seekable.push(decoder.is_seekable());
             sizes.push((decoder.width(), decoder.height()));
             info.layout = StreamLayout::separate(sizes.clone());
@@ -306,11 +325,43 @@ impl Probe {
                             "camera {cam} uses {cam_backend} while camera 0 uses {backend}; mixed decode backends cannot share native GPU delivery"
                         ));
                     }
-                } else if native_fallback_reason.is_none()
-                    && let Some(gpu) = gpu
-                    && let Err(reason) = probe_camera_native(&mut decoder, gpu, cam_format, cam)
-                {
-                    native_fallback_reason = Some(reason);
+                    if !hw_decode_failed {
+                        let (_, failed) = probe_camera_hw_or_native(
+                            &mut decoder,
+                            gpu,
+                            cam_format,
+                            cam,
+                            software,
+                            cam_supports_hw,
+                            false,
+                        );
+                        hw_decode_failed |= failed;
+                    }
+                } else if native_fallback_reason.is_none() && gpu.is_some() {
+                    let (reason, failed) = probe_camera_hw_or_native(
+                        &mut decoder,
+                        gpu,
+                        cam_format,
+                        cam,
+                        software,
+                        cam_supports_hw,
+                        true,
+                    );
+                    hw_decode_failed |= failed;
+                    if let Some(reason) = reason {
+                        native_fallback_reason = Some(reason);
+                    }
+                } else if !hw_decode_failed {
+                    let (_, failed) = probe_camera_hw_or_native(
+                        &mut decoder,
+                        gpu,
+                        cam_format,
+                        cam,
+                        software,
+                        cam_supports_hw,
+                        false,
+                    );
+                    hw_decode_failed |= failed;
                 }
                 camera_hw_pool_info.push(decoder.hw_frames_pool_info());
             }
@@ -319,6 +370,59 @@ impl Probe {
         }
 
         let probed = probe_recordings_with_first(inputs, &first_segments);
+        #[cfg(feature = "gpu")]
+        if !software && !hw_decode_failed && any_hw_decoder {
+            // Trailing segments that lack an IRAP first packet (e.g. stream-copy trimmed
+            // intra-refresh after a normal segment) can fail hardware decode mid-chain even
+            // though segment 0 succeeded. Probe only those rare non-IRAP trailing segments.
+            'segment_hw: for (cam, input) in inputs.iter().enumerate() {
+                let exacts = probed.exact_counts.get(cam);
+                for (seg_idx, path) in input.segments().iter().enumerate().skip(1) {
+                    if exacts
+                        .and_then(|v| v.get(seg_idx))
+                        .copied()
+                        .flatten()
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if crate::ffmpeg::decoder::probe_first_packet_is_irap(path) {
+                        continue;
+                    }
+                    if let Ok(mut seg_dec) =
+                        VideoDecoder::open_with_options(path, None, false, hw_target)
+                        && seg_dec.supports_hw_backend()
+                        && seg_dec.receive_frame().is_err()
+                    {
+                        hw_decode_failed = true;
+                        if native_fallback_reason.is_none() {
+                            native_fallback_reason = Some(format!(
+                                "camera {cam} segment {seg_idx} failed hardware frame-0 probe; falling back to software decode"
+                            ));
+                        }
+                        break 'segment_hw;
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "gpu")]
+        let mut backend = backend;
+        #[cfg(feature = "gpu")]
+        let mut hw_allowed = !software;
+        #[cfg(feature = "gpu")]
+        if hw_decode_failed {
+            // Frame-0 hardware decode itself failed (e.g. bitstream exceeds hardware decoder
+            // limits or starts on a non-IDR recovery point); fall back all cameras to
+            // software decode and clear hardware reserves.
+            backend = DecodeBackend::Software;
+            hw_allowed = false;
+            host_nv12.fill(false);
+            camera_backends.fill(DecodeBackend::Software);
+            camera_supports_hw.fill(false);
+            camera_hw_pool_info.fill(None);
+            any_hw_decoder = false;
+        }
+
         for (cam_seekable, chain_seekable) in seekable.iter_mut().zip(probed.seekable) {
             *cam_seekable &= chain_seekable;
         }
@@ -365,7 +469,7 @@ impl Probe {
             #[cfg(feature = "gpu")]
             camera_is_chained,
             #[cfg(feature = "gpu")]
-            hw_allowed: !software,
+            hw_allowed,
             #[cfg(feature = "gpu")]
             camera_supports_hw,
             #[cfg(feature = "gpu")]
@@ -387,8 +491,37 @@ impl Probe {
             pixel_formats,
             #[cfg(feature = "gpu")]
             native_fallback_reason,
+            #[cfg(feature = "gpu")]
+            hw_decode_failed,
         })
     }
+}
+
+#[cfg(feature = "gpu")]
+fn probe_camera_hw_or_native(
+    decoder: &mut VideoDecoder,
+    gpu: Option<&reco_core::gpu::GpuContext>,
+    pixel_format: reco_core::render::renderer::GpuPixelFormat,
+    camera: usize,
+    software: bool,
+    supports_hw: bool,
+    probe_native: bool,
+) -> (Option<String>, bool) {
+    if probe_native && let Some(gpu) = gpu {
+        return match probe_camera_native(decoder, gpu, pixel_format, camera) {
+            Ok(()) => (None, false),
+            Err(err) => {
+                let mut failed = err.is_hw_decode_failed();
+                if !failed && !software && supports_hw && !decoder.has_decoded_frame() {
+                    failed = decoder.receive_frame().is_err();
+                }
+                (Some(err.into_message()), failed)
+            }
+        };
+    }
+    let failed = !software && supports_hw && decoder.receive_frame().is_err();
+    let reason = gpu.is_none().then(|| "no GPU context supplied".into());
+    (reason, failed)
 }
 
 #[cfg(feature = "gpu")]
@@ -397,15 +530,18 @@ fn probe_camera_native(
     gpu: &reco_core::gpu::GpuContext,
     pixel_format: reco_core::render::renderer::GpuPixelFormat,
     camera: usize,
-) -> Result<(), String> {
+) -> Result<(), crate::ffmpeg::decoder::NativeProbeError> {
+    use crate::ffmpeg::decoder::NativeProbeError;
     let backend = decoder.backend();
     if backend == DecodeBackend::Software {
-        return Err(format!("camera {camera} uses software decode"));
+        return Err(NativeProbeError::InteropUnavailable(format!(
+            "camera {camera} uses software decode"
+        )));
     }
     let Some(spec) = crate::ffmpeg::decoder::catalog::file_zero_copy_path(backend) else {
-        return Err(format!(
+        return Err(NativeProbeError::InteropUnavailable(format!(
             "camera {camera}: {backend} has no zero-copy file path on this platform"
-        ));
+        )));
     };
     let gpu_ready = match backend {
         #[cfg(target_os = "linux")]
@@ -415,16 +551,16 @@ fn probe_camera_native(
         _ => gpu.supports_zero_copy(),
     };
     if !gpu_ready {
-        return Err(format!(
+        return Err(NativeProbeError::InteropUnavailable(format!(
             "camera {camera}: GPU does not support {backend} zero-copy interop"
-        ));
+        )));
     }
     if spec.requires_plane_feature_check
         && !crate::zero_copy::supports_native_planes(gpu.device().features(), pixel_format)
     {
-        return Err(format!(
+        return Err(NativeProbeError::InteropUnavailable(format!(
             "camera {camera}: GPU lacks required plane texture features for {pixel_format:?} (requires TEXTURE_FORMAT_16BIT_NORM for P010)"
-        ));
+        )));
     }
     #[cfg(target_os = "windows")]
     if backend == DecodeBackend::D3d11va {
@@ -433,9 +569,9 @@ fn probe_camera_native(
             .features()
             .contains(pixel_format.wgpu_format().required_features())
         {
-            return Err(format!(
+            return Err(NativeProbeError::InteropUnavailable(format!(
                 "camera {camera}: GPU lacks required DX12 shared texture feature for {pixel_format:?}"
-            ));
+            )));
         }
         if let Some(expected_luid) = gpu.dx12_adapter_luid() {
             match decoder.d3d11_adapter_luid() {
@@ -445,38 +581,45 @@ fn probe_camera_native(
                         "Camera {camera} D3D11VA probe landed on adapter LUID {actual_luid}, \
                          expected DX12 LUID {expected_luid}; falling back to host delivery"
                     );
-                    return Err(format!(
+                    return Err(NativeProbeError::InteropUnavailable(format!(
                         "camera {camera}: D3D11VA adapter LUID {actual_luid} does not match DX12 GPU LUID {expected_luid}"
-                    ));
+                    )));
                 }
                 None => {
                     log::warn!(
                         "Camera {camera} D3D11VA probe could not verify adapter LUID against \
                          DX12 LUID {expected_luid}; falling back to host delivery"
                     );
-                    return Err(format!(
+                    return Err(NativeProbeError::InteropUnavailable(format!(
                         "camera {camera}: could not verify D3D11VA adapter LUID"
-                    ));
+                    )));
                 }
             }
         }
     }
     decoder
         .probe_native_file_frames()
-        .map_err(|reason| format!("camera {camera}: {reason}"))?;
+        .map_err(|err| match err {
+            NativeProbeError::HwDecodeFailed(reason) => {
+                NativeProbeError::HwDecodeFailed(format!("camera {camera}: {reason}"))
+            }
+            NativeProbeError::InteropUnavailable(reason) => {
+                NativeProbeError::InteropUnavailable(format!("camera {camera}: {reason}"))
+            }
+        })?;
     #[cfg(target_os = "linux")]
     if backend == DecodeBackend::Vaapi {
         let frame = match decoder.extract_hw_frame() {
             Ok(crate::ffmpeg::decoder::HwFrame::Vaapi(vaapi)) => vaapi.frame,
             Ok(_) => {
-                return Err(format!(
+                return Err(NativeProbeError::InteropUnavailable(format!(
                     "camera {camera}: VAAPI decoder did not produce a VAAPI frame"
-                ));
+                )));
             }
             Err(error) => {
-                return Err(format!(
+                return Err(NativeProbeError::InteropUnavailable(format!(
                     "camera {camera}: VAAPI DRM_PRIME probe failed ({error})"
-                ));
+                )));
             }
         };
         let expected_sample = match pixel_format {
@@ -487,25 +630,50 @@ fn probe_camera_native(
                 reco_core::render::color::YuvSampleFormat::P010
             }
             other => {
-                return Err(format!(
+                return Err(NativeProbeError::InteropUnavailable(format!(
                     "camera {camera}: unsupported VAAPI pixel format {other:?}"
-                ));
+                )));
             }
         };
         if frame.info().sample_format != expected_sample {
-            return Err(format!(
+            return Err(NativeProbeError::InteropUnavailable(format!(
                 "camera {camera}: VAAPI sample format {:?} != {:?}",
                 frame.info().sample_format,
                 expected_sample
-            ));
+            )));
         }
         if let Err(error) = reco_interop::dmabuf::probe_dmabuf_import(gpu, &frame) {
-            return Err(format!(
+            return Err(NativeProbeError::InteropUnavailable(format!(
                 "camera {camera}: VAAPI DMA-BUF Vulkan probe failed ({error})"
-            ));
+            )));
         }
     }
     Ok(())
+}
+
+fn resolve_hw_decode_target(
+    software: bool,
+    #[cfg(feature = "gpu")]
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    gpu: Option<&reco_core::gpu::GpuContext>,
+) -> crate::ffmpeg::decoder::HwDecodeTarget {
+    if software {
+        return crate::ffmpeg::decoder::HwDecodeTarget::default();
+    }
+    crate::ffmpeg::decoder::HwDecodeTarget {
+        #[cfg(all(feature = "gpu", target_os = "windows"))]
+        d3d11_adapter_index: resolve_d3d11_adapter_index(gpu),
+        #[cfg(not(all(feature = "gpu", target_os = "windows")))]
+        d3d11_adapter_index: None,
+        #[cfg(all(feature = "gpu", target_os = "linux"))]
+        skip_cuda: gpu
+            .is_some_and(|g| !g.supports_cuda_zero_copy() && g.supports_dmabuf_zero_copy()),
+        #[cfg(all(not(feature = "gpu"), target_os = "linux"))]
+        skip_cuda: false,
+    }
 }
 
 #[cfg(all(feature = "gpu", target_os = "windows"))]
@@ -552,18 +720,20 @@ fn select_open_backend(
     match Backend::native(gpu, probe) {
         Ok(native) => (native, None),
         Err(reason) => {
-            #[cfg(target_os = "windows")]
-            let d3d11_adapter_index = resolve_d3d11_adapter_index(Some(gpu));
-            #[cfg(not(target_os = "windows"))]
-            let d3d11_adapter_index = None;
-            let shared_device = host_shared_hw_device(false, probe.backend, d3d11_adapter_index);
+            let software_decode = probe.hw_decode_failed;
+            let hw_target = resolve_hw_decode_target(software_decode, Some(gpu));
+            let shared_device = host_shared_hw_device(
+                software_decode,
+                probe.backend,
+                hw_target.d3d11_adapter_index,
+            );
             let fallback = Backend::Host {
-                software_decode: false,
+                software_decode,
                 format: host_format,
-                d3d11_adapter_index,
+                hw_target,
                 shared_device,
             };
-            let warning = probe.any_hw_decoder.then(|| {
+            let warning = (probe.any_hw_decoder || probe.hw_decode_failed).then(|| {
                 format!(
                     "Native GPU delivery unavailable ({reason}); falling back to {}",
                     fallback.mode()
@@ -599,14 +769,11 @@ impl FileSource {
         allow_p010: bool,
         #[cfg(feature = "gpu")] gpu: Option<&reco_core::gpu::GpuContext>,
     ) -> Result<Self, SourceError> {
-        #[cfg(all(feature = "gpu", target_os = "windows"))]
-        let d3d11_adapter_index = if software_decode {
-            None
-        } else {
-            resolve_d3d11_adapter_index(gpu)
-        };
-        #[cfg(not(all(feature = "gpu", target_os = "windows")))]
-        let d3d11_adapter_index = None;
+        let hw_target = resolve_hw_decode_target(
+            software_decode,
+            #[cfg(feature = "gpu")]
+            gpu,
+        );
         let probe = Probe::open(
             inputs,
             sync,
@@ -615,16 +782,23 @@ impl FileSource {
             gpu,
         )?;
         let format = probe.host_format(allow_p010);
-        let shared_device =
-            host_shared_hw_device(software_decode, probe.backend, d3d11_adapter_index);
+        #[cfg(feature = "gpu")]
+        let effective_software = software_decode || probe.hw_decode_failed;
+        #[cfg(not(feature = "gpu"))]
+        let effective_software = software_decode;
+        let shared_device = host_shared_hw_device(
+            effective_software,
+            probe.backend,
+            hw_target.d3d11_adapter_index,
+        );
         Ok(Self::new(
             inputs,
             sync,
             probe,
             Backend::Host {
-                software_decode,
+                software_decode: effective_software,
                 format,
-                d3d11_adapter_index,
+                hw_target,
                 shared_device,
             },
         ))
@@ -882,6 +1056,11 @@ impl FileSource {
         total
     }
 
+    fn stop_stream(&mut self) {
+        self.stream = None;
+        let _ = self.cleanup.join_now();
+    }
+
     fn ensure_started(&mut self) -> Result<(), SourceError> {
         if self.stream.is_none() {
             let inputs = self.inputs.clone();
@@ -930,7 +1109,17 @@ impl FileSource {
             let Some(frame) =
                 result.inspect_err(|error| self.terminal = Some(Err(error.clone())))?
             else {
-                self.terminal = Some(Ok(()));
+                if self.inputs.is_interrupted() {
+                    // Cancelled decode worker exited early: drop it so the next read after
+                    // clearing `interrupted` spawns a fresh worker at `current_frame`.
+                    let resume_at = self.current_frame.max(self.target);
+                    self.target = resume_at;
+                    self.current_frame = resume_at;
+                    self.exact_start = true;
+                    self.stop_stream();
+                } else {
+                    self.terminal = Some(Ok(()));
+                }
                 return Ok(None);
             };
             let index = self.current_frame;
@@ -1041,7 +1230,9 @@ impl FrameSource for FileSource {
             && self.stream_analysis_stride == 1
             && frame >= self.current_frame
             && frame - self.current_frame <= (self.probe.info.fps * 10.0) as u64;
-        if let Some(stream) = &mut self.stream {
+        if self.inputs.is_interrupted() {
+            self.stop_stream();
+        } else if let Some(stream) = &mut self.stream {
             if short_forward && self.terminal.is_none() {
                 return Ok(());
             }
@@ -1058,8 +1249,10 @@ impl FrameSource for FileSource {
     fn seek_exact(&mut self, frame: u64) -> Result<(), SourceError> {
         self.packet_ring = None;
         let stride = self.analysis_stride;
+        let interrupted = self.inputs.is_interrupted();
         let stride_matches = self.stream.is_none() || self.stream_analysis_stride == stride;
-        if self.exact_start
+        if !interrupted
+            && self.exact_start
             && self.current_frame == frame
             && self.target == frame
             && self.terminal.is_none()
@@ -1070,7 +1263,11 @@ impl FrameSource for FileSource {
         self.target = frame;
         self.exact_start = true;
         self.inputs.reset_consumed_window();
-        if let Some(stream) = &mut self.stream {
+        if interrupted {
+            // Do not spawn a replacement worker while `interrupted` is still set (it would
+            // immediately exit with EOF); tear down the old worker and start lazily on resume.
+            self.stop_stream();
+        } else if let Some(stream) = &mut self.stream {
             let inputs = self.inputs.clone();
             stream.replace(move |tx, stop| inputs.run(frame, true, stride, tx, stop));
             self.stream_analysis_stride = stride;

@@ -36,6 +36,8 @@ fn mock_source(messages: Vec<Message<AnalysisFrame>>) -> FileSource {
             pixel_formats: vec![reco_core::render::renderer::GpuPixelFormat::Nv12; 2],
             #[cfg(feature = "gpu")]
             native_fallback_reason: Some("camera 0 uses software decode".into()),
+            #[cfg(feature = "gpu")]
+            hw_decode_failed: false,
             rotations: vec![0],
             camera_fps: vec![],
             counts: vec![],
@@ -48,7 +50,7 @@ fn mock_source(messages: Vec<Message<AnalysisFrame>>) -> FileSource {
         Backend::Host {
             software_decode: true,
             format: HostFormat::Yuv420p,
-            d3d11_adapter_index: None,
+            hw_target: crate::ffmpeg::decoder::HwDecodeTarget::default(),
             shared_device: None,
         },
     );
@@ -369,7 +371,7 @@ fn non_seekable_seeking_and_runtime_http_discovery() {
         Backend::Host {
             software_decode: true,
             format: HostFormat::Yuv420p,
-            d3d11_adapter_index: None,
+            hw_target: crate::ffmpeg::decoder::HwDecodeTarget::default(),
             shared_device: None,
         },
         &[true],
@@ -958,6 +960,8 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
         ],
         #[cfg(feature = "gpu")]
         native_fallback_reason: Some("mixed decode backends".into()),
+        #[cfg(feature = "gpu")]
+        hw_decode_failed: false,
     };
 
     // Host fallback policy: homogeneous 10-bit -> P010 (when allowed), homogeneous HW 8-bit -> NV12,
@@ -982,6 +986,14 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
         make_probe(vec![false, true], vec![true, false], true).host_format(true),
         HostFormat::Yuv420p
     );
+    // Hardware probe decode failure clears hardware flags so fallback uses software decode.
+    #[cfg(feature = "gpu")]
+    {
+        let mut failed_probe = make_probe(vec![false, false], vec![false, false], false);
+        failed_probe.hw_decode_failed = true;
+        assert_eq!(failed_probe.host_format(true), HostFormat::Yuv420p);
+        assert!(failed_probe.hw_decode_failed);
+    }
 
     // Mixed 10-bit + 8-bit with differing limited vs full color range must still be rejected.
     let dir = tempfile::tempdir().unwrap();
@@ -1579,7 +1591,7 @@ fn stereo_sync_offset_target_zero_fast_seeks_into_chained_segment() {
         Backend::Host {
             software_decode: true,
             format: HostFormat::Yuv420p,
-            d3d11_adapter_index: None,
+            hw_target: crate::ffmpeg::decoder::HwDecodeTarget::default(),
             shared_device: None,
         },
         &[true, true],
@@ -1947,12 +1959,59 @@ fn sparse_pass1_keyframe_skip_reduces_decode_and_matches_dense_oracle() {
         50,
     );
     verify_sparse(
-        &[FileInput::single(intra_refresh)],
+        &[FileInput::single(&intra_refresh)],
         FrameSync::ZERO,
         0,
         15,
         None,
         true,
+    );
+
+    // 5b. Chained stream-copy trimmed intra-refresh (`cut15`, `cut70`) followed by a
+    //     regular closed-GOP segment: first-packet IRAP probe rejects false indexed counts
+    //     on `cut15`/`cut70`, and runtime `seg_start_raw` keeps sparse Pass 1 & seek_exact exact.
+    let cut15 = dir.path().join("cut15.mp4");
+    let cut70 = dir.path().join("cut70.mp4");
+    for (out, count) in [(&cut15, "15"), (&cut70, "70")] {
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-ss", "0.5", "-i"])
+            .arg(&intra_refresh)
+            .args(["-frames:v", count, "-map", "0:v", "-c", "copy"])
+            .arg(out)
+            .status()
+            .expect("ffmpeg stream-copy trim");
+        assert!(status.success(), "ffmpeg trim failed for {out:?}");
+    }
+    assert!(!crate::ffmpeg::decoder::probe_first_packet_is_irap(&cut15));
+    assert!(!crate::ffmpeg::decoder::probe_first_packet_is_irap(&cut70));
+    assert!(crate::ffmpeg::decoder::probe_first_packet_is_irap(
+        &dir.path().join("left_a.mp4")
+    ));
+    verify_sparse(
+        &[FileInput::from_segments(vec![cut15, dir.path().join("left_a.mp4")]).unwrap()],
+        FrameSync::ZERO,
+        0,
+        15,
+        None,
+        false,
+    );
+    let cut70_chain =
+        [FileInput::from_segments(vec![cut70, dir.path().join("left_a.mp4")]).unwrap()];
+    let mut seq_src = FileSource::open_host(&cut70_chain, FrameSync::ZERO, true).unwrap();
+    let mut oracle_80 = None;
+    for i in 0..=80u64 {
+        let f = seq_src.next_frame().unwrap().unwrap();
+        if i == 80 {
+            oracle_80 = Some(decode_index(&f, 0));
+        }
+    }
+    let mut seek_src = FileSource::open_host(&cut70_chain, FrameSync::ZERO, true).unwrap();
+    seek_src.seek_exact(80).unwrap();
+    let sought = seek_src.next_frame().unwrap().unwrap();
+    assert_eq!(
+        decode_index(&sought, 0),
+        oracle_80.unwrap(),
+        "chained seek_exact(80) after trimmed intra-refresh must not shift frames"
     );
 
     // 6. Non-zero clock drift (including +/-10,000 ppm max drift, realistic +/-37.7 ppm,
@@ -2004,4 +2063,71 @@ fn sparse_pass1_keyframe_skip_reduces_decode_and_matches_dense_oracle() {
             false,
         );
     }
+}
+
+#[test]
+fn file_source_cancel_seek_resume_and_edit_list_frame_total() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mp4");
+    write_indexed(
+        &clip,
+        "libx264",
+        30,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        10,
+    );
+
+    // 1. Rewinding with `seek_exact` while `interrupted` is still true (as `Session::run`
+    //    does during cancellation teardown) must not spawn an immediately-cancelled worker
+    //    whose EOF poisons the next resumed run.
+    let mut src =
+        FileSource::open_host(&[FileInput::single(&clip)], FrameSync::ZERO, true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    src.set_interrupted(stop.clone());
+    let mut first_part = Vec::new();
+    for _ in 0..7 {
+        first_part.push(decode_index(&src.next_frame().unwrap().unwrap(), 0));
+    }
+    stop.store(true, Ordering::Relaxed);
+    src.seek_exact(7).unwrap();
+    assert!(!src.is_exhausted());
+    stop.store(false, Ordering::Relaxed);
+    let mut rest = Vec::new();
+    while let Some(f) = src.next_frame().unwrap() {
+        rest.push(decode_index(&f, 0));
+    }
+    assert_eq!(first_part.len() + rest.len(), 30);
+    let combined: Vec<usize> = first_part.into_iter().chain(rest).collect();
+    let expected: Vec<usize> = (10..40).collect();
+    assert_eq!(combined, expected);
+
+    // 2. Edit-list trimmed MP4 (`AVINDEX_DISCARD_FRAME`) must report visible frames, not raw packets.
+    let cut = dir.path().join("acut2.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-ss", "0.2", "-i"])
+        .arg(&clip)
+        .args(["-c", "copy"])
+        .arg(&cut)
+        .status()
+        .expect("ffmpeg edit-list trim");
+    assert!(status.success());
+    let mut cut_src =
+        FileSource::open_host(&[FileInput::single(&cut)], FrameSync::ZERO, true).unwrap();
+    let reported = cut_src.total_frames().unwrap();
+    let mut decoded = 0u64;
+    while cut_src.next_frame().unwrap().is_some() {
+        decoded += 1;
+    }
+    assert_eq!(
+        reported, decoded,
+        "edit-list trimmed clip total_frames must match visible decoded frames"
+    );
 }

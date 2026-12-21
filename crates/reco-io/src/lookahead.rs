@@ -91,15 +91,28 @@ pub fn native_image_budget(
     match reco_core::gpu::lookahead_memory_budget(gpu)? {
         Some(budget) => {
             let usable = budget.pool_allowance(0, decoder_reserve_bytes);
-            if !budget.unified_memory && usable == 0 {
-                log::warn!(
-                    "Low free VRAM ({:.2}/{:.2} GB free, {:.2} GB decoder reserve); no lookahead VRAM budget available",
+            if usable == 0 {
+                let kind = if budget.unified_memory {
+                    "unified memory"
+                } else {
+                    "VRAM"
+                };
+                if !budget.unified_memory {
+                    log::warn!(
+                        "Low free VRAM ({:.2}/{:.2} GB free, {:.2} GB decoder reserve); no lookahead VRAM budget available",
+                        budget.reported_free_bytes as f64 / 1e9,
+                        budget.total_bytes as f64 / 1e9,
+                        decoder_reserve_bytes as f64 / 1e9,
+                    );
+                }
+                return Err(format!(
+                    "no lookahead {kind} allowance is available ({:.2}/{:.2} GB free, {:.2} GB decoder reserve); disable lookahead or use packet-ring/two-pass mode",
                     budget.reported_free_bytes as f64 / 1e9,
                     budget.total_bytes as f64 / 1e9,
                     decoder_reserve_bytes as f64 / 1e9,
-                );
+                ));
             }
-            nonzero(usable)
+            Ok(usable)
         }
         None => image_budget(None),
     }

@@ -461,17 +461,31 @@ fn format_hw_decode_fallback_summary(failed_attempts: &[(DecodeBackend, String)]
         .join("; ")
 }
 
+/// Platform hints guiding hardware decoder selection to match the active GPU context.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct HwDecodeTarget {
+    /// DXGI adapter ordinal matching the active DX12 GPU on Windows.
+    pub d3d11_adapter_index: Option<u32>,
+    /// Skip CUDA on Linux hybrid NVIDIA+AMD/Intel systems when the active GPU is DMA-BUF-only.
+    #[cfg(target_os = "linux")]
+    pub skip_cuda: bool,
+}
+
 pub(super) fn try_hwaccel(
     context: &mut ffmpeg::codec::context::Context,
-    d3d11_adapter_index: Option<u32>,
+    hw_target: HwDecodeTarget,
 ) -> (DecodeBackend, *mut ffi::AVBufferRef) {
     #[cfg(not(target_os = "windows"))]
-    let _ = d3d11_adapter_index;
+    let _ = hw_target.d3d11_adapter_index;
     let mut failed_attempts: Vec<(DecodeBackend, String)> = Vec::new();
     for spec in super::catalog::current_platform_paths() {
+        #[cfg(target_os = "linux")]
+        if hw_target.skip_cuda && spec.backend == DecodeBackend::Cuda {
+            continue;
+        }
         #[cfg(target_os = "windows")]
         if spec.hw_device_type == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
-            && let Some(adapter_index) = d3d11_adapter_index
+            && let Some(adapter_index) = hw_target.d3d11_adapter_index
         {
             let device_str = adapter_index.to_string();
             match create_hw_device_ctx(spec.hw_device_type, Some(&device_str)) {

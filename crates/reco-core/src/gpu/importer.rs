@@ -62,7 +62,10 @@ impl GpuCompletion {
                     if let Err(e) = poll_completion(&device) {
                         result = Err(e);
                     }
+                    #[cfg(target_os = "linux")]
                     drop(work);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = work;
                 }
                 result
             })

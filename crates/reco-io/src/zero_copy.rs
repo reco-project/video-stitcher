@@ -222,6 +222,11 @@ impl NativeDelivery {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn backend(&self) -> DecodeBackend {
+        self.spec.backend
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn rtsp_mode(&self) -> &'static str {
         self.spec.rtsp_mode_label.unwrap_or(HOST_RTSP_MODE_LABEL)
     }

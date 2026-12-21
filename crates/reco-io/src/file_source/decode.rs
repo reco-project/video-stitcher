@@ -19,7 +19,7 @@ use crate::ffmpeg::decoder::catalog::{
     HOST_FILE_MODE_LABEL, HOST_FILE_NV12_MODE_LABEL, HOST_FILE_P010_MODE_LABEL,
 };
 use crate::ffmpeg::decoder::{
-    DecodeBackend, DecodeCounters, DecodeError, SharedHwDevice, VideoDecoder,
+    DecodeBackend, DecodeCounters, DecodeError, HwDecodeTarget, SharedHwDevice, VideoDecoder,
 };
 #[cfg(feature = "gpu")]
 use crate::zero_copy::NativeDelivery;
@@ -35,7 +35,7 @@ pub(crate) enum Backend {
     Host {
         software_decode: bool,
         format: HostFormat,
-        d3d11_adapter_index: Option<u32>,
+        hw_target: HwDecodeTarget,
         shared_device: Option<Mutex<SharedHwDevice>>,
     },
     #[cfg(feature = "gpu")]
@@ -146,14 +146,24 @@ impl Backend {
         }
     }
 
-    pub(crate) fn d3d11_adapter_index(&self) -> Option<u32> {
+    pub(crate) fn hw_target(&self) -> HwDecodeTarget {
         match self {
-            Self::Host {
-                d3d11_adapter_index,
-                ..
-            } => *d3d11_adapter_index,
+            Self::Host { hw_target, .. } => *hw_target,
             #[cfg(feature = "gpu")]
-            Self::Native(_) => None,
+            Self::Native(delivery) => {
+                #[cfg(target_os = "linux")]
+                {
+                    HwDecodeTarget {
+                        d3d11_adapter_index: None,
+                        skip_cuda: delivery.backend() == DecodeBackend::Vaapi,
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = delivery;
+                    HwDecodeTarget::default()
+                }
+            }
         }
     }
 
@@ -254,7 +264,7 @@ struct SegmentChain<'a> {
     current: usize,
     decoder: Option<VideoDecoder>,
     shared_device: Option<SharedHwDevice>,
-    d3d11_adapter_index: Option<u32>,
+    hw_target: HwDecodeTarget,
     force_software: bool,
     counters: Arc<DecodeCounters>,
 }
@@ -271,7 +281,7 @@ impl<'a> SegmentChain<'a> {
             current: start_segment,
             decoder: None,
             shared_device: backend.shared_hw_device()?,
-            d3d11_adapter_index: backend.d3d11_adapter_index(),
+            hw_target: backend.hw_target(),
             force_software: backend.force_software(),
             counters,
         };
@@ -288,7 +298,7 @@ impl<'a> SegmentChain<'a> {
             path,
             self.shared_device.as_ref(),
             self.force_software,
-            self.d3d11_adapter_index,
+            self.hw_target,
         )?;
         if self.shared_device.is_none() {
             self.shared_device = dec.shared_hw_device();
@@ -452,6 +462,14 @@ impl DecodeInputs {
 
     pub(super) fn interrupted_flag(&self) -> Option<Arc<AtomicBool>> {
         self.interrupted.lock().unwrap().clone()
+    }
+
+    pub(super) fn is_interrupted(&self) -> bool {
+        self.interrupted
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     pub(super) fn open_packet_ring(
@@ -747,6 +765,7 @@ impl DecodeInputs {
             input.mark_non_seekable(index, "I/O context reports non-seekable");
         }
         let mut current_segment = start_segment;
+        let mut seg_start_raw = 0u64;
         let mut recorded_segment: Option<usize> = None;
         let mut segment_frame = 0u64;
         let mut next_raw = 0u64;
@@ -782,6 +801,8 @@ impl DecodeInputs {
             match outcome {
                 SeekOutcome::Ready => {
                     let frame = target_raw.expect("fast seek validated target_raw");
+                    seg_start_raw = frame.saturating_sub(local_frame);
+                    segment_frame = local_frame.saturating_add(1);
                     decoded_pos = Some(frame);
                     next_raw = frame.saturating_add(1);
                     aligned_frame = target;
@@ -791,7 +812,6 @@ impl DecodeInputs {
                         if input.observed_frames.load(Ordering::Relaxed) == 0 {
                             input.observed_frames.store(1, Ordering::Release);
                         }
-                        segment_frame = 1;
                         sequential = true;
                     }
                 }
@@ -806,6 +826,7 @@ impl DecodeInputs {
                         chain.open_segment(0)?;
                     }
                     current_segment = 0;
+                    seg_start_raw = 0;
                     segment_frame = 0;
                     next_raw = 0;
                     decoded_pos = None;
@@ -834,6 +855,7 @@ impl DecodeInputs {
                     input,
                     index,
                     &mut chain,
+                    seg_start_raw,
                     aligned_frame,
                     target,
                     delivery_stride as u64,
@@ -867,24 +889,24 @@ impl DecodeInputs {
                 if !chain.next_frame(self)? {
                     return Ok(());
                 }
-                if sequential {
-                    let seg = chain.current;
-                    if seg != current_segment {
-                        if seg > current_segment
-                            && input.observed_frames.load(Ordering::Relaxed) == next_raw
-                        {
-                            let mut segments = input.observed_segments.lock().unwrap();
-                            if segments.len() == current_segment {
-                                segments.push(segment_frame);
-                                segments.resize(seg, 0);
-                            }
+                let seg = chain.current;
+                if seg != current_segment {
+                    if sequential
+                        && seg > current_segment
+                        && input.observed_frames.load(Ordering::Relaxed) == next_raw
+                    {
+                        let mut segments = input.observed_segments.lock().unwrap();
+                        if segments.len() == current_segment {
+                            segments.push(segment_frame);
+                            segments.resize(seg, 0);
                         }
-                        current_segment = seg;
-                        segment_frame = 0;
                     }
-                    if input.observed_frames.load(Ordering::Relaxed) == next_raw {
-                        input.observed_frames.store(next_raw + 1, Ordering::Release);
-                    }
+                    current_segment = seg;
+                    seg_start_raw = next_raw;
+                    segment_frame = 0;
+                }
+                if sequential && input.observed_frames.load(Ordering::Relaxed) == next_raw {
+                    input.observed_frames.store(next_raw + 1, Ordering::Release);
                 }
                 decoded_pos = Some(next_raw);
                 next_raw = next_raw.saturating_add(1);
@@ -936,6 +958,7 @@ impl DecodeInputs {
         input: &Input,
         index: usize,
         chain: &mut SegmentChain<'_>,
+        seg_start_raw: u64,
         aligned_frame: u64,
         target: u64,
         stride: u64,
@@ -955,8 +978,8 @@ impl DecodeInputs {
             &self.sync,
             self.cameras.len(),
             index,
-            &input.indexed_segments,
-            seg_idx,
+            input.indexed_segments.get(seg_idx).copied().flatten(),
+            seg_start_raw,
             aligned_frame,
             target,
             stride,
@@ -1301,8 +1324,8 @@ fn plan_sparse_keyframe_jump(
     sync: &FrameSync,
     cam_count: usize,
     camera_index: usize,
-    indexed_segments: &[Option<u64>],
-    seg_idx: usize,
+    seg_total: Option<u64>,
+    seg_start_raw: u64,
     aligned_frame: u64,
     target: u64,
     stride: u64,
@@ -1312,11 +1335,7 @@ fn plan_sparse_keyframe_jump(
 ) -> Option<SparseJumpPlan> {
     const MIN_SPARSE_SKIP_FRAMES: u64 = 4;
 
-    let seg_total = indexed_segments.get(seg_idx).copied().flatten()?;
-    let mut seg_start_raw = 0u64;
-    for prior in indexed_segments.iter().take(seg_idx) {
-        seg_start_raw = seg_start_raw.checked_add((*prior)?)?;
-    }
+    let seg_total = seg_total?;
     let offset = aligned_frame.saturating_sub(target);
     let next_due_aligned = (offset / stride)
         .checked_add(1)

@@ -281,6 +281,7 @@ impl Session {
                 Err(err) => {
                     self.reset_autocam_state();
                     self.requested_world_pose = saved_world_pose;
+                    let _ = guard.source.seek_exact(rewind_position);
                     return Err(err);
                 }
             }
@@ -288,6 +289,9 @@ impl Session {
         if completion == RunCompletion::Cancelled || interrupted.load(Ordering::Relaxed) {
             self.reset_autocam_state();
             self.requested_world_pose = saved_world_pose;
+            source
+                .seek_exact(rewind_position)
+                .map_err(SessionError::Source)?;
             return Ok(RunResult {
                 frames_processed: self.frame_count,
                 completion: RunCompletion::Cancelled,
@@ -450,6 +454,7 @@ impl Session {
     ) -> Result<RunResult, SessionError> {
         let phase_start = Instant::now();
         let base_frame_index = self.frame_count;
+        let start_seek_pos = source.seek_position();
         let run_start = plan.run_start;
         let (mut completion, mut prev_pts, mut prev_cap) = (RunCompletion::Completed, None, None);
 
@@ -528,7 +533,26 @@ impl Session {
             })
         })();
 
-        self.finish_gpu_importer_run(result)
+        let result = self.finish_gpu_importer_run(result);
+        if matches!(
+            result,
+            Ok(RunResult {
+                completion: RunCompletion::Cancelled,
+                ..
+            })
+        ) && let Some(start_pos) = start_seek_pos
+        {
+            let rewind_to =
+                start_pos.saturating_add(self.frame_count.saturating_sub(base_frame_index));
+            // Always rewind on cancellation so a background decoder worker sharing `interrupted`
+            // is torn down cleanly even when the source cursor already equals `rewind_to`.
+            if let Err(err) = source.seek_exact(rewind_to) {
+                log::warn!(
+                    "Failed to rewind seekable source to frame {rewind_to} after Pass-2 cancellation: {err}"
+                );
+            }
+        }
+        result
     }
 }
 

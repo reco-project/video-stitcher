@@ -1023,4 +1023,47 @@ fn packet_ring_sparse_regressions_trimmed_intra_refresh_cadence_change_bframes_a
         peak <= tight_cap * 3,
         "landing probe must not accumulate an entire GOP past byte cap (peak={peak}, cap={tight_cap})"
     );
+
+    // 5. Dynamic stride `1 -> 30 -> 1` on software frame-threaded decode must stay in sync.
+    let reg_input = [FileInput::single(regular)];
+    let mut base = crate::FileSource::open_host(&reg_input, FrameSync::ZERO, true).unwrap();
+    let mut regular_ref = Vec::new();
+    while let Some(f) = base.next_frame().unwrap() {
+        regular_ref.push(decode_index(&f, 0));
+    }
+    let mut dyn_ring = crate::FileSource::open_host(&reg_input, FrameSync::ZERO, true).unwrap();
+    dyn_ring.set_analysis_stride(1);
+    dyn_ring.enable_packet_ring(16 * 1024 * 1024).unwrap();
+    let mut dyn_count = 0usize;
+    for (aligned, &expected_idx) in regular_ref.iter().enumerate() {
+        if aligned == 1 {
+            dyn_ring.set_analysis_stride(30);
+        } else if aligned == 3 {
+            dyn_ring.set_analysis_stride(1);
+        }
+        match dyn_ring.next_analysis_frame().unwrap().unwrap() {
+            AnalysisFrame::Frame(f) => {
+                assert_eq!(
+                    decode_index(&f, 0),
+                    expected_idx,
+                    "stride 1->30->1 analysis mismatch at frame {aligned}"
+                );
+            }
+            AnalysisFrame::Skipped { .. } => {
+                assert!(
+                    aligned == 1 || aligned == 2,
+                    "unexpected skipped frame at {aligned}"
+                );
+            }
+        }
+        let render = dyn_ring.next_frame().unwrap().unwrap();
+        assert_eq!(
+            decode_index(&render, 0),
+            expected_idx,
+            "stride 1->30->1 render mismatch at frame {aligned}"
+        );
+        dyn_count += 1;
+    }
+    assert_eq!(dyn_count, regular_ref.len());
+    dyn_ring.disable_packet_ring();
 }

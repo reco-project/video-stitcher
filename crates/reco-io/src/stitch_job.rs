@@ -865,14 +865,29 @@ pub fn run_stitch_job(
                 ) {
                     0
                 } else {
-                    let res = match source.is_gpu_resident() {
+                    #[cfg(feature = "gpu")]
+                    let use_native_budget = session.gpu().is_some_and(|gpu| {
+                        source.is_gpu_resident()
+                            || reco_core::gpu::lookahead_memory_budget(gpu)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|b| b.unified_memory)
+                    });
+                    #[cfg(not(feature = "gpu"))]
+                    let use_native_budget = false;
+                    let res = if use_native_budget {
                         #[cfg(feature = "gpu")]
-                        true => crate::lookahead::native_image_budget(
-                            session.gpu().expect("GPU session"),
-                            config.lookahead_memory_bytes,
-                            source.estimated_decoder_memory_bytes(),
-                        ),
-                        _ => crate::lookahead::image_budget(config.lookahead_memory_bytes),
+                        {
+                            crate::lookahead::native_image_budget(
+                                session.gpu().expect("GPU session"),
+                                config.lookahead_memory_bytes,
+                                source.estimated_decoder_memory_bytes(),
+                            )
+                        }
+                        #[cfg(not(feature = "gpu"))]
+                        unreachable!()
+                    } else {
+                        crate::lookahead::image_budget(config.lookahead_memory_bytes)
                     };
                     match res {
                         Ok(bytes) => bytes,
@@ -882,6 +897,9 @@ pub fn run_stitch_job(
                             );
                             0
                         }
+                        // When a GPU/UMA allowance is 0 bytes under explicit `InMemory`, let
+                        // `Session::prepare_lookahead` report the exact frame/GB headroom error.
+                        Err(_) if use_native_budget && config.lookahead_memory_bytes.is_none() => 0,
                         Err(reason) => return Err(StitchError::Other(reason)),
                     }
                 };
