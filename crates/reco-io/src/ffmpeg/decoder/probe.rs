@@ -552,18 +552,19 @@ pub(super) fn probe_frame_rate(
     let Ok(sample) = input(path) else {
         return FrameRateProbe::Unprobed;
     };
-    FrameRateProbe::Resolved(packet_frame_rate(&stream, sample, average))
+    packet_frame_rate(&stream, sample, average)
 }
 
 fn packet_frame_rate(
     stream: &ffmpeg::Stream<'_>,
     mut sample: ffmpeg::format::context::Input,
     average: Option<ffmpeg::Rational>,
-) -> Option<ffmpeg::Rational> {
+) -> FrameRateProbe {
     use crate::file_source::FPS_TOLERANCE;
+    use FrameRateProbe::{Resolved, Unprobed};
     let tb = stream.time_base();
     if tb.0 <= 0 || tb.1 <= 0 {
-        return None;
+        return Unprobed;
     }
     let codec = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
         .ok()
@@ -571,12 +572,13 @@ fn packet_frame_rate(
         .filter(is_plausible_rate);
     // Prefer codec timing for indistinguishable short clips. r_frame_rate
     // can be the common timestamp base of several different frame durations.
+    let rates = [
+        codec,
+        average,
+        Some(stream.rate()).filter(is_plausible_rate),
+    ];
     let mut candidates = Vec::new();
-    for rate in [codec, average, Some(stream.rate())]
-        .into_iter()
-        .flatten()
-        .filter(is_plausible_rate)
-    {
+    for rate in rates.into_iter().flatten() {
         if !candidates.contains(&rate) {
             candidates.push(rate);
         }
@@ -600,10 +602,15 @@ fn packet_frame_rate(
                     eof = true;
                     break;
                 }
-                Err(_) => return None,
+                Err(_) => return Unprobed,
             }
             if packet.stream() == stream.index() {
-                pts.push(packet.pts()?);
+                // AVI can omit PTS even when the stream has reliable timing.
+                // DTS is not presentation order for reordered pictures.
+                let Some(ts) = packet.pts() else {
+                    return Unprobed;
+                };
+                pts.push(ts);
                 duration = packet.duration();
             }
         }
@@ -613,9 +620,11 @@ fn packet_frame_rate(
         } else {
             &pts[..pts.len().saturating_sub(REORDER_TAIL)]
         };
-        let first = *complete.first()?;
+        let Some(&first) = complete.first() else {
+            return Unprobed;
+        };
         let intervals = complete.len() - 1;
-        let span = complete.last()?.abs_diff(first);
+        let span = complete[intervals].abs_diff(first);
         let fits = |rate: &ffmpeg::Rational| {
             let grid = FrameGrid::new(tb, *rate);
             if intervals == 0 {
@@ -636,7 +645,7 @@ fn packet_frame_rate(
                 && intervals as f64 * (1.0 / fps - 1.0 / (fps + FPS_TOLERANCE))
                     >= 2.0 * f64::from(tb)
             {
-                return Some(*rate);
+                return Resolved(Some(*rate));
             }
         }
         if eof || window == MAX_FRAMES || packets.is_empty() {
@@ -646,33 +655,49 @@ fn packet_frame_rate(
                 let ticks = span as f64;
                 let scale = intervals as f64 / f64::from(tb);
                 if span <= 1 || scale / (ticks - 1.0) - scale / (ticks + 1.0) > FPS_TOLERANCE {
-                    return None;
+                    return Resolved(None);
                 }
             }
             if let Some(&rate) = candidates.first() {
-                return Some(rate);
+                // A constant prefix may fill the sample. Trust a conflicting
+                // average only when the full stream count and duration agree.
+                if !eof
+                    && let Some(avg) = average
+                    && (f64::from(avg) - f64::from(rate)).abs() > FPS_TOLERANCE
+                    && stream.frames() >= pts.len() as i64
+                    && stream.duration() > 0
+                    && FrameGrid::new(tb, avg)
+                        .matches(i128::from(stream.frames()), stream.duration() as u64)
+                {
+                    return Resolved(Some(avg));
+                }
+                return Resolved(Some(rate));
             }
             if span == 0 {
-                return average;
+                return Resolved(average);
             }
-            if is_plausible_rate(&stream.rate())
-                && FrameGrid::new(tb, stream.rate()).has_single_gap(complete)
+            // A gap eliminates every constant candidate, so retry the original
+            // rates in preference order against the one-gap grid.
+            if let Some(rate) = rates
+                .into_iter()
+                .flatten()
+                .find(|&rate| FrameGrid::new(tb, rate).has_single_gap(complete))
             {
-                return Some(stream.rate());
+                return Resolved(Some(rate));
             }
             // For VFR the average can describe the full span even if no
             // constant rate fits. r_frame_rate may just be a common time base.
             if let Some(rate) =
                 average.filter(|&rate| FrameGrid::new(tb, rate).matches(intervals as i128, span))
             {
-                return Some(rate);
+                return Resolved(Some(rate));
             }
             let fps = intervals as f64 / (span as f64 * f64::from(tb));
             let rounded = ffmpeg::Rational::from(fps.round());
             if is_plausible_rate(&rounded) && fits(&rounded) {
-                return Some(rounded);
+                return Resolved(Some(rounded));
             }
-            return Some(ffmpeg::Rational::from(fps)).filter(is_plausible_rate);
+            return Resolved(Some(ffmpeg::Rational::from(fps)).filter(is_plausible_rate));
         }
         window *= 2;
     }

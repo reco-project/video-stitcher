@@ -857,6 +857,28 @@ pub(crate) fn write_h264_chapter(
 }
 
 #[test]
+fn avi_chapters_without_packet_pts_keep_their_frame_rates() {
+    let dir = tempfile::tempdir().unwrap();
+    let [fast, slow] = [60, 30].map(|fps| {
+        let path = dir.path().join(format!("{fps}.avi"));
+        write_h264_chapter(&path, 120, 0, fps, 3);
+        let decoder = VideoDecoder::open_software(&path).unwrap();
+        assert_eq!(decoder.frame_rate(), Some(ffmpeg_next::Rational(fps, 1)));
+        path
+    });
+    let open = |last| {
+        let inputs = [FileInput::from_segments(vec![fast.clone(), last]).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true)
+    };
+    open(fast.clone()).unwrap();
+    assert!(matches!(
+        open(slow.clone()),
+        Err(SourceError::Init { path, reason })
+            if path == slow.display().to_string() && reason.contains("frame rate mismatch")
+    ));
+}
+
+#[test]
 fn short_mkv_chapter_rejects_a_change_of_cadence() {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("first.mkv");
@@ -971,10 +993,16 @@ fn check_chapter_rate(
 }
 
 // Remux without re-encoding so the H.264 timing survives the new packet timestamps.
-fn retime_mkv(path: &std::path::Path, codec_fps: i32, declared_fps: i32, actual_fps: i32) {
+fn retime_mkv(
+    path: &std::path::Path,
+    frames: usize,
+    codec_fps: i32,
+    declared_fps: i32,
+    actual_fps: i32,
+) {
     use ffmpeg_next as ffmpeg;
     let source = path.with_extension("mp4");
-    write_h264_chapter(&source, 120, 0, codec_fps, 0);
+    write_h264_chapter(&source, frames, 0, codec_fps, 0);
     let mut input = ffmpeg::format::input(&source).unwrap();
     let mut output = ffmpeg::format::output(path).unwrap();
     let mut stream = output
@@ -1000,14 +1028,16 @@ fn retime_mkv(path: &std::path::Path, codec_fps: i32, declared_fps: i32, actual_
 fn chapter_rate_uses_packets_even_when_all_metadata_agrees() {
     let dir = tempfile::tempdir().unwrap();
     let last = dir.path().join("slowed.mkv");
-    retime_mkv(&last, 60, 60, 30);
-    check_chapter_rate(&dir.path().join("first.mp4"), &last, 30, 60);
-    assert_eq!(
-        crate::ffmpeg::decoder::probe_recording(&last)
-            .unwrap()
-            .frames,
-        Some(120)
-    );
+    for frames in [120, 600] {
+        retime_mkv(&last, frames, 60, 60, 30);
+        check_chapter_rate(&dir.path().join("first.mp4"), &last, 30, 60);
+        assert_eq!(
+            crate::ffmpeg::decoder::probe_recording(&last)
+                .unwrap()
+                .frames,
+            Some(frames as u64)
+        );
+    }
 }
 
 #[test]
@@ -1015,7 +1045,7 @@ fn chapter_rate_distinguishes_close_rates_over_a_longer_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let last = dir.path().join("retimed.mkv");
     for declared in [250, 254] {
-        retime_mkv(&last, 254, declared, 250);
+        retime_mkv(&last, 120, 254, declared, 250);
         check_chapter_rate(&dir.path().join("first.mp4"), &last, 250, 254);
         assert_eq!(
             crate::ffmpeg::decoder::probe_recording(&last)
@@ -1128,14 +1158,19 @@ fn intact_movie_index_is_exact_before_or_after_media_data() {
 
 pub(crate) fn write_vfr_movie(path: &std::path::Path, timescale: &str) {
     // One short interval followed by a longer one preserves the total duration.
-    write_vfr_with_pts(path, timescale, |i| 2 * i as i64 - i64::from(i == 10));
+    write_vfr_with_pts(path, timescale, 120, |i| 2 * i as i64 - i64::from(i == 10));
 }
 
-fn write_vfr_with_pts(path: &std::path::Path, timescale: &str, pts: impl Fn(usize) -> i64) {
+fn write_vfr_with_pts(
+    path: &std::path::Path,
+    timescale: &str,
+    frames: usize,
+    pts: impl Fn(usize) -> i64,
+) {
     write_indexed(
         path,
         "libx264",
-        120,
+        frames,
         30,
         0,
         FAST_H264,
@@ -1153,12 +1188,15 @@ fn chapter_rate_checks_vfr_beyond_a_constant_prefix() {
     for ext in ["mp4", "mov"] {
         for timescale in ["60", "15360"] {
             let path = dir.path().join(format!("prefix.{ext}"));
-            write_vfr_with_pts(&path, timescale, |i| match i as i64 {
-                n @ ..=16 => n,
-                n @ 17..=32 => 3 * n - 32,
-                n => 2 * n,
-            });
-            check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 60);
+            // Cover both the first sampling window and the entire probe budget.
+            for (frames, prefix) in [(120, 16), (600, 256)] {
+                write_vfr_with_pts(&path, timescale, frames, |i| match i as i64 {
+                    n if n <= prefix => n,
+                    n if n <= 2 * prefix => 3 * n - 2 * prefix,
+                    n => 2 * n,
+                });
+                check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 60);
+            }
         }
     }
 }
@@ -1166,24 +1204,30 @@ fn chapter_rate_checks_vfr_beyond_a_constant_prefix() {
 #[test]
 fn chapter_rate_preserves_cadence_across_a_quantized_gap() {
     let dir = tempfile::tempdir().unwrap();
-    for (ext, timescale) in [("mp4", Some("15360")), ("mp4", Some("1000")), ("mkv", None)] {
+    for (ext, timescale, frames, fps) in [
+        ("mp4", Some("15360"), 30, 30),
+        ("mp4", Some("1000"), 30, 30),
+        ("mkv", None, 30, 30),
+        ("mkv", None, 6, 30),
+        ("mkv", None, 6, 60),
+    ] {
         let path = dir.path().join(format!("gap.{ext}"));
         write_indexed(
             &path,
             "libx264",
-            30,
+            frames,
             30,
             0,
             FAST_H264,
             timescale
                 .map(|scale| ("video_track_timescale", scale))
                 .as_slice(),
-            (1, 30),
-            (30, 1),
-            |i| i as i64 + i64::from(i >= 15),
+            (1, fps),
+            (fps, 1),
+            |i| i as i64 + i64::from(i >= frames / 2),
             0,
         );
-        check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 29);
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, fps, fps - 1);
     }
 }
 
