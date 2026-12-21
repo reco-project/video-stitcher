@@ -844,10 +844,12 @@ fn chapter_rate_handles_truncated_reordering_without_a_frame_count() {
             |i| i as i64,
             0,
         );
-        truncate_before_packet(&path, 23);
-        let input = ffmpeg_next::format::input(&path).unwrap();
-        assert_eq!(input.stream(0).unwrap().frames(), 0);
-        check_chapter_rate(&dir.path().join("first.mp4"), &path, 60, 55);
+        for packets in [23, 3] {
+            truncate_before_packet(&path, packets);
+            let input = ffmpeg_next::format::input(&path).unwrap();
+            assert_eq!(input.stream(0).unwrap().frames(), 0);
+            check_chapter_rate(&dir.path().join("first.mp4"), &path, 60, 55);
+        }
     }
 }
 
@@ -1274,24 +1276,28 @@ fn chapter_rate_uses_the_full_duration_for_reordered_vfr() {
     for ext in ["mp4", "mov"] {
         for timescale in ["60", "15360"] {
             let path = dir.path().join(format!("reordered.{ext}"));
-            write_indexed(
-                &path,
-                "libx264",
-                30,
-                30,
-                3,
-                FIXED_GOP_H264,
-                &[("video_track_timescale", timescale)],
-                (1, 60),
-                (20, 1),
-                |i| match i as i64 {
-                    n @ 0..=5 => 3 * n,
-                    n @ 6..=20 => n + 10,
-                    n => 3 * n - 30,
-                },
-                0,
-            );
-            check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 31);
+            for final_fps in [20, 60] {
+                write_indexed(
+                    &path,
+                    "libx264",
+                    30,
+                    30,
+                    3,
+                    FIXED_GOP_H264,
+                    &[("video_track_timescale", timescale)],
+                    (1, 60),
+                    (final_fps, 1),
+                    |i| match (final_fps, i as i64) {
+                        (60, n @ 0..=15) => 3 * n,
+                        (60, n) => n + 30,
+                        (_, n @ 0..=5) => 3 * n,
+                        (_, n @ 6..=20) => n + 10,
+                        (_, n) => 3 * n - 30,
+                    },
+                    0,
+                );
+                check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 31);
+            }
         }
     }
 }
@@ -1300,13 +1306,15 @@ fn chapter_rate_uses_the_full_duration_for_reordered_vfr() {
 fn chapter_rate_preserves_a_gap_at_the_sample_boundary() {
     let dir = tempfile::tempdir().unwrap();
     for ext in ["mp4", "mov"] {
-        // Exact EOF needs lookahead for reordered video. Ordered video can
-        // use every timestamp even when one more packet follows the sample.
+        // The sample ends at 272 packets. With one more packet in the file,
+        // the gap at frame 256 still precedes the unfinished reorder group.
         for (frames, b_frames, fps, missing) in [
             (272, 0, 60, 3),
             (272, 0, 240, 1),
             (272, 3, 60, 3),
             (273, 0, 60, 3),
+            (273, 3, 60, 3),
+            (273, 3, 240, 1),
         ] {
             let path = dir.path().join(format!("boundary.{ext}"));
             write_indexed(

@@ -512,11 +512,11 @@ impl FrameGrid {
     // Normally only one skip is credible. With an unknown frame count, a
     // truncated final reference group can lack several non-adjacent B-frames.
     fn missing_frames(&self, pts: &[i64], reorder_start: Option<usize>) -> Option<i128> {
-        if pts.len() < 4 || self.period < self.divisor {
+        if (pts.len() < 4 && reorder_start.is_none()) || self.period < self.divisor {
             return None;
         }
         let mut previous = 0;
-        let mut first_gap = None;
+        let mut gap = false;
         for (i, &ts) in pts.iter().enumerate().skip(1) {
             let elapsed = ts.abs_diff(pts[0]);
             let frame = (i128::from(elapsed) * self.divisor + self.period / 2) / self.period;
@@ -524,18 +524,18 @@ impl FrameGrid {
                 return None;
             }
             if frame > previous + 1 {
-                if let Some(first) = first_gap
-                    && reorder_start.is_none_or(|start| {
-                        first < start || frame - start as i128 > REORDER_TAIL as i128
-                    })
-                {
+                if let Some(start) = reorder_start {
+                    if i < start || frame - start as i128 > REORDER_TAIL as i128 {
+                        return None;
+                    }
+                } else if gap {
                     return None;
                 }
-                first_gap.get_or_insert(i);
+                gap = true;
             }
             previous = frame;
         }
-        first_gap.map(|_| previous + 1 - pts.len() as i128)
+        gap.then_some(previous + 1 - pts.len() as i128)
     }
 }
 
@@ -600,6 +600,8 @@ fn packet_frame_rate(
     // into AVCodecContext.has_b_frames.
     let mut reordered = unsafe { (*stream.parameters().as_ptr()).video_delay != 0 };
     let mut last_reference = 0;
+    let mut last_dts = None;
+    let mut monotonic = true;
     let mut last_pts = i64::MIN;
     let mut last_duration = 0;
     let mut eof = false;
@@ -636,6 +638,10 @@ fn packet_frame_rate(
                 } else {
                     reordered = true;
                 }
+                if let Some(dts) = packet.dts() {
+                    monotonic &= last_dts.is_none_or(|prev| prev <= dts) && dts <= ts;
+                    last_dts = Some(dts);
+                }
                 pts.push(ts);
             }
         }
@@ -644,8 +650,29 @@ fn packet_frame_rate(
         }
         let complete_eof = eof && frames == pts.len() as i64;
         let unknown_eof = eof && frames == 0;
-        let complete = if reordered && !complete_eof && !unknown_eof {
-            &pts[..pts.len().saturating_sub(REORDER_TAIL)]
+        // Future PTS cannot precede a monotonic DTS. The smallest PTS-DTS
+        // offset seen so far can still decrease on the next B-frame.
+        // Without DTS, the previous reference group is complete.
+        let prefix = if let Some(dts) = last_dts.filter(|_| monotonic) {
+            pts.partition_point(|&ts| ts <= dts)
+        } else {
+            last_reference
+        };
+        // Unknown-count EOF can be intact. Trim only if the codec grid
+        // explains holes confined to the final group. A very short clip
+        // also needs corroboration from the reference packet's duration.
+        let incomplete_tail = || {
+            codec.is_some_and(|rate| {
+                let grid = FrameGrid::new(tb, rate);
+                (prefix >= 4
+                    || (last_reference + 1 < pts.len()
+                        && last_duration > 0
+                        && grid.matches(1, last_duration as u64)))
+                    && grid.missing_frames(&pts, Some(prefix)).is_some()
+            })
+        };
+        let complete = if reordered && !complete_eof && (!unknown_eof || incomplete_tail()) {
+            &pts[..prefix]
         } else {
             &pts[..]
         };
@@ -697,17 +724,12 @@ fn packet_frame_rate(
             };
             let full_average =
                 average.filter(|&avg| !complete_eof && matches_stream(&FrameGrid::new(tb, avg), 0));
-            // Only discount multiple holes after a contiguous prefix, within
-            // the last reorder group, when the container cannot confirm EOF.
-            let reorder_start =
-                (unknown_eof && reordered && last_reference >= 4).then_some(last_reference);
             let explains_gap = |rate| {
                 let grid = FrameGrid::new(tb, rate);
                 // Matroska may provide neither a frame count nor a duration.
-                grid.missing_frames(complete, reorder_start)
-                    .is_some_and(|missing| {
-                        complete_eof || !has_timing || matches_stream(&grid, missing)
-                    })
+                grid.missing_frames(complete, None).is_some_and(|missing| {
+                    complete_eof || !has_timing || matches_stream(&grid, missing)
+                })
             };
             if let Some(&rate) = candidates.first() {
                 // With one tick per frame a dropped frame can also fit a
@@ -737,6 +759,17 @@ fn packet_frame_rate(
             {
                 return Resolved(Some(rate));
             }
+            // A complete presentation span can confirm the stream duration
+            // even when the advertised average was computed in decode order.
+            let packet_span = (complete_eof && last_duration > 0)
+                .then(|| span.checked_add(last_duration as u64))
+                .flatten();
+            if ticks > 0 && packet_span.is_some_and(|end| end.abs_diff(ticks as u64) <= 1) {
+                let rate = ffmpeg::Rational::from(frames as f64 / (ticks as f64 * f64::from(tb)));
+                if is_plausible_rate(&rate) {
+                    return Resolved(Some(rate));
+                }
+            }
             // A reordered packet can carry the decode interval instead of
             // the final presentation duration. Accept a verified stream average
             // if the remaining time fits an observed presentation interval.
@@ -748,11 +781,7 @@ fn packet_frame_rate(
                 if !complete_eof {
                     return false;
                 }
-                let packet_matches = last_duration > 0
-                    && span
-                        .checked_add(last_duration as u64)
-                        .is_some_and(|ticks| grid.matches(i128::from(frames), ticks));
-                packet_matches
+                packet_span.is_some_and(|end| grid.matches(i128::from(frames), end))
                     || (matches_stream(&grid, 0)
                         && span < ticks as u64
                         && complete
@@ -828,6 +857,11 @@ mod tests {
         assert_eq!(grid.missing_frames(&[0, 33, 100, 167, 200], None), None);
         assert_eq!(grid.missing_frames(&[0, 33, 100, 135, 167], None), None);
         assert_eq!(grid.missing_frames(&[0, 33, 100, 100, 133], None), None);
+        // A short reorder group may lack the first or the second B-frame.
+        for pts in [[0, 33, 133], [0, 67, 133]] {
+            assert_eq!(grid.missing_frames(&pts, Some(1)), Some(2));
+            assert_eq!(grid.missing_frames(&pts, None), None);
+        }
         let reordered = [0, 33, 67, 100, 167, 233];
         assert_eq!(grid.missing_frames(&reordered, Some(4)), Some(2));
         assert_eq!(grid.missing_frames(&reordered, Some(5)), None);
