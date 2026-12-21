@@ -307,6 +307,23 @@ impl DecodeResourcePolicy {
         }
     }
 
+    /// Extra hardware surfaces requested for synchronous packet-ring decoders,
+    /// which hold at most one live exported frame per cursor (plus one margin)
+    /// without a buffered `decode_stream` queue.
+    pub(crate) const fn packet_ring_extra_hw_frames(self) -> i32 {
+        if self.extra_hw_frames > 2 {
+            2
+        } else {
+            self.extra_hw_frames
+        }
+    }
+
+    /// Surface count saved per decoder in packet-ring mode relative to buffered streaming.
+    pub(crate) const fn packet_ring_surface_savings(self) -> usize {
+        let diff = self.extra_hw_frames - self.packet_ring_extra_hw_frames();
+        if diff > 0 { diff as usize } else { 0 }
+    }
+
     /// Worst-case active surface count per camera across unprobed later segments
     /// of a chained recording (e.g. a later segment switching to max-ref16 H.264/HEVC).
     #[cfg(feature = "gpu")]
@@ -507,6 +524,16 @@ mod tests {
         assert!(
             (5_200_000_000..=6_000_000_000).contains(&d3d_8k_stereo),
             "unexpected D3D11VA 8K10 stereo working set: {d3d_8k_stereo}"
+        );
+        let d3d_policy = DecodeResourcePolicy::for_backend(DecodeBackend::D3d11va);
+        assert_eq!(d3d_policy.packet_ring_extra_hw_frames(), 2);
+        assert_eq!(d3d_policy.packet_ring_surface_savings(), 6);
+        let vaapi_policy = DecodeResourcePolicy::for_backend(DecodeBackend::Vaapi);
+        assert_eq!(vaapi_policy.packet_ring_extra_hw_frames(), 2);
+        assert_eq!(vaapi_policy.packet_ring_surface_savings(), 6);
+        assert_eq!(
+            DecodeResourcePolicy::for_backend(DecodeBackend::Cuda).packet_ring_surface_savings(),
+            0
         );
     }
 

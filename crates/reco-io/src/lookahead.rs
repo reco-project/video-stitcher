@@ -1,4 +1,5 @@
-//! Admission policy for lookahead image storage, sampled once per job.
+//! Admission policy for lookahead image storage and compressed packet rings,
+//! sampled once per job.
 
 /// Query `(available, total, commit_available)` host RAM bytes on the current OS,
 /// clamping against visible Linux cgroup v2/v1 hierarchies and macOS active-memory
@@ -105,7 +106,7 @@ pub fn native_image_budget(
                     );
                 }
                 return Err(format!(
-                    "no lookahead {kind} allowance is available ({:.2}/{:.2} GB free, {:.2} GB decoder reserve); disable lookahead or use two-pass mode",
+                    "no lookahead {kind} allowance is available ({:.2}/{:.2} GB free, {:.2} GB decoder reserve); disable lookahead or use packet-ring/two-pass mode",
                     budget.reported_free_bytes as f64 / 1e9,
                     budget.total_bytes as f64 / 1e9,
                     decoder_reserve_bytes as f64 / 1e9,
@@ -115,6 +116,37 @@ pub fn native_image_budget(
         }
         None => image_budget(None),
     }
+}
+
+/// Proportional host RAM cap for automatic compressed packet-ring sizing:
+/// `min(25% total, 50% available, commit_available - 512 MiB)` (cgroup-clamped
+/// on Linux). Unified-memory GPU sessions additionally clamp this against
+/// remaining shared host headroom after reserving dual-cursor decoder working sets.
+fn proportional_packet_ring_bytes(
+    available: u64,
+    total: u64,
+    commit_available: Option<u64>,
+) -> usize {
+    const COMMIT_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+    let total_cap = (total as f64 * 0.25) as u64;
+    let avail_cap = available / 2;
+    let commit_cap = commit_available.map_or(u64::MAX, |c| c.saturating_sub(COMMIT_RESERVE_BYTES));
+    usize::try_from(total_cap.min(avail_cap).min(commit_cap)).unwrap_or(usize::MAX)
+}
+
+/// Choose a host RAM cap for compressed packet-ring lookahead, preserving an
+/// explicit caller override and otherwise sizing proportionally to host RAM
+/// (and OS commit/cgroup limits) without a fixed byte ceiling.
+pub fn packet_ring_budget(explicit_bytes: Option<usize>) -> Result<usize, String> {
+    if let Some(bytes) = explicit_bytes {
+        return nonzero(bytes);
+    }
+    let (available, total, commit_available) = host_ram_bounds()?;
+    nonzero(proportional_packet_ring_bytes(
+        available,
+        total,
+        commit_available,
+    ))
 }
 
 fn nonzero(bytes: usize) -> Result<usize, String> {
@@ -130,10 +162,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_budget_and_macos_cap() {
+    fn explicit_budget_proportional_ring_and_macos_cap() {
         assert_eq!(image_budget(Some(123)).unwrap(), 123);
         assert!(image_budget(Some(0)).is_err());
         assert!(image_budget(None).unwrap() > 0);
+        assert!(packet_ring_budget(None).unwrap() > 0);
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // 64 GiB workstation is not artificially capped at 512 MiB.
+        assert_eq!(
+            proportional_packet_ring_bytes(48 * GIB, 64 * GIB, None),
+            (16 * GIB) as usize
+        );
+        // Tight Windows commit headroom clamps the ring cap cleanly.
+        assert_eq!(
+            proportional_packet_ring_bytes(8 * GIB, 16 * GIB, Some(GIB)),
+            (512 * 1024 * 1024) as usize
+        );
+        // Low available RAM clamps via 50% available.
+        assert_eq!(
+            proportional_packet_ring_bytes(2 * GIB, 32 * GIB, None),
+            GIB as usize
+        );
         for (avail, total, used, expected) in [
             (8_000, 16_000, 14_000, 2_000),
             (1_000, 16_000, 14_000, 1_000),

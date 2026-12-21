@@ -15,7 +15,7 @@ use reco_core::render::color::{
 };
 use reco_core::session::RunCompletion;
 use reco_core::telemetry::{
-    ExportReport, ExportStageTimings, GpuTimestampReport, LookaheadStrategy, PipelineBottleneck,
+    ExportReport, ExportStageTimings, GpuTimestampReport, LookaheadMode, PipelineBottleneck,
     SessionHealthStatus, StageTimingStats, UpstreamDecodeStats, classify_model_family,
 };
 use serde::Serialize;
@@ -220,7 +220,7 @@ pub struct BenchmarkPerformance {
     /// Fixed structural pipeline delay in milliseconds.
     pub pipeline_delay_ms: f64,
     /// Active lookahead execution strategy (`disabled`, `in_memory`, or `two_pass`).
-    pub lookahead_strategy: LookaheadStrategy,
+    pub lookahead_mode: LookaheadMode,
     /// Optional GPU pass timestamp coverage (populated under `profiling`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_timestamps: Option<GpuTimestampReport>,
@@ -443,7 +443,7 @@ impl ExportBenchmarkReport {
             realtime_deadline: r.realtime_deadline,
             pipeline_delay_frames: r.pipeline_delay_frames,
             pipeline_delay_ms: r.pipeline_delay_ms,
-            lookahead_strategy: r.lookahead_strategy,
+            lookahead_mode: r.lookahead_mode,
             gpu_timestamps: r.gpu_timestamps,
             upstream: r.upstream.filter(|u| u.frames_decoded > 0),
         };
@@ -591,7 +591,7 @@ impl ExportBenchmarkReport {
         put!(
             "Timing:      {} frames | lookahead={}",
             p.frames_rendered,
-            p.lookahead_strategy
+            p.lookahead_mode
         );
         if let Some(d) = p.content_duration_s {
             put!(" ({d:.1}s content)");

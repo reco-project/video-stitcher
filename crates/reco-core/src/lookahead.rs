@@ -6,77 +6,88 @@ use std::str::FromStr;
 /// Caller policy controlling how lookahead executes when `lookahead_frames > 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LookaheadMode {
-    /// Use in-memory buffering when it fits within the RAM/VRAM allowance; automatically
-    /// fall back to two-pass execution when memory-constrained and the source can rewind.
+pub enum LookaheadPolicy {
+    /// Use in-memory buffering when it fits within the RAM/VRAM allowance; fall back
+    /// to the byte-bounded compressed packet ring when available and within budget,
+    /// then to two-pass execution on seekable offline inputs when constrained.
     #[default]
     Auto,
-    /// Require single-pass in-memory buffering; fail upfront if the requested window
-    /// exceeds the retained-image allowance.
+    /// Require single-pass in-memory decoded frame buffering; fail upfront if the
+    /// requested window exceeds the retained-image allowance.
     InMemory,
+    /// Require single-pass compressed packet-ring buffering (demux once, hold
+    /// compressed packets in RAM, decode with independent analysis and delayed render
+    /// cursors); fail upfront if unsupported or over budget.
+    PacketRing,
     /// Always use two-pass execution (Pass 1 analysis, rewind, Pass 2 render) with O(1)
     /// pixel memory; fail upfront if the source is live or cannot rewind.
     TwoPass,
 }
 
-impl LookaheadMode {
-    /// Canonical lowercase CLI/config token for this mode.
+impl LookaheadPolicy {
+    /// Canonical lowercase CLI/config token for this policy.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::InMemory => "in-memory",
+            Self::PacketRing => "packet-ring",
             Self::TwoPass => "two-pass",
         }
     }
 }
 
-impl fmt::Display for LookaheadMode {
+impl fmt::Display for LookaheadPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl FromStr for LookaheadMode {
+impl FromStr for LookaheadPolicy {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "in-memory" | "in_memory" | "memory" => Ok(Self::InMemory),
+            "packet-ring" | "packet_ring" | "compressed" => Ok(Self::PacketRing),
             "two-pass" | "two_pass" | "twopass" => Ok(Self::TwoPass),
             other => Err(format!(
-                "invalid lookahead mode '{other}' (expected auto, in-memory, or two-pass)"
+                "invalid lookahead mode '{other}' (expected auto, in-memory, packet-ring, or two-pass)"
             )),
         }
     }
 }
 
-/// Active lookahead execution strategy resolved for a session run.
+/// Active lookahead execution mode resolved for a session run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LookaheadStrategy {
+pub enum LookaheadMode {
     /// Lookahead disabled (`lookahead_frames == 0`).
     #[default]
     Disabled,
     /// Single-pass lookahead retaining `N + 1` decoded frame sets in RAM or VRAM.
     InMemory,
+    /// Single-pass lookahead retaining compressed packets in a byte-bounded RAM ring
+    /// with independent analysis and delayed render cursors.
+    PacketRing,
     /// Two-pass lookahead: Pass 1 decodes for AI tracking/panning with O(1) pixel
     /// memory, rewinds the source, and Pass 2 decodes for stitching and encoding.
     TwoPass,
 }
 
-impl LookaheadStrategy {
+impl LookaheadMode {
     /// Canonical snake_case label for logs, telemetry, and reports.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
             Self::InMemory => "in_memory",
+            Self::PacketRing => "packet_ring",
             Self::TwoPass => "two_pass",
         }
     }
 }
 
-impl fmt::Display for LookaheadStrategy {
+impl fmt::Display for LookaheadMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -155,6 +166,11 @@ pub(crate) const STANDARD_UNIFIED_HOST_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 #[cfg(feature = "gpu")]
 pub(crate) const COMMIT_FREE_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Default host RAM cap for the compressed packet ring when no caller budget is set.
+pub(crate) const DEFAULT_PACKET_RING_BYTES: usize = 256 * 1024 * 1024;
+/// Minimum compressed packet-ring budget required to admit [`LookaheadMode::PacketRing`].
+pub(crate) const MIN_PACKET_RING_BYTES: usize = 1024 * 1024;
+
 /// Remaining safe GPU working-set headroom:
 /// `G = min(0.70 * gpu_budget, gpu_free - 512 MiB)`.
 #[cfg(feature = "gpu")]
@@ -223,6 +239,56 @@ pub(crate) fn lookahead_pool_allowance_bytes(
         }
     };
     Some(usize::try_from(pool_bytes).unwrap_or(usize::MAX))
+}
+
+/// Result of checking combined working-set headroom for dual-cursor compressed packet-ring mode.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PacketRingHeadroom {
+    /// Dual decoders + immediate staging fit; on UMA, `uma_ring_cap` bounds the
+    /// remaining safe host RAM available for compressed packets (`None` on discrete GPUs).
+    Fit { uma_ring_cap: Option<usize> },
+    /// Exceeded GPU headroom (`W > G`).
+    ExceedsGpu { required: u64, gpu_headroom: u64 },
+    /// Exceeded unified-memory host headroom (`W >= H`).
+    ExceedsHost { required: u64, host_headroom: u64 },
+    /// Unified-memory adapter could not read host RAM.
+    MissingHostMemory,
+}
+
+/// Evaluate dual-cursor packet-ring GPU and (on UMA) shared-host working-set admission
+/// separately from decoded-pool retention fractions.
+#[cfg(feature = "gpu")]
+pub(crate) fn packet_ring_working_set_headroom(
+    info: reco_interop::gpu::DeviceMemoryInfo,
+    dual_decoder_reserve: usize,
+    staging_bytes: usize,
+) -> PacketRingHeadroom {
+    let required = (dual_decoder_reserve as u64).saturating_add(staging_bytes as u64);
+    let gpu_headroom = gpu_headroom_bytes(info.gpu_free_bytes, info.gpu_budget_bytes);
+    if required > gpu_headroom {
+        return PacketRingHeadroom::ExceedsGpu {
+            required,
+            gpu_headroom,
+        };
+    }
+    let Some(kind) = info.unified_memory else {
+        return PacketRingHeadroom::Fit { uma_ring_cap: None };
+    };
+    let Some(host) = info.host else {
+        return PacketRingHeadroom::MissingHostMemory;
+    };
+    let host_headroom = uma_host_headroom_bytes(kind, host);
+    if required >= host_headroom {
+        return PacketRingHeadroom::ExceedsHost {
+            required,
+            host_headroom,
+        };
+    }
+    let remaining = usize::try_from(host_headroom.saturating_sub(required)).unwrap_or(usize::MAX);
+    PacketRingHeadroom::Fit {
+        uma_ring_cap: Some(remaining),
+    }
 }
 
 pub(crate) struct ImageBudget {
@@ -303,51 +369,83 @@ mod tests {
         {
             use reco_interop::gpu::{DeviceMemoryInfo, HostMemory, UnifiedMemoryKind};
 
-            let surface_8g = DeviceMemoryInfo {
-                gpu_free_bytes: 3_980_000_000,
-                gpu_budget_bytes: 4_070_000_000,
+            // Windows 8 GB Surface iGPU (DXGI LOCAL budget ~4.07 GB, physical RAM 8 GB,
+            // 3.47 GB free GPU, 3.20 GB avail RAM, 5.23 GB commit avail, 769 MB 4K reserve):
+            // physical pool ceiling is 2.0 GB (25% of 8 GB), NOT 25% of DXGI's 4.07 GB.
+            let surface = DeviceMemoryInfo {
+                gpu_free_bytes: 3_470_000_000,
+                gpu_budget_bytes: 4_069_000_000,
                 unified_memory: Some(UnifiedMemoryKind::Standard),
                 host: Some(HostMemory {
-                    available_bytes: 4_200_000_000,
-                    total_bytes: 8_000_000_000,
-                    commit_available_bytes: Some(5_000_000_000),
+                    available_bytes: 3_200 * 1024 * 1024,
+                    total_bytes: 8_002_000_000,
+                    commit_available_bytes: Some(5_235 * 1024 * 1024),
                 }),
             };
-            let p_surface = lookahead_pool_allowance_bytes(surface_8g, 770_000_000).unwrap();
-            assert!(
-                (1_950_000_000..=2_050_000_000).contains(&p_surface),
-                "unexpected Surface 8 GB pool allowance: {p_surface}"
-            );
-            let surface_tight = DeviceMemoryInfo {
+            let d4k = 769_000_000usize;
+            let surface_pool = lookahead_pool_allowance_bytes(surface, d4k).unwrap();
+            // Admits 0.5s (0.40 GB) and 1.0s (0.77 GB), rejects 3s (2.26 GB) and 4s (3.01 GB).
+            assert!((1_300_000_000..2_264_000_000).contains(&surface_pool));
+            // Packet-ring (2*D + 50 MB staging = 1.59 GB) fits GPU (2.85 GB) and host (2.20 GB).
+            match packet_ring_working_set_headroom(surface, d4k * 2, 50_000_000) {
+                PacketRingHeadroom::Fit {
+                    uma_ring_cap: Some(cap),
+                } => assert!(cap >= 500_000_000),
+                other => panic!("expected Surface packet-ring Fit, got {other:?}"),
+            }
+            // Tight commit headroom clamps Windows UMA cleanly.
+            let tight_commit = DeviceMemoryInfo {
                 host: Some(HostMemory {
-                    available_bytes: 1_500_000_000,
-                    total_bytes: 8_000_000_000,
-                    commit_available_bytes: Some(2_000_000_000),
+                    available_bytes: 4 * GIB,
+                    total_bytes: 16 * GIB,
+                    commit_available_bytes: Some(700 * 1024 * 1024),
                 }),
-                ..surface_8g
+                ..surface
             };
             assert_eq!(
-                lookahead_pool_allowance_bytes(surface_tight, 770_000_000).unwrap(),
-                0
+                lookahead_pool_allowance_bytes(tight_commit, 0).unwrap(),
+                (700 - 512) * 1024 * 1024
             );
-            assert!(
-                lookahead_pool_allowance_bytes(
-                    DeviceMemoryInfo {
-                        host: None,
-                        ..surface_8g
-                    },
-                    0
-                )
-                .is_none()
+            // Missing host reading on UMA fails closed (returns None / MissingHostMemory).
+            let missing_host = DeviceMemoryInfo {
+                host: None,
+                ..surface
+            };
+            assert!(lookahead_pool_allowance_bytes(missing_host, 0).is_none());
+            assert_eq!(
+                packet_ring_working_set_headroom(missing_host, d4k * 2, 0),
+                PacketRingHeadroom::MissingHostMemory
+            );
+            // Zero decoder reserve (W == 0, e.g. software source on UMA) must STILL
+            // enforce UMA host headroom and fail closed on missing host readings.
+            assert_eq!(
+                packet_ring_working_set_headroom(missing_host, 0, 0),
+                PacketRingHeadroom::MissingHostMemory
+            );
+            let tight_uma_cgroup = DeviceMemoryInfo {
+                host: Some(HostMemory {
+                    available_bytes: 900 * 1024 * 1024,
+                    total_bytes: 900 * 1024 * 1024,
+                    commit_available_bytes: None,
+                }),
+                ..surface
+            };
+            assert_eq!(
+                packet_ring_working_set_headroom(tight_uma_cgroup, 0, 0),
+                PacketRingHeadroom::ExceedsHost {
+                    required: 0,
+                    host_headroom: 0,
+                }
             );
 
-            let apple = |gpu_free, gpu_budget, host_avail, host_total| DeviceMemoryInfo {
+            // Apple Silicon unified memory preserves 2 GiB host reserve and Metal headroom.
+            let apple = |gpu_free, gpu_budget, avail, total| DeviceMemoryInfo {
                 gpu_free_bytes: gpu_free,
                 gpu_budget_bytes: gpu_budget,
                 unified_memory: Some(UnifiedMemoryKind::Apple),
                 host: Some(HostMemory {
-                    available_bytes: host_avail,
-                    total_bytes: host_total,
+                    available_bytes: avail,
+                    total_bytes: total,
                     commit_available_bytes: None,
                 }),
             };
@@ -380,6 +478,35 @@ mod tests {
                 .unwrap(),
                 0
             );
+            assert_eq!(
+                (
+                    lookahead_pool_allowance_bytes(
+                        apple(17 * GIB, 18 * GIB, 14 * GIB, 24 * GIB),
+                        0
+                    )
+                    .unwrap(),
+                    lookahead_pool_allowance_bytes(
+                        apple(23 * GIB, 24 * GIB, 20 * GIB, 32 * GIB),
+                        0
+                    )
+                    .unwrap(),
+                    lookahead_pool_allowance_bytes(
+                        apple(47 * GIB, 48 * GIB, 44 * GIB, 64 * GIB),
+                        0
+                    )
+                    .unwrap(),
+                    lookahead_pool_allowance_bytes(apple(2 * GIB, 24 * GIB, 20 * GIB, 32 * GIB), 0)
+                        .unwrap(),
+                ),
+                (
+                    (6 * GIB) as usize,
+                    (8 * GIB) as usize,
+                    (16 * GIB) as usize,
+                    (2 * GIB - DISCRETE_FREE_RESERVE_BYTES) as usize
+                )
+            );
+
+            // Discrete GPU headroom: min(70% total, free - 512 MiB) - D.
             let discrete = |free, total| DeviceMemoryInfo {
                 gpu_free_bytes: free,
                 gpu_budget_bytes: total,
@@ -409,25 +536,39 @@ mod tests {
                 lookahead_pool_allowance_bytes(discrete(20 * GIB, 12 * GIB), 0).unwrap(),
                 (12.0 * GIB as f64 * DISCRETE_BUDGET_FRACTION) as usize
             );
+            assert_eq!(
+                packet_ring_working_set_headroom(
+                    discrete(10 * GIB, 12 * GIB),
+                    (2 * GIB) as usize,
+                    0
+                ),
+                PacketRingHeadroom::Fit { uma_ring_cap: None }
+            );
         }
 
-        // Mode parsing/display and strategy labels.
-        for (raw, mode) in [
-            ("auto", LookaheadMode::Auto),
-            ("in-memory", LookaheadMode::InMemory),
-            ("in_memory", LookaheadMode::InMemory),
-            ("memory", LookaheadMode::InMemory),
-            ("two-pass", LookaheadMode::TwoPass),
-            ("two_pass", LookaheadMode::TwoPass),
+        // Policy parsing/display and resolved mode labels.
+        for (raw, policy) in [
+            ("auto", LookaheadPolicy::Auto),
+            ("in-memory", LookaheadPolicy::InMemory),
+            ("in_memory", LookaheadPolicy::InMemory),
+            ("memory", LookaheadPolicy::InMemory),
+            ("packet-ring", LookaheadPolicy::PacketRing),
+            ("packet_ring", LookaheadPolicy::PacketRing),
+            ("compressed", LookaheadPolicy::PacketRing),
+            ("two-pass", LookaheadPolicy::TwoPass),
+            ("two_pass", LookaheadPolicy::TwoPass),
+            ("twopass", LookaheadPolicy::TwoPass),
         ] {
-            assert_eq!(raw.parse::<LookaheadMode>().unwrap(), mode);
+            assert_eq!(raw.parse::<LookaheadPolicy>().unwrap(), policy);
         }
-        assert!("bogus".parse::<LookaheadMode>().is_err());
-        assert_eq!(LookaheadMode::Auto.to_string(), "auto");
-        assert_eq!(LookaheadMode::InMemory.to_string(), "in-memory");
-        assert_eq!(LookaheadMode::TwoPass.to_string(), "two-pass");
-        assert_eq!(LookaheadStrategy::Disabled.to_string(), "disabled");
-        assert_eq!(LookaheadStrategy::InMemory.to_string(), "in_memory");
-        assert_eq!(LookaheadStrategy::TwoPass.to_string(), "two_pass");
+        assert!("bogus".parse::<LookaheadPolicy>().is_err());
+        assert_eq!(LookaheadPolicy::Auto.to_string(), "auto");
+        assert_eq!(LookaheadPolicy::InMemory.to_string(), "in-memory");
+        assert_eq!(LookaheadPolicy::PacketRing.to_string(), "packet-ring");
+        assert_eq!(LookaheadPolicy::TwoPass.to_string(), "two-pass");
+        assert_eq!(LookaheadMode::Disabled.to_string(), "disabled");
+        assert_eq!(LookaheadMode::InMemory.to_string(), "in_memory");
+        assert_eq!(LookaheadMode::PacketRing.to_string(), "packet_ring");
+        assert_eq!(LookaheadMode::TwoPass.to_string(), "two_pass");
     }
 }

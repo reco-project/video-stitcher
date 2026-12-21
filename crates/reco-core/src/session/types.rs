@@ -19,7 +19,7 @@ use crate::source::SourceError;
 use crate::stitch::StitchError;
 use thiserror::Error;
 
-pub use crate::lookahead::{LookaheadMode, LookaheadStrategy};
+pub use crate::lookahead::{LookaheadMode, LookaheadPolicy};
 
 /// Why a frame-processing loop stopped successfully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]

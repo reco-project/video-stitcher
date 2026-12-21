@@ -455,7 +455,7 @@
           "long": "--lookahead-mode",
           "positional": false,
           "required": false,
-          "help": "Lookahead execution policy: auto (default), in-memory, or two-pass. `auto` uses in-memory buffering when it fits and falls back to two-pass execution on seekable offline inputs when RAM or VRAM is constrained",
+          "help": "Lookahead execution policy: auto (default), in-memory, packet-ring, or two-pass. `auto` uses in-memory buffering when it fits, falls back to the byte-bounded compressed packet ring, and uses two-pass execution on seekable offline inputs when memory is constrained",
           "defaults": [
             "auto"
           ],
