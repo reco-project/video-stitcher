@@ -16,6 +16,8 @@ const MIN_PSR: f64 = 6.0;
 const MAX_COMPETING_RATIO: f64 = 0.65;
 /// Ignore weak sidelobes even when a loud whistle dominates the PCM energy.
 const MIN_COMPETING_RATIO: f64 = 0.2;
+/// Below this support, phase drift makes waveform ratios unreliable.
+const MIN_BLOCK_CORRELATION: f64 = 0.1;
 /// Strong sustained echoes can compete even after whitening reduces their peak.
 const MIN_SECONDARY_CORRELATION: f64 = 0.5;
 /// A loop repeats across blocks in both microphones, even with different polarity.
@@ -25,6 +27,8 @@ const MAX_SECONDARY_RATIO: f64 = 0.7;
 const MIN_BAND_POWER_RATIO: f64 = 1e-4;
 /// Reject a cross-spectrum concentrated in only a few bins before whitening.
 const MIN_EFFECTIVE_BINS: f64 = 6.0;
+/// Demand a wider spectrum when a dominant tone can leak across the band edge.
+const MIN_BINS_WITH_TONE: f64 = 32.0;
 /// A unit-variance sine puts half its power in each of two conjugate bins.
 /// Allow for taper and up to a quarter cycle of bin misalignment after padding.
 const DOMINANT_TONE_FRACTION: f64 = 2.0 / 3.0;
@@ -101,6 +105,9 @@ pub(crate) enum SyncError {
     /// Cross-correlation does not identify a distinct shared event.
     #[error("audio correlation has no distinct matching offset")]
     Ambiguous,
+    /// Later probes agree, but the initial offset still needs an earlier check.
+    #[error("later audio probes conflict with the initial offset")]
+    UnconfirmedStart,
     /// FFT computation failed.
     #[error("FFT error: {0}")]
     FftError(String),
@@ -134,31 +141,21 @@ pub(crate) fn estimate_audio_offset(
         return Err(SyncError::Ambiguous);
     }
     let near_tie = peak.competing_ratio >= MAX_COMPETING_RATIO;
-    if peak.competing_ratio >= MIN_COMPETING_RATIO {
-        let block_len = (sample_rate as usize / 10).max(2);
-        // Look for repetition within each microphone, independent of the
-        // polarity between them. An echo can outrank the symmetric copies.
-        let repeats = |period: i64| {
-            // Each peak can shift a sample under tapering and whitening.
-            (period - 2..=period + 2).filter(|&lag| lag > 0).any(|lag| {
-                [&left_f, &right_f].iter().all(|signal| {
-                    block_correlation(signal, signal, lag, block_len).abs()
-                        >= MIN_REPEAT_CORRELATION
-                })
-            })
-        };
-        let separation = (peak.competing_lag - peak.lag).abs();
-        if repeats(separation) || peak.period.is_some_and(|p| p != separation && repeats(p)) {
-            return Err(SyncError::Ambiguous);
-        }
+    let block_len = (sample_rate as usize / 10).max(2);
+    let min_period = (sample_rate as usize).div_ceil(50); // 20 ms
+    if repeats(&left_f, min_period, block_len)? && repeats(&right_f, min_period, block_len)? {
+        return Err(SyncError::Ambiguous);
+    }
 
-        // Verify near ties, symmetric copies and strong echoes across blocks.
-        // A loud burst can dominate the whole-window correlation. Separate
-        // microphones attenuate both paths, so compare their relative support.
+    // Compare sustained paths only when both have measurable support.
+    // Drift can decorrelate both waveforms even with a clear GCC peak.
+    if peak.competing_ratio >= MIN_COMPETING_RATIO {
         let secondary = block_correlation(&left_f, &right_f, peak.competing_lag, block_len).abs();
-        if near_tie || peak.period.is_some() || secondary >= MIN_SECONDARY_CORRELATION {
-            let primary = block_correlation(&left_f, &right_f, peak.lag, block_len);
-            if primary <= 0.0 || secondary >= MAX_SECONDARY_RATIO * primary {
+        if secondary >= MIN_SECONDARY_CORRELATION
+            || ((near_tie || peak.symmetric_competitor) && secondary >= MIN_BLOCK_CORRELATION)
+        {
+            let primary = block_correlation(&left_f, &right_f, peak.lag, block_len).abs();
+            if primary >= MIN_BLOCK_CORRELATION && secondary >= MAX_SECONDARY_RATIO * primary {
                 return Err(SyncError::Ambiguous);
             }
         }
@@ -208,7 +205,7 @@ pub(crate) fn estimate_audio_offset_i16(
     estimate_audio_offset(&lf, &rf, sample_rate)
 }
 
-/// Fit `offset(t) = offset_0 + drift_ppm * 1e-6 * t` across up to four probes.
+/// Fit `offset(t) = offset_0 + drift_ppm * 1e-6 * t` with the initial lock first.
 ///
 /// Discard a single outlier only if exactly one triple fits. PSR measures
 /// local correlation strength and cannot distinguish competing clock models.
@@ -220,10 +217,12 @@ pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate
     let mut candidates = (0..probes.len()).filter_map(|i| {
         let mut subset = probes.to_vec();
         subset.swap_remove(i);
-        fit_all(&subset).ok()
+        fit_all(&subset).ok().map(|est| (i, est))
     });
     match (candidates.next(), candidates.next()) {
-        (Some(est), None) => Ok(est),
+        // Three later windows can all fall after a persistent timing step.
+        (Some((0, _)), None) => Err(SyncError::UnconfirmedStart),
+        (Some((_, est)), None) => Ok(est),
         _ => Err(SyncError::Ambiguous),
     }
 }
@@ -244,7 +243,8 @@ fn corroborates_short_drift(probes: &[DriftProbe], slope: f64) -> bool {
     })
 }
 
-fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
+/// Fit without discarding any probes, including the independent early check.
+pub(crate) fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
     // A fixed offset can absorb packet jitter. A slope extrapolates it,
     // so require leave-one-out predictions within half a frame at 60 fps.
     const JITTER_SECS: f64 = 0.025;
@@ -321,6 +321,45 @@ fn overlap_slice(left_len: usize, right_len: usize, lag: i64) -> (usize, usize, 
     }
 }
 
+/// Search each microphone independently. Reflections can move both of the
+/// strongest cross-correlation peaks away from the actual loop period.
+fn repeats(signal: &[f64], min_period: usize, block_len: usize) -> Result<bool, SyncError> {
+    let n = signal.len();
+    // Only lags through half the clip need zero padding against wraparound.
+    let len = (n + n / 2).next_power_of_two();
+    let mut planner = RealFftPlanner::new();
+    let fft = planner.plan_fft_forward(len);
+    let mut corr = vec![0.0; len];
+    corr[..n].copy_from_slice(signal);
+    let mut spectrum = fft.make_output_vec();
+    fft.process(&mut corr, &mut spectrum)
+        .map_err(|e| SyncError::FftError(e.to_string()))?;
+    for bin in &mut spectrum {
+        *bin = bin.norm_sqr().into();
+    }
+    planner
+        .plan_fft_inverse(len)
+        .process(&mut spectrum, &mut corr)
+        .map_err(|e| SyncError::FftError(e.to_string()))?;
+
+    // Normalize by the mean energy of the two overlapping slices. The
+    // unscaled inverse FFT multiplies every dot product by the FFT length.
+    let mut energy = corr[0];
+    let mut best = MIN_REPEAT_CORRELATION;
+    let mut period = None;
+    for lag in 1..=n / 2 {
+        energy -= 0.5 * len as f64 * (signal[lag - 1].powi(2) + signal[n - lag].powi(2));
+        if lag >= min_period && corr[lag] > best * energy {
+            best = corr[lag] / energy;
+            period = Some(lag);
+        }
+    }
+    // A single loud whistle or low-frequency hum can dominate total energy.
+    Ok(period.is_some_and(|lag| {
+        block_correlation(signal, signal, lag as i64, block_len) >= MIN_REPEAT_CORRELATION
+    }))
+}
+
 /// Average normalized correlation across 100 ms blocks so loud bursts
 /// cannot dominate. First differences suppress low-frequency rumble.
 fn block_correlation(left: &[f64], right: &[f64], lag: i64, block_len: usize) -> f64 {
@@ -379,7 +418,7 @@ struct Peak {
     psr: f64,
     competing_ratio: f64,
     competing_lag: i64,
-    period: Option<i64>,
+    symmetric_competitor: bool,
 }
 
 /// Bandpass GCC-PHAT-β cross-correlation.
@@ -464,7 +503,9 @@ fn gcc_phat_peak(
         if k < k_lo || k > k_hi {
             // A strong out-of-band tone can leak into many passband bins.
             // Check its squared cross-power before discarding the bin.
-            if l_spec[k].norm_sqr() * bin.norm_sqr() > max_bin_power {
+            if band_power < MIN_BINS_WITH_TONE * max_mag
+                && l_spec[k].norm_sqr() * bin.norm_sqr() > max_bin_power
+            {
                 return Err(SyncError::Ambiguous);
             }
             bin.re = 0.0;
@@ -517,9 +558,6 @@ fn gcc_phat_peak(
     let mut count = 0usize;
     let mut competing = f64::NEG_INFINITY;
     let mut competing_lag = 0;
-    let mut period = None;
-    let mut best_pair = 0.0;
-    let overlap = |lag| overlap_slice(left.len(), right.len(), lag).2 as f64;
     for lag in lag_min..=lag_max {
         if lag.abs_diff(best_lag) <= guard {
             continue;
@@ -532,18 +570,6 @@ fn gcc_phat_peak(
             competing = v;
             competing_lag = lag;
         }
-        // Rank symmetric candidates by the weaker peak per overlapping sample.
-        // An isolated echo can be stronger than either copy of a repeated event.
-        if lag > best_lag && v >= MIN_COMPETING_RATIO * peak_val {
-            let mirror = best_lag - (lag - best_lag);
-            if mirror >= lag_min && corr[idx_for(mirror)] >= MIN_COMPETING_RATIO * peak_val {
-                let score = (v / overlap(lag)).min(corr[idx_for(mirror)] / overlap(mirror));
-                if score > best_pair {
-                    best_pair = score;
-                    period = Some(lag - best_lag);
-                }
-            }
-        }
     }
     if count < MIN_BACKGROUND_LAGS {
         return Err(SyncError::Ambiguous);
@@ -552,13 +578,18 @@ fn gcc_phat_peak(
     let var = (sum_sq / count as f64 - mean * mean).max(0.0);
     let psr = (peak_val - mean) / var.sqrt().max(1e-12);
 
+    // Sparse periodic clicks can repeat above independent background noise
+    // without dominating the energy of either recording.
+    let mirror = 2 * best_lag - competing_lag;
+    let symmetric_competitor = (lag_min..=lag_max).contains(&mirror)
+        && corr[idx_for(mirror)] >= MIN_COMPETING_RATIO * peak_val;
     Ok(Peak {
         lag: best_lag,
         delta,
         psr,
         competing_ratio: competing / peak_val,
         competing_lag,
-        period,
+        symmetric_competitor,
     })
 }
 
@@ -649,6 +680,67 @@ mod tests {
             estimate_audio_offset(&make_comb(0, &noise_l), &make_comb(137, &noise_r), sr),
             Err(SyncError::Ambiguous)
         ));
+    }
+
+    #[test]
+    fn short_loop_with_multiple_reflections_has_no_unique_lag() {
+        let left = prng_audio(5600, 13);
+        let mut right = prng_audio(left.len(), 14);
+        for (i, x) in right.iter_mut().enumerate() {
+            let delayed = |lag| left[(i + left.len() - lag) % left.len()];
+            *x += 0.12 * left[i] + 0.09 * delayed(512) + 0.09 * delayed(489);
+        }
+        right.rotate_right(3600);
+        let result = estimate_audio_offset(&left.repeat(3), &right.repeat(3), 16_000);
+        assert!(matches!(result, Err(SyncError::Ambiguous)), "{result:?}");
+    }
+
+    #[test]
+    fn weak_waveform_correlation_preserves_a_split_window_drift_lock() {
+        let left = prng_audio(96_000, 42);
+        let mut right = prng_audio(left.len(), 1);
+        for (i, x) in right.iter_mut().enumerate() {
+            let t = i as f64 / (1.0 + 120e-6);
+            let j = t as usize;
+            *x = 3.0 * *x + left[j] + (left[j + 1] - left[j]) * t.fract() as f32;
+        }
+        right.rotate_right(3600);
+        let result = estimate_audio_offset(&left, &right, 16_000).unwrap();
+        assert!((result.offset_secs - 0.225).abs() < 0.001, "{result:?}");
+    }
+
+    #[test]
+    fn clipped_whistle_with_weak_reflections_preserves_the_direct_path() {
+        let mut left = prng_audio(96_000, 42);
+        for (i, x) in left.iter_mut().enumerate() {
+            *x *= 0.01;
+            if (48_000..49_600).contains(&i) {
+                *x += (0.28 * (std::f64::consts::TAU * 2800.0 * i as f64 / 16_000.0).sin()) as f32;
+            }
+        }
+        let mut right = prng_audio(left.len(), 1);
+        for (i, x) in right.iter_mut().enumerate() {
+            let paths = left[(i + 512) % left.len()] + left[(i + left.len() - 512) % left.len()];
+            *x = (8.0 * (0.15 * *x + left[i] + 0.7 * paths)).clamp(-1.0, 1.0);
+        }
+        right.rotate_right(3600);
+        let result = estimate_audio_offset(&left, &right, 16_000).unwrap();
+        assert!((result.offset_secs - 0.225).abs() < 0.001, "{result:?}");
+    }
+
+    #[test]
+    fn dominant_mains_hum_does_not_mask_broadband_audio() {
+        let mut left = prng_audio(48_000, 32);
+        let mut right = left.clone();
+        right.rotate_right(3600);
+        for (audio, phase) in [(&mut left, 0.0), (&mut right, 1.2)] {
+            for (i, sample) in audio.iter_mut().enumerate() {
+                let angle = std::f64::consts::TAU * 50.0 * i as f64 / 16_000.0;
+                *sample = 0.1 * *sample + (angle + phase).sin() as f32;
+            }
+        }
+        let result = estimate_audio_offset(&left, &right, 16_000).unwrap();
+        assert!((result.offset_secs - 0.225).abs() < 0.001, "{result:?}");
     }
 
     #[test]
@@ -811,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn displaced_endpoint_needs_a_fourth_probe() {
+    fn only_a_displaced_start_needs_an_early_cross_check() {
         let probe = |time_secs| DriftProbe {
             time_secs,
             offset_secs: 1.0 + time_secs * 40e-6,
@@ -823,6 +915,13 @@ mod tests {
                 probes[endpoint].offset_secs += error;
                 let fit = fit_clock_drift(&probes[..3]);
                 assert!(matches!(fit, Err(SyncError::Ambiguous)), "{fit:?}");
+                if endpoint == 0 {
+                    assert!(matches!(
+                        fit_clock_drift(&probes),
+                        Err(SyncError::UnconfirmedStart)
+                    ));
+                    continue;
+                }
                 let est = fit_clock_drift(&probes).unwrap();
                 assert!((est.offset_0_secs - 1.0).abs() < 1e-6, "{est:?}");
                 assert!((est.drift_ppm - 40.0).abs() < 1e-6, "{est:?}");

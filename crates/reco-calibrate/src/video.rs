@@ -272,7 +272,7 @@ fn probe_audio_window(
 /// 1. Locks the global offset on a wide window (up to 60 s, detecting offsets up to ±58 s
 ///    without being fooled by unaligned 15 s windows or camera electrical combs).
 /// 2. On longer shared overlaps, check the end and midpoint with pre-aligned
-///    15 s windows. Fill gaps or resolve conflicts with up to four valid probes.
+///    15 s windows. Use the quarter points to fill gaps or resolve conflicts.
 fn sync_from_audio(
     pipeline: &mut CalibrationPipeline,
     left_video: &Path,
@@ -407,19 +407,29 @@ fn resolve_audio_clock(
             [last, early]
         };
         for left in gaps {
-            if probes.len() == 4 {
-                break;
-            }
-            if probes.len() >= 3
-                && let Ok(est) = fit(&probes)
-            {
-                return Ok(est);
-            }
+            let check_start = match fit(&probes) {
+                Ok(est) if probes.len() >= 3 => return Ok(est),
+                Err(audio_sync::SyncError::UnconfirmedStart) => true,
+                _ if probes.len() == 4 => break,
+                _ => false,
+            };
             if left >= first_probe.time_secs + INITIAL_LOCK_WINDOW_SECS / 2.0
                 && (left - mid_l).abs() >= DRIFT_PROBE_WINDOW_SECS
                 && late_l - left >= DRIFT_PROBE_WINDOW_SECS
+                && let Some(probe) = drift_probe(left, "drift tie-breaker")?
             {
-                probes.extend(drift_probe(left, "drift tie-breaker")?);
+                if check_start {
+                    // Only the early gap remains. Two agreeing early windows
+                    // followed by a different clock cannot define one slope.
+                    if (probe.offset_secs - first_probe.offset_secs).abs() <= 0.5 / fps {
+                        probes.truncate(1);
+                        break;
+                    }
+                    probes[0] = probe;
+                    return audio_sync::fit_all(&probes)
+                        .map_err(|_| CalibrateVideosError::TimingRequired);
+                }
+                probes.push(probe);
             }
         }
         // Without the ending, unresolved intervals cannot support extrapolation.
@@ -719,6 +729,50 @@ mod tests {
             time_secs,
             offset_secs: -1.0 + time_secs * ppm * 1e-6,
             confidence: 20.0,
+        }
+    }
+
+    #[test]
+    fn early_window_distinguishes_a_persistent_step_from_a_displaced_start() {
+        let start = DriftProbe {
+            time_secs: 29.0,
+            offset_secs: 2.225,
+            confidence: 100.0,
+        };
+        for step_at in [75.0, 250.0] {
+            let mut starts = Vec::new();
+            let est = resolve_audio_clock(start, 489.0, 30.0, |left, _| {
+                starts.push(left);
+                Ok(Some(DriftProbe {
+                    time_secs: left + 7.5,
+                    offset_secs: start.offset_secs + if left >= step_at { 0.120 } else { 0.0 },
+                    ..start
+                }))
+            })
+            .unwrap();
+            assert_eq!(starts, [489.0, 259.0, 374.0, 140.0]);
+            assert_eq!(
+                est.offset_frames_rounded(30.0),
+                if step_at == 250.0 { 67 } else { 70 }
+            );
+            assert_eq!(est.drift_ppm, 0.0);
+        }
+    }
+
+    #[test]
+    fn missing_or_inconsistent_early_window_cannot_displace_the_initial_lock() {
+        for early in [None, Some(0.060)] {
+            let result = resolve_audio_clock(clock_probe(29.0, 0.0), 489.0, 30.0, |left, _| {
+                let step = if left < 200.0 { early } else { Some(0.120) };
+                Ok(step.map(|shift| DriftProbe {
+                    offset_secs: -1.0 + shift,
+                    ..clock_probe(left + 7.5, 0.0)
+                }))
+            });
+            assert!(
+                matches!(result, Err(CalibrateVideosError::TimingRequired)),
+                "{result:?}"
+            );
         }
     }
 
