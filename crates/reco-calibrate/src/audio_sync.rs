@@ -19,6 +19,8 @@ const MAX_COMPETING_RATIO: f64 = 0.65;
 const MAX_COMPETITORS: usize = 5;
 /// Ignore weak sidelobes even when a loud whistle dominates the PCM energy.
 const MIN_COMPETING_RATIO: f64 = 0.2;
+/// Sparse clicks can leave a moderate peak on each side of a weak lock.
+const MIN_SYMMETRIC_RATIO: f64 = 0.35;
 /// Below this support, phase drift makes waveform ratios unreliable.
 const MIN_BLOCK_CORRELATION: f64 = 0.1;
 /// Weak near ties need sustained support and a 15% lead in each half.
@@ -144,13 +146,13 @@ pub(crate) fn estimate_audio_offset(
         return Err(SyncError::Ambiguous);
     }
     let radius = i64::from(sample_rate / 500);
-    let mut competitors = peak.competitors(radius);
+    let competitors = peak.competitors(radius);
     drop(peak.corr);
     let near_tie = competitors
         .first()
         .is_some_and(|c| c.ratio >= MAX_COMPETING_RATIO);
     let block_len = (sample_rate as usize / 10).max(2);
-    let mut compare_halves = None;
+    let mut compare_halves = Vec::new();
     if !competitors.is_empty() {
         // Harmonic interference can repeat in both microphones without
         // producing a second plausible alignment of the shared audio.
@@ -186,11 +188,12 @@ pub(crate) fn estimate_audio_offset(
             }
             // In a short click train each adjacent period loses a click.
             // Together the two sidelobes can still rival the winning peak.
-            if index == 0
-                && ((symmetric && c.ratio + c.mirror_ratio >= 1.0)
-                    || (near_tie && (primary < MIN_BLOCK_CORRELATION || close)))
-            {
-                compare_halves = Some((c.period, symmetric));
+            let weak_pair = primary < MIN_BLOCK_CORRELATION
+                && c.ratio.min(c.mirror_ratio) >= MIN_SYMMETRIC_RATIO;
+            let contested_peak = (symmetric && c.ratio + c.mirror_ratio >= 1.0)
+                || (near_tie && (primary < MIN_BLOCK_CORRELATION || close));
+            if weak_pair || (index == 0 && contested_peak) {
+                compare_halves.push((c.period, symmetric));
             }
         }
     }
@@ -203,8 +206,14 @@ pub(crate) fn estimate_audio_offset(
         return Err(SyncError::Ambiguous);
     }
     let tol = (sample_rate as u64 * 15 / 1000).max(1);
-    let min_period = u64::from(sample_rate).div_ceil(50); // 20 ms
-    competitors.retain(|c| c.period.unsigned_abs() >= min_period);
+    // Jitter can leave only a harmonic above the full-window threshold.
+    // Keep each potential fundamental separate so both halves must agree.
+    let min_period = i64::from(sample_rate.div_ceil(50)); // 20 ms
+    let mut periods: Vec<_> = competitors
+        .iter()
+        .flat_map(|c| (1..=4).map(move |divisor| c.period.abs() / divisor))
+        .filter(|&period| period >= min_period)
+        .collect();
     // Near ties need an independent lock in both halves.
     let min_split_psr = if near_tie { MIN_PSR } else { MIN_SPLIT_PSR };
     for h in 0..2 {
@@ -219,8 +228,8 @@ pub(crate) fn estimate_audio_offset(
             return Err(SyncError::Ambiguous);
         }
         // The same period must recur independently in both halves.
-        competitors.retain(|c| sub.recurs(c.period));
-        if let Some((period, symmetric)) = compare_halves {
+        periods.retain(|&period| sub.recurs(period));
+        for &(period, symmetric) in &compare_halves {
             let x = &left_f[l0..l0 + half];
             let y = &right_f[r0..r0 + half];
             // Compare the same samples under both alignments. Trimming only
@@ -242,7 +251,7 @@ pub(crate) fn estimate_audio_offset(
         }
     }
 
-    if !competitors.is_empty() {
+    if !periods.is_empty() {
         return Err(SyncError::Ambiguous);
     }
 
@@ -284,21 +293,33 @@ pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate
     if probes.len() < 4 || fit.as_ref().is_ok_and(|est| est.drift_ppm != 0.0) {
         return fit;
     }
+    // Distinguishing slow drift from a plausible constant needs tighter
+    // leave-one-out predictions than recovering from a failed fit.
+    let tolerance = if fit.is_ok() {
+        TIGHT_JITTER_SECS
+    } else {
+        JITTER_SECS
+    };
     let mut stationary_exclusion = None;
     let mut candidate = None;
     for i in 0..probes.len() {
         let mut subset = probes.to_vec();
         subset.swap_remove(i);
-        let Ok(est) = fit_probes(&subset, false, JITTER_SECS) else {
+        let Ok(est) = fit_probes(&subset, false, tolerance) else {
             continue;
         };
         if fit.is_ok() {
-            // A coarse constant fit can hide a displaced midpoint. Require
-            // independent support for either stationarity or a real slope.
-            if est.drift_ppm.abs() <= MAX_SHORT_DRIFT * 1e6 {
+            // Even a slow clock can accumulate a frame of error. Only
+            // flatten a verified line if the inliers fit a constant too.
+            let constant = fit_constant(&subset);
+            if est.drift_ppm.abs() <= MAX_SHORT_DRIFT * 1e6
+                && subset
+                    .iter()
+                    .all(|p| (p.offset_secs - constant.offset_0_secs).abs() <= TIGHT_JITTER_SECS)
+            {
                 if corroborates_short_drift(&subset, 0.0) {
                     // Prefer any subset that retains the initial lock.
-                    stationary_exclusion = Some((i, fit_constant(&subset)));
+                    stationary_exclusion = Some((i, constant));
                 }
                 continue;
             }
@@ -348,7 +369,7 @@ fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
     // When both intervals move beyond the stationary range, require
     // leave-one-out to validate the slope. A packet step leaves one
     // interval flat. Subsets still need the tighter interval test.
-    let require_slope = if let &[a, b, c] = probes {
+    if let &[a, b, c] = probes {
         let mut ordered = [a, b, c];
         ordered.sort_unstable_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
         let [first, mid, last] = ordered;
@@ -359,16 +380,24 @@ fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
         if moving && early * late < 0.0 {
             return Err(SyncError::Ambiguous);
         }
-        moving
-    } else {
-        false
-    };
-    fit_probes(probes, require_slope, JITTER_SECS)
+        let est = fit_probes(probes, moving, JITTER_SECS)?;
+        // Without a fourth window, a late step can pull the coarse
+        // constant across a frame boundary despite a confirmed start.
+        if est.drift_ppm == 0.0
+            && early.abs() <= TIGHT_JITTER_SECS
+            && late.abs() > TIGHT_JITTER_SECS
+        {
+            return Ok(fit_constant(&[first]));
+        }
+        return Ok(est);
+    }
+    fit_probes(probes, false, JITTER_SECS)
 }
 
 // A fixed offset can absorb packet jitter. A slope extrapolates it,
 // so require leave-one-out predictions within half a frame at 60 fps.
 const JITTER_SECS: f64 = 0.025;
+const TIGHT_JITTER_SECS: f64 = 0.005;
 const DRIFT_TOLERANCE_SECS: f64 = 0.5 / 60.0;
 
 /// A later model must predict the independent early window before it can
@@ -392,7 +421,7 @@ fn fit_constant(probes: &[DriftProbe]) -> ClockSyncEstimate {
 fn fit_probes(
     probes: &[DriftProbe],
     require_slope: bool,
-    constant_tolerance: f64,
+    slow_tolerance: f64,
 ) -> Result<ClockSyncEstimate, SyncError> {
     const MAX_DRIFT: f64 = 500e-6;
     const UNCONFIRMED_BASELINE_SECS: f64 = 60.0;
@@ -426,10 +455,12 @@ fn fit_probes(
         return Err(SyncError::Ambiguous);
     }
     let slope = slope.clamp(-MAX_DRIFT, MAX_DRIFT);
-    let (parameters, tolerance) = if fit_slope {
-        (2, DRIFT_TOLERANCE_SECS)
+    let (parameters, tolerance) = if !fit_slope {
+        (1, slow_tolerance)
+    } else if slope.abs() <= MAX_SHORT_DRIFT {
+        (2, DRIFT_TOLERANCE_SECS.min(slow_tolerance))
     } else {
-        (1, constant_tolerance)
+        (2, DRIFT_TOLERANCE_SECS)
     };
     if probes.len() > parameters {
         // Dividing the OLS residual by (1 - leverage) gives the error when
@@ -1177,16 +1208,20 @@ mod tests {
         // false 397-sample lock, leaving the splits to establish recurrence.
         // Jitter can move the strongest sidelobe to twice the period or
         // spread the evidence across both pairs of sidelobes.
-        for (seed, period, phases, jitter, shared, amplitude) in [
-            (210, 3360, [1, 1], None, 0.0, 50.0),
-            (95, 3760, [1600, 1997], None, 0.0, 50.0),
-            (95, 3760, [1600, 1997], Some((10, 1)), 0.0, 50.0),
-            (8, 3760, [1600, 1997], Some((10, 2)), 0.1, 50.0),
-            (8, 8000, [1600, 1997], Some((10, 1)), 0.1, 50.0),
-            (5, 3760, [1600, 1997], Some((23, 1)), 0.1, 50.0),
-            (7, 3760, [1600, 1997], Some((23, 1)), 0.1, 125.0),
+        for (seconds, seed, period, phases, jitter, shared, amplitude) in [
+            (6, 210, 3360, [1, 1], None, 0.0, 50.0),
+            (6, 95, 3760, [1600, 1997], None, 0.0, 50.0),
+            (6, 95, 3760, [1600, 1997], Some((10, 1)), 0.0, 50.0),
+            (6, 8, 3760, [1600, 1997], Some((10, 2)), 0.1, 50.0),
+            (6, 8, 8000, [1600, 1997], Some((10, 1)), 0.1, 50.0),
+            (6, 5, 3760, [1600, 1997], Some((23, 1)), 0.1, 50.0),
+            (6, 7, 3760, [1600, 1997], Some((23, 1)), 0.1, 125.0),
+            // Only the second harmonic survives full-window peak selection.
+            (6, 3, 16_000, [1600, 1997], Some((4, 2)), 0.0, 100.0),
+            // Three clicks in five seconds leave one in the second half.
+            (5, 3, 32_000, [320, 717], None, 0.0, 200.0),
         ] {
-            let mut left = prng_audio(96_000, seed);
+            let mut left = prng_audio(seconds * 16_000, seed);
             let mut right = prng_audio(left.len(), seed + 1);
             for (i, sample) in right.iter_mut().enumerate() {
                 *sample += shared * left[(i + left.len() - 397) % left.len()]
@@ -1573,6 +1608,25 @@ mod tests {
         assert!((est.offset_0_secs - 2.22315527).abs() < 1e-8);
         assert_eq!(est.drift_ppm, 0.0);
         assert_eq!(est.confidence, 20.0);
+    }
+
+    #[test]
+    fn slow_drift_survives_a_displaced_endpoint() {
+        // 220 s at -97 ppm, with a 10 ms advance over seconds 191..212.
+        let probes = [
+            (28.88860, 2.22280936),
+            (198.40211, 2.19578727),
+            (117.39295, 2.21409815),
+            (158.39478, 2.21043097),
+        ]
+        .map(|(time_secs, offset_secs)| DriftProbe {
+            time_secs,
+            offset_secs,
+            confidence: 20.0,
+        });
+        let est = fit_clock_drift(&probes).unwrap();
+        assert_eq!(est.offset_frames_rounded(30_000.0 / 1001.0), 67);
+        assert!((est.drift_ppm + 96.04).abs() < 0.01, "{est:?}");
     }
 
     #[test]

@@ -817,12 +817,17 @@ mod tests {
             confidence: 20.0,
         };
         let fps = 30_000.0 / 1001.0;
-        for duration in [200.0, 205.0, 220.0, 240.0] {
+        // The shortest recordings yield only three usable probes.
+        for duration in [108.0, 120.0, 200.0, 205.0, 220.0, 240.0] {
             let late = (0.95 * (duration - start.offset_secs) - DRIFT_PROBE_WINDOW_SECS).floor();
             let est = resolve_audio_clock(start, late, fps, |left, _| {
+                // At 120 s the tie-breaker straddles the step and fails to lock.
+                if left != late && left < 90.0 && left + DRIFT_PROBE_WINDOW_SECS > 90.0 {
+                    return Ok(None);
+                }
                 Ok(Some(DriftProbe {
                     time_secs: left + 7.5,
-                    offset_secs: if left < 90.0 { 2.225067 } else { 2.2055 },
+                    offset_secs: if left + 7.5 < 90.0 { 2.225067 } else { 2.2055 },
                     ..start
                 }))
             })
