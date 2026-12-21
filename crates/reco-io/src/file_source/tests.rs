@@ -926,6 +926,92 @@ fn write_h264_chapter(
     );
 }
 
+fn check_avi_chain(segments: Vec<std::path::PathBuf>, target: usize, count: usize) {
+    let inputs = [FileInput::from_segments(segments).unwrap()];
+    let (_, expected) = drain_sequential_oracle(&inputs, FrameSync::ZERO);
+    assert_eq!(expected.len(), count);
+    for index in [target, count] {
+        let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        src.seek_exact(index as u64).unwrap();
+        let frame = src.next_frame().unwrap();
+        assert!(
+            frame.as_ref().map(snapshot_yuv420p).as_ref() == expected.get(index),
+            "exact seek differs at frame {index}"
+        );
+    }
+}
+
+#[test]
+fn avi_chain_trimmed_at_annex_b_recovery_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.avi");
+    let trim = dir.path().join("trim.avi");
+    let ffmpeg = |args: &str| {
+        let status = std::process::Command::new("ffmpeg")
+            .current_dir(dir.path())
+            .args(["-v", "error"])
+            .args(args.split_ascii_whitespace())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    ffmpeg(
+        "-f lavfi -i testsrc2=s=128x96:r=30 -frames:v 120 -c:v libx264 -preset ultrafast -crf 14 \
+            -x264-params intra-refresh=1:keyint=15:scenecut=0:bframes=0:ref=1 base.avi",
+    );
+    ffmpeg("-ss 0.5 -i base.avi -frames:v 70 -c copy trim.avi");
+    // The first six packets of the trim precede recovery and yield no frames.
+    assert!(!crate::ffmpeg::decoder::probe_first_packet_is_irap(&trim));
+    assert!(crate::ffmpeg::decoder::probe_first_packet_is_irap(&base));
+    check_avi_chain(vec![trim, base], 80, 64 + 120);
+}
+
+#[test]
+fn avi_chain_missing_final_chunk_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short.avi");
+    // Two 2x2 I420 frames with an OpenDML standard index before the media.
+    let mut avi = Vec::new();
+    let mut chunk = |tag: &[u8], words: &[u32]| {
+        avi.extend_from_slice(tag);
+        avi.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+    };
+    let i420 = u32::from_le_bytes(*b"I420");
+    let video = u32::from_le_bytes(*b"00dc");
+    chunk(b"RIFF", &[292]);
+    chunk(b"AVI LIST", &[240]);
+    chunk(
+        b"hdrlavih",
+        &[56, 33333, 180, 0, 16, 2, 0, 1, 6, 2, 2, 0, 0, 0, 0],
+    );
+    chunk(b"LIST", &[164]);
+    let vids = u32::from_le_bytes(*b"vids");
+    chunk(
+        b"strlstrh",
+        &[56, vids, i420, 0, 0, 0, 1, 30, 0, 2, 6, 0, 0, 0, 0x20002],
+    );
+    chunk(b"strf", &[40, 40, 2, 2, 0xc0001, i420, 6, 0, 0, 0, 0]);
+    chunk(
+        b"indx",
+        &[40, 0x01000002, 2, video, 0, 0, 0, 280, 6, 294, 6],
+    );
+    chunk(b"LIST", &[32]);
+    chunk(b"movi00dc", &[6]);
+    avi.extend([16, 16, 16, 16, 128, 128]);
+    avi.extend(b"00dc\x06\0\0\0");
+    avi.extend([32, 32, 32, 32, 128, 128]);
+    let exact = |data: &[u8]| {
+        std::fs::write(&path, data).unwrap();
+        crate::ffmpeg::decoder::probe_recording(&path)
+            .unwrap()
+            .exact_frames
+    };
+    assert_eq!(exact(&avi), Some(2));
+    // Leave only the second chunk's eight-byte header.
+    assert_eq!(exact(&avi[..avi.len() - 6]), None);
+    check_avi_chain(vec![path.clone(), path], 1, 2);
+}
+
 #[test]
 fn avi_chapters_without_packet_pts_keep_their_frame_rates() {
     let dir = tempfile::tempdir().unwrap();

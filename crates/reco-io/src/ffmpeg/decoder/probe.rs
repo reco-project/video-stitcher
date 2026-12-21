@@ -169,19 +169,22 @@ pub(super) fn exact_frame_count(
     if is_movie {
         verify_unfragmented_movie(input, file_size as u64)?;
     }
-    validate_frame_index(stream, file_size, is_movie)
+    // AVI index positions include the RIFF chunk header, sizes cover only the payload.
+    let is_avi = input.format().name().split(',').any(|s| s == "avi");
+    validate_frame_index(stream, file_size, is_movie, if is_avi { 8 } else { 0 })
 }
 
 /// Packet demux checks ordinals against each packet as it arrives. Only
 /// exact seeking relies on a count before reading the underlying media.
 pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Option<u64> {
-    validate_frame_index(stream, i64::MAX, false)
+    validate_frame_index(stream, i64::MAX, false, 0)
 }
 
 fn validate_frame_index(
     stream: &ffmpeg::Stream<'_>,
     file_size: i64,
     is_movie: bool,
+    header_overhead: i64,
 ) -> Option<u64> {
     let nb_frames = stream.frames();
     // SAFETY: `stream` borrows a live `AVStream` owned by its input context.
@@ -204,7 +207,11 @@ fn validate_frame_index(
             let entry = &*entry;
             if entry.pos < 0
                 || entry.size() <= 0
-                || entry.pos.checked_add(i64::from(entry.size()))? > file_size
+                || entry
+                    .pos
+                    .checked_add(header_overhead)?
+                    .checked_add(i64::from(entry.size()))?
+                    > file_size
             {
                 return None;
             }
@@ -306,20 +313,37 @@ pub(super) fn recording_metadata_from_context(
     })
 }
 
-/// Check whether a length-prefixed AVC (`avcC`) or HEVC (`hvcC`) packet starts with an
-/// independent random-access picture (AVC IDR slice type 5 or HEVC BLA/IDR/CRA IRAP 16..=21),
-/// returning `false` on non-IRAP slices (e.g. `intra-refresh=1` recovery points).
+/// Require a closed-GOP IDR as the first VCL NAL. A zero length field width denotes Annex B.
 pub(super) fn packet_starts_with_irap(
     packet: &ffi::AVPacket,
     is_hevc: bool,
     nal_length: usize,
 ) -> bool {
-    if packet.data.is_null() || packet.size <= 0 || nal_length == 0 {
+    if packet.data.is_null() || packet.size <= 0 {
         return false;
     }
     // SAFETY: `packet` owns `size` initialized bytes for this call.
     let mut bytes = unsafe { std::slice::from_raw_parts(packet.data, packet.size as usize) };
-    // Skip length-prefixed AUD, SEI or parameter sets before the first VCL slice.
+    let is_idr = |header: u8| {
+        if is_hevc {
+            let kind = (header >> 1) & 0x3f;
+            (kind <= 31).then_some(matches!(kind, 19 | 20))
+        } else {
+            match header & 31 {
+                5 => Some(true),
+                1..=4 | 19..=21 => Some(false),
+                _ => None,
+            }
+        }
+    };
+    if nal_length == 0 {
+        // Both Annex B start codes end in 00 00 01.
+        return bytes
+            .windows(4)
+            .filter(|w| w.starts_with(&[0, 0, 1]))
+            .find_map(|w| is_idr(w[3]))
+            .unwrap_or(false);
+    }
     while bytes.len() > nal_length {
         let size = bytes[..nal_length]
             .iter()
@@ -327,48 +351,38 @@ pub(super) fn packet_starts_with_irap(
         if size == 0 || size > bytes.len() - nal_length {
             break;
         }
-        if is_hevc {
-            match (bytes[nal_length] >> 1) & 0x3f {
-                19..=20 => return true,        // IDR_W_RADL / IDR_N_LP (closed-GOP IDR)
-                0..=9 | 16..=18 | 21 => break, // non-IDR or open-GOP BLA/CRA with RASL
-                _ => bytes = &bytes[nal_length + size..],
-            }
-        } else {
-            match bytes[nal_length] & 31 {
-                5 => return true, // IDR slice
-                1..=4 => break,   // non-IDR VCL slice
-                _ => bytes = &bytes[nal_length + size..],
-            }
+        if let Some(idr) = is_idr(bytes[nal_length]) {
+            return idr;
         }
+        bytes = &bytes[nal_length + size..];
     }
     false
 }
 
-/// Extract `(is_hevc, nal_length_size)` when `stream` carries length-prefixed `avcC`/`hvcC`
-/// extradata (MP4/MOV). Returns `None` for Annex-B or other codecs.
-fn avcc_or_hvcc_nal_length(stream: &ffmpeg::Stream<'_>) -> Option<(bool, usize)> {
+/// Return the codec and NAL length field width for AVC/HEVC, including Annex B.
+fn packet_nal_format(stream: &ffmpeg::Stream<'_>) -> Option<(bool, usize)> {
     let params = stream.parameters();
     // SAFETY: `params` owns a live `AVCodecParameters`.
     let raw = unsafe { &*params.as_ptr() };
-    if raw.extradata.is_null() || raw.extradata_size <= 0 {
-        return None;
+    let (is_hevc, min_size, offset) = match raw.codec_id {
+        ffi::AVCodecID::AV_CODEC_ID_H264 => (false, 7, 4),
+        ffi::AVCodecID::AV_CODEC_ID_HEVC => (true, 23, 21),
+        _ => return None,
+    };
+    if raw.extradata.is_null() || raw.extradata_size < min_size {
+        return Some((is_hevc, 0));
     }
     // SAFETY: `extradata` points to `extradata_size` initialized bytes.
     let extra = unsafe { std::slice::from_raw_parts(raw.extradata, raw.extradata_size as usize) };
-    match raw.codec_id {
-        ffi::AVCodecID::AV_CODEC_ID_H264 if extra.len() >= 7 && extra[0] == 1 => {
-            Some((false, ((extra[4] & 3) + 1) as usize))
-        }
-        ffi::AVCodecID::AV_CODEC_ID_HEVC if extra.len() >= 23 && extra[0] == 1 => {
-            Some((true, ((extra[21] & 3) + 1) as usize))
-        }
-        _ => None,
-    }
+    let width = if extra[0] == 1 {
+        usize::from(extra[offset] & 3) + 1
+    } else {
+        0
+    };
+    Some((is_hevc, width))
 }
 
-/// Return `false` when `context` is an MP4/MOV `avcC`/`hvcC` stream whose first video packet
-/// is a non-IDR/non-IRAP slice (such as a stream-copy trimmed `intra-refresh=1` clip whose
-/// leading recovery packets are suppressed by the decoder so `decoded_frames < nb_frames`).
+/// A keyframe flag can mark gradual recovery, where the decoder suppresses leading pictures.
 pub(super) fn context_first_packet_is_irap(
     context: &mut ffmpeg::format::context::Input,
     video_index: usize,
@@ -376,7 +390,7 @@ pub(super) fn context_first_packet_is_irap(
 ) -> bool {
     let Some((is_hevc, nal_length)) = context
         .stream(video_index)
-        .and_then(|s| avcc_or_hvcc_nal_length(&s))
+        .and_then(|s| packet_nal_format(&s))
     else {
         return true;
     };
@@ -394,7 +408,7 @@ pub(super) fn context_first_packet_is_irap(
 }
 
 /// Demux the first video packet at `path` (without decoding) to verify whether an indexed
-/// `avcC`/`hvcC` recording starts on an independent IDR/IRAP picture.
+/// AVC/HEVC recording starts on a closed-GOP IDR picture.
 #[cfg(any(feature = "gpu", test))]
 pub(crate) fn probe_first_packet_is_irap(path: &Path) -> bool {
     let Ok(mut context) = input(path) else {
@@ -548,6 +562,25 @@ mod tests {
     const R30: ffmpeg::Rational = ffmpeg::Rational(30, 1);
     const NTSC: ffmpeg::Rational = ffmpeg::Rational(30000, 1001);
     const UNSET: ffmpeg::Rational = ffmpeg::Rational(0, 0);
+
+    #[test]
+    fn annex_b_requires_first_vcl_to_be_idr() {
+        use ffmpeg::packet::Ref as _;
+        let starts_with_idr = |data: &[u8], hevc| {
+            let packet = ffmpeg::Packet::copy(data);
+            // SAFETY: the copied packet is live for this call.
+            super::packet_starts_with_irap(unsafe { &*packet.as_ptr() }, hevc, 0)
+        };
+        let avc = |data: &[u8]| starts_with_idr(data, false);
+        assert!(avc(&[0, 0, 0, 1, 9, 0, 0, 1, 7, 0, 0, 1, 8, 0, 0, 1, 0x65]));
+        assert!(!avc(&[0, 0, 1, 6, 0, 0, 0, 1, 0x41, 0, 0, 1, 0x65]));
+        assert!(!avc(&[0, 0, 1, 7, 0, 0, 1]));
+        for kind in [1, 16, 17, 18, 19, 20, 21] {
+            let packet = [0, 0, 1, 78, 1, 0, 0, 0, 1, kind << 1, 1, 0, 0, 1, 38, 1];
+            assert_eq!(starts_with_idr(&packet, true), matches!(kind, 19 | 20));
+        }
+        assert!(!starts_with_idr(&[0, 0, 1, 64, 1], true));
+    }
 
     #[test]
     fn movie_fragment_markers_must_be_checked_at_box_boundaries() {
