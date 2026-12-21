@@ -284,8 +284,19 @@ pub(super) fn recording_metadata_from_context(
     })
 }
 
+// A seekable URL can still be served by a single connection at a time.
+fn can_reopen(path: &Path) -> bool {
+    !path
+        .to_str()
+        .is_some_and(crate::output::has_ffmpeg_protocol_prefix)
+        && path.is_file()
+}
+
 /// Probe up to the first decoded video frame at `path` for in-band HDR SEI side data.
 pub(super) fn probe_hdr_frame_side_data_from_path(path: &Path) -> HdrStaticMetadata {
+    if !can_reopen(path) {
+        return HdrStaticMetadata::default();
+    }
     let Ok(mut context) = input(path) else {
         return HdrStaticMetadata::default();
     };
@@ -465,16 +476,33 @@ pub(super) fn is_plausible_rate(r: &ffmpeg::Rational) -> bool {
     r.0 > 0 && r.1 > 0 && (r.0 as f64 / r.1 as f64) <= MAX_SANE_FPS
 }
 
+// A single gap on an otherwise regular frame grid (e.g. a lost packet)
+// changes the span without changing the source cadence.
+fn has_single_gap(pts: &[i64], tb: ffmpeg::Rational, rate: ffmpeg::Rational) -> bool {
+    if pts.len() < 4 || !is_plausible_rate(&rate) {
+        return false;
+    }
+    let period = i64::from(rate.1) * i64::from(tb.1);
+    let divisor = i64::from(rate.0) * i64::from(tb.0);
+    if period % divisor != 0 {
+        return false;
+    }
+    let step = (period / divisor) as u64;
+    let deltas = pts.windows(2).map(|pair| pair[1].abs_diff(pair[0]));
+    deltas.clone().all(|d| d > 0 && d % step == 0) && deltas.filter(|&d| d != step).count() == 1
+}
+
 /// Check even unanimous metadata against PTS. Remuxers can change timestamps
 /// while retaining both the codec rate and the container's default duration.
 pub(super) fn probe_frame_rate(
     context: &ffmpeg::format::context::Input,
     path: &Path,
 ) -> Option<ffmpeg::Rational> {
-    if !super::is_input_seekable(context) {
-        return None;
-    }
     let stream = context.streams().best(Type::Video)?;
+    let average = Some(stream.avg_frame_rate()).filter(is_plausible_rate);
+    if !super::is_input_seekable(context) || !can_reopen(path) {
+        return average.or_else(|| Some(stream.rate()).filter(is_plausible_rate));
+    }
     let tb = stream.time_base();
     if tb.0 <= 0 || tb.1 <= 0 {
         return None;
@@ -485,7 +513,7 @@ pub(super) fn probe_frame_rate(
     // Prefer codec timing for indistinguishable short clips. r_frame_rate
     // can be the common timestamp base of several different frame durations.
     let mut candidates = Vec::new();
-    for rate in [codec, Some(stream.avg_frame_rate()), Some(stream.rate())]
+    for rate in [codec, average, Some(stream.rate())]
         .into_iter()
         .flatten()
         .filter(is_plausible_rate)
@@ -529,34 +557,54 @@ pub(super) fn probe_frame_rate(
             &pts[..pts.len().saturating_sub(REORDER_TAIL)]
         };
         let first = *complete.first()?;
+        let intervals = complete.len() - 1;
+        let span = complete.last()?.abs_diff(first);
+        // Rounding two PTS can change their difference by strictly less than
+        // one tick. Cross-multiply so integral periods require an exact match.
+        let matches = |rate: ffmpeg::Rational, count: usize, elapsed: u64| {
+            let divisor = i128::from(rate.0) * i128::from(tb.0);
+            let expected = count as i128 * i128::from(rate.1) * i128::from(tb.1);
+            (i128::from(elapsed) * divisor - expected).abs() < divisor
+        };
         let fits = |rate: &ffmpeg::Rational| {
-            let ticks = f64::from(rate.invert()) / f64::from(tb);
-            if complete.len() == 1 {
-                return eof && duration > 0 && (duration as f64 - ticks).abs() <= 1.0;
+            if intervals == 0 {
+                return eof && duration > 0 && matches(*rate, 1, duration as u64);
             }
-            // Measure from the first PTS to avoid accumulating tick rounding.
             complete
                 .iter()
                 .enumerate()
-                .all(|(i, &ts)| (ts.abs_diff(first) as f64 - i as f64 * ticks).abs() <= 1.0)
+                .all(|(i, &ts)| matches(*rate, i, ts.abs_diff(first)))
         };
         candidates.retain(fits);
-        if candidates.len() == 1 || eof || window == MAX_FRAMES || packets.is_empty() {
+        // Even unanimous metadata may be stale. Two rates half an fps apart
+        // must drift by two ticks before their rounding ranges are disjoint.
+        if let [rate] = candidates.as_slice() {
+            let fps = f64::from(*rate);
+            if intervals as f64 * (1.0 / fps - 1.0 / (fps + 0.5)) >= 2.0 * f64::from(tb) {
+                return Some(*rate);
+            }
+        }
+        if eof || window == MAX_FRAMES || packets.is_empty() {
             if let Some(&rate) = candidates.first() {
                 return Some(rate);
             }
-            // A gap or irregular cadence must not turn into a new constant
-            // rate. Accept a measured rate only if it explains every PTS.
-            let span = complete.last()?.abs_diff(first);
             if span == 0 {
-                return None;
+                return average;
             }
-            let fps = (complete.len() - 1) as f64 / (span as f64 * f64::from(tb));
-            return [fps.round(), fps]
-                .into_iter()
-                .map(ffmpeg::Rational::from)
-                .filter(is_plausible_rate)
-                .find(fits);
+            if has_single_gap(complete, tb, stream.rate()) {
+                return Some(stream.rate());
+            }
+            // For VFR the average can describe the full span even if no
+            // constant rate fits. r_frame_rate may just be a common time base.
+            if let Some(rate) = average.filter(|&rate| matches(rate, intervals, span)) {
+                return Some(rate);
+            }
+            let fps = intervals as f64 / (span as f64 * f64::from(tb));
+            let rounded = ffmpeg::Rational::from(fps.round());
+            if is_plausible_rate(&rounded) && fits(&rounded) {
+                return Some(rounded);
+            }
+            return Some(ffmpeg::Rational::from(fps)).filter(is_plausible_rate);
         }
         window *= 2;
     }
@@ -625,6 +673,22 @@ mod tests {
             super::probe_frame_rate(&context, &path),
             Some(ffmpeg::Rational(100, 1))
         );
+    }
+
+    #[test]
+    fn vfr_uses_the_span_when_the_average_is_missing_or_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vfr.mp4");
+        crate::file_source::tests::write_vfr_movie(&path, "15360");
+        let mut context = input(&path).unwrap();
+        context.stream_mut(0).unwrap().set_rate(R60);
+        // Without a local file, use the already open stream's average.
+        let url = std::path::Path::new("pipe:0");
+        assert_eq!(super::probe_frame_rate(&context, url), Some(R30));
+        for avg in [UNSET, R60] {
+            context.stream_mut(0).unwrap().set_avg_frame_rate(avg);
+            assert_eq!(super::probe_frame_rate(&context, &path), Some(R30));
+        }
     }
 
     #[test]

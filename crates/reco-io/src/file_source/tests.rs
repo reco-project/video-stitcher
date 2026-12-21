@@ -309,6 +309,57 @@ fn segment_counts_polling_errors_eof_and_forward_seek_contracts() {
 }
 
 #[test]
+fn seekable_http_decoder_opens_only_one_connection() {
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("movie.mkv");
+    write_numbered_mkv(&path, 12, 24);
+    let data = std::fs::read(path).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (opened, done) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let headers = BufReader::new(&socket)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+        assert!(
+            headers
+                .iter()
+                .any(|line| line.eq_ignore_ascii_case("Range: bytes=0-"))
+        );
+        let len = data.len();
+        write!(
+            socket,
+            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n\
+             Content-Range: bytes 0-{}/{len}\r\nContent-Length: {len}\r\n\
+             Connection: close\r\n\r\n",
+            len - 1
+        )
+        .unwrap();
+        socket.write_all(&data).unwrap();
+
+        // A serial server cannot service another request while streaming the first.
+        // Bound the wait so a second open fails the test instead of hanging it.
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    });
+    let url = format!("http://{addr}/movie.mkv");
+    let decoder = VideoDecoder::open_software(std::path::Path::new(&url)).unwrap();
+    let _ = opened.send(());
+    server.join().unwrap();
+    assert!(decoder.is_seekable());
+    assert_eq!(decoder.fps(), Some(30.0));
+}
+
+#[test]
 fn non_seekable_seeking_and_runtime_http_discovery() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -830,6 +881,28 @@ fn short_mkv_chapter_rejects_a_change_of_cadence() {
 }
 
 #[test]
+fn short_movies_with_two_ticks_per_frame_keep_their_container_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    for frames in [1, 2] {
+        let path = dir.path().join(format!("{frames}.mp4"));
+        write_indexed(
+            &path,
+            "libx264",
+            frames,
+            30,
+            0,
+            FAST_H264,
+            &[("video_track_timescale", "60")],
+            (1, 60),
+            (30, 1),
+            |i| 2 * i as i64,
+            0,
+        );
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 60);
+    }
+}
+
+#[test]
 fn mkv_packet_timing_can_disprove_the_codec_rate() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("retimed.mkv");
@@ -941,8 +1014,16 @@ fn chapter_rate_uses_packets_even_when_all_metadata_agrees() {
 fn chapter_rate_distinguishes_close_rates_over_a_longer_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let last = dir.path().join("retimed.mkv");
-    retime_mkv(&last, 254, 250, 250);
-    check_chapter_rate(&dir.path().join("first.mp4"), &last, 250, 254);
+    for declared in [250, 254] {
+        retime_mkv(&last, 254, declared, 250);
+        check_chapter_rate(&dir.path().join("first.mp4"), &last, 250, 254);
+        assert_eq!(
+            crate::ffmpeg::decoder::probe_recording(&last)
+                .unwrap()
+                .frames,
+            Some(120)
+        );
+    }
 }
 
 #[test]
@@ -1045,25 +1126,29 @@ fn intact_movie_index_is_exact_before_or_after_media_data() {
     }
 }
 
+pub(crate) fn write_vfr_movie(path: &std::path::Path, timescale: &str) {
+    // One short interval followed by a longer one preserves the total duration.
+    write_indexed(
+        path,
+        "libx264",
+        120,
+        30,
+        0,
+        FAST_H264,
+        &[("video_track_timescale", timescale)],
+        (1, 60),
+        (30, 1),
+        |i| 2 * i as i64 - i64::from(i == 10),
+        0,
+    );
+}
+
 #[test]
 fn intact_vfr_movie_keeps_its_exact_index_for_seeking() {
     let dir = tempfile::tempdir().unwrap();
-    for ext in ["mp4", "mov"] {
+    for (ext, timescale) in [("mp4", "60"), ("mov", "60"), ("mp4", "15360")] {
         let path = dir.path().join(format!("vfr.{ext}"));
-        // One short interval followed by a longer one leaves the last sample at two ticks.
-        write_indexed(
-            &path,
-            "libx264",
-            120,
-            30,
-            0,
-            FAST_H264,
-            &[("video_track_timescale", "60")],
-            (1, 60),
-            (30, 1),
-            |i| 2 * i as i64 - i64::from(i == 10),
-            0,
-        );
+        write_vfr_movie(&path, timescale);
         check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 60);
         let mut src =
             FileSource::open_host(&[FileInput::single(path)], FrameSync::ZERO, true).unwrap();
