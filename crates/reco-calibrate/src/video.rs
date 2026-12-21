@@ -419,15 +419,17 @@ fn resolve_audio_clock(
                 && let Some(probe) = drift_probe(left, "drift tie-breaker")?
             {
                 if check_start {
-                    // Only the early gap remains. Two agreeing early windows
-                    // followed by a different clock cannot define one slope.
-                    if (probe.offset_secs - first_probe.offset_secs).abs() <= 0.5 / fps {
-                        probes.truncate(1);
-                        break;
-                    }
+                    // A drifting clock can cross a displaced initial offset at
+                    // this window. Test all four later probes before assuming a step.
                     probes[0] = probe;
-                    return audio_sync::fit_all(&probes)
-                        .map_err(|_| CalibrateVideosError::TimingRequired);
+                    if let Ok(est) = audio_sync::fit_all(&probes) {
+                        return Ok(est);
+                    }
+                    if (probe.offset_secs - first_probe.offset_secs).abs() <= 0.5 / fps {
+                        return fit(&[first_probe])
+                            .map_err(|_| CalibrateVideosError::TimingRequired);
+                    }
+                    return Err(CalibrateVideosError::TimingRequired);
                 }
                 probes.push(probe);
             }
@@ -757,6 +759,21 @@ mod tests {
             );
             assert_eq!(est.drift_ppm, 0.0);
         }
+    }
+
+    #[test]
+    fn drift_can_cross_the_displaced_initial_offset_at_the_early_check() {
+        let probe = |time_secs| DriftProbe {
+            time_secs,
+            offset_secs: 2.225 + time_secs * 300e-6,
+            confidence: 20.0,
+        };
+        let mut start = probe(29.0);
+        start.offset_secs += 0.040;
+        let est =
+            resolve_audio_clock(start, 489.0, 30.0, |left, _| Ok(Some(probe(left + 7.5)))).unwrap();
+        assert_eq!(est.offset_frames_rounded(30.0), 67);
+        assert!((est.drift_ppm - 300.0).abs() < 1e-6, "{est:?}");
     }
 
     #[test]

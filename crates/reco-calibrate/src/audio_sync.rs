@@ -142,23 +142,27 @@ pub(crate) fn estimate_audio_offset(
     }
     let near_tie = peak.competing_ratio >= MAX_COMPETING_RATIO;
     let block_len = (sample_rate as usize / 10).max(2);
-    let min_period = (sample_rate as usize).div_ceil(50); // 20 ms
-    if repeats(&left_f, min_period, block_len)? && repeats(&right_f, min_period, block_len)? {
-        return Err(SyncError::Ambiguous);
-    }
-
-    // Compare sustained paths only when both have measurable support.
-    // Drift can decorrelate both waveforms even with a clear GCC peak.
+    let mut compare_halves = false;
     if peak.competing_ratio >= MIN_COMPETING_RATIO {
+        let primary = block_correlation(&left_f, &right_f, peak.lag, block_len).abs();
         let secondary = block_correlation(&left_f, &right_f, peak.competing_lag, block_len).abs();
-        if secondary >= MIN_SECONDARY_CORRELATION
-            || ((near_tie || peak.symmetric_competitor) && secondary >= MIN_BLOCK_CORRELATION)
-        {
-            let primary = block_correlation(&left_f, &right_f, peak.lag, block_len).abs();
-            if primary >= MIN_BLOCK_CORRELATION && secondary >= MAX_SECONDARY_RATIO * primary {
+        // Isolated reflections can have substantial waveform support. Demand
+        // a wider margin for periodic peaks and strong secondary paths.
+        let contested =
+            near_tie || peak.symmetric_competitor || secondary >= MIN_SECONDARY_CORRELATION;
+        let supported = secondary >= MIN_BLOCK_CORRELATION;
+        if contested || supported {
+            let close = secondary >= MAX_SECONDARY_RATIO * primary;
+            if secondary >= primary || (contested && supported && close) {
                 return Err(SyncError::Ambiguous);
             }
+            // Drift can decorrelate both paths. Weak evidence for a contested
+            // peak must favor the winner across the whole clip and both halves.
+            compare_halves = contested && (primary < MIN_BLOCK_CORRELATION || close);
         }
+    }
+    if shared_loop(&left_f, &right_f, sr, block_len)? {
+        return Err(SyncError::Ambiguous);
     }
 
     // Split the actual overlapping region into two halves and verify both independently
@@ -181,6 +185,16 @@ pub(crate) fn estimate_audio_offset(
         let sub = gcc_phat_peak(&l_norm, &r_norm, sr, 1)?;
         if sub.psr < min_split_psr || sub.lag.unsigned_abs() > tol {
             return Err(SyncError::Ambiguous);
+        }
+        if compare_halves {
+            // Compare the same samples under both alignments. Trimming only
+            // the competitor can make an extra click look like confirmation.
+            let (l, r, n) = overlap_slice(half, half, peak.competing_lag - peak.lag);
+            let support =
+                |a, b| block_correlation(&l_norm[a..a + n], &r_norm[b..b + n], 0, block_len).abs();
+            if support(l, r) >= support(l, l).min(support(r, r)) {
+                return Err(SyncError::Ambiguous);
+            }
         }
     }
 
@@ -321,43 +335,67 @@ fn overlap_slice(left_len: usize, right_len: usize, lag: i64) -> (usize, usize, 
     }
 }
 
-/// Search each microphone independently. Reflections can move both of the
-/// strongest cross-correlation peaks away from the actual loop period.
-fn repeats(signal: &[f64], min_period: usize, block_len: usize) -> Result<bool, SyncError> {
-    let n = signal.len();
-    // Only lags through half the clip need zero padding against wraparound.
-    let len = (n + n / 2).next_power_of_two();
-    let mut planner = RealFftPlanner::new();
-    let fft = planner.plan_fft_forward(len);
-    let mut corr = vec![0.0; len];
-    corr[..n].copy_from_slice(signal);
-    let mut spectrum = fft.make_output_vec();
-    fft.process(&mut corr, &mut spectrum)
-        .map_err(|e| SyncError::FftError(e.to_string()))?;
-    for bin in &mut spectrum {
-        *bin = bin.norm_sqr().into();
+fn passband(sr: f64, fft_len: usize) -> (usize, usize) {
+    // Tiny test sample rates use all non-DC bins.
+    if sr < 12_000.0 {
+        return (1, fft_len / 2);
     }
-    planner
-        .plan_fft_inverse(len)
-        .process(&mut spectrum, &mut corr)
-        .map_err(|e| SyncError::FftError(e.to_string()))?;
+    let bin_hz = sr / fft_len as f64;
+    (
+        (BANDPASS_LO_HZ / bin_hz).ceil() as usize,
+        (BANDPASS_HI_HZ / bin_hz).floor() as usize,
+    )
+}
 
-    // Normalize by the mean energy of the two overlapping slices. The
-    // unscaled inverse FFT multiplies every dot product by the FFT length.
-    let mut energy = corr[0];
-    let mut best = MIN_REPEAT_CORRELATION;
+/// A loop has the same period in both microphones. Reflections can move
+/// both cross-correlation peaks away from that period.
+fn shared_loop(left: &[f64], right: &[f64], sr: f64, block_len: usize) -> Result<bool, SyncError> {
+    let min_period = (sr / 50.0).ceil() as usize; // 20 ms
+    let max_period = left.len().min(right.len()) / 2;
+    let mut planner = RealFftPlanner::new();
     let mut period = None;
-    for lag in 1..=n / 2 {
-        energy -= 0.5 * len as f64 * (signal[lag - 1].powi(2) + signal[n - lag].powi(2));
-        if lag >= min_period && corr[lag] > best * energy {
-            best = corr[lag] / energy;
-            period = Some(lag);
+    for signal in [left, right] {
+        let n = signal.len();
+        let len = (n + max_period).next_power_of_two();
+        let fft = planner.plan_fft_forward(len);
+        let ifft = planner.plan_fft_inverse(len);
+        let mut buf = vec![0.0; len];
+        buf[..n].copy_from_slice(signal);
+        let mut spectrum = fft.make_output_vec();
+        fft.process(&mut buf, &mut spectrum)
+            .map_err(|e| SyncError::FftError(e.to_string()))?;
+        let (lo, hi) = passband(sr, len);
+        spectrum[..lo].fill(Default::default());
+        spectrum[hi + 1..].fill(Default::default());
+
+        if period.is_none() {
+            let mut power = spectrum
+                .iter()
+                .map(|bin| bin.norm_sqr().into())
+                .collect::<Vec<_>>();
+            ifft.process(&mut power, &mut buf)
+                .map_err(|e| SyncError::FftError(e.to_string()))?;
+            // Compare against the in-band energy expected over the overlap.
+            // FFT scaling cancels against the zero-lag autocorrelation.
+            let mut best = MIN_REPEAT_CORRELATION * buf[0] / n as f64;
+            for (lag, &value) in buf.iter().enumerate().take(max_period + 1).skip(min_period) {
+                let score = value / (n - lag) as f64;
+                if score > best {
+                    best = score;
+                    period = Some(lag);
+                }
+            }
+        }
+        let Some(lag) = period else { return Ok(false) };
+        // A loud burst can dominate the autocorrelation. Require sustained
+        // repetition in the same band at this lag in both recordings.
+        ifft.process(&mut spectrum, &mut buf)
+            .map_err(|e| SyncError::FftError(e.to_string()))?;
+        if block_correlation(&buf[..n], &buf[..n], lag as i64, block_len) < MIN_REPEAT_CORRELATION {
+            return Ok(false);
         }
     }
-    // A single loud whistle or low-frequency hum can dominate total energy.
-    Ok(period.is_some_and(|lag| {
-        block_correlation(signal, signal, lag as i64, block_len) >= MIN_REPEAT_CORRELATION
-    }))
+    Ok(true)
 }
 
 /// Average normalized correlation across 100 ms blocks so loud bursts
@@ -453,19 +491,7 @@ fn gcc_phat_peak(
     fft.process(&mut r_buf, &mut r_spec)
         .map_err(|e| SyncError::FftError(e.to_string()))?;
 
-    // Frequency bandpass: 300–5000 Hz for real audio (>= 12 kHz); proportional band for tiny test SRs.
-    let (f_lo, f_hi) = if sr >= 12_000.0 {
-        (BANDPASS_LO_HZ, BANDPASS_HI_HZ.min(0.45 * sr))
-    } else {
-        (0.0, 0.5 * sr)
-    };
-    let bin_hz = sr / fft_len as f64;
-    let k_lo = if f_lo > 0.0 {
-        (f_lo / bin_hz).ceil() as usize
-    } else {
-        1
-    };
-    let k_hi = ((f_hi / bin_hz).floor() as usize).min(l_spec.len().saturating_sub(1));
+    let (k_lo, k_hi) = passband(sr, fft_len);
 
     // Cross-power spectrum G = R * conj(L), weighted by GCC-PHAT-beta within [k_lo..=k_hi].
     let mut max_mag = 0.0_f64;
@@ -729,18 +755,35 @@ mod tests {
     }
 
     #[test]
-    fn dominant_mains_hum_does_not_mask_broadband_audio() {
-        let mut left = prng_audio(48_000, 32);
-        let mut right = left.clone();
-        right.rotate_right(3600);
-        for (audio, phase) in [(&mut left, 0.0), (&mut right, 1.2)] {
-            for (i, sample) in audio.iter_mut().enumerate() {
-                let angle = std::f64::consts::TAU * 50.0 * i as f64 / 16_000.0;
-                *sample = 0.1 * *sample + (angle + phase).sin() as f32;
+    fn out_of_band_tones_do_not_mask_broadband_audio() {
+        for (left_hz, right_hz) in [(50.0, 50.0), (6000.0, 6400.0)] {
+            let mut left = prng_audio(48_000, 32);
+            let mut right = left.clone();
+            right.rotate_right(3600);
+            for (audio, hz, phase) in [(&mut left, left_hz, 0.0), (&mut right, right_hz, 1.2)] {
+                for (i, sample) in audio.iter_mut().enumerate() {
+                    let angle = std::f64::consts::TAU * hz * i as f64 / 16_000.0;
+                    *sample = 0.1 * *sample + (angle + phase).sin() as f32;
+                }
             }
+            let result = estimate_audio_offset(&left, &right, 16_000).unwrap();
+            assert!((result.offset_secs - 0.225).abs() < 0.001, "{result:?}");
         }
-        let result = estimate_audio_offset(&left, &right, 16_000).unwrap();
-        assert!((result.offset_secs - 0.225).abs() < 0.001, "{result:?}");
+    }
+
+    #[test]
+    fn loop_rejection_requires_the_same_period_in_both_channels() {
+        let repeat = |period, seed| {
+            prng_audio(period, seed)
+                .into_iter()
+                .map(f64::from)
+                .cycle()
+                .take(48_000)
+                .collect::<Vec<_>>()
+        };
+        let left = repeat(5600, 31);
+        assert!(shared_loop(&left, &repeat(5600, 32), 16_000.0, 1600).unwrap());
+        assert!(!shared_loop(&left, &repeat(7200, 32), 16_000.0, 1600).unwrap());
     }
 
     #[test]
@@ -783,7 +826,11 @@ mod tests {
     fn short_broadband_loop_and_periodic_clicks_have_no_unique_phase() {
         let mut click = vec![0.0; 16_000];
         click[8000] = 1.0;
-        for mut left in [prng_audio(16_000, 31).repeat(3), click.repeat(3)] {
+        for (mut left, level) in [
+            (prng_audio(16_000, 31).repeat(3), 0.02),
+            (click.repeat(3), 0.02),
+            (click.repeat(6), 0.05),
+        ] {
             let mut right = left.clone();
             right.rotate_right(320);
             assert!(matches!(
@@ -791,9 +838,10 @@ mod tests {
                 Err(SyncError::Ambiguous)
             ));
             // Independent noise between clicks is not evidence of a unique delay.
+            let len = left.len();
             for (signal, seed) in [(&mut left, 2), (&mut right, 3)] {
-                for (sample, noise) in signal.iter_mut().zip(prng_audio(48_000, seed)) {
-                    *sample += 0.02 * noise;
+                for (sample, noise) in signal.iter_mut().zip(prng_audio(len, seed)) {
+                    *sample += level * noise;
                 }
             }
             assert!(matches!(
@@ -811,6 +859,27 @@ mod tests {
             *sample = background;
         }
         audio
+    }
+
+    #[test]
+    fn repeated_clipped_whistles_cannot_override_a_stronger_broadband_match() {
+        let mut left = prng_audio(160_000, 2);
+        let mut right = prng_audio(left.len(), 3);
+        for (i, sample) in right.iter_mut().enumerate() {
+            *sample += 0.25 * left[(i + left.len() - 35_606) % left.len()];
+        }
+        for (signal, start, gain) in [(&mut left, 3200, 1.0), (&mut right, 38_806, 8.0)] {
+            for (i, sample) in signal.iter_mut().enumerate() {
+                *sample *= 0.006;
+                if i >= start && (i - start) % 32_000 < 1600 {
+                    let phase = std::f64::consts::TAU * 2800.0 * (i - start) as f64 / 16_000.0;
+                    *sample += (0.28 * phase.sin()) as f32;
+                }
+                *sample = (*sample * gain).clamp(-1.0, 1.0);
+            }
+        }
+        let result = estimate_audio_offset(&left, &right, 16_000);
+        assert!(matches!(result, Err(SyncError::Ambiguous)), "{result:?}");
     }
 
     #[test]
