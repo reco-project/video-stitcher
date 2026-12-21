@@ -8,7 +8,7 @@ use super::probe::{stream_color, stream_rotation};
 use super::{DecodeError, avio_error, ffmpeg, is_input_seekable, raw_i32_to_pix_fmt};
 use crate::ffmpeg::ColorMetadata;
 use ffmpeg::ffi;
-use ffmpeg::format::Pixel;
+use ffmpeg::format::{Pixel, input};
 use ffmpeg::media::Type;
 
 /// Immutable refcounted compressed FFmpeg packet (`av_packet_ref`, zero payload copy).
@@ -153,8 +153,8 @@ unsafe impl Sync for SegmentCodecConfig {}
 
 impl SegmentCodecConfig {
     fn from_stream(
-        input: &ffmpeg::format::context::Input,
         stream: &ffmpeg::format::stream::Stream<'_>,
+        seekable: bool,
     ) -> Result<Self, DecodeError> {
         // SAFETY: `avcodec_parameters_alloc` returns an owned zeroed `AVCodecParameters`
         // and `stream.parameters().as_ptr()` is valid for the duration of this call.
@@ -183,7 +183,7 @@ impl SegmentCodecConfig {
         let rotation = stream_rotation(stream);
         let (is_full_range, color_metadata) = stream_color(stream);
         let (indexed_frame_count, indexed_keyframes) =
-            collect_indexed_keyframes(input, stream, unsafe { (*params).video_delay });
+            collect_indexed_keyframes(stream, seekable, unsafe { (*params).video_delay });
         Ok(Self {
             params,
             time_base: stream.time_base(),
@@ -191,7 +191,7 @@ impl SegmentCodecConfig {
             is_full_range,
             color_metadata,
             is_10bit,
-            seekable: is_input_seekable(input),
+            seekable,
             indexed_frame_count,
             indexed_keyframes,
         })
@@ -230,14 +230,14 @@ impl Drop for SegmentCodecConfig {
 }
 
 fn collect_indexed_keyframes(
-    input: &ffmpeg::format::context::Input,
     stream: &ffmpeg::format::stream::Stream<'_>,
+    seekable: bool,
     video_delay: i32,
 ) -> (Option<u64>, Vec<(u64, i64)>) {
-    if video_delay != 0 {
+    if !seekable || video_delay != 0 {
         return (None, Vec::new());
     }
-    let Some(total) = super::probe::stream_full_frame_index_count(input, stream) else {
+    let Some(total) = super::probe::stream_full_frame_index_count(stream) else {
         return (None, Vec::new());
     };
     // SAFETY: `stream` borrows a live `AVStream`.
@@ -279,13 +279,14 @@ impl PacketDemuxer {
     /// Open `path` for video packet demuxing and extract its [`SegmentCodecConfig`].
     pub(crate) fn open(path: &Path) -> Result<(Self, Arc<SegmentCodecConfig>), DecodeError> {
         crate::init();
-        let ictx = super::probe::input(path)?;
+        let ictx = input(path)?;
         let stream = ictx
             .streams()
             .best(Type::Video)
             .ok_or(DecodeError::NoVideoStream)?;
         let video_stream_index = stream.index();
-        let config = Arc::new(SegmentCodecConfig::from_stream(&ictx, &stream)?);
+        let seekable = is_input_seekable(&ictx);
+        let config = Arc::new(SegmentCodecConfig::from_stream(&stream, seekable)?);
         let next_index_pos = config.indexed_frame_count.map(|_| 0);
         Ok((
             Self {

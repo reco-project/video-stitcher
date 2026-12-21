@@ -35,15 +35,17 @@ pub(crate) use hw_frame::{HwDecodeTarget, create_shared_hw_device_for_backend};
 pub use hw_frame::{SharedHwDevice, create_shared_hw_device};
 use hw_frame::{attach_shared_hw_device, is_hw_frame, raw_i32_to_pix_fmt, try_hwaccel};
 
+#[cfg(any(feature = "gpu", test))]
+pub(crate) use probe::probe_first_packet_is_irap;
+pub(crate) use probe::{RecordingMetadata, probe_recording};
 use probe::{
-    FrameRateProbe, input, is_plausible_rate, probe_hdr_frame_side_data_from_path,
-    recording_metadata_from_context, stream_color, stream_frame_rate, stream_rotation,
+    is_plausible_rate, probe_hdr_frame_side_data, recording_metadata_from_context, stream_color,
+    stream_frame_rate, stream_rotation,
 };
-pub(crate) use probe::{RecordingMetadata, probe_first_packet_is_irap, probe_recording};
 
 use ffmpeg::Rescale;
 use ffmpeg::ffi;
-use ffmpeg::format::Pixel;
+use ffmpeg::format::{Pixel, input};
 use ffmpeg::media::Type;
 use ffmpeg::software::scaling::{context::Context as ScalingContext, flag::Flags as ScalingFlags};
 use ffmpeg::util::frame::video::Video as VideoFrame;
@@ -362,8 +364,9 @@ pub struct VideoDecoder {
     input: Option<ffmpeg::format::context::Input>,
     video_stream_index: usize,
     time_base: ffmpeg::Rational,
-    packet_rate: FrameRateProbe,
     eof_sent: bool,
+    // Replay video packets consumed by HDR and initial keyframe checks.
+    probe_packets: std::collections::VecDeque<ffmpeg::Packet>,
     post_seek: PostSeekPackets,
     backend: DecodeBackend,
     #[cfg_attr(not(feature = "profiling"), allow(dead_code))]
@@ -455,14 +458,14 @@ impl VideoDecoder {
     ) -> Result<Self, DecodeError> {
         crate::init();
         let ictx = input(path)?;
-        let packet_rate = probe::probe_frame_rate(&ictx, path);
         let mut dec = Self::from_input_context(ictx, shared, force_software, false, hw_target)?;
-        dec.packet_rate = packet_rate;
         if dec.is_seekable() && dec.color_metadata.needs_hdr_sei_probe() {
-            dec.color_metadata.hdr_static = dec
-                .color_metadata
-                .hdr_static
-                .or(probe_hdr_frame_side_data_from_path(path));
+            let hdr = probe_hdr_frame_side_data(
+                dec.input.as_mut().ok_or(DecodeError::NoVideoStream)?,
+                dec.video_stream_index,
+                &mut dec.probe_packets,
+            );
+            dec.color_metadata.hdr_static = dec.color_metadata.hdr_static.or(hdr);
             dec.color_metadata = dec.color_metadata.normalized();
         }
         Ok(dec)
@@ -641,8 +644,8 @@ impl VideoDecoder {
             input,
             video_stream_index,
             time_base,
-            packet_rate: FrameRateProbe::Unprobed,
             eof_sent: false,
+            probe_packets: Default::default(),
             post_seek: PostSeekPackets::default(),
             backend,
             codec_label,
@@ -739,11 +742,13 @@ impl VideoDecoder {
         self.rotation
     }
 
-    /// Frame rate as an FFmpeg rational, or `None` if unavailable.
+    /// Resolve the frame rate in O(1) from FFmpeg metadata, without reopening
+    /// the input or reading or decoding packets. Prefer the stream average,
+    /// then codec timing, then the guessed base rate. Discard averages that
+    /// exceed the available duration. Prefer lower codec timing over a clock
+    /// above 210 Hz or a truncated millisecond frame duration. A bare clock
+    /// of at least 500 Hz or missing timing yields `None`.
     pub fn frame_rate(&self) -> Option<ffmpeg::Rational> {
-        if let FrameRateProbe::Resolved(rate) = self.packet_rate {
-            return rate;
-        }
         let stream = self
             .input
             .as_ref()
@@ -803,10 +808,18 @@ impl VideoDecoder {
         self.counters = Some(counters);
     }
 
-    pub(crate) fn recording_metadata(&self) -> Result<RecordingMetadata, DecodeError> {
-        let input = self.input.as_ref().ok_or(DecodeError::NoVideoStream)?;
-        let mut meta =
-            recording_metadata_from_context(input, FrameRateProbe::Resolved(self.frame_rate()))?;
+    pub(crate) fn recording_metadata(&mut self) -> Result<RecordingMetadata, DecodeError> {
+        let input = self.input.as_mut().ok_or(DecodeError::NoVideoStream)?;
+        let mut meta = recording_metadata_from_context(input, self.decoder.frame_rate())?;
+        if meta.exact_frames.is_some()
+            && !probe::context_first_packet_is_irap(
+                input,
+                self.video_stream_index,
+                &mut self.probe_packets,
+            )
+        {
+            meta.exact_frames = None;
+        }
         meta.color = meta.color.or(self.color_metadata);
         Ok(meta)
     }
@@ -913,6 +926,7 @@ impl VideoDecoder {
         unsafe { ffi::av_frame_unref(self.decoded_frame.as_mut_ptr()) };
         self.decoder.flush();
         self.eof_sent = false;
+        self.probe_packets.clear();
         self.post_seek = PostSeekPackets::default();
         self.last_frame_color = None;
     }
@@ -955,7 +969,7 @@ impl VideoDecoder {
     pub(crate) fn full_frame_index_count(&self) -> Option<u64> {
         let input = self.input.as_ref()?;
         let stream = input.stream(self.video_stream_index)?;
-        probe::stream_full_frame_index_count(input, &stream)
+        probe::exact_frame_count(input, &stream)
     }
 
     fn stream_index_entry(&self, idx: i32) -> Option<(i64, bool)> {
@@ -1516,7 +1530,10 @@ impl VideoDecoder {
             }
             loop {
                 let mut packet = ffmpeg::Packet::empty();
-                let read = {
+                let read = if let Some(buffered) = self.probe_packets.pop_front() {
+                    packet = buffered;
+                    Ok(())
+                } else {
                     let input = self.input.as_mut().ok_or(DecodeError::NoVideoStream)?;
                     packet.read(input)
                 };
@@ -3146,7 +3163,6 @@ pub(crate) mod tests {
             .unwrap();
         st.set_rate(ffmpeg::Rational(0, 0));
         st.set_avg_frame_rate(ffmpeg::Rational(0, 0));
-        dec.packet_rate = FrameRateProbe::Unprobed;
         dec.decoder.set_frame_rate(None::<ffmpeg::Rational>);
         assert_eq!(dec.frame_rate(), None);
         assert!(dec.next_frame().unwrap().is_some());

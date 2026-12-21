@@ -1307,35 +1307,51 @@ fn validate_paths(
         raw_destinations.push((&replay.path, false));
     }
 
-    let mut sources: Vec<&Path> = config
+    let normalized_destinations: Vec<&Path> = raw_destinations
+        .iter()
+        .map(|&(dst, is_events)| {
+            if is_events {
+                dst
+            } else {
+                crate::output::local_ffmpeg_path(dst)
+            }
+        })
+        .collect();
+
+    let mut sources: Vec<PathBuf> = config
         .protected_inputs
         .iter()
-        .map(PathBuf::as_path)
+        .flat_map(|p| {
+            crate::output::local_ffmpeg_path_variants(p)
+                .into_iter()
+                .map(Path::to_path_buf)
+        })
         .collect();
     if let StitchInput::Spec(spec) = input {
-        sources.extend(spec.file_paths());
+        sources.extend(spec.file_paths().into_iter().flat_map(|p| {
+            crate::output::local_ffmpeg_path_variants(p)
+                .into_iter()
+                .map(Path::to_path_buf)
+        }));
     }
     if let CalibrationInput::File(path) = calibration {
-        sources.push(path);
+        sources.push(path.clone());
     }
 
-    // Compare aliases across files, never between spellings of the same file.
-    let mut protected: Vec<_> = sources
-        .into_iter()
-        .flat_map(crate::output::local_ffmpeg_path_variants)
-        .collect();
-    for &(dst, _) in &raw_destinations {
-        let variants = crate::output::local_ffmpeg_path_variants(dst);
-        if variants.iter().any(|dst| {
-            protected
-                .iter()
-                .any(|other| crate::output::paths_collide(dst, other))
-        }) {
-            return Err(StitchError::Other(
-                "input, event, replay and output paths must be distinct".into(),
-            ));
+    // Check collisions first (after stripping any `file:` prefixes) so aliasing an input,
+    // calibration, or sibling output always reports a clear distinct-path error.
+    for (idx, &dst) in normalized_destinations.iter().enumerate() {
+        for other in normalized_destinations[..idx]
+            .iter()
+            .copied()
+            .chain(sources.iter().map(PathBuf::as_path))
+        {
+            if crate::output::paths_collide(dst, other) {
+                return Err(StitchError::Other(
+                    "input, event, replay and output paths must be distinct".into(),
+                ));
+            }
         }
-        protected.extend(variants);
     }
 
     for &(raw_dst, is_events) in &raw_destinations {
@@ -2047,28 +2063,6 @@ mod tests {
                 roll: 0.0,
             },
         )
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn localhost_chapter_cannot_be_overwritten_by_output() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("second.mkv");
-        std::fs::write(&output, b"chapter").unwrap();
-        let chapter = format!("file://localhost{}", output.display()).into();
-        let input =
-            crate::FileInput::from_segments(vec![dir.path().join("first.mp4"), chapter]).unwrap();
-        let err = run_stitch_job(
-            SourceSpec::file(input).into(),
-            "missing.json".into(),
-            &output,
-            StitchConfig::default(),
-            StitchHooks::default(),
-            &Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("distinct"), "{err}");
-        assert_eq!(std::fs::read(output).unwrap(), b"chapter");
     }
 
     #[test]

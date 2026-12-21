@@ -92,9 +92,6 @@ fn frame_set_count(segments: &[Option<Vec<u64>>], sync: FrameSync) -> Option<u64
     }
 }
 
-/// Maximum difference in fps between any two known chapter rates.
-pub(crate) const FPS_TOLERANCE: f64 = 0.5;
-
 fn frame_rate_mismatch(
     known: &mut Option<(Rational, Rational)>,
     rate: Option<Rational>,
@@ -213,16 +210,9 @@ impl Probe {
             )
         };
 
-        let decoder = open_first(first)?;
+        let mut decoder = open_first(first)?;
         let mut first_segments = Vec::with_capacity(inputs.len());
-        let mut first_meta = decoder.recording_metadata().ok();
-        if let Some(meta) = first_meta.as_mut()
-            && meta.exact_frames.is_some()
-            && !crate::ffmpeg::decoder::probe_first_packet_is_irap(first.first())
-        {
-            meta.exact_frames = None;
-        }
-        first_segments.push(first_meta);
+        first_segments.push(decoder.recording_metadata().ok());
         let mut seekable = Vec::with_capacity(inputs.len());
         seekable.push(decoder.is_seekable());
         let mut sizes = vec![(decoder.width(), decoder.height())];
@@ -259,7 +249,6 @@ impl Probe {
         pixel_formats.push(first_pixel_format);
         #[cfg(feature = "gpu")]
         let (mut native_fallback_reason, mut hw_decode_failed) = {
-            let mut decoder = decoder;
             let (reason, failed) = probe_camera_hw_or_native(
                 &mut decoder,
                 gpu,
@@ -272,26 +261,18 @@ impl Probe {
             camera_hw_pool_info.push(decoder.hw_frames_pool_info());
             (reason, failed)
         };
-        #[cfg(not(feature = "gpu"))]
         drop(decoder);
 
         for (index, input) in inputs[1..].iter().enumerate() {
             let cam = index + 1;
-            let decoder = open_first(input)?;
+            let mut decoder = open_first(input)?;
             if decoder.is_full_range() != full_range {
                 return Err(SourceError::Init {
                     path: input.first().display().to_string(),
                     reason: "camera color ranges differ; mixed full-range and limited-range inputs are not supported".into(),
                 });
             }
-            let mut seg_meta = decoder.recording_metadata().ok();
-            if let Some(meta) = seg_meta.as_mut()
-                && meta.exact_frames.is_some()
-                && !crate::ffmpeg::decoder::probe_first_packet_is_irap(input.first())
-            {
-                meta.exact_frames = None;
-            }
-            first_segments.push(seg_meta);
+            first_segments.push(decoder.recording_metadata().ok());
             seekable.push(decoder.is_seekable());
             sizes.push((decoder.width(), decoder.height()));
             rotations.push(decoder.rotation());
@@ -306,7 +287,6 @@ impl Probe {
                 let cam_supports_hw = decoder.supports_hw_backend();
                 camera_supports_hw.push(cam_supports_hw);
                 any_hw_decoder |= cam_supports_hw;
-                let mut decoder = decoder;
                 let cam_format = decoder.pixel_format();
                 pixel_formats.push(cam_format);
                 if cam_backend != backend {
