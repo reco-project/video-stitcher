@@ -454,8 +454,8 @@ impl VideoDecoder {
         hw_target: HwDecodeTarget,
     ) -> Result<Self, DecodeError> {
         crate::init();
-        let mut ictx = input(path)?;
-        let packet_rate = probe::confirmed_matroska_rate(&mut ictx, Some(path));
+        let ictx = input(path)?;
+        let packet_rate = probe::probe_frame_rate(&ictx, path);
         let mut dec = Self::from_input_context(ictx, shared, force_software, false, hw_target)?;
         dec.packet_rate = packet_rate;
         if dec.is_seekable() && dec.color_metadata.needs_hdr_sei_probe() {
@@ -3145,6 +3145,7 @@ pub(crate) mod tests {
             .unwrap();
         st.set_rate(ffmpeg::Rational(0, 0));
         st.set_avg_frame_rate(ffmpeg::Rational(0, 0));
+        dec.packet_rate = None;
         dec.decoder.set_frame_rate(None::<ffmpeg::Rational>);
         assert_eq!(dec.frame_rate(), None);
         assert!(dec.next_frame().unwrap().is_some());

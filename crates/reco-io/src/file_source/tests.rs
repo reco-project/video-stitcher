@@ -872,20 +872,107 @@ fn check_mkv_chapter_rate(frames: usize, fps: i32, mismatched_fps: i32) {
     let first = dir.path().join("first.mkv");
     let last = dir.path().join("last.mkv");
     write_h264_chapter(&last, frames, 120, fps, 3);
-    let inputs = [FileInput::from_segments(vec![first.clone(), last.clone()]).unwrap()];
-    write_h264_chapter(&first, 120, 0, fps, 0);
-    FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    check_chapter_rate(&first, &last, fps, mismatched_fps);
+}
+
+fn check_chapter_rate(
+    first: &std::path::Path,
+    last: &std::path::Path,
+    fps: i32,
+    mismatched_fps: i32,
+) {
     assert_eq!(
-        VideoDecoder::open_software(&last).unwrap().fps(),
+        VideoDecoder::open_software(last).unwrap().fps(),
         Some(f64::from(fps))
     );
+    let inputs = [FileInput::from_segments(vec![first.to_owned(), last.to_owned()]).unwrap()];
+    write_h264_chapter(first, 120, 0, fps, 0);
+    FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
 
-    write_h264_chapter(&first, 120, 0, mismatched_fps, 0);
+    write_h264_chapter(first, 120, 0, mismatched_fps, 0);
     assert!(matches!(
         FileSource::open_host(&inputs, FrameSync::ZERO, true),
         Err(SourceError::Init { path, reason })
             if path == last.display().to_string() && reason.contains("frame rate mismatch")
     ));
+}
+
+// Remux without re-encoding so the H.264 timing survives the new packet timestamps.
+fn retime_mkv(path: &std::path::Path, codec_fps: i32, declared_fps: i32, actual_fps: i32) {
+    use ffmpeg_next as ffmpeg;
+    let source = path.with_extension("mp4");
+    write_h264_chapter(&source, 120, 0, codec_fps, 0);
+    let mut input = ffmpeg::format::input(&source).unwrap();
+    let mut output = ffmpeg::format::output(path).unwrap();
+    let mut stream = output
+        .add_stream(ffmpeg::encoder::find(ffmpeg::codec::Id::None))
+        .unwrap();
+    stream.set_parameters(input.stream(0).unwrap().parameters());
+    // SAFETY: the output stream owns these parameters. Let Matroska select its own tag.
+    unsafe { (*stream.parameters().as_mut_ptr()).codec_tag = 0 };
+    stream.set_avg_frame_rate((declared_fps, 1));
+    output.write_header().unwrap();
+    let tb = output.stream(0).unwrap().time_base();
+    for (i, (_, mut packet)) in input.packets().enumerate() {
+        packet.set_pts(Some(i as i64));
+        packet.set_dts(Some(i as i64));
+        packet.set_duration(1);
+        packet.rescale_ts((1, actual_fps), tb);
+        packet.write_interleaved(&mut output).unwrap();
+    }
+    output.write_trailer().unwrap();
+}
+
+#[test]
+fn chapter_rate_uses_packets_even_when_all_metadata_agrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let last = dir.path().join("slowed.mkv");
+    retime_mkv(&last, 60, 60, 30);
+    check_chapter_rate(&dir.path().join("first.mp4"), &last, 30, 60);
+    assert_eq!(
+        crate::ffmpeg::decoder::probe_recording(&last)
+            .unwrap()
+            .frames,
+        Some(120)
+    );
+}
+
+#[test]
+fn chapter_rate_distinguishes_close_rates_over_a_longer_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let last = dir.path().join("retimed.mkv");
+    retime_mkv(&last, 254, 250, 250);
+    check_chapter_rate(&dir.path().join("first.mp4"), &last, 250, 254);
+}
+
+#[test]
+fn chapter_rate_uses_presentation_timing_for_short_reordered_movies() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mov"] {
+        let paths = [120, 3].map(|frames| {
+            let path = dir.path().join(format!("{frames}.{ext}"));
+            write_indexed(
+                &path,
+                "libx264",
+                frames,
+                30,
+                3,
+                FIXED_GOP_H264,
+                &[("video_track_timescale", "1000")],
+                (1, 60),
+                (60, 1),
+                |i| i as i64,
+                0,
+            );
+            path
+        });
+        assert_eq!(
+            VideoDecoder::open_software(&paths[1]).unwrap().fps(),
+            Some(60.0)
+        );
+        let inputs = [FileInput::from_segments(paths.to_vec()).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    }
 }
 
 #[test]
@@ -977,6 +1064,7 @@ fn intact_vfr_movie_keeps_its_exact_index_for_seeking() {
             |i| 2 * i as i64 - i64::from(i == 10),
             0,
         );
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 60);
         let mut src =
             FileSource::open_host(&[FileInput::single(path)], FrameSync::ZERO, true).unwrap();
         src.seek(90).unwrap();

@@ -395,7 +395,7 @@ pub(crate) fn probe_first_packet_is_irap(path: &Path) -> bool {
 pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeError> {
     crate::init();
     let mut context = input(path)?;
-    let rate = confirmed_matroska_rate(&mut context, None);
+    let rate = probe_frame_rate(&context, path);
     let mut meta = recording_metadata_from_context(&context, rate)?;
     if meta.exact_frames.is_some()
         && let Some(video_index) = context.streams().best(Type::Video).map(|s| s.index())
@@ -403,7 +403,7 @@ pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeEr
     {
         meta.exact_frames = None;
     }
-    if meta.color.needs_hdr_sei_probe() {
+    if meta.seekable && meta.color.needs_hdr_sei_probe() {
         let frame_hdr = probe_hdr_frame_side_data_from_path(path);
         if !frame_hdr.is_empty() {
             meta.color.hdr_static = meta.color.hdr_static.or(frame_hdr);
@@ -465,81 +465,101 @@ pub(super) fn is_plausible_rate(r: &ffmpeg::Rational) -> bool {
     r.0 > 0 && r.1 > 0 && (r.0 as f64 / r.1 as f64) <= MAX_SANE_FPS
 }
 
-/// Resolve conflicting Matroska rates against presentation timestamps.
-pub(super) fn confirmed_matroska_rate(
-    context: &mut ffmpeg::format::context::Input,
-    playback_path: Option<&Path>,
+/// Check even unanimous metadata against PTS. Remuxers can change timestamps
+/// while retaining both the codec rate and the container's default duration.
+pub(super) fn probe_frame_rate(
+    context: &ffmpeg::format::context::Input,
+    path: &Path,
 ) -> Option<ffmpeg::Rational> {
-    if !context.format().name().split(',').any(|s| s == "matroska") {
+    if !super::is_input_seekable(context) {
         return None;
     }
     let stream = context.streams().best(Type::Video)?;
-    let codec = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
-        .ok()?
-        .frame_rate();
-    // Sub-tick differences cannot distinguish rates. Prefer the codec rate
-    // when it fits, then the average over the guessed base rate.
-    let mut candidates = [codec, stream.avg_frame_rate(), stream.rate()]
-        .into_iter()
-        .filter(is_plausible_rate);
-    let fallback = stream_frame_rate(&stream, None);
     let tb = stream.time_base();
-    if tb.0 <= 0 || tb.1 <= 0 || candidates.clone().all(|r| Some(r) == fallback) {
+    if tb.0 <= 0 || tb.1 <= 0 {
         return None;
     }
-    let video_index = stream.index();
-    // The metadata-only probe owns its cursor. Playback must retain every
-    // packet, including preroll, so sample a separate input in that case.
-    let mut probe;
-    let sample = if let Some(path) = playback_path {
-        if !super::is_input_seekable(context) {
-            return None;
+    let codec = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+        .ok()
+        .map(|ctx| ctx.frame_rate());
+    // Prefer codec timing for indistinguishable short clips. r_frame_rate
+    // can be the common timestamp base of several different frame durations.
+    let mut candidates = Vec::new();
+    for rate in [codec, Some(stream.avg_frame_rate()), Some(stream.rate())]
+        .into_iter()
+        .flatten()
+        .filter(is_plausible_rate)
+    {
+        if !candidates.contains(&rate) {
+            candidates.push(rate);
         }
-        probe = input(path).ok()?;
-        &mut probe
-    } else {
-        context
-    };
-    const SAMPLE_FRAMES: usize = 16;
+    }
+
+    // Playback and first-packet IRAP validation both need the original cursor.
+    let mut sample = input(path).ok()?;
+    const MAX_FRAMES: usize = 256;
     // Allow for the full H.264/HEVC decoded picture buffer in decode order.
     const REORDER_TAIL: usize = 16;
-    let mut pts = Vec::with_capacity(SAMPLE_FRAMES + REORDER_TAIL);
+    let mut window = 16;
+    let mut pts = Vec::with_capacity(MAX_FRAMES + REORDER_TAIL);
     let mut duration = 0;
     let mut eof = false;
-    // Bound interleaved packets too. Only actual EOF proves the tail is complete.
-    for _ in 0..128 {
-        let mut packet = ffmpeg::Packet::empty();
-        match packet.read(sample) {
-            Ok(()) => {}
-            Err(ffmpeg::Error::Eof) => {
-                eof = true;
-                break;
+    let mut packets = 0..4 * (MAX_FRAMES + REORDER_TAIL);
+    loop {
+        // Bound interleaved packets too. Only EOF proves the tail is complete.
+        while pts.len() < window + REORDER_TAIL && packets.next().is_some() {
+            let mut packet = ffmpeg::Packet::empty();
+            match packet.read(&mut sample) {
+                Ok(()) => {}
+                Err(ffmpeg::Error::Eof) => {
+                    eof = true;
+                    break;
+                }
+                Err(_) => return None,
             }
-            Err(_) => return None,
-        }
-        if packet.stream() == video_index {
-            pts.push(packet.pts()?);
-            duration = packet.duration();
-            if pts.len() == SAMPLE_FRAMES + REORDER_TAIL {
-                break;
+            if packet.stream() == stream.index() {
+                pts.push(packet.pts()?);
+                duration = packet.duration();
             }
         }
-    }
-    pts.sort_unstable();
-    if !eof {
-        pts.truncate(pts.len().saturating_sub(REORDER_TAIL));
-    }
-    let first = *pts.first()?;
-    candidates.find(|rate| {
-        let ticks = f64::from(rate.invert()) / f64::from(tb);
-        if pts.len() == 1 {
-            return eof && duration > 0 && (duration as f64 - ticks).abs() <= 1.0;
+        pts.sort_unstable();
+        let complete = if eof {
+            &pts[..]
+        } else {
+            &pts[..pts.len().saturating_sub(REORDER_TAIL)]
+        };
+        let first = *complete.first()?;
+        let fits = |rate: &ffmpeg::Rational| {
+            let ticks = f64::from(rate.invert()) / f64::from(tb);
+            if complete.len() == 1 {
+                return eof && duration > 0 && (duration as f64 - ticks).abs() <= 1.0;
+            }
+            // Measure from the first PTS to avoid accumulating tick rounding.
+            complete
+                .iter()
+                .enumerate()
+                .all(|(i, &ts)| (ts.abs_diff(first) as f64 - i as f64 * ticks).abs() <= 1.0)
+        };
+        candidates.retain(fits);
+        if candidates.len() == 1 || eof || window == MAX_FRAMES || packets.is_empty() {
+            if let Some(&rate) = candidates.first() {
+                return Some(rate);
+            }
+            // A gap or irregular cadence must not turn into a new constant
+            // rate. Accept a measured rate only if it explains every PTS.
+            let span = complete.last()?.abs_diff(first);
+            if span == 0 {
+                return None;
+            }
+            let fps = (complete.len() - 1) as f64 / (span as f64 * f64::from(tb));
+            return [fps.round(), fps]
+                .into_iter()
+                .map(ffmpeg::Rational::from)
+                .filter(is_plausible_rate)
+                .find(fits);
         }
-        // Measure from the first PTS to avoid accumulating tick rounding.
-        pts.iter()
-            .enumerate()
-            .all(|(i, &ts)| (ts.abs_diff(first) as f64 - i as f64 * ticks).abs() <= 1.0)
-    })
+        window *= 2;
+    }
 }
 
 pub(super) fn stream_frame_rate(
@@ -602,7 +622,7 @@ mod tests {
         stream.set_rate((200, 1));
         stream.set_avg_frame_rate(UNSET);
         assert_eq!(
-            super::confirmed_matroska_rate(&mut context, None),
+            super::probe_frame_rate(&context, &path),
             Some(ffmpeg::Rational(100, 1))
         );
     }
