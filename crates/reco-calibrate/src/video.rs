@@ -457,7 +457,7 @@ fn resolve_audio_clock(
             }
             // A drifting clock can cross a displaced initial offset at
             // this window. Test all four later probes before assuming a step.
-            if let Ok(est) = audio_sync::fit_all(&probes[1..]) {
+            if let Ok(est) = audio_sync::confirm_later_clock(&probes[1..]) {
                 return Ok(est);
             }
             if (probe.offset_secs - first_probe.offset_secs).abs() > 0.5 / fps {
@@ -805,6 +805,30 @@ mod tests {
             .unwrap();
             assert_eq!(starts, [489.0, 259.0, 374.0, 140.0, 92.0]);
             assert_eq!(est.offset_frames_rounded(30.0), 67);
+            assert_eq!(est.drift_ppm, 0.0);
+        }
+    }
+
+    #[test]
+    fn early_confirmation_preserves_the_start_across_a_20_ms_step() {
+        let start = DriftProbe {
+            time_secs: 28.888,
+            offset_secs: 2.224882,
+            confidence: 20.0,
+        };
+        let fps = 30_000.0 / 1001.0;
+        for duration in [200.0, 205.0, 220.0, 240.0] {
+            let late = (0.95 * (duration - start.offset_secs) - DRIFT_PROBE_WINDOW_SECS).floor();
+            let est = resolve_audio_clock(start, late, fps, |left, _| {
+                Ok(Some(DriftProbe {
+                    time_secs: left + 7.5,
+                    offset_secs: if left < 90.0 { 2.225067 } else { 2.2055 },
+                    ..start
+                }))
+            })
+            .unwrap();
+            assert_eq!(est.offset_frames_rounded(fps), 67, "{duration}: {est:?}");
+            assert_eq!(est.offset_0_secs, start.offset_secs);
             assert_eq!(est.drift_ppm, 0.0);
         }
     }
