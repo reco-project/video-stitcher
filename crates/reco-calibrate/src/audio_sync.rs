@@ -18,10 +18,15 @@ const MAX_COMPETING_RATIO: f64 = 0.65;
 const MIN_COMPETING_RATIO: f64 = 0.2;
 /// Below this support, phase drift makes waveform ratios unreliable.
 const MIN_BLOCK_CORRELATION: f64 = 0.1;
+/// Weak near ties need sustained support and a 15% lead in each half.
+const MIN_SPLIT_CORRELATION: f64 = 0.04;
+const MAX_SPLIT_SECONDARY_RATIO: f64 = 0.85;
 /// Strong sustained echoes can compete even after whitening reduces their peak.
 const MIN_SECONDARY_CORRELATION: f64 = 0.5;
 /// A loop repeats across blocks in both microphones, even with different polarity.
 const MIN_REPEAT_CORRELATION: f64 = 0.7;
+/// Limit individual spectral lines to 20 dB above the passband mean.
+const MAX_BIN_POWER_RATIO: f64 = 100.0;
 const MAX_SECONDARY_RATIO: f64 = 0.7;
 /// Ignore passband leakage more than 40 dB below the normalized input power.
 const MIN_BAND_POWER_RATIO: f64 = 1e-4;
@@ -126,11 +131,8 @@ pub(crate) fn estimate_audio_offset(
         return Err(SyncError::EmptyAudio);
     }
     let sr = f64::from(sample_rate);
-    let mut left_f: Vec<f64> = left.iter().map(|&s| f64::from(s)).collect();
-    let mut right_f: Vec<f64> = right.iter().map(|&s| f64::from(s)).collect();
-    if !normalize(&mut left_f) || !normalize(&mut right_f) {
-        return Err(SyncError::NoSignal);
-    }
+    let mut left_f = normalized(left).ok_or(SyncError::NoSignal)?;
+    let mut right_f = normalized(right).ok_or(SyncError::NoSignal)?;
 
     // Smoothly cap minimum overlap at half the shorter clip (up to 1.0 s) so short
     // clips near 1.0 s always retain a wide background lag window for PSR estimation.
@@ -144,6 +146,11 @@ pub(crate) fn estimate_audio_offset(
     let block_len = (sample_rate as usize / 10).max(2);
     let mut compare_halves = false;
     if peak.competing_ratio >= MIN_COMPETING_RATIO {
+        // Harmonic interference can repeat in both microphones without
+        // producing a second plausible alignment of the shared audio.
+        if filter_and_check_loop(&mut left_f, &mut right_f, sr, block_len)? {
+            return Err(SyncError::Ambiguous);
+        }
         let primary = block_correlation(&left_f, &right_f, peak.lag, block_len).abs();
         let secondary = block_correlation(&left_f, &right_f, peak.competing_lag, block_len).abs();
         // Isolated reflections can have substantial waveform support. Demand
@@ -161,9 +168,6 @@ pub(crate) fn estimate_audio_offset(
             compare_halves = contested && (primary < MIN_BLOCK_CORRELATION || close);
         }
     }
-    if shared_loop(&left_f, &right_f, sr, block_len)? {
-        return Err(SyncError::Ambiguous);
-    }
 
     // Split the actual overlapping region into two halves and verify both independently
     // agree within ±15 ms so a single transient or periodic signal cannot pass.
@@ -177,22 +181,32 @@ pub(crate) fn estimate_audio_offset(
     // lock independently. A ratio between two weak correlations is unreliable.
     let min_split_psr = if near_tie { MIN_PSR } else { 3.5 };
     for h in 0..2 {
-        let mut l_norm = left_f[ov_l0 + h * half..ov_l0 + (h + 1) * half].to_vec();
-        let mut r_norm = right_f[ov_r0 + h * half..ov_r0 + (h + 1) * half].to_vec();
-        if !normalize(&mut l_norm) || !normalize(&mut r_norm) {
-            return Err(SyncError::Ambiguous);
-        }
+        let l0 = ov_l0 + h * half;
+        let r0 = ov_r0 + h * half;
+        // Recheck the original PCM so each split gets its own taper and
+        // spectral leakage checks, independent of the full-window filter.
+        let l_norm = normalized(&left[l0..l0 + half]).ok_or(SyncError::Ambiguous)?;
+        let r_norm = normalized(&right[r0..r0 + half]).ok_or(SyncError::Ambiguous)?;
         let sub = gcc_phat_peak(&l_norm, &r_norm, sr, 1)?;
         if sub.psr < min_split_psr || sub.lag.unsigned_abs() > tol {
             return Err(SyncError::Ambiguous);
         }
         if compare_halves {
+            let x = &left_f[l0..l0 + half];
+            let y = &right_f[r0..r0 + half];
             // Compare the same samples under both alignments. Trimming only
             // the competitor can make an extra click look like confirmation.
             let (l, r, n) = overlap_slice(half, half, peak.competing_lag - peak.lag);
-            let support =
-                |a, b| block_correlation(&l_norm[a..a + n], &r_norm[b..b + n], 0, block_len).abs();
-            if support(l, r) >= support(l, l).min(support(r, r)) {
+            let support = |a, b| block_correlation(&x[a..a + n], &y[b..b + n], 0, block_len).abs();
+            // An arbitrarily small advantage in two noisy halves cannot
+            // distinguish adjacent periods of a sparse click train.
+            let winner = support(l, l).min(support(r, r));
+            let other = support(l, r);
+            if winner <= other
+                || (near_tie
+                    && (winner < MIN_SPLIT_CORRELATION
+                        || other > MAX_SPLIT_SECONDARY_RATIO * winner))
+            {
                 return Err(SyncError::Ambiguous);
             }
         }
@@ -347,14 +361,19 @@ fn passband(sr: f64, fft_len: usize) -> (usize, usize) {
     )
 }
 
-/// A loop has the same period in both microphones. Reflections can move
-/// both cross-correlation peaks away from that period.
-fn shared_loop(left: &[f64], right: &[f64], sr: f64, block_len: usize) -> Result<bool, SyncError> {
+/// Keep only the synchronization band for waveform comparisons. A loop
+/// must also sustain the same period in both filtered recordings.
+fn filter_and_check_loop(
+    left: &mut [f64],
+    right: &mut [f64],
+    sr: f64,
+    block_len: usize,
+) -> Result<bool, SyncError> {
     let min_period = (sr / 50.0).ceil() as usize; // 20 ms
     let max_period = left.len().min(right.len()) / 2;
     let mut planner = RealFftPlanner::new();
     let mut period = None;
-    for signal in [left, right] {
+    for (index, signal) in [left, right].into_iter().enumerate() {
         let n = signal.len();
         let len = (n + max_period).next_power_of_two();
         let fft = planner.plan_fft_forward(len);
@@ -368,7 +387,7 @@ fn shared_loop(left: &[f64], right: &[f64], sr: f64, block_len: usize) -> Result
         spectrum[..lo].fill(Default::default());
         spectrum[hi + 1..].fill(Default::default());
 
-        if period.is_none() {
+        if index == 0 {
             let mut power = spectrum
                 .iter()
                 .map(|bin| bin.norm_sqr().into())
@@ -386,50 +405,66 @@ fn shared_loop(left: &[f64], right: &[f64], sr: f64, block_len: usize) -> Result
                 }
             }
         }
-        let Some(lag) = period else { return Ok(false) };
-        // A loud burst can dominate the autocorrelation. Require sustained
-        // repetition in the same band at this lag in both recordings.
+
+        // Preserve the original spectrum when finding the period above.
+        // For confirmation and path comparisons, limit narrow tones that
+        // can otherwise dominate every block in both recordings.
+        let band = &mut spectrum[lo..=hi];
+        let mean_power = band.iter().map(|bin| bin.norm_sqr()).sum::<f64>() / band.len() as f64;
+        let cap = MAX_BIN_POWER_RATIO * mean_power;
+        for bin in band {
+            let power = bin.norm_sqr();
+            if power > cap {
+                *bin *= (cap / power).sqrt();
+            }
+        }
         ifft.process(&mut spectrum, &mut buf)
             .map_err(|e| SyncError::FftError(e.to_string()))?;
-        if block_correlation(&buf[..n], &buf[..n], lag as i64, block_len) < MIN_REPEAT_CORRELATION {
-            return Ok(false);
+        signal.copy_from_slice(&buf[..n]);
+        if let Some(lag) = period
+            && block_correlation(signal, signal, lag as i64, block_len) < MIN_REPEAT_CORRELATION
+        {
+            period = None;
         }
     }
-    Ok(true)
+    Ok(period.is_some())
 }
 
-/// Average normalized correlation across 100 ms blocks so loud bursts
-/// cannot dominate. First differences suppress low-frequency rumble.
+/// Median normalized correlation across 100 ms passband blocks. Isolated
+/// clicks and whistles must not outweigh the rest of the recording.
 fn block_correlation(left: &[f64], right: &[f64], lag: i64, block_len: usize) -> f64 {
     let (l, r, len) = overlap_slice(left.len(), right.len(), lag);
-    let mut total = 0.0;
-    let mut blocks = 0;
-    for start in (1..len).step_by(block_len) {
+    let mut blocks = Vec::with_capacity(len.div_ceil(block_len));
+    for start in (0..len).step_by(block_len) {
         let (mut xy, mut xx, mut yy) = (0.0, 0.0, 0.0);
         for i in start..(start + block_len).min(len) {
-            let x = left[l + i] - left[l + i - 1];
-            let y = right[r + i] - right[r + i - 1];
+            let x = left[l + i];
+            let y = right[r + i];
             xy += x * y;
             xx += x * x;
             yy += y * y;
         }
         if xx + yy > 1e-12 {
-            total += xy / (xx * yy).sqrt().max(1e-12);
-            blocks += 1;
+            blocks.push(xy / (xx * yy).sqrt().max(1e-12));
         }
     }
-    total / f64::from(blocks.max(1))
+    if blocks.is_empty() {
+        return 0.0;
+    }
+    blocks.sort_unstable_by(f64::total_cmp);
+    0.5 * (blocks[(blocks.len() - 1) / 2] + blocks[blocks.len() / 2])
 }
 
-fn normalize(v: &mut [f64]) -> bool {
+fn normalized(samples: &[f32]) -> Option<Vec<f64>> {
+    let mut v: Vec<_> = samples.iter().map(|&s| f64::from(s)).collect();
     let n = v.len() as f64;
     let mean = v.iter().sum::<f64>() / n;
     let std = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt();
     if std > 1e-10 {
         v.iter_mut().for_each(|x| *x = (*x - mean) / std);
-        true
+        Some(v)
     } else {
-        false
+        None
     }
 }
 
@@ -755,8 +790,8 @@ mod tests {
     }
 
     #[test]
-    fn out_of_band_tones_do_not_mask_broadband_audio() {
-        for (left_hz, right_hz) in [(50.0, 50.0), (6000.0, 6400.0)] {
+    fn independent_harmonics_and_out_of_band_tones_do_not_mask_broadband_audio() {
+        for (left_hz, right_hz) in [(50.0, 50.0), (6000.0, 6400.0), (1500.0, 3000.0)] {
             let mut left = prng_audio(48_000, 32);
             let mut right = left.clone();
             right.rotate_right(3600);
@@ -781,9 +816,17 @@ mod tests {
                 .take(48_000)
                 .collect::<Vec<_>>()
         };
-        let left = repeat(5600, 31);
-        assert!(shared_loop(&left, &repeat(5600, 32), 16_000.0, 1600).unwrap());
-        assert!(!shared_loop(&left, &repeat(7200, 32), 16_000.0, 1600).unwrap());
+        let shared = |period| {
+            filter_and_check_loop(
+                &mut repeat(5600, 31),
+                &mut repeat(period, 32),
+                16_000.0,
+                1600,
+            )
+            .unwrap()
+        };
+        assert!(shared(5600));
+        assert!(!shared(7200));
     }
 
     #[test]
@@ -826,10 +869,10 @@ mod tests {
     fn short_broadband_loop_and_periodic_clicks_have_no_unique_phase() {
         let mut click = vec![0.0; 16_000];
         click[8000] = 1.0;
-        for (mut left, level) in [
-            (prng_audio(16_000, 31).repeat(3), 0.02),
-            (click.repeat(3), 0.02),
-            (click.repeat(6), 0.05),
+        for (left, level, seeds) in [
+            (prng_audio(16_000, 31).repeat(3), 0.02, 2..=2),
+            (click.repeat(3), 0.02, 2..=2),
+            (click.repeat(6), 0.05, 1..=24),
         ] {
             let mut right = left.clone();
             right.rotate_right(320);
@@ -838,16 +881,45 @@ mod tests {
                 Err(SyncError::Ambiguous)
             ));
             // Independent noise between clicks is not evidence of a unique delay.
-            let len = left.len();
-            for (signal, seed) in [(&mut left, 2), (&mut right, 3)] {
-                for (sample, noise) in signal.iter_mut().zip(prng_audio(len, seed)) {
-                    *sample += level * noise;
+            let noisy = |signal: &[f32], seed| {
+                signal
+                    .iter()
+                    .zip(prng_audio(signal.len(), seed))
+                    .map(|(s, noise)| s + level * noise)
+                    .collect::<Vec<_>>()
+            };
+            for seed in seeds {
+                let result =
+                    estimate_audio_offset(&noisy(&left, seed), &noisy(&right, seed + 1), 16_000);
+                assert!(
+                    matches!(result, Err(SyncError::Ambiguous)),
+                    "seed {seed}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interference_cannot_favor_a_reflection_over_the_direct_path() {
+        for (left_hz, right_hz, gain) in [(50.0, 50.0, 50.0), (1500.0, 3000.0, 2.0)] {
+            let mut left = prng_audio(48_000, 42);
+            let mut right = left.clone();
+            for (sample, delayed) in right[512..].iter_mut().zip(&left) {
+                *sample += 0.6 * delayed;
+            }
+            // At this delay the 50 Hz hum aligns better with the reflection.
+            right.rotate_right(3890);
+            for (signal, hz, phase) in [(&mut left, left_hz, 0.0), (&mut right, right_hz, 1.2)] {
+                for (i, x) in signal.iter_mut().enumerate() {
+                    let angle = std::f64::consts::TAU * hz * i as f64 / 16_000.0 + phase;
+                    *x += gain * angle.sin() as f32;
                 }
             }
-            assert!(matches!(
-                estimate_audio_offset(&left, &right, 16_000),
-                Err(SyncError::Ambiguous)
-            ));
+            let res = estimate_audio_offset(&left, &right, 16_000).unwrap();
+            assert!(
+                (res.offset_secs - 3890.0 / 16_000.0).abs() < 0.001,
+                "{res:?}"
+            );
         }
     }
 
