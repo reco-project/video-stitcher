@@ -5,6 +5,7 @@
 //! their native parameters (NVENC CQ values, x264 CRF, etc.).
 
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 
 fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
@@ -327,31 +328,54 @@ pub fn has_ffmpeg_protocol_prefix(path: &str) -> bool {
     scheme_len >= 2 && bytes.get(scheme_len) == Some(&b':')
 }
 
-/// Iteratively strip FFmpeg's `file:` protocol prefix(es) from a local filesystem path
-/// so collision checks inspect the underlying filesystem target.
-pub fn local_ffmpeg_path(path: &std::path::Path) -> &std::path::Path {
-    let Some(mut s) = path.to_str() else {
-        return path;
+/// FFmpeg strips `file:` literally. Resolve local authorities consistently
+/// for playback, probes and collision checks, excluding remote URLs.
+pub(crate) fn local_path(path: &Path) -> Option<&Path> {
+    let Some(url) = path.to_str() else {
+        return Some(path);
     };
-    while starts_with_ascii_ci(s, "file:") {
-        // `starts_with_ascii_ci` guarantees the first 5 bytes are ASCII `"file:"`.
-        s = &s[5..];
+    let mut name = url;
+    if starts_with_ascii_ci(url, "file:") {
+        name = &url[5..];
+        if let Some(rest) = name.strip_prefix("//") {
+            let (host, _) = rest.split_once('/')?;
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            name = &rest[host.len()..];
+            #[cfg(windows)]
+            if name.as_bytes().get(2) == Some(&b':') {
+                name = &name[1..];
+            }
+        }
     }
-    std::path::Path::new(s)
+    if matches!(name.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+        || has_ffmpeg_protocol_prefix(name)
+    {
+        return None;
+    }
+    Some(Path::new(name))
 }
 
-/// Return every `file:`-stripped path stage for `path` (from the literal path through
-/// each stripped ASCII case-insensitive `file:` prefix) so input collision checks
-/// protect both literal `file:...` files and every FFmpeg-resolved stage.
-pub fn local_ffmpeg_path_variants(path: &std::path::Path) -> Vec<&std::path::Path> {
+/// Resolve nested FFmpeg file prefixes and local authorities for collision checks.
+pub fn local_ffmpeg_path(path: &Path) -> &Path {
+    local_path(path).unwrap_or_else(|| local_ffmpeg_path_variants(path).pop().unwrap_or(path))
+}
+
+/// Protect the literal path, each stripped prefix and the local playback target.
+pub fn local_ffmpeg_path_variants(path: &Path) -> Vec<&Path> {
     let mut variants = vec![path];
     let Some(mut s) = path.to_str() else {
         return variants;
     };
     while starts_with_ascii_ci(s, "file:") {
-        // `starts_with_ascii_ci` guarantees the first 5 bytes are ASCII `"file:"`.
+        let local = local_path(Path::new(s));
         s = &s[5..];
-        variants.push(std::path::Path::new(s));
+        let stripped = Path::new(s);
+        variants.push(stripped);
+        if let Some(target) = local.filter(|&p| p.as_os_str() != stripped.as_os_str()) {
+            variants.push(target);
+        }
     }
     variants
 }
@@ -750,6 +774,25 @@ impl Drop for OutputOpenTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_paths_exclude_remote_authorities() {
+        for (url, expected) in [
+            ("file:relative.mkv", Some("relative.mkv")),
+            ("file:///video.mkv", Some("/video.mkv")),
+            ("file://localhost/video.mkv", Some("/video.mkv")),
+            ("file://remotehost/share", None),
+            ("file:////remotehost/share", None),
+            ("https://localhost/video.mkv", None),
+        ] {
+            let path = Path::new(url);
+            assert_eq!(super::local_path(path), expected.map(Path::new));
+            if let Some(target) = expected {
+                assert_eq!(local_ffmpeg_path(path), Path::new(target));
+                assert!(local_ffmpeg_path_variants(path).contains(&Path::new(target)));
+            }
+        }
+    }
 
     #[cfg(feature = "ffmpeg")]
     #[test]

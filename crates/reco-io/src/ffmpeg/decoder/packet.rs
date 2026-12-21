@@ -8,7 +8,7 @@ use super::probe::{stream_color, stream_rotation};
 use super::{DecodeError, avio_error, ffmpeg, is_input_seekable, raw_i32_to_pix_fmt};
 use crate::ffmpeg::ColorMetadata;
 use ffmpeg::ffi;
-use ffmpeg::format::{Pixel, input};
+use ffmpeg::format::Pixel;
 use ffmpeg::media::Type;
 
 /// Immutable refcounted compressed FFmpeg packet (`av_packet_ref`, zero payload copy).
@@ -279,7 +279,7 @@ impl PacketDemuxer {
     /// Open `path` for video packet demuxing and extract its [`SegmentCodecConfig`].
     pub(crate) fn open(path: &Path) -> Result<(Self, Arc<SegmentCodecConfig>), DecodeError> {
         crate::init();
-        let ictx = input(path)?;
+        let ictx = super::probe::input(path)?;
         let stream = ictx
             .streams()
             .best(Type::Video)

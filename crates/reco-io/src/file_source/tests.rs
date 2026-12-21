@@ -1365,6 +1365,155 @@ fn fragmented_chapter_rate_preserves_a_gap_inside_or_between_samples() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn localhost_chapter_plays_through_the_packet_ring() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.mp4");
+    let last = dir.path().join("last.mkv");
+    write_h264_chapter(&first, 120, 0, 60, 0);
+    write_h264_chapter(&last, 120, 120, 60, 0);
+    let url = format!("file://localhost{}", last.display()).into();
+    let inputs = [FileInput::from_segments(vec![first, url]).unwrap()];
+    let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    src.enable_packet_ring(16 * 1024 * 1024).unwrap();
+    for i in 0..240 {
+        assert_eq!(decode_index(&src.next_frame().unwrap().unwrap(), 0), i);
+    }
+    assert!(src.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn chapter_rate_checks_unanimous_matroska_metadata_through_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slowdown.mkv");
+    write_indexed(
+        &path,
+        "libx264",
+        600,
+        60,
+        0,
+        FAST_H264,
+        &[],
+        (1, 50),
+        (50, 1),
+        |i| (i + i.saturating_sub(254).min(200)) as i64,
+        0,
+    );
+    assert_eq!(
+        VideoDecoder::open_software(&path).unwrap().fps(),
+        Some(37.5)
+    );
+}
+
+#[test]
+fn matroska_chapter_checks_tail_beyond_the_packet_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.mkv");
+    for slowdown in [false, true] {
+        write_indexed(
+            &path,
+            "libx264",
+            4800,
+            60,
+            0,
+            FAST_H264,
+            &[],
+            (1, 50),
+            (50, 1),
+            |i| (i + usize::from(slowdown) * i.saturating_sub(4200)) as i64,
+            0,
+        );
+        let rate = VideoDecoder::open_software(&path).unwrap().fps();
+        assert_eq!(rate, (!slowdown).then_some(50.0));
+    }
+}
+
+#[test]
+fn chapter_rate_checks_for_slowdown_after_an_early_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let rates = ["mkv", "mp4"].map(|ext| {
+        let path = dir.path().join(format!("gap.{ext}"));
+        write_indexed(
+            &path,
+            "libx264",
+            600,
+            60,
+            0,
+            FAST_H264,
+            if ext == "mp4" {
+                &[("movflags", "frag_keyframe")]
+            } else {
+                &[]
+            },
+            (1, 60),
+            (60, 1),
+            |i| (i + usize::from(i >= 100) + i.saturating_sub(300).min(199)) as i64,
+            0,
+        );
+        VideoDecoder::open_software(&path).unwrap().fps()
+    });
+    assert_eq!(rates, [Some(45.0); 2]);
+}
+
+#[test]
+fn chapter_rate_checks_the_index_for_a_gap_at_the_prefix_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let rates = ["+faststart", "frag_keyframe"].map(|flags| {
+        let path = dir.path().join("gap.mp4");
+        write_indexed(
+            &path,
+            "libx264",
+            1200,
+            60,
+            0,
+            FAST_H264,
+            &[("movflags", flags), ("video_track_timescale", "15360")],
+            (1, 60),
+            (60, 1),
+            |i| i as i64 + 15 * i64::from(i >= 1023),
+            0,
+        );
+        VideoDecoder::open_software(&path).unwrap().fps()
+    });
+    assert_eq!(rates, [Some(60.0); 2]);
+}
+
+#[test]
+fn reordered_fragment_index_establishes_timing_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let rates = [1200, 3600].map(|frames| {
+        let path = dir.path().join("reordered.mp4");
+        write_indexed(
+            &path,
+            "libx264",
+            frames,
+            30,
+            3,
+            FIXED_GOP_H264,
+            &[
+                ("movflags", "frag_keyframe"),
+                ("video_track_timescale", "15360"),
+            ],
+            (1, 60),
+            (60, 1),
+            |i| {
+                let extra = if frames == 1200 {
+                    5 * usize::from(i >= 1100)
+                } else {
+                    i.saturating_sub(1200).min(1200)
+                };
+                (i + extra) as i64
+            },
+            0,
+        );
+        let decoder = VideoDecoder::open_software(&path).unwrap();
+        assert_eq!(decoder.full_frame_index_count(), None);
+        decoder.fps()
+    });
+    assert_eq!(rates, [Some(60.0), Some(45.0)]);
+}
+
 #[test]
 fn local_file_url_checks_retimed_packets() {
     let dir = tempfile::tempdir().unwrap();
