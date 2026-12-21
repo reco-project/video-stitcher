@@ -376,7 +376,7 @@ fn resolve_audio_clock(
     mut drift_probe: impl FnMut(f64, &str) -> Result<Option<DriftProbe>, CalibrateVideosError>,
 ) -> Result<audio_sync::ClockSyncEstimate, CalibrateVideosError> {
     let mid_l = (0.5 * (first_probe.time_secs + late_l)).round();
-    let mut probes = Vec::with_capacity(4);
+    let mut probes = Vec::with_capacity(5);
     probes.push(first_probe);
     let fit = |probes: &[DriftProbe]| {
         let est = audio_sync::fit_clock_drift(probes)?;
@@ -407,6 +407,7 @@ fn resolve_audio_clock(
             [last, early]
         };
         let first_end = first_probe.time_secs + INITIAL_LOCK_WINDOW_SECS / 2.0;
+        let mut early_attempted = false;
         for left in gaps {
             if probes.len() == 4 {
                 break;
@@ -420,6 +421,7 @@ fn resolve_audio_clock(
                 && (left - mid_l).abs() >= DRIFT_PROBE_WINDOW_SECS
                 && late_l - left >= DRIFT_PROBE_WINDOW_SECS
             {
+                early_attempted |= left == early;
                 probes.extend(drift_probe(left, "drift tie-breaker")?);
             }
         }
@@ -427,9 +429,9 @@ fn resolve_audio_clock(
             match fit(&probes) {
                 Ok(est) => return Ok(est),
                 Err(audio_sync::SyncError::UnconfirmedStart) => {
-                    // With a muted ending the first quarter already contributed
-                    // to the fit. Bisect the remaining gap before that probe.
-                    let (left, next) = if late.is_none() {
+                    // Any missing window can put the first quarter in the fit.
+                    // Bisect the remaining gap instead of sampling it twice.
+                    let (left, next) = if early_attempted {
                         let middle = (first_end + early - DRIFT_PROBE_WINDOW_SECS) * 0.5;
                         (middle.round(), early)
                     } else {
@@ -439,11 +441,12 @@ fn resolve_audio_clock(
                         return Err(CalibrateVideosError::TimingRequired);
                     }
                     let probe = drift_probe(left, "initial offset check")?
+                        .filter(|check| probes.iter().all(|p| p.time_secs != check.time_secs))
                         .ok_or(CalibrateVideosError::TimingRequired)?;
                     // A drifting clock can cross a displaced initial offset at
                     // this window. Test all four later probes before assuming a step.
-                    probes[0] = probe;
-                    if let Ok(est) = audio_sync::fit_all(&probes) {
+                    probes.push(probe);
+                    if let Ok(est) = audio_sync::fit_all(&probes[1..]) {
                         return Ok(est);
                     }
                     if (probe.offset_secs - first_probe.offset_secs).abs() > 0.5 / fps {
@@ -772,6 +775,55 @@ mod tests {
             );
             assert_eq!(est.drift_ppm, 0.0);
         }
+    }
+
+    #[test]
+    fn step_after_120_seconds_needs_a_distinct_check_before_the_first_quarter() {
+        let start = DriftProbe {
+            time_secs: 29.0,
+            offset_secs: 2.225,
+            confidence: 20.0,
+        };
+        for muted in [259.0, 374.0] {
+            let mut starts = Vec::new();
+            let est = resolve_audio_clock(start, 489.0, 30.0, |left, _| {
+                assert!(!starts.contains(&left), "repeated {left} after {starts:?}");
+                starts.push(left);
+                Ok((left != muted).then_some(DriftProbe {
+                    time_secs: left + 7.5,
+                    offset_secs: start.offset_secs + if left >= 120.0 { 0.5 } else { 0.0 },
+                    ..start
+                }))
+            })
+            .unwrap();
+            assert_eq!(starts, [489.0, 259.0, 374.0, 140.0, 92.0]);
+            assert_eq!(est.offset_frames_rounded(30.0), 67);
+            assert_eq!(est.drift_ppm, 0.0);
+        }
+    }
+
+    #[test]
+    fn persistent_step_on_a_slow_clock_keeps_the_original_lock() {
+        let start = DriftProbe {
+            time_secs: 29.0,
+            offset_secs: 2.224132,
+            confidence: 20.0,
+        };
+        let fps = 30_000.0 / 1001.0;
+        let est = resolve_audio_clock(start, 489.0, fps, |left, _| {
+            let time_secs = left + 7.5;
+            Ok(Some(DriftProbe {
+                time_secs,
+                offset_secs: start.offset_secs - 80e-6 * (time_secs - start.time_secs)
+                    + if left >= 250.0 { 0.120 } else { 0.0 },
+                confidence: 15.0,
+            }))
+        })
+        .unwrap();
+        assert_eq!(est.offset_frames_rounded(fps), 67);
+        assert_eq!(est.offset_0_secs, start.offset_secs);
+        assert_eq!(est.confidence, start.confidence);
+        assert_eq!(est.drift_ppm, 0.0);
     }
 
     #[test]

@@ -14,6 +14,8 @@ const BANDPASS_HI_HZ: f64 = 5000.0;
 const MIN_PSR: f64 = 6.0;
 /// A near tie outside the ±15 ms guard band needs independent confirmation.
 const MAX_COMPETING_RATIO: f64 = 0.65;
+/// Symmetric peaks this close can be adjacent periods of an impulse train.
+const PERIODIC_TIE_RATIO: f64 = 0.80;
 /// Ignore weak sidelobes even when a loud whistle dominates the PCM energy.
 const MIN_COMPETING_RATIO: f64 = 0.2;
 /// Below this support, phase drift makes waveform ratios unreliable.
@@ -30,9 +32,7 @@ const MAX_BIN_POWER_RATIO: f64 = 100.0;
 const MAX_SECONDARY_RATIO: f64 = 0.7;
 /// Ignore passband leakage more than 40 dB below the normalized input power.
 const MIN_BAND_POWER_RATIO: f64 = 1e-4;
-/// Reject a cross-spectrum concentrated in only a few bins before whitening.
-const MIN_EFFECTIVE_BINS: f64 = 6.0;
-/// Demand a wider spectrum when a dominant tone can leak across the band edge.
+/// Require broadband support beyond a dominant line or band-edge leakage.
 const MIN_BINS_WITH_TONE: f64 = 32.0;
 /// A unit-variance sine puts half its power in each of two conjugate bins.
 /// Allow for taper and up to a quarter cycle of bin misalignment after padding.
@@ -163,9 +163,11 @@ pub(crate) fn estimate_audio_offset(
             if secondary >= primary || (contested && supported && close) {
                 return Err(SyncError::Ambiguous);
             }
-            // Drift can decorrelate both paths. Weak evidence for a contested
-            // peak must favor the winner across the whole clip and both halves.
-            compare_halves = contested && (primary < MIN_BLOCK_CORRELATION || close);
+            // Drift can weaken both paths, and a boundary impulse can inflate
+            // just one median. Check both cases on matched samples.
+            compare_halves = (peak.symmetric_competitor
+                && peak.competing_ratio >= PERIODIC_TIE_RATIO)
+                || (contested && (primary < MIN_BLOCK_CORRELATION || close));
         }
     }
 
@@ -238,20 +240,37 @@ pub(crate) fn estimate_audio_offset_i16(
 /// Discard a single outlier only if exactly one triple fits. PSR measures
 /// local correlation strength and cannot distinguish competing clock models.
 pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
+    // A repeated observation cannot corroborate a model, even after exclusion.
+    if probes
+        .iter()
+        .enumerate()
+        .any(|(i, p)| probes[..i].iter().any(|q| p.time_secs == q.time_secs))
+    {
+        return Err(SyncError::Ambiguous);
+    }
     let fit = fit_all(probes);
-    if fit.is_ok() || probes.len() < 4 {
+    if probes.len() < 4 || fit.as_ref().is_ok_and(|est| est.drift_ppm != 0.0) {
         return fit;
     }
     let mut candidates = (0..probes.len()).filter_map(|i| {
         let mut subset = probes.to_vec();
         subset.swap_remove(i);
-        fit_all(&subset).ok().map(|est| (i, est))
+        let est = fit_all(&subset).ok()?;
+        // A coarse constant fit can absorb a displaced midpoint. Override it
+        // only for a slope corroborated by every remaining interval.
+        if fit.is_ok()
+            && (est.drift_ppm.abs() <= MAX_SHORT_DRIFT * 1e6
+                || !corroborates_short_drift(&subset, est.drift_ppm * 1e-6))
+        {
+            return None;
+        }
+        Some((i, est))
     });
     match (candidates.next(), candidates.next()) {
         // Three later windows can all fall after a persistent timing step.
         (Some((0, _)), None) => Err(SyncError::UnconfirmedStart),
         (Some((_, est)), None) => Ok(est),
-        _ => Err(SyncError::Ambiguous),
+        _ => fit,
     }
 }
 
@@ -468,12 +487,16 @@ fn normalized(samples: &[f32]) -> Option<Vec<f64>> {
     }
 }
 
+fn taper_len(n: usize) -> usize {
+    (n / 20).max(1)
+}
+
 /// Apply a 10% Tukey cosine taper to suppress rectangular window-edge leakage
 /// under PHAT spectral whitening (which otherwise creates an artificial `lag = 0`
 /// peak on strictly periodic signals).
 fn apply_tukey_taper(buf: &mut [f64]) {
     let n = buf.len();
-    let edge = (n / 20).max(1);
+    let edge = taper_len(n);
     if n < 2 * edge {
         return;
     }
@@ -531,6 +554,7 @@ fn gcc_phat_peak(
     // Cross-power spectrum G = R * conj(L), weighted by GCC-PHAT-beta within [k_lo..=k_hi].
     let mut max_mag = 0.0_f64;
     let mut band_power = 0.0;
+    let mut peak_bin = k_lo;
     for k in k_lo..=k_hi {
         let (rr, ri) = (r_spec[k].re, r_spec[k].im);
         let (lr, li) = (l_spec[k].re, l_spec[k].im);
@@ -542,6 +566,7 @@ fn gcc_phat_peak(
         band_power += mag;
         if mag > max_mag {
             max_mag = mag;
+            peak_bin = k;
         }
     }
     if max_mag <= 1e-18 {
@@ -550,9 +575,33 @@ fn gcc_phat_peak(
     // Whitening can turn leakage from a below-band tone into a sharp peak.
     // The FFT is unscaled and one-sided, and both inputs have unit variance.
     let full_power = fft_len as f64 * (left.len() as f64 * right.len() as f64).sqrt();
-    if 2.0 * band_power < MIN_BAND_POWER_RATIO * full_power
-        || band_power < MIN_EFFECTIVE_BINS * max_mag
-    {
+    let min_power = 0.5 * MIN_BAND_POWER_RATIO * full_power;
+    if band_power < min_power {
+        return Err(SyncError::Ambiguous);
+    }
+    let narrowband = band_power < MIN_BINS_WITH_TONE * max_mag;
+    // Each microphone can contribute a different line. Suppress up to two
+    // before whitening, with the taper duration setting the leakage width.
+    for _ in 0..2 {
+        if band_power >= MIN_BINS_WITH_TONE * max_mag {
+            break;
+        }
+        let radius = fft_len.div_ceil(taper_len(left.len().min(right.len())));
+        let start = peak_bin.saturating_sub(radius).max(k_lo);
+        let end = (peak_bin + radius).min(k_hi);
+        r_spec[start..=end].fill(Default::default());
+        band_power = 0.0;
+        max_mag = 0.0;
+        for (i, bin) in r_spec[k_lo..=k_hi].iter().enumerate() {
+            let mag = bin.norm();
+            band_power += mag;
+            if mag > max_mag {
+                max_mag = mag;
+                peak_bin = k_lo + i;
+            }
+        }
+    }
+    if band_power < min_power || band_power < MIN_BINS_WITH_TONE * max_mag {
         return Err(SyncError::Ambiguous);
     }
     // Compare the line amplitude with the unpadded signal lengths. Zero
@@ -564,9 +613,7 @@ fn gcc_phat_peak(
         if k < k_lo || k > k_hi {
             // A strong out-of-band tone can leak into many passband bins.
             // Check its squared cross-power before discarding the bin.
-            if band_power < MIN_BINS_WITH_TONE * max_mag
-                && l_spec[k].norm_sqr() * bin.norm_sqr() > max_bin_power
-            {
+            if narrowband && l_spec[k].norm_sqr() * bin.norm_sqr() > max_bin_power {
                 return Err(SyncError::Ambiguous);
             }
             bin.re = 0.0;
@@ -900,6 +947,46 @@ mod tests {
     }
 
     #[test]
+    fn periodic_impulses_at_block_boundaries_cannot_establish_a_lock() {
+        let mut left = prng_audio(96_000, 1);
+        let mut right = prng_audio(left.len(), 2);
+        for (i, sample) in right.iter_mut().enumerate() {
+            *sample += 0.25 * left[(i + left.len() - 35_600) % left.len()];
+        }
+        for i in (1600..left.len()).step_by(3200) {
+            left[i] += 50.0;
+            right[i + 397] += 50.0;
+        }
+        let result = estimate_audio_offset(&left, &right, 16_000);
+        assert!(matches!(result, Err(SyncError::Ambiguous)), "{result:?}");
+    }
+
+    #[test]
+    fn shared_in_band_tone_preserves_broadband_clock_drift() {
+        let signal = prng_audio(96_000, 42);
+        let probes = [30.0, 260.0, 490.0].map(|time_secs| {
+            let mut left = signal.clone();
+            let mut right = signal.clone();
+            let delay = (120e-6 * time_secs * 16_000.0_f64).round() as usize;
+            right.rotate_right(delay);
+            for (samples, phase) in [(&mut left, 0.0), (&mut right, 1.2)] {
+                for (i, sample) in samples.iter_mut().enumerate() {
+                    let angle = std::f64::consts::TAU * 1500.0 * i as f64 / 16_000.0;
+                    *sample += (angle + phase).sin() as f32;
+                }
+            }
+            let res = estimate_audio_offset(&left, &right, 16_000).unwrap();
+            DriftProbe {
+                time_secs,
+                offset_secs: res.offset_secs,
+                confidence: res.confidence,
+            }
+        });
+        let est = fit_clock_drift(&probes).unwrap();
+        assert!((est.drift_ppm - 120.0).abs() < 1.0, "{est:?}");
+    }
+
+    #[test]
     fn interference_cannot_favor_a_reflection_over_the_direct_path() {
         for (left_hz, right_hz, gain) in [(50.0, 50.0, 50.0), (1500.0, 3000.0, 2.0)] {
             let mut left = prng_audio(48_000, 42);
@@ -1107,6 +1194,26 @@ mod tests {
     }
 
     #[test]
+    fn displaced_midpoint_does_not_flatten_a_short_clock_fit() {
+        // 185 s clip with 64 samples of padding and a 12 ms delay from 89 to 110 s.
+        let probes = [29.0, 165.5, 100.5, 133.5].map(|time_secs| DriftProbe {
+            time_secs,
+            offset_secs: 2.225
+                + 64.0 / 16_000.0
+                + 200e-6 * time_secs
+                + if (89.0..110.0).contains(&time_secs) {
+                    0.012
+                } else {
+                    0.0
+                },
+            confidence: 20.0,
+        });
+        let est = fit_clock_drift(&probes).unwrap();
+        assert!((est.drift_ppm - 200.0).abs() < 1e-6, "{est:?}");
+        assert_eq!(est.offset_frames_rounded(30_000.0 / 1001.0), 67);
+    }
+
+    #[test]
     fn corroborated_short_baseline_retains_clock_drift() {
         for ppm in [-501.0, -500.0, -120.0, 350.0, 500.0, 501.0] {
             for baseline in [60.0, 161.0] {
@@ -1261,6 +1368,12 @@ mod tests {
         let est_short = fit_clock_drift(&[s1, s2]).unwrap();
         assert!((est_short.offset_0_secs - 0.506).abs() < 1e-6);
         assert_eq!(est_short.drift_ppm, 0.0);
+
+        // Even identical measurements cannot corroborate their own timestamp.
+        assert!(matches!(
+            fit_clock_drift(&[p1, p2, extra, extra]),
+            Err(SyncError::Ambiguous)
+        ));
 
         // Conflicting equal-time probes are rejected.
         let bad_same = DriftProbe {
