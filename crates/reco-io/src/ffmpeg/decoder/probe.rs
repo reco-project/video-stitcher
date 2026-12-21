@@ -513,24 +513,34 @@ impl FrameGrid {
         (i128::from(elapsed) * self.divisor + self.period / 2) / self.period
     }
 
-    // A single shift must explain the duration and every tail timestamp,
-    // whether the seek landed before or after the jump.
-    fn fits_late_gap(&self, first: i64, tail: &[i64], frames: i64, ticks: i64) -> bool {
-        let frames = i128::from(frames);
+    // A matching prefix and tail cannot distinguish one dropped interval
+    // from a slower middle section. Check the complete in-memory DTS index
+    // for a single shift of exactly the size implied by the duration.
+    fn fits_indexed_gap(&self, stream: &ffmpeg::Stream<'_>, ticks: i64) -> bool {
         let total = self.nearest_frame(ticks as u64);
-        let missing = total - frames;
+        let frames = stream.frames();
+        let missing = total - i128::from(frames);
         if missing <= 0 || !self.matches(total, ticks as u64) {
             return false;
         }
+        let mut first = None;
         let mut shift = 0;
-        for (i, &ts) in tail.iter().enumerate() {
-            let frame = frames - tail.len() as i128 + i as i128;
-            let elapsed = ts.abs_diff(first);
-            if shift == 0 && self.matches(frame, elapsed) {
+        for i in 0..frames {
+            // SAFETY: the caller verified a complete index on this live stream.
+            // Copy the timestamp before the next FFmpeg call invalidates the entry.
+            let Some(ts) = (unsafe {
+                ffi::avformat_index_get_entry(stream.as_ptr().cast_mut(), i as i32)
+                    .as_ref()
+                    .map(|entry| entry.timestamp)
+            }) else {
+                return false;
+            };
+            let elapsed = ts.abs_diff(*first.get_or_insert(ts));
+            if shift == 0 && self.matches(i128::from(i), elapsed) {
                 continue;
             }
             shift = missing;
-            if !self.matches(frame + shift, elapsed) {
+            if !self.matches(i128::from(i) + shift, elapsed) {
                 return false;
             }
         }
@@ -609,16 +619,16 @@ fn final_cadence(pts: &[i64]) -> Option<FrameGrid> {
 }
 
 // Decode duration can undershoot or overshoot the presentation end.
-// Only extrapolate within the reorder window.
-fn reordered_span(tail: &[i64], first: i64, end: i64) -> Option<i64> {
+// When available, it must still be within the reorder window.
+fn presentation_span(tail: &[i64], first: i64, ticks: i64) -> Option<i64> {
     let last = *tail.last()?;
     let grid = final_cadence(tail)?;
     let step = ((grid.period + grid.divisor / 2) / grid.divisor) as i64;
-    let estimated_end = last.checked_add(step)?;
-    if estimated_end.abs_diff(end) > (step as u64).saturating_mul(REORDER_TAIL as u64) {
+    let span = last.checked_sub(first)?.checked_add(step)?;
+    if ticks > 0 && span.abs_diff(ticks) > (step as u64).saturating_mul(REORDER_TAIL as u64) {
         return None;
     }
-    estimated_end.checked_sub(first)
+    Some(span)
 }
 
 // Allow interleaved tracks without letting an input with no video run forever.
@@ -662,6 +672,23 @@ fn tail_pts(
         }
     }
     None
+}
+
+// A seek may land inside the complete, sorted prefix. In that case the
+// samples establish the count directly. Otherwise the fragment average
+// must imply a whole number of frames covering both disjoint samples.
+fn fragment_count(prefix: &[i64], tail: &[i64], average: &FrameGrid, ticks: i64) -> Option<u64> {
+    let start = prefix.partition_point(|&ts| ts < tail[0]);
+    if start < prefix.len() {
+        return tail
+            .starts_with(&prefix[start..])
+            .then_some((start + tail.len()) as u64);
+    }
+    let count = average.nearest_frame(ticks as u64);
+    if count < (prefix.len() + tail.len()) as i128 || !average.matches(count, ticks as u64) {
+        return None;
+    }
+    u64::try_from(count).ok()
 }
 
 fn packet_frame_rate(
@@ -862,20 +889,36 @@ fn packet_frame_rate(
             }
             let gap_rate = || rates.into_iter().flatten().find(|&rate| explains_gap(rate));
             let measured = intervals as f64 / (span as f64 * f64::from(tb));
+            // Matroska can lack stream timing and supply only a stale default
+            // packet duration. Reordered movies may report decode durations.
+            let observed_span = if complete_eof && (reordered || ticks <= 0) {
+                presentation_span(complete, first, ticks)
+            } else {
+                None
+            };
             // A rounded container average and the codec can describe the
             // same duration. Compare both on the stream clock.
             let consistent = prefix_rate.is_some_and(|rate| {
-                (!has_timing || matches_stream(&FrameGrid::new(tb, rate), 0))
+                let grid = FrameGrid::new(tb, rate);
+                (!has_timing
+                    || matches_stream(&grid, 0)
+                    || observed_span
+                        .is_some_and(|span| grid.matches(i128::from(count), span as u64)))
                     && average.is_none_or(|avg| {
                         avg == rate || matches_stream(&FrameGrid::new(tb, avg), 0)
                     })
             });
-            let conflict = !eof && (ticks > 0 || frames > 0) && !consistent && gap_rate().is_none();
+            // Matroska may have no stream duration or count. Give conflicting
+            // metadata the same bounded continuation, without seeking to an unknown end.
+            let conflict = !eof
+                && (!consistent || (!has_timing && rates.iter().flatten().any(|rate| !fits(rate))))
+                && gap_rate().is_none();
             if conflict && window < MAX_VIDEO_PACKETS {
                 window = MAX_VIDEO_PACKETS;
                 continue;
             }
             if conflict
+                && ticks > 0
                 && let Some(rate) = duration_rate(ticks).or(average)
                 && !fits(&rate)
             {
@@ -899,12 +942,18 @@ fn packet_frame_rate(
                     if let Some(prefix) = prefix_rate {
                         let grid = FrameGrid::new(tb, prefix);
                         let total = grid.nearest_frame(ticks as u64);
-                        if total > pts.len() as i128
-                            && grid.matches(total, ticks as u64)
-                            && FrameGrid::new(tb, rate).matches(total, ticks as u64)
-                            && tail.iter().rev().enumerate().all(|(i, ts)| {
+                        let missing = grid.missing_frames(&tail, None).unwrap_or(0);
+                        let tail_fits = if missing > 0 {
+                            grid.matches(total - 1, last.abs_diff(first))
+                        } else {
+                            tail.iter().rev().enumerate().all(|(i, ts)| {
                                 grid.matches(total - 1 - i as i128, ts.abs_diff(first))
                             })
+                        };
+                        if tail_fits
+                            && total - missing > pts.len() as i128
+                            && grid.matches(total, ticks as u64)
+                            && FrameGrid::new(tb, rate).matches(total - missing, ticks as u64)
                         {
                             return Resolved(Some(prefix));
                         }
@@ -916,8 +965,17 @@ fn packet_frame_rate(
                     let prefix = prefix_rate.unwrap_or_else(|| ffmpeg::Rational::from(measured));
                     let unchanged =
                         FrameGrid::new(tb, prefix).matches(grid.divisor, grid.period as u64);
-                    let verified = !unchanged && last < end && grid.matches(1, end.abs_diff(last));
-                    return Resolved(verified.then_some(rate));
+                    if unchanged {
+                        return Resolved(None);
+                    }
+                    if reordered && let Some(span) = presentation_span(&tail, first, ticks) {
+                        let count =
+                            fragment_count(complete, &tail, &FrameGrid::new(tb, rate), ticks);
+                        return Resolved(count.and_then(|n| count_rate(n, span)));
+                    }
+                    return Resolved(
+                        (last < end && grid.matches(1, end.abs_diff(last))).then_some(rate),
+                    );
                 }
                 if last < end
                     && tail
@@ -926,19 +984,20 @@ fn packet_frame_rate(
                 {
                     if let Some(prefix) = prefix_rate
                         && (Some(prefix) == codec || prefix == stream.rate())
-                        && FrameGrid::new(tb, prefix).fits_late_gap(first, &tail, frames, ticks)
+                        && FrameGrid::new(tb, prefix).fits_indexed_gap(stream, ticks)
                     {
                         return Resolved(Some(prefix));
                     }
                     return Resolved(Some(rate));
                 }
-                if reordered && let Some(span) = reordered_span(&tail, first, end) {
+                if reordered && let Some(span) = presentation_span(&tail, first, ticks) {
                     return Resolved(duration_rate(span));
                 }
             }
             if let Some(rate) = prefix_rate {
-                // A partial fragment count cannot settle a contradictory
-                // average unless both rates fit the observed duration.
+                // At EOF the average can describe the decode duration while
+                // every presentation timestamp fits a different constant grid.
+                let grid = FrameGrid::new(tb, rate);
                 if complete_eof
                     && frames > 0
                     && frames < count
@@ -949,7 +1008,6 @@ fn packet_frame_rate(
                 }
                 // With one tick per frame a dropped frame can also fit a
                 // fractional average within the timestamp rounding tolerance.
-                let grid = FrameGrid::new(tb, rate);
                 if Some(rate) == average
                     && grid.period % grid.divisor != 0
                     && let Some(codec) = codec.filter(|&r| r != rate && explains_gap(r))
@@ -966,21 +1024,14 @@ fn packet_frame_rate(
             let packet_span = (complete_eof && last_duration > 0)
                 .then(|| span.checked_add(last_duration as u64))
                 .flatten();
-            // Decode intervals can differ by a single tick even when that
-            // tick doubles the final presentation interval.
-            if complete_eof && ticks > 0 {
-                if reordered
-                    && let Some(end) = first.checked_add(ticks)
-                    && let Some(span) = reordered_span(complete, first, end)
-                    && let Some(rate) = count_rate(pts.len() as u64, span)
-                {
-                    return Resolved(Some(rate));
-                }
-                if packet_span.is_some_and(|end| end.abs_diff(ticks as u64) <= 1)
-                    && let Some(rate) = count_rate(pts.len() as u64, ticks)
-                {
-                    return Resolved(Some(rate));
-                }
+            if let Some(rate) = observed_span.and_then(|span| count_rate(pts.len() as u64, span)) {
+                return Resolved(Some(rate));
+            }
+            if ticks > 0
+                && packet_span.is_some_and(|end| end.abs_diff(ticks as u64) <= 1)
+                && let Some(rate) = count_rate(pts.len() as u64, ticks)
+            {
+                return Resolved(Some(rate));
             }
             // A reordered packet can carry the decode interval instead of
             // the final presentation duration. Accept a verified stream average

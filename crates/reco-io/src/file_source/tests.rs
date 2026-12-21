@@ -1239,19 +1239,24 @@ fn fragmented_chapter_rate_ignores_the_initial_sample_count() {
 fn chapter_rate_preserves_fractional_cfr_on_a_millisecond_clock() {
     let dir = tempfile::tempdir().unwrap();
     let rates = [
-        (288, "+faststart"),
-        (288, "frag_keyframe"),
-        (1028, "frag_keyframe"),
+        (288, "+faststart", 0),
+        (288, "frag_keyframe", 0),
+        (290, "frag_keyframe", 3),
+        (1028, "frag_keyframe", 0),
     ]
-    .map(|(frames, flags)| {
+    .map(|(frames, flags, b_frames)| {
         let path = dir.path().join(format!("{flags}.mp4"));
         write_indexed(
             &path,
             "libx264",
             frames,
             30,
-            0,
-            FAST_H264,
+            b_frames,
+            if b_frames == 0 {
+                FAST_H264
+            } else {
+                FIXED_GOP_H264
+            },
             &[("movflags", flags), ("video_track_timescale", "1000")],
             (2, 119),
             (119, 2),
@@ -1260,14 +1265,20 @@ fn chapter_rate_preserves_fractional_cfr_on_a_millisecond_clock() {
         );
         VideoDecoder::open_software(&path).unwrap().frame_rate()
     });
-    assert_eq!(rates, [Some(ffmpeg_next::Rational(119, 2)); 3]);
+    assert_eq!(rates, [Some(ffmpeg_next::Rational(119, 2)); 4]);
 }
 
 #[test]
 fn fragmented_chapter_rate_includes_the_final_presentation_interval() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fragmented.mp4");
-    for (frames, gop, b_frames) in [(600, 60, 3), (600, 60, 0), (30, 15, 0)] {
+    for (frames, gop, b_frames) in [
+        (600, 60, 3),
+        (600, 60, 0),
+        (30, 15, 0),
+        (1200, 60, 3),
+        (1026, 60, 3),
+    ] {
         write_indexed(
             &path,
             "libx264",
@@ -1287,6 +1298,81 @@ fn fragmented_chapter_rate_includes_the_final_presentation_interval() {
         );
         check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 20);
     }
+}
+
+#[test]
+fn chapter_rate_distinguishes_a_middle_slowdown_from_a_single_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    for (ext, gap) in [("mp4", true), ("mp4", false), ("mov", false)] {
+        let path = dir.path().join(format!("middle.{ext}"));
+        write_indexed(
+            &path,
+            "libx264",
+            3600,
+            30,
+            0,
+            FAST_H264,
+            &[("video_track_timescale", "15360")],
+            (1, 60),
+            (60, 1),
+            |i| {
+                let extra = if gap {
+                    5 * usize::from(i >= 1800)
+                } else {
+                    i.saturating_sub(1200).min(1200)
+                };
+                (i + extra) as i64
+            },
+            0,
+        );
+        let (fps, other) = if gap { (60, 45) } else { (45, 60) };
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, fps, other);
+    }
+}
+
+#[test]
+fn fragmented_chapter_rate_preserves_a_gap_in_either_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gap.mp4");
+    for gap_at in [100, 1180] {
+        write_indexed(
+            &path,
+            "libx264",
+            1200,
+            60,
+            0,
+            FAST_H264,
+            &[
+                ("movflags", "frag_keyframe"),
+                ("video_track_timescale", "15360"),
+            ],
+            (1, 60),
+            (60, 1),
+            |i| i as i64 + 5 * i64::from(i >= gap_at),
+            0,
+        );
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 60, 30);
+    }
+}
+
+#[test]
+fn matroska_chapter_rate_checks_a_conflicting_prefix_through_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("variable.mkv");
+    write_indexed(
+        &path,
+        "libx264",
+        600,
+        60,
+        0,
+        FAST_H264,
+        &[],
+        (1, 60),
+        (60, 1),
+        |i| (3 * i).min(i + 600) as i64,
+        0,
+    );
+    check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 20);
 }
 
 #[test]
