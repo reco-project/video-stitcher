@@ -1033,6 +1033,31 @@ fn select_dmabuf_device_extensions(
     Some(extra)
 }
 
+/// Block until a specific GPU queue submission completes.
+///
+/// Preferred over device-wide `wait_for_reads` when the caller has the exact
+/// `SubmissionIndex` covering external-memory reads or ownership release,
+/// avoiding stalls on unrelated downstream GPU work and rejecting lost devices.
+#[cfg(target_os = "linux")]
+pub fn wait_for_submission(
+    gpu: &GpuContext,
+    submission: wgpu::SubmissionIndex,
+) -> Result<(), String> {
+    if gpu.is_device_lost() {
+        return Err("GPU device lost before submission completion".into());
+    }
+    gpu.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        })
+        .map_err(|error| format!("GPU submission completion: {error}"))?;
+    if gpu.is_device_lost() {
+        return Err("GPU device lost during submission completion".into());
+    }
+    Ok(())
+}
+
 /// Block until all GPU work submitted before this call completes.
 ///
 /// Used before recycling externally-written native camera memory (Linux

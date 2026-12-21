@@ -181,9 +181,11 @@ impl Session {
                     .flatten();
 
                 #[cfg(feature = "gpu")]
-                let native_reads = self.executor.gpu().and_then(|e| {
-                    crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
-                });
+                let native_reads = match self.executor.gpu() {
+                    Some(e) => crate::gpu::importer::NativeImporter::begin_reads(&e.gpu, &images)
+                        .map_err(SessionError::ZeroCopy)?,
+                    None => None,
+                };
                 let upload = self.prepare_immediate_native(&images, self.frame_count)?;
 
                 self.requested_world_pose = world_pose;

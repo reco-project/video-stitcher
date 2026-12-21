@@ -986,6 +986,14 @@ fn mixed_bit_depth_host_format_range_rejection_and_native_fallback_diagnostics()
         make_probe(vec![false, true], vec![true, false], true).host_format(true),
         HostFormat::Yuv420p
     );
+    // Hardware probe decode failure clears hardware flags so fallback uses software decode.
+    #[cfg(feature = "gpu")]
+    {
+        let mut failed_probe = make_probe(vec![false, false], vec![false, false], false);
+        failed_probe.hw_decode_failed = true;
+        assert_eq!(failed_probe.host_format(true), HostFormat::Yuv420p);
+        assert!(failed_probe.hw_decode_failed);
+    }
 
     // Mixed 10-bit + 8-bit with differing limited vs full color range must still be rejected.
     let dir = tempfile::tempdir().unwrap();
@@ -1757,6 +1765,307 @@ fn analysis_stride_skips_non_due_delivery_and_restores_on_rewind() {
 }
 
 #[test]
+fn sparse_pass1_keyframe_skip_reduces_decode_and_matches_dense_oracle() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_a = dir.path().join("left_a.mp4");
+    let left_b = dir.path().join("left_b.mp4");
+    let right_a = dir.path().join("right_a.mp4");
+    let right_short = dir.path().join("right_short.mp4");
+    let bframes_clip = dir.path().join("bframes.mp4");
+
+    // Closed-GOP 15-frame clips (no B-frames) for exact sparse keyframe jumping.
+    write_indexed(
+        &left_a,
+        "libx264",
+        90,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    write_indexed(
+        &left_b,
+        "libx264",
+        60,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        100,
+    );
+    write_indexed(
+        &right_a,
+        "libx264",
+        90,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        200,
+    );
+    write_indexed(
+        &right_short,
+        "libx264",
+        70,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        300,
+    );
+    // B-frame clip (2 B-frames, no b-adapt) must stay strictly dense with exact parity.
+    write_indexed(
+        &bframes_clip,
+        "libx264",
+        60,
+        15,
+        2,
+        &[
+            ("preset", "superfast"),
+            ("crf", "14"),
+            ("x264-params", "scenecut=0:bframes=2:b-adapt=0"),
+        ],
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        40,
+    );
+
+    let verify_sparse = |inputs: &[FileInput],
+                         sync: FrameSync,
+                         start: u64,
+                         stride: usize,
+                         max_decode_pct: Option<u64>,
+                         expect_dense: bool| {
+        let (_, oracle) = drain_sequential_oracle(inputs, sync);
+        let expected_slice = &oracle[start as usize..];
+
+        let mut src = FileSource::open_host(inputs, sync, true).unwrap();
+        src.set_analysis_stride(stride);
+        if start > 0 {
+            src.seek_exact(start).unwrap();
+        }
+        let mut total = 0usize;
+        let mut delivered = 0usize;
+        let mut skipped = 0usize;
+        while let Some(item) = src.next_analysis_frame().unwrap() {
+            let expected_due = total.is_multiple_of(stride);
+            match item {
+                AnalysisFrame::Frame(frame) => {
+                    assert!(expected_due, "unexpected Frame at offset {total}");
+                    assert_eq!(
+                        snapshot_yuv420p(&frame),
+                        expected_slice[total],
+                        "due frame mismatch at offset {total} (start={start}, stride={stride})"
+                    );
+                    delivered += 1;
+                }
+                AnalysisFrame::Skipped { .. } => {
+                    assert!(!expected_due, "unexpected Skipped at due offset {total}");
+                    skipped += 1;
+                }
+            }
+            total += 1;
+        }
+        assert_eq!(total, expected_slice.len());
+        assert_eq!(delivered + skipped, total);
+        let (decoded, _) = src.inputs.take_seek_stats();
+        let dense_floor = (expected_slice.len() * inputs.len()) as u64;
+        if let Some(pct) = max_decode_pct {
+            assert!(
+                decoded * 100 <= dense_floor * pct,
+                "expected sparse Pass 1 decoded <= {pct}% of dense: decoded={decoded}, dense_floor={dense_floor}"
+            );
+        }
+        if expect_dense {
+            assert!(
+                decoded >= dense_floor,
+                "expected dense Pass 1 without sparse jumps: decoded={decoded}, dense_floor={dense_floor}"
+            );
+        }
+    };
+
+    // 1. Equal-length stereo, stride == GOP (15) with sync_offset = 0, +5, -4 and non-zero start.
+    let stereo = [
+        FileInput::single(left_a.clone()),
+        FileInput::single(right_a.clone()),
+    ];
+    for (offset, start, stride, max_pct) in [
+        (0_i64, 0_u64, 15_usize, Some(25)),
+        (5, 0, 15, Some(45)),
+        (-4, 3, 15, Some(60)),
+        (0, 0, 10, None),
+    ] {
+        verify_sparse(
+            &stereo,
+            FrameSync::new(offset, 0.0).unwrap(),
+            start,
+            stride,
+            max_pct,
+            false,
+        );
+    }
+
+    // 2. Unequal camera lengths (90 vs 70 frames) with stride == 15.
+    let unequal = [
+        FileInput::single(left_a.clone()),
+        FileInput::single(right_short),
+    ];
+    verify_sparse(&unequal, FrameSync::ZERO, 0, 15, Some(30), false);
+
+    // 3. Multi-segment chained input (90 + 60 = 150 frames) with stride == 15.
+    let chained = [FileInput::from_segments(vec![left_a, left_b]).unwrap()];
+    verify_sparse(&chained, FrameSync::ZERO, 0, 15, Some(30), false);
+
+    // 4. B-frame clip stays strictly dense (zero sparse jumps) with exact parity.
+    let bframes = [FileInput::single(bframes_clip)];
+    verify_sparse(&bframes, FrameSync::ZERO, 0, 15, None, true);
+
+    // 5. Intra-refresh clip (`bframes=0`, gradual recovery) fails PTS landing check,
+    //    falls back to dense decoding, and preserves all 90 frames with exact parity.
+    let intra_refresh = dir.path().join("intra_refresh.mp4");
+    write_indexed(
+        &intra_refresh,
+        "libx264",
+        90,
+        15,
+        0,
+        &[
+            ("preset", "ultrafast"),
+            ("crf", "14"),
+            (
+                "x264-params",
+                "intra-refresh=1:keyint=15:scenecut=0:bframes=0:ref=1",
+            ),
+        ],
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        50,
+    );
+    verify_sparse(
+        &[FileInput::single(&intra_refresh)],
+        FrameSync::ZERO,
+        0,
+        15,
+        None,
+        true,
+    );
+
+    // 5b. Chained stream-copy trimmed intra-refresh (`cut15`, `cut70`) followed by a
+    //     regular closed-GOP segment: first-packet IRAP probe rejects false indexed counts
+    //     on `cut15`/`cut70`, and runtime `seg_start_raw` keeps sparse Pass 1 & seek_exact exact.
+    let cut15 = dir.path().join("cut15.mp4");
+    let cut70 = dir.path().join("cut70.mp4");
+    for (out, count) in [(&cut15, "15"), (&cut70, "70")] {
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-ss", "0.5", "-i"])
+            .arg(&intra_refresh)
+            .args(["-frames:v", count, "-map", "0:v", "-c", "copy"])
+            .arg(out)
+            .status()
+            .expect("ffmpeg stream-copy trim");
+        assert!(status.success(), "ffmpeg trim failed for {out:?}");
+    }
+    assert!(!crate::ffmpeg::decoder::probe_first_packet_is_irap(&cut15));
+    assert!(!crate::ffmpeg::decoder::probe_first_packet_is_irap(&cut70));
+    assert!(crate::ffmpeg::decoder::probe_first_packet_is_irap(
+        &dir.path().join("left_a.mp4")
+    ));
+    verify_sparse(
+        &[FileInput::from_segments(vec![cut15, dir.path().join("left_a.mp4")]).unwrap()],
+        FrameSync::ZERO,
+        0,
+        15,
+        None,
+        false,
+    );
+    let cut70_chain =
+        [FileInput::from_segments(vec![cut70, dir.path().join("left_a.mp4")]).unwrap()];
+    let mut seq_src = FileSource::open_host(&cut70_chain, FrameSync::ZERO, true).unwrap();
+    let mut oracle_80 = None;
+    for i in 0..=80u64 {
+        let f = seq_src.next_frame().unwrap().unwrap();
+        if i == 80 {
+            oracle_80 = Some(decode_index(&f, 0));
+        }
+    }
+    let mut seek_src = FileSource::open_host(&cut70_chain, FrameSync::ZERO, true).unwrap();
+    seek_src.seek_exact(80).unwrap();
+    let sought = seek_src.next_frame().unwrap().unwrap();
+    assert_eq!(
+        decode_index(&sought, 0),
+        oracle_80.unwrap(),
+        "chained seek_exact(80) after trimmed intra-refresh must not shift frames"
+    );
+
+    // 6. Non-zero clock drift (including +/-10,000 ppm max drift, realistic +/-37.7 ppm,
+    //    both offset signs, nonzero starts, slips before/on/after due ticks, and segment
+    //    joins) must still perform sparse keyframe skipping and match the dense oracle.
+    let right_b = dir.path().join("right_b.mp4");
+    write_indexed(
+        &right_b,
+        "libx264",
+        60,
+        15,
+        0,
+        FAST_H264,
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        160,
+    );
+    let chained_stereo = [
+        FileInput::from_segments(vec![
+            dir.path().join("left_a.mp4"),
+            dir.path().join("left_b.mp4"),
+        ])
+        .unwrap(),
+        FileInput::from_segments(vec![dir.path().join("right_a.mp4"), right_b]).unwrap(),
+    ];
+    for (offset, drift_ppm, start, stride, max_pct) in [
+        // +/-10,000 ppm slips at aligned frame 50 and 150 (immediately before/on/after due ticks).
+        (0_i64, 10_000.0_f64, 0_u64, 15_usize, Some(50)),
+        (0, -10_000.0, 0, 15, Some(50)),
+        // Slip lands directly on due tick 50 (start=5, stride=15 -> due 5,20,35,50,65,...);
+        // camera 1 starts at raw frame 10 inside a 15-frame GOP so camera 0 drives most skipping.
+        (5, 10_000.0, 5, 15, Some(85)),
+        (-4, -10_000.0, 5, 15, Some(85)),
+        // Slip lands immediately before due tick 51 (start=6, stride=15) and after due tick 49 (start=4, stride=15).
+        (3, 10_000.0, 6, 15, Some(85)),
+        (-3, -10_000.0, 4, 15, Some(85)),
+        // Mid-range positive/negative drift (first slip at aligned frame 67 inside 150-frame chain).
+        (7, 7_500.0, 0, 15, Some(75)),
+        (-6, -7_500.0, 3, 15, Some(75)),
+    ] {
+        verify_sparse(
+            &chained_stereo,
+            FrameSync::new(offset, drift_ppm).unwrap(),
+            start,
+            stride,
+            max_pct,
+            false,
+        );
+    }
+}
+
+#[test]
 fn file_source_cancel_seek_resume_and_edit_list_frame_total() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1776,6 +2085,9 @@ fn file_source_cancel_seek_resume_and_edit_list_frame_total() {
         10,
     );
 
+    // 1. Rewinding with `seek_exact` while `interrupted` is still true (as `Session::run`
+    //    does during cancellation teardown) must not spawn an immediately-cancelled worker
+    //    whose EOF poisons the next resumed run.
     let mut src =
         FileSource::open_host(&[FileInput::single(&clip)], FrameSync::ZERO, true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -1797,6 +2109,7 @@ fn file_source_cancel_seek_resume_and_edit_list_frame_total() {
     let expected: Vec<usize> = (10..40).collect();
     assert_eq!(combined, expected);
 
+    // 2. Edit-list trimmed MP4 (`AVINDEX_DISCARD_FRAME`) must report visible frames, not raw packets.
     let cut = dir.path().join("acut2.mp4");
     let status = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-ss", "0.2", "-i"])
