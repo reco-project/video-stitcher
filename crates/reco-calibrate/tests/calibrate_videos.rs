@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use reco_calibrate::video::{CalibrateVideosOptions, calibrate_videos};
+use reco_calibrate::video::{CalibrateVideosOptions, FileInput, calibrate_videos};
 
 #[test]
 #[ignore = "requires RECO_TEST_FOOTAGE with synchronized reference fixtures"]
@@ -33,10 +33,12 @@ fn calibrate_videos_confirms_real_decoded_overlap() {
     let reference =
         reco_core::calibration::Calibration::from_file(&Path::new(&footage).join("reference.json"))
             .unwrap();
+    let left_input = FileInput::single(&left);
+    let right_input = FileInput::single(&right);
     for estimate_optics in [false, true] {
         let result = calibrate_videos(
-            &left,
-            &right,
+            &left_input,
+            &right_input,
             CalibrateVideosOptions {
                 left_params: (!estimate_optics).then(|| reference.lenses[0].clone()),
                 right_params: (!estimate_optics).then(|| reference.lenses[1].clone()),
@@ -100,11 +102,12 @@ fn unresolved_timing_stops_before_optics_and_explicit_zero_resumes() {
     use reco_calibrate::video::CalibrateVideosError;
     let path = std::env::var_os("RECO_UNTIMED_TEST_VIDEO").expect("set RECO_UNTIMED_TEST_VIDEO");
     let path = Path::new(&path);
+    let input = FileInput::single(path);
     let interrupted = AtomicBool::new(false);
     let mut steps = Vec::new();
     let result = calibrate_videos(
-        path,
-        path,
+        &input,
+        &input,
         Default::default(),
         &mut |p| steps.push(p.step),
         &interrupted,
@@ -118,8 +121,8 @@ fn unresolved_timing_stops_before_optics_and_explicit_zero_resumes() {
     );
     steps.clear();
     let result = calibrate_videos(
-        path,
-        path,
+        &input,
+        &input,
         CalibrateVideosOptions {
             sync_offset: Some(0),
             ..Default::default()

@@ -41,9 +41,11 @@ pub(crate) use probe::{
     RecordingMetadata, exact_frame_count, indexed_visible_frame_count, probe_recording,
     stream_frame_rate,
 };
+pub(in crate::ffmpeg) use probe::{
+    context_first_packet_is_irap, packet_nal_format, packet_starts_with_irap, stream_rotation,
+};
 use probe::{
     is_plausible_rate, probe_hdr_frame_side_data, recording_metadata_from_context, stream_color,
-    stream_rotation,
 };
 
 use ffmpeg::Rescale;

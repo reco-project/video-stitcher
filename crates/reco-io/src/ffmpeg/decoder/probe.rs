@@ -364,7 +364,7 @@ fn validate_frame_index(
     }
 }
 
-pub(super) fn stream_rotation(stream: &ffmpeg::Stream<'_>) -> i32 {
+pub(in crate::ffmpeg) fn stream_rotation(stream: &ffmpeg::Stream<'_>) -> i32 {
     let Some(side_data) = stream
         .side_data()
         .find(|data| data.kind() == ffmpeg::codec::packet::side_data::Type::DisplayMatrix)
@@ -413,7 +413,7 @@ pub(super) fn recording_metadata_from_context(
 }
 
 /// Require at least one VCL NAL and only closed-GOP IDR slices. A zero length field width denotes Annex B.
-pub(super) fn packet_starts_with_irap(
+pub(in crate::ffmpeg) fn packet_starts_with_irap(
     packet: &ffi::AVPacket,
     is_hevc: bool,
     nal_length: usize,
@@ -492,7 +492,7 @@ pub(super) fn packet_starts_with_irap(
 }
 
 /// Return the codec and NAL length field width for AVC/HEVC, including Annex B.
-fn packet_nal_format(stream: &ffmpeg::Stream<'_>) -> Option<(bool, usize)> {
+pub(in crate::ffmpeg) fn packet_nal_format(stream: &ffmpeg::Stream<'_>) -> Option<(bool, usize)> {
     let params = stream.parameters();
     // SAFETY: `params` owns a live `AVCodecParameters`.
     let raw = unsafe { &*params.as_ptr() };
@@ -515,7 +515,7 @@ fn packet_nal_format(stream: &ffmpeg::Stream<'_>) -> Option<(bool, usize)> {
 }
 
 /// A keyframe flag can mark gradual recovery, where the decoder suppresses leading pictures.
-pub(super) fn context_first_packet_is_irap(
+pub(in crate::ffmpeg) fn context_first_packet_is_irap(
     context: &mut ffmpeg::format::context::Input,
     video_index: usize,
     buffered: &mut VecDeque<ffmpeg::Packet>,

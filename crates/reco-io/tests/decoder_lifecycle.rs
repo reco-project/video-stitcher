@@ -320,7 +320,7 @@ fn file_counts_unknown_rates_and_rate_mismatch_guards() {
         assert!(err.to_string().contains("frame rate is unknown") && !output.exists());
     }
     assert!(matches!(
-        reco_io::ffmpeg::calibration_io::probe_video(&unusable),
+        reco_io::ffmpeg::calibration_io::probe_video(&FileInput::single(&unusable)),
         Err(reco_io::ffmpeg::calibration_io::CalibrationIoError::UnknownFrameRate)
     ));
     let mut stacked = FileSource::open_host(&[FileInput::single(&unusable)], FrameSync::ZERO, true)

@@ -745,7 +745,7 @@
           "long": null,
           "positional": true,
           "required": true,
-          "help": "Path to the left camera video file",
+          "help": "Path to the left camera video file (chain segments with `;`, as for `stitch`)",
           "defaults": [],
           "possible_values": []
         },
@@ -755,7 +755,7 @@
           "long": null,
           "positional": true,
           "required": true,
-          "help": "Path to the right camera video file",
+          "help": "Path to the right camera video file (chain segments with `;`, as for `stitch`)",
           "defaults": [],
           "possible_values": []
         },
