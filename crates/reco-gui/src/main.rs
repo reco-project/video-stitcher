@@ -30,7 +30,7 @@ mod toast;
 #[cfg(test)]
 mod ui_tests;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -73,11 +73,23 @@ slint::include_modules!();
 const PREVIEW_WIDTH_DEFAULT: u32 = 1920;
 const PREVIEW_HEIGHT_DEFAULT: u32 = 1080;
 
-/// Tick interval for the playback timer (ms).
-///
-/// Needs to be much smaller than one frame (33ms at 30fps) so the
-/// drift-free scheduler in `Playback::tick` can catch up when a scheduled frame boundary is crossed between callbacks. Display delivery still depends on the presentation backend.
-const TICK_INTERVAL_MS: i64 = 2;
+/// Poll interval ONLY while an active RTMP/RTMPS export stream is running.
+const STREAM_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Round positive sub-millisecond timer delays up to whole milliseconds so
+/// Slint's millisecond-truncating `Timer` never busy-spins on fractional remainders.
+fn ceil_millis(delay: Duration) -> Duration {
+    if delay.is_zero() {
+        return Duration::ZERO;
+    }
+    let whole_ms = delay.as_millis();
+    let rounded = if !delay.subsec_nanos().is_multiple_of(1_000_000) {
+        whole_ms.saturating_add(1)
+    } else {
+        whole_ms
+    };
+    Duration::from_millis(u64::try_from(rounded).unwrap_or(u64::MAX))
+}
 
 /// Debounce window before rebuilding coverage after interactive calibration edits
 /// so rig tilt/roll and geometry sliders stay responsive on the UI thread.
@@ -207,15 +219,82 @@ impl AutoloadSpec {
     }
 }
 
-/// Application state shared between Slint callbacks.
-#[derive(Clone, Copy, PartialEq)]
-struct ClampedPoseKey {
-    current: reco_core::geometry::RenderPose,
-    target: reco_core::geometry::RenderPose,
-    constrained: bool,
-    coverage_generation: u64,
-    cap_bits: Option<u32>,
+/// Event- and deadline-driven UI scheduling plan computed from [`AppState`].
+///
+/// Replaces the 500 Hz polling loop: when paused and idle, both `request_redraw`
+/// is `false` and `next_wake` is `None`, letting the timer stop completely (0 Hz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SchedulePlan {
+    /// Request an immediate Slint window redraw (`BeforeRendering` / `vsync_render_tick`).
+    pub(crate) request_redraw: bool,
+    /// Earliest future wakeup deadline needed, or `None` when completely dormant.
+    pub(crate) next_wake: Option<Instant>,
 }
+
+thread_local! {
+    static UI_PUMP: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// Clears the thread-local UI pump registration when `main()` exits.
+struct UiPumpGuard;
+
+impl Drop for UiPumpGuard {
+    fn drop(&mut self) {
+        UI_PUMP.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+/// Coalesced cross-thread wakeup handle that schedules at most one pending UI pump.
+#[derive(Clone)]
+struct BackgroundWake {
+    queued: Arc<AtomicBool>,
+}
+
+impl BackgroundWake {
+    fn new() -> Self {
+        Self {
+            queued: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn notify(&self) {
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            let queued = Arc::clone(&self.queued);
+            if slint::invoke_from_event_loop(move || {
+                queued.store(false, Ordering::Release);
+                let pump = UI_PUMP.with(|slot| slot.borrow().clone());
+                if let Some(pump) = pump {
+                    pump();
+                }
+            })
+            .is_err()
+            {
+                self.queued.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn as_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let wake = self.clone();
+        Arc::new(move || wake.notify())
+    }
+}
+
+/// Wakes the UI thread on drop (including during worker panic unwinding).
+/// Declare BEFORE moving channel senders into worker code so senders drop first.
+struct WakeOnDrop(Option<BackgroundWake>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        if let Some(wake) = &self.0 {
+            wake.notify();
+        }
+    }
+}
+
+type UiScheduler = Rc<dyn Fn(SchedulePlan)>;
 
 struct AppState {
     left_path: Option<PathBuf>,
@@ -268,8 +347,10 @@ struct AppState {
     /// extension so successive runs do not overwrite each other.
     #[cfg(feature = "automation")]
     auto_export_base: Option<PathBuf>,
-    /// Pending direct input and the last pose accepted by coverage.
+    /// Pending direct input, accepted pose, and built-in coverage cache.
     pose: PoseControl,
+    /// Timestamp of the last smoothed pose resolution for frame-rate-independent damping.
+    last_pose_resolve: Option<Instant>,
     /// A changed frame or control needs rendering even while playback is paused.
     preview_dirty: bool,
     /// Deferred coverage re-clamp deadline after an interactive calibration edit
@@ -277,15 +358,21 @@ struct AppState {
     coverage_reclamp_after: Option<Instant>,
     /// Bounded single-thread worker building preview coverage off the UI thread.
     coverage_worker: coverage_worker::CoverageWorker,
-    /// Monotonic counter incremented whenever preview coverage state changes.
-    coverage_generation: u64,
-    /// Generation for which a background coverage build is already in flight.
-    coverage_build_requested_gen: Option<u64>,
-    /// Cached pose+coverage state from the last completed constraint to skip redundant checks.
-    last_clamped_pose: Option<ClampedPoseKey>,
-    /// Whether the most recent pose constraint succeeded under the active coverage policy.
-    last_constraint_ok: bool,
+    /// `(Session::coverage_revision(), worker_request_id)` for an in-flight background coverage build.
+    coverage_build_requested: Option<(u64, u64)>,
+    /// `Session::coverage_revision()` that already consumed its one bounded retry after a worker panic.
+    coverage_panic_retry_rev: Option<u64>,
+    /// `Session::coverage_revision()` whose background worker crashed repeatedly and stopped retrying.
+    coverage_worker_failed_rev: Option<u64>,
+    /// Pending status-bar update for worker crash notice (`Some(true)` sets, `Some(false)` clears).
+    coverage_worker_error_status_update: Option<bool>,
+    /// Whether the status bar currently displays this state's coverage-worker crash notice.
+    coverage_worker_error_status_active: bool,
     coverage_error_reported: bool,
+    /// Event/deadline-driven UI scheduler installed by `main()` (`None` in headless tests).
+    scheduler: Option<UiScheduler>,
+    /// Coalesced wakeup handle handed to background worker threads (`None` in headless tests).
+    bg_wake: Option<BackgroundWake>,
     /// Interrupt flag for a running export. Set to true when the user
     /// clicks Cancel; the stitch job checks it between frames and aborts.
     export_interrupted: Arc<AtomicBool>,
@@ -582,23 +669,6 @@ fn displayed_image_height(width: f32, height: f32, image: (u32, u32)) -> f32 {
     height.min(width * image.1 as f32 / image.0 as f32)
 }
 
-fn same_coverage_geometry(a: &Calibration, b: &Calibration) -> bool {
-    if a.lenses != b.lenses || a.framing != b.framing {
-        return false;
-    }
-    if a.projection == b.projection {
-        return true;
-    }
-    let mut g = b.projection.clone();
-    if let (Some(old), Some(new)) = (a.projection.camera_rig(), g.camera_rig_mut()) {
-        new.blend_width_rad = old.blend_width_rad;
-        for (o, n) in old.cameras.iter().zip(new.cameras.iter_mut()) {
-            n.seam_bias_rad = o.seam_bias_rad;
-        }
-    }
-    a.projection == g
-}
-
 impl Drop for AppState {
     fn drop(&mut self) {
         self.shutdown();
@@ -607,6 +677,8 @@ impl Drop for AppState {
 
 impl AppState {
     fn shutdown(&mut self) {
+        self.scheduler = None;
+        self.bg_wake = None;
         self.export_interrupted.store(true, Ordering::Relaxed);
         self.coverage_worker.shutdown();
         self.unload_pipeline();
@@ -653,14 +725,18 @@ impl AppState {
             #[cfg(feature = "automation")]
             auto_export_base: None,
             pose: preview_pose_control(None),
+            last_pose_resolve: None,
             preview_dirty: false,
             coverage_reclamp_after: None,
             coverage_worker: coverage_worker::CoverageWorker::new(),
-            coverage_generation: 0,
-            coverage_build_requested_gen: None,
-            last_clamped_pose: None,
-            last_constraint_ok: true,
+            coverage_build_requested: None,
+            coverage_panic_retry_rev: None,
+            coverage_worker_failed_rev: None,
+            coverage_worker_error_status_update: None,
+            coverage_worker_error_status_active: false,
             coverage_error_reported: false,
+            scheduler: None,
+            bg_wake: None,
             export_interrupted: Arc::new(AtomicBool::new(false)),
             export_thread: None,
             export_rx: None,
@@ -697,6 +773,76 @@ impl AppState {
         self.export_thread.is_some()
     }
 
+    /// Compute the exact redraw and future timer wakeup required by current state.
+    ///
+    /// Returns `SchedulePlan { request_redraw: false, next_wake: None }` when paused
+    /// and idle, allowing the UI timer to stay completely stopped (0 Hz idle).
+    pub(crate) fn schedule_plan(&self, now: Instant) -> SchedulePlan {
+        let mut request_redraw = !self.is_exporting()
+            && self.bridge.is_some()
+            && (self.preview_dirty || self.pose.is_settling());
+        let mut next_wake: Option<Instant> = None;
+        let mut add_deadline = |deadline: Instant| {
+            next_wake = Some(match next_wake {
+                Some(prev) => prev.min(deadline),
+                None => deadline,
+            });
+        };
+
+        if let Some(expiry) = self.toasts.next_expiry() {
+            add_deadline(expiry);
+        }
+
+        if let Some(reclamp) = self.coverage_reclamp_after {
+            add_deadline(reclamp);
+        }
+
+        if let Some(seek_poll) = self.playback.seek_poll_deadline() {
+            add_deadline(seek_poll);
+        }
+
+        if self.is_exporting() && self.export_stream.is_active() {
+            add_deadline(now + STREAM_STATUS_POLL_INTERVAL);
+        }
+
+        if !self.is_exporting()
+            && self.bridge.is_some()
+            && let Some(frame_due) = self.playback.next_frame_deadline(now)
+        {
+            if frame_due <= now {
+                request_redraw = true;
+            } else {
+                add_deadline(frame_due);
+            }
+        }
+
+        SchedulePlan {
+            request_redraw,
+            next_wake,
+        }
+    }
+
+    /// Push the current [`SchedulePlan`] to the event-driven UI scheduler, if installed.
+    pub(crate) fn sync_schedule(&self) {
+        if let Some(scheduler) = &self.scheduler {
+            scheduler(self.schedule_plan(Instant::now()));
+        }
+    }
+
+    /// Sync toast entries to Slint and arm the toast-expiry deadline.
+    fn sync_toasts(&mut self, app: &RecoApp) {
+        self.toasts.mark_synced();
+        crate::toast::sync_to_ui(&self.toasts, app);
+        self.sync_schedule();
+    }
+
+    /// Push pending toast mutations (if any) to Slint regardless of which caller queued them.
+    fn sync_toasts_if_dirty(&mut self, app: &RecoApp) {
+        if self.toasts.take_dirty() {
+            crate::toast::sync_to_ui(&self.toasts, app);
+        }
+    }
+
     fn reset_pipeline(&mut self) {
         self.network.cancel();
         self.field_editor = None;
@@ -706,6 +852,7 @@ impl AppState {
         self.playback = Playback::new();
         self.bridge = None;
         self.pose = preview_pose_control(None);
+        self.last_pose_resolve = None;
         self.preview_dirty = false;
         self.coverage_reclamp_after = None;
         self.invalidate_coverage_state();
@@ -761,6 +908,7 @@ impl AppState {
         self.playback = Playback::new();
         self.bridge = None;
         self.pose = preview_pose_control(None);
+        self.last_pose_resolve = None;
         self.preview_dirty = false;
         self.coverage_reclamp_after = None;
         self.invalidate_coverage_state();
@@ -853,6 +1001,8 @@ impl AppState {
         app.set_files_loaded(false);
         app.set_playing(false);
         app.set_recording(self.is_recording());
+        app.set_network_active(self.network.active.is_some());
+        app.set_network_opening(self.network.is_opening());
         self.clear_preview_frame(app);
         field_editor::sync(self, app);
     }
@@ -972,6 +1122,7 @@ impl AppState {
         if let Some(bridge) = self.bridge.as_mut() {
             bridge.session_mut().set_show_seam_line(show);
             self.preview_dirty = true;
+            self.sync_schedule();
         }
     }
 
@@ -1004,28 +1155,14 @@ impl AppState {
     ) -> Result<(), reco_core::session::SessionError> {
         let mut geometry_changed = false;
         if let Some(bridge) = self.bridge.as_mut() {
-            geometry_changed =
-                !same_coverage_geometry(bridge.session().calibration(), &calibration);
-            let previous_framing = &bridge.session().calibration().framing;
-            let world = (previous_framing.tilt != calibration.framing.tilt
-                || previous_framing.roll != calibration.framing.roll)
-                .then(|| {
-                    let prev_cal = bridge.session().calibration();
-                    (
-                        prev_cal.render_to_world_pose(self.pose.current_pose()),
-                        prev_cal.render_to_world_pose(self.pose.target_pose()),
-                    )
-                });
+            let previous = bridge.session().calibration().clone();
+            let rev_before = bridge.session().coverage_revision();
             bridge
                 .session_mut()
                 .update_calibration_preview(calibration.clone())?;
-            if let Some((world_current, world_target)) = world {
-                let next_cal = bridge.session().calibration();
-                self.pose
-                    .set_pose(next_cal.world_to_render_pose(world_current));
-                self.pose
-                    .set_target(next_cal.world_to_render_pose(world_target));
-            }
+            geometry_changed = bridge.session().coverage_revision() != rev_before;
+            self.pose
+                .reproject_framing(&previous, bridge.session().calibration());
         } else {
             calibration.validate()?;
         }
@@ -1043,6 +1180,7 @@ impl AppState {
         } else if self.coverage_reclamp_after.is_none() {
             self.clamp_targets_nonblocking();
         }
+        self.sync_schedule();
         Ok(())
     }
 
@@ -1051,13 +1189,14 @@ impl AppState {
         self.sync_calibration_controls(app);
         field_editor::sync(self, app);
         app.set_status_text("Calibration updated".into());
+        self.sync_schedule();
     }
 
     fn report_calibration_error(&mut self, app: &RecoApp, error: impl std::fmt::Display) {
         self.sync_calibration_controls(app);
         self.toasts
             .push(Severity::Error, "Calibration unchanged", error.to_string());
-        crate::toast::sync_to_ui(&self.toasts, app);
+        self.sync_toasts(app);
     }
 
     fn apply_lens_profile(
@@ -1482,7 +1621,9 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|bridge| bridge.session().has_sinks())
         {
-            if self.use_constrained_look && !self.can_deliver_recording_frame() {
+            if self.use_constrained_look
+                && (!self.can_deliver_recording_frame() || self.pose.has_pending_input())
+            {
                 self.coverage_reclamp_after = None;
                 let _ = self.poll_coverage_worker();
                 let _ = self.clamp_targets();
@@ -1562,25 +1703,40 @@ impl AppState {
             return false;
         };
         let session = bridge.session();
-        if !self.last_constraint_ok || !session.is_coverage_ready() {
-            return false;
+        session.constrained_look() && self.pose.is_certified(session)
+    }
+
+    fn clear_coverage_worker_error_status(&mut self) {
+        if self.coverage_worker_error_status_active
+            || self.coverage_worker_error_status_update == Some(true)
+        {
+            self.coverage_worker_error_status_update = Some(false);
         }
-        let key = ClampedPoseKey {
-            current: self.pose.current_pose(),
-            target: self.pose.target_pose(),
-            constrained: true,
-            coverage_generation: self.coverage_generation,
-            cap_bits: session.coverage_max_fov_degrees().map(f32::to_bits),
-        };
-        self.last_clamped_pose == Some(key)
     }
 
     fn invalidate_coverage_state(&mut self) {
         self.coverage_worker.invalidate();
-        self.coverage_generation = self.coverage_generation.wrapping_add(1);
-        self.coverage_build_requested_gen = None;
-        self.last_clamped_pose = None;
-        self.last_constraint_ok = false;
+        self.coverage_build_requested = None;
+        self.coverage_panic_retry_rev = None;
+        self.coverage_worker_failed_rev = None;
+        self.clear_coverage_worker_error_status();
+    }
+
+    fn sync_coverage_status(&mut self, app: &RecoApp) {
+        const WORKER_ERROR_STATUS: &str = "Coverage unavailable: background worker crashed; edit geometry or toggle Constrained Look to retry.";
+        if let Some(show) = self.coverage_worker_error_status_update.take() {
+            if show {
+                app.set_status_text(WORKER_ERROR_STATUS.into());
+                self.coverage_worker_error_status_active = true;
+            } else {
+                if self.coverage_worker_error_status_active
+                    && app.get_status_text().as_str() == WORKER_ERROR_STATUS
+                {
+                    app.set_status_text("".into());
+                }
+                self.coverage_worker_error_status_active = false;
+            }
+        }
     }
 
     fn schedule_coverage_build(&mut self) {
@@ -1590,29 +1746,73 @@ impl AppState {
         let Some(bridge) = self.bridge.as_ref() else {
             return;
         };
-        if bridge.session().is_coverage_ready() || bridge.session().has_coverage_error() {
-            self.coverage_build_requested_gen = None;
+        let session = bridge.session();
+        if session.is_coverage_ready() || session.has_coverage_error() {
+            self.coverage_build_requested = None;
+            if session.is_coverage_ready() {
+                self.clear_coverage_worker_error_status();
+            }
             return;
         }
-        if self.coverage_build_requested_gen == Some(self.coverage_generation) {
+        let rev = session.coverage_revision();
+        if self
+            .coverage_build_requested
+            .is_some_and(|(req_rev, _)| req_rev == rev)
+            || self.coverage_worker_failed_rev == Some(rev)
+        {
             return;
         }
         let (width, height) = bridge.viewport_size();
-        let cal = bridge.session().calibration();
+        let cal = session.calibration();
         let pose = self.pose.target_pose();
-        self.coverage_worker
+        let req_id = self
+            .coverage_worker
             .request(cal, ViewportSize { width, height }, pose);
-        self.coverage_build_requested_gen = Some(self.coverage_generation);
+        self.coverage_build_requested = Some((rev, req_id));
     }
 
     fn poll_coverage_worker(&mut self) -> bool {
         let done = match self.coverage_worker.poll() {
             coverage_worker::CoveragePoll::Pending => return false,
-            coverage_worker::CoveragePoll::WorkerPanicked => {
-                log::warn!(
-                    "Coverage worker panicked during in-flight request; clearing pending state"
-                );
-                self.coverage_build_requested_gen = None;
+            coverage_worker::CoveragePoll::WorkerPanicked(failed_req_id) => {
+                let Some(bridge) = self.bridge.as_ref() else {
+                    self.coverage_build_requested = None;
+                    return false;
+                };
+                let session = bridge.session();
+                let rev = session.coverage_revision();
+                // Ignore stale panics from superseded revisions/requests so they never consume
+                // the current revision's retry budget.
+                if self.coverage_build_requested != Some((rev, failed_req_id)) {
+                    return false;
+                }
+                self.coverage_build_requested = None;
+                if !self.use_constrained_look
+                    || session.is_coverage_ready()
+                    || session.has_coverage_error()
+                {
+                    return false;
+                }
+                if self.coverage_panic_retry_rev != Some(rev) {
+                    log::warn!(
+                        "Coverage worker panicked for revision {rev}; scheduling bounded retry"
+                    );
+                    self.coverage_panic_retry_rev = Some(rev);
+                    self.schedule_coverage_build();
+                } else if self.coverage_worker_failed_rev != Some(rev) {
+                    log::error!(
+                        "Coverage worker panicked again for revision {rev}; leaving coverage unavailable"
+                    );
+                    self.coverage_worker_failed_rev = Some(rev);
+                    self.toasts.push(
+                        Severity::Error,
+                        "Coverage unavailable",
+                        "Background coverage worker crashed repeatedly; constrained look is unavailable until geometry or viewport changes.",
+                    );
+                    self.coverage_worker_error_status_update = Some(true);
+                    self.coverage_error_reported = true;
+                    self.preview_dirty = true;
+                }
                 return false;
             }
             coverage_worker::CoveragePoll::Ready(done) => *done,
@@ -1624,30 +1824,18 @@ impl AppState {
         if !installed {
             return false;
         }
-        self.coverage_generation = self.coverage_generation.wrapping_add(1);
-        self.coverage_build_requested_gen = None;
-        self.last_clamped_pose = None;
+        self.coverage_build_requested = None;
+        self.coverage_panic_retry_rev = None;
+        self.coverage_worker_failed_rev = None;
+        self.clear_coverage_worker_error_status();
         if self.use_constrained_look {
             if let Some(fitted) = done.fitted_pose
                 && self.pose.current_pose() == done.requested_pose
                 && self.pose.target_pose() == done.requested_pose
-                && let Some(bridge) = self.bridge.as_mut()
             {
-                let session = bridge.session_mut();
-                session.set_constrained_look(true);
                 self.pose.set_pose(fitted);
-                self.coverage_error_reported = false;
-                self.last_constraint_ok = true;
-                self.last_clamped_pose = Some(ClampedPoseKey {
-                    current: fitted,
-                    target: fitted,
-                    constrained: true,
-                    coverage_generation: self.coverage_generation,
-                    cap_bits: session.coverage_max_fov_degrees().map(f32::to_bits),
-                });
-            } else {
-                self.clamp_targets();
             }
+            self.clamp_targets();
         }
         self.preview_dirty = true;
         true
@@ -1688,8 +1876,15 @@ impl AppState {
                 if !self.clamp_targets() {
                     return None;
                 }
-            } else if !self.is_coverage_clamp_deferred() && !self.clamp_targets_nonblocking() {
-                return None;
+            } else if !self.is_coverage_clamp_deferred() {
+                let already_certified_settling = self.pose.is_settling()
+                    && self
+                        .bridge
+                        .as_ref()
+                        .is_some_and(|bridge| self.pose.is_certified(bridge.session()));
+                if !already_certified_settling && !self.clamp_targets_nonblocking() {
+                    return None;
+                }
             }
         }
         let frame = self.playback.preview()?;
@@ -1776,6 +1971,7 @@ impl AppState {
         self.pose.apply_drag(dx_px, dy_px, height);
         // Paused playback still needs a redraw after input.
         self.preview_dirty = true;
+        self.sync_schedule();
     }
 
     /// Accumulate a FOV delta in degrees into pending input; clamped on the next frame.
@@ -1784,6 +1980,7 @@ impl AppState {
         self.pose
             .apply_intent(ControlIntent::DeltaFovDeg(delta_deg));
         self.preview_dirty = true;
+        self.sync_schedule();
     }
 
     /// Set the slider's pending absolute FOV; clamped on the next frame.
@@ -1791,6 +1988,7 @@ impl AppState {
         self.coverage_reclamp_after = None;
         self.pose.apply_intent(ControlIntent::SetFovDeg(fov_deg));
         self.preview_dirty = true;
+        self.sync_schedule();
     }
 
     /// Refit input after geometry changes, reporting whether a redraw is needed.
@@ -1800,7 +1998,7 @@ impl AppState {
         if self.is_coverage_clamp_deferred() {
             return installed;
         }
-        self.clamp_targets_nonblocking();
+        self.resolve_targets_nonblocking(false);
         let after = self.pose.current_pose();
 
         let yaw_changed = (before.yaw - after.yaw).abs() > f32::EPSILON;
@@ -1855,7 +2053,7 @@ impl AppState {
             if let Err(error) = result {
                 self.sync_calibration_controls(app);
                 self.toasts.push(Severity::Error, "Sync unchanged", error);
-                crate::toast::sync_to_ui(&self.toasts, app);
+                self.sync_toasts(app);
                 return false;
             }
             playback = Some(candidate);
@@ -1896,6 +2094,7 @@ impl AppState {
             .map_err(|error| error.to_string())?;
         self.playback = candidate;
         self.preview_dirty = true;
+        self.sync_schedule();
         Ok(())
     }
 
@@ -1924,7 +2123,7 @@ impl AppState {
             }
             self.toasts
                 .push(Severity::Error, "Could not reopen reordered inputs", error);
-            crate::toast::sync_to_ui(&self.toasts, app);
+            self.sync_toasts(app);
             return;
         }
 
@@ -1945,21 +2144,25 @@ impl AppState {
     fn reset_view(&mut self) {
         self.coverage_reclamp_after = None;
         self.pose = preview_pose_control(self.bridge.as_ref().map(|bridge| bridge.session()));
-        self.last_clamped_pose = None;
-        self.last_constraint_ok = false;
+        self.last_pose_resolve = None;
         self.preview_dirty = true;
+        self.sync_schedule();
     }
 
     /// Fit input through coverage when already ready, or schedule a background build
     /// without blocking the UI thread.
     fn clamp_targets_nonblocking(&mut self) -> bool {
+        self.resolve_targets_nonblocking(true)
+    }
+
+    fn resolve_targets_nonblocking(&mut self, immediate: bool) -> bool {
         let Some(bridge) = self.bridge.as_ref() else {
             return false;
         };
         let session = bridge.session();
         if !self.use_constrained_look || session.is_coverage_ready() || session.has_coverage_error()
         {
-            return self.clamp_targets();
+            return self.resolve_pose_with_mode(immediate);
         }
         self.schedule_coverage_build();
         // Keep pending unconstrained user input out of current_pose while
@@ -1971,54 +2174,49 @@ impl AppState {
         true
     }
 
-    /// Accept the render-space input through the session, discarding blocked deltas.
+    /// Accept the render-space input through the session immediately, discarding blocked deltas.
     fn clamp_targets(&mut self) -> bool {
+        self.resolve_pose_with_mode(true)
+    }
+
+    fn resolve_pose_with_mode(&mut self, immediate: bool) -> bool {
         let Some(bridge) = self.bridge.as_mut() else {
             return false;
         };
         let session = bridge.session_mut();
-        let resolved = !self.use_constrained_look
-            || session.is_coverage_ready()
-            || session.has_coverage_error();
-        let cap_bits = session.coverage_max_fov_degrees().map(f32::to_bits);
-        let key = ClampedPoseKey {
-            current: self.pose.current_pose(),
-            target: self.pose.target_pose(),
-            constrained: self.use_constrained_look,
-            coverage_generation: self.coverage_generation,
-            cap_bits,
-        };
-        let unprinted_cached_error =
-            self.use_constrained_look && cap_bits.is_none() && !self.coverage_error_reported;
-        if resolved && !unprinted_cached_error && self.last_clamped_pose == Some(key) {
-            session.set_constrained_look(self.use_constrained_look);
-            return true;
-        }
         session.set_constrained_look(self.use_constrained_look);
-        let result = self.pose.constrain(session);
-        if let Err(error) = result {
-            if !self.coverage_error_reported {
-                log::error!("Cannot fit preview: {error}");
-                self.toasts
-                    .push(Severity::Error, "Coverage unavailable", error.to_string());
-                self.coverage_error_reported = true;
-            }
-            self.last_constraint_ok = false;
-            // Valid geometry remains editable even when no covered viewport exists;
-            // recording delivery is gated separately by `can_deliver_recording_frame`.
-            self.pose.set_pose(self.pose.target_pose());
+        let dt = if !immediate && self.pose.config().smoothing_seconds > 0.0 {
+            let now = Instant::now();
+            let dt = self.last_pose_resolve.map_or(1.0 / 60.0, |prev| {
+                now.duration_since(prev).as_secs_f32().clamp(1e-4, 0.1)
+            });
+            self.last_pose_resolve = Some(now);
+            Some(dt)
         } else {
-            self.coverage_error_reported = false;
-            self.last_constraint_ok = true;
+            self.last_pose_resolve = None;
+            None
+        };
+        match self.pose.resolve(session, dt) {
+            Ok(_) => {
+                self.coverage_error_reported = false;
+                if session.is_coverage_ready() {
+                    self.coverage_panic_retry_rev = None;
+                    self.coverage_worker_failed_rev = None;
+                    self.clear_coverage_worker_error_status();
+                }
+            }
+            Err(error) => {
+                if !self.coverage_error_reported {
+                    log::error!("Cannot fit preview: {error}");
+                    self.toasts
+                        .push(Severity::Error, "Coverage unavailable", error.to_string());
+                    self.coverage_error_reported = true;
+                }
+                // Valid geometry remains editable even when no covered viewport exists;
+                // recording delivery is gated separately by `can_deliver_recording_frame`.
+                self.pose.set_pose(self.pose.target_pose());
+            }
         }
-        let updated_cap_bits = session.coverage_max_fov_degrees().map(f32::to_bits);
-        self.last_clamped_pose = Some(ClampedPoseKey {
-            current: self.pose.current_pose(),
-            target: self.pose.target_pose(),
-            constrained: self.use_constrained_look,
-            coverage_generation: self.coverage_generation,
-            cap_bits: updated_cap_bits,
-        });
         true
     }
 
@@ -2048,7 +2246,7 @@ fn begin_file_dialog<T, F, B, A>(
     A: FnOnce(T, &Rc<RefCell<AppState>>, &slint::Weak<RecoApp>) + Send + 'static,
 {
     let (tx, rx) = std::sync::mpsc::channel();
-    {
+    let bg_wake = {
         let mut s = state.borrow_mut();
         if s.file_dialog_open {
             if let Some(app) = app_weak.upgrade() {
@@ -2058,7 +2256,8 @@ fn begin_file_dialog<T, F, B, A>(
         }
         s.file_dialog_open = true;
         s.file_dialog_rx = Some(rx);
-    }
+        s.bg_wake.clone()
+    };
     // Mirror into Slint: raises the modal-guard overlay that blocks
     // pointer input while the (unparented, non-modal) picker is up.
     if let Some(app) = app_weak.upgrade() {
@@ -2067,6 +2266,8 @@ fn begin_file_dialog<T, F, B, A>(
 
     let task = build();
     std::thread::spawn(move || {
+        let _wake_guard = WakeOnDrop(bg_wake);
+        let tx = tx;
         let action = pollster::block_on(task).map(|selection| {
             Box::new(SelectedFileDialog { selection, apply }) as Box<dyn FileDialogAction>
         });
@@ -2584,11 +2785,68 @@ fn main() -> anyhow::Result<()> {
         app.set_dark_mode(s.user_settings.dark_mode);
     }
 
-    // Check for updates in the background.
-    // Stores result in an Arc<Mutex> that the timer tick reads once.
+    // Event- and deadline-driven scheduler: replaces the old 500 Hz polling timer.
+    // Background threads wake the UI loop via `bg_wake`, while time-bounded work
+    // (next video frame deadline, toast expiry, coverage debounce, active seek)
+    // arms a single-shot `slint::Timer` and stops completely (0 Hz) while paused and idle.
     let update_result: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let bg_wake = BackgroundWake::new();
+    let wake_timer = Rc::new(slint::Timer::default());
+    let pump: Rc<dyn Fn()> = {
+        let state_weak = Rc::downgrade(&state);
+        let app_weak = app.as_weak();
+        let update_check = Arc::clone(&update_result);
+        Rc::new(move || {
+            if let Some(state_ref) = state_weak.upgrade() {
+                pump_ui_events(&state_ref, &app_weak, &update_check);
+            }
+        })
+    };
+    UI_PUMP.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::clone(&pump));
+    });
+    let _ui_pump_guard = UiPumpGuard;
+    {
+        let timer_for_sched = Rc::clone(&wake_timer);
+        let app_for_sched = app.as_weak();
+        let pump_for_sched = Rc::clone(&pump);
+        let armed_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+        let mut s = state.borrow_mut();
+        s.coverage_worker.set_wake(bg_wake.as_callback());
+        s.network.set_wake(bg_wake.as_callback());
+        s.bg_wake = Some(bg_wake.clone());
+        s.scheduler = Some(Rc::new(move |plan: SchedulePlan| {
+            if plan.request_redraw
+                && let Some(app) = app_for_sched.upgrade()
+            {
+                app.window().request_redraw();
+            }
+            match plan.next_wake {
+                Some(deadline) => {
+                    if armed_deadline.get() != Some(deadline) || !timer_for_sched.running() {
+                        armed_deadline.set(Some(deadline));
+                        let delay = ceil_millis(deadline.saturating_duration_since(Instant::now()));
+                        let pump_cb = Rc::clone(&pump_for_sched);
+                        let armed_cb = Rc::clone(&armed_deadline);
+                        timer_for_sched.start(slint::TimerMode::SingleShot, delay, move || {
+                            armed_cb.set(None);
+                            pump_cb();
+                        });
+                    }
+                }
+                None => {
+                    if armed_deadline.take().is_some() || timer_for_sched.running() {
+                        timer_for_sched.stop();
+                    }
+                }
+            }
+        }));
+    }
+
+    // Check for updates in the background and push a wakeup on arrival.
     {
         let result = Arc::clone(&update_result);
+        let wake = bg_wake.clone();
         std::thread::spawn(move || {
             let current = env!("CARGO_PKG_VERSION");
             let resp = ureq::get(
@@ -2610,6 +2868,7 @@ fn main() -> anyhow::Result<()> {
                 if let Ok(mut guard) = result.lock() {
                     *guard = Some(tag.to_string());
                 }
+                wake.notify();
             }
         });
     }
@@ -2807,6 +3066,7 @@ fn main() -> anyhow::Result<()> {
             s.sync_unloaded_preview_ui(&app);
             app.set_status_text("Calibration cleared".into());
         }
+        s.sync_schedule();
     });
 
     field_editor::install(&app, &state);
@@ -2976,7 +3236,7 @@ fn main() -> anyhow::Result<()> {
             s.toasts
                 .push(Severity::Warn, "Could not open logs folder", err);
             if let Some(app) = app_weak.upgrade() {
-                crate::toast::sync_to_ui(&s.toasts, &app);
+                s.sync_toasts(&app);
             }
         }
     });
@@ -3041,7 +3301,16 @@ fn main() -> anyhow::Result<()> {
     // ── Auto-calibration callback ──
 
     let state_ref = Rc::clone(&state);
-    app.on_cancel_calibration(move || state_ref.borrow().cancel_calibration());
+    let app_weak = app.as_weak();
+    app.on_cancel_calibration(move || {
+        let s = state_ref.borrow();
+        s.cancel_calibration();
+        if s.calibration_job.is_some()
+            && let Some(app) = app_weak.upgrade()
+        {
+            app.set_calibration_step("Stopping…".into());
+        }
+    });
 
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
@@ -3058,12 +3327,16 @@ fn main() -> anyhow::Result<()> {
                 && s.calibration_job.is_none()
             {
                 handle_calibration_result(Ok(output), &mut s, &app_weak, true);
+                s.sync_schedule();
             } else {
                 s.toasts.push(
                     Severity::Warn,
                     "Calibration discarded",
                     "Inputs changed. Run calibration again.",
                 );
+                if let Some(app) = app_weak.upgrade() {
+                    s.sync_toasts(&app);
+                }
             }
         }
     });
@@ -3141,7 +3414,7 @@ fn main() -> anyhow::Result<()> {
             )
         };
 
-        {
+        let bg_wake = {
             let mut s = state_ref.borrow_mut();
             s.calibration_job = Some(calibration_job::PendingCalibration::new(
                 &s,
@@ -3149,12 +3422,15 @@ fn main() -> anyhow::Result<()> {
                 Arc::clone(&interrupted),
             ));
             s.review_calibration = None;
-        }
+            s.bg_wake.clone()
+        };
 
         // Run calibration on a background thread. Only Send types
         // (PathBuf, channel, AtomicBool, Weak) cross the boundary.
         let app_weak_bg = app_weak.clone();
         std::thread::spawn(move || {
+            let _wake_guard = WakeOnDrop(bg_wake);
+            let tx = tx;
             let _sleep_guard = reco_io::system::SleepInhibitor::acquire("Reco GUI calibration");
             let app_weak_progress = app_weak_bg.clone();
             let config = reco_calibrate::CalibrationConfig {
@@ -3222,6 +3498,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(app) = app_weak.upgrade() {
             app.set_playing(new_state == PlayState::Playing);
         }
+        s.sync_schedule();
     });
 
     let step_frame = |forward: bool| {
@@ -3248,6 +3525,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(app) = app_weak.upgrade() {
                 app.set_playing(false);
             }
+            s.sync_schedule();
         }
     };
     app.on_step_forward(step_frame(true));
@@ -3263,6 +3541,7 @@ fn main() -> anyhow::Result<()> {
         if let Err(e) = s.playback.seek_frame(frame as u64) {
             log::error!("Seek error: {e}");
         }
+        s.sync_schedule();
     });
 
     // ── Camera / view control callbacks ──
@@ -3386,6 +3665,7 @@ fn main() -> anyhow::Result<()> {
         if let Err(e) = s.seek_relative(secs) {
             log::error!("Seek relative error: {e}");
         }
+        s.sync_schedule();
     });
 
     // ── Live calibration editing callbacks ──
@@ -3447,7 +3727,7 @@ fn main() -> anyhow::Result<()> {
                 if let Some(app) = app_weak.upgrade() {
                     app.set_status_text("Save failed".into());
                     s.toasts.push(Severity::Error, "Save failed", e);
-                    crate::toast::sync_to_ui(&s.toasts, &app);
+                    s.sync_toasts(&app);
                 }
             }
             Ok(()) => {
@@ -3460,7 +3740,7 @@ fn main() -> anyhow::Result<()> {
                     app.set_cal_dirty(false);
                     app.set_lens_dirty(false);
                     s.toasts.push(Severity::Info, "Calibration saved", "");
-                    crate::toast::sync_to_ui(&s.toasts, &app);
+                    s.sync_toasts(&app);
                 }
             }
         }
@@ -3678,7 +3958,7 @@ fn main() -> anyhow::Result<()> {
                         "Lens profile loaded",
                         path.display().to_string(),
                     );
-                    crate::toast::sync_to_ui(&s.toasts, &app);
+                    s.sync_toasts(&app);
                 }
                 Err(e) => {
                     log::error!("Failed to load lens profile: {e}");
@@ -3689,7 +3969,7 @@ fn main() -> anyhow::Result<()> {
                             "Failed to load lens profile",
                             e.to_string(),
                         );
-                        crate::toast::sync_to_ui(&s.toasts, &app);
+                        s.sync_toasts(&app);
                     }
                 }
             },
@@ -3713,9 +3993,14 @@ fn main() -> anyhow::Result<()> {
         // When re-enabling, apply the clamp if coverage is ready or start
         // building coverage in the background without stalling the UI thread.
         if new_value {
+            s.invalidate_coverage_state();
             s.clamp_targets_nonblocking();
+        } else {
+            s.clear_coverage_worker_error_status();
         }
+        s.sync_coverage_status(&app);
         s.preview_dirty = true;
+        s.sync_schedule();
     });
 
     // ── Lens preview mode callbacks ──
@@ -3737,7 +4022,7 @@ fn main() -> anyhow::Result<()> {
                 "Lens preview unavailable",
                 "Single-camera lens preview requires a 1- or 2-camera rig with separate streams.",
             );
-            crate::toast::sync_to_ui(&s.toasts, &app);
+            s.sync_toasts(&app);
             return;
         }
         if s.is_recording() && app.get_lens_preview_active() {
@@ -3747,13 +4032,14 @@ fn main() -> anyhow::Result<()> {
                 "Lens preview unavailable",
                 "Stop quick recording before switching to lens preview.",
             );
-            crate::toast::sync_to_ui(&s.toasts, &app);
+            s.sync_toasts(&app);
             return;
         }
         s.lens_preview_active = app.get_lens_preview_active();
         s.lens_preview_side = app.get_lens_preview_side().to_string();
         field_editor::sync(&mut s, &app);
         s.preview_dirty = true;
+        s.sync_schedule();
     });
 
     let state_ref = Rc::clone(&state);
@@ -3782,7 +4068,7 @@ fn main() -> anyhow::Result<()> {
         let mut s = state_ref.borrow_mut();
         s.toasts.dismiss(id);
         if let Some(app) = app_weak.upgrade() {
-            crate::toast::sync_to_ui(&s.toasts, &app);
+            s.sync_toasts(&app);
         }
     });
 
@@ -4118,7 +4404,7 @@ fn main() -> anyhow::Result<()> {
         let interrupted = Arc::clone(&s.export_interrupted);
         let (tx, rx) = std::sync::mpsc::channel();
         s.export_rx = Some(rx);
-        s.export_stream = crate::export::StreamState::default();
+        s.export_stream = crate::export::StreamState::new(stream_url.is_some());
         let stream_monitor = s.export_stream.monitor();
         app.set_export_stream_status(if stream_url.is_some() { "Stream: waiting for output…".into() } else { "".into() });
         app.set_export_stream_failed(false);
@@ -4147,7 +4433,10 @@ fn main() -> anyhow::Result<()> {
         let app_weak_bg = app_weak.clone();
         let output_for_thread = output.clone();
         let calibration_path = s.calibration_path.clone();
+        let bg_wake = s.bg_wake.clone();
         let handle = std::thread::spawn(move || {
+            let _wake_guard = WakeOnDrop(bg_wake);
+            let tx = tx;
             let _sleep_guard = reco_io::system::SleepInhibitor::acquire("Reco GUI export");
             // Close the preview connections before opening output inputs, off the UI thread.
             drop(preview_cleanup);
@@ -4164,6 +4453,7 @@ fn main() -> anyhow::Result<()> {
             let _ = tx.send(outcome);
         });
         s.export_thread = Some(handle);
+        s.sync_schedule();
     });
 
     let state_ref = Rc::clone(&state);
@@ -4200,7 +4490,7 @@ fn main() -> anyhow::Result<()> {
                             .push(crate::toast::Severity::Error, "Recording failed", e);
                     }
                 }
-                crate::toast::sync_to_ui(&s.toasts, &app);
+                s.sync_toasts(&app);
             }
         } else {
             match s.start_recording(codec.as_str(), quality.as_str()) {
@@ -4213,7 +4503,7 @@ fn main() -> anyhow::Result<()> {
                             "Recording started",
                             path.display().to_string(),
                         );
-                        crate::toast::sync_to_ui(&s.toasts, &app);
+                        s.sync_toasts(&app);
                     }
                 }
                 Err(e) => {
@@ -4221,7 +4511,7 @@ fn main() -> anyhow::Result<()> {
                     if let Some(app) = app_weak.upgrade() {
                         s.toasts
                             .push(crate::toast::Severity::Error, "Recording failed", e);
-                        crate::toast::sync_to_ui(&s.toasts, &app);
+                        s.sync_toasts(&app);
                     }
                 }
             }
@@ -4262,7 +4552,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         if let Some(app) = app_weak.upgrade() {
-            crate::toast::sync_to_ui(&s.toasts, &app);
+            s.sync_toasts(&app);
         }
     });
 
@@ -4316,281 +4606,32 @@ fn main() -> anyhow::Result<()> {
         );
 
         if let Some(app) = app_weak.upgrade() {
-            crate::toast::sync_to_ui(&s.toasts, &app);
+            s.sync_toasts(&app);
         }
     });
 
-    // ── Playback timer ──
-
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    let timer = slint::Timer::default();
-    let update_check = Arc::clone(&update_result);
-    timer.start(
-        slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(TICK_INTERVAL_MS as u64),
-        move || {
-            // Dev/test preload (RECO_AUTOLOAD): fire once if GPU preview is available.
-            #[cfg(feature = "automation")]
-            {
-                let ready = {
-                    let s = state_ref.borrow();
-                    s.autoload.is_some() && s.shared_gpu.is_some()
-                };
-                if ready {
-                    let spec = state_ref.borrow_mut().autoload.take();
-                    if let Some(spec) = spec {
-                        run_autoload(&state_ref, &app_weak, spec);
-                    }
+    // Dev/test preload (RECO_AUTOLOAD): schedule once after event loop startup.
+    #[cfg(feature = "automation")]
+    {
+        let has_autoload = {
+            let s = state.borrow();
+            s.autoload.is_some() && s.shared_gpu.is_some()
+        };
+        if has_autoload {
+            let state_ref = Rc::clone(&state);
+            let app_weak = app.as_weak();
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                let spec = state_ref.borrow_mut().autoload.take();
+                if let Some(spec) = spec {
+                    run_autoload(&state_ref, &app_weak, spec);
                 }
-            }
+            });
+        }
+    }
 
-            // Poll native file dialogs. The OS dialog waits off the
-            // Slint event loop, but path application stays on this UI
-            // thread because AppState is Rc<RefCell<_>>.
-            if poll_file_dialog(&state_ref, &app_weak) {
-                return;
-            }
-
-            let mut s = state_ref.borrow_mut();
-
-            network::poll(&mut s, &app_weak);
-            if let Some(app) = app_weak.upgrade() {
-                app.set_network_active(s.network.active.is_some());
-                app.set_network_opening(s.network.is_opening());
-            }
-
-            // Seek readiness is independent of display cadence; paused seeks
-            // must progress without submitting unchanged preview frames.
-            if s.playback.is_seeking() {
-                match s.playback.poll_seek() {
-                    Ok(ready) => s.preview_dirty |= ready,
-                    Err(error) => {
-                        log::error!("Seek failed: {error}");
-                        if let Some(app) = app_weak.upgrade() {
-                            app.set_status_text(format!("Seek failed: {error}").into());
-                        }
-                    }
-                }
-            }
-
-            // Check for update notification from the background thread.
-            // Surfaced as a toolbar button (`update-available`/`update-tag`)
-            // and toast notification rather than auto-opening a browser tab.
-            if let Some(app) = app_weak.upgrade() {
-                apply_pending_update(&update_check, &mut s.toasts, &app);
-            }
-
-            // Poll for calibration results from the background thread.
-            if s.poll_calibration(&app_weak) {
-                return;
-            }
-
-            // Poll the export worker for completion.
-            if let Some(app) = app_weak.upgrade() { s.export_stream.update(&app); }
-            if let Some(rx) = &s.export_rx
-                && let Some(outcome) = crate::export::poll_export(rx)
-            {
-                s.export_rx = None;
-                if let Some(h) = s.export_thread.take() {
-                    let _ = h.join();
-                }
-                // Rebuild the preview from the in-memory calibration, on any
-                // outcome.
-                if let Err(e) = s.restore_preview_after_export() {
-                    log::warn!("Failed to rebuild preview after export: {e}");
-                    s.unload_pipeline();
-                    s.toasts.push(Severity::Error, "Could not restore preview", e);
-                    if let Some(app) = app_weak.upgrade() {
-                        s.sync_unloaded_preview_ui(&app);
-                        crate::toast::sync_to_ui(&s.toasts, &app);
-                    }
-                }
-                if let Some(app) = app_weak.upgrade() {
-                    s.export_stream.finish(&app);
-                    if s.network.active.is_some() {
-                        s.sync_unloaded_preview_ui(&app);
-                    }
-                    app.set_export_in_progress(false);
-                    app.set_export_progress(0.0);
-                    match outcome {
-                        ExportOutcome::Ok { result, output: path } => {
-                            let frames = result.frames_processed;
-                            if let Some(ref report) = result.export_report {
-                                export::apply_export_report(&app, report);
-                            }
-                            s.last_export_benchmark = result.benchmark.clone();
-                            app.set_has_export_benchmark(s.last_export_benchmark.is_some());
-                            app.set_export_status_text("".into());
-                            app.set_status_text(
-                                export::format_export_completion_summary(&result, &path).into(),
-                            );
-                            app.set_last_output_path(path.display().to_string().into());
-                            if let Some(ref t) = s.telemetry {
-                                let fps = s.playback.fps();
-                                let dur = if fps > 0.0 { frames as f64 / fps } else { 0.0 };
-                                let codec = app.get_export_codec().to_string();
-                                t.export_complete(frames, dur, &codec);
-                            }
-                            s.toasts.push(
-                                if app.get_export_stream_failed() { Severity::Warn } else { Severity::Info },
-                                if app.get_export_stream_failed() { "Recording saved; streaming failed" } else { "Export complete" },
-                                format!("{frames} frames to {}", path.display()),
-                            );
-                            crate::toast::sync_to_ui(&s.toasts, &app);
-
-                            // Repeat-export driver: measure VRAM now that the
-                            // preview has been rebuilt (the steady state between
-                            // runs), then either trigger the next export or quit.
-                            // A leak shows up as `used` that never returns to the
-                            // baseline logged at startup. Deferred via single_shot
-                            // so the next start_export runs after this borrow of
-                            // `s` is released (start_export borrows it too).
-                            #[cfg(feature = "automation")]
-                            if s.auto_export_mode {
-                                s.auto_export_done += 1;
-                                let done = s.auto_export_done;
-                                let total = s.auto_export_total;
-                                let vram = autoexport_vram();
-                                if done < total {
-                                    log::info!(
-                                        "RECO_AUTOEXPORT: run {done}/{total} complete, {vram}; starting next"
-                                    );
-                                    let base = s.auto_export_base.clone();
-                                    let app_w = app_weak.clone();
-                                    slint::Timer::single_shot(
-                                        std::time::Duration::from_millis(800),
-                                        move || {
-                                            if let Some(app) = app_w.upgrade() {
-                                                if let Some(base) = base {
-                                                    let out = autoexport_run_path(&base, done + 1);
-                                                    app.set_export_output_path(
-                                                        out.display().to_string().into(),
-                                                    );
-                                                }
-                                                app.invoke_start_export();
-                                            }
-                                        },
-                                    );
-                                } else {
-                                    log::info!(
-                                        "RECO_AUTOEXPORT: all {total} runs complete, final {vram}; quitting"
-                                    );
-                                    slint::Timer::single_shot(
-                                        std::time::Duration::from_millis(1500),
-                                        || {
-                                            let _ = slint::quit_event_loop();
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        ExportOutcome::Cancelled => {
-                            app.set_export_status_text("".into());
-                            app.set_status_text("Export cancelled".into());
-                            #[cfg(feature = "automation")]
-                            if s.auto_export_mode {
-                                log::warn!(
-                                    "RECO_AUTOEXPORT: run cancelled, {}; quitting",
-                                    autoexport_vram()
-                                );
-                                slint::Timer::single_shot(
-                                    std::time::Duration::from_millis(1000),
-                                    || {
-                                        let _ = slint::quit_event_loop();
-                                    },
-                                );
-                            }
-                        }
-                        ExportOutcome::Failed(err) => {
-                            app.set_export_status_text("".into());
-                            let (title, body) = match &err {
-                                reco_io::stitch_job::StitchError::EmptyOutput { .. } => (
-                                    "Export produced no video",
-                                    "The selected codec may not be supported on this hardware. Try H.264 or HEVC.".to_string(),
-                                ),
-                                reco_io::stitch_job::StitchError::Gpu(e) => (
-                                    "GPU error",
-                                    format!("{e}"),
-                                ),
-                                reco_io::stitch_job::StitchError::Calibration(e) => (
-                                    "Calibration error",
-                                    e.clone(),
-                                ),
-                                reco_io::stitch_job::StitchError::Session(
-                                    reco_core::session::SessionError::Config(detail),
-                                ) => ("Export failed", detail.clone()),
-                                other => (
-                                    "Export failed",
-                                    format!("{other}"),
-                                ),
-                            };
-                            // Retain the detailed status before moving the body into the toast.
-                            let status = format!("Export failed - {body}");
-                            let msg = format!("{err}");
-                            if let Some(ref t) = s.telemetry {
-                                let codec = app.get_export_codec().to_string();
-                                t.export_error(&msg, &codec);
-                            }
-                            s.toasts.push(Severity::Error, title, body);
-                            crate::toast::sync_to_ui(&s.toasts, &app);
-                            app.set_status_text(status.into());
-                            #[cfg(feature = "automation")]
-                            if s.auto_export_mode {
-                                log::warn!(
-                                    "RECO_AUTOEXPORT: run failed ({msg}), {}; quitting",
-                                    autoexport_vram()
-                                );
-                                slint::Timer::single_shot(
-                                    std::time::Duration::from_millis(1000),
-                                    || {
-                                        let _ = slint::quit_event_loop();
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                return;
-            }
-
-            // Finalizing is now signaled explicitly by the export thread
-            // via StitchHooks::on_finalizing, no timer heuristic needed.
-
-            // Expire aged toasts (Tier 3a).
-            if !s.toasts.is_empty()
-                && s.toasts.expire(Instant::now())
-                && let Some(app) = app_weak.upgrade()
-            {
-                crate::toast::sync_to_ui(&s.toasts, &app);
-            }
-
-            // Playback, pose fitting, and rendering happen in
-            // `vsync_render_tick` (driven by Slint's BeforeRendering
-            // notifier), so this timer only handles work that does
-            // not need vsync alignment. When playback is active we
-            // nudge Slint to keep redrawing so BeforeRendering fires
-            // even if nothing marked the window dirty yet.
-            let coverage_installed = s.poll_coverage_worker();
-            if coverage_installed
-                && let Some(app) = app_weak.upgrade()
-            {
-                crate::toast::sync_to_ui(&s.toasts, &app);
-            }
-            let reclamp_due = s
-                .coverage_reclamp_after
-                .is_some_and(|deadline| Instant::now() >= deadline);
-            if reclamp_due {
-                s.coverage_reclamp_after = None;
-                s.schedule_coverage_build();
-            }
-            if let Some(app) = app_weak.upgrade()
-                && (app.get_playing() || s.preview_dirty || coverage_installed)
-            {
-                app.window().request_redraw();
-            }
-        },
-    );
+    // Drain any early background completions (such as a fast update check)
+    // and arm initial deadlines before entering the event loop.
+    pump();
 
     // Keep the window and Slint renderer alive while retired decoders drain.
     app.window().on_close_requested(|| {
@@ -4604,6 +4645,241 @@ fn main() -> anyhow::Result<()> {
     result?;
     hide?;
     Ok(())
+}
+
+/// Event- and deadline-driven UI maintenance pass.
+///
+/// Invoked when a background worker notifies `BackgroundWake` or when a single-shot
+/// deadline (next video frame, toast expiry, coverage debounce, active seek, or live
+/// export stream status) fires. Re-arms only the earliest future deadline needed, or
+/// leaves the timer stopped (0 Hz) while paused and idle.
+fn pump_ui_events(
+    state_ref: &Rc<RefCell<AppState>>,
+    app_weak: &slint::Weak<RecoApp>,
+    update_check: &Arc<Mutex<Option<String>>>,
+) {
+    // Poll native file dialogs. The OS dialog waits off the Slint event loop,
+    // but path application stays on this UI thread because AppState is Rc<RefCell<_>>.
+    let _ = poll_file_dialog(state_ref, app_weak);
+
+    let mut s = state_ref.borrow_mut();
+
+    network::poll(&mut s, app_weak);
+    if let Some(app) = app_weak.upgrade() {
+        app.set_network_active(s.network.active.is_some());
+        app.set_network_opening(s.network.is_opening());
+    }
+
+    // Seek readiness is independent of display cadence; paused seeks
+    // must progress without submitting unchanged preview frames.
+    if s.playback.is_seeking() {
+        match s.playback.poll_seek() {
+            Ok(ready) => s.preview_dirty |= ready,
+            Err(error) => {
+                log::error!("Seek failed: {error}");
+                if let Some(app) = app_weak.upgrade() {
+                    app.set_status_text(format!("Seek failed: {error}").into());
+                }
+            }
+        }
+    }
+
+    // Check for update notification from the background thread.
+    // Surfaced as a toolbar button (`update-available`/`update-tag`)
+    // and toast notification rather than auto-opening a browser tab.
+    if let Some(app) = app_weak.upgrade() {
+        apply_pending_update(update_check, &mut s.toasts, &app);
+    }
+
+    // Poll for calibration results from the background thread.
+    let _ = s.poll_calibration(app_weak);
+
+    // Poll the export worker for completion and stream status.
+    if let Some(app) = app_weak.upgrade() {
+        s.export_stream.update(&app);
+    }
+    if let Some(rx) = &s.export_rx
+        && let Some(outcome) = crate::export::poll_export(rx)
+    {
+        s.export_rx = None;
+        if let Some(h) = s.export_thread.take() {
+            let _ = h.join();
+        }
+        // Rebuild the preview from the in-memory calibration, on any outcome.
+        if let Err(e) = s.restore_preview_after_export() {
+            log::warn!("Failed to rebuild preview after export: {e}");
+            s.unload_pipeline();
+            s.toasts
+                .push(Severity::Error, "Could not restore preview", e);
+            if let Some(app) = app_weak.upgrade() {
+                s.sync_unloaded_preview_ui(&app);
+                crate::toast::sync_to_ui(&s.toasts, &app);
+            }
+        }
+        if let Some(app) = app_weak.upgrade() {
+            s.export_stream.finish(&app);
+            if s.network.active.is_some() {
+                s.sync_unloaded_preview_ui(&app);
+            }
+            app.set_export_in_progress(false);
+            app.set_export_progress(0.0);
+            match outcome {
+                ExportOutcome::Ok {
+                    result,
+                    output: path,
+                } => {
+                    let frames = result.frames_processed;
+                    if let Some(ref report) = result.export_report {
+                        export::apply_export_report(&app, report);
+                    }
+                    s.last_export_benchmark = result.benchmark.clone();
+                    app.set_has_export_benchmark(s.last_export_benchmark.is_some());
+                    app.set_export_status_text("".into());
+                    app.set_status_text(
+                        export::format_export_completion_summary(&result, &path).into(),
+                    );
+                    app.set_last_output_path(path.display().to_string().into());
+                    if let Some(ref t) = s.telemetry {
+                        let fps = s.playback.fps();
+                        let dur = if fps > 0.0 { frames as f64 / fps } else { 0.0 };
+                        let codec = app.get_export_codec().to_string();
+                        t.export_complete(frames, dur, &codec);
+                    }
+                    s.toasts.push(
+                        if app.get_export_stream_failed() {
+                            Severity::Warn
+                        } else {
+                            Severity::Info
+                        },
+                        if app.get_export_stream_failed() {
+                            "Recording saved; streaming failed"
+                        } else {
+                            "Export complete"
+                        },
+                        format!("{frames} frames to {}", path.display()),
+                    );
+                    crate::toast::sync_to_ui(&s.toasts, &app);
+
+                    #[cfg(feature = "automation")]
+                    if s.auto_export_mode {
+                        s.auto_export_done += 1;
+                        let done = s.auto_export_done;
+                        let total = s.auto_export_total;
+                        let vram = autoexport_vram();
+                        if done < total {
+                            log::info!(
+                                "RECO_AUTOEXPORT: run {done}/{total} complete, {vram}; starting next"
+                            );
+                            let base = s.auto_export_base.clone();
+                            let app_w = app_weak.clone();
+                            slint::Timer::single_shot(
+                                std::time::Duration::from_millis(800),
+                                move || {
+                                    if let Some(app) = app_w.upgrade() {
+                                        if let Some(base) = base {
+                                            let out = autoexport_run_path(&base, done + 1);
+                                            app.set_export_output_path(
+                                                out.display().to_string().into(),
+                                            );
+                                        }
+                                        app.invoke_start_export();
+                                    }
+                                },
+                            );
+                        } else {
+                            log::info!(
+                                "RECO_AUTOEXPORT: all {total} runs complete, final {vram}; quitting"
+                            );
+                            slint::Timer::single_shot(
+                                std::time::Duration::from_millis(1500),
+                                || {
+                                    let _ = slint::quit_event_loop();
+                                },
+                            );
+                        }
+                    }
+                }
+                ExportOutcome::Cancelled => {
+                    app.set_export_status_text("".into());
+                    app.set_status_text("Export cancelled".into());
+                    #[cfg(feature = "automation")]
+                    if s.auto_export_mode {
+                        log::warn!(
+                            "RECO_AUTOEXPORT: run cancelled, {}; quitting",
+                            autoexport_vram()
+                        );
+                        slint::Timer::single_shot(std::time::Duration::from_millis(1000), || {
+                            let _ = slint::quit_event_loop();
+                        });
+                    }
+                }
+                ExportOutcome::Failed(err) => {
+                    app.set_export_status_text("".into());
+                    let (title, body) = match &err {
+                        reco_io::stitch_job::StitchError::EmptyOutput { .. } => (
+                            "Export produced no video",
+                            "The selected codec may not be supported on this hardware. Try H.264 or HEVC.".to_string(),
+                        ),
+                        reco_io::stitch_job::StitchError::Gpu(e) => (
+                            "GPU error",
+                            format!("{e}"),
+                        ),
+                        reco_io::stitch_job::StitchError::Calibration(e) => (
+                            "Calibration error",
+                            e.clone(),
+                        ),
+                        reco_io::stitch_job::StitchError::Session(
+                            reco_core::session::SessionError::Config(detail),
+                        ) => ("Export failed", detail.clone()),
+                        other => (
+                            "Export failed",
+                            format!("{other}"),
+                        ),
+                    };
+                    let status = format!("Export failed - {body}");
+                    let msg = format!("{err}");
+                    if let Some(ref t) = s.telemetry {
+                        let codec = app.get_export_codec().to_string();
+                        t.export_error(&msg, &codec);
+                    }
+                    s.toasts.push(Severity::Error, title, body);
+                    crate::toast::sync_to_ui(&s.toasts, &app);
+                    app.set_status_text(status.into());
+                    #[cfg(feature = "automation")]
+                    if s.auto_export_mode {
+                        log::warn!(
+                            "RECO_AUTOEXPORT: run failed ({msg}), {}; quitting",
+                            autoexport_vram()
+                        );
+                        slint::Timer::single_shot(std::time::Duration::from_millis(1000), || {
+                            let _ = slint::quit_event_loop();
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Expire aged toasts (Tier 3a).
+    if !s.toasts.is_empty() {
+        let _ = s.toasts.expire(Instant::now());
+    }
+
+    // Install completed background coverage and trigger any due reclamp debounce.
+    let _ = s.poll_coverage_worker();
+    let reclamp_due = s
+        .coverage_reclamp_after
+        .is_some_and(|deadline| Instant::now() >= deadline);
+    if reclamp_due {
+        s.coverage_reclamp_after = None;
+        s.schedule_coverage_build();
+    }
+
+    if let Some(app) = app_weak.upgrade() {
+        s.sync_coverage_status(&app);
+        s.sync_toasts_if_dirty(&app);
+    }
+    s.sync_schedule();
 }
 
 /// Advance playback and render from Slint's `BeforeRendering` notifier.
@@ -4637,6 +4913,10 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
                         s.coverage_reclamp_after = None;
                         s.invalidate_coverage_state();
                         s.schedule_coverage_build();
+                    } else {
+                        s.coverage_panic_retry_rev = None;
+                        s.coverage_worker_failed_rev = None;
+                        s.clear_coverage_worker_error_status();
                     }
                 }
                 Err(error) => app.set_status_text(format!("Cannot resize preview: {error}").into()),
@@ -4674,6 +4954,11 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
     // Poll readiness while paused without submitting unchanged video frames.
     s.preview_dirty = false;
     if !(camera_changed || video_advanced || was_dirty) {
+        if let Some(app) = app_weak.upgrade() {
+            s.sync_coverage_status(&app);
+            s.sync_toasts_if_dirty(&app);
+        }
+        s.sync_schedule();
         return false;
     }
 
@@ -4684,10 +4969,9 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
             app.set_recording(false);
             s.toasts
                 .push(crate::toast::Severity::Error, "Recording failed", error);
-            crate::toast::sync_to_ui(&s.toasts, &app);
         }
     }
-    if let (Some(app), Some(img)) = (app_weak.upgrade(), img) {
+    let submitted = if let (Some(app), Some(img)) = (app_weak.upgrade(), img) {
         s.displayed_view = (!s.lens_preview_active).then_some((
             ViewportSize {
                 width: img.size().width,
@@ -4703,9 +4987,20 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
         // Show the accepted pose, including any geometric FOV cap.
         let current = s.pose.current_pose();
         app.set_fov(current.fov_degrees);
-        return true;
+        true
+    } else {
+        false
+    };
+    if let Some(app) = app_weak.upgrade() {
+        let is_playing = s.playback.state() == PlayState::Playing;
+        if app.get_playing() != is_playing {
+            app.set_playing(is_playing);
+        }
+        s.sync_coverage_status(&app);
+        s.sync_toasts_if_dirty(&app);
     }
-    false
+    s.sync_schedule();
+    submitted
 }
 
 /// GPU free/used VRAM (MB) via `nvidia-smi`, for repeat-export leak logging.
@@ -4867,7 +5162,7 @@ fn load_calibration_and_update(
                 }
                 s.toasts
                     .push(Severity::Error, "Calibration unchanged", error);
-                crate::toast::sync_to_ui(&s.toasts, &app);
+                s.sync_toasts(&app);
             }
             false
         }
@@ -4897,7 +5192,7 @@ fn update_preview_ui(
                     app.set_recording(false);
                     s.toasts
                         .push(crate::toast::Severity::Error, "Recording failed", error);
-                    crate::toast::sync_to_ui(&s.toasts, &app);
+                    s.sync_toasts(&app);
                 }
             }
             if let Some(app) = app_weak.upgrade() {
@@ -4999,10 +5294,11 @@ fn update_preview_ui(
                 app.set_status_text(title.clone().into());
                 s.sync_unloaded_preview_ui(&app);
                 s.toasts.push(Severity::Error, title, body);
-                crate::toast::sync_to_ui(&s.toasts, &app);
+                s.sync_toasts(&app);
             }
         }
     }
+    s.sync_schedule();
 }
 
 /// Inspect an init error string and decide what to show the user.

@@ -165,9 +165,13 @@ impl Session {
         if let Some(controller) = rebuilt {
             self.coverage_motion = Some(controller);
             self.coverage_error = None;
+            self.bump_coverage_revision();
             self.reset_coverage_clock();
         } else if !coverage_unchanged {
             self.coverage_error = None;
+            if eager_coverage {
+                self.bump_coverage_revision();
+            }
         }
         if !tracking_unchanged {
             self.reset_autocam_state();
@@ -188,12 +192,33 @@ impl Session {
         if !self.constrained_look {
             return Ok(requested);
         }
+        if self.has_output_chart_override() {
+            return Err(SessionError::Config(
+                "constrained look requires dynamic perspective output (clear output chart override first)"
+                    .into(),
+            ));
+        }
         self.prepare_coverage()?;
         self.coverage_motion
             .as_ref()
             .expect("prepared coverage")
             .constrain(previous, requested)
             .map_err(SessionError::Config)
+    }
+
+    /// Signed unwrapped yaw delta from `from` to `to` avoiding uncovered gaps when
+    /// constrained look coverage is active.
+    pub(crate) fn preferred_yaw_delta(&self, from: RenderPose, to: RenderPose) -> f32 {
+        if self.constrained_look
+            && let Some(ctrl) = self.coverage_motion.as_ref()
+            && ctrl.matches_viewport(self.executor.viewport_size())
+        {
+            return ctrl.preferred_yaw_delta(from, to);
+        }
+        let x = (f64::from(to.yaw - from.yaw) + std::f64::consts::PI)
+            .rem_euclid(std::f64::consts::TAU)
+            - std::f64::consts::PI;
+        x as f32
     }
 
     /// Whether a usable coverage controller is built and matches the current viewport.
@@ -232,6 +257,7 @@ impl Session {
                 self.coverage_error = Some(error);
             }
         }
+        self.bump_coverage_revision();
         self.reset_coverage_clock();
         true
     }
@@ -252,12 +278,14 @@ impl Session {
                 let cap = c.cap();
                 self.coverage_motion = Some(c);
                 self.coverage_error = None;
+                self.bump_coverage_revision();
                 self.reset_coverage_clock();
                 Ok(cap)
             }
             Err(error) => {
                 self.coverage_motion = None;
                 self.coverage_error = Some(error.clone());
+                self.bump_coverage_revision();
                 self.reset_coverage_clock();
                 Err(SessionError::Config(error))
             }
@@ -468,6 +496,7 @@ impl Session {
     pub(super) fn invalidate_preview_coverage(&mut self) {
         self.coverage_motion = None;
         self.coverage_error = None;
+        self.bump_coverage_revision();
         self.reset_coverage_clock();
     }
 
@@ -485,9 +514,11 @@ impl Session {
             if let Some(c) = rebuilt {
                 self.coverage_motion = Some(c);
                 self.coverage_error = None;
+                self.bump_coverage_revision();
                 self.reset_coverage_clock();
             } else if aspect_changed {
                 self.coverage_error = None;
+                self.bump_coverage_revision();
             }
         }
         accepted

@@ -308,6 +308,14 @@ impl Executor {
         }
     }
 
+    pub(crate) fn has_output_chart_override(&self) -> bool {
+        match self {
+            Self::Cpu(c) => c.has_output_chart_override(),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.has_output_chart_override(),
+        }
+    }
+
     pub(crate) fn apply_calibration(&mut self, calibration: Calibration) {
         match self {
             Self::Cpu(c) => c.apply_calibration(calibration),

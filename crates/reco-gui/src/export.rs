@@ -53,9 +53,23 @@ pub struct ExportRequest {
 pub struct StreamState {
     monitor: Arc<OnceLock<StreamMonitor>>,
     last: Option<StreamStatus>,
+    active: bool,
 }
 
 impl StreamState {
+    /// Create a stream state, marking it active only when live publishing is enabled.
+    pub fn new(active: bool) -> Self {
+        Self {
+            active,
+            ..Self::default()
+        }
+    }
+
+    /// Whether an export stream is actively publishing and needs status updates.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
     /// Share the job's eventual monitor without creating another transport worker.
     pub fn monitor(&self) -> Arc<OnceLock<StreamMonitor>> {
         self.monitor.clone()
@@ -79,6 +93,7 @@ impl StreamState {
     /// Finalize visible status even when the job failed before creating an encoder.
     pub fn finish(&mut self, app: &RecoApp) {
         self.update(app);
+        self.active = false;
         if self.monitor.get().is_none() && !app.get_export_stream_status().is_empty() {
             app.set_export_stream_status("Stream: not started".into());
             app.set_export_stream_failed(false);

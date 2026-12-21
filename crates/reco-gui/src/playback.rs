@@ -23,9 +23,13 @@ pub enum PlayState {
     Finished,
 }
 
+/// Poll interval ONLY while an async seek frame is actively decoding.
+const SEEK_POLL_INTERVAL: Duration = Duration::from_millis(8);
+
 struct PendingSeek {
     target: u64,
     ready: Option<FrameSet>,
+    next_poll_at: Instant,
 }
 
 /// Controls video file playback for the GUI.
@@ -50,6 +54,9 @@ pub struct Playback {
     /// frame index at that moment. Used to compute the ideal target
     /// frame index without drift.
     playback_anchor: Option<(Instant, u64)>,
+    /// Short backoff deadline used when the decoder channel is temporarily empty
+    /// or between live RTSP frame polls so event-driven wakeups never busy-spin.
+    decode_backoff_until: Option<Instant>,
 }
 
 impl Playback {
@@ -72,6 +79,7 @@ impl Playback {
             total_frames: None,
             frame_duration: Duration::from_millis(33), // ~30fps default
             playback_anchor: None,
+            decode_backoff_until: None,
         }
     }
 
@@ -134,12 +142,19 @@ impl Playback {
         cleanup: &reco_io::DecoderCleanup,
     ) -> Self {
         source.defer_cleanup(cleanup);
+        let info = source.info();
+        let frame_duration = if info.fps.is_finite() && info.fps > 0.0 {
+            Duration::from_secs_f64(1.0 / info.fps)
+        } else {
+            Duration::from_millis(33)
+        };
         Self {
-            info: Some(source.info()),
+            info: Some(info),
             source: Some(source),
             state: PlayState::Playing,
             decoded: Some(first.images),
             frame_index: 1,
+            frame_duration,
             ..Self::new()
         }
     }
@@ -166,6 +181,7 @@ impl Playback {
         };
         let Some(frame) = frame else { return Ok(false) };
         self.decoded = Some(frame);
+        self.decode_backoff_until = None;
         self.frame_index = self
             .pending_seek
             .take()
@@ -218,6 +234,9 @@ impl Playback {
             return Ok(false);
         }
         let Some(frame) = self.read_frame(false)? else {
+            if let Some(seek) = self.pending_seek.as_mut() {
+                seek.next_poll_at = Instant::now() + SEEK_POLL_INTERVAL;
+            }
             return Ok(false);
         };
         self.pending_seek.as_mut().unwrap().ready = Some(frame);
@@ -246,7 +265,12 @@ impl Playback {
         }
 
         if self.is_live() || self.frame_duration.is_zero() {
-            return self.advance(false);
+            let advanced = self.advance(false)?;
+            if self.is_live() && self.state == PlayState::Playing {
+                let poll = self.live_poll_interval();
+                self.decode_backoff_until = Some(Instant::now() + poll);
+            }
+            return Ok(advanced);
         }
 
         let now = Instant::now();
@@ -274,18 +298,74 @@ impl Playback {
         const MAX_CATCHUP_FRAMES: u64 = 2;
         let behind = target_frame - self.frame_index;
         let advanced = self.advance(false)?;
-        if advanced && behind > MAX_CATCHUP_FRAMES {
-            // Drop accumulated stall debt so subsequent ticks pace at 1x instead of
-            // bursting queued frames at the UI timer rate.
-            self.playback_anchor = Some((now, self.frame_index));
+        if advanced {
+            if behind > MAX_CATCHUP_FRAMES {
+                // Drop accumulated stall debt so subsequent ticks pace at 1x instead of
+                // bursting queued frames at the UI timer rate.
+                self.playback_anchor = Some((now, self.frame_index));
+            }
+        } else if self.state == PlayState::Playing {
+            self.decode_backoff_until = Some(now + Duration::from_millis(4));
         }
         Ok(advanced)
+    }
+
+    fn live_poll_interval(&self) -> Duration {
+        if self.frame_duration.is_zero() {
+            Duration::from_millis(8)
+        } else {
+            (self.frame_duration / 2).clamp(Duration::from_millis(4), Duration::from_millis(16))
+        }
+    }
+
+    /// Wall-clock instant when the next playback frame is due, or `None` when not playing.
+    ///
+    /// Returns `Some(now)` when playback needs its initial anchor or a frame is already due,
+    /// pacing redraws to the video's frame rate instead of a fixed high-frequency polling timer.
+    pub fn next_frame_deadline(&self, now: Instant) -> Option<Instant> {
+        if let Some(seek) = &self.pending_seek {
+            // Suppress stale playback deadlines while a seek is still decoding so
+            // high-refresh redraws cannot starve `poll_seek()`. Once ready, present now.
+            return seek.ready.is_some().then_some(now);
+        }
+        if self.state != PlayState::Playing {
+            return None;
+        }
+        if self.decoded.is_some() {
+            return Some(now);
+        }
+        if let Some(backoff) = self.decode_backoff_until {
+            return Some(if backoff > now { backoff } else { now });
+        }
+        if self.is_live() || self.frame_duration.is_zero() {
+            return Some(now);
+        }
+        let Some((start, start_frame)) = self.playback_anchor else {
+            return Some(now);
+        };
+        let delta_frames = self
+            .frame_index
+            .saturating_add(1)
+            .saturating_sub(start_frame);
+        let offset =
+            Duration::from_secs_f64(delta_frames as f64 * self.frame_duration.as_secs_f64())
+                + Duration::from_micros(50);
+        Some(start + offset)
+    }
+
+    /// Stable deadline for polling an unready async seek, or `None` when no seek is decoding.
+    pub fn seek_poll_deadline(&self) -> Option<Instant> {
+        self.pending_seek
+            .as_ref()
+            .filter(|seek| seek.ready.is_none())
+            .map(|seek| seek.next_poll_at)
     }
 
     /// Pause active playback without discarding the displayed frame.
     pub fn pause(&mut self) {
         if self.state == PlayState::Playing {
             self.state = PlayState::Paused;
+            self.decode_backoff_until = None;
         }
     }
 
@@ -295,9 +375,11 @@ impl Playback {
             PlayState::Paused | PlayState::Finished => {
                 self.state = PlayState::Playing;
                 self.playback_anchor = None;
+                self.decode_backoff_until = None;
             }
             PlayState::Playing => {
                 self.state = PlayState::Paused;
+                self.decode_backoff_until = None;
             }
             PlayState::Empty => {}
         }
@@ -322,7 +404,9 @@ impl Playback {
             self.pending_seek = Some(PendingSeek {
                 target,
                 ready: None,
+                next_poll_at: Instant::now() + SEEK_POLL_INTERVAL,
             });
+            self.decode_backoff_until = None;
             if self.state == PlayState::Finished {
                 self.state = PlayState::Paused;
             }
@@ -380,6 +464,31 @@ impl Playback {
         self.decoded = None;
         self.preview = Some((frame, 0));
         self.state = PlayState::Paused;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_playing_for_test(
+        &mut self,
+        frame_duration: Duration,
+        anchor: Option<(Instant, u64)>,
+        frame_index: u64,
+    ) {
+        self.decoded = None;
+        self.pending_seek = None;
+        self.frame_duration = frame_duration;
+        self.playback_anchor = anchor;
+        self.frame_index = frame_index;
+        self.decode_backoff_until = None;
+        self.state = PlayState::Playing;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_seek_for_test(&mut self, target: u64, next_poll_at: Instant) {
+        self.pending_seek = Some(PendingSeek {
+            target,
+            ready: None,
+            next_poll_at,
+        });
     }
 
     pub fn frame_index(&self) -> u64 {

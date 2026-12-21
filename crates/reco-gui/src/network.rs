@@ -47,9 +47,15 @@ pub struct State {
     /// Selected live inputs, including while preview is suspended for output.
     pub active: Option<SourceSpec>,
     opening: Option<Opening>,
+    on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl State {
+    /// Register a callback invoked off-thread when an async connection finishes.
+    pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.on_wake = Some(wake);
+    }
+
     /// Whether a connection attempt still owns a worker.
     pub fn is_opening(&self) -> bool {
         self.opening.is_some()
@@ -66,8 +72,21 @@ impl State {
         let interrupted = Arc::new(AtomicBool::new(false));
         let token = interrupted.clone();
         let request = spec.clone();
+        let on_wake = self.on_wake.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
+            struct WakeOnDrop(Option<Arc<dyn Fn() + Send + Sync>>);
+            impl Drop for WakeOnDrop {
+                fn drop(&mut self) {
+                    if let Some(wake) = &self.0 {
+                        wake();
+                    }
+                }
+            }
+            // Declare the wake guard BEFORE `sender` moves into the inner scope so
+            // `sender` drops first (including during panic unwinding) before waking the UI.
+            let _wake_guard = WakeOnDrop(on_wake);
+            let sender = sender;
             let result = (|| {
                 let mut source = request
                     .open(SourceOpenOptions::interactive().with_interrupted(token))
@@ -218,6 +237,7 @@ pub fn bind(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
             state.sync_unloaded_preview_ui(&app);
             app.set_status_text("Live inputs disconnected. Calibration preserved.".into());
         }
+        state.sync_schedule();
     });
 }
 

@@ -23,7 +23,10 @@ pub use types::{
 #[cfg(feature = "gpu")]
 pub use types::{SessionConfig, StackedReplayGpuRecorder};
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::calibration::Calibration;
 use crate::detect::DetectionFilter;
@@ -67,6 +70,7 @@ pub(crate) struct AdmittedNativeLookahead {
 /// Unified CPU/GPU stitching session owning execution, coverage, AI control,
 /// preview presentation, lookahead scheduling, and output sink fan-out.
 pub struct Session {
+    pub(crate) id: u64,
     // Drop sinks and replay recorders BEFORE executor/packer so worker threads
     // and encoders finish before GPU/executor teardown.
     pub(crate) sinks: Vec<sinks::SinkRunner>,
@@ -82,6 +86,7 @@ pub struct Session {
 
     pub(crate) coverage_motion: Option<Controller>,
     pub(crate) coverage_error: Option<String>,
+    pub(crate) coverage_revision: u64,
     pub(crate) coverage_step: u64,
     pub(crate) last_coverage_frame: Option<u64>,
     pub(crate) constrained_look: bool,
@@ -131,6 +136,7 @@ impl Session {
             effective_delivery_matrix(executor.source_color(), executor.output_color_mode());
         let delivery_color = YuvColor::delivery(delivery_matrix);
         Self {
+            id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             sinks: Vec::new(),
             stacked_host_recorder: None,
             #[cfg(feature = "gpu")]
@@ -142,6 +148,7 @@ impl Session {
             delivery_pool: sinks::FrameBufferPool::new(),
             coverage_motion: None,
             coverage_error: None,
+            coverage_revision: 0,
             coverage_step: 0,
             last_coverage_frame: None,
             constrained_look: true,
@@ -270,6 +277,23 @@ impl Session {
         self.coverage_motion.as_ref().map(|c| c.cap())
     }
 
+    /// Monotonic revision incremented whenever coverage geometry, readiness, or error state changes.
+    ///
+    /// Unchanged across pure appearance edits (such as blend width or seam bias), allowing
+    /// consumers and [`crate::pose_control::PoseControl`] to skip redundant coverage rebuilds
+    /// and pose constraints.
+    pub fn coverage_revision(&self) -> u64 {
+        self.coverage_revision
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn bump_coverage_revision(&mut self) {
+        self.coverage_revision = self.coverage_revision.wrapping_add(1);
+    }
+
     /// Whether pose resolution clamps through the coverage boundary.
     pub fn constrained_look(&self) -> bool {
         self.constrained_look
@@ -374,6 +398,11 @@ impl Session {
         self.executor.set_show_seam_line(show);
     }
 
+    /// Whether a static non-perspective output chart override is active on the executor.
+    pub fn has_output_chart_override(&self) -> bool {
+        self.executor.has_output_chart_override()
+    }
+
     /// Override the output chart (`Panini` / `Equirectangular` / `Cylinder`), or `None` for dynamic perspective.
     pub fn set_output_chart_override(
         &mut self,
@@ -383,8 +412,13 @@ impl Session {
             c.validate()
                 .map_err(|e| SessionError::Config(e.to_string()))?;
         }
+        let was_active = self.executor.has_output_chart_override();
         self.executor.set_output_chart_override(chart)?;
-        if chart.is_some() {
+        let active = chart.is_some();
+        if active != was_active {
+            self.bump_coverage_revision();
+        }
+        if active {
             self.set_constrained_look(false);
         }
         Ok(())

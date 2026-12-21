@@ -15,10 +15,12 @@
 //! coupled to the CLI preview window. Other consumers use their own event loops
 //! and call the same `Session` API directly.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static RECORDING_ATTEMPT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use anyhow::Context as _;
 
@@ -217,6 +219,7 @@ pub(crate) fn run_preview(
                     pitch: 0.0,
                     fov_degrees: FOV_DEFAULT,
                 },
+                ..PoseControlConfig::default()
             })?
         },
         frame_count: 0,
@@ -235,8 +238,10 @@ pub(crate) fn run_preview(
         coverage_error_reported: false,
         interrupted: interrupted.clone(),
         recording_clock: None,
-        recording_path: None,
+        recording_temp: None,
+        recording_epoch: 0,
         recording_frames: 0,
+        recording_delivery_interrupted: false,
         fps: 0.0,
         total_frames: None,
         pending_seek: None,
@@ -285,8 +290,10 @@ struct App {
     interrupted: Arc<AtomicBool>,
     // -- Recording state --
     recording_clock: Option<RecordingClock>,
-    recording_path: Option<String>,
+    recording_temp: Option<ReservedTempRecording>,
+    recording_epoch: u64,
     recording_frames: u64,
+    recording_delivery_interrupted: bool,
     fps: f64,
     // -- Seek state --
     total_frames: Option<u64>,
@@ -344,20 +351,35 @@ impl App {
     }
 
     fn start_recording(&mut self) {
+        let (Some(session), Some(source)) = (&mut self.session, &self.source) else {
+            return;
+        };
+        if let Err(msg) = check_recording_certified(session, &mut self.pose, self.clamp_enabled) {
+            eprintln!("Failed to start recording: {msg}");
+            return;
+        }
+        let Some(fps_rational) = source.info().fps_rational else {
+            return;
+        };
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let path = format!("reco_recording_{epoch}.mp4");
-        let (Some(session), Some(source)) = (&mut self.session, &self.source) else {
-            return;
+        let mut temp = match reserve_temp_recording_path(Path::new("."), epoch) {
+            Ok(temp) => temp,
+            Err(e) => {
+                eprintln!("Failed to reserve temporary recording file: {e}");
+                return;
+            }
         };
-        let Some(fps_rational) = source.info().fps_rational else {
+        if !path_matches_reserved_temp(&temp, &temp.path) {
+            cleanup_owned_temp(&mut temp);
+            eprintln!("Failed to start recording: temporary staging file changed before open");
             return;
-        };
+        }
         let (rec_w, rec_h) = session.delivery_dims();
         let encoder = match reco_io::ffmpeg::encoder::VideoEncoder::open_rendered(
-            Path::new(&path),
+            &temp.path,
             rec_w,
             rec_h,
             fps_rational,
@@ -373,19 +395,23 @@ impl App {
         ) {
             Ok(pair) => pair,
             Err(e) => {
+                cleanup_owned_temp(&mut temp);
                 eprintln!("Failed to start recording: {e}");
                 return;
             }
         };
         let encoder_name = encoder.encoder_name().to_owned();
         if let Err(e) = session.add_sink(Box::new(encoder), SinkOptions::threaded(4)) {
+            cleanup_owned_temp(&mut temp);
             eprintln!("Failed to attach recording sink: {e}");
             return;
         }
-        println!("[REC] Recording to {path} ({encoder_name})");
+        println!("[REC] Recording started ({encoder_name})");
         self.recording_clock = Some(RecordingClock::start());
-        self.recording_path = Some(path);
+        self.recording_temp = Some(temp);
+        self.recording_epoch = epoch;
         self.recording_frames = 0;
+        self.recording_delivery_interrupted = false;
         self.needs_redraw = true;
     }
 
@@ -393,24 +419,77 @@ impl App {
         if let Some(mut clock) = self.recording_clock.take()
             && self.recording_frames > 0
             && clock.elapsed_since_last() >= self.frame_duration
-            && let (Some(session), Some(preview)) = (&mut self.session, &self.preview)
+            && self.preview.is_some()
         {
-            match session.render_prepared_frame(
-                preview,
-                self.pose.current_pose(),
-                Some(clock.next_pts_us()),
-            ) {
-                Ok(()) => self.recording_frames += 1,
-                Err(e) => eprintln!("Failed to record final hold frame: {e}"),
+            self.apply_camera();
+            if let (Some(session), Some(preview)) = (&mut self.session, &self.preview) {
+                if !self.clamp_enabled || self.pose.is_certified(session) {
+                    match session.render_prepared_frame(
+                        preview,
+                        self.pose.current_pose(),
+                        Some(clock.next_pts_us()),
+                    ) {
+                        Ok(()) => self.recording_frames += 1,
+                        Err(e) => eprintln!("Failed to record final hold frame: {e}"),
+                    }
+                } else if !self.recording_delivery_interrupted {
+                    eprintln!(
+                        "Recording frame delivery interrupted: pose is no longer certified for boundary clamping"
+                    );
+                }
             }
         }
-        if let Some(ref mut session) = self.session
-            && let Err(e) = session.finish_sinks()
-        {
-            eprintln!("Failed to finalize recording: {e}");
-        }
-        if let Some(path) = self.recording_path.take() {
-            println!("[STOP] Recorded {} frames to {path}", self.recording_frames);
+        self.recording_delivery_interrupted = false;
+        let finish_result = match self.session.as_mut() {
+            Some(session) => session.finish_sinks().map_err(|e| e.to_string()),
+            None => Ok(()),
+        };
+        if let Some(mut temp) = self.recording_temp.take() {
+            match complete_recording_stop(
+                &mut temp,
+                Path::new("."),
+                self.recording_epoch,
+                self.recording_frames,
+                finish_result,
+            ) {
+                RecordingStopOutcome::Published(final_path) => {
+                    println!(
+                        "[STOP] Recorded {} frames to {}",
+                        self.recording_frames,
+                        final_path.display()
+                    );
+                }
+                RecordingStopOutcome::DiscardedEmpty => {
+                    eprintln!("[STOP] Recording stopped with 0 frames; discarded empty output");
+                }
+                RecordingStopOutcome::FinalizationFailed { error, preserved } => {
+                    if let Some(path) = preserved {
+                        eprintln!(
+                            "[STOP] Failed to finalize recording ({} frames): {error}; incomplete temporary file preserved at {}",
+                            self.recording_frames,
+                            path.display()
+                        );
+                    } else {
+                        eprintln!("[STOP] Failed to finalize recording: {error}");
+                    }
+                }
+                RecordingStopOutcome::PublishFailed { error, preserved } => {
+                    if let Some(path) = preserved {
+                        eprintln!(
+                            "[STOP] Recorded {} frames, preserved temporary recording at {} (failed to publish final name: {error})",
+                            self.recording_frames,
+                            path.display()
+                        );
+                    } else {
+                        eprintln!(
+                            "[STOP] Recorded {} frames, but temporary recording file is missing or was replaced: {error}",
+                            self.recording_frames
+                        );
+                    }
+                }
+            }
+        } else if let Err(error) = finish_result {
+            eprintln!("Failed to finalize recording: {error}");
         }
         if let Some((width, height)) = self.pending_resize.take() {
             self.width = width;
@@ -446,12 +525,15 @@ impl App {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        let mut draft = session.calibration().clone();
+        let previous = session.calibration().clone();
+        let mut draft = previous.clone();
         edit(&mut draft);
         if let Err(error) = session.update_calibration_preview(draft) {
             eprintln!("Calibration unchanged: {error}");
             return;
         }
+        self.pose
+            .reproject_framing(&previous, session.calibration());
         self.cal = session.calibration().clone();
         self.needs_redraw = true;
     }
@@ -501,12 +583,24 @@ impl App {
         }
     }
 
+    /// Accumulate a pointer drag delta without resolving until presentation.
+    fn queue_drag(&mut self, dx: f32, dy: f32) {
+        self.pose.apply_drag(dx, dy, self.height as f32);
+        self.needs_redraw = true;
+    }
+
+    /// Accumulate a scroll wheel delta without resolving until presentation.
+    fn queue_wheel(&mut self, scroll: f32) {
+        self.pose.apply_wheel(scroll);
+        self.needs_redraw = true;
+    }
+
     /// Resolve each input against the accepted pose, discarding blocked movement.
     fn apply_camera(&mut self) {
         if let Some(session) = &mut self.session {
             session.set_constrained_look(self.clamp_enabled);
-            match self.pose.constrain(session) {
-                Ok(()) => self.coverage_error_reported = false,
+            match self.pose.resolve(session, None) {
+                Ok(_) => self.coverage_error_reported = false,
                 Err(error) => {
                     if !self.coverage_error_reported {
                         eprintln!("Coverage unavailable; preview remains unconstrained: {error}");
@@ -895,8 +989,7 @@ impl ApplicationHandler for App {
                 {
                     let dx = (position.x - prev_x) as f32;
                     let dy = (position.y - prev_y) as f32;
-                    self.pose.apply_drag(dx, dy, self.height as f32);
-                    self.needs_redraw = true;
+                    self.queue_drag(dx, dy);
                 }
                 self.last_mouse_pos = Some((position.x, position.y));
             }
@@ -909,8 +1002,7 @@ impl ApplicationHandler for App {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
                     winit::event::MouseScrollDelta::PixelDelta(pos) => (pos.y / 30.0) as f32,
                 };
-                self.pose.apply_wheel(scroll);
-                self.needs_redraw = true;
+                self.queue_wheel(scroll);
             }
             WindowEvent::RedrawRequested => {
                 if !self.needs_redraw {
@@ -941,20 +1033,42 @@ impl ApplicationHandler for App {
                     });
 
                 let render = self.pose.current_pose();
-                let pts_us = self
-                    .recording_clock
-                    .as_mut()
-                    .map(RecordingClock::next_pts_us);
+                let recording_certified = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !self.clamp_enabled || self.pose.is_certified(session));
+                let deliver_recording = self.recording_clock.is_some() && recording_certified;
+                if self.recording_clock.is_some() && !recording_certified {
+                    if !self.recording_delivery_interrupted {
+                        eprintln!(
+                            "Recording frame delivery interrupted: pose is no longer certified for boundary clamping"
+                        );
+                        self.recording_delivery_interrupted = true;
+                    }
+                } else if deliver_recording {
+                    self.recording_delivery_interrupted = false;
+                }
+                let pts_us = if deliver_recording {
+                    self.recording_clock
+                        .as_mut()
+                        .map(RecordingClock::next_pts_us)
+                } else {
+                    None
+                };
                 let render_result = {
                     let (Some(session), Some(preview)) =
                         (self.session.as_mut(), self.preview.as_ref())
                     else {
                         return;
                     };
-                    session.present_preview_frame(preview, render, &view, pts_us)
+                    if deliver_recording {
+                        session.present_preview_frame(preview, render, &view, pts_us)
+                    } else {
+                        session.render_to_view(preview, render, &view).map(|_| ())
+                    }
                 };
                 if let Err(e) = render_result {
-                    if pts_us.is_some() {
+                    if deliver_recording {
                         eprintln!("Recording failed: {e}");
                         self.stop_recording();
                     } else {
@@ -962,7 +1076,7 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
-                if pts_us.is_some() {
+                if deliver_recording && pts_us.is_some() {
                     self.recording_frames += 1;
                 }
 
@@ -971,11 +1085,10 @@ impl ApplicationHandler for App {
             _ => {}
         }
 
-        if self.needs_redraw {
-            self.apply_camera();
-            if let Some(w) = &self.window {
-                w.request_redraw();
-            }
+        if self.needs_redraw
+            && let Some(w) = &self.window
+        {
+            w.request_redraw();
         }
     }
 
@@ -1070,6 +1183,308 @@ fn advance_playback_clock(
     } else {
         Some(next)
     }
+}
+
+/// Exclusively reserved attempt-specific private staging directory and temporary recording
+/// file holding an open handle plus OS identity metadata so the OS cannot reuse its inode
+/// while active (Unix) or rename/delete it while open (Windows), and neither publication nor
+/// cleanup can act on an unrelated replacement file.
+struct ReservedTempRecording {
+    staging_dir: PathBuf,
+    path: PathBuf,
+    _file: Option<std::fs::File>,
+    #[cfg(unix)]
+    file_id: (u64, u64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecordingStopOutcome {
+    Published(PathBuf),
+    DiscardedEmpty,
+    FinalizationFailed {
+        error: String,
+        preserved: Option<PathBuf>,
+    },
+    PublishFailed {
+        error: String,
+        preserved: Option<PathBuf>,
+    },
+}
+
+/// Reserve an exclusively created private staging directory (`0700` on Unix) containing an
+/// exclusively created `recording.mp4` file so cleanup and publication can only ever operate
+/// on this attempt's own file.
+fn reserve_temp_recording_path(
+    dir: &Path,
+    epoch_secs: u64,
+) -> std::io::Result<ReservedTempRecording> {
+    use std::fs::{DirBuilder, OpenOptions};
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let pid = std::process::id();
+    for _ in 0..10_000 {
+        let seq = RECORDING_ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staging_dir = dir.join(format!(".reco_recording_{epoch_secs}_{pid}_{seq}.tmp"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut dir_builder = DirBuilder::new();
+        #[cfg(unix)]
+        dir_builder.mode(0o700);
+        match dir_builder.create(&staging_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+
+        let candidate = staging_dir.join("recording.mp4");
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        // On Windows, omit FILE_SHARE_DELETE so external actors cannot rename or unlink
+        // our staging file while the handle stays open, while still letting FFmpeg write it.
+        #[cfg(windows)]
+        opts.share_mode(0x3); // FILE_SHARE_READ | FILE_SHARE_WRITE
+        match opts.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                let file_id = match file.metadata() {
+                    Ok(meta) => (meta.dev(), meta.ino()),
+                    Err(err) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate);
+                        let _ = std::fs::remove_dir(&staging_dir);
+                        return Err(err);
+                    }
+                };
+                return Ok(ReservedTempRecording {
+                    staging_dir,
+                    path: candidate,
+                    #[cfg(unix)]
+                    file_id,
+                    _file: Some(file),
+                });
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir(&staging_dir);
+                return Err(err);
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not reserve a unique temporary recording staging directory",
+    ))
+}
+
+/// Verify that `path` still refers to the exact regular file originally created for `temp`.
+///
+/// On Unix, compares kernel `(dev, ino)` identity against the open reservation handle.
+/// On non-Unix platforms (where `_file` holds a non-delete-shared handle on Windows),
+/// verifies the regular file still exists at `path` without using weak `(len, created)`
+/// heuristics for destructive destination rollback.
+fn path_matches_reserved_temp(temp: &ReservedTempRecording, path: &Path) -> bool {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        (meta.dev(), meta.ino()) == temp.file_id
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = temp;
+        true
+    }
+}
+
+/// Check whether strong OS file identity proves that two paths refer to the same regular file.
+///
+/// Returns `false` on non-Unix platforms so destructive rollback never unlinks a public
+/// destination without kernel-guaranteed file identity.
+fn paths_provably_same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+            return false;
+        };
+        ma.is_file() && mb.is_file() && (ma.dev(), ma.ino()) == (mb.dev(), mb.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+/// Remove `candidate` as a rollback ONLY when strong OS identity proves it is the unwanted
+/// hard link to a swapped temp path (never unlink an unverified or unrelated public file).
+fn rollback_candidate_if_provably_swapped(candidate: &Path, same_file_proven: bool) {
+    if same_file_proven {
+        let _ = std::fs::remove_file(candidate);
+    }
+}
+
+/// Unlink `temp.path` only if it still refers to the exact file created by this recording
+/// attempt, then remove the private staging directory if it is now empty.
+fn cleanup_owned_temp(temp: &mut ReservedTempRecording) {
+    let matches = path_matches_reserved_temp(temp, &temp.path);
+    // Drop the open handle before unlinking on Windows (where FILE_SHARE_DELETE is omitted).
+    #[cfg(windows)]
+    let _ = temp._file.take();
+    if matches {
+        let _ = std::fs::remove_file(&temp.path);
+    }
+    // `remove_dir` only removes an empty directory, so any foreign file placed in the
+    // directory is never deleted.
+    let _ = std::fs::remove_dir(&temp.staging_dir);
+}
+
+/// Gate recording publication on sink finalization, discarding only owned 0-frame temp files
+/// and atomically publishing completed recordings without ever overwriting an existing file
+/// or publishing a replaced temp path.
+fn complete_recording_stop(
+    temp: &mut ReservedTempRecording,
+    dir: &Path,
+    epoch_secs: u64,
+    recording_frames: u64,
+    finish_result: Result<(), String>,
+) -> RecordingStopOutcome {
+    complete_recording_stop_with_linker(
+        temp,
+        dir,
+        epoch_secs,
+        recording_frames,
+        finish_result,
+        |src, dst| std::fs::hard_link(src, dst),
+    )
+}
+
+fn complete_recording_stop_with_linker<F>(
+    temp: &mut ReservedTempRecording,
+    dir: &Path,
+    epoch_secs: u64,
+    recording_frames: u64,
+    finish_result: Result<(), String>,
+    mut link_fn: F,
+) -> RecordingStopOutcome
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    if let Err(error) = finish_result {
+        if recording_frames == 0 {
+            cleanup_owned_temp(temp);
+            return RecordingStopOutcome::FinalizationFailed {
+                error,
+                preserved: None,
+            };
+        }
+        let preserved = path_matches_reserved_temp(temp, &temp.path).then(|| temp.path.clone());
+        if preserved.is_none() {
+            let _ = std::fs::remove_dir(&temp.staging_dir);
+        }
+        return RecordingStopOutcome::FinalizationFailed { error, preserved };
+    }
+
+    if recording_frames == 0 {
+        cleanup_owned_temp(temp);
+        return RecordingStopOutcome::DiscardedEmpty;
+    }
+
+    for suffix in 0_u32..10_000 {
+        // Re-verify reserved source identity before EVERY hard-link attempt (including retries
+        // after `AlreadyExists`) so a mid-loop swap can never publish unrelated content.
+        if !path_matches_reserved_temp(temp, &temp.path) {
+            let _ = std::fs::remove_dir(&temp.staging_dir);
+            return RecordingStopOutcome::PublishFailed {
+                error: "temporary recording file was missing or replaced before publication".into(),
+                preserved: None,
+            };
+        }
+        let name = if suffix == 0 {
+            format!("reco_recording_{epoch_secs}.mp4")
+        } else {
+            format!("reco_recording_{epoch_secs}_{suffix}.mp4")
+        };
+        let candidate = dir.join(name);
+        match link_fn(&temp.path, &candidate) {
+            Ok(()) => {
+                if path_matches_reserved_temp(temp, &candidate) {
+                    cleanup_owned_temp(temp);
+                    return RecordingStopOutcome::Published(candidate);
+                }
+                if path_matches_reserved_temp(temp, &temp.path) {
+                    // Our reserved temp file was never swapped, so `hard_link` linked our
+                    // recording and an external actor subsequently replaced `candidate` with
+                    // an unrelated file Y (which may have overwritten our link). Never unlink
+                    // `candidate` AND never unlink `temp.path`; retry under the next suffix!
+                    continue;
+                }
+                // Source WAS swapped mid-`hard_link`. Roll back `candidate` ONLY when strong
+                // OS identity proves it is the unwanted link to the swapped `temp.path`.
+                rollback_candidate_if_provably_swapped(
+                    &candidate,
+                    paths_provably_same_file(&temp.path, &candidate),
+                );
+                let _ = std::fs::remove_dir(&temp.staging_dir);
+                return RecordingStopOutcome::PublishFailed {
+                    error: "published link identity did not match reserved recording".into(),
+                    preserved: None,
+                };
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                // Never fall back to an overwriting rename or create an empty public file;
+                // preserve the completed temp file only if our identity check still holds.
+                let preserved =
+                    path_matches_reserved_temp(temp, &temp.path).then(|| temp.path.clone());
+                if preserved.is_none() {
+                    let _ = std::fs::remove_dir(&temp.staging_dir);
+                }
+                return RecordingStopOutcome::PublishFailed {
+                    error: err.to_string(),
+                    preserved,
+                };
+            }
+        }
+    }
+    let preserved = path_matches_reserved_temp(temp, &temp.path).then(|| temp.path.clone());
+    if preserved.is_none() {
+        let _ = std::fs::remove_dir(&temp.staging_dir);
+    }
+    RecordingStopOutcome::PublishFailed {
+        error: "could not find an unused final recording filename".into(),
+        preserved,
+    }
+}
+
+/// Verify that recording delivery is allowed before opening an encoder.
+fn check_recording_certified(
+    session: &mut Session,
+    pose: &mut PoseControl,
+    clamp_enabled: bool,
+) -> Result<(), String> {
+    session.set_constrained_look(clamp_enabled);
+    if !clamp_enabled {
+        return Ok(());
+    }
+    if let Err(err) = pose.resolve(session, None) {
+        return Err(format!(
+            "coverage boundary clamping is unavailable ({err}); press C to disable clamping"
+        ));
+    }
+    if !pose.is_certified(session) {
+        return Err("current pose is not certified for boundary clamping".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1169,6 +1584,562 @@ mod tests {
         assert_eq!(
             advance_playback_clock(clock, start + period * 2, period),
             Some(start + period * 2)
+        );
+    }
+
+    #[test]
+    fn recording_gate_rejects_unavailable_coverage_before_opening_encoder() {
+        use reco_core::calibration::{Calibration, Framing, Lens};
+        use reco_core::projection::Cylinder;
+        use reco_core::render::viewport::ViewportSize;
+        use reco_core::stitch::{CpuExecutor, Executor};
+
+        let cal = Calibration::new(
+            vec![Lens::flat(128, 64)],
+            Cylinder::symmetric_deg(180.0, 90.0),
+            Framing::default(),
+        );
+        let mut exec = CpuExecutor::new(
+            cal,
+            ViewportSize {
+                width: 128,
+                height: 64,
+            },
+            vec![(128, 64)],
+            false,
+        )
+        .unwrap();
+        exec.set_output_chart_override(Some(reco_core::projection::SphericalMap::Cylinder(
+            Cylinder::symmetric_deg(360.0, 90.0),
+        )))
+        .unwrap();
+        let mut session = Session::with_executor(Executor::Cpu(Box::new(exec)));
+        let mut pose = PoseControl::new(PoseControlConfig::default()).unwrap();
+
+        // Clamped recording must be refused when coverage cannot be certified.
+        let err = check_recording_certified(&mut session, &mut pose, true)
+            .expect_err("uncertified coverage must block recording start");
+        assert!(err.contains("unavailable"), "unexpected error: {err}");
+
+        // Disabling clamping explicitly allows recording.
+        check_recording_certified(&mut session, &mut pose, false)
+            .expect("unclamped recording should be permitted");
+
+        // Clearing the incompatible chart override allows certified clamped recording.
+        session.set_output_chart_override(None).unwrap();
+        check_recording_certified(&mut session, &mut pose, true)
+            .expect("certified clamped recording should succeed");
+        assert!(pose.is_certified(&session));
+    }
+
+    #[test]
+    fn same_second_and_renamed_replacement_recordings_survive_empty_recording_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "reco_cli_recording_path_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = DirGuard(dir.clone());
+        let epoch = 1_700_000_000_u64;
+
+        // Recording A opens an attempt-specific temp file with 0 frames.
+        let mut temp_a = reserve_temp_recording_path(&dir, epoch).unwrap();
+        assert!(temp_a.path.exists());
+
+        // Recording B finishes in the same second and publishes to the primary filename;
+        // its private staging directory is removed cleanly after publication.
+        let mut temp_b = reserve_temp_recording_path(&dir, epoch).unwrap();
+        assert_ne!(temp_a.path, temp_b.path);
+        assert!(temp_b.staging_dir.is_dir());
+        std::fs::write(&temp_b.path, b"recording-b").unwrap();
+        let final_b = match complete_recording_stop(&mut temp_b, &dir, epoch, 10, Ok(())) {
+            RecordingStopOutcome::Published(path) => path,
+            other => panic!("expected Published for recording B, got {other:?}"),
+        };
+        assert!(!temp_b.path.exists());
+        assert!(!temp_b.staging_dir.exists());
+        assert_eq!(final_b, dir.join(format!("reco_recording_{epoch}.mp4")));
+
+        // User renames recording B, and recording C reuses the primary filename.
+        let moved_b = dir.join("archived_b.mp4");
+        std::fs::rename(&final_b, &moved_b).unwrap();
+        let mut temp_c = reserve_temp_recording_path(&dir, epoch).unwrap();
+        std::fs::write(&temp_c.path, b"recording-c").unwrap();
+        let final_c = match complete_recording_stop(&mut temp_c, &dir, epoch, 8, Ok(())) {
+            RecordingStopOutcome::Published(path) => path,
+            other => panic!("expected Published for recording C, got {other:?}"),
+        };
+        assert_eq!(final_c, final_b);
+
+        // Stopping empty recording A must unlink ONLY temp_a and remove its empty staging dir,
+        // leaving both moved_b and final_c intact.
+        assert_eq!(
+            complete_recording_stop(&mut temp_a, &dir, epoch, 0, Ok(())),
+            RecordingStopOutcome::DiscardedEmpty
+        );
+        assert!(!temp_a.path.exists());
+        assert!(!temp_a.staging_dir.exists());
+        assert_eq!(std::fs::read(&moved_b).unwrap(), b"recording-b");
+        assert_eq!(std::fs::read(&final_c).unwrap(), b"recording-c");
+
+        // Another same-second non-empty recording D must publish to a distinct suffixed name.
+        let mut temp_d = reserve_temp_recording_path(&dir, epoch).unwrap();
+        std::fs::write(&temp_d.path, b"recording-d").unwrap();
+        let final_d = match complete_recording_stop(&mut temp_d, &dir, epoch, 4, Ok(())) {
+            RecordingStopOutcome::Published(path) => path,
+            other => panic!("expected Published for recording D, got {other:?}"),
+        };
+        assert_ne!(final_d, final_c);
+        assert_eq!(std::fs::read(&final_c).unwrap(), b"recording-c");
+        assert_eq!(std::fs::read(&final_d).unwrap(), b"recording-d");
+    }
+
+    #[test]
+    fn recording_stop_preserves_files_on_finish_error_hard_link_error_and_moved_temp() {
+        use reco_core::calibration::{Calibration, Framing, Lens};
+        use reco_core::projection::Cylinder;
+        use reco_core::render::viewport::ViewportSize;
+        use reco_core::sink::{OutputFrame, OutputSink, SinkError};
+        use reco_core::stitch::{CpuExecutor, Executor};
+
+        let dir = std::env::temp_dir().join(format!(
+            "reco_cli_recording_errors_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = DirGuard(dir.clone());
+        let epoch = 1_700_000_001_u64;
+
+        // 1. Mock sink whose `finish()` fails must NOT publish an incomplete recording.
+        use reco_core::sink::{PixelFormat, SinkInput};
+        struct FailingFinishSink;
+        impl OutputSink for FailingFinishSink {
+            fn name(&self) -> &str {
+                "failing-finish-sink"
+            }
+            fn wants(&self) -> SinkInput {
+                SinkInput::CpuBytes(PixelFormat::Nv12)
+            }
+            fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), SinkError> {
+                Err(SinkError::Finish {
+                    reason: "muxer trailer write failed".into(),
+                })
+            }
+        }
+        let cal = Calibration::new(
+            vec![Lens::flat(64, 36)],
+            Cylinder::symmetric_deg(180.0, 90.0),
+            Framing::default(),
+        );
+        let exec = CpuExecutor::new(
+            cal,
+            ViewportSize {
+                width: 64,
+                height: 36,
+            },
+            vec![(64, 36)],
+            false,
+        )
+        .unwrap();
+        let mut session = Session::with_executor(Executor::Cpu(Box::new(exec)));
+        session
+            .add_sink(Box::new(FailingFinishSink), SinkOptions::threaded(1))
+            .unwrap();
+
+        let mut temp_fail = reserve_temp_recording_path(&dir, epoch).unwrap();
+        std::fs::write(&temp_fail.path, b"partial-mp4-data").unwrap();
+        let finish_res = session.finish_sinks().map_err(|e| e.to_string());
+        assert!(finish_res.is_err());
+        let outcome = complete_recording_stop(&mut temp_fail, &dir, epoch, 12, finish_res);
+        assert!(
+            matches!(
+                outcome,
+                RecordingStopOutcome::FinalizationFailed {
+                    preserved: Some(ref p),
+                    ..
+                } if p == &temp_fail.path
+            ),
+            "expected preserved temp file on finish error, got {outcome:?}"
+        );
+        assert!(!dir.join(format!("reco_recording_{epoch}.mp4")).exists());
+        assert_eq!(std::fs::read(&temp_fail.path).unwrap(), b"partial-mp4-data");
+
+        // 2. When `hard_link` fails (e.g. Unsupported / cross-device), never overwrite an
+        // existing final file or leave an empty public `.mp4`; preserve the temp file.
+        let existing_public = dir.join(format!("reco_recording_{epoch}.mp4"));
+        std::fs::write(&existing_public, b"existing-final").unwrap();
+        let mut temp_nolink = reserve_temp_recording_path(&dir, epoch).unwrap();
+        std::fs::write(&temp_nolink.path, b"completed-but-unlinked").unwrap();
+        let nolink_outcome = complete_recording_stop_with_linker(
+            &mut temp_nolink,
+            &dir,
+            epoch,
+            24,
+            Ok(()),
+            |_src, _dst| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "no hard links",
+                ))
+            },
+        );
+        assert!(
+            matches!(
+                nolink_outcome,
+                RecordingStopOutcome::PublishFailed {
+                    preserved: Some(ref p),
+                    ..
+                } if p == &temp_nolink.path
+            ),
+            "expected PublishFailed preserving temp file, got {nolink_outcome:?}"
+        );
+        assert_eq!(std::fs::read(&existing_public).unwrap(), b"existing-final");
+        assert!(!dir.join(format!("reco_recording_{epoch}_1.mp4")).exists());
+        assert_eq!(
+            std::fs::read(&temp_nolink.path).unwrap(),
+            b"completed-but-unlinked"
+        );
+
+        // 3-8 exercise Unix open-file unlink/rename replacement semantics; on Windows,
+        // omitting `FILE_SHARE_DELETE` prevents external deletion/rename while the handle
+        // is live (verified in the `#[cfg(windows)]` block below).
+        #[cfg(unix)]
+        {
+            // 3. Unlink + immediate recreate (inode-reuse stress across 10 trials): keeping the
+            // reservation File handle open prevents inode reuse, so 0-frame cleanup never deletes
+            // a replacement file placed at the same path.
+            for trial in 0..10 {
+                let mut temp_unlinked = reserve_temp_recording_path(&dir, epoch).unwrap();
+                std::fs::remove_file(&temp_unlinked.path).unwrap();
+                let payload = format!("replacement-after-unlink-{trial}");
+                std::fs::write(&temp_unlinked.path, payload.as_bytes()).unwrap();
+                assert_eq!(
+                    complete_recording_stop(&mut temp_unlinked, &dir, epoch, 0, Ok(())),
+                    RecordingStopOutcome::DiscardedEmpty
+                );
+                assert_eq!(
+                    std::fs::read(&temp_unlinked.path).unwrap(),
+                    payload.as_bytes(),
+                    "trial {trial}: 0-frame cleanup deleted replacement file after unlink+recreate"
+                );
+            }
+
+            // 4. Renamed + replaced temp file during non-empty publish must NOT publish
+            // unrelated replacement content or delete the replacement file.
+            let epoch_replaced = epoch + 1;
+            let mut temp_replaced = reserve_temp_recording_path(&dir, epoch_replaced).unwrap();
+            std::fs::write(&temp_replaced.path, b"real-recording-bytes").unwrap();
+            let relocated = dir.join("relocated_nonempty_temp.mp4");
+            std::fs::rename(&temp_replaced.path, &relocated).unwrap();
+            std::fs::write(&temp_replaced.path, b"unrelated-replacement-content").unwrap();
+            let replaced_outcome =
+                complete_recording_stop(&mut temp_replaced, &dir, epoch_replaced, 15, Ok(()));
+            assert!(
+                matches!(
+                    replaced_outcome,
+                    RecordingStopOutcome::PublishFailed {
+                        preserved: None,
+                        ..
+                    }
+                ),
+                "replaced temp path must fail conservatively without publishing: {replaced_outcome:?}"
+            );
+            assert!(
+                !dir.join(format!("reco_recording_{epoch_replaced}.mp4"))
+                    .exists()
+            );
+            assert_eq!(
+                std::fs::read(&temp_replaced.path).unwrap(),
+                b"unrelated-replacement-content"
+            );
+            assert_eq!(std::fs::read(&relocated).unwrap(), b"real-recording-bytes");
+
+            // 5. Temp swapped AFTER `AlreadyExists` on first link attempt must be caught on
+            // the `_1.mp4` retry pre-check and never create a public `_1.mp4`.
+            let epoch_retry = epoch + 2;
+            let existing_retry = dir.join(format!("reco_recording_{epoch_retry}.mp4"));
+            std::fs::write(&existing_retry, b"first-recording").unwrap();
+            let mut temp_retry = reserve_temp_recording_path(&dir, epoch_retry).unwrap();
+            std::fs::write(&temp_retry.path, b"second-recording").unwrap();
+            let relocated_retry = dir.join("relocated_retry_temp.mp4");
+            let mut attempts = 0_usize;
+            let retry_outcome = complete_recording_stop_with_linker(
+                &mut temp_retry,
+                &dir,
+                epoch_retry,
+                10,
+                Ok(()),
+                |src, dst| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        let err = std::fs::hard_link(src, dst).unwrap_err();
+                        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+                        // Simulate swap occurring between `AlreadyExists` and the `_1.mp4` retry.
+                        std::fs::rename(src, &relocated_retry).unwrap();
+                        std::fs::write(src, b"swapped-before-retry").unwrap();
+                        return Err(err);
+                    }
+                    std::fs::hard_link(src, dst)
+                },
+            );
+            assert_eq!(attempts, 1, "retry pre-check must abort before second link");
+            assert!(matches!(
+                retry_outcome,
+                RecordingStopOutcome::PublishFailed {
+                    preserved: None,
+                    ..
+                }
+            ));
+            assert!(
+                !dir.join(format!("reco_recording_{epoch_retry}_1.mp4"))
+                    .exists()
+            );
+            assert_eq!(std::fs::read(&existing_retry).unwrap(), b"first-recording");
+            assert_eq!(
+                std::fs::read(&temp_retry.path).unwrap(),
+                b"swapped-before-retry"
+            );
+
+            // 6. If a swap races AFTER pre-check and BEFORE `hard_link` completes, post-link
+            // identity verification must roll back the newly created public link cleanly.
+            let epoch_race = epoch + 3;
+            let mut temp_race = reserve_temp_recording_path(&dir, epoch_race).unwrap();
+            std::fs::write(&temp_race.path, b"legit-recording").unwrap();
+            let relocated_race = dir.join("relocated_race_temp.mp4");
+            let race_outcome = complete_recording_stop_with_linker(
+                &mut temp_race,
+                &dir,
+                epoch_race,
+                10,
+                Ok(()),
+                |src, dst| {
+                    std::fs::rename(src, &relocated_race).unwrap();
+                    std::fs::write(src, b"raced-unrelated-content").unwrap();
+                    std::fs::hard_link(src, dst)
+                },
+            );
+            assert!(matches!(
+                race_outcome,
+                RecordingStopOutcome::PublishFailed {
+                    preserved: None,
+                    ..
+                }
+            ));
+            assert!(
+                !dir.join(format!("reco_recording_{epoch_race}.mp4"))
+                    .exists(),
+                "post-link mismatch must roll back newly created public link"
+            );
+            assert_eq!(
+                std::fs::read(&temp_race.path).unwrap(),
+                b"raced-unrelated-content"
+            );
+            assert_eq!(std::fs::read(&relocated_race).unwrap(), b"legit-recording");
+
+            // 7. If `hard_link` succeeds for our untouched reserved file and an external actor
+            // immediately overwrites `candidate` with unrelated file Y (dropping our first link),
+            // NEVER unlink Y AND NEVER unlink `temp.path` — retry publication under `_1.mp4` so
+            // BOTH Y and our completed recording survive intact!
+            let epoch_ext = epoch + 4;
+            let mut temp_ext = reserve_temp_recording_path(&dir, epoch_ext).unwrap();
+            std::fs::write(&temp_ext.path, b"published-recording").unwrap();
+            let external_y_src = dir.join("external_y_source.mp4");
+            std::fs::write(&external_y_src, b"external-replacement-Y").unwrap();
+            let mut ext_calls = 0_usize;
+            let ext_outcome = complete_recording_stop_with_linker(
+                &mut temp_ext,
+                &dir,
+                epoch_ext,
+                10,
+                Ok(()),
+                |src, dst| {
+                    ext_calls += 1;
+                    std::fs::hard_link(src, dst)?;
+                    if ext_calls == 1 {
+                        // Simulate external actor atomically renaming unrelated file Y OVER `dst`.
+                        std::fs::rename(&external_y_src, dst)?;
+                    }
+                    Ok(())
+                },
+            );
+            let first_ext_path = dir.join(format!("reco_recording_{epoch_ext}.mp4"));
+            let retry_ext_path = dir.join(format!("reco_recording_{epoch_ext}_1.mp4"));
+            assert_eq!(
+                ext_outcome,
+                RecordingStopOutcome::Published(retry_ext_path.clone())
+            );
+            assert_eq!(
+                std::fs::read(&first_ext_path).unwrap(),
+                b"external-replacement-Y",
+                "external file Y must remain untouched"
+            );
+            assert_eq!(
+                std::fs::read(&retry_ext_path).unwrap(),
+                b"published-recording",
+                "completed recording must survive and publish under the next unique suffix"
+            );
+            assert!(!temp_ext.staging_dir.exists());
+
+            // 8. If the temp file was moved away before publish leaving an empty staging dir,
+            // the missing-temp failure path cleans up the empty staging directory.
+            let epoch_missing = epoch + 5;
+            let mut temp_missing = reserve_temp_recording_path(&dir, epoch_missing).unwrap();
+            std::fs::write(&temp_missing.path, b"moved-out-bytes").unwrap();
+            let moved_out = dir.join("moved_out_before_publish.mp4");
+            std::fs::rename(&temp_missing.path, &moved_out).unwrap();
+            let missing_outcome =
+                complete_recording_stop(&mut temp_missing, &dir, epoch_missing, 10, Ok(()));
+            assert!(matches!(
+                missing_outcome,
+                RecordingStopOutcome::PublishFailed {
+                    preserved: None,
+                    ..
+                }
+            ));
+            assert!(
+                !temp_missing.staging_dir.exists(),
+                "empty staging directory should be cleaned up on missing-temp failure"
+            );
+            assert_eq!(std::fs::read(&moved_out).unwrap(), b"moved-out-bytes");
+        }
+
+        #[cfg(windows)]
+        {
+            // On Windows, omitting FILE_SHARE_DELETE prevents external actors from unlinking
+            // or renaming the staging file while the reservation handle is live, and stopping
+            // a 0-frame recording releases the handle and cleans up the temp file + staging dir.
+            let epoch_win = epoch + 1;
+            let mut temp_win = reserve_temp_recording_path(&dir, epoch_win).unwrap();
+            let relocated_win = dir.join("relocated_win_temp.mp4");
+            assert!(
+                std::fs::remove_file(&temp_win.path).is_err(),
+                "Windows reservation handle must block external deletion while live"
+            );
+            assert!(
+                std::fs::rename(&temp_win.path, &relocated_win).is_err(),
+                "Windows reservation handle must block external rename while live"
+            );
+            assert_eq!(
+                complete_recording_stop(&mut temp_win, &dir, epoch_win, 0, Ok(())),
+                RecordingStopOutcome::DiscardedEmpty
+            );
+            assert!(!temp_win.path.exists());
+            assert!(!temp_win.staging_dir.exists());
+        }
+
+        // 9. Without proven OS file identity (non-Unix fallback or unrelated candidate),
+        // rollback must NEVER destructively unlink a public destination file.
+        let unverified_public = dir.join("unverified_public.mp4");
+        std::fs::write(&unverified_public, b"do-not-delete").unwrap();
+        rollback_candidate_if_provably_swapped(&unverified_public, false);
+        assert_eq!(std::fs::read(&unverified_public).unwrap(), b"do-not-delete");
+    }
+
+    #[test]
+    fn queued_opposite_wall_drags_coalesce_to_zero_net_drift_before_redraw() {
+        use reco_core::calibration::{Calibration, Framing, Lens};
+        use reco_core::geometry::RenderPose;
+        use reco_core::projection::Cylinder;
+        use reco_core::render::viewport::ViewportSize;
+        use reco_core::stitch::{CpuExecutor, Executor};
+
+        let cal = Calibration::new(
+            vec![Lens::flat(1920, 1080)],
+            Cylinder::symmetric_deg(180.0, 90.0),
+            Framing::default(),
+        );
+        let exec = CpuExecutor::new(
+            cal.clone(),
+            ViewportSize {
+                width: 1920,
+                height: 1080,
+            },
+            vec![(1920, 1080)],
+            false,
+        )
+        .unwrap();
+        let session = Session::with_executor(Executor::Cpu(Box::new(exec)));
+
+        let mut app = App {
+            preview: None,
+            source: None,
+            decoder_cleanup: reco_io::DecoderCleanup::default(),
+            session: Some(session),
+            surface: None,
+            window: None,
+            surface_format: reco_core::wgpu::TextureFormat::Bgra8UnormSrgb,
+            alpha_mode: reco_core::wgpu::CompositeAlphaMode::Auto,
+            spec: reco_io::SourceSpec::files(vec![PathBuf::from("dummy.mp4")]).unwrap(),
+            cal,
+            width: 1920,
+            height: 1080,
+            pending_resize: None,
+            pose: PoseControl::new(PoseControlConfig {
+                invert_drag_x: true,
+                invert_drag_y: false,
+                ..PoseControlConfig::default()
+            })
+            .unwrap(),
+            frame_count: 0,
+            playing: false,
+            needs_redraw: false,
+            frame_duration: Duration::ZERO,
+            last_frame_time: Instant::now(),
+            mouse_dragging: false,
+            last_mouse_pos: None,
+            rig_tilt: 0.0,
+            rig_roll: 0.0,
+            color_preset: Default::default(),
+            color_match: Default::default(),
+            clamp_enabled: true,
+            failure: None,
+            coverage_error_reported: false,
+            interrupted: Arc::new(AtomicBool::new(false)),
+            recording_clock: None,
+            recording_temp: None,
+            recording_epoch: 0,
+            recording_frames: 0,
+            recording_delivery_interrupted: false,
+            fps: 0.0,
+            total_frames: None,
+            pending_seek: None,
+        };
+
+        // Anchor directly on the right cylinder wall.
+        app.pose.set_pose(RenderPose {
+            yaw: 2.0,
+            pitch: 0.0,
+            fov_degrees: 30.0,
+        });
+        app.apply_camera();
+        let wall_pose = app.pose.current_pose();
+
+        // Two opposite drags before RedrawRequested must coalesce to zero net drift.
+        app.queue_drag(100.0, 0.0);
+        app.queue_drag(-100.0, 0.0);
+        assert!(app.needs_redraw);
+        app.apply_camera();
+        assert!(
+            (app.pose.current_pose().yaw - wall_pose.yaw).abs() < 1e-6,
+            "opposite pre-redraw drags drifted at wall: before={wall_pose:?} after={:?}",
+            app.pose.current_pose()
         );
     }
 }

@@ -1040,6 +1040,10 @@ impl GpuExecutor {
         Ok(())
     }
 
+    pub(crate) fn has_output_chart_override(&self) -> bool {
+        self.output_chart_override.is_some()
+    }
+
     pub(crate) fn set_camera_rotations(&mut self, rotations: &[i32]) -> Result<(), PipelineError> {
         let subsampled = matches!(
             self.input_format,
