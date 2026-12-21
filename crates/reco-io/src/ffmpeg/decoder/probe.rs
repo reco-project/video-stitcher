@@ -509,6 +509,31 @@ impl FrameGrid {
         (i128::from(elapsed) * self.divisor - count * self.period).abs() < self.divisor
     }
 
+    // The tail ends at the verified frame count. Allow one small jump
+    // anywhere after the prefix, including before the tail seek landed.
+    fn fits_late_gap(&self, first: i64, tail: &[i64], frames: i64, ticks: i64) -> bool {
+        const MAX_MISSING: i128 = 4;
+        let frames = i128::from(frames);
+        let total = (i128::from(ticks) * self.divisor + self.period / 2) / self.period;
+        let missing = total - frames;
+        if !(1..=MAX_MISSING).contains(&missing) || !self.matches(total, ticks as u64) {
+            return false;
+        }
+        let mut shift = 0;
+        for (i, &ts) in tail.iter().enumerate() {
+            let frame = frames - tail.len() as i128 + i as i128;
+            let elapsed = ts.abs_diff(first);
+            if shift == 0 && self.matches(frame, elapsed) {
+                continue;
+            }
+            shift = missing;
+            if !self.matches(frame + shift, elapsed) {
+                return false;
+            }
+        }
+        shift == missing
+    }
+
     // Anchor every timestamp to the first so rounding cannot accumulate.
     // Normally only one skip is credible. With an unknown frame count, a
     // truncated final reference group can lack several non-adjacent B-frames.
@@ -561,54 +586,65 @@ pub(super) fn probe_frame_rate(
     let Ok(sample) = input(path) else {
         return FrameRateProbe::Unprobed;
     };
-    packet_frame_rate(&stream, sample, average)
+    packet_frame_rate(context, &stream, sample, average)
 }
 
-fn duration_rate(stream: &ffmpeg::Stream<'_>) -> Option<ffmpeg::Rational> {
-    let tb = stream.time_base();
-    if stream.frames() <= 0 || stream.duration() <= 0 || tb.0 <= 0 || tb.1 <= 0 {
+// Reordering can leave the advertised decode duration short of even the
+// last presentation timestamp. Only extrapolate a stable final cadence
+// within the reorder window, never a lone interval across a gap.
+fn reordered_span(tail: &[i64], first: i64, end: i64) -> Option<i64> {
+    let [.., a, b, c, last] = *tail else {
+        return None;
+    };
+    let step = last.checked_sub(c)?;
+    if step <= 0
+        || c.checked_sub(b)? != step
+        || b.checked_sub(a)? != step
+        || end > last
+        || last.checked_sub(end)? > step.saturating_mul(REORDER_TAIL as i64)
+    {
         return None;
     }
-    let fps = stream.frames() as f64 / (stream.duration() as f64 * f64::from(tb));
-    Some(ffmpeg::Rational::from(fps)).filter(is_plausible_rate)
+    last.checked_sub(first)?.checked_add(step)
 }
 
-// A decode-order average can disagree with the presentation span. Verify the
-// advertised end on the disposable input, including B-frames after the last
-// reference packet. A failed seek or an exhausted packet budget proves nothing.
-fn tail_end(
+// Allow interleaved tracks without letting an input with no video run forever.
+const MAX_PACKETS_PER_PROBE: usize = 16_384;
+
+fn tail_pts(
     sample: &mut ffmpeg::format::context::Input,
     index: usize,
-    end: i64,
-    budget: impl Iterator<Item = usize>,
-) -> Option<i64> {
+    target: i64,
+) -> Option<Vec<i64>> {
+    const MAX_VIDEO_PACKETS: usize = 1024;
     // SAFETY: sample is exclusively borrowed and the stream index was observed
     // while reading its prefix. The seek target is in that stream's time base.
     let status = unsafe {
         ffi::av_seek_frame(
             sample.as_mut_ptr(),
             index as i32,
-            end - 1,
+            target,
             ffi::AVSEEK_FLAG_BACKWARD,
         )
     };
     if status < 0 {
         return None;
     }
-    let mut latest = i64::MIN;
-    let mut duration = 0;
-    for _ in budget {
+    let mut pts = Vec::new();
+    for _ in 0..MAX_PACKETS_PER_PROBE {
         let mut packet = ffmpeg::Packet::empty();
         match packet.read(sample) {
             Ok(()) if packet.stream() == index => {
-                let ts = packet.pts()?;
-                if ts > latest {
-                    latest = ts;
-                    duration = packet.duration();
+                if pts.len() == MAX_VIDEO_PACKETS {
+                    return None;
                 }
+                pts.push(packet.pts()?);
             }
             Ok(()) => {}
-            Err(ffmpeg::Error::Eof) if duration > 0 => return latest.checked_add(duration),
+            Err(ffmpeg::Error::Eof) if pts.len() >= 2 => {
+                pts.sort_unstable();
+                return Some(pts);
+            }
             Err(_) => return None,
         }
     }
@@ -616,6 +652,7 @@ fn tail_end(
 }
 
 fn packet_frame_rate(
+    context: &ffmpeg::format::context::Input,
     stream: &ffmpeg::Stream<'_>,
     mut sample: ffmpeg::format::context::Input,
     average: Option<ffmpeg::Rational>,
@@ -625,6 +662,16 @@ fn packet_frame_rate(
     if tb.0 <= 0 || tb.1 <= 0 {
         return Unprobed;
     }
+    // Fragmented movies can report only the initial moov sample count.
+    // Avoid scanning the index unless timing needs independent corroboration.
+    let exact_frames = std::cell::LazyCell::new(|| stream_full_frame_index_count(context, stream));
+    let duration_rate = |ticks: i64| {
+        if ticks <= 0 {
+            return None;
+        }
+        let fps = (*exact_frames)? as f64 / (ticks as f64 * f64::from(tb));
+        Some(ffmpeg::Rational::from(fps)).filter(is_plausible_rate)
+    };
     let codec = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
         .ok()
         .map(|ctx| ctx.frame_rate())
@@ -656,7 +703,7 @@ fn packet_frame_rate(
     let mut last_pts = i64::MIN;
     let mut last_duration = 0;
     let mut eof = false;
-    let mut packets = 0..4 * (MAX_FRAMES + REORDER_TAIL);
+    let mut packets = 0..MAX_PACKETS_PER_PROBE;
     loop {
         // Keep a lookahead packet that completes the advertised count.
         // Only a subsequent EOF confirms that the final group is intact.
@@ -681,6 +728,12 @@ fn packet_frame_rate(
                 // AVI can omit PTS even when the stream has reliable timing.
                 // DTS is not presentation order for reordered pictures.
                 let Some(ts) = packet.pts() else {
+                    if let Some(avg) = average
+                        && let Some(rate) = duration_rate(stream.duration())
+                        && (f64::from(rate) - f64::from(avg)).abs() <= FPS_TOLERANCE
+                    {
+                        return Resolved(Some(avg));
+                    }
                     return Unprobed;
                 };
                 // A new maximum starts a group in decode order. The B-frames
@@ -698,6 +751,9 @@ fn packet_frame_rate(
                 }
                 pts.push(ts);
             }
+        }
+        if !eof && packets.is_empty() {
+            return Resolved(None);
         }
         if reordered {
             pts.sort_unstable();
@@ -760,7 +816,7 @@ fn packet_frame_rate(
         } else {
             false
         };
-        if decisive || eof || window == MAX_FRAMES || packets.is_empty() {
+        if decisive || eof || window == MAX_FRAMES {
             // Without independent timing, a nominal rate may just reflect
             // rounded PTS. Each endpoint can be off by half a tick.
             if codec.is_none() && average.is_none() {
@@ -793,14 +849,39 @@ fn packet_frame_rate(
             let measured = intervals as f64 / (span as f64 * f64::from(tb));
             if !eof
                 && frames > pts.len() as i64
-                && let Some(rate) = duration_rate(stream)
-                && (f64::from(rate) - prefix_rate.map_or(measured, f64::from)).abs() > FPS_TOLERANCE
+                && !prefix_rate.is_some_and(|r| matches_stream(&FrameGrid::new(tb, r), 0))
                 && gap_rate().is_none()
+                && let Some(rate) = duration_rate(ticks)
+                && (f64::from(rate) - prefix_rate.map_or(measured, f64::from)).abs() > FPS_TOLERANCE
                 && let Some(end) = first.checked_add(ticks)
-                && tail_end(&mut sample, stream.index(), end, packets)
-                    .is_some_and(|actual| actual.abs_diff(end) <= 1)
             {
-                return Resolved(Some(rate));
+                // Seek a few frames early even when the last frame is a keyframe.
+                const SEEK_PREROLL_FRAMES: i64 = 8;
+                let preroll = (ticks / frames).max(1).saturating_mul(SEEK_PREROLL_FRAMES);
+                let target = end.saturating_sub(preroll);
+                let Some(tail) = tail_pts(&mut sample, stream.index(), target) else {
+                    // An exhausted or failed probe cannot confirm either rate.
+                    return Resolved(None);
+                };
+                // A reordered packet can carry a decode interval. Verify the
+                // final frame against observed presentation intervals instead.
+                let last = tail[tail.len() - 1];
+                if last < end
+                    && tail
+                        .windows(2)
+                        .any(|pair| pair[1].abs_diff(pair[0]).abs_diff(end.abs_diff(last)) <= 1)
+                {
+                    if let Some(prefix) = prefix_rate
+                        && (Some(prefix) == codec || prefix == stream.rate())
+                        && FrameGrid::new(tb, prefix).fits_late_gap(first, &tail, frames, ticks)
+                    {
+                        return Resolved(Some(prefix));
+                    }
+                    return Resolved(Some(rate));
+                }
+                if reordered && let Some(span) = reordered_span(&tail, first, end) {
+                    return Resolved(duration_rate(span));
+                }
             }
             if let Some(rate) = prefix_rate {
                 // With one tick per frame a dropped frame can also fit a
@@ -824,7 +905,7 @@ fn packet_frame_rate(
                 .flatten();
             if ticks > 0
                 && packet_span.is_some_and(|end| end.abs_diff(ticks as u64) <= 1)
-                && let Some(rate) = duration_rate(stream)
+                && let Some(rate) = duration_rate(ticks)
             {
                 return Resolved(Some(rate));
             }
@@ -862,12 +943,7 @@ pub(super) fn stream_frame_rate(
     stream: &ffmpeg::Stream<'_>,
     codec: Option<ffmpeg::Rational>,
 ) -> Option<ffmpeg::Rational> {
-    pick_frame_rate(
-        Some(stream.rate()),
-        Some(stream.avg_frame_rate()),
-        codec,
-        duration_rate(stream),
-    )
+    pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), codec)
 }
 
 /// A corroborated average avoids rounded nominal rates when AVI omits PTS.
@@ -875,16 +951,13 @@ fn pick_frame_rate(
     stream_r: Option<ffmpeg::Rational>,
     stream_avg: Option<ffmpeg::Rational>,
     codec: Option<ffmpeg::Rational>,
-    duration_rate: Option<ffmpeg::Rational>,
 ) -> Option<ffmpeg::Rational> {
     let codec = codec.filter(is_plausible_rate);
     let r = stream_r.filter(is_plausible_rate);
     let avg = stream_avg.filter(is_plausible_rate);
     if let (Some(nominal), Some(avg)) = (r, avg) {
-        let corroborated = [codec, duration_rate]
-            .into_iter()
-            .flatten()
-            .any(|rate| (f64::from(rate) - f64::from(avg)).abs() <= FPS_TOLERANCE);
+        let corroborated =
+            codec.is_some_and(|rate| (f64::from(rate) - f64::from(avg)).abs() <= FPS_TOLERANCE);
         if corroborated || (f64::from(avg) < 70.0 && f64::from(nominal) > 210.0) {
             return Some(avg);
         }
@@ -1025,7 +1098,7 @@ mod tests {
             ),
         ];
         for (r, avg, codec, expected) in cases {
-            assert_eq!(pick_frame_rate(r, avg, codec, None), expected);
+            assert_eq!(pick_frame_rate(r, avg, codec), expected);
         }
     }
 

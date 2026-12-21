@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, mpsc::TryRecvError};
 
+use ffmpeg_next::Rational;
 use reco_core::calibration::FrameSync;
 use reco_core::render::color::YuvMatrix;
 use reco_core::source::{
@@ -94,16 +95,26 @@ fn frame_set_count(segments: &[Option<Vec<u64>>], sync: FrameSync) -> Option<u64
 /// Maximum difference in fps between any two known chapter rates.
 pub(crate) const FPS_TOLERANCE: f64 = 0.5;
 
-fn frame_rate_mismatch(known: &mut Option<(f64, f64)>, fps: Option<f64>) -> Option<String> {
-    let fps = fps?;
-    // Compare the extremes so the tolerance holds for every pair, even if the
-    // first known rate lies between them. Unknown recordings leave this range intact.
-    let (low, high) = known.get_or_insert((fps, fps));
-    *low = low.min(fps);
-    *high = high.max(fps);
-    (*high - *low > FPS_TOLERANCE).then(|| {
+fn frame_rate_mismatch(
+    known: &mut Option<(Rational, Rational)>,
+    rate: Option<Rational>,
+) -> Option<String> {
+    let rate = rate.filter(|r| r.0 > 0 && r.1 > 0)?;
+    // Comparing extrema covers every pair, even with unknown chapters between them.
+    let (low, high) = known.get_or_insert((rate, rate));
+    if rate < *low {
+        *low = rate;
+    }
+    if rate > *high {
+        *high = rate;
+    }
+    // Keep the inclusive half-fps boundary exact even for decimal rates.
+    let difference =
+        i128::from(high.0) * i128::from(low.1) - i128::from(low.0) * i128::from(high.1);
+    (2 * difference > i128::from(low.1) * i128::from(high.1)).then(|| {
         format!(
-            "frame rate mismatch: inputs range from {low:.2} to {high:.2} fps; record all cameras at the same frame rate"
+            "frame rate mismatch: inputs range from {:.2} to {:.2} fps; record all cameras at the same frame rate",
+            f64::from(*low), f64::from(*high)
         )
     })
 }
@@ -1467,7 +1478,7 @@ fn unique_report_warnings(reports: &[RecordingInspection]) -> Vec<&str> {
 type ChainColorResult = Result<(bool, Vec<ColorMetadata>), (std::path::PathBuf, String)>;
 
 struct ProbedRecordings {
-    camera_rates: Vec<Option<ffmpeg_next::Rational>>,
+    camera_rates: Vec<Option<Rational>>,
     counts: Vec<Option<Vec<u64>>>,
     exact_counts: Vec<Vec<Option<u64>>>,
     seekable: Vec<bool>,
@@ -1521,7 +1532,7 @@ fn probe_recordings_with_first(
                             } else if m.rate.is_none() {
                                 cam_rate = None;
                             }
-                            if let Some(reason) = frame_rate_mismatch(&mut known_fps, m.rate.map(f64::from))
+                            if let Some(reason) = frame_rate_mismatch(&mut known_fps, m.rate)
                                 && cam_color.as_ref().is_some_and(Result::is_ok)
                             {
                                 cam_color = Some(Err((path.clone(), reason)));
@@ -1685,7 +1696,7 @@ fn probe_recordings_with_first(
     }
 }
 
-fn recording_rate(rate: Option<ffmpeg_next::Rational>) -> String {
+fn recording_rate(rate: Option<Rational>) -> String {
     rate.map_or_else(
         || "unknown".into(),
         |r| format!("{:.3} fps", f64::from(r.0) / f64::from(r.1)),

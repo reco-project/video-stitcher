@@ -1216,6 +1216,26 @@ fn short_mkv_chapter_uses_the_recorded_cadence() {
 }
 
 #[test]
+fn fragmented_chapter_rate_ignores_the_initial_sample_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("split.mp4");
+    write_indexed(
+        &path,
+        "libx264",
+        120,
+        60,
+        0,
+        FAST_H264,
+        &[("movflags", "frag_keyframe")],
+        (1, 60),
+        (60, 1),
+        |i| i as i64,
+        0,
+    );
+    check_chapter_rate(&dir.path().join("first.mp4"), &path, 60, 30);
+}
+
+#[test]
 fn fragmented_index_cannot_skip_the_final_frame() {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("fragmented.mp4");
@@ -1345,6 +1365,36 @@ fn chapter_rate_uses_the_full_duration_for_reordered_vfr() {
     }
 }
 
+fn write_long_vfr(
+    path: &std::path::Path,
+    timescale: &str,
+    frames: usize,
+    gop: u32,
+    final_fps: i32,
+) {
+    // Equal numbers of 20 and 60 fps frames average 30 fps in either order.
+    write_indexed(
+        path,
+        "libx264",
+        frames,
+        gop,
+        3,
+        FIXED_GOP_H264,
+        &[("video_track_timescale", timescale)],
+        (1, 60),
+        (final_fps, 1),
+        |i| {
+            let n = i as i64;
+            if final_fps == 60 {
+                (3 * n).min(n + frames as i64)
+            } else {
+                n.max(3 * n - frames as i64)
+            }
+        },
+        0,
+    );
+}
+
 #[test]
 fn chapter_rate_uses_the_full_duration_for_long_reordered_vfr() {
     let dir = tempfile::tempdir().unwrap();
@@ -1352,23 +1402,52 @@ fn chapter_rate_uses_the_full_duration_for_long_reordered_vfr() {
         for timescale in ["60", "15360"] {
             let path = dir.path().join(format!("long.{ext}"));
             for frames in [600, 300] {
-                // Equal numbers of 20 and 60 fps frames average 30 fps.
-                write_indexed(
-                    &path,
-                    "libx264",
-                    frames,
-                    30,
-                    3,
-                    FIXED_GOP_H264,
-                    &[("video_track_timescale", timescale)],
-                    (1, 60),
-                    (60, 1),
-                    |i| (3 * i).min(i + frames) as i64,
-                    0,
-                );
-                check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 31);
+                for final_fps in [60, 20] {
+                    write_long_vfr(&path, timescale, frames, 30, final_fps);
+                    check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 31);
+                }
             }
         }
+    }
+}
+
+#[test]
+fn exhausted_tail_probe_does_not_confirm_the_prefix_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("single-gop.mp4");
+    // The only keyframe is farther from EOF than the tail packet budget.
+    write_long_vfr(&path, "60", 1200, 1200, 60);
+    assert_eq!(
+        VideoDecoder::open_software(&path).unwrap().frame_rate(),
+        None
+    );
+}
+
+#[test]
+fn chapter_rate_ignores_interleaved_audio_in_long_vfr() {
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("video.mp4");
+    let muxed = dir.path().join("muxed.mp4");
+    write_long_vfr(&video, "60", 600, 200, 60);
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&video)
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=20",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&muxed)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for path in [video, muxed] {
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 20);
     }
 }
 
@@ -1386,6 +1465,9 @@ fn chapter_rate_preserves_a_gap_at_the_sample_boundary() {
             (273, 3, 240, 1, 256),
             (273, 3, 60, 3, 270),
             (273, 3, 240, 1, 270),
+            (274, 3, 60, 3, 270),
+            (274, 3, 240, 1, 270),
+            (300, 3, 60, 3, 280),
         ] {
             let path = dir.path().join(format!("boundary.{ext}"));
             write_indexed(
@@ -1569,12 +1651,32 @@ fn zero_size_final_sample_is_not_an_exact_frame() {
 }
 
 #[test]
+fn chapter_rate_tolerance_is_exact_for_decimal_rates() {
+    let dir = tempfile::tempdir().unwrap();
+    let [slow, boundary, fast] = [(317, 10), (161, 5), (323, 10)].map(|rate| {
+        let path = dir.path().join(format!("{}.mp4", rate.0));
+        write_chapter(&path, 120, 0, rate);
+        path
+    });
+    let open = |paths| {
+        let inputs = [FileInput::from_segments(paths).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true)
+    };
+    open(vec![slow.clone(), boundary.clone()]).unwrap();
+    open(vec![boundary, slow.clone()]).unwrap();
+    assert!(matches!(
+        open(vec![slow, fast]),
+        Err(SourceError::Init { reason, .. }) if reason.contains("31.70 to 32.30 fps")
+    ));
+}
+
+#[test]
 fn rate_tolerance_applies_to_every_pair_of_known_rates() {
     let mut known = None;
-    for rate in [Some(60.0), None, Some(59.5)] {
+    for rate in [Some(Rational(60, 1)), None, Some(Rational(119, 2))] {
         assert!(frame_rate_mismatch(&mut known, rate).is_none());
     }
-    assert!(frame_rate_mismatch(&mut known, Some(60.5)).is_some());
+    assert!(frame_rate_mismatch(&mut known, Some(Rational(121, 2))).is_some());
 }
 
 #[test]
