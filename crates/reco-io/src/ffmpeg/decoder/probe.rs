@@ -634,8 +634,7 @@ fn index_matches_codec_cadence(
         {
             return false;
         }
-        let end_err = i128::from(duration) * codec_step - i128::from(frames) * clock_step;
-        max_err.max(end_err) - min_err.min(end_err) <= codec_step
+        true
     }
 }
 
@@ -644,17 +643,16 @@ fn pick_frame_rate(
     codec: ffmpeg::Rational,
     base: ffmpeg::Rational,
     time_base: ffmpeg::Rational,
-    allow_whole_ms: bool,
+    uncounted: bool,
 ) -> Option<ffmpeg::Rational> {
     let codec = Some(codec).filter(is_plausible_rate);
     let clock = time_base.invert();
     if is_plausible_rate(&avg) {
-        if let Some(rate) = codec.filter(|&r| r < avg) {
-            // Matroska (without a declared frame count) may report a truncated
-            // whole-millisecond duration as its average (16 ms for 60 fps,
-            // 4 ms for 240 fps).
-            let whole_ms = allow_whole_ms
-                && clock == ffmpeg::Rational(1000, 1)
+        if uncounted && let Some(rate) = codec.filter(|&r| r < avg) {
+            // Streams without a declared frame count (such as Matroska) may
+            // report their clock or a truncated whole-millisecond duration as
+            // the average (16 ms for 60 fps, 4 ms for 240 fps).
+            let whole_ms = clock == ffmpeg::Rational(1000, 1)
                 && f64::from(clock / avg) == f64::from(clock / rate).floor();
             if whole_ms || (avg == clock && f64::from(avg) > 210.0) {
                 return Some(rate);
@@ -795,7 +793,8 @@ mod tests {
                 expected
             );
         }
-        // Sustained millisecond retiming with an explicit frame count keeps avg.
+        // Sustained retiming with an explicit frame count keeps avg even when
+        // it matches a whole-millisecond duration or a high container clock.
         assert_eq!(
             pick_frame_rate(
                 ffmpeg::Rational(125, 1),
@@ -805,6 +804,16 @@ mod tests {
                 false,
             ),
             Some(ffmpeg::Rational(125, 1))
+        );
+        assert_eq!(
+            pick_frame_rate(
+                ffmpeg::Rational(250, 1),
+                ffmpeg::Rational(240, 1),
+                ffmpeg::Rational(250, 1),
+                ffmpeg::Rational(1, 250),
+                false,
+            ),
+            Some(ffmpeg::Rational(250, 1))
         );
         for hz in [499, 500] {
             let rate = ffmpeg::Rational(hz, 1);

@@ -742,12 +742,14 @@ impl VideoDecoder {
         self.rotation
     }
 
-    /// Resolve the frame rate in O(1) from FFmpeg metadata, without reopening
-    /// the input or reading or decoding packets. Prefer the stream average,
-    /// then codec timing, then the guessed base rate. Discard averages that
-    /// exceed the available duration. Prefer lower codec timing over a clock
-    /// above 210 Hz or a truncated millisecond frame duration. A bare clock
-    /// of at least 500 Hz or missing timing yields `None`.
+    /// Resolve the frame rate from FFmpeg metadata and in-memory index entries,
+    /// without reopening the input or reading or decoding packets. Prefer the
+    /// stream average, then codec timing, then the guessed base rate. Discard
+    /// averages that exceed the available duration or stem solely from sub-tick
+    /// rounding of CFR index timestamps. For streams without a declared frame
+    /// count, prefer lower codec timing over a clock above 210 Hz or a
+    /// truncated millisecond frame duration. A bare clock of at least 500 Hz
+    /// or missing timing yields `None`.
     pub fn frame_rate(&self) -> Option<ffmpeg::Rational> {
         let stream = self
             .input

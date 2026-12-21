@@ -1492,7 +1492,7 @@ fn short_mp4_chapter_with_rounded_duration_keeps_codec_rate() {
 
     // 59.5 fps in a 90 kHz track rounds duration by < 1 tick; keep exact half-fps boundary.
     write_h264_chapter(&first, 120, 0, 60, 0);
-    for frames in [1, 2, 3, 4] {
+    for frames in [1, 2, 3, 4, 7] {
         let half = dir.path().join(format!("595_{frames}.mp4"));
         write_indexed(
             &half,
@@ -1512,8 +1512,72 @@ fn short_mp4_chapter_with_rounded_duration_keeps_codec_rate() {
             Some(Rational(119, 2)),
             "{frames}-frame 59.5 fps chapter"
         );
-        let inputs = [FileInput::from_segments(vec![first.clone(), half]).unwrap()];
+        for order in [vec![first.clone(), half.clone()], vec![half, first.clone()]] {
+            let inputs = [FileInput::from_segments(order).unwrap()];
+            FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        }
+    }
+
+    // 5 frames at 120000/1001 fps in a 1000 Hz track keep codec rate despite independent end rounding.
+    let ntsc120 = dir.path().join("ntsc120_5.mp4");
+    write_indexed(
+        &ntsc120,
+        "libx264",
+        5,
+        30,
+        0,
+        FAST_H264,
+        &[("video_track_timescale", "1000")],
+        (1001, 120_000),
+        (120_000, 1001),
+        |i| i as i64,
+        0,
+    );
+    assert_eq!(
+        crate::ffmpeg::decoder::probe_recording(&ntsc120)
+            .unwrap()
+            .rate,
+        Some(Rational(120_000, 1001))
+    );
+
+    // Sustained 240 -> 250 fps retiming at 1 tick/frame in a 250 Hz track keeps 250 fps.
+    let scaled250 = dir.path().join("scaled250.mp4");
+    write_indexed(
+        &scaled250,
+        "libx264",
+        120,
+        30,
+        0,
+        FAST_H264,
+        &[("video_track_timescale", "250")],
+        (1, 250),
+        (240, 1),
+        |i| i as i64,
+        0,
+    );
+    assert_eq!(
+        crate::ffmpeg::decoder::probe_recording(&scaled250)
+            .unwrap()
+            .rate,
+        Some(Rational(250, 1))
+    );
+    let c240 = dir.path().join("c240.mp4");
+    let c250 = dir.path().join("c250.mp4");
+    write_h264_chapter(&c240, 120, 0, 240, 0);
+    write_h264_chapter(&c250, 120, 0, 250, 0);
+    for order in [
+        vec![c250.clone(), scaled250.clone()],
+        vec![scaled250.clone(), c250],
+    ] {
+        let inputs = [FileInput::from_segments(order).unwrap()];
         FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    }
+    for order in [vec![c240.clone(), scaled250.clone()], vec![scaled250, c240]] {
+        let inputs = [FileInput::from_segments(order).unwrap()];
+        assert!(matches!(
+            FileSource::open_host(&inputs, FrameSync::ZERO, true),
+            Err(SourceError::Init { reason, .. }) if reason.contains("frame rate mismatch")
+        ));
     }
 
     // Genuine VFR [6, 11, 9, 8] ms (duration 34 ms, avg 2000/17 = 117.647 fps)
