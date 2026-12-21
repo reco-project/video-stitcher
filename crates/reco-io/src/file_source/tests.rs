@@ -831,20 +831,25 @@ fn chapter_rate_handles_truncated_reordering_without_a_frame_count() {
         ("mkv", None),
     ] {
         let path = dir.path().join(format!("truncated.{ext}"));
-        write_indexed(
-            &path,
-            "libx264",
-            32,
-            30,
-            3,
-            FIXED_GOP_H264,
-            flags.as_slice(),
-            (1, 60),
-            (60, 1),
-            |i| i as i64,
-            0,
-        );
-        for packets in [23, 3] {
+        let write = |frames| {
+            write_indexed(
+                &path,
+                "libx264",
+                frames,
+                30,
+                3,
+                FIXED_GOP_H264,
+                flags.as_slice(),
+                (1, 60),
+                (60, 1),
+                |i| i as i64,
+                0,
+            )
+        };
+        write(2);
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 60, 55);
+        write(32);
+        for packets in [23, 3, 2] {
             truncate_before_packet(&path, packets);
             let input = ffmpeg_next::format::input(&path).unwrap();
             assert_eq!(input.stream(0).unwrap().frames(), 0);
@@ -928,6 +933,44 @@ fn avi_chapters_without_packet_pts_keep_their_frame_rates() {
         Err(SourceError::Init { path, reason })
             if path == slow.display().to_string() && reason.contains("frame rate mismatch")
     ));
+}
+
+#[test]
+fn avi_chapter_rate_preserves_fractional_tolerance_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    for b_frames in [0, 3] {
+        let [slow, middle, fast] = [(59, 1), (119, 2), (121, 2)].map(|rate| {
+            let path = dir.path().join(format!("{}.avi", rate.0));
+            write_indexed(
+                &path,
+                "libx264",
+                120,
+                30,
+                b_frames,
+                FIXED_GOP_H264,
+                &[],
+                (rate.1, rate.0),
+                rate,
+                |i| i as i64,
+                0,
+            );
+            assert_eq!(
+                VideoDecoder::open_software(&path).unwrap().frame_rate(),
+                Some(rate.into())
+            );
+            path
+        });
+        let open = |paths| {
+            let inputs = [FileInput::from_segments(paths).unwrap()];
+            FileSource::open_host(&inputs, FrameSync::ZERO, true)
+        };
+        open(vec![slow, middle.clone()]).unwrap();
+        assert!(matches!(
+            open(vec![middle, fast.clone()]),
+            Err(SourceError::Init { path, reason })
+                if path == fast.display().to_string() && reason.contains("frame rate mismatch")
+        ));
+    }
 }
 
 #[test]
@@ -1303,18 +1346,46 @@ fn chapter_rate_uses_the_full_duration_for_reordered_vfr() {
 }
 
 #[test]
+fn chapter_rate_uses_the_full_duration_for_long_reordered_vfr() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mov"] {
+        for timescale in ["60", "15360"] {
+            let path = dir.path().join(format!("long.{ext}"));
+            for frames in [600, 300] {
+                // Equal numbers of 20 and 60 fps frames average 30 fps.
+                write_indexed(
+                    &path,
+                    "libx264",
+                    frames,
+                    30,
+                    3,
+                    FIXED_GOP_H264,
+                    &[("video_track_timescale", timescale)],
+                    (1, 60),
+                    (60, 1),
+                    |i| (3 * i).min(i + frames) as i64,
+                    0,
+                );
+                check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 31);
+            }
+        }
+    }
+}
+
+#[test]
 fn chapter_rate_preserves_a_gap_at_the_sample_boundary() {
     let dir = tempfile::tempdir().unwrap();
     for ext in ["mp4", "mov"] {
-        // The sample ends at 272 packets. With one more packet in the file,
-        // the gap at frame 256 still precedes the unfinished reorder group.
-        for (frames, b_frames, fps, missing) in [
-            (272, 0, 60, 3),
-            (272, 0, 240, 1),
-            (272, 3, 60, 3),
-            (273, 0, 60, 3),
-            (273, 3, 60, 3),
-            (273, 3, 240, 1),
+        // A gap can precede the last reorder group or fall inside it.
+        for (frames, b_frames, fps, missing, gap_at) in [
+            (272, 0, 60, 3, 256),
+            (272, 0, 240, 1, 256),
+            (272, 3, 60, 3, 256),
+            (273, 0, 60, 3, 256),
+            (273, 3, 60, 3, 256),
+            (273, 3, 240, 1, 256),
+            (273, 3, 60, 3, 270),
+            (273, 3, 240, 1, 270),
         ] {
             let path = dir.path().join(format!("boundary.{ext}"));
             write_indexed(
@@ -1331,7 +1402,7 @@ fn chapter_rate_preserves_a_gap_at_the_sample_boundary() {
                 &[("video_track_timescale", "15360")],
                 (1, fps),
                 (fps, 1),
-                |i| i as i64 + missing * i64::from(i >= 256),
+                |i| i as i64 + missing * i64::from(i >= gap_at),
                 0,
             );
             check_chapter_rate(&dir.path().join("first.mp4"), &path, fps, fps - 1);
