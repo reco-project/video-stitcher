@@ -1,6 +1,6 @@
 //! Direct real-time coverage controller backed by exact 2D interval certification.
 
-use super::certify_pose_rect;
+use super::{PoseCert, certify_pose_rect_status};
 use crate::{
     calibration::Calibration,
     geometry::{RenderPose, WorldPose},
@@ -19,7 +19,17 @@ const CERTIFY_BUDGET: usize = 512;
 const RATE: f32 = 0.9;
 const ACCEL: f32 = 0.6;
 const ZOOM_RATE: f32 = 30.0;
-const MAX_ORTHO_RATIO: f32 = 0.35;
+/// Minimum cosine alignment between remaining drag and the refined boundary tangent before
+/// sliding begins (`cos(64.5°) = 0.43`, stopping head-on pushes into tilted/rolled side walls
+/// while matching the slide cone cutoff so attenuation reaches zero continuously).
+const SLIDE_DEADZONE_COS: f32 = 0.43;
+/// Alignment above which curved-boundary tangent slide runs at full tangential projection
+/// (`cos(56.6°) = 0.55`, giving smooth unblocked glide across curved edges and diagonal drags).
+const SLIDE_FULL_COS: f32 = 0.55;
+/// Maximum orthogonal-to-parallel ratio allowed for curvature-following inward recovery
+/// (`tan(45°) = 1.0`), preventing corner inward nudges from turning horizontal drags into
+/// steep vertical wall climbs.
+const MAX_CURVE_ORTHO_RATIO: f32 = 1.0;
 const CAP_MARGIN_DEG: f32 = 0.02;
 const MAX_FRAME_SECONDS: f32 = 1.0e6;
 const MAX_PITCH: f32 = std::f32::consts::FRAC_PI_2;
@@ -100,6 +110,29 @@ impl Controller {
         self.cap
     }
 
+    /// Signed unwrapped yaw delta from `from` to `to` along a coverage-passable arc,
+    /// taking the opposite wrap when the shortest arc crosses an uncovered gap.
+    pub(crate) fn preferred_yaw_delta(&self, from: RenderPose, to: RenderPose) -> f32 {
+        let short_dy = wrap_angle(to.yaw - from.yaw);
+        if short_dy.abs() < 1e-4 {
+            return short_dy;
+        }
+        let check_fov = from.fov_degrees.min(to.fov_degrees);
+        if self.arc_is_passable(from, short_dy, to.pitch, check_fov) {
+            return short_dy;
+        }
+        let long_dy = if short_dy >= 0.0 {
+            short_dy - std::f32::consts::TAU
+        } else {
+            short_dy + std::f32::consts::TAU
+        };
+        if self.arc_is_passable(from, long_dy, to.pitch, check_fov) {
+            long_dy
+        } else {
+            short_dy
+        }
+    }
+
     #[inline]
     fn is_covered(&self, pose: RenderPose) -> bool {
         is_covered_input(&self.input, self.aspect, pose)
@@ -142,30 +175,40 @@ impl Controller {
 
         // Case 1: pan, tilt, or zoom-in.
         if requested.fov_degrees <= anchor.fov_degrees + 1e-4 {
-            let contact = self.bisect_segment(anchor, requested, 16);
-            let rem_y = requested.yaw - contact.yaw;
-            let rem_p = requested.pitch - contact.pitch;
-            if rem_y.hypot(rem_p) < 1e-5 {
-                return Ok(contact);
-            }
-            return Ok(self.tangent_slide(contact, rem_y, rem_p, MAX_ORTHO_RATIO));
+            // Zooming in strictly narrows the viewport inside the already-certified anchor,
+            // so preserve the requested narrowing independently before refitting any blocked pan.
+            let base = if requested.fov_degrees < anchor.fov_degrees - 1e-5 {
+                let narrowed = RenderPose {
+                    fov_degrees: requested.fov_degrees,
+                    ..anchor
+                };
+                if self.is_covered(narrowed) {
+                    narrowed
+                } else {
+                    anchor
+                }
+            } else {
+                anchor
+            };
+            return Ok(self.constrain_pan_at_fov(base, requested));
         }
 
-        // Case 2: zooming out near a boundary. Move toward requested orientation at the
-        // current FOV first, then nudge inward along the nearest ridge direction.
+        // Case 2: zooming out near a boundary. Apply pan + wall-slide at the current FOV first
+        // so tangential motion is preserved, then nudge inward along the nearest ridge direction.
         let same_orientation = (requested.yaw - anchor.yaw).abs() < 1e-7
             && (requested.pitch - anchor.pitch).abs() < 1e-7;
         let cur = if same_orientation {
             anchor
         } else {
-            self.bisect_segment(
-                anchor,
-                RenderPose {
-                    fov_degrees: anchor.fov_degrees,
-                    ..requested
-                },
-                12,
-            )
+            let pan_req = RenderPose {
+                fov_degrees: anchor.fov_degrees,
+                ..requested
+            };
+            if self.is_covered(pan_req) {
+                pan_req
+            } else {
+                self.constrain_pan_at_fov(anchor, pan_req)
+            }
         };
         if !same_orientation {
             let try_full = RenderPose {
@@ -959,6 +1002,17 @@ impl Controller {
         if self.is_covered(b) {
             return b;
         }
+        self.bisect_uncovered_end(a, b, iters, 2e-5)
+    }
+
+    /// Bisect `[a, b]` assuming `a` is covered and `b` is already known uncovered.
+    fn bisect_uncovered_end(
+        &self,
+        a: RenderPose,
+        b: RenderPose,
+        iters: usize,
+        tol: f64,
+    ) -> RenderPose {
         let (ay, ap, af) = (
             f64::from(a.yaw),
             f64::from(a.pitch),
@@ -975,7 +1029,7 @@ impl Controller {
         let span = dy.hypot(dp).max(df.abs().to_radians());
         let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
         for _ in 0..iters {
-            if (hi - lo) * span < 5e-5 {
+            if (hi - lo) * span < tol {
                 break;
             }
             let mid = 0.5 * (lo + hi);
@@ -997,57 +1051,563 @@ impl Controller {
         }
     }
 
-    fn tangent_slide(
+    /// Bisect `[a, b]` during initial wall-contact search, preserving tri-state `PoseCert`
+    /// so an inconclusive `BudgetExhausted` midpoint on a stereo seam does not collapse the
+    /// contact bracket into a premature wall stop. Returns `(contact, certified_fallback)`
+    /// where `certified_fallback` is always certified at `CERTIFY_BUDGET`.
+    fn bisect_contact_uncovered_end(
         &self,
-        contact: RenderPose,
-        rem_y: f32,
-        rem_p: f32,
-        max_ortho_ratio: f32,
-    ) -> RenderPose {
-        let eps = 0.004_f32;
-        let (mut nx, mut ny) = (0.0_f32, 0.0_f32);
-        for k in 0..8 {
-            let ang = k as f32 * std::f32::consts::FRAC_PI_4;
-            let (s, c) = ang.sin_cos();
-            if self.is_covered(RenderPose {
-                yaw: contact.yaw + c * eps,
-                pitch: (contact.pitch + s * eps).clamp(-MAX_PITCH, MAX_PITCH),
-                fov_degrees: contact.fov_degrees,
-            }) {
-                nx += c;
-                ny += s;
+        a: RenderPose,
+        b: RenderPose,
+        iters: usize,
+        tol: f64,
+        allow_escalate: bool,
+    ) -> (RenderPose, RenderPose) {
+        let (ay, ap, af) = (
+            f64::from(a.yaw),
+            f64::from(a.pitch),
+            f64::from(a.fov_degrees),
+        );
+        let (dy, dp, df) = (
+            f64::from(b.yaw) - ay,
+            f64::from(b.pitch) - ap,
+            f64::from(b.fov_degrees) - af,
+        );
+        if !dy.is_finite() || !dp.is_finite() || !df.is_finite() {
+            return (a, a);
+        }
+        let pose_at = |t: f64| RenderPose {
+            yaw: (ay + dy * t) as f32,
+            pitch: (ap + dp * t) as f32,
+            fov_degrees: (af + df * t) as f32,
+        };
+        let span = dy.hypot(dp).max(df.abs().to_radians());
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        let mut cert_lo = 0.0_f64;
+        let mut escalations = 0_u8;
+        for _ in 0..iters {
+            let rem_span = (hi - lo) * span;
+            if rem_span < tol {
+                break;
+            }
+            let mid = 0.5 * (lo + hi);
+            let cand = pose_at(mid);
+            match pose_cert_input_budget(&self.input, self.aspect, cand, CERTIFY_BUDGET) {
+                PoseCert::Covered => {
+                    lo = mid;
+                    cert_lo = mid;
+                }
+                PoseCert::Uncovered => hi = mid,
+                PoseCert::BudgetExhausted => {
+                    // On small single-frame drags (`tol >= 1.9e-5`) only escalate wide
+                    // brackets (`> 4e-3`) so work budgets stay tight. On large drags where
+                    // sub-milliradian contact error amplifies across the tangent probe
+                    // radius on the attenuation ramp, refine down to `tol * 15.0`.
+                    let min_escalate_span = if tol >= 1.9e-5 { 4e-3 } else { tol * 15.0 };
+                    let max_escalations = if tol >= 1.9e-5 { 4 } else { 8 };
+                    if allow_escalate
+                        && rem_span > min_escalate_span
+                        && escalations < max_escalations
+                    {
+                        escalations += 1;
+                        match pose_cert_input_budget(
+                            &self.input,
+                            self.aspect,
+                            cand,
+                            CERTIFY_BUDGET * 4,
+                        ) {
+                            PoseCert::Covered => lo = mid,
+                            PoseCert::Uncovered | PoseCert::BudgetExhausted => hi = mid,
+                        }
+                    } else {
+                        hi = mid;
+                    }
+                }
             }
         }
-        let n_len = nx.hypot(ny);
-        if n_len < 1e-4 {
+        (pose_at(lo), pose_at(cert_lo))
+    }
+
+    fn constrain_pan_at_fov(&self, base: RenderPose, requested: RenderPose) -> RenderPose {
+        let step_span = (requested.yaw - base.yaw)
+            .hypot(requested.pitch - base.pitch)
+            .max(
+                (requested.fov_degrees - base.fov_degrees)
+                    .abs()
+                    .to_radians(),
+            );
+        let hfov = self.horizontal_fov_rad(base.fov_degrees);
+        // Scale the wall-contact probe to ~0.1% of the viewport's horizontal FOV (~1-2 px)
+        // so tight FOVs (e.g. 1 deg) never exhibit a visible dead zone, while already-
+        // contacted drags exit in 1 probe without wasting bisections along the wall.
+        let near_tol = (hfov as f32 * 0.001).clamp(1e-5, 1e-3);
+        // Scale contact precision relative to the tangent probe radius `eps` and drag length
+        // so large drags on the attenuation ramp or plateau never suffer contact-amplified
+        // angle jumps, while small single-frame drags stay at the low 2e-5 tolerance.
+        let eps_est = (f64::from(step_span) * 0.5).clamp(0.002, 0.010);
+        let contact_tol =
+            (hfov * 0.0005 * eps_est / (10.0 * f64::from(step_span).max(1e-4))).clamp(2e-6, 2e-5);
+        let contact_iters = |seg_span: f64, min_iters: usize, max_iters: usize| -> usize {
+            if seg_span <= contact_tol {
+                return min_iters;
+            }
+            ((seg_span / contact_tol).log2().ceil() as usize).clamp(min_iters, max_iters)
+        };
+        let (contact, contact_certified) = if step_span > near_tol * 2.0 {
+            let t_near = near_tol / step_span;
+            let near = RenderPose {
+                yaw: base.yaw + (requested.yaw - base.yaw) * t_near,
+                pitch: (base.pitch + (requested.pitch - base.pitch) * t_near)
+                    .clamp(-MAX_PITCH, MAX_PITCH),
+                fov_degrees: base.fov_degrees + (requested.fov_degrees - base.fov_degrees) * t_near,
+            };
+            let large_drag = contact_tol < 1.9e-5;
+            let near_cert = pose_cert_input_budget(&self.input, self.aspect, near, CERTIFY_BUDGET);
+            let near_passable = near_cert == PoseCert::Covered
+                || (large_drag
+                    && near_cert == PoseCert::BudgetExhausted
+                    && pose_cert_input_budget(&self.input, self.aspect, near, CERTIFY_BUDGET * 4)
+                        == PoseCert::Covered);
+            if near_passable {
+                let seg_span = f64::from((step_span - near_tol).max(0.0));
+                let iters = contact_iters(seg_span, 12, 20);
+                let (c, c_cert) =
+                    self.bisect_contact_uncovered_end(near, requested, iters, contact_tol, true);
+                let safe_cert = if near_cert == PoseCert::Covered || c_cert != near {
+                    c_cert
+                } else {
+                    base
+                };
+                (c, safe_cert)
+            } else {
+                // Distinguish already-on-wall drags (exit in 1 bounded probe) from
+                // near-wall starts inside `(base, near)` that need contact refinement to
+                // avoid stepping discontinuities when `near` crosses the boundary.
+                let tiny_frac = (contact_tol * 4.0 / f64::from(near_tol)).clamp(0.01, 0.08) as f32;
+                let tiny = RenderPose {
+                    yaw: base.yaw + (near.yaw - base.yaw) * tiny_frac,
+                    pitch: (base.pitch + (near.pitch - base.pitch) * tiny_frac)
+                        .clamp(-MAX_PITCH, MAX_PITCH),
+                    fov_degrees: base.fov_degrees
+                        + (near.fov_degrees - base.fov_degrees) * tiny_frac,
+                };
+                let tiny_cert = pose_cert_input_budget(&self.input, self.aspect, tiny, 96);
+                let tiny_covered = tiny_cert == PoseCert::Covered
+                    || (large_drag
+                        && tiny_cert == PoseCert::BudgetExhausted
+                        && pose_cert_input_budget(&self.input, self.aspect, tiny, CERTIFY_BUDGET)
+                            == PoseCert::Covered);
+                if tiny_covered {
+                    let seg_span = f64::from(near_tol * (1.0 - tiny_frac));
+                    let iters = if large_drag {
+                        contact_iters(seg_span, 3, 10)
+                    } else {
+                        3
+                    };
+                    self.bisect_contact_uncovered_end(tiny, near, iters, contact_tol, false)
+                } else {
+                    (base, base)
+                }
+            }
+        } else {
+            let iters = contact_iters(f64::from(step_span), 12, 16);
+            self.bisect_contact_uncovered_end(base, requested, iters, contact_tol, true)
+        };
+        let certify_contact_fallback = || -> RenderPose {
+            if contact == contact_certified || self.is_covered(contact) {
+                return contact;
+            }
+            // `contact` was certified at higher DFS budget during contact search; find the
+            // furthest standard-budget certified point along `contact_certified -> contact`
+            // (allowing tiny perpendicular offsets off a stereo seam while keeping forward travel).
+            let seg_y = contact.yaw - contact_certified.yaw;
+            let seg_p = contact.pitch - contact_certified.pitch;
+            let seg_len = seg_y.hypot(seg_p);
+            let (px, py) = if seg_len > 1e-4 {
+                (-seg_p / seg_len, seg_y / seg_len)
+            } else {
+                (0.0, 0.0)
+            };
+            let try_at = |t: f32, offsets: &[f32]| -> Option<RenderPose> {
+                let base_y = contact_certified.yaw + seg_y * t;
+                let base_p = contact_certified.pitch + seg_p * t;
+                let base_f = contact_certified.fov_degrees
+                    + (contact.fov_degrees - contact_certified.fov_degrees) * t;
+                for &d in offsets {
+                    let cand = RenderPose {
+                        yaw: base_y + px * d,
+                        pitch: (base_p + py * d).clamp(-MAX_PITCH, MAX_PITCH),
+                        fov_degrees: base_f,
+                    };
+                    if self.is_covered(cand) {
+                        return Some(cand);
+                    }
+                }
+                None
+            };
+            if seg_len > 1e-4
+                && let Some(c) = try_at(1.0, &[0.001, -0.001, 0.002, -0.002, 0.004, -0.004])
+            {
+                return c;
+            }
+            let offsets: &[f32] = if seg_len > 1e-4 {
+                &[0.0, 0.002, -0.002, 0.005, -0.005]
+            } else {
+                &[0.0]
+            };
+            let mut best = contact_certified;
+            let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+            for _ in 0..6 {
+                let mid = 0.5 * (lo + hi);
+                if let Some(c) = try_at(mid, offsets) {
+                    lo = mid;
+                    best = c;
+                } else {
+                    hi = mid;
+                }
+            }
+            best
+        };
+        let rem_y = requested.yaw - contact.yaw;
+        let rem_p = requested.pitch - contact.pitch;
+        if rem_y.hypot(rem_p) < 1e-5 {
+            return certify_contact_fallback();
+        }
+        let slid = self.tangent_slide(contact, rem_y, rem_p);
+        if slid == contact {
+            certify_contact_fallback()
+        } else {
+            slid
+        }
+    }
+
+    fn tangent_slide(&self, contact: RenderPose, rem_y: f32, rem_p: f32) -> RenderPose {
+        let rem_norm = rem_y.hypot(rem_p);
+        if rem_norm < 1e-6 {
             return contact;
         }
-        nx /= n_len;
-        ny /= n_len;
-        let (tx, ty) = (-ny, nx);
-        let proj = rem_y * tx + rem_p * ty;
-        let (mut slide_y, mut slide_p) = (tx * proj, ty * proj);
+        let eps = (rem_norm * 0.5).clamp(0.002, 0.010);
+        let probe_status_budget = |ang: f32, budget: usize| -> PoseCert {
+            let (s, c) = ang.sin_cos();
+            pose_cert_input_budget(
+                &self.input,
+                self.aspect,
+                RenderPose {
+                    yaw: contact.yaw + c * eps,
+                    pitch: (contact.pitch + s * eps).clamp(-MAX_PITCH, MAX_PITCH),
+                    fov_degrees: contact.fov_degrees,
+                },
+                budget,
+            )
+        };
+        let probe_status = |ang: f32| -> PoseCert { probe_status_budget(ang, CERTIFY_BUDGET) };
 
-        // Clamp unwanted orthogonal slide when pushing predominantly along one axis.
-        let rem_norm = rem_y.hypot(rem_p).max(1e-6);
-        let (req_ux, req_uy) = (rem_y / rem_norm, rem_p / rem_norm);
-        let para = slide_y * req_ux + slide_p * req_uy;
-        let perp_x = slide_y - para * req_ux;
-        let perp_y = slide_p - para * req_uy;
-        let perp_norm = perp_x.hypot(perp_y);
-        let max_perp = para.abs() * max_ortho_ratio;
-        if perp_norm > max_perp && perp_norm > 1e-6 {
-            let s = max_perp / perp_norm;
-            slide_y = para * req_ux + perp_x * s;
-            slide_p = para * req_uy + perp_y * s;
+        // Rotation-invariant drag-centered slide cone: any tangent that can slide with
+        // `cos_align > SLIDE_DEADZONE_COS` lies within `±max_angle` of `req_ang`.
+        // Matching `max_angle = SLIDE_DEADZONE_COS.acos()` ensures attenuation hits zero
+        // smoothly at the exact cone boundary. On a head-on wall push both cone edges are
+        // uncovered -> exits in 2 probes.
+        let req_ang = rem_p.atan2(rem_y);
+        let max_angle = SLIDE_DEADZONE_COS.acos();
+        let probe_side_seed = |sign: f32| -> Option<f32> {
+            let edge_ang = req_ang + sign * max_angle;
+            match probe_status(edge_ang) {
+                PoseCert::Covered => Some(edge_ang),
+                PoseCert::Uncovered => None,
+                PoseCert::BudgetExhausted => {
+                    // An inconclusive cone-edge probe sits near a complex stereo seam rather
+                    // than an uncovered wall; probe slightly deeper inside the covered half,
+                    // and if both exhaust budget on a larger drag, retry `edge_ang` once at
+                    // `CERTIFY_BUDGET * 4` so stereo seams do not drop a valid slide.
+                    let interior_ang = edge_ang + sign * 0.08;
+                    match probe_status(interior_ang) {
+                        PoseCert::Covered => Some(interior_ang),
+                        PoseCert::Uncovered => None,
+                        PoseCert::BudgetExhausted => (rem_norm > 0.03
+                            && probe_status_budget(edge_ang, CERTIFY_BUDGET * 4)
+                                == PoseCert::Covered)
+                            .then_some(edge_ang),
+                    }
+                }
+            }
+        };
+        let left_seed = probe_side_seed(1.0);
+        let right_seed = probe_side_seed(-1.0);
+        if left_seed.is_none() && right_seed.is_none() {
+            return contact;
         }
 
-        let cand = RenderPose {
-            yaw: contact.yaw + slide_y + nx * 1e-4,
-            pitch: (contact.pitch + slide_p + ny * 1e-4).clamp(-MAX_PITCH, MAX_PITCH),
+        let full_angle = SLIDE_FULL_COS.acos();
+        // Scale angular refinement with displacement length and attenuation-ramp sensitivity
+        // (`d(gain)/d(angle) ~ 10 / rad`) so large drags stay smooth (~1-2 px max) on both
+        // the ramp and full-gain plateau without extra probes on small per-frame drags.
+        let hfov = self.horizontal_fov_rad(contact.fov_degrees) as f32;
+        let plateau_tol = ((hfov * 0.0018) / rem_norm.max(1e-4)).clamp(0.0012, 0.08);
+        let ramp_tol = ((hfov * 0.0025) / (rem_norm.max(1e-4) * 10.0)).clamp(0.0005, 0.01);
+        let refine_side = |sign: f32, seed_ang: f32| -> (f32, f32, f32) {
+            let mut ang_in = seed_ang;
+            let mut ang_out = req_ang;
+            let mut escalations = 0_u8;
+            for iter in 0..12 {
+                let mid = 0.5 * (ang_in + ang_out);
+                match probe_status(mid) {
+                    PoseCert::Covered => ang_in = mid,
+                    PoseCert::Uncovered => ang_out = mid,
+                    PoseCert::BudgetExhausted => {
+                        // Do not misclassify an inconclusive seam probe as uncovered and
+                        // collapse the covered tangent bracket: probe slightly toward
+                        // `ang_out` (0-box fast-reject near a real wall, covered across an
+                        // interior seam), then allow bounded higher-budget and covered-side
+                        // fractional probes so narrow stereo seams do not leave a wide
+                        // bracket that destabilizes attenuation.
+                        let probe_out = mid + 0.25 * (ang_out - mid);
+                        match probe_status(probe_out) {
+                            PoseCert::Covered => ang_in = probe_out,
+                            PoseCert::Uncovered => ang_out = probe_out,
+                            PoseCert::BudgetExhausted => {
+                                let mut resolved = false;
+                                if escalations < 4 {
+                                    escalations += 1;
+                                    match probe_status_budget(mid, CERTIFY_BUDGET * 4) {
+                                        PoseCert::Covered => {
+                                            ang_in = mid;
+                                            resolved = true;
+                                        }
+                                        PoseCert::Uncovered => {
+                                            ang_out = mid;
+                                            resolved = true;
+                                        }
+                                        PoseCert::BudgetExhausted => {}
+                                    }
+                                }
+                                if !resolved {
+                                    for frac in [0.5_f32, 0.25] {
+                                        let probe_in = ang_in + (mid - ang_in) * frac;
+                                        let status = match probe_status(probe_in) {
+                                            PoseCert::BudgetExhausted if escalations < 6 => {
+                                                escalations += 1;
+                                                probe_status_budget(probe_in, CERTIFY_BUDGET * 4)
+                                            }
+                                            other => other,
+                                        };
+                                        match status {
+                                            PoseCert::Covered => {
+                                                ang_in = probe_in;
+                                                resolved = true;
+                                                break;
+                                            }
+                                            PoseCert::Uncovered => {
+                                                ang_out = probe_in;
+                                                resolved = true;
+                                                break;
+                                            }
+                                            PoseCert::BudgetExhausted => {}
+                                        }
+                                    }
+                                    if !resolved {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let width = (ang_in - ang_out).abs();
+                let in_ramp = (ang_in - req_ang).abs() > full_angle - 0.02;
+                if iter >= 2 {
+                    let tol = if in_ramp { ramp_tol } else { plateau_tol };
+                    if width <= tol {
+                        break;
+                    }
+                }
+            }
+            let est_ang = 0.5 * (ang_in + ang_out);
+            let cos_align = (est_ang - req_ang).cos().clamp(0.0, 1.0);
+            (cos_align, ang_in, sign)
+        };
+
+        let (cos_align, tang_ang, sign) = match (left_seed, right_seed) {
+            (Some(ls), None) => refine_side(1.0, ls),
+            (None, Some(rs)) => refine_side(-1.0, rs),
+            (Some(ls), Some(rs)) => {
+                let l = refine_side(1.0, ls);
+                let r = refine_side(-1.0, rs);
+                if l.0 >= r.0 { l } else { r }
+            }
+            (None, None) => unreachable!(),
+        };
+
+        if cos_align <= SLIDE_DEADZONE_COS {
+            return contact;
+        }
+        let (ty, tx) = tang_ang.sin_cos();
+        let (nx, ny) = if sign > 0.0 { (-ty, tx) } else { (ty, -tx) };
+        let proj = rem_y * tx + rem_p * ty;
+        if proj < 1e-5 {
+            return contact;
+        }
+
+        // Smoothly attenuate slide magnitude along the tangent near the head-on deadzone
+        // instead of rotating the slide vector into the uncovered wall.
+        let gain = if cos_align >= SLIDE_FULL_COS {
+            1.0
+        } else {
+            let u = (cos_align - SLIDE_DEADZONE_COS) / (SLIDE_FULL_COS - SLIDE_DEADZONE_COS);
+            u * u * (3.0 - 2.0 * u)
+        };
+        let slide_len = proj * gain;
+        if slide_len < 1e-5 {
+            return contact;
+        }
+        let (slide_y, slide_p) = (tx * slide_len, ty * slide_len);
+
+        let base_inward = (slide_len * 0.08).min(1e-3);
+        let cand0 = RenderPose {
+            yaw: contact.yaw + slide_y + nx * base_inward,
+            pitch: (contact.pitch + slide_p + ny * base_inward).clamp(-MAX_PITCH, MAX_PITCH),
             fov_degrees: contact.fov_degrees,
         };
-        self.bisect_segment(contact, cand, 10)
+        let cand0_forward =
+            (cand0.yaw - contact.yaw) * rem_y + (cand0.pitch - contact.pitch) * rem_p;
+        let cand0_cert = pose_cert_input_budget(&self.input, self.aspect, cand0, CERTIFY_BUDGET);
+        if cand0_forward > 0.0 && cand0_cert == PoseCert::Covered {
+            return cand0;
+        }
+
+        // If the projected tangential endpoint grazed just outside the wall (e.g. slight
+        // tangent residual or gentle boundary curvature on large diagonal drags), try
+        // proportional perpendicular inward recovery before falling back to shortening travel.
+        if cand0_forward > 0.0 {
+            let try_nudge = |inward: f32, iters: usize| -> Option<RenderPose> {
+                let cand_nudge = RenderPose {
+                    yaw: contact.yaw + slide_y + nx * inward,
+                    pitch: (contact.pitch + slide_p + ny * inward).clamp(-MAX_PITCH, MAX_PITCH),
+                    fov_degrees: contact.fov_degrees,
+                };
+                let nudge_forward = (cand_nudge.yaw - contact.yaw) * rem_y
+                    + (cand_nudge.pitch - contact.pitch) * rem_p;
+                if nudge_forward > 0.0 && self.is_covered(cand_nudge) {
+                    Some(self.bisect_uncovered_end(cand_nudge, cand0, iters, 2e-5))
+                } else {
+                    None
+                }
+            };
+            // When `cand0` hit `BudgetExhausted` (e.g. near a narrow stereo cap corridor),
+            // try a bounded small inward ladder first so narrow corridors do not overshoot
+            // out the opposite wall.
+            if cand0_cert == PoseCert::BudgetExhausted {
+                for extra in [0.0005_f32, 0.001, 0.0015, 0.0025, 0.003, 0.004, 0.005] {
+                    if let Some(recovered) = try_nudge(base_inward + extra, 2) {
+                        return recovered;
+                    }
+                }
+            }
+            let first_inward = (slide_len * 0.05).max(0.002);
+            let refine_iters = if slide_len > 0.1 { 4 } else { 3 };
+            if let Some(recovered) = try_nudge(first_inward, refine_iters) {
+                return recovered;
+            }
+            if slide_len > 0.05
+                && let Some(recovered) = try_nudge(slide_len * 0.12, 4)
+            {
+                return recovered;
+            }
+        }
+
+        // Follow steeper concave curved boundaries by probing inward along the boundary
+        // normal at the full tangential step, only accepting candidates whose net motion
+        // stays predominantly aligned with the user's drag direction (no vertical climbs).
+        let (req_ux, req_uy) = (rem_y / rem_norm, rem_p / rem_norm);
+        for inward in [(slide_len * 0.25).min(0.02), (slide_len * 0.55).min(0.04)] {
+            let cand_in = RenderPose {
+                yaw: contact.yaw + slide_y + nx * inward,
+                pitch: (contact.pitch + slide_p + ny * inward).clamp(-MAX_PITCH, MAX_PITCH),
+                fov_degrees: contact.fov_degrees,
+            };
+            let dy = cand_in.yaw - contact.yaw;
+            let dp = cand_in.pitch - contact.pitch;
+            let para = dy * req_ux + dp * req_uy;
+            let perp = (dy - para * req_ux).hypot(dp - para * req_uy);
+            if para > 0.0 && perp <= para * MAX_CURVE_ORTHO_RATIO && self.is_covered(cand_in) {
+                return self.bisect_uncovered_end(cand_in, cand0, 2, 2e-5);
+            }
+        }
+
+        if cand0_forward > 0.0 {
+            // Preserve tri-state `PoseCert` in the fallback slide bisection so an
+            // inconclusive `BudgetExhausted` midpoint along a stereo seam does not discard
+            // the entire upper half `[mid, hi]` of a still-reachable wall slide.
+            let mut best = contact;
+            let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+            for _ in 0..5 {
+                let mid = 0.5 * (lo + hi);
+                let pose_at = |t: f32, extra_inward: f32| RenderPose {
+                    yaw: contact.yaw + (cand0.yaw - contact.yaw) * t + nx * extra_inward,
+                    pitch: (contact.pitch + (cand0.pitch - contact.pitch) * t + ny * extra_inward)
+                        .clamp(-MAX_PITCH, MAX_PITCH),
+                    fov_degrees: contact.fov_degrees,
+                };
+                let cand = pose_at(mid, 0.0);
+                let try_mid_inward = || -> Option<RenderPose> {
+                    for extra in [0.0005_f32, 0.001, 0.0015, 0.0025, 0.003, 0.004, 0.005] {
+                        let nudged = pose_at(mid, extra);
+                        let nudged_forward = (nudged.yaw - contact.yaw) * rem_y
+                            + (nudged.pitch - contact.pitch) * rem_p
+                            > 0.0;
+                        if nudged_forward
+                            && pose_cert_input_budget(
+                                &self.input,
+                                self.aspect,
+                                nudged,
+                                CERTIFY_BUDGET,
+                            ) == PoseCert::Covered
+                        {
+                            return Some(nudged);
+                        }
+                    }
+                    None
+                };
+                match pose_cert_input_budget(&self.input, self.aspect, cand, CERTIFY_BUDGET) {
+                    PoseCert::Covered => {
+                        lo = mid;
+                        best = cand;
+                    }
+                    PoseCert::Uncovered => {
+                        if let Some(nudged) = try_mid_inward() {
+                            lo = mid;
+                            best = nudged;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    PoseCert::BudgetExhausted => {
+                        if let Some(nudged) = try_mid_inward() {
+                            lo = mid;
+                            best = nudged;
+                        } else {
+                            let alt = mid + 0.25 * (hi - mid);
+                            let alt_pose = pose_at(alt, 0.0);
+                            match pose_cert_input_budget(
+                                &self.input,
+                                self.aspect,
+                                alt_pose,
+                                CERTIFY_BUDGET,
+                            ) {
+                                PoseCert::Covered => {
+                                    lo = alt;
+                                    best = alt_pose;
+                                }
+                                PoseCert::Uncovered => hi = alt,
+                                PoseCert::BudgetExhausted => hi = mid,
+                            }
+                        }
+                    }
+                }
+            }
+            best
+        } else {
+            contact
+        }
     }
 
     fn find_nearest_covered(&self, req: RenderPose) -> Result<RenderPose, String> {
@@ -1100,18 +1660,38 @@ impl Controller {
 
 #[inline]
 fn is_covered_input(input: &PreparedInput, aspect: f64, pose: RenderPose) -> bool {
+    is_covered_input_budget(input, aspect, pose, CERTIFY_BUDGET)
+}
+
+#[inline]
+fn is_covered_input_budget(
+    input: &PreparedInput,
+    aspect: f64,
+    pose: RenderPose,
+    budget: usize,
+) -> bool {
+    pose_cert_input_budget(input, aspect, pose, budget) == PoseCert::Covered
+}
+
+#[inline]
+fn pose_cert_input_budget(
+    input: &PreparedInput,
+    aspect: f64,
+    pose: RenderPose,
+    budget: usize,
+) -> PoseCert {
     if !pose.fov_degrees.is_finite()
         || !(MIN_FOV..=MAX_FOV).contains(&pose.fov_degrees)
         || !pose.pitch.is_finite()
         || pose.pitch.abs() > MAX_PITCH
     {
-        return false;
+        return PoseCert::Uncovered;
     }
     let h_tan = (f64::from(pose.fov_degrees).to_radians() * 0.5).tan() * aspect;
     if !h_tan.is_finite() || h_tan > MAX_HORIZONTAL_HALF_TAN {
-        return false;
+        return PoseCert::Uncovered;
     }
-    certify_pose_rect(input, aspect, pose, CERTIFY_BUDGET)
+    certify_pose_rect_status(input, aspect, pose, budget)
 }
 
 fn clamp_accel_and_rate(vel: [f32; 2], desired: [f32; 2], max_dv: f32, rate: f32) -> [f32; 2] {
@@ -1601,9 +2181,32 @@ mod tests {
             assert_eq!(ctrl.constrain(p, p).unwrap(), p);
         }
         assert!(
-            (p.pitch - initial_pitch).abs() < 0.08,
+            p.yaw > 1.12,
+            "curved bottom-right boundary slide stalled early at yaw={:.4}",
+            p.yaw
+        );
+        assert!(
+            (p.pitch - initial_pitch).abs() < 0.12,
             "pure-right wall push drifted pitch excessively: {:.3} -> {:.3}",
             initial_pitch,
+            p.pitch
+        );
+        // Once settled against the steeper right side wall, continued head-on pushes must
+        // stay crisp without vertical drift.
+        let wall_pitch = p.pitch;
+        for _ in 0..30 {
+            let req = RenderPose {
+                yaw: p.yaw + 0.025,
+                pitch: p.pitch,
+                fov_degrees: 35.0,
+            };
+            p = ctrl.constrain(p, req).unwrap();
+            assert_zero_black(&cal, &size, p);
+        }
+        assert!(
+            (p.pitch - wall_pitch).abs() < 0.01,
+            "head-on side wall push drifted pitch: {:.4} -> {:.4}",
+            wall_pitch,
             p.pitch
         );
 
@@ -2375,6 +2978,46 @@ mod tests {
             );
         }
 
+        // Extended work-budget check: negative-roll lower-pitch 80-step side drag.
+        let mut cal_neg_roll = stereo();
+        cal_neg_roll.framing.tilt = 20.0_f64.to_radians();
+        cal_neg_roll.framing.roll = -4.0_f64.to_radians();
+        let neg_ctrl = Controller::new(&cal_neg_roll, &size).unwrap();
+        let mut p_neg = neg_ctrl
+            .constrain(
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: -0.5,
+                    fov_degrees: 35.0,
+                },
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: -0.5,
+                    fov_degrees: 35.0,
+                },
+            )
+            .unwrap();
+        let _ = crate::projection::coverage::take_certify_stats();
+        for i in 0..80 {
+            p_neg = neg_ctrl
+                .constrain(
+                    p_neg,
+                    RenderPose {
+                        yaw: p_neg.yaw + 0.025,
+                        ..p_neg
+                    },
+                )
+                .unwrap();
+            if i % 20 == 19 {
+                assert_zero_black(&cal_neg_roll, "neg_roll_flat_stereo", "side_slide", p_neg);
+            }
+        }
+        let neg_stats = crate::projection::coverage::take_certify_stats();
+        assert!(
+            neg_stats.calls <= 2_500 && neg_stats.dfs_boxes <= 40_000,
+            "[neg_roll_flat_stereo] side wall-slide exceeded work budget: {neg_stats:?}"
+        );
+
         // Tight-corner diagonal-ridge zoom-out convergence regressions (tilted + rolled stereo),
         // covering both fine (+1°) and coarse (+5°) zoom requests through full convergence to cap.
         let mut cal_corner = stereo();
@@ -2416,6 +3059,697 @@ mod tests {
                 corner_pose.fov_degrees
             );
             assert_zero_black(&cal_corner, "tilted_rolled_corner", tag, corner_pose);
+        }
+    }
+
+    #[test]
+    fn curved_boundary_drag_glides_smoothly_without_sticking_and_keeps_zero_black() {
+        let mut cal = stereo();
+        cal.framing.tilt = 20.0_f64.to_radians();
+        cal.framing.roll = 4.0_f64.to_radians();
+        for lens in &mut cal.lenses {
+            lens.distortion = [-0.04, 0.008, -0.001, 0.0002];
+        }
+        let size = hd();
+        let check_size = ViewportSize {
+            width: 160,
+            height: 90,
+        };
+        let ctrl = Controller::new(&cal, &size).unwrap();
+
+        // Push up-right onto the curved top edge, then sweep horizontally along the curve.
+        let mut p = ctrl
+            .constrain(
+                RenderPose {
+                    yaw: -0.5,
+                    pitch: -0.25,
+                    fov_degrees: 35.0,
+                },
+                RenderPose {
+                    yaw: -0.5,
+                    pitch: 0.5,
+                    fov_degrees: 35.0,
+                },
+            )
+            .unwrap();
+        let start_yaw = p.yaw;
+        let mut progressed_steps = 0_usize;
+        for _ in 0..45 {
+            let next = ctrl
+                .constrain(
+                    p,
+                    RenderPose {
+                        yaw: p.yaw + 0.025,
+                        pitch: p.pitch + 0.015,
+                        fov_degrees: 35.0,
+                    },
+                )
+                .unwrap();
+            let maps = cal.surface_maps(&check_size, next);
+            assert_eq!(
+                exhaustive(&maps, &check_size),
+                0,
+                "curved top-edge slide produced black pixels at {next:?}"
+            );
+            if next.yaw - p.yaw > 0.005 {
+                progressed_steps += 1;
+            }
+            p = next;
+        }
+        assert!(
+            p.yaw - start_yaw > 0.8,
+            "curved top-edge drag stalled: yaw moved only {:.3} rad ({start_yaw:.3} -> {:.3})",
+            p.yaw - start_yaw,
+            p.yaw
+        );
+        assert!(
+            progressed_steps >= 30,
+            "curved top-edge drag felt sticky: only {progressed_steps}/45 steps advanced smoothly"
+        );
+
+        // Small diagonal drag at a tight FOV wall must never move backward against the drag.
+        let cyl = Calibration::new(
+            vec![Lens::flat(3840, 2160)],
+            crate::projection::Cylinder::symmetric_deg(360.0, 90.0),
+            Framing::default(),
+        );
+        let cyl_ctrl = Controller::new(&cyl, &size).unwrap();
+        let top = cyl_ctrl
+            .constrain(
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    fov_degrees: 2.0,
+                },
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: 1.2,
+                    fov_degrees: 2.0,
+                },
+            )
+            .unwrap();
+        let req = RenderPose {
+            yaw: top.yaw + 0.0004,
+            pitch: top.pitch + 0.0004,
+            fov_degrees: 2.0,
+        };
+        let slid = cyl_ctrl.constrain(top, req).unwrap();
+        let dot = (slid.yaw - top.yaw) * 0.0004 + (slid.pitch - top.pitch) * 0.0004;
+        assert!(
+            dot >= -1e-9,
+            "small diagonal wall drag moved backward: top={top:?} slid={slid:?} dot={dot}"
+        );
+        assert_zero_black(&cyl, &check_size, slid);
+
+        // Tight 1° FOV drag near a cylinder edge must advance smoothly for both
+        // +0.0019 and +0.0021 rad requests (no wall-contact dead zone).
+        let cyl180 = Calibration::new(
+            vec![Lens::flat(3840, 1920)],
+            crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
+            Framing::default(),
+        );
+        let vp21 = ViewportSize {
+            width: 2160,
+            height: 1080,
+        };
+        let cyl180_ctrl = Controller::new(&cyl180, &vp21).unwrap();
+        let base = RenderPose {
+            yaw: 1.552_444_5,
+            pitch: 0.0,
+            fov_degrees: 1.0,
+        };
+        let s_small = cyl180_ctrl
+            .constrain(
+                base,
+                RenderPose {
+                    yaw: base.yaw + 0.0019,
+                    ..base
+                },
+            )
+            .unwrap();
+        let s_large = cyl180_ctrl
+            .constrain(
+                base,
+                RenderPose {
+                    yaw: base.yaw + 0.0021,
+                    ..base
+                },
+            )
+            .unwrap();
+        assert!(
+            s_small.yaw - base.yaw > 0.0005 && s_large.yaw - base.yaw > 0.0005,
+            "1 deg FOV wall-contact dead zone: base={} +0.0019->{} +0.0021->{}",
+            base.yaw,
+            s_small.yaw,
+            s_large.yaw
+        );
+        assert!(
+            (s_large.yaw - s_small.yaw).abs() < 2e-4,
+            "1 deg FOV wall-contact discontinuity: +0.0019->{} +0.0021->{}",
+            s_small.yaw,
+            s_large.yaw
+        );
+        assert_zero_black(
+            &cyl180,
+            &ViewportSize {
+                width: 160,
+                height: 80,
+            },
+            s_large,
+        );
+
+        // Adjacent 1-pixel drags through the wall-slide attenuation ramp must vary smoothly
+        // without quantization jumps across multiple horizontal drag magnitudes.
+        let cyl360_ctrl = Controller::new(&cyl, &vp21).unwrap();
+        let top_start = RenderPose {
+            yaw: 0.0,
+            pitch: 0.521_598_8,
+            fov_degrees: 30.0,
+        };
+        for (dx, dy_range) in [
+            (-79.0_f32, 144..=151),
+            (-78.0, 120..=126),
+            (-74.0, 118..=125),
+        ] {
+            let mut prev_yaw: Option<f32> = None;
+            for dy in dy_range {
+                let mut ctrl = crate::pose_control::PoseControl::default();
+                ctrl.set_pose(top_start);
+                ctrl.apply_drag(dx, dy as f32, 1080.0);
+                let res = cyl360_ctrl
+                    .constrain(top_start, ctrl.target_pose())
+                    .unwrap();
+                assert_zero_black(
+                    &cyl,
+                    &ViewportSize {
+                        width: 160,
+                        height: 80,
+                    },
+                    res,
+                );
+                if let Some(prev) = prev_yaw {
+                    assert!(
+                        res.yaw <= prev + 1.5e-3,
+                        "wall-slide yaw jumped non-monotonically at dx={dx} dy={dy}: prev={prev} cur={}",
+                        res.yaw
+                    );
+                    assert!(
+                        (prev - res.yaw).abs() < 0.006,
+                        "1-pixel wall-slide discontinuity at dx={dx} dy={dy}: prev={prev} cur={}",
+                        res.yaw
+                    );
+                }
+                prev_yaw = Some(res.yaw);
+            }
+        }
+
+        // Near-wall starts where `near` flips from covered to uncovered must also vary
+        // smoothly across 1-pixel drag steps without jumping when refining `[base, near]`.
+        let near_wall_start = RenderPose {
+            yaw: 0.0,
+            pitch: 0.522_7,
+            fov_degrees: 30.0,
+        };
+        for dx in [-79.0_f32, -78.0, -74.0] {
+            let mut prev_yaw: Option<f32> = None;
+            for dy in 173..=178 {
+                let mut ctrl = crate::pose_control::PoseControl::default();
+                ctrl.set_pose(near_wall_start);
+                ctrl.apply_drag(dx, dy as f32, 1080.0);
+                let res = cyl360_ctrl
+                    .constrain(near_wall_start, ctrl.target_pose())
+                    .unwrap();
+                assert_zero_black(
+                    &cyl,
+                    &ViewportSize {
+                        width: 160,
+                        height: 80,
+                    },
+                    res,
+                );
+                if let Some(prev) = prev_yaw {
+                    assert!(
+                        res.yaw <= prev + 1.5e-3,
+                        "near-wall yaw jumped non-monotonically at dx={dx} dy={dy}: prev={prev} cur={}",
+                        res.yaw
+                    );
+                    assert!(
+                        (prev - res.yaw).abs() < 0.005,
+                        "near-wall 1-pixel discontinuity at dx={dx} dy={dy}: prev={prev} cur={}",
+                        res.yaw
+                    );
+                }
+                prev_yaw = Some(res.yaw);
+            }
+        }
+
+        // Full-gain plateau drags must also vary smoothly across 1-pixel steps without
+        // multi-pixel tangent quantization jumps (even on large drags like dx = -300).
+        for (dx, dy_a, dy_b, max_jump_rad) in [
+            (-78.0_f32, 66_i32, 67_i32, 0.0025_f32),
+            (-300.0, 255, 256, 0.0035),
+        ] {
+            let mut ctrl_a = crate::pose_control::PoseControl::default();
+            ctrl_a.set_pose(near_wall_start);
+            ctrl_a.apply_drag(dx, dy_a as f32, 1080.0);
+            let res_a = cyl360_ctrl
+                .constrain(near_wall_start, ctrl_a.target_pose())
+                .unwrap();
+
+            let mut ctrl_b = crate::pose_control::PoseControl::default();
+            ctrl_b.set_pose(near_wall_start);
+            ctrl_b.apply_drag(dx, dy_b as f32, 1080.0);
+            let res_b = cyl360_ctrl
+                .constrain(near_wall_start, ctrl_b.target_pose())
+                .unwrap();
+
+            assert_zero_black(
+                &cyl,
+                &ViewportSize {
+                    width: 160,
+                    height: 80,
+                },
+                res_a,
+            );
+            assert_zero_black(
+                &cyl,
+                &ViewportSize {
+                    width: 160,
+                    height: 80,
+                },
+                res_b,
+            );
+            let disp_jump = (res_b.yaw - res_a.yaw).hypot(res_b.pitch - res_a.pitch);
+            assert!(
+                disp_jump <= max_jump_rad,
+                "full-gain plateau 1-pixel tangent jump at dx={dx} dy={dy_a}->{dy_b}: a={res_a:?} b={res_b:?} jump={disp_jump:.5}"
+            );
+        }
+
+        // Large steep diagonal drags must recover slightly grazed wall endpoints inward
+        // instead of dropping into severe travel-shortening discontinuities.
+        for (start_pose, dx, dy_range, max_jump_rad) in [
+            (near_wall_start, -450.0_f32, 555_i32..=558, 0.008_f32),
+            (
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: 0.260_899_4,
+                    fov_degrees: 60.0,
+                },
+                -180.0_f32,
+                268_i32..=271,
+                0.010_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: 0.260_899_4,
+                    fov_degrees: 60.0,
+                },
+                -700.0_f32,
+                758_i32..=760,
+                0.015_f32,
+            ),
+            // Large drags on the attenuation ramp and full-gain plateau must refine contact
+            // and tangent precision tightly enough to avoid 1-pixel gain/projection jumps.
+            (
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: 0.259_599_4,
+                    fov_degrees: 60.0,
+                },
+                -480.0_f32,
+                848_i32..=851,
+                0.008_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: 0.521_400_03,
+                    fov_degrees: 30.0,
+                },
+                -460.0_f32,
+                847_i32..=850,
+                0.006_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: 0.260_899_4,
+                    fov_degrees: 60.0,
+                },
+                -748.0_f32,
+                744_i32..=747,
+                0.006_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: 0.522_7,
+                    fov_degrees: 30.0,
+                },
+                -450.0_f32,
+                801_i32..=804,
+                0.006_f32,
+            ),
+            // Attenuation must reach zero continuously at the exact slide-cone cutoff
+            // (no step drop at cos = 0.43).
+            (
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: 0.260_899_4,
+                    fov_degrees: 60.0,
+                },
+                -510.0_f32,
+                1069_i32..=1072,
+                0.002_f32,
+            ),
+        ] {
+            let mut prev_yaw: Option<f32> = None;
+            for dy in dy_range {
+                let mut ctrl = crate::pose_control::PoseControl::default();
+                ctrl.set_pose(start_pose);
+                ctrl.apply_drag(dx, dy as f32, 1080.0);
+                let res = cyl360_ctrl
+                    .constrain(start_pose, ctrl.target_pose())
+                    .unwrap();
+                assert_zero_black(
+                    &cyl,
+                    &ViewportSize {
+                        width: 160,
+                        height: 80,
+                    },
+                    res,
+                );
+                if let Some(prev) = prev_yaw {
+                    assert!(
+                        (res.yaw - prev).abs() <= max_jump_rad,
+                        "large diagonal wall-slide discontinuity at fov={} dx={dx} dy={dy}: prev={prev:.5} cur={:.5}",
+                        start_pose.fov_degrees,
+                        res.yaw
+                    );
+                }
+                prev_yaw = Some(res.yaw);
+            }
+        }
+
+        // Coalesced wall pan + zoom-out must preserve tangential travel comparable to
+        // resolving pan and zoom-out sequentially.
+        let near_top = RenderPose {
+            yaw: 0.0,
+            pitch: 0.523_58,
+            fov_degrees: 30.0,
+        };
+        let mut seq_ctrl = crate::pose_control::PoseControl::default();
+        seq_ctrl.set_pose(near_top);
+        seq_ctrl.apply_drag(-78.0, 1.0, 1080.0);
+        let after_pan = cyl360_ctrl
+            .constrain(near_top, seq_ctrl.target_pose())
+            .unwrap();
+        let seq_final = cyl360_ctrl
+            .constrain(
+                after_pan,
+                RenderPose {
+                    fov_degrees: 33.0,
+                    ..after_pan
+                },
+            )
+            .unwrap();
+
+        let mut coal_ctrl = crate::pose_control::PoseControl::default();
+        coal_ctrl.set_pose(near_top);
+        coal_ctrl.apply_drag(-78.0, 1.0, 1080.0);
+        coal_ctrl.apply_wheel(-1.0);
+        let coal_final = cyl360_ctrl
+            .constrain(near_top, coal_ctrl.target_pose())
+            .unwrap();
+        assert!(
+            (coal_final.fov_degrees - 33.0).abs() < 1e-3,
+            "coalesced pan+zoom-out lost FOV: {coal_final:?}"
+        );
+        assert!(
+            (coal_final.yaw - seq_final.yaw).abs() < 5e-3,
+            "coalesced pan+zoom-out lost tangential travel: coalesced={coal_final:?} sequential={seq_final:?}"
+        );
+        assert_zero_black(
+            &cyl,
+            &ViewportSize {
+                width: 160,
+                height: 80,
+            },
+            coal_final,
+        );
+
+        // Stereo KB4 wall-slide must not suffer single-pixel dropouts when tangent probes
+        // or fallback bisection midpoints hit `BudgetExhausted` near multi-camera seams.
+        let stereo_wall_start = RenderPose {
+            yaw: 0.588_670_7,
+            pitch: -0.216_918_33,
+            fov_degrees: 55.0,
+        };
+        for dx in [-60.0_f32, -50.0, -40.0] {
+            let mut prev_yaw: Option<f32> = None;
+            for dy in 96_i32..=102 {
+                let mut pose_ctrl = crate::pose_control::PoseControl::default();
+                pose_ctrl.set_pose(stereo_wall_start);
+                pose_ctrl.apply_drag(dx, dy as f32, 1080.0);
+                let res = ctrl
+                    .constrain(stereo_wall_start, pose_ctrl.target_pose())
+                    .unwrap();
+                assert_zero_black(&cal, &check_size, res);
+                if dx == -50.0 {
+                    assert!(
+                        res.yaw > stereo_wall_start.yaw + 0.03,
+                        "tilted_kb4_stereo wall-slide stalled at dx={dx} dy={dy}: {res:?}"
+                    );
+                }
+                if let Some(prev) = prev_yaw {
+                    assert!(
+                        (res.yaw - prev).abs() < 0.012,
+                        "tilted_kb4_stereo 1-pixel wall-slide dropout at dx={dx} dy={dy}: prev={prev:.5} cur={:.5}",
+                        res.yaw
+                    );
+                }
+                prev_yaw = Some(res.yaw);
+            }
+        }
+
+        // `refine_side` and fallback `bisect_uncovered_end` must handle `BudgetExhausted`
+        // midpoints without collapsing covered brackets onto a 2-4 deg 1-pixel dropout.
+        for (start_pose, dx, dy_range, max_jump_rad) in [
+            (
+                RenderPose {
+                    yaw: 0.0,
+                    pitch: -0.261_867_14,
+                    fov_degrees: 55.0,
+                },
+                80.0_f32,
+                143_i32..=146,
+                0.010_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.865_99,
+                },
+                -80.0_f32,
+                173_i32..=176,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.865_99,
+                },
+                -120.0_f32,
+                59_i32..=63,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.865_99,
+                },
+                -80.0_f32,
+                194_i32..=199,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.865_99,
+                },
+                -100.0_f32,
+                135_i32..=137,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.865_99,
+                },
+                -170.0_f32,
+                295_i32..=297,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.865_99,
+                },
+                -90.0_f32,
+                270_i32..=272,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.865_99,
+                },
+                -90.0_f32,
+                305_i32..=308,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.865_99,
+                },
+                -200.0_f32,
+                312_i32..=314,
+                0.015_f32,
+            ),
+            // Initial contact bisection across 58/59/59.5 deg stereo FOVs must escalate
+            // `BudgetExhausted` contact midpoints instead of collapsing the contact bracket.
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 58.0,
+                },
+                -200.0_f32,
+                209_i32..=212,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.0,
+                },
+                -80.0_f32,
+                169_i32..=172,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.5,
+                },
+                -100.0_f32,
+                329_i32..=332,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.0,
+                },
+                -180.0_f32,
+                46_i32..=49,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.5,
+                },
+                -180.0_f32,
+                40_i32..=43,
+                0.015_f32,
+            ),
+            // Tri-state `near`/`tiny`, covered-side `refine_side` escalation, and extended
+            // inward ladder regressions across 58/59.5/59.75 deg stereo FOVs.
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.75,
+                },
+                -60.0_f32,
+                294_i32..=297,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 58.0,
+                },
+                -220.0_f32,
+                83_i32..=87,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.5,
+                },
+                -180.0_f32,
+                4_i32..=8,
+                0.015_f32,
+            ),
+            // Inconclusive cone-edge + interior probes must escalate once on large drags
+            // instead of dropping a valid stereo wall-slide into a 1-pixel dropout.
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.5,
+                },
+                -100.0_f32,
+                -44_i32..=-40,
+                0.015_f32,
+            ),
+            (
+                RenderPose {
+                    yaw: 0.587_002,
+                    pitch: -0.259_724_62,
+                    fov_degrees: 59.5,
+                },
+                -120.0_f32,
+                -44_i32..=-40,
+                0.015_f32,
+            ),
+        ] {
+            let mut prev_yaw: Option<f32> = None;
+            for dy in dy_range {
+                let mut pose_ctrl = crate::pose_control::PoseControl::default();
+                pose_ctrl.set_pose(start_pose);
+                pose_ctrl.apply_drag(dx, dy as f32, 1080.0);
+                let res = ctrl.constrain(start_pose, pose_ctrl.target_pose()).unwrap();
+                assert_zero_black(&cal, &check_size, res);
+                if let Some(prev) = prev_yaw {
+                    assert!(
+                        (res.yaw - prev).abs() <= max_jump_rad,
+                        "tilted_kb4_stereo BudgetExhausted 1-pixel jump at dx={dx} dy={dy}: prev={prev:.5} cur={:.5}",
+                        res.yaw
+                    );
+                }
+                prev_yaw = Some(res.yaw);
+            }
         }
     }
 }

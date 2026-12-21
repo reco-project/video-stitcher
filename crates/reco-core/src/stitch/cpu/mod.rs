@@ -445,6 +445,10 @@ impl CpuExecutor {
         Ok(())
     }
 
+    pub(crate) fn has_output_chart_override(&self) -> bool {
+        self.output_chart_override.is_some()
+    }
+
     /// Stitch one NV12 frame set to tightly packed RGBA at the configured output size.
     pub fn stitch(
         &mut self,

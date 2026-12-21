@@ -60,6 +60,8 @@ pub struct ToastManager {
     next_id: i32,
     /// Hard cap on visible toasts. Oldest gets evicted when we exceed.
     max_visible: usize,
+    /// Set whenever entries change until pushed to the Slint model.
+    dirty: bool,
 }
 
 impl Default for ToastManager {
@@ -68,6 +70,7 @@ impl Default for ToastManager {
             entries: Vec::new(),
             next_id: 1,
             max_visible: 4,
+            dirty: false,
         }
     }
 }
@@ -114,12 +117,17 @@ impl ToastManager {
             let overflow = self.entries.len() - self.max_visible;
             self.entries.drain(..overflow);
         }
+        self.dirty = true;
         id
     }
 
     /// Remove a toast by id (no-op if it isn't in the list).
     pub fn dismiss(&mut self, id: i32) {
+        let before = self.entries.len();
         self.entries.retain(|e| e.id != id);
+        if self.entries.len() != before {
+            self.dirty = true;
+        }
     }
 
     /// Drop any entries past their expiration. Returns `true` if the
@@ -128,7 +136,21 @@ impl ToastManager {
     pub fn expire(&mut self, now: Instant) -> bool {
         let before = self.entries.len();
         self.entries.retain(|e| e.expires_at > now);
-        self.entries.len() != before
+        let changed = self.entries.len() != before;
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// Consume the dirty flag, returning `true` if entries changed since the last UI sync.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.dirty, false)
+    }
+
+    /// Mark the current toast list as synchronized to Slint.
+    pub fn mark_synced(&mut self) {
+        self.dirty = false;
     }
 
     /// Build a fresh Slint model reflecting current state. Cheap - we
@@ -152,6 +174,11 @@ impl ToastManager {
     /// expiration check when the stack is empty.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Earliest expiration timestamp among live toasts, or `None` when empty.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        self.entries.iter().map(|e| e.expires_at).min()
     }
 
     /// For test + debug: number of currently-live toasts.

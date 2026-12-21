@@ -13,6 +13,7 @@ use reco_core::render::viewport::ViewportSize;
 use reco_core::session::PreparedCoverage;
 
 type BuilderFn = Arc<dyn Fn(&Calibration, &ViewportSize) -> PreparedCoverage + Send + Sync>;
+type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
 struct CoverageRequest {
     revision: u64,
@@ -32,8 +33,8 @@ pub(crate) enum CoveragePoll {
     Pending,
     /// Latest requested coverage build completed.
     Ready(Box<CompletedCoverage>),
-    /// The worker panicked while running the sole in-flight request; dead thread was cleared.
-    WorkerPanicked,
+    /// The worker panicked while running the in-flight request with the given worker request ID.
+    WorkerPanicked(u64),
 }
 
 struct WorkerState {
@@ -42,8 +43,9 @@ struct WorkerState {
     latest_revision: u64,
     shutdown: bool,
     alive: bool,
-    in_flight: bool,
-    panicked: bool,
+    in_flight_revision: Option<u64>,
+    panicked_revision: Option<u64>,
+    on_wake: Option<WakeFn>,
 }
 
 struct Shared {
@@ -62,11 +64,27 @@ struct WorkerExitGuard<'a>(&'a Shared);
 
 impl Drop for WorkerExitGuard<'_> {
     fn drop(&mut self) {
-        let mut state = lock_state(self.0);
-        state.alive = false;
-        if state.in_flight {
-            state.in_flight = false;
-            state.panicked = true;
+        let on_wake = {
+            let mut state = lock_state(self.0);
+            state.alive = false;
+            if let Some(failed_rev) = state.in_flight_revision.take() {
+                if state.latest_revision == failed_rev {
+                    state.panicked_revision = Some(failed_rev);
+                    state.on_wake.clone()
+                } else if state.pending.is_some() {
+                    // Superseded work panicked while newer work is already queued: wake UI so
+                    // `poll()` respawns the worker thread for the newer request without reporting
+                    // a panic for the newer revision.
+                    state.on_wake.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = on_wake {
+            wake();
         }
     }
 }
@@ -93,14 +111,20 @@ impl CoverageWorker {
                     latest_revision: 0,
                     shutdown: false,
                     alive: false,
-                    in_flight: false,
-                    panicked: false,
+                    in_flight_revision: None,
+                    panicked_revision: None,
+                    on_wake: None,
                 }),
                 wake: Condvar::new(),
             }),
             builder,
             handle: None,
         }
+    }
+
+    /// Register a callback invoked off-thread whenever a build finishes or panics.
+    pub(crate) fn set_wake(&self, wake: WakeFn) {
+        lock_state(&self.shared).on_wake = Some(wake);
     }
 
     /// Enqueue a latest-wins coverage build, superseding any queued or unpolled result.
@@ -117,7 +141,7 @@ impl CoverageWorker {
         let revision = {
             let mut state = lock_state(&self.shared);
             state.shutdown = false;
-            state.panicked = false;
+            state.panicked_revision = None;
             state.latest_revision = state.latest_revision.wrapping_add(1);
             let rev = state.latest_revision;
             state.pending = Some(CoverageRequest {
@@ -140,31 +164,35 @@ impl CoverageWorker {
         state.latest_revision = state.latest_revision.wrapping_add(1);
         state.pending = None;
         state.completed = None;
-        state.panicked = false;
+        state.panicked_revision = None;
     }
 
     /// Non-blocking poll for the latest completed coverage build.
     ///
     /// Detects a crashed worker thread: if superseding work is pending, respawns
-    /// immediately; if the sole in-flight request panicked with nothing queued,
-    /// cleans up the dead handle and reports [`CoveragePoll::WorkerPanicked`].
+    /// immediately; if the current in-flight request panicked with nothing newer queued,
+    /// cleans up the dead handle and reports [`CoveragePoll::WorkerPanicked`] with its
+    /// request ID. Superseded panics are ignored.
     pub(crate) fn poll(&mut self) -> CoveragePoll {
         let (completed, needs_respawn, lone_panic) = {
             let mut state = lock_state(&self.shared);
             if let Some(done) = state.completed.take() {
-                state.panicked = false;
-                (Some(done), false, false)
+                state.panicked_revision = None;
+                (Some(done), false, None)
             } else {
                 let dead =
                     !state.alive || self.handle.as_ref().is_some_and(JoinHandle::is_finished);
                 if state.pending.is_some() && dead {
-                    state.panicked = false;
-                    (None, true, false)
-                } else if state.panicked && dead {
-                    state.panicked = false;
-                    (None, false, true)
+                    state.panicked_revision = None;
+                    (None, true, None)
+                } else if dead {
+                    let failed_rev = state
+                        .panicked_revision
+                        .take()
+                        .filter(|&rev| rev == state.latest_revision);
+                    (None, false, failed_rev)
                 } else {
-                    (None, false, false)
+                    (None, false, None)
                 }
             }
         };
@@ -176,13 +204,18 @@ impl CoverageWorker {
             self.shared.wake.notify_one();
             return CoveragePoll::Pending;
         }
-        if lone_panic {
+        if let Some(failed_rev) = lone_panic {
             if let Some(dead) = self.handle.take() {
                 let _ = dead.join();
             }
-            return CoveragePoll::WorkerPanicked;
+            return CoveragePoll::WorkerPanicked(failed_rev);
         }
         CoveragePoll::Pending
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_worker_alive_for_test(&self) -> bool {
+        lock_state(&self.shared).alive
     }
 
     /// Stop and join the background worker thread, if one was spawned.
@@ -192,7 +225,7 @@ impl CoverageWorker {
             state.shutdown = true;
             state.pending = None;
             state.completed = None;
-            state.panicked = false;
+            state.panicked_revision = None;
             state.latest_revision = state.latest_revision.wrapping_add(1);
         }
         self.shared.wake.notify_all();
@@ -220,7 +253,7 @@ impl CoverageWorker {
             let mut state = lock_state(&self.shared);
             state.shutdown = false;
             state.alive = true;
-            state.in_flight = false;
+            state.in_flight_revision = None;
         }
         let shared = Arc::clone(&self.shared);
         let builder = Arc::clone(&self.builder);
@@ -252,24 +285,33 @@ fn worker_loop(shared: &Shared, builder: &BuilderFn) {
             if state.shutdown {
                 return;
             }
-            state.in_flight = true;
-            state.pending.take().expect("pending request present")
+            let req = state.pending.take().expect("pending request present");
+            state.in_flight_revision = Some(req.revision);
+            req
         };
 
         let prepared = builder(&req.calibration, &req.viewport);
         let fitted_pose = prepared.constrain_pose(req.pose, req.pose).ok();
 
-        let mut state = lock_state(shared);
-        state.in_flight = false;
-        if state.shutdown {
-            return;
-        }
-        if state.latest_revision == req.revision {
-            state.completed = Some(CompletedCoverage {
-                prepared,
-                requested_pose: req.pose,
-                fitted_pose,
-            });
+        let on_wake = {
+            let mut state = lock_state(shared);
+            state.in_flight_revision = None;
+            if state.shutdown {
+                return;
+            }
+            if state.latest_revision == req.revision {
+                state.completed = Some(CompletedCoverage {
+                    prepared,
+                    requested_pose: req.pose,
+                    fitted_pose,
+                });
+                state.on_wake.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = on_wake {
+            wake();
         }
     }
 }
@@ -304,6 +346,11 @@ mod tests {
             }
             PreparedCoverage::build(cal, vp)
         }));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        worker.set_wake(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
 
         let cal = test_calibration();
         let vp = ViewportSize {
@@ -312,7 +359,7 @@ mod tests {
         };
 
         // First request panics on the worker thread.
-        worker.request(&cal, vp.clone(), RenderPose::default());
+        let req1 = worker.request(&cal, vp.clone(), RenderPose::default());
         let deadline = Instant::now() + Duration::from_secs(5);
         while !worker.handle.as_ref().is_some_and(JoinHandle::is_finished) {
             assert!(
@@ -321,23 +368,33 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(
+            wakes.load(Ordering::SeqCst) >= 1,
+            "panic exit must notify UI wakeup callback"
+        );
 
-        // Polling after a lone in-flight panic surfaces WorkerPanicked and clears the dead
+        // Polling after a lone in-flight panic surfaces WorkerPanicked(req1) and clears the dead
         // handle so callers never remain stuck thinking a build is still in flight.
-        assert!(matches!(worker.poll(), CoveragePoll::WorkerPanicked));
+        assert!(matches!(
+            worker.poll(),
+            CoveragePoll::WorkerPanicked(rev) if rev == req1
+        ));
         assert!(worker.handle.is_none());
         assert!(matches!(worker.poll(), CoveragePoll::Pending));
 
         // Next request respawns cleanly and completes.
+        let wakes_before = wakes.load(Ordering::SeqCst);
         worker.request(&cal, vp, RenderPose::default());
         let mut completed = None;
         let deadline = Instant::now() + Duration::from_secs(5);
-        while completed.is_none() {
+        while completed.is_none() || wakes.load(Ordering::SeqCst) <= wakes_before {
             assert!(
                 Instant::now() < deadline,
-                "respawned worker did not complete second request"
+                "respawned worker did not complete and wake UI on second request"
             );
-            if let CoveragePoll::Ready(done) = worker.poll() {
+            if completed.is_none()
+                && let CoveragePoll::Ready(done) = worker.poll()
+            {
                 completed = Some(done);
             }
             std::thread::sleep(Duration::from_millis(1));

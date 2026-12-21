@@ -41,10 +41,10 @@ fn preview_rest_and_reset_keep_the_world_direction_on_tilted_rigs() {
         let mut pose = preview_pose_control(Some(&session));
         assert_eq!(pose.current_pose(), expected);
         pose.apply_drag(100.0, -30.0, 360.0);
-        pose.constrain(&mut session).unwrap();
+        pose.resolve(&mut session, None).unwrap();
         assert_ne!(pose.current_pose(), expected);
         pose.apply_intent(ControlIntent::Reset);
-        pose.constrain(&mut session).unwrap();
+        pose.resolve(&mut session, None).unwrap();
         assert_eq!(pose.current_pose(), expected);
     }
 }
@@ -2808,4 +2808,396 @@ fn unconstrained_stop_recording_resolves_pending_input_before_trailing_frame() {
         pending,
         "unconstrained trailing recording frame must resolve pending input before delivery"
     );
+}
+
+#[test]
+fn event_driven_scheduler_is_idle_when_paused_and_paces_playback_to_video_fps() {
+    let cal = calibration();
+    let mut state = AppState::new(crate::settings::GuiSettings::default());
+    state.calibration = Some(cal.clone());
+    state.use_constrained_look = true;
+    state.bridge = Some(cpu_stereo_bridge(cal, (640, 360)));
+    assert!(state.clamp_targets());
+    state.preview_dirty = false;
+
+    let now = Instant::now();
+
+    // 1. Paused and idle: 0 Hz wakeups (no redraw, no timer deadline).
+    assert_eq!(
+        state.schedule_plan(now),
+        SchedulePlan {
+            request_redraw: false,
+            next_wake: None,
+        },
+        "paused idle GUI must not schedule any timer or redraw"
+    );
+
+    // 2. Interactive pan marks redraw immediately without arming a polling timer.
+    state.apply_pan(25.0, -10.0, 640.0, 360.0);
+    assert_eq!(
+        state.schedule_plan(now),
+        SchedulePlan {
+            request_redraw: true,
+            next_wake: None,
+        }
+    );
+    assert!(state.resolve_camera());
+    state.preview_dirty = false;
+    assert_eq!(
+        state.schedule_plan(now),
+        SchedulePlan {
+            request_redraw: false,
+            next_wake: None,
+        }
+    );
+
+    // 3. Toast schedules a single wakeup at its exact expiry deadline (seconds away, not 2 ms).
+    let toast_id = state.toasts.push_with_ttl(
+        crate::toast::Severity::Info,
+        "Saved",
+        "",
+        Duration::from_secs(5),
+    );
+    let plan = state.schedule_plan(now);
+    assert!(!plan.request_redraw);
+    let wake = plan.next_wake.expect("toast must arm expiry deadline");
+    assert!(
+        wake.saturating_duration_since(now) >= Duration::from_secs(4),
+        "toast wake should sleep until expiry, not poll: {:?}",
+        wake.saturating_duration_since(now)
+    );
+    state.toasts.dismiss(toast_id);
+    assert_eq!(
+        state.schedule_plan(now),
+        SchedulePlan {
+            request_redraw: false,
+            next_wake: None,
+        }
+    );
+
+    // 4. Framing edit arms the deferred coverage reclamp deadline and redraws once.
+    let mut tilted = state.calibration.clone().unwrap();
+    tilted.framing.tilt += 0.04;
+    state.apply_calibration(tilted).unwrap();
+    let plan = state.schedule_plan(now);
+    assert!(plan.request_redraw);
+    assert_eq!(plan.next_wake, state.coverage_reclamp_after);
+    state.coverage_reclamp_after = None;
+    state.preview_dirty = false;
+
+    // 5. Playback paces redraws to the video frame deadline instead of 500 Hz polling.
+    state
+        .playback
+        .set_playing_for_test(Duration::from_secs_f64(1.0 / 30.0), Some((now, 1)), 1);
+    let mid_frame = now + Duration::from_millis(10);
+    let mid_plan = state.schedule_plan(mid_frame);
+    assert!(
+        !mid_plan.request_redraw,
+        "mid-frame playback must wait until the next video frame deadline"
+    );
+    let due = mid_plan
+        .next_wake
+        .expect("playing video must schedule next frame deadline");
+    let remaining = due.saturating_duration_since(mid_frame);
+    assert!(
+        remaining >= Duration::from_millis(20) && remaining <= Duration::from_millis(26),
+        "expected ~23.3 ms until next 30 fps frame, got {remaining:?}"
+    );
+    // Once the deadline arrives, request a redraw immediately with no tight timer spin.
+    let due_plan = state.schedule_plan(due);
+    assert_eq!(
+        due_plan,
+        SchedulePlan {
+            request_redraw: true,
+            next_wake: None,
+        }
+    );
+
+    // 5b. Pending seek during playback suppresses stale playback deadlines and keeps
+    // a stable seek-poll deadline across unrelated redraws.
+    let seek_poll_at = due + Duration::from_millis(8);
+    state.playback.set_pending_seek_for_test(5, seek_poll_at);
+    assert_eq!(
+        state.schedule_plan(due + Duration::from_millis(3)),
+        SchedulePlan {
+            request_redraw: false,
+            next_wake: Some(seek_poll_at),
+        }
+    );
+    assert_eq!(
+        state.schedule_plan(due + Duration::from_millis(6)),
+        SchedulePlan {
+            request_redraw: false,
+            next_wake: Some(seek_poll_at),
+        }
+    );
+    state
+        .playback
+        .set_playing_for_test(Duration::from_secs_f64(1.0 / 30.0), Some((now, 1)), 1);
+
+    // Pausing immediately returns to 0 Hz idle.
+    state.playback.pause();
+    assert_eq!(
+        state.schedule_plan(due),
+        SchedulePlan {
+            request_redraw: false,
+            next_wake: None,
+        }
+    );
+
+    // 6. Optional PoseControl smoothing survives resolve_camera + render_current without
+    // snapping on frame 1 and requests redraws only while settling.
+    state.set_fov(30.0);
+    assert!(state.clamp_targets());
+    state.pose.set_smoothing_seconds(0.05).unwrap();
+    state.apply_pan(30.0, 0.0, 640.0, 360.0);
+    let target_yaw = state.pose.target_pose().yaw;
+    state.preview_dirty = false;
+    assert!(state.resolve_camera());
+    assert!(state.pose.is_settling());
+    let first_step_yaw = state.pose.current_pose().yaw;
+    assert!(
+        (first_step_yaw - target_yaw).abs() > 1e-3,
+        "first smoothed step must remain intermediate"
+    );
+    let _ = state.render_current();
+    assert!(state.pose.is_settling());
+    assert_eq!(state.pose.current_pose().yaw, first_step_yaw);
+    assert!(state.schedule_plan(now).request_redraw);
+    assert!(state.clamp_targets());
+    assert!(!state.pose.is_settling());
+    assert_eq!(
+        state.schedule_plan(now),
+        SchedulePlan {
+            request_redraw: false,
+            next_wake: None,
+        }
+    );
+
+    // 7. Fractional timer delays round up to whole milliseconds so Slint never spins.
+    assert_eq!(ceil_millis(Duration::ZERO), Duration::ZERO);
+    assert_eq!(
+        ceil_millis(Duration::from_micros(1)),
+        Duration::from_millis(1)
+    );
+    assert_eq!(
+        ceil_millis(Duration::from_micros(999)),
+        Duration::from_millis(1)
+    );
+    assert_eq!(
+        ceil_millis(Duration::from_millis(5)),
+        Duration::from_millis(5)
+    );
+    assert_eq!(
+        ceil_millis(Duration::from_micros(5_001)),
+        Duration::from_millis(6)
+    );
+}
+
+#[test]
+fn paused_coverage_worker_panic_retries_once_then_surfaces_persistent_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+    let app = RecoApp::new().unwrap();
+    let cal = calibration();
+    let mut state = AppState::new(crate::settings::GuiSettings::default());
+    state.calibration = Some(cal.clone());
+    state.use_constrained_look = true;
+    state.bridge = Some(cpu_stereo_bridge(cal.clone(), (640, 360)));
+    assert!(state.clamp_targets());
+    state.preview_dirty = false;
+
+    let wait_for_wake = |wakes: &Arc<AtomicUsize>, target: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wakes.load(Ordering::SeqCst) < target {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for coverage worker wake #{target}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    // Part A: A transient worker panic during a paused debounced edit triggers one
+    // automatic retry and installs coverage without stalling.
+    let transient_calls = Arc::new(AtomicUsize::new(0));
+    let transient_calls_bg = Arc::clone(&transient_calls);
+    let transient_wakes = Arc::new(AtomicUsize::new(0));
+    let transient_wakes_bg = Arc::clone(&transient_wakes);
+    state.coverage_worker =
+        coverage_worker::CoverageWorker::with_builder(Arc::new(move |cal, vp| {
+            let attempt = transient_calls_bg.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                panic!("simulated transient coverage panic");
+            }
+            reco_core::session::PreparedCoverage::build(cal, vp)
+        }));
+    state.coverage_worker.set_wake(Arc::new(move || {
+        transient_wakes_bg.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let mut tilted = cal.clone();
+    tilted.framing.tilt += 0.05;
+    state.apply_calibration(tilted.clone()).unwrap();
+    let rev_a = state.bridge.as_ref().unwrap().session().coverage_revision();
+    assert!(!state.bridge.as_ref().unwrap().session().is_coverage_ready());
+    state.coverage_reclamp_after = None;
+    state.preview_dirty = false;
+
+    // Fire the debounced build while paused; attempt #1 panics and wakes the UI.
+    state.schedule_coverage_build();
+    wait_for_wake(&transient_wakes, 1);
+    assert!(!state.poll_coverage_worker());
+    assert_eq!(state.coverage_panic_retry_rev, Some(rev_a));
+    assert!(
+        state
+            .coverage_build_requested
+            .is_some_and(|(rev, _)| rev == rev_a)
+    );
+    assert_eq!(state.coverage_worker_failed_rev, None);
+
+    // Retry attempt #2 succeeds and wakes the UI, restoring coverage readiness.
+    wait_for_wake(&transient_wakes, 2);
+    assert!(state.poll_coverage_worker());
+    assert_eq!(transient_calls.load(Ordering::SeqCst), 2);
+    assert!(state.bridge.as_ref().unwrap().session().is_coverage_ready());
+    assert!(state.can_deliver_recording_frame());
+    assert!(state.preview_dirty);
+    assert_eq!(state.coverage_panic_retry_rev, None);
+    assert_eq!(state.coverage_worker_failed_rev, None);
+
+    // Part B: Repeated panics stop after the single bounded retry and surface a
+    // persistent error instead of looping or silently stalling.
+    let fatal_calls = Arc::new(AtomicUsize::new(0));
+    let fatal_calls_bg = Arc::clone(&fatal_calls);
+    let fatal_wakes = Arc::new(AtomicUsize::new(0));
+    let fatal_wakes_bg = Arc::clone(&fatal_wakes);
+    state.coverage_worker =
+        coverage_worker::CoverageWorker::with_builder(Arc::new(move |_cal, _vp| {
+            fatal_calls_bg.fetch_add(1, Ordering::SeqCst);
+            panic!("simulated persistent coverage panic");
+        }));
+    state.coverage_worker.set_wake(Arc::new(move || {
+        fatal_wakes_bg.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    tilted.framing.tilt += 0.05;
+    state.apply_calibration(tilted.clone()).unwrap();
+    let rev_b = state.bridge.as_ref().unwrap().session().coverage_revision();
+    state.coverage_reclamp_after = None;
+    state.preview_dirty = false;
+
+    state.schedule_coverage_build();
+    wait_for_wake(&fatal_wakes, 1);
+    assert!(!state.poll_coverage_worker());
+    assert_eq!(state.coverage_panic_retry_rev, Some(rev_b));
+
+    wait_for_wake(&fatal_wakes, 2);
+    assert!(!state.poll_coverage_worker());
+    assert_eq!(fatal_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(state.coverage_worker_failed_rev, Some(rev_b));
+    assert!(state.coverage_error_reported);
+    assert!(state.preview_dirty);
+    assert!(!state.can_deliver_recording_frame());
+
+    // Further schedule calls for the same revision must not respawn in a loop.
+    state.schedule_coverage_build();
+    assert_eq!(state.coverage_build_requested, None);
+    assert_eq!(fatal_calls.load(Ordering::SeqCst), 2);
+
+    // UI receives both the error toast and the persistent status bar message.
+    state.sync_coverage_status(&app);
+    state.sync_toasts_if_dirty(&app);
+    assert!(
+        app.get_status_text().contains("Coverage unavailable"),
+        "persistent status bar must report worker failure: {}",
+        app.get_status_text()
+    );
+    let toast = app
+        .get_toasts()
+        .row_data(0)
+        .expect("error toast must be published on repeated worker panic");
+    assert_eq!(toast.title, "Coverage unavailable");
+    assert_eq!(toast.severity, "error");
+
+    // Part C: Subsequent resize recovery clears the worker-owned status message.
+    state.coverage_worker = coverage_worker::CoverageWorker::new();
+    state.bridge.as_mut().unwrap().resize(800, 450).unwrap();
+    state.invalidate_coverage_state();
+    assert!(state.clamp_targets());
+    assert!(state.bridge.as_ref().unwrap().session().is_coverage_ready());
+    state.sync_coverage_status(&app);
+    assert_eq!(
+        app.get_status_text().as_str(),
+        "",
+        "worker crash status text must clear after resize recovery"
+    );
+
+    // Part D: A superseded panic from revision C must never consume revision D's retry budget.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let stale_calls = Arc::new(AtomicUsize::new(0));
+    let stale_calls_bg = Arc::clone(&stale_calls);
+    let stale_wakes = Arc::new(AtomicUsize::new(0));
+    let stale_wakes_bg = Arc::clone(&stale_wakes);
+    state.coverage_worker =
+        coverage_worker::CoverageWorker::with_builder(Arc::new(move |cal, vp| {
+            let attempt = stale_calls_bg.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                // Revision C blocks until superseded by revision D, then panics.
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                panic!("stale revision C panic");
+            }
+            if attempt == 1 {
+                // Revision D's first attempt suffers a transient panic; it must still
+                // get its own retry instead of being locked out by revision C's stale panic.
+                panic!("transient revision D panic");
+            }
+            reco_core::session::PreparedCoverage::build(cal, vp)
+        }));
+    state.coverage_worker.set_wake(Arc::new(move || {
+        stale_wakes_bg.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    // Start revision C build and wait until it is actively running on the worker thread.
+    tilted.framing.tilt += 0.03;
+    state.apply_calibration(tilted.clone()).unwrap();
+    state.coverage_reclamp_after = None;
+    state.schedule_coverage_build();
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker entered revision C");
+
+    // Supersede with revision D while revision C is still in flight, then let C panic.
+    tilted.framing.tilt += 0.03;
+    state.apply_calibration(tilted).unwrap();
+    let rev_d = state.bridge.as_ref().unwrap().session().coverage_revision();
+    state.coverage_reclamp_after = None;
+    let _ = release_tx.send(());
+
+    // Wait for C's stale panic to unwind, then verify polling ignores it cleanly.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.coverage_worker.is_worker_alive_for_test() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!state.poll_coverage_worker());
+    assert_eq!(state.coverage_panic_retry_rev, None);
+    assert_eq!(state.coverage_worker_failed_rev, None);
+
+    // Now schedule revision D: its first attempt panics, retries once, and succeeds.
+    let wakes_before_d = stale_wakes.load(Ordering::SeqCst);
+    state.schedule_coverage_build();
+    wait_for_wake(&stale_wakes, wakes_before_d + 1);
+    assert!(!state.poll_coverage_worker());
+    assert_eq!(state.coverage_panic_retry_rev, Some(rev_d));
+    assert_eq!(state.coverage_worker_failed_rev, None);
+
+    wait_for_wake(&stale_wakes, wakes_before_d + 2);
+    assert!(state.poll_coverage_worker());
+    assert_eq!(stale_calls.load(Ordering::SeqCst), 3);
+    assert!(state.bridge.as_ref().unwrap().session().is_coverage_ready());
+    assert!(state.can_deliver_recording_frame());
 }

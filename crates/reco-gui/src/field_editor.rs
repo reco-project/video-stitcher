@@ -176,6 +176,7 @@ pub(super) fn install(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         state.preview_dirty = true;
         state.field_editor = Some(FieldEditor { bookmark, corners });
         sync(&mut state, &app);
+        state.sync_schedule();
     });
     let weak = app.as_weak();
     let shared = state.clone();
