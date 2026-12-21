@@ -422,6 +422,14 @@ fn resolve_audio_clock(
                 probes.extend(drift_probe(left, "drift tie-breaker")?);
             }
         }
+        // Without the ending, unresolved intervals cannot support extrapolation.
+        // Keep the initial lock only if it was measured near the start.
+        if late.is_none() && probes.len() >= 3 {
+            if let Ok(est) = fit(&probes) {
+                return Ok(est);
+            }
+            probes.truncate(1);
+        }
     }
     fit(&probes).map_err(|e| {
         log::warn!(
@@ -750,7 +758,13 @@ mod tests {
     #[test]
     fn muted_ending_needs_independent_support_for_midpoint_drift() {
         // At -120 ppm a 135 ms displacement makes the midpoint look stationary.
-        for (ppm, displacement) in [(40.0, 0.5), (-120.0, 0.5), (40.0, 0.0), (-120.0, 0.135)] {
+        for (ppm, displacement) in [
+            (0.0, 0.020),
+            (40.0, 0.5),
+            (-120.0, 0.5),
+            (40.0, 0.0),
+            (-120.0, 0.135),
+        ] {
             let probe = |time_secs| DriftProbe {
                 time_secs,
                 offset_secs: 1.0 + time_secs * ppm * 1e-6,
@@ -776,6 +790,23 @@ mod tests {
                 "{starts:?}"
             );
         }
+    }
+
+    #[test]
+    fn unresolved_midpoint_step_with_a_muted_ending_does_not_extrapolate() {
+        let mut starts = Vec::new();
+        let est = resolve_audio_clock(clock_probe(30.5, 0.0), 2265.0, 60.0, |left, _| {
+            starts.push(left);
+            let mut p = clock_probe(left + 7.5, 0.0);
+            if left == 1148.0 {
+                p.offset_secs += 0.020;
+            }
+            Ok((left < 1500.0).then_some(p))
+        })
+        .unwrap();
+        assert_eq!(starts, [2265.0, 1148.0, 586.0, 1707.0]);
+        assert_eq!(est.drift_ppm, 0.0);
+        assert_eq!(est.offset_0_secs, -1.0);
     }
 
     #[test]

@@ -16,15 +16,18 @@ const MIN_PSR: f64 = 6.0;
 const MAX_COMPETING_RATIO: f64 = 0.65;
 /// Ignore weak sidelobes even when a loud whistle dominates the PCM energy.
 const MIN_COMPETING_RATIO: f64 = 0.2;
-/// Evidence for a competing path even when the inputs do not repeat.
-const MIN_SECONDARY_CORRELATION: f64 = 0.25;
-/// Require sustained support across blocks to resolve competing delays.
-const MIN_BLOCK_CORRELATION: f64 = 0.5;
+/// Strong sustained echoes can compete even after whitening reduces their peak.
+const MIN_SECONDARY_CORRELATION: f64 = 0.5;
+/// A loop repeats across blocks in both microphones, even with different polarity.
+const MIN_REPEAT_CORRELATION: f64 = 0.7;
 const MAX_SECONDARY_RATIO: f64 = 0.7;
 /// Ignore passband leakage more than 40 dB below the normalized input power.
 const MIN_BAND_POWER_RATIO: f64 = 1e-4;
 /// Reject a cross-spectrum concentrated in only a few bins before whitening.
 const MIN_EFFECTIVE_BINS: f64 = 6.0;
+/// A unit-variance sine puts half its power in each of two conjugate bins.
+/// Allow for taper and up to a quarter cycle of bin misalignment after padding.
+const DOMINANT_TONE_FRACTION: f64 = 2.0 / 3.0;
 /// A handful of lags can give a spuriously small background variance.
 const MIN_BACKGROUND_LAGS: usize = 32;
 /// Maximum uncorroborated slope on a short baseline.
@@ -130,36 +133,33 @@ pub(crate) fn estimate_audio_offset(
     if peak.psr < MIN_PSR {
         return Err(SyncError::Ambiguous);
     }
+    let near_tie = peak.competing_ratio >= MAX_COMPETING_RATIO;
     if peak.competing_ratio >= MIN_COMPETING_RATIO {
         let block_len = (sample_rate as usize / 10).max(2);
-        let correlation = |lag| overlap_correlation(&left_f, &right_f, lag, block_len);
-        let (primary, primary_blocks) = correlation(peak.lag);
-        let (secondary, secondary_blocks) = correlation(peak.competing_lag);
-        let ambiguous = peak.competing_ratio >= MAX_COMPETING_RATIO
-            || (secondary > MIN_SECONDARY_CORRELATION
-                && secondary >= MAX_SECONDARY_RATIO * primary);
-        // Only a strong, consistently better direct path can break a near tie.
-        let distinct = primary_blocks >= MIN_BLOCK_CORRELATION
-            && secondary_blocks < MAX_SECONDARY_RATIO * primary_blocks;
-        if ambiguous && !distinct {
+        // Look for repetition within each microphone, independent of the
+        // polarity between them. An echo can outrank the symmetric copies.
+        let repeats = |period: i64| {
+            // Each peak can shift a sample under tapering and whitening.
+            (period - 2..=period + 2).filter(|&lag| lag > 0).any(|lag| {
+                [&left_f, &right_f].iter().all(|signal| {
+                    block_correlation(signal, signal, lag, block_len).abs()
+                        >= MIN_REPEAT_CORRELATION
+                })
+            })
+        };
+        let separation = (peak.competing_lag - peak.lag).abs();
+        if repeats(separation) || peak.period.is_some_and(|p| p != separation && repeats(p)) {
             return Err(SyncError::Ambiguous);
         }
 
-        // Repetition gives peaks on both sides of the match. Even weakly
-        // correlated microphones should agree on a loop across blocks,
-        // whereas a single loud whistle can dominate the whole overlap.
-        if let Some(lags) = peak.periodic_lags {
-            for lag in lags {
-                let (value, blocks) = if lag == peak.competing_lag {
-                    (secondary, secondary_blocks)
-                } else {
-                    correlation(lag)
-                };
-                if value >= MAX_SECONDARY_RATIO * primary
-                    && blocks >= MAX_SECONDARY_RATIO * primary_blocks
-                {
-                    return Err(SyncError::Ambiguous);
-                }
+        // Verify near ties, symmetric copies and strong echoes across blocks.
+        // A loud burst can dominate the whole-window correlation. Separate
+        // microphones attenuate both paths, so compare their relative support.
+        let secondary = block_correlation(&left_f, &right_f, peak.competing_lag, block_len).abs();
+        if near_tie || peak.period.is_some() || secondary >= MIN_SECONDARY_CORRELATION {
+            let primary = block_correlation(&left_f, &right_f, peak.lag, block_len);
+            if primary <= 0.0 || secondary >= MAX_SECONDARY_RATIO * primary {
+                return Err(SyncError::Ambiguous);
             }
         }
     }
@@ -172,6 +172,9 @@ pub(crate) fn estimate_audio_offset(
         return Err(SyncError::Ambiguous);
     }
     let tol = (sample_rate as u64 * 15 / 1000).max(1);
+    // When the strongest peaks nearly tie, both halves must establish a
+    // lock independently. A ratio between two weak correlations is unreliable.
+    let min_split_psr = if near_tie { MIN_PSR } else { 3.5 };
     for h in 0..2 {
         let mut l_norm = left_f[ov_l0 + h * half..ov_l0 + (h + 1) * half].to_vec();
         let mut r_norm = right_f[ov_r0 + h * half..ov_r0 + (h + 1) * half].to_vec();
@@ -179,7 +182,7 @@ pub(crate) fn estimate_audio_offset(
             return Err(SyncError::Ambiguous);
         }
         let sub = gcc_phat_peak(&l_norm, &r_norm, sr, 1)?;
-        if sub.psr < 3.5 || sub.lag.unsigned_abs() > tol {
+        if sub.psr < min_split_psr || sub.lag.unsigned_abs() > tol {
             return Err(SyncError::Ambiguous);
         }
     }
@@ -242,7 +245,10 @@ fn corroborates_short_drift(probes: &[DriftProbe], slope: f64) -> bool {
 }
 
 fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
+    // A fixed offset can absorb packet jitter. A slope extrapolates it,
+    // so require leave-one-out predictions within half a frame at 60 fps.
     const JITTER_SECS: f64 = 0.025;
+    const DRIFT_TOLERANCE_SECS: f64 = 0.5 / 60.0;
     const MAX_DRIFT: f64 = 500e-6;
     const MIN_BASELINE_SECS: f64 = 60.0;
     const FULL_BASELINE_SECS: f64 = 180.0;
@@ -274,7 +280,11 @@ fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
         return Err(SyncError::Ambiguous);
     }
     let slope = slope.clamp(-MAX_DRIFT, MAX_DRIFT);
-    let parameters = if fit_slope { 2 } else { 1 };
+    let (parameters, tolerance) = if fit_slope {
+        (2, DRIFT_TOLERANCE_SECS)
+    } else {
+        (1, JITTER_SECS)
+    };
     if probes.len() > parameters {
         // Dividing the OLS residual by (1 - leverage) gives the error when
         // predicting this probe from all the others. Endpoints have high
@@ -283,7 +293,7 @@ fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
             let dt = p.time_secs - mean_t;
             let leverage = 1.0 / n + if fit_slope { dt * dt / den } else { 0.0 };
             let residual = p.offset_secs - mean_o - slope * dt;
-            if residual.abs() > JITTER_SECS * (1.0 - leverage) {
+            if residual.abs() > tolerance * (1.0 - leverage) {
                 return Err(SyncError::Ambiguous);
             }
         }
@@ -311,12 +321,10 @@ fn overlap_slice(left_len: usize, right_len: usize, lag: i64) -> (usize, usize, 
     }
 }
 
-/// Return whole-overlap correlation (sensitive to sparse clicks) and the
-/// mean across 100 ms blocks (robust to loud bursts). First differences
-/// suppress low-frequency rumble.
-fn overlap_correlation(left: &[f64], right: &[f64], lag: i64, block_len: usize) -> (f64, f64) {
+/// Average normalized correlation across 100 ms blocks so loud bursts
+/// cannot dominate. First differences suppress low-frequency rumble.
+fn block_correlation(left: &[f64], right: &[f64], lag: i64, block_len: usize) -> f64 {
     let (l, r, len) = overlap_slice(left.len(), right.len(), lag);
-    let (mut dot, mut ll, mut rr) = (0.0, 0.0, 0.0);
     let mut total = 0.0;
     let mut blocks = 0;
     for start in (1..len).step_by(block_len) {
@@ -328,18 +336,12 @@ fn overlap_correlation(left: &[f64], right: &[f64], lag: i64, block_len: usize) 
             xx += x * x;
             yy += y * y;
         }
-        dot += xy;
-        ll += xx;
-        rr += yy;
         if xx + yy > 1e-12 {
             total += xy / (xx * yy).sqrt().max(1e-12);
             blocks += 1;
         }
     }
-    (
-        dot / (ll * rr).sqrt().max(1e-12),
-        total / f64::from(blocks.max(1)),
-    )
+    total / f64::from(blocks.max(1))
 }
 
 fn normalize(v: &mut [f64]) -> bool {
@@ -377,7 +379,7 @@ struct Peak {
     psr: f64,
     competing_ratio: f64,
     competing_lag: i64,
-    periodic_lags: Option<[i64; 2]>,
+    period: Option<i64>,
 }
 
 /// Bandpass GCC-PHAT-β cross-correlation.
@@ -453,9 +455,18 @@ fn gcc_phat_peak(
     {
         return Err(SyncError::Ambiguous);
     }
+    // Compare the line amplitude with the unpadded signal lengths. Zero
+    // padding changes the bin spacing but not a sinusoid's peak amplitude.
+    let max_bin_power =
+        (0.5 * DOMINANT_TONE_FRACTION * left.len() as f64 * right.len() as f64).powi(2);
     let eps = 0.01 * max_mag;
     for (k, bin) in r_spec.iter_mut().enumerate() {
         if k < k_lo || k > k_hi {
+            // A strong out-of-band tone can leak into many passband bins.
+            // Check its squared cross-power before discarding the bin.
+            if l_spec[k].norm_sqr() * bin.norm_sqr() > max_bin_power {
+                return Err(SyncError::Ambiguous);
+            }
             bin.re = 0.0;
             bin.im = 0.0;
         } else {
@@ -506,7 +517,7 @@ fn gcc_phat_peak(
     let mut count = 0usize;
     let mut competing = f64::NEG_INFINITY;
     let mut competing_lag = 0;
-    let mut periodic_lags = None;
+    let mut period = None;
     let mut best_pair = 0.0;
     let overlap = |lag| overlap_slice(left.len(), right.len(), lag).2 as f64;
     for lag in lag_min..=lag_max {
@@ -529,7 +540,7 @@ fn gcc_phat_peak(
                 let score = (v / overlap(lag)).min(corr[idx_for(mirror)] / overlap(mirror));
                 if score > best_pair {
                     best_pair = score;
-                    periodic_lags = Some([mirror, lag]);
+                    period = Some(lag - best_lag);
                 }
             }
         }
@@ -547,7 +558,7 @@ fn gcc_phat_peak(
         psr,
         competing_ratio: competing / peak_val,
         competing_lag,
-        periodic_lags,
+        period,
     })
 }
 
@@ -658,6 +669,25 @@ mod tests {
     }
 
     #[test]
+    fn a_phase_inverted_burst_cannot_hide_a_repeated_clip() {
+        let mut left = prng_audio(48_000, 71);
+        let mut right = prng_audio(left.len(), 72);
+        for i in 0..left.len() {
+            right[i] += 0.3 * left[i];
+            // Opposite polarity at high frequencies reverses the sign of
+            // the whole-window correlation despite a clear passband peak.
+            if i < 4800 {
+                let burst = (std::f32::consts::TAU * 7000.0 * i as f32 / 16_000.0).sin();
+                left[i] += 2.0 * burst;
+                right[i] -= 2.0 * burst;
+            }
+        }
+        right.rotate_right(3600);
+        let result = estimate_audio_offset(&left.repeat(3), &right.repeat(3), 16_000);
+        assert!(matches!(result, Err(SyncError::Ambiguous)), "{result:?}");
+    }
+
+    #[test]
     fn short_broadband_loop_and_periodic_clicks_have_no_unique_phase() {
         let mut click = vec![0.0; 16_000];
         click[8000] = 1.0;
@@ -709,6 +739,27 @@ mod tests {
                 "{res:?}"
             );
         }
+    }
+
+    #[test]
+    fn decorrelated_microphones_preserve_a_weaker_reflection() {
+        let mut left = prng_audio(48_000, 71);
+        let mut right = prng_audio(left.len(), 72);
+        for (i, sample) in right.iter_mut().enumerate() {
+            // A short shared burst dominates the whole-window correlation.
+            *sample += 0.4 * left[i];
+            if (16_000..19_200).contains(&i) {
+                let tone = 4.0 * (std::f32::consts::TAU * 1000.0 * i as f32 / 16_000.0).sin();
+                *sample += tone;
+                left[i] += tone;
+            }
+        }
+        for i in (512..right.len()).rev() {
+            right[i] += 0.6 * right[i - 512];
+        }
+        right.rotate_right(3600);
+        let res = estimate_audio_offset(&left, &right, 16_000).unwrap();
+        assert!((res.offset_secs - 0.225).abs() < 0.001, "{res:?}");
     }
 
     #[test]
@@ -839,19 +890,32 @@ mod tests {
     }
 
     #[test]
+    fn low_frequency_rumble_preserves_a_broadband_match_across_fft_sizes() {
+        let mut audio = prng_audio(36_000, 32);
+        for (i, sample) in audio.iter_mut().enumerate() {
+            *sample += (std::f32::consts::TAU * 40.0 * i as f32 / 16_000.0).sin();
+        }
+        for len in [32_000, 36_000] {
+            let res = estimate_audio_offset(&audio[..len], &audio[..len], 16_000).unwrap();
+            assert!(res.offset_secs.abs() < 0.001, "{res:?}");
+        }
+    }
+
+    #[test]
     fn quantized_tones_below_the_passband_have_no_unique_offset() {
-        for hz in [120.0, 290.0, 295.0] {
-            let tone: Vec<_> = (0..16_000)
+        for hz in [120.0, 280.0, 290.0, 295.0] {
+            let tone: Vec<_> = (0..19_200)
                 .map(|i| {
                     let phase = std::f64::consts::TAU * hz * f64::from(i) / 16_000.0;
                     (20_000.0 * phase.sin()).round() as f32 / 32768.0
                 })
                 .collect();
-            for signal in [&tone[..8_000], &tone[..]] {
+            for ms in [500, 600, 750, 1000, 1200] {
+                let signal = &tone[..ms * 16];
                 let result = estimate_audio_offset(signal, signal, 16_000);
                 assert!(
                     matches!(result, Err(SyncError::Ambiguous)),
-                    "{hz} Hz: {result:?}"
+                    "{hz} Hz for {ms} ms: {result:?}"
                 );
             }
         }
