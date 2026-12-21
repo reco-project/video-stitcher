@@ -532,7 +532,8 @@ pub(super) fn is_plausible_rate(r: &ffmpeg::Rational) -> bool {
 /// Resolve FPS in O(1) from stream and codec metadata alone. No second
 /// demuxer, packet reads or decoding. The stream average takes priority
 /// over codec timing, then FFmpeg's guessed timestamp base. Ignore averages
-/// incompatible with the declared duration. Prefer lower codec timing over
+/// incompatible with the declared duration or skewed only by sub-tick
+/// duration rounding relative to codec timing. Prefer lower codec timing over
 /// a clock above 210 Hz or a truncated millisecond frame duration. A bare
 /// timestamp base equal to the clock at 500 Hz or above is unknown.
 pub(super) fn stream_frame_rate(
@@ -546,16 +547,25 @@ pub(super) fn stream_frame_rate(
     });
     let mut avg = stream.avg_frame_rate();
     let tb = stream.time_base();
+    let frames = stream.frames();
+    let duration = stream.duration();
     // Some short movies include encoder delay in the average even though
     // the reported frame count cannot fit at that rate in the stream duration.
-    if is_plausible_rate(&avg)
-        && stream.frames() > 0
-        && stream.duration() > 0
-        && tb.0 > 0
-        && tb.1 > 0
-        && stream.frames().rescale(avg.invert(), tb) > stream.duration()
-    {
-        avg = ffmpeg::Rational(0, 1);
+    // Integer duration rounding can also skew `frames / duration` away from
+    // the exact codec cadence by less than one container tick.
+    if is_plausible_rate(&avg) && frames > 0 && duration > 0 && tb.0 > 0 && tb.1 > 0 {
+        let exceeds_duration = frames.rescale(avg.invert(), tb) > duration;
+        let codec_step = i128::from(codec.0) * i128::from(tb.0);
+        let clock_step = i128::from(codec.1) * i128::from(tb.1);
+        let rounded_duration = is_plausible_rate(&codec)
+            && codec_step <= clock_step
+            && i128::from(avg.0) * i128::from(duration) * i128::from(tb.0)
+                == i128::from(avg.1) * i128::from(frames) * i128::from(tb.1)
+            && (i128::from(duration) * codec_step - i128::from(frames) * clock_step).abs()
+                < codec_step;
+        if exceeds_duration || rounded_duration {
+            avg = ffmpeg::Rational(0, 1);
+        }
     }
     pick_frame_rate(avg, codec, stream.rate(), tb)
 }
@@ -774,5 +784,54 @@ mod tests {
         stream.set_rate(UNSET);
         stream.set_avg_frame_rate(UNSET);
         assert_eq!(video_frame_count(&stream, longer), None);
+    }
+
+    #[test]
+    fn stream_frame_rate_handles_sub_tick_duration_rounding() {
+        crate::init();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mjpeg60.mov");
+        super::super::tests::write_mjpeg_60fps(&path);
+        let mut context = input(&path).unwrap();
+        let mut stream = context.stream_mut(0).unwrap();
+        let mut check = |frames, duration, tb: (i32, i32), avg, codec, base| {
+            stream.set_time_base(tb);
+            stream.set_avg_frame_rate(avg);
+            stream.set_rate(base);
+            // SAFETY: this test exclusively owns the demuxer and its stream.
+            unsafe {
+                (*stream.as_mut_ptr()).nb_frames = frames;
+                (*stream.as_mut_ptr()).duration = duration;
+            }
+            super::stream_frame_rate(&stream, Some(codec))
+        };
+        // Sub-tick rounding (0.333 ticks) recovers codec cadence.
+        assert_eq!(
+            check(
+                4,
+                33,
+                (1, 1000),
+                ffmpeg::Rational(4000, 33),
+                ffmpeg::Rational(120, 1),
+                ffmpeg::Rational(120, 1),
+            ),
+            Some(ffmpeg::Rational(120, 1))
+        );
+        // Sub-tick rounding (0.185 ticks) keeps exact 59.5 fps even when r_frame_rate snaps.
+        assert_eq!(
+            check(
+                3,
+                4538,
+                (1, 90000),
+                ffmpeg::Rational(135000, 2269),
+                ffmpeg::Rational(119, 2),
+                ffmpeg::Rational(60000, 1001),
+            ),
+            Some(ffmpeg::Rational(119, 2))
+        );
+        // Full 1-tick difference (29.97 vs 30 fps) preserves container average.
+        assert_eq!(check(1, 1001, (1, 30000), NTSC, R30, NTSC), Some(NTSC));
+        // Codec rate above container clock never overrides container average.
+        assert_eq!(check(1, 1, (1, 30), R30, R60, R30), Some(R30));
     }
 }

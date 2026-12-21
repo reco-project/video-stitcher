@@ -1470,6 +1470,54 @@ fn zero_size_final_sample_is_not_an_exact_frame() {
 }
 
 #[test]
+fn short_mp4_chapter_with_rounded_duration_keeps_codec_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.mp4");
+    let last = dir.path().join("last.mp4");
+    // 4 frames at 120 fps in a 1000 Hz track round to 33 ms (avg 4000/33 fps).
+    write_indexed(
+        &last,
+        "libx264",
+        4,
+        30,
+        0,
+        FAST_H264,
+        &[("video_track_timescale", "1000")],
+        (1, 120),
+        (120, 1),
+        |i| i as i64,
+        0,
+    );
+    check_chapter_rate(&first, &last, 120, 121);
+
+    // 59.5 fps in a 90 kHz track rounds duration by < 1 tick; keep exact half-fps boundary.
+    write_h264_chapter(&first, 120, 0, 60, 0);
+    for frames in [1, 2, 3, 4] {
+        let half = dir.path().join(format!("595_{frames}.mp4"));
+        write_indexed(
+            &half,
+            "libx264",
+            frames,
+            30,
+            0,
+            FAST_H264,
+            &[("video_track_timescale", "90000")],
+            (2, 119),
+            (119, 2),
+            |i| i as i64,
+            0,
+        );
+        assert_eq!(
+            crate::ffmpeg::decoder::probe_recording(&half).unwrap().rate,
+            Some(Rational(119, 2)),
+            "{frames}-frame 59.5 fps chapter"
+        );
+        let inputs = [FileInput::from_segments(vec![first.clone(), half]).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    }
+}
+
+#[test]
 fn chapter_rate_tolerance_is_exact_for_decimal_rates() {
     let dir = tempfile::tempdir().unwrap();
     let [slow, boundary, fast] = [(317, 10), (161, 5), (323, 10)].map(|rate| {
