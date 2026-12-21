@@ -181,7 +181,8 @@ pub(crate) fn write_indexed(
     let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, w, h);
     let stride = frame.stride(0);
     for i in 0..frames {
-        let idx = index_offset + i;
+        // The two luma bands encode 9 bits. Repeat the pattern for longer fixtures.
+        let idx = (index_offset + i) % 512;
         let (hi, lo) = (24 + (idx / 16) as u8 * 7, 24 + (idx % 16) as u8 * 12);
         for row in 0..h as usize {
             let val = if row < h as usize / 2 { hi } else { lo };
@@ -708,6 +709,92 @@ fn open_gop_h264_and_hevc_mp4_and_mkv_seek_exact_ordinals() {
                 }
             }
         }
+    }
+}
+
+fn write_chapter(path: &std::path::Path, frames: usize, offset: usize, rate: (i32, i32)) {
+    write_indexed(
+        path,
+        "libx264",
+        frames,
+        30,
+        3,
+        &[("crf", "12"), ("x264-params", "b-adapt=0:scenecut=0")],
+        &[("movflags", "+faststart")],
+        (rate.1, rate.0),
+        rate,
+        |i| i as i64,
+        offset,
+    );
+}
+
+#[test]
+fn chained_seek_exact_after_truncated_faststart_matches_sequential() {
+    let dir = tempfile::tempdir().unwrap();
+    let [left, first, second, third] =
+        ["left", "first", "second", "third"].map(|name| dir.path().join(format!("{name}.mp4")));
+    write_chapter(&left, 1134, 0, (60, 1));
+    write_chapter(&first, 1000, 0, (60, 1));
+    write_chapter(&second, 1, 1000, (60, 1));
+    write_chapter(&third, 133, 1001, (60, 1));
+
+    // Leave the front index intact but remove the last 100 whole packets.
+    let cut = ffmpeg_next::format::input(&first)
+        .unwrap()
+        .packets()
+        .nth(900)
+        .unwrap()
+        .1
+        .position();
+    std::fs::File::options()
+        .write(true)
+        .open(&first)
+        .unwrap()
+        .set_len(cut.try_into().unwrap())
+        .unwrap();
+    let inputs = [
+        FileInput::single(left),
+        FileInput::from_segments(vec![first, second, third]).unwrap(),
+    ];
+    for ppm in [0.0, 500.0] {
+        let sync = FrameSync::new(0, ppm).unwrap();
+        let (_, expected) = drain_sequential_oracle(&inputs, sync);
+        assert_eq!(expected.len() as u64, sync.aligned_frame_count(1134, 1034));
+        // A fresh source cannot use chapter lengths learned by the sequential read.
+        for target in [1000, expected.len()] {
+            let mut src = FileSource::open_host(&inputs, sync, true).unwrap();
+            src.seek_exact(target as u64).unwrap();
+            let frame = src.next_frame().unwrap();
+            assert!(
+                frame.as_ref().map(snapshot_yuv420p).as_ref() == expected.get(target),
+                "exact seek differs at frame {target}, drift {ppm} ppm"
+            );
+        }
+    }
+}
+
+#[test]
+fn chained_frame_rate_mismatch_is_checked_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left.mp4");
+    let first = dir.path().join("first.mp4");
+    let second = dir.path().join("second.mp4");
+    write_chapter(&left, 8, 0, (60, 1));
+    write_chapter(&first, 1, 0, (60, 1));
+    let inputs = [
+        FileInput::single(left),
+        FileInput::from_segments(vec![first, second.clone()]).unwrap(),
+    ];
+    write_chapter(&second, 7, 1, (30, 1));
+    assert!(matches!(
+        FileSource::open_host(&inputs, FrameSync::ZERO, true),
+        Err(SourceError::Init { path, reason })
+            if path == second.display().to_string() && reason.contains("frame rate mismatch")
+    ));
+    for rate in [(60000, 1001), (119, 2)] {
+        write_chapter(&second, 7, 1, rate);
+        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        assert!(inspect_recordings(&inputs)[1].recording_warnings[1].contains("frame rate"));
     }
 }
 

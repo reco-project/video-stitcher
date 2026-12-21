@@ -153,8 +153,8 @@ unsafe impl Sync for SegmentCodecConfig {}
 
 impl SegmentCodecConfig {
     fn from_stream(
+        input: &ffmpeg::format::context::Input,
         stream: &ffmpeg::format::stream::Stream<'_>,
-        seekable: bool,
     ) -> Result<Self, DecodeError> {
         // SAFETY: `avcodec_parameters_alloc` returns an owned zeroed `AVCodecParameters`
         // and `stream.parameters().as_ptr()` is valid for the duration of this call.
@@ -183,7 +183,7 @@ impl SegmentCodecConfig {
         let rotation = stream_rotation(stream);
         let (is_full_range, color_metadata) = stream_color(stream);
         let (indexed_frame_count, indexed_keyframes) =
-            collect_indexed_keyframes(stream, seekable, unsafe { (*params).video_delay });
+            collect_indexed_keyframes(input, stream, unsafe { (*params).video_delay });
         Ok(Self {
             params,
             time_base: stream.time_base(),
@@ -191,7 +191,7 @@ impl SegmentCodecConfig {
             is_full_range,
             color_metadata,
             is_10bit,
-            seekable,
+            seekable: is_input_seekable(input),
             indexed_frame_count,
             indexed_keyframes,
         })
@@ -230,14 +230,14 @@ impl Drop for SegmentCodecConfig {
 }
 
 fn collect_indexed_keyframes(
+    input: &ffmpeg::format::context::Input,
     stream: &ffmpeg::format::stream::Stream<'_>,
-    seekable: bool,
     video_delay: i32,
 ) -> (Option<u64>, Vec<(u64, i64)>) {
-    if !seekable || video_delay != 0 {
+    if video_delay != 0 {
         return (None, Vec::new());
     }
-    let Some(total) = super::probe::stream_full_frame_index_count(stream) else {
+    let Some(total) = super::probe::stream_full_frame_index_count(input, stream) else {
         return (None, Vec::new());
     };
     // SAFETY: `stream` borrows a live `AVStream`.
@@ -285,8 +285,7 @@ impl PacketDemuxer {
             .best(Type::Video)
             .ok_or(DecodeError::NoVideoStream)?;
         let video_stream_index = stream.index();
-        let seekable = is_input_seekable(&ictx);
-        let config = Arc::new(SegmentCodecConfig::from_stream(&stream, seekable)?);
+        let config = Arc::new(SegmentCodecConfig::from_stream(&ictx, &stream)?);
         let next_index_pos = config.indexed_frame_count.map(|_| 0);
         Ok((
             Self {

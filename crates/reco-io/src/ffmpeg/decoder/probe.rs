@@ -78,11 +78,15 @@ pub(crate) struct RecordingMetadata {
 /// Exact frame count when `stream` provides a complete, strictly monotonic,
 /// non-discarding per-frame `AVIndexEntry` table (e.g. MP4/MOV/AVI without
 /// edit-list trim or partial fragmented `moov`/`sidx` counts).
-pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Option<u64> {
+pub(super) fn stream_full_frame_index_count(
+    input: &ffmpeg::format::context::Input,
+    stream: &ffmpeg::Stream<'_>,
+) -> Option<u64> {
     let nb_frames = stream.frames();
-    if nb_frames <= 0 {
+    if nb_frames <= 0 || !super::is_input_seekable(input) {
         return None;
     }
+    let file_size = input.io_size();
     // SAFETY: `stream` borrows a live `AVStream` owned by its input context.
     unsafe {
         let st_ptr = stream.as_ptr().cast_mut();
@@ -100,6 +104,15 @@ pub(super) fn stream_full_frame_index_count(stream: &ffmpeg::Stream<'_>) -> Opti
                 return None;
             }
             let entry = &*entry;
+            // A faststart MP4 can retain a complete index after its media was truncated.
+            if let Some(len) = file_size
+                && (entry.pos < 0
+                    || entry.pos >= len
+                    || entry.size() < 0
+                    || entry.pos.checked_add(i64::from(entry.size()))? > len)
+            {
+                return None;
+            }
             let flags = entry.flags();
             if entry.timestamp == ffi::AV_NOPTS_VALUE || (flags & ffi::AVINDEX_DISCARD_FRAME) != 0 {
                 return None;
@@ -180,7 +193,7 @@ pub(super) fn recording_metadata_from_context(
     let (full_range, color) = stream_color(&stream);
     Ok(RecordingMetadata {
         frames: video_frame_count(&stream, context.duration()),
-        exact_frames: stream_full_frame_index_count(&stream),
+        exact_frames: stream_full_frame_index_count(context, &stream),
         size,
         rate: pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None),
         rotation: stream_rotation(&stream),

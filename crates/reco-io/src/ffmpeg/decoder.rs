@@ -946,8 +946,9 @@ impl VideoDecoder {
     }
 
     pub(crate) fn full_frame_index_count(&self) -> Option<u64> {
-        let stream = self.input.as_ref()?.stream(self.video_stream_index)?;
-        probe::stream_full_frame_index_count(&stream)
+        let input = self.input.as_ref()?;
+        let stream = input.stream(self.video_stream_index)?;
+        probe::stream_full_frame_index_count(input, &stream)
     }
 
     fn stream_index_entry(&self, idx: i32) -> Option<(i64, bool)> {

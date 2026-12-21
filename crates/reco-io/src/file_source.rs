@@ -91,30 +91,13 @@ fn frame_set_count(segments: &[Option<Vec<u64>>], sync: FrameSync) -> Option<u64
     }
 }
 
-fn merge_frame_rate(
-    info: &mut SourceInfo,
-    rate: Option<ffmpeg_next::Rational>,
-    path: &std::path::Path,
-) -> Result<(), SourceError> {
-    match (info.fps_rational, rate) {
-        (Some(_), Some(rate)) => {
-            let fps = rate.0 as f64 / rate.1 as f64;
-            if (fps - info.fps).abs() > 0.5 {
-                return Err(SourceError::Init {
-                    path: path.display().to_string(),
-                    reason: format!(
-                        "frame rate mismatch: this input is {fps:.2} fps but the first input is {:.2} fps; record all cameras at the same frame rate",
-                        info.fps
-                    ),
-                });
-            }
-        }
-        _ => {
-            info.fps = 0.0;
-            info.fps_rational = None;
-        }
-    }
-    Ok(())
+fn frame_rate_mismatch(first_fps: Option<f64>, fps: Option<f64>) -> Option<String> {
+    let (first_fps, fps) = (first_fps?, fps?);
+    ((fps - first_fps).abs() > 0.5).then(|| {
+        format!(
+            "frame rate mismatch: this input is {fps:.2} fps but the first input is {first_fps:.2} fps; record all cameras at the same frame rate"
+        )
+    })
 }
 
 struct Probe {
@@ -223,13 +206,14 @@ impl Probe {
         first_segments.push(first_meta);
         let mut seekable = Vec::with_capacity(inputs.len());
         seekable.push(decoder.is_seekable());
-        let fps_rational = decoder.frame_rate().map(|r| (r.0, r.1));
-        let mut camera_fps = vec![fps_rational.map(|(n, d)| f64::from(n) / f64::from(d))];
+        let rate = decoder.frame_rate();
+        let first_fps = rate.map(f64::from);
+        let mut camera_fps = vec![first_fps];
         let mut sizes = vec![(decoder.width(), decoder.height())];
         let mut info = SourceInfo {
             layout: StreamLayout::separate(sizes.clone()),
-            fps: fps_rational.map_or(0.0, |(n, d)| f64::from(n) / f64::from(d)),
-            fps_rational,
+            fps: first_fps.unwrap_or(0.0),
+            fps_rational: rate.map(|r| (r.0, r.1)),
             total_frames: None,
         };
         let backend = decoder.backend();
@@ -290,9 +274,18 @@ impl Probe {
                     reason: "camera color ranges differ; mixed full-range and limited-range inputs are not supported".into(),
                 });
             }
-            let rate = decoder.frame_rate();
-            merge_frame_rate(&mut info, rate, input.first())?;
-            camera_fps.push(rate.map(|r| f64::from(r.0) / f64::from(r.1)));
+            let fps = decoder.frame_rate().map(f64::from);
+            if let Some(reason) = frame_rate_mismatch(first_fps, fps) {
+                return Err(SourceError::Init {
+                    path: input.first().display().to_string(),
+                    reason,
+                });
+            }
+            if fps.is_none() {
+                info.fps = 0.0;
+                info.fps_rational = None;
+            }
+            camera_fps.push(fps);
             let mut seg_meta = decoder.recording_metadata().ok();
             if let Some(meta) = seg_meta.as_mut()
                 && meta.exact_frames.is_some()
@@ -369,7 +362,7 @@ impl Probe {
             let _ = cam;
         }
 
-        let probed = probe_recordings_with_first(inputs, &first_segments);
+        let probed = probe_recordings_with_first(inputs, &first_segments, first_fps);
         #[cfg(feature = "gpu")]
         if !software && !hw_decode_failed && any_hw_decoder {
             // Trailing segments that lack an IRAP first packet (e.g. stream-copy trimmed
@@ -1457,7 +1450,7 @@ pub struct RecordingInspection {
 
 /// Inspect every selected recording independently of decoder initialization.
 pub fn inspect_recordings(inputs: &[FileInput]) -> Vec<RecordingInspection> {
-    probe_recordings_with_first(inputs, &[]).reports
+    probe_recordings_with_first(inputs, &[], None).reports
 }
 
 /// Deduplicate inspection warnings across per-camera reports in first-seen
@@ -1484,6 +1477,7 @@ struct ProbedRecordings {
 fn probe_recordings_with_first(
     inputs: &[FileInput],
     first_segments: &[Option<crate::ffmpeg::decoder::RecordingMetadata>],
+    first_fps: Option<f64>,
 ) -> ProbedRecordings {
     let mut reports = Vec::with_capacity(inputs.len());
     let mut cameras = Vec::with_capacity(inputs.len());
@@ -1523,7 +1517,10 @@ fn probe_recordings_with_first(
                             } else if let Some(Ok((ref full_range, ref mut seg_colors))) = cam_color
                             {
                                 let first_color = seg_colors[0];
-                                if m.full_range != *full_range {
+                                if let Some(reason) = frame_rate_mismatch(first_fps, m.rate.map(f64::from))
+                                {
+                                    cam_color = Some(Err((path.clone(), reason)));
+                                } else if m.full_range != *full_range {
                                     cam_color = Some(Err((
                                         path.clone(),
                                         format!(
