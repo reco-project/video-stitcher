@@ -857,20 +857,30 @@ fn mkv_packet_timing_can_disprove_the_codec_rate() {
 
 #[test]
 fn mkv_chapter_rate_includes_reordered_frames_at_the_sample_boundary() {
+    // The 160 ms reference picture arrives before the 150 ms B-frame.
+    check_mkv_chapter_rate(17, 100, 200);
+}
+
+#[test]
+fn short_mkv_chapter_with_rounded_timestamps_keeps_the_codec_rate() {
+    // At 240 fps the first three timestamps round to 0, 4 and 8 ms, just like 250 fps.
+    check_mkv_chapter_rate(3, 240, 250);
+}
+
+fn check_mkv_chapter_rate(frames: usize, fps: i32, mismatched_fps: i32) {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("first.mkv");
     let last = dir.path().join("last.mkv");
-    // The 160 ms reference picture arrives before the 150 ms B-frame.
-    write_h264_chapter(&last, 17, 120, 100, 3);
+    write_h264_chapter(&last, frames, 120, fps, 3);
     let inputs = [FileInput::from_segments(vec![first.clone(), last.clone()]).unwrap()];
-    write_h264_chapter(&first, 120, 0, 100, 0);
+    write_h264_chapter(&first, 120, 0, fps, 0);
     FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
     assert_eq!(
         VideoDecoder::open_software(&last).unwrap().fps(),
-        Some(100.0)
+        Some(f64::from(fps))
     );
 
-    write_h264_chapter(&first, 120, 0, 200, 0);
+    write_h264_chapter(&first, 120, 0, mismatched_fps, 0);
     assert!(matches!(
         FileSource::open_host(&inputs, FrameSync::ZERO, true),
         Err(SourceError::Init { path, reason })
@@ -945,6 +955,37 @@ fn intact_movie_index_is_exact_before_or_after_media_data() {
         let inputs = [FileInput::from_segments(vec![first, last]).unwrap()];
         let src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
         assert_eq!(src.probe.exact_counts[0], [Some(31), Some(31)]);
+    }
+}
+
+#[test]
+fn intact_vfr_movie_keeps_its_exact_index_for_seeking() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mov"] {
+        let path = dir.path().join(format!("vfr.{ext}"));
+        // One short interval followed by a longer one leaves the last sample at two ticks.
+        write_indexed(
+            &path,
+            "libx264",
+            120,
+            30,
+            0,
+            FAST_H264,
+            &[("video_track_timescale", "60")],
+            (1, 60),
+            (30, 1),
+            |i| 2 * i as i64 - i64::from(i == 10),
+            0,
+        );
+        let mut src =
+            FileSource::open_host(&[FileInput::single(path)], FrameSync::ZERO, true).unwrap();
+        src.seek(90).unwrap();
+        let landed = decode_index(&src.next_frame().unwrap().unwrap(), 0);
+        assert_eq!(
+            (src.probe.exact_counts[0][0], landed),
+            (Some(120), 90),
+            "{ext}"
+        );
     }
 }
 

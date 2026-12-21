@@ -158,7 +158,8 @@ pub(super) fn stream_full_frame_index_count(
     // Seekable transports can still report an unknown length. A faststart index
     // alone cannot prove that the indexed media survived truncation.
     let file_size = input.io_size().filter(|&len| len > 0)?;
-    if input.format().name().split(',').any(|s| s == "mov") {
+    let is_movie = input.format().name().split(',').any(|s| s == "mov");
+    if is_movie {
         verify_unfragmented_movie(input, file_size as u64)?;
     }
     // SAFETY: `stream` borrows a live `AVStream` owned by its input context.
@@ -203,12 +204,13 @@ pub(super) fn stream_full_frame_index_count(
             }
             prev_ts = Some(entry.timestamp);
         }
-        // A short timestamp span can still disqualify an otherwise valid index.
+        // For an unfragmented movie the sample table establishes coverage.
+        // With variable timing the shortest step can understate the final sample.
         let duration = stream.duration();
-        if duration > 0 {
+        if !is_movie && duration > 0 {
             let span = prev_ts?.checked_sub(first_ts?)?;
             // A gap already contributes to the span. It must never enlarge
-            // the allowance for the final sample or hide a missing fragment.
+            // the allowance for the final sample.
             let frame_ticks = if count > 1 {
                 min_step
             } else {
@@ -475,8 +477,9 @@ pub(super) fn confirmed_matroska_rate(
     let codec = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
         .ok()?
         .frame_rate();
-    // On equal timing error prefer the codec and average over the guessed base rate.
-    let candidates = [codec, stream.avg_frame_rate(), stream.rate()]
+    // Sub-tick differences cannot distinguish rates. Prefer the codec rate
+    // when it fits, then the average over the guessed base rate.
+    let mut candidates = [codec, stream.avg_frame_rate(), stream.rate()]
         .into_iter()
         .filter(is_plausible_rate);
     let fallback = stream_frame_rate(&stream, None);
@@ -527,22 +530,16 @@ pub(super) fn confirmed_matroska_rate(
         pts.truncate(pts.len().saturating_sub(REORDER_TAIL));
     }
     let first = *pts.first()?;
-    let residual = |rate: ffmpeg::Rational| {
+    candidates.find(|rate| {
         let ticks = f64::from(rate.invert()) / f64::from(tb);
         if pts.len() == 1 {
-            let error = duration as f64 - ticks;
-            return (eof && duration > 0 && error.abs() <= 1.0).then_some(error * error);
+            return eof && duration > 0 && (duration as f64 - ticks).abs() <= 1.0;
         }
         // Measure from the first PTS to avoid accumulating tick rounding.
-        pts.iter().enumerate().try_fold(0.0, |sum, (i, &ts)| {
-            let error = ts.abs_diff(first) as f64 - i as f64 * ticks;
-            (error.abs() <= 1.0).then_some(sum + error * error)
-        })
-    };
-    candidates
-        .filter_map(|rate| Some((rate, residual(rate)?)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(rate, _)| rate)
+        pts.iter()
+            .enumerate()
+            .all(|(i, &ts)| (ts.abs_diff(first) as f64 - i as f64 * ticks).abs() <= 1.0)
+    })
 }
 
 pub(super) fn stream_frame_rate(
