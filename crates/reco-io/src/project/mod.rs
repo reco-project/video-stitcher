@@ -11,6 +11,8 @@
 //! available behind the `ffmpeg` feature.
 
 pub mod group;
+#[cfg(feature = "ffmpeg")]
+pub mod run;
 
 #[cfg(test)]
 mod tests;
@@ -39,6 +41,15 @@ const MAX_PROJECT_FILE_SIZE: u64 = 1_048_576;
 
 /// Symmetric frame bound matching `reco_core::calibration::Calibration`.
 const MAX_SYNC_OFFSET_FRAMES: i64 = 100_000;
+
+/// Maximum UTF-8 byte length for period identifiers and group slugs.
+const MAX_IDENTIFIER_BYTES: usize = 128;
+
+/// Maximum UTF-8 byte length for display titles and labels.
+const MAX_TEXT_BYTES: usize = 256;
+
+/// Maximum UTF-8 byte length for manifest file paths (matching POSIX `PATH_MAX`).
+const MAX_PATH_BYTES: usize = 4096;
 
 fn default_schema_version() -> u32 {
     PROJECT_SCHEMA_VERSION
@@ -335,6 +346,34 @@ pub struct ResolvedClip {
     pub label: Option<String>,
 }
 
+/// Subset of periods to resolve or execute from a [`Project`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProjectSelection {
+    /// All periods in manifest order.
+    #[default]
+    All,
+    /// Explicit ordered list of unique [`Period::id`] values.
+    Periods(Vec<String>),
+    /// All periods belonging to a logical [`Period::group`] slug, in manifest order.
+    Group(String),
+}
+
+/// Derive a portable capture-package manifest path alongside a stacked replay file
+/// (e.g. `match_raw.mkv` -> `match_raw.reco-project.json`).
+pub fn capture_package_manifest_path(replay_path: &Path) -> PathBuf {
+    let normalized = crate::output::local_ffmpeg_path(replay_path);
+    let stem = normalized
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("replay");
+    let filename = format!("{stem}.{DEFAULT_PROJECT_FILENAME}");
+    match normalized.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
+        _ => PathBuf::from(filename),
+    }
+}
+
 /// A validated [`Period`] with paths resolved against a project base directory
 /// and converted into runtime `reco-io` primitives.
 #[derive(Debug, Clone)]
@@ -375,6 +414,46 @@ impl Project {
             calibration: None,
             periods,
         }
+    }
+
+    /// Construct a validated portable capture-package manifest for a stacked replay
+    /// recording so live captures reopen directly in offline post-processing.
+    pub fn for_stacked_replay(
+        manifest_dir: &Path,
+        replay_path: &Path,
+        calibration_path: Option<&Path>,
+        rows: u32,
+        cols: u32,
+        camera_count: usize,
+        title: Option<String>,
+    ) -> Result<Self, ProjectError> {
+        let replay_rel =
+            portable_relative_path(manifest_dir, crate::output::local_ffmpeg_path(replay_path))?;
+        let calibration = calibration_path
+            .map(|cal| portable_relative_path(manifest_dir, crate::output::local_ffmpeg_path(cal)))
+            .transpose()?;
+        let project = Self {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            title,
+            calibration,
+            periods: vec![Period {
+                id: "capture".into(),
+                label: Some("Live Capture".into()),
+                group: None,
+                source: PeriodSource::Stacked {
+                    path: replay_rel,
+                    rows,
+                    cols,
+                    camera_count,
+                },
+                calibration: None,
+                sync: None,
+                audio: Some(PeriodAudio::None {}),
+                clips: Vec::new(),
+            }],
+        };
+        project.validate()?;
+        Ok(project)
     }
 
     /// Parse and validate a project manifest from a JSON string.
@@ -537,6 +616,55 @@ impl Project {
             .collect()
     }
 
+    /// Resolve the subset of periods chosen by `selection` against `base_dir`.
+    pub fn resolve_selection(
+        &self,
+        base_dir: &Path,
+        selection: &ProjectSelection,
+    ) -> Result<Vec<ResolvedPeriod>, ProjectError> {
+        self.validate()?;
+        match selection {
+            ProjectSelection::All => self
+                .periods
+                .iter()
+                .map(|period| self.resolve_validated_period(period, base_dir))
+                .collect(),
+            ProjectSelection::Periods(ids) => {
+                if ids.is_empty() {
+                    return Err(ProjectError::NoPeriods);
+                }
+                let mut seen = HashSet::with_capacity(ids.len());
+                let mut resolved = Vec::with_capacity(ids.len());
+                for id in ids {
+                    validate_identifier("period.id", id)?;
+                    if !seen.insert(id.as_str()) {
+                        return Err(ProjectError::DuplicatePeriodId { id: id.clone() });
+                    }
+                    let period =
+                        self.period_by_id(id)
+                            .ok_or_else(|| ProjectError::PeriodNotFound {
+                                selector: id.clone(),
+                            })?;
+                    resolved.push(self.resolve_validated_period(period, base_dir)?);
+                }
+                Ok(resolved)
+            }
+            ProjectSelection::Group(group) => {
+                validate_identifier("period.group", group)?;
+                let matched = self.periods_in_group(group);
+                if matched.is_empty() {
+                    return Err(ProjectError::PeriodNotFound {
+                        selector: format!("group:{group}"),
+                    });
+                }
+                matched
+                    .into_iter()
+                    .map(|period| self.resolve_validated_period(period, base_dir))
+                    .collect()
+            }
+        }
+    }
+
     fn resolve_validated_period(
         &self,
         period: &Period,
@@ -660,20 +788,24 @@ fn source_err(period_id: &str, err: SourceSpecError) -> ProjectError {
 
 fn validate_identifier(field: &'static str, value: &str) -> Result<(), ProjectError> {
     if value.is_empty()
+        || value.len() > MAX_IDENTIFIER_BYTES
         || !value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(ProjectError::InvalidIdentifier {
             field,
-            value: value.to_owned(),
+            value: value.chars().take(64).collect(),
         });
     }
     Ok(())
 }
 
 fn validate_text(field: &str, value: &str) -> Result<(), ProjectError> {
-    if value.trim().is_empty() || value.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+    if value.trim().is_empty()
+        || value.len() > MAX_TEXT_BYTES
+        || value.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
         return Err(ProjectError::InvalidText {
             field: field.to_owned(),
         });
@@ -704,6 +836,9 @@ fn validate_manifest_path(field: &str, raw: &str) -> Result<(), ProjectError> {
     };
     if raw.trim().is_empty() {
         return Err(err("path must be nonempty"));
+    }
+    if raw.len() > MAX_PATH_BYTES {
+        return Err(err("path exceeds maximum length of 4096 bytes"));
     }
     if raw.bytes().any(|b| b == 0 || b.is_ascii_control()) {
         return Err(err("path contains NUL or ASCII control characters"));
@@ -831,8 +966,9 @@ fn validate_period_audio(
     }
 }
 
-/// Resolve a validated manifest path string against `base_dir`, lexically
-/// collapsing `.` and `..` components without requiring the target to exist yet.
+/// Resolve a validated manifest path string against `base_dir`, collapsing `.` and `..`
+/// components while resolving symlinked directories traversed by `..`, without requiring
+/// the target to exist yet.
 pub fn resolve_manifest_path(
     base_dir: &Path,
     field: &str,
@@ -858,31 +994,44 @@ pub fn resolve_manifest_path(
 
     let candidate = Path::new(raw);
     if candidate.is_absolute() {
-        return Ok(normalize_lexical(candidate));
+        return Ok(normalize_resolving_symlink_parents(candidate));
     }
     let effective_base = if base_dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         base_dir
     };
-    Ok(normalize_lexical(&effective_base.join(candidate)))
+    Ok(normalize_resolving_symlink_parents(
+        &effective_base.join(candidate),
+    ))
 }
 
 /// Compute a portable `/`‑separated path from `base_dir` to `target`.
 ///
-/// Prefers a relative path (including `..` segments when `target` is outside
-/// `base_dir` on the same root/drive). Falls back to a `/`‑formatted absolute
-/// path when `base_dir` and `target` live on different roots (e.g. `C:\` vs `D:\`).
-/// Rejects non-UTF-8 paths instead of silently inserting replacement characters.
+/// Canonicalizes existing ancestor directories for both `base_dir` and `target` so
+/// symlinked directories (e.g. `usb -> real/storage`) yield relative paths that resolve
+/// identically through both the symlink and the real directory. Prefers a relative path
+/// (including `..` segments when `target` is outside `base_dir` on the same root/drive).
+/// Falls back to a `/`‑formatted absolute path when `base_dir` and `target` live on
+/// different roots (e.g. `C:\` vs `D:\`). Rejects non-UTF-8 paths instead of silently
+/// inserting replacement characters.
 pub fn portable_relative_path(base_dir: &Path, target: &Path) -> Result<String, ProjectError> {
     let base_dir = if base_dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         base_dir
     };
-    let (base, tgt) = match (base_dir.is_absolute(), target.is_absolute()) {
-        (true, true) | (false, false) => (normalize_lexical(base_dir), normalize_lexical(target)),
-        _ => absolutize_pair(base_dir, target)?,
+    let (base, tgt) = match (
+        resolve_existing_ancestors(base_dir),
+        resolve_existing_ancestors(target),
+    ) {
+        (Some(b), Some(t)) => (b, t),
+        _ => match (base_dir.is_absolute(), target.is_absolute()) {
+            (true, true) | (false, false) => {
+                (normalize_lexical(base_dir), normalize_lexical(target))
+            }
+            _ => absolutize_pair(base_dir, target)?,
+        },
     };
 
     if let Some(rel) = relative_from_normalized(&base, &tgt)? {
@@ -900,6 +1049,131 @@ pub fn portable_relative_path(base_dir: &Path, target: &Path) -> Result<String, 
     }
 
     format_portable_path(&tgt)
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    use std::path::Prefix;
+    let mut comps = path.components();
+    if let Some(Component::Prefix(prefix)) = comps.next() {
+        if let Prefix::VerbatimDisk(drive) = prefix.kind() {
+            let mut stripped = PathBuf::from(format!("{}:", drive as char));
+            for c in comps {
+                stripped.push(c.as_os_str());
+            }
+            return stripped;
+        }
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Resolve symlinks along the deepest existing ancestor of `path` while preserving any
+/// non-existent trailing components and collapsing `.` / `..`.
+fn resolve_existing_ancestors(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(strip_windows_verbatim(canon));
+    }
+    let abs = std::path::absolute(path).ok()?;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut resolved = strip_windows_verbatim(canon);
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(normalize_lexical(&resolved));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Normalize `.` and `..` components while resolving any symlink directory traversed by
+/// `..` so relative manifest paths such as `../../cal.json` resolve identically whether
+/// opened through a symlinked directory or its real target directory.
+fn normalize_resolving_symlink_parents(path: &Path) -> PathBuf {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    let mut owned_prefix: Option<PathBuf> = None;
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Prefix(_) => {
+                if let Some(ref mut p) = owned_prefix {
+                    p.push(comp.as_os_str());
+                } else {
+                    stack.push(comp);
+                }
+            }
+            Component::RootDir => {
+                has_root = true;
+                if let Some(ref mut p) = owned_prefix {
+                    p.push(comp.as_os_str());
+                } else {
+                    stack.push(comp);
+                }
+            }
+            Component::ParentDir => {
+                let cur: PathBuf = match &owned_prefix {
+                    Some(p) => p.clone(),
+                    None => stack.iter().collect(),
+                };
+                if !cur.as_os_str().is_empty()
+                    && std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
+                    && let Ok(canon) = std::fs::canonicalize(&cur)
+                {
+                    let mut resolved = strip_windows_verbatim(canon);
+                    resolved.pop();
+                    owned_prefix = Some(resolved);
+                    stack.clear();
+                    has_root = true;
+                    continue;
+                }
+                if let Some(ref mut p) = owned_prefix {
+                    if !p.pop() {
+                        p.push("..");
+                    }
+                } else {
+                    match stack.last() {
+                        Some(Component::Normal(_)) => {
+                            stack.pop();
+                        }
+                        Some(Component::RootDir) | Some(Component::Prefix(_)) if has_root => {}
+                        _ => stack.push(comp),
+                    }
+                }
+            }
+            Component::Normal(s) => {
+                if let Some(ref mut p) = owned_prefix {
+                    p.push(s);
+                } else {
+                    stack.push(comp);
+                }
+            }
+        }
+    }
+    if let Some(p) = owned_prefix {
+        if p.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            p
+        }
+    } else if stack.is_empty() {
+        PathBuf::from(".")
+    } else {
+        stack.into_iter().collect()
+    }
 }
 
 fn absolutize_pair(base_dir: &Path, target: &Path) -> Result<(PathBuf, PathBuf), ProjectError> {

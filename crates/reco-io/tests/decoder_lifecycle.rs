@@ -429,7 +429,7 @@ fn job_setup_completion_lookahead_and_failed_teardown_order() {
         &Arc::default(),
     )
     .unwrap();
-    assert_eq!(res.frames_processed, 3);
+    assert_eq!(res.frames_processed, 2);
     assert!(
         run_pair(
             reco_io::StitchConfig {

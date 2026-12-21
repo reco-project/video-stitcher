@@ -339,14 +339,14 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         protected.push_model(model);
     }
     let protected_inputs = protected.files.clone();
+    protected.push_source_inputs(args.inputs);
+    if let Some(events) = args.events_path {
+        protected.push_literal(events);
+    }
+    for p in [Some(args.output), args.replay_path].into_iter().flatten() {
+        protected.push_ffmpeg_path(p);
+    }
     if let Some(bench_path) = args.benchmark_json_path {
-        protected.push_source_inputs(args.inputs);
-        if let Some(events) = args.events_path {
-            protected.push_literal(events);
-        }
-        for p in [Some(args.output), args.replay_path].into_iter().flatten() {
-            protected.push_ffmpeg_path(p);
-        }
         validate_benchmark_json_destination(Path::new(bench_path), &protected)?;
     }
 
@@ -624,6 +624,24 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         eprintln!("Stream: {:?}", monitor.status());
     }
     let result = result?;
+    if result.frames_processed > 0
+        && result.completion != reco_core::session::RunCompletion::Cancelled
+        && !interrupted.load(std::sync::atomic::Ordering::Relaxed)
+        && result.replay_finalized
+        && let Some(replay_path) = args.replay_path
+        && !replay_path.contains("://")
+        && reco_io::output::local_ffmpeg_path(Path::new(replay_path)).exists()
+    {
+        let mut manifest_protected = protected.clone();
+        if let Some(bench) = args.benchmark_json_path {
+            manifest_protected.push_literal(bench);
+        }
+        crate::helpers::write_replay_capture_manifest(
+            Path::new(replay_path),
+            Path::new(args.calibration),
+            &manifest_protected,
+        );
+    }
     report_result(&result, args.output, args.benchmark_json_path, &protected)
 }
 
@@ -1014,6 +1032,7 @@ mod tests {
             export_report: None,
             benchmark: None,
             stream_status: None,
+            replay_finalized: false,
         }
     }
 
@@ -2018,5 +2037,130 @@ mod tests {
             existing_out,
             "pre-first-frame cancel must restore pre-existing output"
         );
+    }
+
+    #[test]
+    fn replay_manifest_not_emitted_on_cancelled_stitch_or_failed_replay_finalization() {
+        let dir = TestDir::new("replay-manifest-guard");
+        let (cl, cr, cc) = (dir.join("l.mp4"), dir.join("r.mp4"), dir.join("cal.json"));
+        write_synthetic_video(&cl, 128, 96, 12, 160);
+        write_synthetic_video(&cr, 128, 96, 12, 180);
+        small_stereo_calibration().to_file(&cc).unwrap();
+        let inputs = vec![cl.to_str().unwrap().into(), cr.to_str().unwrap().into()];
+
+        // 1. Clean stitch with replay emits the sidecar `*.reco-project.json` manifest.
+        let ok_out = dir.join("ok_out.mp4");
+        let ok_replay = dir.join("ok_replay.mkv");
+        let ok_manifest = reco_io::project::capture_package_manifest_path(&ok_replay);
+        let mut ok_args = base_stitch_args(&inputs);
+        ok_args.calibration = cc.to_str().unwrap();
+        ok_args.output = ok_out.to_str().unwrap();
+        ok_args.replay_path = Some(ok_replay.to_str().unwrap());
+        ok_args.max_frames = Some(3);
+        (ok_args.width, ok_args.height, ok_args.cpu) = (Some(160), Some(96), true);
+        run_stitch(ok_args, &Arc::new(AtomicBool::new(false))).unwrap();
+        assert!(ok_replay.exists());
+        assert!(
+            ok_manifest.exists(),
+            "clean stitch with finalized replay must emit sidecar manifest"
+        );
+
+        // 2. Stitch cancelled mid-run (`interrupted` set after frames are rendered) must NOT
+        //    emit a replay manifest even though the partial replay file exists on disk.
+        let cancel_out = dir.join("cancel_out.mp4");
+        let cancel_replay = dir.join("cancel_replay.mkv");
+        let cancel_manifest = reco_io::project::capture_package_manifest_path(&cancel_replay);
+        let flag = Arc::new(AtomicBool::new(false));
+        let trigger = flag.clone();
+        let mut cfg = reco_io::StitchConfig {
+            cpu_stitch: true,
+            geometry: reco_io::OutputGeometry::Fixed {
+                width: 160,
+                height: 96,
+                fixed_pose: None,
+            },
+            encoder_name: Some("libx264".into()),
+            preset: Some("ultrafast".into()),
+            audio: Some(reco_io::output::AudioMode::Disabled),
+            replay: Some(reco_io::ReplayConfig::new(&cancel_replay)),
+            ..Default::default()
+        };
+        let cancel_res = reco_io::run_stitch_job(
+            reco_io::SourceSpec::stereo_files(cl.as_path(), cr.as_path()).into(),
+            cc.as_path().into(),
+            &cancel_out,
+            cfg.clone(),
+            reco_io::StitchHooks {
+                on_progress: Some(Box::new(move |p| {
+                    if p.frames_completed >= 2 {
+                        trigger.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                })),
+                ..Default::default()
+            },
+            &flag,
+        )
+        .unwrap();
+        assert_eq!(
+            cancel_res.completion,
+            reco_core::session::RunCompletion::Cancelled
+        );
+        assert!(cancel_res.frames_processed > 0);
+        assert!(cancel_replay.exists());
+        assert!(!cancel_manifest.exists());
+
+        // Also test `run_stitch` directly with a pre-set cancel flag.
+        let pre_cancel_out = dir.join("pre_cancel_out.mp4");
+        let pre_cancel_replay = dir.join("pre_cancel_replay.mkv");
+        let pre_cancel_manifest =
+            reco_io::project::capture_package_manifest_path(&pre_cancel_replay);
+        let mut cancel_args = base_stitch_args(&inputs);
+        cancel_args.calibration = cc.to_str().unwrap();
+        cancel_args.output = pre_cancel_out.to_str().unwrap();
+        cancel_args.replay_path = Some(pre_cancel_replay.to_str().unwrap());
+        (cancel_args.width, cancel_args.height, cancel_args.cpu) = (Some(160), Some(96), true);
+        let _ = run_stitch(cancel_args, &Arc::new(AtomicBool::new(true)));
+        assert!(!pre_cancel_manifest.exists());
+
+        // 3. When primary encoding succeeds but replay write/finalization fails (e.g. disk full
+        //    via `/dev/full`), `StitchResult::replay_finalized` must be false and `run_stitch`
+        //    must NOT emit a sidecar manifest advertising the failed replay file.
+        #[cfg(target_os = "linux")]
+        if Path::new("/dev/full").exists() {
+            let full_replay = dir.join("full_replay.mkv");
+            std::os::unix::fs::symlink("/dev/full", &full_replay).unwrap();
+            let full_manifest = reco_io::project::capture_package_manifest_path(&full_replay);
+            let full_out = dir.join("full_out.mp4");
+
+            cfg.max_frames = Some(4);
+            cfg.replay = Some(reco_io::ReplayConfig::new(&full_replay));
+            let res = reco_io::run_stitch_job(
+                reco_io::SourceSpec::stereo_files(cl.as_path(), cr.as_path()).into(),
+                cc.as_path().into(),
+                &full_out,
+                cfg,
+                reco_io::StitchHooks::default(),
+                &Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            assert_eq!(res.frames_processed, 4);
+            assert!(
+                !res.replay_finalized,
+                "failed replay finalization must report replay_finalized = false"
+            );
+
+            let full_cli_out = dir.join("full_cli_out.mp4");
+            let mut full_args = base_stitch_args(&inputs);
+            full_args.calibration = cc.to_str().unwrap();
+            full_args.output = full_cli_out.to_str().unwrap();
+            full_args.replay_path = Some(full_replay.to_str().unwrap());
+            full_args.max_frames = Some(4);
+            (full_args.width, full_args.height, full_args.cpu) = (Some(160), Some(96), true);
+            run_stitch(full_args, &Arc::new(AtomicBool::new(false))).unwrap();
+            assert!(
+                !full_manifest.exists(),
+                "failed replay finalization must not emit a sidecar capture manifest"
+            );
+        }
     }
 }

@@ -15,6 +15,7 @@ mod path_guard;
 mod preview;
 #[cfg(feature = "profiling")]
 mod profiling;
+mod project;
 #[cfg(feature = "gstreamer")]
 mod snapshot;
 mod stitch;
@@ -699,6 +700,9 @@ enum Commands {
     /// Align overlapping camera images and verify the fit on unused frames.
     Calibrate(calibrate::Args),
 
+    /// Manage and stitch multi-segment, multi-period project manifests.
+    Project(project::Args),
+
     /// Display GPU, codec, zero-copy decode, and AI detector capabilities.
     Info {
         /// Emit machine-readable JSON instead of human-readable text.
@@ -796,6 +800,9 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
             protected.push_ffmpeg_path(output);
             if let Some(replay) = replay {
                 protected.push_ffmpeg_path(replay);
+                protected.push_atomic_save_target(reco_io::project::capture_package_manifest_path(
+                    std::path::Path::new(replay),
+                ));
             }
             if let Some(model) = model {
                 protected.push_model(model);
@@ -842,6 +849,9 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
             protected.push_ffmpeg_path(output);
             if let Some(replay) = replay {
                 protected.push_ffmpeg_path(replay);
+                protected.push_atomic_save_target(reco_io::project::capture_package_manifest_path(
+                    std::path::Path::new(replay),
+                ));
             }
             if let Some(dir) = snapshot_dir {
                 let dir = std::path::Path::new(dir);
@@ -860,6 +870,7 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
             }
         }
         Commands::Calibrate(args) => args.collect_protected_paths(&mut protected),
+        Commands::Project(args) => args.collect_protected_paths(&mut protected),
         Commands::Info { .. } => {}
     }
     protected
@@ -887,10 +898,13 @@ fn main() -> anyhow::Result<()> {
     // When profiling is compiled in, attach ChromeLayer alongside the fmt
     // subscriber + log bridge for trace-worthy commands (skipping `reco info`
     // so capability queries never dump trace files into CWD).
-    let json_stdout = matches!(cli.command, Commands::Info { json: true });
+    let json_stdout = matches!(cli.command, Commands::Info { json: true })
+        || matches!(&cli.command, Commands::Project(p) if p.is_json_stdout());
     let verbosity = LogVerbosity::from_cli(cli.verbose, cli.quiet, json_stdout);
     #[cfg(feature = "profiling")]
-    let _profiling_guard = if matches!(cli.command, Commands::Info { .. }) {
+    let _profiling_guard = if matches!(cli.command, Commands::Info { .. })
+        || matches!(&cli.command, Commands::Project(p) if p.skips_profiling_trace())
+    {
         init_tracing(verbosity);
         None
     } else {
@@ -1171,6 +1185,16 @@ fn main() -> anyhow::Result<()> {
         Commands::Calibrate(args) => {
             let _sleep_guard = reco_io::system::SleepInhibitor::acquire("Reco CLI calibration");
             calibrate::run_calibrate(args, &interrupted)
+        }
+
+        Commands::Project(args) => {
+            let _sleep_guard = match &args.command {
+                project::ProjectCommand::Stitch(_) => Some(
+                    reco_io::system::SleepInhibitor::acquire("Reco CLI project export"),
+                ),
+                _ => None,
+            };
+            project::run_project(args, &interrupted)
         }
 
         Commands::Info { json } => info::run_info(json),

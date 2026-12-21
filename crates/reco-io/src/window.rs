@@ -164,19 +164,14 @@ impl ProcessingWindow {
         let start_frame = to_frames(self.start)?;
         let frame_count = match self.end {
             Some(end) => {
-                let count = to_frames(end - self.start)?;
+                let end_frame = to_frames(end)?;
+                let count = end_frame.saturating_sub(start_frame);
                 if count == 0 {
                     return Err(ProcessingWindowError::EmptyFrameRange {
                         start: self.start,
                         end,
                         fps,
                     });
-                }
-                if start_frame
-                    .checked_add(count)
-                    .is_none_or(|end_frame| end_frame > MAX_EXACT_FRAME_INDEX)
-                {
-                    return Err(ProcessingWindowError::FrameOverflow { fps });
                 }
                 Some(count)
             }
@@ -379,10 +374,23 @@ mod tests {
             .unwrap()
             .resolve(30_000.0 / 1001.0)
             .unwrap();
-        assert_eq!((bounded.start_frame(), bounded.frame_count()), (2, Some(3)));
-        assert_eq!(bounded.frame_limit(Some(2)), Some(2));
+        assert_eq!((bounded.start_frame(), bounded.frame_count()), (2, Some(2)));
+        assert_eq!(bounded.frame_limit(Some(1)), Some(1));
         assert_eq!(bounded.estimated_frames(4), 2);
         assert_eq!(bounded.estimated_frames(1), 0);
+
+        // Adjacent half-open windows partition frames with zero duplicates or gaps.
+        let slices = [(0.0, 0.5), (0.5, 1.0), (1.0, 1.5), (1.5, 2.0)];
+        let mut cursor = 0u64;
+        for (s, e) in slices {
+            let r = ProcessingWindow::new(s, Some(e))
+                .unwrap()
+                .resolve(25.0)
+                .unwrap();
+            assert_eq!(r.start_frame(), cursor);
+            cursor = r.end_frame().unwrap();
+        }
+        assert_eq!(cursor, 50);
 
         for bad_fps in [0.0, -30.0, f64::NAN, f64::INFINITY] {
             assert!(matches!(

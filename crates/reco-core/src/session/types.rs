@@ -111,6 +111,8 @@ pub trait StackedReplayHostRecorder: Send {
 pub trait StackedReplayGpuRecorder: Send {
     /// Receive a packed YUV420P atlas ready from the triple-buffered staging ring.
     fn record_atlas(&mut self, atlas: &StackedAtlas<'_>);
+    /// Record an upstream readback/packing error so finalization knows the recording is incomplete.
+    fn mark_error(&mut self) {}
     /// Best-effort flush of buffered bytes to disk.
     fn flush(&mut self) {}
     /// Finalize the recording when detached or when the session ends.

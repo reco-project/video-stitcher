@@ -55,7 +55,7 @@ use crate::output::{
 };
 use crate::source::{OpenedSource, SourceOpenOptions, SourceSpec};
 use crate::stacked_video::encoder::{PreparedStackedEncoder, StackedEncoderConfig};
-use crate::stacked_video::replay::HostReplayRecorder;
+use crate::stacked_video::replay::{HostReplayRecorder, ReplayCompletion};
 use crate::window::{ProcessingWindow, ProcessingWindowError};
 
 /// Camera input for [`run_stitch_job`].
@@ -433,6 +433,8 @@ pub struct StitchResult {
     pub benchmark: Option<crate::benchmark::ExportBenchmarkReport>,
     /// Final live egress state (`None` when live streaming was not requested).
     pub stream_status: Option<StreamStatus>,
+    /// Whether the optional stacked replay recording wrote frames without error and finalized cleanly.
+    pub replay_finalized: bool,
 }
 
 impl StitchResult {
@@ -502,14 +504,47 @@ pub enum StitchError {
     Other(String),
 }
 
+/// Resolved file-audio source and trim window captured from a staged stitch run.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedAudioSource {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) window: ProcessingWindow,
+}
+
 /// Execute a complete stitching job synchronously from declarative [`StitchConfig`].
 pub fn run_stitch_job(
+    input: StitchInput,
+    calibration: CalibrationInput,
+    output: impl AsRef<Path>,
+    config: StitchConfig,
+    hooks: StitchHooks,
+    interrupted: &Arc<AtomicBool>,
+) -> Result<StitchResult, StitchError> {
+    run_stitch_job_with_low_latency(
+        input,
+        calibration,
+        output,
+        config,
+        hooks,
+        interrupted,
+        false,
+        None,
+    )
+}
+
+/// Internal entry point allowing combined fragmented-MP4 project staging to enforce the
+/// zero-B-frame `low_latency` encoder policy while staging in plain MP4 and capture the
+/// resolved file-audio source/window for seam continuity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_stitch_job_with_low_latency(
     input: StitchInput,
     calibration: CalibrationInput,
     output: impl AsRef<Path>,
     mut config: StitchConfig,
     mut hooks: StitchHooks,
     interrupted: &Arc<AtomicBool>,
+    force_low_latency: bool,
+    staged_audio_out: Option<&mut Option<StagedAudioSource>>,
 ) -> Result<StitchResult, StitchError> {
     let output = output.as_ref().to_path_buf();
     validate_paths(&output, &input, &calibration, &config)?;
@@ -742,6 +777,12 @@ pub fn run_stitch_job(
         }
         let audio_window =
             resolved_window.audio_window_from_frame(audio_start_frame, audio_camera_fps)?;
+        if let (Some(slot), Some(paths)) = (staged_audio_out, audio_source.as_ref()) {
+            *slot = Some(StagedAudioSource {
+                paths: paths.clone(),
+                window: audio_window,
+            });
+        }
 
         let network_egress = config.stream_url.is_some()
             || crate::output::is_network_destination(&output)
@@ -770,7 +811,7 @@ pub fn run_stitch_job(
             network_timeout: None,
             color_metadata: plan.encoder_color,
             metadata_comment: config.metadata_comment.clone(),
-            low_latency: false,
+            low_latency: force_low_latency,
         };
         let (enc_w, enc_h) = session.delivery_dims();
         if (enc_w, enc_h) != (out_w, out_h) {
@@ -1026,12 +1067,18 @@ pub fn run_stitch_job(
         session.telemetry_mut().set_encoder_name(enc_name.clone());
         session.add_sink(Box::new(encoder), SinkOptions::threaded(2))?;
 
-        match opened_replay {
+        let replay_completion = match opened_replay {
             #[cfg(feature = "gpu")]
-            Some(OpenedReplay::Gpu(recorder)) => session.set_stacked_gpu_recorder(recorder),
-            Some(OpenedReplay::Cpu(recorder)) => session.set_stacked_host_recorder(recorder),
-            None => {}
-        }
+            Some(OpenedReplay::Gpu(recorder, completion)) => {
+                session.set_stacked_gpu_recorder(recorder);
+                Some(completion)
+            }
+            Some(OpenedReplay::Cpu(recorder, completion)) => {
+                session.set_stacked_host_recorder(recorder);
+                Some(completion)
+            }
+            None => None,
+        };
 
         Ok((
             enc_name,
@@ -1041,24 +1088,33 @@ pub fn run_stitch_job(
             enc_h,
             stream_monitor,
             frame_limit,
+            replay_completion,
         ))
     })();
 
-    let (enc_name, resolved_codec, resolved_preset, enc_w, enc_h, stream_monitor, frame_limit) =
-        match setup_result {
-            Ok(setup) => setup,
-            Err(error) => {
-                if let Err(finish_error) = session.finish() {
-                    log::warn!("output finalization also failed: {finish_error}");
-                }
-                drop(session);
-                drop(source);
-                if let Some(tx) = pending_tx.lock().unwrap().take() {
-                    tx.rollback();
-                }
-                return Err(error);
+    let (
+        enc_name,
+        resolved_codec,
+        resolved_preset,
+        enc_w,
+        enc_h,
+        stream_monitor,
+        frame_limit,
+        replay_completion,
+    ) = match setup_result {
+        Ok(setup) => setup,
+        Err(error) => {
+            if let Err(finish_error) = session.finish() {
+                log::warn!("output finalization also failed: {finish_error}");
             }
-        };
+            drop(session);
+            drop(source);
+            if let Some(tx) = pending_tx.lock().unwrap().take() {
+                tx.rollback();
+            }
+            return Err(error);
+        }
+    };
 
     let (input_bit_depth, input_bit_depths) = {
         #[cfg(feature = "gpu")]
@@ -1275,6 +1331,11 @@ pub fn run_stitch_job(
         effective_lookahead_secs,
     );
 
+    let replay_finalized = frame_count > 0
+        && replay_completion
+            .as_ref()
+            .is_some_and(ReplayCompletion::finalized_cleanly);
+
     Ok(StitchResult {
         completion,
         frames_processed: frame_count,
@@ -1290,6 +1351,7 @@ pub fn run_stitch_job(
         export_report: Some(export_report),
         benchmark: Some(benchmark),
         stream_status: stream_monitor.map(|m| m.status()),
+        replay_finalized,
     })
 }
 
@@ -1743,8 +1805,14 @@ enum PreparedReplay {
 
 enum OpenedReplay {
     #[cfg(feature = "gpu")]
-    Gpu(Box<dyn reco_core::session::StackedReplayGpuRecorder>),
-    Cpu(Box<dyn reco_core::session::StackedReplayHostRecorder>),
+    Gpu(
+        Box<dyn reco_core::session::StackedReplayGpuRecorder>,
+        ReplayCompletion,
+    ),
+    Cpu(
+        Box<dyn reco_core::session::StackedReplayHostRecorder>,
+        ReplayCompletion,
+    ),
 }
 
 impl PreparedReplay {
@@ -1767,15 +1835,16 @@ impl PreparedReplay {
                 atlas_h,
                 prepared,
             } => {
-                let recorder = crate::stacked_video::replay::GpuAtlasRecorder::open_prepared(
-                    prepared, atlas_w, atlas_h,
-                )
-                .map_err(|e| StitchError::Other(format!("open GPU replay recorder: {e}")))?;
+                let (recorder, completion) =
+                    crate::stacked_video::replay::GpuAtlasRecorder::open_prepared(
+                        prepared, atlas_w, atlas_h,
+                    )
+                    .map_err(|e| StitchError::Other(format!("open GPU replay recorder: {e}")))?;
                 log::info!(
                     "reco-io: replay pack path = GPU (tile {tile_w}x{tile_h}, atlas {atlas_w}x{atlas_h}) -> {}",
                     path.display()
                 );
-                Ok(OpenedReplay::Gpu(recorder))
+                Ok(OpenedReplay::Gpu(recorder, completion))
             }
             Self::Cpu {
                 path,
@@ -1783,11 +1852,11 @@ impl PreparedReplay {
                 rotations,
                 full_range,
             } => {
-                let recorder =
+                let (recorder, completion) =
                     HostReplayRecorder::open_prepared(prepared, rotations, full_range)
                         .map_err(|e| StitchError::Other(format!("replay recording open: {e}")))?;
                 log::info!("reco-io: replay pack path = CPU -> {}", path.display());
-                Ok(OpenedReplay::Cpu(recorder))
+                Ok(OpenedReplay::Cpu(recorder, completion))
             }
         }
     }

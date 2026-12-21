@@ -7,7 +7,7 @@ use anyhow::bail;
 
 /// Command inputs, outputs, directories, and derived targets that a CLI side output must
 /// never collide with or overwrite.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ProtectedPaths {
     /// Exact files (or symlink targets) the output path must not collide with.
     pub(crate) files: Vec<PathBuf>,

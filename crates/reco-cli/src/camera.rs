@@ -396,17 +396,17 @@ pub(crate) fn run_camera(
     let output_tx = reco_io::output::OutputOpenTransaction::begin(&local_destinations)
         .map_err(anyhow::Error::msg)?;
 
-    let opened_replay = match prepared_replay {
+    let (opened_replay, replay_completion) = match prepared_replay {
         Some((rp, prepared, out_w, out_h, atlas_w, atlas_h)) => {
             match reco_io::stacked_video::replay::GpuAtlasRecorder::open_prepared(
                 prepared, atlas_w, atlas_h,
             ) {
-                Ok(recorder) => {
+                Ok((recorder, completion)) => {
                     log::info!(
                         "GPU replay recording: {out_w}x{out_h} tiles, {atlas_w}x{atlas_h} atlas -> {}",
                         rp.display()
                     );
-                    Some(recorder)
+                    (Some(recorder), Some(completion))
                 }
                 Err(e) => {
                     let _ = source.stop();
@@ -415,7 +415,7 @@ pub(crate) fn run_camera(
                 }
             }
         }
-        None => None,
+        None => (None, None),
     };
 
     let encoder = match prepared_primary.open(output_path, &enc_config) {
@@ -463,17 +463,42 @@ pub(crate) fn run_camera(
         if use_nvmm {
             println!("Starting NVMM capture...");
         }
-        let frame_count =
-            helpers::run_capture_source(session, &mut source, frame_limit, interrupted)?
-                .frames_processed;
+        let run_result =
+            helpers::run_capture_source(session, &mut source, frame_limit, interrupted)?;
         // Stop cameras before finishing the encoder.
         source.stop()?;
-        Ok((summary, frame_count))
+        Ok((summary, run_result))
     });
     if let Some(monitor) = stream_monitor {
         eprintln!("Stream: {:?}", monitor.status());
     }
-    let (progress, frame_count) = capture_result?;
+    let (progress, run_result) = capture_result?;
+    let frame_count = run_result.frames_processed;
+    let replay_finalized = replay_completion
+        .as_ref()
+        .is_some_and(reco_io::stacked_video::replay::ReplayCompletion::finalized_cleanly);
+    if frame_count > 0
+        && run_result.completion != reco_core::session::RunCompletion::Cancelled
+        && !interrupted.load(std::sync::atomic::Ordering::Relaxed)
+        && replay_finalized
+        && let Some(replay_path) = replay_fs_path
+        && replay_path.exists()
+    {
+        let mut manifest_protected = crate::path_guard::ProtectedPaths::default();
+        manifest_protected.push_literal(calibration_path);
+        manifest_protected.push_ffmpeg_path(output);
+        manifest_protected.push_literal(replay_path);
+        if let Some(raw) = replay_path.to_str() {
+            manifest_protected.push_ffmpeg_path(raw);
+        }
+        if let Some(dir) = snapshot_dir {
+            manifest_protected.push_directory(dir);
+        }
+        if let Some(model) = model_path {
+            manifest_protected.push_model(model);
+        }
+        helpers::write_replay_capture_manifest(replay_path, calibration_path, &manifest_protected);
+    }
     progress.finish(frame_count, output);
 
     Ok(())
