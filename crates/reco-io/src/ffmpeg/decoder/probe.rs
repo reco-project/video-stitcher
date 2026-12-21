@@ -100,6 +100,7 @@ pub(super) fn stream_full_frame_index_count(
             return None;
         }
         let (mut first_ts, mut prev_ts) = (None, None);
+        let mut min_step = i64::MAX;
         for idx in 0..count {
             let entry = ffi::avformat_index_get_entry(st_ptr, idx);
             if entry.is_null() {
@@ -121,8 +122,12 @@ pub(super) fn stream_full_frame_index_count(
                     return None;
                 }
                 first_ts = Some(entry.timestamp);
-            } else if entry.timestamp <= prev_ts? {
-                return None;
+            } else {
+                let step = entry.timestamp.checked_sub(prev_ts?)?;
+                if step <= 0 {
+                    return None;
+                }
+                min_step = min_step.min(step);
             }
             prev_ts = Some(entry.timestamp);
         }
@@ -130,9 +135,10 @@ pub(super) fn stream_full_frame_index_count(
         let duration = stream.duration();
         if duration > 0 {
             let span = prev_ts?.checked_sub(first_ts?)?;
-            // A single large timestamp gap must not hide a missing fragment.
+            // A gap already contributes to the span. It must never enlarge
+            // the allowance for the final sample or hide a missing fragment.
             let frame_ticks = if count > 1 {
-                span / i64::from(count - 1)
+                min_step
             } else {
                 let rate = stream_frame_rate(stream, None)?;
                 let tb = stream.time_base();
@@ -178,7 +184,7 @@ pub(super) fn stream_rotation(stream: &ffmpeg::Stream<'_>) -> i32 {
 /// Extract container metadata from an already-open FFmpeg input context.
 pub(super) fn recording_metadata_from_context(
     context: &ffmpeg::format::context::Input,
-    codec_rate: Option<ffmpeg::Rational>,
+    resolved_rate: Option<ffmpeg::Rational>,
 ) -> Result<RecordingMetadata, DecodeError> {
     let stream = context
         .streams()
@@ -191,7 +197,7 @@ pub(super) fn recording_metadata_from_context(
         (p.width.max(0) as u32, p.height.max(0) as u32)
     };
     let (full_range, color) = stream_color(&stream);
-    let rate = stream_frame_rate(&stream, codec_rate);
+    let rate = resolved_rate.or_else(|| stream_frame_rate(&stream, None));
     Ok(RecordingMetadata {
         frames: video_frame_count(&stream, context.duration(), rate),
         exact_frames: stream_full_frame_index_count(context, &stream),
@@ -315,7 +321,8 @@ pub(crate) fn probe_first_packet_is_irap(path: &Path) -> bool {
 pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeError> {
     crate::init();
     let mut context = input(path)?;
-    let mut meta = recording_metadata_from_context(&context, None)?;
+    let rate = confirmed_matroska_rate(&mut context, None);
+    let mut meta = recording_metadata_from_context(&context, rate)?;
     if meta.exact_frames.is_some()
         && let Some(video_index) = context.streams().best(Type::Video).map(|s| s.index())
         && !context_first_packet_is_irap(&mut context, video_index)
@@ -384,31 +391,71 @@ pub(super) fn is_plausible_rate(r: &ffmpeg::Rational) -> bool {
     r.0 > 0 && r.1 > 0 && (r.0 as f64 / r.1 as f64) <= MAX_SANE_FPS
 }
 
-/// Short Matroska clips can have a guessed base rate twice the recording rate.
-/// The average duration can itself be rounded to whole stream ticks. Only use
-/// bitstream timing when it agrees within one tick and the nominal rate does not.
+/// Short Matroska clips can have a guessed base rate and a missing or rounded
+/// average. Only override the container when packet timing confirms the codec.
+pub(super) fn confirmed_matroska_rate(
+    context: &mut ffmpeg::format::context::Input,
+    playback_path: Option<&Path>,
+) -> Option<ffmpeg::Rational> {
+    if !context.format().name().split(',').any(|s| s == "matroska") {
+        return None;
+    }
+    let stream = context.streams().best(Type::Video)?;
+    let codec = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+        .ok()?
+        .frame_rate();
+    let nominal = stream_frame_rate(&stream, None);
+    let tb = stream.time_base();
+    if !is_plausible_rate(&codec) || nominal == Some(codec) || tb.0 <= 0 || tb.1 <= 0 {
+        return None;
+    }
+    let video_index = stream.index();
+    // The metadata-only probe owns its cursor. Playback must retain every
+    // packet, including preroll, so sample a separate input in that case.
+    let mut probe;
+    let sample = if let Some(path) = playback_path {
+        if !super::is_input_seekable(context) {
+            return None;
+        }
+        probe = input(path).ok()?;
+        &mut probe
+    } else {
+        context
+    };
+    // Limit both video samples and interleaved packets on longer inputs.
+    const SAMPLE_FRAMES: usize = 16;
+    let mut pts = Vec::with_capacity(SAMPLE_FRAMES);
+    let mut duration = 0;
+    for (s, packet) in sample.packets().take(64) {
+        if s.index() == video_index {
+            pts.push(packet.pts()?);
+            duration = packet.duration();
+            if pts.len() == SAMPLE_FRAMES {
+                break;
+            }
+        }
+    }
+    // B-frames arrive in decode order. Compare each presentation time to
+    // the first so that tick rounding cannot accumulate across the sample.
+    pts.sort_unstable();
+    let first = *pts.first()?;
+    let fits = |rate: ffmpeg::Rational| {
+        let ticks = f64::from(rate.invert()) / f64::from(tb);
+        if pts.len() == 1 {
+            return duration > 0 && (duration as f64 - ticks).abs() <= 1.0;
+        }
+        pts.iter()
+            .enumerate()
+            .all(|(i, &ts)| (ts.abs_diff(first) as f64 - i as f64 * ticks).abs() <= 1.0)
+    };
+    (fits(codec) && !nominal.is_some_and(fits)).then_some(codec)
+}
+
 pub(super) fn stream_frame_rate(
     stream: &ffmpeg::Stream<'_>,
     codec: Option<ffmpeg::Rational>,
 ) -> Option<ffmpeg::Rational> {
-    let avg = stream.avg_frame_rate();
-    let rate = pick_frame_rate(Some(stream.rate()), Some(avg), codec)?;
-    let tick = f64::from(stream.time_base());
-    let period = |r: ffmpeg::Rational| f64::from(r.invert());
-    if is_plausible_rate(&avg)
-        && tick > 0.0
-        && period(avg) - period(rate) > tick
-        && let Some(bitstream) = codec.or_else(|| {
-            ffmpeg::codec::context::Context::from_parameters(stream.parameters())
-                .ok()
-                .map(|ctx| ctx.frame_rate())
-        })
-        && is_plausible_rate(&bitstream)
-        && (period(avg) - period(bitstream)).abs() <= tick
-    {
-        return Some(bitstream);
-    }
-    Some(rate)
+    pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), codec)
 }
 
 /// Pick the frame rate, nominal first, mirroring FFmpeg's `av_guess_frame_rate`.

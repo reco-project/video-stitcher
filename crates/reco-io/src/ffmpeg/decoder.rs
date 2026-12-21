@@ -362,6 +362,7 @@ pub struct VideoDecoder {
     input: Option<ffmpeg::format::context::Input>,
     video_stream_index: usize,
     time_base: ffmpeg::Rational,
+    packet_rate: Option<ffmpeg::Rational>,
     eof_sent: bool,
     post_seek: PostSeekPackets,
     backend: DecodeBackend,
@@ -453,8 +454,10 @@ impl VideoDecoder {
         hw_target: HwDecodeTarget,
     ) -> Result<Self, DecodeError> {
         crate::init();
-        let ictx = input(path)?;
+        let mut ictx = input(path)?;
+        let packet_rate = probe::confirmed_matroska_rate(&mut ictx, Some(path));
         let mut dec = Self::from_input_context(ictx, shared, force_software, false, hw_target)?;
+        dec.packet_rate = packet_rate;
         if dec.is_seekable() && dec.color_metadata.needs_hdr_sei_probe() {
             dec.color_metadata.hdr_static = dec
                 .color_metadata
@@ -638,6 +641,7 @@ impl VideoDecoder {
             input,
             video_stream_index,
             time_base,
+            packet_rate: None,
             eof_sent: false,
             post_seek: PostSeekPackets::default(),
             backend,
@@ -737,6 +741,9 @@ impl VideoDecoder {
 
     /// Frame rate as an FFmpeg rational, or `None` if unavailable.
     pub fn frame_rate(&self) -> Option<ffmpeg::Rational> {
+        if let Some(rate) = self.packet_rate {
+            return Some(rate);
+        }
         let stream = self
             .input
             .as_ref()
@@ -798,7 +805,7 @@ impl VideoDecoder {
 
     pub(crate) fn recording_metadata(&self) -> Result<RecordingMetadata, DecodeError> {
         let input = self.input.as_ref().ok_or(DecodeError::NoVideoStream)?;
-        let mut meta = recording_metadata_from_context(input, self.decoder.frame_rate())?;
+        let mut meta = recording_metadata_from_context(input, self.frame_rate())?;
         meta.color = meta.color.or(self.color_metadata);
         Ok(meta)
     }
