@@ -720,6 +720,8 @@ fn open_gop_h264_and_hevc_mp4_and_mkv_seek_exact_ordinals() {
     }
 }
 
+const FIXED_GOP_H264: &[(&str, &str)] = &[("crf", "12"), ("x264-params", "b-adapt=0:scenecut=0")];
+
 fn write_chapter(path: &std::path::Path, frames: usize, offset: usize, rate: (i32, i32)) {
     write_indexed(
         path,
@@ -727,7 +729,7 @@ fn write_chapter(path: &std::path::Path, frames: usize, offset: usize, rate: (i3
         frames,
         30,
         3,
-        &[("crf", "12"), ("x264-params", "b-adapt=0:scenecut=0")],
+        FIXED_GOP_H264,
         &[("movflags", "+faststart")],
         (rate.1, rate.0),
         rate,
@@ -781,14 +783,20 @@ fn chained_seek_exact_after_truncated_faststart_matches_sequential() {
     }
 }
 
-fn write_mkv_chapter(path: &std::path::Path, frames: usize, offset: usize, fps: i32) {
+pub(crate) fn write_h264_chapter(
+    path: &std::path::Path,
+    frames: usize,
+    offset: usize,
+    fps: i32,
+    b_frames: usize,
+) {
     write_indexed(
         path,
         "libx264",
         frames,
         30,
-        0,
-        FAST_H264,
+        b_frames,
+        FIXED_GOP_H264,
         &[],
         (1, fps),
         (fps, 1),
@@ -802,9 +810,9 @@ fn short_mkv_chapter_rejects_a_change_of_cadence() {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("first.mkv");
     let slow = dir.path().join("slow.mkv");
-    write_mkv_chapter(&first, 120, 0, 60);
+    write_h264_chapter(&first, 120, 0, 60, 0);
     for frames in [1, 2, 5] {
-        write_mkv_chapter(&slow, frames, 120, 30);
+        write_h264_chapter(&slow, frames, 120, 30, 0);
         let inputs = [FileInput::from_segments(vec![first.clone(), slow.clone()]).unwrap()];
         assert!(
             matches!(
@@ -848,13 +856,37 @@ fn mkv_packet_timing_can_disprove_the_codec_rate() {
 }
 
 #[test]
+fn mkv_chapter_rate_includes_reordered_frames_at_the_sample_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.mkv");
+    let last = dir.path().join("last.mkv");
+    // The 160 ms reference picture arrives before the 150 ms B-frame.
+    write_h264_chapter(&last, 17, 120, 100, 3);
+    let inputs = [FileInput::from_segments(vec![first.clone(), last.clone()]).unwrap()];
+    write_h264_chapter(&first, 120, 0, 100, 0);
+    FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    assert_eq!(
+        VideoDecoder::open_software(&last).unwrap().fps(),
+        Some(100.0)
+    );
+
+    write_h264_chapter(&first, 120, 0, 200, 0);
+    assert!(matches!(
+        FileSource::open_host(&inputs, FrameSync::ZERO, true),
+        Err(SourceError::Init { path, reason })
+            if path == last.display().to_string() && reason.contains("frame rate mismatch")
+    ));
+}
+
+#[test]
 fn short_mkv_chapter_uses_the_recorded_cadence() {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("first.mkv");
     let last = dir.path().join("last.mkv");
-    write_mkv_chapter(&first, 120, 0, 60);
-    for frames in [1, 2, 5, 10, 11] {
-        write_mkv_chapter(&last, frames, 120, 60);
+    write_h264_chapter(&first, 120, 0, 60, 0);
+    // With one B-frame, 0, 17, 33, 50, 67 ms fit both 59 and 60 fps within a tick.
+    for (frames, b_frames) in [(1, 0), (2, 0), (5, 0), (10, 0), (11, 0), (5, 1)] {
+        write_h264_chapter(&last, frames, 120, 60, b_frames);
         let inputs = [FileInput::from_segments(vec![first.clone(), last.clone()]).unwrap()];
         let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
         assert!(inspect_recordings(&inputs)[0].warnings.is_empty());
@@ -872,34 +904,47 @@ fn short_mkv_chapter_uses_the_recorded_cadence() {
 }
 
 #[test]
-fn fragmented_index_missing_one_frame_cannot_skip_the_final_frame() {
+fn fragmented_index_cannot_skip_the_final_frame() {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("fragmented.mp4");
     let next = dir.path().join("next.mp4");
     write_chapter(&next, 8, 31, (30, 1));
-    for gap in [0, 29] {
+    for (b_frames, gap_at, gap) in [(0, 15, 0), (0, 15, 29), (3, 1, 2)] {
         write_indexed(
             &first,
             "libx264",
             31,
             30,
-            0,
-            FAST_H264,
+            b_frames,
+            FIXED_GOP_H264,
             &[("movflags", "frag_keyframe+default_base_moof+global_sidx")],
             (1, 30),
             (30, 1),
-            |i| i as i64 + if i >= 15 { gap } else { 0 },
+            |i| i as i64 + if i >= gap_at { gap } else { 0 },
             0,
         );
         let inputs = [FileInput::from_segments(vec![first.clone(), next.clone()]).unwrap()];
+        let (_, expected) = drain_sequential_oracle(&inputs, FrameSync::ZERO);
         let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
         src.seek_exact(30).unwrap();
-        assert_eq!(
-            decode_index(&src.next_frame().unwrap().unwrap(), 0),
-            30,
-            "gap {gap}"
-        );
-        assert!(matches!(src.probe.exact_counts[0][0], None | Some(31)));
+        let frame = src.next_frame().unwrap().unwrap();
+        assert_eq!(decode_index(&frame, 0), 30, "gap {gap}");
+        assert!(snapshot_yuv420p(&frame) == expected[30]);
+        assert_eq!(src.probe.exact_counts[0][0], None);
+    }
+}
+
+#[test]
+fn intact_movie_index_is_exact_before_or_after_media_data() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mov"] {
+        let first = dir.path().join(format!("first.{ext}"));
+        let last = dir.path().join(format!("last.{ext}"));
+        write_chapter(&first, 31, 0, (30, 1));
+        write_h264_chapter(&last, 31, 31, 30, 3);
+        let inputs = [FileInput::from_segments(vec![first, last]).unwrap()];
+        let src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        assert_eq!(src.probe.exact_counts[0], [Some(31), Some(31)]);
     }
 }
 

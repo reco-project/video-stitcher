@@ -6,6 +6,7 @@ use ffmpeg::Rescale;
 use ffmpeg::ffi;
 use ffmpeg::format::{Pixel, input};
 use ffmpeg::media::Type;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Range and colour metadata reported by a probed video stream.
@@ -75,6 +76,74 @@ pub(crate) struct RecordingMetadata {
     pub seekable: bool,
 }
 
+/// FFmpeg can report both nb_frames and an index for just the initial samples
+/// of a fragmented movie. Even the DTS span can cover the full duration.
+fn verify_unfragmented_movie(input: &ffmpeg::format::context::Input, file_size: u64) -> Option<()> {
+    // Use an independent file cursor so the demuxer's buffered packets and
+    // position are untouched. An uninspectable source gets no exact count.
+    // SAFETY: the live input owns its NUL-terminated URL for this borrow.
+    let url = unsafe {
+        let ctx = &*input.as_ptr();
+        if ctx.url.is_null() || ctx.flags & ffi::AVFMT_FLAG_CUSTOM_IO != 0 {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(ctx.url).to_str().ok()?
+    };
+    let file = std::fs::File::open(url.strip_prefix("file:").unwrap_or(url)).ok()?;
+    if file.metadata().ok()?.len() != file_size {
+        return None;
+    }
+    verify_movie_boxes(file, file_size)
+}
+
+/// Inspect only top-level and direct moov child headers, skipping media by size.
+fn verify_movie_boxes(mut file: impl Read + Seek, file_size: u64) -> Option<()> {
+    // Bound the work even for a file composed of tiny boxes.
+    const MAX_BOX_HEADERS: usize = 256;
+    let mut headers = 0..MAX_BOX_HEADERS;
+    let mut read_box = |offset: u64, limit: u64| {
+        headers.next()?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut header = [0; 8];
+        file.read_exact(&mut header).ok()?;
+        let (size, header_len) = match u32::from_be_bytes(header[..4].try_into().ok()?) {
+            0 => (limit - offset, 8),
+            1 => {
+                let mut extended = [0; 8];
+                file.read_exact(&mut extended).ok()?;
+                (u64::from_be_bytes(extended), 16)
+            }
+            size => (u64::from(size), 8),
+        };
+        if size < header_len || size > limit - offset {
+            return None;
+        }
+        let kind: [u8; 4] = header[4..].try_into().ok()?;
+        Some((kind, offset + header_len, offset + size))
+    };
+    let mut found_moov = false;
+    let mut offset = 0;
+    while offset < file_size {
+        let (kind, mut child, end) = read_box(offset, file_size)?;
+        match &kind {
+            b"moof" => return None,
+            b"moov" => {
+                found_moov = true;
+                while child < end {
+                    let (kind, _, next) = read_box(child, end)?;
+                    if &kind == b"mvex" {
+                        return None;
+                    }
+                    child = next;
+                }
+            }
+            _ => {}
+        }
+        offset = end;
+    }
+    found_moov.then_some(())
+}
+
 /// Exact frame count when `stream` provides a complete, strictly monotonic,
 /// non-discarding per-frame `AVIndexEntry` table (e.g. MP4/MOV/AVI without
 /// edit-list trim or partial fragmented `moov`/`sidx` counts).
@@ -89,6 +158,9 @@ pub(super) fn stream_full_frame_index_count(
     // Seekable transports can still report an unknown length. A faststart index
     // alone cannot prove that the indexed media survived truncation.
     let file_size = input.io_size().filter(|&len| len > 0)?;
+    if input.format().name().split(',').any(|s| s == "mov") {
+        verify_unfragmented_movie(input, file_size as u64)?;
+    }
     // SAFETY: `stream` borrows a live `AVStream` owned by its input context.
     unsafe {
         let st_ptr = stream.as_ptr().cast_mut();
@@ -131,7 +203,7 @@ pub(super) fn stream_full_frame_index_count(
             }
             prev_ts = Some(entry.timestamp);
         }
-        // Reject partial indexes such as fragmented MP4 with `global_sidx`.
+        // A short timestamp span can still disqualify an otherwise valid index.
         let duration = stream.duration();
         if duration > 0 {
             let span = prev_ts?.checked_sub(first_ts?)?;
@@ -391,8 +463,7 @@ pub(super) fn is_plausible_rate(r: &ffmpeg::Rational) -> bool {
     r.0 > 0 && r.1 > 0 && (r.0 as f64 / r.1 as f64) <= MAX_SANE_FPS
 }
 
-/// Short Matroska clips can have a guessed base rate and a missing or rounded
-/// average. Only override the container when packet timing confirms the codec.
+/// Resolve conflicting Matroska rates against presentation timestamps.
 pub(super) fn confirmed_matroska_rate(
     context: &mut ffmpeg::format::context::Input,
     playback_path: Option<&Path>,
@@ -404,9 +475,13 @@ pub(super) fn confirmed_matroska_rate(
     let codec = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
         .ok()?
         .frame_rate();
-    let nominal = stream_frame_rate(&stream, None);
+    // On equal timing error prefer the codec and average over the guessed base rate.
+    let candidates = [codec, stream.avg_frame_rate(), stream.rate()]
+        .into_iter()
+        .filter(is_plausible_rate);
+    let fallback = stream_frame_rate(&stream, None);
     let tb = stream.time_base();
-    if !is_plausible_rate(&codec) || nominal == Some(codec) || tb.0 <= 0 || tb.1 <= 0 {
+    if tb.0 <= 0 || tb.1 <= 0 || candidates.clone().all(|r| Some(r) == fallback) {
         return None;
     }
     let video_index = stream.index();
@@ -422,33 +497,52 @@ pub(super) fn confirmed_matroska_rate(
     } else {
         context
     };
-    // Limit both video samples and interleaved packets on longer inputs.
     const SAMPLE_FRAMES: usize = 16;
-    let mut pts = Vec::with_capacity(SAMPLE_FRAMES);
+    // Allow for the full H.264/HEVC decoded picture buffer in decode order.
+    const REORDER_TAIL: usize = 16;
+    let mut pts = Vec::with_capacity(SAMPLE_FRAMES + REORDER_TAIL);
     let mut duration = 0;
-    for (s, packet) in sample.packets().take(64) {
-        if s.index() == video_index {
+    let mut eof = false;
+    // Bound interleaved packets too. Only actual EOF proves the tail is complete.
+    for _ in 0..128 {
+        let mut packet = ffmpeg::Packet::empty();
+        match packet.read(sample) {
+            Ok(()) => {}
+            Err(ffmpeg::Error::Eof) => {
+                eof = true;
+                break;
+            }
+            Err(_) => return None,
+        }
+        if packet.stream() == video_index {
             pts.push(packet.pts()?);
             duration = packet.duration();
-            if pts.len() == SAMPLE_FRAMES {
+            if pts.len() == SAMPLE_FRAMES + REORDER_TAIL {
                 break;
             }
         }
     }
-    // B-frames arrive in decode order. Compare each presentation time to
-    // the first so that tick rounding cannot accumulate across the sample.
     pts.sort_unstable();
+    if !eof {
+        pts.truncate(pts.len().saturating_sub(REORDER_TAIL));
+    }
     let first = *pts.first()?;
-    let fits = |rate: ffmpeg::Rational| {
+    let residual = |rate: ffmpeg::Rational| {
         let ticks = f64::from(rate.invert()) / f64::from(tb);
         if pts.len() == 1 {
-            return duration > 0 && (duration as f64 - ticks).abs() <= 1.0;
+            let error = duration as f64 - ticks;
+            return (eof && duration > 0 && error.abs() <= 1.0).then_some(error * error);
         }
-        pts.iter()
-            .enumerate()
-            .all(|(i, &ts)| (ts.abs_diff(first) as f64 - i as f64 * ticks).abs() <= 1.0)
+        // Measure from the first PTS to avoid accumulating tick rounding.
+        pts.iter().enumerate().try_fold(0.0, |sum, (i, &ts)| {
+            let error = ts.abs_diff(first) as f64 - i as f64 * ticks;
+            (error.abs() <= 1.0).then_some(sum + error * error)
+        })
     };
-    (fits(codec) && !nominal.is_some_and(fits)).then_some(codec)
+    candidates
+        .filter_map(|rate| Some((rate, residual(rate)?)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(rate, _)| rate)
 }
 
 pub(super) fn stream_frame_rate(
@@ -484,6 +578,37 @@ mod tests {
     const R30: ffmpeg::Rational = ffmpeg::Rational(30, 1);
     const NTSC: ffmpeg::Rational = ffmpeg::Rational(30000, 1001);
     const UNSET: ffmpeg::Rational = ffmpeg::Rational(0, 0);
+
+    #[test]
+    fn movie_fragment_markers_must_be_checked_at_box_boundaries() {
+        let accepts = |data: &[u8]| {
+            super::verify_movie_boxes(std::io::Cursor::new(data), data.len() as u64).is_some()
+        };
+        // An extended-size mdat can contain either marker as ordinary payload.
+        assert!(accepts(
+            b"\0\0\0\x01mdat\0\0\0\0\0\0\0\x18mvexmoof\0\0\0\x08moov"
+        ));
+        assert!(!accepts(b"\0\0\0\x10moov\0\0\0\x08mvex"));
+        assert!(!accepts(b"\0\0\0\x08moov\0\0\0\0moof"));
+        assert!(!accepts(b"\0\0\0\x10moov\0\0\0\x10trak"));
+    }
+
+    #[test]
+    fn matroska_timing_ignores_incomplete_reorder_tail_before_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reordered.mkv");
+        crate::file_source::tests::write_h264_chapter(&path, 65, 0, 100, 3);
+        // Packet 32 is a reference picture from beyond the first 32 frames.
+        // Force a conflict even on demuxers that infer the correct rate.
+        let mut context = input(&path).unwrap();
+        let mut stream = context.stream_mut(0).unwrap();
+        stream.set_rate((200, 1));
+        stream.set_avg_frame_rate(UNSET);
+        assert_eq!(
+            super::confirmed_matroska_rate(&mut context, None),
+            Some(ffmpeg::Rational(100, 1))
+        );
+    }
 
     #[test]
     fn pick_frame_rate_contract() {
