@@ -37,8 +37,8 @@ use hw_frame::{attach_shared_hw_device, is_hw_frame, raw_i32_to_pix_fmt, try_hwa
 
 pub(crate) use probe::{RecordingMetadata, probe_first_packet_is_irap, probe_recording};
 use probe::{
-    is_plausible_rate, pick_frame_rate, probe_hdr_frame_side_data_from_path,
-    recording_metadata_from_context, stream_color, stream_rotation,
+    is_plausible_rate, probe_hdr_frame_side_data_from_path, recording_metadata_from_context,
+    stream_color, stream_frame_rate, stream_rotation,
 };
 
 use ffmpeg::Rescale;
@@ -742,11 +742,10 @@ impl VideoDecoder {
             .as_ref()
             .and_then(|ictx| ictx.stream(self.video_stream_index));
         let codec_rate = self.decoder.frame_rate();
-        let rate = pick_frame_rate(
-            stream.as_ref().map(|s| s.rate()),
-            stream.as_ref().map(|s| s.avg_frame_rate()),
-            codec_rate,
-        )?;
+        let rate = match stream {
+            Some(stream) => stream_frame_rate(&stream, codec_rate),
+            None => codec_rate.filter(is_plausible_rate),
+        }?;
         if !codec_rate.as_ref().is_some_and(is_plausible_rate) {
             log::debug!(
                 "Bitstream carries no VUI timing; using container rate {}/{}",
@@ -799,7 +798,7 @@ impl VideoDecoder {
 
     pub(crate) fn recording_metadata(&self) -> Result<RecordingMetadata, DecodeError> {
         let input = self.input.as_ref().ok_or(DecodeError::NoVideoStream)?;
-        let mut meta = recording_metadata_from_context(input)?;
+        let mut meta = recording_metadata_from_context(input, self.decoder.frame_rate())?;
         meta.color = meta.color.or(self.color_metadata);
         Ok(meta)
     }

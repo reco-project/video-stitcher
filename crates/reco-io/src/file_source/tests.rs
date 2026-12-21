@@ -774,6 +774,107 @@ fn chained_seek_exact_after_truncated_faststart_matches_sequential() {
 }
 
 #[test]
+fn short_mkv_chapter_uses_the_recorded_cadence() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.mkv");
+    let last = dir.path().join("last.mkv");
+    let slow = dir.path().join("slow.mkv");
+    for (path, frames, offset, fps) in [
+        (&first, 120, 0, 60),
+        (&last, 5, 120, 60),
+        (&slow, 5, 120, 30),
+    ] {
+        write_indexed(
+            path,
+            "libx264",
+            frames,
+            30,
+            0,
+            FAST_H264,
+            &[],
+            (1, fps),
+            (fps, 1),
+            |i| i as i64,
+            offset,
+        );
+    }
+    assert_eq!(
+        VideoDecoder::open_software(&last).unwrap().fps(),
+        Some(60.0)
+    );
+    let mismatched = [FileInput::from_segments(vec![first.clone(), slow]).unwrap()];
+    assert!(matches!(
+        FileSource::open_host(&mismatched, FrameSync::ZERO, true),
+        Err(SourceError::Init { reason, .. }) if reason.contains("frame rate mismatch")
+    ));
+    let inputs = [FileInput::from_segments(vec![first, last]).unwrap()];
+    assert!(inspect_recordings(&inputs)[0].warnings.is_empty());
+    let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    assert_eq!(src.info().fps, 60.0);
+    assert_eq!(src.info().total_frames, Some(125));
+    for i in 0..125 {
+        assert_eq!(decode_index(&src.next_frame().unwrap().unwrap(), 0), i);
+    }
+    assert!(src.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn fragmented_index_missing_one_frame_cannot_skip_the_final_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("fragmented.mp4");
+    let next = dir.path().join("next.mp4");
+    write_indexed(
+        &first,
+        "libx264",
+        31,
+        30,
+        0,
+        FAST_H264,
+        &[("movflags", "frag_keyframe+default_base_moof+global_sidx")],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    write_chapter(&next, 8, 31, (30, 1));
+    let inputs = [FileInput::from_segments(vec![first, next]).unwrap()];
+    let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    assert!(matches!(src.probe.exact_counts[0][0], None | Some(31)));
+    src.seek_exact(30).unwrap();
+    assert_eq!(decode_index(&src.next_frame().unwrap().unwrap(), 0), 30);
+}
+
+#[test]
+fn zero_size_final_sample_is_not_an_exact_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("empty-sample.mp4");
+    let next = dir.path().join("next.mp4");
+    write_chapter(&first, 8, 0, (30, 1));
+    write_chapter(&next, 8, 7, (30, 1));
+    let mut data = std::fs::read(&first).unwrap();
+    let stsz = data.windows(4).position(|w| w == b"stsz").unwrap();
+    // stsz has a variable sample size and eight entries. Leave the media bytes in place.
+    assert_eq!(&data[stsz + 8..stsz + 16], &[0, 0, 0, 0, 0, 0, 0, 8]);
+    let last = stsz + 16 + 7 * 4;
+    data[last..last + 4].fill(0);
+    std::fs::write(&first, data).unwrap();
+    let inputs = [FileInput::from_segments(vec![first, next]).unwrap()];
+    let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    assert_eq!(src.probe.exact_counts[0][0], None);
+    src.seek_exact(8).unwrap();
+    assert_eq!(decode_index(&src.next_frame().unwrap().unwrap(), 0), 8);
+}
+
+#[test]
+fn rate_tolerance_applies_to_every_pair_of_known_rates() {
+    let mut known = None;
+    for rate in [Some(60.0), None, Some(59.5)] {
+        assert!(frame_rate_mismatch(&mut known, rate).is_none());
+    }
+    assert!(frame_rate_mismatch(&mut known, Some(60.5)).is_some());
+}
+
+#[test]
 fn chained_frame_rate_mismatch_is_checked_on_open() {
     let dir = tempfile::tempdir().unwrap();
     let left = dir.path().join("left.mp4");

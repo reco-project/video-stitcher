@@ -86,7 +86,9 @@ pub(super) fn stream_full_frame_index_count(
     if nb_frames <= 0 || !super::is_input_seekable(input) {
         return None;
     }
-    let file_size = input.io_size();
+    // Seekable transports can still report an unknown length. A faststart index
+    // alone cannot prove that the indexed media survived truncation.
+    let file_size = input.io_size().filter(|&len| len > 0)?;
     // SAFETY: `stream` borrows a live `AVStream` owned by its input context.
     unsafe {
         let st_ptr = stream.as_ptr().cast_mut();
@@ -97,19 +99,16 @@ pub(super) fn stream_full_frame_index_count(
         if count <= 0 || i64::from(count) != nb_frames {
             return None;
         }
-        let (mut first_ts, mut prev_ts, mut max_step) = (None, None, 0i64);
+        let (mut first_ts, mut prev_ts) = (None, None);
         for idx in 0..count {
             let entry = ffi::avformat_index_get_entry(st_ptr, idx);
             if entry.is_null() {
                 return None;
             }
             let entry = &*entry;
-            // A faststart MP4 can retain a complete index after its media was truncated.
-            if let Some(len) = file_size
-                && (entry.pos < 0
-                    || entry.pos >= len
-                    || entry.size() < 0
-                    || entry.pos.checked_add(i64::from(entry.size()))? > len)
+            if entry.pos < 0
+                || entry.size() <= 0
+                || entry.pos.checked_add(i64::from(entry.size()))? > file_size
             {
                 return None;
             }
@@ -122,23 +121,20 @@ pub(super) fn stream_full_frame_index_count(
                     return None;
                 }
                 first_ts = Some(entry.timestamp);
-            } else if let Some(prev) = prev_ts {
-                if entry.timestamp <= prev {
-                    return None;
-                }
-                max_step = max_step.max(entry.timestamp.saturating_sub(prev));
+            } else if entry.timestamp <= prev_ts? {
+                return None;
             }
             prev_ts = Some(entry.timestamp);
         }
         // Reject partial indexes such as fragmented MP4 with `global_sidx`.
         let duration = stream.duration();
         if duration > 0 {
-            let (first, last) = (first_ts?, prev_ts?);
-            let margin = if count > 1 {
-                max_step.saturating_mul(2)
+            let span = prev_ts?.checked_sub(first_ts?)?;
+            // A single large timestamp gap must not hide a missing fragment.
+            let frame_ticks = if count > 1 {
+                span / i64::from(count - 1)
             } else {
-                let rate =
-                    pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None)?;
+                let rate = stream_frame_rate(stream, None)?;
                 let tb = stream.time_base();
                 if tb.0 <= 0 || tb.1 <= 0 {
                     return None;
@@ -147,9 +143,12 @@ pub(super) fn stream_full_frame_index_count(
                 if one_frame == i64::MIN {
                     return None;
                 }
-                one_frame.max(1).saturating_mul(2)
+                one_frame.max(1)
             };
-            if last.checked_sub(first)?.saturating_add(margin) < duration {
+            // The final timestamp starts the last indexed frame. Allow less than
+            // half a frame of rounding beyond its end, never a full extra frame.
+            let covered = span.checked_add(frame_ticks)?;
+            if (duration - covered).saturating_mul(2) >= frame_ticks {
                 return None;
             }
         }
@@ -179,6 +178,7 @@ pub(super) fn stream_rotation(stream: &ffmpeg::Stream<'_>) -> i32 {
 /// Extract container metadata from an already-open FFmpeg input context.
 pub(super) fn recording_metadata_from_context(
     context: &ffmpeg::format::context::Input,
+    codec_rate: Option<ffmpeg::Rational>,
 ) -> Result<RecordingMetadata, DecodeError> {
     let stream = context
         .streams()
@@ -191,11 +191,12 @@ pub(super) fn recording_metadata_from_context(
         (p.width.max(0) as u32, p.height.max(0) as u32)
     };
     let (full_range, color) = stream_color(&stream);
+    let rate = stream_frame_rate(&stream, codec_rate);
     Ok(RecordingMetadata {
-        frames: video_frame_count(&stream, context.duration()),
+        frames: video_frame_count(&stream, context.duration(), rate),
         exact_frames: stream_full_frame_index_count(context, &stream),
         size,
-        rate: pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None),
+        rate,
         rotation: stream_rotation(&stream),
         full_range,
         color,
@@ -314,7 +315,7 @@ pub(crate) fn probe_first_packet_is_irap(path: &Path) -> bool {
 pub(crate) fn probe_recording(path: &Path) -> Result<RecordingMetadata, DecodeError> {
     crate::init();
     let mut context = input(path)?;
-    let mut meta = recording_metadata_from_context(&context)?;
+    let mut meta = recording_metadata_from_context(&context, None)?;
     if meta.exact_frames.is_some()
         && let Some(video_index) = context.streams().best(Type::Video).map(|s| s.index())
         && !context_first_packet_is_irap(&mut context, video_index)
@@ -353,13 +354,17 @@ fn count_discarded_index_frames(stream: &ffmpeg::Stream<'_>, nb_frames: u64) -> 
     }
 }
 
-fn video_frame_count(stream: &ffmpeg::Stream<'_>, container_duration: i64) -> Option<u64> {
+fn video_frame_count(
+    stream: &ffmpeg::Stream<'_>,
+    container_duration: i64,
+    rate: Option<ffmpeg::Rational>,
+) -> Option<u64> {
     if stream.frames() > 0 {
         let nb = stream.frames() as u64;
         let visible = nb.saturating_sub(count_discarded_index_frames(stream, nb));
         return (visible > 0).then_some(visible);
     }
-    let rate = pick_frame_rate(Some(stream.rate()), Some(stream.avg_frame_rate()), None)?;
+    let rate = rate?;
     let tb = stream.time_base();
     let seconds = if stream.duration() > 0 && tb.0 > 0 && tb.1 > 0 {
         stream.duration() as f64 * tb.0 as f64 / tb.1 as f64
@@ -379,8 +384,35 @@ pub(super) fn is_plausible_rate(r: &ffmpeg::Rational) -> bool {
     r.0 > 0 && r.1 > 0 && (r.0 as f64 / r.1 as f64) <= MAX_SANE_FPS
 }
 
+/// Short Matroska clips can have a guessed base rate twice the recording rate.
+/// The average duration can itself be rounded to whole stream ticks. Only use
+/// bitstream timing when it agrees within one tick and the nominal rate does not.
+pub(super) fn stream_frame_rate(
+    stream: &ffmpeg::Stream<'_>,
+    codec: Option<ffmpeg::Rational>,
+) -> Option<ffmpeg::Rational> {
+    let avg = stream.avg_frame_rate();
+    let rate = pick_frame_rate(Some(stream.rate()), Some(avg), codec)?;
+    let tick = f64::from(stream.time_base());
+    let period = |r: ffmpeg::Rational| f64::from(r.invert());
+    if is_plausible_rate(&avg)
+        && tick > 0.0
+        && period(avg) - period(rate) > tick
+        && let Some(bitstream) = codec.or_else(|| {
+            ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+                .ok()
+                .map(|ctx| ctx.frame_rate())
+        })
+        && is_plausible_rate(&bitstream)
+        && (period(avg) - period(bitstream)).abs() <= tick
+    {
+        return Some(bitstream);
+    }
+    Some(rate)
+}
+
 /// Pick the frame rate, nominal first, mirroring FFmpeg's `av_guess_frame_rate`.
-pub(super) fn pick_frame_rate(
+fn pick_frame_rate(
     stream_r: Option<ffmpeg::Rational>,
     stream_avg: Option<ffmpeg::Rational>,
     codec: Option<ffmpeg::Rational>,
@@ -398,7 +430,7 @@ pub(super) fn pick_frame_rate(
 
 #[cfg(test)]
 mod tests {
-    use super::{ffi, input, pick_frame_rate, video_frame_count};
+    use super::{ffi, input, pick_frame_rate};
     use ffmpeg_next as ffmpeg;
 
     const R60: ffmpeg::Rational = ffmpeg::Rational(60, 1);
@@ -446,7 +478,29 @@ mod tests {
     }
 
     #[test]
+    fn seekable_input_with_unknown_size_has_no_exact_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seekable.mov");
+        super::super::tests::write_mjpeg_60fps(&path);
+        let mut context = input(&path).unwrap();
+        let exact = |context: &ffmpeg::format::context::Input| {
+            super::recording_metadata_from_context(context, None)
+                .unwrap()
+                .exact_frames
+        };
+        assert_eq!(exact(&context), Some(6));
+        // SAFETY: the test owns the context. Keep the seekable flag but disable size queries.
+        unsafe { (*(*context.as_mut_ptr()).pb).seek = None };
+        assert!(super::super::is_input_seekable(&context));
+        assert_eq!(context.io_size(), None);
+        assert_eq!(exact(&context), None);
+    }
+
+    #[test]
     fn frame_count_prefers_video_metadata_and_preserves_unknowns() {
+        let video_frame_count = |stream: &ffmpeg::Stream<'_>, duration| {
+            super::video_frame_count(stream, duration, super::stream_frame_rate(stream, None))
+        };
         crate::init();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mjpeg60.mov");
