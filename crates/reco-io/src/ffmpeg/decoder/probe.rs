@@ -486,6 +486,9 @@ pub(super) enum FrameRateProbe {
     Resolved(Option<ffmpeg::Rational>),
 }
 
+// Allow for the full H.264/HEVC decoded picture buffer in decode order.
+const REORDER_TAIL: usize = 16;
+
 // A frame lasts period / divisor ticks. Keep fractional ticks until after
 // comparing timestamps so integral periods still require an exact match.
 struct FrameGrid {
@@ -505,29 +508,34 @@ impl FrameGrid {
         (i128::from(elapsed) * self.divisor - count * self.period).abs() < self.divisor
     }
 
-    // Anchor every timestamp to the first so rounding cannot accumulate
-    // across a lost packet or disguise a change of cadence.
-    fn single_gap(&self, pts: &[i64]) -> Option<i128> {
+    // Anchor every timestamp to the first so rounding cannot accumulate.
+    // Normally only one skip is credible. With an unknown frame count, a
+    // truncated final reference group can lack several non-adjacent B-frames.
+    fn missing_frames(&self, pts: &[i64], reorder_start: Option<usize>) -> Option<i128> {
         if pts.len() < 4 || self.period < self.divisor {
             return None;
         }
         let mut previous = 0;
-        let mut gap = None;
-        for &ts in &pts[1..] {
+        let mut first_gap = None;
+        for (i, &ts) in pts.iter().enumerate().skip(1) {
             let elapsed = ts.abs_diff(pts[0]);
             let frame = (i128::from(elapsed) * self.divisor + self.period / 2) / self.period;
             if frame <= previous || !self.matches(frame, elapsed) {
                 return None;
             }
             if frame > previous + 1 {
-                if gap.is_some() {
+                if let Some(first) = first_gap
+                    && reorder_start.is_none_or(|start| {
+                        first < start || frame - start as i128 > REORDER_TAIL as i128
+                    })
+                {
                     return None;
                 }
-                gap = Some(frame - previous - 1);
+                first_gap.get_or_insert(i);
             }
             previous = frame;
         }
-        gap
+        first_gap.map(|_| previous + 1 - pts.len() as i128)
     }
 }
 
@@ -585,18 +593,22 @@ fn packet_frame_rate(
     }
 
     const MAX_FRAMES: usize = 256;
-    // Allow for the full H.264/HEVC decoded picture buffer in decode order.
-    const REORDER_TAIL: usize = 16;
     let mut window = 16;
     let mut pts = Vec::with_capacity(MAX_FRAMES + REORDER_TAIL);
     let frames = stream.frames();
+    // SAFETY: the stream owns live video parameters. FFmpeg copies video_delay
+    // into AVCodecContext.has_b_frames.
+    let mut reordered = unsafe { (*stream.parameters().as_ptr()).video_delay != 0 };
+    let mut last_reference = 0;
     let mut last_pts = i64::MIN;
     let mut last_duration = 0;
     let mut eof = false;
     let mut packets = 0..4 * (MAX_FRAMES + REORDER_TAIL);
     loop {
-        // Bound interleaved packets too.
-        while pts.len() < window + REORDER_TAIL && packets.next().is_some() {
+        // At the limit, distinguish an exact fit from a partial sample by
+        // reading up to one more video packet within the interleaved budget.
+        let limit = window + REORDER_TAIL;
+        while (pts.len() < limit || window == MAX_FRAMES) && packets.next().is_some() {
             let mut packet = ffmpeg::Packet::empty();
             match packet.read(&mut sample) {
                 Ok(()) => {}
@@ -607,27 +619,35 @@ fn packet_frame_rate(
                 Err(_) => return Unprobed,
             }
             if packet.stream() == stream.index() {
+                if pts.len() == limit {
+                    break;
+                }
                 // AVI can omit PTS even when the stream has reliable timing.
                 // DTS is not presentation order for reordered pictures.
                 let Some(ts) = packet.pts() else {
                     return Unprobed;
                 };
-                pts.push(ts);
-                // The last packet in decode order may be a B-frame.
+                // A new maximum starts a group in decode order. The B-frames
+                // that follow it sort before that reference picture.
                 if ts >= last_pts {
+                    last_reference = pts.len();
                     last_pts = ts;
                     last_duration = packet.duration();
+                } else {
+                    reordered = true;
                 }
+                pts.push(ts);
             }
         }
-        pts.sort_unstable();
-        // A truncated file can end after a reference picture but before
-        // the B-frames that precede it in presentation order.
-        let complete_eof = eof && frames <= pts.len() as i64;
-        let complete = if complete_eof {
-            &pts[..]
-        } else {
+        if reordered {
+            pts.sort_unstable();
+        }
+        let complete_eof = eof && frames == pts.len() as i64;
+        let unknown_eof = eof && frames == 0;
+        let complete = if reordered && !complete_eof && !unknown_eof {
             &pts[..pts.len().saturating_sub(REORDER_TAIL)]
+        } else {
+            &pts[..]
         };
         let Some(&first) = complete.first() else {
             return Unprobed;
@@ -637,7 +657,9 @@ fn packet_frame_rate(
         let fits = |rate: &ffmpeg::Rational| {
             let grid = FrameGrid::new(tb, *rate);
             if intervals == 0 {
-                return complete_eof && last_duration > 0 && grid.matches(1, last_duration as u64);
+                return (complete_eof || unknown_eof)
+                    && last_duration > 0
+                    && grid.matches(1, last_duration as u64);
             }
             complete
                 .iter()
@@ -675,12 +697,17 @@ fn packet_frame_rate(
             };
             let full_average =
                 average.filter(|&avg| !complete_eof && matches_stream(&FrameGrid::new(tb, avg), 0));
+            // Only discount multiple holes after a contiguous prefix, within
+            // the last reorder group, when the container cannot confirm EOF.
+            let reorder_start =
+                (unknown_eof && reordered && last_reference >= 4).then_some(last_reference);
             let explains_gap = |rate| {
                 let grid = FrameGrid::new(tb, rate);
                 // Matroska may provide neither a frame count nor a duration.
-                grid.single_gap(complete).is_some_and(|missing| {
-                    complete_eof || !has_timing || matches_stream(&grid, missing)
-                })
+                grid.missing_frames(complete, reorder_start)
+                    .is_some_and(|missing| {
+                        complete_eof || !has_timing || matches_stream(&grid, missing)
+                    })
             };
             if let Some(&rate) = candidates.first() {
                 // With one tick per frame a dropped frame can also fit a
@@ -710,17 +737,27 @@ fn packet_frame_rate(
             {
                 return Resolved(Some(rate));
             }
-            // A VFR average covers the last frame's presentation too.
-            // Its duration can differ from the mean of the preceding intervals.
+            // A reordered packet can carry the decode interval instead of
+            // the final presentation duration. Accept a verified stream average
+            // if the remaining time fits an observed presentation interval.
             if let Some(rate) = average.filter(|&rate| {
                 let grid = FrameGrid::new(tb, rate);
-                grid.matches(intervals as i128, span)
-                    || (complete_eof
-                        && frames == complete.len() as i64
-                        && last_duration > 0
-                        && span
-                            .checked_add(last_duration as u64)
-                            .is_some_and(|ticks| grid.matches(i128::from(frames), ticks)))
+                if grid.matches(intervals as i128, span) {
+                    return true;
+                }
+                if !complete_eof {
+                    return false;
+                }
+                let packet_matches = last_duration > 0
+                    && span
+                        .checked_add(last_duration as u64)
+                        .is_some_and(|ticks| grid.matches(i128::from(frames), ticks));
+                packet_matches
+                    || (matches_stream(&grid, 0)
+                        && span < ticks as u64
+                        && complete
+                            .windows(2)
+                            .any(|pair| pair[1].abs_diff(pair[0]) >= ticks as u64 - span))
             }) {
                 return Resolved(Some(rate));
             }
@@ -786,11 +823,14 @@ mod tests {
     #[test]
     fn quantized_gap_requires_one_skip_and_an_unchanged_grid() {
         let grid = super::FrameGrid::new(ffmpeg::Rational(1, 1000), R30);
-        assert_eq!(grid.single_gap(&[0, 33, 133, 167, 200]), Some(2));
-        assert_eq!(grid.single_gap(&[0, 33, 67, 100, 133]), None);
-        assert_eq!(grid.single_gap(&[0, 33, 100, 167, 200]), None);
-        assert_eq!(grid.single_gap(&[0, 33, 100, 135, 167]), None);
-        assert_eq!(grid.single_gap(&[0, 33, 100, 100, 133]), None);
+        assert_eq!(grid.missing_frames(&[0, 33, 133, 167, 200], None), Some(2));
+        assert_eq!(grid.missing_frames(&[0, 33, 67, 100, 133], None), None);
+        assert_eq!(grid.missing_frames(&[0, 33, 100, 167, 200], None), None);
+        assert_eq!(grid.missing_frames(&[0, 33, 100, 135, 167], None), None);
+        assert_eq!(grid.missing_frames(&[0, 33, 100, 100, 133], None), None);
+        let reordered = [0, 33, 67, 100, 167, 233];
+        assert_eq!(grid.missing_frames(&reordered, Some(4)), Some(2));
+        assert_eq!(grid.missing_frames(&reordered, Some(5)), None);
     }
 
     #[test]

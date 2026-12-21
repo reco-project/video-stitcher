@@ -821,6 +821,37 @@ fn chapter_rate_ignores_incomplete_reorder_tail_at_premature_eof() {
 }
 
 #[test]
+fn chapter_rate_handles_truncated_reordering_without_a_frame_count() {
+    let dir = tempfile::tempdir().unwrap();
+    for (ext, flags) in [
+        (
+            "mp4",
+            Some(("movflags", "frag_keyframe+empty_moov+default_base_moof")),
+        ),
+        ("mkv", None),
+    ] {
+        let path = dir.path().join(format!("truncated.{ext}"));
+        write_indexed(
+            &path,
+            "libx264",
+            32,
+            30,
+            3,
+            FIXED_GOP_H264,
+            flags.as_slice(),
+            (1, 60),
+            (60, 1),
+            |i| i as i64,
+            0,
+        );
+        truncate_before_packet(&path, 23);
+        let input = ffmpeg_next::format::input(&path).unwrap();
+        assert_eq!(input.stream(0).unwrap().frames(), 0);
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 60, 55);
+    }
+}
+
+#[test]
 fn chained_seek_exact_after_truncated_faststart_matches_sequential() {
     let dir = tempfile::tempdir().unwrap();
     let [left, first, second, third] =
@@ -1112,7 +1143,16 @@ fn short_mkv_chapter_uses_the_recorded_cadence() {
     let last = dir.path().join("last.mkv");
     write_h264_chapter(&first, 120, 0, 60, 0);
     // With one B-frame, 0, 17, 33, 50, 67 ms fit both 59 and 60 fps within a tick.
-    for (frames, b_frames) in [(1, 0), (2, 0), (5, 0), (10, 0), (11, 0), (5, 1)] {
+    for (frames, b_frames) in [
+        (1, 0),
+        (2, 0),
+        (5, 0),
+        (10, 0),
+        (11, 0),
+        (5, 1),
+        (5, 3),
+        (10, 3),
+    ] {
         write_h264_chapter(&last, frames, 120, 60, b_frames);
         let inputs = [FileInput::from_segments(vec![first.clone(), last.clone()]).unwrap()];
         let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
@@ -1224,6 +1264,69 @@ fn chapter_rate_includes_the_last_vfr_frame_at_eof() {
                 ffmpeg_next::Rational(30, 1)
             );
             check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 31);
+        }
+    }
+}
+
+#[test]
+fn chapter_rate_uses_the_full_duration_for_reordered_vfr() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mov"] {
+        for timescale in ["60", "15360"] {
+            let path = dir.path().join(format!("reordered.{ext}"));
+            write_indexed(
+                &path,
+                "libx264",
+                30,
+                30,
+                3,
+                FIXED_GOP_H264,
+                &[("video_track_timescale", timescale)],
+                (1, 60),
+                (20, 1),
+                |i| match i as i64 {
+                    n @ 0..=5 => 3 * n,
+                    n @ 6..=20 => n + 10,
+                    n => 3 * n - 30,
+                },
+                0,
+            );
+            check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 31);
+        }
+    }
+}
+
+#[test]
+fn chapter_rate_preserves_a_gap_at_the_sample_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mov"] {
+        // Exact EOF needs lookahead for reordered video. Ordered video can
+        // use every timestamp even when one more packet follows the sample.
+        for (frames, b_frames, fps, missing) in [
+            (272, 0, 60, 3),
+            (272, 0, 240, 1),
+            (272, 3, 60, 3),
+            (273, 0, 60, 3),
+        ] {
+            let path = dir.path().join(format!("boundary.{ext}"));
+            write_indexed(
+                &path,
+                "libx264",
+                frames,
+                30,
+                b_frames,
+                if b_frames == 0 {
+                    FAST_H264
+                } else {
+                    FIXED_GOP_H264
+                },
+                &[("video_track_timescale", "15360")],
+                (1, fps),
+                (fps, 1),
+                |i| i as i64 + missing * i64::from(i >= 256),
+                0,
+            );
+            check_chapter_rate(&dir.path().join("first.mp4"), &path, fps, fps - 1);
         }
     }
 }
