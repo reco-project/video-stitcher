@@ -272,7 +272,8 @@ fn probe_audio_window(
 /// 1. Locks the global offset on a wide window (up to 60 s, detecting offsets up to ±58 s
 ///    without being fooled by unaligned 15 s windows or camera electrical combs).
 /// 2. On longer shared overlaps, check the end and midpoint with pre-aligned
-///    15 s windows. Use the quarter points to fill gaps or resolve conflicts.
+///    15 s windows. Use the quarter points to fill gaps or resolve conflicts,
+///    or a shorter independent window when a full probe will not fit.
 fn sync_from_audio(
     pipeline: &mut CalibrationPipeline,
     left_video: &Path,
@@ -336,13 +337,9 @@ fn sync_from_audio(
     let ov_end = left_dur.min(right_dur - coarse_offset);
     let common_dur = ov_end - ov_start;
     let late_l = (ov_end - DRIFT_PROBE_WINDOW_SECS - 0.05 * common_dur).floor();
-    let drift_probe = |left: f64, label: &str| {
+    let drift_probe = |left: f64, duration: f64, label: &str| {
         let right = (left + coarse_offset).round();
-        if left < 0.0
-            || right < 0.0
-            || left + DRIFT_PROBE_WINDOW_SECS > left_dur
-            || right + DRIFT_PROBE_WINDOW_SECS > right_dur
-        {
+        if left < 0.0 || right < 0.0 || left + duration > left_dur || right + duration > right_dur {
             return Ok(None);
         }
         match probe_audio_window(
@@ -350,7 +347,7 @@ fn sync_from_audio(
             right_video,
             left,
             right,
-            DRIFT_PROBE_WINDOW_SECS,
+            duration,
             label,
             interrupted,
             on_progress,
@@ -373,7 +370,7 @@ fn resolve_audio_clock(
     first_probe: DriftProbe,
     late_l: f64,
     fps: f64,
-    mut drift_probe: impl FnMut(f64, &str) -> Result<Option<DriftProbe>, CalibrateVideosError>,
+    mut drift_probe: impl FnMut(f64, f64, &str) -> Result<Option<DriftProbe>, CalibrateVideosError>,
 ) -> Result<audio_sync::ClockSyncEstimate, CalibrateVideosError> {
     let mid_l = (0.5 * (first_probe.time_secs + late_l)).round();
     let mut probes = Vec::with_capacity(5);
@@ -393,9 +390,10 @@ fn resolve_audio_clock(
 
     if late_l >= first_probe.time_secs + 40.0 {
         // A displaced endpoint can cancel real drift even at high confidence.
-        let late = drift_probe(late_l, "late drift check")?;
+        let late = drift_probe(late_l, DRIFT_PROBE_WINDOW_SECS, "late drift check")?;
         probes.extend(late);
-        probes.extend(drift_probe(mid_l, "midpoint drift check")?);
+        let mid = drift_probe(mid_l, DRIFT_PROBE_WINDOW_SECS, "midpoint drift check")?;
+        probes.extend(mid);
 
         // Replace a missing probe before breaking a tie. If the end is
         // muted, prefer the earlier gap. Never count the same audio twice.
@@ -425,10 +423,37 @@ fn resolve_audio_clock(
                 && late_l - left >= DRIFT_PROBE_WINDOW_SECS
             {
                 early_attempted |= left == early;
-                probes.extend(drift_probe(left, "drift tie-breaker")?);
+                probes.extend(drift_probe(
+                    left,
+                    DRIFT_PROBE_WINDOW_SECS,
+                    "drift tie-breaker",
+                )?);
             }
         }
         if probes.len() >= 3 {
+            // If both full-size tie-breakers were unavailable, a displaced
+            // midpoint can still make a drifting clock look stationary. A
+            // flat early interval independently confirms a late step.
+            if probes.len() == 3
+                && let (Some(mid), Some(late)) = (mid, late)
+            {
+                let change = |p: DriftProbe| (p.offset_secs - first_probe.offset_secs).abs();
+                if change(mid) > audio_sync::INTERVAL_JITTER_SECS
+                    && change(mid).max(change(late)) > 0.5 / fps
+                {
+                    // Prefer the end of the gap, away from the suspect midpoint.
+                    const SHORT_WINDOW: f64 = 6.0;
+                    let gap_start = mid_l + DRIFT_PROBE_WINDOW_SECS;
+                    // Leave a second of margin for whole-second seek rounding when possible.
+                    let left = (late_l - SHORT_WINDOW - 1.0).max(gap_start);
+                    if left + SHORT_WINDOW > late_l {
+                        return Err(CalibrateVideosError::TimingRequired);
+                    }
+                    let check = drift_probe(left, SHORT_WINDOW, "short drift check")?
+                        .ok_or(CalibrateVideosError::TimingRequired)?;
+                    probes.push(check);
+                }
+            }
             let check_start = match fit(&probes) {
                 Ok(est) => return Ok(est),
                 Err(audio_sync::SyncError::UnconfirmedStart) => true,
@@ -448,7 +473,7 @@ fn resolve_audio_clock(
             if left < first_end || next - left < DRIFT_PROBE_WINDOW_SECS {
                 return Err(CalibrateVideosError::TimingRequired);
             }
-            let probe = drift_probe(left, "early drift check")?
+            let probe = drift_probe(left, DRIFT_PROBE_WINDOW_SECS, "early drift check")?
                 .filter(|check| probes.iter().all(|p| p.time_secs != check.time_secs))
                 .ok_or(CalibrateVideosError::TimingRequired)?;
             probes.push(probe);
@@ -460,7 +485,17 @@ fn resolve_audio_clock(
             if let Ok(est) = audio_sync::confirm_later_clock(&probes[1..]) {
                 return Ok(est);
             }
-            if (probe.offset_secs - first_probe.offset_secs).abs() > 0.5 / fps {
+            // The extra measurement can also isolate a displaced midpoint.
+            // A line through a persistent step must still explain the direction
+            // of motion between the first two measurements.
+            let change = probe.offset_secs - first_probe.offset_secs;
+            if let Ok(est) = fit(&probes)
+                && change.abs() > audio_sync::INTERVAL_JITTER_SECS
+                && change * est.drift_ppm > 0.0
+            {
+                return Ok(est);
+            }
+            if change.abs() > 0.5 / fps {
                 return Err(CalibrateVideosError::TimingRequired);
             }
             probes.truncate(1);
@@ -766,7 +801,7 @@ mod tests {
         };
         for step_at in [75.0, 250.0] {
             let mut starts = Vec::new();
-            let est = resolve_audio_clock(start, 489.0, 30.0, |left, _| {
+            let est = resolve_audio_clock(start, 489.0, 30.0, |left, _, _| {
                 starts.push(left);
                 Ok(Some(DriftProbe {
                     time_secs: left + 7.5,
@@ -793,7 +828,7 @@ mod tests {
         };
         for muted in [259.0, 374.0] {
             let mut starts = Vec::new();
-            let est = resolve_audio_clock(start, 489.0, 30.0, |left, _| {
+            let est = resolve_audio_clock(start, 489.0, 30.0, |left, _, _| {
                 assert!(!starts.contains(&left), "repeated {left} after {starts:?}");
                 starts.push(left);
                 Ok((left != muted).then_some(DriftProbe {
@@ -820,7 +855,7 @@ mod tests {
         // The shortest recordings yield only three usable probes.
         for duration in [108.0, 120.0, 200.0, 205.0, 220.0, 240.0] {
             let late = (0.95 * (duration - start.offset_secs) - DRIFT_PROBE_WINDOW_SECS).floor();
-            let est = resolve_audio_clock(start, late, fps, |left, _| {
+            let est = resolve_audio_clock(start, late, fps, |left, _, _| {
                 // At 120 s the tie-breaker straddles the step and fails to lock.
                 if left != late && left < 90.0 && left + DRIFT_PROBE_WINDOW_SECS > 90.0 {
                     return Ok(None);
@@ -846,7 +881,7 @@ mod tests {
             confidence: 20.0,
         };
         let fps = 30_000.0 / 1001.0;
-        let est = resolve_audio_clock(start, 489.0, fps, |left, _| {
+        let est = resolve_audio_clock(start, 489.0, fps, |left, _, _| {
             let time_secs = left + 7.5;
             Ok(Some(DriftProbe {
                 time_secs,
@@ -871,8 +906,8 @@ mod tests {
         };
         let mut start = probe(29.0);
         start.offset_secs += 0.040;
-        let est =
-            resolve_audio_clock(start, 489.0, 30.0, |left, _| Ok(Some(probe(left + 7.5)))).unwrap();
+        let est = resolve_audio_clock(start, 489.0, 30.0, |left, _, _| Ok(Some(probe(left + 7.5))))
+            .unwrap();
         assert_eq!(est.offset_frames_rounded(30.0), 67);
         assert!((est.drift_ppm - 300.0).abs() < 1e-6, "{est:?}");
     }
@@ -884,7 +919,7 @@ mod tests {
             let mut start = clock_probe(29.0, ppm);
             start.offset_secs += 0.040;
             let mut starts = Vec::new();
-            let est = resolve_audio_clock(start, 489.0, 30.0, |left, _| {
+            let est = resolve_audio_clock(start, 489.0, 30.0, |left, _, _| {
                 starts.push(left);
                 let mut p = clock_probe(left + 7.5, ppm);
                 if step && left < 120.0 {
@@ -905,16 +940,17 @@ mod tests {
     fn missing_or_inconsistent_early_window_cannot_displace_the_initial_lock() {
         for (end, boundary) in [(500.0, 200.0), (480.0, 120.0)] {
             for early in [None, Some(0.060)] {
-                let result = resolve_audio_clock(clock_probe(29.0, 0.0), 489.0, 30.0, |left, _| {
-                    if left >= end {
-                        return Ok(None);
-                    }
-                    let step = if left < boundary { early } else { Some(0.120) };
-                    Ok(step.map(|shift| DriftProbe {
-                        offset_secs: -1.0 + shift,
-                        ..clock_probe(left + 7.5, 0.0)
-                    }))
-                });
+                let result =
+                    resolve_audio_clock(clock_probe(29.0, 0.0), 489.0, 30.0, |left, _, _| {
+                        if left >= end {
+                            return Ok(None);
+                        }
+                        let step = if left < boundary { early } else { Some(0.120) };
+                        Ok(step.map(|shift| DriftProbe {
+                            offset_secs: -1.0 + shift,
+                            ..clock_probe(left + 7.5, 0.0)
+                        }))
+                    });
                 assert!(
                     matches!(result, Err(CalibrateVideosError::TimingRequired)),
                     "{result:?}"
@@ -928,7 +964,7 @@ mod tests {
         // Over 2,400 s the late window's 120 ms step nearly cancels -54 ppm.
         let probe = |time_secs| clock_probe(time_secs, -54.0);
         let mut starts = Vec::new();
-        let est = resolve_audio_clock(probe(30.5), 2265.0, 60.0, |left, _| {
+        let est = resolve_audio_clock(probe(30.5), 2265.0, 60.0, |left, _, _| {
             starts.push(left);
             let mut p = probe(left + 7.5);
             if left > 2200.0 {
@@ -946,7 +982,7 @@ mod tests {
     fn muted_ending_and_midpoint_use_both_remaining_windows() {
         let probe = |time_secs| clock_probe(time_secs, -120.0);
         let mut starts = Vec::new();
-        let est = resolve_audio_clock(probe(30.5), 2265.0, 60.0, |left, _| {
+        let est = resolve_audio_clock(probe(30.5), 2265.0, 60.0, |left, _, _| {
             starts.push(left);
             Ok((left < 2200.0 && (left - 1148.0).abs() > 15.0).then(|| probe(left + 7.5)))
         })
@@ -972,7 +1008,7 @@ mod tests {
                 confidence: 20.0,
             };
             let mut starts = Vec::new();
-            let est = resolve_audio_clock(probe(30.0), 2265.0, 30.0, |left, _| {
+            let est = resolve_audio_clock(probe(30.0), 2265.0, 30.0, |left, _, _| {
                 starts.push(left);
                 if left >= 2200.0 {
                     return Ok(None);
@@ -993,13 +1029,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_muted_windows_need_a_distinct_early_drift_check() {
-        let probe = |time_secs, offset_secs| DriftProbe {
+    fn probe(time_secs: f64, offset_secs: f64) -> DriftProbe {
+        DriftProbe {
             time_secs,
             offset_secs,
             confidence: 20.0,
-        };
+        }
+    }
+
+    #[test]
+    fn two_muted_windows_need_a_distinct_early_drift_check() {
         for (muted, order, ppm) in [
             (489.0, [489.0, 259.0, 140.0, 374.0, 92.0], -444.33),
             (259.0, [489.0, 259.0, 374.0, 140.0, 92.0], -437.99),
@@ -1007,17 +1046,18 @@ mod tests {
             for early in [Some(probe(99.409, 2.181396)), None] {
                 let mut starts = Vec::new();
                 let fps = 30_000.0 / 1001.0;
-                let result = resolve_audio_clock(probe(28.894, 2.211934), 489.0, fps, |left, _| {
-                    starts.push(left);
-                    Ok(match left {
-                        _ if left == 140.0 || left == muted => None,
-                        489.0 => Some(probe(496.496, 2.008912)),
-                        259.0 => Some(probe(266.445, 2.109273)),
-                        374.0 => Some(probe(381.473, 2.054558)),
-                        92.0 => early,
-                        _ => panic!("unexpected probe {left}"),
-                    })
-                });
+                let result =
+                    resolve_audio_clock(probe(28.894, 2.211934), 489.0, fps, |left, _, _| {
+                        starts.push(left);
+                        Ok(match left {
+                            _ if left == 140.0 || left == muted => None,
+                            489.0 => Some(probe(496.496, 2.008912)),
+                            259.0 => Some(probe(266.445, 2.109273)),
+                            374.0 => Some(probe(381.473, 2.054558)),
+                            92.0 => early,
+                            _ => panic!("unexpected probe {left}"),
+                        })
+                    });
                 assert_eq!(starts, order);
                 if early.is_some() {
                     let est = result.unwrap();
@@ -1033,7 +1073,7 @@ mod tests {
     #[test]
     fn unresolved_midpoint_step_with_a_muted_ending_does_not_extrapolate() {
         let mut starts = Vec::new();
-        let est = resolve_audio_clock(clock_probe(30.5, 0.0), 2265.0, 60.0, |left, _| {
+        let est = resolve_audio_clock(clock_probe(30.5, 0.0), 2265.0, 60.0, |left, _, _| {
             starts.push(left);
             let mut p = clock_probe(left + 7.5, 0.0);
             if left == 1148.0 {
@@ -1048,11 +1088,91 @@ mod tests {
     }
 
     #[test]
+    fn muted_last_quarter_does_not_hide_a_fast_clock() {
+        // 533 s at -450 ppm, with the right channel silent from 376 to 391 s.
+        let fps = 30_000.0 / 1001.0;
+        let est = resolve_audio_clock(probe(28.894033, 2.211934), 489.0, fps, |left, _, _| {
+            Ok(match left {
+                489.0 => Some(probe(496.495606, 2.008912)),
+                259.0 => Some(probe(266.445426, 2.109273)),
+                374.0 => None,
+                _ => panic!("unexpected probe {left}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(est.offset_frames_rounded(fps), 67);
+        assert!((est.drift_ppm + 434.17).abs() < 0.01, "{est:?}");
+    }
+
+    #[test]
+    fn early_probe_can_isolate_a_displaced_midpoint() {
+        // 220 s at +120 ppm with a 128-sample delay from 110 to 131 s.
+        let fps = 30_000.0 / 1001.0;
+        let est = resolve_audio_clock(probe(28.885878, 2.228243609), 191.0, fps, |left, _, _| {
+            Ok(Some(match left {
+                191.0 => probe(198.376034, 2.248056270),
+                110.0 => probe(117.376308, 2.247384147),
+                151.0 => probe(158.377322, 2.245481251),
+                66.0 => probe(73.383215, 2.233570673),
+                _ => panic!("unexpected probe {left}"),
+            }))
+        })
+        .unwrap();
+        assert_eq!(est.offset_frames_rounded(fps), 67);
+        assert!((est.drift_ppm - 121.70).abs() < 0.01, "{est:?}");
+    }
+
+    #[test]
+    fn short_gap_confirms_drift_despite_a_displaced_midpoint() {
+        // 108 s at -300 ppm, shifting seconds 60..78 by ±128 samples.
+        let fps = 30_000.0 / 1001.0;
+        let start = probe(28.892306, 2.215388414);
+        for mid in [probe(64.393642, 2.212716012), probe(64.401642, 2.196715446)] {
+            for (check, confirmed) in [
+                (Some(probe(80.899918, 2.200164314)), true),
+                (None, false),
+                (Some(probe(80.899918, 2.3)), false),
+            ] {
+                let result = resolve_audio_clock(start, 85.0, fps, |left, duration, _| {
+                    Ok(match (left, duration) {
+                        (85.0, 15.0) => Some(probe(92.401939, 2.196121567)),
+                        (57.0, 15.0) => Some(mid),
+                        (78.0, 6.0) => check,
+                        _ => panic!("unexpected probe {left} for {duration} s"),
+                    })
+                });
+                if confirmed {
+                    let est = result.unwrap();
+                    assert_eq!(est.offset_frames_rounded(fps), 67);
+                    assert!((est.drift_ppm + 300.11).abs() < 0.01, "{est:?}");
+                } else {
+                    assert!(
+                        matches!(result, Err(CalibrateVideosError::TimingRequired)),
+                        "{result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_short_clock_without_room_for_confirmation_fails_closed() {
+        let result = resolve_audio_clock(probe(28.89, 2.215), 69.0, 30.0, |left, _, _| {
+            Ok(Some(match left {
+                69.0 => probe(76.4, 2.196),
+                49.0 => probe(56.4, 2.213),
+                _ => panic!("only five seconds separate the two drift windows"),
+            }))
+        });
+        assert!(matches!(result, Err(CalibrateVideosError::TimingRequired)));
+    }
+
+    #[test]
     fn midpoint_confirms_drift_on_a_short_recording() {
         let probe = |time_secs| clock_probe(time_secs, -120.0);
         // On a 210 s recording the late window is less than 180 s from the lock.
         let mut starts = Vec::new();
-        let est = resolve_audio_clock(probe(30.5), 184.0, 60.0, |left, _| {
+        let est = resolve_audio_clock(probe(30.5), 184.0, 60.0, |left, _, _| {
             starts.push(left);
             Ok(Some(probe(left + 7.5)))
         })
@@ -1079,7 +1199,7 @@ mod tests {
                 confidence: 20.0,
             };
             let mut starts = Vec::new();
-            let est = resolve_audio_clock(probe(28.9), 158.0, fps, |left, _| {
+            let est = resolve_audio_clock(probe(28.9), 158.0, fps, |left, _, _| {
                 starts.push(left);
                 Ok(Some(probe(left + 7.5)))
             })
@@ -1100,7 +1220,7 @@ mod tests {
         // A 20 ms delay at the only other usable window implies over 300 ppm.
         for (duration, usable) in [(91.0_f64, 71.0), (158.0, 83.0)] {
             let late = (0.95 * duration - DRIFT_PROBE_WINDOW_SECS).floor();
-            let est = resolve_audio_clock(first, late, 60.0, |left, _| {
+            let est = resolve_audio_clock(first, late, 60.0, |left, _, _| {
                 Ok((left == usable).then_some(DriftProbe {
                     time_secs: left + DRIFT_PROBE_WINDOW_SECS / 2.0,
                     offset_secs: 0.020,
@@ -1121,7 +1241,7 @@ mod tests {
             confidence: 20.0,
         };
         for only_match in [1148.0, 2265.0] {
-            let result = resolve_audio_clock(start, 2265.0, 30.0, |left, _| {
+            let result = resolve_audio_clock(start, 2265.0, 30.0, |left, _, _| {
                 Ok((left == only_match).then_some(DriftProbe {
                     time_secs: left + 7.5,
                     offset_secs: 0.5,
@@ -1143,7 +1263,7 @@ mod tests {
             confidence: 20.0,
         };
         let mut attempts = 0;
-        let result = resolve_audio_clock(retry, 2265.0, 30.0, |_, _| {
+        let result = resolve_audio_clock(retry, 2265.0, 30.0, |_, _, _| {
             attempts += 1;
             Ok(None)
         });

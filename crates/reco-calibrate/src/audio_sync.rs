@@ -152,6 +152,15 @@ pub(crate) fn estimate_audio_offset(
         .first()
         .is_some_and(|c| c.ratio >= MAX_COMPETING_RATIO);
     let block_len = (sample_rate as usize / 10).max(2);
+    let min_period = i64::from(sample_rate.div_ceil(50)); // 20 ms
+    let (ov_l0, ov_r0, ov_len) = overlap_slice(left_f.len(), right_f.len(), peak.lag);
+    // Jitter and tapering can push even the strongest harmonic below the
+    // competitor cutoff. Look for repeated coincident spikes in the PCM too.
+    let mut spikes = (0..ov_len)
+        .filter(|&i| isolated_spike(&left_f, ov_l0 + i) && isolated_spike(&right_f, ov_r0 + i));
+    let mut verify_broadband = spikes
+        .next()
+        .is_some_and(|first| spikes.any(|i| i - first >= min_period as usize));
     let mut compare_halves = Vec::new();
     if !competitors.is_empty() {
         // Harmonic interference can repeat in both microphones without
@@ -188,8 +197,9 @@ pub(crate) fn estimate_audio_offset(
             }
             // In a short click train each adjacent period loses a click.
             // Together the two sidelobes can still rival the winning peak.
-            let weak_pair = primary < MIN_BLOCK_CORRELATION
-                && c.ratio.min(c.mirror_ratio) >= MIN_SYMMETRIC_RATIO;
+            let weak_period = c.period.abs() >= min_period && primary < MIN_BLOCK_CORRELATION;
+            verify_broadband |= weak_period && symmetric;
+            let weak_pair = weak_period && c.ratio.min(c.mirror_ratio) >= MIN_SYMMETRIC_RATIO;
             let contested_peak = (symmetric && c.ratio + c.mirror_ratio >= 1.0)
                 || (near_tie && (primary < MIN_BLOCK_CORRELATION || close));
             if weak_pair || (index == 0 && contested_peak) {
@@ -200,7 +210,6 @@ pub(crate) fn estimate_audio_offset(
 
     // Split the actual overlapping region into two halves and verify both independently
     // agree within ±15 ms so a single transient or periodic signal cannot pass.
-    let (ov_l0, ov_r0, ov_len) = overlap_slice(left_f.len(), right_f.len(), peak.lag);
     let half = ov_len / 2;
     if half < (sample_rate as usize).div_ceil(4) {
         return Err(SyncError::Ambiguous);
@@ -208,7 +217,6 @@ pub(crate) fn estimate_audio_offset(
     let tol = (sample_rate as u64 * 15 / 1000).max(1);
     // Jitter can leave only a harmonic above the full-window threshold.
     // Keep each potential fundamental separate so both halves must agree.
-    let min_period = i64::from(sample_rate.div_ceil(50)); // 20 ms
     let mut periods: Vec<_> = competitors
         .iter()
         .flat_map(|c| (1..=4).map(move |divisor| c.period.abs() / divisor))
@@ -255,6 +263,27 @@ pub(crate) fn estimate_audio_offset(
         return Err(SyncError::Ambiguous);
     }
 
+    if verify_broadband {
+        // A click train can win both splits at the same wrong lag. Remove
+        // outliers before filtering so their ringing cannot confirm the peak.
+        let suppress = |samples: &[f32]| {
+            let mut pcm = normalized(samples)?;
+            let spikes: Vec<_> = (0..pcm.len())
+                .filter(|&i| isolated_spike(&pcm, i))
+                .collect();
+            for i in spikes {
+                pcm[i] = 0.0;
+            }
+            Some(pcm)
+        };
+        let x = suppress(left).ok_or(SyncError::Ambiguous)?;
+        let y = suppress(right).ok_or(SyncError::Ambiguous)?;
+        let clean = gcc_phat_peak(&x, &y, sr, min_overlap)?;
+        if clean.psr < MIN_PSR || (clean.lag - peak.lag).abs() > radius {
+            return Err(SyncError::Ambiguous);
+        }
+    }
+
     let offset_secs = (peak.lag as f64 + peak.delta) / sr;
     let psr = peak.psr;
     log::info!("audio sync (GCC-PHAT-β): offset={offset_secs:.4}s (PSR={psr:.1}σ)");
@@ -278,7 +307,7 @@ pub(crate) fn estimate_audio_offset_i16(
 
 /// Fit `offset(t) = offset_0 + drift_ppm * 1e-6 * t` with the initial lock first.
 ///
-/// Discard a single outlier only if exactly one triple fits. PSR measures
+/// Discard a single outlier only if the remaining probes agree. PSR measures
 /// local correlation strength and cannot distinguish competing clock models.
 pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
     // A repeated observation cannot corroborate a model, even after exclusion.
@@ -342,6 +371,9 @@ pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate
     }
 }
 
+/// Timing uncertainty when comparing adjacent clock probes.
+pub(crate) const INTERVAL_JITTER_SECS: f64 = 0.0005;
+
 fn corroborates_short_drift(probes: &[DriftProbe], slope: f64) -> bool {
     if probes.len() < 3 {
         return false;
@@ -350,7 +382,6 @@ fn corroborates_short_drift(probes: &[DriftProbe], slope: f64) -> bool {
     // check but leaves one interval flat. Allow half a millisecond of
     // timing uncertainty for directional drift, which matters most on
     // short intervals. A stationary clock still needs every interval within 100 ppm.
-    const INTERVAL_JITTER_SECS: f64 = 0.0005;
     let mut ordered = probes.to_vec();
     ordered.sort_unstable_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
     ordered.windows(2).all(|pair| {
@@ -599,6 +630,15 @@ fn block_correlation(left: &[f64], right: &[f64], lag: i64, block_len: usize) ->
     }
     blocks.sort_unstable_by(f64::total_cmp);
     0.5 * (blocks[(blocks.len() - 1) / 2] + blocks[blocks.len() / 2])
+}
+
+// Normalized PCM has unit RMS. Preserve sustained loud sounds (e.g.
+// clipped whistles) by requiring a sharp excursion from both neighbors.
+fn isolated_spike(pcm: &[f64], i: usize) -> bool {
+    let peak = pcm[i].abs();
+    peak > 5.0
+        && (i == 0 || peak > 3.0 * pcm[i - 1].abs())
+        && (i + 1 == pcm.len() || peak > 3.0 * pcm[i + 1].abs())
 }
 
 fn normalized(samples: &[f32]) -> Option<Vec<f64>> {
@@ -1027,6 +1067,18 @@ mod tests {
     }
 
     #[test]
+    fn weak_sidelobes_inside_twenty_ms_do_not_establish_recurrence() {
+        let left = prng_audio(96_000, 57);
+        let mut right = prng_audio(left.len(), 58);
+        let n = left.len();
+        for (i, sample) in right.iter_mut().enumerate() {
+            *sample += 0.06 * left[i] + 0.026 * (left[(i + 243) % n] + left[(i + n - 243) % n]);
+        }
+        let result = estimate_audio_offset(&left, &right, 16_000).unwrap();
+        assert!(result.offset_secs.abs() < 1.0 / 16_000.0, "{result:?}");
+    }
+
+    #[test]
     fn clipped_whistle_with_a_32_ms_echo_keeps_the_direct_path() {
         // Clipping can move the whistle peak ahead of or behind the broadband match.
         for (seed, lag) in [(2, 35_602), (2, 35_584), (3, 35_628)] {
@@ -1216,6 +1268,14 @@ mod tests {
             (6, 8, 8000, [1600, 1997], Some((10, 1)), 0.1, 50.0),
             (6, 5, 3760, [1600, 1997], Some((23, 1)), 0.1, 50.0),
             (6, 7, 3760, [1600, 1997], Some((23, 1)), 0.1, 125.0),
+            // The false lag has some waveform support even after removing
+            // the clicks. The independent broadband peak is at 35,600.
+            (6, 1, 16_000, [800, 1197], Some((4, 2)), 0.065, 150.0),
+            (6, 1, 16_000, [320, 717], Some((4, 2)), 0.065, 150.0),
+            (6, 1, 16_000, [8000, 8397], Some((4, 2)), 0.065, 150.0),
+            (5, 2, 32_000, [11_200, 11_597], None, 0.065, 150.0),
+            (5, 2, 32_000, [800, 1197], None, 0.065, 150.0),
+            (5, 2, 32_000, [8000, 8397], None, 0.065, 150.0),
             // Only the second harmonic survives full-window peak selection.
             (6, 3, 16_000, [1600, 1997], Some((4, 2)), 0.0, 100.0),
             // Three clicks in five seconds leave one in the second half.
