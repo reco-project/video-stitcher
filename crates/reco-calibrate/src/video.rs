@@ -40,7 +40,6 @@ use crate::types::{CalibrationConfig, CalibrationProgress, CalibrationResult, Ca
 const AUDIO_SYNC_SAMPLE_RATE: u32 = 16_000;
 const INITIAL_LOCK_WINDOW_SECS: f64 = 60.0;
 const DRIFT_PROBE_WINDOW_SECS: f64 = 15.0;
-const LOW_SNR_RETRY_PSR: f64 = 12.0;
 
 /// One source-camera coordinate supplied to [`calibrate_videos`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -272,9 +271,8 @@ fn probe_audio_window(
 /// Primary audio sync:
 /// 1. Locks the global offset on a wide window (up to 60 s, detecting offsets up to ±58 s
 ///    without being fooled by unaligned 15 s windows or camera electrical combs).
-/// 2. On longer shared overlaps, use pre-aligned 15 s drift probes. Check the
-///    midpoint if the late probe fails, confidence is low or the measured
-///    shift needs confirmation. Resolve conflicts with up to four valid probes.
+/// 2. On longer shared overlaps, check the end and midpoint with pre-aligned
+///    15 s windows. Fill gaps or resolve conflicts with up to four valid probes.
 fn sync_from_audio(
     pipeline: &mut CalibrationPipeline,
     left_video: &Path,
@@ -394,18 +392,10 @@ fn resolve_audio_clock(
     };
 
     if late_l >= first_probe.time_secs + 40.0 {
+        // A displaced endpoint can cancel real drift even at high confidence.
         let late = drift_probe(late_l, "late drift check")?;
         probes.extend(late);
-        // Use the measured shift before a short two-probe fit suppresses drift.
-        if late.is_none_or(|p| {
-            let baseline = p.time_secs - first_probe.time_secs;
-            first_probe.confidence.min(p.confidence) < LOW_SNR_RETRY_PSR
-                || (p.offset_secs - first_probe.offset_secs).abs()
-                    > (baseline * audio_sync::MAX_SHORT_DRIFT).min(0.5 / fps)
-        }) || fit(&probes).is_err()
-        {
-            probes.extend(drift_probe(mid_l, "midpoint drift check")?);
-        }
+        probes.extend(drift_probe(mid_l, "midpoint drift check")?);
 
         // Replace a missing probe before breaking a tie. If the end is
         // muted, prefer the earlier gap. Never count the same audio twice.
@@ -420,10 +410,9 @@ fn resolve_audio_clock(
             if probes.len() == 4 {
                 break;
             }
-            // A displaced midpoint can cancel real drift. Check another
-            // window even when the two remaining offsets appear identical.
-            let needs_third = late.is_none() && probes.len() == 2;
-            if !needs_third && let Ok(est) = fit(&probes) {
+            if probes.len() >= 3
+                && let Ok(est) = fit(&probes)
+            {
                 return Ok(est);
             }
             if left >= first_probe.time_secs + INITIAL_LOCK_WINDOW_SECS / 2.0
@@ -717,6 +706,47 @@ mod tests {
         std::fs::write(path, buf).expect("write wav");
     }
 
+    fn clock_probe(time_secs: f64, ppm: f64) -> DriftProbe {
+        DriftProbe {
+            time_secs,
+            offset_secs: -1.0 + time_secs * ppm * 1e-6,
+            confidence: 20.0,
+        }
+    }
+
+    #[test]
+    fn displaced_endpoint_cannot_hide_clock_drift() {
+        // Over 2,400 s the late window's 120 ms step nearly cancels -54 ppm.
+        let probe = |time_secs| clock_probe(time_secs, -54.0);
+        let mut starts = Vec::new();
+        let est = resolve_audio_clock(probe(30.5), 2265.0, 60.0, |left, _| {
+            starts.push(left);
+            let mut p = probe(left + 7.5);
+            if left > 2200.0 {
+                p.offset_secs += 0.120;
+            }
+            Ok(Some(p))
+        })
+        .unwrap();
+        assert!((est.drift_ppm + 54.0).abs() < 1.0, "{est:?}");
+        assert_eq!(est.offset_frames_rounded(60.0), -60);
+        assert_eq!(starts, [2265.0, 1148.0, 1707.0]);
+    }
+
+    #[test]
+    fn muted_ending_and_midpoint_use_both_remaining_windows() {
+        let probe = |time_secs| clock_probe(time_secs, -120.0);
+        let mut starts = Vec::new();
+        let est = resolve_audio_clock(probe(30.5), 2265.0, 60.0, |left, _| {
+            starts.push(left);
+            Ok((left < 2200.0 && (left - 1148.0).abs() > 15.0).then(|| probe(left + 7.5)))
+        })
+        .unwrap();
+        assert!((est.drift_ppm + 120.0).abs() < 1.0, "{est:?}");
+        assert_eq!(est.offset_frames_rounded(60.0), -60);
+        assert_eq!(starts, [2265.0, 1148.0, 586.0, 1707.0]);
+    }
+
     #[test]
     fn muted_ending_needs_independent_support_for_midpoint_drift() {
         // At -120 ppm a 135 ms displacement makes the midpoint look stationary.
@@ -749,12 +779,8 @@ mod tests {
     }
 
     #[test]
-    fn short_recording_checks_raw_drift_before_suppressing_it() {
-        let probe = |time_secs| DriftProbe {
-            time_secs,
-            offset_secs: -1.0 - time_secs * 120e-6,
-            confidence: 20.0,
-        };
+    fn midpoint_confirms_drift_on_a_short_recording() {
+        let probe = |time_secs| clock_probe(time_secs, -120.0);
         // On a 210 s recording the late window is less than 180 s from the lock.
         let mut starts = Vec::new();
         let est = resolve_audio_clock(probe(30.5), 184.0, 60.0, |left, _| {

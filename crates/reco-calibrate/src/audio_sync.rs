@@ -16,7 +16,7 @@ const MIN_PSR: f64 = 6.0;
 const MAX_COMPETING_RATIO: f64 = 0.65;
 /// Ignore weak sidelobes even when a loud whistle dominates the PCM energy.
 const MIN_COMPETING_RATIO: f64 = 0.2;
-/// Sparse repeats can have little shared energy between successive clicks.
+/// Evidence for a competing path even when the inputs do not repeat.
 const MIN_SECONDARY_CORRELATION: f64 = 0.25;
 /// Require sustained support across blocks to resolve competing delays.
 const MIN_BLOCK_CORRELATION: f64 = 0.5;
@@ -27,8 +27,8 @@ const MIN_BAND_POWER_RATIO: f64 = 1e-4;
 const MIN_EFFECTIVE_BINS: f64 = 6.0;
 /// A handful of lags can give a spuriously small background variance.
 const MIN_BACKGROUND_LAGS: usize = 32;
-/// Maximum slope trusted from only two closely spaced probes.
-pub(super) const MAX_SHORT_DRIFT: f64 = 100e-6;
+/// Maximum uncorroborated slope on a short baseline.
+const MAX_SHORT_DRIFT: f64 = 100e-6;
 
 /// Result of a single-window audio offset estimation.
 #[derive(Debug, Clone, Copy)]
@@ -126,19 +126,16 @@ pub(crate) fn estimate_audio_offset(
     // clips near 1.0 s always retain a wide background lag window for PSR estimation.
     let min_len = left_f.len().min(right_f.len());
     let min_overlap = (min_len / 2).min(sample_rate as usize).max(1);
-    let (best_lag, delta, psr, competing_ratio, competing_lag) =
-        gcc_phat_peak(&left_f, &right_f, sr, min_overlap)?;
-    if psr < MIN_PSR {
+    let peak = gcc_phat_peak(&left_f, &right_f, sr, min_overlap)?;
+    if peak.psr < MIN_PSR {
         return Err(SyncError::Ambiguous);
     }
-    // Linear correlation tapers with overlap. A repeated segment can match
-    // just as well one period away despite a much smaller GCC peak.
-    if competing_ratio >= MIN_COMPETING_RATIO {
+    if peak.competing_ratio >= MIN_COMPETING_RATIO {
         let block_len = (sample_rate as usize / 10).max(2);
         let correlation = |lag| overlap_correlation(&left_f, &right_f, lag, block_len);
-        let (primary, primary_blocks) = correlation(best_lag);
-        let (secondary, secondary_blocks) = correlation(competing_lag);
-        let ambiguous = competing_ratio >= MAX_COMPETING_RATIO
+        let (primary, primary_blocks) = correlation(peak.lag);
+        let (secondary, secondary_blocks) = correlation(peak.competing_lag);
+        let ambiguous = peak.competing_ratio >= MAX_COMPETING_RATIO
             || (secondary > MIN_SECONDARY_CORRELATION
                 && secondary >= MAX_SECONDARY_RATIO * primary);
         // Only a strong, consistently better direct path can break a near tie.
@@ -147,11 +144,29 @@ pub(crate) fn estimate_audio_offset(
         if ambiguous && !distinct {
             return Err(SyncError::Ambiguous);
         }
+
+        // Repetition gives peaks on both sides of the match. Even weakly
+        // correlated microphones should agree on a loop across blocks,
+        // whereas a single loud whistle can dominate the whole overlap.
+        if let Some(lags) = peak.periodic_lags {
+            for lag in lags {
+                let (value, blocks) = if lag == peak.competing_lag {
+                    (secondary, secondary_blocks)
+                } else {
+                    correlation(lag)
+                };
+                if value >= MAX_SECONDARY_RATIO * primary
+                    && blocks >= MAX_SECONDARY_RATIO * primary_blocks
+                {
+                    return Err(SyncError::Ambiguous);
+                }
+            }
+        }
     }
 
     // Split the actual overlapping region into two halves and verify both independently
     // agree within ±15 ms so a single transient or periodic signal cannot pass.
-    let (ov_l0, ov_r0, ov_len) = overlap_slice(left_f.len(), right_f.len(), best_lag);
+    let (ov_l0, ov_r0, ov_len) = overlap_slice(left_f.len(), right_f.len(), peak.lag);
     let half = ov_len / 2;
     if half < (sample_rate as usize).div_ceil(4) {
         return Err(SyncError::Ambiguous);
@@ -163,13 +178,14 @@ pub(crate) fn estimate_audio_offset(
         if !normalize(&mut l_norm) || !normalize(&mut r_norm) {
             return Err(SyncError::Ambiguous);
         }
-        let (sub_lag, _, sub_psr, _, _) = gcc_phat_peak(&l_norm, &r_norm, sr, 1)?;
-        if sub_psr < 3.5 || sub_lag.unsigned_abs() > tol {
+        let sub = gcc_phat_peak(&l_norm, &r_norm, sr, 1)?;
+        if sub.psr < 3.5 || sub.lag.unsigned_abs() > tol {
             return Err(SyncError::Ambiguous);
         }
     }
 
-    let offset_secs = (best_lag as f64 + delta) / sr;
+    let offset_secs = (peak.lag as f64 + peak.delta) / sr;
+    let psr = peak.psr;
     log::info!("audio sync (GCC-PHAT-β): offset={offset_secs:.4}s (PSR={psr:.1}σ)");
     Ok(SyncResult {
         offset_secs,
@@ -209,6 +225,22 @@ pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate
     }
 }
 
+fn corroborates_short_drift(probes: &[DriftProbe], slope: f64) -> bool {
+    if probes.len() < 3 {
+        return false;
+    }
+    // Probes arrive in search order. A packet step can pass the residual
+    // check but leaves one interval flat. For slopes above the cap, staying
+    // within 100 ppm of the fit also requires the same sign in every interval.
+    let mut ordered = probes.to_vec();
+    ordered.sort_unstable_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+    ordered.windows(2).all(|pair| {
+        let dt = pair[1].time_secs - pair[0].time_secs;
+        let change = pair[1].offset_secs - pair[0].offset_secs;
+        (change / dt - slope).abs() <= MAX_SHORT_DRIFT
+    })
+}
+
 fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
     const JITTER_SECS: f64 = 0.025;
     const MAX_DRIFT: f64 = 500e-6;
@@ -231,13 +263,11 @@ fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
         num += dt * (p.offset_secs - mean_o);
         den += dt * dt;
     }
-    // A single packet of jitter can mimic hundreds of ppm over a minute.
-    // A third measurement lets us check that slope against independent data.
     let baseline = latest - earliest;
     let fit_slope = baseline >= MIN_BASELINE_SECS
-        && (probes.len() >= 3
-            || baseline >= FULL_BASELINE_SECS
-            || num.abs() <= MAX_SHORT_DRIFT * den);
+        && (baseline >= FULL_BASELINE_SECS
+            || num.abs() <= MAX_SHORT_DRIFT * den
+            || corroborates_short_drift(probes, num / den));
     let slope = if fit_slope { num / den } else { 0.0 };
     // An exact boundary fit can round just beyond the limit when subtracting offsets.
     if slope.abs() > MAX_DRIFT + f64::EPSILON {
@@ -341,13 +371,22 @@ fn apply_tukey_taper(buf: &mut [f64]) {
     }
 }
 
-/// Bandpass GCC-PHAT-β cross-correlation returning `(best_lag, sub_sample_delta, psr, competing ratio, competing lag)`.
+struct Peak {
+    lag: i64,
+    delta: f64,
+    psr: f64,
+    competing_ratio: f64,
+    competing_lag: i64,
+    periodic_lags: Option<[i64; 2]>,
+}
+
+/// Bandpass GCC-PHAT-β cross-correlation.
 fn gcc_phat_peak(
     left: &[f64],
     right: &[f64],
     sr: f64,
     min_overlap: usize,
-) -> Result<(i64, f64, f64, f64, i64), SyncError> {
+) -> Result<Peak, SyncError> {
     let min_len = left
         .len()
         .checked_add(right.len())
@@ -467,6 +506,9 @@ fn gcc_phat_peak(
     let mut count = 0usize;
     let mut competing = f64::NEG_INFINITY;
     let mut competing_lag = 0;
+    let mut periodic_lags = None;
+    let mut best_pair = 0.0;
+    let overlap = |lag| overlap_slice(left.len(), right.len(), lag).2 as f64;
     for lag in lag_min..=lag_max {
         if lag.abs_diff(best_lag) <= guard {
             continue;
@@ -479,6 +521,18 @@ fn gcc_phat_peak(
             competing = v;
             competing_lag = lag;
         }
+        // Rank symmetric candidates by the weaker peak per overlapping sample.
+        // An isolated echo can be stronger than either copy of a repeated event.
+        if lag > best_lag && v >= MIN_COMPETING_RATIO * peak_val {
+            let mirror = best_lag - (lag - best_lag);
+            if mirror >= lag_min && corr[idx_for(mirror)] >= MIN_COMPETING_RATIO * peak_val {
+                let score = (v / overlap(lag)).min(corr[idx_for(mirror)] / overlap(mirror));
+                if score > best_pair {
+                    best_pair = score;
+                    periodic_lags = Some([mirror, lag]);
+                }
+            }
+        }
     }
     if count < MIN_BACKGROUND_LAGS {
         return Err(SyncError::Ambiguous);
@@ -487,7 +541,14 @@ fn gcc_phat_peak(
     let var = (sum_sq / count as f64 - mean * mean).max(0.0);
     let psr = (peak_val - mean) / var.sqrt().max(1e-12);
 
-    Ok((best_lag, delta, psr, competing / peak_val, competing_lag))
+    Ok(Peak {
+        lag: best_lag,
+        delta,
+        psr,
+        competing_ratio: competing / peak_val,
+        competing_lag,
+        periodic_lags,
+    })
 }
 
 #[cfg(test)]
@@ -577,6 +638,23 @@ mod tests {
             estimate_audio_offset(&make_comb(0, &noise_l), &make_comb(137, &noise_r), sr),
             Err(SyncError::Ambiguous)
         ));
+    }
+
+    #[test]
+    fn decorrelated_microphones_still_have_an_ambiguous_loop() {
+        let left = prng_audio(16_000, 31);
+        let mut echo = left.clone();
+        echo.rotate_right(512);
+        // The reflection can outrank both periodic peaks.
+        for gain in [0.0, 0.55] {
+            let mut right = prng_audio(16_000, 32);
+            for i in 0..right.len() {
+                right[i] += 0.18 * (left[i] + gain * echo[i]);
+            }
+            right.rotate_right(3600);
+            let result = estimate_audio_offset(&left.repeat(3), &right.repeat(3), 16_000);
+            assert!(matches!(result, Err(SyncError::Ambiguous)), "{result:?}");
+        }
     }
 
     #[test]
@@ -716,6 +794,24 @@ mod tests {
             let est = fit_clock_drift(probes).unwrap();
             assert_eq!(est.drift_ppm, 0.0, "{est:?}");
             assert!((0.0..=0.020).contains(&est.offset_0_secs));
+        }
+    }
+
+    #[test]
+    fn one_packet_step_does_not_corroborate_short_baseline_drift() {
+        // The first 53 s of a 104 s recording are delayed by one packet.
+        // The midpoint and late probes both fall after the step.
+        for (start, middle, end) in [(0.020, 0.0, 0.0), (0.0, 0.002, 0.020)] {
+            let probes =
+                [(29.99, start), (90.5, end), (63.5, middle)].map(|(time_secs, offset_secs)| {
+                    DriftProbe {
+                        time_secs,
+                        offset_secs,
+                        confidence: 20.0,
+                    }
+                });
+            let est = fit_clock_drift(&probes).unwrap();
+            assert_eq!(est.drift_ppm, 0.0, "{est:?}");
         }
     }
 
