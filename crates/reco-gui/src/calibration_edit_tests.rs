@@ -1186,6 +1186,7 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
     assert!(!state.edit_calibration(app, |cal| cal.framing.yaw = f64::NAN));
     assert_eq!(state.calibration.as_ref().unwrap().framing.roll, -0.09);
     state.apply_pan(30.0, -10.0, 640.0, 360.0);
+    assert!(state.resolve_camera());
     let world = state
         .bridge
         .as_ref()
@@ -1240,6 +1241,7 @@ fn exercise_pending_framing(state: &mut AppState, app: &RecoApp) {
     assert!(state.is_recording());
     let before = state.pose.current_pose();
     state.apply_pan(20.0, 10.0, 640.0, 360.0);
+    assert!(state.resolve_camera());
     assert_ne!(before, state.pose.current_pose());
     let _ = state.stop_recording();
 }
@@ -2391,6 +2393,7 @@ fn failed_coverage_suppresses_recording_delivery_while_keeping_preview_editable(
         // Preview remains editable even though recording delivery is suppressed.
         let before = state.pose.current_pose();
         state.apply_pan(20.0, 10.0, 640.0, 360.0);
+        assert!(state.resolve_camera());
         assert_ne!(before, state.pose.current_pose());
         assert!(!state.can_deliver_recording_frame());
 
@@ -2642,4 +2645,167 @@ fn reset_view_reclamps_before_trailing_recording_frame_and_start_stop_guards_hol
             gpu_state.pose.current_pose().fov_degrees
         );
     }
+}
+
+#[test]
+fn interactive_pan_zoom_and_fov_coalesce_until_resolve_camera() {
+    let cal = calibration();
+    let mut state = AppState::new(crate::settings::GuiSettings::default());
+    state.calibration = Some(cal.clone());
+    state.use_constrained_look = true;
+    state.bridge = Some(cpu_stereo_bridge(cal, (640, 360)));
+    assert!(state.clamp_targets());
+    let initial = state.pose.current_pose();
+    let max_fov = state
+        .bridge
+        .as_ref()
+        .unwrap()
+        .session()
+        .coverage_max_fov_degrees()
+        .expect("prebuilt coverage cap");
+    state.preview_dirty = false;
+
+    // Rapid pointer/wheel/slider input accumulates into target_pose without
+    // synchronously clamping on every event.
+    for _ in 0..10 {
+        state.apply_pan(40.0, -25.0, 640.0, 360.0);
+    }
+    for _ in 0..5 {
+        state.apply_zoom(2.0);
+    }
+    state.set_fov(max_fov + 40.0);
+
+    assert!(state.preview_dirty);
+    assert_eq!(
+        state.pose.current_pose(),
+        initial,
+        "raw pan/zoom/fov events must coalesce into target_pose until BeforeRendering"
+    );
+    assert_ne!(state.pose.target_pose(), initial);
+    assert!(state.pose.target_pose().fov_degrees > max_fov + 10.0);
+
+    // One per-frame resolve_camera() constrains the coalesced input into coverage.
+    assert!(state.resolve_camera());
+    let clamped = state.pose.current_pose();
+    assert_ne!(clamped, initial);
+    assert_eq!(state.pose.target_pose(), clamped);
+    assert!(
+        clamped.fov_degrees <= max_fov + 1e-4,
+        "clamped FOV {} exceeded cap {max_fov}",
+        clamped.fov_degrees
+    );
+    // Repeated resolve without new input is a cached no-op.
+    assert!(!state.resolve_camera());
+
+    // Framing edits (tilt/roll) before BeforeRendering must preserve pending target_pose
+    // independently from current_pose rather than discarding queued input.
+    let before_framing_current = state.pose.current_pose();
+    state.apply_pan(30.0, -15.0, 640.0, 360.0);
+    state.set_fov((max_fov - 5.0).max(20.0));
+    let pending_target_before = state.pose.target_pose();
+    assert_ne!(pending_target_before, before_framing_current);
+    let mut tilted = state.calibration.clone().unwrap();
+    tilted.framing.tilt += 0.05;
+    state.apply_calibration(tilted).unwrap();
+    assert_ne!(
+        state.pose.target_pose(),
+        state.pose.current_pose(),
+        "framing edit must transform and preserve pending target_pose independently"
+    );
+    assert!(
+        (state.pose.target_pose().fov_degrees - pending_target_before.fov_degrees).abs() < 1e-4,
+        "pending target FOV must survive tilt/roll edit"
+    );
+}
+
+#[test]
+fn unconstrained_stop_recording_resolves_pending_input_before_trailing_frame() {
+    use reco_core::session::SinkOptions;
+    use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+    use reco_core::source::{FrameSet, Yuv420pData};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSink(Arc<AtomicUsize>);
+    impl OutputSink for CountingSink {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let Ok(gpu) = reco_core::gpu::GpuContext::new_blocking() else {
+        return;
+    };
+    let Ok(bridge) = PreviewBridge::new(gpu, calibration(), vec![(64, 36); 2], 64, 36) else {
+        return;
+    };
+    let mut state = AppState::new(crate::settings::GuiSettings::default());
+    state.calibration = Some(calibration());
+    state.use_constrained_look = false;
+    state.bridge = Some(bridge);
+    let make_yuv = || {
+        let y_len = 64 * 36;
+        let uv_len = y_len / 4;
+        Arc::new(Yuv420pData {
+            y: vec![180u8; y_len],
+            u: vec![128u8; uv_len],
+            v: vec![128u8; uv_len],
+            size: (64, 36),
+        })
+    };
+    let preview = state
+        .bridge
+        .as_mut()
+        .unwrap()
+        .session_mut()
+        .prepare_preview_frame(
+            FrameSet::Yuv420p(vec![make_yuv(), make_yuv()]),
+            Default::default(),
+            &[0, 0],
+        )
+        .unwrap();
+    state.playback.set_preview_for_test(preview);
+    assert!(state.clamp_targets());
+
+    let recorded_frames = Arc::new(AtomicUsize::new(0));
+    state
+        .bridge
+        .as_mut()
+        .unwrap()
+        .session_mut()
+        .add_sink(
+            Box::new(CountingSink(Arc::clone(&recorded_frames))),
+            SinkOptions::inline_lossy(),
+        )
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    state.recording_path = Some(dir.path().join("unconstrained-stop.mp4"));
+    state.recording_clock = Some(RecordingClock::start());
+
+    assert!(state.render_current().is_some());
+    let before = state.pose.current_pose();
+    state.apply_pan(45.0, -20.0, 640.0, 360.0);
+    state.set_fov(52.0);
+    let pending = state.pose.target_pose();
+    assert_eq!(state.pose.current_pose(), before);
+
+    std::thread::sleep(Duration::from_millis(60));
+    let stop_res = state.stop_recording();
+    assert!(matches!(stop_res, Some(Ok((_, 2)))));
+    assert_eq!(recorded_frames.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        state.pose.current_pose(),
+        pending,
+        "unconstrained trailing recording frame must resolve pending input before delivery"
+    );
 }
