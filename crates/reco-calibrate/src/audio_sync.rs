@@ -12,9 +12,12 @@ const BANDPASS_LO_HZ: f64 = 300.0;
 const BANDPASS_HI_HZ: f64 = 5000.0;
 /// Minimum peak-to-sidelobe ratio (in background standard deviations) to accept a match.
 const MIN_PSR: f64 = 6.0;
-/// Maximum allowed ratio of second-highest peak outside the ±15 ms guard band.
-/// Rejects periodic camera-sensor / electrical combs (e.g. 30 Hz / 1 s ticks).
-const MAX_COMPETING_RATIO: f64 = 0.65;
+/// Require a 2:1 lead over periodic peaks outside the ±15 ms guard band.
+const MAX_COMPETING_RATIO: f64 = 0.5;
+/// Ignore passband leakage more than 40 dB below the normalized input power.
+const MIN_BAND_POWER_RATIO: f64 = 1e-4;
+/// A handful of lags can give a spuriously small background variance.
+const MIN_BACKGROUND_LAGS: usize = 32;
 
 /// Result of a single-window audio offset estimation.
 #[derive(Debug, Clone, Copy)]
@@ -120,24 +123,21 @@ pub(crate) fn estimate_audio_offset(
 
     // Split the actual overlapping region into two halves and verify both independently
     // agree within ±15 ms so a single transient or periodic signal cannot pass.
-    let guard = ((sr * 0.015).ceil() as usize).max(1);
-    let min_split_half = (sample_rate as usize / 4).max(2 * guard + 32);
     let (ov_l0, ov_r0, ov_len) = overlap_slice(left_f.len(), right_f.len(), best_lag);
-    if ov_len >= 2 * min_split_half {
-        let half = ov_len / 2;
-        let tol = (sample_rate as u64 * 15 / 1000).max(1);
-        for h in 0..2 {
-            let l_sub = &left_f[ov_l0 + h * half..ov_l0 + (h + 1) * half];
-            let r_sub = &right_f[ov_r0 + h * half..ov_r0 + (h + 1) * half];
-            let mut l_norm = l_sub.to_vec();
-            let mut r_norm = r_sub.to_vec();
-            if !normalize(&mut l_norm) || !normalize(&mut r_norm) {
-                return Err(SyncError::Ambiguous);
-            }
-            let (sub_lag, _, sub_psr, _, _) = gcc_phat_peak(&l_norm, &r_norm, sr, 1)?;
-            if sub_psr < 3.5 || sub_lag.unsigned_abs() > tol {
-                return Err(SyncError::Ambiguous);
-            }
+    let half = ov_len / 2;
+    if half < (sample_rate as usize).div_ceil(4) {
+        return Err(SyncError::Ambiguous);
+    }
+    let tol = (sample_rate as u64 * 15 / 1000).max(1);
+    for h in 0..2 {
+        let mut l_norm = left_f[ov_l0 + h * half..ov_l0 + (h + 1) * half].to_vec();
+        let mut r_norm = right_f[ov_r0 + h * half..ov_r0 + (h + 1) * half].to_vec();
+        if !normalize(&mut l_norm) || !normalize(&mut r_norm) {
+            return Err(SyncError::Ambiguous);
+        }
+        let (sub_lag, _, sub_psr, _, _) = gcc_phat_peak(&l_norm, &r_norm, sr, 1)?;
+        if sub_psr < 3.5 || sub_lag.unsigned_abs() > tol {
+            return Err(SyncError::Ambiguous);
         }
     }
 
@@ -161,11 +161,27 @@ pub(crate) fn estimate_audio_offset_i16(
     estimate_audio_offset(&lf, &rf, sample_rate)
 }
 
-/// Fit `offset(t) = offset_0 + drift_ppm * 1e-6 * t` across 1–3 time-separated probes.
+/// Fit `offset(t) = offset_0 + drift_ppm * 1e-6 * t` across up to four probes.
 ///
-/// With 3 probes, rejects a lone outlier if the remaining pair is mutually consistent;
-/// otherwise fits ordinary least squares and checks residual collinearity (`<= 0.05 s`).
+/// Discard a single outlier only if exactly one subset fits. PSR measures
+/// local correlation strength and cannot distinguish competing clock models.
 pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
+    let fit = fit_all(probes);
+    if fit.is_ok() || probes.len() < 3 {
+        return fit;
+    }
+    let mut candidates = (0..probes.len()).filter_map(|i| {
+        let mut subset = probes.to_vec();
+        subset.swap_remove(i);
+        fit_all(&subset).ok()
+    });
+    match (candidates.next(), candidates.next()) {
+        (Some(est), None) => Ok(est),
+        _ => Err(SyncError::Ambiguous),
+    }
+}
+
+fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
     if probes.is_empty() {
         return Err(SyncError::Ambiguous);
     }
@@ -207,19 +223,7 @@ pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate
             confidence: min_conf,
         });
     }
-    // Try dropping one outlier probe and taking the highest-confidence consistent pair.
-    let mut best_pair: Option<ClockSyncEstimate> = None;
-    for i in 0..probes.len() {
-        for j in (i + 1)..probes.len() {
-            if let Ok(est) = fit_two_probes(probes[i], probes[j])
-                && est.drift_ppm.abs() <= 500.0
-                && best_pair.is_none_or(|b| est.confidence > b.confidence)
-            {
-                best_pair = Some(est);
-            }
-        }
-    }
-    best_pair.ok_or(SyncError::Ambiguous)
+    Err(SyncError::Ambiguous)
 }
 
 fn fit_two_probes(a: DriftProbe, b: DriftProbe) -> Result<ClockSyncEstimate, SyncError> {
@@ -342,6 +346,7 @@ fn gcc_phat_peak(
 
     // Cross-power spectrum G = R * conj(L), weighted by GCC-PHAT-beta within [k_lo..=k_hi].
     let mut max_mag = 0.0_f64;
+    let mut band_power = 0.0;
     for k in k_lo..=k_hi {
         let (rr, ri) = (r_spec[k].re, r_spec[k].im);
         let (lr, li) = (l_spec[k].re, l_spec[k].im);
@@ -350,12 +355,19 @@ fn gcc_phat_peak(
         r_spec[k].re = re;
         r_spec[k].im = im;
         let mag = re.hypot(im);
+        band_power += mag;
         if mag > max_mag {
             max_mag = mag;
         }
     }
     if max_mag <= 1e-18 {
         return Err(SyncError::NoSignal);
+    }
+    // Whitening can turn leakage from a below-band tone into a sharp peak.
+    // The FFT is unscaled and one-sided, and both inputs have unit variance.
+    let full_power = fft_len as f64 * (left.len() as f64 * right.len() as f64).sqrt();
+    if 2.0 * band_power < MIN_BAND_POWER_RATIO * full_power {
+        return Err(SyncError::Ambiguous);
     }
     let eps = 0.01 * max_mag;
     for (k, bin) in r_spec.iter_mut().enumerate() {
@@ -421,7 +433,7 @@ fn gcc_phat_peak(
             competing = v;
         }
     }
-    if count <= 1 {
+    if count < MIN_BACKGROUND_LAGS {
         return Err(SyncError::Ambiguous);
     }
     let mean = sum / count as f64;
@@ -481,6 +493,15 @@ mod tests {
             estimate_audio_offset(&periodic, &periodic, sr),
             Err(SyncError::Ambiguous)
         ));
+        // A strong 100 ms echo leaves a competing peak despite a high PSR.
+        let mut echo = left.clone();
+        for (sample, delayed) in echo[1600..].iter_mut().zip(&left) {
+            *sample += 0.75 * delayed;
+        }
+        assert!(matches!(
+            estimate_audio_offset(&left, &echo, sr),
+            Err(SyncError::Ambiguous)
+        ));
         let flat = vec![0.25_f32; 1024];
         assert!(matches!(
             estimate_audio_offset(&flat, &left[..1024], sr),
@@ -507,6 +528,72 @@ mod tests {
         };
         assert!(matches!(
             estimate_audio_offset(&make_comb(0, &noise_l), &make_comb(137, &noise_r), sr),
+            Err(SyncError::Ambiguous)
+        ));
+    }
+
+    #[test]
+    fn quantized_120_hz_tone_has_no_unique_offset() {
+        let tone: Vec<_> = (0..16_000)
+            .map(|i| {
+                let phase = std::f64::consts::TAU * 120.0 * f64::from(i) / 16_000.0;
+                (20_000.0 * phase.sin()).round() as f32 / 32768.0
+            })
+            .collect();
+        for signal in [&tone[..8_000], &tone[..]] {
+            assert!(matches!(
+                estimate_audio_offset(signal, signal, 16_000),
+                Err(SyncError::Ambiguous)
+            ));
+        }
+    }
+
+    #[test]
+    fn short_overlap_cannot_establish_a_lock() {
+        let left = prng_audio(400, 82);
+        let right = prng_audio(400, 83);
+        assert!(matches!(
+            estimate_audio_offset(&left, &right, 16_000),
+            Err(SyncError::Ambiguous)
+        ));
+
+        // Only the two lags at ±241 lie outside the 240-sample guard band.
+        let signal: Vec<_> = prng_audio(482, 42).into_iter().map(f64::from).collect();
+        assert!(matches!(
+            gcc_phat_peak(&signal, &signal, 16_000.0, 241),
+            Err(SyncError::Ambiguous)
+        ));
+
+        // Even a perfect match must leave two quarter-second halves to verify.
+        let audio = prng_audio(8_001, 42);
+        assert!(matches!(
+            estimate_audio_offset(&audio[1..], &audio[..8_000], 16_000),
+            Err(SyncError::Ambiguous)
+        ));
+        estimate_audio_offset(&audio[..8_000], &audio[..8_000], 16_000).unwrap();
+    }
+
+    #[test]
+    fn high_confidence_midpoint_needs_independent_confirmation() {
+        let probe = |time_secs, offset_secs, confidence| DriftProbe {
+            time_secs,
+            offset_secs,
+            confidence,
+        };
+        let start = probe(0.0, 0.0, 20.0);
+        let end = probe(3600.0, 0.0, 10.0);
+        let displaced = probe(1800.0, 0.5, 30.0);
+        assert!(matches!(
+            fit_clock_drift(&[start, end, displaced]),
+            Err(SyncError::Ambiguous)
+        ));
+
+        let extra = probe(2700.0, 0.0, 15.0);
+        let est = fit_clock_drift(&[start, end, displaced, extra]).unwrap();
+        assert_eq!(est.offset_0_secs, 0.0);
+        assert_eq!(est.drift_ppm, 0.0);
+        assert!(matches!(
+            fit_clock_drift(&[start, end, displaced, probe(2700.0, -0.5, 40.0)]),
             Err(SyncError::Ambiguous)
         ));
     }

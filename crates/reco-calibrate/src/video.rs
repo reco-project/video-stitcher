@@ -272,9 +272,9 @@ fn probe_audio_window(
 /// Primary audio sync:
 /// 1. Locks the global offset on a wide window (up to 60 s, detecting offsets up to ±58 s
 ///    without being fooled by unaligned 15 s windows or camera electrical combs).
-/// 2. On longer shared overlaps, runs a pre-aligned 15 s late probe (and a 3rd midpoint
-///    probe when SNR is modest or drift exceeds half a frame) so clock drift is measured
-///    with ~100% window overlap regardless of initial offset magnitude.
+/// 2. On longer shared overlaps, use pre-aligned 15 s drift probes. Check the
+///    midpoint if the late probe fails, confidence is low or drift exceeds half
+///    a frame. Use one independent window to resolve conflicting measurements.
 fn sync_from_audio(
     pipeline: &mut CalibrationPipeline,
     left_video: &Path,
@@ -332,74 +332,65 @@ fn sync_from_audio(
         }
     };
 
-    let mut probes = Vec::with_capacity(3);
-    probes.push(first_probe);
-
-    // Step 2: Pre-aligned late drift probe (when shared overlap supports >= 40 s baseline).
+    // Step 2: Pre-align each drift window using the initial offset.
     let coarse_offset = first_probe.offset_secs;
     let ov_start = (-coarse_offset).max(0.0);
     let ov_end = left_dur.min(right_dur - coarse_offset);
     let common_dur = ov_end - ov_start;
     let late_l = (ov_end - DRIFT_PROBE_WINDOW_SECS - 0.05 * common_dur).floor();
-    let late_r = (late_l + coarse_offset).round();
-    let late_valid = late_l >= first_probe.time_secs + 40.0
-        && late_l >= 0.0
-        && late_r >= 0.0
-        && late_l + DRIFT_PROBE_WINDOW_SECS <= left_dur
-        && late_r + DRIFT_PROBE_WINDOW_SECS <= right_dur;
-
-    if late_valid {
-        check_interrupted(interrupted)?;
+    let mid_l = (0.5 * (first_probe.time_secs + late_l)).round();
+    let mut drift_probe = |left: f64, label: &str| {
+        let right = (left + coarse_offset).round();
+        if left < 0.0
+            || right < 0.0
+            || left + DRIFT_PROBE_WINDOW_SECS > left_dur
+            || right + DRIFT_PROBE_WINDOW_SECS > right_dur
+        {
+            return Ok(None);
+        }
         match probe_audio_window(
             left_video,
             right_video,
-            late_l,
-            late_r,
+            left,
+            right,
             DRIFT_PROBE_WINDOW_SECS,
-            "late drift check",
+            label,
             interrupted,
             on_progress,
         ) {
-            Ok(late_probe) => {
-                probes.push(late_probe);
-                let need_mid = probes.iter().any(|p| p.confidence < LOW_SNR_RETRY_PSR)
-                    || (late_probe.offset_secs - first_probe.offset_secs).abs() > 0.5 / fps;
-                if need_mid {
-                    let mid_l = (0.5 * (first_probe.time_secs + late_l)).round();
-                    let mid_r = (mid_l + coarse_offset).round();
-                    if mid_l >= 0.0
-                        && mid_r >= 0.0
-                        && mid_l + DRIFT_PROBE_WINDOW_SECS <= left_dur
-                        && mid_r + DRIFT_PROBE_WINDOW_SECS <= right_dur
-                    {
-                        check_interrupted(interrupted)?;
-                        match probe_audio_window(
-                            left_video,
-                            right_video,
-                            mid_l,
-                            mid_r,
-                            DRIFT_PROBE_WINDOW_SECS,
-                            "midpoint drift check",
-                            interrupted,
-                            on_progress,
-                        ) {
-                            Ok(mid_probe) => probes.push(mid_probe),
-                            Err(AudioProbeError::Cancelled) => {
-                                return Err(CalibrateVideosError::Cancelled);
-                            }
-                            Err(AudioProbeError::Failed(e)) => {
-                                log::debug!("Midpoint audio probe skipped: {e}");
-                            }
-                        }
-                    }
-                }
+            Ok(probe) => Ok(Some(probe)),
+            Err(AudioProbeError::Cancelled) => Err(CalibrateVideosError::Cancelled),
+            Err(AudioProbeError::Failed(e)) => {
+                log::debug!("Skipping {label}: {e}");
+                Ok(None)
             }
-            Err(AudioProbeError::Cancelled) => return Err(CalibrateVideosError::Cancelled),
-            Err(AudioProbeError::Failed(e)) => log::debug!("Late audio drift probe skipped: {e}"),
+        }
+    };
+
+    let mut probes = Vec::with_capacity(4);
+    probes.push(first_probe);
+    if late_l >= first_probe.time_secs + 40.0 {
+        let late = drift_probe(late_l, "late drift check")?;
+        probes.extend(late);
+        if late.is_none_or(|p| {
+            first_probe.confidence.min(p.confidence) < LOW_SNR_RETRY_PSR
+                || (p.offset_secs - coarse_offset).abs() > 0.5 / fps
+        }) {
+            probes.extend(drift_probe(mid_l, "midpoint drift check")?);
         }
     }
 
-    let est = audio_sync::fit_clock_drift(&probes).map_err(|e| {
+    let mut fit = audio_sync::fit_clock_drift(&probes);
+    // The tie-breaker must not reuse audio from the midpoint or late probe.
+    if fit.is_err()
+        && probes.len() == 3
+        && late_l - mid_l >= 2.0 * DRIFT_PROBE_WINDOW_SECS
+        && let Some(extra) = drift_probe((0.5 * (mid_l + late_l)).round(), "drift tie-breaker")?
+    {
+        probes.push(extra);
+        fit = audio_sync::fit_clock_drift(&probes);
+    }
+    let est = fit.map_err(|e| {
         log::warn!(
             "Audio sync failed across {} valid probe(s): {e}",
             probes.len()
@@ -682,6 +673,46 @@ mod tests {
             buf.extend_from_slice(&s.to_le_bytes());
         }
         std::fs::write(path, buf).expect("write wav");
+    }
+
+    #[test]
+    fn audio_sync_recovers_drift_when_the_ending_is_muted() {
+        let dir = TestDir::new("muted-ending");
+        let left = dir.0.join("left.wav");
+        let right = dir.0.join("right.wav");
+        write_prng_wav(&left, AUDIO_SYNC_SAMPLE_RATE, 240, 42);
+        let mut wav = std::fs::read(&left).unwrap();
+        let pcm = &mut wav[44..];
+        let bytes_per_sec = AUDIO_SYNC_SAMPLE_RATE as usize * 2;
+        // The midpoint is about 100 s after the initial lock. A 4 ms delay there
+        // corresponds to 40 ppm. The late probe has no usable signal.
+        let middle = 90 * bytes_per_sec;
+        pcm.copy_within(
+            middle..160 * bytes_per_sec,
+            middle + 4 * bytes_per_sec / 1000,
+        );
+        pcm[190 * bytes_per_sec..].fill(0);
+        std::fs::write(&right, wav).unwrap();
+
+        let info = |path: &Path| VideoInfo {
+            path: path.into(),
+            fps: 60.0,
+            total_frames: 240 * 60,
+        };
+        let mut pipeline =
+            CalibrationPipeline::new(info(&left), info(&right), CalibrationConfig::default())
+                .unwrap();
+        sync_from_audio(
+            &mut pipeline,
+            &left,
+            &right,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(pipeline.sync_offset(), Some(0));
+        let ppm = pipeline.sync_drift_ppm();
+        assert!((ppm - 40.0).abs() < 1.0, "got {ppm} ppm");
     }
 
     #[test]
