@@ -14,6 +14,8 @@ pub(crate) mod packet;
 mod probe;
 #[cfg(all(target_os = "linux", feature = "gpu"))]
 mod vaapi;
+#[cfg(all(target_os = "macos", feature = "gpu"))]
+mod vt_async;
 
 pub(crate) use catalog::DecodeResourcePolicy;
 pub use catalog::{ALL_DECODE_PATHS, CameraTopology, DecodePathSpec, Platform};
@@ -353,6 +355,8 @@ pub struct VideoDecoder {
     decoded_frame: VideoFrame,
     sw_frame: VideoFrame,
     converted_frame: VideoFrame,
+    #[cfg(all(target_os = "macos", feature = "gpu"))]
+    vt_async: Option<vt_async::VtAsyncDecoder>,
     decoder: ffmpeg::decoder::Video,
     scaler: Option<ScalingContext>,
     input: Option<ffmpeg::format::context::Input>,
@@ -620,6 +624,15 @@ impl VideoDecoder {
             decoded_frame: VideoFrame::empty(),
             sw_frame: VideoFrame::empty(),
             converted_frame: VideoFrame::empty(),
+            #[cfg(all(target_os = "macos", feature = "gpu"))]
+            vt_async: vt_async::VtAsyncDecoder::try_open(
+                &decoder,
+                backend,
+                force_software,
+                live,
+                is_10bit,
+                is_full_range,
+            ),
             decoder,
             scaler: None,
             input,
@@ -883,8 +896,13 @@ impl VideoDecoder {
 
     /// Flush buffered decoder frames and post-seek tracking state before resuming at a keyframe.
     pub(crate) fn flush_decoder(&mut self) {
+        #[cfg(all(target_os = "macos", feature = "gpu"))]
+        if let Some(vt) = &mut self.vt_async {
+            vt.flush(&mut self.decoded_frame);
+        }
         // SAFETY: `decoded_frame` is a valid FFmpeg AVFrame; unref unconditionally so
-        // `decoded_pts()` resets to `None` and any retained HW surface is released.
+        // `decoded_pts()` resets to `None` and any retained HW surface is released even
+        // when `vt_async` is inactive.
         unsafe { ffi::av_frame_unref(self.decoded_frame.as_mut_ptr()) };
         self.decoder.flush();
         self.eof_sent = false;
@@ -981,6 +999,12 @@ impl VideoDecoder {
     }
 
     pub(crate) fn feed_leading_packets(&mut self) -> Result<bool, DecodeError> {
+        #[cfg(all(target_os = "macos", feature = "gpu"))]
+        if self.vt_async.is_some() {
+            // Async decode already read past the reorder window. If still
+            // ambiguous, use the caller's sequential fallback instead of overfeeding.
+            return Ok(self.post_seek.saw_after_kf || self.eof_sent);
+        }
         const MAX_EXTRA_PACKETS: usize = 32;
         if self.post_seek.first_pts.is_none() {
             return Ok(false);
@@ -1274,11 +1298,52 @@ impl VideoDecoder {
     }
 
     fn send_packet(&mut self, packet: &impl ffmpeg::packet::Ref) -> Result<(), DecodeError> {
+        #[cfg(all(target_os = "macos", feature = "gpu"))]
+        if let Some(vt) = &mut self.vt_async {
+            // SAFETY: both the demuxer and packet ring supply a live AVPacket.
+            let raw = unsafe { &*packet.as_ptr() };
+            if vt.is_handoff_pending() {
+                self.decoder.send_packet(packet)?;
+                return Ok(());
+            }
+            if vt.has_changed_sps(raw) {
+                // Midstream SPS change (VUI color range/matrix or resolution switch):
+                // drain already-submitted valid pictures, then hand this packet to FFmpeg's
+                // decoder so color/range/dimension validation matches software exactly.
+                vt.drain_for_handoff((self.width, self.height))?;
+                if vt.is_handoff_complete() {
+                    // SAFETY: `decoded_frame` is a valid FFmpeg AVFrame; unref before dropping
+                    // `vt_async` so `data[3]` cannot dangle after `vt.current` is released.
+                    unsafe { ffi::av_frame_unref(self.decoded_frame.as_mut_ptr()) };
+                    self.vt_async = None;
+                }
+                self.decoder.flush();
+                self.decoder.send_packet(packet)?;
+                return Ok(());
+            }
+            if vt.can_start(raw) {
+                return vt.submit(raw);
+            }
+            // Non-IDR start packet (e.g. trimmed `intra-refresh=1` or seek onto a
+            // gradual recovery point): flush and drop the async session, then hand off
+            // cleanly to FFmpeg's live decoder so recovery-point suppression matches FFmpeg.
+            vt.flush(&mut self.decoded_frame);
+            self.vt_async = None;
+            self.decoder.flush();
+        }
         self.decoder.send_packet(packet)?;
         Ok(())
     }
 
     fn send_eof(&mut self) -> Result<(), DecodeError> {
+        #[cfg(all(target_os = "macos", feature = "gpu"))]
+        if let Some(vt) = &self.vt_async
+            && !vt.is_handoff_pending()
+        {
+            vt.wait()?;
+            self.eof_sent = true;
+            return Ok(());
+        }
         self.decoder.send_eof()?;
         self.eof_sent = true;
         Ok(())
@@ -1292,6 +1357,30 @@ impl VideoDecoder {
         &mut self,
         decode_t0: Option<Instant>,
     ) -> Result<Option<bool>, DecodeError> {
+        #[cfg(all(target_os = "macos", feature = "gpu"))]
+        if let Some(vt) = &mut self.vt_async {
+            profile_scope!("video_decode", codec = self.codec_label);
+            let result = vt.poll(
+                &mut self.decoded_frame,
+                self.eof_sent,
+                (self.width, self.height),
+            )?;
+            if result == Some(true) {
+                if let Some((counters, t0)) = self.counters.as_deref().zip(decode_t0) {
+                    counters.add_frame_decoded();
+                    counters.add_decode(t0.elapsed());
+                }
+                return Ok(Some(true));
+            }
+            if vt.is_handoff_complete() {
+                // SAFETY: `decoded_frame` is a valid FFmpeg AVFrame; unref before dropping
+                // `vt_async` so `data[3]` cannot dangle if FFmpeg returns `EAGAIN`.
+                unsafe { ffi::av_frame_unref(self.decoded_frame.as_mut_ptr()) };
+                self.vt_async = None;
+            } else {
+                return Ok(result);
+            }
+        }
         let received = {
             profile_scope!("video_decode", codec = self.codec_label);
             self.decoder.receive_frame(&mut self.decoded_frame)
@@ -1394,6 +1483,12 @@ impl VideoDecoder {
             }
             PacketInput::Eof => self.send_eof()?,
             PacketInput::Yield => return Ok(PacketStep::NeedMore),
+        }
+        #[cfg(all(target_os = "macos", feature = "gpu"))]
+        if self.vt_async.is_some()
+            && let Some((counters, t0)) = self.counters.as_deref().zip(decode_t0)
+        {
+            counters.add_decode(t0.elapsed());
         }
         Ok(PacketStep::NeedMore)
     }
@@ -2003,6 +2098,15 @@ fn transfer_if_hw<'a>(
     sw_frame: &'a mut VideoFrame,
     counters: Option<&DecodeCounters>,
 ) -> Result<&'a VideoFrame, DecodeError> {
+    #[cfg(all(target_os = "macos", feature = "gpu"))]
+    if decoded.format() == Pixel::VIDEOTOOLBOX && !is_hw_frame(decoded) {
+        let t0 = counters.map(|_| Instant::now());
+        vt_async::transfer(decoded, sw_frame)?;
+        if let Some((c, t0)) = counters.zip(t0) {
+            c.add_hw_transfer(t0.elapsed());
+        }
+        return Ok(sw_frame);
+    }
     if is_hw_frame(decoded) {
         profile_scope!("hw_transfer");
         let t0 = counters.map(|_| Instant::now());
