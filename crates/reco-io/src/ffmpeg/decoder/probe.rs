@@ -313,7 +313,7 @@ pub(super) fn recording_metadata_from_context(
     })
 }
 
-/// Require a closed-GOP IDR as the first VCL NAL. A zero length field width denotes Annex B.
+/// Require at least one VCL NAL and only closed-GOP IDR slices. A zero length field width denotes Annex B.
 pub(super) fn packet_starts_with_irap(
     packet: &ffi::AVPacket,
     is_hevc: bool,
@@ -324,23 +324,33 @@ pub(super) fn packet_starts_with_irap(
     }
     // SAFETY: `packet` owns `size` initialized bytes for this call.
     let mut bytes = unsafe { std::slice::from_raw_parts(packet.data, packet.size as usize) };
-    let is_idr = |nal: &[u8]| {
+    // A bogus IDR header can precede the real non-IDR slice in a recovery packet.
+    let mut saw_idr = false;
+    let mut valid_nal = |nal: &[u8]| {
         if nal.is_empty() || nal[0] & 0x80 != 0 {
-            return Some(false);
+            return false;
         }
         if is_hevc {
             if nal.len() < 2 || nal[1] & 7 == 0 {
-                return Some(false);
+                return false;
             }
             let kind = nal[0] >> 1;
-            (kind <= 31).then_some(matches!(kind, 19 | 20) && nal.len() > 2)
+            if kind > 31 {
+                return true;
+            }
+            let base_layer = nal[0] & 1 == 0 && nal[1] & 0xf8 == 0;
+            if !matches!(kind, 19 | 20) || !base_layer || nal.len() == 2 {
+                return false;
+            }
         } else {
             match nal[0] & 31 {
-                5 => Some(nal.len() > 1),
-                1..=4 | 19..=21 => Some(false),
-                _ => None,
+                5 if nal[0] & 0x60 != 0 && nal.len() > 1 => {}
+                1..=5 | 19..=21 => return false,
+                _ => return true,
             }
         }
+        saw_idr = true;
+        true
     };
     if nal_length == 0 {
         // Both Annex B start codes end in 00 00 01.
@@ -360,26 +370,26 @@ pub(super) fn packet_starts_with_irap(
             while let Some(rest) = nal.strip_suffix(&[0]) {
                 nal = rest;
             }
-            if let Some(idr) = is_idr(nal) {
-                return idr;
+            if !valid_nal(nal) {
+                return false;
             }
             start = end;
         }
-        return false;
+        return saw_idr;
     }
     while bytes.len() > nal_length {
         let size = bytes[..nal_length]
             .iter()
             .fold(0usize, |v, &b| (v << 8) | b as usize);
         if size == 0 || size > bytes.len() - nal_length {
-            break;
+            return false;
         }
-        if let Some(idr) = is_idr(&bytes[nal_length..nal_length + size]) {
-            return idr;
+        if !valid_nal(&bytes[nal_length..nal_length + size]) {
+            return false;
         }
         bytes = &bytes[nal_length + size..];
     }
-    false
+    saw_idr && bytes.is_empty()
 }
 
 /// Return the codec and NAL length field width for AVC/HEVC, including Annex B.
@@ -594,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn annex_b_requires_first_vcl_to_be_idr() {
+    fn annex_b_requires_only_idr_slices() {
         let avc = |data: &[u8]| starts_with_idr(data, false, 0);
         assert!(avc(&[
             0, 0, 0, 1, 9, 0, 0, 1, 7, 0, 0, 1, 8, 0, 0, 1, 0x65, 1
@@ -609,12 +619,31 @@ mod tests {
     }
 
     #[test]
-    fn malformed_nal_cannot_establish_idr() {
+    fn avc_idr_requires_reference_and_no_conflicting_slices() {
+        for header in [0x05, 0x25, 0x45, 0x65] {
+            for (width, prefix) in [(0, &[0, 0, 1][..]), (1, &[2])] {
+                let idr = [prefix, &[header, 1]].concat();
+                assert_eq!(starts_with_idr(&idr, false, width), header != 0x05);
+                for kind in 1..=4 {
+                    let packet = [&idr[..], prefix, &[0x40 | kind, 1]].concat();
+                    assert!(!starts_with_idr(&packet, false, width));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_or_conflicting_nal_rejects_entire_packet() {
         for (hevc, nal) in [
             (false, &[0xe5, 1][..]),
+            (false, &[0x05, 1]),
             (false, &[0x86, 1]),
             (false, &[0x65]),
             (true, &[0x80 | 38, 1, 1]),
+            (true, &[0x28, 0x09, 1]),
+            (true, &[0x29, 1, 1]),
+            (true, &[2, 1, 1]),
+            (true, &[42, 1, 1]),
             (true, &[38, 0, 1]),
             (true, &[78, 0, 1]),
             (true, &[38]),
@@ -628,10 +657,18 @@ mod tests {
             ] {
                 assert!(starts_with_idr(&[next, idr].concat(), hevc, width));
                 assert!(!starts_with_idr(&[first, nal].concat(), hevc, width));
-                let packet = [first, nal, next, idr].concat();
-                assert!(!starts_with_idr(&packet, hevc, width));
+                for packet in [[first, nal, next, idr], [next, idr, first, nal]] {
+                    assert!(!starts_with_idr(&packet.concat(), hevc, width));
+                }
             }
         }
+    }
+
+    #[test]
+    fn length_prefixed_idr_requires_complete_packet() {
+        assert!(starts_with_idr(&[2, 0x65, 1, 2, 0x65, 2], false, 1));
+        assert!(!starts_with_idr(&[2, 0x65, 1, 2, 0x65], false, 1));
+        assert!(!starts_with_idr(&[2, 0x65, 1, 0], false, 1));
     }
 
     #[test]

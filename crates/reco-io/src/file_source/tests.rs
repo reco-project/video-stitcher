@@ -926,14 +926,13 @@ fn write_h264_chapter(
     );
 }
 
-fn check_avi_chain(segments: Vec<std::path::PathBuf>, target: usize, count: usize) {
+fn check_exact_seeks(segments: Vec<std::path::PathBuf>, target: usize) -> usize {
     let inputs = [FileInput::from_segments(segments).unwrap()];
     let (_, expected) = drain_sequential_oracle(&inputs, FrameSync::ZERO);
-    assert_eq!(expected.len(), count);
     // EOF teaches the source the actual chapter lengths, enabling indexed seeks.
     let mut drained = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
     while drained.next_frame().unwrap().is_some() {}
-    for index in [target, count] {
+    for index in [target, expected.len()] {
         let mut fresh = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
         for src in [&mut fresh, &mut drained] {
             src.seek_exact(index as u64).unwrap();
@@ -944,6 +943,7 @@ fn check_avi_chain(segments: Vec<std::path::PathBuf>, target: usize, count: usiz
             );
         }
     }
+    expected.len()
 }
 
 fn write_recovery_avi(dir: &std::path::Path) -> [std::path::PathBuf; 2] {
@@ -973,21 +973,65 @@ fn avi_chain_trimmed_at_annex_b_recovery_point() {
     // The first six packets of the trim precede recovery and yield no frames.
     assert!(!crate::ffmpeg::decoder::probe_first_packet_is_irap(&trim));
     assert!(crate::ffmpeg::decoder::probe_first_packet_is_irap(&base));
-    check_avi_chain(vec![trim, base], 80, 64 + 120);
+    assert_eq!(check_exact_seeks(vec![trim, base], 80), 64 + 120);
 }
 
 #[test]
-fn avi_chain_forbidden_bit_cannot_turn_recovery_sei_into_idr() {
+fn avi_chain_recovery_sei_cannot_fake_idr() {
     let dir = tempfile::tempdir().unwrap();
     let [trim, base] = write_recovery_avi(dir.path());
     let mut data = std::fs::read(&trim).unwrap();
-    // In the first packet, set forbidden_zero_bit and give the recovery SEI type 5.
+    // The recovery SEI precedes a non-IDR slice in the same packet.
     let sei = data.windows(4).position(|w| w == [0, 0, 1, 6]).unwrap() + 3;
-    data[sei] = 0xe5;
-    std::fs::write(&trim, data).unwrap();
-    let meta = crate::ffmpeg::decoder::probe_recording(&trim).unwrap();
-    assert_eq!(meta.exact_frames, None);
-    check_avi_chain(vec![trim, base], 80, 49 + 120);
+    for header in [0x05, 0x65, 0xe5] {
+        data[sei] = header;
+        std::fs::write(&trim, &data).unwrap();
+        let meta = crate::ffmpeg::decoder::probe_recording(&trim).unwrap();
+        assert_eq!(meta.exact_frames, None, "header {header:#x}");
+        assert_eq!(
+            check_exact_seeks(vec![trim.clone(), base.clone()], 80),
+            49 + 120
+        );
+    }
+}
+
+#[test]
+fn hevc_non_base_layer_idr_cannot_establish_exact_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hevc.mp4");
+    write_indexed(
+        &path,
+        "libx265",
+        120,
+        30,
+        0,
+        &[("x265-params", "log-level=error:open-gop=0:scenecut=0")],
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    let exact_frames = || {
+        crate::ffmpeg::decoder::probe_recording(&path)
+            .unwrap()
+            .exact_frames
+    };
+    assert_eq!(exact_frames(), Some(120));
+    let mut data = std::fs::read(&path).unwrap();
+    let first = ffmpeg_next::format::input(&path)
+        .unwrap()
+        .packets()
+        .next()
+        .unwrap()
+        .1;
+    let idr = first.position() as usize + 4;
+    assert_eq!(data[idr..idr + 2], [0x28, 1]);
+    data[idr + 1] = 0x09;
+    std::fs::write(&path, data).unwrap();
+    assert_eq!(exact_frames(), None);
+    // FFmpeg may discard just the IDR or the entire first GOP.
+    assert!(matches!(check_exact_seeks(vec![path], 80), 119 | 90));
 }
 
 #[test]
@@ -1033,7 +1077,7 @@ fn avi_chain_missing_final_chunk_payload() {
     assert_eq!(exact(&avi), Some(2));
     // Leave only the second chunk's eight-byte header.
     assert_eq!(exact(&avi[..avi.len() - 6]), None);
-    check_avi_chain(vec![path.clone(), path], 1, 2);
+    assert_eq!(check_exact_seeks(vec![path.clone(), path], 1), 2);
 }
 
 #[test]
