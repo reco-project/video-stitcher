@@ -1188,8 +1188,8 @@ fn chapter_rate_checks_vfr_beyond_a_constant_prefix() {
     for ext in ["mp4", "mov"] {
         for timescale in ["60", "15360"] {
             let path = dir.path().join(format!("prefix.{ext}"));
-            // Cover both the first sampling window and the entire probe budget.
-            for (frames, prefix) in [(120, 16), (600, 256)] {
+            // The sample may end before, just after, or well into the slower cadence.
+            for (frames, prefix) in [(120, 16), (600, 256), (600, 254), (600, 170)] {
                 write_vfr_with_pts(&path, timescale, frames, |i| match i as i64 {
                     n if n <= prefix => n,
                     n if n <= 2 * prefix => 3 * n - 2 * prefix,
@@ -1205,6 +1205,12 @@ fn chapter_rate_checks_vfr_beyond_a_constant_prefix() {
 fn chapter_rate_preserves_cadence_across_a_quantized_gap() {
     let dir = tempfile::tempdir().unwrap();
     for (ext, timescale, frames, fps) in [
+        ("mp4", Some("30"), 30, 30),
+        ("mp4", Some("60"), 60, 60),
+        ("mp4", Some("30"), 400, 30),
+        ("mp4", Some("15360"), 400, 30),
+        ("mov", Some("30"), 30, 30),
+        ("mov", Some("60"), 60, 60),
         ("mp4", Some("15360"), 30, 30),
         ("mp4", Some("1000"), 30, 30),
         ("mkv", None, 30, 30),
@@ -1212,6 +1218,8 @@ fn chapter_rate_preserves_cadence_across_a_quantized_gap() {
         ("mkv", None, 6, 60),
     ] {
         let path = dir.path().join(format!("gap.{ext}"));
+        // Keep the gap in the first sample even when the probe stops before EOF.
+        let gap_at = (frames / 2).min(15);
         write_indexed(
             &path,
             "libx264",
@@ -1224,7 +1232,7 @@ fn chapter_rate_preserves_cadence_across_a_quantized_gap() {
                 .as_slice(),
             (1, fps),
             (fps, 1),
-            |i| i as i64 + i64::from(i >= frames / 2),
+            |i| i as i64 + i64::from(i >= gap_at),
             0,
         );
         check_chapter_rate(&dir.path().join("first.mp4"), &path, fps, fps - 1);

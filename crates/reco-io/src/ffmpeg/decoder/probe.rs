@@ -507,23 +507,23 @@ impl FrameGrid {
 
     // Anchor every timestamp to the first so rounding cannot accumulate
     // across a lost packet or disguise a change of cadence.
-    fn has_single_gap(&self, pts: &[i64]) -> bool {
+    fn single_gap(&self, pts: &[i64]) -> Option<i128> {
         if pts.len() < 4 || self.period < self.divisor {
-            return false;
+            return None;
         }
         let mut previous = 0;
-        let mut gap = false;
+        let mut gap = None;
         for &ts in &pts[1..] {
             let elapsed = ts.abs_diff(pts[0]);
             let frame = (i128::from(elapsed) * self.divisor + self.period / 2) / self.period;
             if frame <= previous || !self.matches(frame, elapsed) {
-                return false;
+                return None;
             }
             if frame > previous + 1 {
-                if gap {
-                    return false;
+                if gap.is_some() {
+                    return None;
                 }
-                gap = true;
+                gap = Some(frame - previous - 1);
             }
             previous = frame;
         }
@@ -638,17 +638,15 @@ fn packet_frame_rate(
         candidates.retain(fits);
         // Even unanimous metadata may be stale. Two rates half an fps apart
         // must drift by two ticks before their rounding ranges are disjoint.
-        if let [rate] = candidates.as_slice() {
+        let decisive = if let [rate] = candidates.as_slice() {
             let fps = f64::from(*rate);
-            // A constant prefix can disagree with the full movie's average.
-            if average.is_none_or(|avg| (f64::from(avg) - fps).abs() <= FPS_TOLERANCE)
+            average.is_none_or(|avg| (f64::from(avg) - fps).abs() <= FPS_TOLERANCE)
                 && intervals as f64 * (1.0 / fps - 1.0 / (fps + FPS_TOLERANCE))
                     >= 2.0 * f64::from(tb)
-            {
-                return Resolved(Some(*rate));
-            }
-        }
-        if eof || window == MAX_FRAMES || packets.is_empty() {
+        } else {
+            false
+        };
+        if decisive || eof || window == MAX_FRAMES || packets.is_empty() {
             // Without independent timing, a nominal rate may just reflect
             // rounded PTS. Each endpoint can be off by half a tick.
             if codec.is_none() && average.is_none() {
@@ -658,16 +656,35 @@ fn packet_frame_rate(
                     return Resolved(None);
                 }
             }
+            // A partial sample can end anywhere in a cadence change, even
+            // just one interval into it. Check both explanations against the
+            // full duration, including the missing frames for an isolated gap.
+            let matches_stream = |grid: &FrameGrid, missing: i128| {
+                let frames = stream.frames();
+                let ticks = stream.duration();
+                frames >= pts.len() as i64
+                    && ticks > 0
+                    && grid.matches(i128::from(frames) + missing, ticks as u64)
+            };
+            let full_average =
+                average.filter(|&avg| !eof && matches_stream(&FrameGrid::new(tb, avg), 0));
+            let explains_gap = |rate| {
+                let grid = FrameGrid::new(tb, rate);
+                grid.single_gap(complete)
+                    .is_some_and(|missing| eof || matches_stream(&grid, missing))
+            };
             if let Some(&rate) = candidates.first() {
-                // A constant prefix may fill the sample. Trust a conflicting
-                // average only when the full stream count and duration agree.
-                if !eof
-                    && let Some(avg) = average
+                // With one tick per frame a dropped frame can also fit a
+                // fractional average within the timestamp rounding tolerance.
+                let grid = FrameGrid::new(tb, rate);
+                if Some(rate) == average
+                    && grid.period % grid.divisor != 0
+                    && let Some(codec) = codec.filter(|&r| r != rate && explains_gap(r))
+                {
+                    return Resolved(Some(codec));
+                }
+                if let Some(avg) = full_average
                     && (f64::from(avg) - f64::from(rate)).abs() > FPS_TOLERANCE
-                    && stream.frames() >= pts.len() as i64
-                    && stream.duration() > 0
-                    && FrameGrid::new(tb, avg)
-                        .matches(i128::from(stream.frames()), stream.duration() as u64)
                 {
                     return Resolved(Some(avg));
                 }
@@ -676,12 +693,11 @@ fn packet_frame_rate(
             if span == 0 {
                 return Resolved(average);
             }
-            // A gap eliminates every constant candidate, so retry the original
-            // rates in preference order against the one-gap grid.
             if let Some(rate) = rates
                 .into_iter()
                 .flatten()
-                .find(|&rate| FrameGrid::new(tb, rate).has_single_gap(complete))
+                .find(|&rate| explains_gap(rate))
+                .or(full_average)
             {
                 return Resolved(Some(rate));
             }
@@ -754,11 +770,11 @@ mod tests {
     #[test]
     fn quantized_gap_requires_one_skip_and_an_unchanged_grid() {
         let grid = super::FrameGrid::new(ffmpeg::Rational(1, 1000), R30);
-        assert!(grid.has_single_gap(&[0, 33, 133, 167, 200]));
-        assert!(!grid.has_single_gap(&[0, 33, 67, 100, 133]));
-        assert!(!grid.has_single_gap(&[0, 33, 100, 167, 200]));
-        assert!(!grid.has_single_gap(&[0, 33, 100, 135, 167]));
-        assert!(!grid.has_single_gap(&[0, 33, 100, 100, 133]));
+        assert_eq!(grid.single_gap(&[0, 33, 133, 167, 200]), Some(2));
+        assert_eq!(grid.single_gap(&[0, 33, 67, 100, 133]), None);
+        assert_eq!(grid.single_gap(&[0, 33, 100, 167, 200]), None);
+        assert_eq!(grid.single_gap(&[0, 33, 100, 135, 167]), None);
+        assert_eq!(grid.single_gap(&[0, 33, 100, 100, 133]), None);
     }
 
     #[test]
