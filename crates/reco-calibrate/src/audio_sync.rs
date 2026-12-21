@@ -134,14 +134,14 @@ pub(crate) fn estimate_audio_offset(
         return Err(SyncError::EmptyAudio);
     }
     let sr = f64::from(sample_rate);
-    let mut left_f = normalized(left).ok_or(SyncError::NoSignal)?;
-    let mut right_f = normalized(right).ok_or(SyncError::NoSignal)?;
+    let (mut left_f, left_rms) = normalized(left).ok_or(SyncError::NoSignal)?;
+    let (mut right_f, right_rms) = normalized(right).ok_or(SyncError::NoSignal)?;
 
     // Smoothly cap minimum overlap at half the shorter clip (up to 1.0 s) so short
     // clips near 1.0 s always retain a wide background lag window for PSR estimation.
     let min_len = left_f.len().min(right_f.len());
     let min_overlap = (min_len / 2).min(sample_rate as usize).max(1);
-    let peak = gcc_phat_peak(&left_f, &right_f, sr, min_overlap)?;
+    let peak = gcc_phat_peak(&left_f, &right_f, sr, min_overlap, left_rms * right_rms)?;
     if peak.psr < MIN_PSR {
         return Err(SyncError::Ambiguous);
     }
@@ -230,9 +230,9 @@ pub(crate) fn estimate_audio_offset(
         let r0 = ov_r0 + h * half;
         // Recheck the original PCM so each split gets its own taper and
         // spectral leakage checks, independent of the full-window filter.
-        let l_norm = normalized(&left[l0..l0 + half]).ok_or(SyncError::Ambiguous)?;
-        let r_norm = normalized(&right[r0..r0 + half]).ok_or(SyncError::Ambiguous)?;
-        let sub = gcc_phat_peak(&l_norm, &r_norm, sr, 1)?;
+        let (l_norm, l_rms) = normalized(&left[l0..l0 + half]).ok_or(SyncError::Ambiguous)?;
+        let (r_norm, r_rms) = normalized(&right[r0..r0 + half]).ok_or(SyncError::Ambiguous)?;
+        let sub = gcc_phat_peak(&l_norm, &r_norm, sr, 1, l_rms * r_rms)?;
         if sub.psr < min_split_psr || sub.lag.unsigned_abs() > tol {
             return Err(SyncError::Ambiguous);
         }
@@ -268,7 +268,7 @@ pub(crate) fn estimate_audio_offset(
         // A click train can win both splits at the same wrong lag. Remove
         // outliers before filtering so their ringing cannot confirm the peak.
         let suppress = |samples: &[f32]| {
-            let mut pcm = normalized(samples)?;
+            let (mut pcm, _) = normalized(samples)?;
             let clicks: Vec<_> = (0..pcm.len())
                 .filter_map(|i| click_range(&pcm, i))
                 .collect();
@@ -279,7 +279,7 @@ pub(crate) fn estimate_audio_offset(
         };
         let x = suppress(left).ok_or(SyncError::Ambiguous)?;
         let y = suppress(right).ok_or(SyncError::Ambiguous)?;
-        let clean = gcc_phat_peak(&x, &y, sr, min_overlap)?;
+        let clean = gcc_phat_peak(&x, &y, sr, min_overlap, left_rms * right_rms)?;
         if clean.psr < MIN_PSR || (clean.lag - peak.lag).abs() > radius {
             return Err(SyncError::Ambiguous);
         }
@@ -648,14 +648,14 @@ fn click_range(pcm: &[f64], start: usize) -> Option<std::ops::Range<usize>> {
         .map(|end| start..end)
 }
 
-fn normalized(samples: &[f32]) -> Option<Vec<f64>> {
+fn normalized(samples: &[f32]) -> Option<(Vec<f64>, f64)> {
     let mut v: Vec<_> = samples.iter().map(|&s| f64::from(s)).collect();
     let n = v.len() as f64;
     let mean = v.iter().sum::<f64>() / n;
     let std = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt();
     if std > 1e-10 {
         v.iter_mut().for_each(|x| *x = (*x - mean) / std);
-        Some(v)
+        Some((v, std))
     } else {
         None
     }
@@ -768,6 +768,7 @@ fn gcc_phat_peak(
     right: &[f64],
     sr: f64,
     min_overlap: usize,
+    input_power: f64,
 ) -> Result<Peak, SyncError> {
     let min_len = left
         .len()
@@ -819,8 +820,15 @@ fn gcc_phat_peak(
     }
     // Whitening can turn leakage from a below-band tone into a sharp peak.
     // The FFT is unscaled and one-sided, and both inputs have unit variance.
-    let full_power = fft_len as f64 * (left.len() as f64 * right.len() as f64).sqrt();
-    let min_power = 0.5 * MIN_BAND_POWER_RATIO * full_power;
+    let full_power = 0.5 * fft_len as f64 * (left.len() as f64 * right.len() as f64).sqrt();
+    // Discount shared rumble an octave below the passband, but never
+    // lower the threshold through the noise floor of 16-bit PCM.
+    let rumble = (1..k_lo / 2)
+        .map(|k| (l_spec[k].norm_sqr() * r_spec[k].norm_sqr()).sqrt())
+        .sum::<f64>();
+    let quantization = (1.0 / 32768.0_f64).powi(2) / input_power;
+    let min_power = (MIN_BAND_POWER_RATIO * (full_power - rumble))
+        .max(quantization.min(MIN_BAND_POWER_RATIO) * full_power);
     if band_power < min_power {
         return Err(SyncError::Ambiguous);
     }
@@ -1138,14 +1146,19 @@ mod tests {
 
     #[test]
     fn independent_harmonics_and_out_of_band_tones_do_not_mask_broadband_audio() {
-        for (left_hz, right_hz) in [(50.0, 50.0), (6000.0, 6400.0), (1500.0, 3000.0)] {
+        for (left_hz, right_hz, gain) in [
+            (50.0, 50.0, 0.01),
+            (50.0, 50.0, 0.1),
+            (6000.0, 6400.0, 0.1),
+            (1500.0, 3000.0, 0.1),
+        ] {
             let mut left = prng_audio(48_000, 32);
             let mut right = left.clone();
             right.rotate_right(3600);
             for (audio, hz, phase) in [(&mut left, left_hz, 0.0), (&mut right, right_hz, 1.2)] {
                 for (i, sample) in audio.iter_mut().enumerate() {
                     let angle = std::f64::consts::TAU * hz * i as f64 / 16_000.0;
-                    *sample = 0.1 * *sample + (angle + phase).sin() as f32;
+                    *sample = gain * *sample + (angle + phase).sin() as f32;
                 }
             }
             let result = estimate_audio_offset(&left, &right, 16_000).unwrap();
@@ -1831,11 +1844,18 @@ mod tests {
 
     #[test]
     fn quantized_tones_below_the_passband_have_no_unique_offset() {
-        for hz in [120.0, 280.0, 290.0, 295.0] {
+        for (hz, amplitude) in [
+            (49.9, 100.0),
+            (50.0, 20_000.0),
+            (120.0, 20_000.0),
+            (280.0, 20_000.0),
+            (290.0, 20_000.0),
+            (295.0, 20_000.0),
+        ] {
             let tone: Vec<_> = (0..19_200)
                 .map(|i| {
                     let phase = std::f64::consts::TAU * hz * f64::from(i) / 16_000.0;
-                    (20_000.0 * phase.sin()).round() as f32 / 32768.0
+                    (amplitude * phase.sin()).round() as f32 / 32768.0
                 })
                 .collect();
             for ms in [500, 600, 750, 1000, 1200] {
@@ -1861,7 +1881,7 @@ mod tests {
         // Only the two lags at ±241 lie outside the 240-sample guard band.
         let signal: Vec<_> = prng_audio(482, 42).into_iter().map(f64::from).collect();
         assert!(matches!(
-            gcc_phat_peak(&signal, &signal, 16_000.0, 241),
+            gcc_phat_peak(&signal, &signal, 16_000.0, 241, 1.0),
             Err(SyncError::Ambiguous)
         ));
 
