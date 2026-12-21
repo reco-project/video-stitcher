@@ -324,13 +324,19 @@ pub(super) fn packet_starts_with_irap(
     }
     // SAFETY: `packet` owns `size` initialized bytes for this call.
     let mut bytes = unsafe { std::slice::from_raw_parts(packet.data, packet.size as usize) };
-    let is_idr = |header: u8| {
+    let is_idr = |nal: &[u8]| {
+        if nal.is_empty() || nal[0] & 0x80 != 0 {
+            return Some(false);
+        }
         if is_hevc {
-            let kind = (header >> 1) & 0x3f;
-            (kind <= 31).then_some(matches!(kind, 19 | 20))
+            if nal.len() < 2 || nal[1] & 7 == 0 {
+                return Some(false);
+            }
+            let kind = nal[0] >> 1;
+            (kind <= 31).then_some(matches!(kind, 19 | 20) && nal.len() > 2)
         } else {
-            match header & 31 {
-                5 => Some(true),
+            match nal[0] & 31 {
+                5 => Some(nal.len() > 1),
                 1..=4 | 19..=21 => Some(false),
                 _ => None,
             }
@@ -338,11 +344,28 @@ pub(super) fn packet_starts_with_irap(
     };
     if nal_length == 0 {
         // Both Annex B start codes end in 00 00 01.
-        return bytes
-            .windows(4)
-            .filter(|w| w.starts_with(&[0, 0, 1]))
-            .find_map(|w| is_idr(w[3]))
-            .unwrap_or(false);
+        let mut starts = bytes
+            .windows(3)
+            .enumerate()
+            .filter_map(|(i, w)| (w == [0, 0, 1]).then_some(i));
+        let Some(mut start) = starts.next() else {
+            return false;
+        };
+        if bytes[..start].iter().any(|&b| b != 0) {
+            return false;
+        }
+        for end in starts.chain([bytes.len()]) {
+            let mut nal = &bytes[start + 3..end];
+            // Exclude trailing_zero_8bits and the extra zero of a four-byte start code.
+            while let Some(rest) = nal.strip_suffix(&[0]) {
+                nal = rest;
+            }
+            if let Some(idr) = is_idr(nal) {
+                return idr;
+            }
+            start = end;
+        }
+        return false;
     }
     while bytes.len() > nal_length {
         let size = bytes[..nal_length]
@@ -351,7 +374,7 @@ pub(super) fn packet_starts_with_irap(
         if size == 0 || size > bytes.len() - nal_length {
             break;
         }
-        if let Some(idr) = is_idr(bytes[nal_length]) {
+        if let Some(idr) = is_idr(&bytes[nal_length..nal_length + size]) {
             return idr;
         }
         bytes = &bytes[nal_length + size..];
@@ -563,23 +586,52 @@ mod tests {
     const NTSC: ffmpeg::Rational = ffmpeg::Rational(30000, 1001);
     const UNSET: ffmpeg::Rational = ffmpeg::Rational(0, 0);
 
+    fn starts_with_idr(data: &[u8], hevc: bool, length: usize) -> bool {
+        use ffmpeg::packet::Ref as _;
+        let packet = ffmpeg::Packet::copy(data);
+        // SAFETY: the copied packet is live for this call.
+        super::packet_starts_with_irap(unsafe { &*packet.as_ptr() }, hevc, length)
+    }
+
     #[test]
     fn annex_b_requires_first_vcl_to_be_idr() {
-        use ffmpeg::packet::Ref as _;
-        let starts_with_idr = |data: &[u8], hevc| {
-            let packet = ffmpeg::Packet::copy(data);
-            // SAFETY: the copied packet is live for this call.
-            super::packet_starts_with_irap(unsafe { &*packet.as_ptr() }, hevc, 0)
-        };
-        let avc = |data: &[u8]| starts_with_idr(data, false);
-        assert!(avc(&[0, 0, 0, 1, 9, 0, 0, 1, 7, 0, 0, 1, 8, 0, 0, 1, 0x65]));
-        assert!(!avc(&[0, 0, 1, 6, 0, 0, 0, 1, 0x41, 0, 0, 1, 0x65]));
+        let avc = |data: &[u8]| starts_with_idr(data, false, 0);
+        assert!(avc(&[
+            0, 0, 0, 1, 9, 0, 0, 1, 7, 0, 0, 1, 8, 0, 0, 1, 0x65, 1
+        ]));
+        assert!(!avc(&[0, 0, 1, 6, 0, 0, 0, 1, 0x41, 1, 0, 0, 1, 0x65, 1]));
         assert!(!avc(&[0, 0, 1, 7, 0, 0, 1]));
         for kind in [1, 16, 17, 18, 19, 20, 21] {
-            let packet = [0, 0, 1, 78, 1, 0, 0, 0, 1, kind << 1, 1, 0, 0, 1, 38, 1];
-            assert_eq!(starts_with_idr(&packet, true), matches!(kind, 19 | 20));
+            let packet = [0, 0, 1, 78, 1, 0, 0, 1, kind << 1, 1, 1, 0, 0, 1, 38, 1, 1];
+            assert_eq!(starts_with_idr(&packet, true, 0), matches!(kind, 19 | 20));
         }
-        assert!(!starts_with_idr(&[0, 0, 1, 64, 1], true));
+        assert!(!starts_with_idr(&[0, 0, 1, 64, 1], true, 0));
+    }
+
+    #[test]
+    fn malformed_nal_cannot_establish_idr() {
+        for (hevc, nal) in [
+            (false, &[0xe5, 1][..]),
+            (false, &[0x86, 1]),
+            (false, &[0x65]),
+            (true, &[0x80 | 38, 1, 1]),
+            (true, &[38, 0, 1]),
+            (true, &[78, 0, 1]),
+            (true, &[38]),
+            (true, &[38, 1]),
+        ] {
+            let idr = if hevc { &[38, 1, 1][..] } else { &[0x65, 1] };
+            let start = &[0, 0, 0, 1][..];
+            for (width, first, next) in [
+                (0, start, start),
+                (1, &[nal.len() as u8], &[idr.len() as u8]),
+            ] {
+                assert!(starts_with_idr(&[next, idr].concat(), hevc, width));
+                assert!(!starts_with_idr(&[first, nal].concat(), hevc, width));
+                let packet = [first, nal, next, idr].concat();
+                assert!(!starts_with_idr(&packet, hevc, width));
+            }
+        }
     }
 
     #[test]

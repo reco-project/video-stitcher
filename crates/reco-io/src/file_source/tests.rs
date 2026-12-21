@@ -930,25 +930,28 @@ fn check_avi_chain(segments: Vec<std::path::PathBuf>, target: usize, count: usiz
     let inputs = [FileInput::from_segments(segments).unwrap()];
     let (_, expected) = drain_sequential_oracle(&inputs, FrameSync::ZERO);
     assert_eq!(expected.len(), count);
+    // EOF teaches the source the actual chapter lengths, enabling indexed seeks.
+    let mut drained = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    while drained.next_frame().unwrap().is_some() {}
     for index in [target, count] {
-        let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
-        src.seek_exact(index as u64).unwrap();
-        let frame = src.next_frame().unwrap();
-        assert!(
-            frame.as_ref().map(snapshot_yuv420p).as_ref() == expected.get(index),
-            "exact seek differs at frame {index}"
-        );
+        let mut fresh = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        for src in [&mut fresh, &mut drained] {
+            src.seek_exact(index as u64).unwrap();
+            let frame = src.next_frame().unwrap();
+            assert!(
+                frame.as_ref().map(snapshot_yuv420p).as_ref() == expected.get(index),
+                "exact seek differs at frame {index}"
+            );
+        }
     }
 }
 
-#[test]
-fn avi_chain_trimmed_at_annex_b_recovery_point() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("base.avi");
-    let trim = dir.path().join("trim.avi");
+fn write_recovery_avi(dir: &std::path::Path) -> [std::path::PathBuf; 2] {
+    let base = dir.join("base.avi");
+    let trim = dir.join("trim.avi");
     let ffmpeg = |args: &str| {
         let status = std::process::Command::new("ffmpeg")
-            .current_dir(dir.path())
+            .current_dir(dir)
             .args(["-v", "error"])
             .args(args.split_ascii_whitespace())
             .status()
@@ -960,10 +963,31 @@ fn avi_chain_trimmed_at_annex_b_recovery_point() {
             -x264-params intra-refresh=1:keyint=15:scenecut=0:bframes=0:ref=1 base.avi",
     );
     ffmpeg("-ss 0.5 -i base.avi -frames:v 70 -c copy trim.avi");
+    [trim, base]
+}
+
+#[test]
+fn avi_chain_trimmed_at_annex_b_recovery_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let [trim, base] = write_recovery_avi(dir.path());
     // The first six packets of the trim precede recovery and yield no frames.
     assert!(!crate::ffmpeg::decoder::probe_first_packet_is_irap(&trim));
     assert!(crate::ffmpeg::decoder::probe_first_packet_is_irap(&base));
     check_avi_chain(vec![trim, base], 80, 64 + 120);
+}
+
+#[test]
+fn avi_chain_forbidden_bit_cannot_turn_recovery_sei_into_idr() {
+    let dir = tempfile::tempdir().unwrap();
+    let [trim, base] = write_recovery_avi(dir.path());
+    let mut data = std::fs::read(&trim).unwrap();
+    // In the first packet, set forbidden_zero_bit and give the recovery SEI type 5.
+    let sei = data.windows(4).position(|w| w == [0, 0, 1, 6]).unwrap() + 3;
+    data[sei] = 0xe5;
+    std::fs::write(&trim, data).unwrap();
+    let meta = crate::ffmpeg::decoder::probe_recording(&trim).unwrap();
+    assert_eq!(meta.exact_frames, None);
+    check_avi_chain(vec![trim, base], 80, 49 + 120);
 }
 
 #[test]
