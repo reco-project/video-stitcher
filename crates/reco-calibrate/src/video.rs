@@ -394,6 +394,11 @@ fn resolve_audio_clock(
     if late_l >= first_probe.time_secs + 40.0 {
         // A displaced endpoint can cancel real drift even at high confidence.
         let late = drift_probe(late_l, "late drift check")?;
+        // A displaced midpoint can suppress a short-baseline slope even
+        // when the endpoints move by more than half a frame. Give another
+        // independent window a chance to confirm drift before settling.
+        let moving_endpoints =
+            late.is_some_and(|p| (p.offset_secs - first_probe.offset_secs).abs() > 0.5 / fps);
         probes.extend(late);
         probes.extend(drift_probe(mid_l, "midpoint drift check")?);
 
@@ -414,6 +419,7 @@ fn resolve_audio_clock(
             }
             if probes.len() >= 3
                 && let Ok(est) = fit(&probes)
+                && (est.drift_ppm != 0.0 || !moving_endpoints)
             {
                 return Ok(est);
             }
@@ -987,6 +993,34 @@ mod tests {
         assert_eq!(starts, [184.0, 107.0]);
         assert!((est.drift_ppm + 120.0).abs() < 1.0, "{est:?}");
         assert_eq!(est.offset_frames_rounded(60.0), -60);
+    }
+
+    #[test]
+    fn displaced_midpoint_needs_a_fourth_probe_before_accepting_zero_drift() {
+        let fps = 30_000.0 / 1001.0;
+        for (ppm, padding) in [(170.0, 128.0), (-180.0, 0.0)] {
+            let probe = |time_secs| DriftProbe {
+                time_secs,
+                offset_secs: 2.225
+                    + padding / 16_000.0
+                    + ppm * 1e-6 * time_secs
+                    + if (89.0..110.0).contains(&time_secs) {
+                        0.012
+                    } else {
+                        0.0
+                    },
+                confidence: 20.0,
+            };
+            let mut starts = Vec::new();
+            let est = resolve_audio_clock(probe(28.9), 158.0, fps, |left, _| {
+                starts.push(left);
+                Ok(Some(probe(left + 7.5)))
+            })
+            .unwrap();
+            assert_eq!(starts, [158.0, 93.0, 126.0]);
+            assert!((est.drift_ppm - ppm).abs() < 1e-6, "{est:?}");
+            assert_eq!(est.offset_frames_rounded(fps), 67);
+        }
     }
 
     #[test]

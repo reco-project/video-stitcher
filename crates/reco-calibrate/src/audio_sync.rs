@@ -14,8 +14,6 @@ const BANDPASS_HI_HZ: f64 = 5000.0;
 const MIN_PSR: f64 = 6.0;
 /// A near tie outside the ±15 ms guard band needs independent confirmation.
 const MAX_COMPETING_RATIO: f64 = 0.65;
-/// Symmetric peaks this close can be adjacent periods of an impulse train.
-const PERIODIC_TIE_RATIO: f64 = 0.80;
 /// Ignore weak sidelobes even when a loud whistle dominates the PCM energy.
 const MIN_COMPETING_RATIO: f64 = 0.2;
 /// Below this support, phase drift makes waveform ratios unreliable.
@@ -144,6 +142,7 @@ pub(crate) fn estimate_audio_offset(
     }
     let near_tie = peak.competing_ratio >= MAX_COMPETING_RATIO;
     let block_len = (sample_rate as usize / 10).max(2);
+    let symmetric = peak.mirror_ratio >= MIN_COMPETING_RATIO;
     let mut compare_halves = false;
     if peak.competing_ratio >= MIN_COMPETING_RATIO {
         // Harmonic interference can repeat in both microphones without
@@ -155,20 +154,17 @@ pub(crate) fn estimate_audio_offset(
         let secondary = block_correlation(&left_f, &right_f, peak.competing_lag, block_len).abs();
         // Isolated reflections can have substantial waveform support. Demand
         // a wider margin for periodic peaks and strong secondary paths.
-        let contested =
-            near_tie || peak.symmetric_competitor || secondary >= MIN_SECONDARY_CORRELATION;
-        let supported = secondary >= MIN_BLOCK_CORRELATION;
-        if contested || supported {
-            let close = secondary >= MAX_SECONDARY_RATIO * primary;
-            if secondary >= primary || (contested && supported && close) {
-                return Err(SyncError::Ambiguous);
-            }
-            // Drift can weaken both paths, and a boundary impulse can inflate
-            // just one median. Check both cases on matched samples.
-            compare_halves = (peak.symmetric_competitor
-                && peak.competing_ratio >= PERIODIC_TIE_RATIO)
-                || (contested && (primary < MIN_BLOCK_CORRELATION || close));
+        let contested = near_tie || symmetric || secondary >= MIN_SECONDARY_CORRELATION;
+        let close = secondary >= MAX_SECONDARY_RATIO * primary;
+        // Drift can drive both correlations close to zero. Their ordering
+        // alone cannot veto a distinct peak verified in both splits.
+        if secondary >= MIN_BLOCK_CORRELATION && (secondary >= primary || (contested && close)) {
+            return Err(SyncError::Ambiguous);
         }
+        // In a short click train each adjacent period loses a click.
+        // Together the two sidelobes can still rival the winning peak.
+        compare_halves = (symmetric && peak.competing_ratio + peak.mirror_ratio >= 1.0)
+            || (near_tie && (primary < MIN_BLOCK_CORRELATION || close));
     }
 
     // Split the actual overlapping region into two halves and verify both independently
@@ -203,12 +199,13 @@ pub(crate) fn estimate_audio_offset(
             // An arbitrarily small advantage in two noisy halves cannot
             // distinguish adjacent periods of a sparse click train.
             let winner = support(l, l).min(support(r, r));
-            let other = support(l, r);
-            if winner <= other
-                || (near_tie
-                    && (winner < MIN_SPLIT_CORRELATION
-                        || other > MAX_SPLIT_SECONDARY_RATIO * winner))
-            {
+            // The stronger adjacent period can differ between halves.
+            // Swapping the offsets tests the mirror on the same overlap.
+            let mut other = support(l, r);
+            if symmetric {
+                other = other.max(support(r, l));
+            }
+            if winner < MIN_SPLIT_CORRELATION || other > MAX_SPLIT_SECONDARY_RATIO * winner {
                 return Err(SyncError::Ambiguous);
             }
         }
@@ -514,7 +511,7 @@ struct Peak {
     psr: f64,
     competing_ratio: f64,
     competing_lag: i64,
-    symmetric_competitor: bool,
+    mirror_ratio: f64,
 }
 
 /// Bandpass GCC-PHAT-β cross-correlation.
@@ -689,15 +686,18 @@ fn gcc_phat_peak(
     // Sparse periodic clicks can repeat above independent background noise
     // without dominating the energy of either recording.
     let mirror = 2 * best_lag - competing_lag;
-    let symmetric_competitor = (lag_min..=lag_max).contains(&mirror)
-        && corr[idx_for(mirror)] >= MIN_COMPETING_RATIO * peak_val;
+    let mirror_ratio = if (lag_min..=lag_max).contains(&mirror) {
+        corr[idx_for(mirror)] / peak_val
+    } else {
+        0.0
+    };
     Ok(Peak {
         lag: best_lag,
         delta,
         psr,
         competing_ratio: competing / peak_val,
         competing_lag,
-        symmetric_competitor,
+        mirror_ratio,
     })
 }
 
@@ -815,6 +815,28 @@ mod tests {
         right.rotate_right(3600);
         let result = estimate_audio_offset(&left, &right, 16_000).unwrap();
         assert!((result.offset_secs - 0.225).abs() < 0.001, "{result:?}");
+    }
+
+    #[test]
+    fn weak_block_correlations_do_not_veto_a_fast_clock_drift_lock() {
+        // A louder quarter second at the center of a 15 s probe anchors
+        // the phase peak while -450 ppm smears the waveform elsewhere.
+        let mut left = prng_audio(240_120, 45);
+        for sample in &mut left[118_000..122_000] {
+            *sample *= 1.7;
+        }
+        let right = (0..240_000)
+            .map(|i| {
+                let t = f64::from(i) / (1.0 - 450e-6);
+                let j = t as usize;
+                left[j] + (left[j + 1] - left[j]) * t.fract() as f32
+            })
+            .collect::<Vec<_>>();
+        let left = &left[..right.len()];
+        for (a, b, ppm) in [(left, &right[..], -450.0), (&right[..], left, 450.0)] {
+            let result = estimate_audio_offset(a, b, 16_000).unwrap();
+            assert!((result.offset_secs - ppm * 1e-6 * 7.5).abs() < 1.0 / 16_000.0);
+        }
     }
 
     #[test]
@@ -956,6 +978,28 @@ mod tests {
         for i in (1600..left.len()).step_by(3200) {
             left[i] += 50.0;
             right[i + 397] += 50.0;
+        }
+        let result = estimate_audio_offset(&left, &right, 16_000);
+        assert!(matches!(result, Err(SyncError::Ambiguous)), "{result:?}");
+    }
+
+    #[test]
+    fn periodic_impulses_must_beat_both_adjacent_alignments() {
+        let mut left = prng_audio(96_000, 210);
+        let mut right = prng_audio(left.len(), 211);
+        for (i, sample) in right.iter_mut().enumerate() {
+            *sample += 0.25 * left[(i + left.len() - 35_600) % left.len()];
+        }
+        // The mirrored period beats the winner only in the second half.
+        for signal in [&mut left, &mut right] {
+            let mut background = 0.0;
+            for sample in signal.iter_mut() {
+                background = 0.98 * background + *sample;
+                *sample = background;
+            }
+            for i in (1..signal.len()).step_by(3360) {
+                signal[i] += 50.0;
+            }
         }
         let result = estimate_audio_offset(&left, &right, 16_000);
         assert!(matches!(result, Err(SyncError::Ambiguous)), "{result:?}");
