@@ -40,6 +40,7 @@ use crate::types::{CalibrationConfig, CalibrationProgress, CalibrationResult, Ca
 const AUDIO_SYNC_SAMPLE_RATE: u32 = 16_000;
 const INITIAL_LOCK_WINDOW_SECS: f64 = 60.0;
 const DRIFT_PROBE_WINDOW_SECS: f64 = 15.0;
+const END_MARGIN_FRACTION: f64 = 0.05;
 
 /// One source-camera coordinate supplied to [`calibrate_videos`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -336,7 +337,7 @@ fn sync_from_audio(
     let ov_start = (-coarse_offset).max(0.0);
     let ov_end = left_dur.min(right_dur - coarse_offset);
     let common_dur = ov_end - ov_start;
-    let late_l = (ov_end - DRIFT_PROBE_WINDOW_SECS - 0.05 * common_dur).floor();
+    let late_l = (ov_end - DRIFT_PROBE_WINDOW_SECS - END_MARGIN_FRACTION * common_dur).floor();
     let drift_probe = |left: f64, duration: f64, label: &str| {
         let right = (left + coarse_offset).round();
         if left < 0.0 || right < 0.0 || left + duration > left_dur || right + duration > right_dur {
@@ -431,15 +432,17 @@ fn resolve_audio_clock(
             }
         }
         if probes.len() >= 3 {
-            // If both full-size tie-breakers were unavailable, a displaced
-            // midpoint can still make a drifting clock look stationary. A
-            // flat early interval independently confirms a late step.
+            // A displaced midpoint can cancel the early change entirely.
+            // Project both measured changes across the full overlap.
             if probes.len() == 3
                 && let (Some(mid), Some(late)) = (mid, late)
             {
                 let change = |p: DriftProbe| (p.offset_secs - first_probe.offset_secs).abs();
-                if change(mid) > audio_sync::INTERVAL_JITTER_SECS
-                    && change(mid).max(change(late)) > 0.5 / fps
+                // Bound the overlap including the end margin and whole-second seek rounding.
+                let span = (late_l + DRIFT_PROBE_WINDOW_SECS + 1.0) / (1.0 - END_MARGIN_FRACTION);
+                if [mid, late]
+                    .into_iter()
+                    .any(|p| change(p) * span > (p.time_secs - first_probe.time_secs) * 0.5 / fps)
                 {
                     // Prefer the end of the gap, away from the suspect midpoint.
                     const SHORT_WINDOW: f64 = 6.0;
@@ -451,16 +454,23 @@ fn resolve_audio_clock(
                     }
                     let check = drift_probe(left, SHORT_WINDOW, "short drift check")?
                         .ok_or(CalibrateVideosError::TimingRequired)?;
+                    // A step can land on either side of the short window.
+                    // A flat first interval alone cannot distinguish it from drift.
+                    if change(mid) <= audio_sync::INTERVAL_JITTER_SECS
+                        && change(check).min((check.offset_secs - late.offset_secs).abs())
+                            <= audio_sync::INTERVAL_JITTER_SECS
+                        && let Ok(est) = fit(&probes)
+                    {
+                        return Ok(est);
+                    }
                     probes.push(check);
                 }
             }
-            let check_start = match fit(&probes) {
+            let later = match fit(&probes) {
                 Ok(est) => return Ok(est),
-                Err(audio_sync::SyncError::UnconfirmedStart) => true,
-                // Two missing windows left only three measurements. Refit
-                // with independent support before dropping any.
-                Err(_) if probes.len() == 3 => false,
-                Err(_) => return Err(CalibrateVideosError::TimingRequired),
+                Err(audio_sync::SyncError::UnconfirmedStart(est)) => Some(est),
+                // An independent window can resolve competing exclusions.
+                Err(_) => None,
             };
             // Any missing window can put the first quarter in the fit.
             // Bisect the remaining gap instead of sampling it twice.
@@ -471,13 +481,22 @@ fn resolve_audio_clock(
                 (early, mid_l)
             };
             if left < first_end || next - left < DRIFT_PROBE_WINDOW_SECS {
+                // A stationary tail needs no earlier tie-breaker when it
+                // independently confirms the same frame as the initial lock.
+                if let Some(tail) = later
+                    && tail.drift_ppm == 0.0
+                    && let Ok(start) = fit(&probes[..1])
+                    && tail.offset_frames_rounded(fps) == start.offset_frames_rounded(fps)
+                {
+                    return Ok(start);
+                }
                 return Err(CalibrateVideosError::TimingRequired);
             }
             let probe = drift_probe(left, DRIFT_PROBE_WINDOW_SECS, "early drift check")?
                 .filter(|check| probes.iter().all(|p| p.time_secs != check.time_secs))
                 .ok_or(CalibrateVideosError::TimingRequired)?;
             probes.push(probe);
-            if !check_start {
+            if later.is_none() {
                 return fit(&probes).map_err(|_| CalibrateVideosError::TimingRequired);
             }
             // A drifting clock can cross a displaced initial offset at
@@ -852,19 +871,22 @@ mod tests {
             confidence: 20.0,
         };
         let fps = 30_000.0 / 1001.0;
-        // The shortest recordings yield only three usable probes.
         for duration in [108.0, 120.0, 200.0, 205.0, 220.0, 240.0] {
             let late = (0.95 * (duration - start.offset_secs) - DRIFT_PROBE_WINDOW_SECS).floor();
-            let est = resolve_audio_clock(start, late, fps, |left, _, _| {
+            let est = resolve_audio_clock(start, late, fps, |left, window, _| {
                 // At 120 s the tie-breaker straddles the step and fails to lock.
-                if left != late && left < 90.0 && left + DRIFT_PROBE_WINDOW_SECS > 90.0 {
+                if window == DRIFT_PROBE_WINDOW_SECS
+                    && left != late
+                    && left < 90.0
+                    && left + window > 90.0
+                {
                     return Ok(None);
                 }
-                Ok(Some(DriftProbe {
-                    time_secs: left + 7.5,
-                    offset_secs: if left + 7.5 < 90.0 { 2.225067 } else { 2.2055 },
-                    ..start
-                }))
+                let time = left + window / 2.0;
+                Ok(Some(probe(
+                    time,
+                    if time < 90.0 { 2.225067 } else { 2.2055 },
+                )))
             })
             .unwrap();
             assert_eq!(est.offset_frames_rounded(fps), 67, "{duration}: {est:?}");
@@ -1106,28 +1128,85 @@ mod tests {
 
     #[test]
     fn early_probe_can_isolate_a_displaced_midpoint() {
-        // 220 s at +120 ppm with a 128-sample delay from 110 to 131 s.
+        // 220 s at +120 ppm, shifting seconds 110..131 by ±128 samples.
         let fps = 30_000.0 / 1001.0;
-        let est = resolve_audio_clock(probe(28.885878, 2.228243609), 191.0, fps, |left, _, _| {
-            Ok(Some(match left {
-                191.0 => probe(198.376034, 2.248056270),
-                110.0 => probe(117.376308, 2.247384147),
-                151.0 => probe(158.377322, 2.245481251),
-                66.0 => probe(73.383215, 2.233570673),
-                _ => panic!("unexpected probe {left}"),
-            }))
-        })
-        .unwrap();
+        for mid in [
+            probe(117.376308, 2.247384147),
+            probe(117.384308, 2.231384108),
+        ] {
+            let est =
+                resolve_audio_clock(probe(28.885878, 2.228243609), 191.0, fps, |left, _, _| {
+                    Ok(Some(match left {
+                        191.0 => probe(198.376034, 2.248056270),
+                        110.0 => mid,
+                        151.0 => probe(158.377322, 2.245481251),
+                        66.0 => probe(73.383215, 2.233570673),
+                        _ => panic!("unexpected probe {left}"),
+                    }))
+                })
+                .unwrap();
+            assert_eq!(est.offset_frames_rounded(fps), 67);
+            assert!((est.drift_ppm - 121.70).abs() < 0.01, "{est:?}");
+        }
+    }
+
+    #[test]
+    fn stationary_tail_can_confirm_the_same_start_frame_across_a_packet_step() {
+        // 104 s with a 20 ms delay in the first 53 s. No earlier window fits.
+        let fps = 30_000.0 / 1001.0;
+        let resolve = |start, ppm: f64| {
+            resolve_audio_clock(probe(28.877561, start), 81.0, fps, |left, _, _| {
+                let mut p = match left {
+                    81.0 => probe(88.387389, 2.225222248),
+                    55.0 => probe(62.387465, 2.225070413),
+                    74.0 => probe(76.887345, 2.225310870),
+                    _ => panic!("unexpected probe {left}"),
+                };
+                p.offset_secs += p.time_secs * ppm * 1e-6;
+                Ok(Some(p))
+            })
+        };
+        let est = resolve(2.244878893, 0.0).unwrap();
         assert_eq!(est.offset_frames_rounded(fps), 67);
-        assert!((est.drift_ppm - 121.70).abs() < 0.01, "{est:?}");
+        assert_eq!(est.drift_ppm, 0.0);
+        // A different frame or a nonstationary tail still requires confirmation.
+        for result in [resolve(2.265, 0.0), resolve(2.244878893, -250.0)] {
+            assert!(
+                matches!(result, Err(CalibrateVideosError::TimingRequired)),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn subframe_endpoint_change_can_hide_consequential_drift() {
+        let fps = 30_000.0 / 1001.0;
+        for mid in [probe(64.391265, 2.217470550), probe(64.399265, 2.201469273)] {
+            let est =
+                resolve_audio_clock(probe(28.891145, 2.217709772), 85.0, fps, |left, _, _| {
+                    Ok(Some(match left {
+                        85.0 => probe(92.398814, 2.202371681),
+                        57.0 => mid,
+                        78.0 => probe(80.897824, 2.204352516),
+                        _ => panic!("unexpected probe {left}"),
+                    }))
+                })
+                .unwrap();
+            assert_eq!(est.offset_frames_rounded(fps), 67);
+            assert!((est.drift_ppm + 246.21).abs() < 0.01, "{est:?}");
+        }
     }
 
     #[test]
     fn short_gap_confirms_drift_despite_a_displaced_midpoint() {
-        // 108 s at -300 ppm, shifting seconds 60..78 by ±128 samples.
+        // 108 s at -300 ppm, shifting seconds 60..78 by ±128 or +170 samples.
         let fps = 30_000.0 / 1001.0;
         let start = probe(28.892306, 2.215388414);
-        for mid in [probe(64.393642, 2.212716012), probe(64.401642, 2.196715446)] {
+        for mid in [
+            probe(64.393642, 2.212716012),
+            probe(64.401642, 2.196715446),
+            probe(64.392331, 2.215337748),
+        ] {
             for (check, confirmed) in [
                 (Some(probe(80.899918, 2.200164314)), true),
                 (None, false),

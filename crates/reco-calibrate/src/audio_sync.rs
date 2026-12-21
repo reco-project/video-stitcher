@@ -115,7 +115,7 @@ pub(crate) enum SyncError {
     Ambiguous,
     /// Later probes agree, but the initial offset still needs an earlier check.
     #[error("later audio probes conflict with the initial offset")]
-    UnconfirmedStart,
+    UnconfirmedStart(ClockSyncEstimate),
     /// FFT computation failed.
     #[error("FFT error: {0}")]
     FftError(String),
@@ -155,12 +155,13 @@ pub(crate) fn estimate_audio_offset(
     let min_period = i64::from(sample_rate.div_ceil(50)); // 20 ms
     let (ov_l0, ov_r0, ov_len) = overlap_slice(left_f.len(), right_f.len(), peak.lag);
     // Jitter and tapering can push even the strongest harmonic below the
-    // competitor cutoff. Look for repeated coincident spikes in the PCM too.
-    let mut spikes = (0..ov_len)
-        .filter(|&i| isolated_spike(&left_f, ov_l0 + i) && isolated_spike(&right_f, ov_r0 + i));
-    let mut verify_broadband = spikes
+    // competitor cutoff. Look for repeated coincident clicks in the PCM too.
+    let mut clicks = (0..ov_len).filter(|&i| {
+        click_range(&left_f, ov_l0 + i).is_some() && click_range(&right_f, ov_r0 + i).is_some()
+    });
+    let mut verify_broadband = clicks
         .next()
-        .is_some_and(|first| spikes.any(|i| i - first >= min_period as usize));
+        .is_some_and(|first| clicks.any(|i| i - first >= min_period as usize));
     let mut compare_halves = Vec::new();
     if !competitors.is_empty() {
         // Harmonic interference can repeat in both microphones without
@@ -268,11 +269,11 @@ pub(crate) fn estimate_audio_offset(
         // outliers before filtering so their ringing cannot confirm the peak.
         let suppress = |samples: &[f32]| {
             let mut pcm = normalized(samples)?;
-            let spikes: Vec<_> = (0..pcm.len())
-                .filter(|&i| isolated_spike(&pcm, i))
+            let clicks: Vec<_> = (0..pcm.len())
+                .filter_map(|i| click_range(&pcm, i))
                 .collect();
-            for i in spikes {
-                pcm[i] = 0.0;
+            for click in clicks {
+                pcm[click].fill(0.0);
             }
             Some(pcm)
         };
@@ -365,7 +366,7 @@ pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate
     }
     match candidate.or(stationary_exclusion) {
         // Three later windows can all fall after a persistent timing step.
-        Some((0, _)) => Err(SyncError::UnconfirmedStart),
+        Some((0, est)) => Err(SyncError::UnconfirmedStart(est)),
         Some((_, est)) => Ok(est),
         None => Err(SyncError::Ambiguous),
     }
@@ -632,13 +633,19 @@ fn block_correlation(left: &[f64], right: &[f64], lag: i64, block_len: usize) ->
     0.5 * (blocks[(blocks.len() - 1) / 2] + blocks[blocks.len() / 2])
 }
 
-// Normalized PCM has unit RMS. Preserve sustained loud sounds (e.g.
-// clipped whistles) by requiring a sharp excursion from both neighbors.
-fn isolated_spike(pcm: &[f64], i: usize) -> bool {
-    let peak = pcm[i].abs();
-    peak > 5.0
-        && (i == 0 || peak > 3.0 * pcm[i - 1].abs())
-        && (i + 1 == pcm.len() || peak > 3.0 * pcm[i + 1].abs())
+// Normalized PCM has unit RMS. Require quiet flanks around the entire
+// click so zero crossings within a sustained whistle do not split it up.
+fn click_range(pcm: &[f64], start: usize) -> Option<std::ops::Range<usize>> {
+    const MAX_WIDTH: usize = 32; // 2 ms at 16 kHz
+    const FLANK: usize = 4;
+    let peak = pcm[start].abs();
+    let quiet = |samples: &[f64]| samples.iter().all(|s| 3.0 * s.abs() < peak);
+    if peak <= 5.0 || !quiet(&pcm[start.saturating_sub(FLANK)..start]) {
+        return None;
+    }
+    (start + 1..=(start + MAX_WIDTH).min(pcm.len()))
+        .find(|&end| quiet(&pcm[end..(end + FLANK).min(pcm.len())]))
+        .map(|end| start..end)
 }
 
 fn normalized(samples: &[f32]) -> Option<Vec<f64>> {
@@ -1260,26 +1267,28 @@ mod tests {
         // false 397-sample lock, leaving the splits to establish recurrence.
         // Jitter can move the strongest sidelobe to twice the period or
         // spread the evidence across both pairs of sidelobes.
-        for (seconds, seed, period, phases, jitter, shared, amplitude) in [
-            (6, 210, 3360, [1, 1], None, 0.0, 50.0),
-            (6, 95, 3760, [1600, 1997], None, 0.0, 50.0),
-            (6, 95, 3760, [1600, 1997], Some((10, 1)), 0.0, 50.0),
-            (6, 8, 3760, [1600, 1997], Some((10, 2)), 0.1, 50.0),
-            (6, 8, 8000, [1600, 1997], Some((10, 1)), 0.1, 50.0),
-            (6, 5, 3760, [1600, 1997], Some((23, 1)), 0.1, 50.0),
-            (6, 7, 3760, [1600, 1997], Some((23, 1)), 0.1, 125.0),
+        for (seconds, seed, period, phases, jitter, shared, amplitude, width) in [
+            (6, 210, 3360, [1, 1], None, 0.0, 50.0, 1),
+            (6, 95, 3760, [1600, 1997], None, 0.0, 50.0, 1),
+            (6, 95, 3760, [1600, 1997], Some((10, 1)), 0.0, 50.0, 1),
+            (6, 8, 3760, [1600, 1997], Some((10, 2)), 0.1, 50.0, 1),
+            (6, 8, 8000, [1600, 1997], Some((10, 1)), 0.1, 50.0, 1),
+            (6, 5, 3760, [1600, 1997], Some((23, 1)), 0.1, 50.0, 1),
+            (6, 7, 3760, [1600, 1997], Some((23, 1)), 0.1, 125.0, 1),
             // The false lag has some waveform support even after removing
             // the clicks. The independent broadband peak is at 35,600.
-            (6, 1, 16_000, [800, 1197], Some((4, 2)), 0.065, 150.0),
-            (6, 1, 16_000, [320, 717], Some((4, 2)), 0.065, 150.0),
-            (6, 1, 16_000, [8000, 8397], Some((4, 2)), 0.065, 150.0),
-            (5, 2, 32_000, [11_200, 11_597], None, 0.065, 150.0),
-            (5, 2, 32_000, [800, 1197], None, 0.065, 150.0),
-            (5, 2, 32_000, [8000, 8397], None, 0.065, 150.0),
+            (6, 1, 16_000, [800, 1197], Some((4, 2)), 0.065, 150.0, 1),
+            (6, 1, 16_000, [800, 1197], Some((4, 2)), 0.065, 150.0, 2),
+            (6, 1, 16_000, [800, 1197], Some((4, 2)), 0.065, 150.0, 8),
+            (6, 1, 16_000, [320, 717], Some((4, 2)), 0.065, 150.0, 1),
+            (6, 1, 16_000, [8000, 8397], Some((4, 2)), 0.065, 150.0, 1),
+            (5, 2, 32_000, [11_200, 11_597], None, 0.065, 150.0, 1),
+            (5, 2, 32_000, [800, 1197], None, 0.065, 150.0, 1),
+            (5, 2, 32_000, [8000, 8397], None, 0.065, 150.0, 1),
             // Only the second harmonic survives full-window peak selection.
-            (6, 3, 16_000, [1600, 1997], Some((4, 2)), 0.0, 100.0),
+            (6, 3, 16_000, [1600, 1997], Some((4, 2)), 0.0, 100.0, 1),
             // Three clicks in five seconds leave one in the second half.
-            (5, 3, 32_000, [320, 717], None, 0.0, 200.0),
+            (5, 3, 32_000, [320, 717], None, 0.0, 200.0, 1),
         ] {
             let mut left = prng_audio(seconds * 16_000, seed);
             let mut right = prng_audio(left.len(), seed + 1);
@@ -1297,13 +1306,16 @@ mod tests {
                     let delay = jitter
                         .filter(|&(index, _)| k == index)
                         .map_or(0, |(_, delay)| delay);
-                    signal[i + delay] += amplitude;
+                    let start = i + delay;
+                    for sample in &mut signal[start..start + width] {
+                        *sample += amplitude;
+                    }
                 }
             }
             let result = estimate_audio_offset(&left, &right, 16_000);
             assert!(
                 matches!(result, Err(SyncError::Ambiguous)),
-                "{period}, jitter {jitter:?}: {result:?}"
+                "{period}, jitter {jitter:?}, width {width}: {result:?}"
             );
         }
     }
@@ -1502,7 +1514,7 @@ mod tests {
                 if endpoint == 0 {
                     assert!(matches!(
                         fit_clock_drift(&probes),
-                        Err(SyncError::UnconfirmedStart)
+                        Err(SyncError::UnconfirmedStart(_))
                     ));
                     continue;
                 }
@@ -1590,7 +1602,7 @@ mod tests {
         .map(probe);
         assert!(matches!(
             fit_clock_drift(&stationary),
-            Err(SyncError::UnconfirmedStart)
+            Err(SyncError::UnconfirmedStart(tail)) if tail.drift_ppm == 0.0
         ));
         stationary[0].offset_secs = 2.225;
         stationary[1].offset_secs = 2.245;
@@ -1705,7 +1717,7 @@ mod tests {
         });
         let result = fit_clock_drift(&probes);
         assert!(
-            matches!(result, Err(SyncError::UnconfirmedStart)),
+            matches!(result, Err(SyncError::UnconfirmedStart(_))),
             "{result:?}"
         );
     }
