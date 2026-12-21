@@ -6,6 +6,7 @@
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use reco_core::gpu::GpuContext;
 use reco_core::render::{color::YuvColor, renderer::GpuPixelFormat};
@@ -264,15 +265,30 @@ impl NativeDelivery {
         decoder.require_native(self.spec.backend, self.spec.hw_pix_fmt)
     }
 
+    /// Whether nonblocking staging can proceed immediately without waiting on a busy lease pool.
+    pub(crate) fn has_free_slots(&self) -> bool {
+        match &self.kind {
+            #[cfg(target_os = "linux")]
+            DeliveryKind::Cuda { pools, .. } => pools.iter().all(|p| p.has_available()),
+            #[allow(unreachable_patterns)]
+            _ => true,
+        }
+    }
+
     /// Extract and stage one camera's decoded hardware frame for [`crate::FileSource`].
     pub(crate) fn stage_camera(
         &self,
         decoder: &VideoDecoder,
         camera: usize,
         stop: &Cancel,
+        interrupted: Option<&AtomicBool>,
+        nonblocking: bool,
     ) -> Result<Option<StagedCamera>, DecodeError> {
+        if interrupted.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Ok(None);
+        }
         #[cfg(not(target_os = "linux"))]
-        let _ = (camera, stop);
+        let _ = (camera, stop, nonblocking);
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         let _ = decoder;
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -285,15 +301,25 @@ impl NativeDelivery {
             DeliveryKind::Cuda { pools, .. } => {
                 let Some(mut lease) = ({
                     reco_core::profile_scope!("cuda_lease_acquire");
-                    pools[camera].acquire(&stop.signal)
+                    if nonblocking {
+                        pools[camera].try_acquire()
+                    } else {
+                        pools[camera].acquire_with_interrupt(&stop.signal, interrupted)
+                    }
                 }) else {
                     return Ok(None);
                 };
+                if interrupted.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Ok(None);
+                }
                 let frame = decoder
                     .extract_hw_frame()?
                     .into_cuda()
                     .ok_or_else(mismatch)?;
                 cuda_stage(&frame, &mut lease)?;
+                if interrupted.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Ok(None);
+                }
                 Ok(Some(StagedCamera::Cuda(Box::new(lease))))
             }
             #[cfg(target_os = "linux")]

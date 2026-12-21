@@ -16,6 +16,8 @@
 //! Cloning a texture handle or copying a CUDA pointer does not retain the lease.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
 
@@ -65,9 +67,29 @@ impl CudaSlotPool {
         self.0.acquire(stop).map(CudaLease)
     }
 
+    /// Wait for an image until `stop` triggers or `interrupted` becomes `true`.
+    ///
+    /// Never returns a lease once `interrupted` is set (immediately recycling any
+    /// image that arrived concurrently with cancellation).
+    pub fn acquire_with_interrupt(
+        &self,
+        stop: &Receiver<()>,
+        interrupted: Option<&AtomicBool>,
+    ) -> Option<CudaLease> {
+        match interrupted {
+            None => self.acquire(stop),
+            Some(flag) => self.0.acquire_with_interrupt(stop, flag).map(CudaLease),
+        }
+    }
+
     /// Reserve an image immediately, returning None when both images are leased.
     pub fn try_acquire(&self) -> Option<CudaLease> {
         self.0.try_acquire().map(CudaLease)
+    }
+
+    /// Whether at least one slot is currently free without blocking.
+    pub fn has_available(&self) -> bool {
+        !self.0.free.is_empty()
     }
 }
 
@@ -159,6 +181,31 @@ impl<T> SlotPool<T> {
         }
     }
 
+    fn acquire_with_interrupt(
+        self: &Arc<Self>,
+        stop: &Receiver<()>,
+        interrupted: &AtomicBool,
+    ) -> Option<SlotLease<T>> {
+        loop {
+            if interrupted.load(Ordering::Relaxed) {
+                return None;
+            }
+            select_biased! {
+                recv(stop) -> _ => return None,
+                recv(self.free) -> image => {
+                    let Ok(image) = image else { return None; };
+                    let lease = self.lease(image);
+                    if interrupted.load(Ordering::Relaxed) {
+                        drop(lease);
+                        return None;
+                    }
+                    return Some(lease);
+                }
+                default(Duration::from_millis(5)) => {}
+            }
+        }
+    }
+
     fn try_acquire(self: &Arc<Self>) -> Option<SlotLease<T>> {
         self.free.try_recv().ok().map(|image| self.lease(image))
     }
@@ -243,6 +290,33 @@ mod tests {
             assert!(pool.try_acquire().is_none());
         }
         drop(held);
+        assert_available(&pool, [0, 1]);
+    }
+
+    #[test]
+    fn acquire_with_interrupt_wakes_and_rejects_after_cancellation() {
+        let pool = SlotPool::new([0, 1]);
+        let _a = pool.try_acquire().unwrap();
+        let _b = pool.try_acquire().unwrap();
+        let (_stop_tx, stop_rx) = bounded::<()>(0);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let flag = interrupted.clone();
+        let pool_t = pool.clone();
+
+        let handle = thread::spawn(move || pool_t.acquire_with_interrupt(&stop_rx, &flag));
+        thread::sleep(Duration::from_millis(15));
+        interrupted.store(true, Ordering::Relaxed);
+        assert!(
+            handle.join().unwrap().is_none(),
+            "blocked acquire must wake promptly when interrupted becomes true"
+        );
+        drop((_a, _b));
+        let (_stop_tx2, stop_rx2) = bounded::<()>(0);
+        assert!(
+            pool.acquire_with_interrupt(&stop_rx2, &interrupted)
+                .is_none(),
+            "cancelled acquire must not return a lease even when slots are free"
+        );
         assert_available(&pool, [0, 1]);
     }
 

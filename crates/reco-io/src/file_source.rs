@@ -60,6 +60,7 @@ impl FileCodecsTracker {
 pub struct FileSource {
     // Disconnect the stream before joining its coordinator.
     stream: Option<Restartable<AnalysisFrame>>,
+    packet_ring: Option<crate::packet_ring::DualCursorRing>,
     cleanup: DecoderTask,
     inputs: Arc<DecodeInputs>,
     probe: Probe,
@@ -872,6 +873,7 @@ impl FileSource {
         );
         Self {
             stream: None,
+            packet_ring: None,
             cleanup: DecoderTask::default(),
             inputs: Arc::new(DecodeInputs::new(
                 inputs,
@@ -944,7 +946,7 @@ impl FileSource {
         self.inputs.set_interrupted(flag);
     }
 
-    fn estimate_decoder_memory_bytes(&self) -> usize {
+    fn estimate_decoder_memory_bytes(&self, for_packet_ring: bool) -> usize {
         let mut total = 0usize;
         for (idx, &size) in self.probe.info.stream_sizes().iter().enumerate() {
             #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
@@ -991,14 +993,35 @@ impl FileSource {
             }
             let ten_bit = self.probe.is_10bit.get(idx).copied().unwrap_or(false);
             let policy = crate::ffmpeg::decoder::DecodeResourcePolicy::for_backend(backend);
+            // Packet-ring decoders request fewer `extra_hw_frames` than buffered streaming
+            // decoders, which only reduces allocations on guaranteed fixed pools (D3D11VA,
+            // or a verified live fixed `AVHWFramesContext` pool with `initial_pool_size > 0`).
+            // Unprobed or dynamic-pool VAAPI (e.g. FFmpeg 9+) keeps its conservative fallback.
+            #[cfg(feature = "gpu")]
+            let probed_ring_savings = if for_packet_ring {
+                policy.packet_ring_surface_savings()
+            } else {
+                0
+            };
+            let policy_ring_savings = if for_packet_ring && backend == DecodeBackend::D3d11va {
+                policy.packet_ring_surface_savings()
+            } else {
+                0
+            };
             #[cfg(feature = "gpu")]
             let policy_surfaces = if is_chained {
-                policy.max_chained_surfaces_per_camera(backend)
+                policy
+                    .max_chained_surfaces_per_camera(backend)
+                    .saturating_sub(policy_ring_savings)
             } else {
-                policy.estimated_surfaces_per_camera
+                policy
+                    .estimated_surfaces_per_camera
+                    .saturating_sub(policy_ring_savings)
             };
             #[cfg(not(feature = "gpu"))]
-            let policy_surfaces = policy.estimated_surfaces_per_camera;
+            let policy_surfaces = policy
+                .estimated_surfaces_per_camera
+                .saturating_sub(policy_ring_savings);
             let policy_bytes = policy.estimate_camera_working_set_bytes_for_surfaces(
                 size,
                 ten_bit,
@@ -1007,7 +1030,8 @@ impl FileSource {
             #[cfg(feature = "gpu")]
             let cam_bytes = match self.probe.camera_hw_pool_info.get(idx).copied().flatten() {
                 Some((pool_surfaces, surface_bytes)) => {
-                    let probed = pool_surfaces
+                    let effective_surfaces = pool_surfaces.saturating_sub(probed_ring_savings);
+                    let probed = effective_surfaces
                         .saturating_mul(surface_bytes)
                         .saturating_add(policy.estimated_fixed_bytes_per_camera);
                     // Only treat `AVHWFramesContext::initial_pool_size` as an exact cap
@@ -1137,14 +1161,66 @@ impl FrameSource for FileSource {
     }
 
     fn next_frame(&mut self) -> Message<SourceFrame> {
+        if let Some(ring) = &mut self.packet_ring {
+            if let Some(terminal) = &self.terminal {
+                return terminal.clone().map(|_| None);
+            }
+            let interrupted = self.inputs.interrupted_flag();
+            let frame = ring
+                .next_render_frame(&self.inputs.backend, interrupted.as_deref())
+                .inspect_err(|error| self.terminal = Some(Err(error.clone())))?;
+            if frame.is_some() {
+                let consumed = ring.render_cursor().saturating_sub(1);
+                self.current_frame = ring.render_cursor();
+                self.inputs.record_consumed_frame(consumed);
+                let codecs = ring.render_codecs();
+                self.inputs.record_observed_codecs(consumed, &codecs);
+            } else if !interrupted
+                .as_deref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                self.terminal = Some(Ok(()));
+            }
+            return Ok(frame);
+        }
         self.read(true)
     }
 
     fn try_next_frame(&mut self) -> Message<SourceFrame> {
+        if let Some(ring) = &mut self.packet_ring {
+            if let Some(terminal) = &self.terminal {
+                return terminal.clone().map(|_| None);
+            }
+            let interrupted = self.inputs.interrupted_flag();
+            match ring
+                .try_next_render_frame(&self.inputs.backend, interrupted.as_deref())
+                .inspect_err(|error| self.terminal = Some(Err(error.clone())))?
+            {
+                crate::packet_ring::TryRenderFrame::Frame(frame) => {
+                    let consumed = ring.render_cursor().saturating_sub(1);
+                    self.current_frame = ring.render_cursor();
+                    self.inputs.record_consumed_frame(consumed);
+                    let codecs = ring.render_codecs();
+                    self.inputs.record_observed_codecs(consumed, &codecs);
+                    return Ok(Some(frame));
+                }
+                crate::packet_ring::TryRenderFrame::WouldBlock => return Ok(None),
+                crate::packet_ring::TryRenderFrame::Eof => {
+                    if !interrupted
+                        .as_deref()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        self.terminal = Some(Ok(()));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
         self.read(false)
     }
 
     fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
+        self.packet_ring = None;
         self.target = frame;
         self.exact_start = frame == 0;
         self.inputs.reset_consumed_window();
@@ -1171,6 +1247,7 @@ impl FrameSource for FileSource {
     }
 
     fn seek_exact(&mut self, frame: u64) -> Result<(), SourceError> {
+        self.packet_ring = None;
         let stride = self.analysis_stride;
         let interrupted = self.inputs.is_interrupted();
         let stride_matches = self.stream.is_none() || self.stream_analysis_stride == stride;
@@ -1279,6 +1356,9 @@ impl FrameSource for FileSource {
     }
 
     fn start_decoding(&mut self) {
+        if self.packet_ring.is_some() {
+            return;
+        }
         if self.terminal.is_none()
             && let Err(error) = self.ensure_started()
         {
@@ -1291,15 +1371,72 @@ impl FrameSource for FileSource {
     }
 
     fn estimated_decoder_memory_bytes(&self) -> usize {
-        self.estimate_decoder_memory_bytes()
+        self.estimate_decoder_memory_bytes(false)
+    }
+
+    fn estimated_packet_ring_decoder_memory_bytes(&self) -> usize {
+        self.estimate_decoder_memory_bytes(true).saturating_mul(2)
     }
 
     fn set_analysis_stride(&mut self, stride: usize) {
         self.analysis_stride = stride.max(1);
+        if let Some(ring) = &mut self.packet_ring {
+            ring.set_analysis_stride(self.analysis_stride);
+        }
     }
 
     fn next_analysis_frame(&mut self) -> Message<AnalysisFrame> {
+        if let Some(ring) = &mut self.packet_ring {
+            let interrupted = self.inputs.interrupted_flag();
+            return ring.next_analysis_frame(&self.inputs.backend, interrupted.as_deref());
+        }
         self.read_analysis(true)
+    }
+
+    fn supports_packet_ring(&self) -> bool {
+        true
+    }
+
+    fn enable_packet_ring(&mut self, max_compressed_bytes: usize) -> Result<(), SourceError> {
+        // Stop and join any single-cursor background worker so hardware surfaces
+        // and CUDA/D3D11 staging leases are released before dual-cursor decoders open.
+        self.stream = None;
+        let _ = self.cleanup.join_now();
+        self.packet_ring = None;
+        let start = self.current_frame.max(self.target);
+        self.target = start;
+        self.current_frame = start;
+        self.exact_start = true;
+        self.terminal = None;
+        self.inputs.reset_consumed_window();
+        self.inputs.clear_observed_codecs();
+        let ring =
+            self.inputs
+                .open_packet_ring(start, max_compressed_bytes, self.analysis_stride)?;
+        self.packet_ring = Some(ring);
+        Ok(())
+    }
+
+    fn disable_packet_ring(&mut self) {
+        if self.packet_ring.take().is_some() {
+            self.target = self.current_frame;
+            self.exact_start = true;
+        }
+    }
+
+    fn packet_ring_budget_full(&self) -> bool {
+        self.packet_ring
+            .as_ref()
+            .is_some_and(crate::packet_ring::DualCursorRing::analysis_budget_full)
+    }
+}
+
+#[cfg(test)]
+impl FileSource {
+    pub(crate) fn packet_ring_peak_bytes(&self) -> usize {
+        self.packet_ring
+            .as_ref()
+            .map_or(0, crate::packet_ring::DualCursorRing::peak_bytes)
     }
 }
 

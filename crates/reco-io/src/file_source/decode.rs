@@ -25,13 +25,13 @@ use crate::ffmpeg::decoder::{
 use crate::zero_copy::NativeDelivery;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HostFormat {
+pub(crate) enum HostFormat {
     Yuv420p,
     Nv12,
     P010,
 }
 
-pub(super) enum Backend {
+pub(crate) enum Backend {
     Host {
         software_decode: bool,
         format: HostFormat,
@@ -121,7 +121,7 @@ impl Backend {
         }
     }
 
-    fn force_software(&self) -> bool {
+    pub(crate) fn force_software(&self) -> bool {
         matches!(
             self,
             Self::Host {
@@ -131,7 +131,7 @@ impl Backend {
         )
     }
 
-    fn shared_hw_device(&self) -> Result<Option<SharedHwDevice>, DecodeError> {
+    pub(crate) fn shared_hw_device(&self) -> Result<Option<SharedHwDevice>, DecodeError> {
         match self {
             Self::Host {
                 shared_device: Some(device),
@@ -146,7 +146,7 @@ impl Backend {
         }
     }
 
-    fn hw_target(&self) -> HwDecodeTarget {
+    pub(crate) fn hw_target(&self) -> HwDecodeTarget {
         match self {
             Self::Host { hw_target, .. } => *hw_target,
             #[cfg(feature = "gpu")]
@@ -455,6 +455,42 @@ impl DecodeInputs {
         *self.interrupted.lock().unwrap() = Some(flag);
     }
 
+    pub(super) fn interrupted_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.interrupted.lock().unwrap().clone()
+    }
+
+    pub(super) fn open_packet_ring(
+        &self,
+        start_aligned: u64,
+        max_bytes: usize,
+        analysis_stride: usize,
+    ) -> Result<crate::packet_ring::DualCursorRing, SourceError> {
+        let inputs: Vec<FileInput> = self.cameras.iter().map(|c| c.path.clone()).collect();
+        let expectations: Vec<crate::packet_ring::CameraExpectation> = self
+            .cameras
+            .iter()
+            .map(|c| crate::packet_ring::CameraExpectation {
+                size: c.expected_size.unwrap_or((0, 0)),
+                rotation: c.expected_rotation,
+                full_range: c.expected_full_range,
+                color: c.expected_color,
+                is_10bit: c.expected_is_10bit.unwrap_or(false),
+            })
+            .collect();
+        let interrupted = self.interrupted_flag();
+        crate::packet_ring::DualCursorRing::open(
+            &inputs,
+            &expectations,
+            self.sync,
+            start_aligned,
+            max_bytes,
+            analysis_stride,
+            &self.backend,
+            &self.upstream_counters,
+            interrupted.as_deref(),
+        )
+    }
+
     pub(super) fn is_interrupted(&self) -> bool {
         self.interrupted
             .lock()
@@ -478,6 +514,22 @@ impl DecodeInputs {
             .fetch_min(aligned_frame, Ordering::AcqRel);
         self.consumed_last
             .fetch_max(aligned_frame, Ordering::AcqRel);
+    }
+
+    pub(super) fn record_observed_codecs(
+        &self,
+        aligned_frame: u64,
+        codecs: &[Option<&'static str>],
+    ) {
+        for (input, &codec) in self.cameras.iter().zip(codecs) {
+            input.record_observed_codec(aligned_frame, codec);
+        }
+    }
+
+    pub(super) fn clear_observed_codecs(&self) {
+        for cam in &self.cameras {
+            cam.observed_codecs.lock().unwrap().clear();
+        }
     }
 
     /// Resolve per-camera codecs actually consumed during the current window,
@@ -617,7 +669,7 @@ impl DecodeInputs {
                     let Backend::Native(delivery) = backend else {
                         unreachable!()
                     };
-                    delivery.stage_camera(decoder, camera, stop)
+                    delivery.stage_camera(decoder, camera, stop, None, false)
                 },
                 NativeDelivery::assemble,
             ),

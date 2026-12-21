@@ -44,7 +44,8 @@ pub struct LookaheadMemoryBudget {
     pub total_bytes: u64,
     /// Whether this adapter shares unified CPU+GPU memory.
     pub unified_memory: bool,
-    /// Raw platform memory snapshot preserved for exact resident-pool revalidation.
+    /// Raw platform memory snapshot preserved for exact resident-pool revalidation
+    /// and separate packet-ring working-set admission.
     info: reco_interop::gpu::DeviceMemoryInfo,
 }
 
@@ -107,6 +108,20 @@ impl LookaheadMemoryBudget {
     pub fn pool_allowance(&self, resident_bytes: usize, decoder_reserve: usize) -> usize {
         let adjusted = self.info_with_resident(resident_bytes);
         crate::lookahead::lookahead_pool_allowance_bytes(adjusted, decoder_reserve).unwrap_or(0)
+    }
+
+    /// Evaluate combined working-set headroom for dual-cursor compressed packet-ring
+    /// execution independently of decoded-pool retention fractions.
+    pub(crate) fn packet_ring_headroom(
+        &self,
+        dual_decoder_reserve: usize,
+        staging_bytes: usize,
+    ) -> crate::lookahead::PacketRingHeadroom {
+        crate::lookahead::packet_ring_working_set_headroom(
+            self.info,
+            dual_decoder_reserve,
+            staging_bytes,
+        )
     }
 
     /// Driver-reported total GPU memory budget in bytes (distinct from host RAM on UMA).

@@ -4796,7 +4796,7 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
         }
     }
 
-    let run_case = |mode: LookaheadMode, budget: usize, start_frame: u64, limit: u64| {
+    let run_case = |policy: LookaheadPolicy, budget: usize, start_frame: u64, limit: u64| {
         let mut s = stereo_session();
         s.set_detector(Box::new(LumaDetector));
         s.set_detection_interval(2);
@@ -4808,7 +4808,7 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
         let events = Arc::new(Mutex::new(Vec::new()));
         s.set_event_sink(Box::new(EventCap(events.clone())));
         s.set_lookahead(4, budget);
-        s.set_lookahead_mode(mode);
+        s.set_lookahead_policy(policy);
 
         let (sink, captured, _) = TestSink::new("out");
         s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
@@ -4832,7 +4832,7 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
             .run(&mut src, limit, &AtomicBool::new(false), Some(cb))
             .unwrap();
         assert_eq!(src.stride, 1, "analysis stride must be restored after run");
-        if s.lookahead_strategy() == LookaheadStrategy::TwoPass {
+        if s.lookahead_mode() == LookaheadMode::TwoPass {
             assert!(
                 *src.skipped_in_analysis.lock().unwrap() > 0,
                 "Pass 1 with detection_interval=2 must skip non-due pixel delivery"
@@ -4843,7 +4843,7 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
         let snap = s.telemetry_snapshot();
         (
             res,
-            s.lookahead_strategy(),
+            s.lookahead_mode(),
             report,
             snap,
             captured.lock().unwrap().clone(),
@@ -4856,17 +4856,17 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
 
     // Compare InMemory vs Auto (tiny budget -> TwoPass) vs explicit TwoPass with start_frame=3, limit=10.
     let (res_mem, strat_mem, rep_mem, snap_mem, px_mem, ev_mem, fl_mem, ph_mem, sk_mem) =
-        run_case(LookaheadMode::InMemory, 64 * 1024 * 1024, 3, 10);
+        run_case(LookaheadPolicy::InMemory, 64 * 1024 * 1024, 3, 10);
     let (res_auto, strat_auto, rep_auto, snap_auto, px_auto, ev_auto, fl_auto, ph_auto, sk_auto) =
-        run_case(LookaheadMode::Auto, 1, 3, 10);
+        run_case(LookaheadPolicy::Auto, 1, 3, 10);
     let (res_tp, strat_tp, rep_tp, snap_tp, px_tp, ev_tp, fl_tp, ph_tp, sk_tp) =
-        run_case(LookaheadMode::TwoPass, 64 * 1024 * 1024, 3, 10);
+        run_case(LookaheadPolicy::TwoPass, 64 * 1024 * 1024, 3, 10);
 
     assert_eq!(res_mem.frames_processed, 10);
     assert_eq!(res_mem.completion, RunCompletion::Completed);
-    assert_eq!(strat_mem, LookaheadStrategy::InMemory);
-    assert_eq!(rep_mem.lookahead_strategy, LookaheadStrategy::InMemory);
-    assert_eq!(snap_mem.lookahead_strategy, LookaheadStrategy::InMemory);
+    assert_eq!(strat_mem, LookaheadMode::InMemory);
+    assert_eq!(rep_mem.lookahead_mode, LookaheadMode::InMemory);
+    assert_eq!(snap_mem.lookahead_mode, LookaheadMode::InMemory);
     assert_eq!(
         sk_mem,
         vec![13],
@@ -4884,9 +4884,9 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
     ] {
         assert_eq!(res.frames_processed, 10);
         assert_eq!(res.completion, RunCompletion::Completed);
-        assert_eq!(strat, LookaheadStrategy::TwoPass);
-        assert_eq!(rep.lookahead_strategy, LookaheadStrategy::TwoPass);
-        assert_eq!(snap.lookahead_strategy, LookaheadStrategy::TwoPass);
+        assert_eq!(strat, LookaheadMode::TwoPass);
+        assert_eq!(rep.lookahead_mode, LookaheadMode::TwoPass);
+        assert_eq!(snap.lookahead_mode, LookaheadMode::TwoPass);
         assert_eq!(
             rep.frames_discarded_lookahead,
             rep_mem.frames_discarded_lookahead
@@ -4917,14 +4917,14 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
     // Strict InMemory fails upfront on tiny budget even with a seekable source.
     let mut strict = stereo_session();
     strict.set_lookahead(4, 1);
-    strict.set_lookahead_mode(LookaheadMode::InMemory);
+    strict.set_lookahead_policy(LookaheadPolicy::InMemory);
     let (src_seek, _) = SeekableSource::new(10, false);
     assert!(strict.prepare_lookahead(&src_seek).is_err());
 
     // Explicit TwoPass fails upfront on a live or non-seekable source.
     let mut tp_live = stereo_session();
     tp_live.set_lookahead(4, 64 * 1024 * 1024);
-    tp_live.set_lookahead_mode(LookaheadMode::TwoPass);
+    tp_live.set_lookahead_policy(LookaheadPolicy::TwoPass);
     let (src_live, _) = SeekableSource::new(10, true);
     assert!(tp_live.prepare_lookahead(&src_live).is_err());
     assert!(tp_live.prepare_lookahead(&TestSource::stereo(10)).is_err());
@@ -4932,7 +4932,7 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
     // Cancellation during Pass 1 renders zero frames and rewinds back to rewind_position.
     let mut cancel_s = stereo_session();
     cancel_s.set_lookahead(4, 1);
-    cancel_s.set_lookahead_mode(LookaheadMode::Auto);
+    cancel_s.set_lookahead_policy(LookaheadPolicy::Auto);
     let (mut cancel_src, cancel_seeks) = SeekableSource::new(20, false);
     let flag = Arc::new(AtomicBool::new(false));
     let flag_cb = flag.clone();
@@ -4945,6 +4945,7 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
     assert_eq!(cancel_res.completion, RunCompletion::Cancelled);
     assert_eq!(cancel_res.frames_processed, 0);
     assert_eq!(*cancel_seeks.lock().unwrap(), vec![0, 0]);
+    assert_eq!(cancel_src.seek_position(), Some(0));
     assert_eq!(
         cancel_src.stride, 1,
         "analysis stride must reset to 1 after Pass 1 cancellation"
@@ -4957,13 +4958,451 @@ fn two_pass_lookahead_matches_in_memory_and_enforces_modes() {
         .unwrap();
     assert_eq!(cum_s.frame_count(), 3);
     cum_s.set_lookahead(3, 1);
-    cum_s.set_lookahead_mode(LookaheadMode::Auto);
+    cum_s.set_lookahead_policy(LookaheadPolicy::Auto);
     let (mut cum_src, _) = SeekableSource::new(20, false);
     let cum_res = cum_s
         .run(&mut cum_src, 8, &AtomicBool::new(false), None)
         .unwrap();
     assert_eq!(cum_res.frames_processed, 8);
     assert_eq!(cum_s.frame_count(), 8);
+}
+
+#[test]
+fn packet_ring_lookahead_matches_in_memory_and_handles_vbr_burst_and_cancel() {
+    use crate::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
+    use crate::detect::mapped_detection::MappedDetection;
+    use crate::detect::panner::{PanContext, Panner};
+    use crate::detect::pipeline_event::{PipelineEvent, PipelineEventSink};
+    use crate::detect::tracker::{TrackState, TrackedEntity, Tracker, WorldState};
+    use crate::geometry::WorldPose;
+
+    struct RingSource {
+        total: u64,
+        start: u64,
+        analysis_cursor: u64,
+        render_cursor: u64,
+        ring_enabled: bool,
+        max_ring_lead: Option<u64>,
+        stride: usize,
+        skipped_in_analysis: Arc<Mutex<u64>>,
+        disable_count: Arc<Mutex<usize>>,
+        cancel_on_render_frame: Option<(u64, Arc<AtomicBool>)>,
+    }
+
+    impl RingSource {
+        fn new(total: u64, start: u64, max_ring_lead: Option<u64>) -> Self {
+            Self {
+                total,
+                start,
+                analysis_cursor: start,
+                render_cursor: start,
+                ring_enabled: false,
+                max_ring_lead,
+                stride: 1,
+                skipped_in_analysis: Arc::new(Mutex::new(0)),
+                disable_count: Arc::new(Mutex::new(0)),
+                cancel_on_render_frame: None,
+            }
+        }
+
+        fn make_frame(idx: u64) -> SourceFrame {
+            let i = idx as usize;
+            let l = (36 + (i * 13) % 170) as u8;
+            let r = (64 + (i * 17) % 155) as u8;
+            SourceFrame::untimed(yuv_frame(&[l, r], false))
+        }
+    }
+
+    impl FrameSource for RingSource {
+        fn info(&self) -> SourceInfo {
+            SourceInfo {
+                layout: StreamLayout::separate(vec![(W, H); 2]),
+                fps: 30.0,
+                fps_rational: Some((30, 1)),
+                total_frames: Some(self.total),
+            }
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            if let Some((frame_no, ref flag)) = self.cancel_on_render_frame
+                && self.render_cursor == frame_no
+            {
+                flag.store(true, Ordering::Relaxed);
+                return Ok(None);
+            }
+            if self.render_cursor >= self.total {
+                return Ok(None);
+            }
+            let idx = self.render_cursor;
+            self.render_cursor += 1;
+            Ok(Some(Self::make_frame(idx)))
+        }
+        fn seek(&mut self, frame: u64) -> Result<(), SourceError> {
+            self.start = frame;
+            self.analysis_cursor = frame;
+            self.render_cursor = frame;
+            Ok(())
+        }
+        fn seek_position(&self) -> Option<u64> {
+            Some(self.render_cursor)
+        }
+        fn set_analysis_stride(&mut self, stride: usize) {
+            self.stride = stride.max(1);
+        }
+        fn next_analysis_frame(
+            &mut self,
+        ) -> Result<Option<crate::source::AnalysisFrame>, SourceError> {
+            let cursor = if self.ring_enabled {
+                &mut self.analysis_cursor
+            } else {
+                &mut self.render_cursor
+            };
+            if *cursor >= self.total {
+                return Ok(None);
+            }
+            let idx = *cursor;
+            *cursor += 1;
+            let offset = idx.saturating_sub(self.start);
+            if self.stride > 1 && !offset.is_multiple_of(self.stride as u64) {
+                *self.skipped_in_analysis.lock().unwrap() += 1;
+                return Ok(Some(crate::source::AnalysisFrame::Skipped {
+                    pts_us: None,
+                    capture: None,
+                }));
+            }
+            Ok(Some(crate::source::AnalysisFrame::Frame(Self::make_frame(
+                idx,
+            ))))
+        }
+        fn supports_packet_ring(&self) -> bool {
+            true
+        }
+        fn enable_packet_ring(&mut self, _max_compressed_bytes: usize) -> Result<(), SourceError> {
+            self.ring_enabled = true;
+            self.start = self.render_cursor;
+            self.analysis_cursor = self.render_cursor;
+            Ok(())
+        }
+        fn disable_packet_ring(&mut self) {
+            if self.ring_enabled {
+                self.ring_enabled = false;
+                *self.disable_count.lock().unwrap() += 1;
+            }
+        }
+        fn packet_ring_budget_full(&self) -> bool {
+            self.max_ring_lead
+                .is_some_and(|lead| self.analysis_cursor.saturating_sub(self.render_cursor) >= lead)
+        }
+    }
+
+    struct LumaDetector;
+    impl Detector for LumaDetector {
+        fn name(&self) -> &'static str {
+            "luma-ring-test"
+        }
+        fn detect(
+            &mut self,
+            camera: usize,
+            frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            let luma = match frame {
+                DetectorFrame::Yuv(y) => y.y[0],
+                _ => return Err(DetectorError::UnsupportedFrameKind),
+            };
+            Ok(vec![Detection {
+                camera,
+                class_id: 0,
+                confidence: 0.9,
+                center_x: 0.25 + (f32::from(luma) / 512.0),
+                center_y: 0.5,
+                width: 0.05,
+                height: 0.05,
+            }])
+        }
+    }
+
+    struct EchoTracker;
+    impl Tracker for EchoTracker {
+        fn update(
+            &mut self,
+            detections: &[MappedDetection],
+            fresh_cameras: &[usize],
+            _timestamp_ms: f64,
+        ) -> Vec<TrackedEntity> {
+            detections
+                .iter()
+                .filter_map(|d| {
+                    let pos = d.position?;
+                    Some(TrackedEntity {
+                        id: d.camera as u64,
+                        class_id: d.class_id,
+                        yaw: pos.yaw,
+                        pitch: pos.pitch,
+                        confidence: d.confidence,
+                        state: if fresh_cameras.contains(&d.camera) {
+                            TrackState::Tracking
+                        } else {
+                            TrackState::Coasting
+                        },
+                        age_frames: 1,
+                        origin: d.camera,
+                    })
+                })
+                .collect()
+        }
+        fn reset(&mut self) {}
+        fn class_id(&self) -> u16 {
+            0
+        }
+    }
+
+    struct RecordingPanner {
+        future_lens: Arc<Mutex<Vec<usize>>>,
+        pan_indices: Arc<Mutex<Vec<u64>>>,
+    }
+    impl Panner for RecordingPanner {
+        fn decide(&mut self, world: &WorldState, ctx: &PanContext<'_>) -> WorldPose {
+            self.decide_with_lookahead(world, &[], ctx)
+        }
+        fn decide_with_lookahead(
+            &mut self,
+            world: &WorldState,
+            future: &[WorldState],
+            ctx: &PanContext<'_>,
+        ) -> WorldPose {
+            self.future_lens.lock().unwrap().push(future.len());
+            self.pan_indices.lock().unwrap().push(ctx.frame_index);
+            let mut sum = 0.0f32;
+            let mut count = 0usize;
+            for w in std::iter::once(world).chain(future.iter()) {
+                for p in &w.players {
+                    sum += p.yaw;
+                    count += 1;
+                }
+            }
+            WorldPose {
+                yaw: if count > 0 { sum / count as f32 } else { 0.0 },
+                pitch: 0.0,
+                fov_degrees: 60.0,
+            }
+        }
+        fn reset(&mut self) {}
+    }
+
+    struct EventCap(Arc<Mutex<Vec<(u64, WorldPose)>>>);
+    impl PipelineEventSink for EventCap {
+        fn emit(&mut self, event: PipelineEvent) {
+            if let PipelineEvent::PanDecision { frame_index, pose } = event {
+                self.0.lock().unwrap().push((frame_index, pose));
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let run_case =
+        |policy: LookaheadPolicy, img_budget: usize, ring_budget: usize, max_lead: Option<u64>| {
+            let mut s = stereo_session();
+            s.set_detector(Box::new(LumaDetector));
+            s.set_detection_interval(2);
+            s.set_player_tracker(Box::new(EchoTracker));
+            let future_lens = Arc::new(Mutex::new(Vec::new()));
+            let pan_indices = Arc::new(Mutex::new(Vec::new()));
+            s.set_panner(Box::new(RecordingPanner {
+                future_lens: future_lens.clone(),
+                pan_indices: pan_indices.clone(),
+            }));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            s.set_event_sink(Box::new(EventCap(events.clone())));
+            s.set_lookahead(4, img_budget);
+            s.set_packet_ring_budget(ring_budget);
+            s.set_lookahead_policy(policy);
+
+            let (sink, captured, _) = TestSink::new("ring_out");
+            s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+                .unwrap();
+
+            let mut src = RingSource::new(20, 3, max_lead);
+            s.prepare_lookahead(&src).unwrap();
+            let res = s.run(&mut src, 10, &AtomicBool::new(false), None).unwrap();
+            assert_eq!(src.stride, 1, "analysis stride must reset after run");
+            assert!(!src.ring_enabled, "packet ring must disable via RAII guard");
+            if s.lookahead_mode() == LookaheadMode::PacketRing {
+                assert_eq!(*src.disable_count.lock().unwrap(), 1);
+                assert!(*src.skipped_in_analysis.lock().unwrap() > 0);
+            }
+            s.finish().unwrap();
+            let report = s.export_report();
+            (
+                res,
+                s.lookahead_mode(),
+                report,
+                captured.lock().unwrap().clone(),
+                events.lock().unwrap().clone(),
+                future_lens.lock().unwrap().clone(),
+            )
+        };
+
+    let (res_mem, mode_mem, rep_mem, px_mem, ev_mem, fl_mem) = run_case(
+        LookaheadPolicy::InMemory,
+        64 * 1024 * 1024,
+        64 * 1024 * 1024,
+        None,
+    );
+    // Explicit PacketRing
+    let (res_pr, mode_pr, rep_pr, px_pr, ev_pr, fl_pr) =
+        run_case(LookaheadPolicy::PacketRing, 1, 64 * 1024 * 1024, None);
+    // 3-tier Auto: InMemory fails (1 B) -> admits PacketRing (64 MiB)
+    let (res_auto_pr, mode_auto_pr, rep_auto_pr, px_auto_pr, ev_auto_pr, fl_auto_pr) =
+        run_case(LookaheadPolicy::Auto, 1, 64 * 1024 * 1024, None);
+    // 3-tier Auto: both InMemory (1 B) and PacketRing (1 B < MIN) fail -> falls through to TwoPass
+    let (res_auto_tp, mode_auto_tp, rep_auto_tp, px_auto_tp, ev_auto_tp, fl_auto_tp) =
+        run_case(LookaheadPolicy::Auto, 1, 1, None);
+
+    assert_eq!(mode_mem, LookaheadMode::InMemory);
+    assert_eq!(mode_pr, LookaheadMode::PacketRing);
+    assert_eq!(mode_auto_pr, LookaheadMode::PacketRing);
+    assert_eq!(mode_auto_tp, LookaheadMode::TwoPass);
+    assert_eq!(res_mem.frames_processed, 10);
+
+    for (res, rep, px, ev, fl) in [
+        (res_pr, rep_pr, px_pr, ev_pr, fl_pr),
+        (res_auto_pr, rep_auto_pr, px_auto_pr, ev_auto_pr, fl_auto_pr),
+        (res_auto_tp, rep_auto_tp, px_auto_tp, ev_auto_tp, fl_auto_tp),
+    ] {
+        assert_eq!(res.frames_processed, 10);
+        assert_eq!(res.completion, RunCompletion::Completed);
+        assert_eq!(
+            rep.frames_discarded_lookahead,
+            rep_mem.frames_discarded_lookahead
+        );
+        assert_eq!(rep.detection_invocations, rep_mem.detection_invocations);
+        assert_eq!(fl, fl_mem);
+        assert_eq!(ev.len(), ev_mem.len());
+        for ((ai, ap), (bi, bp)) in ev.iter().zip(&ev_mem) {
+            assert_eq!(ai, bi);
+            assert!((ap.yaw - bp.yaw).abs() < 1e-6);
+        }
+        assert_eq!(px, px_mem);
+    }
+
+    // VBR burst backpressure: cap lead to 2 frames (< lookahead 4); run still drains all 10 frames.
+    let (res_vbr, mode_vbr, _rep_vbr, px_vbr, _ev_vbr, fl_vbr) =
+        run_case(LookaheadPolicy::PacketRing, 1, 64 * 1024 * 1024, Some(2));
+    assert_eq!(mode_vbr, LookaheadMode::PacketRing);
+    assert_eq!(res_vbr.frames_processed, 10);
+    assert_eq!(res_vbr.completion, RunCompletion::Completed);
+    assert_eq!(px_vbr.len(), 10);
+    assert!(
+        fl_vbr.iter().all(|&len| len <= 2),
+        "VBR burst caps future depth cleanly"
+    );
+
+    // Explicit PacketRing fails upfront when unsupported or below minimum budget.
+    let mut unsupported = stereo_session();
+    unsupported.set_lookahead(4, 1);
+    unsupported.set_lookahead_policy(LookaheadPolicy::PacketRing);
+    assert!(
+        unsupported
+            .prepare_lookahead(&TestSource::stereo(10))
+            .is_err()
+    );
+
+    let mut tiny_ring = stereo_session();
+    tiny_ring.set_lookahead(4, 1);
+    tiny_ring.set_packet_ring_budget(1);
+    tiny_ring.set_lookahead_policy(LookaheadPolicy::PacketRing);
+    assert!(
+        tiny_ring
+            .prepare_lookahead(&RingSource::new(10, 0, None))
+            .is_err()
+    );
+
+    // Cancellation during render cursor acquisition must not advance panner,
+    // leave speculative tracker updates applied, or desync source position.
+    struct StatefulAgeTracker {
+        age: u64,
+        resets: Arc<Mutex<usize>>,
+        observed_ages: Arc<Mutex<Vec<u64>>>,
+    }
+    impl Tracker for StatefulAgeTracker {
+        fn update(
+            &mut self,
+            _detections: &[MappedDetection],
+            _fresh_cameras: &[usize],
+            _timestamp_ms: f64,
+        ) -> Vec<TrackedEntity> {
+            self.age += 1;
+            self.observed_ages.lock().unwrap().push(self.age);
+            vec![TrackedEntity {
+                id: 0,
+                class_id: 0,
+                yaw: 0.0,
+                pitch: 0.0,
+                confidence: 0.9,
+                state: TrackState::Tracking,
+                age_frames: self.age,
+                origin: 0,
+            }]
+        }
+        fn reset(&mut self) {
+            self.age = 0;
+            *self.resets.lock().unwrap() += 1;
+        }
+        fn class_id(&self) -> u16 {
+            0
+        }
+    }
+
+    let mut cancel_s = stereo_session();
+    let pan_indices = Arc::new(Mutex::new(Vec::new()));
+    let tracker_resets = Arc::new(Mutex::new(0));
+    let tracker_ages = Arc::new(Mutex::new(Vec::new()));
+    cancel_s.set_player_tracker(Box::new(StatefulAgeTracker {
+        age: 0,
+        resets: tracker_resets.clone(),
+        observed_ages: tracker_ages.clone(),
+    }));
+    cancel_s.set_panner(Box::new(RecordingPanner {
+        future_lens: Arc::new(Mutex::new(Vec::new())),
+        pan_indices: pan_indices.clone(),
+    }));
+    cancel_s.set_lookahead(3, 1);
+    cancel_s.set_packet_ring_budget(64 * 1024 * 1024);
+    cancel_s.set_lookahead_policy(LookaheadPolicy::PacketRing);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut cancel_src = RingSource::new(15, 0, None);
+    cancel_src.cancel_on_render_frame = Some((2, cancel_flag.clone()));
+    let r1 = cancel_s
+        .run(&mut cancel_src, 15, &cancel_flag, None)
+        .unwrap();
+    assert_eq!(r1.completion, RunCompletion::Cancelled);
+    assert_eq!(r1.frames_processed, 2);
+    assert_eq!(cancel_src.render_cursor, 2);
+    assert_eq!(*pan_indices.lock().unwrap(), vec![0, 1]);
+    assert_eq!(
+        *tracker_resets.lock().unwrap(),
+        1,
+        "discarded speculative analysis frames must reset tracker state"
+    );
+    assert!(!cancel_src.ring_enabled);
+    assert_eq!(cancel_src.stride, 1);
+
+    // Reusing the session after cancellation continues cleanly from frame 2 with reset tracker age.
+    tracker_ages.lock().unwrap().clear();
+    cancel_flag.store(false, Ordering::Relaxed);
+    cancel_src.cancel_on_render_frame = None;
+    let r2 = cancel_s
+        .run(&mut cancel_src, 5, &cancel_flag, None)
+        .unwrap();
+    assert_eq!(r2.completion, RunCompletion::Completed);
+    assert_eq!(r2.frames_processed, 5);
+    assert_eq!(*pan_indices.lock().unwrap(), vec![0, 1, 2, 3, 4]);
+    assert_eq!(
+        tracker_ages.lock().unwrap()[0],
+        1,
+        "resumed run must start cleanly without stale speculative tracker age"
+    );
 }
 
 #[test]
@@ -5061,6 +5500,7 @@ fn in_memory_and_two_pass_cancel_and_limit_rewind_source_and_reset_trackers() {
         }
     }
 
+    // 1. InMemory frame_limit discards prefetched frames -> resets tracker and rewinds source.
     let mut mem_s = stereo_session();
     let resets = Arc::new(Mutex::new(0u32));
     mem_s.set_player_tracker(Box::new(CountingTracker {
@@ -5069,7 +5509,7 @@ fn in_memory_and_two_pass_cancel_and_limit_rewind_source_and_reset_trackers() {
     }));
     mem_s.set_panner(Box::new(PassThroughPanner));
     mem_s.set_lookahead(10, 64 * 1024 * 1024);
-    mem_s.set_lookahead_mode(LookaheadMode::InMemory);
+    mem_s.set_lookahead_policy(LookaheadPolicy::InMemory);
     let mut src = SeekableTestSource::new(40);
     let no_cancel = AtomicBool::new(false);
     let r1 = mem_s.run(&mut src, 10, &no_cancel, None).unwrap();
@@ -5080,6 +5520,7 @@ fn in_memory_and_two_pass_cancel_and_limit_rewind_source_and_reset_trackers() {
     assert_eq!(r2.frames_processed, 40);
     assert_eq!(src.seek_position(), Some(40));
 
+    // 2. TwoPass Pass-1 cancel rewinds source back to start_pos (5) so resume covers 5..40 cleanly.
     let mut tp_s = stereo_session();
     let tp_resets = Arc::new(Mutex::new(0u32));
     tp_s.set_player_tracker(Box::new(CountingTracker {
@@ -5088,7 +5529,7 @@ fn in_memory_and_two_pass_cancel_and_limit_rewind_source_and_reset_trackers() {
     }));
     tp_s.set_panner(Box::new(PassThroughPanner));
     tp_s.set_lookahead(10, 64 * 1024 * 1024);
-    tp_s.set_lookahead_mode(LookaheadMode::TwoPass);
+    tp_s.set_lookahead_policy(LookaheadPolicy::TwoPass);
     let mut tp_src = SeekableTestSource::new(40);
     tp_src.seek_exact(5).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -5107,15 +5548,22 @@ fn in_memory_and_two_pass_cancel_and_limit_rewind_source_and_reset_trackers() {
         .unwrap();
     assert_eq!(c1.completion, RunCompletion::Cancelled);
     assert_eq!(c1.frames_processed, 0);
-    assert_eq!(tp_src.seek_position(), Some(5));
+    assert_eq!(
+        tp_src.seek_position(),
+        Some(5),
+        "Pass-1 cancel must rewind source back to rewind_position"
+    );
     cancel.store(false, Ordering::Relaxed);
     let c2 = tp_s.run(&mut tp_src, 35, &cancel, None).unwrap();
     assert_eq!(c2.completion, RunCompletion::Completed);
     assert_eq!(c2.frames_processed, 35);
 
+    // 3. lookahead == 0 cancel in on_progress (seek_position == expected_pos, discarded == 0)
+    //    must still call seek_exact so background decode workers observing `interrupted` are
+    //    torn down cleanly before the next resumed run.
     let mut zero_s = stereo_session();
     zero_s.set_lookahead(0, 64 * 1024 * 1024);
-    zero_s.set_lookahead_mode(LookaheadMode::InMemory);
+    zero_s.set_lookahead_policy(LookaheadPolicy::InMemory);
     let mut zero_src = SeekableTestSource::new(20);
     let zero_cancel = Arc::new(AtomicBool::new(false));
     let zero_cb = zero_cancel.clone();
@@ -5134,7 +5582,10 @@ fn in_memory_and_two_pass_cancel_and_limit_rewind_source_and_reset_trackers() {
     assert_eq!(z1.completion, RunCompletion::Cancelled);
     assert_eq!(z1.frames_processed, 3);
     assert_eq!(zero_src.seek_position(), Some(3));
-    assert_eq!(zero_src.seek_exact_calls, 1);
+    assert_eq!(
+        zero_src.seek_exact_calls, 1,
+        "lookahead=0 cancel must still call seek_exact to tear down interrupted workers"
+    );
     zero_cancel.store(false, Ordering::Relaxed);
     let z2 = zero_s.run(&mut zero_src, 20, &zero_cancel, None).unwrap();
     assert_eq!(z2.completion, RunCompletion::Completed);
@@ -5183,24 +5634,27 @@ fn gpu_session_reuse_across_nv12_to_p010_rebuilds_lookahead_pool() {
         crate::render::renderer::InputFormat::Nv12,
         crate::gpu::OutputFormat::Rgba8Unorm,
     );
-    s.set_lookahead_mode(LookaheadMode::Auto);
+    s.set_lookahead_policy(LookaheadPolicy::Auto);
     s.set_lookahead(3, 64 * 1024 * 1024);
 
     let src_nv12 = NativeFormatSource {
         formats: vec![GpuPixelFormat::Nv12, GpuPixelFormat::Nv12],
     };
     s.prepare_lookahead(&src_nv12).unwrap();
-    assert_eq!(s.lookahead_strategy(), LookaheadStrategy::InMemory);
+    assert_eq!(s.lookahead_mode(), LookaheadMode::InMemory);
 
+    // Reusing the same Session with P010 without calling set_lookahead must drain and rebuild
+    // the lookahead pool cleanly rather than failing with a stale-format Config error.
     let src_p010 = NativeFormatSource {
         formats: vec![GpuPixelFormat::P010, GpuPixelFormat::P010],
     };
     s.prepare_lookahead(&src_p010).unwrap();
-    assert_eq!(s.lookahead_strategy(), LookaheadStrategy::InMemory);
+    assert_eq!(s.lookahead_mode(), LookaheadMode::InMemory);
 
+    // Mixed [Nv12, P010] after [P010, P010] must also rebuild cleanly.
     let src_mixed = NativeFormatSource {
         formats: vec![GpuPixelFormat::Nv12, GpuPixelFormat::P010],
     };
     s.prepare_lookahead(&src_mixed).unwrap();
-    assert_eq!(s.lookahead_strategy(), LookaheadStrategy::InMemory);
+    assert_eq!(s.lookahead_mode(), LookaheadMode::InMemory);
 }

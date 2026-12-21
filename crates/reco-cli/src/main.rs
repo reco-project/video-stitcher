@@ -387,11 +387,12 @@ enum Commands {
         #[arg(long, default_value_t = 1.5)]
         lookahead: f64,
 
-        /// Lookahead execution policy: auto (default), in-memory, or two-pass.
-        /// `auto` uses in-memory buffering when it fits and falls back to two-pass
-        /// execution on seekable offline inputs when RAM or VRAM is constrained.
+        /// Lookahead execution policy: auto (default), in-memory, packet-ring, or two-pass.
+        /// `auto` uses in-memory buffering when it fits, falls back to the byte-bounded
+        /// compressed packet ring, and uses two-pass execution on seekable offline inputs
+        /// when memory is constrained.
         #[arg(long, default_value = "auto")]
-        lookahead_mode: reco_core::session::LookaheadMode,
+        lookahead_mode: reco_core::session::LookaheadPolicy,
 
         /// Override retained lookahead image storage in bytes (not total process memory).
         #[arg(long)]
