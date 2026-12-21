@@ -1236,23 +1236,57 @@ fn fragmented_chapter_rate_ignores_the_initial_sample_count() {
 }
 
 #[test]
-fn fragmented_chapter_rate_checks_the_tail_when_the_average_differs() {
+fn chapter_rate_preserves_fractional_cfr_on_a_millisecond_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let rates = [
+        (288, "+faststart"),
+        (288, "frag_keyframe"),
+        (1028, "frag_keyframe"),
+    ]
+    .map(|(frames, flags)| {
+        let path = dir.path().join(format!("{flags}.mp4"));
+        write_indexed(
+            &path,
+            "libx264",
+            frames,
+            30,
+            0,
+            FAST_H264,
+            &[("movflags", flags), ("video_track_timescale", "1000")],
+            (2, 119),
+            (119, 2),
+            |i| i as i64,
+            0,
+        );
+        VideoDecoder::open_software(&path).unwrap().frame_rate()
+    });
+    assert_eq!(rates, [Some(ffmpeg_next::Rational(119, 2)); 3]);
+}
+
+#[test]
+fn fragmented_chapter_rate_includes_the_final_presentation_interval() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fragmented.mp4");
-    write_indexed(
-        &path,
-        "libx264",
-        600,
-        60,
-        0,
-        FAST_H264,
-        &[("movflags", "frag_keyframe")],
-        (1, 60),
-        (60, 1),
-        |i| (3 * i).min(i + 600) as i64,
-        0,
-    );
-    check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 20);
+    for (frames, gop, b_frames) in [(600, 60, 3), (600, 60, 0), (30, 15, 0)] {
+        write_indexed(
+            &path,
+            "libx264",
+            frames,
+            gop,
+            b_frames,
+            if b_frames == 0 {
+                FAST_H264
+            } else {
+                FIXED_GOP_H264
+            },
+            &[("movflags", "frag_keyframe")],
+            (1, 60),
+            (60, 1),
+            |i| (3 * i).min(i + frames) as i64,
+            0,
+        );
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 20);
+    }
 }
 
 #[test]
@@ -1446,21 +1480,25 @@ fn chapter_rate_includes_the_final_reordered_interval_at_eof() {
 #[test]
 fn chapter_rate_recognizes_a_quantized_reordered_tail() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("quantized.mp4");
-    write_indexed(
-        &path,
-        "libx264",
-        600,
-        30,
-        3,
-        FIXED_GOP_H264,
-        &[("video_track_timescale", "1000")],
-        (1, 60),
-        (30, 1),
-        |i| (i as i64).max(2 * i as i64 - 300),
-        0,
-    );
-    check_chapter_rate(&dir.path().join("first.mp4"), &path, 40, 60);
+    for ext in ["mp4", "mov"] {
+        let path = dir.path().join(format!("quantized.{ext}"));
+        for (frames, scale) in [(600, "1000"), (30, "60"), (30, "1000"), (30, "15360")] {
+            write_indexed(
+                &path,
+                "libx264",
+                frames,
+                30,
+                3,
+                FIXED_GOP_H264,
+                &[("video_track_timescale", scale)],
+                (1, 60),
+                (30, 1),
+                |i| (i as i64).max(2 * i as i64 - frames as i64 / 2),
+                0,
+            );
+            check_chapter_rate(&dir.path().join("first.mp4"), &path, 40, 60);
+        }
+    }
 }
 
 #[test]
@@ -1552,6 +1590,8 @@ fn chapter_rate_preserves_a_gap_at_the_sample_boundary() {
             (300, 3, 60, 3, 280),
             (300, 3, 60, 5, 256),
             (300, 3, 60, 5, 280),
+            (330, 3, 60, 5, 280),
+            (4500, 3, 60, 5, 4200),
         ] {
             let path = dir.path().join(format!("boundary.{ext}"));
             write_indexed(
