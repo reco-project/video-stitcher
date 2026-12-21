@@ -589,11 +589,13 @@ fn packet_frame_rate(
     const REORDER_TAIL: usize = 16;
     let mut window = 16;
     let mut pts = Vec::with_capacity(MAX_FRAMES + REORDER_TAIL);
-    let mut duration = 0;
+    let frames = stream.frames();
+    let mut last_pts = i64::MIN;
+    let mut last_duration = 0;
     let mut eof = false;
     let mut packets = 0..4 * (MAX_FRAMES + REORDER_TAIL);
     loop {
-        // Bound interleaved packets too. Only EOF proves the tail is complete.
+        // Bound interleaved packets too.
         while pts.len() < window + REORDER_TAIL && packets.next().is_some() {
             let mut packet = ffmpeg::Packet::empty();
             match packet.read(&mut sample) {
@@ -611,11 +613,18 @@ fn packet_frame_rate(
                     return Unprobed;
                 };
                 pts.push(ts);
-                duration = packet.duration();
+                // The last packet in decode order may be a B-frame.
+                if ts >= last_pts {
+                    last_pts = ts;
+                    last_duration = packet.duration();
+                }
             }
         }
         pts.sort_unstable();
-        let complete = if eof {
+        // A truncated file can end after a reference picture but before
+        // the B-frames that precede it in presentation order.
+        let complete_eof = eof && frames <= pts.len() as i64;
+        let complete = if complete_eof {
             &pts[..]
         } else {
             &pts[..pts.len().saturating_sub(REORDER_TAIL)]
@@ -628,7 +637,7 @@ fn packet_frame_rate(
         let fits = |rate: &ffmpeg::Rational| {
             let grid = FrameGrid::new(tb, *rate);
             if intervals == 0 {
-                return eof && duration > 0 && grid.matches(1, duration as u64);
+                return complete_eof && last_duration > 0 && grid.matches(1, last_duration as u64);
             }
             complete
                 .iter()
@@ -659,19 +668,19 @@ fn packet_frame_rate(
             // A partial sample can end anywhere in a cadence change, even
             // just one interval into it. Check both explanations against the
             // full duration, including the missing frames for an isolated gap.
+            let ticks = stream.duration();
+            let has_timing = frames >= pts.len() as i64 && ticks > 0;
             let matches_stream = |grid: &FrameGrid, missing: i128| {
-                let frames = stream.frames();
-                let ticks = stream.duration();
-                frames >= pts.len() as i64
-                    && ticks > 0
-                    && grid.matches(i128::from(frames) + missing, ticks as u64)
+                has_timing && grid.matches(i128::from(frames) + missing, ticks as u64)
             };
             let full_average =
-                average.filter(|&avg| !eof && matches_stream(&FrameGrid::new(tb, avg), 0));
+                average.filter(|&avg| !complete_eof && matches_stream(&FrameGrid::new(tb, avg), 0));
             let explains_gap = |rate| {
                 let grid = FrameGrid::new(tb, rate);
-                grid.single_gap(complete)
-                    .is_some_and(|missing| eof || matches_stream(&grid, missing))
+                // Matroska may provide neither a frame count nor a duration.
+                grid.single_gap(complete).is_some_and(|missing| {
+                    complete_eof || !has_timing || matches_stream(&grid, missing)
+                })
             };
             if let Some(&rate) = candidates.first() {
                 // With one tick per frame a dropped frame can also fit a
@@ -701,11 +710,18 @@ fn packet_frame_rate(
             {
                 return Resolved(Some(rate));
             }
-            // For VFR the average can describe the full span even if no
-            // constant rate fits. r_frame_rate may just be a common time base.
-            if let Some(rate) =
-                average.filter(|&rate| FrameGrid::new(tb, rate).matches(intervals as i128, span))
-            {
+            // A VFR average covers the last frame's presentation too.
+            // Its duration can differ from the mean of the preceding intervals.
+            if let Some(rate) = average.filter(|&rate| {
+                let grid = FrameGrid::new(tb, rate);
+                grid.matches(intervals as i128, span)
+                    || (complete_eof
+                        && frames == complete.len() as i64
+                        && last_duration > 0
+                        && span
+                            .checked_add(last_duration as u64)
+                            .is_some_and(|ticks| grid.matches(i128::from(frames), ticks)))
+            }) {
                 return Resolved(Some(rate));
             }
             let fps = intervals as f64 / (span as f64 * f64::from(tb));

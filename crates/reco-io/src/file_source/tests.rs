@@ -789,6 +789,37 @@ fn write_chapter(path: &std::path::Path, frames: usize, offset: usize, rate: (i3
     );
 }
 
+fn truncate_before_packet(path: &std::path::Path, packets: usize) {
+    let cut = ffmpeg_next::format::input(path)
+        .unwrap()
+        .packets()
+        .nth(packets)
+        .unwrap()
+        .1
+        .position();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(cut.try_into().unwrap())
+        .unwrap();
+}
+
+#[test]
+fn chapter_rate_ignores_incomplete_reorder_tail_at_premature_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("truncated.mp4");
+    write_chapter(&path, 32, 0, (60, 1));
+    // The last reference picture survives but some preceding B-frames do not.
+    truncate_before_packet(&path, 23);
+    let mut decoder = VideoDecoder::open_software(&path).unwrap();
+    for _ in 0..23 {
+        assert!(decoder.next_frame().unwrap().is_some());
+    }
+    assert!(decoder.next_frame().unwrap().is_none());
+    check_chapter_rate(&dir.path().join("first.mp4"), &path, 60, 55);
+}
+
 #[test]
 fn chained_seek_exact_after_truncated_faststart_matches_sequential() {
     let dir = tempfile::tempdir().unwrap();
@@ -800,19 +831,7 @@ fn chained_seek_exact_after_truncated_faststart_matches_sequential() {
     write_chapter(&third, 133, 1001, (60, 1));
 
     // Leave the front index intact but remove the last 100 whole packets.
-    let cut = ffmpeg_next::format::input(&first)
-        .unwrap()
-        .packets()
-        .nth(900)
-        .unwrap()
-        .1
-        .position();
-    std::fs::File::options()
-        .write(true)
-        .open(&first)
-        .unwrap()
-        .set_len(cut.try_into().unwrap())
-        .unwrap();
+    truncate_before_packet(&first, 900);
     let inputs = [
         FileInput::single(left),
         FileInput::from_segments(vec![first, second, third]).unwrap(),
@@ -1158,13 +1177,16 @@ fn intact_movie_index_is_exact_before_or_after_media_data() {
 
 pub(crate) fn write_vfr_movie(path: &std::path::Path, timescale: &str) {
     // One short interval followed by a longer one preserves the total duration.
-    write_vfr_with_pts(path, timescale, 120, |i| 2 * i as i64 - i64::from(i == 10));
+    write_vfr_with_pts(path, timescale, 120, 30, |i| {
+        2 * i as i64 - i64::from(i == 10)
+    });
 }
 
 fn write_vfr_with_pts(
     path: &std::path::Path,
     timescale: &str,
     frames: usize,
+    final_fps: i32,
     pts: impl Fn(usize) -> i64,
 ) {
     write_indexed(
@@ -1176,10 +1198,34 @@ fn write_vfr_with_pts(
         FAST_H264,
         &[("video_track_timescale", timescale)],
         (1, 60),
-        (30, 1),
+        (final_fps, 1),
         pts,
         0,
     );
+}
+
+#[test]
+fn chapter_rate_includes_the_last_vfr_frame_at_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mov"] {
+        for timescale in ["60", "15360"] {
+            let path = dir.path().join(format!("short.{ext}"));
+            // The final cadence is 20 fps, so the last frame contributes three ticks.
+            write_vfr_with_pts(&path, timescale, 30, 20, |i| match i as i64 {
+                n if n <= 15 => n,
+                n => 3 * n - 30,
+            });
+            assert_eq!(
+                ffmpeg_next::format::input(&path)
+                    .unwrap()
+                    .stream(0)
+                    .unwrap()
+                    .avg_frame_rate(),
+                ffmpeg_next::Rational(30, 1)
+            );
+            check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 31);
+        }
+    }
 }
 
 #[test]
@@ -1190,7 +1236,7 @@ fn chapter_rate_checks_vfr_beyond_a_constant_prefix() {
             let path = dir.path().join(format!("prefix.{ext}"));
             // The sample may end before, just after, or well into the slower cadence.
             for (frames, prefix) in [(120, 16), (600, 256), (600, 254), (600, 170)] {
-                write_vfr_with_pts(&path, timescale, frames, |i| match i as i64 {
+                write_vfr_with_pts(&path, timescale, frames, 30, |i| match i as i64 {
                     n if n <= prefix => n,
                     n if n <= 2 * prefix => 3 * n - 2 * prefix,
                     n => 2 * n,
@@ -1198,6 +1244,28 @@ fn chapter_rate_checks_vfr_beyond_a_constant_prefix() {
                 check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 60);
             }
         }
+    }
+}
+
+#[test]
+fn chapter_rate_preserves_an_isolated_gap_in_a_partial_mkv_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    for (fps, missing) in [(60, 3), (240, 1)] {
+        let path = dir.path().join("gap.mkv");
+        write_indexed(
+            &path,
+            "libx264",
+            272,
+            30,
+            0,
+            FAST_H264,
+            &[],
+            (1, fps),
+            (fps, 1),
+            |i| i as i64 + missing * i64::from(i >= 15),
+            0,
+        );
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, fps, fps - 1);
     }
 }
 
