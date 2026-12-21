@@ -5,7 +5,7 @@ use crate::ffmpeg::{ColorMetadata, HdrStaticMetadata};
 use crate::file_source::FPS_TOLERANCE;
 use ffmpeg::Rescale;
 use ffmpeg::ffi;
-use ffmpeg::format::{Pixel, input};
+use ffmpeg::format::Pixel;
 use ffmpeg::media::Type;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -288,12 +288,43 @@ pub(super) fn recording_metadata_from_context(
     })
 }
 
+// FFmpeg strips "file:" literally, so normalize local authorities before
+// both the initial open and the independent timestamp and HDR probes.
+fn local_path(path: &Path) -> Option<&Path> {
+    let Some(url) = path.to_str() else {
+        return Some(path);
+    };
+    let mut name = url;
+    if let Some(file) = url.strip_prefix("file:") {
+        name = file;
+        if let Some(rest) = file.strip_prefix("//") {
+            let (host, _) = rest.split_once('/')?;
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            name = &rest[host.len()..];
+            #[cfg(windows)]
+            if name.as_bytes().get(2) == Some(&b':') {
+                name = &name[1..];
+            }
+        }
+    }
+    if matches!(name.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+        || crate::output::has_ffmpeg_protocol_prefix(name)
+    {
+        return None;
+    }
+    Some(Path::new(name))
+}
+
+/// Open the same local file for playback and independent probes.
+pub(super) fn input(path: &Path) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
+    ffmpeg::format::input(local_path(path).unwrap_or(path))
+}
+
 // A seekable URL can still be served by a single connection at a time.
 fn can_reopen(path: &Path) -> bool {
-    !path
-        .to_str()
-        .is_some_and(crate::output::has_ffmpeg_protocol_prefix)
-        && path.is_file()
+    local_path(path).is_some_and(Path::is_file)
 }
 
 /// Probe up to the first decoded video frame at `path` for in-band HDR SEI side data.
@@ -515,12 +546,11 @@ impl FrameGrid {
 
     // A matching prefix and tail cannot distinguish one dropped interval
     // from a slower middle section. Check the complete in-memory DTS index
-    // for a single shift of exactly the size implied by the duration.
-    fn fits_indexed_gap(&self, stream: &ffmpeg::Stream<'_>, ticks: i64) -> bool {
+    // for constant cadence or a single shift matching the duration.
+    fn fits_indexed_cadence(&self, stream: &ffmpeg::Stream<'_>, ticks: i64, frames: u64) -> bool {
         let total = self.nearest_frame(ticks as u64);
-        let frames = stream.frames();
         let missing = total - i128::from(frames);
-        if missing <= 0 || !self.matches(total, ticks as u64) {
+        if missing < 0 || !self.matches(total, ticks as u64) {
             return false;
         }
         let mut first = None;
@@ -634,12 +664,14 @@ fn presentation_span(tail: &[i64], first: i64, ticks: i64) -> Option<i64> {
 // Allow interleaved tracks without letting an input with no video run forever.
 const MAX_PACKETS_PER_PROBE: usize = 16_384;
 const MAX_VIDEO_PACKETS: usize = 1024;
+// Without a seek target, a changing cadence needs a longer sequential sample.
+const MAX_UNTIMED_PACKETS: usize = 4096;
 
 fn tail_pts(
     sample: &mut ffmpeg::format::context::Input,
     index: usize,
     target: i64,
-) -> Option<Vec<i64>> {
+) -> Option<(Vec<i64>, i64)> {
     // SAFETY: sample is exclusively borrowed and the stream index was observed
     // while reading its prefix. The seek target is in that stream's time base.
     let status = unsafe {
@@ -654,6 +686,8 @@ fn tail_pts(
         return None;
     }
     let mut pts = Vec::new();
+    let mut last_pts = i64::MIN;
+    let mut duration = 0;
     for _ in 0..MAX_PACKETS_PER_PROBE {
         let mut packet = ffmpeg::Packet::empty();
         match packet.read(sample) {
@@ -661,17 +695,56 @@ fn tail_pts(
                 if pts.len() == MAX_VIDEO_PACKETS {
                     return None;
                 }
-                pts.push(packet.pts()?);
+                let ts = packet.pts()?;
+                if ts >= last_pts {
+                    last_pts = ts;
+                    duration = packet.duration();
+                }
+                pts.push(ts);
             }
             Ok(()) => {}
             Err(ffmpeg::Error::Eof) if pts.len() >= 2 => {
                 pts.sort_unstable();
-                return Some(pts);
+                return Some((pts, duration));
             }
             Err(_) => return None,
         }
     }
     None
+}
+
+// A fragmented movie can expose a complete DTS table despite reporting only
+// the first fragment in nb_frames. Without reordering we can compare it to
+// both PTS samples. This establishes timing only, never exact seek eligibility.
+fn movie_timing_count(
+    stream: &ffmpeg::Stream<'_>,
+    prefix: &[i64],
+    tail: &[i64],
+    average: &FrameGrid,
+) -> Option<u64> {
+    // SAFETY: stream belongs to the live demuxer. Each entry is consumed
+    // before the next libavformat call can invalidate it.
+    let st = unsafe { stream.as_ptr().cast_mut() };
+    let count = usize::try_from(unsafe { ffi::avformat_index_get_entries_count(st) }).ok()?;
+    let tail_start = count.checked_sub(tail.len())?;
+    if count <= prefix.len() || !average.matches(count as i128, stream.duration() as u64) {
+        return None;
+    }
+    let mut previous = ffi::AV_NOPTS_VALUE;
+    for i in 0..count {
+        let entry = unsafe { ffi::avformat_index_get_entry(st, i as i32).as_ref()? };
+        let ts = entry.timestamp;
+        if ts <= previous
+            || entry.flags() & ffi::AVINDEX_DISCARD_FRAME != 0
+            || entry.size() <= 0
+            || (i < prefix.len() && prefix[i] != ts)
+            || (i >= tail_start && tail[i - tail_start] != ts)
+        {
+            return None;
+        }
+        previous = ts;
+    }
+    Some(count as u64)
 }
 
 // A seek may land inside the complete, sorted prefix. In that case the
@@ -732,6 +805,11 @@ fn packet_frame_rate(
     }
 
     const PREFIX: usize = 256;
+    let limit = if stream.duration() > 0 {
+        MAX_VIDEO_PACKETS
+    } else {
+        MAX_UNTIMED_PACKETS
+    };
     let mut window = 32;
     let mut pts = Vec::with_capacity(PREFIX);
     let frames = stream.frames();
@@ -748,7 +826,7 @@ fn packet_frame_rate(
     loop {
         // Only read past a window to distinguish EOF at the final budget.
         // Earlier windows must leave the next video packet for continuation.
-        while (pts.len() < window || window == MAX_VIDEO_PACKETS) && packets.next().is_some() {
+        while (pts.len() < window || window == limit) && packets.next().is_some() {
             let mut packet = ffmpeg::Packet::empty();
             match packet.read(&mut sample) {
                 Ok(()) => {}
@@ -880,7 +958,15 @@ fn packet_frame_rate(
                 let grid = FrameGrid::new(tb, rate);
                 // Matroska may provide neither a frame count nor a duration.
                 grid.missing_frames(complete, None).is_some_and(|missing| {
-                    complete_eof || !has_timing || matches_stream(&grid, missing)
+                    // A skip at the sample boundary may start a slower section.
+                    // Require three more intervals on the shifted grid.
+                    complete_eof
+                        || (intervals >= 3
+                            && grid.matches(
+                                (intervals - 3) as i128 + missing,
+                                complete[intervals - 3].abs_diff(first),
+                            )
+                            && (!has_timing || matches_stream(&grid, missing)))
                 })
             };
             let prefix_rate = candidates.first().copied();
@@ -908,13 +994,12 @@ fn packet_frame_rate(
                         avg == rate || matches_stream(&FrameGrid::new(tb, avg), 0)
                     })
             });
-            // Matroska may have no stream duration or count. Give conflicting
-            // metadata the same bounded continuation, without seeking to an unknown end.
+            // Continue conflicting samples before seeking or inferring cadence.
             let conflict = !eof
                 && (!consistent || (!has_timing && rates.iter().flatten().any(|rate| !fits(rate))))
                 && gap_rate().is_none();
-            if conflict && window < MAX_VIDEO_PACKETS {
-                window = MAX_VIDEO_PACKETS;
+            if conflict && window < limit {
+                window = limit;
                 continue;
             }
             if conflict
@@ -929,19 +1014,37 @@ fn packet_frame_rate(
                 const SEEK_PREROLL_FRAMES: i64 = 8;
                 let preroll = SEEK_PREROLL_FRAMES.rescale(rate.invert(), tb).max(1);
                 let target = end.saturating_sub(preroll);
-                let Some(tail) = tail_pts(&mut sample, stream.index(), target) else {
+                let Some((tail, duration)) = tail_pts(&mut sample, stream.index(), target) else {
                     // An exhausted or failed probe cannot confirm either rate.
                     return Resolved(None);
                 };
                 // A reordered packet can carry a decode interval. Verify the
                 // final frame against observed presentation intervals instead.
                 let last = tail[tail.len() - 1];
-                if exact_frames.is_none() {
+                let packet_end_matches = !reordered
+                    && duration > 0
+                    && last
+                        .checked_add(duration)
+                        .is_some_and(|ts| ts.abs_diff(end) <= 1);
+                let timing_count = exact_frames.or_else(|| {
+                    if packet_end_matches && context.format().name().split(',').any(|s| s == "mov")
+                    {
+                        movie_timing_count(stream, complete, &tail, &FrameGrid::new(tb, rate))
+                    } else {
+                        None
+                    }
+                });
+                let Some(timing_count) = timing_count else {
                     // Without an index, a rounded average must imply the
                     // same frame count as the prefix and the entire tail.
                     if let Some(prefix) = prefix_rate {
                         let grid = FrameGrid::new(tb, prefix);
-                        let total = grid.nearest_frame(ticks as u64);
+                        let span = if reordered {
+                            presentation_span(&tail, first, ticks).unwrap_or(ticks)
+                        } else {
+                            ticks
+                        };
+                        let total = grid.nearest_frame(span as u64);
                         let missing = grid.missing_frames(&tail, None).unwrap_or(0);
                         let tail_fits = if missing > 0 {
                             grid.matches(total - 1, last.abs_diff(first))
@@ -952,7 +1055,7 @@ fn packet_frame_rate(
                         };
                         if tail_fits
                             && total - missing > pts.len() as i128
-                            && grid.matches(total, ticks as u64)
+                            && grid.matches(total, span as u64)
                             && FrameGrid::new(tb, rate).matches(total - missing, ticks as u64)
                         {
                             return Resolved(Some(prefix));
@@ -973,18 +1076,22 @@ fn packet_frame_rate(
                             fragment_count(complete, &tail, &FrameGrid::new(tb, rate), ticks);
                         return Resolved(count.and_then(|n| count_rate(n, span)));
                     }
-                    return Resolved(
-                        (last < end && grid.matches(1, end.abs_diff(last))).then_some(rate),
-                    );
-                }
-                if last < end
-                    && tail
-                        .windows(2)
-                        .any(|pair| pair[1].abs_diff(pair[0]).abs_diff(end.abs_diff(last)) <= 1)
+                    return Resolved(packet_end_matches.then_some(rate));
+                };
+                if packet_end_matches
+                    || (reordered
+                        && last < end
+                        && tail.windows(2).any(|pair| {
+                            pair[1].abs_diff(pair[0]).abs_diff(end.abs_diff(last)) <= 1
+                        }))
                 {
                     if let Some(prefix) = prefix_rate
                         && (Some(prefix) == codec || prefix == stream.rate())
-                        && FrameGrid::new(tb, prefix).fits_indexed_gap(stream, ticks)
+                        && FrameGrid::new(tb, prefix).fits_indexed_cadence(
+                            stream,
+                            ticks,
+                            timing_count,
+                        )
                     {
                         return Resolved(Some(prefix));
                     }
@@ -1024,7 +1131,18 @@ fn packet_frame_rate(
             let packet_span = (complete_eof && last_duration > 0)
                 .then(|| span.checked_add(last_duration as u64))
                 .flatten();
-            if let Some(rate) = observed_span.and_then(|span| count_rate(pts.len() as u64, span)) {
+            if let Some(span) = observed_span
+                && let Some(rate) = count_rate(pts.len() as u64, span)
+            {
+                // A millisecond clock can round the final PTS and interval
+                // separately. Keep an integral rate only within one tick.
+                let rounded = ffmpeg::Rational::from(f64::from(rate).round());
+                if ticks <= 0
+                    && is_plausible_rate(&rounded)
+                    && FrameGrid::new(tb, rounded).matches(i128::from(count), span as u64)
+                {
+                    return Resolved(Some(rounded));
+                }
                 return Resolved(Some(rate));
             }
             if ticks > 0
@@ -1037,14 +1155,12 @@ fn packet_frame_rate(
             // the final presentation duration. Accept a verified stream average
             // if the remaining time fits an observed presentation interval.
             if let Some(rate) = average.filter(|&rate| {
-                let grid = FrameGrid::new(tb, rate);
-                if grid.matches(intervals as i128, span) {
-                    return true;
-                }
                 if !complete_eof {
                     return false;
                 }
-                packet_span.is_some_and(|end| grid.matches(i128::from(count), end))
+                let grid = FrameGrid::new(tb, rate);
+                grid.matches(intervals as i128, span)
+                    || packet_span.is_some_and(|end| grid.matches(i128::from(count), end))
                     || (matches_stream(&grid, 0)
                         && span < ticks as u64
                         && complete
@@ -1057,7 +1173,11 @@ fn packet_frame_rate(
             if is_plausible_rate(&rounded) && fits(&rounded) {
                 return Resolved(Some(rounded));
             }
-            return Resolved(Some(ffmpeg::Rational::from(measured)).filter(is_plausible_rate));
+            // A changing partial sample has no representative average.
+            return Resolved(
+                Some(ffmpeg::Rational::from(measured))
+                    .filter(|r| is_plausible_rate(r) && (complete_eof || fits(r))),
+            );
         }
         window *= 2;
     }
@@ -1098,6 +1218,21 @@ mod tests {
     const R30: ffmpeg::Rational = ffmpeg::Rational(30, 1);
     const NTSC: ffmpeg::Rational = ffmpeg::Rational(30000, 1001);
     const UNSET: ffmpeg::Rational = ffmpeg::Rational(0, 0);
+
+    #[test]
+    fn local_probe_paths_exclude_remote_authorities() {
+        use std::path::Path;
+        for (url, expected) in [
+            ("file:relative.mkv", Some("relative.mkv")),
+            ("file:///video.mkv", Some("/video.mkv")),
+            ("file://localhost/video.mkv", Some("/video.mkv")),
+            ("file://remotehost/share", None),
+            ("file:////remotehost/share", None),
+            ("https://localhost/video.mkv", None),
+        ] {
+            assert_eq!(super::local_path(Path::new(url)), expected.map(Path::new));
+        }
+    }
 
     #[test]
     fn movie_fragment_markers_must_be_checked_at_box_boundaries() {

@@ -36,14 +36,14 @@ pub use hw_frame::{SharedHwDevice, create_shared_hw_device};
 use hw_frame::{attach_shared_hw_device, is_hw_frame, raw_i32_to_pix_fmt, try_hwaccel};
 
 use probe::{
-    FrameRateProbe, is_plausible_rate, probe_hdr_frame_side_data_from_path,
+    FrameRateProbe, input, is_plausible_rate, probe_hdr_frame_side_data_from_path,
     recording_metadata_from_context, stream_color, stream_frame_rate, stream_rotation,
 };
 pub(crate) use probe::{RecordingMetadata, probe_first_packet_is_irap, probe_recording};
 
 use ffmpeg::Rescale;
 use ffmpeg::ffi;
-use ffmpeg::format::{Pixel, input};
+use ffmpeg::format::Pixel;
 use ffmpeg::media::Type;
 use ffmpeg::software::scaling::{context::Context as ScalingContext, flag::Flags as ScalingFlags};
 use ffmpeg::util::frame::video::Video as VideoFrame;

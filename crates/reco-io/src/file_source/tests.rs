@@ -1243,6 +1243,7 @@ fn chapter_rate_preserves_fractional_cfr_on_a_millisecond_clock() {
         (288, "frag_keyframe", 0),
         (290, "frag_keyframe", 3),
         (1028, "frag_keyframe", 0),
+        (1030, "frag_keyframe", 3),
     ]
     .map(|(frames, flags, b_frames)| {
         let path = dir.path().join(format!("{flags}.mp4"));
@@ -1265,7 +1266,7 @@ fn chapter_rate_preserves_fractional_cfr_on_a_millisecond_clock() {
         );
         VideoDecoder::open_software(&path).unwrap().frame_rate()
     });
-    assert_eq!(rates, [Some(ffmpeg_next::Rational(119, 2)); 4]);
+    assert_eq!(rates, [Some(ffmpeg_next::Rational(119, 2)); 5]);
 }
 
 #[test]
@@ -1303,8 +1304,17 @@ fn fragmented_chapter_rate_includes_the_final_presentation_interval() {
 #[test]
 fn chapter_rate_distinguishes_a_middle_slowdown_from_a_single_gap() {
     let dir = tempfile::tempdir().unwrap();
-    for (ext, gap) in [("mp4", true), ("mp4", false), ("mov", false)] {
+    for (ext, gap, fragmented) in [
+        ("mp4", true, false),
+        ("mp4", false, false),
+        ("mov", false, false),
+        ("mp4", false, true),
+    ] {
         let path = dir.path().join(format!("middle.{ext}"));
+        let mut options = vec![("video_track_timescale", "15360")];
+        if fragmented {
+            options.push(("movflags", "frag_keyframe"));
+        }
         write_indexed(
             &path,
             "libx264",
@@ -1312,7 +1322,7 @@ fn chapter_rate_distinguishes_a_middle_slowdown_from_a_single_gap() {
             30,
             0,
             FAST_H264,
-            &[("video_track_timescale", "15360")],
+            &options,
             (1, 60),
             (60, 1),
             |i| {
@@ -1331,10 +1341,10 @@ fn chapter_rate_distinguishes_a_middle_slowdown_from_a_single_gap() {
 }
 
 #[test]
-fn fragmented_chapter_rate_preserves_a_gap_in_either_sample() {
+fn fragmented_chapter_rate_preserves_a_gap_inside_or_between_samples() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("gap.mp4");
-    for gap_at in [100, 1180] {
+    for gap_at in [100, 1100, 1180] {
         write_indexed(
             &path,
             "libx264",
@@ -1356,23 +1366,110 @@ fn fragmented_chapter_rate_preserves_a_gap_in_either_sample() {
 }
 
 #[test]
+fn local_file_url_checks_retimed_packets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retimed.mkv");
+    retime_mkv(&path, 120, 60, 60, 30);
+    let url = std::path::PathBuf::from(format!("file:{}", path.display()));
+    let mut inputs = vec![url];
+    if cfg!(unix) {
+        inputs.push(format!("file://{}", path.display()).into());
+        inputs.push(format!("file://localhost{}", path.display()).into());
+    }
+    inputs.push(path);
+    for input in inputs {
+        assert_eq!(
+            VideoDecoder::open_software(&input).unwrap().fps(),
+            Some(30.0)
+        );
+    }
+}
+
+#[test]
+fn chapter_rate_confirms_cadence_after_a_boundary_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mkv", "mp4"] {
+        let path = dir.path().join(format!("boundary.{ext}"));
+        write_indexed(
+            &path,
+            "libx264",
+            600,
+            60,
+            0,
+            FAST_H264,
+            if ext == "mp4" {
+                &[("movflags", "frag_keyframe")]
+            } else {
+                &[]
+            },
+            (1, 60),
+            (60, 1),
+            |i| (i + i.saturating_sub(254).min(200)) as i64,
+            0,
+        );
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 45, 60);
+    }
+}
+
+#[test]
+fn chapter_rate_uses_the_last_packet_duration_without_reordering() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short-final.mp4");
+    for flags in ["+faststart", "frag_keyframe"] {
+        write_indexed(
+            &path,
+            "libx264",
+            2400,
+            60,
+            0,
+            FAST_H264,
+            &[("movflags", flags), ("video_track_timescale", "15360")],
+            (1, 60),
+            (60, 1),
+            |i| (i as i64).max(3 * i as i64 - 2400),
+            0,
+        );
+        // The last packet lasts one tick on the encoder clock, after three-tick intervals.
+        let fps = VideoDecoder::open_software(&path).unwrap().fps().unwrap();
+        assert!(
+            (fps - 2400.0 * 60.0 / 4798.0).abs() < 0.0001,
+            "{flags}: {fps}"
+        );
+        let first = dir.path().join("first.mp4");
+        write_h264_chapter(&first, 120, 0, 60, 0);
+        let inputs = [FileInput::from_segments(vec![first, path.clone()]).unwrap()];
+        assert!(matches!(
+            FileSource::open_host(&inputs, FrameSync::ZERO, true),
+            Err(SourceError::Init { reason, .. }) if reason.contains("frame rate mismatch")
+        ));
+    }
+}
+
+#[test]
 fn matroska_chapter_rate_checks_a_conflicting_prefix_through_eof() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("variable.mkv");
-    write_indexed(
-        &path,
-        "libx264",
-        600,
-        60,
-        0,
-        FAST_H264,
-        &[],
-        (1, 60),
-        (60, 1),
-        |i| (3 * i).min(i + 600) as i64,
-        0,
-    );
-    check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 20);
+    for frames in [600, 1200, 4800] {
+        write_indexed(
+            &path,
+            "libx264",
+            frames,
+            60,
+            0,
+            FAST_H264,
+            &[],
+            (1, 60),
+            (60, 1),
+            |i| (3 * i).min(i + frames) as i64,
+            0,
+        );
+        if frames == 4800 {
+            assert_eq!(VideoDecoder::open_software(&path).unwrap().fps(), None);
+        } else {
+            let mismatch = if frames == 600 { 20 } else { 28 };
+            check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, mismatch);
+        }
+    }
 }
 
 #[test]
