@@ -713,17 +713,123 @@ impl crate::stitch::SurfaceMap for CameraRigSurfaceMap {
 }
 
 impl PreparedCamera {
-    /// Certify that every world ray in `ray_box` projects strictly inside `[0, 1]²`
-    /// and within `self.optics.max_theta`.
-    pub(crate) fn covers_ray_interval(
+    /// Whether a camera-frame ray projects strictly inside `[0, 1]²` and `max_theta`.
+    ///
+    /// Normalizes `ray_cam` first so `project_ray`'s `r_xy < 1e-12` branch matches
+    /// [`PreparedRig::eval_ray`] and [`CameraRigSurfaceMap::sample_uv`] identically.
+    #[inline]
+    pub(crate) fn covers_cam_ray(&self, ray_cam: Vector3<f64>) -> bool {
+        ray_cam
+            .try_normalize(1e-12)
+            .is_some_and(|unit| self.optics.project_ray(unit).is_some())
+    }
+
+    /// Certify that every ray on the 1D camera-frame segment `(1 - t) * a + t * b` (`t ∈ [0, 1]`)
+    /// projects strictly inside `[0, 1]²` and within `self.optics.max_theta`.
+    ///
+    /// When both endpoints lie in the forward hemisphere (`-a_z > 0` and `-b_z > 0`), pinhole
+    /// coordinates `(px(t), py(t)) = (x(t)/(-z(t)), y(t)/(-z(t)))` are a convex combination
+    /// `(1 - w(t)) * P_a + w(t) * P_b` with `w(t) ∈ [0, 1]`. Their exact extrema lie at the two
+    /// endpoints (eliminating `-z` dependency bloat) and `tan²(θ(t)) = ||P(t)||²` is bounded
+    /// above by `max(||P_a||², ||P_b||²)` by convexity.
+    #[inline]
+    pub(crate) fn covers_cam_segment(
         &self,
-        [rx, ry, rz]: [crate::projection::interval::Interval; 3],
+        a: [crate::projection::interval::Interval; 3],
+        b: [crate::projection::interval::Interval; 3],
     ) -> bool {
         use crate::projection::interval::Interval;
-        let r = &self.r_world_to_cam;
-        let cx = rx.scale(r[(0, 0)]) + ry.scale(r[(0, 1)]) + rz.scale(r[(0, 2)]);
-        let cy = rx.scale(r[(1, 0)]) + ry.scale(r[(1, 1)]) + rz.scale(r[(1, 2)]);
-        let cz = rx.scale(r[(2, 0)]) + ry.scale(r[(2, 1)]) + rz.scale(r[(2, 2)]);
+        let hull = |u: Interval, v: Interval| Interval {
+            lo: u.lo.min(v.lo),
+            hi: u.hi.max(v.hi),
+        };
+        let fwd_a = a[2].scale(-1.0);
+        let fwd_b = b[2].scale(-1.0);
+        if !fwd_a.finite() || !fwd_b.finite() {
+            return false;
+        }
+        if fwd_a.lo <= 1e-6 || fwd_b.lo <= 1e-6 {
+            return self.covers_cam_ray_interval([
+                hull(a[0], b[0]),
+                hull(a[1], b[1]),
+                hull(a[2], b[2]),
+            ]);
+        }
+        let px_a = a[0] / fwd_a;
+        let py_a = a[1] / fwd_a;
+        let px_b = b[0] / fwd_b;
+        let py_b = b[1] / fwd_b;
+        if !px_a.finite() || !py_a.finite() || !px_b.finite() || !py_b.finite() {
+            return false;
+        }
+        let px = hull(px_a, px_b);
+        let py = hull(py_a, py_b);
+        let r2_lo = (px.square() + py.square()).lo;
+        let r2_hi = (px_a.square() + py_a.square())
+            .hi
+            .max((px_b.square() + py_b.square()).hi);
+        if !r2_lo.is_finite() || !r2_hi.is_finite() || r2_lo > r2_hi {
+            return false;
+        }
+        let tan_theta = Interval::new(r2_lo.max(0.0).sqrt(), r2_hi.sqrt());
+        if !tan_theta.finite() {
+            return false;
+        }
+        let theta = tan_theta.atan();
+        if !theta.finite() || theta.hi > self.optics.max_theta {
+            return false;
+        }
+        let theta_lo = theta.lo.max(0.0);
+        let theta_hi = theta.hi;
+        // Both CPU (`r_xy < 1e-12`) and GPU (`camera_rig.wgsl`: `r_xy <= 1e-7` in f32) zero the
+        // radial scale near the optical axis and evaluate `(cx, cy)` directly. Reject conservatively
+        // whenever any ray in the segment can enter that zone (with f32 rounding margin) and the
+        // principal point lies outside `[0, 1]²`.
+        const AXIS_SINGULARITY_THETA_GUARD: f64 = 1e-5;
+        if theta_lo <= AXIS_SINGULARITY_THETA_GUARD
+            && (!(0.0..=1.0).contains(&self.optics.cx) || !(0.0..=1.0).contains(&self.optics.cy))
+        {
+            return false;
+        }
+        if theta_hi >= std::f64::consts::FRAC_PI_2 - 1e-4 {
+            return self.covers_cam_ray_interval([
+                hull(a[0], b[0]),
+                hull(a[1], b[1]),
+                hull(a[2], b[2]),
+            ]);
+        }
+        let theta_over_tan = |t: f64| -> f64 { if t <= 1e-8 { 1.0 } else { t / t.tan() } };
+        let k = Interval::new(
+            theta_over_tan(theta_hi).next_down(),
+            theta_over_tan(theta_lo).next_up(),
+        );
+        let d = &self.optics.scaled_distortion;
+        let q = if d == &[0.0; 4] {
+            k
+        } else {
+            let t2 = Interval::new(theta_lo * theta_lo, theta_hi * theta_hi);
+            let t4 = t2.square();
+            let t6 = t4 * t2;
+            let t8 = t4.square();
+            k * (Interval::point(1.0)
+                + t2.scale(d[0])
+                + t4.scale(d[1])
+                + t6.scale(d[2])
+                + t8.scale(d[3]))
+        };
+        let u = (px * q).scale(self.optics.fx).shift(self.optics.cx);
+        let v = (py * q).scale(-self.optics.fy).shift(self.optics.cy);
+        u.inside(0.0, 1.0) && v.inside(0.0, 1.0)
+    }
+
+    /// Certify that every camera-frame ray in `[cx, cy, cz]` projects strictly inside
+    /// `[0, 1]²` and within `self.optics.max_theta`.
+    #[inline]
+    pub(crate) fn covers_cam_ray_interval(
+        &self,
+        [cx, cy, cz]: [crate::projection::interval::Interval; 3],
+    ) -> bool {
+        use crate::projection::interval::Interval;
         let fwd = cz.scale(-1.0);
         if !fwd.finite() {
             return false;
@@ -745,26 +851,80 @@ impl PreparedCamera {
         if !theta.finite() || theta.hi > self.optics.max_theta {
             return false;
         }
-        let td_lo = kb4::theta_d(theta.lo.max(0.0), &self.optics.scaled_distortion);
-        let td_hi = kb4::theta_d(theta.hi.max(0.0), &self.optics.scaled_distortion);
-        if !td_lo.is_finite() || !td_hi.is_finite() {
+        let theta_lo = theta.lo.max(0.0);
+        let theta_hi = theta.hi;
+        // Match both CPU (`1e-12`) and GPU (`camera_rig.wgsl`: `1e-7` in f32) axis cutoffs with
+        // rounding margin when the principal point lies outside `[0, 1]²`.
+        const AXIS_SINGULARITY_THETA_GUARD: f64 = 1e-5;
+        if theta_lo <= AXIS_SINGULARITY_THETA_GUARD
+            && (!(0.0..=1.0).contains(&self.optics.cx) || !(0.0..=1.0).contains(&self.optics.cy))
+        {
             return false;
         }
-        let (u, v) = if r_xy.lo > 1e-5 {
-            let scale = Interval::new(td_lo, td_hi) / r_xy;
+        let (u, v) = if fwd.lo > 1e-6 && theta_hi < std::f64::consts::FRAC_PI_2 - 1e-4 {
+            // Exact dependency-reduced form for forward-hemisphere boxes:
+            //   theta_d(theta) / r_xy = ((theta / tan(theta)) * poly(theta^2)) / fwd.
+            // Because theta / tan(theta) is strictly decreasing on [0, pi/2), this eliminates
+            // the strong positive correlation between theta_d(theta) and r_xy and stays exact
+            // across the optical center (r_xy.lo == 0). Extra 1-ULP widening covers libm tan + div.
+            let theta_over_tan = |t: f64| -> f64 { if t <= 1e-8 { 1.0 } else { t / t.tan() } };
+            let a = Interval::new(
+                theta_over_tan(theta_hi).next_down(),
+                theta_over_tan(theta_lo).next_up(),
+            );
+            let d = &self.optics.scaled_distortion;
+            let poly = if d == &[0.0; 4] {
+                Interval::point(1.0)
+            } else {
+                let t2 = Interval::new(theta_lo * theta_lo, theta_hi * theta_hi);
+                let t4 = t2.square();
+                let t6 = t4 * t2;
+                let t8 = t4.square();
+                Interval::point(1.0)
+                    + t2.scale(d[0])
+                    + t4.scale(d[1])
+                    + t6.scale(d[2])
+                    + t8.scale(d[3])
+            };
+            let scale = (a * poly) / fwd;
             let u = (cx * scale).scale(self.optics.fx).shift(self.optics.cx);
             let v = (cy * scale).scale(-self.optics.fy).shift(self.optics.cy);
             (u, v)
         } else {
-            // Near optical center: |x / r_xy| <= 1 => |x * theta_d / r_xy| <= td_hi.
-            let du = self.optics.fx * td_hi;
-            let dv = self.optics.fy * td_hi;
-            (
-                Interval::new(self.optics.cx - du, self.optics.cx + du),
-                Interval::new(self.optics.cy - dv, self.optics.cy + dv),
-            )
+            let td_lo = kb4::theta_d(theta_lo, &self.optics.scaled_distortion);
+            let td_hi = kb4::theta_d(theta_hi, &self.optics.scaled_distortion);
+            if !td_lo.is_finite() || !td_hi.is_finite() {
+                return false;
+            }
+            if r_xy.lo > 1e-5 {
+                let scale = Interval::new(td_lo, td_hi) / r_xy;
+                let u = (cx * scale).scale(self.optics.fx).shift(self.optics.cx);
+                let v = (cy * scale).scale(-self.optics.fy).shift(self.optics.cy);
+                (u, v)
+            } else {
+                // Near optical center: |x / r_xy| <= 1 => |x * theta_d / r_xy| <= td_hi.
+                let du = self.optics.fx * td_hi;
+                let dv = self.optics.fy * td_hi;
+                (
+                    Interval::new(self.optics.cx - du, self.optics.cx + du),
+                    Interval::new(self.optics.cy - dv, self.optics.cy + dv),
+                )
+            }
         };
         u.inside(0.0, 1.0) && v.inside(0.0, 1.0)
+    }
+
+    /// Certify that every world ray in `ray_box` projects strictly inside `[0, 1]²`
+    /// and within `self.optics.max_theta`.
+    pub(crate) fn covers_ray_interval(
+        &self,
+        [rx, ry, rz]: [crate::projection::interval::Interval; 3],
+    ) -> bool {
+        let r = &self.r_world_to_cam;
+        let cx = rx.scale(r[(0, 0)]) + ry.scale(r[(0, 1)]) + rz.scale(r[(0, 2)]);
+        let cy = rx.scale(r[(1, 0)]) + ry.scale(r[(1, 1)]) + rz.scale(r[(1, 2)]);
+        let cz = rx.scale(r[(2, 0)]) + ry.scale(r[(2, 1)]) + rz.scale(r[(2, 2)]);
+        self.covers_cam_ray_interval([cx, cy, cz])
     }
 }
 

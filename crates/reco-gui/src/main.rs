@@ -1010,17 +1010,21 @@ impl AppState {
             let world = (previous_framing.tilt != calibration.framing.tilt
                 || previous_framing.roll != calibration.framing.roll)
                 .then(|| {
-                    bridge
-                        .session()
-                        .calibration()
-                        .render_to_world_pose(self.pose.current_pose())
+                    let prev_cal = bridge.session().calibration();
+                    (
+                        prev_cal.render_to_world_pose(self.pose.current_pose()),
+                        prev_cal.render_to_world_pose(self.pose.target_pose()),
+                    )
                 });
             bridge
                 .session_mut()
                 .update_calibration_preview(calibration.clone())?;
-            if let Some(world) = world {
+            if let Some((world_current, world_target)) = world {
+                let next_cal = bridge.session().calibration();
                 self.pose
-                    .set_pose(bridge.session().calibration().world_to_render_pose(world));
+                    .set_pose(next_cal.world_to_render_pose(world_current));
+                self.pose
+                    .set_target(next_cal.world_to_render_pose(world_target));
             }
         } else {
             calibration.validate()?;
@@ -1482,6 +1486,8 @@ impl AppState {
                 self.coverage_reclamp_after = None;
                 let _ = self.poll_coverage_worker();
                 let _ = self.clamp_targets();
+            } else if !self.use_constrained_look {
+                let _ = self.clamp_targets();
             }
             if self.can_deliver_recording_frame() {
                 let pose = self.pose.current_pose();
@@ -1761,33 +1767,29 @@ impl AppState {
         }
     }
 
-    /// Apply a pixel-space pan delta. Feeds `PoseControl::apply_drag`
-    /// then runs the coverage clamp so the resulting target stays
-    /// inside the no-black region.
+    /// Accumulate a pixel-space pan delta into pending `PoseControl` input.
+    /// Coverage clamping is coalesced to once per rendered frame in `resolve_camera()`.
     fn apply_pan(&mut self, dx_px: f32, dy_px: f32, width: f32, height: f32) {
         let Some(bridge) = &self.bridge else { return };
         let height = displayed_image_height(width, height, bridge.viewport_size());
         self.coverage_reclamp_after = None;
         self.pose.apply_drag(dx_px, dy_px, height);
-        self.clamp_targets_nonblocking();
         // Paused playback still needs a redraw after input.
         self.preview_dirty = true;
     }
 
-    /// Apply and constrain a FOV delta in degrees.
+    /// Accumulate a FOV delta in degrees into pending input; clamped on the next frame.
     fn apply_zoom(&mut self, delta_deg: f32) {
         self.coverage_reclamp_after = None;
         self.pose
             .apply_intent(ControlIntent::DeltaFovDeg(delta_deg));
-        self.clamp_targets_nonblocking();
         self.preview_dirty = true;
     }
 
-    /// Set and constrain the slider's absolute FOV.
+    /// Set the slider's pending absolute FOV; clamped on the next frame.
     fn set_fov(&mut self, fov_deg: f32) {
         self.coverage_reclamp_after = None;
         self.pose.apply_intent(ControlIntent::SetFovDeg(fov_deg));
-        self.clamp_targets_nonblocking();
         self.preview_dirty = true;
     }
 
@@ -3265,7 +3267,8 @@ fn main() -> anyhow::Result<()> {
 
     // ── Camera / view control callbacks ──
     //
-    // Fit input immediately, then let the rendering notifier coalesce redraws.
+    // Accumulate direct input and request a redraw so `BeforeRendering`
+    // coalesces coverage clamping to once per rendered frame.
 
     let state_ref = Rc::clone(&state);
     let app_weak = app.as_weak();
@@ -3277,17 +3280,26 @@ fn main() -> anyhow::Result<()> {
                 app.get_preview_area_width(),
                 app.get_preview_area_height(),
             );
+            app.window().request_redraw();
         }
     });
 
     let state_ref = Rc::clone(&state);
+    let app_weak = app.as_weak();
     app.on_zoom(move |delta_deg| {
         state_ref.borrow_mut().apply_zoom(delta_deg);
+        if let Some(app) = app_weak.upgrade() {
+            app.window().request_redraw();
+        }
     });
 
     let state_ref = Rc::clone(&state);
+    let app_weak = app.as_weak();
     app.on_reset_view(move || {
         state_ref.borrow_mut().reset_view();
+        if let Some(app) = app_weak.upgrade() {
+            app.window().request_redraw();
+        }
     });
 
     let state_ref = Rc::clone(&state);
@@ -3360,8 +3372,12 @@ fn main() -> anyhow::Result<()> {
     });
 
     let state_ref = Rc::clone(&state);
+    let app_weak = app.as_weak();
     app.on_changed_fov(move |deg| {
         state_ref.borrow_mut().set_fov(deg);
+        if let Some(app) = app_weak.upgrade() {
+            app.window().request_redraw();
+        }
     });
 
     let state_ref = Rc::clone(&state);

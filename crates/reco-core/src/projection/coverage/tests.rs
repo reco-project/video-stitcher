@@ -534,3 +534,168 @@ fn certify_pose_rect_agrees_with_exhaustive_pixels_and_rejects_polar_holes() {
         "must reject enclosed north-pole hole inside viewport"
     );
 }
+
+#[test]
+fn certify_pose_rect_rejects_fisheye_antipode_hole_and_multi_camera_ring_hole() {
+    // 1. Single >180° fisheye camera covering the entire sphere except a ~0.02 rad cap
+    //    around its antipode (0, 0, +1). When the viewport encloses the antipode off-center,
+    //    all 4 edges and [0, 0] are covered by the single camera, yet the antipode hole lies
+    //    inside the viewport and must be rejected.
+    let ultra_wide = Calibration::new(
+        vec![Lens::fisheye(
+            3840, 3840, 400.0, 400.0, 1920.0, 1920.0, [0.0; 4],
+        )],
+        CameraRig::single(),
+        Framing::default(),
+    );
+    let wide_input = super::super::PreparedInput::new(&ultra_wide);
+    // Looking forward (antipode strictly behind): must certify cleanly.
+    assert!(certify_pose_rect(
+        &wide_input,
+        16.0 / 9.0,
+        RenderPose {
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_degrees: 120.0,
+        },
+        512
+    ));
+    // Looking near the antipode (0, 0, +1) with antipode centered AND off-center (so [0, 0] is covered).
+    for (yaw, pitch) in [
+        (std::f32::consts::PI, 0.0),
+        (std::f32::consts::PI + 0.18, 0.12),
+    ] {
+        let pose = RenderPose {
+            yaw,
+            pitch,
+            fov_degrees: 60.0,
+        };
+        assert!(
+            !certify_pose_rect(&wide_input, 16.0 / 9.0, pose, 512),
+            "must reject enclosed fisheye antipode hole for {pose:?}"
+        );
+    }
+
+    // 2. Four-camera ring leaving a small square interior hole around (0, 0, -1) while
+    //    covering all 4 viewport edges and [0, 0] (off-center pose), verifying exact 2D
+    //    interior-hole rejection.
+    let lr_lens = Lens::fisheye(1000, 1000, 900.0, 500.0, 500.0, 500.0, [0.0; 4]);
+    let tb_lens = Lens::fisheye(1000, 1000, 500.0, 900.0, 500.0, 500.0, [0.0; 4]);
+    let ring = Calibration::new(
+        vec![lr_lens.clone(), lr_lens, tb_lens.clone(), tb_lens],
+        CameraRig {
+            cameras: vec![
+                crate::projection::RigCamera {
+                    rotation: [0.0, -0.62, 0.0],
+                    seam_bias_rad: 0.0,
+                },
+                crate::projection::RigCamera {
+                    rotation: [0.0, 0.62, 0.0],
+                    seam_bias_rad: 0.0,
+                },
+                crate::projection::RigCamera {
+                    rotation: [0.62, 0.0, 0.0],
+                    seam_bias_rad: 0.0,
+                },
+                crate::projection::RigCamera {
+                    rotation: [-0.62, 0.0, 0.0],
+                    seam_bias_rad: 0.0,
+                },
+            ],
+            blend_width_rad: 0.0,
+        },
+        Framing::default(),
+    );
+    let ring_input = super::super::PreparedInput::new(&ring);
+    let hole_pose = RenderPose {
+        yaw: 0.12,
+        pitch: 0.12,
+        fov_degrees: 50.0,
+    };
+    let check_size = ViewportSize {
+        width: 120,
+        height: 120,
+    };
+    let ring_maps = ring.surface_maps(&check_size, hole_pose);
+    for pt in [
+        [0.0, 0.0],
+        [-1.0, -1.0],
+        [1.0, -1.0],
+        [-1.0, 1.0],
+        [1.0, 1.0],
+    ] {
+        assert!(
+            ring_maps.iter().any(|(s, _)| s.sample_uv(pt).is_some()),
+            "ring fixture corners and center must be covered at {pt:?}"
+        );
+    }
+    assert!(
+        exhaustive(&ring_maps, &check_size) > 0,
+        "test fixture must actually contain an interior hole"
+    );
+    assert!(
+        !certify_pose_rect(&ring_input, 1.0, hole_pose, 512),
+        "must reject multi-camera interior hole"
+    );
+
+    // 3. Off-sensor principal point crossing CPU (`r_xy < 1e-12`) and GPU (`r_xy <= 1e-7`)
+    //    optical-axis scale-zero cutoffs: verify the continuous projection lands strictly
+    //    inside `[0, 1]²` (making this test non-vacuous) while the interval certificates and
+    //    `certify_pose_rect` reject the pose so neither CPU nor GPU renders black pixels.
+    let lens_l = Lens::fisheye(1000, 1000, 4000.0, 2000.0, -0.00012, 500.0, [0.0; 4]);
+    let lens_r = Lens::fisheye(1000, 1000, 4000.0, 2000.0, 1000.00012, 500.0, [0.0; 4]);
+    let off_pp = Calibration::new(
+        vec![lens_l, lens_r],
+        CameraRig::dual_yaw(1.0e-7, 0.0),
+        Framing::default(),
+    );
+    off_pp.validate().expect("off-sensor pp test rig is valid");
+    let off_input = super::super::PreparedInput::new(&off_pp);
+    let PreparedInput::CameraRig(ref off_rig) = off_input else {
+        panic!("expected CameraRig");
+    };
+    // Verify non-vacuity: across [4e-8, 8e-8] in x (inside the GPU 1e-7 cutoff), the
+    // continuous formula `cx/w + (fx/w) * x` is strictly inside (0, 1).
+    let cx_norm = -0.00012 / 1000.0;
+    let fx_norm = 4000.0 / 1000.0;
+    for x in [4.0e-8_f64, 8.0e-8_f64] {
+        let u_continuous = cx_norm + fx_norm * x;
+        assert!(
+            (0.0..=1.0).contains(&u_continuous),
+            "test precondition failed: continuous u={u_continuous} must lie in [0, 1]"
+        );
+    }
+    let axis_pose = RenderPose {
+        yaw: 0.0,
+        pitch: 0.0,
+        fov_degrees: 3.0,
+    };
+    assert!(
+        !certify_pose_rect(&off_input, 1.0, axis_pose, 512),
+        "must reject off-sensor principal point crossing GPU/CPU axis cutoff"
+    );
+    let tiny_box = [
+        super::super::interval::Interval::new(4.0e-8, 8.0e-8),
+        super::super::interval::Interval::new(-1.0e-8, 1.0e-8),
+        super::super::interval::Interval::point(-1.0),
+    ];
+    assert!(
+        !off_rig.cameras[0].covers_cam_ray_interval(tiny_box),
+        "covers_cam_ray_interval must reject off-sensor principal point in axis cutoff zone"
+    );
+    assert!(
+        !off_rig.cameras[0].covers_cam_segment(
+            [
+                super::super::interval::Interval::point(4.0e-8),
+                super::super::interval::Interval::point(0.0),
+                super::super::interval::Interval::point(-1.0),
+            ],
+            [
+                super::super::interval::Interval::point(8.0e-8),
+                super::super::interval::Interval::point(0.0),
+                super::super::interval::Interval::point(-1.0),
+            ],
+        ),
+        "covers_cam_segment must reject off-sensor principal point in axis cutoff zone"
+    );
+}
