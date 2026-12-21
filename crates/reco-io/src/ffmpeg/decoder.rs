@@ -745,19 +745,19 @@ impl VideoDecoder {
     /// Resolve the frame rate from FFmpeg metadata and in-memory index entries,
     /// without reopening the input or reading or decoding packets. Prefer the
     /// stream average, then codec timing, then the guessed base rate. Discard
-    /// averages that exceed the available duration or stem solely from sub-tick
-    /// rounding of CFR index timestamps. For streams without a declared frame
+    /// averages that exceed the available duration or stem solely from rounding
+    /// of CFR index timestamps. For Matroska streams without a declared frame
     /// count, prefer lower codec timing over a clock above 210 Hz or a
     /// truncated millisecond frame duration. A bare clock of at least 500 Hz
     /// or missing timing yields `None`.
     pub fn frame_rate(&self) -> Option<ffmpeg::Rational> {
-        let stream = self
+        let codec_rate = self.decoder.frame_rate();
+        let rate = match self
             .input
             .as_ref()
-            .and_then(|ictx| ictx.stream(self.video_stream_index));
-        let codec_rate = self.decoder.frame_rate();
-        let rate = match stream {
-            Some(stream) => stream_frame_rate(&stream, codec_rate),
+            .and_then(|ictx| ictx.stream(self.video_stream_index).map(|s| (ictx, s)))
+        {
+            Some((ictx, stream)) => stream_frame_rate(ictx, &stream, codec_rate),
             None => codec_rate.filter(is_plausible_rate),
         }?;
         if !codec_rate.as_ref().is_some_and(is_plausible_rate) {

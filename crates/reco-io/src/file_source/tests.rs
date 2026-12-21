@@ -1540,45 +1540,115 @@ fn short_mp4_chapter_with_rounded_duration_keeps_codec_rate() {
         Some(Rational(120_000, 1001))
     );
 
-    // Sustained 240 -> 250 fps retiming at 1 tick/frame in a 250 Hz track keeps 250 fps.
-    let scaled250 = dir.path().join("scaled250.mp4");
+    // Sustained 240 -> 250 fps retiming (both normal and empty_moov fragmented MP4) keeps 250 fps.
+    let c240 = dir.path().join("c240.mp4");
+    let c250 = dir.path().join("c250.mp4");
+    write_h264_chapter(&c240, 120, 0, 240, 0);
+    write_h264_chapter(&c250, 120, 0, 250, 0);
+    for (tag, extra) in [
+        ("scaled250", &[][..]),
+        ("frag250", &[("movflags", "frag_keyframe+empty_moov")][..]),
+    ] {
+        let mut opts = vec![("video_track_timescale", "250")];
+        opts.extend_from_slice(extra);
+        let scaled = dir.path().join(format!("{tag}.mp4"));
+        write_indexed(
+            &scaled,
+            "libx264",
+            120,
+            30,
+            0,
+            FAST_H264,
+            &opts,
+            (1, 250),
+            (240, 1),
+            |i| i as i64,
+            0,
+        );
+        assert_eq!(
+            crate::ffmpeg::decoder::probe_recording(&scaled)
+                .unwrap()
+                .rate,
+            Some(Rational(250, 1)),
+            "{tag}"
+        );
+        for order in [
+            vec![c250.clone(), scaled.clone()],
+            vec![scaled.clone(), c250.clone()],
+        ] {
+            let inputs = [FileInput::from_segments(order).unwrap()];
+            FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        }
+        for order in [
+            vec![c240.clone(), scaled.clone()],
+            vec![scaled.clone(), c240.clone()],
+        ] {
+            let inputs = [FileInput::from_segments(order).unwrap()];
+            assert!(matches!(
+                FileSource::open_host(&inputs, FrameSync::ZERO, true),
+                Err(SourceError::Init { reason, .. }) if reason.contains("frame rate mismatch")
+            ));
+        }
+    }
+
+    // Half-tick rounding can accumulate to exactly 1 tick across the final sample.
+    for (fps, timescale) in [(120, "900"), (80, "1000"), (240, "3000")] {
+        let short = dir.path().join(format!("half_tick_{fps}.mp4"));
+        write_indexed(
+            &short,
+            "libx264",
+            6,
+            30,
+            0,
+            FAST_H264,
+            &[("video_track_timescale", timescale)],
+            (1, fps),
+            (fps, 1),
+            |i| i as i64,
+            0,
+        );
+        assert_eq!(
+            crate::ffmpeg::decoder::probe_recording(&short)
+                .unwrap()
+                .rate,
+            Some(Rational(fps, 1)),
+            "{fps} fps @ {timescale} Hz"
+        );
+        let companion = dir.path().join(format!("comp_{fps}.mp4"));
+        write_h264_chapter(&companion, 120, 0, fps, 0);
+        for order in [
+            vec![companion.clone(), short.clone()],
+            vec![short, companion],
+        ] {
+            let inputs = [FileInput::from_segments(order).unwrap()];
+            FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        }
+    }
+
+    // Fragmented empty_moov 120 -> 125 fps retiming in 1000 Hz keeps 125 fps.
+    let frag125 = dir.path().join("frag125.mp4");
     write_indexed(
-        &scaled250,
+        &frag125,
         "libx264",
         120,
         30,
         0,
         FAST_H264,
-        &[("video_track_timescale", "250")],
-        (1, 250),
-        (240, 1),
-        |i| i as i64,
+        &[
+            ("video_track_timescale", "1000"),
+            ("movflags", "frag_keyframe+empty_moov"),
+        ],
+        (1, 1000),
+        (120, 1),
+        |i| 8 * i as i64,
         0,
     );
     assert_eq!(
-        crate::ffmpeg::decoder::probe_recording(&scaled250)
+        crate::ffmpeg::decoder::probe_recording(&frag125)
             .unwrap()
             .rate,
-        Some(Rational(250, 1))
+        Some(Rational(125, 1))
     );
-    let c240 = dir.path().join("c240.mp4");
-    let c250 = dir.path().join("c250.mp4");
-    write_h264_chapter(&c240, 120, 0, 240, 0);
-    write_h264_chapter(&c250, 120, 0, 250, 0);
-    for order in [
-        vec![c250.clone(), scaled250.clone()],
-        vec![scaled250.clone(), c250],
-    ] {
-        let inputs = [FileInput::from_segments(order).unwrap()];
-        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
-    }
-    for order in [vec![c240.clone(), scaled250.clone()], vec![scaled250, c240]] {
-        let inputs = [FileInput::from_segments(order).unwrap()];
-        assert!(matches!(
-            FileSource::open_host(&inputs, FrameSync::ZERO, true),
-            Err(SourceError::Init { reason, .. }) if reason.contains("frame rate mismatch")
-        ));
-    }
 
     // Genuine VFR [6, 11, 9, 8] ms (duration 34 ms, avg 2000/17 = 117.647 fps)
     // is within 1 tick of 4 frames at 120 fps overall, but must not collapse to 120 fps.

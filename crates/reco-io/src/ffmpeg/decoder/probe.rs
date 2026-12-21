@@ -243,7 +243,7 @@ fn validate_frame_index(
             let frame_ticks = if count > 1 {
                 min_step
             } else {
-                let rate = stream_frame_rate(stream, None)?;
+                let rate = stream_frame_rate_inner(stream, None, false)?;
                 let tb = stream.time_base();
                 if tb.0 <= 0 || tb.1 <= 0 {
                     return None;
@@ -300,7 +300,7 @@ pub(super) fn recording_metadata_from_context(
         (p.width.max(0) as u32, p.height.max(0) as u32)
     };
     let (full_range, color) = stream_color(&stream);
-    let rate = stream_frame_rate(&stream, codec_rate);
+    let rate = stream_frame_rate(context, &stream, codec_rate);
     Ok(RecordingMetadata {
         frames: video_frame_count(&stream, context.duration(), rate),
         exact_frames: exact_frame_count(context, &stream),
@@ -529,18 +529,35 @@ pub(super) fn is_plausible_rate(r: &ffmpeg::Rational) -> bool {
     r.0 > 0 && r.1 > 0 && (r.0 as f64 / r.1 as f64) <= MAX_SANE_FPS
 }
 
-/// Resolve FPS in O(1) from stream and codec metadata alone, checking the
-/// in-memory sample index only when sub-tick duration rounding skews the
-/// average away from codec timing. No second demuxer, packet reads or
-/// decoding. The stream average takes priority over codec timing, then
-/// FFmpeg's guessed timestamp base. Ignore averages incompatible with the
-/// declared duration or caused solely by sub-tick rounding of CFR index
-/// timestamps. Prefer lower codec timing over a clock above 210 Hz or, when
-/// no frame count is declared, a truncated millisecond frame duration. A bare
-/// timestamp base equal to the clock at 500 Hz or above is unknown.
+fn is_matroska_format(context: &ffmpeg::format::context::Input) -> bool {
+    context
+        .format()
+        .name()
+        .split(',')
+        .any(|name| matches!(name, "matroska" | "webm"))
+}
+
+/// Resolve FPS from stream/codec metadata and, when duration rounding skews
+/// the average away from codec timing, the in-memory sample index. No second
+/// demuxer, packet reads or decoding. The stream average takes priority over
+/// codec timing, then FFmpeg's guessed timestamp base. Ignore averages
+/// incompatible with the declared duration or caused solely by rounding of
+/// CFR index timestamps. For Matroska streams without a declared frame count,
+/// prefer lower codec timing over a clock above 210 Hz or a truncated
+/// millisecond frame duration. A bare timestamp base equal to the clock at
+/// 500 Hz or above is unknown.
 pub(super) fn stream_frame_rate(
+    context: &ffmpeg::format::context::Input,
     stream: &ffmpeg::Stream<'_>,
     codec: Option<ffmpeg::Rational>,
+) -> Option<ffmpeg::Rational> {
+    stream_frame_rate_inner(stream, codec, is_matroska_format(context))
+}
+
+fn stream_frame_rate_inner(
+    stream: &ffmpeg::Stream<'_>,
+    codec: Option<ffmpeg::Rational>,
+    matroska: bool,
 ) -> Option<ffmpeg::Rational> {
     // Later chapters have no open decoder. Read the same timing from codecpar.
     let codec = codec.filter(is_plausible_rate).unwrap_or_else(|| {
@@ -553,9 +570,9 @@ pub(super) fn stream_frame_rate(
     let duration = stream.duration();
     // Some short movies include encoder delay in the average even though
     // the reported frame count cannot fit at that rate in the stream duration.
-    // Integer duration rounding can also skew `frames / duration` away from
-    // the exact codec cadence by less than one container tick when every
-    // indexed sample follows that rounded cadence.
+    // Independent integer rounding of timestamps and final sample duration
+    // can also skew `frames / duration` away from the exact codec cadence by
+    // up to one container tick when every indexed sample follows that cadence.
     if is_plausible_rate(&avg) && frames > 0 && duration > 0 && tb.0 > 0 && tb.1 > 0 {
         let exceeds_duration = frames.rescale(avg.invert(), tb) > duration;
         let codec_step = i128::from(codec.0) * i128::from(tb.0);
@@ -566,13 +583,13 @@ pub(super) fn stream_frame_rate(
             && i128::from(avg.0) * i128::from(duration) * i128::from(tb.0)
                 == i128::from(avg.1) * i128::from(frames) * i128::from(tb.1)
             && (i128::from(duration) * codec_step - i128::from(frames) * clock_step).abs()
-                < codec_step
+                <= codec_step
             && index_matches_codec_cadence(stream, frames, duration, codec_step, clock_step);
         if exceeds_duration || rounded_duration {
             avg = ffmpeg::Rational(0, 1);
         }
     }
-    pick_frame_rate(avg, codec, stream.rate(), tb, frames <= 0)
+    pick_frame_rate(avg, codec, stream.rate(), tb, matroska && frames <= 0)
 }
 
 /// Return whether every indexed sample matches `codec` rounded to `tb` ticks.
@@ -849,36 +866,64 @@ mod tests {
 
     #[test]
     fn frame_count_prefers_video_metadata_and_preserves_unknowns() {
-        let video_frame_count = |stream: &ffmpeg::Stream<'_>, duration| {
-            super::video_frame_count(stream, duration, super::stream_frame_rate(stream, None))
-        };
+        let video_frame_count =
+            |context: &ffmpeg::format::context::Input, stream: &ffmpeg::Stream<'_>, duration| {
+                super::video_frame_count(
+                    stream,
+                    duration,
+                    super::stream_frame_rate(context, stream, None),
+                )
+            };
         crate::init();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mjpeg60.mov");
         super::super::tests::write_mjpeg_60fps(&path);
         let mut context = input(&path).unwrap();
-        let mut stream = context.stream_mut(0).unwrap();
-        stream.set_rate(NTSC);
-        stream.set_avg_frame_rate(NTSC);
-        stream.set_time_base((1, 30000));
-        // SAFETY: this test exclusively owns the demuxer and its stream.
-        unsafe {
-            (*stream.as_mut_ptr()).nb_frames = 48;
-            (*stream.as_mut_ptr()).duration = 300300;
+        {
+            let mut stream = context.stream_mut(0).unwrap();
+            stream.set_rate(NTSC);
+            stream.set_avg_frame_rate(NTSC);
+            stream.set_time_base((1, 30000));
+            // SAFETY: this test exclusively owns the demuxer and its stream.
+            unsafe {
+                (*stream.as_mut_ptr()).nb_frames = 48;
+                (*stream.as_mut_ptr()).duration = 300300;
+            }
         }
         let longer = 100 * i64::from(ffi::AV_TIME_BASE);
-        assert_eq!(video_frame_count(&stream, longer), Some(48));
-        unsafe { (*stream.as_mut_ptr()).nb_frames = 0 };
-        assert_eq!(video_frame_count(&stream, longer), Some(300));
-        unsafe { (*stream.as_mut_ptr()).duration = ffi::AV_NOPTS_VALUE };
         assert_eq!(
-            video_frame_count(&stream, 10 * i64::from(ffi::AV_TIME_BASE)),
+            video_frame_count(&context, &context.stream(0).unwrap(), longer),
+            Some(48)
+        );
+        unsafe { (*context.stream_mut(0).unwrap().as_mut_ptr()).nb_frames = 0 };
+        assert_eq!(
+            video_frame_count(&context, &context.stream(0).unwrap(), longer),
             Some(300)
         );
-        assert_eq!(video_frame_count(&stream, ffi::AV_NOPTS_VALUE), None);
-        stream.set_rate(UNSET);
-        stream.set_avg_frame_rate(UNSET);
-        assert_eq!(video_frame_count(&stream, longer), None);
+        unsafe {
+            (*context.stream_mut(0).unwrap().as_mut_ptr()).duration = ffi::AV_NOPTS_VALUE;
+        }
+        assert_eq!(
+            video_frame_count(
+                &context,
+                &context.stream(0).unwrap(),
+                10 * i64::from(ffi::AV_TIME_BASE)
+            ),
+            Some(300)
+        );
+        assert_eq!(
+            video_frame_count(&context, &context.stream(0).unwrap(), ffi::AV_NOPTS_VALUE),
+            None
+        );
+        {
+            let mut stream = context.stream_mut(0).unwrap();
+            stream.set_rate(UNSET);
+            stream.set_avg_frame_rate(UNSET);
+        }
+        assert_eq!(
+            video_frame_count(&context, &context.stream(0).unwrap(), longer),
+            None
+        );
     }
 
     #[test]
@@ -888,17 +933,20 @@ mod tests {
         let path = dir.path().join("mjpeg60.mov");
         super::super::tests::write_mjpeg_60fps(&path);
         let mut context = input(&path).unwrap();
-        let mut stream = context.stream_mut(0).unwrap();
         let mut check = |frames, duration, tb: (i32, i32), avg, codec, base| {
-            stream.set_time_base(tb);
-            stream.set_avg_frame_rate(avg);
-            stream.set_rate(base);
-            // SAFETY: this test exclusively owns the demuxer and its stream.
-            unsafe {
-                (*stream.as_mut_ptr()).nb_frames = frames;
-                (*stream.as_mut_ptr()).duration = duration;
+            {
+                let mut stream = context.stream_mut(0).unwrap();
+                stream.set_time_base(tb);
+                stream.set_avg_frame_rate(avg);
+                stream.set_rate(base);
+                // SAFETY: this test exclusively owns the demuxer and its stream.
+                unsafe {
+                    (*stream.as_mut_ptr()).nb_frames = frames;
+                    (*stream.as_mut_ptr()).duration = duration;
+                }
             }
-            super::stream_frame_rate(&stream, Some(codec))
+            let stream = context.stream(0).unwrap();
+            super::stream_frame_rate(&context, &stream, Some(codec))
         };
         // Full 1-tick difference (29.97 vs 30 fps) preserves container average.
         assert_eq!(check(1, 1001, (1, 30000), NTSC, R30, NTSC), Some(NTSC));
