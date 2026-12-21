@@ -274,7 +274,7 @@ fn probe_audio_window(
 ///    without being fooled by unaligned 15 s windows or camera electrical combs).
 /// 2. On longer shared overlaps, use pre-aligned 15 s drift probes. Check the
 ///    midpoint if the late probe fails, confidence is low or drift exceeds half
-///    a frame. Use one independent window to resolve conflicting measurements.
+///    a frame. Fill gaps or resolve conflicts with up to four valid probes.
 fn sync_from_audio(
     pipeline: &mut CalibrationPipeline,
     left_video: &Path,
@@ -338,8 +338,7 @@ fn sync_from_audio(
     let ov_end = left_dur.min(right_dur - coarse_offset);
     let common_dur = ov_end - ov_start;
     let late_l = (ov_end - DRIFT_PROBE_WINDOW_SECS - 0.05 * common_dur).floor();
-    let mid_l = (0.5 * (first_probe.time_secs + late_l)).round();
-    let mut drift_probe = |left: f64, label: &str| {
+    let drift_probe = |left: f64, label: &str| {
         let right = (left + coarse_offset).round();
         if left < 0.0
             || right < 0.0
@@ -367,38 +366,73 @@ fn sync_from_audio(
         }
     };
 
+    let est = resolve_audio_clock(first_probe, late_l, fps, drift_probe)?;
+    pipeline.apply_audio_sync(est);
+    Ok(())
+}
+
+fn resolve_audio_clock(
+    first_probe: DriftProbe,
+    late_l: f64,
+    fps: f64,
+    mut drift_probe: impl FnMut(f64, &str) -> Result<Option<DriftProbe>, CalibrateVideosError>,
+) -> Result<audio_sync::ClockSyncEstimate, CalibrateVideosError> {
+    let mid_l = (0.5 * (first_probe.time_secs + late_l)).round();
     let mut probes = Vec::with_capacity(4);
     probes.push(first_probe);
+    let fit = |probes: &[DriftProbe]| {
+        let est = audio_sync::fit_clock_drift(probes)?;
+        // A retry well into the recording measures offset(t), not offset(0).
+        // Two probes define a line but cannot verify it. Require a third if
+        // extrapolating that line to the end would move sync by half a frame.
+        if (probes.len() == 1 && first_probe.time_secs > INITIAL_LOCK_WINDOW_SECS)
+            || (probes.len() == 2 && est.drift_ppm.abs() * 1e-6 * late_l > 0.5 / fps)
+        {
+            return Err(audio_sync::SyncError::Ambiguous);
+        }
+        Ok(est)
+    };
+
     if late_l >= first_probe.time_secs + 40.0 {
         let late = drift_probe(late_l, "late drift check")?;
         probes.extend(late);
-        if late.is_none_or(|p| {
-            first_probe.confidence.min(p.confidence) < LOW_SNR_RETRY_PSR
-                || (p.offset_secs - coarse_offset).abs() > 0.5 / fps
-        }) {
+        if late.is_none_or(|p| first_probe.confidence.min(p.confidence) < LOW_SNR_RETRY_PSR)
+            || fit(&probes).is_err()
+        {
             probes.extend(drift_probe(mid_l, "midpoint drift check")?);
         }
-    }
 
-    let mut fit = audio_sync::fit_clock_drift(&probes);
-    // The tie-breaker must not reuse audio from the midpoint or late probe.
-    if fit.is_err()
-        && probes.len() == 3
-        && late_l - mid_l >= 2.0 * DRIFT_PROBE_WINDOW_SECS
-        && let Some(extra) = drift_probe((0.5 * (mid_l + late_l)).round(), "drift tie-breaker")?
-    {
-        probes.push(extra);
-        fit = audio_sync::fit_clock_drift(&probes);
+        // Replace a missing probe before breaking a tie. If the end is
+        // muted, prefer the earlier gap. Never count the same audio twice.
+        let early = (0.5 * (first_probe.time_secs + mid_l - DRIFT_PROBE_WINDOW_SECS / 2.0)).round();
+        let last = (0.5 * (mid_l + late_l)).round();
+        let gaps = if late.is_none() {
+            [early, last]
+        } else {
+            [last, early]
+        };
+        for left in gaps {
+            if probes.len() == 4 {
+                break;
+            }
+            if let Ok(est) = fit(&probes) {
+                return Ok(est);
+            }
+            if left >= first_probe.time_secs + INITIAL_LOCK_WINDOW_SECS / 2.0
+                && (left - mid_l).abs() >= DRIFT_PROBE_WINDOW_SECS
+                && late_l - left >= DRIFT_PROBE_WINDOW_SECS
+            {
+                probes.extend(drift_probe(left, "drift tie-breaker")?);
+            }
+        }
     }
-    let est = fit.map_err(|e| {
+    fit(&probes).map_err(|e| {
         log::warn!(
             "Audio sync failed across {} valid probe(s): {e}",
             probes.len()
         );
         CalibrateVideosError::TimingRequired
-    })?;
-    pipeline.apply_audio_sync(est);
-    Ok(())
+    })
 }
 
 /// Calibrate two video files with a single function call.
@@ -673,6 +707,77 @@ mod tests {
             buf.extend_from_slice(&s.to_le_bytes());
         }
         std::fs::write(path, buf).expect("write wav");
+    }
+
+    #[test]
+    fn muted_ending_needs_independent_support_for_midpoint_drift() {
+        for (ppm, displacement) in [(40.0, 0.5), (-120.0, 0.5), (40.0, 0.0)] {
+            let probe = |time_secs| DriftProbe {
+                time_secs,
+                offset_secs: 1.0 + time_secs * ppm * 1e-6,
+                confidence: 20.0,
+            };
+            let mut starts = Vec::new();
+            let est = resolve_audio_clock(probe(30.0), 2265.0, 30.0, |left, _| {
+                starts.push(left);
+                if left >= 2200.0 {
+                    return Ok(None);
+                }
+                let mut p = probe(left + 7.5);
+                if (left - 1148.0).abs() < 15.0 {
+                    p.offset_secs += displacement;
+                }
+                Ok(Some(p))
+            })
+            .unwrap();
+            assert!((est.drift_ppm - ppm).abs() < 1.0, "{est:?}");
+            assert!((est.offset_0_secs - 1.0).abs() < 0.001, "{est:?}");
+            assert!(
+                starts.iter().any(|&t| (60.0..1133.0).contains(&t)),
+                "{starts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn consequential_pair_without_corroboration_fails_closed() {
+        let start = DriftProbe {
+            time_secs: 30.0,
+            offset_secs: 0.0,
+            confidence: 20.0,
+        };
+        for only_match in [1148.0, 2265.0] {
+            let result = resolve_audio_clock(start, 2265.0, 30.0, |left, _| {
+                Ok((left == only_match).then_some(DriftProbe {
+                    time_secs: left + 7.5,
+                    offset_secs: 0.5,
+                    confidence: 20.0,
+                }))
+            });
+            assert!(
+                matches!(result, Err(CalibrateVideosError::TimingRequired)),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn distant_retry_alone_cannot_establish_the_initial_offset() {
+        let retry = DriftProbe {
+            time_secs: 630.54,
+            offset_secs: -1.07377,
+            confidence: 20.0,
+        };
+        let mut attempts = 0;
+        let result = resolve_audio_clock(retry, 2265.0, 30.0, |_, _| {
+            attempts += 1;
+            Ok(None)
+        });
+        assert!(
+            matches!(result, Err(CalibrateVideosError::TimingRequired)),
+            "{result:?}"
+        );
+        assert!(attempts > 2);
     }
 
     #[test]
