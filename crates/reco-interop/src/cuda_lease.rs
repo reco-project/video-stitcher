@@ -64,7 +64,10 @@ impl CudaSlotPool {
     /// Wait for an image until the cancellation channel disconnects or receives.
     /// Cancellation wakes the waiter even when all slots remain leased.
     pub fn acquire(&self, stop: &Receiver<()>) -> Option<CudaLease> {
-        self.0.acquire(stop).map(CudaLease)
+        self.0
+            .acquire(stop)
+            .map(CudaLease)
+            .filter(|lease| !lease.is_retired())
     }
 
     /// Wait for an image until `stop` triggers or `interrupted` becomes `true`.
@@ -78,13 +81,20 @@ impl CudaSlotPool {
     ) -> Option<CudaLease> {
         match interrupted {
             None => self.acquire(stop),
-            Some(flag) => self.0.acquire_with_interrupt(stop, flag).map(CudaLease),
+            Some(flag) => self
+                .0
+                .acquire_with_interrupt(stop, flag)
+                .map(CudaLease)
+                .filter(|lease| !lease.is_retired()),
         }
     }
 
     /// Reserve an image immediately, returning None when both images are leased.
     pub fn try_acquire(&self) -> Option<CudaLease> {
-        self.0.try_acquire().map(CudaLease)
+        self.0
+            .try_acquire()
+            .map(CudaLease)
+            .filter(|lease| !lease.is_retired())
     }
 
     /// Whether at least one slot is currently free without blocking.
@@ -105,6 +115,13 @@ impl CudaLease {
     pub fn textures(&self) -> (&wgpu::Texture, &wgpu::Texture) {
         let image = self.0.image();
         (&image.y.texture, &image.uv.texture)
+    }
+
+    /// Borrow the underlying CUDA/Vulkan [`SharedTexture`] handles for explicit
+    /// `VK_QUEUE_FAMILY_EXTERNAL` ownership transfers.
+    pub fn shared_textures(&self) -> [&SharedTexture; 2] {
+        let image = self.0.image();
+        [&image.y, &image.uv]
     }
 
     /// Borrow the Y and interleaved UV views for sampling.
@@ -128,6 +145,20 @@ impl CudaLease {
         self.0.image().color
     }
 
+    /// Whether either underlying CUDA/Vulkan shared plane has been retired
+    /// (e.g. by device destruction).
+    pub fn is_retired(&self) -> bool {
+        let image = self.0.image();
+        image.y.is_retired() || image.uv.is_retired()
+    }
+
+    /// Mark this lease as unsafe to recycle back to its producer pool (for example,
+    /// when Vulkan ownership release or completion failed), dropping its backing
+    /// image instead of returning it for future CUDA writes.
+    pub fn quarantine(&self) {
+        self.0.quarantine();
+    }
+
     /// Describe the mapped CUDA planes. Use the pointers only while the lease
     /// remains live, with exclusive access for staging writes.
     pub fn cuda_frame(&self) -> CudaNv12Frame {
@@ -142,6 +173,14 @@ impl CudaLease {
             rotation: image.rotation,
             is_10bit: image.format == GpuPixelFormat::P010,
             is_full_range: image.color.full_range,
+        }
+    }
+}
+
+impl Drop for CudaLease {
+    fn drop(&mut self) {
+        if self.is_retired() {
+            self.quarantine();
         }
     }
 }
@@ -214,6 +253,7 @@ impl<T> SlotPool<T> {
         SlotLease {
             image: Some(image),
             pool: self.clone(),
+            quarantined: AtomicBool::new(false),
         }
     }
 }
@@ -221,17 +261,26 @@ impl<T> SlotPool<T> {
 struct SlotLease<T> {
     image: Option<T>,
     pool: Arc<SlotPool<T>>,
+    quarantined: AtomicBool,
 }
 
 impl<T> SlotLease<T> {
     fn image(&self) -> &T {
         self.image.as_ref().expect("live lease")
     }
+
+    fn quarantine(&self) {
+        self.quarantined.store(true, Ordering::Release);
+    }
 }
 
 impl<T> Drop for SlotLease<T> {
     fn drop(&mut self) {
         let image = self.image.take().expect("lease returns its image once");
+        if self.quarantined.load(Ordering::Acquire) {
+            drop(image);
+            return;
+        }
         // The pool is still alive and has room for every outstanding lease.
         assert!(
             self.pool.recycle.try_send(image).is_ok(),
@@ -291,6 +340,23 @@ mod tests {
         }
         drop(held);
         assert_available(&pool, [0, 1]);
+    }
+
+    #[test]
+    fn quarantined_lease_is_not_recycled_to_pool() {
+        let pool = SlotPool::new([10, 20]);
+        let bad = pool.try_acquire().unwrap();
+        let good = pool.try_acquire().unwrap();
+        bad.quarantine();
+        drop(bad);
+        assert!(
+            pool.try_acquire().is_none(),
+            "quarantined lease must not return its surface to the producer pool"
+        );
+        drop(good);
+        let remaining = pool.try_acquire().unwrap();
+        assert_eq!(*remaining.image(), 20);
+        assert!(pool.try_acquire().is_none());
     }
 
     #[test]

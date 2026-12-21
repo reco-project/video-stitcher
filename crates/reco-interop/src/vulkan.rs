@@ -14,6 +14,9 @@
 //! - `VK_KHR_external_memory_fd` specification
 //! - wgpu HAL interop API (`texture_from_raw`, `create_texture_from_hal`)
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::cuda::{CUdeviceptr, CudaImageMemory, CudaInteropError};
 use crate::format::GpuPixelFormat;
 use crate::gpu::GpuContext;
@@ -60,6 +63,14 @@ fn matching_devices(
 ///
 /// The texture retains both the CUDA mapping and Vulkan allocation until
 /// its last GPU use, releasing the mapping before the allocation.
+///
+/// Ownership protocol (`VK_QUEUE_FAMILY_EXTERNAL`):
+/// - Newly created textures are initialized in `SHADER_READ_ONLY_OPTIMAL` and
+///   released to `VK_QUEUE_FAMILY_EXTERNAL` so CUDA can write immediately.
+/// - Call [`acquire_shared_textures_from_external`] after `cuda_synchronize()`
+///   before reading or copying in Vulkan/wgpu.
+/// - Call [`release_shared_textures_to_external`] after Vulkan reads are
+///   submitted and wait on the returned `SubmissionIndex` before the next CUDA write.
 pub struct SharedTexture {
     /// The wgpu texture, usable in bind groups and render passes.
     pub texture: wgpu::Texture,
@@ -69,6 +80,18 @@ pub struct SharedTexture {
     /// Pitch (row stride in bytes) of the Vulkan image.
     /// May differ from `width * bpp` due to alignment requirements.
     pub pitch: usize,
+    device: wgpu::Device,
+    vk_image: ash::vk::Image,
+    queue_family: u32,
+    retired: Arc<AtomicBool>,
+}
+
+impl SharedTexture {
+    /// Whether the underlying Vulkan allocation and CUDA mapping have been retired
+    /// (for example, by `wgpu::Device::destroy()` tearing down HAL textures).
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
 }
 
 /// Create a wgpu texture backed by CUDA shared memory.
@@ -85,12 +108,13 @@ fn create_shared_texture(
     require_matching_cuda_device(gpu)?;
 
     // Access the raw Vulkan device through wgpu's HAL
-    let (vk_image, device_memory, layout, shared_mem) = unsafe {
+    let (vk_image, device_memory, layout, shared_mem, queue_family) = unsafe {
         let hal_device_guard = gpu
             .device
             .as_hal::<Vulkan>()
             .ok_or(CudaInteropError::NotVulkan)?;
         let hal_device = &*hal_device_guard;
+        let queue_family = hal_device.queue_family_index();
         if !hal_device
             .enabled_device_extensions()
             .contains(&ash::khr::external_memory_fd::NAME)
@@ -245,7 +269,7 @@ fn create_shared_texture(
             layout.row_pitch,
         );
 
-        (vk_image, device_memory, layout, shared_mem)
+        (vk_image, device_memory, layout, shared_mem, queue_family)
     };
 
     // Wrap the VkImage into a wgpu texture via HAL.
@@ -256,7 +280,13 @@ fn create_shared_texture(
     let cuda_ptr = shared_mem.device_ptr + layout.offset;
     let drop_image = vk_image;
     let drop_memory = device_memory;
+    let retired = Arc::new(AtomicBool::new(false));
+    let drop_retired = Arc::clone(&retired);
     let drop_callback: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+        // Mark retired before freeing CUDA/Vulkan resources so any racing lease
+        // drop (e.g., `on_submitted_work_done` firing before `is_device_lost()`)
+        // permanently quarantines the slot instead of recycling freed mappings.
+        drop_retired.store(true, Ordering::Release);
         // Release the CUDA view before its Vulkan allocation, including when
         // wgpu keeps the texture alive past the source's last handle.
         drop(shared_mem);
@@ -330,19 +360,14 @@ fn create_shared_texture(
         texture: wgpu_texture,
         cuda_ptr,
         pitch: layout.row_pitch as usize,
+        device: gpu.device.clone(),
+        vk_image,
+        queue_family,
+        retired,
     };
-    // Complete the initial UNDEFINED transition before CUDA writes. Otherwise
-    // the first wgpu use may discard those writes, even though CUDA finished.
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    encoder.transition_resources(
-        std::iter::empty(),
-        std::iter::once(wgpu::TextureTransition {
-            texture: &texture.texture,
-            selector: None,
-            state: wgpu::TextureUses::RESOURCE,
-        }),
-    );
-    let submission = gpu.queue.submit([encoder.finish()]);
+    // Complete the initial UNDEFINED -> SHADER_READ_ONLY_OPTIMAL transition and
+    // release ownership to VK_QUEUE_FAMILY_EXTERNAL before CUDA's first write.
+    let submission = release_shared_textures_to_external(gpu, &[&texture])?;
     gpu.device
         .poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
@@ -352,6 +377,174 @@ fn create_shared_texture(
             CudaInteropError::VulkanError(format!("initialize shared texture: {error}"))
         })?;
     Ok(texture)
+}
+
+/// Transfer ownership of CUDA-written [`SharedTexture`]s from
+/// `VK_QUEUE_FAMILY_EXTERNAL` into wgpu's Vulkan queue family before Vulkan reads
+/// or copies.
+///
+/// Must be called after CUDA writes have synchronized (`cuda_synchronize()`).
+/// Keeps every texture in `SHADER_READ_ONLY_OPTIMAL` so wgpu's tracked state
+/// (`TextureUses::RESOURCE`) remains exact.
+pub fn acquire_shared_textures_from_external(
+    gpu: &GpuContext,
+    textures: &[&SharedTexture],
+) -> Result<(), CudaInteropError> {
+    submit_external_ownership_transfer(gpu, textures, true).map(|_| ())
+}
+
+/// Transfer ownership of [`SharedTexture`]s from wgpu's Vulkan queue family back
+/// to `VK_QUEUE_FAMILY_EXTERNAL` after all Vulkan reads/copies are submitted.
+///
+/// Wait on the returned [`wgpu::SubmissionIndex`] (via
+/// [`crate::gpu::wait_for_submission`]) before issuing the next CUDA write to
+/// these textures.
+pub fn release_shared_textures_to_external(
+    gpu: &GpuContext,
+    textures: &[&SharedTexture],
+) -> Result<wgpu::SubmissionIndex, CudaInteropError> {
+    submit_external_ownership_transfer(gpu, textures, false)
+}
+
+fn submit_external_ownership_transfer(
+    gpu: &GpuContext,
+    textures: &[&SharedTexture],
+    acquire: bool,
+) -> Result<wgpu::SubmissionIndex, CudaInteropError> {
+    use ash::vk;
+    use wgpu::hal::api::Vulkan;
+
+    if gpu.is_device_lost() {
+        return Err(CudaInteropError::VulkanError(
+            "GPU device lost before external ownership transfer".into(),
+        ));
+    }
+    if textures.iter().any(|t| t.is_retired()) {
+        return Err(CudaInteropError::VulkanError(
+            "shared texture allocation was retired".into(),
+        ));
+    }
+    if textures.iter().any(|t| t.device != gpu.device) {
+        return Err(CudaInteropError::DeviceMismatch);
+    }
+
+    let mut transit = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(if acquire {
+                "cuda_vk_acquire_transit"
+            } else {
+                "cuda_vk_release_transit"
+            }),
+        });
+    transit.transition_resources(
+        std::iter::empty(),
+        textures.iter().map(|t| wgpu::TextureTransition {
+            texture: &t.texture,
+            selector: None,
+            state: wgpu::TextureUses::RESOURCE,
+        }),
+    );
+
+    if textures.is_empty() {
+        return Ok(gpu.queue.submit([transit.finish()]));
+    }
+
+    let mut raw_barrier = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(if acquire {
+                "cuda_vk_acquire_barrier"
+            } else {
+                "cuda_vk_release_barrier"
+            }),
+        });
+
+    let subresource_range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+
+    let (src_stage, dst_stage) = if acquire {
+        (
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::COMPUTE_SHADER
+                | vk::PipelineStageFlags::TRANSFER,
+        )
+    } else {
+        (
+            vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::COMPUTE_SHADER
+                | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+        )
+    };
+
+    let barriers: Vec<vk::ImageMemoryBarrier<'_>> = textures
+        .iter()
+        .map(|t| {
+            let (src_qf, dst_qf, src_access, dst_access) = if acquire {
+                (
+                    vk::QUEUE_FAMILY_EXTERNAL,
+                    t.queue_family,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+                )
+            } else {
+                (
+                    t.queue_family,
+                    vk::QUEUE_FAMILY_EXTERNAL,
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::empty(),
+                )
+            };
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access)
+                .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(src_qf)
+                .dst_queue_family_index(dst_qf)
+                .image(t.vk_image)
+                .subresource_range(subresource_range)
+        })
+        .collect();
+
+    let recorded = {
+        // SAFETY: `gpu.device` is live; HAL device guard stays alive for the raw barrier call.
+        let hal_device =
+            unsafe { gpu.device.as_hal::<Vulkan>() }.ok_or(CudaInteropError::NotVulkan)?;
+        let raw_device = hal_device.raw_device();
+        // SAFETY: `raw_barrier` is an open Vulkan command encoder; every `t.vk_image`
+        // is alive for the duration of this call (borrowed via `textures`) and kept in
+        // `SHADER_READ_ONLY_OPTIMAL` by `transit` immediately preceding this buffer.
+        unsafe {
+            raw_barrier.as_hal_mut::<Vulkan, _, _>(|hal_enc| {
+                let Some(hal_enc) = hal_enc else {
+                    return false;
+                };
+                raw_device.cmd_pipeline_barrier(
+                    hal_enc.raw_handle(),
+                    src_stage,
+                    dst_stage,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &barriers,
+                );
+                true
+            })
+        }
+    };
+    if !recorded {
+        return Err(CudaInteropError::NotVulkan);
+    }
+
+    Ok(gpu.queue.submit([transit.finish(), raw_barrier.finish()]))
 }
 
 /// Map wgpu texture format to Vulkan format.
@@ -600,6 +793,10 @@ pub(crate) mod tests {
                 texture: texture.texture.clone(),
                 cuda_ptr: texture.cuda_ptr,
                 pitch: texture.pitch,
+                device: texture.device.clone(),
+                vk_image: texture.vk_image,
+                queue_family: texture.queue_family,
+                retired: Arc::clone(&texture.retired),
             };
             drop(texture);
             let texture = retained;
@@ -631,6 +828,7 @@ pub(crate) mod tests {
                 }
                 .unwrap();
                 cuda_synchronize().unwrap();
+                acquire_shared_textures_from_external(&gpu, &[&texture]).unwrap();
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 encoder.copy_texture_to_buffer(
                     texture.texture.as_image_copy(),
@@ -666,7 +864,22 @@ pub(crate) mod tests {
                 }
                 buffer.unmap();
                 assert_sampled_pixels(&gpu, &texture, &expected, bpp);
+                let release_sub = release_shared_textures_to_external(&gpu, &[&texture]).unwrap();
+                crate::gpu::wait_for_submission(&gpu, release_sub).unwrap();
             }
+            // Cross-device ownership transfer on a distinct logical device must be rejected safely.
+            let other_gpu = gpu
+                .with_limits_blocking(gpu.device.limits())
+                .expect("create sibling logical device");
+            assert!(matches!(
+                acquire_shared_textures_from_external(&other_gpu, &[&texture]),
+                Err(CudaInteropError::DeviceMismatch)
+            ));
+            assert!(matches!(
+                release_shared_textures_to_external(&other_gpu, &[&texture]),
+                Err(CudaInteropError::DeviceMismatch)
+            ));
+            drop(other_gpu);
             std::thread::spawn(move || drop(texture)).join().unwrap();
             gpu.device
                 .poll(wgpu::PollType::wait_indefinitely())

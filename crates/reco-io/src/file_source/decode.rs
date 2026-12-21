@@ -378,6 +378,11 @@ enum SeekOutcome {
     FallbackSequential,
 }
 
+enum SparseJump {
+    Landed { kf_raw: u64, kf_local: u64 },
+    ReopenedSegment { seg_start_raw: u64 },
+}
+
 const MAX_SEEK_ATTEMPTS: usize = 8;
 
 pub(super) struct DecodeInputs {
@@ -459,6 +464,14 @@ impl DecodeInputs {
         self.interrupted.lock().unwrap().clone()
     }
 
+    pub(super) fn is_interrupted(&self) -> bool {
+        self.interrupted
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
     pub(super) fn open_packet_ring(
         &self,
         start_aligned: u64,
@@ -491,17 +504,15 @@ impl DecodeInputs {
         )
     }
 
-    pub(super) fn is_interrupted(&self) -> bool {
-        self.interrupted
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-    }
-
     #[inline]
     fn is_stopped(&self, stop: &Cancel) -> bool {
-        stop.is_cancelled() || self.is_interrupted()
+        stop.is_cancelled()
+            || self
+                .interrupted
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     pub(super) fn reset_consumed_window(&self) {
@@ -754,6 +765,7 @@ impl DecodeInputs {
             input.mark_non_seekable(index, "I/O context reports non-seekable");
         }
         let mut current_segment = start_segment;
+        let mut seg_start_raw = 0u64;
         let mut recorded_segment: Option<usize> = None;
         let mut segment_frame = 0u64;
         let mut next_raw = 0u64;
@@ -789,6 +801,8 @@ impl DecodeInputs {
             match outcome {
                 SeekOutcome::Ready => {
                     let frame = target_raw.expect("fast seek validated target_raw");
+                    seg_start_raw = frame.saturating_sub(local_frame);
+                    segment_frame = local_frame.saturating_add(1);
                     decoded_pos = Some(frame);
                     next_raw = frame.saturating_add(1);
                     aligned_frame = target;
@@ -798,7 +812,6 @@ impl DecodeInputs {
                         if input.observed_frames.load(Ordering::Relaxed) == 0 {
                             input.observed_frames.store(1, Ordering::Release);
                         }
-                        segment_frame = 1;
                         sequential = true;
                     }
                 }
@@ -813,6 +826,7 @@ impl DecodeInputs {
                         chain.open_segment(0)?;
                     }
                     current_segment = 0;
+                    seg_start_raw = 0;
                     segment_frame = 0;
                     next_raw = 0;
                     decoded_pos = None;
@@ -822,10 +836,52 @@ impl DecodeInputs {
             }
         }
 
+        let mut sparse_allowed = delivery_stride > 1
+            && input.seekable.load(Ordering::Acquire)
+            && chain.decoder().is_seekable();
+
         while !self.is_stopped(stop) {
             let Some(want_raw) = self.sync.camera_frame(cam_count, index, aligned_frame) else {
                 break;
             };
+            let is_skipped = aligned_frame >= target
+                && delivery_stride > 1
+                && !(aligned_frame - target).is_multiple_of(delivery_stride as u64);
+
+            if is_skipped
+                && sparse_allowed
+                && decoded_pos.is_none_or(|cur| cur < want_raw)
+                && let Some(jumped) = self.try_sparse_keyframe_jump(
+                    input,
+                    index,
+                    &mut chain,
+                    seg_start_raw,
+                    aligned_frame,
+                    target,
+                    delivery_stride as u64,
+                    next_raw,
+                    want_raw,
+                    &mut sparse_allowed,
+                )?
+            {
+                match jumped {
+                    SparseJump::Landed { kf_raw, kf_local } => {
+                        decoded_pos = Some(kf_raw);
+                        next_raw = kf_raw.saturating_add(1);
+                        current_segment = chain.current;
+                        segment_frame = kf_local.saturating_add(1);
+                        sequential = false;
+                    }
+                    SparseJump::ReopenedSegment { seg_start_raw } => {
+                        decoded_pos = None;
+                        next_raw = seg_start_raw;
+                        current_segment = chain.current;
+                        segment_frame = 0;
+                        sequential = false;
+                    }
+                }
+            }
+
             while decoded_pos.is_none_or(|cur| cur < want_raw) {
                 if self.is_stopped(stop) {
                     return Ok(());
@@ -833,24 +889,24 @@ impl DecodeInputs {
                 if !chain.next_frame(self)? {
                     return Ok(());
                 }
-                if sequential {
-                    let seg = chain.current;
-                    if seg != current_segment {
-                        if seg > current_segment
-                            && input.observed_frames.load(Ordering::Relaxed) == next_raw
-                        {
-                            let mut segments = input.observed_segments.lock().unwrap();
-                            if segments.len() == current_segment {
-                                segments.push(segment_frame);
-                                segments.resize(seg, 0);
-                            }
+                let seg = chain.current;
+                if seg != current_segment {
+                    if sequential
+                        && seg > current_segment
+                        && input.observed_frames.load(Ordering::Relaxed) == next_raw
+                    {
+                        let mut segments = input.observed_segments.lock().unwrap();
+                        if segments.len() == current_segment {
+                            segments.push(segment_frame);
+                            segments.resize(seg, 0);
                         }
-                        current_segment = seg;
-                        segment_frame = 0;
                     }
-                    if input.observed_frames.load(Ordering::Relaxed) == next_raw {
-                        input.observed_frames.store(next_raw + 1, Ordering::Release);
-                    }
+                    current_segment = seg;
+                    seg_start_raw = next_raw;
+                    segment_frame = 0;
+                }
+                if sequential && input.observed_frames.load(Ordering::Relaxed) == next_raw {
+                    input.observed_frames.store(next_raw + 1, Ordering::Release);
                 }
                 decoded_pos = Some(next_raw);
                 next_raw = next_raw.saturating_add(1);
@@ -858,9 +914,7 @@ impl DecodeInputs {
             }
             let frame = if aligned_frame < target {
                 None
-            } else if delivery_stride > 1
-                && !(aligned_frame - target).is_multiple_of(delivery_stride as u64)
-            {
+            } else if is_skipped {
                 if recorded_segment != Some(chain.current) {
                     input.record_observed_codec(aligned_frame, chain.decoder().codec_name());
                     recorded_segment = Some(chain.current);
@@ -885,6 +939,97 @@ impl DecodeInputs {
             aligned_frame = next;
         }
         Ok(())
+    }
+
+    /// Best-effort closed-GOP keyframe jump during Pass 1 (`delivery_stride > 1`)
+    /// to skip decoding unused inter-frame tails between due analysis frames.
+    ///
+    /// Strict guards guarantee exact frame-ordinal parity with dense Pass 1 across
+    /// both zero and non-zero `sync_drift_ppm` (`FrameSync::camera_frame` is monotonic):
+    /// - requires exact indexed frame counts through the current segment,
+    /// - stays strictly inside the current segment (never skipping EOF or segment joins),
+    /// - requires zero B-frame reorder delay (`!has_b_frames()`),
+    /// - requires skipping at least `MIN_SPARSE_SKIP_FRAMES` inter-frames, and
+    /// - verifies the exact post-seek keyframe DTS, decoded picture PTS, and zero
+    ///   discard flags, reopening the current segment for dense decode on any mismatch.
+    #[allow(clippy::too_many_arguments)]
+    fn try_sparse_keyframe_jump(
+        &self,
+        input: &Input,
+        index: usize,
+        chain: &mut SegmentChain<'_>,
+        seg_start_raw: u64,
+        aligned_frame: u64,
+        target: u64,
+        stride: u64,
+        next_raw: u64,
+        want_raw: u64,
+        sparse_allowed: &mut bool,
+    ) -> Result<Option<SparseJump>, DecodeError> {
+        if !input.seekable.load(Ordering::Acquire) || !chain.decoder().is_seekable() {
+            *sparse_allowed = false;
+            return Ok(None);
+        }
+        if chain.decoder().has_b_frames() {
+            return Ok(None);
+        }
+        let seg_idx = chain.current;
+        let Some(plan) = plan_sparse_keyframe_jump(
+            &self.sync,
+            self.cameras.len(),
+            index,
+            input.indexed_segments.get(seg_idx).copied().flatten(),
+            seg_start_raw,
+            aligned_frame,
+            target,
+            stride,
+            next_raw,
+            want_raw,
+            |local_due| chain.decoder().index_keyframe_at_or_before(local_due),
+        ) else {
+            return Ok(None);
+        };
+
+        match chain.decoder_mut().seek_pts(plan.kf_dts) {
+            Ok(()) => {}
+            Err(err) => {
+                if err.is_non_seekable() {
+                    input.mark_non_seekable(index, &err.to_string());
+                }
+                *sparse_allowed = false;
+                // `av_seek_frame` can flush or move demuxer state even when returning
+                // an error (including ESPIPE); reopen the segment for exact dense recovery.
+                chain.open_segment(seg_idx)?;
+                return Ok(Some(SparseJump::ReopenedSegment {
+                    seg_start_raw: plan.seg_start_raw,
+                }));
+            }
+        }
+        let landed_ok = match self.decode_next(chain.decoder_mut()) {
+            Ok(true) => {
+                let post = chain.decoder().post_seek_packets();
+                !post.saw_discard
+                    && post.first_dts == Some(plan.kf_dts)
+                    && chain.decoder().verify_closed_gop_landing(post.first_pts)
+                    && chain
+                        .decoder()
+                        .index_find_keyframe_dts(plan.kf_dts, plan.kf_local)
+                        == Some(plan.kf_local)
+            }
+            Ok(false) | Err(_) => false,
+        };
+        if landed_ok {
+            Ok(Some(SparseJump::Landed {
+                kf_raw: plan.kf_raw,
+                kf_local: plan.kf_local,
+            }))
+        } else {
+            *sparse_allowed = false;
+            chain.open_segment(seg_idx)?;
+            Ok(Some(SparseJump::ReopenedSegment {
+                seg_start_raw: plan.seg_start_raw,
+            }))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -986,8 +1131,15 @@ impl DecodeInputs {
                     return Ok(Some(SeekOutcome::FallbackSequential));
                 }
                 *decoder_advanced = true;
-                if !self.decode_next(decoder)? {
-                    return Ok(Some(SeekOutcome::FallbackSequential));
+                match self.decode_next(decoder) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Some(SeekOutcome::FallbackSequential)),
+                    Err(err) if err.is_non_seekable() => return Err(err),
+                    // Hardware decoders such as VideoToolbox reject starting on a
+                    // non-IDR recovery point (e.g. `intra-refresh=1`) after a seek;
+                    // fall back to sequential decode from frame 0.
+                    Err(_) if kf_idx > 0 => return Ok(Some(SeekOutcome::FallbackSequential)),
+                    Err(err) => return Err(err),
                 }
                 let post = decoder.post_seek_packets();
                 if post.saw_discard {
@@ -1073,8 +1225,11 @@ impl DecodeInputs {
                     Ok(SeekOutcome::FallbackSequential)
                 };
             }
-            if !self.decode_next(decoder)? {
-                return Ok(SeekOutcome::FallbackSequential);
+            match self.decode_next(decoder) {
+                Ok(true) => {}
+                Ok(false) => return Ok(SeekOutcome::FallbackSequential),
+                Err(err) if err.is_non_seekable() => return Err(err),
+                Err(_) => return Ok(SeekOutcome::FallbackSequential),
             }
             let Some(first_pts) = decoder.decoded_pts() else {
                 return Ok(SeekOutcome::FallbackSequential);
@@ -1149,6 +1304,59 @@ fn resolve_window_codecs(
         }
     }
     (!active.is_empty()).then(|| active.join("+"))
+}
+
+/// Pure sparse keyframe jump plan inside a single indexed segment.
+struct SparseJumpPlan {
+    seg_start_raw: u64,
+    kf_raw: u64,
+    kf_local: u64,
+    kf_dts: i64,
+}
+
+/// Decide whether skipping to a keyframe before the next due analysis tick is
+/// eligible and profitable inside `seg_idx`, returning the exact jump target.
+///
+/// Works identically for zero and non-zero `sync.drift_ppm()` because
+/// [`FrameSync::camera_frame`] is monotonic (`want_raw <= kf_raw <= next_due_raw`).
+#[allow(clippy::too_many_arguments)]
+fn plan_sparse_keyframe_jump(
+    sync: &FrameSync,
+    cam_count: usize,
+    camera_index: usize,
+    seg_total: Option<u64>,
+    seg_start_raw: u64,
+    aligned_frame: u64,
+    target: u64,
+    stride: u64,
+    next_raw: u64,
+    want_raw: u64,
+    keyframe_at_or_before: impl FnOnce(u64) -> Option<(u64, i64)>,
+) -> Option<SparseJumpPlan> {
+    const MIN_SPARSE_SKIP_FRAMES: u64 = 4;
+
+    let seg_total = seg_total?;
+    let offset = aligned_frame.saturating_sub(target);
+    let next_due_aligned = (offset / stride)
+        .checked_add(1)
+        .and_then(|k| k.checked_mul(stride))
+        .and_then(|delta| target.checked_add(delta))?;
+    let next_due_raw = sync.camera_frame(cam_count, camera_index, next_due_aligned)?;
+    let local_next_due = next_due_raw.checked_sub(seg_start_raw)?;
+    if local_next_due >= seg_total {
+        return None;
+    }
+    let (kf_local, kf_dts) = keyframe_at_or_before(local_next_due)?;
+    let kf_raw = seg_start_raw.checked_add(kf_local)?;
+    if kf_raw < want_raw || kf_raw < next_raw.saturating_add(MIN_SPARSE_SKIP_FRAMES) {
+        return None;
+    }
+    Some(SparseJumpPlan {
+        seg_start_raw,
+        kf_raw,
+        kf_local,
+        kf_dts,
+    })
 }
 
 #[cfg(test)]
