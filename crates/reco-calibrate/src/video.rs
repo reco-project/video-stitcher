@@ -273,8 +273,8 @@ fn probe_audio_window(
 /// 1. Locks the global offset on a wide window (up to 60 s, detecting offsets up to ±58 s
 ///    without being fooled by unaligned 15 s windows or camera electrical combs).
 /// 2. On longer shared overlaps, use pre-aligned 15 s drift probes. Check the
-///    midpoint if the late probe fails, confidence is low or drift exceeds half
-///    a frame. Fill gaps or resolve conflicts with up to four valid probes.
+///    midpoint if the late probe fails, confidence is low or the measured
+///    shift needs confirmation. Resolve conflicts with up to four valid probes.
 fn sync_from_audio(
     pipeline: &mut CalibrationPipeline,
     left_video: &Path,
@@ -396,8 +396,13 @@ fn resolve_audio_clock(
     if late_l >= first_probe.time_secs + 40.0 {
         let late = drift_probe(late_l, "late drift check")?;
         probes.extend(late);
-        if late.is_none_or(|p| first_probe.confidence.min(p.confidence) < LOW_SNR_RETRY_PSR)
-            || fit(&probes).is_err()
+        // Use the measured shift before a short two-probe fit suppresses drift.
+        if late.is_none_or(|p| {
+            let baseline = p.time_secs - first_probe.time_secs;
+            first_probe.confidence.min(p.confidence) < LOW_SNR_RETRY_PSR
+                || (p.offset_secs - first_probe.offset_secs).abs()
+                    > (baseline * audio_sync::MAX_SHORT_DRIFT).min(0.5 / fps)
+        }) || fit(&probes).is_err()
         {
             probes.extend(drift_probe(mid_l, "midpoint drift check")?);
         }
@@ -415,7 +420,10 @@ fn resolve_audio_clock(
             if probes.len() == 4 {
                 break;
             }
-            if let Ok(est) = fit(&probes) {
+            // A displaced midpoint can cancel real drift. Check another
+            // window even when the two remaining offsets appear identical.
+            let needs_third = late.is_none() && probes.len() == 2;
+            if !needs_third && let Ok(est) = fit(&probes) {
                 return Ok(est);
             }
             if left >= first_probe.time_secs + INITIAL_LOCK_WINDOW_SECS / 2.0
@@ -711,7 +719,8 @@ mod tests {
 
     #[test]
     fn muted_ending_needs_independent_support_for_midpoint_drift() {
-        for (ppm, displacement) in [(40.0, 0.5), (-120.0, 0.5), (40.0, 0.0)] {
+        // At -120 ppm a 135 ms displacement makes the midpoint look stationary.
+        for (ppm, displacement) in [(40.0, 0.5), (-120.0, 0.5), (40.0, 0.0), (-120.0, 0.135)] {
             let probe = |time_secs| DriftProbe {
                 time_secs,
                 offset_secs: 1.0 + time_secs * ppm * 1e-6,
@@ -736,6 +745,48 @@ mod tests {
                 starts.iter().any(|&t| (60.0..1133.0).contains(&t)),
                 "{starts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn short_recording_checks_raw_drift_before_suppressing_it() {
+        let probe = |time_secs| DriftProbe {
+            time_secs,
+            offset_secs: -1.0 - time_secs * 120e-6,
+            confidence: 20.0,
+        };
+        // On a 210 s recording the late window is less than 180 s from the lock.
+        let mut starts = Vec::new();
+        let est = resolve_audio_clock(probe(30.5), 184.0, 60.0, |left, _| {
+            starts.push(left);
+            Ok(Some(probe(left + 7.5)))
+        })
+        .unwrap();
+        assert_eq!(starts, [184.0, 107.0]);
+        assert!((est.drift_ppm + 120.0).abs() < 1.0, "{est:?}");
+        assert_eq!(est.offset_frames_rounded(60.0), -60);
+    }
+
+    #[test]
+    fn unconfirmed_packet_delay_on_short_recordings_does_not_become_drift() {
+        let first = DriftProbe {
+            time_secs: 30.0,
+            offset_secs: 0.0,
+            confidence: 20.0,
+        };
+        // A 20 ms delay at the only other usable window implies over 300 ppm.
+        for (duration, usable) in [(91.0_f64, 71.0), (158.0, 83.0)] {
+            let late = (0.95 * duration - DRIFT_PROBE_WINDOW_SECS).floor();
+            let est = resolve_audio_clock(first, late, 60.0, |left, _| {
+                Ok((left == usable).then_some(DriftProbe {
+                    time_secs: left + DRIFT_PROBE_WINDOW_SECS / 2.0,
+                    offset_secs: 0.020,
+                    ..first
+                }))
+            })
+            .unwrap();
+            assert_eq!(est.drift_ppm, 0.0, "{est:?}");
+            assert!((est.offset_0_secs - 0.010).abs() < 1e-6, "{est:?}");
         }
     }
 

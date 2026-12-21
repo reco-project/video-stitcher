@@ -12,17 +12,23 @@ const BANDPASS_LO_HZ: f64 = 300.0;
 const BANDPASS_HI_HZ: f64 = 5000.0;
 /// Minimum peak-to-sidelobe ratio (in background standard deviations) to accept a match.
 const MIN_PSR: f64 = 6.0;
-/// A near tie outside the ±15 ms guard band is ambiguous even on noisy audio.
+/// A near tie outside the ±15 ms guard band needs independent confirmation.
 const MAX_COMPETING_RATIO: f64 = 0.65;
 /// Ignore weak sidelobes even when a loud whistle dominates the PCM energy.
 const MIN_COMPETING_RATIO: f64 = 0.2;
-/// Require a substantial normalized match before comparing two candidate delays.
-const MIN_SECONDARY_CORRELATION: f64 = 0.5;
+/// Sparse repeats can have little shared energy between successive clicks.
+const MIN_SECONDARY_CORRELATION: f64 = 0.25;
+/// Require sustained support across blocks to resolve competing delays.
+const MIN_BLOCK_CORRELATION: f64 = 0.5;
 const MAX_SECONDARY_RATIO: f64 = 0.7;
 /// Ignore passband leakage more than 40 dB below the normalized input power.
 const MIN_BAND_POWER_RATIO: f64 = 1e-4;
+/// Reject a cross-spectrum concentrated in only a few bins before whitening.
+const MIN_EFFECTIVE_BINS: f64 = 6.0;
 /// A handful of lags can give a spuriously small background variance.
 const MIN_BACKGROUND_LAGS: usize = 32;
+/// Maximum slope trusted from only two closely spaced probes.
+pub(super) const MAX_SHORT_DRIFT: f64 = 100e-6;
 
 /// Result of a single-window audio offset estimation.
 #[derive(Debug, Clone, Copy)]
@@ -122,17 +128,23 @@ pub(crate) fn estimate_audio_offset(
     let min_overlap = (min_len / 2).min(sample_rate as usize).max(1);
     let (best_lag, delta, psr, competing_ratio, competing_lag) =
         gcc_phat_peak(&left_f, &right_f, sr, min_overlap)?;
-    if psr < MIN_PSR || competing_ratio >= MAX_COMPETING_RATIO {
+    if psr < MIN_PSR {
         return Err(SyncError::Ambiguous);
     }
     // Linear correlation tapers with overlap. A repeated segment can match
-    // just as well one period away despite a much smaller GCC peak. A single
-    // reflection has less in common with the source than the direct path.
+    // just as well one period away despite a much smaller GCC peak.
     if competing_ratio >= MIN_COMPETING_RATIO {
-        let secondary = overlap_correlation(&left_f, &right_f, competing_lag);
-        if secondary > MIN_SECONDARY_CORRELATION
-            && secondary >= MAX_SECONDARY_RATIO * overlap_correlation(&left_f, &right_f, best_lag)
-        {
+        let block_len = (sample_rate as usize / 10).max(2);
+        let correlation = |lag| overlap_correlation(&left_f, &right_f, lag, block_len);
+        let (primary, primary_blocks) = correlation(best_lag);
+        let (secondary, secondary_blocks) = correlation(competing_lag);
+        let ambiguous = competing_ratio >= MAX_COMPETING_RATIO
+            || (secondary > MIN_SECONDARY_CORRELATION
+                && secondary >= MAX_SECONDARY_RATIO * primary);
+        // Only a strong, consistently better direct path can break a near tie.
+        let distinct = primary_blocks >= MIN_BLOCK_CORRELATION
+            && secondary_blocks < MAX_SECONDARY_RATIO * primary_blocks;
+        if ambiguous && !distinct {
             return Err(SyncError::Ambiguous);
         }
     }
@@ -202,7 +214,6 @@ fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
     const MAX_DRIFT: f64 = 500e-6;
     const MIN_BASELINE_SECS: f64 = 60.0;
     const FULL_BASELINE_SECS: f64 = 180.0;
-    const MAX_SHORT_DRIFT: f64 = 100e-6;
 
     if probes.is_empty() {
         return Err(SyncError::Ambiguous);
@@ -221,14 +232,18 @@ fn fit_all(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
         den += dt * dt;
     }
     // A single packet of jitter can mimic hundreds of ppm over a minute.
-    // Retain modest drift on intermediate baselines, including a muted ending.
+    // A third measurement lets us check that slope against independent data.
     let baseline = latest - earliest;
     let fit_slope = baseline >= MIN_BASELINE_SECS
-        && (baseline >= FULL_BASELINE_SECS || num.abs() <= MAX_SHORT_DRIFT * den);
+        && (probes.len() >= 3
+            || baseline >= FULL_BASELINE_SECS
+            || num.abs() <= MAX_SHORT_DRIFT * den);
     let slope = if fit_slope { num / den } else { 0.0 };
-    if slope.abs() > MAX_DRIFT {
+    // An exact boundary fit can round just beyond the limit when subtracting offsets.
+    if slope.abs() > MAX_DRIFT + f64::EPSILON {
         return Err(SyncError::Ambiguous);
     }
+    let slope = slope.clamp(-MAX_DRIFT, MAX_DRIFT);
     let parameters = if fit_slope { 2 } else { 1 };
     if probes.len() > parameters {
         // Dividing the OLS residual by (1 - leverage) gives the error when
@@ -266,21 +281,35 @@ fn overlap_slice(left_len: usize, right_len: usize, lag: i64) -> (usize, usize, 
     }
 }
 
-/// Compare the two signals over the actual overlap at this lag. First
-/// differences suppress shared low-frequency rumble outside the passband.
-fn overlap_correlation(left: &[f64], right: &[f64], lag: i64) -> f64 {
+/// Return whole-overlap correlation (sensitive to sparse clicks) and the
+/// mean across 100 ms blocks (robust to loud bursts). First differences
+/// suppress low-frequency rumble.
+fn overlap_correlation(left: &[f64], right: &[f64], lag: i64, block_len: usize) -> (f64, f64) {
     let (l, r, len) = overlap_slice(left.len(), right.len(), lag);
-    let mut dot = 0.0;
-    let mut ll = 0.0;
-    let mut rr = 0.0;
-    for i in 1..len {
-        let a = left[l + i] - left[l + i - 1];
-        let b = right[r + i] - right[r + i - 1];
-        dot += a * b;
-        ll += a * a;
-        rr += b * b;
+    let (mut dot, mut ll, mut rr) = (0.0, 0.0, 0.0);
+    let mut total = 0.0;
+    let mut blocks = 0;
+    for start in (1..len).step_by(block_len) {
+        let (mut xy, mut xx, mut yy) = (0.0, 0.0, 0.0);
+        for i in start..(start + block_len).min(len) {
+            let x = left[l + i] - left[l + i - 1];
+            let y = right[r + i] - right[r + i - 1];
+            xy += x * y;
+            xx += x * x;
+            yy += y * y;
+        }
+        dot += xy;
+        ll += xx;
+        rr += yy;
+        if xx + yy > 1e-12 {
+            total += xy / (xx * yy).sqrt().max(1e-12);
+            blocks += 1;
+        }
     }
-    dot / (ll * rr).sqrt().max(1e-12)
+    (
+        dot / (ll * rr).sqrt().max(1e-12),
+        total / f64::from(blocks.max(1)),
+    )
 }
 
 fn normalize(v: &mut [f64]) -> bool {
@@ -380,7 +409,9 @@ fn gcc_phat_peak(
     // Whitening can turn leakage from a below-band tone into a sharp peak.
     // The FFT is unscaled and one-sided, and both inputs have unit variance.
     let full_power = fft_len as f64 * (left.len() as f64 * right.len() as f64).sqrt();
-    if 2.0 * band_power < MIN_BAND_POWER_RATIO * full_power {
+    if 2.0 * band_power < MIN_BAND_POWER_RATIO * full_power
+        || band_power < MIN_EFFECTIVE_BINS * max_mag
+    {
         return Err(SyncError::Ambiguous);
     }
     let eps = 0.01 * max_mag;
@@ -552,9 +583,19 @@ mod tests {
     fn short_broadband_loop_and_periodic_clicks_have_no_unique_phase() {
         let mut click = vec![0.0; 16_000];
         click[8000] = 1.0;
-        for left in [prng_audio(16_000, 31).repeat(3), click.repeat(3)] {
+        for mut left in [prng_audio(16_000, 31).repeat(3), click.repeat(3)] {
             let mut right = left.clone();
             right.rotate_right(320);
+            assert!(matches!(
+                estimate_audio_offset(&left, &right, 16_000),
+                Err(SyncError::Ambiguous)
+            ));
+            // Independent noise between clicks is not evidence of a unique delay.
+            for (signal, seed) in [(&mut left, 2), (&mut right, 3)] {
+                for (sample, noise) in signal.iter_mut().zip(prng_audio(48_000, seed)) {
+                    *sample += 0.02 * noise;
+                }
+            }
             assert!(matches!(
                 estimate_audio_offset(&left, &right, 16_000),
                 Err(SyncError::Ambiguous)
@@ -562,21 +603,49 @@ mod tests {
         }
     }
 
-    #[test]
-    fn whistles_on_clipped_audio_do_not_mask_a_unique_match() {
-        let mut left = prng_audio(4 * 16_000, 19);
+    fn filtered_noise(seconds: usize) -> Vec<f32> {
+        let mut audio = prng_audio(seconds * 16_000, 19);
         let mut background = 0.0;
-        for (i, sample) in left.iter_mut().enumerate() {
+        for sample in &mut audio {
             background = 0.95 * background + 0.03 * *sample;
             *sample = background;
-            if i % 32_000 < 1600 {
-                *sample += 0.4 * (std::f32::consts::TAU * 2800.0 * i as f32 / 16_000.0).sin();
-            }
         }
-        let mut right: Vec<_> = left.iter().map(|s| (s * 8.0).clamp(-1.0, 1.0)).collect();
-        right.rotate_right(3200);
+        audio
+    }
+
+    #[test]
+    fn whistles_on_clipped_audio_do_not_mask_a_unique_match() {
+        for (level, delay) in [(1.0, 3200), (0.33, 3600), (0.16, 3600)] {
+            let mut left = filtered_noise(4);
+            for (i, sample) in left.iter_mut().enumerate() {
+                *sample *= level;
+                if i % 32_000 < 1600 {
+                    *sample += 0.4 * (std::f32::consts::TAU * 2800.0 * i as f32 / 16_000.0).sin();
+                }
+            }
+            let mut right: Vec<_> = left.iter().map(|s| (s * 8.0).clamp(-1.0, 1.0)).collect();
+            right.rotate_right(delay);
+            let res = estimate_audio_offset(&left, &right, 16_000).unwrap();
+            assert!(
+                (res.offset_secs - delay as f64 / 16_000.0).abs() < 0.001,
+                "{res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loud_transient_does_not_turn_a_wall_reflection_into_a_second_match() {
+        let mut left = filtered_noise(3);
+        // A short tone has the same phase on both paths 32 ms apart.
+        for (i, sample) in left[16_000..19_200].iter_mut().enumerate() {
+            *sample += 0.2 * (std::f32::consts::TAU * 1000.0 * i as f32 / 16_000.0).sin();
+        }
+        let mut right = left.clone();
+        for (sample, delayed) in right[512..].iter_mut().zip(&left) {
+            *sample += 0.6 * delayed;
+        }
         let res = estimate_audio_offset(&left, &right, 16_000).unwrap();
-        assert!((res.offset_secs - 0.2).abs() < 0.001, "{res:?}");
+        assert!(res.offset_secs.abs() < 0.001, "{res:?}");
     }
 
     #[test]
@@ -651,18 +720,44 @@ mod tests {
     }
 
     #[test]
-    fn quantized_120_hz_tone_has_no_unique_offset() {
-        let tone: Vec<_> = (0..16_000)
-            .map(|i| {
-                let phase = std::f64::consts::TAU * 120.0 * f64::from(i) / 16_000.0;
-                (20_000.0 * phase.sin()).round() as f32 / 32768.0
-            })
-            .collect();
-        for signal in [&tone[..8_000], &tone[..]] {
-            assert!(matches!(
-                estimate_audio_offset(signal, signal, 16_000),
-                Err(SyncError::Ambiguous)
-            ));
+    fn corroborated_short_baseline_retains_clock_drift() {
+        for ppm in [-501.0, -500.0, -120.0, 350.0, 500.0, 501.0] {
+            for baseline in [60.0, 161.0] {
+                let probes = [0.0, 0.5, 1.0].map(|fraction| {
+                    let time_secs = 30.0 + fraction * baseline;
+                    DriftProbe {
+                        time_secs,
+                        offset_secs: -1.0 + time_secs * ppm * 1e-6,
+                        confidence: 20.0,
+                    }
+                });
+                let fit = fit_clock_drift(&probes);
+                if ppm.abs() > 500.0 {
+                    assert!(matches!(fit, Err(SyncError::Ambiguous)), "{fit:?}");
+                } else {
+                    let est = fit.unwrap();
+                    assert!((est.drift_ppm - ppm).abs() < 1e-6, "{est:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantized_tones_below_the_passband_have_no_unique_offset() {
+        for hz in [120.0, 290.0, 295.0] {
+            let tone: Vec<_> = (0..16_000)
+                .map(|i| {
+                    let phase = std::f64::consts::TAU * hz * f64::from(i) / 16_000.0;
+                    (20_000.0 * phase.sin()).round() as f32 / 32768.0
+                })
+                .collect();
+            for signal in [&tone[..8_000], &tone[..]] {
+                let result = estimate_audio_offset(signal, signal, 16_000);
+                assert!(
+                    matches!(result, Err(SyncError::Ambiguous)),
+                    "{hz} Hz: {result:?}"
+                );
+            }
         }
     }
 
