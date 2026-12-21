@@ -14,6 +14,8 @@ const BANDPASS_HI_HZ: f64 = 5000.0;
 const MIN_PSR: f64 = 6.0;
 /// A near tie outside the ±15 ms guard band needs independent confirmation.
 const MAX_COMPETING_RATIO: f64 = 0.65;
+/// A train with two pairs of sidelobes can lose individual clicks to jitter.
+const MIN_TRAIN_RATIO: f64 = 0.4;
 /// Ignore weak sidelobes even when a loud whistle dominates the PCM energy.
 const MIN_COMPETING_RATIO: f64 = 0.2;
 /// Below this support, phase drift makes waveform ratios unreliable.
@@ -150,8 +152,16 @@ pub(crate) fn estimate_audio_offset(
         if filter_and_check_loop(&mut left_f, &mut right_f, sr, block_len)? {
             return Err(SyncError::Ambiguous);
         }
-        let primary = block_correlation(&left_f, &right_f, peak.lag, block_len).abs();
-        let secondary = block_correlation(&left_f, &right_f, peak.competing_lag, block_len).abs();
+        // Clipping can shift a whistle's peak relative to the broadband
+        // audio. Refine waveform support within 1 ms of each GCC candidate.
+        let radius = i64::from(sample_rate / 1000);
+        let support = |lag: i64| {
+            (lag - radius..=lag + radius)
+                .map(|t| block_correlation(&left_f, &right_f, t, block_len).abs())
+                .fold(0.0, f64::max)
+        };
+        let primary = support(peak.lag);
+        let secondary = support(peak.competing_lag);
         // Isolated reflections can have substantial waveform support. Demand
         // a wider margin for periodic peaks and strong secondary paths.
         let contested = near_tie || symmetric || secondary >= MIN_SECONDARY_CORRELATION;
@@ -178,7 +188,16 @@ pub(crate) fn estimate_audio_offset(
     // When the strongest peaks nearly tie, both halves must establish a
     // lock independently. A ratio between two weak correlations is unreliable.
     let min_split_psr = if near_tie { MIN_PSR } else { 3.5 };
-    let mut recurring_period = near_tie && symmetric;
+    // A reflection can mimic the adjacent pair. Evidence two periods
+    // away distinguishes a train even when jitter weakens a split.
+    let train = peak.mirror_ratio.min(peak.second_pair_ratio) >= MIN_TRAIN_RATIO;
+    let recurrence_threshold = if train {
+        MIN_TRAIN_RATIO
+    } else {
+        MAX_COMPETING_RATIO
+    };
+    let period = peak.competing_lag.abs_diff(peak.lag);
+    let mut recurring_period = train || (near_tie && symmetric);
     for h in 0..2 {
         let l0 = ov_l0 + h * half;
         let r0 = ov_r0 + h * half;
@@ -192,9 +211,8 @@ pub(crate) fn estimate_audio_offset(
         }
         // Sparse impulses can dominate the peak while missing most blocks.
         // Require both splits to reproduce the same pair of adjacent periods.
-        recurring_period &= sub.competing_ratio >= MAX_COMPETING_RATIO
-            && sub.mirror_ratio >= MAX_COMPETING_RATIO
-            && sub.competing_lag.abs_diff(sub.lag) == peak.competing_lag.abs_diff(peak.lag);
+        recurring_period &= sub.competing_ratio.min(sub.mirror_ratio) >= recurrence_threshold
+            && sub.competing_lag.abs_diff(sub.lag).abs_diff(period) <= 1;
         if compare_halves {
             let x = &left_f[l0..l0 + half];
             let y = &right_f[r0..r0 + half];
@@ -259,32 +277,38 @@ pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate
     if probes.len() < 4 || fit.as_ref().is_ok_and(|est| est.drift_ppm != 0.0) {
         return fit;
     }
-    let mut candidates = (0..probes.len()).filter_map(|i| {
+    let mut stationary = false;
+    let mut candidate = None;
+    for i in 0..probes.len() {
         let mut subset = probes.to_vec();
         subset.swap_remove(i);
-        let est = fit_all(&subset).ok()?;
-        // A suppressed slope can hide drift over the omitted interval.
-        // Every interval must support zero before discarding a conflicting probe.
-        if est.drift_ppm == 0.0 && !corroborates_short_drift(&subset, 0.0) {
-            return None;
+        let Ok(est) = fit_all(&subset) else {
+            continue;
+        };
+        if fit.is_ok() {
+            // A coarse constant fit can hide a displaced midpoint. Require
+            // independent support for either stationarity or a real slope.
+            if est.drift_ppm.abs() <= MAX_SHORT_DRIFT * 1e6 {
+                stationary |= corroborates_short_drift(&subset, 0.0);
+                continue;
+            }
+            if !corroborates_short_drift(&subset, est.drift_ppm * 1e-6) {
+                continue;
+            }
+        } else if est.drift_ppm == 0.0 && !corroborates_short_drift(&subset, 0.0) {
+            // A suppressed slope can hide drift over the omitted interval.
+            continue;
         }
-        // A coarse constant fit can absorb a displaced midpoint. Override it
-        // only for a slope corroborated by every remaining interval.
-        if fit.is_ok()
-            && (est.drift_ppm.abs() <= MAX_SHORT_DRIFT * 1e6
-                || !corroborates_short_drift(&subset, est.drift_ppm * 1e-6))
-        {
-            return None;
+        if candidate.replace((i, est)).is_some() {
+            return Err(SyncError::Ambiguous);
         }
-        Some((i, est))
-    });
-    match (candidates.next(), candidates.next()) {
+    }
+    match candidate {
         // Three later windows can all fall after a persistent timing step.
-        (Some((0, _)), None) => Err(SyncError::UnconfirmedStart),
-        (Some((_, est)), None) => Ok(est),
-        (None, None) => fit,
-        // Competing slopes cannot validate a coarse constant fit.
-        _ => Err(SyncError::Ambiguous),
+        Some((0, _)) => Err(SyncError::UnconfirmedStart),
+        Some((_, est)) => Ok(est),
+        None if stationary => fit,
+        None => Err(SyncError::Ambiguous),
     }
 }
 
@@ -293,14 +317,21 @@ fn corroborates_short_drift(probes: &[DriftProbe], slope: f64) -> bool {
         return false;
     }
     // Probes arrive in search order. A packet step can pass the residual
-    // check but leaves one interval flat. For slopes above the cap, staying
-    // within 100 ppm of the fit also requires the same sign in every interval.
+    // check but leaves one interval flat. Allow half a millisecond of
+    // timing uncertainty for directional drift, which matters most on
+    // short intervals. A stationary clock still needs every interval within 100 ppm.
+    const INTERVAL_JITTER_SECS: f64 = 0.0005;
     let mut ordered = probes.to_vec();
     ordered.sort_unstable_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
     ordered.windows(2).all(|pair| {
         let dt = pair[1].time_secs - pair[0].time_secs;
         let change = pair[1].offset_secs - pair[0].offset_secs;
-        (change / dt - slope).abs() <= MAX_SHORT_DRIFT
+        let error = (change - slope * dt).abs();
+        if slope.abs() > MAX_SHORT_DRIFT {
+            change * slope > 0.0 && error <= MAX_SHORT_DRIFT * dt + INTERVAL_JITTER_SECS
+        } else {
+            error <= MAX_SHORT_DRIFT * dt
+        }
     })
 }
 
@@ -528,6 +559,7 @@ struct Peak {
     competing_ratio: f64,
     competing_lag: i64,
     mirror_ratio: f64,
+    second_pair_ratio: f64,
 }
 
 /// Bandpass GCC-PHAT-β cross-correlation.
@@ -701,11 +733,13 @@ fn gcc_phat_peak(
 
     // Sparse periodic clicks can repeat above independent background noise
     // without dominating the energy of either recording.
-    let mirror = 2 * best_lag - competing_lag;
-    let mirror_ratio = if (lag_min..=lag_max).contains(&mirror) {
-        corr[idx_for(mirror)] / peak_val
-    } else {
-        0.0
+    let period = competing_lag - best_lag;
+    let ratio_at = |lag: i64| {
+        if (lag_min..=lag_max).contains(&lag) {
+            corr[idx_for(lag)] / peak_val
+        } else {
+            0.0
+        }
     };
     Ok(Peak {
         lag: best_lag,
@@ -713,7 +747,8 @@ fn gcc_phat_peak(
         psr,
         competing_ratio: competing / peak_val,
         competing_lag,
-        mirror_ratio,
+        mirror_ratio: ratio_at(best_lag - period),
+        second_pair_ratio: ratio_at(best_lag - 2 * period).min(ratio_at(best_lag + 2 * period)),
     })
 }
 
@@ -853,6 +888,36 @@ mod tests {
             let result = estimate_audio_offset(a, b, 16_000).unwrap();
             assert!((result.offset_secs - ppm * 1e-6 * 7.5).abs() < 1.0 / 16_000.0);
         }
+    }
+
+    #[test]
+    fn clipped_whistle_with_a_32_ms_echo_keeps_the_direct_path() {
+        // The whistle arrives four samples later than the shared background.
+        let mut left = prng_audio(96_000, 2);
+        let mut right = prng_audio(left.len(), 3);
+        for (i, sample) in right.iter_mut().enumerate() {
+            *sample += 0.5 * left[(i + left.len() - 35_602) % left.len()];
+        }
+        for (signal, start) in [(&mut left, 3200), (&mut right, 38_806)] {
+            for sample in signal.iter_mut() {
+                *sample *= 0.01;
+            }
+            for (i, sample) in signal[start..start + 1600].iter_mut().enumerate() {
+                let phase = std::f64::consts::TAU * 2800.0 * i as f64 / 16_000.0;
+                *sample += (0.28 * phase.sin()) as f32;
+            }
+        }
+        for i in (512..right.len()).rev() {
+            right[i] += 0.6 * right[i - 512];
+        }
+        for sample in &mut right {
+            *sample = (8.0 * *sample).clamp(-1.0, 1.0);
+        }
+        let result = estimate_audio_offset(&left, &right, 16_000).unwrap();
+        assert!(
+            (result.offset_secs * 16_000.0 - 35_606.0).abs() < 16.0,
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -1001,9 +1066,13 @@ mod tests {
 
     #[test]
     fn periodic_impulses_must_beat_both_adjacent_alignments() {
-        // In the first train the mirror wins one block comparison. In the
-        // second both comparisons favor the false lock 397 samples apart.
-        for (seed, period, phases) in [(210, 3360, [1, 1]), (95, 3760, [1600, 1997])] {
+        // In the first train the mirror wins one block comparison. Both
+        // comparisons favor the false 397-sample lock in the other trains.
+        for (seed, period, phases, jitter) in [
+            (210, 3360, [1, 1], 0),
+            (95, 3760, [1600, 1997], 0),
+            (95, 3760, [1600, 1997], 1),
+        ] {
             let mut left = prng_audio(96_000, seed);
             let mut right = prng_audio(left.len(), seed + 1);
             for (i, sample) in right.iter_mut().enumerate() {
@@ -1015,14 +1084,15 @@ mod tests {
                     background = 0.98 * background + *sample;
                     *sample = background;
                 }
-                for i in (phase..signal.len()).step_by(period) {
-                    signal[i] += 50.0;
+                for (k, i) in (phase..signal.len()).step_by(period).enumerate() {
+                    let delay = if k == 10 { jitter } else { 0 };
+                    signal[i + delay] += 50.0;
                 }
             }
             let result = estimate_audio_offset(&left, &right, 16_000);
             assert!(
                 matches!(result, Err(SyncError::Ambiguous)),
-                "{period}: {result:?}"
+                "{period}, jitter {jitter}: {result:?}"
             );
         }
     }
@@ -1264,6 +1334,13 @@ mod tests {
         };
         // A 104 s recording leaves only 59.5 s between probe centers.
         let short = [(28.894, 2.211934), (88.407, 2.186599), (62.402, 2.196565)].map(probe);
+        // At 108 s the last 28 s interval differs from the fit by 112 ppm.
+        let noisy = [
+            (28.89403, 2.21193427),
+            (92.40931, 2.18138100),
+            (64.40105, 2.19789900),
+        ]
+        .map(probe);
         // At 140 s, dropping the start leaves a short, apparently constant tail.
         let longer = [
             (28.894, 2.211934),
@@ -1272,11 +1349,25 @@ mod tests {
             (101.409, 2.181416),
         ]
         .map(probe);
-        for (probes, ppm) in [(&short[..], -427.26), (&longer[..], -424.99)] {
+        for (probes, ppm) in [
+            (&short[..], -427.26),
+            (&noisy[..], -477.28),
+            (&longer[..], -424.99),
+        ] {
             let est = fit_clock_drift(probes).unwrap();
             assert_eq!(est.offset_frames_rounded(30_000.0 / 1001.0), 67);
             assert!((est.drift_ppm - ppm).abs() < 0.1, "{est:?}");
         }
+
+        // Three stationary probes still support a constant despite a packet step.
+        let stationary = [
+            (29.0, 2.245),
+            (165.4, 2.225),
+            (100.4, 2.225),
+            (133.4, 2.225),
+        ]
+        .map(probe);
+        assert_eq!(fit_clock_drift(&stationary).unwrap().drift_ppm, 0.0);
 
         // At -260 ppm a displaced midpoint leaves no consistent triple.
         let displaced = [
@@ -1288,6 +1379,27 @@ mod tests {
         .map(probe);
         let result = fit_clock_drift(&displaced);
         assert!(matches!(result, Err(SyncError::Ambiguous)), "{result:?}");
+    }
+
+    #[test]
+    fn unresolved_midpoint_displacement_cannot_confirm_zero_drift() {
+        // Measured offsets on 185 s clips with a 12 ms delay over seconds 89..110.
+        for (ppm, offsets) in [
+            (-115, [2.21925967, 2.20561547, 2.22500558, 2.21054083]),
+            (-130, [2.22111208, 2.20141170, 2.22349232, 2.20851665]),
+            (-140, [2.22003895, 2.20563725, 2.22225059, 2.20661133]),
+        ] {
+            let probes: [_; 4] = std::array::from_fn(|i| DriftProbe {
+                time_secs: [28.89, 165.40, 100.39, 133.40][i],
+                offset_secs: offsets[i],
+                confidence: 20.0,
+            });
+            let result = fit_clock_drift(&probes);
+            assert!(
+                matches!(result, Err(SyncError::Ambiguous)),
+                "{ppm}: {result:?}"
+            );
+        }
     }
 
     #[test]

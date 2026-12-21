@@ -434,7 +434,7 @@ fn resolve_audio_clock(
                 Err(audio_sync::SyncError::UnconfirmedStart) => true,
                 // Two missing windows left only three measurements. Refit
                 // with independent support before dropping any.
-                Err(_) if late.is_none() && probes.len() == 3 => false,
+                Err(_) if probes.len() == 3 => false,
                 Err(_) => return Err(CalibrateVideosError::TimingRequired),
             };
             // Any missing window can put the first quarter in the fit.
@@ -971,26 +971,32 @@ mod tests {
             offset_secs,
             confidence: 20.0,
         };
-        for early in [Some(probe(99.409, 2.181396)), None] {
-            let mut starts = Vec::new();
-            let fps = 30_000.0 / 1001.0;
-            let result = resolve_audio_clock(probe(28.894, 2.211934), 489.0, fps, |left, _| {
-                starts.push(left);
-                Ok(match left {
-                    140.0 | 489.0 => None,
-                    259.0 => Some(probe(266.445, 2.109273)),
-                    374.0 => Some(probe(381.473, 2.054558)),
-                    92.0 => early,
-                    _ => panic!("unexpected probe {left}"),
-                })
-            });
-            assert_eq!(starts, [489.0, 259.0, 140.0, 374.0, 92.0]);
-            if early.is_some() {
-                let est = result.unwrap();
-                assert_eq!(est.offset_frames_rounded(fps), 67);
-                assert!((est.drift_ppm + 444.33).abs() < 0.1, "{est:?}");
-            } else {
-                assert!(matches!(result, Err(CalibrateVideosError::TimingRequired)));
+        for (muted, order, ppm) in [
+            (489.0, [489.0, 259.0, 140.0, 374.0, 92.0], -444.33),
+            (259.0, [489.0, 259.0, 374.0, 140.0, 92.0], -437.99),
+        ] {
+            for early in [Some(probe(99.409, 2.181396)), None] {
+                let mut starts = Vec::new();
+                let fps = 30_000.0 / 1001.0;
+                let result = resolve_audio_clock(probe(28.894, 2.211934), 489.0, fps, |left, _| {
+                    starts.push(left);
+                    Ok(match left {
+                        _ if left == 140.0 || left == muted => None,
+                        489.0 => Some(probe(496.496, 2.008912)),
+                        259.0 => Some(probe(266.445, 2.109273)),
+                        374.0 => Some(probe(381.473, 2.054558)),
+                        92.0 => early,
+                        _ => panic!("unexpected probe {left}"),
+                    })
+                });
+                assert_eq!(starts, order);
+                if early.is_some() {
+                    let est = result.unwrap();
+                    assert_eq!(est.offset_frames_rounded(fps), 67);
+                    assert!((est.drift_ppm - ppm).abs() < 0.1, "{est:?}");
+                } else {
+                    assert!(matches!(result, Err(CalibrateVideosError::TimingRequired)));
+                }
             }
         }
     }
