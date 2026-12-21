@@ -636,7 +636,7 @@ fn index_matches_codec_cadence(
             let err = i128::from(rel) * codec_step - i128::from(idx) * clock_step;
             min_err = min_err.min(err);
             max_err = max_err.max(err);
-            if max_err - min_err > codec_step {
+            if (first_ts == 0 && 2 * err.abs() > codec_step) || max_err - min_err > codec_step {
                 return false;
             }
             prev_ts = ts;
@@ -669,7 +669,8 @@ fn pick_frame_rate(
             // Streams without a declared frame count (such as Matroska) may
             // report their clock or a truncated whole-millisecond duration as
             // the average (16 ms for 60 fps, 4 ms for 240 fps).
-            let whole_ms = clock == ffmpeg::Rational(1000, 1)
+            let whole_ms = base != avg
+                && clock == ffmpeg::Rational(1000, 1)
                 && f64::from(clock / avg) == f64::from(clock / rate).floor();
             if whole_ms || (avg == clock && f64::from(avg) > 210.0) {
                 return Some(rate);
@@ -829,6 +830,17 @@ mod tests {
                 ffmpeg::Rational(250, 1),
                 ffmpeg::Rational(1, 250),
                 false,
+            ),
+            Some(ffmpeg::Rational(250, 1))
+        );
+        // Sustained MKV retiming where base agrees with avg also keeps avg.
+        assert_eq!(
+            pick_frame_rate(
+                ffmpeg::Rational(250, 1),
+                ffmpeg::Rational(240, 1),
+                ffmpeg::Rational(250, 1),
+                clock.invert(),
+                true,
             ),
             Some(ffmpeg::Rational(250, 1))
         );

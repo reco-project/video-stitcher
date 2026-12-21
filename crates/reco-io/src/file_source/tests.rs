@@ -1540,29 +1540,44 @@ fn short_mp4_chapter_with_rounded_duration_keeps_codec_rate() {
         Some(Rational(120_000, 1001))
     );
 
-    // Sustained 240 -> 250 fps retiming (both normal and empty_moov fragmented MP4) keeps 250 fps.
+    // Sustained 240 -> 250 fps retiming (full MP4, short 23/24-frame MP4,
+    // empty_moov fragmented MP4, and MKV) must keep 250 fps.
     let c240 = dir.path().join("c240.mp4");
     let c250 = dir.path().join("c250.mp4");
     write_h264_chapter(&c240, 120, 0, 240, 0);
     write_h264_chapter(&c250, 120, 0, 250, 0);
-    for (tag, extra) in [
-        ("scaled250", &[][..]),
-        ("frag250", &[("movflags", "frag_keyframe+empty_moov")][..]),
+    for (tag, ext, frames, timescale, extra, pts_step) in [
+        ("scaled250", "mp4", 120, "250", &[][..], 1i64),
+        ("short23_250", "mp4", 23, "250", &[][..], 1),
+        ("short24_250", "mp4", 24, "250", &[][..], 1),
+        (
+            "frag250",
+            "mp4",
+            120,
+            "250",
+            &[("movflags", "frag_keyframe+empty_moov")][..],
+            1,
+        ),
+        ("long250_mkv", "mkv", 120, "1000", &[][..], 4),
     ] {
-        let mut opts = vec![("video_track_timescale", "250")];
+        let mut opts = Vec::new();
+        if ext == "mp4" {
+            opts.push(("video_track_timescale", timescale));
+        }
         opts.extend_from_slice(extra);
-        let scaled = dir.path().join(format!("{tag}.mp4"));
+        let scaled = dir.path().join(format!("{tag}.{ext}"));
+        let enc_tb = if ext == "mkv" { (1, 1000) } else { (1, 250) };
         write_indexed(
             &scaled,
             "libx264",
-            120,
+            frames,
             30,
             0,
             FAST_H264,
             &opts,
-            (1, 250),
+            enc_tb,
             (240, 1),
-            |i| i as i64,
+            |i| pts_step * i as i64,
             0,
         );
         assert_eq!(
