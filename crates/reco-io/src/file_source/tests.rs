@@ -1128,6 +1128,10 @@ fn intact_movie_index_is_exact_before_or_after_media_data() {
 
 pub(crate) fn write_vfr_movie(path: &std::path::Path, timescale: &str) {
     // One short interval followed by a longer one preserves the total duration.
+    write_vfr_with_pts(path, timescale, |i| 2 * i as i64 - i64::from(i == 10));
+}
+
+fn write_vfr_with_pts(path: &std::path::Path, timescale: &str, pts: impl Fn(usize) -> i64) {
     write_indexed(
         path,
         "libx264",
@@ -1138,9 +1142,88 @@ pub(crate) fn write_vfr_movie(path: &std::path::Path, timescale: &str) {
         &[("video_track_timescale", timescale)],
         (1, 60),
         (30, 1),
-        |i| 2 * i as i64 - i64::from(i == 10),
+        pts,
         0,
     );
+}
+
+#[test]
+fn chapter_rate_checks_vfr_beyond_a_constant_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mov"] {
+        for timescale in ["60", "15360"] {
+            let path = dir.path().join(format!("prefix.{ext}"));
+            write_vfr_with_pts(&path, timescale, |i| match i as i64 {
+                n @ ..=16 => n,
+                n @ 17..=32 => 3 * n - 32,
+                n => 2 * n,
+            });
+            check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 60);
+        }
+    }
+}
+
+#[test]
+fn chapter_rate_preserves_cadence_across_a_quantized_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    for (ext, timescale) in [("mp4", Some("15360")), ("mp4", Some("1000")), ("mkv", None)] {
+        let path = dir.path().join(format!("gap.{ext}"));
+        write_indexed(
+            &path,
+            "libx264",
+            30,
+            30,
+            0,
+            FAST_H264,
+            timescale
+                .map(|scale| ("video_track_timescale", scale))
+                .as_slice(),
+            (1, 30),
+            (30, 1),
+            |i| i as i64 + i64::from(i >= 15),
+            0,
+        );
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 29);
+    }
+}
+
+#[test]
+fn chapter_rate_keeps_short_ffv1_timing_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |frames| {
+        let path = dir.path().join(format!("{frames}.mkv"));
+        write_indexed(
+            &path,
+            "ffv1",
+            frames,
+            30,
+            0,
+            &[],
+            &[],
+            (1, 30),
+            (30, 1),
+            |i| i as i64,
+            0,
+        );
+        path
+    };
+    let first = write(120);
+    assert_eq!(
+        VideoDecoder::open_software(&first).unwrap().fps(),
+        Some(30.0)
+    );
+    for frames in [1, 3] {
+        let last = write(frames);
+        let inputs = [FileInput::from_segments(vec![first.clone(), last.clone()]).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        let decoder = VideoDecoder::open_software(&last).unwrap();
+        assert_eq!(decoder.fps(), None);
+        assert_eq!(decoder.recording_metadata().unwrap().rate, None);
+        assert_eq!(
+            crate::ffmpeg::decoder::probe_recording(&last).unwrap().rate,
+            None
+        );
+    }
 }
 
 #[test]

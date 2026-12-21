@@ -91,6 +91,9 @@ fn frame_set_count(segments: &[Option<Vec<u64>>], sync: FrameSync) -> Option<u64
     }
 }
 
+/// Maximum difference in fps between any two known chapter rates.
+pub(crate) const FPS_TOLERANCE: f64 = 0.5;
+
 fn frame_rate_mismatch(known: &mut Option<(f64, f64)>, fps: Option<f64>) -> Option<String> {
     let fps = fps?;
     // Compare the extremes so the tolerance holds for every pair, even if the
@@ -98,7 +101,7 @@ fn frame_rate_mismatch(known: &mut Option<(f64, f64)>, fps: Option<f64>) -> Opti
     let (low, high) = known.get_or_insert((fps, fps));
     *low = low.min(fps);
     *high = high.max(fps);
-    (*high - *low > 0.5).then(|| {
+    (*high - *low > FPS_TOLERANCE).then(|| {
         format!(
             "frame rate mismatch: inputs range from {low:.2} to {high:.2} fps; record all cameras at the same frame rate"
         )

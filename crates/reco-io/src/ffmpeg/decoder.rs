@@ -35,11 +35,11 @@ pub(crate) use hw_frame::{HwDecodeTarget, create_shared_hw_device_for_backend};
 pub use hw_frame::{SharedHwDevice, create_shared_hw_device};
 use hw_frame::{attach_shared_hw_device, is_hw_frame, raw_i32_to_pix_fmt, try_hwaccel};
 
-pub(crate) use probe::{RecordingMetadata, probe_first_packet_is_irap, probe_recording};
 use probe::{
-    is_plausible_rate, probe_hdr_frame_side_data_from_path, recording_metadata_from_context,
-    stream_color, stream_frame_rate, stream_rotation,
+    FrameRateProbe, is_plausible_rate, probe_hdr_frame_side_data_from_path,
+    recording_metadata_from_context, stream_color, stream_frame_rate, stream_rotation,
 };
+pub(crate) use probe::{RecordingMetadata, probe_first_packet_is_irap, probe_recording};
 
 use ffmpeg::Rescale;
 use ffmpeg::ffi;
@@ -362,7 +362,7 @@ pub struct VideoDecoder {
     input: Option<ffmpeg::format::context::Input>,
     video_stream_index: usize,
     time_base: ffmpeg::Rational,
-    packet_rate: Option<ffmpeg::Rational>,
+    packet_rate: FrameRateProbe,
     eof_sent: bool,
     post_seek: PostSeekPackets,
     backend: DecodeBackend,
@@ -641,7 +641,7 @@ impl VideoDecoder {
             input,
             video_stream_index,
             time_base,
-            packet_rate: None,
+            packet_rate: FrameRateProbe::Unprobed,
             eof_sent: false,
             post_seek: PostSeekPackets::default(),
             backend,
@@ -741,8 +741,8 @@ impl VideoDecoder {
 
     /// Frame rate as an FFmpeg rational, or `None` if unavailable.
     pub fn frame_rate(&self) -> Option<ffmpeg::Rational> {
-        if let Some(rate) = self.packet_rate {
-            return Some(rate);
+        if let FrameRateProbe::Resolved(rate) = self.packet_rate {
+            return rate;
         }
         let stream = self
             .input
@@ -805,7 +805,8 @@ impl VideoDecoder {
 
     pub(crate) fn recording_metadata(&self) -> Result<RecordingMetadata, DecodeError> {
         let input = self.input.as_ref().ok_or(DecodeError::NoVideoStream)?;
-        let mut meta = recording_metadata_from_context(input, self.frame_rate())?;
+        let mut meta =
+            recording_metadata_from_context(input, FrameRateProbe::Resolved(self.frame_rate()))?;
         meta.color = meta.color.or(self.color_metadata);
         Ok(meta)
     }
@@ -3145,7 +3146,7 @@ pub(crate) mod tests {
             .unwrap();
         st.set_rate(ffmpeg::Rational(0, 0));
         st.set_avg_frame_rate(ffmpeg::Rational(0, 0));
-        dec.packet_rate = None;
+        dec.packet_rate = FrameRateProbe::Unprobed;
         dec.decoder.set_frame_rate(None::<ffmpeg::Rational>);
         assert_eq!(dec.frame_rate(), None);
         assert!(dec.next_frame().unwrap().is_some());
