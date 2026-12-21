@@ -389,7 +389,26 @@ fn resolve_audio_clock(
         Ok(est)
     };
 
-    if late_l >= first_probe.time_secs + 40.0 {
+    const SHORT_WINDOW: f64 = 6.0;
+    let first_end = first_probe.time_secs + INITIAL_LOCK_WINDOW_SECS / 2.0;
+    if late_l < first_probe.time_secs + 40.0 {
+        // A retry can leave room for independent confirmation but not a
+        // full midpoint. The overlap midpoint shifts with camera order.
+        if first_probe.time_secs > INITIAL_LOCK_WINDOW_SECS && late_l >= first_end {
+            probes.extend(drift_probe(
+                late_l,
+                DRIFT_PROBE_WINDOW_SECS,
+                "late drift check",
+            )?);
+            if first_end.ceil() + SHORT_WINDOW <= late_l {
+                probes.extend(drift_probe(
+                    first_end.ceil(),
+                    SHORT_WINDOW,
+                    "short drift check",
+                )?);
+            }
+        }
+    } else {
         // A displaced endpoint can cancel real drift even at high confidence.
         let late = drift_probe(late_l, DRIFT_PROBE_WINDOW_SECS, "late drift check")?;
         probes.extend(late);
@@ -405,7 +424,6 @@ fn resolve_audio_clock(
         } else {
             [last, early]
         };
-        let first_end = first_probe.time_secs + INITIAL_LOCK_WINDOW_SECS / 2.0;
         let primary_count = probes.len();
         let mut early_attempted = false;
         for left in gaps {
@@ -434,48 +452,41 @@ fn resolve_audio_clock(
         }
         // Project the measured changes before a two-probe fit can suppress
         // the slope. Either primary window can supply the second measurement.
-        const SHORT_WINDOW: f64 = 6.0;
         let gap_start = mid_l + DRIFT_PROBE_WINDOW_SECS;
         let full_replacement = probes.len() > primary_count;
-        if !full_replacement && (primary_count == 3 || gap_start + SHORT_WINDOW <= late_l) {
-            let change = |p: DriftProbe| (p.offset_secs - first_probe.offset_secs).abs();
-            // Bound the overlap including the end margin and whole-second seek rounding.
-            let span = (late_l + DRIFT_PROBE_WINDOW_SECS + 1.0) / (1.0 - END_MARGIN_FRACTION);
-            if probes[1..]
-                .iter()
-                .any(|&p| change(p) * span > (p.time_secs - first_probe.time_secs) * 0.5 / fps)
-            {
-                // Leave a second of margin for whole-second seek rounding when possible.
-                let left = (late_l - SHORT_WINDOW - 1.0).max(gap_start);
-                if left + SHORT_WINDOW > late_l {
-                    return Err(CalibrateVideosError::TimingRequired);
-                }
-                let Some(check) = drift_probe(left, SHORT_WINDOW, "short drift check")? else {
-                    if late.is_none() {
-                        return fit(&probes).map_err(|_| CalibrateVideosError::TimingRequired);
-                    }
-                    return Err(CalibrateVideosError::TimingRequired);
-                };
-                // A step can land on either side of the short window.
-                // A flat first interval alone cannot distinguish it from drift.
-                if let (Some(mid), Some(late)) = (mid, late)
-                    && change(mid) <= audio_sync::INTERVAL_JITTER_SECS
-                    && change(check).min((check.offset_secs - late.offset_secs).abs())
-                        <= audio_sync::INTERVAL_JITTER_SECS
-                    && let Ok(est) = fit(&probes)
-                {
-                    return Ok(est);
-                }
-                probes.push(check);
+        let change = |p: DriftProbe| (p.offset_secs - first_probe.offset_secs).abs();
+        // Bound the overlap including the end margin and whole-second seek rounding.
+        let span = (late_l + DRIFT_PROBE_WINDOW_SECS + 1.0) / (1.0 - END_MARGIN_FRACTION);
+        let consequential =
+            |p: DriftProbe| change(p) * span > (p.time_secs - first_probe.time_secs) * 0.5 / fps;
+        if !full_replacement
+            && (primary_count == 3 || gap_start + SHORT_WINDOW <= late_l)
+            && probes[1..].iter().copied().any(consequential)
+        {
+            // Leave a second of margin for whole-second seek rounding when possible.
+            let left = (late_l - SHORT_WINDOW - 1.0).max(gap_start);
+            if left + SHORT_WINDOW > late_l {
+                return Err(CalibrateVideosError::TimingRequired);
             }
+            let Some(check) = drift_probe(left, SHORT_WINDOW, "short drift check")? else {
+                if late.is_none() {
+                    return fit(&probes).map_err(|_| CalibrateVideosError::TimingRequired);
+                }
+                return Err(CalibrateVideosError::TimingRequired);
+            };
+            // A step can land on either side of the short window.
+            // A flat first interval alone cannot distinguish it from drift.
+            if let (Some(mid), Some(late)) = (mid, late)
+                && change(mid) <= audio_sync::INTERVAL_JITTER_SECS
+                && change(check).min((check.offset_secs - late.offset_secs).abs())
+                    <= audio_sync::INTERVAL_JITTER_SECS
+                && let Ok(est) = fit(&probes)
+            {
+                return Ok(est);
+            }
+            probes.push(check);
         }
         if probes.len() >= 3 {
-            let later = match fit(&probes) {
-                Ok(est) => return Ok(est),
-                Err(audio_sync::SyncError::UnconfirmedStart(est)) => Some(est),
-                // An independent window can resolve competing exclusions.
-                Err(_) => None,
-            };
             // Any missing window can put the first quarter in the fit.
             // Bisect the remaining gap instead of sampling it twice.
             let next = if early_attempted { early } else { mid_l };
@@ -484,20 +495,52 @@ fn resolve_audio_clock(
             } else {
                 early
             };
-            if left < first_end || next - left < DRIFT_PROBE_WINDOW_SECS {
-                // Retry a disputed replacement just beyond the midpoint,
-                // leaving a second for seek rounding. Never fit both windows
-                // together because they can cover the same audio.
-                if full_replacement
-                    && !early_attempted
-                    && mid.is_none()
-                    && let Some(end) = late
-                    && let Some(check) =
-                        drift_probe(gap_start + 1.0, SHORT_WINDOW, "short drift check")?
-                {
-                    return fit(&[first_probe, end, check])
-                        .map_err(|_| CalibrateVideosError::TimingRequired);
+            let early_fits = left >= first_end && next - left >= DRIFT_PROBE_WINDOW_SECS;
+            let result = fit(&probes);
+            // A smeared interior peak can flatten a moving clock or leave
+            // competing fits. Retry with one short window between the endpoints,
+            // never counting the overlapping measurements together.
+            let disputed = result.is_err() && !early_fits;
+            let retry = match (mid, late) {
+                (None, Some(end)) if full_replacement && !early_attempted => {
+                    let flattened =
+                        result.as_ref().is_ok_and(|est| est.drift_ppm == 0.0) && consequential(end);
+                    (flattened || disputed).then_some((end, gap_start + 1.0))
                 }
+                // No room before the midpoint. Only replace a disputed pair
+                // if both interior offsets progress toward the endpoint.
+                (Some(mid), Some(end))
+                    if disputed
+                        && probes.len() == 4
+                        && consequential(end)
+                        && (full_replacement
+                            || matches!(result, Err(audio_sync::SyncError::Ambiguous))) =>
+                {
+                    let direction = (end.offset_secs - first_probe.offset_secs).signum();
+                    let progress =
+                        |p: DriftProbe| (p.offset_secs - first_probe.offset_secs) * direction;
+                    let quarter = probes[primary_count];
+                    (progress(mid) > 0.0
+                        && progress(mid) < progress(quarter)
+                        && progress(quarter) < progress(end))
+                    .then_some((end, first_end.ceil() + 1.0))
+                }
+                _ => None,
+            };
+            if let Some((end, start)) = retry
+                && let Some(check) = drift_probe(start, SHORT_WINDOW, "short drift check")?
+                && let Ok(est) = fit(&[first_probe, end, check])
+                && (est.drift_ppm != 0.0 || (disputed && mid.is_none()))
+            {
+                return Ok(est);
+            }
+            let later = match result {
+                Ok(est) => return Ok(est),
+                Err(audio_sync::SyncError::UnconfirmedStart(est)) => Some(est),
+                // An independent window can resolve competing exclusions.
+                Err(_) => None,
+            };
+            if !early_fits {
                 let Some(tail) = later else {
                     return Err(CalibrateVideosError::TimingRequired);
                 };
@@ -524,29 +567,45 @@ fn resolve_audio_clock(
                 }
                 return Err(CalibrateVideosError::TimingRequired);
             }
-            let probe = drift_probe(left, DRIFT_PROBE_WINDOW_SECS, "early drift check")?
-                .filter(|check| probes.iter().all(|p| p.time_secs != check.time_secs))
-                .ok_or(CalibrateVideosError::TimingRequired)?;
+            let probe = match drift_probe(left, DRIFT_PROBE_WINDOW_SECS, "early drift check")? {
+                Some(probe) => Some(probe),
+                None => drift_probe(left, SHORT_WINDOW, "short early drift check")?,
+            }
+            .filter(|check| probes.iter().all(|p| p.time_secs != check.time_secs))
+            .ok_or(CalibrateVideosError::TimingRequired)?;
             probes.push(probe);
-            if later.is_none() {
-                return fit(&probes).map_err(|_| CalibrateVideosError::TimingRequired);
-            }
-            // A drifting clock can cross a displaced initial offset at
-            // this window. Test all four later probes before assuming a step.
-            if let Ok(est) = audio_sync::confirm_later_clock(&probes[1..]) {
-                return Ok(est);
-            }
-            // The extra measurement can also isolate a displaced midpoint.
-            // A line through a persistent step must still explain the direction
-            // of motion between the first two measurements.
             let change = probe.offset_secs - first_probe.offset_secs;
-            if let Ok(est) = fit(&probes)
-                && change.abs() > audio_sync::INTERVAL_JITTER_SECS
-                && change * est.drift_ppm > 0.0
-            {
+            let confirm = |probes: &[DriftProbe]| {
+                if later.is_none() {
+                    return fit(probes).ok();
+                }
+                // A drifting clock can cross a displaced initial offset at
+                // the early window. Check the later probes independently.
+                audio_sync::confirm_later_clock(&probes[1..])
+                    .ok()
+                    .or_else(|| {
+                        // A displaced midpoint can also explain the conflict, but
+                        // a persistent step must not be mistaken for drift.
+                        fit(probes).ok().filter(|est| {
+                            change.abs() > audio_sync::INTERVAL_JITTER_SECS
+                                && change * est.drift_ppm > 0.0
+                        })
+                    })
+            };
+            if let Some(est) = confirm(&probes) {
                 return Ok(est);
             }
-            if change.abs() > 0.5 / fps {
+            if full_replacement
+                && !early_attempted
+                && change.abs() > audio_sync::INTERVAL_JITTER_SECS
+                && let Some(short) = drift_probe(last, SHORT_WINDOW, "short drift tie-breaker")?
+            {
+                probes[primary_count] = short;
+                if let Some(est) = confirm(&probes) {
+                    return Ok(est);
+                }
+            }
+            if later.is_none() || change.abs() > 0.5 / fps {
                 return Err(CalibrateVideosError::TimingRequired);
             }
             probes.truncate(1);
@@ -1112,7 +1171,11 @@ mod tests {
                             _ => panic!("unexpected probe {left}"),
                         })
                     });
-                assert_eq!(starts, order);
+                let mut expected = order.to_vec();
+                if early.is_none() {
+                    expected.push(92.0);
+                }
+                assert_eq!(starts, expected);
                 if early.is_some() {
                     let est = result.unwrap();
                     assert_eq!(est.offset_frames_rounded(fps), 67);
@@ -1305,6 +1368,93 @@ mod tests {
             })
             .unwrap();
             assert!(attempted);
+            assert_eq!(est.offset_frames_rounded(fps), 67);
+            assert!((est.drift_ppm - ppm).abs() < 0.01, "{est:?}");
+        }
+    }
+
+    #[test]
+    fn constant_replacement_rechecks_a_consequential_endpoint() {
+        let fps = 30_000.0 / 1001.0;
+        let start = probe(28.883997, 2.232006907);
+        let end = probe(99.374931, 2.250138651);
+        let replacement = probe(83.375035, 2.249930646);
+        for (short, ppm) in [
+            (Some(probe(78.877044, 2.245912051)), 261.13),
+            (Some(probe(78.877044, end.offset_secs)), 0.0),
+            (None, 0.0),
+        ] {
+            let est = resolve_audio_clock(start, 92.0, fps, |left, duration, _| {
+                Ok(match (left, duration) {
+                    (92.0, 15.0) => Some(end),
+                    (60.0, 15.0) => None,
+                    (76.0, 15.0) => Some(replacement),
+                    (76.0, 6.0) => short,
+                    _ => panic!("unexpected probe {left} for {duration} s"),
+                })
+            })
+            .unwrap();
+            assert_eq!(est.offset_frames_rounded(fps), 67);
+            assert!((est.drift_ppm - ppm).abs() < 0.01, "{est:?}");
+        }
+    }
+
+    #[test]
+    fn muted_start_retry_can_confirm_either_camera_order() {
+        let fps = 30_000.0 / 1001.0;
+        for sign in [-1.0, 1.0] {
+            let start = probe(60.0 - sign * 1.1125, sign * 2.225);
+            let late = if sign < 0.0 { 99.0 } else { 96.0 };
+            let mut windows = Vec::new();
+            let est = resolve_audio_clock(start, late, fps, |left, duration, _| {
+                windows.push((left, duration));
+                Ok(Some(probe(left + duration / 2.0, start.offset_secs)))
+            })
+            .unwrap();
+            assert_eq!(est.offset_frames_rounded(fps), 67 * sign as i64);
+            assert_eq!(est.drift_ppm, 0.0);
+            if sign < 0.0 {
+                assert_eq!(windows, [(99.0, 15.0), (92.0, 6.0)]);
+            }
+        }
+    }
+
+    #[test]
+    fn shorter_windows_resolve_a_missing_early_check_or_disputed_quarter() {
+        let fps = 30_000.0 / 1001.0;
+        for (start, end, mid, quarter, early, retry, short, ppm) in [
+            (
+                probe(28.883997, 2.232006907),
+                probe(132.371069, 2.257862597),
+                probe(84.375034, 2.249931503),
+                probe(108.372932, 2.254136234),
+                None,
+                60.0,
+                probe(62.879646, 2.240707594),
+                258.12,
+            ),
+            (
+                probe(28.891145, 2.217709772),
+                probe(132.403109, 2.193781471),
+                probe(84.399786, 2.200428646),
+                probe(108.401878, 2.196244463),
+                Some(probe(67.395286, 2.209427298)),
+                101.0,
+                probe(103.900729, 2.198541403),
+                -239.05,
+            ),
+        ] {
+            let est = resolve_audio_clock(start, 125.0, fps, |left, duration, _| {
+                Ok(match (left, duration) {
+                    (125.0, 15.0) => Some(end),
+                    (77.0, 15.0) => Some(mid),
+                    (101.0, 15.0) => Some(quarter),
+                    (60.0, 15.0) => early,
+                    (_, 6.0) if left == retry => Some(short),
+                    _ => panic!("unexpected probe {left} for {duration} s"),
+                })
+            })
+            .unwrap();
             assert_eq!(est.offset_frames_rounded(fps), 67);
             assert!((est.drift_ppm - ppm).abs() < 0.01, "{est:?}");
         }
