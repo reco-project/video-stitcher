@@ -1515,6 +1515,83 @@ fn short_mp4_chapter_with_rounded_duration_keeps_codec_rate() {
         let inputs = [FileInput::from_segments(vec![first.clone(), half]).unwrap()];
         FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
     }
+
+    // Genuine VFR [6, 11, 9, 8] ms (duration 34 ms, avg 2000/17 = 117.647 fps)
+    // is within 1 tick of 4 frames at 120 fps overall, but must not collapse to 120 fps.
+    let vfr = dir.path().join("vfr.mp4");
+    write_indexed(
+        &vfr,
+        "libx264",
+        4,
+        30,
+        0,
+        FAST_H264,
+        &[("video_track_timescale", "1000")],
+        (1, 1000),
+        (120, 1),
+        |i| [0, 6, 17, 26][i],
+        0,
+    );
+    assert_eq!(
+        crate::ffmpeg::decoder::probe_recording(&vfr).unwrap().rate,
+        Some(Rational(2000, 17))
+    );
+    let c118 = dir.path().join("c118.mp4");
+    let c120 = dir.path().join("c120.mp4");
+    let c125 = dir.path().join("c125.mp4");
+    write_h264_chapter(&c118, 120, 0, 118, 0);
+    write_h264_chapter(&c120, 120, 0, 120, 0);
+    write_h264_chapter(&c125, 120, 0, 125, 0);
+    for order in [vec![c118.clone(), vfr.clone()], vec![vfr.clone(), c118]] {
+        let inputs = [FileInput::from_segments(order).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    }
+    for order in [
+        vec![c120.clone(), vfr.clone()],
+        vec![vfr.clone(), c120.clone()],
+    ] {
+        let inputs = [FileInput::from_segments(order).unwrap()];
+        assert!(matches!(
+            FileSource::open_host(&inputs, FrameSync::ZERO, true),
+            Err(SourceError::Init { reason, .. }) if reason.contains("frame rate mismatch")
+        ));
+    }
+
+    // Sustained retiming (120 fps codec at 8 ms / 125 fps in MP4) must keep 125 fps.
+    let faster = dir.path().join("faster.mp4");
+    write_indexed(
+        &faster,
+        "libx264",
+        120,
+        30,
+        0,
+        FAST_H264,
+        &[("video_track_timescale", "1000")],
+        (1, 1000),
+        (120, 1),
+        |i| 8 * i as i64,
+        0,
+    );
+    assert_eq!(
+        crate::ffmpeg::decoder::probe_recording(&faster)
+            .unwrap()
+            .rate,
+        Some(Rational(125, 1))
+    );
+    for order in [
+        vec![c125.clone(), faster.clone()],
+        vec![faster.clone(), c125],
+    ] {
+        let inputs = [FileInput::from_segments(order).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    }
+    for order in [vec![c120.clone(), faster.clone()], vec![faster, c120]] {
+        let inputs = [FileInput::from_segments(order).unwrap()];
+        assert!(matches!(
+            FileSource::open_host(&inputs, FrameSync::ZERO, true),
+            Err(SourceError::Init { reason, .. }) if reason.contains("frame rate mismatch")
+        ));
+    }
 }
 
 #[test]
