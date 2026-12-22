@@ -37,10 +37,13 @@ use hw_frame::{attach_shared_hw_device, is_hw_frame, raw_i32_to_pix_fmt, try_hwa
 
 #[cfg(any(feature = "gpu", test))]
 pub(crate) use probe::probe_first_packet_is_irap;
-pub(crate) use probe::{RecordingMetadata, probe_recording};
+pub(crate) use probe::{
+    RecordingMetadata, exact_frame_count, indexed_visible_frame_count, probe_recording,
+    stream_frame_rate,
+};
 use probe::{
     is_plausible_rate, probe_hdr_frame_side_data, recording_metadata_from_context, stream_color,
-    stream_frame_rate, stream_rotation,
+    stream_rotation,
 };
 
 use ffmpeg::Rescale;

@@ -81,7 +81,11 @@ pub(crate) struct RecordingMetadata {
 
 /// FFmpeg can report both nb_frames and an index for just the initial samples
 /// of a fragmented movie. Even the DTS span can cover the full duration.
-fn verify_unfragmented_movie(input: &ffmpeg::format::context::Input, file_size: u64) -> Option<()> {
+fn verify_unfragmented_movie(
+    input: &ffmpeg::format::context::Input,
+    file_size: u64,
+    allow_truncated_mdat: bool,
+) -> Option<()> {
     // Use an independent file cursor so the demuxer's buffered packets and
     // position are untouched. An uninspectable source gets no exact count.
     // SAFETY: the live input owns its NUL-terminated URL for this borrow.
@@ -100,15 +104,19 @@ fn verify_unfragmented_movie(input: &ffmpeg::format::context::Input, file_size: 
     if file.metadata().ok()?.len() != file_size {
         return None;
     }
-    verify_movie_boxes(file, file_size)
+    verify_movie_boxes(file, file_size, allow_truncated_mdat)
 }
 
 /// Inspect only top-level and direct moov child headers, skipping media by size.
-fn verify_movie_boxes(mut file: impl Read + Seek, file_size: u64) -> Option<()> {
+fn verify_movie_boxes(
+    mut file: impl Read + Seek,
+    file_size: u64,
+    allow_truncated_mdat: bool,
+) -> Option<()> {
     // Bound the work even for a file composed of tiny boxes.
     const MAX_BOX_HEADERS: usize = 256;
     let mut headers = 0..MAX_BOX_HEADERS;
-    let mut read_box = |offset: u64, limit: u64| {
+    let mut read_box = |offset: u64, limit: u64, allow_trunc_mdat: bool| {
         headers.next()?;
         file.seek(SeekFrom::Start(offset)).ok()?;
         let mut header = [0; 8];
@@ -122,22 +130,31 @@ fn verify_movie_boxes(mut file: impl Read + Seek, file_size: u64) -> Option<()> 
             }
             size => (u64::from(size), 8),
         };
-        if size < header_len || size > limit - offset {
+        let kind: [u8; 4] = header[4..].try_into().ok()?;
+        if size < header_len {
             return None;
         }
-        let kind: [u8; 4] = header[4..].try_into().ok()?;
-        Some((kind, offset + header_len, offset + size))
+        let end = if size > limit - offset {
+            if allow_trunc_mdat && &kind == b"mdat" {
+                limit
+            } else {
+                return None;
+            }
+        } else {
+            offset + size
+        };
+        Some((kind, offset + header_len, end))
     };
     let mut found_moov = false;
     let mut offset = 0;
     while offset < file_size {
-        let (kind, mut child, end) = read_box(offset, file_size)?;
+        let (kind, mut child, end) = read_box(offset, file_size, allow_truncated_mdat)?;
         match &kind {
             b"moof" => return None,
             b"moov" => {
                 found_moov = true;
                 while child < end {
-                    let (kind, _, next) = read_box(child, end)?;
+                    let (kind, _, next) = read_box(child, end, false)?;
                     if &kind == b"mvex" {
                         return None;
                     }
@@ -154,7 +171,7 @@ fn verify_movie_boxes(mut file: impl Read + Seek, file_size: u64) -> Option<()> 
 /// Exact frame count when `stream` provides a complete, strictly monotonic,
 /// non-discarding per-frame `AVIndexEntry` table (e.g. MP4/MOV/AVI without
 /// edit-list trim or partial fragmented `moov`/`sidx` counts).
-pub(super) fn exact_frame_count(
+pub(crate) fn exact_frame_count(
     input: &ffmpeg::format::context::Input,
     stream: &ffmpeg::Stream<'_>,
 ) -> Option<u64> {
@@ -167,11 +184,93 @@ pub(super) fn exact_frame_count(
     let file_size = input.io_size().filter(|&len| len > 0)?;
     let is_movie = input.format().name().split(',').any(|s| s == "mov");
     if is_movie {
-        verify_unfragmented_movie(input, file_size as u64)?;
+        verify_unfragmented_movie(input, file_size as u64, false)?;
     }
     // AVI index positions include the RIFF chunk header, sizes cover only the payload.
     let is_avi = input.format().name().split(',').any(|s| s == "avi");
     validate_frame_index(stream, file_size, is_movie, if is_avi { 8 } else { 0 })
+}
+
+/// Visible (in-bounds, non-discarded) frame count from a complete, strictly
+/// monotonic per-frame `AVIndexEntry` table when an unfragmented indexed file
+/// carries edit-list `AVINDEX_DISCARD_FRAME` entries or is truncated past
+/// `io_size()`.
+///
+/// Unlike [`exact_frame_count`], this tolerates truncated `mdat` payloads and
+/// edit-list discard flags so multi-chapter audio timeline placement matches
+/// the visible frames decoded by `FileSource` in memory without scanning
+/// packets from disk.
+pub(crate) fn indexed_visible_frame_count(
+    input: &ffmpeg::format::context::Input,
+    stream: &ffmpeg::Stream<'_>,
+) -> Option<u64> {
+    let nb_frames = stream.frames();
+    if nb_frames <= 0 || !super::is_input_seekable(input) {
+        return None;
+    }
+    let file_size = input.io_size().filter(|&len| len > 0)?;
+    let is_movie = input.format().name().split(',').any(|s| s == "mov");
+    let is_avi = input.format().name().split(',').any(|s| s == "avi");
+    if !is_movie && !is_avi {
+        return None;
+    }
+    if is_movie {
+        verify_unfragmented_movie(input, file_size as u64, true)?;
+    }
+    let header_overhead = if is_avi { 8 } else { 0 };
+    // SAFETY: `stream` borrows a live `AVStream` owned by its input context.
+    unsafe {
+        let st_ptr = stream.as_ptr().cast_mut();
+        if st_ptr.is_null() {
+            return None;
+        }
+        let count = ffi::avformat_index_get_entries_count(st_ptr);
+        if count <= 0 || i64::from(count) != nb_frames {
+            return None;
+        }
+        let mut prev_ts = None;
+        let mut visible = 0u64;
+        let mut saw_discard = false;
+        let mut saw_truncated = false;
+        for idx in 0..count {
+            let entry = ffi::avformat_index_get_entry(st_ptr, idx);
+            if entry.is_null() {
+                return None;
+            }
+            let entry = &*entry;
+            if entry.pos < 0 || entry.size() <= 0 || entry.timestamp == ffi::AV_NOPTS_VALUE {
+                return None;
+            }
+            let flags = entry.flags();
+            if idx == 0 {
+                if (flags & ffi::AVINDEX_KEYFRAME) == 0 {
+                    return None;
+                }
+            } else if entry.timestamp.checked_sub(prev_ts?)? <= 0 {
+                return None;
+            }
+            prev_ts = Some(entry.timestamp);
+
+            let end_pos = entry
+                .pos
+                .checked_add(header_overhead)?
+                .checked_add(i64::from(entry.size()))?;
+            if entry.pos >= file_size {
+                saw_truncated = true;
+                break;
+            }
+            if end_pos > file_size {
+                saw_truncated = true;
+                continue;
+            }
+            if (flags & ffi::AVINDEX_DISCARD_FRAME) != 0 {
+                saw_discard = true;
+                continue;
+            }
+            visible += 1;
+        }
+        (visible > 0 && (saw_truncated || (is_movie && saw_discard))).then_some(visible)
+    }
 }
 
 /// Packet demux checks ordinals against each packet as it arrives. Only
@@ -546,7 +645,7 @@ fn is_matroska_format(context: &ffmpeg::format::context::Input) -> bool {
 /// prefer lower codec timing over a clock above 210 Hz or a truncated
 /// millisecond frame duration. A bare timestamp base equal to the clock at
 /// 500 Hz or above is unknown.
-pub(super) fn stream_frame_rate(
+pub(crate) fn stream_frame_rate(
     context: &ffmpeg::format::context::Input,
     stream: &ffmpeg::Stream<'_>,
     codec: Option<ffmpeg::Rational>,
@@ -771,16 +870,31 @@ mod tests {
 
     #[test]
     fn movie_fragment_markers_must_be_checked_at_box_boundaries() {
-        let accepts = |data: &[u8]| {
-            super::verify_movie_boxes(std::io::Cursor::new(data), data.len() as u64).is_some()
+        let accepts = |data: &[u8], allow_truncated_mdat: bool| {
+            super::verify_movie_boxes(
+                std::io::Cursor::new(data),
+                data.len() as u64,
+                allow_truncated_mdat,
+            )
+            .is_some()
         };
         // An extended-size mdat can contain either marker as ordinary payload.
         assert!(accepts(
-            b"\0\0\0\x01mdat\0\0\0\0\0\0\0\x18mvexmoof\0\0\0\x08moov"
+            b"\0\0\0\x01mdat\0\0\0\0\0\0\0\x18mvexmoof\0\0\0\x08moov",
+            false,
         ));
-        assert!(!accepts(b"\0\0\0\x10moov\0\0\0\x08mvex"));
-        assert!(!accepts(b"\0\0\0\x08moov\0\0\0\0moof"));
-        assert!(!accepts(b"\0\0\0\x10moov\0\0\0\x10trak"));
+        assert!(!accepts(b"\0\0\0\x10moov\0\0\0\x08mvex", false));
+        assert!(!accepts(b"\0\0\0\x08moov\0\0\0\0moof", false));
+        assert!(!accepts(b"\0\0\0\x10moov\0\0\0\x10trak", false));
+        // Truncated faststart mdat after intact moov is rejected for exact seeking but accepted
+        // when counting in-bounds index entries; fragmented or truncated moov still fails.
+        assert!(!accepts(b"\0\0\0\x08moov\0\0\0\x40mdat\x01\x02", false));
+        assert!(accepts(b"\0\0\0\x08moov\0\0\0\x40mdat\x01\x02", true));
+        assert!(!accepts(
+            b"\0\0\0\x10moov\0\0\0\x08mvex\0\0\0\x40mdat",
+            true
+        ));
+        assert!(!accepts(b"\0\0\0\x40moov\0\0\0\x08trak", true));
     }
 
     #[test]
