@@ -530,6 +530,7 @@ pub(crate) struct FrameGeometry<'a> {
     pub delivery_h: u32,
     pub prep_chart: PreparedMap,
     pub is_perspective: bool,
+    pub fast_realtime: bool,
     pub plane_maps: Vec<CameraPlaneMap>,
     pub kind: GeometryKind<'a>,
 }
@@ -545,6 +546,7 @@ pub(crate) enum GeometryKind<'a> {
 }
 
 impl<'a> FrameGeometry<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         calib: &Calibration,
         fast_rig: Option<&'a FastRig>,
@@ -553,6 +555,7 @@ impl<'a> FrameGeometry<'a> {
         chart: SphericalMap,
         layout: &StreamLayout,
         orientations: &[u32],
+        fast_realtime: bool,
     ) -> Option<Self> {
         let prep_chart = chart.prepare(f64::from(viewport.width) / f64::from(viewport.height))?;
         let mut plane_maps: Vec<CameraPlaneMap> = layout
@@ -595,6 +598,7 @@ impl<'a> FrameGeometry<'a> {
             delivery_h: delivery_dims.1,
             prep_chart,
             is_perspective: matches!(chart, SphericalMap::Perspective(_)),
+            fast_realtime,
             plane_maps,
             kind,
         })
@@ -692,7 +696,8 @@ impl<'a> FrameGeometry<'a> {
                             // Evaluate each child independently: a biquadratic's vertical derivative
                             // is quadratic in `t`, so an interior child boundary can exceed the
                             // RGSS threshold even when parent knots stay below it.
-                            let sub_rgss = stencil_needs_rgss(&sub_stencil, tw, sh);
+                            let sub_rgss =
+                                !self.fast_realtime && stencil_needs_rgss(&sub_stencil, tw, sh);
                             if sub_rgss && !rgss_taps_stay_strictly_inside(pm, &sub_stencil, tw, sh)
                             {
                                 ok = false;
@@ -1026,7 +1031,7 @@ impl<'a> FrameGeometry<'a> {
                 ) {
                     return None;
                 }
-                let rgss = stencil_needs_rgss(&stencil_px, w, h);
+                let rgss = !self.fast_realtime && stencil_needs_rgss(&stencil_px, w, h);
                 if rgss && !rgss_taps_stay_strictly_inside(pm, &stencil_px, w, h) {
                     return None;
                 }
@@ -1182,7 +1187,8 @@ impl<'a> FrameGeometry<'a> {
                 ) {
                     return None;
                 }
-                let rgss = stencil_needs_rgss(&spx0, w, h) || stencil_needs_rgss(&spx1, w, h);
+                let rgss = !self.fast_realtime
+                    && (stencil_needs_rgss(&spx0, w, h) || stencil_needs_rgss(&spx1, w, h));
                 if rgss
                     && (!rgss_taps_stay_strictly_inside(pm0, &spx0, w, h)
                         || !rgss_taps_stay_strictly_inside(pm1, &spx1, w, h))
@@ -1285,7 +1291,7 @@ impl<'a> FrameGeometry<'a> {
         }) {
             return None;
         }
-        let rgss = stencil_needs_rgss(&stencil_px, w, h);
+        let rgss = !self.fast_realtime && stencil_needs_rgss(&stencil_px, w, h);
         if rgss && !rgss_taps_stay_strictly_inside(pm, &stencil_px, w, h) {
             return None;
         }
@@ -1535,7 +1541,7 @@ fn rgss_taps_stay_strictly_inside(pm: &CameraPlaneMap, s: &[[f64; 2]; 9], w: u32
 }
 
 /// Exact bitwise cache key for the compact single-entry static-pose geometry plan.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GeometryKey {
     pub calib_gen: u64,
     pub chart_bits: [u64; 7],
@@ -1543,6 +1549,7 @@ pub(crate) struct GeometryKey {
     pub delivery: (u32, u32),
     pub orientations: Vec<u32>,
     pub layout: StreamLayout,
+    pub fast_realtime: bool,
 }
 
 impl GeometryKey {
@@ -1553,6 +1560,7 @@ impl GeometryKey {
         delivery: (u32, u32),
         orientations: &[u32],
         layout: &StreamLayout,
+        fast_realtime: bool,
     ) -> Self {
         let chart_bits = match chart {
             SphericalMap::Perspective(p) => [
@@ -1599,6 +1607,7 @@ impl GeometryKey {
             delivery,
             orientations: orientations.to_vec(),
             layout: layout.clone(),
+            fast_realtime,
         }
     }
 }
@@ -1810,5 +1819,106 @@ mod tests {
             stencil_needs_rgss(&child1, 16, 16),
             "second child must independently detect peak vertical scale at t=0.25"
         );
+    }
+
+    #[test]
+    fn fast_realtime_suppresses_rgss_and_keys_geometry_plan() {
+        let (cw, ch) = (768u32, 432u32);
+        let lens = Lens::fisheye(
+            cw,
+            ch,
+            cw as f64 * 0.5,
+            cw as f64 * 0.5,
+            cw as f64 * 0.5,
+            ch as f64 * 0.5,
+            [-0.02, 0.004, 0.0, 0.0],
+        );
+        let cal = Calibration::new(
+            vec![lens.clone(), lens],
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.08),
+            Framing::default(),
+        );
+        let rig = match &cal.projection {
+            Projection::CameraRig(r) => FastRig::from_rig(r, &cal.lenses, &cal.framing),
+            _ => unreachable!(),
+        };
+        let vp = ViewportSize {
+            width: 192,
+            height: 108,
+        };
+        let layout = StreamLayout::from(vec![(cw, ch); 2]);
+        let orientations = [0u32, 0];
+        let chart = SphericalMap::Perspective(crate::geometry::RenderPose {
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_degrees: 65.0,
+        });
+
+        let key_ref = GeometryKey::new(1, chart, &vp, (192, 108), &orientations, &layout, false);
+        let key_fast = GeometryKey::new(1, chart, &vp, (192, 108), &orientations, &layout, true);
+        assert_ne!(key_ref, key_fast);
+
+        let geom_ref = FrameGeometry::new(
+            &cal,
+            Some(&rig),
+            vp.clone(),
+            (192, 108),
+            chart,
+            &layout,
+            &orientations,
+            false,
+        )
+        .unwrap();
+        let geom_fast = FrameGeometry::new(
+            &cal,
+            Some(&rig),
+            vp,
+            (192, 108),
+            chart,
+            &layout,
+            &orientations,
+            true,
+        )
+        .unwrap();
+
+        let (mut ref_rgss, mut fast_rgss, mut fast_single, mut fast_seam) = (0usize, 0, 0, 0);
+        let mut tiles = Vec::new();
+        let mut y0 = 0u32;
+        while y0 < 108 {
+            let sh = (108 - y0).min(TILE_SIZE);
+            geom_ref.plan_stripe(y0, sh, &mut tiles);
+            for t in &tiles {
+                match t {
+                    TileLeaf::SingleCam { rgss: true, .. } => ref_rgss += 1,
+                    TileLeaf::Seam2(s) if s.rgss => ref_rgss += 1,
+                    _ => {}
+                }
+            }
+            geom_fast.plan_stripe(y0, sh, &mut tiles);
+            for t in &tiles {
+                match t {
+                    TileLeaf::SingleCam { rgss, .. } => {
+                        fast_single += 1;
+                        if *rgss {
+                            fast_rgss += 1;
+                        }
+                    }
+                    TileLeaf::Seam2(s) => {
+                        fast_seam += 1;
+                        if s.rgss {
+                            fast_rgss += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            y0 += sh;
+        }
+        assert!(
+            ref_rgss > 0,
+            "reference mode should activate RGSS under minification"
+        );
+        assert_eq!(fast_rgss, 0, "fast_realtime must never enable RGSS");
+        assert!(fast_single > 0 && fast_seam > 0);
     }
 }

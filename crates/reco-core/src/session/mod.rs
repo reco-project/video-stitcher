@@ -48,7 +48,7 @@ use crate::render::color::{
 };
 use crate::sink::{DeliveryFormat, OutputSink, SinkError};
 use crate::source::StreamLayout;
-use crate::stitch::Executor;
+use crate::stitch::{CpuRenderQuality, Executor, StitchError};
 #[cfg(feature = "gpu")]
 use crate::stitch::{GpuExecutor, GpuExecutorConfig};
 use crate::telemetry::{
@@ -406,6 +406,27 @@ impl Session {
     /// Toggle the seam debug overlay line (GPU only; no-op on CPU).
     pub fn set_show_seam_line(&mut self, show: bool) {
         self.executor.set_show_seam_line(show);
+    }
+
+    /// Configure CPU delivery rendering quality (`Reference` or `FastRealtime`; no-op on GPU).
+    pub fn set_cpu_render_quality(&mut self, quality: CpuRenderQuality) {
+        if let Some(cpu) = self.executor.cpu_mut() {
+            cpu.set_render_quality(quality);
+        }
+    }
+
+    /// Configure the CPU delivery worker thread count (`None` = auto, `Some(1)` = inline,
+    /// `Some(n)` = `n` total workers; rejects `Some(0)` with an invalid-config error).
+    pub fn set_cpu_worker_threads(&mut self, threads: Option<usize>) -> Result<(), SessionError> {
+        if threads == Some(0) {
+            return Err(
+                StitchError::InvalidConfig("worker_threads must be at least 1".into()).into(),
+            );
+        }
+        if let Some(cpu) = self.executor.cpu_mut() {
+            cpu.set_worker_threads(threads)?;
+        }
+        Ok(())
     }
 
     /// Whether a static non-perspective output chart override is active on the executor.

@@ -16,6 +16,7 @@ use crate::render::color::{YuvColor, YuvSampleFormat};
 use crate::render::nv12_cpu::{pack_rgb_stripe_to_nv12, pack_rgb_stripe_to_yuv420p};
 use crate::render::planes::{Nv12Planes, P010Planes, Yuv420pPlanes};
 
+use super::CpuRenderQuality;
 use super::fast_color::{ColorMatchRgb, FastYuvToRgb, PreparedOutputColor};
 use super::pool::CpuWorkerPool;
 use super::tile_plan::{
@@ -2013,6 +2014,7 @@ struct RenderContext<'a> {
     yuv_to_rgb: FastYuvToRgb,
     /// Present when rendering directly to 8-bit 4:2:0 YUV (value is black luma code: `0` or `16`).
     direct_black_y: Option<u8>,
+    quality: CpuRenderQuality,
     use_avx2: bool,
     cached_stripes: Option<&'a [Vec<TileLeaf>]>,
 }
@@ -2032,6 +2034,7 @@ pub(crate) fn render_frame_delivery(
     output_color: &PreparedOutputColor,
     color_matches: Option<&[ColorMatchRgb]>,
     layout: FastOutputLayout,
+    quality: CpuRenderQuality,
     cached_stripes: Option<&[Vec<TileLeaf>]>,
     pool: Option<&mut CpuWorkerPool>,
     out: &mut [u8],
@@ -2075,6 +2078,7 @@ pub(crate) fn render_frame_delivery(
         color_matches,
         yuv_to_rgb,
         direct_black_y,
+        quality,
         use_avx2,
         cached_stripes,
     };
@@ -2156,6 +2160,12 @@ fn render_one_stripe(ctx: &RenderContext<'_>, stripe_idx: usize, stripe: &mut St
 
 fn render_stripe_tiles(ctx: &RenderContext<'_>, tiles: &[TileLeaf], stripe: &mut StripeOut<'_>) {
     if let Some(black_y) = ctx.direct_black_y {
+        if ctx.quality == CpuRenderQuality::FastRealtime {
+            for tile in tiles {
+                render_tile_fast_realtime(ctx, black_y, tile, stripe);
+            }
+            return;
+        }
         let mut prev: Option<&TileLeaf> = None;
         // Double-buffered halo slots avoid copying/zeroing boundary caches on every tile.
         let mut halo_slots = [PrevRightHalo::EMPTY; 2];
@@ -4925,5 +4935,1175 @@ fn eval_exact_pixel_rgb(
             };
             ctx.output_color.apply(raw)
         }
+    }
+}
+
+// ============================================================================
+// FastRealtime direct YUV tile rendering (1-tap luma + half-res chroma)
+// ============================================================================
+
+#[inline]
+fn sample_y_1tap(sources: FastSourcePlanes<'_>, pm: &CameraPlaneMap, x_fp: i32, y_fp: i32) -> i32 {
+    let (sw, sh) = (pm.stored_w as usize, pm.stored_h as usize);
+    let lb = pm.interior_luma_fp;
+    if x_fp >= lb[0] && x_fp < lb[2] && y_fp >= lb[1] && y_fp < lb[3] {
+        sources.sample_y_interior(pm.stream, sw, x_fp, y_fp)
+    } else {
+        sources.sample_y_clamped(pm.stream, sw, sh, lb, x_fp, y_fp)
+    }
+}
+
+#[inline]
+fn sample_uv_1tap(
+    sources: FastSourcePlanes<'_>,
+    pm: &CameraPlaneMap,
+    x_fp: i32,
+    y_fp: i32,
+) -> (i32, i32) {
+    let (sw, sh) = (pm.stored_w as usize, pm.stored_h as usize);
+    let cb = pm.interior_chroma_fp;
+    let cx = (x_fp >> 1) - 16384;
+    let cy = (y_fp >> 1) - 16384;
+    if cx >= cb[0] && cx < cb[2] && cy >= cb[1] && cy < cb[3] {
+        sources.sample_uv_interior(pm.stream, sw, cx, cy)
+    } else {
+        sources.sample_uv_clamped(pm.stream, sw, sh, cb, cx, cy)
+    }
+}
+
+fn render_tile_fast_realtime(
+    ctx: &RenderContext<'_>,
+    black_y: u8,
+    tile: &TileLeaf,
+    stripe: &mut StripeOut<'_>,
+) {
+    let out_w = ctx.geom.delivery_w as usize;
+    match tile {
+        TileLeaf::Uncovered { x0, y0, w, h } => {
+            let local_y0 = (*y0 - stripe.y0) as usize;
+            let x0_idx = *x0 as usize;
+            let (w_idx, h_idx) = (*w as usize, *h as usize);
+            for r in 0..h_idx {
+                let off = (local_y0 + r) * out_w + x0_idx;
+                stripe.y_plane[off..off + w_idx].fill(black_y);
+            }
+            stripe
+                .chroma
+                .fill_rect_neutral(local_y0 / 2, x0_idx / 2, w_idx / 2, h_idx / 2, out_w);
+        }
+        TileLeaf::SingleCam {
+            x0,
+            y0,
+            w,
+            h,
+            camera,
+            stencil_px,
+            ..
+        } => {
+            let pm = &ctx.geom.plane_maps[*camera as usize];
+            render_single_fast_realtime(ctx, pm, *x0, *y0, *w, *h, stencil_px, stripe);
+        }
+        TileLeaf::Seam2(seam) => {
+            render_seam2_fast_realtime(
+                ctx,
+                seam.x0,
+                seam.y0,
+                seam.w,
+                seam.h,
+                seam.cam0 as usize,
+                seam.cam1 as usize,
+                &seam.stencil_px0,
+                &seam.stencil_px1,
+                &seam.stencil_delta,
+                stripe,
+            );
+        }
+        TileLeaf::ExactPixel { x0, y0, w, h } => {
+            render_exact_fast_realtime(ctx, black_y, *x0, *y0, *w, *h, stripe);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_single_fast_realtime(
+    ctx: &RenderContext<'_>,
+    pm: &CameraPlaneMap,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    stencil: &[[f64; 2]; 9],
+    stripe: &mut StripeOut<'_>,
+) {
+    let out_w = ctx.geom.delivery_w as usize;
+    let local_y0 = (y0 - stripe.y0) as usize;
+    let x0_u = x0 as usize;
+    let (w_u, h_u) = (w as usize, h as usize);
+    let (sw, sh) = (pm.stored_w as usize, pm.stored_h as usize);
+    let inv_hm1 = if h_u > 1 { 1.0 / (h_u - 1) as f64 } else { 0.0 };
+    let luma_box = pm.interior_luma_fp;
+    let chroma_box = pm.interior_chroma_fp;
+    let y_src = ctx.sources.y_slice_u8(pm.stream);
+    let cx0 = x0_u / 2;
+    let cw = w_u / 2;
+
+    let mut xs0 = [0i32; 16];
+    let mut ys0 = [0i32; 16];
+    let mut xs1 = [0i32; 16];
+    let mut ys1 = [0i32; 16];
+    let mut mx = [0i32; 8];
+    let mut my = [0i32; 8];
+    let mut u_row = [0u8; 8];
+    let mut v_row = [0u8; 8];
+
+    for pair in 0..(h_u / 2) {
+        let r0 = pair * 2;
+        let r1 = r0 + 1;
+        let (p0a, pma, p1a) = eval_row_knots(stencil, r0 as f64 * inv_hm1);
+        let (p0b, pmb, p1b) = eval_row_knots(stencil, r1 as f64 * inv_hm1);
+        let (min_x0, max_x0, min_y0, max_y0) =
+            step_quad_row_q16(p0a, pma, p1a, w_u, &mut xs0, &mut ys0);
+        let (min_x1, max_x1, min_y1, max_y1) =
+            step_quad_row_q16(p0b, pmb, p1b, w_u, &mut xs1, &mut ys1);
+
+        let interior0 = min_x0 >= luma_box[0]
+            && max_x0 < luma_box[2]
+            && min_y0 >= luma_box[1]
+            && max_y0 < luma_box[3];
+        let interior1 = min_x1 >= luma_box[0]
+            && max_x1 < luma_box[2]
+            && min_y1 >= luma_box[1]
+            && max_y1 < luma_box[3];
+
+        let y_row0_off = (local_y0 + r0) * out_w + x0_u;
+        let y_row0 = &mut stripe.y_plane[y_row0_off..y_row0_off + w_u];
+        if interior0 {
+            sample_y_interior_fast_batch_u8(y_src, sw, &xs0, &ys0, w_u, y_row0, ctx.use_avx2);
+        } else {
+            for i in 0..w_u {
+                y_row0[i] = ctx
+                    .sources
+                    .sample_y_clamped(pm.stream, sw, sh, luma_box, xs0[i], ys0[i])
+                    as u8;
+            }
+        }
+
+        let y_row1_off = (local_y0 + r1) * out_w + x0_u;
+        let y_row1 = &mut stripe.y_plane[y_row1_off..y_row1_off + w_u];
+        if interior1 {
+            sample_y_interior_fast_batch_u8(y_src, sw, &xs1, &ys1, w_u, y_row1, ctx.use_avx2);
+        } else {
+            for i in 0..w_u {
+                y_row1[i] = ctx
+                    .sources
+                    .sample_y_clamped(pm.stream, sw, sh, luma_box, xs1[i], ys1[i])
+                    as u8;
+            }
+        }
+
+        if cw == 0 {
+            continue;
+        }
+
+        // Half-resolution cosited-left vertical-midpoint chroma `(col = 2*c, row = 2*pair + 0.5)`:
+        // every midpoint `avg_i32(xs0[col], xs1[col])` lies within `[min(min_x0, min_x1), max(max_x0, max_x1)]`.
+        for c in 0..cw {
+            let col = c * 2;
+            mx[c] = avg_i32(xs0[col], xs1[col]);
+            my[c] = avg_i32(ys0[col], ys1[col]);
+        }
+
+        let c_min_x = min_x0.min(min_x1);
+        let c_max_x = max_x0.max(max_x1);
+        let c_min_y = min_y0.min(min_y1);
+        let c_max_y = max_y0.max(max_y1);
+        let chroma_interior = ((c_min_x >> 1) - 16384) >= chroma_box[0]
+            && ((c_max_x >> 1) - 16384) < chroma_box[2]
+            && ((c_min_y >> 1) - 16384) >= chroma_box[1]
+            && ((c_max_y >> 1) - 16384) < chroma_box[3];
+
+        if chroma_interior {
+            sample_uv_halfres_interior_u8(
+                ctx.sources,
+                pm.stream,
+                sw,
+                &mx,
+                &my,
+                cw,
+                &mut u_row,
+                &mut v_row,
+                ctx.use_avx2,
+            );
+        } else {
+            for c in 0..cw {
+                let (cb, cr) = ctx.sources.sample_uv_clamped(
+                    pm.stream,
+                    sw,
+                    sh,
+                    chroma_box,
+                    (mx[c] >> 1) - 16384,
+                    (my[c] >> 1) - 16384,
+                );
+                u_row[c] = cb as u8;
+                v_row[c] = cr as u8;
+            }
+        }
+
+        let cy = (local_y0 + r0) / 2;
+        stripe
+            .chroma
+            .write_uv_row(cy, cx0, cw, out_w, &u_row, &v_row);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_seam2_fast_realtime(
+    ctx: &RenderContext<'_>,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    cam0: usize,
+    cam1: usize,
+    s0: &[[f64; 2]; 9],
+    s1: &[[f64; 2]; 9],
+    sdelta: &[f64; 9],
+    stripe: &mut StripeOut<'_>,
+) {
+    let GeometryKind::Rig(rig) = &ctx.geom.kind else {
+        unreachable!("Seam2 only emitted for CameraRig");
+    };
+    let out_w = ctx.geom.delivery_w as usize;
+    let local_y0 = (y0 - stripe.y0) as usize;
+    let x0_u = x0 as usize;
+    let (w_u, h_u) = (w as usize, h as usize);
+    let inv_wm1 = 1.0 / (w_u.max(1) as f64);
+    let inv_hm1 = if h_u > 1 { 1.0 / (h_u - 1) as f64 } else { 0.0 };
+    let pm0 = &ctx.geom.plane_maps[cam0];
+    let pm1 = &ctx.geom.plane_maps[cam1];
+    let cx0 = x0_u / 2;
+    let cw = w_u / 2;
+
+    let mut x0a = [0i32; 16];
+    let mut y0a = [0i32; 16];
+    let mut x0b = [0i32; 16];
+    let mut y0b = [0i32; 16];
+    let mut x1a = [0i32; 16];
+    let mut y1a = [0i32; 16];
+    let mut x1b = [0i32; 16];
+    let mut y1b = [0i32; 16];
+    let mut w1_r0 = [0i32; 16];
+    let mut w1_r1 = [0i32; 16];
+    let mut u_row = [0u8; 8];
+    let mut v_row = [0u8; 8];
+
+    for pair in 0..(h_u / 2) {
+        let r0 = pair * 2;
+        let r1 = r0 + 1;
+        let ty0 = r0 as f64 * inv_hm1;
+        let ty1 = r1 as f64 * inv_hm1;
+
+        let (a0, am, a1) = eval_row_knots(s0, ty0);
+        let (b0, bm, b1) = eval_row_knots(s0, ty1);
+        step_quad_row_q16(a0, am, a1, w_u, &mut x0a, &mut y0a);
+        step_quad_row_q16(b0, bm, b1, w_u, &mut x0b, &mut y0b);
+
+        let (c0, cm, c1) = eval_row_knots(s1, ty0);
+        let (d0, dm, d1) = eval_row_knots(s1, ty1);
+        step_quad_row_q16(c0, cm, c1, w_u, &mut x1a, &mut y1a);
+        step_quad_row_q16(d0, dm, d1, w_u, &mut x1b, &mut y1b);
+
+        let d0_row0 = eval_quad_1d(sdelta[0], sdelta[3], sdelta[6], ty0);
+        let dm_row0 = eval_quad_1d(sdelta[1], sdelta[4], sdelta[7], ty0);
+        let d1_row0 = eval_quad_1d(sdelta[2], sdelta[5], sdelta[8], ty0);
+
+        let d0_row1 = eval_quad_1d(sdelta[0], sdelta[3], sdelta[6], ty1);
+        let dm_row1 = eval_quad_1d(sdelta[1], sdelta[4], sdelta[7], ty1);
+        let d1_row1 = eval_quad_1d(sdelta[2], sdelta[5], sdelta[8], ty1);
+
+        let y_row0_off = (local_y0 + r0) * out_w + x0_u;
+        let y_row0 = &mut stripe.y_plane[y_row0_off..y_row0_off + w_u];
+        for i in 0..w_u {
+            let delta = eval_quad_1d(d0_row0, dm_row0, d1_row0, i as f64 * inv_wm1);
+            let w1 = (rig.smoothstep_weight1(delta) * 256.0 + 0.5) as i32;
+            w1_r0[i] = w1;
+            let y_val = if w1 <= 0 {
+                sample_y_1tap(ctx.sources, pm0, x0a[i], y0a[i])
+            } else if w1 >= 256 {
+                sample_y_1tap(ctx.sources, pm1, x1a[i], y1a[i])
+            } else {
+                let l0 = sample_y_1tap(ctx.sources, pm0, x0a[i], y0a[i]);
+                let l1 = sample_y_1tap(ctx.sources, pm1, x1a[i], y1a[i]);
+                (l0 * (256 - w1) + l1 * w1 + 128) >> 8
+            };
+            y_row0[i] = y_val as u8;
+        }
+
+        let y_row1_off = (local_y0 + r1) * out_w + x0_u;
+        let y_row1 = &mut stripe.y_plane[y_row1_off..y_row1_off + w_u];
+        for i in 0..w_u {
+            let delta = eval_quad_1d(d0_row1, dm_row1, d1_row1, i as f64 * inv_wm1);
+            let w1 = (rig.smoothstep_weight1(delta) * 256.0 + 0.5) as i32;
+            w1_r1[i] = w1;
+            let y_val = if w1 <= 0 {
+                sample_y_1tap(ctx.sources, pm0, x0b[i], y0b[i])
+            } else if w1 >= 256 {
+                sample_y_1tap(ctx.sources, pm1, x1b[i], y1b[i])
+            } else {
+                let l0 = sample_y_1tap(ctx.sources, pm0, x0b[i], y0b[i]);
+                let l1 = sample_y_1tap(ctx.sources, pm1, x1b[i], y1b[i]);
+                (l0 * (256 - w1) + l1 * w1 + 128) >> 8
+            };
+            y_row1[i] = y_val as u8;
+        }
+
+        if cw == 0 {
+            continue;
+        }
+
+        for c in 0..cw {
+            let col = c * 2;
+            let w1 = (w1_r0[col] + w1_r1[col] + 1) >> 1;
+            let (cb, cr) = if w1 <= 0 {
+                sample_uv_1tap(
+                    ctx.sources,
+                    pm0,
+                    avg_i32(x0a[col], x0b[col]),
+                    avg_i32(y0a[col], y0b[col]),
+                )
+            } else if w1 >= 256 {
+                sample_uv_1tap(
+                    ctx.sources,
+                    pm1,
+                    avg_i32(x1a[col], x1b[col]),
+                    avg_i32(y1a[col], y1b[col]),
+                )
+            } else {
+                let (u0, v0) = sample_uv_1tap(
+                    ctx.sources,
+                    pm0,
+                    avg_i32(x0a[col], x0b[col]),
+                    avg_i32(y0a[col], y0b[col]),
+                );
+                let (u1, v1) = sample_uv_1tap(
+                    ctx.sources,
+                    pm1,
+                    avg_i32(x1a[col], x1b[col]),
+                    avg_i32(y1a[col], y1b[col]),
+                );
+                (
+                    (u0 * (256 - w1) + u1 * w1 + 128) >> 8,
+                    (v0 * (256 - w1) + v1 * w1 + 128) >> 8,
+                )
+            };
+            u_row[c] = cb as u8;
+            v_row[c] = cr as u8;
+        }
+
+        let cy = (local_y0 + r0) / 2;
+        stripe
+            .chroma
+            .write_uv_row(cy, cx0, cw, out_w, &u_row, &v_row);
+    }
+}
+
+#[inline]
+fn eval_exact_point_y_1tap(ctx: &RenderContext<'_>, black_y: u8, fx: f64, fy: f64) -> u8 {
+    let Some(ray) = ctx.geom.ray_at(fx, fy) else {
+        return black_y;
+    };
+    match &ctx.geom.kind {
+        GeometryKind::Rig(rig) => match rig.exact.eval_ray(ray) {
+            RigEval::Uncovered => black_y,
+            RigEval::Single(s) => {
+                let pm = &ctx.geom.plane_maps[s.camera];
+                let p = pm.local_uv_to_stored_px(s.uv[0], s.uv[1]);
+                sample_y_1tap(
+                    ctx.sources,
+                    pm,
+                    (p[0] * 65536.0).round() as i32,
+                    (p[1] * 65536.0).round() as i32,
+                ) as u8
+            }
+            RigEval::Blend { samples, count } => {
+                let mut acc = 0.0_f64;
+                for &s in &samples[..count] {
+                    let pm = &ctx.geom.plane_maps[s.camera];
+                    let p = pm.local_uv_to_stored_px(s.uv[0], s.uv[1]);
+                    let y = sample_y_1tap(
+                        ctx.sources,
+                        pm,
+                        (p[0] * 65536.0).round() as i32,
+                        (p[1] * 65536.0).round() as i32,
+                    );
+                    acc += f64::from(y) * s.weight;
+                }
+                (acc + 0.5).clamp(0.0, 255.0) as u8
+            }
+        },
+        GeometryKind::Mono {
+            prep_in,
+            r_w2s,
+            wraps_360,
+            ..
+        } => {
+            let Some(center) = prep_in.ray_to_uv(*r_w2s * ray) else {
+                return black_y;
+            };
+            let pm = &ctx.geom.plane_maps[0];
+            let u = if *wraps_360 {
+                center[0].rem_euclid(1.0)
+            } else {
+                center[0]
+            };
+            let p = pm.local_uv_to_stored_px(u, center[1]);
+            sample_y_1tap(
+                ctx.sources,
+                pm,
+                (p[0] * 65536.0).round() as i32,
+                (p[1] * 65536.0).round() as i32,
+            ) as u8
+        }
+    }
+}
+
+#[inline]
+fn eval_exact_point_uv_1tap(ctx: &RenderContext<'_>, fx: f64, fy: f64) -> (u8, u8) {
+    let Some(ray) = ctx.geom.ray_at(fx, fy) else {
+        return (128, 128);
+    };
+    match &ctx.geom.kind {
+        GeometryKind::Rig(rig) => match rig.exact.eval_ray(ray) {
+            RigEval::Uncovered => (128, 128),
+            RigEval::Single(s) => {
+                let pm = &ctx.geom.plane_maps[s.camera];
+                let p = pm.local_uv_to_stored_px(s.uv[0], s.uv[1]);
+                let (u, v) = sample_uv_1tap(
+                    ctx.sources,
+                    pm,
+                    (p[0] * 65536.0).round() as i32,
+                    (p[1] * 65536.0).round() as i32,
+                );
+                (u as u8, v as u8)
+            }
+            RigEval::Blend { samples, count } => {
+                let (mut acc_u, mut acc_v) = (0.0_f64, 0.0_f64);
+                for &s in &samples[..count] {
+                    let pm = &ctx.geom.plane_maps[s.camera];
+                    let p = pm.local_uv_to_stored_px(s.uv[0], s.uv[1]);
+                    let (u, v) = sample_uv_1tap(
+                        ctx.sources,
+                        pm,
+                        (p[0] * 65536.0).round() as i32,
+                        (p[1] * 65536.0).round() as i32,
+                    );
+                    acc_u += f64::from(u) * s.weight;
+                    acc_v += f64::from(v) * s.weight;
+                }
+                (
+                    (acc_u + 0.5).clamp(0.0, 255.0) as u8,
+                    (acc_v + 0.5).clamp(0.0, 255.0) as u8,
+                )
+            }
+        },
+        GeometryKind::Mono {
+            prep_in,
+            r_w2s,
+            wraps_360,
+            ..
+        } => {
+            let Some(center) = prep_in.ray_to_uv(*r_w2s * ray) else {
+                return (128, 128);
+            };
+            let pm = &ctx.geom.plane_maps[0];
+            let u_coord = if *wraps_360 {
+                center[0].rem_euclid(1.0)
+            } else {
+                center[0]
+            };
+            let p = pm.local_uv_to_stored_px(u_coord, center[1]);
+            let (u, v) = sample_uv_1tap(
+                ctx.sources,
+                pm,
+                (p[0] * 65536.0).round() as i32,
+                (p[1] * 65536.0).round() as i32,
+            );
+            (u as u8, v as u8)
+        }
+    }
+}
+
+fn render_exact_fast_realtime(
+    ctx: &RenderContext<'_>,
+    black_y: u8,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    stripe: &mut StripeOut<'_>,
+) {
+    let out_w = ctx.geom.delivery_w as usize;
+    let local_y0 = (y0 - stripe.y0) as usize;
+    let w_u = w as usize;
+    let h_u = h as usize;
+    let cx0 = (x0 as usize) / 2;
+
+    for pair in 0..(h_u / 2) {
+        let r0 = pair * 2;
+        let r1 = r0 + 1;
+        let py0 = y0 + r0 as u32;
+        let py1 = y0 + r1 as u32;
+        let fy0 = f64::from(py0);
+        let fy1 = f64::from(py1);
+        let y_row0_off = (local_y0 + r0) * out_w + (x0 as usize);
+        let y_row1_off = (local_y0 + r1) * out_w + (x0 as usize);
+        for i in 0..w_u {
+            let fx = f64::from(x0 + i as u32);
+            stripe.y_plane[y_row0_off + i] = eval_exact_point_y_1tap(ctx, black_y, fx, fy0);
+            stripe.y_plane[y_row1_off + i] = eval_exact_point_y_1tap(ctx, black_y, fx, fy1);
+        }
+        let cy = (local_y0 + r0) / 2;
+        let fy_mid = fy0 + 0.5;
+        for c in 0..(w_u / 2) {
+            let fx = f64::from(x0 + (c as u32) * 2);
+            let (u, v) = eval_exact_point_uv_1tap(ctx, fx, fy_mid);
+            stripe.chroma.write_uv(cy, cx0 + c, out_w, u, v);
+        }
+    }
+}
+
+/// Overflow-free exact floor midpoint `floor((a + b) / 2)` for two `i32` coordinates.
+#[inline]
+fn avg_i32(a: i32, b: i32) -> i32 {
+    (a & b) + ((a ^ b) >> 1)
+}
+
+/// Sample `w <= 16` interior 8-bit luma pixels with architecture-tuned SIMD (without
+/// min/max gamut tracking), used by [`CpuRenderQuality::FastRealtime`].
+#[inline]
+fn sample_y_interior_fast_batch_u8(
+    src: &[u8],
+    sw: usize,
+    xs: &[i32; 16],
+    ys: &[i32; 16],
+    w: usize,
+    out: &mut [u8],
+    use_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && w >= 8 {
+        // SAFETY: `use_avx2` is verified via runtime `is_x86_feature_detected!("avx2")`, and
+        // caller proved every `(xs[k] >> 16, ys[k] >> 16)` has `(ix + 1 < sw, iy + 1 < sh)`
+        // with `w <= 16` and `out.len() >= w`.
+        unsafe {
+            sample_y_interior_fast_avx2(src, sw, xs, ys, w, out);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+
+    #[cfg(target_arch = "aarch64")]
+    if w >= 4 {
+        // SAFETY: NEON is mandatory on aarch64 and caller proved interior bounds for `xs[..w], ys[..w]`
+        // with `w <= 16` and `out.len() >= w`.
+        unsafe {
+            sample_y_interior_fast_neon(src, sw, xs, ys, w, out);
+        }
+        return;
+    }
+
+    for i in 0..w {
+        let ix = (xs[i] >> 16) as usize;
+        let iy = (ys[i] >> 16) as usize;
+        let fx = (xs[i] >> 8) & 255;
+        let fy = (ys[i] >> 8) & 255;
+        let base = iy * sw + ix;
+        out[i] = bilerp_i32(
+            i32::from(src[base]),
+            i32::from(src[base + 1]),
+            i32::from(src[base + sw]),
+            i32::from(src[base + sw + 1]),
+            fx,
+            fy,
+        ) as u8;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sample_y_interior_fast_avx2(
+    src: &[u8],
+    sw: usize,
+    xs: &[i32; 16],
+    ys: &[i32; 16],
+    w: usize,
+    out: &mut [u8],
+) {
+    use std::arch::x86_64::*;
+
+    let src_ptr = src.as_ptr();
+    let mask_ff = _mm256_set1_epi32(255);
+    let round_half = _mm256_set1_epi32(32768);
+
+    let mut offset = 0usize;
+    while offset + 8 <= w {
+        let mut top_pairs = [0i32; 8];
+        let mut bot_pairs = [0i32; 8];
+        for k in 0..8 {
+            let ix = (xs[offset + k] >> 16) as usize;
+            let iy = (ys[offset + k] >> 16) as usize;
+            let base = iy * sw + ix;
+            // SAFETY: interior proof guarantees `base + 1 < src.len()` and `base + sw + 1 < src.len()`.
+            unsafe {
+                top_pairs[k] = i32::from(std::ptr::read_unaligned(src_ptr.add(base) as *const u16));
+                bot_pairs[k] = i32::from(std::ptr::read_unaligned(
+                    src_ptr.add(base + sw) as *const u16
+                ));
+            }
+        }
+        unsafe {
+            let xv = _mm256_loadu_si256(xs.as_ptr().add(offset) as *const __m256i);
+            let yv = _mm256_loadu_si256(ys.as_ptr().add(offset) as *const __m256i);
+            let fx = _mm256_and_si256(_mm256_srli_epi32(xv, 8), mask_ff);
+            let fy = _mm256_and_si256(_mm256_srli_epi32(yv, 8), mask_ff);
+
+            let tp = _mm256_loadu_si256(top_pairs.as_ptr() as *const __m256i);
+            let bp = _mm256_loadu_si256(bot_pairs.as_ptr() as *const __m256i);
+            let a = _mm256_and_si256(tp, mask_ff);
+            let b = _mm256_srli_epi32(tp, 8);
+            let c = _mm256_and_si256(bp, mask_ff);
+            let d = _mm256_srli_epi32(bp, 8);
+
+            let top = _mm256_add_epi32(
+                _mm256_slli_epi32(a, 8),
+                _mm256_mullo_epi32(_mm256_sub_epi32(b, a), fx),
+            );
+            let bot = _mm256_add_epi32(
+                _mm256_slli_epi32(c, 8),
+                _mm256_mullo_epi32(_mm256_sub_epi32(d, c), fx),
+            );
+            let sum = _mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_slli_epi32(top, 8),
+                    _mm256_mullo_epi32(_mm256_sub_epi32(bot, top), fy),
+                ),
+                round_half,
+            );
+            let vals = _mm256_srli_epi32(sum, 16);
+            let p16 = _mm256_packus_epi32(vals, vals);
+            let p16 = _mm256_permute4x64_epi64(p16, 0xD8);
+            let p8 = _mm256_packus_epi16(p16, p16);
+            _mm_storel_epi64(
+                out.as_mut_ptr().add(offset) as *mut __m128i,
+                _mm256_castsi256_si128(p8),
+            );
+        }
+        offset += 8;
+    }
+
+    for i in offset..w {
+        let ix = (xs[i] >> 16) as usize;
+        let iy = (ys[i] >> 16) as usize;
+        let fx = (xs[i] >> 8) & 255;
+        let fy = (ys[i] >> 8) & 255;
+        let base = iy * sw + ix;
+        out[i] = bilerp_i32(
+            i32::from(src[base]),
+            i32::from(src[base + 1]),
+            i32::from(src[base + sw]),
+            i32::from(src[base + sw + 1]),
+            fx,
+            fy,
+        ) as u8;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn sample_y_interior_fast_neon(
+    src: &[u8],
+    sw: usize,
+    xs: &[i32; 16],
+    ys: &[i32; 16],
+    w: usize,
+    out: &mut [u8],
+) {
+    use std::arch::aarch64::*;
+
+    let src_ptr = src.as_ptr();
+    let round_half = vdupq_n_s32(32768);
+    let mask_ff = vdupq_n_s32(255);
+    let mut offset = 0usize;
+    while offset + 4 <= w {
+        let mut tp_arr = [0i32; 4];
+        let mut bp_arr = [0i32; 4];
+        for k in 0..4 {
+            let base = (ys[offset + k] >> 16) as usize * sw + (xs[offset + k] >> 16) as usize;
+            // SAFETY: interior proof guarantees `base + 1 < src.len()` and `base + sw + 1 < src.len()`.
+            unsafe {
+                tp_arr[k] = i32::from(std::ptr::read_unaligned(src_ptr.add(base) as *const u16));
+                bp_arr[k] = i32::from(std::ptr::read_unaligned(
+                    src_ptr.add(base + sw) as *const u16
+                ));
+            }
+        }
+        unsafe {
+            let xv = vld1q_s32(xs.as_ptr().add(offset));
+            let yv = vld1q_s32(ys.as_ptr().add(offset));
+            let fx = vandq_s32(vshrq_n_s32(xv, 8), mask_ff);
+            let fy = vandq_s32(vshrq_n_s32(yv, 8), mask_ff);
+
+            let tp = vld1q_s32(tp_arr.as_ptr());
+            let bp = vld1q_s32(bp_arr.as_ptr());
+            let a = vandq_s32(tp, mask_ff);
+            let b = vshrq_n_s32(tp, 8);
+            let c = vandq_s32(bp, mask_ff);
+            let d = vshrq_n_s32(bp, 8);
+
+            let top = vmlaq_s32(vshlq_n_s32(a, 8), vsubq_s32(b, a), fx);
+            let bot = vmlaq_s32(vshlq_n_s32(c, 8), vsubq_s32(d, c), fx);
+            let sum = vaddq_s32(
+                vmlaq_s32(vshlq_n_s32(top, 8), vsubq_s32(bot, top), fy),
+                round_half,
+            );
+            let vals = vshrq_n_s32(sum, 16);
+            let half = vreinterpret_u16_s16(vmovn_s32(vals));
+            let bytes = vmovn_u16(vcombine_u16(half, vdup_n_u16(0)));
+            let packed = vget_lane_u32(vreinterpret_u32_u8(bytes), 0);
+            std::ptr::write_unaligned(out.as_mut_ptr().add(offset) as *mut u32, packed);
+        }
+        offset += 4;
+    }
+
+    for i in offset..w {
+        let ix = (xs[i] >> 16) as usize;
+        let iy = (ys[i] >> 16) as usize;
+        let fx = (xs[i] >> 8) & 255;
+        let fy = (ys[i] >> 8) & 255;
+        let base = iy * sw + ix;
+        out[i] = bilerp_i32(
+            i32::from(src[base]),
+            i32::from(src[base + 1]),
+            i32::from(src[base + sw]),
+            i32::from(src[base + sw + 1]),
+            fx,
+            fy,
+        ) as u8;
+    }
+}
+
+/// Sample `cw <= 8` half-resolution interior 8-bit `(cb, cr)` pairs directly from luma Q16
+/// midpoint coordinates `(mx, my)` into packed `u8` arrays (`FastRealtime` path).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sample_uv_halfres_interior_u8(
+    sources: FastSourcePlanes<'_>,
+    stream: usize,
+    sw: usize,
+    mx: &[i32; 8],
+    my: &[i32; 8],
+    cw: usize,
+    u_out: &mut [u8; 8],
+    v_out: &mut [u8; 8],
+    use_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && cw == 8 {
+        match sources {
+            FastSourcePlanes::Nv12(p) => {
+                // SAFETY: `use_avx2` verified, `cw == 8`, and caller proved interior chroma bounds.
+                unsafe {
+                    sample_nv12_uv_halfres_avx2(p[stream].uv, sw, mx, my, u_out, v_out);
+                }
+                return;
+            }
+            FastSourcePlanes::Yuv420p(p) => {
+                // SAFETY: `use_avx2` verified, `cw == 8`, and caller proved interior chroma bounds.
+                unsafe {
+                    sample_plane_halfres_avx2(p[stream].u, sw / 2, mx, my, u_out);
+                    sample_plane_halfres_avx2(p[stream].v, sw / 2, mx, my, v_out);
+                }
+                return;
+            }
+            FastSourcePlanes::P010(_) => {}
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+
+    #[cfg(target_arch = "aarch64")]
+    if cw >= 4 {
+        match sources {
+            FastSourcePlanes::Nv12(p) => {
+                // SAFETY: NEON is mandatory on aarch64 and caller proved interior chroma bounds
+                // for `0..cw` (`cw <= 8`).
+                unsafe {
+                    sample_nv12_uv_halfres_neon(p[stream].uv, sw, mx, my, cw, u_out, v_out);
+                }
+                return;
+            }
+            FastSourcePlanes::Yuv420p(p) => {
+                // SAFETY: NEON is mandatory on aarch64 and caller proved interior chroma bounds
+                // for `0..cw` (`cw <= 8`).
+                unsafe {
+                    sample_plane_halfres_neon(p[stream].u, sw / 2, mx, my, cw, u_out);
+                    sample_plane_halfres_neon(p[stream].v, sw / 2, mx, my, cw, v_out);
+                }
+                return;
+            }
+            FastSourcePlanes::P010(_) => {}
+        }
+    }
+
+    for k in 0..cw {
+        let cx = (mx[k] >> 1) - 16384;
+        let cy = (my[k] >> 1) - 16384;
+        let (cb, cr) = sources.sample_uv_interior(stream, sw, cx, cy);
+        u_out[k] = cb as u8;
+        v_out[k] = cr as u8;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sample_plane_halfres_avx2(
+    src: &[u8],
+    stride: usize,
+    mx: &[i32; 8],
+    my: &[i32; 8],
+    out: &mut [u8; 8],
+) {
+    use std::arch::x86_64::*;
+
+    let src_ptr = src.as_ptr();
+    let mask_ff = _mm256_set1_epi32(255);
+    let round_half = _mm256_set1_epi32(32768);
+    let c16384 = _mm256_set1_epi32(16384);
+
+    let mut top_pairs = [0i32; 8];
+    let mut bot_pairs = [0i32; 8];
+    for k in 0..8 {
+        let cx = (mx[k] >> 1) - 16384;
+        let cy = (my[k] >> 1) - 16384;
+        let base = (cy >> 16) as usize * stride + (cx >> 16) as usize;
+        // SAFETY: interior chroma proof guarantees `base + 1 < src.len()` and `base + stride + 1 < src.len()`.
+        unsafe {
+            top_pairs[k] = i32::from(std::ptr::read_unaligned(src_ptr.add(base) as *const u16));
+            bot_pairs[k] = i32::from(std::ptr::read_unaligned(
+                src_ptr.add(base + stride) as *const u16
+            ));
+        }
+    }
+    unsafe {
+        let xv = _mm256_loadu_si256(mx.as_ptr() as *const __m256i);
+        let yv = _mm256_loadu_si256(my.as_ptr() as *const __m256i);
+        let cxv = _mm256_sub_epi32(_mm256_srai_epi32(xv, 1), c16384);
+        let cyv = _mm256_sub_epi32(_mm256_srai_epi32(yv, 1), c16384);
+        let fx = _mm256_and_si256(_mm256_srli_epi32(cxv, 8), mask_ff);
+        let fy = _mm256_and_si256(_mm256_srli_epi32(cyv, 8), mask_ff);
+
+        let tp = _mm256_loadu_si256(top_pairs.as_ptr() as *const __m256i);
+        let bp = _mm256_loadu_si256(bot_pairs.as_ptr() as *const __m256i);
+        let a = _mm256_and_si256(tp, mask_ff);
+        let b = _mm256_srli_epi32(tp, 8);
+        let c = _mm256_and_si256(bp, mask_ff);
+        let d = _mm256_srli_epi32(bp, 8);
+
+        let top = _mm256_add_epi32(
+            _mm256_slli_epi32(a, 8),
+            _mm256_mullo_epi32(_mm256_sub_epi32(b, a), fx),
+        );
+        let bot = _mm256_add_epi32(
+            _mm256_slli_epi32(c, 8),
+            _mm256_mullo_epi32(_mm256_sub_epi32(d, c), fx),
+        );
+        let sum = _mm256_add_epi32(
+            _mm256_add_epi32(
+                _mm256_slli_epi32(top, 8),
+                _mm256_mullo_epi32(_mm256_sub_epi32(bot, top), fy),
+            ),
+            round_half,
+        );
+        let vals = _mm256_srli_epi32(sum, 16);
+        let p16 = _mm256_packus_epi32(vals, vals);
+        let p16 = _mm256_permute4x64_epi64(p16, 0xD8);
+        let p8 = _mm256_packus_epi16(p16, p16);
+        _mm_storel_epi64(out.as_mut_ptr() as *mut __m128i, _mm256_castsi256_si128(p8));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sample_nv12_uv_halfres_avx2(
+    uv: &[u8],
+    stride: usize,
+    mx: &[i32; 8],
+    my: &[i32; 8],
+    u_out: &mut [u8; 8],
+    v_out: &mut [u8; 8],
+) {
+    use std::arch::x86_64::*;
+
+    let ptr = uv.as_ptr();
+    let mask_ff = _mm256_set1_epi32(255);
+    let round_half = _mm256_set1_epi32(32768);
+    let c16384 = _mm256_set1_epi32(16384);
+
+    let mut t_quads = [0i32; 8];
+    let mut b_quads = [0i32; 8];
+    for k in 0..8 {
+        let cx = (mx[k] >> 1) - 16384;
+        let cy = (my[k] >> 1) - 16384;
+        let base = (cy >> 16) as usize * stride + (cx >> 16) as usize * 2;
+        // SAFETY: interior chroma proof guarantees `base + 3 < uv.len()` and `base + stride + 3 < uv.len()`.
+        unsafe {
+            t_quads[k] = std::ptr::read_unaligned(ptr.add(base) as *const i32);
+            b_quads[k] = std::ptr::read_unaligned(ptr.add(base + stride) as *const i32);
+        }
+    }
+    unsafe {
+        let xv = _mm256_loadu_si256(mx.as_ptr() as *const __m256i);
+        let yv = _mm256_loadu_si256(my.as_ptr() as *const __m256i);
+        let cxv = _mm256_sub_epi32(_mm256_srai_epi32(xv, 1), c16384);
+        let cyv = _mm256_sub_epi32(_mm256_srai_epi32(yv, 1), c16384);
+        let fx = _mm256_and_si256(_mm256_srli_epi32(cxv, 8), mask_ff);
+        let fy = _mm256_and_si256(_mm256_srli_epi32(cyv, 8), mask_ff);
+        let tq = _mm256_loadu_si256(t_quads.as_ptr() as *const __m256i);
+        let bq = _mm256_loadu_si256(b_quads.as_ptr() as *const __m256i);
+
+        // Cb channel (bytes 0 and 2)
+        let ua = _mm256_and_si256(tq, mask_ff);
+        let ub = _mm256_and_si256(_mm256_srli_epi32(tq, 16), mask_ff);
+        let uc = _mm256_and_si256(bq, mask_ff);
+        let ud = _mm256_and_si256(_mm256_srli_epi32(bq, 16), mask_ff);
+        let utop = _mm256_add_epi32(
+            _mm256_slli_epi32(ua, 8),
+            _mm256_mullo_epi32(_mm256_sub_epi32(ub, ua), fx),
+        );
+        let ubot = _mm256_add_epi32(
+            _mm256_slli_epi32(uc, 8),
+            _mm256_mullo_epi32(_mm256_sub_epi32(ud, uc), fx),
+        );
+        let usum = _mm256_add_epi32(
+            _mm256_add_epi32(
+                _mm256_slli_epi32(utop, 8),
+                _mm256_mullo_epi32(_mm256_sub_epi32(ubot, utop), fy),
+            ),
+            round_half,
+        );
+        let uvals = _mm256_srli_epi32(usum, 16);
+        let up16 = _mm256_packus_epi32(uvals, uvals);
+        let up16 = _mm256_permute4x64_epi64(up16, 0xD8);
+        let up8 = _mm256_packus_epi16(up16, up16);
+        _mm_storel_epi64(
+            u_out.as_mut_ptr() as *mut __m128i,
+            _mm256_castsi256_si128(up8),
+        );
+
+        // Cr channel (bytes 1 and 3)
+        let va = _mm256_and_si256(_mm256_srli_epi32(tq, 8), mask_ff);
+        let vb = _mm256_srli_epi32(tq, 24);
+        let vc = _mm256_and_si256(_mm256_srli_epi32(bq, 8), mask_ff);
+        let vd = _mm256_srli_epi32(bq, 24);
+        let vtop = _mm256_add_epi32(
+            _mm256_slli_epi32(va, 8),
+            _mm256_mullo_epi32(_mm256_sub_epi32(vb, va), fx),
+        );
+        let vbot = _mm256_add_epi32(
+            _mm256_slli_epi32(vc, 8),
+            _mm256_mullo_epi32(_mm256_sub_epi32(vd, vc), fx),
+        );
+        let vsum = _mm256_add_epi32(
+            _mm256_add_epi32(
+                _mm256_slli_epi32(vtop, 8),
+                _mm256_mullo_epi32(_mm256_sub_epi32(vbot, vtop), fy),
+            ),
+            round_half,
+        );
+        let vvals = _mm256_srli_epi32(vsum, 16);
+        let vp16 = _mm256_packus_epi32(vvals, vvals);
+        let vp16 = _mm256_permute4x64_epi64(vp16, 0xD8);
+        let vp8 = _mm256_packus_epi16(vp16, vp16);
+        _mm_storel_epi64(
+            v_out.as_mut_ptr() as *mut __m128i,
+            _mm256_castsi256_si128(vp8),
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn sample_plane_halfres_neon(
+    src: &[u8],
+    stride: usize,
+    mx: &[i32; 8],
+    my: &[i32; 8],
+    cw: usize,
+    out: &mut [u8; 8],
+) {
+    use std::arch::aarch64::*;
+
+    let src_ptr = src.as_ptr();
+    let round_half = vdupq_n_s32(32768);
+    let mask_ff = vdupq_n_s32(255);
+    let c16384 = vdupq_n_s32(16384);
+    let mut offset = 0usize;
+    while offset + 4 <= cw {
+        let mut tp_arr = [0i32; 4];
+        let mut bp_arr = [0i32; 4];
+        for k in 0..4 {
+            let cx = (mx[offset + k] >> 1) - 16384;
+            let cy = (my[offset + k] >> 1) - 16384;
+            let base = (cy >> 16) as usize * stride + (cx >> 16) as usize;
+            // SAFETY: interior chroma proof guarantees `base + 1 < src.len()` and `base + stride + 1 < src.len()`.
+            unsafe {
+                tp_arr[k] = i32::from(std::ptr::read_unaligned(src_ptr.add(base) as *const u16));
+                bp_arr[k] = i32::from(std::ptr::read_unaligned(
+                    src_ptr.add(base + stride) as *const u16
+                ));
+            }
+        }
+        unsafe {
+            let xv = vld1q_s32(mx.as_ptr().add(offset));
+            let yv = vld1q_s32(my.as_ptr().add(offset));
+            let cxv = vsubq_s32(vshrq_n_s32(xv, 1), c16384);
+            let cyv = vsubq_s32(vshrq_n_s32(yv, 1), c16384);
+            let fx = vandq_s32(vshrq_n_s32(cxv, 8), mask_ff);
+            let fy = vandq_s32(vshrq_n_s32(cyv, 8), mask_ff);
+
+            let tp = vld1q_s32(tp_arr.as_ptr());
+            let bp = vld1q_s32(bp_arr.as_ptr());
+            let a = vandq_s32(tp, mask_ff);
+            let b = vshrq_n_s32(tp, 8);
+            let c = vandq_s32(bp, mask_ff);
+            let d = vshrq_n_s32(bp, 8);
+
+            let top = vmlaq_s32(vshlq_n_s32(a, 8), vsubq_s32(b, a), fx);
+            let bot = vmlaq_s32(vshlq_n_s32(c, 8), vsubq_s32(d, c), fx);
+            let sum = vaddq_s32(
+                vmlaq_s32(vshlq_n_s32(top, 8), vsubq_s32(bot, top), fy),
+                round_half,
+            );
+            let vals = vshrq_n_s32(sum, 16);
+            let half = vreinterpret_u16_s16(vmovn_s32(vals));
+            let bytes = vmovn_u16(vcombine_u16(half, vdup_n_u16(0)));
+            let packed = vget_lane_u32(vreinterpret_u32_u8(bytes), 0);
+            std::ptr::write_unaligned(out.as_mut_ptr().add(offset) as *mut u32, packed);
+        }
+        offset += 4;
+    }
+    for k in offset..cw {
+        let cx = (mx[k] >> 1) - 16384;
+        let cy = (my[k] >> 1) - 16384;
+        let base = (cy >> 16) as usize * stride + (cx >> 16) as usize;
+        out[k] = bilerp_i32(
+            i32::from(src[base]),
+            i32::from(src[base + 1]),
+            i32::from(src[base + stride]),
+            i32::from(src[base + stride + 1]),
+            (cx >> 8) & 255,
+            (cy >> 8) & 255,
+        ) as u8;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn sample_nv12_uv_halfres_neon(
+    uv: &[u8],
+    stride: usize,
+    mx: &[i32; 8],
+    my: &[i32; 8],
+    cw: usize,
+    u_out: &mut [u8; 8],
+    v_out: &mut [u8; 8],
+) {
+    use std::arch::aarch64::*;
+
+    let ptr = uv.as_ptr();
+    let round_half = vdupq_n_s32(32768);
+    let mask_ff = vdupq_n_s32(255);
+    let c16384 = vdupq_n_s32(16384);
+    let mut offset = 0usize;
+    while offset + 4 <= cw {
+        let mut tq_arr = [0u32; 4];
+        let mut bq_arr = [0u32; 4];
+        for k in 0..4 {
+            let cx = (mx[offset + k] >> 1) - 16384;
+            let cy = (my[offset + k] >> 1) - 16384;
+            let base = (cy >> 16) as usize * stride + (cx >> 16) as usize * 2;
+            // SAFETY: interior chroma proof guarantees `base + 3 < uv.len()` and `base + stride + 3 < uv.len()`.
+            unsafe {
+                tq_arr[k] = std::ptr::read_unaligned(ptr.add(base) as *const u32);
+                bq_arr[k] = std::ptr::read_unaligned(ptr.add(base + stride) as *const u32);
+            }
+        }
+        unsafe {
+            let xv = vld1q_s32(mx.as_ptr().add(offset));
+            let yv = vld1q_s32(my.as_ptr().add(offset));
+            let cxv = vsubq_s32(vshrq_n_s32(xv, 1), c16384);
+            let cyv = vsubq_s32(vshrq_n_s32(yv, 1), c16384);
+            let fx = vandq_s32(vshrq_n_s32(cxv, 8), mask_ff);
+            let fy = vandq_s32(vshrq_n_s32(cyv, 8), mask_ff);
+            let tq = vld1q_u32(tq_arr.as_ptr());
+            let bq = vld1q_u32(bq_arr.as_ptr());
+
+            let ua = vandq_s32(vreinterpretq_s32_u32(tq), mask_ff);
+            let ub = vandq_s32(vreinterpretq_s32_u32(vshrq_n_u32(tq, 16)), mask_ff);
+            let uc = vandq_s32(vreinterpretq_s32_u32(bq), mask_ff);
+            let ud = vandq_s32(vreinterpretq_s32_u32(vshrq_n_u32(bq, 16)), mask_ff);
+            let utop = vmlaq_s32(vshlq_n_s32(ua, 8), vsubq_s32(ub, ua), fx);
+            let ubot = vmlaq_s32(vshlq_n_s32(uc, 8), vsubq_s32(ud, uc), fx);
+            let usum = vaddq_s32(
+                vmlaq_s32(vshlq_n_s32(utop, 8), vsubq_s32(ubot, utop), fy),
+                round_half,
+            );
+            let uvals = vshrq_n_s32(usum, 16);
+            let uhalf = vreinterpret_u16_s16(vmovn_s32(uvals));
+            let ubytes = vmovn_u16(vcombine_u16(uhalf, vdup_n_u16(0)));
+            let upacked = vget_lane_u32(vreinterpret_u32_u8(ubytes), 0);
+            std::ptr::write_unaligned(u_out.as_mut_ptr().add(offset) as *mut u32, upacked);
+
+            let va = vandq_s32(vreinterpretq_s32_u32(vshrq_n_u32(tq, 8)), mask_ff);
+            let vb = vreinterpretq_s32_u32(vshrq_n_u32(tq, 24));
+            let vc = vandq_s32(vreinterpretq_s32_u32(vshrq_n_u32(bq, 8)), mask_ff);
+            let vd = vreinterpretq_s32_u32(vshrq_n_u32(bq, 24));
+            let vtop = vmlaq_s32(vshlq_n_s32(va, 8), vsubq_s32(vb, va), fx);
+            let vbot = vmlaq_s32(vshlq_n_s32(vc, 8), vsubq_s32(vd, vc), fx);
+            let vsum = vaddq_s32(
+                vmlaq_s32(vshlq_n_s32(vtop, 8), vsubq_s32(vbot, vtop), fy),
+                round_half,
+            );
+            let vvals = vshrq_n_s32(vsum, 16);
+            let vhalf = vreinterpret_u16_s16(vmovn_s32(vvals));
+            let vbytes = vmovn_u16(vcombine_u16(vhalf, vdup_n_u16(0)));
+            let vpacked = vget_lane_u32(vreinterpret_u32_u8(vbytes), 0);
+            std::ptr::write_unaligned(v_out.as_mut_ptr().add(offset) as *mut u32, vpacked);
+        }
+        offset += 4;
+    }
+    for k in offset..cw {
+        let cx = (mx[k] >> 1) - 16384;
+        let cy = (my[k] >> 1) - 16384;
+        let base = (cy >> 16) as usize * stride + (cx >> 16) as usize * 2;
+        let fx = (cx >> 8) & 255;
+        let fy = (cy >> 8) & 255;
+        u_out[k] = bilerp_i32(
+            i32::from(uv[base]),
+            i32::from(uv[base + 2]),
+            i32::from(uv[base + stride]),
+            i32::from(uv[base + stride + 2]),
+            fx,
+            fy,
+        ) as u8;
+        v_out[k] = bilerp_i32(
+            i32::from(uv[base + 1]),
+            i32::from(uv[base + 3]),
+            i32::from(uv[base + stride + 1]),
+            i32::from(uv[base + stride + 3]),
+            fx,
+            fy,
+        ) as u8;
     }
 }
