@@ -1285,6 +1285,18 @@ impl AppState {
         }
     }
 
+    fn calibration_inputs(&self) -> Option<(reco_io::FileInput, reco_io::FileInput)> {
+        let left = self
+            .left_input
+            .clone()
+            .or_else(|| self.left_path.clone().map(reco_io::FileInput::single))?;
+        let right = self
+            .right_input
+            .clone()
+            .or_else(|| self.right_path.clone().map(reco_io::FileInput::single))?;
+        Some((left, right))
+    }
+
     fn calibration_save_metadata(&self) -> reco_core::calibration::CalibrationMetadata {
         let mut source_footage = Vec::new();
         let push_input = |input: &Option<reco_io::FileInput>,
@@ -3348,22 +3360,9 @@ fn main() -> anyhow::Result<()> {
         if s.calibration_job.is_some() || s.is_exporting() || s.is_recording() {
             return;
         }
-        let (left, right) = match (&s.left_path, &s.right_path) {
-            (Some(l), Some(r)) => (l.clone(), r.clone()),
-            _ => return,
-        };
-        if [&s.left_input, &s.right_input]
-            .into_iter()
-            .flatten()
-            .any(reco_io::FileInput::is_chained)
-        {
-            if let Some(app) = app_weak.upgrade() {
-                app.set_status_text(
-                    "Select one file per camera to calibrate a segmented recording.".into(),
-                );
-            }
+        let Some((left, right)) = s.calibration_inputs() else {
             return;
-        }
+        };
         // Capture current playback position as calibration start time
         let current_time_secs = if s.playback.fps() > 0.0 {
             s.playback.frame_index() as f64 / s.playback.fps()
@@ -3426,7 +3425,7 @@ fn main() -> anyhow::Result<()> {
         };
 
         // Run calibration on a background thread. Only Send types
-        // (PathBuf, channel, AtomicBool, Weak) cross the boundary.
+        // (FileInput, channel, AtomicBool, Weak) cross the boundary.
         let app_weak_bg = app_weak.clone();
         std::thread::spawn(move || {
             let _wake_guard = WakeOnDrop(bg_wake);

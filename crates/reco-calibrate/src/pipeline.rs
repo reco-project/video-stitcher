@@ -26,6 +26,11 @@ const MAX_IMU_ROLL_DEG: f64 = 60.0;
 /// Diagnostic threshold for logging IMU vs. field-corner framing disagreement.
 #[cfg(any(feature = "io", test))]
 const MAX_IMU_FIELD_DISAGREEMENT_DEG: f64 = 10.0;
+/// Maximum allowed relative frame-rate difference between left and right cameras
+/// (1 ppm: matches `reco_io::ffmpeg::calibration_io`'s per-segment tolerance so equivalent
+/// container rational representations such as `60000/1001` MP4 vs `19001/317` MKV calibrate
+/// regardless of chapter order, while rejecting genuinely different or drifting rates).
+const MAX_CAMERA_FPS_REL_DIFF: f64 = 1e-6;
 
 /// Shortest angular difference in degrees between two angles in radians.
 #[cfg(any(feature = "io", test))]
@@ -108,6 +113,44 @@ fn gyro_expansion_fraction(
     Some(if next >= 0.85 { 1.0 } else { next })
 }
 
+/// Select the chapter index, chapter duration, and chapter-local skip offset for IMU
+/// gravity extraction on a (possibly multi-segment) recording given `(start_secs, duration_secs)`.
+///
+/// When `skip_secs` lands within 2 seconds of an intermediate chapter's end, advances to
+/// the start of the next chapter (`local_skip = 0.0`) so gravity averaging sees a full
+/// stationary window instead of running past chapter EOF.
+#[cfg(any(feature = "io", test))]
+fn select_imu_segment(segments: &[(f64, f64)], skip_secs: f64) -> Option<(usize, f64, f64)> {
+    if segments.is_empty() {
+        return None;
+    }
+    let skip = if skip_secs.is_finite() && skip_secs > 0.0 {
+        skip_secs
+    } else {
+        0.0
+    };
+    for (idx, &(seg_start, seg_dur)) in segments.iter().enumerate() {
+        if !seg_start.is_finite() || !seg_dur.is_finite() || seg_dur <= 0.0 {
+            continue;
+        }
+        if skip < seg_start + seg_dur {
+            let local_skip = (skip - seg_start).max(0.0);
+            if local_skip + 2.0 > seg_dur
+                && let Some(&(_, next_dur)) = segments.get(idx + 1)
+                && next_dur.is_finite()
+                && next_dur > 0.0
+            {
+                return Some((idx + 1, next_dur, 0.0));
+            }
+            return Some((idx, seg_dur, local_skip));
+        }
+    }
+    let last_idx = segments.len() - 1;
+    let (seg_start, seg_dur) = segments[last_idx];
+    (seg_start.is_finite() && seg_dur.is_finite() && seg_dur > 0.0)
+        .then(|| (last_idx, seg_dur, (skip - seg_start).max(0.0)))
+}
+
 /// Apply IMU gravity framing (when no field corners were provided) and final manual overrides.
 #[cfg(any(feature = "io", test))]
 fn apply_framing_resolution(
@@ -169,13 +212,37 @@ use crate::types::{CalibrationProgress, CalibrationResult, CalibrationStep, Luma
 /// Video metadata provided by the decoder for frame selection and sync.
 #[derive(Debug, Clone)]
 pub(crate) struct VideoInfo {
-    /// Path to the video file (used for IMU telemetry extraction only).
+    /// Ordered segment metadata (used for chapter-aware IMU telemetry extraction).
     #[cfg(feature = "io")]
-    pub(crate) path: std::path::PathBuf,
+    pub(crate) segments: Vec<reco_io::ffmpeg::calibration_io::SegmentProbe>,
     /// Frames per second.
     pub(crate) fps: f64,
-    /// Total frame count (estimated from duration * fps).
+    /// Total frame count across all segments.
     pub(crate) total_frames: u64,
+}
+
+#[cfg(feature = "io")]
+impl VideoInfo {
+    pub(crate) fn from_probe(probe: &reco_io::ffmpeg::calibration_io::VideoProbe) -> Self {
+        Self {
+            segments: probe.segments.clone(),
+            fps: probe.fps,
+            total_frames: probe.total_frames,
+        }
+    }
+}
+
+#[cfg(feature = "io")]
+enum GyroFallbackSide {
+    /// Segment 0 was already scanned during `extract_imu` and carries native gyro.
+    ScannedSeg0 {
+        telem: telemetry::TelemetryData,
+        scanned_frac: f64,
+        local_skip: f64,
+    },
+    /// `extract_imu` scanned a later segment (`seg_idx > 0`) that carried native gyro;
+    /// scan segment 0 lazily only if audio sync fails and gyro sync fallback runs.
+    DeferredSeg0,
 }
 
 /// Orchestrates the video calibration workflow.
@@ -189,14 +256,11 @@ pub(crate) struct CalibrationPipeline {
     right_params: Option<Lens>,
     sync_offset_frames: Option<i64>,
     sync_drift_ppm: f64,
-    /// Initial telemetry (plus scanned file fraction) retained only when both cameras expose
-    /// native hardware gyro, so audio-absent runs can expand monotonically to a 30s gyro
-    /// window lazily without paying that scan cost on normal audio-synced runs.
+    /// Initial telemetry state retained only when both cameras expose native hardware gyro,
+    /// so audio-absent runs can expand monotonically to a 30s gyro window on segment 0 lazily
+    /// without paying that scan cost on normal audio-synced runs.
     #[cfg(feature = "io")]
-    gyro_fallback: Option<(
-        (telemetry::TelemetryData, f64),
-        (telemetry::TelemetryData, f64),
-    )>,
+    gyro_fallback: Option<(GyroFallbackSide, GyroFallbackSide)>,
     /// Measured unit gravity vectors in each camera's optical frame (`+X` right, `+Y` up, `-Z` forward),
     /// rotated into rig space after `direct::calibrate()` resolves `R_rig2cam[0..2]`.
     #[cfg(feature = "io")]
@@ -218,8 +282,14 @@ impl CalibrationPipeline {
         right_info: VideoInfo,
         config: CalibrationConfig,
     ) -> Result<Self, CalibrateError> {
-        let fps = left_info.fps;
-        if !fps.is_finite() || fps <= 0.0 || fps != right_info.fps {
+        let left_fps = left_info.fps;
+        let right_fps = right_info.fps;
+        if !left_fps.is_finite()
+            || left_fps <= 0.0
+            || !right_fps.is_finite()
+            || right_fps <= 0.0
+            || (left_fps - right_fps).abs() > left_fps.max(right_fps) * MAX_CAMERA_FPS_REL_DIFF
+        {
             return Err(CalibrateError::InvalidConfig(
                 "frame-index synchronization requires matching frame rates".into(),
             ));
@@ -291,13 +361,19 @@ impl CalibrationPipeline {
     /// Duration of the left recording in seconds.
     #[cfg(feature = "io")]
     pub(crate) fn left_duration_secs(&self) -> f64 {
-        self.left_info.total_frames as f64 / self.left_info.fps
+        self.left_info.segments.last().map_or(
+            self.left_info.total_frames as f64 / self.left_info.fps,
+            |s| s.start_secs + s.duration_secs,
+        )
     }
 
     /// Duration of the right recording in seconds.
     #[cfg(feature = "io")]
     pub(crate) fn right_duration_secs(&self) -> f64 {
-        self.right_info.total_frames as f64 / self.right_info.fps
+        self.right_info.segments.last().map_or(
+            self.right_info.total_frames as f64 / self.right_info.fps,
+            |s| s.start_secs + s.duration_secs,
+        )
     }
 
     /// Video frame rate in FPS.
@@ -314,14 +390,25 @@ impl CalibrationPipeline {
         interrupted: &AtomicBool,
         on_progress: &mut dyn FnMut(&CalibrationProgress),
     ) {
+        struct ImuScanResult {
+            seg_idx: usize,
+            data: Option<(f64, telemetry::TelemetryData, f64)>,
+        }
         let skip = self.config.skip_start_secs;
         let extract_one = |info: &VideoInfo,
                            side: &str,
                            on_progress: &mut dyn FnMut(&CalibrationProgress)|
-         -> Option<(telemetry::TelemetryData, f64)> {
+         -> Option<ImuScanResult> {
             if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
                 return None;
             }
+            let seg_bounds: Vec<(f64, f64)> = info
+                .segments
+                .iter()
+                .map(|s| (s.start_secs, s.duration_secs))
+                .collect();
+            let (seg_idx, seg_dur, local_skip) = select_imu_segment(&seg_bounds, skip)?;
+            let path = &info.segments[seg_idx].path;
             CalibrationProgress::emit(
                 on_progress,
                 CalibrationStep::Probing,
@@ -330,17 +417,16 @@ impl CalibrationPipeline {
             if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
                 return None;
             }
-            let dur = info.total_frames as f64 / info.fps;
-            let mut current_frac = if dur > 30.0 {
-                // Initial scan covers only the gravity window (`skip..skip+4s` with 1.5x VBR
-                // headroom). If audio sync later fails and both cameras expose native gyro,
-                // `apply_gyro_sync_fallback` expands monotonically to a 30s gyro window.
-                ((skip + 4.0) * 1.5 / dur).clamp(0.002, 1.0)
+            let mut current_frac = if seg_dur > 30.0 {
+                // Initial scan covers only the gravity window (`local_skip..local_skip+4s` with
+                // 1.5x VBR headroom). If audio sync later fails and both cameras expose native
+                // gyro, `apply_gyro_sync_fallback` expands monotonically to a 30s gyro window.
+                ((local_skip + 4.0) * 1.5 / seg_dur).clamp(0.002, 1.0)
             } else {
                 1.0
             };
             let mut current =
-                match telemetry::extract(&info.path, current_frac, interrupted, &mut |pct| {
+                match telemetry::extract(path, current_frac, interrupted, &mut |pct| {
                     CalibrationProgress::emit(
                         on_progress,
                         CalibrationStep::Probing,
@@ -348,12 +434,13 @@ impl CalibrationPipeline {
                     );
                 }) {
                     Ok(t) => t,
+                    Err(telemetry::TelemetryError::Cancelled) => return None,
                     Err(e) => {
-                        log::debug!(
-                            "{side} IMU extraction skipped for {}: {e}",
-                            info.path.display()
-                        );
-                        return None;
+                        log::debug!("{side} IMU extraction skipped for {}: {e}", path.display());
+                        return Some(ImuScanResult {
+                            seg_idx,
+                            data: None,
+                        });
                     }
                 };
             for _ in 0..4 {
@@ -362,7 +449,7 @@ impl CalibrationPipeline {
                 }
                 let Some(next_frac) = telemetry_rescan_fraction(
                     current_frac,
-                    skip,
+                    local_skip,
                     current.truncated_by_cap,
                     current.parsed_samples,
                     current.parsed_duration_secs,
@@ -382,7 +469,7 @@ impl CalibrationPipeline {
                 if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
                     return None;
                 }
-                match telemetry::extract(&info.path, next_frac, interrupted, &mut |pct| {
+                match telemetry::extract(path, next_frac, interrupted, &mut |pct| {
                     CalibrationProgress::emit(
                         on_progress,
                         CalibrationStep::Probing,
@@ -397,63 +484,71 @@ impl CalibrationPipeline {
                     Err(_) => break,
                 }
             }
-            Some((current, current_frac))
+            Some(ImuScanResult {
+                seg_idx,
+                data: Some((local_skip, current, current_frac)),
+            })
         };
         let left_telem = extract_one(&self.left_info, "left", on_progress);
         let right_telem = extract_one(&self.right_info, "right", on_progress);
         self.left_gravity_cam = left_telem
             .as_ref()
-            .and_then(|(t, _)| telemetry::camera_gravity_cam_frame(t, skip));
+            .and_then(|res| res.data.as_ref())
+            .and_then(|(local_skip, t, _)| telemetry::camera_gravity_cam_frame(t, *local_skip));
         self.right_gravity_cam = right_telem
             .as_ref()
-            .and_then(|(t, _)| telemetry::camera_gravity_cam_frame(t, skip));
-        if let (Some((lt, lf)), Some((rt, rf))) = (left_telem, right_telem)
-            && lt.has_native_gyro
-            && rt.has_native_gyro
+            .and_then(|res| res.data.as_ref())
+            .and_then(|(local_skip, t, _)| telemetry::camera_gravity_cam_frame(t, *local_skip));
+        let to_fallback = |res: Option<ImuScanResult>| {
+            let ImuScanResult { seg_idx, data } = res?;
+            if seg_idx > 0 {
+                // Segment 0 has not been inspected yet; do not gate gyro fallback on a later
+                // chapter's telemetry availability.
+                return Some(GyroFallbackSide::DeferredSeg0);
+            }
+            let (local_skip, telem, scanned_frac) = data?;
+            telem
+                .has_native_gyro
+                .then_some(GyroFallbackSide::ScannedSeg0 {
+                    telem,
+                    scanned_frac,
+                    local_skip,
+                })
+        };
+        if let (Some(left_side), Some(right_side)) =
+            (to_fallback(left_telem), to_fallback(right_telem))
         {
-            self.gyro_fallback = Some(((lt, lf), (rt, rf)));
+            self.gyro_fallback = Some((left_side, right_side));
         }
     }
 
     /// Estimate and apply a native-gyro sync offset as an audio-absent fallback.
     ///
-    /// Lazily expands the telemetry scan monotonically against observed gyro coverage
-    /// until 30s of native gyro or EOF is reached.
+    /// Lazily scans/expands segment 0's telemetry monotonically against observed gyro coverage
+    /// until 30s of native gyro or EOF is reached so both cameras correlate from `t = 0`.
     #[cfg(feature = "io")]
     pub(crate) fn apply_gyro_sync_fallback(
         &mut self,
         interrupted: &AtomicBool,
         on_progress: &mut dyn FnMut(&CalibrationProgress),
     ) -> Option<i64> {
-        let ((mut lt, mut lf), (mut rt, mut rf)) = self.gyro_fallback.take()?;
-        let skip = self.config.skip_start_secs;
-        let maybe_expand =
-            |info: &VideoInfo,
-             side: &str,
-             telem: &mut telemetry::TelemetryData,
-             current_frac: &mut f64,
-             on_progress: &mut dyn FnMut(&CalibrationProgress)| {
-                let dur = info.total_frames as f64 / info.fps;
-                for _ in 0..4 {
+        let (left_state, right_state) = self.gyro_fallback.take()?;
+        let load_and_expand = |info: &VideoInfo,
+                               side: &str,
+                               state: GyroFallbackSide,
+                               on_progress: &mut dyn FnMut(&CalibrationProgress)|
+         -> Option<telemetry::TelemetryData> {
+            let seg0 = info.segments.first()?;
+            let seg0_dur = seg0.duration_secs;
+            let (mut telem, mut current_frac, local_skip) = match state {
+                GyroFallbackSide::ScannedSeg0 {
+                    telem,
+                    scanned_frac,
+                    local_skip,
+                } => (telem, scanned_frac, local_skip),
+                GyroFallbackSide::DeferredSeg0 => {
                     if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
-                    }
-                    let gyro_span = telem
-                        .gyro
-                        .first()
-                        .zip(telem.gyro.last())
-                        .map_or(0.0, |(a, b)| b.t - a.t);
-                    let Some(next_frac) = gyro_expansion_fraction(
-                        *current_frac,
-                        dur,
-                        skip,
-                        telem.truncated_by_cap,
-                        gyro_span,
-                    ) else {
-                        return;
-                    };
-                    if next_frac <= *current_frac {
-                        return;
+                        return None;
                     }
                     CalibrationProgress::emit(
                         on_progress,
@@ -461,25 +556,77 @@ impl CalibrationPipeline {
                         format!("Reading {side} camera gyroscope for sync fallback"),
                     );
                     if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
+                        return None;
                     }
-                    match telemetry::extract(&info.path, next_frac, interrupted, &mut |pct| {
-                        CalibrationProgress::emit(
-                            on_progress,
-                            CalibrationStep::AudioSync,
-                            format!("Reading {side} camera gyroscope for sync fallback ({pct}%)"),
-                        );
-                    }) {
-                        Ok(expanded) => {
-                            *telem = expanded;
-                            *current_frac = next_frac;
-                        }
-                        Err(_) => return,
+                    let init_frac = if seg0_dur > 35.0 {
+                        (35.0 * 1.5 / seg0_dur).clamp(0.02, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let initial =
+                        telemetry::extract(&seg0.path, init_frac, interrupted, &mut |pct| {
+                            CalibrationProgress::emit(
+                                on_progress,
+                                CalibrationStep::AudioSync,
+                                format!(
+                                    "Reading {side} camera gyroscope for sync fallback ({pct}%)"
+                                ),
+                            );
+                        })
+                        .ok()?;
+                    if !initial.has_native_gyro {
+                        return None;
                     }
+                    (initial, init_frac, 0.0)
                 }
             };
-        maybe_expand(&self.left_info, "left", &mut lt, &mut lf, on_progress);
-        maybe_expand(&self.right_info, "right", &mut rt, &mut rf, on_progress);
+            for _ in 0..4 {
+                if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+                let gyro_span = telem
+                    .gyro
+                    .first()
+                    .zip(telem.gyro.last())
+                    .map_or(0.0, |(a, b)| b.t - a.t);
+                let Some(next_frac) = gyro_expansion_fraction(
+                    current_frac,
+                    seg0_dur,
+                    local_skip,
+                    telem.truncated_by_cap,
+                    gyro_span,
+                ) else {
+                    break;
+                };
+                if next_frac <= current_frac {
+                    break;
+                }
+                CalibrationProgress::emit(
+                    on_progress,
+                    CalibrationStep::AudioSync,
+                    format!("Reading {side} camera gyroscope for sync fallback"),
+                );
+                if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+                match telemetry::extract(&seg0.path, next_frac, interrupted, &mut |pct| {
+                    CalibrationProgress::emit(
+                        on_progress,
+                        CalibrationStep::AudioSync,
+                        format!("Reading {side} camera gyroscope for sync fallback ({pct}%)"),
+                    );
+                }) {
+                    Ok(expanded) => {
+                        telem = expanded;
+                        current_frac = next_frac;
+                    }
+                    Err(_) => break,
+                }
+            }
+            Some(telem)
+        };
+        let lt = load_and_expand(&self.left_info, "left", left_state, on_progress)?;
+        let rt = load_and_expand(&self.right_info, "right", right_state, on_progress)?;
         if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
@@ -617,7 +764,13 @@ mod tests {
     fn sampled_indices(left_count: u64, right_count: u64, offset: i64) -> (Vec<u64>, Vec<u64>) {
         let info = |total_frames| VideoInfo {
             #[cfg(feature = "io")]
-            path: "unused.mp4".into(),
+            segments: vec![reco_io::ffmpeg::calibration_io::SegmentProbe {
+                path: "unused.mp4".into(),
+                start_frame: 0,
+                frames: total_frames,
+                start_secs: 0.0,
+                duration_secs: total_frames as f64 / 30.0,
+            }],
             fps: 30.0,
             total_frames,
         };
@@ -698,7 +851,13 @@ mod tests {
     fn drift_compensated_sampling_applies_audio_drift_slip() {
         let info = |total_frames| VideoInfo {
             #[cfg(feature = "io")]
-            path: "unused.mp4".into(),
+            segments: vec![reco_io::ffmpeg::calibration_io::SegmentProbe {
+                path: "unused.mp4".into(),
+                start_frame: 0,
+                frames: total_frames,
+                start_secs: 0.0,
+                duration_secs: total_frames as f64 / 30.0,
+            }],
             fps: 30.0,
             total_frames,
         };
@@ -839,5 +998,205 @@ mod tests {
         let g2 = gyro_expansion_fraction(g1, 1800.0, 2.0, true, 24.0).unwrap();
         assert!(g2 > g1, "expected monotonic expansion past 24s, got {g2}");
         assert_eq!(gyro_expansion_fraction(g2, 1800.0, 2.0, true, 31.0), None);
+    }
+
+    #[test]
+    fn select_imu_segment_handles_chapter_boundaries_and_end_margin() {
+        // Three chapters: [0..600s), [600..1200s), [1200..1500s).
+        let segs = [(0.0, 600.0), (600.0, 600.0), (1200.0, 300.0)];
+        assert_eq!(select_imu_segment(&[], 0.0), None);
+        assert_eq!(select_imu_segment(&[(0.0, 0.0)], 0.0), None);
+
+        // Normal skips inside chapter 0 and chapter 1.
+        assert_eq!(select_imu_segment(&segs, 0.0), Some((0, 600.0, 0.0)));
+        assert_eq!(select_imu_segment(&segs, -5.0), Some((0, 600.0, 0.0)));
+        assert_eq!(select_imu_segment(&segs, f64::NAN), Some((0, 600.0, 0.0)));
+        assert_eq!(select_imu_segment(&segs, 725.0), Some((1, 600.0, 125.0)));
+
+        // Within 2s of an intermediate chapter's end advances cleanly to the next chapter.
+        assert_eq!(select_imu_segment(&segs, 599.0), Some((1, 600.0, 0.0)));
+
+        // Within 2s of the final chapter stays in the final chapter.
+        assert_eq!(select_imu_segment(&segs, 1499.0), Some((2, 300.0, 299.0)));
+
+        // Past EOF stays on the final chapter with local offset past duration.
+        assert_eq!(select_imu_segment(&segs, 1600.0), Some((2, 300.0, 400.0)));
+    }
+
+    #[cfg(feature = "io")]
+    #[test]
+    fn extract_imu_defers_seg0_gyro_fallback_when_later_chapter_has_no_telemetry() {
+        let info = |prefix: &str| VideoInfo {
+            segments: vec![
+                reco_io::ffmpeg::calibration_io::SegmentProbe {
+                    path: format!("/nonexistent/{prefix}_ch0.mp4").into(),
+                    start_frame: 0,
+                    frames: 18_000,
+                    start_secs: 0.0,
+                    duration_secs: 600.0,
+                },
+                reco_io::ffmpeg::calibration_io::SegmentProbe {
+                    path: format!("/nonexistent/{prefix}_ch1.mp4").into(),
+                    start_frame: 18_000,
+                    frames: 18_000,
+                    start_secs: 600.0,
+                    duration_secs: 600.0,
+                },
+            ],
+            fps: 30.0,
+            total_frames: 36_000,
+        };
+        let mut pipeline = CalibrationPipeline::new(
+            info("left"),
+            info("right"),
+            CalibrationConfig {
+                num_frames: 4,
+                skip_start_secs: 700.0,
+                skip_end_secs: 0.0,
+            },
+        )
+        .unwrap();
+        pipeline.extract_imu(&AtomicBool::new(false), &mut |_| {});
+        assert!(
+            matches!(
+                pipeline.gyro_fallback,
+                Some((
+                    GyroFallbackSide::DeferredSeg0,
+                    GyroFallbackSide::DeferredSeg0
+                ))
+            ),
+            "unreadable later chapter must still defer segment-0 gyro fallback"
+        );
+    }
+
+    #[test]
+    fn pipeline_fps_tolerance_accepts_container_quantized_equivalents_and_rejects_drift() {
+        let info = |fps: f64| VideoInfo {
+            #[cfg(feature = "io")]
+            segments: vec![reco_io::ffmpeg::calibration_io::SegmentProbe {
+                path: "unused.mp4".into(),
+                start_frame: 0,
+                frames: 120,
+                start_secs: 0.0,
+                duration_secs: 120.0 / fps,
+            }],
+            fps,
+            total_frames: 120,
+        };
+
+        // Equivalent 60000/1001 MP4 vs 19001/317 MKV (~0.05 ppm) succeed in both orders.
+        let mp4_ntsc = 60_000.0 / 1001.0;
+        let mkv_ntsc = 19_001.0 / 317.0;
+        assert_ne!(mp4_ntsc, mkv_ntsc);
+        assert!(
+            CalibrationPipeline::new(info(mp4_ntsc), info(mkv_ntsc), CalibrationConfig::default())
+                .is_ok()
+        );
+        assert!(
+            CalibrationPipeline::new(info(mkv_ntsc), info(mp4_ntsc), CalibrationConfig::default())
+                .is_ok()
+        );
+
+        // Drifting, mismatched, or non-positive/non-finite frame rates are rejected.
+        for (l, r) in [
+            (30.0, 30.002),
+            (30.002, 30.0),
+            (30.0, 30_000.0 / 1001.0),
+            (60.0, 30.0),
+            (0.0, 0.0),
+            (-30.0, -30.0),
+            (f64::NAN, 30.0),
+            (30.0, f64::INFINITY),
+        ] {
+            assert!(
+                matches!(
+                    CalibrationPipeline::new(info(l), info(r), CalibrationConfig::default()),
+                    Err(CalibrateError::InvalidConfig(_))
+                ),
+                "expected InvalidConfig for ({l}, {r})"
+            );
+        }
+    }
+
+    #[cfg(feature = "io")]
+    #[test]
+    fn asymmetric_ntsc_mp4_mkv_chains_calibrate_in_both_chapter_orders() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("reco-pipeline-ntsc-asym-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mp4 = dir.0.join("ntsc.mp4");
+        let mkv = dir.0.join("ntsc.mkv");
+        for out in [&mp4, &mkv] {
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=gray:s=64x64:r=60000/1001:d=2",
+                    "-frames:v",
+                    "120",
+                    "-c:v",
+                    "libx264",
+                    "-g",
+                    "30",
+                    "-bf",
+                    "0",
+                    out.to_str().unwrap(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run ffmpeg");
+            assert!(status.success());
+        }
+
+        let mp4_first = reco_io::ffmpeg::calibration_io::probe_video(
+            &reco_io::FileInput::from_segments(vec![mp4.clone(), mkv.clone()]).unwrap(),
+        )
+        .unwrap();
+        let mkv_first = reco_io::ffmpeg::calibration_io::probe_video(
+            &reco_io::FileInput::from_segments(vec![mkv, mp4]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mp4_first.total_frames, 240);
+        assert_eq!(mkv_first.total_frames, 240);
+        assert_ne!(
+            mp4_first.fps, mkv_first.fps,
+            "MP4 and MKV 60000/1001 fixtures should expose distinct quantized rates"
+        );
+
+        assert!(
+            CalibrationPipeline::new(
+                VideoInfo::from_probe(&mp4_first),
+                VideoInfo::from_probe(&mkv_first),
+                CalibrationConfig::default(),
+            )
+            .is_ok()
+        );
+        assert!(
+            CalibrationPipeline::new(
+                VideoInfo::from_probe(&mkv_first),
+                VideoInfo::from_probe(&mp4_first),
+                CalibrationConfig::default(),
+            )
+            .is_ok()
+        );
     }
 }

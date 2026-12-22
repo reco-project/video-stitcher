@@ -1,18 +1,19 @@
 //! CLI arguments and publication policy for the shared video-calibration workflow.
 
+use anyhow::Context;
 use reco_calibrate::{
     CalibrationConfig, FieldCornerConstraints, FramingOverride,
-    video::{CalibrateVideosOptions, SourceCoord, VideoFieldCorners, calibrate_videos},
+    video::{CalibrateVideosOptions, FileInput, SourceCoord, VideoFieldCorners, calibrate_videos},
 };
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::{path::Path, str::FromStr, sync::atomic::AtomicBool};
 
 /// File-calibration inputs and explicit overrides.
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// Path to the left camera video file.
+    /// Path to the left camera video file (chain segments with `;`, as for `stitch`).
     left: String,
 
-    /// Path to the right camera video file.
+    /// Path to the right camera video file (chain segments with `;`, as for `stitch`).
     right: String,
 
     /// Path to the left camera lens profile JSON.
@@ -95,8 +96,7 @@ pub(crate) struct Args {
 impl Args {
     /// Register all inputs, outputs, and derived files referenced by `reco calibrate`.
     pub(crate) fn collect_protected_paths(&self, protected: &mut crate::profiling::ProtectedPaths) {
-        protected.push_ffmpeg_path(&self.left);
-        protected.push_ffmpeg_path(&self.right);
+        protected.push_source_inputs(&[self.left.clone(), self.right.clone()]);
         let output = Path::new(&self.output);
         protected.push_atomic_save_target(output);
         protected.push_literal(review_report_path(output));
@@ -269,6 +269,8 @@ fn check_field_corners_output_collision(spec: Option<&str>, output: &Path) -> an
 /// Fit through the same workflow as the desktop consumer.
 pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Result<()> {
     check_field_corners_output_collision(args.field_corners.as_deref(), Path::new(&args.output))?;
+    let left = FileInput::from_str(&args.left).context("invalid left video input")?;
+    let right = FileInput::from_str(&args.right).context("invalid right video input")?;
     let load = |path: Option<&str>| -> anyhow::Result<_> {
         path.map(|path| reco_calibrate::lens_database::load_from_file(Path::new(path)))
             .transpose()
@@ -282,8 +284,8 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
     )?;
     let framing_override = parse_framing_override(&args)?;
     let result = calibrate_videos(
-        Path::new(&args.left),
-        Path::new(&args.right),
+        &left,
+        &right,
         CalibrateVideosOptions {
             left_params: load(args.left_profile.as_deref())?,
             right_params: load(args.right_profile.as_deref())?,
@@ -307,7 +309,7 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
     })?;
     let metadata = reco_io::calibration_archive::metadata_now(
         lens_profile_id(args.left_profile.as_deref(), args.right_profile.as_deref()),
-        vec![path_basename(&args.left), path_basename(&args.right)],
+        source_footage_names(&left, &right),
     );
     publish_result(
         &result,
@@ -317,6 +319,19 @@ pub(crate) fn run_calibrate(args: Args, interrupted: &AtomicBool) -> anyhow::Res
     )?;
     print_results(&result, &args.output, args.frames);
     Ok(())
+}
+
+/// Collect portable file basenames across every segment of both camera inputs.
+fn source_footage_names(left: &FileInput, right: &FileInput) -> Vec<String> {
+    left.segments()
+        .iter()
+        .chain(right.segments())
+        .map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned())
+        })
+        .collect()
 }
 
 /// Normalize a path string to its portable file basename (falling back to the raw string).
@@ -662,5 +677,59 @@ mod tests {
             check_field_corners_output_collision(Some(separate.to_str().unwrap()), &out).is_ok()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chained_inputs_collect_all_segment_basenames_and_protected_paths() {
+        let left = FileInput::from_str("/mnt/match/L1.mp4;/mnt/match/L2.mp4").unwrap();
+        let right =
+            FileInput::from_str("/mnt/match/R1.mp4;/mnt/match/R2.mp4;/mnt/match/R3.mp4").unwrap();
+        assert_eq!(
+            source_footage_names(&left, &right),
+            vec!["L1.mp4", "L2.mp4", "R1.mp4", "R2.mp4", "R3.mp4"]
+        );
+
+        // Rejected camera URLs must not leak credentials through CLI context formatting.
+        let err = FileInput::from_str("rtsp://user:topsecret@10.0.0.1/live")
+            .context("invalid left video input")
+            .unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            !rendered.contains("topsecret"),
+            "error leaked URL credentials: {rendered}"
+        );
+
+        #[cfg(feature = "profiling")]
+        {
+            use clap::Parser;
+            #[derive(Parser)]
+            struct Command {
+                #[command(flatten)]
+                args: Args,
+            }
+            let parsed = Command::try_parse_from([
+                "calibrate",
+                "/mnt/match/L1.mp4;/mnt/match/L2.mp4",
+                "/mnt/match/R1.mp4;/mnt/match/R2.mp4",
+                "-o",
+                "/tmp/match.json",
+            ])
+            .unwrap()
+            .args;
+            let mut protected = crate::profiling::ProtectedPaths::default();
+            parsed.collect_protected_paths(&mut protected);
+            for seg in [
+                "/mnt/match/L1.mp4",
+                "/mnt/match/L2.mp4",
+                "/mnt/match/R1.mp4",
+                "/mnt/match/R2.mp4",
+            ] {
+                assert!(
+                    protected.files.contains(&std::path::PathBuf::from(seg)),
+                    "missing protected segment {seg}: {:?}",
+                    protected.files
+                );
+            }
+        }
     }
 }

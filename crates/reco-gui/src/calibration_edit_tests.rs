@@ -3201,3 +3201,39 @@ fn paused_coverage_worker_panic_retries_once_then_surfaces_persistent_error() {
     assert!(state.bridge.as_ref().unwrap().session().is_coverage_ready());
     assert!(state.can_deliver_recording_frame());
 }
+
+#[test]
+fn calibration_inputs_preserves_chained_segments_and_falls_back_to_single_paths() {
+    let mut state = AppState::new(Default::default());
+    assert!(state.calibration_inputs().is_none());
+
+    state.left_input = Some(chained(vec!["L1.mp4".into(), "L2.mp4".into()]));
+    assert!(state.calibration_inputs().is_none());
+
+    state.right_input = Some(chained(vec![
+        "R1.mp4".into(),
+        "R2.mp4".into(),
+        "R3.mp4".into(),
+    ]));
+    let (left, right) = state.calibration_inputs().expect("both inputs present");
+    assert_eq!(
+        left.segments(),
+        &[PathBuf::from("L1.mp4"), PathBuf::from("L2.mp4")]
+    );
+    assert_eq!(
+        right.segments(),
+        &[
+            PathBuf::from("R1.mp4"),
+            PathBuf::from("R2.mp4"),
+            PathBuf::from("R3.mp4"),
+        ]
+    );
+
+    // Fallback to single left_path / right_path when FileInput slots are unset.
+    let mut fallback_state = AppState::new(Default::default());
+    fallback_state.left_path = Some(PathBuf::from("left.mp4"));
+    fallback_state.right_path = Some(PathBuf::from("right.mp4"));
+    let (l, r) = fallback_state.calibration_inputs().expect("fallback paths");
+    assert_eq!(l.segments(), &[PathBuf::from("left.mp4")]);
+    assert_eq!(r.segments(), &[PathBuf::from("right.mp4")]);
+}
