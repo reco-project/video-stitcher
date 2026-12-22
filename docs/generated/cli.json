@@ -125,11 +125,51 @@
           "long": "--audio-source",
           "positional": false,
           "required": false,
-          "help": "Copy audio from this zero-based input index, or 'none' to disable source audio. No mixing or transcoding",
+          "help": "Copy audio from this zero-based input index, or 'none' to disable source audio. Stream-copied by default; transcoded to AAC when audio cleanup is enabled",
           "defaults": [
             "0"
           ],
           "possible_values": []
+        },
+        {
+          "id": "audio_cleanup",
+          "short": null,
+          "long": "--audio-cleanup",
+          "positional": false,
+          "required": false,
+          "help": "Enable standard outdoor sports audio cleanup (100 Hz wind high-pass filter and loudness leveler)",
+          "defaults": [
+            "false"
+          ],
+          "possible_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "id": "audio_highpass",
+          "short": null,
+          "long": "--audio-highpass",
+          "positional": false,
+          "required": false,
+          "help": "Enable 2nd-order Butterworth wind high-pass filter at cutoff HZ (20..=500; overrides --audio-cleanup default)",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "audio_level",
+          "short": null,
+          "long": "--audio-level",
+          "positional": false,
+          "required": false,
+          "help": "Enable real-time loudness leveling with noise gate and soft-knee peak limiter",
+          "defaults": [
+            "false"
+          ],
+          "possible_values": [
+            "true",
+            "false"
+          ]
         },
         {
           "id": "mute_local",

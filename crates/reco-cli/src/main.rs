@@ -232,9 +232,21 @@ enum Commands {
         #[command(flatten)]
         live_input: stitch::input::LiveInputArgs,
 
-        /// Copy audio from this zero-based input index, or 'none' to disable source audio. No mixing or transcoding.
+        /// Copy audio from this zero-based input index, or 'none' to disable source audio. Stream-copied by default; transcoded to AAC when audio cleanup is enabled.
         #[arg(long, default_value = "0", value_parser = stitch::input::parse_audio_source)]
         audio_source: reco_io::output::AudioMode,
+
+        /// Enable standard outdoor sports audio cleanup (100 Hz wind high-pass filter and loudness leveler).
+        #[arg(long, default_value_t = false)]
+        audio_cleanup: bool,
+
+        /// Enable 2nd-order Butterworth wind high-pass filter at cutoff HZ (20..=500; overrides --audio-cleanup default).
+        #[arg(long, value_name = "HZ", value_parser = stitch::input::parse_audio_highpass)]
+        audio_highpass: Option<f32>,
+
+        /// Enable real-time loudness leveling with noise gate and soft-knee peak limiter.
+        #[arg(long, default_value_t = false)]
+        audio_level: bool,
 
         /// Mute local recording audio independently of live egress.
         #[arg(long, default_value_t = false)]
@@ -959,6 +971,9 @@ fn main() -> anyhow::Result<()> {
             input_layout,
             live_input,
             audio_source,
+            audio_cleanup,
+            audio_highpass,
+            audio_level,
             mute_local,
             mute_live,
             audio_delay_ms,
@@ -1017,6 +1032,11 @@ fn main() -> anyhow::Result<()> {
                     audio_source,
                     audio_mute: reco_io::output::AudioMuteControl::new(mute_local, mute_live),
                     audio_delay: audio_delay_ms,
+                    audio_cleanup: stitch::input::resolve_audio_cleanup(
+                        audio_cleanup,
+                        audio_highpass,
+                        audio_level,
+                    ),
                     calibration: &calibration,
                     output: &output,
                     stream_url,

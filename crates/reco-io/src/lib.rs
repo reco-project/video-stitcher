@@ -26,6 +26,7 @@ pub use decoder_cleanup::DecoderCleanup;
 #[cfg(feature = "gstreamer")]
 pub mod gstreamer;
 
+pub mod audio;
 pub mod benchmark;
 pub mod calibration_archive;
 pub mod capabilities;

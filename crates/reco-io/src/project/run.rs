@@ -1144,7 +1144,9 @@ fn probe_staged_segment(
             first_audio_norm_us,
         ) {
             (Some(audio_src), Some(aparams), Some(a_tb), Some(first_us))
-                if (audio_src.window.start() - audio_src.delay_secs) > 0.0 && first_us > 0 =>
+                if !audio_src.cleaned
+                    && (audio_src.window.start() - audio_src.delay_secs) > 0.0
+                    && first_us > 0 =>
             {
                 let (clock_tb, fixed_frame_samples) = audio_clock_spec(aparams, a_tb);
                 rescale_us(first_us, clock_tb).ok().and_then(|first_clock| {
@@ -1539,10 +1541,26 @@ fn concat_segments_with_chapters(
         )?;
     }
 
-    let seg0_leading_silence_limit_us = if container == Container::Mp4Fragmented && !local_muted {
+    let seg0_leading_silence_limit_us = if container == Container::Mp4Fragmented {
         segments[0].audio_source.as_ref().map_or(0, |src| {
             let gap_secs = (src.delay_secs - src.window.start()).max(0.0);
-            (gap_secs * 1_000_000.0).round() as i64
+            let gap_us = (gap_secs * 1_000_000.0).round() as i64;
+            if src.cleaned && gap_us > 0 {
+                // Cleaned segments are freshly AAC-encoded with an initial priming frame before
+                // the delayed audio; reserve that frame so `LeadingSilence` stays strictly before it.
+                let priming_us = probed[0].audio_params.as_ref().map_or(0, |p| {
+                    // SAFETY: `p` owns a live `AVCodecParameters`.
+                    let raw = unsafe { &*p.as_ptr() };
+                    if raw.sample_rate > 0 && raw.initial_padding > 0 {
+                        (i64::from(raw.initial_padding) * 1_000_000) / i64::from(raw.sample_rate)
+                    } else {
+                        0
+                    }
+                });
+                gap_us.saturating_sub(priming_us).max(0)
+            } else {
+                gap_us
+            }
         })
     } else {
         0
