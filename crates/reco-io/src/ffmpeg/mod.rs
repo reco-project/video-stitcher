@@ -500,10 +500,6 @@ fn is_uri_stop_char(c: char) -> bool {
     c.is_whitespace() || matches!(c, '"' | '<' | '>' | '|')
 }
 
-fn count_byte(s: &str, target: u8) -> usize {
-    s.bytes().filter(|&b| b == target).count()
-}
-
 fn find_scheme_start(bytes: &[u8], min_start: usize, sep: usize) -> Option<usize> {
     let mut scheme_start = sep;
     while scheme_start > min_start {
@@ -538,6 +534,7 @@ pub(crate) fn redact_uris(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
     let mut search_from = 0;
+    let mut token_end = 0;
 
     while let Some(rel_sep) = input[search_from..].find("://") {
         let sep = search_from + rel_sep;
@@ -548,33 +545,70 @@ pub(crate) fn redact_uris(input: &str) -> String {
 
         let scheme = &input[scheme_start..sep];
         let rest_start = sep + 3;
-        let mut uri_end = input[rest_start..]
-            .find(is_uri_stop_char)
-            .map(|offset| rest_start + offset)
-            .unwrap_or(input.len());
+        if token_end < rest_start {
+            token_end = input[rest_start..]
+                .find(is_uri_stop_char)
+                .map(|offset| rest_start + offset)
+                .unwrap_or(input.len());
+        }
+        let mut uri_end = token_end;
         // Split before any chained `<scheme>://` unless it occurs inside a tail
         // region already being redacted (SRT query or RTMP stream key/query).
         if let Some(next_uri) = find_next_uri_start(input, rest_start, uri_end) {
-            let tail_redact_start = scheme_tail_redact_start(scheme, &input[rest_start..uri_end])
+            let tail_redact_start = scheme_tail_redact_start(scheme, &input[rest_start..next_uri])
                 .map(|off| rest_start + off);
             if tail_redact_start.is_none_or(|start| next_uri < start) {
                 uri_end = next_uri;
             }
         }
+        let mut paren_open = 0usize;
+        let mut paren_close = 0usize;
+        let mut bracket_open = 0usize;
+        let mut bracket_close = 0usize;
+        let mut brace_open = 0usize;
+        let mut brace_close = 0usize;
+        let mut counted = false;
         while uri_end > rest_start {
-            let slice = &input[rest_start..uri_end];
-            let Some(last) = slice.chars().next_back() else {
-                break;
-            };
+            // All trimmed delimiters are 7-bit ASCII, so checking the final byte
+            // cannot split a multi-byte UTF-8 character.
+            let last = bytes[uri_end - 1];
             let trim = match last {
-                ',' | ';' | '\'' => true,
-                ')' => count_byte(slice, b')') > count_byte(slice, b'('),
-                ']' => count_byte(slice, b']') > count_byte(slice, b'['),
-                '}' => count_byte(slice, b'}') > count_byte(slice, b'{'),
+                b',' | b';' | b'\'' => true,
+                b')' | b']' | b'}' => {
+                    if !counted {
+                        for &b in &bytes[rest_start..uri_end] {
+                            match b {
+                                b'(' => paren_open += 1,
+                                b')' => paren_close += 1,
+                                b'[' => bracket_open += 1,
+                                b']' => bracket_close += 1,
+                                b'{' => brace_open += 1,
+                                b'}' => brace_close += 1,
+                                _ => {}
+                            }
+                        }
+                        counted = true;
+                    }
+                    match last {
+                        b')' if paren_close > paren_open => {
+                            paren_close -= 1;
+                            true
+                        }
+                        b']' if bracket_close > bracket_open => {
+                            bracket_close -= 1;
+                            true
+                        }
+                        b'}' if brace_close > brace_open => {
+                            brace_close -= 1;
+                            true
+                        }
+                        _ => false,
+                    }
+                }
                 _ => false,
             };
             if trim {
-                uri_end -= last.len_utf8();
+                uri_end -= 1;
             } else {
                 break;
             }
@@ -1007,6 +1041,40 @@ Proxy-Authorization: Digest username=\"admin\", response=\"deadbeef\"\r\n";
                     && msg == "bridge check rtsp://<redacted>@192.0.2.1/cam (7)"
             }),
             "expected scrubbed bridged error line, got: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn redact_uris_is_linear_on_many_trailing_delimiters_and_chained_schemes() {
+        // Unbalanced trailing delimiters are trimmed while balanced pairs stay intact.
+        assert_eq!(
+            redact_uris("(http://u:p@host/path(a)?secret=1))"),
+            "(http://<redacted>@host/path(a)?<redacted>))"
+        );
+        assert_eq!(
+            redact_uris("[https://u:p@host/p[0]?k=v]]"),
+            "[https://<redacted>@host/p[0]?<redacted>]]"
+        );
+        assert_eq!(
+            redact_uris("{srt://host:9000?pass=abc}}"),
+            "{srt://host:9000?<redacted>}}"
+        );
+
+        // Large trailing-delimiter runs and chained schemes must complete in linear time.
+        for delim in [")", "]", "}"] {
+            let tail = delim.repeat(20_000);
+            let input = format!("http://u:p@a/b?tok=secret{tail}");
+            let expected = format!("http://<redacted>@a/b?<redacted>{tail}");
+            assert_eq!(redact_uris(&input), expected);
+        }
+
+        let chained_non_redacted = "a://b".repeat(5_000);
+        assert_eq!(redact_uris(&chained_non_redacted), chained_non_redacted);
+
+        let chained_http = "http://u:p@h".repeat(5_000);
+        assert_eq!(
+            redact_uris(&chained_http),
+            "http://<redacted>@h".repeat(5_000)
         );
     }
 }

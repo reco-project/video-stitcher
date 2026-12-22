@@ -20,6 +20,10 @@ use super::audio::{FileAudio, is_valid_time_base};
 
 /// Fixed output sample rate for cleaned / mixed AAC-LC audio.
 const OUT_SAMPLE_RATE: u32 = 48_000;
+/// Minimum accepted input audio sample rate for transcoding (prevents extreme upsampling OOM).
+const MIN_INPUT_SAMPLE_RATE: i32 = 8_000;
+/// Maximum accepted input audio sample rate for transcoding.
+const MAX_INPUT_SAMPLE_RATE: i32 = 384_000;
 /// Encoder sample-clock time base (`1 / 48000`).
 const ENC_TIME_BASE: Rational = Rational(1, OUT_SAMPLE_RATE as i32);
 /// Discontinuity threshold (20 ms at 48 kHz) for gap flushing and DSP state reset.
@@ -31,6 +35,81 @@ const MIX_LATENCY_MARGIN_48K: i64 = (OUT_SAMPLE_RATE / 10) as i64;
 const STEREO_BITRATE: usize = 128_000;
 /// Target AAC-LC bitrate for mono output.
 const MONO_BITRATE: usize = 96_000;
+
+fn validate_input_sample_rate(sample_rate: i32) -> Result<(), EncodeError> {
+    if !(MIN_INPUT_SAMPLE_RATE..=MAX_INPUT_SAMPLE_RATE).contains(&sample_rate) {
+        return Err(EncodeError::InvalidConfig(format!(
+            "unsupported audio sample rate {sample_rate} Hz for transcoding \
+             (supported range: {MIN_INPUT_SAMPLE_RATE}..={MAX_INPUT_SAMPLE_RATE} Hz)"
+        )));
+    }
+    Ok(())
+}
+
+/// Convert a non-negative duration in seconds to a 48 kHz sample bound, returning `None`
+/// when the value is non-finite or exceeds `i64::MAX` samples (effectively unbounded).
+fn seconds_to_samples_48k(secs: f64) -> Option<i64> {
+    if !secs.is_finite() {
+        return None;
+    }
+    if secs <= 0.0 {
+        return Some(0);
+    }
+    let scaled = (secs * f64::from(OUT_SAMPLE_RATE)).round();
+    if !scaled.is_finite() || scaled >= i64::MAX as f64 {
+        return None;
+    }
+    Some(scaled as i64)
+}
+
+/// Rescale a timestamp between valid time bases, saturating instead of returning `AV_NOPTS_VALUE`.
+fn rescale_clamped(val: i64, from: Rational, to: Rational) -> i64 {
+    if from == to {
+        return val;
+    }
+    let res = val.rescale(from, to);
+    if res == ffi::AV_NOPTS_VALUE {
+        if val >= 0 { i64::MAX } else { i64::MIN + 1 }
+    } else {
+        res
+    }
+}
+
+/// Rescale an input timestamp to `ENC_TIME_BASE` (`1/48000`), returning `None` on overflow.
+fn pts_to_48k(val: i64, from: Rational) -> Option<i64> {
+    if val == ffi::AV_NOPTS_VALUE {
+        return None;
+    }
+    if from == ENC_TIME_BASE {
+        return Some(val);
+    }
+    let res = val.rescale(from, ENC_TIME_BASE);
+    (res != ffi::AV_NOPTS_VALUE).then_some(res)
+}
+
+/// Compute the maximum decoded input samples to retain before resampling so audio stays
+/// strictly below `upper_48k`. Returns `Some(0)` if the entire frame lies at/past the bound,
+/// `Some(n)` if the frame should be truncated to `n < decoded_samples`, or `None` if no trim
+/// is needed.
+fn pre_trim_input_samples(
+    in_pts_48k: i64,
+    upper_48k: i64,
+    src_rate: i32,
+    decoded_samples: usize,
+) -> Option<usize> {
+    if in_pts_48k >= upper_48k || src_rate <= 0 {
+        return Some(0);
+    }
+    let delta_48k = i128::from(upper_48k) - i128::from(in_pts_48k);
+    let max_in_samples = (delta_48k * i128::from(src_rate)) / i128::from(OUT_SAMPLE_RATE);
+    if max_in_samples <= 0 {
+        return Some(0);
+    }
+    match usize::try_from(max_in_samples) {
+        Ok(max_in) if max_in < decoded_samples => Some(max_in),
+        _ => None,
+    }
+}
 
 /// Deeply-owned FFmpeg `AVChannelLayout` that releases any custom channel map (`u.map`) on drop.
 ///
@@ -175,17 +254,13 @@ struct OwnedResampler {
 unsafe impl Send for OwnedResampler {}
 
 impl OwnedResampler {
-    fn new(
+    fn alloc_and_init_swr(
         in_format: i32,
-        in_layout: OwnedChannelLayout,
         in_rate: i32,
-        out_layout: OwnedChannelLayout,
-    ) -> Result<Self, EncodeError> {
-        let SwrInputLayout {
-            layout: swr_in_layout,
-            channel_map,
-            remap_frame_layout: remap_input_layout,
-        } = in_layout.to_swr_input()?;
+        swr_in_layout: &OwnedChannelLayout,
+        out_layout: &OwnedChannelLayout,
+        channel_map: Option<&[c_int]>,
+    ) -> Result<*mut ffi::SwrContext, c_int> {
         let mut ptr: *mut ffi::SwrContext = ptr::null_mut();
         // SAFETY: `swr_in_layout.raw` and `out_layout.raw` are valid initialized `AVChannelLayout`s;
         // `swr_alloc_set_opts2` deep-copies both layouts into the allocated `SwrContext`.
@@ -203,20 +278,19 @@ impl OwnedResampler {
             )
         };
         if rc < 0 || ptr.is_null() {
-            return Err(ffmpeg::Error::from(if rc < 0 {
+            return Err(if rc < 0 {
                 rc
             } else {
                 ffi::AVERROR(ffi::ENOMEM)
-            })
-            .into());
+            });
         }
-        if let Some(ref map) = channel_map {
+        if let Some(map) = channel_map {
             // SAFETY: `map` is boxed on the heap and owned by `Self` until after `swr_free` in `Drop`.
             let rc = unsafe { ffi::swr_set_channel_mapping(ptr, map.as_ptr()) };
             if rc < 0 {
                 // SAFETY: free the partially initialized context on error.
                 unsafe { ffi::swr_free(&mut ptr) };
-                return Err(ffmpeg::Error::from(rc).into());
+                return Err(rc);
             }
         }
         // SAFETY: `ptr` is a freshly allocated `SwrContext`.
@@ -224,8 +298,54 @@ impl OwnedResampler {
         if rc < 0 {
             // SAFETY: free the partially initialized context on error.
             unsafe { ffi::swr_free(&mut ptr) };
-            return Err(ffmpeg::Error::from(rc).into());
+            return Err(rc);
         }
+        Ok(ptr)
+    }
+
+    fn new(
+        in_format: i32,
+        in_layout: OwnedChannelLayout,
+        in_rate: i32,
+        out_layout: OwnedChannelLayout,
+    ) -> Result<Self, EncodeError> {
+        validate_input_sample_rate(in_rate)?;
+        let SwrInputLayout {
+            layout: mut swr_in_layout,
+            mut channel_map,
+            remap_frame_layout: mut remap_input_layout,
+        } = in_layout.to_swr_input()?;
+        let ptr = match Self::alloc_and_init_swr(
+            in_format,
+            in_rate,
+            &swr_in_layout,
+            &out_layout,
+            channel_map.as_deref(),
+        ) {
+            Ok(ptr) => ptr,
+            // Non-front layouts (e.g. `BL+BR`, `SL+SR`, or custom non-front maps) cannot be
+            // downmixed directly by `libswresample` (`swr_init` returns `EINVAL`). Fall back to
+            // remapping input frames to the default layout for `nb_channels` so audio transcodes
+            // without failing.
+            Err(rc) if rc == ffi::AVERROR(ffi::EINVAL) && in_layout.raw.nb_channels > 0 => {
+                let fallback = OwnedChannelLayout::default_for_channels(in_layout.raw.nb_channels);
+                if swr_in_layout.equals_raw(&fallback.raw) && channel_map.is_none() {
+                    return Err(ffmpeg::Error::from(rc).into());
+                }
+                log::warn!(
+                    "libswresample rejected input channel layout ({} ch) with EINVAL; \
+                     remapping input frames to default {}-channel layout",
+                    in_layout.raw.nb_channels,
+                    in_layout.raw.nb_channels,
+                );
+                swr_in_layout = fallback;
+                channel_map = None;
+                remap_input_layout = true;
+                Self::alloc_and_init_swr(in_format, in_rate, &swr_in_layout, &out_layout, None)
+                    .map_err(ffmpeg::Error::from)?
+            }
+            Err(rc) => return Err(ffmpeg::Error::from(rc).into()),
+        };
         Ok(Self {
             ptr,
             in_format,
@@ -273,6 +393,13 @@ impl OwnedResampler {
                     );
                     if rc < 0 {
                         return Err(ffmpeg::Error::from(rc).into());
+                    }
+                    // On FFmpeg 6, `av_frame_ref` copies the legacy `AVFrame::channel_layout`
+                    // bitmask which `swr_convert_frame` prioritizes over `ch_layout`. Clear it
+                    // so libswresample uses the remapped `ch_layout`.
+                    #[cfg(not(ffmpeg_7_0))]
+                    {
+                        (*view.as_mut_ptr()).channel_layout = 0;
                     }
                 }
                 // SAFETY: `view` stays alive in `remapped_view` until after `swr_convert_frame`.
@@ -438,6 +565,13 @@ impl TrackDecoder {
                 "audio source has invalid time base for transcode".into(),
             ));
         }
+        // Reject pathological header sample rates up front (e.g. 1 Hz WAV headers) before
+        // opening the decoder or output file so resampling cannot trigger huge PCM allocations.
+        // SAFETY: `src_params` owns a live `AVCodecParameters`.
+        let declared_rate = unsafe { (*src_params.as_ptr()).sample_rate };
+        if declared_rate != 0 {
+            validate_input_sample_rate(declared_rate)?;
+        }
         if codec::decoder::find(src_params.id()).is_none() {
             return Err(EncodeError::InvalidConfig(format!(
                 "no audio decoder found for codec {:?}",
@@ -452,16 +586,16 @@ impl TrackDecoder {
         }
         let decoder = dec_ctx.decoder().audio()?;
 
-        let min_sample_pts = source
-            .leading_silence_limit_us()
-            .rescale(Rational(1, 1_000_000), ENC_TIME_BASE)
-            .max(0);
+        let min_sample_pts = rescale_clamped(
+            source.leading_silence_limit_us(),
+            Rational(1, 1_000_000),
+            ENC_TIME_BASE,
+        )
+        .max(0);
         let window_end_samples = source
             .window_duration_secs()
-            .map(|d| (d * f64::from(OUT_SAMPLE_RATE)).round() as i64);
-        let active_chapter_end_samples = source
-            .chapter_end_secs()
-            .map(|d| (d * f64::from(OUT_SAMPLE_RATE)).round() as i64);
+            .and_then(seconds_to_samples_48k);
+        let active_chapter_end_samples = source.chapter_end_secs().and_then(seconds_to_samples_48k);
         let last_chapter_seq = source.chapter_seq();
 
         Ok(Self {
@@ -517,7 +651,9 @@ impl TrackDecoder {
             if back.start_pts >= effective_end {
                 self.segments.pop_back();
             } else if back.end_pts() > effective_end {
-                let keep = (effective_end - back.start_pts) as usize;
+                let keep = usize::try_from(i128::from(effective_end) - i128::from(back.start_pts))
+                    .unwrap_or(back.len())
+                    .min(back.len());
                 for ch in &mut back.planes {
                     ch.truncate(keep);
                 }
@@ -532,11 +668,7 @@ impl TrackDecoder {
         if self.eof {
             return Ok(false);
         }
-        let src_max = if output_tb == self.source_time_base {
-            max_pts
-        } else {
-            max_pts.rescale(output_tb, self.source_time_base)
-        };
+        let src_max = rescale_clamped(max_pts, output_tb, self.source_time_base);
         let Some(packet) = self.source.next_until(src_max)? else {
             if self.source.is_exhausted() {
                 self.finish_eof()?;
@@ -591,11 +723,9 @@ impl TrackDecoder {
         let pkt_pts_48k = packet
             .pts()
             .or_else(|| packet.dts())
-            .map(|p| p.rescale(self.source_time_base, ENC_TIME_BASE));
+            .and_then(|p| pts_to_48k(p, self.source_time_base));
         let pkt_dur_48k = if packet.duration() > 0 {
-            packet
-                .duration()
-                .rescale(self.source_time_base, ENC_TIME_BASE)
+            pts_to_48k(packet.duration(), self.source_time_base).unwrap_or(0)
         } else {
             0
         };
@@ -628,7 +758,7 @@ impl TrackDecoder {
             self.active_chapter_end_samples = self
                 .source
                 .chapter_end_secs()
-                .map(|d| (d * f64::from(OUT_SAMPLE_RATE)).round() as i64);
+                .and_then(seconds_to_samples_48k);
         } else if chapter_switched {
             // Contiguous chapter transition: drain and reset the decoder while keeping
             // buffered samples continuous across the seam without zero-padding.
@@ -643,7 +773,7 @@ impl TrackDecoder {
             self.active_chapter_end_samples = self
                 .source
                 .chapter_end_secs()
-                .map(|d| (d * f64::from(OUT_SAMPLE_RATE)).round() as i64);
+                .and_then(seconds_to_samples_48k);
         }
 
         if let Some(p) = pkt_pts_48k {
@@ -691,14 +821,17 @@ impl TrackDecoder {
             // `swr_convert_frame` sees a matching initialized layout on `decoded`.
             unsafe {
                 ffi::av_channel_layout_default(&mut (*decoded.as_mut_ptr()).ch_layout, src_nb_ch);
+                #[cfg(not(ffmpeg_7_0))]
+                {
+                    (*decoded.as_mut_ptr()).channel_layout = 0;
+                }
             }
         }
 
         let frame_pts_48k = decoded
             .pts()
             .or_else(|| decoded.timestamp())
-            .filter(|&p| p != ffi::AV_NOPTS_VALUE)
-            .map(|p| p.rescale(self.source_time_base, ENC_TIME_BASE))
+            .and_then(|p| pts_to_48k(p, self.source_time_base))
             .or(self.last_packet_pts_48k);
 
         let swr_delay = self
@@ -760,19 +893,13 @@ impl TrackDecoder {
         // resampling pre-ringing cannot pull energy from samples past the boundary.
         if let Some(upper_48k) = self.effective_upper_sample_bound()
             && let Some(in_pts_48k) = frame_pts_48k
+            && let Some(max_in) =
+                pre_trim_input_samples(in_pts_48k, upper_48k, src_rate, decoded.samples())
         {
-            if in_pts_48k >= upper_48k {
+            if max_in == 0 {
                 return Ok(());
             }
-            let max_in_samples =
-                ((upper_48k - in_pts_48k) * i64::from(src_rate)) / i64::from(OUT_SAMPLE_RATE);
-            if max_in_samples <= 0 {
-                return Ok(());
-            }
-            let max_in = max_in_samples as usize;
-            if max_in < decoded.samples() {
-                decoded.set_samples(max_in);
-            }
+            decoded.set_samples(max_in);
         }
 
         let out = self
@@ -817,8 +944,15 @@ impl TrackDecoder {
         if keep_start_pts >= keep_end_pts {
             return;
         }
-        let skip = (keep_start_pts - cur) as usize;
-        let end_idx = (keep_end_pts - cur) as usize;
+        let skip = usize::try_from(i128::from(keep_start_pts) - i128::from(cur))
+            .unwrap_or(n)
+            .min(n);
+        let end_idx = usize::try_from(i128::from(keep_end_pts) - i128::from(cur))
+            .unwrap_or(n)
+            .min(n);
+        if skip >= end_idx {
+            return;
+        }
 
         let append_to_back = self
             .segments
@@ -857,7 +991,10 @@ impl TrackDecoder {
             }
             // Discard any stale samples strictly before `start_pts`.
             if front.start_pts < start_pts {
-                let drop_count = ((start_pts - front.start_pts) as usize).min(front.len());
+                let drop_count =
+                    usize::try_from(i128::from(start_pts) - i128::from(front.start_pts))
+                        .unwrap_or(usize::MAX)
+                        .min(front.len());
                 for ch in &mut front.planes {
                     ch.drain(..drop_count);
                 }
@@ -870,8 +1007,11 @@ impl TrackDecoder {
             if front.start_pts >= end_pts {
                 break;
             }
-            let dst_offset = (front.start_pts - start_pts) as usize;
-            let take = ((end_pts - front.start_pts) as usize).min(front.len());
+            let dst_offset =
+                usize::try_from(i128::from(front.start_pts) - i128::from(start_pts)).unwrap_or(0);
+            let take = usize::try_from(i128::from(end_pts) - i128::from(front.start_pts))
+                .unwrap_or(front.len())
+                .min(front.len());
             for (ch, dst_plane) in dst.iter_mut().enumerate().take(self.out_channels) {
                 let q = &mut front.planes[ch];
                 for slot in &mut dst_plane[dst_offset..dst_offset + take] {
@@ -1121,7 +1261,7 @@ impl AudioTranscoder {
         if end_us < 0 {
             return;
         }
-        let end_samples = end_us.rescale(Rational(1, 1_000_000), ENC_TIME_BASE).max(0);
+        let end_samples = rescale_clamped(end_us, Rational(1, 1_000_000), ENC_TIME_BASE).max(0);
         if let Some(primary) = &mut self.primary {
             primary.cap_end_samples(end_samples);
         }
@@ -1134,7 +1274,7 @@ impl AudioTranscoder {
         &mut self,
         max_pts: i64,
     ) -> Result<Option<ffmpeg::Packet>, EncodeError> {
-        let encode_limit_48k = max_pts.rescale(self.output_time_base, ENC_TIME_BASE);
+        let encode_limit_48k = rescale_clamped(max_pts, self.output_time_base, ENC_TIME_BASE);
 
         if self.commentary.is_none() {
             // Single-track primary-only cleanup path: pull packet-by-packet so ready packets
@@ -1381,7 +1521,9 @@ impl AudioTranscoder {
                 if latest_pts <= cur_pts {
                     break;
                 }
-                let valid = (latest_pts - cur_pts).min(self.frame_size as i64) as usize;
+                let valid = latest_pts
+                    .saturating_sub(cur_pts)
+                    .min(self.frame_size as i64) as usize;
                 self.encode_chunk_at(cur_pts, valid)?;
             }
         }
@@ -1588,6 +1730,158 @@ mod tests {
             // Standard stereo output must map FL (-0.25) -> ch0 and FR (+0.75) -> ch1.
             assert!((out.plane::<f32>(0)[64] - (-0.25)).abs() < 1e-4);
             assert!((out.plane::<f32>(1)[64] - 0.75).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn pre_trim_input_samples_handles_extreme_i64_bounds_without_overflow() {
+        // Huge `--end-time 1e10` (4.8e14 samples at 48 kHz) multiplied by src_rate would overflow i64.
+        let end_1e10 = seconds_to_samples_48k(1e10).unwrap();
+        assert_eq!(pre_trim_input_samples(0, end_1e10, 48_000, 1024), None);
+        assert_eq!(pre_trim_input_samples(-1024, i64::MAX, 384_000, 1024), None);
+        assert_eq!(
+            pre_trim_input_samples(i64::MIN / 2, i64::MAX / 2, 48_000, 1024),
+            None
+        );
+
+        // Normal partial trim and past-end drop.
+        assert_eq!(
+            pre_trim_input_samples(1_000, 1_500, 48_000, 1024),
+            Some(500)
+        );
+        assert_eq!(
+            pre_trim_input_samples(1_000, 1_500, 24_000, 1024),
+            Some(250)
+        );
+        assert_eq!(pre_trim_input_samples(1_500, 1_500, 48_000, 1024), Some(0));
+        assert_eq!(pre_trim_input_samples(2_000, 1_500, 48_000, 1024), Some(0));
+
+        // Out-of-range durations and rescaling overflows stay safe.
+        assert_eq!(seconds_to_samples_48k(f64::NAN), None);
+        assert_eq!(seconds_to_samples_48k(f64::INFINITY), None);
+        assert_eq!(seconds_to_samples_48k(1e20), None);
+        assert_eq!(seconds_to_samples_48k(-5.0), Some(0));
+        assert_eq!(pts_to_48k(ffi::AV_NOPTS_VALUE, Rational(1, 1000)), None);
+        assert_eq!(pts_to_48k(i64::MAX, Rational(1, 1)), None);
+        assert_eq!(
+            rescale_clamped(i64::MAX, Rational(1, 1), ENC_TIME_BASE),
+            i64::MAX
+        );
+    }
+
+    #[test]
+    fn owned_resampler_rejects_out_of_range_sample_rates() {
+        for bad_rate in [
+            -48_000,
+            0,
+            1,
+            100,
+            MIN_INPUT_SAMPLE_RATE - 1,
+            MAX_INPUT_SAMPLE_RATE + 1,
+        ] {
+            let in_layout = OwnedChannelLayout::default_for_channels(2);
+            let out_layout = OwnedChannelLayout::default_for_channels(2);
+            let err = OwnedResampler::new(
+                ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32,
+                in_layout,
+                bad_rate,
+                out_layout,
+            )
+            .err()
+            .expect("out-of-range sample rate must be rejected");
+            assert!(
+                matches!(err, EncodeError::InvalidConfig(_)),
+                "rate={bad_rate}: expected InvalidConfig, got {err:?}"
+            );
+        }
+        for ok_rate in [MIN_INPUT_SAMPLE_RATE, 44_100, 48_000, MAX_INPUT_SAMPLE_RATE] {
+            let in_layout = OwnedChannelLayout::default_for_channels(2);
+            let out_layout = OwnedChannelLayout::default_for_channels(2);
+            assert!(
+                OwnedResampler::new(
+                    ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32,
+                    in_layout,
+                    ok_rate,
+                    out_layout,
+                )
+                .is_ok(),
+                "rate={ok_rate} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_resampler_falls_back_on_non_front_channel_layouts() {
+        for (label, layout_spec) in [
+            ("BL+BR", c"BL+BR"),
+            ("SL+SR", c"SL+SR"),
+            ("USR5+USR9", c"USR5+USR9"),
+        ] {
+            for out_ch in [1i32, 2i32] {
+                let out_layout = OwnedChannelLayout::default_for_channels(out_ch);
+                let mut resampler: Option<OwnedResampler> = None;
+                let mut frame = ffmpeg::frame::Audio::empty();
+
+                for iter in 0..3 {
+                    // SAFETY: `frame` is uniquely owned; `av_frame_unref` resets buffers/layout.
+                    unsafe {
+                        ffi::av_frame_unref(frame.as_mut_ptr());
+                        let raw = frame.as_mut_ptr();
+                        (*raw).format = ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as c_int;
+                        (*raw).sample_rate = OUT_SAMPLE_RATE as c_int;
+                        (*raw).nb_samples = 128;
+                        assert_eq!(
+                            ffi::av_channel_layout_from_string(
+                                &mut (*raw).ch_layout,
+                                layout_spec.as_ptr()
+                            ),
+                            0,
+                            "failed to parse layout {label}"
+                        );
+                        assert_eq!(ffi::av_frame_get_buffer(raw, 0), 0);
+                    }
+                    frame.plane_mut::<f32>(0)[..128].fill(0.5);
+                    frame.plane_mut::<f32>(1)[..128].fill(-0.25);
+
+                    // SAFETY: `frame` has initialized `ch_layout`.
+                    let need_new = resampler.as_ref().is_none_or(|swr| {
+                        let raw = unsafe { &*frame.as_ptr() };
+                        !swr.matches(raw.format, raw.sample_rate, &raw.ch_layout)
+                    });
+                    assert_eq!(
+                        need_new,
+                        iter == 0,
+                        "layout={label} out_ch={out_ch}: resampler must match on reuse (iter={iter})"
+                    );
+                    if need_new {
+                        // SAFETY: `frame.ch_layout` is initialized.
+                        let in_layout =
+                            OwnedChannelLayout::copy_from(unsafe { &(*frame.as_ptr()).ch_layout })
+                                .unwrap();
+                        let dst_layout = OwnedChannelLayout::copy_from(&out_layout.raw).unwrap();
+                        resampler = Some(
+                            OwnedResampler::new(
+                                ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32,
+                                in_layout,
+                                OUT_SAMPLE_RATE as i32,
+                                dst_layout,
+                            )
+                            .unwrap_or_else(|e| {
+                                panic!("layout={label} out_ch={out_ch} failed: {e}")
+                            }),
+                        );
+                    }
+                    let out = resampler
+                        .as_mut()
+                        .unwrap()
+                        .convert_frame(Some(&frame))
+                        .unwrap();
+                    assert_eq!(out.samples(), 128);
+                    for ch in 0..out_ch as usize {
+                        assert!(out.plane::<f32>(ch)[..128].iter().all(|s| s.is_finite()));
+                    }
+                }
+            }
         }
     }
 }

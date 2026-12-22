@@ -964,6 +964,17 @@ enum RemainingSegment {
     Lazy(PathBuf),
 }
 
+fn is_headerless_aac(params: &codec::Parameters) -> bool {
+    if params.id() != codec::Id::AAC {
+        return false;
+    }
+    // SAFETY: `params` owns a live `AVCodecParameters`.
+    unsafe {
+        let raw = &*params.as_ptr();
+        raw.extradata.is_null() || raw.extradata_size <= 0
+    }
+}
+
 pub(super) enum AudioPassthrough {
     File(Box<FileAudio>),
     Live(LiveAudio),
@@ -1043,10 +1054,23 @@ impl AudioPassthrough {
 
         match (primary, commentary) {
             (None, None) => Ok(None),
-            (Some(source), None) if !config.audio_cleanup.is_enabled() => Ok(Some(match source {
-                TranscodeSource::File(file) => Self::File(file),
-                TranscodeSource::Live(live) => Self::Live(live),
-            })),
+            (Some(source), None) if !config.audio_cleanup.is_enabled() => {
+                let passthrough = match source {
+                    TranscodeSource::File(file) => Self::File(file),
+                    TranscodeSource::Live(live) => Self::Live(live),
+                };
+                if config.container.is_fragmented() && is_headerless_aac(&passthrough.parameters())
+                {
+                    passthrough.discard();
+                    return Err(EncodeError::InvalidConfig(
+                        "stream-copying ADTS AAC without AudioSpecificConfig into fragmented MP4 \
+                         (fMP4) is unsupported; enable --audio-cleanup to transcode to AAC-LC or \
+                         use --container mp4 or mkv"
+                            .into(),
+                    ));
+                }
+                Ok(Some(passthrough))
+            }
             (primary, commentary) => {
                 let transcoder = AudioTranscoder::open(
                     primary,
@@ -2194,5 +2218,159 @@ mod tests {
                 "expected InvalidConfig for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn headerless_adts_aac_stream_copy_rejected_for_fmp4_without_partial_output() {
+        crate::init();
+        let dir = tempfile::tempdir().unwrap();
+        let adts_path = dir.path().join("stream.aac");
+
+        // Write a tiny valid raw ADTS AAC file (extradata_size == 0 when demuxed).
+        {
+            let mut octx = format::output_as(&adts_path, "adts").unwrap();
+            let aac = ffmpeg::encoder::find(codec::Id::AAC).expect("AAC encoder");
+            let mut enc = codec::context::Context::new_with_codec(aac)
+                .encoder()
+                .audio()
+                .unwrap();
+            enc.set_rate(48_000);
+            enc.set_format(ffmpeg::format::Sample::F32(
+                ffmpeg::format::sample::Type::Planar,
+            ));
+            enc.set_channel_layout(ffmpeg::ChannelLayout::STEREO);
+            enc.set_bit_rate(128_000);
+            enc.set_time_base(Rational(1, 48_000));
+            let mut enc = enc.open().unwrap();
+            {
+                let mut st = octx.add_stream(aac).unwrap();
+                st.set_parameters(&enc);
+                st.set_time_base(Rational(1, 48_000));
+            }
+            octx.write_header().unwrap();
+            let out_tb = octx.stream(0).unwrap().time_base();
+            let mut frame = ffmpeg::frame::Audio::new(
+                ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
+                1024,
+                ffmpeg::ChannelLayout::STEREO,
+            );
+            frame.set_rate(48_000);
+            frame.plane_mut::<f32>(0).fill(0.0);
+            frame.plane_mut::<f32>(1).fill(0.0);
+            let mut pkt = ffmpeg::Packet::empty();
+            for i in 0..4i64 {
+                frame.set_pts(Some(i * 1024));
+                enc.send_frame(&frame).unwrap();
+                while enc.receive_packet(&mut pkt).is_ok() {
+                    pkt.set_stream(0);
+                    pkt.rescale_ts(Rational(1, 48_000), out_tb);
+                    pkt.write_interleaved(&mut octx).unwrap();
+                }
+            }
+            enc.send_eof().unwrap();
+            while enc.receive_packet(&mut pkt).is_ok() {
+                pkt.set_stream(0);
+                pkt.rescale_ts(Rational(1, 48_000), out_tb);
+                pkt.write_interleaved(&mut octx).unwrap();
+            }
+            octx.write_trailer().unwrap();
+        }
+
+        // Verify the fixture indeed demuxes as headerless ADTS AAC.
+        {
+            let ictx = format::input(&adts_path).unwrap();
+            let a_stream = ictx.streams().best(ffmpeg::media::Type::Audio).unwrap();
+            assert!(is_headerless_aac(&a_stream.parameters()));
+        }
+
+        // Stream-copy into fMP4 must fail cleanly with actionable InvalidConfig and no partial file.
+        let rejected_out = dir.path().join("rejected.mp4");
+        let copy_cfg = EncoderConfig {
+            software_only: true,
+            preset: Some("ultrafast".into()),
+            container: crate::output::Container::Mp4Fragmented,
+            audio_source: Some(vec![adts_path.clone()]),
+            ..Default::default()
+        };
+        let err =
+            super::super::VideoEncoder::new(&rejected_out, 64, 32, Rational(30, 1), &copy_cfg)
+                .err()
+                .expect("headerless ADTS AAC stream-copy into fMP4 must be rejected");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, EncodeError::InvalidConfig(_)),
+            "expected InvalidConfig, got {err:?}"
+        );
+        assert!(
+            msg.contains("ADTS") && msg.contains("fMP4") && msg.contains("--audio-cleanup"),
+            "unexpected error message: {msg}"
+        );
+        assert!(
+            !rejected_out.exists(),
+            "rejected fMP4 open must not leave a partial output file behind"
+        );
+
+        // With audio cleanup enabled (transcode to AAC-LC with GLOBAL_HEADER), fMP4 succeeds.
+        let transcoded_out = dir.path().join("transcoded.mp4");
+        let cleanup_cfg = EncoderConfig {
+            audio_cleanup: crate::output::AudioCleanupConfig::standard(),
+            ..copy_cfg
+        };
+        let mut enc =
+            super::super::VideoEncoder::new(&transcoded_out, 64, 32, Rational(30, 1), &cleanup_cfg)
+                .unwrap();
+        reco_core::sink::OutputSink::finish(&mut enc).unwrap();
+        assert!(std::fs::metadata(&transcoded_out).unwrap().len() > 0);
+    }
+
+    #[test]
+    fn low_sample_rate_wav_rejected_before_resampling_without_partial_output() {
+        crate::init();
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("one_hz.wav");
+
+        // Minimal 1 Hz mono 16-bit PCM WAV header + 64 bytes of sample data.
+        let data_len: u32 = 64;
+        let riff_size: u32 = 36 + data_len;
+        let sample_rate: u32 = 1;
+        let channels: u16 = 1;
+        let bits_per_sample: u16 = 16;
+        let block_align: u16 = channels * (bits_per_sample / 8);
+        let byte_rate: u32 = sample_rate * u32::from(block_align);
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(44 + data_len as usize, 0u8);
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        let out_path = dir.path().join("out.mp4");
+        let cfg = EncoderConfig {
+            software_only: true,
+            preset: Some("ultrafast".into()),
+            audio_source: Some(vec![wav_path]),
+            audio_cleanup: crate::output::AudioCleanupConfig::standard(),
+            ..Default::default()
+        };
+        let err = super::super::VideoEncoder::new(&out_path, 64, 32, Rational(30, 1), &cfg)
+            .err()
+            .expect("1 Hz WAV must be rejected before resampling");
+        assert!(
+            matches!(err, EncodeError::InvalidConfig(_)),
+            "expected InvalidConfig, got {err:?}"
+        );
+        assert!(
+            !out_path.exists(),
+            "rejected low-sample-rate open must not leave a partial output file"
+        );
     }
 }

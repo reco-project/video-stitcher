@@ -469,6 +469,12 @@ unsafe impl Send for VideoEncoder {}
 impl Drop for VideoEncoder {
     fn drop(&mut self) {
         if !self.finished {
+            if std::thread::panicking() {
+                log::warn!(
+                    "VideoEncoder dropped during panic unwind without finish() — skipping finalization"
+                );
+                return;
+            }
             log::warn!(
                 "VideoEncoder dropped without calling finish() — output file may be corrupt"
             );
@@ -2267,5 +2273,25 @@ mod tests {
             OutputSink::finish(&mut enc).unwrap();
             assert!(std::fs::metadata(&out_path).unwrap().len() > 0);
         }
+    }
+
+    #[test]
+    fn dropping_unfinished_encoder_during_panic_does_not_abort() {
+        crate::init();
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("panic_unwind.mp4");
+        let cfg = EncoderConfig {
+            software_only: true,
+            preset: Some("ultrafast".into()),
+            ..Default::default()
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _enc = VideoEncoder::new(&out_path, 64, 32, Rational(30, 1), &cfg).unwrap();
+            panic!("simulated upstream panic while VideoEncoder is open");
+        }));
+        assert!(
+            result.is_err(),
+            "panic should unwind cleanly without SIGABRT"
+        );
     }
 }

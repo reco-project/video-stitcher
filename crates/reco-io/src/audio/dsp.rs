@@ -165,7 +165,13 @@ impl BiquadHighPass {
                 let y = self.b0 * x + z1;
                 z1 = self.b1 * x - self.a1 * y + z2;
                 z2 = self.b2 * x - self.a2 * y;
-                *sample = y as f32;
+                if !y.is_finite() || !z1.is_finite() || !z2.is_finite() {
+                    z1 = 0.0;
+                    z2 = 0.0;
+                    *sample = 0.0;
+                } else {
+                    *sample = y.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+                }
             }
             z[0] = z1;
             z[1] = z2;
@@ -1032,5 +1038,46 @@ mod tests {
         }
         assert!(clean_bed.iter().all(|s| s.is_finite()));
         assert!(rms(&clean_bed[512..]) > 0.1);
+    }
+
+    #[test]
+    fn biquad_highpass_and_cleanup_stay_finite_on_extreme_f32_inputs() {
+        let sr = 48_000;
+        let mut hpf = BiquadHighPass::new(120.0, sr, 1).unwrap();
+        let mut extreme: Vec<f32> = (0..64)
+            .map(|i| if i % 2 == 0 { f32::MAX } else { -f32::MAX })
+            .collect();
+        {
+            let mut planes = [extreme.as_mut_slice()];
+            hpf.process_planar(&mut planes);
+        }
+        assert!(
+            extreme.iter().all(|s| s.is_finite()),
+            "BiquadHighPass must never emit +/-Inf on extreme finite inputs"
+        );
+
+        let mut proc = AudioCleanupProcessor::new(AudioCleanupConfig::standard(), sr, 2).unwrap();
+        let mut left: Vec<f32> = (0..64)
+            .map(|i| if i % 2 == 0 { f32::MAX } else { -f32::MAX })
+            .collect();
+        let mut right: Vec<f32> = (0..64)
+            .map(|i| if i % 2 == 0 { -f32::MAX } else { f32::MAX })
+            .collect();
+        {
+            let mut planes = [left.as_mut_slice(), right.as_mut_slice()];
+            proc.process_planar(&mut planes);
+        }
+        assert!(left.iter().all(|s| s.is_finite()));
+        assert!(right.iter().all(|s| s.is_finite()));
+
+        // Subsequent normal audio remains finite.
+        let mut normal_l = sine_wave(1_000.0, 0.2, sr, 2048);
+        let mut normal_r = sine_wave(1_000.0, 0.2, sr, 2048);
+        {
+            let mut planes = [normal_l.as_mut_slice(), normal_r.as_mut_slice()];
+            proc.process_planar(&mut planes);
+        }
+        assert!(normal_l.iter().all(|s| s.is_finite()));
+        assert!(normal_r.iter().all(|s| s.is_finite()));
     }
 }

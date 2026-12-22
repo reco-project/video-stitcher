@@ -162,9 +162,15 @@ impl ProcessingWindow {
             Ok(f as u64)
         };
         let start_frame = to_frames(self.start)?;
+        if !(start_frame as f64 / fps).is_finite() {
+            return Err(ProcessingWindowError::FrameOverflow { fps });
+        }
         let frame_count = match self.end {
             Some(end) => {
                 let end_frame = to_frames(end)?;
+                if !(end_frame as f64 / fps).is_finite() {
+                    return Err(ProcessingWindowError::FrameOverflow { fps });
+                }
                 let count = end_frame.saturating_sub(start_frame);
                 if count == 0 {
                     return Err(ProcessingWindowError::EmptyFrameRange {
@@ -244,13 +250,20 @@ impl ResolvedWindow {
             return Err(ProcessingWindowError::FrameOverflow { fps: camera_fps });
         }
         let start = start_frame as f64 / camera_fps;
+        if !start.is_finite() {
+            return Err(ProcessingWindowError::FrameOverflow { fps: camera_fps });
+        }
         let end = match self.frame_count {
             Some(count) if camera_fps == self.fps => {
                 let end_frame = start_frame
                     .checked_add(count)
                     .filter(|&f| f <= MAX_EXACT_FRAME_INDEX)
                     .ok_or(ProcessingWindowError::FrameOverflow { fps: self.fps })?;
-                Some(end_frame as f64 / self.fps)
+                let end = end_frame as f64 / self.fps;
+                if !end.is_finite() {
+                    return Err(ProcessingWindowError::FrameOverflow { fps: self.fps });
+                }
+                Some(end)
             }
             Some(count) => {
                 let end = start + count as f64 / self.fps;
@@ -415,6 +428,28 @@ mod tests {
         assert!(matches!(
             bounded.audio_window_from_frame(0, 0.0),
             Err(ProcessingWindowError::InvalidFps { .. })
+        ));
+    }
+
+    #[test]
+    fn resolve_rejects_tiny_fps_where_audio_timestamps_overflow_to_inf() {
+        // `1.79e308 * f64::MIN_POSITIVE ≈ 3.98` rounds to frame 4, whose `4.0 / fps` is `+Inf`.
+        let tiny_fps = f64::MIN_POSITIVE;
+        assert!(matches!(
+            ProcessingWindow::until(1.79e308).unwrap().resolve(tiny_fps),
+            Err(ProcessingWindowError::FrameOverflow { .. })
+        ));
+        assert!(matches!(
+            ProcessingWindow::from_start(1.79e308)
+                .unwrap()
+                .resolve(tiny_fps),
+            Err(ProcessingWindowError::FrameOverflow { .. })
+        ));
+
+        let normal = ProcessingWindow::until(1.0).unwrap().resolve(30.0).unwrap();
+        assert!(matches!(
+            normal.audio_window_from_frame(1, 1e-320),
+            Err(ProcessingWindowError::FrameOverflow { .. })
         ));
     }
 }
