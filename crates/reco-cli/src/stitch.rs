@@ -47,6 +47,7 @@ pub struct StitchArgs<'a> {
     pub audio_mute: reco_io::output::AudioMuteControl,
     pub audio_delay: reco_io::output::AudioDelaySync,
     pub audio_cleanup: reco_io::output::AudioCleanupConfig,
+    pub commentary: Option<reco_io::output::CommentaryConfig>,
     pub calibration: &'a str,
     pub output: &'a str,
     pub stream_url: Option<String>,
@@ -341,6 +342,20 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     if let Some(model) = args.model_path {
         protected.push_model(model);
     }
+    if let reco_io::output::AudioMode::External(ref path) = args.audio_source {
+        if let Some(raw) = path.to_str() {
+            protected.push_ffmpeg_path(raw);
+        } else {
+            protected.push_literal(path);
+        }
+    }
+    if let Some(ref comm) = args.commentary {
+        if let Some(raw) = comm.source.to_str() {
+            protected.push_ffmpeg_path(raw);
+        } else {
+            protected.push_literal(&comm.source);
+        }
+    }
     let protected_inputs = protected.files.clone();
     protected.push_source_inputs(args.inputs);
     if let Some(events) = args.events_path {
@@ -435,6 +450,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         audio_mute: args.audio_mute,
         audio_delay: args.audio_delay,
         audio_cleanup: args.audio_cleanup,
+        commentary: args.commentary,
         geometry,
         encoder_name: args.encoder_name,
         encoder_device: args.encoder_device,
@@ -1077,6 +1093,7 @@ mod tests {
             audio_mute: reco_io::output::AudioMuteControl::default(),
             audio_delay: reco_io::output::AudioDelaySync::Auto,
             audio_cleanup: reco_io::output::AudioCleanupConfig::default(),
+            commentary: None,
             calibration: "missing-cal.json",
             output: "missing-out.mp4",
             stream_url: None,
@@ -1542,6 +1559,10 @@ mod tests {
             audio_cleanup,
             audio_highpass,
             audio_level,
+            commentary,
+            commentary_gain_db,
+            commentary_ducking_db,
+            commentary_delay_ms,
             mute_local,
             mute_live,
             audio_delay_ms,
@@ -1594,6 +1615,13 @@ mod tests {
             panic!("expected Stitch subcommand");
         };
         let window = reco_io::ProcessingWindow::from_bounds(start_time, end_time)?;
+        let commentary = input::resolve_commentary(
+            commentary,
+            commentary_gain_db,
+            commentary_ducking_db,
+            commentary_delay_ms,
+        )
+        .map_err(anyhow::Error::msg)?;
         run_stitch(
             StitchArgs {
                 inputs: &inputs,
@@ -1607,6 +1635,7 @@ mod tests {
                     audio_highpass,
                     audio_level,
                 ),
+                commentary,
                 calibration: &calibration,
                 output: &output,
                 stream_url,
@@ -2184,5 +2213,66 @@ mod tests {
                 "failed replay finalization must not emit a sidecar capture manifest"
             );
         }
+    }
+
+    #[test]
+    fn benchmark_json_and_stitch_protect_file_uri_audio_and_reject_concat() {
+        let dir = TestDir::new("audio-file-uri-guard");
+        let (cl, cr, cc) = (dir.join("l.mp4"), dir.join("r.mp4"), dir.join("cal.json"));
+        write_synthetic_video(&cl, 128, 96, 6, 160);
+        write_synthetic_video(&cr, 128, 96, 6, 180);
+        small_stereo_calibration().to_file(&cc).unwrap();
+        let mic = dir.join("mic.wav");
+        std::fs::write(&mic, b"precious-mic-audio").unwrap();
+        let mic_uri = format!("file://{}", mic.display());
+        let out = dir.join("out.mp4");
+        let inputs = vec![cl.to_str().unwrap().into(), cr.to_str().unwrap().into()];
+
+        // 1. `--commentary file:///.../mic.wav` and 9+ nested `file:` prefixes vs `--benchmark-json` must fail without overwriting `mic.wav`.
+        let deep_file_uri = format!("{}{}", "file:".repeat(9), mic.display());
+        for uri in [&mic_uri, &deep_file_uri] {
+            let mut args = base_stitch_args(&inputs);
+            args.calibration = cc.to_str().unwrap();
+            args.output = out.to_str().unwrap();
+            args.commentary = Some(reco_io::output::CommentaryConfig::new(uri));
+            args.benchmark_json_path = Some(mic.to_str().unwrap());
+            (args.width, args.height, args.cpu) = (Some(160), Some(96), true);
+            let err = run_stitch(args, &Arc::new(AtomicBool::new(false))).unwrap_err();
+            assert!(
+                err.to_string().contains("distinct") || err.to_string().contains("collide"),
+                "expected collision error for commentary '{uri}' vs --benchmark-json, got: {err}"
+            );
+            assert_eq!(std::fs::read(&mic).unwrap(), b"precious-mic-audio");
+        }
+
+        // 2. `--audio-source external:file:///.../mic.wav --benchmark-json .../mic.wav` must fail without overwriting.
+        let mut args = base_stitch_args(&inputs);
+        args.calibration = cc.to_str().unwrap();
+        args.output = out.to_str().unwrap();
+        args.audio_source =
+            reco_io::output::AudioMode::External(std::path::PathBuf::from(&mic_uri));
+        args.benchmark_json_path = Some(mic.to_str().unwrap());
+        (args.width, args.height, args.cpu) = (Some(160), Some(96), true);
+        let err = run_stitch(args, &Arc::new(AtomicBool::new(false))).unwrap_err();
+        assert!(
+            err.to_string().contains("distinct") || err.to_string().contains("collide"),
+            "expected collision error for external audio file:// URI vs --benchmark-json, got: {err}"
+        );
+        assert_eq!(std::fs::read(&mic).unwrap(), b"precious-mic-audio");
+
+        // 3. Compound `concat:` audio input is rejected cleanly without touching `mic.wav`.
+        let mut args = base_stitch_args(&inputs);
+        args.calibration = cc.to_str().unwrap();
+        args.output = out.to_str().unwrap();
+        args.audio_source = reco_io::output::AudioMode::External(std::path::PathBuf::from(
+            format!("concat:{}", mic.display()),
+        ));
+        (args.width, args.height, args.cpu) = (Some(160), Some(96), true);
+        let err = run_stitch(args, &Arc::new(AtomicBool::new(false))).unwrap_err();
+        assert!(
+            err.to_string().contains("protocol"),
+            "expected protocol rejection for concat: audio source, got: {err}"
+        );
+        assert_eq!(std::fs::read(&mic).unwrap(), b"precious-mic-audio");
     }
 }

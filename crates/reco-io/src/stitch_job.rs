@@ -52,7 +52,7 @@ use crate::ffmpeg::ColorMetadata;
 use crate::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
 use crate::output::{
     AudioCleanupConfig, AudioDelaySync, AudioMode, AudioMuteControl, BitDepth, BitDepthPolicy,
-    Codec, Container, Quality, ToneMapPolicy,
+    Codec, CommentaryConfig, Container, Quality, ToneMapPolicy,
 };
 use crate::source::{OpenedSource, SourceOpenOptions, SourceSpec};
 use crate::stacked_video::encoder::{PreparedStackedEncoder, StackedEncoderConfig};
@@ -101,9 +101,12 @@ impl StitchInput {
     }
 
     fn audio_paths(&self, mode: &AudioMode) -> Option<Vec<PathBuf>> {
-        match self {
-            Self::Spec(spec) => spec.audio_file_paths(mode),
-            Self::Supplied(_) => None,
+        match mode {
+            AudioMode::External(path) => Some(vec![path.clone()]),
+            _ => match self {
+                Self::Spec(spec) => spec.audio_file_paths(mode),
+                Self::Supplied(_) => None,
+            },
         }
     }
 
@@ -113,12 +116,16 @@ impl StitchInput {
         offset: Option<i64>,
         audio: &AudioMode,
     ) -> Result<(), StitchError> {
-        if let AudioMode::CopyFrom(cam) = audio
-            && *cam >= self.camera_count()
-        {
-            return Err(StitchError::Other(
-                "audio camera index exceeds the input count".into(),
-            ));
+        match audio {
+            AudioMode::CopyFrom(cam) if *cam >= self.camera_count() => {
+                return Err(StitchError::Other(
+                    "audio camera index exceeds the input count".into(),
+                ));
+            }
+            AudioMode::External(path) => {
+                crate::output::validate_audio_source_path(path).map_err(StitchError::Other)?;
+            }
+            _ => {}
         }
         match self {
             Self::Spec(spec) => {
@@ -149,7 +156,7 @@ impl StitchInput {
                                 "live camera sources do not support start times or frame sync offsets".into(),
                             ));
                         }
-                        if !matches!(audio, AudioMode::Disabled) {
+                        if matches!(audio, AudioMode::CopyFrom(_)) {
                             return Err(StitchError::Other(
                                 "live camera sources deliver images only; source audio copying is unavailable".into(),
                             ));
@@ -169,7 +176,7 @@ impl StitchInput {
                         "supplied sources own seeking and synchronization; job start time and frame sync offsets are unavailable".into(),
                     ));
                 }
-                if !matches!(audio, AudioMode::Disabled) {
+                if matches!(audio, AudioMode::CopyFrom(_)) {
                     return Err(StitchError::Other(
                         "supplied FrameSource delivers images only; source audio copying is unavailable".into(),
                     ));
@@ -202,7 +209,7 @@ impl StitchInput {
                     .with_interrupted(interrupted.clone())
                     .with_audio_camera(match audio {
                         AudioMode::CopyFrom(c) => Some(*c),
-                        AudioMode::Disabled => None,
+                        AudioMode::External(_) | AudioMode::Disabled => None,
                     });
                 #[cfg(feature = "gpu")]
                 let opts = match gpu {
@@ -339,6 +346,8 @@ pub struct StitchConfig {
     pub audio_delay: AudioDelaySync,
     /// Optional real-time audio cleanup DSP (high-pass wind filter and/or loudness leveler).
     pub audio_cleanup: AudioCleanupConfig,
+    /// Optional external commentary audio track mixed over primary audio with auto-ducking.
+    pub commentary: Option<CommentaryConfig>,
     /// Output dimensions, pose, or spherical chart.
     pub geometry: OutputGeometry,
     /// Explicit FFmpeg encoder name (e.g. `"h264_nvenc"`, `"libx264"`).
@@ -575,6 +584,9 @@ pub(crate) fn run_stitch_job_with_low_latency(
         .audio_cleanup
         .validate()
         .map_err(StitchError::Other)?;
+    if let Some(ref comm) = config.commentary {
+        comm.validate().map_err(StitchError::Other)?;
+    }
 
     crate::init();
     let start = Instant::now();
@@ -748,9 +760,10 @@ pub(crate) fn run_stitch_job_with_low_latency(
 
     let live_audio = opened.audio();
     let live_audio_handle = live_audio.clone();
+    let is_live_source = opened.is_live();
     let audio_camera_fps = match audio_mode {
         AudioMode::CopyFrom(c) => opened.camera_fps(c).unwrap_or(fps),
-        AudioMode::Disabled => fps,
+        AudioMode::External(_) | AudioMode::Disabled => fps,
     };
     let file_source = opened.is_seekable();
     let stream_codecs_tracker = opened.stream_codecs_tracker();
@@ -792,21 +805,9 @@ pub(crate) fn run_stitch_job_with_low_latency(
         }
         let audio_window =
             resolved_window.audio_window_from_frame(audio_start_frame, audio_camera_fps)?;
-        let audio_delay_secs = config
-            .audio_delay
-            .resolved_offset_ms(0.0, true)
-            .map_err(StitchError::Other)?
-            / 1000.0;
-        if !config.audio_mute.is_local_muted()
-            && let (Some(slot), Some(paths)) = (staged_audio_out, audio_source.as_ref())
-        {
-            *slot = Some(StagedAudioSource {
-                paths: paths.clone(),
-                window: audio_window,
-                delay_secs: audio_delay_secs,
-                cleaned: config.audio_cleanup.is_enabled(),
-            });
-        }
+        let commentary_window = resolved_window.audio_window_from_frame(start_frame, fps)?;
+        let audio_is_co_clocked = !is_live_source || !matches!(audio_mode, AudioMode::External(_));
+        let commentary_is_co_clocked = !is_live_source;
 
         let network_egress = config.stream_url.is_some()
             || crate::output::is_network_destination(&output)
@@ -815,7 +816,7 @@ pub(crate) fn run_stitch_job_with_low_latency(
                     || crate::output::is_network_destination(&r.path)
             });
 
-        let enc_config = EncoderConfig {
+        let mut enc_config = EncoderConfig {
             encoder_name: config.encoder_name.clone(),
             device: config.encoder_device.clone(),
             software_only: config.cpu_stitch,
@@ -825,9 +826,14 @@ pub(crate) fn run_stitch_job_with_low_latency(
             preset: config.preset.clone(),
             audio_source,
             audio_window,
+            commentary_window,
             audio_mute: config.audio_mute.clone(),
             audio_delay: config.audio_delay,
             audio_cleanup: config.audio_cleanup,
+            commentary: config.commentary.clone(),
+            pipeline_delay_ms: 0.0,
+            audio_is_co_clocked,
+            commentary_is_co_clocked,
             container,
             gop_size: config
                 .stream_url
@@ -850,7 +856,7 @@ pub(crate) fn run_stitch_job_with_low_latency(
 
         // Open both primary and replay codecs in memory before creating or truncating any output file
         // and before sampling GPU/RAM headroom for lookahead admission.
-        let prepared_primary = VideoEncoder::prepare_rendered_with_audio(
+        let mut prepared_primary = VideoEncoder::prepare_rendered_with_audio(
             &output,
             enc_w,
             enc_h,
@@ -1003,10 +1009,34 @@ pub(crate) fn run_stitch_job_with_low_latency(
         }
 
         let pipeline_delay_ms = session.pipeline_delay_ms(fps);
+        enc_config.pipeline_delay_ms = pipeline_delay_ms;
         let resolved_audio_offset_ms = config
             .audio_delay
-            .resolved_offset_ms(pipeline_delay_ms, true)
+            .resolved_offset_ms(pipeline_delay_ms, audio_is_co_clocked)
             .map_err(StitchError::Other)?;
+        if !config.audio_mute.is_local_muted()
+            && let Some(slot) = staged_audio_out
+        {
+            if let Some(paths) = enc_config.audio_source.as_ref() {
+                *slot = Some(StagedAudioSource {
+                    paths: paths.clone(),
+                    window: audio_window,
+                    delay_secs: resolved_audio_offset_ms / 1000.0,
+                    cleaned: config.audio_cleanup.is_enabled() || config.commentary.is_some(),
+                });
+            } else if let Some(ref comm) = config.commentary {
+                let resolved_comm_ms = comm
+                    .delay
+                    .resolved_offset_ms(pipeline_delay_ms, commentary_is_co_clocked)
+                    .map_err(StitchError::Other)?;
+                *slot = Some(StagedAudioSource {
+                    paths: vec![comm.source.clone()],
+                    window: audio_window,
+                    delay_secs: resolved_comm_ms / 1000.0,
+                    cleaned: true,
+                });
+            }
+        }
         if let Some(ref live_audio_ctrl) = live_audio_handle {
             live_audio_ctrl
                 .configure_for_delay_ms(pipeline_delay_ms + resolved_audio_offset_ms.abs());
@@ -1020,6 +1050,11 @@ pub(crate) fn run_stitch_job_with_low_latency(
                 config.audio_delay,
             );
         }
+        // Open and validate audio routing, commentary mixing, and container compatibility with the
+        // finalized `pipeline_delay_ms` before creating or truncating any output file.
+        prepared_primary
+            .prepare_audio(&output, &enc_config)
+            .map_err(|e| StitchError::Encoder(e.into_sink_init_error()))?;
 
         if file_source && start_frame > 0 {
             source.seek_exact(start_frame)?;
@@ -1444,6 +1479,26 @@ fn validate_paths(
     }
     if let CalibrationInput::File(path) = calibration {
         sources.push(path.clone());
+    }
+    if let Some(AudioMode::External(ref path)) = config.audio {
+        crate::output::validate_audio_source_path(path).map_err(StitchError::Other)?;
+        if !crate::output::is_network_destination(path) {
+            sources.extend(
+                crate::output::local_ffmpeg_path_variants(path)
+                    .into_iter()
+                    .map(Path::to_path_buf),
+            );
+        }
+    }
+    if let Some(ref comm) = config.commentary {
+        crate::output::validate_audio_source_path(&comm.source).map_err(StitchError::Other)?;
+        if !crate::output::is_network_destination(&comm.source) {
+            sources.extend(
+                crate::output::local_ffmpeg_path_variants(&comm.source)
+                    .into_iter()
+                    .map(Path::to_path_buf),
+            );
+        }
     }
 
     // Check collisions first (after stripping any `file:` prefixes) so aliasing an input,

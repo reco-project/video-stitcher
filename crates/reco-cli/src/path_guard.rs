@@ -60,10 +60,22 @@ impl ProtectedPaths {
         {
             self.push_ffmpeg_path_inner(inner, depth + 1);
         } else if let Some(rest) = strip_prefix_icase(raw, "file:") {
-            if let Some(local) = rfc8089_local_path(rest) {
-                self.push_unique_file(PathBuf::from(local));
+            // Strip arbitrary-depth nested `file:` / `file:///` prefixes iteratively so the
+            // guard always matches `reco_io::output::local_ffmpeg_path` without a depth gap.
+            let mut cur = rest;
+            loop {
+                if let Some(local) = rfc8089_local_path(cur) {
+                    self.push_unique_file(PathBuf::from(local));
+                }
+                if let Some(next) = strip_prefix_icase(cur, "file:") {
+                    self.push_unique_file(PathBuf::from(cur));
+                    cur = next;
+                } else {
+                    break;
+                }
             }
-            self.push_ffmpeg_path_inner(rest, depth + 1);
+            self.push_unique_file(reco_io::output::local_ffmpeg_path(Path::new(raw)).to_path_buf());
+            self.push_ffmpeg_path_inner(cur, depth + 1);
         }
     }
 

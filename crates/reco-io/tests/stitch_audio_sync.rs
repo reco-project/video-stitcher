@@ -12,7 +12,8 @@ use common::fixtures::stereo_calibration;
 use reco_core::calibration::{Calibration, FrameSync};
 use reco_io::ffmpeg::decoder::VideoDecoder;
 use reco_io::output::{
-    AudioCleanupConfig, AudioDelaySync, AudioMode, AudioMuteControl, Container, Quality,
+    AudioCleanupConfig, AudioDelaySync, AudioMode, AudioMuteControl, CommentaryConfig, Container,
+    Quality,
 };
 use reco_io::{
     OutputGeometry, ProcessingWindow, SourceSpec, StitchConfig, StitchHooks, run_stitch_job,
@@ -2055,4 +2056,1122 @@ fn audio_cleanup_preserves_opening_priming_combined_fmp4_delay_and_flushes_silen
         contig_peak > 0.2,
         "contiguous PCM chapter 2 opening 12 ms burst was dropped across seam (peak={contig_peak:.4})"
     );
+}
+
+#[test]
+fn external_audio_stream_copy_cleanup_and_collision_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    // Video cameras carry 440 Hz; external audio carries 30 Hz wind + 1500 Hz tone.
+    let cam = dir.path().join("cam.mp4");
+    fixture_with_rate(&cam, "64x64", "30", 2, "0.3*sin(2*PI*440*t)");
+
+    let ext_audio = dir.path().join("ext_mic.m4a");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.45*sin(2*PI*30*t)+0.25*sin(2*PI*1500*t):s=48000:d=2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ])
+        .arg(&ext_audio)
+        .output()
+        .expect("external audio fixture");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let decode_mono = |p: &Path| -> Vec<f32> {
+        let dec = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(p)
+            .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"])
+            .output()
+            .expect("decode mono");
+        assert!(dec.status.success());
+        dec.stdout
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+
+    // 1. Default stream copy routes external audio untouched (30 Hz + 1500 Hz present, 440 Hz absent).
+    let copy_out = dir.path().join("external_copy.mp4");
+    run_stitch_job(
+        SourceSpec::stereo_files(cam.clone(), cam.clone()).into(),
+        cal_with_offset(10).into(),
+        &copy_out,
+        base_config(AudioMode::External(ext_audio.clone())),
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+    let copy_pcm = decode_mono(&copy_out);
+    assert!(copy_pcm.len() >= 48_000);
+    let mid = &copy_pcm[12_000..44_000];
+    let copy_30 = tone_amplitude_at_hz(mid, 48_000.0, 30.0);
+    let copy_440 = tone_amplitude_at_hz(mid, 48_000.0, 440.0);
+    let copy_1500 = tone_amplitude_at_hz(mid, 48_000.0, 1_500.0);
+    assert!(
+        copy_30 > 0.30 && copy_1500 > 0.15 && copy_440 < 0.03,
+        "external stream copy expected 30Hz+1500Hz only, got 30Hz={copy_30:.4}, 440Hz={copy_440:.4}, 1500Hz={copy_1500:.4}"
+    );
+
+    // 2. With wind high-pass cleanup enabled, 30 Hz is attenuated while 1500 Hz passes cleanly.
+    let clean_out = dir.path().join("external_cleaned.mp4");
+    run_stitch_job(
+        SourceSpec::stereo_files(cam.clone(), cam.clone()).into(),
+        cal_with_offset(0).into(),
+        &clean_out,
+        StitchConfig {
+            audio_cleanup: AudioCleanupConfig::wind_default(),
+            ..base_config(AudioMode::External(ext_audio.clone()))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+    let clean_pcm = decode_mono(&clean_out);
+    let clean_mid = &clean_pcm[24_000..72_000.min(clean_pcm.len())];
+    let clean_30 = tone_amplitude_at_hz(clean_mid, 48_000.0, 30.0);
+    let clean_1500 = tone_amplitude_at_hz(clean_mid, 48_000.0, 1_500.0);
+    let atten_db = 20.0 * (clean_30.max(1e-6) / copy_30).log10();
+    assert!(
+        atten_db < -15.0 && clean_1500 > 0.15,
+        "expected external cleanup to attenuate 30Hz >15 dB and keep 1500Hz, got atten={atten_db:.2} dB, 1500Hz={clean_1500:.4}"
+    );
+
+    // 3. Collision guard rejects output aliasing external audio or commentary without touching source.
+    let ext_bytes_before = std::fs::read(&ext_audio).unwrap();
+    let err = run_stitch_job(
+        SourceSpec::stereo_files(cam.clone(), cam.clone()).into(),
+        cal_with_offset(0).into(),
+        &ext_audio,
+        base_config(AudioMode::External(ext_audio.clone())),
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("distinct"),
+        "expected collision guard error for external audio, got: {err}"
+    );
+    assert_eq!(std::fs::read(&ext_audio).unwrap(), ext_bytes_before);
+
+    let err_comm = run_stitch_job(
+        SourceSpec::stereo_files(cam.clone(), cam).into(),
+        cal_with_offset(0).into(),
+        &ext_audio,
+        StitchConfig {
+            commentary: Some(CommentaryConfig::new(&ext_audio)),
+            ..base_config(AudioMode::Disabled)
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err_comm.to_string().contains("distinct"),
+        "expected collision guard error for commentary source, got: {err_comm}"
+    );
+    assert_eq!(std::fs::read(&ext_audio).unwrap(), ext_bytes_before);
+}
+
+#[test]
+fn commentary_mixing_ducks_bed_recovers_on_pause_supports_delay_and_commentary_only() {
+    let dir = tempfile::tempdir().unwrap();
+    // Primary bed: 3.0 s of steady 440 Hz tone at 0.25 amplitude.
+    let cam = dir.path().join("bed_440.mp4");
+    fixture_with_rate(&cam, "64x64", "30", 3, "0.25*sin(2*PI*440*t)");
+
+    // Commentary: 1.0 s of 1500 Hz tone at 0.30 amplitude (built-in pcm_s16le WAV).
+    let comm_wav = dir.path().join("comm_1500.wav");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.30*sin(2*PI*1500*t):s=48000:d=1",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&comm_wav)
+        .output()
+        .expect("commentary wav");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let decode_mono = |p: &Path| -> Vec<f32> {
+        let dec = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(p)
+            .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"])
+            .output()
+            .expect("decode mono");
+        assert!(dec.status.success());
+        dec.stdout
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+
+    // 1. Primary + Commentary starting at t=0.0 s (active 0..1 s, then commentary ends and bed recovers 1..3 s).
+    let mixed_out = dir.path().join("mixed_duck.mp4");
+    let mut comm_cfg = CommentaryConfig::new(&comm_wav);
+    comm_cfg.ducking_db = -12.0;
+    run_stitch_job(
+        SourceSpec::stereo_files(cam.clone(), cam.clone()).into(),
+        cal_with_offset(0).into(),
+        &mixed_out,
+        StitchConfig {
+            commentary: Some(comm_cfg),
+            ..base_config(AudioMode::CopyFrom(0))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+    let mixed = decode_mono(&mixed_out);
+    assert!(
+        mixed.len() >= 120_000,
+        "mixed audio too short: {} samples",
+        mixed.len()
+    );
+
+    // During active commentary [0.3..0.8 s]: 440 Hz bed ducked > 6 dB, 1500 Hz commentary clearly present.
+    let active_win = &mixed[14_400..38_400];
+    let bed_active = tone_amplitude_at_hz(active_win, 48_000.0, 440.0);
+    let comm_active = tone_amplitude_at_hz(active_win, 48_000.0, 1_500.0);
+
+    // After commentary ends [1.8..2.6 s]: 440 Hz bed recovered near full 0.25 amplitude, 1500 Hz gone.
+    let rec_win = &mixed[86_400..120_000];
+    let bed_recovered = tone_amplitude_at_hz(rec_win, 48_000.0, 440.0);
+    let comm_after = tone_amplitude_at_hz(rec_win, 48_000.0, 1_500.0);
+
+    let duck_db = 20.0 * (bed_active.max(1e-6) / bed_recovered.max(1e-6)).log10();
+    assert!(
+        duck_db < -6.0,
+        "expected bed ducked > 6 dB under commentary, got {duck_db:.2} dB (active={bed_active:.4}, rec={bed_recovered:.4})"
+    );
+    assert!(
+        comm_active > 0.15 && comm_after < 0.02,
+        "expected 1500 Hz commentary during [0..1s] only, got active={comm_active:.4}, after={comm_after:.4}"
+    );
+    assert!(
+        bed_recovered > 0.18,
+        "expected 440 Hz bed to recover near 0.25 after commentary ends, got {bed_recovered:.4}"
+    );
+
+    // 2. Delayed commentary (+500 ms) over primary bed starting at 0 ms:
+    // [0.05..0.35 s] has unducked bed (zero leading silence), [0.8..1.3 s] has ducked bed + commentary.
+    let delayed_comm_out = dir.path().join("delayed_comm_mixed.mp4");
+    let mut delayed_comm = CommentaryConfig::new(&comm_wav);
+    delayed_comm.ducking_db = -12.0;
+    delayed_comm.delay = AudioDelaySync::ManualMs(500.0);
+    run_stitch_job(
+        SourceSpec::stereo_files(cam.clone(), cam.clone()).into(),
+        cal_with_offset(0).into(),
+        &delayed_comm_out,
+        StitchConfig {
+            commentary: Some(delayed_comm),
+            ..base_config(AudioMode::CopyFrom(0))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+    let d_pcm = decode_mono(&delayed_comm_out);
+    assert!(d_pcm.len() >= 96_000);
+    let pre_comm = &d_pcm[4_800..16_800]; // 0.1..0.35 s
+    let mid_comm = &d_pcm[38_400..62_400]; // 0.8..1.3 s
+    let pre_bed = tone_amplitude_at_hz(pre_comm, 48_000.0, 440.0);
+    let pre_1500 = tone_amplitude_at_hz(pre_comm, 48_000.0, 1_500.0);
+    let mid_bed = tone_amplitude_at_hz(mid_comm, 48_000.0, 440.0);
+    let mid_1500 = tone_amplitude_at_hz(mid_comm, 48_000.0, 1_500.0);
+    let delayed_duck_db = 20.0 * (mid_bed.max(1e-6) / pre_bed.max(1e-6)).log10();
+    assert!(
+        pre_bed > 0.18 && pre_1500 < 0.02,
+        "pre-commentary window must keep full bed without commentary, got bed={pre_bed:.4}, 1500Hz={pre_1500:.4}"
+    );
+    assert!(
+        delayed_duck_db < -6.0 && mid_1500 > 0.15,
+        "delayed commentary window must duck bed (>6 dB) and play commentary, got duck={delayed_duck_db:.2} dB, 1500Hz={mid_1500:.4}"
+    );
+
+    // 3. Commentary-only (`AudioMode::Disabled` + `CommentaryConfig`): clean 48 kHz AAC-LC output.
+    let comm_only_out = dir.path().join("commentary_only.mp4");
+    run_stitch_job(
+        SourceSpec::stereo_files(cam.clone(), cam).into(),
+        cal_with_offset(0).into(),
+        &comm_only_out,
+        StitchConfig {
+            commentary: Some(CommentaryConfig::new(&comm_wav)),
+            ..base_config(AudioMode::Disabled)
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+    let ictx = ffmpeg_next::format::input(&comm_only_out).unwrap();
+    let audio_stream = ictx
+        .streams()
+        .best(ffmpeg_next::media::Type::Audio)
+        .expect("commentary-only output must have audio stream");
+    let params = audio_stream.parameters();
+    assert_eq!(params.id(), ffmpeg_next::codec::Id::AAC);
+    // SAFETY: `params` owns a live `AVCodecParameters`.
+    let sample_rate = unsafe { (*params.as_ptr()).sample_rate };
+    assert_eq!(sample_rate, 48_000);
+    let only_pcm = decode_mono(&comm_only_out);
+    assert!(only_pcm.len() >= 36_000);
+    let only_1500 = tone_amplitude_at_hz(&only_pcm[4_800..36_000], 48_000.0, 1_500.0);
+    let only_440 = tone_amplitude_at_hz(&only_pcm[4_800..36_000], 48_000.0, 440.0);
+    assert!(
+        only_1500 > 0.15 && only_440 < 0.02,
+        "commentary-only output expected 1500 Hz only, got 1500Hz={only_1500:.4}, 440Hz={only_440:.4}"
+    );
+}
+
+#[test]
+fn pipeline_delay_ms_auto_aligns_external_and_commentary_audio_on_live_sources() {
+    use reco_core::sink::{OutputFrame, OutputSink, PixelFormat};
+    use reco_core::source::{
+        FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo, StreamLayout, Yuv420pData,
+    };
+    use reco_io::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
+
+    let dir = tempfile::tempdir().unwrap();
+    // 2.0 s audio starting with 1 kHz tone immediately at t=0.
+    let tone_wav = dir.path().join("tone_at_0.wav");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.45*sin(2*PI*1000*t):s=48000:d=2",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&tone_wav)
+        .output()
+        .expect("tone wav");
+    assert!(out.status.success());
+
+    let decode_mono_timeline = |p: &Path| -> Vec<f32> {
+        let dec = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(p)
+            .args([
+                "-vn",
+                "-af",
+                "aresample=async=1:first_pts=0",
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ])
+            .output()
+            .expect("decode mono timeline");
+        assert!(dec.status.success());
+        dec.stdout
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+
+    let first_audio_pts_secs = |p: &Path| -> f64 {
+        let mut ictx = ffmpeg_next::format::input(p).unwrap();
+        let stream = ictx
+            .streams()
+            .best(ffmpeg_next::media::Type::Audio)
+            .expect("audio stream");
+        let (idx, tb) = (stream.index(), stream.time_base());
+        ictx.packets()
+            .filter(|(s, _)| s.index() == idx)
+            .filter_map(|(_, pkt)| pkt.pts().map(|pts| pts as f64 * tb.0 as f64 / tb.1 as f64))
+            .next()
+            .expect("at least one audio packet")
+    };
+
+    // 1. Standalone VideoEncoder with `audio_is_co_clocked = false` and `pipeline_delay_ms = 500.0`:
+    // `AudioDelaySync::Auto` automatically delays external audio by +500 ms.
+    let enc_out = dir.path().join("standalone_auto_delay.mp4");
+    let cfg = EncoderConfig {
+        encoder_name: Some("libx264".into()),
+        preset: Some("ultrafast".into()),
+        audio_source: Some(vec![tone_wav.clone()]),
+        audio_delay: AudioDelaySync::Auto,
+        audio_cleanup: AudioCleanupConfig::wind_default(),
+        pipeline_delay_ms: 500.0,
+        audio_is_co_clocked: false,
+        ..Default::default()
+    };
+    let mut enc = VideoEncoder::open_rendered(&enc_out, 64, 64, (30, 1), &cfg).unwrap();
+    let rgba = vec![128u8; 64 * 64 * 4];
+    for idx in 0..60u64 {
+        let frame = OutputFrame {
+            data: &rgba,
+            width: 64,
+            height: 64,
+            format: PixelFormat::Rgba8,
+            pts_us: Some((idx as i64 * 1_000_000) / 30),
+        };
+        enc.consume(frame).unwrap();
+    }
+    enc.finish().unwrap();
+
+    let enc_first_pts = first_audio_pts_secs(&enc_out);
+    assert!(
+        (enc_first_pts - 0.5).abs() < 0.06,
+        "standalone Auto delay expected first audio packet near +0.5s, got {enc_first_pts:.3}s"
+    );
+    let pcm = decode_mono_timeline(&enc_out);
+    assert!(pcm.len() >= 64_000, "pcm len {}", pcm.len());
+    let early_peak = pcm[..19_200].iter().fold(0.0f32, |m, &s| m.max(s.abs())); // 0..400 ms
+    let late_amp = tone_amplitude_at_hz(&pcm[28_800..60_000], 48_000.0, 1_000.0); // 600..1250 ms
+    assert!(
+        early_peak < 0.02 && late_amp > 0.25,
+        "standalone Auto delay with pipeline_delay_ms=500 expected silence <400ms and tone >600ms, got early_peak={early_peak:.4}, late_amp={late_amp:.4}"
+    );
+
+    // 2. Live lookahead Session via `run_stitch_job`: synthetic live FrameSource (30 fps, 60 frames)
+    // with `lookahead_secs = 0.5` (15 frames -> pipeline_delay_ms = 500.0) + `CommentaryConfig::delay = Auto`
+    // auto-aligns independent commentary by +500 ms!
+    struct LiveMockSource {
+        frame: u64,
+        total: u64,
+    }
+    impl FrameSource for LiveMockSource {
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            if self.frame >= self.total {
+                return Ok(None);
+            }
+            let pts_us = (self.frame as i64 * 1_000_000) / 30;
+            self.frame += 1;
+            let plane = Arc::new(Yuv420pData {
+                size: (64, 64),
+                y: vec![128u8; 64 * 64],
+                u: vec![128u8; 32 * 32],
+                v: vec![128u8; 32 * 32],
+            });
+            Ok(Some(SourceFrame {
+                images: FrameSet::Yuv420p(vec![Arc::clone(&plane), plane]),
+                pts_us: Some(pts_us),
+                capture: None,
+            }))
+        }
+        fn info(&self) -> SourceInfo {
+            SourceInfo {
+                layout: StreamLayout::separate(vec![(64, 64), (64, 64)]),
+                fps: 30.0,
+                fps_rational: Some((30, 1)),
+                total_frames: None,
+            }
+        }
+        fn is_live(&self) -> bool {
+            true
+        }
+    }
+
+    let live_out = dir.path().join("live_lookahead_auto_delay.mp4");
+    let mut live_cfg = base_config(AudioMode::Disabled);
+    live_cfg.lookahead_secs = 0.5;
+    live_cfg.lookahead_policy = reco_core::session::LookaheadPolicy::InMemory;
+    live_cfg.commentary = Some(CommentaryConfig::new(&tone_wav));
+
+    run_stitch_job(
+        reco_io::StitchInput::supplied(LiveMockSource {
+            frame: 0,
+            total: 60,
+        }),
+        cal_with_offset(0).into(),
+        &live_out,
+        live_cfg,
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+
+    let live_first_pts = first_audio_pts_secs(&live_out);
+    assert!(
+        (live_first_pts - 0.5).abs() < 0.06,
+        "live lookahead session expected first commentary packet near +0.5s, got {live_first_pts:.3}s"
+    );
+    let live_pcm = decode_mono_timeline(&live_out);
+    assert!(live_pcm.len() >= 64_000, "live pcm len {}", live_pcm.len());
+    let live_early = live_pcm[..19_200]
+        .iter()
+        .fold(0.0f32, |m, &s| m.max(s.abs()));
+    let live_late = tone_amplitude_at_hz(&live_pcm[28_800..60_000], 48_000.0, 1_000.0);
+    assert!(
+        live_early < 0.02 && live_late > 0.25,
+        "live lookahead session (500 ms pipeline delay) expected Auto commentary silence <400ms and tone >600ms, got early={live_early:.4}, late={live_late:.4}"
+    );
+}
+
+#[test]
+fn external_audio_http_url_error_redacts_credentials_and_query_string() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use reco_io::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
+
+    let dir = tempfile::tempdir().unwrap();
+    let video_only = dir.path().join("video_only.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:r=30:d=0.5",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&video_only)
+        .status()
+        .expect("generate video-only mp4");
+    assert!(status.success());
+    let payload = Arc::new(std::fs::read(&video_only).unwrap());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload_srv = Arc::clone(&payload);
+    let server = std::thread::spawn(move || {
+        // Serve up to 2 HTTP requests (FFmpeg may issue a probe/range request).
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let is_head = req.starts_with("HEAD ");
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_srv.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            if !is_head {
+                let _ = stream.write_all(&payload_srv);
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let url = format!("http://user:s3cr3tpass@{addr}/clip.mp4?token=supersecret_tok");
+    let out_path = dir.path().join("out.mp4");
+    let cfg = EncoderConfig {
+        encoder_name: Some("libx264".into()),
+        preset: Some("ultrafast".into()),
+        commentary: Some(CommentaryConfig::new(&url)),
+        ..Default::default()
+    };
+    let err = match VideoEncoder::open_rendered(&out_path, 64, 64, (30, 1), &cfg) {
+        Ok(_) => panic!("video-only commentary URL must fail"),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("contains no audio stream"),
+        "expected missing audio stream error, got: {msg}"
+    );
+    assert!(
+        msg.contains("<redacted>"),
+        "expected redacted URL marker, got: {msg}"
+    );
+    assert!(
+        !msg.contains("s3cr3tpass") && !msg.contains("supersecret_tok"),
+        "error message leaked credentials or query string: {msg}"
+    );
+
+    // Connect once to unblock any remaining accept loop cleanly.
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = server.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn stalled_fifo_commentary_unblocks_promptly_on_cancel() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use reco_core::sink::{OutputFrame, OutputSink, PixelFormat, SinkError};
+    use reco_io::ffmpeg::encoder::{EncodeError, EncoderConfig, VideoEncoder};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Stall during `open_rendered` (writer opens FIFO but writes 0 bytes).
+    let fifo_open = dir.path().join("stalled_open.wav");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo_open)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let (tx_done1, rx_done1) = std::sync::mpsc::channel::<()>();
+    let fifo_open_w = fifo_open.clone();
+    let writer1 = std::thread::spawn(move || {
+        // Open write end once reader opens read end, then stall without sending bytes.
+        let _w = std::fs::OpenOptions::new().write(true).open(&fifo_open_w);
+        let _ = rx_done1.recv_timeout(Duration::from_secs(5));
+    });
+
+    let flag1 = Arc::new(AtomicBool::new(false));
+    let flag1_cancel = Arc::clone(&flag1);
+    let canceller1 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        flag1_cancel.store(true, Ordering::Relaxed);
+    });
+
+    let start1 = Instant::now();
+    let cfg1 = EncoderConfig {
+        encoder_name: Some("libx264".into()),
+        preset: Some("ultrafast".into()),
+        commentary: Some(CommentaryConfig::new(&fifo_open)),
+        interrupted: Some(Arc::clone(&flag1)),
+        ..Default::default()
+    };
+    let res1 =
+        VideoEncoder::open_rendered(&dir.path().join("open_cancel.mp4"), 64, 64, (30, 1), &cfg1);
+    let elapsed1 = start1.elapsed();
+    let _ = tx_done1.send(());
+    let _ = canceller1.join();
+    let _ = writer1.join();
+    assert!(
+        matches!(res1, Err(EncodeError::Cancelled)),
+        "expected Cancelled from stalled FIFO open, got {}",
+        match res1 {
+            Ok(_) => "Ok".to_string(),
+            Err(e) => format!("{e:?}"),
+        }
+    );
+    assert!(
+        elapsed1 < Duration::from_secs(3),
+        "stalled FIFO open took too long to cancel: {elapsed1:?}"
+    );
+
+    // 2. Stall mid-stream during `consume` (writer emits 5.5 s of 32 kbps live Matroska AAC
+    // ~22 KiB, well inside the 64 KiB pipe buffer so `avformat_find_stream_info` finishes
+    // immediately without waiting on EOF, then stalls mid-stream at t = 5.5 s).
+    let mka_probe = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=mono",
+            "-t",
+            "5.5",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "32k",
+            "-f",
+            "matroska",
+            "-live",
+            "1",
+            "-cluster_time_limit",
+            "200",
+            "pipe:1",
+        ])
+        .output()
+        .expect("generate mka burst");
+    assert!(mka_probe.status.success() && !mka_probe.stdout.is_empty());
+    let mka_bytes = Arc::new(mka_probe.stdout);
+
+    let fifo_mid = dir.path().join("stalled_mid.mka");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo_mid)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let (tx_done2, rx_done2) = std::sync::mpsc::channel::<()>();
+    let fifo_mid_w = fifo_mid.clone();
+    let mka_w = Arc::clone(&mka_bytes);
+    let writer2 = std::thread::spawn(move || {
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&fifo_mid_w) {
+            let _ = f.write_all(&mka_w);
+            let _ = f.flush();
+            let _ = rx_done2.recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let flag2 = Arc::new(AtomicBool::new(false));
+    let cfg2 = EncoderConfig {
+        encoder_name: Some("libx264".into()),
+        preset: Some("ultrafast".into()),
+        low_latency: true,
+        commentary: Some(CommentaryConfig::new(&fifo_mid)),
+        interrupted: Some(Arc::clone(&flag2)),
+        ..Default::default()
+    };
+    let mut enc =
+        VideoEncoder::open_rendered(&dir.path().join("mid_cancel.mp4"), 64, 64, (30, 1), &cfg2)
+            .expect("open with Matroska AAC burst should succeed");
+
+    let flag2_cancel = Arc::clone(&flag2);
+    let canceller2 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        flag2_cancel.store(true, Ordering::Relaxed);
+    });
+
+    let start2 = Instant::now();
+    let rgba = vec![128u8; 64 * 64 * 4];
+    let mut saw_cancelled = false;
+    for idx in 0..240u64 {
+        let frame = OutputFrame {
+            data: &rgba,
+            width: 64,
+            height: 64,
+            format: PixelFormat::Rgba8,
+            pts_us: Some((idx as i64 * 1_000_000) / 30),
+        };
+        match enc.consume(frame) {
+            Ok(()) => {}
+            Err(SinkError::Cancelled) => {
+                saw_cancelled = true;
+                break;
+            }
+            Err(other) => panic!("expected Cancelled on stalled FIFO read, got {other:?}"),
+        }
+    }
+    // Finalizing / dropping after cancellation must not block draining the stalled FIFO.
+    let _ = enc.finish();
+    drop(enc);
+    let elapsed2 = start2.elapsed();
+    let _ = tx_done2.send(());
+    let _ = canceller2.join();
+    let _ = writer2.join();
+    assert!(
+        saw_cancelled,
+        "expected stalled mid-stream FIFO to return Cancelled"
+    );
+    assert!(
+        elapsed2 < Duration::from_secs(3),
+        "stalled mid-stream FIFO cancel + finalize took too long: {elapsed2:?}"
+    );
+}
+
+#[test]
+fn commentary_ignores_camera_sync_offset_and_honors_output_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let cam0 = dir.path().join("cam0_300hz.mp4");
+    let cam1 = dir.path().join("cam1_450hz.mp4");
+    let comm_wav = dir.path().join("commentary_cue.wav");
+
+    // 3.0 s stereo cameras at 30 fps (cam0 = 300 Hz, cam1 = 450 Hz).
+    for (path, freq) in [(&cam0, 300), (&cam1, 450)] {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:s=64x64:r=30:d=3",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("aevalsrc=0.2*sin(2*PI*{freq}*t):s=48000:d=3"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+            ])
+            .arg(path)
+            .status()
+            .expect("generate camera clip");
+        assert!(status.success());
+    }
+
+    // Commentary WAV with 800 Hz cue strictly in [1.0 s, 1.5 s) and silence elsewhere.
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc='between(t,1.0,1.5)*0.45*sin(2*PI*800*t)':s=48000:d=3",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&comm_wav)
+        .status()
+        .expect("generate commentary cue wav");
+    assert!(status.success());
+
+    let decode_mono = |p: &Path| -> Vec<f32> {
+        let dec = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(p)
+            .args([
+                "-vn",
+                "-af",
+                "aresample=async=1:first_pts=0",
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ])
+            .output()
+            .expect("decode mono");
+        assert!(dec.status.success());
+        dec.stdout
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+
+    // With `--sync-offset 30` (1.0 s) and output window `[0.5 s, 2.0 s)`:
+    // the commentary cue at `1.0..1.5 s` MUST land at `0.5..1.0 s` in the output regardless
+    // of whether primary audio copies camera 0 or camera 1!
+    for (cam_idx, name) in [(0usize, "copy_cam0.mp4"), (1usize, "copy_cam1.mp4")] {
+        let out_path = dir.path().join(name);
+        let mut cfg = base_config(AudioMode::CopyFrom(cam_idx));
+        cfg.sync_offset = Some(30);
+        cfg.window = ProcessingWindow::from_bounds(Some(0.5), Some(2.0)).unwrap();
+        cfg.commentary = Some(CommentaryConfig::new(&comm_wav));
+        run_stitch_job(
+            SourceSpec::stereo_files(cam0.clone(), cam1.clone()).into(),
+            cal_with_offset(0).into(),
+            &out_path,
+            cfg,
+            unconstrained_hooks(),
+            &Arc::default(),
+        )
+        .unwrap();
+
+        let pcm = decode_mono(&out_path);
+        assert!(pcm.len() >= 68_000, "cam{cam_idx} pcm len {}", pcm.len());
+        let pre = tone_amplitude_at_hz(&pcm[2_400..19_200], 48_000.0, 800.0); // 0.05..0.40 s
+        let cue = tone_amplitude_at_hz(&pcm[26_400..45_600], 48_000.0, 800.0); // 0.55..0.95 s
+        let post = tone_amplitude_at_hz(&pcm[50_400..67_200], 48_000.0, 800.0); // 1.05..1.40 s
+        assert!(
+            cue > 0.15 && pre < 0.02 && post < 0.02,
+            "CopyFrom({cam_idx}) with sync_offset=30 shifted commentary cue: pre={pre:.4}, cue={cue:.4}, post={post:.4}"
+        );
+    }
+}
+
+#[test]
+fn silent_primary_chapter_does_not_stall_continuous_commentary_in_fmp4() {
+    use reco_core::sink::{OutputFrame, OutputSink, PixelFormat};
+    use reco_io::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
+    use reco_io::output::Container;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ch1 = dir.path().join("ch1_pcm.mkv");
+    let ch2 = dir.path().join("ch2_silent.mkv");
+    let ch3 = dir.path().join("ch3_pcm.mkv");
+    let comm_wav = dir.path().join("continuous_comm.wav");
+
+    // Ch1: 1.28 s PCM A/V at 30 fps.
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:s=64x64:r=30:d=1.28",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.2*sin(2*PI*440*t):s=48000:d=1.28",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&ch1)
+            .status()
+            .expect("ch1")
+            .success()
+    );
+    // Ch2: 12.0 s video-only (silent chapter).
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:r=30:d=12",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+            ])
+            .arg(&ch2)
+            .status()
+            .expect("ch2")
+            .success()
+    );
+    // Ch3: 1.0 s PCM A/V at 30 fps.
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:s=64x64:r=30:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.2*sin(2*PI*440*t):s=48000:d=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&ch3)
+            .status()
+            .expect("ch3")
+            .success()
+    );
+    // Uninterrupted 15 s commentary track.
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.35*sin(2*PI*1000*t):s=48000:d=15",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&comm_wav)
+            .status()
+            .expect("comm_wav")
+            .success()
+    );
+
+    let out_fmp4 = dir.path().join("live_comm.mp4");
+    let cfg = EncoderConfig {
+        encoder_name: Some("libx264".into()),
+        preset: Some("ultrafast".into()),
+        container: Container::Mp4Fragmented,
+        audio_source: Some(vec![ch1, ch2, ch3]),
+        commentary: Some(CommentaryConfig::new(&comm_wav)),
+        ..Default::default()
+    };
+    let mut enc = VideoEncoder::open_rendered(&out_fmp4, 64, 64, (30, 1), &cfg).unwrap();
+    let rgba = vec![128u8; 64 * 64 * 4];
+    for idx in 0..300u64 {
+        let frame = OutputFrame {
+            data: &rgba,
+            width: 64,
+            height: 64,
+            format: PixelFormat::Rgba8,
+            pts_us: Some((idx as i64 * 1_000_000) / 30),
+        };
+        enc.consume(frame).unwrap();
+    }
+    enc.flush_to_disk().unwrap();
+
+    // Probe mid-write flushed fMP4 before `finish()`: commentary must cover ~9.8 s (not stalled at 1.26 s).
+    let mut ictx = ffmpeg_next::format::input(&out_fmp4).unwrap();
+    let audio_stream = ictx
+        .streams()
+        .best(ffmpeg_next::media::Type::Audio)
+        .expect("flushed fMP4 must contain audio stream");
+    let (a_idx, a_tb) = (audio_stream.index(), audio_stream.time_base());
+    let mut max_audio_end_secs = 0.0f64;
+    for (stream, pkt) in ictx.packets() {
+        if stream.index() != a_idx {
+            continue;
+        }
+        if let Some(pts) = pkt.pts().or_else(|| pkt.dts()) {
+            let end = (pts + pkt.duration().max(0)) as f64 * f64::from(a_tb);
+            max_audio_end_secs = max_audio_end_secs.max(end);
+        }
+    }
+    assert!(
+        max_audio_end_secs >= 9.4,
+        "continuous commentary stalled during silent primary chapter: flushed fMP4 audio only reached {max_audio_end_secs:.2}s (expected ~9.8s)"
+    );
+
+    enc.finish().unwrap();
+}
+
+#[test]
+fn independent_live_mpegts_audio_rebases_nonzero_transport_origin() {
+    use reco_core::sink::{OutputFrame, OutputSink, PixelFormat};
+    use reco_io::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ts_default = dir.path().join("live_default_1p4s.ts");
+    let ts_60s = dir.path().join("live_offset_60s.ts");
+
+    // 1. Audio-only MPEG-TS with FFmpeg's default +1.400 s transport origin.
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.45*sin(2*PI*1000*t):s=48000:d=2",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-f",
+                "mpegts",
+            ])
+            .arg(&ts_default)
+            .status()
+            .expect("mpegts default")
+            .success()
+    );
+    // 2. Audio-only MPEG-TS with +60.0 s transport origin (far beyond the 2.0 s export).
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.45*sin(2*PI*1000*t):s=48000:d=2",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-output_ts_offset",
+                "60",
+                "-f",
+                "mpegts",
+            ])
+            .arg(&ts_60s)
+            .status()
+            .expect("mpegts 60s")
+            .success()
+    );
+
+    for (label, ts_path) in [("default +1.4s", &ts_default), ("offset +60s", &ts_60s)] {
+        let out_mp4 = dir
+            .path()
+            .join(format!("out_{}.mp4", label.replace([' ', '+', '.'], "_")));
+        let cfg = EncoderConfig {
+            encoder_name: Some("libx264".into()),
+            preset: Some("ultrafast".into()),
+            audio_source: Some(vec![ts_path.clone()]),
+            audio_delay: AudioDelaySync::Auto,
+            audio_cleanup: AudioCleanupConfig::wind_default(),
+            pipeline_delay_ms: 500.0,
+            audio_is_co_clocked: false,
+            ..Default::default()
+        };
+        let mut enc = VideoEncoder::open_rendered(&out_mp4, 64, 64, (30, 1), &cfg).unwrap();
+        let rgba = vec![128u8; 64 * 64 * 4];
+        for idx in 0..60u64 {
+            let frame = OutputFrame {
+                data: &rgba,
+                width: 64,
+                height: 64,
+                format: PixelFormat::Rgba8,
+                pts_us: Some((idx as i64 * 1_000_000) / 30),
+            };
+            enc.consume(frame).unwrap();
+        }
+        enc.finish().unwrap();
+
+        let mut ictx = ffmpeg_next::format::input(&out_mp4).unwrap();
+        let stream = ictx
+            .streams()
+            .best(ffmpeg_next::media::Type::Audio)
+            .expect("output audio stream");
+        let (idx, tb) = (stream.index(), stream.time_base());
+        let first_pts = ictx
+            .packets()
+            .filter(|(s, _)| s.index() == idx)
+            .filter_map(|(_, pkt)| pkt.pts().map(|pts| pts as f64 * f64::from(tb)))
+            .next()
+            .unwrap_or_else(|| panic!("{label}: expected non-empty audio stream"));
+        assert!(
+            (0.42..=0.55).contains(&first_pts),
+            "{label}: expected first AAC packet near ~479 ms (rebased to 0 + 500 ms), got {first_pts:.4}s"
+        );
+    }
 }

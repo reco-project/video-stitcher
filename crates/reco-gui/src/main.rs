@@ -376,6 +376,8 @@ struct AppState {
     /// Interrupt flag for a running export. Set to true when the user
     /// clicks Cancel; the stitch job checks it between frames and aborts.
     export_interrupted: Arc<AtomicBool>,
+    /// Shared lock-free local/live audio mute flags for the active export worker.
+    export_audio_mute: reco_io::output::AudioMuteControl,
     /// Join handle for the export worker. Held so the timer can see
     /// when the export finishes (via try_recv on export_rx).
     export_thread: Option<std::thread::JoinHandle<()>>,
@@ -738,6 +740,7 @@ impl AppState {
             scheduler: None,
             bg_wake: None,
             export_interrupted: Arc::new(AtomicBool::new(false)),
+            export_audio_mute: reco_io::output::AudioMuteControl::default(),
             export_thread: None,
             export_rx: None,
             last_export_benchmark: None,
@@ -4344,6 +4347,25 @@ fn main() -> anyhow::Result<()> {
         }
         let audio = if app.get_export_audio_choice() == 0 { reco_io::output::AudioMode::Disabled }
             else { reco_io::output::AudioMode::CopyFrom(app.get_export_audio_choice().saturating_sub(1) as usize) };
+        let audio_cleanup = if app.get_export_audio_cleanup() {
+            reco_io::output::AudioCleanupConfig::standard()
+        } else {
+            reco_io::output::AudioCleanupConfig::default()
+        };
+        let commentary_raw = app.get_export_commentary_path().trim().to_string();
+        let commentary = if commentary_raw.is_empty() {
+            None
+        } else {
+            let cfg = reco_io::output::CommentaryConfig::new(commentary_raw);
+            if let Err(error) = cfg.validate() {
+                app.set_export_error_text(error.into());
+                return;
+            }
+            Some(cfg)
+        };
+        s.export_audio_mute.set_local_muted(app.get_export_mute_local());
+        s.export_audio_mute.set_live_muted(app.get_export_mute_live());
+        let audio_mute = s.export_audio_mute.clone();
         let blend = app.get_blend_width();
         let window = if s.network.active.is_some() {
             reco_io::ProcessingWindow::full()
@@ -4442,6 +4464,7 @@ fn main() -> anyhow::Result<()> {
             let outcome = crate::export::run_export(
                 crate::export::ExportRequest {
                     source, calibration: cal, calibration_path, output: output_for_thread, stream_url, audio,
+                    audio_cleanup, audio_mute, commentary,
                     replay_enabled, events_path, width, height, fixed_pose, codec: codec_str, quality: quality_str,
                     window, autocam,
                 },
@@ -4460,6 +4483,16 @@ fn main() -> anyhow::Result<()> {
         let s = state_ref.borrow();
         log::info!("Cancel requested");
         s.export_interrupted.store(true, Ordering::Relaxed);
+    });
+
+    let state_ref = Rc::clone(&state);
+    app.on_export_mute_local_changed(move |muted| {
+        state_ref.borrow().export_audio_mute.set_local_muted(muted);
+    });
+
+    let state_ref = Rc::clone(&state);
+    app.on_export_mute_live_changed(move |muted| {
+        state_ref.borrow().export_audio_mute.set_live_muted(muted);
     });
 
     let state_ref = Rc::clone(&state);

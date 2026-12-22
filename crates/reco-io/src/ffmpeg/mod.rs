@@ -533,7 +533,7 @@ fn find_next_uri_start(input: &str, from: usize, end: usize) -> Option<usize> {
     None
 }
 
-fn redact_uris(input: &str) -> String {
+pub(crate) fn redact_uris(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
@@ -601,7 +601,10 @@ fn redact_uris(input: &str) -> String {
             redact_rtmp_tail(tail, &mut out);
             cursor = uri_end;
             search_from = uri_end;
-        } else if scheme.eq_ignore_ascii_case("srt") {
+        } else if scheme.eq_ignore_ascii_case("srt")
+            || scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+        {
             redact_query_tail(tail, &mut out);
             cursor = uri_end;
             search_from = uri_end;
@@ -618,7 +621,10 @@ fn redact_uris(input: &str) -> String {
 fn scheme_tail_redact_start(scheme: &str, rest: &str) -> Option<usize> {
     let auth_end = rest.find(['/', '?', '#'])?;
     let tail = &rest[auth_end..];
-    if scheme.eq_ignore_ascii_case("srt") {
+    if scheme.eq_ignore_ascii_case("srt")
+        || scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+    {
         return tail.find(['?', '#']).map(|q| auth_end + q + 1);
     }
     if scheme.eq_ignore_ascii_case("rtmp") || scheme.eq_ignore_ascii_case("rtmps") {
@@ -778,6 +784,20 @@ mod tests {
             prepare_ffmpeg_log_line("Auth user:p@ss failed on https://user:p@ss@host.example/a\n")
                 .as_deref(),
             Some("Auth user:p@ss failed on https://<redacted>@host.example/a")
+        );
+        assert_eq!(
+            prepare_ffmpeg_log_line(
+                "Opening http://user:secret@host.example/path?token=xyz&sig=123\n"
+            )
+            .as_deref(),
+            Some("Opening http://<redacted>@host.example/path?<redacted>")
+        );
+        assert_eq!(
+            prepare_ffmpeg_log_line(
+                "Opening https://user:secret@host.example/path?token=xyz#frag\n"
+            )
+            .as_deref(),
+            Some("Opening https://<redacted>@host.example/path?<redacted>")
         );
         assert_eq!(
             prepare_ffmpeg_log_line("Connecting to rtmp://live.example.com/app/sk_live_98765\n")

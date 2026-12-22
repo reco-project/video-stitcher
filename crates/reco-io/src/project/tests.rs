@@ -164,6 +164,62 @@ fn project_roundtrip_atomic_save_queries_and_resolution() {
 }
 
 #[test]
+fn period_audio_external_serde_resolution_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let match_dir = dir.path().join("match_ext");
+    std::fs::create_dir_all(&match_dir).unwrap();
+
+    let project = Project {
+        schema_version: PROJECT_SCHEMA_VERSION,
+        title: Some("External Audio Test".into()),
+        calibration: Some("cal.json".into()),
+        periods: vec![Period {
+            id: "half1".into(),
+            label: None,
+            group: None,
+            source: PeriodSource::Cameras {
+                cameras: vec![vec!["left.mp4".into()], vec!["right.mp4".into()]],
+            },
+            calibration: None,
+            sync: None,
+            audio: Some(PeriodAudio::External {
+                path: PathBuf::from("audio/mic.wav"),
+            }),
+            clips: Vec::new(),
+        }],
+    };
+    let json = project.to_json_pretty();
+    assert!(json.contains("\"type\": \"external\""), "{json}");
+    assert!(json.contains("\"path\": \"audio/mic.wav\""), "{json}");
+    let parsed = Project::from_json(&json).unwrap();
+    assert_eq!(parsed, project);
+
+    let resolved = parsed.resolve_all(&match_dir).unwrap();
+    assert_eq!(
+        resolved[0].audio,
+        AudioMode::External(match_dir.join("audio/mic.wav"))
+    );
+
+    // Invalid external audio paths (empty or FFmpeg protocol prefix) are rejected.
+    let mut bad = project.clone();
+    bad.periods[0].audio = Some(PeriodAudio::External {
+        path: PathBuf::from("file:mic.wav"),
+    });
+    assert!(matches!(
+        bad.validate(),
+        Err(ProjectError::InvalidPath { .. })
+    ));
+
+    bad.periods[0].audio = Some(PeriodAudio::External {
+        path: PathBuf::from(""),
+    });
+    assert!(matches!(
+        bad.validate(),
+        Err(ProjectError::InvalidPath { .. })
+    ));
+}
+
+#[test]
 fn project_validation_rejects_bad_schema_unknown_fields_and_invalid_values() {
     // Future schema version with unknown v2 fields reports UnsupportedSchemaVersion cleanly.
     let future_json = r#"{"schema_version": 99, "future_field": true, "periods": []}"#;

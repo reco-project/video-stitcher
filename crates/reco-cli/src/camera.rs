@@ -60,6 +60,16 @@ pub(crate) struct CameraRunConfig<'a> {
     pub(crate) replay_scale: Option<(u32, u32)>,
     /// RTMP stream URL for simultaneous file + stream output.
     pub(crate) stream_url: Option<&'a str>,
+    /// Optional external audio source (`AudioMode::External(path)` or `AudioMode::Disabled`).
+    pub(crate) audio_source: reco_io::output::AudioMode,
+    /// Independent local recording and live egress audio mute controls.
+    pub(crate) audio_mute: reco_io::output::AudioMuteControl,
+    /// Primary audio delay synchronization policy (`Auto` aligns to `pipeline_delay_ms`).
+    pub(crate) audio_delay: reco_io::output::AudioDelaySync,
+    /// Optional real-time audio cleanup DSP (wind high-pass and/or loudness leveler).
+    pub(crate) audio_cleanup: reco_io::output::AudioCleanupConfig,
+    /// Optional external commentary track mixed over primary audio with auto-ducking.
+    pub(crate) commentary: Option<reco_io::output::CommentaryConfig>,
     /// Use NVMM zero-copy capture (DMA-buf + NvBufSurfTransform).
     /// Auto-enabled on Tegra when NvBufSurfTransform is available.
     pub(crate) use_nvmm: bool,
@@ -97,8 +107,18 @@ pub(crate) fn run_camera(
         replay_path,
         replay_scale,
         stream_url,
+        audio_source,
+        audio_mute,
+        audio_delay,
+        audio_cleanup,
+        commentary,
         use_nvmm,
     } = config;
+    audio_delay.validate().map_err(anyhow::Error::msg)?;
+    audio_cleanup.validate().map_err(anyhow::Error::msg)?;
+    if let Some(ref comm) = commentary {
+        comm.validate().map_err(anyhow::Error::msg)?;
+    }
     let capture_fps = cam_config.fps;
     #[cfg(feature = "autocam")]
     let tracking_mode = helpers::parse_tracking_mode(tracking)?;
@@ -119,6 +139,38 @@ pub(crate) fn run_camera(
     reco_io::output::validate_local_destination(output_raw).map_err(anyhow::Error::msg)?;
     let output_path = output_raw;
 
+    let mut protected_audio = crate::path_guard::ProtectedPaths::default();
+    let audio_source_paths = match audio_source {
+        reco_io::output::AudioMode::External(path) => {
+            reco_io::output::validate_audio_source_path(&path).map_err(anyhow::Error::msg)?;
+            if let Some(raw) = path.to_str() {
+                protected_audio.push_ffmpeg_path(raw);
+            } else {
+                protected_audio.push_literal(&path);
+            }
+            Some(vec![path])
+        }
+        reco_io::output::AudioMode::Disabled => None,
+        _ => {
+            anyhow::bail!(
+                "live camera sources deliver images only; use an external audio path/URL or 'none'"
+            );
+        }
+    };
+    if let Some(ref comm) = commentary {
+        if let Some(raw) = comm.source.to_str() {
+            protected_audio.push_ffmpeg_path(raw);
+        } else {
+            protected_audio.push_literal(&comm.source);
+        }
+    }
+    for audio_p in &protected_audio.files {
+        anyhow::ensure!(
+            !reco_io::output::paths_collide(output_norm, audio_p),
+            "audio source and output paths must be distinct",
+        );
+    }
+
     let replay_fs_path = if let Some(rp) = replay_path {
         anyhow::ensure!(
             !rp.contains("://"),
@@ -128,8 +180,12 @@ pub(crate) fn run_camera(
         let rp_norm = reco_io::output::local_ffmpeg_path(rp_raw);
         anyhow::ensure!(
             !reco_io::output::paths_collide(rp_norm, output_norm)
-                && !reco_io::output::paths_collide(rp_norm, calibration_path),
-            "calibration, replay and output paths must be distinct",
+                && !reco_io::output::paths_collide(rp_norm, calibration_path)
+                && !protected_audio
+                    .files
+                    .iter()
+                    .any(|p| reco_io::output::paths_collide(rp_norm, p)),
+            "calibration, audio, replay and output paths must be distinct",
         );
         reco_io::output::validate_local_ffmpeg_destination(rp_raw).map_err(anyhow::Error::msg)?;
         reco_io::output::validate_local_destination(rp_raw).map_err(anyhow::Error::msg)?;
@@ -277,12 +333,20 @@ pub(crate) fn run_camera(
     }
 
     reco_io::init();
-    let enc_config = reco_io::ffmpeg::encoder::EncoderConfig {
+    let mut enc_config = reco_io::ffmpeg::encoder::EncoderConfig {
         encoder_name,
         device: encoder_device,
         codec: out_codec,
         quality: quality_value.map_or(out_quality, reco_io::output::Quality::Value),
         preset,
+        audio_source: audio_source_paths,
+        audio_mute,
+        audio_delay,
+        audio_cleanup,
+        commentary,
+        pipeline_delay_ms: 0.0,
+        audio_is_co_clocked: false,
+        commentary_is_co_clocked: false,
         container: out_format,
         gop_size: Some(60),
         stream_url: stream_url.map(|s| s.to_string()),
@@ -299,7 +363,7 @@ pub(crate) fn run_camera(
         );
     }
     // Prepare primary and replay codecs in memory before opening capture or creating output files.
-    let prepared_primary = reco_io::ffmpeg::encoder::VideoEncoder::prepare_rendered(
+    let mut prepared_primary = reco_io::ffmpeg::encoder::VideoEncoder::prepare_rendered(
         output_path,
         enc_w,
         enc_h,
@@ -384,6 +448,11 @@ pub(crate) fn run_camera(
     let mut source = SourceSpec::gstreamer(cam_config)
         .open(SourceOpenOptions::batch().with_interrupted(interrupted.clone()))?;
     if let Err(err) = session.prepare_lookahead(&source) {
+        let _ = source.stop();
+        return Err(err.into());
+    }
+    enc_config.pipeline_delay_ms = session.pipeline_delay_ms(capture_fps as f64);
+    if let Err(err) = prepared_primary.prepare_audio(output_path, &enc_config) {
         let _ = source.stop();
         return Err(err.into());
     }
@@ -788,6 +857,11 @@ mod tests {
             replay_path,
             replay_scale: None,
             stream_url: None,
+            audio_source: reco_io::output::AudioMode::Disabled,
+            audio_mute: reco_io::output::AudioMuteControl::default(),
+            audio_delay: reco_io::output::AudioDelaySync::Auto,
+            audio_cleanup: reco_io::output::AudioCleanupConfig::default(),
+            commentary: None,
             use_nvmm: false,
         }
     }
@@ -854,6 +928,37 @@ mod tests {
             );
             assert_eq!(std::fs::read(&cal_path).unwrap(), original_cal);
         }
+
+        // 2c. External audio and commentary `file:///` URIs must be protected from
+        // overwriting via `--output` or `--replay`, and compound `concat:` rejected.
+        let mic = dir.path().join("mic.wav");
+        std::fs::write(&mic, b"precious-mic-wav").unwrap();
+        let mic_uri = format!("file://{}", mic.display());
+        let mic_str = mic.to_str().unwrap();
+
+        let mut ext_out_cfg = base_camera_config(cal_str, mic_str, Some(replay_str));
+        ext_out_cfg.audio_source =
+            reco_io::output::AudioMode::External(std::path::PathBuf::from(&mic_uri));
+        let err = run_camera(ext_out_cfg, &stop).unwrap_err();
+        assert!(err.to_string().contains("distinct"), "{err}");
+        assert_eq!(std::fs::read(&mic).unwrap(), b"precious-mic-wav");
+
+        let mut comm_replay_cfg = base_camera_config(cal_str, primary_str, Some(mic_str));
+        comm_replay_cfg.commentary = Some(reco_io::output::CommentaryConfig::new(&mic_uri));
+        let err = run_camera(comm_replay_cfg, &stop).unwrap_err();
+        assert!(err.to_string().contains("distinct"), "{err}");
+        assert_eq!(std::fs::read(&mic).unwrap(), b"precious-mic-wav");
+
+        let mut concat_cfg = base_camera_config(cal_str, primary_str, Some(replay_str));
+        concat_cfg.audio_source = reco_io::output::AudioMode::External(std::path::PathBuf::from(
+            format!("concat:{mic_str}"),
+        ));
+        let err = run_camera(concat_cfg, &stop).unwrap_err();
+        assert!(
+            err.to_string().contains("protocol"),
+            "expected protocol rejection for concat:, got: {err}"
+        );
+        assert_eq!(std::fs::read(&mic).unwrap(), b"precious-mic-wav");
 
         // 3. Invalid primary codec rejected before touching primary or replay.
         let mut bad_codec = base_camera_config(cal_str, primary_str, Some(replay_str));

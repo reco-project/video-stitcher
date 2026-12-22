@@ -2,4 +2,4 @@
 
 pub mod dsp;
 
-pub use dsp::{AudioCleanupProcessor, BiquadHighPass, LoudnessLeveler};
+pub use dsp::{AudioCleanupProcessor, BiquadHighPass, CommentaryMixer, LoudnessLeveler};

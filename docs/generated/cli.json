@@ -125,7 +125,7 @@
           "long": "--audio-source",
           "positional": false,
           "required": false,
-          "help": "Copy audio from this zero-based input index, or 'none' to disable source audio. Stream-copied by default; transcoded to AAC when audio cleanup is enabled",
+          "help": "Copy audio from this zero-based input index, route an external source ('external:<PATH_OR_URL>'), or 'none' to disable source audio. Stream-copied by default; transcoded to AAC when audio cleanup or commentary is enabled",
           "defaults": [
             "0"
           ],
@@ -170,6 +170,52 @@
             "true",
             "false"
           ]
+        },
+        {
+          "id": "commentary",
+          "short": null,
+          "long": "--commentary",
+          "positional": false,
+          "required": false,
+          "help": "External commentary audio file, pipe/FIFO, or stream URL mixed over primary audio with auto-ducking",
+          "defaults": [],
+          "possible_values": []
+        },
+        {
+          "id": "commentary_gain_db",
+          "short": null,
+          "long": "--commentary-gain-db",
+          "positional": false,
+          "required": false,
+          "help": "Commentary track gain in dB (-24.0..=24.0, default 0.0)",
+          "defaults": [
+            "0"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "commentary_ducking_db",
+          "short": null,
+          "long": "--commentary-ducking-db",
+          "positional": false,
+          "required": false,
+          "help": "Automatic primary-bed ducking attenuation in dB when commentary voice is active (-24.0..=0.0, default -10.0; 0 disables ducking)",
+          "defaults": [
+            "-10"
+          ],
+          "possible_values": []
+        },
+        {
+          "id": "commentary_delay_ms",
+          "short": null,
+          "long": "--commentary-delay-ms",
+          "positional": false,
+          "required": false,
+          "help": "Commentary timestamp delay offset in milliseconds (`auto` aligns to pipeline delay, or signed milliseconds)",
+          "defaults": [
+            "auto"
+          ],
+          "possible_values": []
         },
         {
           "id": "mute_local",

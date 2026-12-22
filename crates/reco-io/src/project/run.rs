@@ -18,8 +18,8 @@ use thiserror::Error;
 use crate::ffmpeg::ColorMetadata;
 use crate::ffmpeg::encoder::container::{ContainerPolicy, OutputColor, apply_video_codec_tag};
 use crate::output::{
-    AudioMode, Container, is_network_destination, local_ffmpeg_path, paths_collide,
-    validate_local_destination, validate_local_ffmpeg_destination,
+    AudioMode, Container, has_ffmpeg_protocol_prefix, is_network_destination, local_ffmpeg_path,
+    paths_collide, validate_local_destination, validate_local_ffmpeg_destination,
 };
 use crate::project::{Project, ProjectError, ProjectSelection, ResolvedClip, ResolvedPeriod};
 use crate::stitch_job::{
@@ -270,11 +270,13 @@ fn check_not_colliding_with_protected(
 ) -> Result<(), ProjectRunError> {
     let norm = local_ffmpeg_path(candidate);
     for input in protected {
-        if paths_collide(norm, local_ffmpeg_path(input)) {
-            return Err(ProjectRunError::OutputCollision {
-                path: candidate.display().to_string(),
-                reason: format!("input or calibration path '{}'", input.display()),
-            });
+        for variant in crate::output::local_ffmpeg_path_variants(input) {
+            if paths_collide(norm, variant) {
+                return Err(ProjectRunError::OutputCollision {
+                    path: candidate.display().to_string(),
+                    reason: format!("input or calibration path '{}'", input.display()),
+                });
+            }
         }
     }
     Ok(())
@@ -388,6 +390,33 @@ pub fn run_project_job(
         }
         if let Some(cal) = &period.calibration {
             protected_inputs.push(cal.clone());
+        }
+        if let AudioMode::External(ref audio_path) = period.audio {
+            crate::output::validate_audio_source_path(audio_path)
+                .map_err(ProjectRunError::InvalidConfig)?;
+            if !is_network_destination(audio_path) {
+                for variant in crate::output::local_ffmpeg_path_variants(audio_path) {
+                    protected_inputs.push(variant.to_path_buf());
+                }
+            }
+        }
+    }
+    if let Some(AudioMode::External(ref audio_path)) = options.audio_override {
+        crate::output::validate_audio_source_path(audio_path)
+            .map_err(ProjectRunError::InvalidConfig)?;
+        if !is_network_destination(audio_path) {
+            for variant in crate::output::local_ffmpeg_path_variants(audio_path) {
+                protected_inputs.push(variant.to_path_buf());
+            }
+        }
+    }
+    if let Some(ref comm) = options.stitch_config.commentary {
+        crate::output::validate_audio_source_path(&comm.source)
+            .map_err(ProjectRunError::InvalidConfig)?;
+        if !is_network_destination(&comm.source) {
+            for variant in crate::output::local_ffmpeg_path_variants(&comm.source) {
+                protected_inputs.push(variant.to_path_buf());
+            }
         }
     }
     if let Some(events_path) = &options.stitch_config.events_path {
@@ -1298,6 +1327,15 @@ fn probe_straddling_lead_audio_packet(
 ) -> Option<LeadAudioPacket> {
     let start_secs = audio_source.window.start() - audio_source.delay_secs;
     if !start_secs.is_finite() || start_secs <= 0.0 || first_staged_norm_clock <= 0 {
+        return None;
+    }
+    // Only reopen local regular files; one-shot FIFOs, pipes, and remote URLs must never
+    // be reopened after staging completes (reopening a FIFO blocks waiting for a new writer).
+    if !audio_source.paths.iter().all(|p| {
+        let norm = local_ffmpeg_path(p);
+        norm.to_str().is_none_or(|s| !has_ffmpeg_protocol_prefix(s))
+            && std::fs::metadata(norm).is_ok_and(|m| m.is_file())
+    }) {
         return None;
     }
     let chained = audio_source.paths.len() > 1;

@@ -306,6 +306,11 @@ pub enum PeriodAudio {
         /// Zero-based camera index.
         index: usize,
     },
+    /// Route primary audio from an external audio file (resolved relative to the manifest directory).
+    External {
+        /// Path to the external audio file.
+        path: PathBuf,
+    },
     /// Disable audio output for this period.
     ///
     /// Empty struct variant (rather than unit variant) so serde's
@@ -315,9 +320,10 @@ pub enum PeriodAudio {
 
 impl PeriodAudio {
     /// Convert to runtime [`AudioMode`].
-    pub const fn to_audio_mode(&self) -> AudioMode {
+    pub fn to_audio_mode(&self) -> AudioMode {
         match self {
             Self::Camera { index } => AudioMode::CopyFrom(*index),
+            Self::External { path } => AudioMode::External(path.clone()),
             Self::None {} => AudioMode::Disabled,
         }
     }
@@ -736,10 +742,19 @@ impl Project {
             None => None,
         };
 
-        let audio = period
-            .audio
-            .as_ref()
-            .map_or(AudioMode::CopyFrom(0), PeriodAudio::to_audio_mode);
+        let audio = match period.audio.as_ref() {
+            None => AudioMode::CopyFrom(0),
+            Some(PeriodAudio::Camera { index }) => AudioMode::CopyFrom(*index),
+            Some(PeriodAudio::None {}) => AudioMode::Disabled,
+            Some(PeriodAudio::External { path }) => {
+                let field = format!("periods[{}].audio.path", period.id);
+                let raw = path.to_str().ok_or_else(|| ProjectError::InvalidPath {
+                    field: field.clone(),
+                    reason: "path is not valid UTF-8".into(),
+                })?;
+                AudioMode::External(resolve_manifest_path(base_dir, &field, raw)?)
+            }
+        };
 
         let clips = if period.clips.is_empty() {
             vec![ResolvedClip {
@@ -947,22 +962,33 @@ fn validate_period_audio(
     source: &PeriodSource,
     audio: &PeriodAudio,
 ) -> Result<(), ProjectError> {
-    let PeriodAudio::Camera { index } = audio else {
-        return Ok(());
-    };
-    let err = |reason: String| ProjectError::InvalidAudio {
-        period_id: period_id.to_owned(),
-        reason,
-    };
-    match source {
-        PeriodSource::Cameras { cameras } if *index >= cameras.len() => Err(err(format!(
-            "camera index {index} out of range for {} camera(s)",
-            cameras.len()
-        ))),
-        PeriodSource::Stacked { .. } if *index > 0 => Err(err(
-            "stacked video has a single physical stream; use camera index 0 or 'none'".into(),
-        )),
-        _ => Ok(()),
+    match audio {
+        PeriodAudio::None {} => Ok(()),
+        PeriodAudio::External { path } => {
+            let field = format!("periods[{period_id}].audio.path");
+            let raw = path.to_str().ok_or_else(|| ProjectError::InvalidPath {
+                field: field.clone(),
+                reason: "path is not valid UTF-8".into(),
+            })?;
+            validate_manifest_path(&field, raw)
+        }
+        PeriodAudio::Camera { index } => {
+            let err = |reason: String| ProjectError::InvalidAudio {
+                period_id: period_id.to_owned(),
+                reason,
+            };
+            match source {
+                PeriodSource::Cameras { cameras } if *index >= cameras.len() => Err(err(format!(
+                    "camera index {index} out of range for {} camera(s)",
+                    cameras.len()
+                ))),
+                PeriodSource::Stacked { .. } if *index > 0 => Err(err(
+                    "stacked video has a single physical stream; use camera index 0 or 'none'"
+                        .into(),
+                )),
+                _ => Ok(()),
+            }
+        }
     }
 }
 

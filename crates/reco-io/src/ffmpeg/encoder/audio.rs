@@ -1,12 +1,18 @@
 //! Encoded audio stream copy (multi-segment files or live RTSP) and timestamp mapping.
 
 use std::collections::VecDeque;
-use std::ffi::CString;
+use std::ffi::{CString, c_int, c_void};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ffmpeg_next::{self as ffmpeg, Rational, codec, ffi, format};
 
-use crate::output::{has_ffmpeg_protocol_prefix, local_ffmpeg_path};
+#[cfg(unix)]
+use crate::output::is_network_destination;
+use crate::output::{has_ffmpeg_protocol_prefix, local_ffmpeg_path, validate_audio_source_path};
 
 use super::super::decoder::{
     exact_frame_count, indexed_visible_frame_count, is_input_seekable, stream_frame_rate,
@@ -76,20 +82,381 @@ fn seconds_to_pts_signed(secs: f64, time_base: Rational) -> Result<i64, EncodeEr
     Ok(rescaled)
 }
 
-fn validate_audio_path(path: &Path) -> Result<(), EncodeError> {
-    let Some(s) = path.to_str() else {
-        return Err(EncodeError::InvalidConfig(format!(
-            "audio source path is not valid UTF-8: {}",
-            path.display()
-        )));
-    };
-    if CString::new(s).is_err() {
-        return Err(EncodeError::InvalidConfig(format!(
-            "audio source path contains a NUL byte: {}",
-            path.display()
-        )));
+/// Redact embedded credentials, RTMP stream keys, and URL query strings before
+/// logging or returning an external audio or commentary source path in errors.
+pub(super) fn redact_audio_source(path: &Path) -> String {
+    let redacted = crate::ffmpeg::redact_uris(&path.display().to_string());
+    let lower = redacted.to_ascii_lowercase();
+    if (lower.starts_with("rtsp://") || lower.starts_with("rtsps://"))
+        && let Some(q_idx) = redacted.find(['?', '#'])
+    {
+        let prefix = &redacted[..=q_idx];
+        return if q_idx + 1 < redacted.len() {
+            format!("{prefix}<redacted>")
+        } else {
+            prefix.to_string()
+        };
     }
-    Ok(())
+    redacted
+}
+
+fn validate_audio_path(path: &Path) -> Result<(), EncodeError> {
+    validate_audio_source_path(path).map_err(EncodeError::InvalidConfig)
+}
+
+extern "C" fn audio_interrupt_cb(opaque: *mut c_void) -> c_int {
+    // SAFETY: `InterruptibleInput` drops `ictx` before `_interrupted`, keeping the
+    // `AtomicBool` pointer valid for the entire lifetime of `AVFormatContext`.
+    let flag = unsafe { &*opaque.cast::<AtomicBool>() };
+    flag.load(Ordering::Relaxed) as c_int
+}
+
+#[cfg(unix)]
+struct PollFdAvioState {
+    fd: libc::c_int,
+    close_on_drop: bool,
+    interrupted: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(unix)]
+impl Drop for PollFdAvioState {
+    fn drop(&mut self) {
+        if self.close_on_drop && self.fd >= 0 {
+            // SAFETY: `self.fd` is uniquely owned by `self`.
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct CustomAvioGuard {
+    pb: *mut ffi::AVIOContext,
+    opaque: *mut PollFdAvioState,
+}
+
+// SAFETY: `AVIOContext` and `PollFdAvioState` are uniquely owned and accessed by one thread at a time.
+#[cfg(unix)]
+unsafe impl Send for CustomAvioGuard {}
+
+#[cfg(unix)]
+impl Drop for CustomAvioGuard {
+    fn drop(&mut self) {
+        // SAFETY: `InterruptibleInput` drops `ictx` (with `AVFMT_FLAG_CUSTOM_IO`) before
+        // `CustomAvioGuard`, so `self.pb` and `self.opaque` are no longer referenced.
+        unsafe {
+            if !self.pb.is_null() {
+                if !(*self.pb).buffer.is_null() {
+                    ffi::av_freep((&mut (*self.pb).buffer as *mut *mut u8).cast());
+                }
+                ffi::avio_context_free(&mut self.pb);
+            }
+            if !self.opaque.is_null() {
+                drop(Box::from_raw(self.opaque));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn poll_fd_read(opaque: *mut c_void, buf: *mut u8, buf_size: c_int) -> c_int {
+    if buf.is_null() || buf_size <= 0 {
+        return 0;
+    }
+    // SAFETY: `InterruptibleInput` drops `ictx` and frees `pb` before dropping `PollFdAvioState`.
+    let state = unsafe { &*opaque.cast::<PollFdAvioState>() };
+    loop {
+        if state
+            .interrupted
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return ffi::AVERROR_EXIT;
+        }
+        let mut pfd = libc::pollfd {
+            fd: state.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid stack `pollfd`; 50 ms bound keeps cancellation responsive.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if rc == 0 {
+            continue;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if err == libc::EINTR {
+                continue;
+            }
+            return ffi::AVERROR(err);
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return ffi::AVERROR(libc::EBADF);
+        }
+        // SAFETY: `buf` is valid for `buf_size` bytes as guaranteed by FFmpeg's `AVIOContext`.
+        let n = unsafe { libc::read(state.fd, buf.cast::<c_void>(), buf_size as usize) };
+        if n > 0 {
+            return n as c_int;
+        }
+        if n == 0 {
+            return ffi::AVERROR_EOF;
+        }
+        let err = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        if err == libc::EINTR || err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+            continue;
+        }
+        return ffi::AVERROR(err);
+    }
+}
+
+/// Owned FFmpeg input context paired with its `AVIOInterruptCB` cancellation state
+/// (and optional poll-based custom `AVIOContext` for Unix pipes/FIFOs).
+struct InterruptibleInput {
+    // Drop order matters: `ictx` closes first (invoking `interrupt_callback` if needed),
+    // then `_custom_avio` frees custom `pb` and closes any dup/FIFO fd, then `_interrupted` drops.
+    ictx: format::context::Input,
+    #[cfg(unix)]
+    _custom_avio: Option<CustomAvioGuard>,
+    _interrupted: Option<Arc<AtomicBool>>,
+}
+
+// SAFETY: `format::context::Input`, `CustomAvioGuard`, and `Arc<AtomicBool>` are `Send`.
+unsafe impl Send for InterruptibleInput {}
+
+impl Deref for InterruptibleInput {
+    type Target = format::context::Input;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ictx
+    }
+}
+
+impl DerefMut for InterruptibleInput {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ictx
+    }
+}
+
+#[cfg(unix)]
+fn parse_pipe_fd(s: &str) -> Option<Result<libc::c_int, EncodeError>> {
+    let head = s.get(..5)?;
+    if !head.eq_ignore_ascii_case("pipe:") {
+        return None;
+    }
+    let rest = &s[5..];
+    if rest.is_empty() {
+        return Some(Ok(0));
+    }
+    Some(
+        rest.parse::<libc::c_int>()
+            .map_err(|_| EncodeError::InvalidConfig("invalid pipe file descriptor".into())),
+    )
+}
+
+#[cfg(unix)]
+fn try_build_poll_fd_avio(
+    path: &Path,
+    interrupted: Option<&Arc<AtomicBool>>,
+) -> Result<Option<(CustomAvioGuard, Option<CString>)>, EncodeError> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let Some(flag) = interrupted else {
+        return Ok(None);
+    };
+    let s = path
+        .to_str()
+        .ok_or_else(|| EncodeError::InvalidConfig("audio source path is not valid UTF-8".into()))?;
+
+    let (fd, hint_path) = if let Some(fd_res) = parse_pipe_fd(s) {
+        let src_fd = fd_res?;
+        // Duplicate the descriptor with CLOEXEC so dropping our AVIO never closes the caller's fd.
+        // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` on a caller-supplied fd either returns a valid dup or `-1`.
+        let dup_fd = unsafe { libc::fcntl(src_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EBADF);
+            return Err(ffmpeg::Error::from(ffi::AVERROR(err)).into());
+        }
+        (dup_fd, None)
+    } else if !is_network_destination(path) {
+        let local = local_ffmpeg_path(path);
+        let is_fifo = std::fs::metadata(local).is_ok_and(|m| m.file_type().is_fifo());
+        if !is_fifo {
+            return Ok(None);
+        }
+        let local_str = local.to_str().ok_or_else(|| {
+            EncodeError::InvalidConfig("audio source path is not valid UTF-8".into())
+        })?;
+        let c_local = CString::new(local_str)
+            .map_err(|_| EncodeError::InvalidConfig("audio source path contains NUL".into()))?;
+        // Open FIFO with `O_NONBLOCK` so missing writers never block `open(2)` before `poll()`.
+        // SAFETY: `c_local` is a valid NUL-terminated path.
+        let fifo_fd = unsafe {
+            libc::open(
+                c_local.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fifo_fd < 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            return Err(ffmpeg::Error::from(ffi::AVERROR(err)).into());
+        }
+        (fifo_fd, Some(c_local))
+    } else {
+        return Ok(None);
+    };
+
+    const AVIO_BUF_SIZE: usize = 8192;
+    let state = Box::new(PollFdAvioState {
+        fd,
+        close_on_drop: true,
+        interrupted: Some(Arc::clone(flag)),
+    });
+    let opaque = Box::into_raw(state);
+    // SAFETY: `av_malloc` allocates an FFmpeg-owned buffer freed in `CustomAvioGuard::drop`.
+    let avio_buf = unsafe { ffi::av_malloc(AVIO_BUF_SIZE) }.cast::<u8>();
+    if avio_buf.is_null() {
+        // SAFETY: `opaque` was just created via `Box::into_raw`.
+        unsafe { drop(Box::from_raw(opaque)) };
+        return Err(ffmpeg::Error::from(ffi::AVERROR(ffi::ENOMEM)).into());
+    }
+    // SAFETY: `avio_buf` and `opaque` are valid; `poll_fd_read` is our read callback.
+    let pb = unsafe {
+        ffi::avio_alloc_context(
+            avio_buf,
+            AVIO_BUF_SIZE as c_int,
+            0,
+            opaque.cast::<c_void>(),
+            Some(poll_fd_read),
+            None,
+            None,
+        )
+    };
+    if pb.is_null() {
+        // SAFETY: `avio_alloc_context` failed; release both buffer and opaque state.
+        unsafe {
+            ffi::av_free(avio_buf.cast::<c_void>());
+            drop(Box::from_raw(opaque));
+        }
+        return Err(ffmpeg::Error::from(ffi::AVERROR(ffi::ENOMEM)).into());
+    }
+    Ok(Some((CustomAvioGuard { pb, opaque }, hint_path)))
+}
+
+fn open_input_interruptible(
+    path: &Path,
+    interrupted: Option<&Arc<AtomicBool>>,
+) -> Result<InterruptibleInput, EncodeError> {
+    validate_audio_path(path)?;
+    // Only attach cancellation hooks to potentially blocking inputs (pipes, FIFOs, sockets,
+    // and network URLs). Plain local regular files stay non-blocking and must not abort
+    // pre-first-frame cancelled jobs before `session.run` records the `Cancelled` outcome.
+    let interrupted = (!is_local_regular_file(path))
+        .then_some(interrupted)
+        .flatten();
+    if interrupted.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(EncodeError::Cancelled);
+    }
+
+    #[cfg(unix)]
+    let custom_avio = try_build_poll_fd_avio(path, interrupted)?;
+
+    let effective_str = path
+        .to_str()
+        .ok_or_else(|| EncodeError::InvalidConfig("audio source path is not valid UTF-8".into()))?;
+    // Normalize `file:` / `file://` URIs before handing them to FFmpeg so the opened path
+    // always matches the normalized filesystem path checked by collision guards.
+    let open_path = if effective_str
+        .get(..5)
+        .is_some_and(|h| h.eq_ignore_ascii_case("file:"))
+    {
+        local_ffmpeg_path(path)
+    } else {
+        path
+    };
+    let open_str = open_path
+        .to_str()
+        .ok_or_else(|| EncodeError::InvalidConfig("audio source path is not valid UTF-8".into()))?;
+    let c_open = CString::new(open_str)
+        .map_err(|_| EncodeError::InvalidConfig("audio source path contains NUL".into()))?;
+    let interrupted_owned = interrupted.cloned();
+
+    // SAFETY: allocates an `AVFormatContext`, attaches `AVIOInterruptCB` pointing to
+    // `interrupted_owned` (which stays alive in `InterruptibleInput` until after `ictx` drops),
+    // opens the input, and probes stream info.
+    unsafe {
+        let mut raw = ffi::avformat_alloc_context();
+        if raw.is_null() {
+            return Err(ffmpeg::Error::from(ffi::AVERROR(ffi::ENOMEM)).into());
+        }
+        if let Some(ref flag) = interrupted_owned {
+            (*raw).interrupt_callback = ffi::AVIOInterruptCB {
+                callback: Some(audio_interrupt_cb),
+                opaque: Arc::as_ptr(flag).cast::<c_void>().cast_mut(),
+            };
+        }
+
+        #[cfg(unix)]
+        let (custom_guard, open_url_ptr) = match custom_avio {
+            Some((guard, hint)) => {
+                (*raw).pb = guard.pb;
+                (*raw).flags |= ffi::AVFMT_FLAG_CUSTOM_IO;
+                let ptr = hint.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+                (Some((guard, hint)), ptr)
+            }
+            None => (None, c_open.as_ptr()),
+        };
+        #[cfg(not(unix))]
+        let open_url_ptr = c_open.as_ptr();
+
+        let rc = ffi::avformat_open_input(&mut raw, open_url_ptr, ptr::null_mut(), ptr::null_mut());
+        if rc < 0 {
+            // `avformat_open_input` frees `raw` on failure (leaving custom `pb` for `custom_guard`).
+            if interrupted_owned
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || rc == ffi::AVERROR_EXIT
+            {
+                return Err(EncodeError::Cancelled);
+            }
+            return Err(ffmpeg::Error::from(rc).into());
+        }
+
+        let mut wrapped = InterruptibleInput {
+            ictx: format::context::Input::wrap(raw),
+            #[cfg(unix)]
+            _custom_avio: custom_guard.map(|(g, _)| g),
+            _interrupted: interrupted_owned,
+        };
+        let rc = ffi::avformat_find_stream_info(wrapped.ictx.as_mut_ptr(), ptr::null_mut());
+        if rc < 0 {
+            if wrapped
+                ._interrupted
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || rc == ffi::AVERROR_EXIT
+            {
+                return Err(EncodeError::Cancelled);
+            }
+            return Err(ffmpeg::Error::from(rc).into());
+        }
+        if wrapped
+            ._interrupted
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(EncodeError::Cancelled);
+        }
+        Ok(wrapped)
+    }
 }
 
 pub(super) fn is_valid_time_base(tb: Rational) -> bool {
@@ -107,11 +474,15 @@ fn is_local_regular_file(path: &Path) -> bool {
 /// Drain remaining packets and buffered transport bytes on a non-seekable input
 /// (e.g. FIFO/pipe) before closing it so sequential producers finish writing without
 /// `EPIPE` or deadlocking before opening the next segment.
-fn drain_non_seekable(ictx: &mut format::context::Input) {
-    if is_input_seekable(ictx) {
+fn drain_non_seekable(ictx: &mut format::context::Input, interrupted: Option<&Arc<AtomicBool>>) {
+    let is_interrupted = || interrupted.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    if is_input_seekable(ictx) || is_interrupted() {
         return;
     }
     loop {
+        if is_interrupted() {
+            return;
+        }
         let mut packet = ffmpeg::Packet::empty();
         if packet.read(ictx).is_err() {
             break;
@@ -124,7 +495,9 @@ fn drain_non_seekable(ictx: &mut format::context::Input) {
         let pb = (*ictx.as_mut_ptr()).pb;
         if !pb.is_null() {
             let mut scratch = [0u8; 8192];
-            while ffi::avio_read(pb, scratch.as_mut_ptr(), scratch.len() as i32) > 0 {}
+            while !is_interrupted()
+                && ffi::avio_read(pb, scratch.as_mut_ptr(), scratch.len() as i32) > 0
+            {}
         }
     }
 }
@@ -169,7 +542,7 @@ fn check_audio_params_compatible(
     if a.codec_id != b.codec_id {
         return Err(EncodeError::InvalidConfig(format!(
             "chained audio chapter '{}' uses codec {:?}, expected {:?}",
-            path.display(),
+            redact_audio_source(path),
             candidate.id(),
             expected.id(),
         )));
@@ -177,7 +550,7 @@ fn check_audio_params_compatible(
     if a.sample_rate != b.sample_rate {
         return Err(EncodeError::InvalidConfig(format!(
             "chained audio chapter '{}' uses {} Hz sample rate, expected {} Hz",
-            path.display(),
+            redact_audio_source(path),
             b.sample_rate,
             a.sample_rate,
         )));
@@ -185,7 +558,7 @@ fn check_audio_params_compatible(
     if a.ch_layout.nb_channels != b.ch_layout.nb_channels {
         return Err(EncodeError::InvalidConfig(format!(
             "chained audio chapter '{}' has {} audio channels, expected {}",
-            path.display(),
+            redact_audio_source(path),
             b.ch_layout.nb_channels,
             a.ch_layout.nb_channels,
         )));
@@ -199,7 +572,7 @@ fn check_audio_params_compatible(
     {
         return Err(EncodeError::InvalidConfig(format!(
             "chained audio chapter '{}' has an incompatible channel layout",
-            path.display(),
+            redact_audio_source(path),
         )));
     }
     // Container demuxers report different dummy `bits_per_coded_sample` values for compressed
@@ -212,7 +585,7 @@ fn check_audio_params_compatible(
         if a.bits_per_coded_sample != b.bits_per_coded_sample {
             return Err(EncodeError::InvalidConfig(format!(
                 "chained audio chapter '{}' uses {}-bit coded audio samples, expected {}-bit",
-                path.display(),
+                redact_audio_source(path),
                 b.bits_per_coded_sample,
                 a.bits_per_coded_sample,
             )));
@@ -220,7 +593,7 @@ fn check_audio_params_compatible(
         if a.block_align != b.block_align {
             return Err(EncodeError::InvalidConfig(format!(
                 "chained audio chapter '{}' uses block_align {}, expected {}",
-                path.display(),
+                redact_audio_source(path),
                 b.block_align,
                 a.block_align,
             )));
@@ -229,7 +602,7 @@ fn check_audio_params_compatible(
     if a.profile != PROFILE_UNKNOWN && b.profile != PROFILE_UNKNOWN && a.profile != b.profile {
         return Err(EncodeError::InvalidConfig(format!(
             "chained audio chapter '{}' uses audio profile {}, expected {}",
-            path.display(),
+            redact_audio_source(path),
             b.profile,
             a.profile,
         )));
@@ -237,7 +610,7 @@ fn check_audio_params_compatible(
     if extradata_slice(a) != extradata_slice(b) {
         return Err(EncodeError::InvalidConfig(format!(
             "chained audio chapter '{}' has incompatible codec extradata for stream copy",
-            path.display(),
+            redact_audio_source(path),
         )));
     }
     Ok(())
@@ -553,12 +926,12 @@ fn seek_chapter_to_window_start(
     match ictx.seek(seek_ts, ..seek_ts) {
         Ok(()) => log::info!(
             "Audio passthrough: seeking {} to {start_time_secs:.3}s",
-            path.display()
+            redact_audio_source(path)
         ),
         Err(e) => log::warn!(
             "Audio passthrough seek to {start_time_secs:.3}s failed for {} ({e}); \
              falling back to packet filtering from the beginning",
-            path.display()
+            redact_audio_source(path)
         ),
     }
 }
@@ -606,48 +979,85 @@ impl AudioPassthrough {
             .audio_cleanup
             .validate()
             .map_err(EncodeError::InvalidConfig)?;
+        if let Some(ref comm) = config.commentary {
+            comm.validate().map_err(EncodeError::InvalidConfig)?;
+        }
         let delay_ms = config
             .audio_delay
-            .resolved_offset_ms(0.0, true)
+            .resolved_offset_ms(config.pipeline_delay_ms, config.audio_is_co_clocked)
             .map_err(EncodeError::InvalidConfig)?;
         let allow_equal_dts = container_allows_equal_dts(config.container);
-        let decode_preroll = config.audio_cleanup.is_enabled();
-        let source = if let Some(source) = live {
+        let decode_preroll = config.audio_cleanup.is_enabled() || config.commentary.is_some();
+
+        let primary = if let Some(source) = live {
             if config.audio_source.is_some() {
                 return Err(EncodeError::InvalidConfig(
                     "select either live or file audio".into(),
                 ));
             }
-            source.configure_for_delay_ms(delay_ms.abs());
+            source.configure_for_delay_ms(config.pipeline_delay_ms.max(0.0) + delay_ms.abs());
             source
                 .set_delay_ms(delay_ms)
                 .map_err(EncodeError::InvalidConfig)?;
-            TranscodeSource::Live(source)
+            Some(TranscodeSource::Live(source))
         } else {
             match &config.audio_source {
-                Some(paths) => match FileAudio::open(
+                Some(paths) => FileAudio::open(
                     paths,
                     config.audio_window,
                     delay_ms / 1000.0,
                     allow_equal_dts,
                     decode_preroll,
-                )? {
-                    Some(file) => TranscodeSource::File(Box::new(file)),
-                    None => return Ok(None),
-                },
-                None => return Ok(None),
+                    config.audio_is_co_clocked,
+                    config.interrupted.as_ref(),
+                )?
+                .map(|file| TranscodeSource::File(Box::new(file))),
+                None => None,
             }
         };
 
-        if config.audio_cleanup.is_enabled() {
-            let transcoder = AudioTranscoder::open(source, config.audio_cleanup, allow_equal_dts)?;
-            return Ok(Some(Self::Transcode(Box::new(transcoder))));
-        }
+        let commentary = if let Some(ref comm) = config.commentary {
+            let comm_delay_ms = comm
+                .delay
+                .resolved_offset_ms(config.pipeline_delay_ms, config.commentary_is_co_clocked)
+                .map_err(EncodeError::InvalidConfig)?;
+            let file = FileAudio::open(
+                std::slice::from_ref(&comm.source),
+                config.commentary_window,
+                comm_delay_ms / 1000.0,
+                allow_equal_dts,
+                true,
+                config.commentary_is_co_clocked,
+                config.interrupted.as_ref(),
+            )?
+            .ok_or_else(|| {
+                EncodeError::InvalidConfig(format!(
+                    "commentary source '{}' contains no audio stream",
+                    redact_audio_source(&comm.source)
+                ))
+            })?;
+            Some((TranscodeSource::File(Box::new(file)), comm.clone()))
+        } else {
+            None
+        };
 
-        Ok(Some(match source {
-            TranscodeSource::File(file) => Self::File(file),
-            TranscodeSource::Live(live) => Self::Live(live),
-        }))
+        match (primary, commentary) {
+            (None, None) => Ok(None),
+            (Some(source), None) if !config.audio_cleanup.is_enabled() => Ok(Some(match source {
+                TranscodeSource::File(file) => Self::File(file),
+                TranscodeSource::Live(live) => Self::Live(live),
+            })),
+            (primary, commentary) => {
+                let transcoder = AudioTranscoder::open(
+                    primary,
+                    commentary,
+                    config.audio_cleanup,
+                    allow_equal_dts,
+                    config.interrupted.clone(),
+                )?;
+                Ok(Some(Self::Transcode(Box::new(transcoder))))
+            }
+        }
     }
 
     pub(super) fn parameters(&self) -> codec::Parameters {
@@ -736,7 +1146,8 @@ struct PendingPacket {
 
 /// Multi-segment file audio stream copy preserving chapter positions on the video timeline.
 pub(super) struct FileAudio {
-    ictx: Option<format::context::Input>,
+    ictx: Option<InterruptibleInput>,
+    interrupted: Option<Arc<AtomicBool>>,
     initial_params: codec::Parameters,
     input_stream_index: usize,
     input_time_base: Rational,
@@ -745,6 +1156,7 @@ pub(super) struct FileAudio {
     delay_secs: f64,
     allow_equal_dts: bool,
     decode_preroll: bool,
+    rebase_origin_from_first_packet: bool,
     exhausted: bool,
     remaining_segments: VecDeque<RemainingSegment>,
     shift_secs: f64,
@@ -798,11 +1210,21 @@ impl FileAudio {
         self.chapter_seq
     }
 
+    pub(super) fn is_exhausted(&self) -> bool {
+        self.exhausted && self.pending.is_none()
+    }
+
     /// Output-timeline end of the current chapter when followed by a silent/video-only
     /// chapter so transcoding never overruns into the silent gap.
     pub(super) fn chapter_end_secs(&self) -> Option<f64> {
         (self.chained && !self.next_chapter_has_audio)
             .then(|| (self.next_start_secs - self.window.start() + self.delay_secs).max(0.0))
+    }
+
+    fn is_interrupted(&self) -> bool {
+        self.interrupted
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     fn open(
@@ -811,6 +1233,8 @@ impl FileAudio {
         delay_secs: f64,
         allow_equal_dts: bool,
         decode_preroll: bool,
+        is_co_clocked: bool,
+        interrupted: Option<&Arc<AtomicBool>>,
     ) -> Result<Option<Self>, EncodeError> {
         let Some(first_path) = sources.first() else {
             return Ok(None);
@@ -822,6 +1246,8 @@ impl FileAudio {
                 delay_secs,
                 allow_equal_dts,
                 decode_preroll,
+                is_co_clocked,
+                interrupted,
             );
         }
         // Check filesystem metadata without opening FIFOs/pipes or remote URLs: only plain
@@ -834,6 +1260,7 @@ impl FileAudio {
                 delay_secs,
                 allow_equal_dts,
                 decode_preroll,
+                interrupted,
             )
         } else {
             Self::open_chained_streaming(
@@ -842,6 +1269,7 @@ impl FileAudio {
                 delay_secs,
                 allow_equal_dts,
                 decode_preroll,
+                interrupted,
             )
         }
     }
@@ -852,9 +1280,11 @@ impl FileAudio {
         delay_secs: f64,
         allow_equal_dts: bool,
         decode_preroll: bool,
+        is_co_clocked: bool,
+        interrupted: Option<&Arc<AtomicBool>>,
     ) -> Result<Option<Self>, EncodeError> {
-        validate_audio_path(source_path)?;
-        let mut ictx = format::input(source_path)?;
+        let mut ictx = open_input_interruptible(source_path, interrupted)?;
+        let interruptible = !is_local_regular_file(source_path);
         let Some(audio_stream) = ictx.streams().best(ffmpeg::media::Type::Audio) else {
             return Ok(None);
         };
@@ -863,12 +1293,29 @@ impl FileAudio {
         if !is_valid_time_base(input_time_base) {
             return Err(EncodeError::InvalidConfig(format!(
                 "audio stream in '{}' has invalid time base",
-                source_path.display()
+                redact_audio_source(source_path)
             )));
         }
         // Deep-copy codec parameters so `initial_params` owns its copy independently of `ictx`.
         let initial_params = audio_stream.parameters().clone();
-        let origin_secs = single_file_origin(&ictx);
+        // Co-clocked audio-only local files keep `origin_secs = 0.0` (preserving AAC priming
+        // and intentional file offsets), while independent live transport streams (e.g. MPEG-TS
+        // with +1.4 s default muxdelay or non-zero 33-bit PCR) rebase to `t = 0 + delay`.
+        let (origin_secs, rebase_origin_from_first_packet) = if is_co_clocked {
+            (single_file_origin(&ictx), false)
+        } else {
+            let audio_start = audio_stream.start_time();
+            if audio_start != ffi::AV_NOPTS_VALUE {
+                let secs = audio_start as f64 * f64::from(input_time_base);
+                if secs.is_finite() {
+                    (secs, false)
+                } else {
+                    (0.0, true)
+                }
+            } else {
+                (0.0, true)
+            }
+        };
         let shift_secs = -origin_secs;
         let audio_start_secs = (window.start() - delay_secs).max(0.0);
         let seek_target = if decode_preroll {
@@ -881,13 +1328,14 @@ impl FileAudio {
 
         log::info!(
             "Audio passthrough from {} (stream {}, codec: {:?})",
-            source_path.display(),
+            redact_audio_source(source_path),
             input_stream_index,
             initial_params.id(),
         );
 
         Ok(Some(Self {
             ictx: Some(ictx),
+            interrupted: interruptible.then(|| interrupted.cloned()).flatten(),
             initial_params,
             input_stream_index,
             input_time_base,
@@ -896,6 +1344,7 @@ impl FileAudio {
             delay_secs,
             allow_equal_dts,
             decode_preroll,
+            rebase_origin_from_first_packet,
             exhausted: false,
             remaining_segments: VecDeque::new(),
             shift_secs,
@@ -923,6 +1372,7 @@ impl FileAudio {
         delay_secs: f64,
         allow_equal_dts: bool,
         decode_preroll: bool,
+        interrupted: Option<&Arc<AtomicBool>>,
     ) -> Result<Option<Self>, EncodeError> {
         let mut remaining: VecDeque<PathBuf> = sources.iter().cloned().collect();
         let mut next_start_secs = 0.0_f64;
@@ -937,8 +1387,7 @@ impl FileAudio {
             let Some(path) = remaining.pop_front() else {
                 return Ok(None);
             };
-            validate_audio_path(&path)?;
-            let mut ictx = format::input(&path)?;
+            let mut ictx = open_input_interruptible(&path, interrupted)?;
             let timing = chapter_timing(&mut ictx, is_local_regular_file(&path))?;
             let chapter_start_secs = next_start_secs;
             let shift_secs = chapter_start_secs - timing.origin_secs;
@@ -951,7 +1400,7 @@ impl FileAudio {
             });
             let has_audio = audio_info.is_some();
             if next_start_secs <= start_time_secs + BOUNDARY_EPS_SECS {
-                drain_non_seekable(&mut ictx);
+                drain_non_seekable(&mut ictx, interrupted);
                 prev_chapter_has_audio = has_audio;
                 continue;
             }
@@ -959,15 +1408,15 @@ impl FileAudio {
                 if !is_valid_time_base(tb) {
                     return Err(EncodeError::InvalidConfig(format!(
                         "chained audio chapter '{}' has invalid audio time base",
-                        path.display()
+                        redact_audio_source(&path)
                     )));
                 }
                 if timing.seeked {
-                    ictx = format::input(&path)?;
+                    ictx = open_input_interruptible(&path, interrupted)?;
                 }
                 break (path, ictx, shift_secs, chapter_start_secs, idx, tb, params);
             }
-            drain_non_seekable(&mut ictx);
+            drain_non_seekable(&mut ictx, interrupted);
             prev_chapter_has_audio = false;
         };
 
@@ -986,13 +1435,14 @@ impl FileAudio {
 
         log::info!(
             "Audio passthrough from {} (stream {}, codec: {:?})",
-            source_path.display(),
+            redact_audio_source(&source_path),
             idx,
             initial_params.id(),
         );
 
         Ok(Some(Self {
             ictx: Some(ictx),
+            interrupted: interrupted.cloned(),
             initial_params,
             input_stream_index: idx,
             input_time_base: tb,
@@ -1001,6 +1451,7 @@ impl FileAudio {
             delay_secs,
             allow_equal_dts,
             decode_preroll,
+            rebase_origin_from_first_packet: false,
             exhausted: false,
             remaining_segments: remaining.into_iter().map(RemainingSegment::Lazy).collect(),
             shift_secs,
@@ -1026,6 +1477,7 @@ impl FileAudio {
         delay_secs: f64,
         allow_equal_dts: bool,
         decode_preroll: bool,
+        interrupted: Option<&Arc<AtomicBool>>,
     ) -> Result<Option<Self>, EncodeError> {
         struct ScannedChapter {
             path: PathBuf,
@@ -1036,7 +1488,7 @@ impl FileAudio {
             audio_params: Option<codec::Parameters>,
             audio_stream_index: Option<usize>,
             audio_time_base: Option<Rational>,
-            ictx: Option<format::context::Input>,
+            ictx: Option<InterruptibleInput>,
             seeked: bool,
         }
 
@@ -1050,8 +1502,7 @@ impl FileAudio {
             {
                 break;
             }
-            validate_audio_path(path)?;
-            let mut ictx = format::input(path)?;
+            let mut ictx = open_input_interruptible(path, interrupted)?;
             let timing = chapter_timing(&mut ictx, true)?;
             let chapter_start_secs = next_start_secs;
             let shift_secs = chapter_start_secs - timing.origin_secs;
@@ -1068,7 +1519,7 @@ impl FileAudio {
                     if !is_valid_time_base(tb) {
                         return Err(EncodeError::InvalidConfig(format!(
                             "chained audio chapter '{}' has invalid audio time base",
-                            path.display()
+                            redact_audio_source(path)
                         )));
                     }
                     (true, Some(idx), Some(tb), Some(params))
@@ -1113,7 +1564,7 @@ impl FileAudio {
 
         let mut first_active: Option<(
             PlannedChapter,
-            format::context::Input,
+            InterruptibleInput,
             usize,
             Rational,
             codec::Parameters,
@@ -1168,7 +1619,7 @@ impl FileAudio {
                     // the cached demuxer, guaranteeing playback starts at packet 0.
                     let ictx = match ch.ictx.take() {
                         Some(ctx) if !ch.seeked => ctx,
-                        _ => format::input(&planned.path)?,
+                        _ => open_input_interruptible(&planned.path, interrupted)?,
                     };
                     let idx = ch.audio_stream_index.expect("audible chapter stream index");
                     let tb = ch.audio_time_base.expect("audible chapter time base");
@@ -1201,13 +1652,14 @@ impl FileAudio {
 
         log::info!(
             "Audio passthrough from {} (stream {}, codec: {:?})",
-            first.path.display(),
+            redact_audio_source(&first.path),
             input_stream_index,
             initial_params.id(),
         );
 
         Ok(Some(Self {
             ictx: Some(ictx),
+            interrupted: None,
             initial_params,
             input_stream_index,
             input_time_base,
@@ -1216,6 +1668,7 @@ impl FileAudio {
             delay_secs,
             allow_equal_dts,
             decode_preroll,
+            rebase_origin_from_first_packet: false,
             exhausted: false,
             remaining_segments,
             shift_secs: first.shift_secs,
@@ -1292,7 +1745,10 @@ impl FileAudio {
         // Drain and drop the previous input before opening the next one so sequential
         // FIFO/pipe producers finish closing the first FIFO before waiting on the next open.
         if let Some(mut prev) = self.ictx.take() {
-            drain_non_seekable(&mut prev);
+            drain_non_seekable(&mut prev, self.interrupted.as_ref());
+        }
+        if self.is_interrupted() {
+            return Err(EncodeError::Cancelled);
         }
         let mut prev_had_audio = true;
         loop {
@@ -1301,18 +1757,19 @@ impl FileAudio {
             };
             match next {
                 RemainingSegment::Planned(planned) => {
-                    let mut ictx = format::input(&planned.path)?;
+                    let mut ictx =
+                        open_input_interruptible(&planned.path, self.interrupted.as_ref())?;
                     let Some(stream) = ictx.streams().best(ffmpeg::media::Type::Audio) else {
                         return Err(EncodeError::InvalidConfig(format!(
                             "chained audio chapter '{}' lost its audio stream",
-                            planned.path.display()
+                            redact_audio_source(&planned.path)
                         )));
                     };
                     let tb = stream.time_base();
                     if !is_valid_time_base(tb) {
                         return Err(EncodeError::InvalidConfig(format!(
                             "chained audio chapter '{}' has invalid audio time base",
-                            planned.path.display()
+                            redact_audio_source(&planned.path)
                         )));
                     }
                     check_audio_params_compatible(
@@ -1349,8 +1806,7 @@ impl FileAudio {
                     }) {
                         return Ok(false);
                     }
-                    validate_audio_path(&path)?;
-                    let mut ictx = format::input(&path)?;
+                    let mut ictx = open_input_interruptible(&path, self.interrupted.as_ref())?;
                     let timing = chapter_timing(&mut ictx, is_local_regular_file(&path))?;
                     let chapter_start_secs = self.next_start_secs;
                     let shift_secs = chapter_start_secs - timing.origin_secs;
@@ -1358,9 +1814,9 @@ impl FileAudio {
                     let Some(stream) = ictx.streams().best(ffmpeg::media::Type::Audio) else {
                         log::warn!(
                             "Chained audio: {} has no audio stream, skipping",
-                            path.display()
+                            redact_audio_source(&path)
                         );
-                        drain_non_seekable(&mut ictx);
+                        drain_non_seekable(&mut ictx, self.interrupted.as_ref());
                         prev_had_audio = false;
                         continue;
                     };
@@ -1368,7 +1824,7 @@ impl FileAudio {
                     if !is_valid_time_base(tb) {
                         return Err(EncodeError::InvalidConfig(format!(
                             "chained audio chapter '{}' has invalid audio time base",
-                            path.display()
+                            redact_audio_source(&path)
                         )));
                     }
                     check_audio_params_compatible(
@@ -1378,7 +1834,7 @@ impl FileAudio {
                     )?;
                     let stream_index = stream.index();
                     if timing.seeked {
-                        ictx = format::input(&path)?;
+                        ictx = open_input_interruptible(&path, self.interrupted.as_ref())?;
                     }
                     seek_chapter_to_window_start(
                         &mut ictx,
@@ -1411,6 +1867,9 @@ impl FileAudio {
         if self.exhausted {
             return Ok(None);
         }
+        if self.is_interrupted() {
+            return Err(EncodeError::Cancelled);
+        }
         let start_pts = seconds_to_pts_signed(self.window.start(), self.output_time_base)?;
         let delay_pts = seconds_to_pts_signed(self.delay_secs, self.output_time_base)?;
         let priming_allowance = if self.decode_preroll {
@@ -1430,6 +1889,9 @@ impl FileAudio {
         };
 
         loop {
+            if self.is_interrupted() {
+                return Err(EncodeError::Cancelled);
+            }
             let pending = if let Some(pending) = self.pending.take() {
                 pending
             } else {
@@ -1453,6 +1915,13 @@ impl FileAudio {
                             continue;
                         };
                         let source_dts = in_dts.min(in_pts);
+                        if self.rebase_origin_from_first_packet {
+                            let first_secs = in_pts as f64 * f64::from(self.input_time_base);
+                            if first_secs.is_finite() {
+                                self.shift_secs = -first_secs;
+                            }
+                            self.rebase_origin_from_first_packet = false;
+                        }
 
                         packet.rescale_ts(self.input_time_base, self.output_time_base);
                         let raw_pts = packet.pts();
@@ -1610,13 +2079,21 @@ impl FileAudio {
                         }
                     }
                     Err(ffmpeg::Error::Eof) => {
+                        if self.is_interrupted() {
+                            return Err(EncodeError::Cancelled);
+                        }
                         if !self.advance_segment()? {
                             self.exhausted = true;
                             return Ok(None);
                         }
                         continue;
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => {
+                        if self.is_interrupted() || matches!(error, ffmpeg::Error::Exit) {
+                            return Err(EncodeError::Cancelled);
+                        }
+                        return Err(error.into());
+                    }
                 }
             };
 
@@ -1660,5 +2137,62 @@ mod tests {
         assert!(seconds_to_pts_signed(1.0, Rational(0, 1)).is_err());
         // 5e9s at 1/2_000_000_000 overflows `av_rescale_q` to `AV_NOPTS_VALUE` (`i64::MIN`).
         assert!(seconds_to_pts_signed(5e9, Rational(1, 2_000_000_000)).is_err());
+    }
+
+    #[test]
+    fn redact_audio_source_scrubs_credentials_and_query_strings() {
+        for (raw, expected) in [
+            (
+                "http://user:secret@host.example/path?token=xyz",
+                "http://<redacted>@host.example/path?<redacted>",
+            ),
+            (
+                "https://user:secret@host.example/audio.aac?token=xyz&sig=1",
+                "https://<redacted>@host.example/audio.aac?<redacted>",
+            ),
+            (
+                "rtsp://admin:pw@10.0.0.5:554/live?token=xyz",
+                "rtsp://<redacted>@10.0.0.5:554/live?<redacted>",
+            ),
+            (
+                "rtsps://admin:pw@10.0.0.5:8322/live?token=xyz",
+                "rtsps://<redacted>@10.0.0.5:8322/live?<redacted>",
+            ),
+            (
+                "srt://ingest.example:9000?passphrase=topsecret",
+                "srt://ingest.example:9000?<redacted>",
+            ),
+            (
+                "rtmp://user:pass@live.example/app/secret_key?k=v",
+                "rtmp://<redacted>@live.example/app/<redacted>",
+            ),
+            ("/tmp/booth.wav", "/tmp/booth.wav"),
+            ("pipe:0", "pipe:0"),
+        ] {
+            let redacted = redact_audio_source(Path::new(raw));
+            assert_eq!(redacted, expected, "raw={raw}");
+            assert!(!redacted.contains("secret"), "leaked secret: {redacted}");
+            assert!(!redacted.contains("token=xyz"), "leaked query: {redacted}");
+        }
+    }
+
+    #[test]
+    fn validate_audio_path_rejects_compound_protocols() {
+        for bad in [
+            "concat:/tmp/a.wav|/tmp/b.wav",
+            "subfile:/tmp/a.wav",
+            "subfile,,start,0,,:/tmp/a.wav",
+            "crypto:/tmp/a.wav",
+            "cache:/tmp/a.wav",
+            "data:audio/wav;base64,AA==",
+        ] {
+            assert!(
+                matches!(
+                    validate_audio_path(Path::new(bad)),
+                    Err(EncodeError::InvalidConfig(_))
+                ),
+                "expected InvalidConfig for {bad}"
+            );
+        }
     }
 }

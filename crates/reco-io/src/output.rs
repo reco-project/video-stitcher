@@ -5,6 +5,7 @@
 //! their native parameters (NVENC CQ values, x264 CRF, etc.).
 
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +16,6 @@ fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
-#[cfg(feature = "ffmpeg")]
 pub(crate) fn is_network_destination(path: &std::path::Path) -> bool {
     const NETWORK_SCHEMES: &[&str] = &[
         "rtmp://", "rtmps://", "srt://", "rtsp://", "rtsps://", "udp://", "tcp://", "rtp://",
@@ -290,12 +290,14 @@ impl FromStr for Container {
 }
 
 /// Audio handling for the output.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AudioMode {
     /// Copy audio from an input stream without re-encoding.
     /// The index refers to the input position (0 = first/left, 1 = second/right).
     CopyFrom(usize),
+    /// Route primary audio from an external file, pipe/FIFO, or audio stream URL.
+    External(PathBuf),
     /// No audio track in the output.
     Disabled,
 }
@@ -303,6 +305,66 @@ pub enum AudioMode {
 impl Default for AudioMode {
     fn default() -> Self {
         Self::CopyFrom(0)
+    }
+}
+
+/// Minimum commentary gain in dB (`-24.0`).
+pub const MIN_COMMENTARY_GAIN_DB: f32 = -24.0;
+/// Maximum commentary gain in dB (`+24.0`).
+pub const MAX_COMMENTARY_GAIN_DB: f32 = 24.0;
+/// Minimum automatic bed ducking attenuation in dB (`-24.0`).
+pub const MIN_COMMENTARY_DUCKING_DB: f32 = -24.0;
+/// Default automatic bed ducking attenuation in dB when commentary voice is active (`-10.0`).
+pub const DEFAULT_COMMENTARY_DUCKING_DB: f32 = -10.0;
+
+/// Configuration for mixing an external commentary audio track over primary audio with auto-ducking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommentaryConfig {
+    /// External commentary audio file, pipe/FIFO, or stream URL.
+    pub source: PathBuf,
+    /// Commentary gain in dB (`-24.0..=24.0`, default `0.0`).
+    pub gain_db: f32,
+    /// Automatic primary-bed attenuation in dB when commentary voice is active
+    /// (`-24.0..=0.0`, default `-10.0`; `0.0` disables ducking).
+    pub ducking_db: f32,
+    /// Timestamp synchronization policy (`Auto` aligns independent live commentary to
+    /// `pipeline_delay_ms`, or explicit `ManualMs`).
+    pub delay: AudioDelaySync,
+}
+
+impl CommentaryConfig {
+    /// Create a commentary configuration with default gain (`0.0 dB`), ducking (`-10.0 dB`),
+    /// and [`AudioDelaySync::Auto`].
+    pub fn new(source: impl Into<PathBuf>) -> Self {
+        Self {
+            source: source.into(),
+            gain_db: 0.0,
+            ducking_db: DEFAULT_COMMENTARY_DUCKING_DB,
+            delay: AudioDelaySync::Auto,
+        }
+    }
+
+    /// Validate source path, gain/ducking dB ranges, and delay synchronization policy.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_audio_source_path(&self.source).map_err(|e| format!("commentary {e}"))?;
+        if !self.gain_db.is_finite()
+            || !(MIN_COMMENTARY_GAIN_DB..=MAX_COMMENTARY_GAIN_DB).contains(&self.gain_db)
+        {
+            return Err(format!(
+                "commentary gain must be finite and within {MIN_COMMENTARY_GAIN_DB}..={MAX_COMMENTARY_GAIN_DB} dB, got {}",
+                self.gain_db
+            ));
+        }
+        if !self.ducking_db.is_finite()
+            || !(MIN_COMMENTARY_DUCKING_DB..=0.0).contains(&self.ducking_db)
+        {
+            return Err(format!(
+                "commentary ducking must be finite and within {MIN_COMMENTARY_DUCKING_DB}..=0.0 dB, got {}",
+                self.ducking_db
+            ));
+        }
+        self.delay.validate()?;
+        Ok(())
     }
 }
 
@@ -512,8 +574,32 @@ pub fn has_ffmpeg_protocol_prefix(path: &str) -> bool {
     scheme_len >= 2 && bytes.get(scheme_len) == Some(&b':')
 }
 
-/// Iteratively strip FFmpeg's `file:` protocol prefix(es) from a local filesystem path
-/// so collision checks inspect the underlying filesystem target.
+fn strip_file_authority(rest: &str) -> Option<&str> {
+    let after = rest.strip_prefix("//")?;
+    let local = if starts_with_ascii_ci(after, "localhost/") {
+        &after["localhost".len()..]
+    } else if after.starts_with('/') {
+        after
+    } else {
+        return None;
+    };
+    let bytes = local.as_bytes();
+    let stripped = if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && matches!(bytes[3], b'/' | b'\\')
+    {
+        &local[1..]
+    } else {
+        local
+    };
+    (!stripped.is_empty() && stripped != "/").then_some(stripped)
+}
+
+/// Iteratively strip FFmpeg's `file:` protocol prefix(es) and RFC 8089 `file://`
+/// local authorities (`file:///...`, `file://localhost/...`) from a local filesystem
+/// path so collision checks inspect the underlying filesystem target.
 pub fn local_ffmpeg_path(path: &std::path::Path) -> &std::path::Path {
     let Some(mut s) = path.to_str() else {
         return path;
@@ -521,13 +607,17 @@ pub fn local_ffmpeg_path(path: &std::path::Path) -> &std::path::Path {
     while starts_with_ascii_ci(s, "file:") {
         // `starts_with_ascii_ci` guarantees the first 5 bytes are ASCII `"file:"`.
         s = &s[5..];
+        if let Some(norm) = strip_file_authority(s) {
+            s = norm;
+        }
     }
     std::path::Path::new(s)
 }
 
 /// Return every `file:`-stripped path stage for `path` (from the literal path through
-/// each stripped ASCII case-insensitive `file:` prefix) so input collision checks
-/// protect both literal `file:...` files and every FFmpeg-resolved stage.
+/// each stripped ASCII case-insensitive `file:` prefix and RFC 8089 `file://` local
+/// normalization) so input collision checks protect both literal `file:...` files and
+/// every FFmpeg-resolved stage.
 pub fn local_ffmpeg_path_variants(path: &std::path::Path) -> Vec<&std::path::Path> {
     let mut variants = vec![path];
     let Some(mut s) = path.to_str() else {
@@ -537,8 +627,59 @@ pub fn local_ffmpeg_path_variants(path: &std::path::Path) -> Vec<&std::path::Pat
         // `starts_with_ascii_ci` guarantees the first 5 bytes are ASCII `"file:"`.
         s = &s[5..];
         variants.push(std::path::Path::new(s));
+        if let Some(norm) = strip_file_authority(s) {
+            s = norm;
+            variants.push(std::path::Path::new(s));
+        }
     }
     variants
+}
+
+/// Validate an external audio or commentary input path/URL.
+///
+/// Permits plain local paths, `file:` / `file://` local URIs (normalized via
+/// [`local_ffmpeg_path`]), `pipe:` inputs (e.g. `pipe:0`), and explicit network
+/// URL schemes (`rtsp://`, `rtsps://`, `srt://`, `rtmp://`, `rtmps://`, `http://`,
+/// `https://`, `udp://`, `tcp://`, `rtp://`). Rejects compound and pseudo-protocol
+/// FFmpeg wrappers such as `concat:`, `subfile:`, `crypto:`, `cache:`, or `data:`.
+pub fn validate_audio_source_path(path: &std::path::Path) -> Result<(), String> {
+    let Some(s) = path.to_str() else {
+        return Err("audio source path is not valid UTF-8".into());
+    };
+    if s.trim().is_empty() {
+        return Err("audio source path must not be empty".into());
+    }
+    if s.contains('\0') {
+        return Err("audio source path contains NUL".into());
+    }
+    if !has_ffmpeg_protocol_prefix(s) {
+        return Ok(());
+    }
+    if is_network_destination(path) {
+        return Ok(());
+    }
+    if starts_with_ascii_ci(s, "pipe:") {
+        let rest = &s["pipe:".len()..];
+        if rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(());
+        }
+        return Err(
+            "unsupported pipe audio source specification (expected 'pipe:' or 'pipe:<fd>')".into(),
+        );
+    }
+    if starts_with_ascii_ci(s, "file:") {
+        let local = local_ffmpeg_path(path);
+        let Some(local_str) = local.to_str() else {
+            return Err("audio source path is not valid UTF-8".into());
+        };
+        if !local_str.trim().is_empty() && !has_ffmpeg_protocol_prefix(local_str) {
+            return Ok(());
+        }
+    }
+    Err(
+        "unsupported FFmpeg protocol prefix in audio source path; use a local file path, file:, pipe:, or a supported network URL (rtsp/rtsps/srt/rtmp/rtmps/http/https/udp/tcp/rtp)"
+            .into(),
+    )
 }
 
 /// Reject local FFmpeg output destinations that carry an FFmpeg protocol prefix
@@ -962,6 +1103,76 @@ mod tests {
                 std::path::Path::new("clip.mp4"),
             ]
         );
+
+        let file_uri = std::path::PathBuf::from(format!("file://{}", cal.display()));
+        assert_eq!(local_ffmpeg_path(&file_uri), cal.as_path());
+        assert!(paths_collide(local_ffmpeg_path(&file_uri), &cal));
+
+        let localhost_uri = std::path::PathBuf::from(format!("file://localhost{}", cal.display()));
+        assert_eq!(local_ffmpeg_path(&localhost_uri), cal.as_path());
+        assert!(paths_collide(local_ffmpeg_path(&localhost_uri), &cal));
+
+        assert_eq!(
+            local_ffmpeg_path(std::path::Path::new("file:///C:/dir/mic.wav")),
+            std::path::Path::new("C:/dir/mic.wav")
+        );
+        assert_eq!(
+            local_ffmpeg_path(std::path::Path::new("file://localhost/C:/dir/mic.wav")),
+            std::path::Path::new("C:/dir/mic.wav")
+        );
+    }
+
+    #[test]
+    fn validate_audio_source_path_allows_safe_inputs_and_rejects_compound_protocols() {
+        for ok in [
+            "mic.wav",
+            "/tmp/12:30/mic.wav",
+            "C:\\audio\\mic.wav",
+            "file:/tmp/mic.wav",
+            "file:///tmp/mic.wav",
+            "FILE://localhost/tmp/mic.wav",
+            "pipe:",
+            "pipe:0",
+            "PIPE:3",
+            "rtsp://user:pass@127.0.0.1:8554/audio",
+            "rtsps://127.0.0.1:8322/audio",
+            "srt://127.0.0.1:9000?mode=caller",
+            "rtmp://127.0.0.1/live/stream",
+            "rtmps://127.0.0.1/live/stream",
+            "http://127.0.0.1:8080/audio.aac",
+            "https://example.com/audio.aac?token=secret",
+            "udp://127.0.0.1:5000",
+            "tcp://127.0.0.1:5000",
+            "rtp://127.0.0.1:5004",
+        ] {
+            assert!(
+                validate_audio_source_path(std::path::Path::new(ok)).is_ok(),
+                "expected allowed audio source path: {ok}"
+            );
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "bad\0path.wav",
+            "concat:/tmp/a.wav|/tmp/b.wav",
+            "CONCAT:/tmp/a.wav|/tmp/b.wav",
+            "file:concat:/tmp/a.wav|/tmp/b.wav",
+            "concatf:/tmp/list.txt",
+            "subfile:/tmp/a.wav",
+            "subfile,,start,0,end,100,,:/tmp/a.wav",
+            "crypto:https://user:secret@example.com/a.wav",
+            "cache:/tmp/a.wav",
+            "data:audio/wav;base64,UklGRg==",
+            "tee:/tmp/a.wav",
+            "pipe:concat:/tmp/a.wav",
+            "file:",
+        ] {
+            assert!(
+                validate_audio_source_path(std::path::Path::new(bad)).is_err(),
+                "expected rejected audio source path: {bad}"
+            );
+        }
     }
 
     #[test]
@@ -1226,5 +1437,32 @@ mod tests {
             350.0
         );
         assert!(AudioDelaySync::ManualMs(f64::INFINITY).validate().is_err());
+    }
+
+    #[test]
+    fn commentary_config_defaults_and_validation() {
+        let cfg = CommentaryConfig::new("commentary.wav");
+        assert_eq!(cfg.source, PathBuf::from("commentary.wav"));
+        assert_eq!(cfg.gain_db, 0.0);
+        assert_eq!(cfg.ducking_db, -10.0);
+        assert_eq!(cfg.delay, AudioDelaySync::Auto);
+        assert!(cfg.validate().is_ok());
+
+        for bad_source in ["", "   ", "bad\0path.wav"] {
+            assert!(CommentaryConfig::new(bad_source).validate().is_err());
+        }
+        for bad_gain in [-24.1, 24.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut c = CommentaryConfig::new("c.wav");
+            c.gain_db = bad_gain;
+            assert!(c.validate().is_err(), "gain {bad_gain} should fail");
+        }
+        for bad_duck in [-24.1, 0.1, 6.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut c = CommentaryConfig::new("c.wav");
+            c.ducking_db = bad_duck;
+            assert!(c.validate().is_err(), "ducking {bad_duck} should fail");
+        }
+        let mut c = CommentaryConfig::new("c.wav");
+        c.delay = AudioDelaySync::ManualMs(70_000.0);
+        assert!(c.validate().is_err());
     }
 }
