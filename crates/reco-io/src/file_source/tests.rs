@@ -181,7 +181,8 @@ pub(crate) fn write_indexed(
     let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, w, h);
     let stride = frame.stride(0);
     for i in 0..frames {
-        let idx = index_offset + i;
+        // The two luma bands encode 9 bits. Repeat the pattern for longer fixtures.
+        let idx = (index_offset + i) % 512;
         let (hi, lo) = (24 + (idx / 16) as u8 * 7, 24 + (idx % 16) as u8 * 12);
         for row in 0..h as usize {
             let val = if row < h as usize / 2 { hi } else { lo };
@@ -305,6 +306,70 @@ fn segment_counts_polling_errors_eof_and_forward_seek_contracts() {
     assert!(s.try_next_frame().unwrap().is_none());
     assert!(s.try_next_frame().unwrap().is_some() && s.current_frame == 3);
     assert!(s.next_frame().unwrap().is_some() && s.current_frame == 4);
+}
+
+#[test]
+fn seekable_http_decoder_opens_only_one_connection() {
+    for chunked in [false, true] {
+        check_http_open(chunked);
+    }
+}
+
+fn check_http_open(chunked: bool) {
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("movie.mp4");
+    write_chapter(&path, 12, 0, (30, 1));
+    let data = std::fs::read(path).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (opened, done) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let headers = BufReader::new(&socket)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+        assert!(
+            headers
+                .iter()
+                .any(|line| line.eq_ignore_ascii_case("Range: bytes=0-"))
+        );
+        let len = data.len();
+        if chunked {
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{len:x}\r\n"
+            ).unwrap();
+            socket.write_all(&data).unwrap();
+            socket.write_all(b"\r\n0\r\n\r\n").unwrap();
+        } else {
+            write!(
+                socket,
+                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 0-{}/{len}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+                len - 1
+            ).unwrap();
+            socket.write_all(&data).unwrap();
+        }
+
+        // A serial server cannot service another request while streaming the first.
+        // Bound the wait so a second open fails the test instead of hanging it.
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    });
+    let url = format!("http://{addr}/movie.mp4");
+    let mut decoder = VideoDecoder::open_software(std::path::Path::new(&url)).unwrap();
+    assert!(decoder.is_seekable());
+    assert_eq!(decoder.fps(), Some(30.0));
+    assert_eq!(decoder.recording_metadata().unwrap().exact_frames, None);
+    let _ = opened.send(());
+    server.join().unwrap();
 }
 
 #[test]
@@ -458,6 +523,14 @@ fn keyframe_fast_seek_cfr_vfr_nonzero_start_chained_and_fmp4() {
         let mut src =
             FileSource::open_host(&[FileInput::single(path.clone())], FrameSync::ZERO, true)
                 .unwrap();
+        if path.extension().unwrap() == "mp4" {
+            assert_eq!(
+                src.probe.exact_counts[0][0],
+                Some(420),
+                "{}",
+                path.display()
+            );
+        }
         for target in [375u64, 45, 395, 135] {
             src.seek(target).unwrap();
             let f = src.next_frame().unwrap().unwrap();
@@ -708,6 +781,1030 @@ fn open_gop_h264_and_hevc_mp4_and_mkv_seek_exact_ordinals() {
                 }
             }
         }
+    }
+}
+
+const FIXED_GOP_H264: &[(&str, &str)] = &[("crf", "12"), ("x264-params", "b-adapt=0:scenecut=0")];
+
+fn write_chapter(path: &std::path::Path, frames: usize, offset: usize, rate: (i32, i32)) {
+    write_indexed(
+        path,
+        "libx264",
+        frames,
+        30,
+        3,
+        FIXED_GOP_H264,
+        &[("movflags", "+faststart")],
+        (rate.1, rate.0),
+        rate,
+        |i| i as i64,
+        offset,
+    );
+}
+
+fn truncate_before_packet(path: &std::path::Path, packets: usize) {
+    let cut = ffmpeg_next::format::input(path)
+        .unwrap()
+        .packets()
+        .nth(packets)
+        .unwrap()
+        .1
+        .position();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(cut.try_into().unwrap())
+        .unwrap();
+}
+
+#[test]
+fn chapter_rate_ignores_incomplete_reorder_tail_at_premature_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("truncated.mp4");
+    write_chapter(&path, 32, 0, (60, 1));
+    // The last reference picture survives but some preceding B-frames do not.
+    truncate_before_packet(&path, 23);
+    let mut decoder = VideoDecoder::open_software(&path).unwrap();
+    for _ in 0..23 {
+        assert!(decoder.next_frame().unwrap().is_some());
+    }
+    assert!(decoder.next_frame().unwrap().is_none());
+    check_chapter_rate(&dir.path().join("first.mp4"), &path, 60, 55);
+}
+
+#[test]
+fn chapter_rate_handles_truncated_reordering_without_a_frame_count() {
+    let dir = tempfile::tempdir().unwrap();
+    for (ext, flags) in [
+        (
+            "mp4",
+            Some(("movflags", "frag_keyframe+empty_moov+default_base_moof")),
+        ),
+        ("mkv", None),
+    ] {
+        let path = dir.path().join(format!("truncated.{ext}"));
+        let write = |frames| {
+            write_indexed(
+                &path,
+                "libx264",
+                frames,
+                30,
+                3,
+                FIXED_GOP_H264,
+                flags.as_slice(),
+                (1, 60),
+                (60, 1),
+                |i| i as i64,
+                0,
+            )
+        };
+        write(2);
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 60, 55);
+        write(32);
+        for packets in [23, 3, 2] {
+            truncate_before_packet(&path, packets);
+            let input = ffmpeg_next::format::input(&path).unwrap();
+            assert_eq!(input.stream(0).unwrap().frames(), 0);
+            check_chapter_rate(&dir.path().join("first.mp4"), &path, 60, 55);
+        }
+    }
+}
+
+#[test]
+fn chained_seek_exact_after_truncated_faststart_matches_sequential() {
+    let dir = tempfile::tempdir().unwrap();
+    let [left, first, second, third] =
+        ["left", "first", "second", "third"].map(|name| dir.path().join(format!("{name}.mp4")));
+    write_chapter(&left, 1134, 0, (60, 1));
+    write_chapter(&first, 1000, 0, (60, 1));
+    write_chapter(&second, 1, 1000, (60, 1));
+    write_chapter(&third, 133, 1001, (60, 1));
+
+    // Leave the front index intact but remove the last 100 whole packets.
+    truncate_before_packet(&first, 900);
+    let inputs = [
+        FileInput::single(left),
+        FileInput::from_segments(vec![first, second, third]).unwrap(),
+    ];
+    for ppm in [0.0, 500.0] {
+        let sync = FrameSync::new(0, ppm).unwrap();
+        let (_, expected) = drain_sequential_oracle(&inputs, sync);
+        assert_eq!(expected.len() as u64, sync.aligned_frame_count(1134, 1034));
+        // A fresh source cannot use chapter lengths learned by the sequential read.
+        for target in [1000, expected.len()] {
+            let mut src = FileSource::open_host(&inputs, sync, true).unwrap();
+            src.seek_exact(target as u64).unwrap();
+            let frame = src.next_frame().unwrap();
+            assert!(
+                frame.as_ref().map(snapshot_yuv420p).as_ref() == expected.get(target),
+                "exact seek differs at frame {target}, drift {ppm} ppm"
+            );
+        }
+    }
+}
+
+fn write_h264_chapter(
+    path: &std::path::Path,
+    frames: usize,
+    offset: usize,
+    fps: i32,
+    b_frames: usize,
+) {
+    write_indexed(
+        path,
+        "libx264",
+        frames,
+        30,
+        b_frames,
+        FIXED_GOP_H264,
+        &[],
+        (1, fps),
+        (fps, 1),
+        |i| i as i64,
+        offset,
+    );
+}
+
+fn check_exact_seeks(segments: Vec<std::path::PathBuf>, target: usize) -> usize {
+    let inputs = [FileInput::from_segments(segments).unwrap()];
+    let (_, expected) = drain_sequential_oracle(&inputs, FrameSync::ZERO);
+    // EOF teaches the source the actual chapter lengths, enabling indexed seeks.
+    let mut drained = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    while drained.next_frame().unwrap().is_some() {}
+    for index in [target, expected.len()] {
+        let mut fresh = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        for src in [&mut fresh, &mut drained] {
+            src.seek_exact(index as u64).unwrap();
+            let frame = src.next_frame().unwrap();
+            assert!(
+                frame.as_ref().map(snapshot_yuv420p).as_ref() == expected.get(index),
+                "exact seek differs at frame {index}"
+            );
+        }
+    }
+    expected.len()
+}
+
+fn write_recovery_avi(dir: &std::path::Path) -> [std::path::PathBuf; 2] {
+    let base = dir.join("base.avi");
+    let trim = dir.join("trim.avi");
+    let ffmpeg = |args: &str| {
+        let status = std::process::Command::new("ffmpeg")
+            .current_dir(dir)
+            .args(["-v", "error"])
+            .args(args.split_ascii_whitespace())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    ffmpeg(
+        "-f lavfi -i testsrc2=s=128x96:r=30 -frames:v 120 -c:v libx264 -preset ultrafast -crf 14 \
+            -x264-params intra-refresh=1:keyint=15:scenecut=0:bframes=0:ref=1 base.avi",
+    );
+    ffmpeg("-ss 0.5 -i base.avi -frames:v 70 -c copy trim.avi");
+    [trim, base]
+}
+
+#[test]
+fn avi_chain_trimmed_at_annex_b_recovery_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let [trim, base] = write_recovery_avi(dir.path());
+    // The first six packets of the trim precede recovery and yield no frames.
+    assert!(!crate::ffmpeg::decoder::probe_first_packet_is_irap(&trim));
+    assert!(crate::ffmpeg::decoder::probe_first_packet_is_irap(&base));
+    assert_eq!(check_exact_seeks(vec![trim, base], 80), 64 + 120);
+}
+
+#[test]
+fn avi_chain_recovery_sei_cannot_fake_idr() {
+    let dir = tempfile::tempdir().unwrap();
+    let [trim, base] = write_recovery_avi(dir.path());
+    let mut data = std::fs::read(&trim).unwrap();
+    // The recovery SEI precedes a non-IDR slice in the same packet.
+    let sei = data.windows(4).position(|w| w == [0, 0, 1, 6]).unwrap() + 3;
+    for header in [0x05, 0x65, 0xe5] {
+        data[sei] = header;
+        std::fs::write(&trim, &data).unwrap();
+        let meta = crate::ffmpeg::decoder::probe_recording(&trim).unwrap();
+        assert_eq!(meta.exact_frames, None, "header {header:#x}");
+        assert_eq!(
+            check_exact_seeks(vec![trim.clone(), base.clone()], 80),
+            49 + 120
+        );
+    }
+}
+
+#[test]
+fn hevc_non_base_layer_idr_cannot_establish_exact_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hevc.mp4");
+    write_indexed(
+        &path,
+        "libx265",
+        120,
+        30,
+        0,
+        &[("x265-params", "log-level=error:open-gop=0:scenecut=0")],
+        &[],
+        (1, 30),
+        (30, 1),
+        |i| i as i64,
+        0,
+    );
+    let exact_frames = || {
+        crate::ffmpeg::decoder::probe_recording(&path)
+            .unwrap()
+            .exact_frames
+    };
+    assert_eq!(exact_frames(), Some(120));
+    let mut data = std::fs::read(&path).unwrap();
+    let first = ffmpeg_next::format::input(&path)
+        .unwrap()
+        .packets()
+        .next()
+        .unwrap()
+        .1;
+    let idr = first.position() as usize + 4;
+    assert_eq!(data[idr..idr + 2], [0x28, 1]);
+    data[idr + 1] = 0x09;
+    std::fs::write(&path, data).unwrap();
+    assert_eq!(exact_frames(), None);
+    // FFmpeg may discard just the IDR or the entire first GOP.
+    assert!(matches!(check_exact_seeks(vec![path], 80), 119 | 90));
+}
+
+#[test]
+fn avi_chain_missing_final_chunk_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short.avi");
+    // Two 2x2 I420 frames with an OpenDML standard index before the media.
+    let mut avi = Vec::new();
+    let mut chunk = |tag: &[u8], words: &[u32]| {
+        avi.extend_from_slice(tag);
+        avi.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+    };
+    let i420 = u32::from_le_bytes(*b"I420");
+    let video = u32::from_le_bytes(*b"00dc");
+    chunk(b"RIFF", &[292]);
+    chunk(b"AVI LIST", &[240]);
+    chunk(
+        b"hdrlavih",
+        &[56, 33333, 180, 0, 16, 2, 0, 1, 6, 2, 2, 0, 0, 0, 0],
+    );
+    chunk(b"LIST", &[164]);
+    let vids = u32::from_le_bytes(*b"vids");
+    chunk(
+        b"strlstrh",
+        &[56, vids, i420, 0, 0, 0, 1, 30, 0, 2, 6, 0, 0, 0, 0x20002],
+    );
+    chunk(b"strf", &[40, 40, 2, 2, 0xc0001, i420, 6, 0, 0, 0, 0]);
+    chunk(
+        b"indx",
+        &[40, 0x01000002, 2, video, 0, 0, 0, 280, 6, 294, 6],
+    );
+    chunk(b"LIST", &[32]);
+    chunk(b"movi00dc", &[6]);
+    avi.extend([16, 16, 16, 16, 128, 128]);
+    avi.extend(b"00dc\x06\0\0\0");
+    avi.extend([32, 32, 32, 32, 128, 128]);
+    let exact = |data: &[u8]| {
+        std::fs::write(&path, data).unwrap();
+        crate::ffmpeg::decoder::probe_recording(&path)
+            .unwrap()
+            .exact_frames
+    };
+    assert_eq!(exact(&avi), Some(2));
+    // Leave only the second chunk's eight-byte header.
+    assert_eq!(exact(&avi[..avi.len() - 6]), None);
+    assert_eq!(check_exact_seeks(vec![path.clone(), path], 1), 2);
+}
+
+#[test]
+fn avi_chapters_without_packet_pts_keep_their_frame_rates() {
+    let dir = tempfile::tempdir().unwrap();
+    let [fast, slow] = [60, 30].map(|fps| {
+        let path = dir.path().join(format!("{fps}.avi"));
+        write_h264_chapter(&path, 120, 0, fps, 3);
+        let decoder = VideoDecoder::open_software(&path).unwrap();
+        assert_eq!(decoder.frame_rate(), Some(ffmpeg_next::Rational(fps, 1)));
+        path
+    });
+    let open = |last| {
+        let inputs = [FileInput::from_segments(vec![fast.clone(), last]).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true)
+    };
+    open(fast.clone()).unwrap();
+    assert!(matches!(
+        open(slow.clone()),
+        Err(SourceError::Init { path, reason })
+            if path == slow.display().to_string() && reason.contains("frame rate mismatch")
+    ));
+}
+
+#[test]
+fn avi_chapter_rate_preserves_fractional_tolerance_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    for b_frames in [0, 3] {
+        let [slow, middle, fast] = [(59, 1), (119, 2), (121, 2)].map(|rate| {
+            let path = dir.path().join(format!("{}.avi", rate.0));
+            write_indexed(
+                &path,
+                "libx264",
+                120,
+                30,
+                b_frames,
+                FIXED_GOP_H264,
+                &[],
+                (rate.1, rate.0),
+                rate,
+                |i| i as i64,
+                0,
+            );
+            assert_eq!(
+                VideoDecoder::open_software(&path).unwrap().frame_rate(),
+                Some(rate.into())
+            );
+            path
+        });
+        let open = |paths| {
+            let inputs = [FileInput::from_segments(paths).unwrap()];
+            FileSource::open_host(&inputs, FrameSync::ZERO, true)
+        };
+        open(vec![slow, middle.clone()]).unwrap();
+        assert!(matches!(
+            open(vec![middle, fast.clone()]),
+            Err(SourceError::Init { path, reason })
+                if path == fast.display().to_string() && reason.contains("frame rate mismatch")
+        ));
+    }
+}
+
+#[test]
+fn short_mkv_chapter_rejects_a_change_of_cadence() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.mkv");
+    let slow = dir.path().join("slow.mkv");
+    write_h264_chapter(&first, 120, 0, 60, 0);
+    for frames in [1, 2, 5] {
+        write_h264_chapter(&slow, frames, 120, 30, 0);
+        let inputs = [FileInput::from_segments(vec![first.clone(), slow.clone()]).unwrap()];
+        assert!(
+            matches!(
+                FileSource::open_host(&inputs, FrameSync::ZERO, true),
+                Err(SourceError::Init { path, reason })
+                    if path == slow.display().to_string() && reason.contains("frame rate mismatch")
+            ),
+            "{frames}-frame chapter"
+        );
+        assert_eq!(
+            VideoDecoder::open_software(&slow).unwrap().fps(),
+            Some(30.0)
+        );
+    }
+}
+
+#[test]
+fn short_movies_with_two_ticks_per_frame_keep_their_container_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    for frames in [1, 2] {
+        let path = dir.path().join(format!("{frames}.mp4"));
+        write_indexed(
+            &path,
+            "libx264",
+            frames,
+            30,
+            0,
+            FAST_H264,
+            &[("video_track_timescale", "60")],
+            (1, 60),
+            (30, 1),
+            |i| 2 * i as i64,
+            0,
+        );
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 60);
+    }
+}
+
+#[test]
+fn short_mkv_chapter_with_rounded_timestamps_keeps_the_codec_rate() {
+    // At 240 fps the first three timestamps round to 0, 4 and 8 ms, just like 250 fps.
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.mkv");
+    let last = dir.path().join("last.mkv");
+    write_h264_chapter(&last, 3, 120, 240, 3);
+    check_chapter_rate(&first, &last, 240, 250);
+}
+
+fn check_chapter_rate(
+    first: &std::path::Path,
+    last: &std::path::Path,
+    fps: i32,
+    mismatched_fps: i32,
+) {
+    assert_eq!(
+        VideoDecoder::open_software(last).unwrap().fps(),
+        Some(f64::from(fps))
+    );
+    let inputs = [FileInput::from_segments(vec![first.to_owned(), last.to_owned()]).unwrap()];
+    write_h264_chapter(first, 120, 0, fps, 0);
+    FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+
+    write_h264_chapter(first, 120, 0, mismatched_fps, 0);
+    assert!(matches!(
+        FileSource::open_host(&inputs, FrameSync::ZERO, true),
+        Err(SourceError::Init { path, reason })
+            if path == last.display().to_string() && reason.contains("frame rate mismatch")
+    ));
+}
+
+#[test]
+fn chapter_rate_uses_presentation_timing_for_short_reordered_movies() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mov"] {
+        let paths = [120, 3].map(|frames| {
+            let path = dir.path().join(format!("{frames}.{ext}"));
+            write_indexed(
+                &path,
+                "libx264",
+                frames,
+                30,
+                3,
+                FIXED_GOP_H264,
+                &[("video_track_timescale", "1000")],
+                (1, 60),
+                (60, 1),
+                |i| i as i64,
+                0,
+            );
+            path
+        });
+        assert_eq!(
+            VideoDecoder::open_software(&paths[1]).unwrap().fps(),
+            Some(60.0)
+        );
+        let inputs = [FileInput::from_segments(paths.to_vec()).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    }
+}
+
+#[test]
+fn short_mkv_chapter_uses_the_recorded_cadence() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.mkv");
+    let last = dir.path().join("last.mkv");
+    write_h264_chapter(&first, 120, 0, 60, 0);
+    // With one B-frame, 0, 17, 33, 50, 67 ms fit both 59 and 60 fps within a tick.
+    for (frames, b_frames) in [
+        (1, 0),
+        (2, 0),
+        (5, 0),
+        (10, 0),
+        (11, 0),
+        (5, 1),
+        (5, 3),
+        (10, 3),
+    ] {
+        write_h264_chapter(&last, frames, 120, 60, b_frames);
+        let inputs = [FileInput::from_segments(vec![first.clone(), last.clone()]).unwrap()];
+        let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        assert!(inspect_recordings(&inputs)[0].warnings.is_empty());
+        assert_eq!(
+            VideoDecoder::open_software(&last).unwrap().fps(),
+            Some(60.0)
+        );
+        assert_eq!(src.info().fps, 60.0);
+        assert_eq!(src.info().total_frames, Some((120 + frames) as u64));
+        for i in 0..120 + frames {
+            assert_eq!(decode_index(&src.next_frame().unwrap().unwrap(), 0), i);
+        }
+        assert!(src.next_frame().unwrap().is_none());
+    }
+}
+
+#[test]
+fn fragmented_chapter_rate_ignores_the_initial_sample_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("split.mp4");
+    write_indexed(
+        &path,
+        "libx264",
+        120,
+        60,
+        0,
+        FAST_H264,
+        &[("movflags", "frag_keyframe")],
+        (1, 60),
+        (60, 1),
+        |i| i as i64,
+        0,
+    );
+    check_chapter_rate(&dir.path().join("first.mp4"), &path, 60, 30);
+}
+
+#[test]
+fn fragmented_index_cannot_skip_the_final_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("fragmented.mp4");
+    for (b_frames, gap_at, gap) in [(0, 15, 0), (0, 15, 29), (3, 1, 2)] {
+        write_indexed(
+            &first,
+            "libx264",
+            31,
+            30,
+            b_frames,
+            FIXED_GOP_H264,
+            &[("movflags", "frag_keyframe+default_base_moof+global_sidx")],
+            (1, 30),
+            (30, 1),
+            |i| i as i64 + if i >= gap_at { gap } else { 0 },
+            0,
+        );
+        // Repeat the fragment so both chapters have the same average even
+        // across a timestamp gap. Skipping the final sample would land on 0.
+        let inputs = [FileInput::from_segments(vec![first.clone(), first.clone()]).unwrap()];
+        let (_, expected) = drain_sequential_oracle(&inputs, FrameSync::ZERO);
+        let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        src.seek_exact(30).unwrap();
+        let frame = src.next_frame().unwrap().unwrap();
+        assert_eq!(decode_index(&frame, 0), 30, "gap {gap}");
+        assert!(snapshot_yuv420p(&frame) == expected[30]);
+        assert_eq!(src.probe.exact_counts[0][0], None);
+    }
+}
+
+#[test]
+fn intact_movie_index_is_exact_before_or_after_media_data() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mov"] {
+        let first = dir.path().join(format!("first.{ext}"));
+        let last = dir.path().join(format!("last.{ext}"));
+        write_chapter(&first, 31, 0, (30, 1));
+        write_h264_chapter(&last, 31, 31, 30, 3);
+        let inputs = [FileInput::from_segments(vec![first, last]).unwrap()];
+        let src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        assert_eq!(src.probe.exact_counts[0], [Some(31), Some(31)]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sparse_movies_larger_than_four_gib_keep_exact_seeks() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mov"] {
+        let path = dir.path().join(format!("large.{ext}"));
+        write_chapter(&path, 120, 0, (30, 1));
+        // An extended-size free box creates a sparse hole without moving any samples.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let size = 1_u64 << 32;
+        let end = file.metadata().unwrap().len() + size;
+        file.write_all(b"\0\0\0\x01free").unwrap();
+        file.write_all(&size.to_be_bytes()).unwrap();
+        file.set_len(end).unwrap();
+        drop(file);
+        let mut src =
+            FileSource::open_host(&[FileInput::single(path)], FrameSync::ZERO, true).unwrap();
+        assert_eq!(src.probe.exact_counts[0], [Some(120)]);
+        src.seek_exact(90).unwrap();
+        assert_eq!(decode_index(&src.next_frame().unwrap().unwrap(), 0), 90);
+    }
+}
+
+fn write_vfr_movie(path: &std::path::Path, timescale: &str) {
+    // One short interval followed by a longer one preserves the total duration.
+    write_indexed(
+        path,
+        "libx264",
+        120,
+        30,
+        0,
+        FAST_H264,
+        &[("video_track_timescale", timescale)],
+        (1, 60),
+        (30, 1),
+        |i| 2 * i as i64 - i64::from(i == 10),
+        0,
+    );
+}
+
+#[test]
+fn chapter_rate_keeps_short_ffv1_timing_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |frames| {
+        let path = dir.path().join(format!("{frames}.mkv"));
+        write_indexed(
+            &path,
+            "ffv1",
+            frames,
+            30,
+            0,
+            &[],
+            &[],
+            (1, 30),
+            (30, 1),
+            |i| i as i64,
+            0,
+        );
+        path
+    };
+    let first = write(120);
+    assert_eq!(
+        VideoDecoder::open_software(&first).unwrap().fps(),
+        Some(30.0)
+    );
+    let last = write(1);
+    let inputs = [FileInput::from_segments(vec![first.clone(), last.clone()]).unwrap()];
+    FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    let mut decoder = VideoDecoder::open_software(&last).unwrap();
+    assert_eq!(decoder.fps(), None);
+    assert_eq!(decoder.recording_metadata().unwrap().rate, None);
+    assert_eq!(
+        crate::ffmpeg::decoder::probe_recording(&last).unwrap().rate,
+        None
+    );
+}
+
+#[test]
+fn intact_vfr_movie_keeps_its_exact_index_for_seeking() {
+    let dir = tempfile::tempdir().unwrap();
+    for (ext, timescale) in [("mp4", "60"), ("mov", "60"), ("mp4", "15360")] {
+        let path = dir.path().join(format!("vfr.{ext}"));
+        write_vfr_movie(&path, timescale);
+        check_chapter_rate(&dir.path().join("first.mp4"), &path, 30, 60);
+        let mut src =
+            FileSource::open_host(&[FileInput::single(path)], FrameSync::ZERO, true).unwrap();
+        src.seek(90).unwrap();
+        let landed = decode_index(&src.next_frame().unwrap().unwrap(), 0);
+        assert_eq!(
+            (src.probe.exact_counts[0][0], landed),
+            (Some(120), 90),
+            "{ext}"
+        );
+    }
+}
+
+#[test]
+fn zero_size_final_sample_is_not_an_exact_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("empty-sample.mp4");
+    let next = dir.path().join("next.mp4");
+    write_chapter(&first, 8, 0, (30, 1));
+    write_chapter(&next, 8, 7, (30, 1));
+    let mut data = std::fs::read(&first).unwrap();
+    let stsz = data.windows(4).position(|w| w == b"stsz").unwrap();
+    // stsz has a variable sample size and eight entries. Leave the media bytes in place.
+    assert_eq!(&data[stsz + 8..stsz + 16], &[0, 0, 0, 0, 0, 0, 0, 8]);
+    let last = stsz + 16 + 7 * 4;
+    data[last..last + 4].fill(0);
+    std::fs::write(&first, data).unwrap();
+    let inputs = [FileInput::from_segments(vec![first, next]).unwrap()];
+    let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    assert_eq!(src.probe.exact_counts[0][0], None);
+    src.seek_exact(8).unwrap();
+    assert_eq!(decode_index(&src.next_frame().unwrap().unwrap(), 0), 8);
+}
+
+#[test]
+fn short_mp4_chapter_with_rounded_duration_keeps_codec_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.mp4");
+    let last = dir.path().join("last.mp4");
+    // 4 frames at 120 fps in a 1000 Hz track round to 33 ms (avg 4000/33 fps).
+    write_indexed(
+        &last,
+        "libx264",
+        4,
+        30,
+        0,
+        FAST_H264,
+        &[("video_track_timescale", "1000")],
+        (1, 120),
+        (120, 1),
+        |i| i as i64,
+        0,
+    );
+    check_chapter_rate(&first, &last, 120, 121);
+
+    // 59.5 fps in a 90 kHz track rounds duration by < 1 tick; keep exact half-fps boundary.
+    write_h264_chapter(&first, 120, 0, 60, 0);
+    for frames in [1, 2, 3, 4, 7] {
+        let half = dir.path().join(format!("595_{frames}.mp4"));
+        write_indexed(
+            &half,
+            "libx264",
+            frames,
+            30,
+            0,
+            FAST_H264,
+            &[("video_track_timescale", "90000")],
+            (2, 119),
+            (119, 2),
+            |i| i as i64,
+            0,
+        );
+        assert_eq!(
+            crate::ffmpeg::decoder::probe_recording(&half).unwrap().rate,
+            Some(Rational(119, 2)),
+            "{frames}-frame 59.5 fps chapter"
+        );
+        for order in [vec![first.clone(), half.clone()], vec![half, first.clone()]] {
+            let inputs = [FileInput::from_segments(order).unwrap()];
+            FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        }
+    }
+
+    // 5 frames at 120000/1001 fps in a 1000 Hz track keep codec rate despite independent end rounding.
+    let ntsc120 = dir.path().join("ntsc120_5.mp4");
+    write_indexed(
+        &ntsc120,
+        "libx264",
+        5,
+        30,
+        0,
+        FAST_H264,
+        &[("video_track_timescale", "1000")],
+        (1001, 120_000),
+        (120_000, 1001),
+        |i| i as i64,
+        0,
+    );
+    assert_eq!(
+        crate::ffmpeg::decoder::probe_recording(&ntsc120)
+            .unwrap()
+            .rate,
+        Some(Rational(120_000, 1001))
+    );
+
+    // Sustained 240 -> 250 fps retiming (full MP4, short 23/24-frame MP4,
+    // empty_moov fragmented MP4, and MKV) must keep 250 fps.
+    let c240 = dir.path().join("c240.mp4");
+    let c250 = dir.path().join("c250.mp4");
+    write_h264_chapter(&c240, 120, 0, 240, 0);
+    write_h264_chapter(&c250, 120, 0, 250, 0);
+    for (tag, ext, frames, timescale, extra, pts_step) in [
+        ("scaled250", "mp4", 120, "250", &[][..], 1i64),
+        ("short23_250", "mp4", 23, "250", &[][..], 1),
+        ("short24_250", "mp4", 24, "250", &[][..], 1),
+        (
+            "frag250",
+            "mp4",
+            120,
+            "250",
+            &[("movflags", "frag_keyframe+empty_moov")][..],
+            1,
+        ),
+        ("long250_mkv", "mkv", 120, "1000", &[][..], 4),
+    ] {
+        let mut opts = Vec::new();
+        if ext == "mp4" {
+            opts.push(("video_track_timescale", timescale));
+        }
+        opts.extend_from_slice(extra);
+        let scaled = dir.path().join(format!("{tag}.{ext}"));
+        let enc_tb = if ext == "mkv" { (1, 1000) } else { (1, 250) };
+        write_indexed(
+            &scaled,
+            "libx264",
+            frames,
+            30,
+            0,
+            FAST_H264,
+            &opts,
+            enc_tb,
+            (240, 1),
+            |i| pts_step * i as i64,
+            0,
+        );
+        assert_eq!(
+            crate::ffmpeg::decoder::probe_recording(&scaled)
+                .unwrap()
+                .rate,
+            Some(Rational(250, 1)),
+            "{tag}"
+        );
+        for order in [
+            vec![c250.clone(), scaled.clone()],
+            vec![scaled.clone(), c250.clone()],
+        ] {
+            let inputs = [FileInput::from_segments(order).unwrap()];
+            FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        }
+        for order in [
+            vec![c240.clone(), scaled.clone()],
+            vec![scaled.clone(), c240.clone()],
+        ] {
+            let inputs = [FileInput::from_segments(order).unwrap()];
+            assert!(matches!(
+                FileSource::open_host(&inputs, FrameSync::ZERO, true),
+                Err(SourceError::Init { reason, .. }) if reason.contains("frame rate mismatch")
+            ));
+        }
+    }
+
+    // Half-tick rounding can accumulate to exactly 1 tick across the final sample.
+    for (fps, timescale) in [(120, "900"), (80, "1000"), (240, "3000")] {
+        let short = dir.path().join(format!("half_tick_{fps}.mp4"));
+        write_indexed(
+            &short,
+            "libx264",
+            6,
+            30,
+            0,
+            FAST_H264,
+            &[("video_track_timescale", timescale)],
+            (1, fps),
+            (fps, 1),
+            |i| i as i64,
+            0,
+        );
+        assert_eq!(
+            crate::ffmpeg::decoder::probe_recording(&short)
+                .unwrap()
+                .rate,
+            Some(Rational(fps, 1)),
+            "{fps} fps @ {timescale} Hz"
+        );
+        let companion = dir.path().join(format!("comp_{fps}.mp4"));
+        write_h264_chapter(&companion, 120, 0, fps, 0);
+        for order in [
+            vec![companion.clone(), short.clone()],
+            vec![short, companion],
+        ] {
+            let inputs = [FileInput::from_segments(order).unwrap()];
+            FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        }
+    }
+
+    // Fragmented empty_moov 120 -> 125 fps retiming in 1000 Hz keeps 125 fps.
+    let frag125 = dir.path().join("frag125.mp4");
+    write_indexed(
+        &frag125,
+        "libx264",
+        120,
+        30,
+        0,
+        FAST_H264,
+        &[
+            ("video_track_timescale", "1000"),
+            ("movflags", "frag_keyframe+empty_moov"),
+        ],
+        (1, 1000),
+        (120, 1),
+        |i| 8 * i as i64,
+        0,
+    );
+    assert_eq!(
+        crate::ffmpeg::decoder::probe_recording(&frag125)
+            .unwrap()
+            .rate,
+        Some(Rational(125, 1))
+    );
+
+    // Genuine VFR [6, 11, 9, 8] ms (duration 34 ms, avg 2000/17 = 117.647 fps)
+    // is within 1 tick of 4 frames at 120 fps overall, but must not collapse to 120 fps.
+    let vfr = dir.path().join("vfr.mp4");
+    write_indexed(
+        &vfr,
+        "libx264",
+        4,
+        30,
+        0,
+        FAST_H264,
+        &[("video_track_timescale", "1000")],
+        (1, 1000),
+        (120, 1),
+        |i| [0, 6, 17, 26][i],
+        0,
+    );
+    assert_eq!(
+        crate::ffmpeg::decoder::probe_recording(&vfr).unwrap().rate,
+        Some(Rational(2000, 17))
+    );
+    let c118 = dir.path().join("c118.mp4");
+    let c120 = dir.path().join("c120.mp4");
+    let c125 = dir.path().join("c125.mp4");
+    write_h264_chapter(&c118, 120, 0, 118, 0);
+    write_h264_chapter(&c120, 120, 0, 120, 0);
+    write_h264_chapter(&c125, 120, 0, 125, 0);
+    for order in [vec![c118.clone(), vfr.clone()], vec![vfr.clone(), c118]] {
+        let inputs = [FileInput::from_segments(order).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    }
+    for order in [
+        vec![c120.clone(), vfr.clone()],
+        vec![vfr.clone(), c120.clone()],
+    ] {
+        let inputs = [FileInput::from_segments(order).unwrap()];
+        assert!(matches!(
+            FileSource::open_host(&inputs, FrameSync::ZERO, true),
+            Err(SourceError::Init { reason, .. }) if reason.contains("frame rate mismatch")
+        ));
+    }
+
+    // Sustained retiming (120 fps codec at 8 ms / 125 fps in MP4) must keep 125 fps.
+    let faster = dir.path().join("faster.mp4");
+    write_indexed(
+        &faster,
+        "libx264",
+        120,
+        30,
+        0,
+        FAST_H264,
+        &[("video_track_timescale", "1000")],
+        (1, 1000),
+        (120, 1),
+        |i| 8 * i as i64,
+        0,
+    );
+    assert_eq!(
+        crate::ffmpeg::decoder::probe_recording(&faster)
+            .unwrap()
+            .rate,
+        Some(Rational(125, 1))
+    );
+    for order in [
+        vec![c125.clone(), faster.clone()],
+        vec![faster.clone(), c125],
+    ] {
+        let inputs = [FileInput::from_segments(order).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+    }
+    for order in [vec![c120.clone(), faster.clone()], vec![faster, c120]] {
+        let inputs = [FileInput::from_segments(order).unwrap()];
+        assert!(matches!(
+            FileSource::open_host(&inputs, FrameSync::ZERO, true),
+            Err(SourceError::Init { reason, .. }) if reason.contains("frame rate mismatch")
+        ));
+    }
+}
+
+#[test]
+fn chapter_rate_tolerance_is_exact_for_decimal_rates() {
+    let dir = tempfile::tempdir().unwrap();
+    let [slow, boundary, fast] = [(317, 10), (161, 5), (323, 10)].map(|rate| {
+        let path = dir.path().join(format!("{}.mp4", rate.0));
+        write_chapter(&path, 120, 0, rate);
+        path
+    });
+    let open = |paths| {
+        let inputs = [FileInput::from_segments(paths).unwrap()];
+        FileSource::open_host(&inputs, FrameSync::ZERO, true)
+    };
+    open(vec![slow.clone(), boundary.clone()]).unwrap();
+    open(vec![boundary, slow.clone()]).unwrap();
+    assert!(matches!(
+        open(vec![slow, fast]),
+        Err(SourceError::Init { reason, .. }) if reason.contains("31.70 to 32.30 fps")
+    ));
+}
+
+#[test]
+fn rate_tolerance_applies_to_every_pair_of_known_rates() {
+    let mut known = None;
+    for rate in [Some(Rational(60, 1)), None, Some(Rational(119, 2))] {
+        assert!(frame_rate_mismatch(&mut known, rate).is_none());
+    }
+    assert!(frame_rate_mismatch(&mut known, Some(Rational(121, 2))).is_some());
+}
+
+#[test]
+fn chained_frame_rate_mismatch_is_checked_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left.mp4");
+    let first = dir.path().join("first.mp4");
+    let second = dir.path().join("second.mp4");
+    write_chapter(&left, 8, 0, (60, 1));
+    write_chapter(&first, 1, 0, (60, 1));
+    let inputs = [
+        FileInput::single(left),
+        FileInput::from_segments(vec![first, second.clone()]).unwrap(),
+    ];
+    write_chapter(&second, 7, 1, (30, 1));
+    let chain = FileInput::from_segments(vec![
+        inputs[0].first().to_owned(),
+        inputs[1].first().to_owned(),
+        second.clone(),
+    ])
+    .unwrap();
+    assert!(matches!(
+        FileSource::open_host(&[chain], FrameSync::ZERO, true),
+        Err(SourceError::Init { path, reason })
+            if path == second.display().to_string() && reason.contains("frame rate mismatch")
+    ));
+    assert!(matches!(
+        FileSource::open_host(&inputs, FrameSync::ZERO, true),
+        Err(SourceError::Init { path, reason })
+            if path == second.display().to_string() && reason.contains("frame rate mismatch")
+    ));
+    for rate in [(60000, 1001), (119, 2)] {
+        write_chapter(&second, 7, 1, rate);
+        FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
+        assert!(inspect_recordings(&inputs)[1].recording_warnings[1].contains("frame rate"));
     }
 }
 

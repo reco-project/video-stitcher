@@ -1148,8 +1148,9 @@ impl DecodeInputs {
                 match (post.first_pts, decoder.decoded_pts()) {
                     (Some(kf), Some(pts)) if pts < kf => continue,
                     (Some(kf), Some(pts)) if pts == kf => break,
-                    (Some(_), _) => return Ok(Some(SeekOutcome::FallbackSequential)),
-                    (None, _) => break,
+                    // Without a packet PTS, a recovery point can silently skip pictures.
+                    (None, _) if kf_idx == 0 => break,
+                    _ => return Ok(Some(SeekOutcome::FallbackSequential)),
                 }
             }
 

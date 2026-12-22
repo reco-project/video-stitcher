@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, mpsc::TryRecvError};
 
+use ffmpeg_next::Rational;
 use reco_core::calibration::FrameSync;
 use reco_core::render::color::YuvMatrix;
 use reco_core::source::{
@@ -91,30 +92,28 @@ fn frame_set_count(segments: &[Option<Vec<u64>>], sync: FrameSync) -> Option<u64
     }
 }
 
-fn merge_frame_rate(
-    info: &mut SourceInfo,
-    rate: Option<ffmpeg_next::Rational>,
-    path: &std::path::Path,
-) -> Result<(), SourceError> {
-    match (info.fps_rational, rate) {
-        (Some(_), Some(rate)) => {
-            let fps = rate.0 as f64 / rate.1 as f64;
-            if (fps - info.fps).abs() > 0.5 {
-                return Err(SourceError::Init {
-                    path: path.display().to_string(),
-                    reason: format!(
-                        "frame rate mismatch: this input is {fps:.2} fps but the first input is {:.2} fps; record all cameras at the same frame rate",
-                        info.fps
-                    ),
-                });
-            }
-        }
-        _ => {
-            info.fps = 0.0;
-            info.fps_rational = None;
-        }
+fn frame_rate_mismatch(
+    known: &mut Option<(Rational, Rational)>,
+    rate: Option<Rational>,
+) -> Option<String> {
+    let rate = rate.filter(|r| r.0 > 0 && r.1 > 0)?;
+    // Comparing extrema covers every pair, even with unknown chapters between them.
+    let (low, high) = known.get_or_insert((rate, rate));
+    if rate < *low {
+        *low = rate;
     }
-    Ok(())
+    if rate > *high {
+        *high = rate;
+    }
+    // Keep the inclusive half-fps boundary exact even for decimal rates.
+    let difference =
+        i128::from(high.0) * i128::from(low.1) - i128::from(low.0) * i128::from(high.1);
+    (2 * difference > i128::from(low.1) * i128::from(high.1)).then(|| {
+        format!(
+            "frame rate mismatch: inputs range from {:.2} to {:.2} fps; record all cameras at the same frame rate",
+            f64::from(*low), f64::from(*high)
+        )
+    })
 }
 
 struct Probe {
@@ -211,27 +210,12 @@ impl Probe {
             )
         };
 
-        let decoder = open_first(first)?;
+        let mut decoder = open_first(first)?;
         let mut first_segments = Vec::with_capacity(inputs.len());
-        let mut first_meta = decoder.recording_metadata().ok();
-        if let Some(meta) = first_meta.as_mut()
-            && meta.exact_frames.is_some()
-            && !crate::ffmpeg::decoder::probe_first_packet_is_irap(first.first())
-        {
-            meta.exact_frames = None;
-        }
-        first_segments.push(first_meta);
+        first_segments.push(decoder.recording_metadata().ok());
         let mut seekable = Vec::with_capacity(inputs.len());
         seekable.push(decoder.is_seekable());
-        let fps_rational = decoder.frame_rate().map(|r| (r.0, r.1));
-        let mut camera_fps = vec![fps_rational.map(|(n, d)| f64::from(n) / f64::from(d))];
         let mut sizes = vec![(decoder.width(), decoder.height())];
-        let mut info = SourceInfo {
-            layout: StreamLayout::separate(sizes.clone()),
-            fps: fps_rational.map_or(0.0, |(n, d)| f64::from(n) / f64::from(d)),
-            fps_rational,
-            total_frames: None,
-        };
         let backend = decoder.backend();
         let mut camera_backends = Vec::with_capacity(inputs.len());
         camera_backends.push(backend);
@@ -265,7 +249,6 @@ impl Probe {
         pixel_formats.push(first_pixel_format);
         #[cfg(feature = "gpu")]
         let (mut native_fallback_reason, mut hw_decode_failed) = {
-            let mut decoder = decoder;
             let (reason, failed) = probe_camera_hw_or_native(
                 &mut decoder,
                 gpu,
@@ -278,32 +261,20 @@ impl Probe {
             camera_hw_pool_info.push(decoder.hw_frames_pool_info());
             (reason, failed)
         };
-        #[cfg(not(feature = "gpu"))]
         drop(decoder);
 
         for (index, input) in inputs[1..].iter().enumerate() {
             let cam = index + 1;
-            let decoder = open_first(input)?;
+            let mut decoder = open_first(input)?;
             if decoder.is_full_range() != full_range {
                 return Err(SourceError::Init {
                     path: input.first().display().to_string(),
                     reason: "camera color ranges differ; mixed full-range and limited-range inputs are not supported".into(),
                 });
             }
-            let rate = decoder.frame_rate();
-            merge_frame_rate(&mut info, rate, input.first())?;
-            camera_fps.push(rate.map(|r| f64::from(r.0) / f64::from(r.1)));
-            let mut seg_meta = decoder.recording_metadata().ok();
-            if let Some(meta) = seg_meta.as_mut()
-                && meta.exact_frames.is_some()
-                && !crate::ffmpeg::decoder::probe_first_packet_is_irap(input.first())
-            {
-                meta.exact_frames = None;
-            }
-            first_segments.push(seg_meta);
+            first_segments.push(decoder.recording_metadata().ok());
             seekable.push(decoder.is_seekable());
             sizes.push((decoder.width(), decoder.height()));
-            info.layout = StreamLayout::separate(sizes.clone());
             rotations.push(decoder.rotation());
             is_10bit.push(decoder.is_10bit());
             codecs.push(decoder.codec_name());
@@ -316,7 +287,6 @@ impl Probe {
                 let cam_supports_hw = decoder.supports_hw_backend();
                 camera_supports_hw.push(cam_supports_hw);
                 any_hw_decoder |= cam_supports_hw;
-                let mut decoder = decoder;
                 let cam_format = decoder.pixel_format();
                 pixel_formats.push(cam_format);
                 if cam_backend != backend {
@@ -452,7 +422,17 @@ impl Probe {
             all_segment_colors.extend(cam_segments);
         }
 
-        info.total_frames = frame_set_count(&probed.counts, sync);
+        let rate = if probed.camera_rates.contains(&None) {
+            None
+        } else {
+            probed.camera_rates[0]
+        };
+        let info = SourceInfo {
+            layout: StreamLayout::separate(sizes),
+            fps: rate.map_or(0.0, f64::from),
+            fps_rational: rate.map(|r| (r.0, r.1)),
+            total_frames: frame_set_count(&probed.counts, sync),
+        };
         let (mut color, matrix) =
             ColorMetadata::reconcile(&colors).map_err(|reason| SourceError::Init {
                 path: first.first().display().to_string(),
@@ -480,7 +460,11 @@ impl Probe {
             color,
             matrix,
             rotations,
-            camera_fps,
+            camera_fps: probed
+                .camera_rates
+                .into_iter()
+                .map(|r| r.map(f64::from))
+                .collect(),
             counts: probed.counts,
             exact_counts: probed.exact_counts,
             seekable,
@@ -1474,6 +1458,7 @@ fn unique_report_warnings(reports: &[RecordingInspection]) -> Vec<&str> {
 type ChainColorResult = Result<(bool, Vec<ColorMetadata>), (std::path::PathBuf, String)>;
 
 struct ProbedRecordings {
+    camera_rates: Vec<Option<Rational>>,
     counts: Vec<Option<Vec<u64>>>,
     exact_counts: Vec<Vec<Option<u64>>>,
     seekable: Vec<bool>,
@@ -1485,6 +1470,8 @@ fn probe_recordings_with_first(
     inputs: &[FileInput],
     first_segments: &[Option<crate::ffmpeg::decoder::RecordingMetadata>],
 ) -> ProbedRecordings {
+    let mut known_fps = None;
+    let mut camera_rates = Vec::with_capacity(inputs.len());
     let mut reports = Vec::with_capacity(inputs.len());
     let mut cameras = Vec::with_capacity(inputs.len());
     let mut exact_counts = Vec::with_capacity(inputs.len());
@@ -1499,6 +1486,7 @@ fn probe_recordings_with_first(
             let mut baseline = None;
             let mut cam_exact = Vec::with_capacity(input.len());
             let mut cam_seekable = true;
+            let mut cam_rate = None;
             let mut cam_color: Option<ChainColorResult> = None;
             let first_path = input.first();
 
@@ -1519,8 +1507,17 @@ fn probe_recordings_with_first(
                             if index == 0 {
                                 issues.first_size = Some(m.size);
                                 issues.first_rate = m.rate.map(|r| (r.0, r.1));
+                                cam_rate = m.rate;
                                 cam_color = Some(Ok((m.full_range, vec![m.color])));
-                            } else if let Some(Ok((ref full_range, ref mut seg_colors))) = cam_color
+                            } else if m.rate.is_none() {
+                                cam_rate = None;
+                            }
+                            if let Some(reason) = frame_rate_mismatch(&mut known_fps, m.rate)
+                                && cam_color.as_ref().is_some_and(Result::is_ok)
+                            {
+                                cam_color = Some(Err((path.clone(), reason)));
+                            } else if index > 0
+                                && let Some(Ok((ref full_range, ref mut seg_colors))) = cam_color
                             {
                                 let first_color = seg_colors[0];
                                 if m.full_range != *full_range {
@@ -1623,6 +1620,7 @@ fn probe_recordings_with_first(
                 .into_iter()
                 .collect();
             exact_counts.push(cam_exact);
+            camera_rates.push(cam_rate);
             seekable.push(cam_seekable);
             chain_colors.push(
                 cam_color.unwrap_or_else(|| Ok((false, vec![ColorMetadata::default()]))),
@@ -1669,6 +1667,7 @@ fn probe_recordings_with_first(
     }
 
     ProbedRecordings {
+        camera_rates,
         counts,
         exact_counts,
         seekable,
@@ -1677,7 +1676,7 @@ fn probe_recordings_with_first(
     }
 }
 
-fn recording_rate(rate: Option<ffmpeg_next::Rational>) -> String {
+fn recording_rate(rate: Option<Rational>) -> String {
     rate.map_or_else(
         || "unknown".into(),
         |r| format!("{:.3} fps", f64::from(r.0) / f64::from(r.1)),

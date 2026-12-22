@@ -281,12 +281,16 @@ fn file_counts_unknown_rates_and_rate_mismatch_guards() {
     }
 
     // Unusable rate stays unknown (never fabricated 30 fps) across FileSource, stacked, calibration_io, run_stitch_job.
-    for paths in [
-        vec![unusable.clone()],
-        vec![unusable.clone(), normal.clone()],
-        vec![normal.clone(), unusable.clone()],
+    let unknown = FileInput::single(&unusable);
+    let fast = FileInput::single(&faster);
+    for inputs in [
+        vec![unknown.clone()],
+        vec![unknown.clone(), single.clone()],
+        vec![single.clone(), unknown.clone()],
+        vec![fast.clone(), unknown.clone()],
+        vec![chained(vec![faster.clone(), unusable.clone()])],
+        vec![chained(vec![unusable.clone(), faster.clone()])],
     ] {
-        let inputs: Vec<_> = paths.into_iter().map(FileInput::single).collect();
         let mut src = FileSource::open_host(&inputs, FrameSync::ZERO, true).unwrap();
         assert_eq!((src.info().fps_rational, src.info().fps), (None, 0.0));
         src.seek(1).unwrap();
@@ -330,9 +334,19 @@ fn file_counts_unknown_rates_and_rate_mismatch_guards() {
     assert_eq!(stacked.info().fps_rational, None);
     assert!(stacked.next_frame().unwrap().is_some());
 
-    // Rate mismatch rejected in both camera orders; near-equal fractional rate accepted.
-    for pair in [[normal.clone(), faster.clone()], [faster, normal.clone()]] {
-        let err = FileSource::open_host(&pair.map(FileInput::single), FrameSync::ZERO, true)
+    // An unknown first rate must not hide a later 60 vs 30 fps mismatch.
+    for inputs in [
+        vec![single.clone(), fast.clone()],
+        vec![fast.clone(), single.clone()],
+        vec![unknown, fast, single.clone()],
+        vec![chained(vec![
+            unusable.clone(),
+            faster.clone(),
+            normal.clone(),
+        ])],
+        vec![chained(vec![unusable, faster]), single],
+    ] {
+        let err = FileSource::open_host(&inputs, FrameSync::ZERO, true)
             .err()
             .unwrap();
         assert!(err.to_string().contains("frame rate mismatch"));
