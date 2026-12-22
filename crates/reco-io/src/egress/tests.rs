@@ -17,7 +17,7 @@ use super::{
 };
 use crate::ffmpeg::encoder::container::{ContainerPolicy, OutputColor};
 use crate::ffmpeg::encoder::{EncodeError, EncoderConfig, VideoEncoder};
-use crate::output::Container;
+use crate::output::{AudioMuteControl, Container};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RecordedPacket {
@@ -222,6 +222,7 @@ fn local_master_never_blocks_or_fails_when_remote_is_stalled_or_broken() {
         Rational(30, 1),
         false,
         None,
+        AudioMuteControl::default(),
         Default::default(),
         None,
     )
@@ -273,6 +274,7 @@ fn local_master_never_blocks_or_fails_when_remote_is_stalled_or_broken() {
         Rational(30, 1),
         false,
         None,
+        AudioMuteControl::default(),
         Default::default(),
         None,
     )
@@ -542,6 +544,7 @@ fn rtmp_validation_silent_audio_and_stalled_peer_isolation() {
         Rational(30, 1),
         false,
         None,
+        AudioMuteControl::default(),
         Default::default(),
         None,
     )
@@ -557,6 +560,7 @@ fn rtmp_validation_silent_audio_and_stalled_peer_isolation() {
         OwnedParameters::copy_from(params.as_params()),
         None,
         true,
+        AudioMuteControl::default(),
         Duration::from_secs(5),
         None,
         stop.clone(),
@@ -698,6 +702,7 @@ fn rtmp_validation_silent_audio_and_stalled_peer_isolation() {
         Rational(30, 1),
         false,
         Some((&aac_params, Rational(1, 44_100))),
+        AudioMuteControl::default(),
         Default::default(),
         None,
     )
@@ -713,6 +718,7 @@ fn rtmp_validation_silent_audio_and_stalled_peer_isolation() {
         OwnedParameters::copy_from(params.as_params()),
         Some((OwnedParameters::copy_from(&aac_params), Rational(1, 44_100))),
         false,
+        AudioMuteControl::default(),
         Duration::from_secs(5),
         None,
         stop_copy.clone(),
@@ -727,18 +733,31 @@ fn rtmp_validation_silent_audio_and_stalled_peer_isolation() {
     );
     let mon_copy = live_copy.monitor();
     let mut tee_copy = PacketTee::new(local_copy, live_copy);
+    let mut a_cursor = 0usize;
+    let a_tb = Rational(1, 44_100);
     for pkt in encoded.iter().take(10) {
         let mut copy = pkt.0.clone();
         let pts = copy.pts().unwrap_or(0);
+        while a_cursor < aac_packets.len() {
+            let a_us = aac_packets[a_cursor]
+                .dts()
+                .or_else(|| aac_packets[a_cursor].pts())
+                .unwrap_or(0)
+                .rescale(a_tb, (1, 1_000_000));
+            if a_us > pts {
+                break;
+            }
+            let mut a_copy = aac_packets[a_cursor].clone();
+            tee_copy.write_audio(&mut a_copy, a_tb).unwrap();
+            a_cursor += 1;
+        }
         tee_copy
             .write_video(&mut copy, Rational(1, 1_000_000), pts, 33_333)
             .unwrap();
     }
-    for pkt in &aac_packets {
+    for pkt in &aac_packets[a_cursor..] {
         let mut copy = pkt.clone();
-        tee_copy
-            .write_audio(&mut copy, Rational(1, 44_100))
-            .unwrap();
+        tee_copy.write_audio(&mut copy, a_tb).unwrap();
     }
     tee_copy.finish(10 * 33_333).unwrap();
     assert_eq!(mon_copy.status(), StreamStatus::Finished);
@@ -817,6 +836,7 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
             Rational(30, 1),
             false,
             None,
+            AudioMuteControl::default(),
             Default::default(),
             None,
         )
@@ -945,6 +965,7 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
             Rational(30, 1),
             false,
             None,
+            AudioMuteControl::default(),
             Default::default(),
             None,
         )
@@ -980,6 +1001,7 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
             Rational(30, 1),
             false,
             None,
+            AudioMuteControl::default(),
             Default::default(),
             None,
         )
@@ -1026,6 +1048,7 @@ fn pacing_drain_timeout_panic_guard_and_timebase_rescale() {
             Rational(30, 1),
             false,
             None,
+            AudioMuteControl::default(),
             Default::default(),
             None,
         )
@@ -1217,6 +1240,7 @@ fn rtmps_rejects_untrusted_certificate_before_sending_media() {
         params,
         None,
         true,
+        AudioMuteControl::default(),
         Duration::from_secs(3),
         None,
         stop,
@@ -1313,4 +1337,1157 @@ fn media_pacer_excludes_queue_mutex_contention_from_pacing_tracker() {
         handle.join().unwrap(),
         Err(EncodeError::Cancelled)
     ));
+}
+
+fn encode_aac_tone_packets(
+    sample_rate: u32,
+    frame_count: usize,
+) -> (codec::Parameters, Vec<Packet>) {
+    let aac_codec = ffmpeg::encoder::find(codec::Id::AAC).expect("AAC encoder");
+    let mut enc = codec::context::Context::new_with_codec(aac_codec)
+        .encoder()
+        .audio()
+        .unwrap();
+    enc.set_rate(sample_rate as i32);
+    enc.set_format(ffmpeg::format::Sample::F32(
+        ffmpeg::format::sample::Type::Planar,
+    ));
+    enc.set_channel_layout(ffmpeg::ChannelLayout::STEREO);
+    enc.set_bit_rate(128_000);
+    enc.set_time_base(Rational(1, sample_rate as i32));
+    enc.set_flags(codec::Flags::GLOBAL_HEADER);
+    let mut enc = enc.open().unwrap();
+    let params = codec::Parameters::from(&enc);
+
+    let mut frame = ffmpeg::frame::Audio::new(
+        ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
+        1024,
+        ffmpeg::ChannelLayout::STEREO,
+    );
+    frame.set_rate(sample_rate);
+    let mut packets = Vec::new();
+    for f in 0..frame_count {
+        for plane in 0..frame.planes() {
+            let bytes = frame.data_mut(plane);
+            for (i, chunk) in bytes.chunks_exact_mut(4).enumerate() {
+                let sample_idx = (f * 1024 + i) as f32;
+                let sample =
+                    (sample_idx * 440.0 * std::f32::consts::TAU / sample_rate as f32).sin() * 0.5;
+                chunk.copy_from_slice(&sample.to_ne_bytes());
+            }
+        }
+        frame.set_pts(Some((f * 1024) as i64));
+        enc.send_frame(&frame).unwrap();
+        let mut pkt = Packet::empty();
+        while enc.receive_packet(&mut pkt).is_ok() {
+            packets.push(pkt.clone());
+        }
+    }
+    enc.send_eof().unwrap();
+    let mut pkt = Packet::empty();
+    while enc.receive_packet(&mut pkt).is_ok() {
+        packets.push(pkt.clone());
+    }
+    (params, packets)
+}
+
+/// Decode all audio packets from `path` using FFmpeg's decoder and return mono f32 samples
+/// plus the packet DTS sequence (to verify monotonicity) and total audio duration in us.
+fn decode_audio_stats(path: &Path) -> Option<(Vec<f32>, Vec<i64>, i64)> {
+    let mut ictx = format::input(path).unwrap();
+    let stream = ictx.streams().best(ffmpeg::media::Type::Audio)?;
+    let (idx, tb) = (stream.index(), stream.time_base());
+    let mut dec = codec::context::Context::from_parameters(stream.parameters())
+        .unwrap()
+        .decoder()
+        .audio()
+        .unwrap();
+    let mut resampler = ffmpeg::software::resampling::context::Context::get(
+        dec.format(),
+        dec.channel_layout(),
+        dec.rate(),
+        ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
+        ffmpeg::ChannelLayout::MONO,
+        48_000,
+    )
+    .unwrap();
+
+    let mut samples = Vec::new();
+    let mut dts_list = Vec::new();
+    let mut max_end_us = 0i64;
+    let mut drain = |dec: &mut ffmpeg::decoder::Audio, out_samples: &mut Vec<f32>| {
+        let mut decoded = ffmpeg::frame::Audio::empty();
+        while dec.receive_frame(&mut decoded).is_ok() {
+            let mut resampled = ffmpeg::frame::Audio::empty();
+            resampler.run(&decoded, &mut resampled).unwrap();
+            let count = resampled.samples();
+            let data = &resampled.data(0)[..count * 4];
+            for chunk in data.chunks_exact(4) {
+                out_samples.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+            }
+        }
+    };
+
+    for (s, pkt) in ictx.packets() {
+        if s.index() != idx {
+            continue;
+        }
+        if let Some(dts) = pkt.dts() {
+            dts_list.push(dts);
+        }
+        if let Some(pts) = pkt.pts() {
+            let end_us = (pts + pkt.duration().max(0)).rescale(tb, (1, 1_000_000));
+            max_end_us = max_end_us.max(end_us);
+        }
+        dec.send_packet(&pkt).unwrap();
+        drain(&mut dec, &mut samples);
+    }
+    dec.send_eof().unwrap();
+    drain(&mut dec, &mut samples);
+    Some((samples, dts_list, max_end_us))
+}
+
+fn peak_and_rms(samples: &[f32]) -> (f32, f32) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        sum_sq += f64::from(s) * f64::from(s);
+    }
+    (peak, (sum_sq / samples.len() as f64).sqrt() as f32)
+}
+
+#[test]
+fn independent_static_and_runtime_mute_controls_verified_by_ffmpeg_decode() {
+    crate::init();
+    let dir = tempfile::tempdir().unwrap();
+    let (v_params, v_packets) = encode_h264_packets(60, 15);
+    let (a_params, a_packets) = encode_aac_tone_packets(48_000, 96);
+    let a_tb = Rational(1, 48_000);
+    let v_tb = Rational(1, 1_000_000);
+    let video_end_us = 60 * 33_333;
+
+    // 1. Static local_muted = true, live_muted = false:
+    //    Local MP4 omits audio completely; live FLV has full audible audio.
+    {
+        let local_mp4 = dir.path().join("mute_local.mp4");
+        let live_flv = dir.path().join("mute_local_live.flv");
+        let mute = AudioMuteControl::new(true, false);
+        let local = LocalMuxer::open(
+            &local_mp4,
+            Container::Mp4,
+            v_params.as_params(),
+            Rational(30, 1),
+            false,
+            None,
+            mute.clone(),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let finish_deadline = FinishDeadline::new();
+        let flv_sink = NetworkSink::new(
+            live_flv.to_string_lossy().into_owned(),
+            ContainerPolicy::for_container(Container::Flv),
+            OutputColor::default(),
+            Rational(30, 1),
+            false,
+            OwnedParameters::copy_from(v_params.as_params()),
+            Some((OwnedParameters::copy_from(&a_params), a_tb)),
+            true,
+            mute,
+            Duration::from_secs(5),
+            None,
+            stop.clone(),
+            finish_deadline.clone(),
+        );
+        let live = LiveEgress::spawn_with_control(
+            flv_sink,
+            EgressOptions {
+                queue_capacity: 256,
+                ..Default::default()
+            },
+            false,
+            stop,
+            finish_deadline,
+        );
+        let mon = live.monitor();
+        let mut tee = PacketTee::new(local, live);
+        let mut a_cursor = 0usize;
+        for pkt in &v_packets {
+            let mut copy = pkt.0.clone();
+            let pts = copy.pts().unwrap_or(0);
+            while a_cursor < a_packets.len() {
+                let a_us = a_packets[a_cursor]
+                    .dts()
+                    .or_else(|| a_packets[a_cursor].pts())
+                    .unwrap_or(0)
+                    .rescale(a_tb, v_tb);
+                if a_us > pts {
+                    break;
+                }
+                let mut a_copy = a_packets[a_cursor].clone();
+                tee.write_audio(&mut a_copy, a_tb).unwrap();
+                a_cursor += 1;
+            }
+            tee.write_video(&mut copy, v_tb, pts, 33_333).unwrap();
+        }
+        for pkt in &a_packets[a_cursor..] {
+            let mut copy = pkt.clone();
+            tee.write_audio(&mut copy, a_tb).unwrap();
+        }
+        tee.finish(video_end_us).unwrap();
+        assert_eq!(mon.status(), StreamStatus::Finished);
+
+        assert!(
+            decode_audio_stats(&local_mp4).is_none(),
+            "statically local-muted MP4 must omit audio stream"
+        );
+        let (live_samples, live_dts, _) =
+            decode_audio_stats(&live_flv).expect("live FLV must have audible audio");
+        assert!(live_dts.windows(2).all(|w| w[1] >= w[0]));
+        let (peak, rms) = peak_and_rms(&live_samples);
+        assert!(
+            peak > 0.25 && rms > 0.15,
+            "live audio too quiet: peak={peak}, rms={rms}"
+        );
+    }
+
+    // 2. Static local_muted = false, live_muted = true:
+    //    Local MP4 has full audible audio; live FLV has silent AAC matching video duration (peak == 0.0).
+    {
+        let local_mp4 = dir.path().join("mute_live_local.mp4");
+        let live_flv = dir.path().join("mute_live.flv");
+        let mute = AudioMuteControl::new(false, true);
+        let local = LocalMuxer::open(
+            &local_mp4,
+            Container::Mp4,
+            v_params.as_params(),
+            Rational(30, 1),
+            false,
+            Some((&a_params, a_tb)),
+            mute.clone(),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let finish_deadline = FinishDeadline::new();
+        let flv_sink = NetworkSink::new(
+            live_flv.to_string_lossy().into_owned(),
+            ContainerPolicy::for_container(Container::Flv),
+            OutputColor::default(),
+            Rational(30, 1),
+            false,
+            OwnedParameters::copy_from(v_params.as_params()),
+            None,
+            true,
+            mute,
+            Duration::from_secs(5),
+            None,
+            stop.clone(),
+            finish_deadline.clone(),
+        );
+        let live = LiveEgress::spawn_with_control(
+            flv_sink,
+            EgressOptions {
+                queue_capacity: 256,
+                ..Default::default()
+            },
+            false,
+            stop,
+            finish_deadline,
+        );
+        let mon = live.monitor();
+        let mut tee = PacketTee::new(local, live);
+        let mut a_cursor = 0usize;
+        for pkt in &v_packets {
+            let mut copy = pkt.0.clone();
+            let pts = copy.pts().unwrap_or(0);
+            while a_cursor < a_packets.len() {
+                let a_us = a_packets[a_cursor]
+                    .dts()
+                    .or_else(|| a_packets[a_cursor].pts())
+                    .unwrap_or(0)
+                    .rescale(a_tb, v_tb);
+                if a_us > pts {
+                    break;
+                }
+                let mut a_copy = a_packets[a_cursor].clone();
+                tee.write_audio(&mut a_copy, a_tb).unwrap();
+                a_cursor += 1;
+            }
+            tee.write_video(&mut copy, v_tb, pts, 33_333).unwrap();
+        }
+        for pkt in &a_packets[a_cursor..] {
+            let mut copy = pkt.clone();
+            tee.write_audio(&mut copy, a_tb).unwrap();
+        }
+        tee.finish(video_end_us).unwrap();
+        assert_eq!(mon.status(), StreamStatus::Finished);
+
+        let (local_samples, local_dts, _) =
+            decode_audio_stats(&local_mp4).expect("local MP4 must keep full audio");
+        assert!(local_dts.windows(2).all(|w| w[1] >= w[0]));
+        let (local_peak, local_rms) = peak_and_rms(&local_samples);
+        assert!(
+            local_peak > 0.25 && local_rms > 0.15,
+            "local audio too quiet: peak={local_peak}, rms={local_rms}"
+        );
+
+        let (live_samples, live_dts, live_end_us) =
+            decode_audio_stats(&live_flv).expect("live FLV must have silent AAC track");
+        assert!(live_dts.windows(2).all(|w| w[1] >= w[0]));
+        assert!(
+            live_end_us >= video_end_us - 80_000,
+            "silent FLV audio duration too short: {live_end_us} vs {video_end_us}"
+        );
+        let (live_peak, _) = peak_and_rms(&live_samples);
+        assert_eq!(live_peak, 0.0, "muted live FLV leaked non-zero audio");
+    }
+
+    // 3. Runtime dynamic mute toggle on live Copy AAC stream (and independently on LocalMuxer):
+    //    Toggle live muted ON mid-stream -> exact silence in middle segment -> toggle OFF -> audible restored,
+    //    strict monotonic DTS throughout, while local recording stays fully audible.
+    {
+        let local_mp4 = dir.path().join("dyn_live_local.mp4");
+        let live_flv = dir.path().join("dyn_live.flv");
+        let mute = AudioMuteControl::new(false, false);
+        let local = LocalMuxer::open(
+            &local_mp4,
+            Container::Mp4,
+            v_params.as_params(),
+            Rational(30, 1),
+            false,
+            Some((&a_params, a_tb)),
+            mute.clone(),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let finish_deadline = FinishDeadline::new();
+        let mut flv_sink = NetworkSink::new(
+            live_flv.to_string_lossy().into_owned(),
+            ContainerPolicy::for_container(Container::Flv),
+            OutputColor::default(),
+            Rational(30, 1),
+            false,
+            OwnedParameters::copy_from(v_params.as_params()),
+            Some((OwnedParameters::copy_from(&a_params), a_tb)),
+            true,
+            mute.clone(),
+            Duration::from_secs(5),
+            None,
+            stop,
+            finish_deadline,
+        );
+        flv_sink.connect().unwrap();
+        let mut local = local;
+        // 96 AAC packets (~2.0s): [0..30) unmuted, [30..66) live muted, [66..96) unmuted again.
+        let mut a_cursor = 0usize;
+        for pkt in &v_packets {
+            let mut v_local = pkt.0.clone();
+            let mut v_live = pkt.0.clone();
+            let pts = v_local.pts().unwrap_or(0);
+            while a_cursor < a_packets.len() {
+                let a_us = a_packets[a_cursor]
+                    .dts()
+                    .or_else(|| a_packets[a_cursor].pts())
+                    .unwrap_or(0)
+                    .rescale(a_tb, v_tb);
+                if a_us > pts {
+                    break;
+                }
+                mute.set_live_muted((30..66).contains(&a_cursor));
+                let mut a_local = a_packets[a_cursor].clone();
+                let mut a_live = a_packets[a_cursor].clone();
+                local.write_audio(&mut a_local, a_tb).unwrap();
+                flv_sink.write_audio(&mut a_live, a_tb).unwrap();
+                a_cursor += 1;
+            }
+            local.write_video(&mut v_local, v_tb, 33_333).unwrap();
+            flv_sink
+                .write_video(&mut v_live, v_tb, pts, 33_333)
+                .unwrap();
+        }
+        for (i, pkt) in a_packets.iter().enumerate().skip(a_cursor) {
+            mute.set_live_muted((30..66).contains(&i));
+            let mut a_local = pkt.clone();
+            let mut a_live = pkt.clone();
+            local.write_audio(&mut a_local, a_tb).unwrap();
+            flv_sink.write_audio(&mut a_live, a_tb).unwrap();
+        }
+        local.finish().unwrap();
+        flv_sink.finish(video_end_us).unwrap();
+
+        let (live_samples, live_dts, _) =
+            decode_audio_stats(&live_flv).expect("dynamic live FLV must decode");
+        assert!(
+            live_dts.windows(2).all(|w| w[1] > w[0]),
+            "live DTS must stay strictly monotonic across runtime mute toggles"
+        );
+        assert_eq!(live_dts.len(), a_packets.len());
+        // Skip MDCT crossfade boundary (2 packets on each side):
+        // Early [5..25) audible, middle [35..60) exact zero silence, late [70..90) audible again.
+        let (early_peak, _) = peak_and_rms(&live_samples[5 * 1024..25 * 1024]);
+        let (mid_peak, _) = peak_and_rms(&live_samples[35 * 1024..60 * 1024]);
+        let (late_peak, _) = peak_and_rms(&live_samples[70 * 1024..90 * 1024]);
+        assert!(
+            early_peak > 0.25,
+            "early live segment must be audible: {early_peak}"
+        );
+        assert_eq!(
+            mid_peak, 0.0,
+            "runtime-muted live middle segment must be silent"
+        );
+        assert!(
+            late_peak > 0.25,
+            "unmuted live tail must restore audio: {late_peak}"
+        );
+
+        // Local MP4 must remain fully audible across the middle window where live was muted.
+        let (local_samples, local_dts, _) = decode_audio_stats(&local_mp4).unwrap();
+        assert!(local_dts.windows(2).all(|w| w[1] > w[0]));
+        let (local_mid_peak, _) = peak_and_rms(&local_samples[35 * 1024..60 * 1024]);
+        assert!(
+            local_mid_peak > 0.25,
+            "local recording must stay audible while live is muted: {local_mid_peak}"
+        );
+    }
+
+    // 4. Runtime dynamic mute toggle on LocalMuxer mutes local middle segment without corrupting DTS.
+    {
+        let local_mp4 = dir.path().join("dyn_local.mp4");
+        let mute = AudioMuteControl::new(false, false);
+        let mut local = LocalMuxer::open(
+            &local_mp4,
+            Container::Mp4,
+            v_params.as_params(),
+            Rational(30, 1),
+            false,
+            Some((&a_params, a_tb)),
+            mute.clone(),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        for pkt in &v_packets {
+            let mut copy = pkt.0.clone();
+            local.write_video(&mut copy, v_tb, 33_333).unwrap();
+        }
+        for (i, pkt) in a_packets.iter().enumerate() {
+            mute.set_local_muted((30..66).contains(&i));
+            let mut copy = pkt.clone();
+            local.write_audio(&mut copy, a_tb).unwrap();
+        }
+        local.finish().unwrap();
+
+        let (samples, dts, _) = decode_audio_stats(&local_mp4).unwrap();
+        assert!(dts.windows(2).all(|w| w[1] > w[0]));
+        let (early_peak, _) = peak_and_rms(&samples[5 * 1024..25 * 1024]);
+        let (mid_peak, _) = peak_and_rms(&samples[35 * 1024..60 * 1024]);
+        let (late_peak, _) = peak_and_rms(&samples[70 * 1024..90 * 1024]);
+        assert!(early_peak > 0.25);
+        assert_eq!(mid_peak, 0.0);
+        assert!(late_peak > 0.25);
+    }
+}
+
+#[test]
+fn aac_lc_extradata_semantic_compatibility_accepts_2byte_and_rejects_sbr() {
+    use super::rtmp::aac_lc_extradata_compatible;
+
+    // 48 kHz stereo AAC-LC: 2-byte MPEG-TS ADTS-to-ASC vs FFmpeg 5-byte explicit-SBR-off.
+    let asc_2 = [0x11, 0x90];
+    let asc_5 = [0x11, 0x90, 0x56, 0xe5, 0x00];
+    assert!(aac_lc_extradata_compatible(&asc_2, &asc_5));
+    assert!(aac_lc_extradata_compatible(&asc_5, &asc_2));
+    assert!(aac_lc_extradata_compatible(&asc_2, &asc_2));
+    assert!(aac_lc_extradata_compatible(&asc_5, &asc_5));
+
+    // Reject explicit SBR present (`sbrPresentFlag = 1`), HE-AAC object type 5, 960-sample
+    // frames, mismatched sample rate (44.1 kHz), and mismatched channel count (mono).
+    assert!(!aac_lc_extradata_compatible(
+        &[0x11, 0x90, 0x56, 0xe5, 0x80],
+        &asc_5
+    ));
+    assert!(!aac_lc_extradata_compatible(
+        &[0x2b, 0x92, 0x08, 0x00],
+        &asc_5
+    ));
+    assert!(!aac_lc_extradata_compatible(&[0x11, 0x94], &asc_5));
+    assert!(!aac_lc_extradata_compatible(&[0x12, 0x10], &asc_5));
+    assert!(!aac_lc_extradata_compatible(&[0x11, 0x88], &asc_5));
+    assert!(!aac_lc_extradata_compatible(&[], &asc_5));
+}
+
+#[test]
+fn mpegts_remuxed_2byte_aac_live_mute_and_positive_delay_never_stall_flv_video() {
+    crate::init();
+    let dir = tempfile::tempdir().unwrap();
+    let raw_mp4 = dir.path().join("src.mp4");
+    let ts_path = dir.path().join("mid.ts");
+    let remux_mp4 = dir.path().join("remux_2byte.mp4");
+
+    // Generate 3.5 s 30 fps H.264 + 48 kHz stereo AAC, remux through MPEG-TS -> MP4 so
+    // `aac_adtstoasc` produces 2-byte `[0x11, 0x90]` AAC-LC extradata.
+    let st1 = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=64x64:r=30:d=3.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*440*t):s=48000:d=3.5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-bf",
+            "0",
+            "-g",
+            "15",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ])
+        .arg(&raw_mp4)
+        .status()
+        .expect("ffmpeg generate fixture");
+    assert!(st1.success());
+
+    let st2 = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&raw_mp4)
+        .args(["-c", "copy", "-f", "mpegts"])
+        .arg(&ts_path)
+        .status()
+        .expect("ffmpeg remux to mpegts");
+    assert!(st2.success());
+
+    let st3 = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&ts_path)
+        .args(["-c", "copy", "-bsf:a", "aac_adtstoasc"])
+        .arg(&remux_mp4)
+        .status()
+        .expect("ffmpeg remux to mp4");
+    assert!(st3.success());
+
+    // Read remuxed audio stream and assert 2-byte `[0x11, 0x90]` extradata.
+    let mut ictx = format::input(&remux_mp4).unwrap();
+    let v_stream = ictx.streams().best(ffmpeg::media::Type::Video).unwrap();
+    let a_stream = ictx.streams().best(ffmpeg::media::Type::Audio).unwrap();
+    let (v_idx, v_tb) = (v_stream.index(), v_stream.time_base());
+    let (a_idx, a_tb) = (a_stream.index(), a_stream.time_base());
+    let v_params = v_stream.parameters().clone();
+    let a_params = a_stream.parameters().clone();
+    // SAFETY: `a_params` owns live `AVCodecParameters`.
+    let extradata = unsafe {
+        let raw = &*a_params.as_ptr();
+        std::slice::from_raw_parts(raw.extradata, raw.extradata_size as usize).to_vec()
+    };
+    assert_eq!(
+        extradata,
+        vec![0x11, 0x90],
+        "MPEG-TS remuxed AAC-LC must have 2-byte [0x11, 0x90] AudioSpecificConfig"
+    );
+    assert!(
+        super::can_substitute_silence(&a_params),
+        "2-byte [0x11, 0x90] AAC-LC must support silent packet substitution"
+    );
+
+    let mut v_pkts = Vec::new();
+    let mut a_pkts = Vec::new();
+    for (s, pkt) in ictx.packets() {
+        if s.index() == v_idx {
+            v_pkts.push(pkt);
+        } else if s.index() == a_idx {
+            a_pkts.push(pkt);
+        }
+    }
+    assert!(v_pkts.len() >= 100 && a_pkts.len() >= 150);
+
+    // Normalize packets to start at 0 in their stream time bases.
+    let v0 = v_pkts[0].dts().or_else(|| v_pkts[0].pts()).unwrap_or(0);
+    let a0 = a_pkts[0].dts().or_else(|| a_pkts[0].pts()).unwrap_or(0);
+    for p in &mut v_pkts {
+        if let Some(pts) = p.pts() {
+            p.set_pts(Some(pts - v0));
+        }
+        if let Some(dts) = p.dts() {
+            p.set_dts(Some(dts - v0));
+        }
+    }
+    for p in &mut a_pkts {
+        if let Some(pts) = p.pts() {
+            p.set_pts(Some(pts - a0));
+        }
+        if let Some(dts) = p.dts() {
+            p.set_dts(Some(dts - a0));
+        }
+    }
+
+    // (a) Mute live for 2.0 s ([0.5 s, 2.5 s)) on 2-byte [0x11, 0x90] AAC-LC:
+    //     FLV video output must never stall > 3 frames (100 ms) and audio must stay continuous silent AAC.
+    {
+        let out_flv = dir.path().join("remux_muted_2s.flv");
+        let mute = AudioMuteControl::new(false, false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let finish_deadline = FinishDeadline::new();
+        let mut sink = NetworkSink::new(
+            out_flv.to_string_lossy().into_owned(),
+            ContainerPolicy::for_container(Container::Flv),
+            OutputColor::default(),
+            Rational(30, 1),
+            false,
+            OwnedParameters::copy_from(&v_params),
+            Some((OwnedParameters::copy_from(&a_params), a_tb)),
+            true,
+            mute.clone(),
+            Duration::from_secs(5),
+            None,
+            stop,
+            finish_deadline,
+        );
+        sink.connect().unwrap();
+
+        let mut a_cursor = 0usize;
+        let mut prev_len = sink.bytes_written();
+        let mut stall_frames = 0usize;
+        let mut max_stall_frames = 0usize;
+        for vp in &v_pkts {
+            let v_us = vp
+                .dts()
+                .or_else(|| vp.pts())
+                .unwrap_or(0)
+                .rescale(v_tb, (1, 1_000_000));
+            while a_cursor < a_pkts.len() {
+                let a_us = a_pkts[a_cursor]
+                    .dts()
+                    .or_else(|| a_pkts[a_cursor].pts())
+                    .unwrap_or(0)
+                    .rescale(a_tb, (1, 1_000_000));
+                if a_us > v_us {
+                    break;
+                }
+                mute.set_live_muted((500_000..2_500_000).contains(&a_us));
+                let mut ap = a_pkts[a_cursor].clone();
+                sink.write_audio(&mut ap, a_tb).unwrap();
+                a_cursor += 1;
+            }
+            let mut v_copy = vp.clone();
+            sink.write_video(&mut v_copy, v_tb, v_us, 33_333).unwrap();
+            let cur_len = sink.bytes_written();
+            if cur_len > prev_len {
+                prev_len = cur_len;
+                stall_frames = 0;
+            } else {
+                stall_frames += 1;
+                max_stall_frames = max_stall_frames.max(stall_frames);
+            }
+        }
+        sink.finish(3_500_000).unwrap();
+
+        assert!(
+            max_stall_frames <= 3,
+            "FLV video stalled for {max_stall_frames} consecutive frames (>100 ms) during 2 s live mute"
+        );
+        let (samples, dts, _) =
+            decode_audio_stats(&out_flv).expect("muted 2-byte AAC FLV must decode");
+        assert!(
+            dts.windows(2).all(|w| w[1] > w[0]),
+            "FLV audio DTS must stay strictly monotonic"
+        );
+        assert_eq!(dts.len(), a_cursor);
+        let (early_peak, _) = peak_and_rms(&samples[4_800..19_200]); // [0.10 s, 0.40 s)
+        let (muted_peak, _) = peak_and_rms(&samples[33_600..110_400]); // [0.70 s, 2.30 s)
+        let (late_peak, _) = peak_and_rms(&samples[129_600..153_600]); // [2.70 s, 3.20 s)
+        assert!(
+            early_peak > 0.25,
+            "early segment must be audible: {early_peak}"
+        );
+        assert_eq!(
+            muted_peak, 0.0,
+            "2 s live-muted segment must be exact silence"
+        );
+        assert!(
+            late_peak > 0.25,
+            "tail after unmute must be audible: {late_peak}"
+        );
+    }
+
+    // (b) ManualMs(2000) positive delay on live FLV:
+    //     Initial 2.0 s of video must emit continuously with zero > 100 ms stalls, with silent AAC
+    //     covering [0, 2.0 s) and delayed audible AAC starting at 2.0 s.
+    {
+        let out_flv = dir.path().join("delay_2000ms.flv");
+        let mute = AudioMuteControl::new(false, false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let finish_deadline = FinishDeadline::new();
+        let delay_us = 2_000_000i64;
+        let delay_a = delay_us.rescale((1, 1_000_000), a_tb);
+        let mut sink = NetworkSink::new(
+            out_flv.to_string_lossy().into_owned(),
+            ContainerPolicy::for_container(Container::Flv),
+            OutputColor::default(),
+            Rational(30, 1),
+            false,
+            OwnedParameters::copy_from(&v_params),
+            Some((OwnedParameters::copy_from(&a_params), a_tb)),
+            true,
+            mute,
+            Duration::from_secs(5),
+            None,
+            stop,
+            finish_deadline,
+        )
+        .with_leading_silence_limit_us(delay_us);
+        sink.connect().unwrap();
+
+        let mut a_cursor = 0usize;
+        let mut prev_len = sink.bytes_written();
+        let mut stall_frames = 0usize;
+        let mut max_stall_frames = 0usize;
+        for vp in &v_pkts {
+            let v_us = vp
+                .dts()
+                .or_else(|| vp.pts())
+                .unwrap_or(0)
+                .rescale(v_tb, (1, 1_000_000));
+            while a_cursor < a_pkts.len() {
+                let raw_a_us = a_pkts[a_cursor]
+                    .dts()
+                    .or_else(|| a_pkts[a_cursor].pts())
+                    .unwrap_or(0)
+                    .rescale(a_tb, (1, 1_000_000));
+                let shifted_a_us = raw_a_us + delay_us;
+                if shifted_a_us > v_us {
+                    break;
+                }
+                let mut ap = a_pkts[a_cursor].clone();
+                if let Some(pts) = ap.pts() {
+                    ap.set_pts(Some(pts + delay_a));
+                }
+                if let Some(dts) = ap.dts() {
+                    ap.set_dts(Some(dts + delay_a));
+                }
+                sink.write_audio(&mut ap, a_tb).unwrap();
+                a_cursor += 1;
+            }
+            let mut v_copy = vp.clone();
+            sink.write_video(&mut v_copy, v_tb, v_us, 33_333).unwrap();
+            let cur_len = sink.bytes_written();
+            if cur_len > prev_len {
+                prev_len = cur_len;
+                stall_frames = 0;
+            } else {
+                stall_frames += 1;
+                max_stall_frames = max_stall_frames.max(stall_frames);
+            }
+        }
+        sink.finish(3_500_000).unwrap();
+
+        assert!(
+            max_stall_frames <= 3,
+            "FLV initial video stalled for {max_stall_frames} consecutive frames (>100 ms) with ManualMs(2000)"
+        );
+        let (samples, dts, _) =
+            decode_audio_stats(&out_flv).expect("delayed FLV must decode audio");
+        assert!(
+            dts.windows(2).all(|w| w[1] > w[0]),
+            "delayed FLV audio DTS must stay strictly monotonic"
+        );
+        let (lead_peak, _) = peak_and_rms(&samples[0..91_200]); // [0.00 s, 1.90 s)
+        let (tail_peak, _) = peak_and_rms(&samples[105_600..153_600]); // [2.20 s, 3.20 s)
+        assert_eq!(lead_peak, 0.0, "leading 2 s delay gap must be silent AAC");
+        assert!(
+            tail_peak > 0.25,
+            "delayed audio after 2 s must be audible: {tail_peak}"
+        );
+    }
+}
+
+#[test]
+fn starting_live_or_local_muted_allows_runtime_unmute_through_video_encoder() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    use crate::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
+
+    crate::init();
+    let dir = tempfile::tempdir().unwrap();
+    let src_mp4 = dir.path().join("tone_src.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=64x64:r=30:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*440*t):s=48000:d=3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ])
+        .arg(&src_mp4)
+        .status()
+        .expect("ffmpeg generate tone fixture");
+    assert!(st.success());
+
+    // 1. Live-only FLV over localhost TCP starting muted (`AudioMuteControl::new(false, true)`),
+    //    then unmuted at t = 1.0 s via `set_live_muted(false)`:
+    //    first ~1 s must be silent and tail must become audible!
+    {
+        let received_flv = dir.path().join("live_start_muted.flv");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let out_clone = received_flv.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let _ = stream.read_to_end(&mut buf);
+            std::fs::write(&out_clone, &buf).unwrap();
+        });
+
+        let mute = AudioMuteControl::new(false, true);
+        let cfg = EncoderConfig {
+            encoder_name: Some("libx264".into()),
+            preset: Some("ultrafast".into()),
+            container: Container::Flv,
+            low_latency: true,
+            gop_size: Some(15),
+            audio_source: Some(vec![src_mp4.clone()]),
+            audio_mute: mute.clone(),
+            ..Default::default()
+        };
+        let url = format!("tcp://{addr}");
+        let mut enc = VideoEncoder::new(Path::new(&url), 64, 64, Rational(30, 1), &cfg).unwrap();
+        let nv12 = vec![128u8; 64 * 64 * 3 / 2];
+        for i in 0..75usize {
+            if i == 30 {
+                // Unmute live audio after 1.0 s (30 frames @ 30 fps).
+                mute.set_live_muted(false);
+            }
+            enc.write_nv12_frame(&nv12, None).unwrap();
+        }
+        enc.finish().unwrap();
+        server.join().unwrap();
+
+        let (samples, dts, _) =
+            decode_audio_stats(&received_flv).expect("live-unmuted FLV must decode audio");
+        assert!(
+            dts.windows(2).all(|w| w[1] > w[0]),
+            "live FLV DTS must remain strictly monotonic across initial mute -> unmute"
+        );
+        let (first_sec_peak, _) = peak_and_rms(&samples[0..38_400]); // [0.00 s, 0.80 s)
+        let (tail_peak, _) = peak_and_rms(&samples[67_200..105_600]); // [1.40 s, 2.20 s)
+        assert_eq!(
+            first_sec_peak, 0.0,
+            "live stream started muted must be silent during first second"
+        );
+        assert!(
+            tail_peak > 0.25,
+            "set_live_muted(false) after 1 s must restore audible live audio: {tail_peak}"
+        );
+    }
+
+    // 2. Symmetric local recording starting muted (`AudioMuteControl::new(true, false)`),
+    //    then unmuted at t = 1.0 s via `set_local_muted(false)`.
+    {
+        let local_mp4 = dir.path().join("local_start_muted.mp4");
+        let mute = AudioMuteControl::new(true, false);
+        let cfg = EncoderConfig {
+            encoder_name: Some("libx264".into()),
+            preset: Some("ultrafast".into()),
+            container: Container::Mp4,
+            low_latency: true,
+            audio_source: Some(vec![src_mp4]),
+            audio_mute: mute.clone(),
+            ..Default::default()
+        };
+        let mut enc = VideoEncoder::new(&local_mp4, 64, 64, Rational(30, 1), &cfg).unwrap();
+        let nv12 = vec![128u8; 64 * 64 * 3 / 2];
+        for i in 0..75usize {
+            if i == 30 {
+                mute.set_local_muted(false);
+            }
+            enc.write_nv12_frame(&nv12, None).unwrap();
+        }
+        enc.finish().unwrap();
+
+        let (samples, dts, _) =
+            decode_audio_stats(&local_mp4).expect("local-unmuted MP4 must decode audio");
+        assert!(dts.windows(2).all(|w| w[1] > w[0]));
+        let (first_sec_peak, _) = peak_and_rms(&samples[0..38_400]); // [0.00 s, 0.80 s)
+        let (tail_peak, _) = peak_and_rms(&samples[67_200..105_600]); // [1.40 s, 2.20 s)
+        assert_eq!(
+            first_sec_peak, 0.0,
+            "local recording started muted must be silent during first second"
+        );
+        assert!(
+            tail_peak > 0.25,
+            "set_local_muted(false) after 1 s must restore audible local audio: {tail_peak}"
+        );
+    }
+}
+
+#[test]
+fn negative_audio_delay_never_stalls_live_tcp_flv_video_near_eof() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    use crate::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
+    use crate::output::AudioDelaySync;
+
+    crate::init();
+    let dir = tempfile::tempdir().unwrap();
+    let src_mp4 = dir.path().join("tone_5s_30fps.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=64x64:r=30:d=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*440*t):s=48000:d=5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-bf",
+            "0",
+            "-g",
+            "15",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ])
+        .arg(&src_mp4)
+        .status()
+        .expect("ffmpeg generate 5s fixture");
+    assert!(st.success());
+
+    // Run ManualMs(-2000) and ManualMs(-6000) in parallel (~5 s wall clock total).
+    // Without unconditional LIVE_MAX_INTERLEAVE_DELTA_US, -2000 stalls for 2.0 s at t=3.0 s
+    // and -6000 withholds all 5.0 s of video until trailer finalization.
+    let run_case = |delay_ms: f64, src: std::path::PathBuf| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut total_bytes = 0usize;
+            let mut first_media_at: Option<Instant> = None;
+            let mut last_chunk_at: Option<Instant> = None;
+            let mut max_gap = Duration::ZERO;
+            let mut chunks = 0usize;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let now = Instant::now();
+                        total_bytes += n;
+                        chunks += 1;
+                        // Skip tiny initial FLV header burst (< 64 bytes) before timing media delivery.
+                        if total_bytes > 256 {
+                            if first_media_at.is_none() {
+                                first_media_at = Some(now);
+                            }
+                            if let Some(prev) = last_chunk_at {
+                                max_gap = max_gap.max(now.saturating_duration_since(prev));
+                            }
+                            last_chunk_at = Some(now);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => panic!("tcp read failed: {e}"),
+                }
+            }
+            (total_bytes, chunks, max_gap)
+        });
+
+        let cfg = EncoderConfig {
+            encoder_name: Some("libx264".into()),
+            preset: Some("ultrafast".into()),
+            container: Container::Flv,
+            low_latency: true,
+            gop_size: Some(15),
+            audio_source: Some(vec![src]),
+            audio_delay: AudioDelaySync::ManualMs(delay_ms),
+            ..Default::default()
+        };
+        let url = format!("tcp://{addr}");
+        let mut enc = VideoEncoder::new(Path::new(&url), 64, 64, Rational(30, 1), &cfg).unwrap();
+        let nv12 = vec![128u8; 64 * 64 * 3 / 2];
+        for _ in 0..150 {
+            enc.write_nv12_frame(&nv12, None).unwrap();
+        }
+        enc.finish().unwrap();
+
+        let (total_bytes, chunks, max_gap) = server.join().unwrap();
+        assert!(
+            total_bytes > 4_096 && chunks >= 20,
+            "delay={delay_ms}ms: expected continuous live FLV stream, got {total_bytes} bytes in {chunks} chunks"
+        );
+        assert!(
+            max_gap < Duration::from_millis(150),
+            "delay={delay_ms}ms: live TCP FLV video stalled for {:?} (>= 150 ms)",
+            max_gap
+        );
+    };
+
+    let src1 = src_mp4.clone();
+    let h1 = std::thread::spawn(move || run_case(-2000.0, src1));
+    let h2 = std::thread::spawn(move || run_case(-6000.0, src_mp4));
+    h1.join().unwrap();
+    h2.join().unwrap();
+}
+
+#[test]
+fn direct_mpegts_adts_aac_supports_start_muted_and_runtime_unmute() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    use crate::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
+
+    crate::init();
+    let dir = tempfile::tempdir().unwrap();
+    let src_ts = dir.path().join("direct_adts.ts");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=64x64:r=30:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*440*t):s=48000:d=3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-bf",
+            "0",
+            "-g",
+            "15",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&src_ts)
+        .status()
+        .expect("ffmpeg generate direct mpegts fixture");
+    assert!(st.success());
+
+    // Confirm the direct `.ts` input has empty AAC extradata (raw ADTS framing) and is accepted.
+    {
+        let ictx = format::input(&src_ts).unwrap();
+        let a_stream = ictx.streams().best(ffmpeg::media::Type::Audio).unwrap();
+        let a_params = a_stream.parameters();
+        // SAFETY: `a_params` owns live `AVCodecParameters`.
+        let extradata_size = unsafe { (*a_params.as_ptr()).extradata_size };
+        assert_eq!(
+            extradata_size, 0,
+            "direct MPEG-TS ADTS AAC input must have empty extradata"
+        );
+        assert!(
+            super::can_substitute_silence(&a_params),
+            "direct MPEG-TS ADTS AAC-LC must support silent packet substitution"
+        );
+    }
+
+    // Feed direct `.ts` into VideoEncoder over localhost TCP FLV starting live-muted,
+    // then unmute at frame 30 (1.0 s): first ~1 s must be silent and remaining 2 s audible.
+    let received_flv = dir.path().join("ts_live_unmute.flv");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let out_clone = received_flv.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        std::fs::write(&out_clone, &buf).unwrap();
+    });
+
+    let mute = AudioMuteControl::new(false, true);
+    let cfg = EncoderConfig {
+        encoder_name: Some("libx264".into()),
+        preset: Some("ultrafast".into()),
+        container: Container::Flv,
+        low_latency: true,
+        gop_size: Some(15),
+        audio_source: Some(vec![src_ts.clone()]),
+        audio_mute: mute.clone(),
+        ..Default::default()
+    };
+    let url = format!("tcp://{addr}");
+    let mut enc = VideoEncoder::new(Path::new(&url), 64, 64, Rational(30, 1), &cfg).unwrap();
+    let nv12 = vec![128u8; 64 * 64 * 3 / 2];
+    for i in 0..90usize {
+        if i == 30 {
+            mute.set_live_muted(false);
+        }
+        enc.write_nv12_frame(&nv12, None).unwrap();
+    }
+    enc.finish().unwrap();
+    server.join().unwrap();
+
+    let (samples, dts, _) =
+        decode_audio_stats(&received_flv).expect("direct .ts ADTS FLV must decode cleanly");
+    assert!(
+        dts.windows(2).all(|w| w[1] > w[0]),
+        "direct .ts FLV audio DTS must stay strictly monotonic"
+    );
+    let (first_sec_peak, _) = peak_and_rms(&samples[0..38_400]); // [0.00 s, 0.80 s)
+    let (tail_peak, _) = peak_and_rms(&samples[67_200..124_800]); // [1.40 s, 2.60 s)
+    assert_eq!(
+        first_sec_peak, 0.0,
+        "direct .ts live stream started muted must be silent during first second"
+    );
+    assert!(
+        tail_peak > 0.25,
+        "unmuting direct .ts ADTS stream at frame 30 must restore audible audio: {tail_peak}"
+    );
 }

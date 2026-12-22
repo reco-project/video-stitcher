@@ -114,6 +114,11 @@ pub(crate) fn parse_audio_source(value: &str) -> Result<reco_io::output::AudioMo
         .map_err(|_| "expected a zero-based input index or 'none'".into())
 }
 
+/// Parse `--audio-delay-ms`: `auto` or finite signed milliseconds within `±60000`.
+pub(crate) fn parse_audio_delay_ms(value: &str) -> Result<reco_io::output::AudioDelaySync, String> {
+    value.parse()
+}
+
 /// RTSP controls for the existing stitch command.
 #[derive(clap::Args)]
 #[cfg_attr(test, derive(Default))]
@@ -233,6 +238,62 @@ mod tests {
         }
         for value in ["-1", "all", "0,1", "1.5", ""] {
             assert!(parse_audio_source(value).is_err());
+        }
+    }
+
+    #[test]
+    fn audio_mute_and_delay_flags_parse_and_validate() {
+        use reco_io::output::AudioDelaySync;
+        let base = ["reco", "stitch", "a.mp4", "b.mp4", "-c", "cal.json"];
+
+        let parsed = crate::Cli::try_parse_from(base).unwrap();
+        let crate::Commands::Stitch {
+            mute_local,
+            mute_live,
+            audio_delay_ms,
+            ..
+        } = parsed.command
+        else {
+            panic!("stitch");
+        };
+        assert!(!mute_local);
+        assert!(!mute_live);
+        assert_eq!(audio_delay_ms, AudioDelaySync::Auto);
+
+        let parsed = crate::Cli::try_parse_from(base.into_iter().chain([
+            "--mute-local",
+            "--mute-live",
+            "--audio-delay-ms",
+            "-250.5",
+        ]))
+        .unwrap();
+        let crate::Commands::Stitch {
+            mute_local,
+            mute_live,
+            audio_delay_ms,
+            ..
+        } = parsed.command
+        else {
+            panic!("stitch");
+        };
+        assert!(mute_local);
+        assert!(mute_live);
+        assert_eq!(audio_delay_ms, AudioDelaySync::ManualMs(-250.5));
+
+        let parsed =
+            crate::Cli::try_parse_from(base.into_iter().chain(["--audio-delay-ms", "150"]))
+                .unwrap();
+        let crate::Commands::Stitch { audio_delay_ms, .. } = parsed.command else {
+            panic!("stitch");
+        };
+        assert_eq!(audio_delay_ms, AudioDelaySync::ManualMs(150.0));
+
+        for bad in ["NaN", "inf", "-inf", "70000", "-70000", "abc"] {
+            assert!(
+                crate::Cli::try_parse_from(base.into_iter().chain(["--audio-delay-ms", bad]))
+                    .is_err(),
+                "expected error for --audio-delay-ms {bad}"
+            );
         }
     }
 

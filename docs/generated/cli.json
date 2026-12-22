@@ -132,6 +132,48 @@
           "possible_values": []
         },
         {
+          "id": "mute_local",
+          "short": null,
+          "long": "--mute-local",
+          "positional": false,
+          "required": false,
+          "help": "Mute local recording audio independently of live egress",
+          "defaults": [
+            "false"
+          ],
+          "possible_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "id": "mute_live",
+          "short": null,
+          "long": "--mute-live",
+          "positional": false,
+          "required": false,
+          "help": "Mute live egress audio independently of local recording",
+          "defaults": [
+            "false"
+          ],
+          "possible_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "id": "audio_delay_ms",
+          "short": null,
+          "long": "--audio-delay-ms",
+          "positional": false,
+          "required": false,
+          "help": "Manual audio delay offset in milliseconds (positive delays audio, negative advances; default `auto` aligns to pipeline delay)",
+          "defaults": [
+            "auto"
+          ],
+          "possible_values": []
+        },
+        {
           "id": "calibration",
           "short": "-c",
           "long": "--calibration",

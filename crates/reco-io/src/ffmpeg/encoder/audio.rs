@@ -596,18 +596,27 @@ impl AudioPassthrough {
         config: &EncoderConfig,
         live: Option<LiveAudio>,
     ) -> Result<Option<Self>, EncodeError> {
+        let delay_ms = config
+            .audio_delay
+            .resolved_offset_ms(0.0, true)
+            .map_err(EncodeError::InvalidConfig)?;
         if let Some(source) = live {
             if config.audio_source.is_some() {
                 return Err(EncodeError::InvalidConfig(
                     "select either live or file audio".into(),
                 ));
             }
+            source.configure_for_delay_ms(delay_ms.abs());
+            source
+                .set_delay_ms(delay_ms)
+                .map_err(EncodeError::InvalidConfig)?;
             return Ok(Some(Self::Live(source)));
         }
         match &config.audio_source {
             Some(paths) => Ok(FileAudio::open(
                 paths,
                 config.audio_window,
+                delay_ms / 1000.0,
                 container_allows_equal_dts(config.container),
             )?
             .map(|file| Self::File(Box::new(file)))),
@@ -636,6 +645,27 @@ impl AudioPassthrough {
         match self {
             Self::File(file) => file.output_time_base,
             Self::Live(_) => LIVE_AUDIO_TIME_BASE,
+        }
+    }
+
+    pub(super) fn discard(&self) {
+        if let Self::Live(source) = self {
+            source.discard();
+        }
+    }
+
+    /// Positive leading silence gap (in microseconds) before the first real output audio packet.
+    ///
+    /// For file audio with a non-zero clip `window.start()`, source audio preceding the clip start
+    /// fills the first `window.start()` seconds of a positive delay, so only `(delay - window.start()).max(0)`
+    /// remains uncovered at output time 0.
+    pub(super) fn leading_silence_limit_us(&self) -> i64 {
+        match self {
+            Self::File(file) => {
+                let gap_secs = (file.delay_secs - file.window.start()).max(0.0);
+                (gap_secs * 1_000_000.0).round() as i64
+            }
+            Self::Live(source) => source.delay_us().max(0),
         }
     }
 
@@ -668,6 +698,7 @@ pub(super) struct FileAudio {
     input_time_base: Rational,
     output_time_base: Rational,
     window: crate::ProcessingWindow,
+    delay_secs: f64,
     allow_equal_dts: bool,
     exhausted: bool,
     remaining_segments: VecDeque<RemainingSegment>,
@@ -701,27 +732,29 @@ impl FileAudio {
     fn open(
         sources: &[PathBuf],
         window: crate::ProcessingWindow,
+        delay_secs: f64,
         allow_equal_dts: bool,
     ) -> Result<Option<Self>, EncodeError> {
         let Some(first_path) = sources.first() else {
             return Ok(None);
         };
         if sources.len() == 1 {
-            return Self::open_single(first_path, window, allow_equal_dts);
+            return Self::open_single(first_path, window, delay_secs, allow_equal_dts);
         }
         // Check filesystem metadata without opening FIFOs/pipes or remote URLs: only plain
         // local regular-file chains support upfront scanning and reopening.
         let all_regular_files = sources.iter().all(|p| is_local_regular_file(p));
         if all_regular_files {
-            Self::open_chained_seekable(sources, window, allow_equal_dts)
+            Self::open_chained_seekable(sources, window, delay_secs, allow_equal_dts)
         } else {
-            Self::open_chained_streaming(sources, window, allow_equal_dts)
+            Self::open_chained_streaming(sources, window, delay_secs, allow_equal_dts)
         }
     }
 
     fn open_single(
         source_path: &Path,
         window: crate::ProcessingWindow,
+        delay_secs: f64,
         allow_equal_dts: bool,
     ) -> Result<Option<Self>, EncodeError> {
         validate_audio_path(source_path)?;
@@ -741,8 +774,9 @@ impl FileAudio {
         let initial_params = audio_stream.parameters().clone();
         let origin_secs = single_file_origin(&ictx);
         let shift_secs = -origin_secs;
+        let audio_start_secs = (window.start() - delay_secs).max(0.0);
 
-        seek_chapter_to_window_start(&mut ictx, source_path, window.start(), 0.0, shift_secs);
+        seek_chapter_to_window_start(&mut ictx, source_path, audio_start_secs, 0.0, shift_secs);
 
         log::info!(
             "Audio passthrough from {} (stream {}, codec: {:?})",
@@ -758,6 +792,7 @@ impl FileAudio {
             input_time_base,
             output_time_base: input_time_base,
             window,
+            delay_secs,
             allow_equal_dts,
             exhausted: false,
             remaining_segments: VecDeque::new(),
@@ -782,18 +817,17 @@ impl FileAudio {
     fn open_chained_streaming(
         sources: &[PathBuf],
         window: crate::ProcessingWindow,
+        delay_secs: f64,
         allow_equal_dts: bool,
     ) -> Result<Option<Self>, EncodeError> {
         let mut remaining: VecDeque<PathBuf> = sources.iter().cloned().collect();
         let mut next_start_secs = 0.0_f64;
         let mut prev_chapter_has_audio = false;
-        let start_time_secs = window.start();
+        let start_time_secs = window.start() - delay_secs;
+        let end_time_secs = window.end().map(|end| end - delay_secs);
 
         let (source_path, mut ictx, shift_secs, chapter_start_secs, idx, tb, initial_params) = loop {
-            if window
-                .end()
-                .is_some_and(|end| next_start_secs + BOUNDARY_EPS_SECS >= end)
-            {
+            if end_time_secs.is_some_and(|end| next_start_secs + BOUNDARY_EPS_SECS >= end) {
                 return Ok(None);
             }
             let Some(path) = remaining.pop_front() else {
@@ -855,6 +889,7 @@ impl FileAudio {
             input_time_base: tb,
             output_time_base: tb,
             window,
+            delay_secs,
             allow_equal_dts,
             exhausted: false,
             remaining_segments: remaining.into_iter().map(RemainingSegment::Lazy).collect(),
@@ -877,6 +912,7 @@ impl FileAudio {
     fn open_chained_seekable(
         sources: &[PathBuf],
         window: crate::ProcessingWindow,
+        delay_secs: f64,
         allow_equal_dts: bool,
     ) -> Result<Option<Self>, EncodeError> {
         struct ScannedChapter {
@@ -892,13 +928,13 @@ impl FileAudio {
             seeked: bool,
         }
 
+        let start_time_secs = window.start() - delay_secs;
+        let end_time_secs = window.end().map(|end| end - delay_secs);
         let mut scanned = Vec::with_capacity(sources.len());
         let mut next_start_secs = 0.0_f64;
 
         for path in sources {
-            if window
-                .end()
-                .is_some_and(|end| next_start_secs - BOUNDARY_AUDIO_MARGIN_SECS >= end)
+            if end_time_secs.is_some_and(|end| next_start_secs - BOUNDARY_AUDIO_MARGIN_SECS >= end)
             {
                 break;
             }
@@ -930,7 +966,7 @@ impl FileAudio {
 
             let keep_ictx = has_audio
                 && !timing.seeked
-                && next_start_secs + BOUNDARY_AUDIO_MARGIN_SECS > window.start()
+                && next_start_secs + BOUNDARY_AUDIO_MARGIN_SECS > start_time_secs
                 && scanned.iter().all(|c: &ScannedChapter| c.ictx.is_none());
             scanned.push(ScannedChapter {
                 path: path.clone(),
@@ -946,16 +982,13 @@ impl FileAudio {
             });
         }
 
-        let start_time_secs = window.start();
         let total = scanned.len();
         let has_audio_flags: Vec<bool> = scanned.iter().map(|c| c.has_audio).collect();
 
         let is_nominal = |ch: &ScannedChapter| {
             ch.has_audio
                 && ch.next_start_secs > start_time_secs + BOUNDARY_EPS_SECS
-                && window
-                    .end()
-                    .is_none_or(|end| ch.chapter_start_secs + BOUNDARY_EPS_SECS < end)
+                && end_time_secs.is_none_or(|end| ch.chapter_start_secs + BOUNDARY_EPS_SECS < end)
         };
         let Some(canonical_params) = scanned
             .iter()
@@ -995,7 +1028,7 @@ impl FileAudio {
             if reach_end <= start_time_secs {
                 continue;
             }
-            if window.end().is_some_and(|end| reach_start >= end) {
+            if end_time_secs.is_some_and(|end| reach_start >= end) {
                 continue;
             }
 
@@ -1063,6 +1096,7 @@ impl FileAudio {
             input_time_base,
             output_time_base: input_time_base,
             window,
+            delay_secs,
             allow_equal_dts,
             exhausted: false,
             remaining_segments,
@@ -1114,8 +1148,10 @@ impl FileAudio {
         }
         let last_raw = self.last_raw_out_dts.unwrap_or(last_emitted);
         let start_pts = seconds_to_pts_signed(self.window.start(), self.output_time_base)?;
+        let delay_pts = seconds_to_pts_signed(self.delay_secs, self.output_time_base)?;
         let boundary_pts = seconds_to_pts_signed(new_chapter_start_secs, self.output_time_base)?
-            .saturating_sub(start_pts);
+            .saturating_sub(start_pts)
+            .saturating_add(delay_pts);
         let half_prev_tb = seconds_to_pts_signed(
             0.5 * f64::from(self.input_time_base) + BOUNDARY_EPS_SECS,
             self.output_time_base,
@@ -1169,7 +1205,7 @@ impl FileAudio {
                     seek_chapter_to_window_start(
                         &mut ictx,
                         &planned.path,
-                        self.window.start(),
+                        self.window.start() - self.delay_secs,
                         planned.chapter_start_secs,
                         planned.shift_secs,
                     );
@@ -1188,11 +1224,9 @@ impl FileAudio {
                     return Ok(true);
                 }
                 RemainingSegment::Lazy(path) => {
-                    if self
-                        .window
-                        .end()
-                        .is_some_and(|end| self.next_start_secs + BOUNDARY_EPS_SECS >= end)
-                    {
+                    if self.window.end().is_some_and(|end| {
+                        self.next_start_secs + BOUNDARY_EPS_SECS >= end - self.delay_secs
+                    }) {
                         return Ok(false);
                     }
                     validate_audio_path(&path)?;
@@ -1229,7 +1263,7 @@ impl FileAudio {
                     seek_chapter_to_window_start(
                         &mut ictx,
                         &path,
-                        self.window.start(),
+                        self.window.start() - self.delay_secs,
                         chapter_start_secs,
                         shift_secs,
                     );
@@ -1254,6 +1288,7 @@ impl FileAudio {
             return Ok(None);
         }
         let start_pts = seconds_to_pts_signed(self.window.start(), self.output_time_base)?;
+        let delay_pts = seconds_to_pts_signed(self.delay_secs, self.output_time_base)?;
         let min_priming_pts =
             seconds_to_pts_signed(-MAX_INITIAL_PRIMING_SECS, self.output_time_base)?;
         let window_end_pts = match self.window.end() {
@@ -1302,9 +1337,12 @@ impl FileAudio {
                         let dts = dts.min(pts);
 
                         let shift = seconds_to_pts_signed(self.shift_secs, self.output_time_base)?;
-                        let delta = shift.checked_sub(start_pts).ok_or_else(|| {
-                            EncodeError::InvalidConfig("audio timestamp shift overflow".into())
-                        })?;
+                        let delta = shift
+                            .checked_sub(start_pts)
+                            .and_then(|d| d.checked_add(delay_pts))
+                            .ok_or_else(|| {
+                                EncodeError::InvalidConfig("audio timestamp shift overflow".into())
+                            })?;
                         let mut out_pts = pts.checked_add(delta).ok_or_else(|| {
                             EncodeError::InvalidConfig("audio packet PTS overflow".into())
                         })?;
@@ -1323,6 +1361,7 @@ impl FileAudio {
                         // AAC/Opus samples decode cleanly, while dropping edit-list preroll and
                         // unbounded negative audio preceding video start.
                         let at_origin_start = start_pts == 0
+                            && self.delay_secs == 0.0
                             && self.chapter_start_secs == 0.0
                             && self.last_emitted_dts.is_none();
                         let valid_initial_priming = at_origin_start
@@ -1332,7 +1371,8 @@ impl FileAudio {
                             continue;
                         }
 
-                        if start_pts > 0 || self.chapter_start_secs > 0.0 {
+                        if start_pts > 0 || self.chapter_start_secs > 0.0 || self.delay_secs != 0.0
+                        {
                             let lower_secs = if self.prev_chapter_has_audio {
                                 (self.chapter_start_secs - BOUNDARY_AUDIO_MARGIN_SECS).max(0.0)
                             } else {
@@ -1340,6 +1380,7 @@ impl FileAudio {
                             };
                             let lower = seconds_to_pts_signed(lower_secs, self.output_time_base)?
                                 .saturating_sub(start_pts)
+                                .saturating_add(delay_pts)
                                 .max(0);
                             if out_dts < lower {
                                 continue;
@@ -1362,7 +1403,8 @@ impl FileAudio {
                                 self.next_start_secs
                             };
                             let upper = seconds_to_pts_signed(upper_secs, self.output_time_base)?
-                                .saturating_sub(start_pts);
+                                .saturating_sub(start_pts)
+                                .saturating_add(delay_pts);
                             if out_pts >= upper {
                                 // On non-seekable streams (FIFOs/pipes), drain to EOF before
                                 // closing and opening the next segment so sequential producers

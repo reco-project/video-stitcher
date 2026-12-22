@@ -5658,3 +5658,86 @@ fn gpu_session_reuse_across_nv12_to_p010_rebuilds_lookahead_pool() {
     s.prepare_lookahead(&src_mixed).unwrap();
     assert_eq!(s.lookahead_mode(), LookaheadMode::InMemory);
 }
+
+#[test]
+fn pipeline_delay_frames_and_ms_single_source_of_truth() {
+    let mut s = stereo_session();
+    assert_eq!(s.pipeline_delay_frames(), 0);
+    assert_eq!(s.pipeline_delay_ms(30.0), 0.0);
+
+    // Active lookahead via set_lookahead + prepare_lookahead.
+    s.set_lookahead(45, 64 * 1024 * 1024);
+    let src = TestSource::stereo(60);
+    s.prepare_lookahead(&src).unwrap();
+    assert_eq!(s.pipeline_delay_frames(), 45);
+    assert!((s.pipeline_delay_ms(30.0) - 1500.0).abs() < 1e-9);
+    assert!((s.pipeline_delay_ms(60.0) - 750.0).abs() < 1e-9);
+
+    // Delivery delay adds directly on top of active lookahead and matches telemetry/export_report.
+    s.delivery_delay_frames = 2;
+    s.set_nominal_fps(30.0);
+    assert_eq!(s.pipeline_delay_frames(), 47);
+    let expected_ms = 47.0 * 1000.0 / 30.0;
+    assert!((s.pipeline_delay_ms(30.0) - expected_ms).abs() < 1e-9);
+    assert_eq!(s.telemetry_snapshot().pipeline_delay_frames, 47);
+    assert_eq!(s.export_report().pipeline_delay_frames, 47);
+    assert!((s.export_report().pipeline_delay_ms - expected_ms).abs() < 1e-9);
+
+    // Invalid / non-positive FPS edge cases return 0.0 rather than NaN or Inf.
+    for bad_fps in [0.0, -30.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(s.pipeline_delay_ms(bad_fps), 0.0, "bad fps={bad_fps}");
+    }
+
+    // Disabling lookahead drops back to delivery delay only.
+    s.set_lookahead(0, 0);
+    s.prepare_lookahead(&src).unwrap();
+    assert_eq!(s.pipeline_delay_frames(), 2);
+    assert!((s.pipeline_delay_ms(50.0) - 40.0).abs() < 1e-9);
+}
+
+#[test]
+#[cfg(feature = "gpu")]
+fn gpu_pipeline_delay_includes_delivery_latency_before_and_after_sink_attach() {
+    let Some(gpu) = gpu_or_skip() else { return };
+    let expected_delivery = crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES;
+    assert_eq!(expected_delivery, 2);
+
+    let mut s = gpu_session(
+        &gpu,
+        crate::render::renderer::InputFormat::Rgba,
+        crate::gpu::OutputFormat::Rgba8Unorm,
+    );
+    // Before sink attach and without lookahead, GPU delivery latency is already reflected.
+    assert_eq!(s.pipeline_delay_frames(), expected_delivery);
+    assert!(
+        (s.pipeline_delay_ms(30.0) - f64::from(expected_delivery) * 1000.0 / 30.0).abs() < 1e-9
+    );
+
+    // After prepare_lookahead (still before add_sink), lookahead + GPU delivery latency = 5 frames.
+    s.set_lookahead(3, 64 * 1024 * 1024);
+    let src = TestSource::stereo(20);
+    s.prepare_lookahead(&src).unwrap();
+    assert_eq!(s.pipeline_delay_frames(), expected_delivery + 3);
+    let expected_ms = f64::from(expected_delivery + 3) * 1000.0 / 30.0;
+    assert!((s.pipeline_delay_ms(30.0) - expected_ms).abs() < 1e-9);
+
+    // Attaching a sink preserves the exact same resolved pipeline delay.
+    let (sink, _, _) = TestSink::new("gpu-delay");
+    s.add_sink(Box::new(sink), SinkOptions::threaded(2))
+        .unwrap();
+    assert_eq!(s.pipeline_delay_frames(), expected_delivery + 3);
+
+    // After finish_sinks resets delivery_delay_frames, prepare_lookahead restores it for the next run.
+    s.finish_sinks().unwrap();
+    s.prepare_lookahead(&src).unwrap();
+    assert_eq!(s.pipeline_delay_frames(), expected_delivery + 3);
+
+    // Disabling lookahead returns GPU delivery delay (2) identically before and after add_sink.
+    s.set_lookahead(0, 0);
+    s.prepare_lookahead(&src).unwrap();
+    assert_eq!(s.pipeline_delay_frames(), expected_delivery);
+    let (sink2, _, _) = TestSink::new("gpu-delay-no-la");
+    s.add_sink(Box::new(sink2), SinkOptions::threaded(2))
+        .unwrap();
+    assert_eq!(s.pipeline_delay_frames(), expected_delivery);
+}

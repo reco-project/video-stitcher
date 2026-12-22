@@ -11,7 +11,7 @@ use std::sync::Arc;
 use common::fixtures::stereo_calibration;
 use reco_core::calibration::{Calibration, FrameSync};
 use reco_io::ffmpeg::decoder::VideoDecoder;
-use reco_io::output::{AudioMode, Container, Quality};
+use reco_io::output::{AudioDelaySync, AudioMode, AudioMuteControl, Container, Quality};
 use reco_io::{
     OutputGeometry, ProcessingWindow, SourceSpec, StitchConfig, StitchHooks, run_stitch_job,
 };
@@ -442,4 +442,453 @@ fn drift_compensated_stitch_keeps_long_clip_seam_aligned_and_audio_locked() {
     )
     .unwrap();
     assert!(measure_seam(&zero_ov).into_iter().fold(0.0, f64::max) > 30.0);
+}
+
+#[test]
+fn manual_audio_delay_shifts_decoded_phase_and_mute_local_silences_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    // Step tone: 400 Hz for t < 1.0s, 1400 Hz for t >= 1.0s (3 seconds total @ 30 fps).
+    let input = dir.path().join("step.mp4");
+    fixture_with_rate(
+        &input,
+        "64x64",
+        "30",
+        3,
+        "0.5*sin(2*PI*if(lt(t\\,1.0)\\,400\\,1400)*t)",
+    );
+
+    // 1. Positive manual delay (+500 ms): transition shifts from 1.0s -> 1.5s.
+    //    So at t=[1.15s, 1.35s] we hear 400 Hz, and at t=[1.65s, 1.85s] we hear 1400 Hz.
+    let delayed = dir.path().join("delayed.mp4");
+    run_stitch_job(
+        SourceSpec::stereo_files(input.clone(), input.clone()).into(),
+        cal_with_offset(0).into(),
+        &delayed,
+        StitchConfig {
+            audio_delay: AudioDelaySync::ManualMs(500.0),
+            ..base_config(AudioMode::CopyFrom(0))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+    // Verify first audio packet starts near +0.5s with strictly monotonic DTS.
+    {
+        let mut ictx = ffmpeg_next::format::input(&delayed).unwrap();
+        let stream = ictx
+            .streams()
+            .best(ffmpeg_next::media::Type::Audio)
+            .unwrap();
+        let (idx, tb) = (stream.index(), stream.time_base());
+        let times: Vec<f64> = ictx
+            .packets()
+            .filter(|(s, _)| s.index() == idx)
+            .map(|(_, p)| p.pts().unwrap() as f64 * tb.0 as f64 / tb.1 as f64)
+            .collect();
+        assert!(!times.is_empty());
+        assert!(
+            (times[0] - 0.5).abs() < 0.04,
+            "expected first audio PTS near +0.5s, got {:.4}s",
+            times[0]
+        );
+        assert!(times.windows(2).all(|w| w[1] > w[0]));
+    }
+    assert!((tone_hz_in(&delayed, "1.15", "0.2") - 400.0).abs() < 30.0);
+    assert!((tone_hz_in(&delayed, "1.65", "0.2") - 1400.0).abs() < 40.0);
+
+    // 2. Negative manual delay (-500 ms): pre-zero [0..0.5s) clips cleanly, transition shifts 1.0s -> 0.5s.
+    //    So at t=[0.15s, 0.35s] we hear 400 Hz, and at t=[0.65s, 0.85s] we hear 1400 Hz.
+    let advanced = dir.path().join("advanced.mp4");
+    run_stitch_job(
+        SourceSpec::stereo_files(input.clone(), input.clone()).into(),
+        cal_with_offset(0).into(),
+        &advanced,
+        StitchConfig {
+            audio_delay: AudioDelaySync::ManualMs(-500.0),
+            ..base_config(AudioMode::CopyFrom(0))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+    {
+        let mut ictx = ffmpeg_next::format::input(&advanced).unwrap();
+        let stream = ictx
+            .streams()
+            .best(ffmpeg_next::media::Type::Audio)
+            .unwrap();
+        let (idx, tb) = (stream.index(), stream.time_base());
+        let times: Vec<f64> = ictx
+            .packets()
+            .filter(|(s, _)| s.index() == idx)
+            .map(|(_, p)| p.pts().unwrap() as f64 * tb.0 as f64 / tb.1 as f64)
+            .collect();
+        assert!(!times.is_empty());
+        assert!(
+            times[0] >= 0.0 && times[0] < 0.05,
+            "expected first advanced audio PTS near 0.0s, got {:.4}s",
+            times[0]
+        );
+        assert!(times.windows(2).all(|w| w[1] > w[0]));
+    }
+    assert!((tone_hz_in(&advanced, "0.15", "0.2") - 400.0).abs() < 30.0);
+    assert!((tone_hz_in(&advanced, "0.65", "0.2") - 1400.0).abs() < 40.0);
+
+    // 3. AudioMode::Disabled omits the audio stream completely; AudioMuteControl::new(true, false)
+    //    keeps a silent AAC route so runtime unmute stays possible.
+    let disabled = dir.path().join("disabled_audio.mp4");
+    run_stitch_job(
+        SourceSpec::stereo_files(input.clone(), input.clone()).into(),
+        cal_with_offset(0).into(),
+        &disabled,
+        StitchConfig {
+            max_frames: Some(15),
+            ..base_config(AudioMode::Disabled)
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+    let disabled_ctx = ffmpeg_next::format::input(&disabled).unwrap();
+    assert!(
+        disabled_ctx
+            .streams()
+            .best(ffmpeg_next::media::Type::Audio)
+            .is_none(),
+        "AudioMode::Disabled must omit the audio stream"
+    );
+
+    let muted = dir.path().join("muted_local.mp4");
+    run_stitch_job(
+        SourceSpec::stereo_files(input.clone(), input).into(),
+        cal_with_offset(0).into(),
+        &muted,
+        StitchConfig {
+            audio_mute: AudioMuteControl::new(true, false),
+            max_frames: Some(30),
+            ..base_config(AudioMode::CopyFrom(0))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+    let muted_pcm = decode_mono_48k(&muted);
+    assert!(
+        !muted_pcm.is_empty(),
+        "muted AAC route must emit silent samples"
+    );
+    let muted_peak = muted_pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert_eq!(muted_peak, 0.0, "muted local output leaked non-zero audio");
+}
+
+fn decode_mono_48k(path: &Path) -> Vec<f32> {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"])
+        .output()
+        .expect("ffmpeg full audio decode");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect()
+}
+
+#[test]
+fn fragmented_mp4_positive_audio_delay_emits_leading_silence_before_delayed_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("steady_tone.mp4");
+    fixture_with_rate(&input, "64x64", "30", 3, "0.5*sin(2*PI*440*t)");
+
+    let fmp4 = dir.path().join("delayed_frag.mp4");
+    run_stitch_job(
+        SourceSpec::stereo_files(input.clone(), input).into(),
+        cal_with_offset(0).into(),
+        &fmp4,
+        StitchConfig {
+            container: Some(Container::Mp4Fragmented),
+            audio_delay: AudioDelaySync::ManualMs(500.0),
+            ..base_config(AudioMode::CopyFrom(0))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+
+    // First fragment's audio timeline starts cleanly at t = 0 with strictly monotonic DTS.
+    {
+        let mut ictx = ffmpeg_next::format::input(&fmp4).unwrap();
+        let stream = ictx
+            .streams()
+            .best(ffmpeg_next::media::Type::Audio)
+            .expect("fMP4 audio stream");
+        let (idx, tb) = (stream.index(), stream.time_base());
+        let pts_list: Vec<i64> = ictx
+            .packets()
+            .filter(|(s, _)| s.index() == idx)
+            .map(|(_, p)| p.pts().unwrap())
+            .collect();
+        assert!(!pts_list.is_empty());
+        assert_eq!(
+            pts_list[0], 0,
+            "fragmented MP4 leading silence must anchor first audio packet at tfdt = 0"
+        );
+        assert!(
+            pts_list.windows(2).all(|w| w[1] > w[0]),
+            "fragmented MP4 audio PTS must stay strictly monotonic"
+        );
+        let total_secs = pts_list.last().unwrap().to_owned() as f64 * tb.0 as f64 / tb.1 as f64;
+        assert!(
+            total_secs > 2.5,
+            "expected ~3s fMP4 audio, got {total_secs:.3}s"
+        );
+    }
+
+    // Decoded PCM must be exact silence throughout [0, 480 ms) and audible ~440 Hz starting at ~500 ms.
+    let samples = decode_mono_48k(&fmp4);
+    assert!(
+        samples.len() >= 96_000,
+        "expected >= 2s decoded samples, got {}",
+        samples.len()
+    );
+    let lead_480ms = &samples[..23_040]; // 0.480 s * 48_000 Hz
+    let lead_peak = lead_480ms.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert_eq!(
+        lead_peak, 0.0,
+        "fragmented MP4 with ManualMs(500) played audible audio before 480 ms (peak={lead_peak})"
+    );
+
+    let audible_window = &samples[26_400..72_000]; // [0.550 s, 1.500 s)
+    let audible_peak = audible_window.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert!(
+        audible_peak > 0.25,
+        "expected audible signal after 500 ms delay, got peak={audible_peak}"
+    );
+    assert!((tone_hz_in(&fmp4, "0.60", "0.30") - 440.0).abs() < 30.0);
+}
+
+#[test]
+fn positive_audio_delay_with_start_time_and_sync_offset_stays_monotonic_on_fmp4_and_flv() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input_25 = dir.path().join("in_25fps.mp4");
+    fixture_with_rate(&input_25, "64x64", "25", 2, "0.5*sin(2*PI*440*t)");
+
+    // 1. 25 fps fMP4 with --start-time 0.04 and --audio-delay-ms 250:
+    //    effective leading gap is 210 ms (10080 ticks @ 48 kHz); must not overshoot into 10240 >= 10080.
+    let fmp4_start = dir.path().join("fmp4_start_004.mp4");
+    run_stitch_job(
+        SourceSpec::stereo_files(input_25.clone(), input_25.clone()).into(),
+        cal_with_offset(0).into(),
+        &fmp4_start,
+        StitchConfig {
+            container: Some(Container::Mp4Fragmented),
+            window: ProcessingWindow::from_start(0.04).unwrap(),
+            audio_delay: AudioDelaySync::ManualMs(250.0),
+            ..base_config(AudioMode::CopyFrom(0))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+
+    // 2. 25 fps fMP4 with 1-frame camera sync offset (-1 on cam 0) and --audio-delay-ms 250.
+    let fmp4_sync = dir.path().join("fmp4_sync_1frame.mp4");
+    run_stitch_job(
+        SourceSpec::stereo_files(input_25.clone(), input_25).into(),
+        cal_with_offset(-1).into(),
+        &fmp4_sync,
+        StitchConfig {
+            container: Some(Container::Mp4Fragmented),
+            audio_delay: AudioDelaySync::ManualMs(250.0),
+            ..base_config(AudioMode::CopyFrom(0))
+        },
+        unconstrained_hooks(),
+        &Arc::default(),
+    )
+    .unwrap();
+
+    for (label, path) in [("start=0.04", &fmp4_start), ("sync=-1", &fmp4_sync)] {
+        let mut ictx = ffmpeg_next::format::input(path).unwrap();
+        let stream = ictx
+            .streams()
+            .best(ffmpeg_next::media::Type::Audio)
+            .expect("fMP4 audio stream");
+        let idx = stream.index();
+        let dts_list: Vec<i64> = ictx
+            .packets()
+            .filter(|(s, _)| s.index() == idx)
+            .map(|(_, p)| p.dts().or_else(|| p.pts()).unwrap())
+            .collect();
+        assert!(!dts_list.is_empty(), "{label}: empty audio");
+        assert!(
+            dts_list.windows(2).all(|w| w[1] > w[0]),
+            "{label}: non-monotonic audio DTS"
+        );
+        let samples = decode_mono_48k(path);
+        // Effective gap is 210 ms: [0, 180 ms) silent, [300 ms, 1000 ms) audible 440 Hz.
+        let lead_peak = samples[..8_640].iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        let tail_peak = samples[14_400..48_000]
+            .iter()
+            .fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert_eq!(lead_peak, 0.0, "{label}: leaked audio during leading delay");
+        assert!(tail_peak > 0.25, "{label}: missing delayed audio");
+        assert!((tone_hz_in(path, "0.35", "0.30") - 440.0).abs() < 30.0);
+    }
+
+    // 3. 20 fps live FLV over localhost TCP with --audio-delay-ms 250 (and 1-frame start-time 0.05).
+    let input_20 = dir.path().join("in_20fps.mp4");
+    fixture_with_rate(&input_20, "64x64", "20", 2, "0.5*sin(2*PI*440*t)");
+    for (label, start_opt) in [("20fps_flv_0", None), ("20fps_flv_005", Some(0.05))] {
+        let received_flv = dir.path().join(format!("{label}.flv"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let out_clone = received_flv.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let _ = stream.read_to_end(&mut buf);
+            std::fs::write(&out_clone, &buf).unwrap();
+        });
+
+        let window = match start_opt {
+            Some(s) => ProcessingWindow::from_start(s).unwrap(),
+            None => ProcessingWindow::full(),
+        };
+        let url = format!("tcp://{addr}");
+        run_stitch_job(
+            SourceSpec::stereo_files(input_20.clone(), input_20.clone()).into(),
+            cal_with_offset(0).into(),
+            Path::new(&url),
+            StitchConfig {
+                container: Some(Container::Flv),
+                window,
+                audio_delay: AudioDelaySync::ManualMs(250.0),
+                ..base_config(AudioMode::CopyFrom(0))
+            },
+            unconstrained_hooks(),
+            &Arc::default(),
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        let mut ictx = ffmpeg_next::format::input(&received_flv).unwrap();
+        let stream = ictx
+            .streams()
+            .best(ffmpeg_next::media::Type::Audio)
+            .expect("FLV audio stream");
+        let idx = stream.index();
+        let dts_list: Vec<i64> = ictx
+            .packets()
+            .filter(|(s, _)| s.index() == idx)
+            .map(|(_, p)| p.dts().or_else(|| p.pts()).unwrap())
+            .collect();
+        assert!(!dts_list.is_empty(), "{label}: empty FLV audio");
+        assert!(
+            dts_list.windows(2).all(|w| w[1] > w[0]),
+            "{label}: non-monotonic FLV audio DTS"
+        );
+        let samples = decode_mono_48k(&received_flv);
+        let lead_end = if start_opt.is_some() { 8_160 } else { 10_560 }; // 170ms or 220ms
+        let lead_peak = samples[..lead_end]
+            .iter()
+            .fold(0.0f32, |m, &s| m.max(s.abs()));
+        let tail_peak = samples[16_800..48_000]
+            .iter()
+            .fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert_eq!(lead_peak, 0.0, "{label}: leaked audio during FLV delay");
+        assert!(tail_peak > 0.25, "{label}: missing delayed FLV audio");
+    }
+}
+
+#[test]
+fn fragmented_mp4_positive_audio_delay_rejects_non_aac_pcm_local_and_network() {
+    let dir = tempfile::tempdir().unwrap();
+    // Use built-in FFmpeg encoders (`mp2` and native `opus`) present in both system FFmpeg and
+    // the pinned CI SDK (which omits external `libmp3lame`/`libopus`).
+    let codecs: &[(&str, &[&str])] = &[
+        ("mp2", &["-c:a", "mp2", "-b:a", "128k"]),
+        ("opus", &["-c:a", "opus", "-strict", "-2", "-b:a", "64k"]),
+    ];
+    for &(codec_label, audio_args) in codecs {
+        let input = dir.path().join(format!("in_{codec_label}.mkv"));
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=64x64:r=30:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+        ])
+        .args(audio_args)
+        .arg(&input);
+        let out = cmd.output().expect("ffmpeg fixture");
+        assert!(
+            out.status.success(),
+            "{codec_label} fixture failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let fmp4 = dir.path().join(format!("out_{codec_label}_fmp4.mp4"));
+        let err = run_stitch_job(
+            SourceSpec::stereo_files(input.clone(), input.clone()).into(),
+            cal_with_offset(0).into(),
+            &fmp4,
+            StitchConfig {
+                container: Some(Container::Mp4Fragmented),
+                audio_delay: AudioDelaySync::ManualMs(500.0),
+                ..base_config(AudioMode::CopyFrom(0))
+            },
+            unconstrained_hooks(),
+            &Arc::default(),
+        )
+        .expect_err("local fMP4 + positive delay + non-AAC/PCM must fail explicitly");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("positive audio delay on fragmented MP4 requires AAC or PCM audio"),
+            "{codec_label} local: unexpected error: {msg}"
+        );
+        assert!(
+            !fmp4.exists(),
+            "{codec_label} local: rejected run must not leave partial output file"
+        );
+
+        // Network fMP4 destinations must enforce the same validation before connecting/muxing.
+        let net_err = run_stitch_job(
+            SourceSpec::stereo_files(input.clone(), input).into(),
+            cal_with_offset(0).into(),
+            "tcp://127.0.0.1:1",
+            StitchConfig {
+                container: Some(Container::Mp4Fragmented),
+                audio_delay: AudioDelaySync::ManualMs(500.0),
+                ..base_config(AudioMode::CopyFrom(0))
+            },
+            unconstrained_hooks(),
+            &Arc::default(),
+        )
+        .expect_err("network fMP4 + positive delay + non-AAC/PCM must fail explicitly");
+        let net_msg = net_err.to_string();
+        assert!(
+            net_msg.contains("positive audio delay on fragmented MP4 requires AAC or PCM audio"),
+            "{codec_label} network: unexpected error: {net_msg}"
+        );
+    }
 }

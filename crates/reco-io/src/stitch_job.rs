@@ -51,7 +51,8 @@ use crate::egress::{StreamMonitor, StreamStatus};
 use crate::ffmpeg::ColorMetadata;
 use crate::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
 use crate::output::{
-    AudioMode, BitDepth, BitDepthPolicy, Codec, Container, Quality, ToneMapPolicy,
+    AudioDelaySync, AudioMode, AudioMuteControl, BitDepth, BitDepthPolicy, Codec, Container,
+    Quality, ToneMapPolicy,
 };
 use crate::source::{OpenedSource, SourceOpenOptions, SourceSpec};
 use crate::stacked_video::encoder::{PreparedStackedEncoder, StackedEncoderConfig};
@@ -332,6 +333,10 @@ pub struct StitchConfig {
     pub container: Option<Container>,
     /// Audio mode (`None` = copy camera 0 for file/RTSP, disabled for live camera / supplied source).
     pub audio: Option<AudioMode>,
+    /// Lock-free independent mute controls for local recording and live egress audio.
+    pub audio_mute: AudioMuteControl,
+    /// Audio timestamp synchronization policy (`Auto` or explicit `ManualMs`).
+    pub audio_delay: AudioDelaySync,
     /// Output dimensions, pose, or spherical chart.
     pub geometry: OutputGeometry,
     /// Explicit FFmpeg encoder name (e.g. `"h264_nvenc"`, `"libx264"`).
@@ -504,11 +509,12 @@ pub enum StitchError {
     Other(String),
 }
 
-/// Resolved file-audio source and trim window captured from a staged stitch run.
+/// Resolved file-audio source, trim window, and manual delay captured from a staged stitch run.
 #[derive(Debug, Clone)]
 pub(crate) struct StagedAudioSource {
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) window: ProcessingWindow,
+    pub(crate) delay_secs: f64,
 }
 
 /// Execute a complete stitching job synchronously from declarative [`StitchConfig`].
@@ -561,6 +567,7 @@ pub(crate) fn run_stitch_job_with_low_latency(
         .color_grade
         .validated()
         .map_err(|e| StitchError::Other(e.to_string()))?;
+    config.audio_delay.validate().map_err(StitchError::Other)?;
 
     crate::init();
     let start = Instant::now();
@@ -733,6 +740,7 @@ pub(crate) fn run_stitch_job_with_low_latency(
         .set_realtime_deadline(realtime_deadline);
 
     let live_audio = opened.audio();
+    let live_audio_handle = live_audio.clone();
     let audio_camera_fps = match audio_mode {
         AudioMode::CopyFrom(c) => opened.camera_fps(c).unwrap_or(fps),
         AudioMode::Disabled => fps,
@@ -777,10 +785,18 @@ pub(crate) fn run_stitch_job_with_low_latency(
         }
         let audio_window =
             resolved_window.audio_window_from_frame(audio_start_frame, audio_camera_fps)?;
-        if let (Some(slot), Some(paths)) = (staged_audio_out, audio_source.as_ref()) {
+        let audio_delay_secs = config
+            .audio_delay
+            .resolved_offset_ms(0.0, true)
+            .map_err(StitchError::Other)?
+            / 1000.0;
+        if !config.audio_mute.is_local_muted()
+            && let (Some(slot), Some(paths)) = (staged_audio_out, audio_source.as_ref())
+        {
             *slot = Some(StagedAudioSource {
                 paths: paths.clone(),
                 window: audio_window,
+                delay_secs: audio_delay_secs,
             });
         }
 
@@ -801,6 +817,8 @@ pub(crate) fn run_stitch_job_with_low_latency(
             preset: config.preset.clone(),
             audio_source,
             audio_window,
+            audio_mute: config.audio_mute.clone(),
+            audio_delay: config.audio_delay,
             container,
             gop_size: config
                 .stream_url
@@ -973,6 +991,25 @@ pub(crate) fn run_stitch_job_with_low_latency(
         }
         if session.lookahead_mode() != reco_core::session::LookaheadMode::Disabled {
             log::info!("Lookahead execution mode: {}", session.lookahead_mode());
+        }
+
+        let pipeline_delay_ms = session.pipeline_delay_ms(fps);
+        let resolved_audio_offset_ms = config
+            .audio_delay
+            .resolved_offset_ms(pipeline_delay_ms, true)
+            .map_err(StitchError::Other)?;
+        if let Some(ref live_audio_ctrl) = live_audio_handle {
+            live_audio_ctrl
+                .configure_for_delay_ms(pipeline_delay_ms + resolved_audio_offset_ms.abs());
+            live_audio_ctrl
+                .set_delay_ms(resolved_audio_offset_ms)
+                .map_err(StitchError::Other)?;
+        }
+        if pipeline_delay_ms > 0.0 || resolved_audio_offset_ms != 0.0 {
+            log::debug!(
+                "Audio sync resolved: pipeline_delay_ms={pipeline_delay_ms:.1}, audio_delay_mode={}, effective_offset_ms={resolved_audio_offset_ms:+.1}",
+                config.audio_delay,
+            );
         }
 
         if file_source && start_frame > 0 {

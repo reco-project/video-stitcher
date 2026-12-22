@@ -236,6 +236,24 @@ enum Commands {
         #[arg(long, default_value = "0", value_parser = stitch::input::parse_audio_source)]
         audio_source: reco_io::output::AudioMode,
 
+        /// Mute local recording audio independently of live egress.
+        #[arg(long, default_value_t = false)]
+        mute_local: bool,
+
+        /// Mute live egress audio independently of local recording.
+        #[arg(long, default_value_t = false)]
+        mute_live: bool,
+
+        /// Manual audio delay offset in milliseconds (positive delays audio, negative advances; default `auto` aligns to pipeline delay).
+        #[arg(
+            long,
+            value_name = "MS",
+            default_value = "auto",
+            allow_hyphen_values = true,
+            value_parser = stitch::input::parse_audio_delay_ms
+        )]
+        audio_delay_ms: reco_io::output::AudioDelaySync,
+
         /// Path to the calibration JSON file.
         #[arg(short, long)]
         calibration: String,
@@ -941,6 +959,9 @@ fn main() -> anyhow::Result<()> {
             input_layout,
             live_input,
             audio_source,
+            mute_local,
+            mute_live,
+            audio_delay_ms,
             calibration,
             output,
             stream_url,
@@ -994,6 +1015,8 @@ fn main() -> anyhow::Result<()> {
                     input_layout,
                     live_input,
                     audio_source,
+                    audio_mute: reco_io::output::AudioMuteControl::new(mute_local, mute_live),
+                    audio_delay: audio_delay_ms,
                     calibration: &calibration,
                     output: &output,
                     stream_url,

@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 use common::fixtures::stereo_calibration;
 use ffmpeg_next as ffmpeg;
 use reco_io::ffmpeg::decoder::VideoDecoder;
-use reco_io::output::{AudioMode, Container, Quality};
+use reco_io::output::{AudioMode, AudioMuteControl, Container, Quality};
 use reco_io::project::run::{
     ProjectExportMode, ProjectRunError, ProjectRunHooks, ProjectRunOptions, run_project_job,
 };
@@ -1964,5 +1964,322 @@ fn absolute_manifest_path_through_symlink_parent_blocks_overwrite() {
     assert_eq!(
         std::fs::read(&protected_game).unwrap(),
         b"protected-unselected-footage"
+    );
+}
+
+#[test]
+fn muted_combined_mp4_export_clip_decodes_exact_silence_without_lead_packet_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let cal_path = dir.path().join("cal.json");
+    stereo_calibration(64, 64).to_file(&cal_path).unwrap();
+
+    let src = dir.path().join("tone_2s.mp4");
+    make_av_clip(&src, 2, 440, "gray");
+
+    let project = Project {
+        schema_version: reco_io::project::PROJECT_SCHEMA_VERSION,
+        title: None,
+        calibration: Some("cal.json".into()),
+        periods: vec![Period {
+            id: "half1".into(),
+            label: None,
+            group: None,
+            source: PeriodSource::Cameras {
+                cameras: vec![vec!["tone_2s.mp4".into()], vec!["tone_2s.mp4".into()]],
+            },
+            calibration: None,
+            sync: None,
+            audio: Some(PeriodAudio::Camera { index: 0 }),
+            clips: vec![PeriodClip {
+                label: Some("clip".into()),
+                start_secs: 0.5,
+                end_secs: Some(1.0),
+            }],
+        }],
+    };
+
+    let out_file = dir.path().join("muted_combined.mp4");
+    let mut cfg = fast_cpu_stitch_config();
+    cfg.audio_mute = AudioMuteControl::new(true, false);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let res = run_project_job(
+        &project,
+        dir.path(),
+        ProjectRunOptions {
+            selection: ProjectSelection::All,
+            export: ProjectExportMode::Combined {
+                output: out_file.clone(),
+            },
+            default_calibration: None,
+            audio_override: None,
+            stitch_config: cfg,
+        },
+        ProjectRunHooks::default(),
+        &stop,
+    )
+    .unwrap();
+    assert_eq!(res.total_frames, 15);
+    assert_monotonic_stream_dts(&out_file, ffmpeg::media::Type::Video, "muted_combined.mp4");
+    assert_monotonic_stream_dts(&out_file, ffmpeg::media::Type::Audio, "muted_combined.mp4");
+
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&out_file)
+        .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"])
+        .output()
+        .expect("decode muted combined audio");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let samples: Vec<f32> = out
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert!(!samples.is_empty(), "muted combined MP4 must have audio");
+    let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert_eq!(
+        peak, 0.0,
+        "muted combined MP4 leaked unmuted lead audio (peak={peak})"
+    );
+}
+
+#[test]
+fn combined_export_preserves_fmp4_leading_silence_rejects_non_aac_and_honors_manual_delay_lead() {
+    let dir = tempfile::tempdir().unwrap();
+    let cal_path = dir.path().join("cal.json");
+    stereo_calibration(64, 64).to_file(&cal_path).unwrap();
+
+    // 1. Combined fMP4 [0, 2) + 48 kHz AAC + ManualMs(500) must emit silent leading frames
+    // rather than clamping audible audio to t = 0.
+    let tone_aac = dir.path().join("tone_aac_2s.mp4");
+    make_av_clip(&tone_aac, 2, 440, "gray");
+    let aac_project = Project {
+        schema_version: reco_io::project::PROJECT_SCHEMA_VERSION,
+        title: None,
+        calibration: Some("cal.json".into()),
+        periods: vec![Period {
+            id: "p1".into(),
+            label: None,
+            group: None,
+            source: PeriodSource::Cameras {
+                cameras: vec![
+                    vec!["tone_aac_2s.mp4".into()],
+                    vec!["tone_aac_2s.mp4".into()],
+                ],
+            },
+            calibration: None,
+            sync: None,
+            audio: Some(PeriodAudio::Camera { index: 0 }),
+            clips: Vec::new(),
+        }],
+    };
+    let fmp4_out = dir.path().join("combined_delayed.mp4");
+    let mut fmp4_cfg = fast_cpu_stitch_config();
+    fmp4_cfg.container = Some(Container::Mp4Fragmented);
+    fmp4_cfg.audio_delay = reco_io::output::AudioDelaySync::ManualMs(500.0);
+    let stop = Arc::new(AtomicBool::new(false));
+    run_project_job(
+        &aac_project,
+        dir.path(),
+        ProjectRunOptions {
+            selection: ProjectSelection::All,
+            export: ProjectExportMode::Combined {
+                output: fmp4_out.clone(),
+            },
+            default_calibration: None,
+            audio_override: None,
+            stitch_config: fmp4_cfg.clone(),
+        },
+        ProjectRunHooks::default(),
+        &stop,
+    )
+    .unwrap();
+    assert_monotonic_stream_dts(
+        &fmp4_out,
+        ffmpeg::media::Type::Video,
+        "combined_delayed.mp4",
+    );
+    assert_monotonic_stream_dts(
+        &fmp4_out,
+        ffmpeg::media::Type::Audio,
+        "combined_delayed.mp4",
+    );
+
+    let decode_pcm = |path: &Path| -> Vec<f32> {
+        let out = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(path)
+            .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"])
+            .output()
+            .expect("decode combined audio");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+    let fmp4_samples = decode_pcm(&fmp4_out);
+    assert!(
+        fmp4_samples.len() >= 48_000,
+        "combined fMP4 audio unexpectedly short ({} samples)",
+        fmp4_samples.len()
+    );
+    let lead_peak = fmp4_samples[..19_200]
+        .iter()
+        .fold(0.0f32, |m, &s| m.max(s.abs()));
+    let body_peak = fmp4_samples[28_800..48_000]
+        .iter()
+        .fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert_eq!(
+        lead_peak, 0.0,
+        "combined fMP4 leaked audible audio at t=0 during 500ms delay (peak={lead_peak})"
+    );
+    assert!(
+        body_peak > 0.08,
+        "combined fMP4 missing delayed audible audio after 500ms (peak={body_peak})"
+    );
+
+    // 2. Combined fMP4 + ManualMs(500) with built-in Opus must fail cleanly without output.
+    let opus_src = dir.path().join("tone_opus_2s.mkv");
+    make_opus_mkv_clip(&opus_src, 2, 440, "gray");
+    let opus_project = Project {
+        schema_version: reco_io::project::PROJECT_SCHEMA_VERSION,
+        title: None,
+        calibration: Some("cal.json".into()),
+        periods: vec![Period {
+            id: "p1".into(),
+            label: None,
+            group: None,
+            source: PeriodSource::Cameras {
+                cameras: vec![
+                    vec!["tone_opus_2s.mkv".into()],
+                    vec!["tone_opus_2s.mkv".into()],
+                ],
+            },
+            calibration: None,
+            sync: None,
+            audio: Some(PeriodAudio::Camera { index: 0 }),
+            clips: Vec::new(),
+        }],
+    };
+    let opus_fmp4_out = dir.path().join("combined_opus_delayed.mp4");
+    let opus_err = run_project_job(
+        &opus_project,
+        dir.path(),
+        ProjectRunOptions {
+            selection: ProjectSelection::All,
+            export: ProjectExportMode::Combined {
+                output: opus_fmp4_out.clone(),
+            },
+            default_calibration: None,
+            audio_override: None,
+            stitch_config: fmp4_cfg,
+        },
+        ProjectRunHooks::default(),
+        &stop,
+    )
+    .expect_err("combined fMP4 + positive delay + Opus must fail explicitly");
+    assert!(
+        opus_err
+            .to_string()
+            .contains("positive audio delay on fragmented MP4 requires AAC or PCM audio"),
+        "unexpected Opus combined fMP4 error: {opus_err}"
+    );
+    assert!(!opus_fmp4_out.exists());
+
+    // 3. Combined MP4 clip [0.5, 1.0) + ManualMs(320) on source silent until 400 ms must probe
+    // the shifted lead packet around 180 ms (silent), never the unadjusted 490 ms audible packet.
+    let delayed_tone = dir.path().join("silent_until_400ms.mp4");
+    run_ffmpeg(&[
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=gray:s=64x64:r=30:d=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=if(gte(t\\,0.4)\\,0.5*sin(2*PI*440*t)\\,0):s=48000:d=2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        delayed_tone.to_str().unwrap(),
+    ]);
+    let shifted_project = Project {
+        schema_version: reco_io::project::PROJECT_SCHEMA_VERSION,
+        title: None,
+        calibration: Some("cal.json".into()),
+        periods: vec![Period {
+            id: "p1".into(),
+            label: None,
+            group: None,
+            source: PeriodSource::Cameras {
+                cameras: vec![
+                    vec!["silent_until_400ms.mp4".into()],
+                    vec!["silent_until_400ms.mp4".into()],
+                ],
+            },
+            calibration: None,
+            sync: None,
+            audio: Some(PeriodAudio::Camera { index: 0 }),
+            clips: vec![PeriodClip {
+                label: Some("clip".into()),
+                start_secs: 0.5,
+                end_secs: Some(1.0),
+            }],
+        }],
+    };
+    let shifted_out = dir.path().join("combined_shifted_lead.mp4");
+    let mut shifted_cfg = fast_cpu_stitch_config();
+    shifted_cfg.audio_delay = reco_io::output::AudioDelaySync::ManualMs(320.0);
+    run_project_job(
+        &shifted_project,
+        dir.path(),
+        ProjectRunOptions {
+            selection: ProjectSelection::All,
+            export: ProjectExportMode::Combined {
+                output: shifted_out.clone(),
+            },
+            default_calibration: None,
+            audio_override: None,
+            stitch_config: shifted_cfg,
+        },
+        ProjectRunHooks::default(),
+        &stop,
+    )
+    .unwrap();
+    let shifted_samples = decode_pcm(&shifted_out);
+    assert!(
+        shifted_samples.len() >= 19_200,
+        "shifted combined MP4 unexpectedly short ({} samples)",
+        shifted_samples.len()
+    );
+    // Audible audio starts at source 0.400s -> output 0.400 - (0.500 - 0.320) = 0.220s.
+    let opening_peak = shifted_samples[..7_200]
+        .iter()
+        .fold(0.0f32, |m, &s| m.max(s.abs()));
+    let tone_peak = shifted_samples[12_000..19_200]
+        .iter()
+        .fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert!(
+        opening_peak < 1e-3,
+        "combined MP4 leaked unshifted lead packet at t=0 (peak={opening_peak})"
+    );
+    assert!(
+        tone_peak > 0.25,
+        "combined MP4 missing delayed tone after 220ms (peak={tone_peak})"
     );
 }
