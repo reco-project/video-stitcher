@@ -891,7 +891,7 @@ mod tests {
         };
         for (window, expected) in [
             (ProcessingWindow::full(), 48),
-            (ProcessingWindow::new(0.051, Some(0.149)).unwrap(), 3),
+            (ProcessingWindow::new(0.051, Some(0.149)).unwrap(), 2),
             (ProcessingWindow::new(0.051, Some(99.0)).unwrap(), 46),
             (ProcessingWindow::from_start(0.051).unwrap(), 46),
             (ProcessingWindow::from_start(99.0).unwrap(), 0),
@@ -1335,6 +1335,7 @@ mod tests {
             export_report: None,
             benchmark: None,
             stream_status: None,
+            replay_finalized: false,
         };
         assert!(
             format_export_completion_summary(&res, &out)

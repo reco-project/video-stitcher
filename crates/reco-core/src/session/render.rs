@@ -665,6 +665,7 @@ impl Session {
                             log::warn!(
                                 "GPU stacked replay flush readback failed; discarding remaining buffered frames: {err}"
                             );
+                            recorder.mark_error();
                             packer.discard_pending();
                             break;
                         }
@@ -731,6 +732,9 @@ impl Session {
                 Ok(None) => {}
                 Err(err) => {
                     log::warn!("GPU stacked replay readback failed; dropping frame: {err}");
+                    if let Some(ref mut rec) = self.stacked_gpu_recorder {
+                        rec.mark_error();
+                    }
                 }
             }
         }

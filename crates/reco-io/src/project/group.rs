@@ -172,6 +172,55 @@ pub enum GroupingWarning {
     },
 }
 
+impl std::fmt::Display for TakeWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingChapters {
+                recording,
+                first_missing,
+                next_found,
+            } => write!(
+                f,
+                "recording '{recording}' is missing chapter {first_missing} before chapter {next_found}; split into separate runs"
+            ),
+            Self::DuplicateChapter {
+                recording,
+                chapter,
+                paths,
+            } => write!(
+                f,
+                "recording '{recording}' has {} files claiming chapter {chapter}",
+                paths.len()
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for GroupingWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TakeCountMismatch { counts, paired } => write!(
+                f,
+                "cameras have unequal take counts {counts:?}; paired {paired} period(s)"
+            ),
+            Self::AmbiguousTakePairing { camera, paired } => write!(
+                f,
+                "camera {camera} had multiple equally valid take alignments ({paired} paired); verify period pairings"
+            ),
+            Self::DurationMismatch {
+                period_id,
+                durations_secs,
+            } => write!(
+                f,
+                "period '{period_id}' has mismatched camera durations ({durations_secs:?}s)"
+            ),
+            Self::ChapterSequenceIssue { camera, warning } => {
+                write!(f, "camera {camera}: {warning}")
+            }
+        }
+    }
+}
+
 /// Result of pairing per-camera [`CameraTake`] sequences into a [`Project`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupingOutcome {

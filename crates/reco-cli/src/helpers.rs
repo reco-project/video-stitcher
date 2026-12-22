@@ -173,6 +173,85 @@ pub(crate) fn run_capture_source(
     )
 }
 
+/// Emit a portable `*.reco-project.json` capture-package manifest alongside a completed
+/// 2x1 vertical stacked replay recording so live captures reopen directly offline.
+///
+/// Best-effort after recording completes: never overwrites an existing file or any path
+/// in `protected`, logging a warning rather than failing a finished recording.
+pub(crate) fn write_replay_capture_manifest(
+    replay_path: &std::path::Path,
+    calibration_path: &std::path::Path,
+    protected: &crate::path_guard::ProtectedPaths,
+) {
+    if replay_path.to_str().is_some_and(|s| s.contains("://")) {
+        return;
+    }
+    let replay_norm = reco_io::output::local_ffmpeg_path(replay_path);
+    let manifest_path = reco_io::project::capture_package_manifest_path(replay_norm);
+    if manifest_path.exists() || manifest_path.is_symlink() {
+        log::info!(
+            "Capture manifest '{}' already exists; leaving existing file unchanged",
+            manifest_path.display()
+        );
+        return;
+    }
+    if let Err(err) =
+        crate::path_guard::validate_against_protected(&manifest_path, protected, "capture manifest")
+    {
+        log::warn!("Skipping capture package manifest: {err}");
+        return;
+    }
+    let manifest_dir = match manifest_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let write_exclusive = || -> anyhow::Result<bool> {
+        use std::io::Write;
+        let project = reco_io::project::Project::for_stacked_replay(
+            manifest_dir,
+            replay_norm,
+            Some(calibration_path),
+            2,
+            1,
+            2,
+            None,
+        )?;
+        let mut json = serde_json::to_string_pretty(&project)?;
+        json.push('\n');
+        // Use kernel-atomic exclusive creation (`O_CREAT | O_EXCL` / `CREATE_NEW`) so a
+        // concurrent writer creating the manifest after the existence check is never clobbered.
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&manifest_path)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        if let Err(err) = file
+            .write_all(json.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&manifest_path);
+            return Err(err.into());
+        }
+        Ok(true)
+    };
+    match write_exclusive() {
+        Ok(true) => println!("Capture manifest: {}", manifest_path.display()),
+        Ok(false) => log::info!(
+            "Capture manifest '{}' already exists; leaving existing file unchanged",
+            manifest_path.display()
+        ),
+        Err(err) => log::warn!(
+            "Failed to write capture package manifest '{}': {err}",
+            manifest_path.display()
+        ),
+    }
+}
+
 /// Prepare coverage, run capture, and finalize outputs while preserving the first error.
 /// Keep capture sources inside the callback so they stop before finalization.
 #[cfg(feature = "gstreamer")]

@@ -324,19 +324,22 @@ fn project_validation_rejects_bad_schema_unknown_fields_and_invalid_values() {
 
     let existing = dir.path().join("keep.json");
     std::fs::write(&existing, "original").unwrap();
-    let mut oversize = Project::new(vec![Period {
-        id: "p1".into(),
-        label: None,
-        group: None,
-        source: PeriodSource::Cameras {
-            cameras: vec![vec!["a.mp4".into()]],
-        },
-        calibration: None,
-        sync: None,
-        audio: None,
-        clips: Vec::new(),
-    }]);
-    oversize.title = Some("x".repeat(1_050_000));
+    let oversize = Project::new(
+        (0..5_000)
+            .map(|i| Period {
+                id: format!("period_{i:05}"),
+                label: Some(format!("Period {i:05} with valid bounded display label")),
+                group: None,
+                source: PeriodSource::Cameras {
+                    cameras: vec![vec![format!("camera_0/chapter_{i:05}.mp4")]],
+                },
+                calibration: None,
+                sync: None,
+                audio: None,
+                clips: Vec::new(),
+            })
+            .collect(),
+    );
     assert!(matches!(
         oversize.save(&existing),
         Err(ProjectIoError::TooLarge { .. })
@@ -1111,4 +1114,202 @@ fn probe_chapter_media_reads_container_timing_and_guards_non_utf8_paths() {
     assert_eq!(takes.len(), 2);
     assert_eq!(takes[0].chapters, vec![c1, c2]);
     assert_eq!(takes[1].chapters, vec![c3, c4]);
+}
+
+#[test]
+fn project_selection_and_stacked_replay_manifest_helpers() {
+    use super::{ProjectSelection, capture_package_manifest_path};
+
+    let p = Project {
+        schema_version: PROJECT_SCHEMA_VERSION,
+        title: Some("Cup".into()),
+        calibration: Some("cal.json".into()),
+        periods: vec![
+            Period {
+                id: "g1-h1".into(),
+                label: Some("Game 1 H1".into()),
+                group: Some("game-1".into()),
+                source: PeriodSource::Cameras {
+                    cameras: vec![vec!["a.mp4".into()]],
+                },
+                calibration: None,
+                sync: None,
+                audio: None,
+                clips: Vec::new(),
+            },
+            Period {
+                id: "g1-h2".into(),
+                label: Some("Game 1 H2".into()),
+                group: Some("game-1".into()),
+                source: PeriodSource::Cameras {
+                    cameras: vec![vec!["b.mp4".into()]],
+                },
+                calibration: None,
+                sync: None,
+                audio: None,
+                clips: Vec::new(),
+            },
+            Period {
+                id: "g2-h1".into(),
+                label: None,
+                group: Some("game-2".into()),
+                source: PeriodSource::Cameras {
+                    cameras: vec![vec!["c.mp4".into()]],
+                },
+                calibration: None,
+                sync: None,
+                audio: None,
+                clips: Vec::new(),
+            },
+        ],
+    };
+    let base = Path::new("/matches");
+
+    // Ordered period selection, duplicates, empty, and unknown IDs.
+    let ordered = p
+        .resolve_selection(
+            base,
+            &ProjectSelection::Periods(vec!["g2-h1".into(), "g1-h1".into()]),
+        )
+        .unwrap();
+    let ids: Vec<&str> = ordered.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["g2-h1", "g1-h1"]);
+    assert!(matches!(
+        p.resolve_selection(base, &ProjectSelection::Periods(Vec::new())),
+        Err(ProjectError::NoPeriods)
+    ));
+    assert!(matches!(
+        p.resolve_selection(
+            base,
+            &ProjectSelection::Periods(vec!["g1-h1".into(), "g1-h1".into()])
+        ),
+        Err(ProjectError::DuplicatePeriodId { .. })
+    ));
+    assert!(matches!(
+        p.resolve_selection(base, &ProjectSelection::Periods(vec!["missing".into()])),
+        Err(ProjectError::PeriodNotFound { .. })
+    ));
+
+    // Group selection and missing group.
+    let g1 = p
+        .resolve_selection(base, &ProjectSelection::Group("game-1".into()))
+        .unwrap();
+    assert_eq!(g1.len(), 2);
+    assert!(matches!(
+        p.resolve_selection(base, &ProjectSelection::Group("game-9".into())),
+        Err(ProjectError::PeriodNotFound { .. })
+    ));
+
+    // Stacked replay capture package manifest helper + portable relative paths.
+    let manifest_path = capture_package_manifest_path(Path::new("/captures/match1_raw.mkv"));
+    assert_eq!(
+        manifest_path,
+        PathBuf::from("/captures/match1_raw.reco-project.json")
+    );
+    let replay_proj = Project::for_stacked_replay(
+        Path::new("/captures"),
+        Path::new("/captures/match1_raw.mkv"),
+        Some(Path::new("/rigs/cal.json")),
+        2,
+        1,
+        2,
+        Some("Live Session".into()),
+    )
+    .unwrap();
+    assert_eq!(replay_proj.calibration.as_deref(), Some("../rigs/cal.json"));
+    assert_eq!(
+        replay_proj.periods[0].source,
+        PeriodSource::Stacked {
+            path: "match1_raw.mkv".into(),
+            rows: 2,
+            cols: 1,
+            camera_count: 2,
+        }
+    );
+    assert_eq!(replay_proj.periods[0].audio, Some(PeriodAudio::None {}));
+
+    // Oversized identifiers and display labels are rejected to bound result and metadata memory.
+    let mut huge_label = replay_proj.clone();
+    huge_label.periods[0].label = Some("x".repeat(512));
+    assert!(matches!(
+        huge_label.validate(),
+        Err(ProjectError::InvalidText { .. })
+    ));
+    let mut huge_id = replay_proj.clone();
+    huge_id.periods[0].id = "p".repeat(200);
+    assert!(matches!(
+        huge_id.validate(),
+        Err(ProjectError::InvalidIdentifier { .. })
+    ));
+    let mut huge_path = replay_proj;
+    huge_path.calibration = Some(format!("{}.json", "a".repeat(4100)));
+    assert!(matches!(
+        huge_path.validate(),
+        Err(ProjectError::InvalidPath { .. })
+    ));
+
+    // Directory symlink (`usb -> real/storage`) must store portable relative paths from
+    // the canonical directory (`../../cal.json`) that resolve identically via both paths.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let real_storage = dir.path().join("real/storage");
+        std::fs::create_dir_all(&real_storage).unwrap();
+        let cal = dir.path().join("cal.json");
+        std::fs::write(&cal, b"{}").unwrap();
+        let rig = real_storage.join("rig.mkv");
+        std::fs::write(&rig, b"mkv").unwrap();
+        let usb = dir.path().join("usb");
+        std::os::unix::fs::symlink(&real_storage, &usb).unwrap();
+
+        assert_eq!(
+            portable_relative_path(&usb, &cal).unwrap(),
+            "../../cal.json"
+        );
+        let manifest_proj =
+            Project::for_stacked_replay(&usb, &usb.join("rig.mkv"), Some(&cal), 2, 1, 2, None)
+                .unwrap();
+        assert_eq!(manifest_proj.calibration.as_deref(), Some("../../cal.json"));
+        assert_eq!(
+            manifest_proj.periods[0].source,
+            PeriodSource::Stacked {
+                path: "rig.mkv".into(),
+                rows: 2,
+                cols: 1,
+                camera_count: 2,
+            }
+        );
+
+        let manifest_via_usb = usb.join("rig.reco-project.json");
+        let manifest_via_real = real_storage.join("rig.reco-project.json");
+        manifest_proj.save(&manifest_via_usb).unwrap();
+        assert!(manifest_via_real.exists());
+
+        let canon_cal = std::fs::canonicalize(&cal).unwrap();
+        let canon_rig = std::fs::canonicalize(&rig).unwrap();
+        for manifest_path in [&manifest_via_usb, &manifest_via_real] {
+            let loaded = Project::from_file(manifest_path).unwrap();
+            let resolved = loaded.resolve_all(manifest_path.parent().unwrap()).unwrap();
+            assert_eq!(
+                std::fs::canonicalize(resolved[0].calibration.as_deref().unwrap()).unwrap(),
+                canon_cal
+            );
+            assert_eq!(
+                std::fs::canonicalize(resolved[0].source.file_paths()[0]).unwrap(),
+                canon_rig
+            );
+        }
+
+        // Absolute manifest paths traversing a symlinked directory via `..` must resolve
+        // symlink parents identically to the OS (`$TMP/usb/../game.mp4` -> `$TMP/real/game.mp4`).
+        let real_game = dir.path().join("real/game.mp4");
+        std::fs::write(&real_game, b"game").unwrap();
+        let abs_via_link = format!("{}/../game.mp4", usb.to_str().unwrap());
+        let resolved_abs = resolve_manifest_path(dir.path(), "cameras[0][0]", &abs_via_link)
+            .expect("resolve absolute path with symlink parent");
+        assert_eq!(
+            std::fs::canonicalize(&resolved_abs).unwrap(),
+            std::fs::canonicalize(&real_game).unwrap()
+        );
+    }
 }

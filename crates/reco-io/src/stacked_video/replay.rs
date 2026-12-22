@@ -15,7 +15,31 @@ use reco_core::source::{
     FrameSet, FrameSource, SourceError, SourceFrame, SourceInfo, UpstreamDecodeStats, Yuv420pFrame,
 };
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Shared completion probe reporting whether a best-effort replay recorder wrote at least
+/// one frame with zero write, flush, readback, or finalization errors and cleanly closed
+/// its output container.
+#[derive(Clone, Debug)]
+pub struct ReplayCompletion {
+    finalized_cleanly: Arc<AtomicBool>,
+}
+
+impl ReplayCompletion {
+    fn new() -> Self {
+        Self {
+            finalized_cleanly: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Returns `true` only after the recorder finalized cleanly with at least one recorded
+    /// frame and no preceding I/O, packing, or readback errors.
+    pub fn finalized_cleanly(&self) -> bool {
+        self.finalized_cleanly.load(Ordering::Acquire)
+    }
+}
 
 /// A frame source exposing stream colourimetry tags for raw replay recording.
 pub trait ReplaySource: FrameSource {
@@ -56,6 +80,8 @@ struct ReplayWriter {
     encoder: Option<StackedEncoder>,
     frames_recorded: u64,
     flush_interval: u64,
+    failed: bool,
+    completion: ReplayCompletion,
 }
 
 impl ReplayWriter {
@@ -64,7 +90,20 @@ impl ReplayWriter {
             encoder: Some(encoder),
             frames_recorded: 0,
             flush_interval: 30,
+            failed: false,
+            completion: ReplayCompletion::new(),
         }
+    }
+
+    fn completion(&self) -> ReplayCompletion {
+        self.completion.clone()
+    }
+
+    fn mark_failed(&mut self) {
+        self.failed = true;
+        self.completion
+            .finalized_cleanly
+            .store(false, Ordering::Release);
     }
 
     fn record_step(
@@ -82,6 +121,7 @@ impl ReplayWriter {
                     && let Err(e) = enc.flush()
                 {
                     log::warn!("{label}: flush failed ({e})");
+                    self.mark_failed();
                 }
             }
             Err(e) => {
@@ -89,6 +129,7 @@ impl ReplayWriter {
                     "{label}: write failed after {} frames ({e}); disabling replay",
                     self.frames_recorded
                 );
+                self.mark_failed();
                 self.encoder = None;
             }
         }
@@ -99,15 +140,30 @@ impl ReplayWriter {
             && let Err(e) = enc.flush()
         {
             log::warn!("{label}: flush failed ({e})");
+            self.mark_failed();
         }
     }
 
     fn finish(&mut self, label: &str) -> Result<(), StackedEncodeError> {
         if let Some(mut enc) = self.encoder.take() {
-            enc.finish()?;
-            log::info!("{label}: finished ({} frames)", self.frames_recorded);
+            match enc.finish() {
+                Ok(()) => {
+                    log::info!("{label}: finished ({} frames)", self.frames_recorded);
+                    if !self.failed && self.frames_recorded > 0 {
+                        self.completion
+                            .finalized_cleanly
+                            .store(true, Ordering::Release);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    self.mark_failed();
+                    Err(e)
+                }
+            }
+        } else {
+            Ok(())
         }
-        Ok(())
     }
 }
 
@@ -233,6 +289,7 @@ impl HostReplaySink {
                 if !self.warned_non_yuv420p {
                     log::warn!("replay recording: non-2-tile host YUV frame; disabling recording");
                     self.warned_non_yuv420p = true;
+                    self.writer.mark_failed();
                     self.writer.encoder = None;
                 }
                 return Duration::ZERO;
@@ -269,16 +326,17 @@ impl HostReplayRecorder {
         Ok((prepared, rotations, source.is_full_range()))
     }
 
-    /// Open the replay container for a previously prepared host replay recorder.
+    /// Open the replay container for a previously prepared host replay recorder,
+    /// returning the recorder and a completion probe reporting clean finalization.
     pub fn open_prepared(
         prepared: PreparedStackedEncoder,
         rotations: [i32; 2],
         full_range: bool,
-    ) -> Result<Box<dyn CoreStackedHostRecorder>, StackedEncodeError> {
+    ) -> Result<(Box<dyn CoreStackedHostRecorder>, ReplayCompletion), StackedEncodeError> {
         let encoder = prepared.open()?;
-        Ok(Box::new(Self {
-            sink: HostReplaySink::new(encoder, rotations, full_range),
-        }))
+        let sink = HostReplaySink::new(encoder, rotations, full_range);
+        let completion = sink.writer.completion();
+        Ok((Box::new(Self { sink }), completion))
     }
 }
 
@@ -547,7 +605,8 @@ impl GpuAtlasRecorder {
         atlas_height: u32,
     ) -> Result<Box<dyn CoreStackedGpuRecorder>, StackedEncodeError> {
         let prepared = Self::prepare(path, config, atlas_width, atlas_height, false)?;
-        Self::open_prepared(prepared, atlas_width, atlas_height)
+        let (recorder, _) = Self::open_prepared(prepared, atlas_width, atlas_height)?;
+        Ok(recorder)
     }
 
     /// Prepare a GPU-pack atlas codec for `atlas_width × atlas_height` without creating `path`.
@@ -570,17 +629,23 @@ impl GpuAtlasRecorder {
         StackedEncoder::prepare(layout, path, config, true, scale_requested)
     }
 
-    /// Open the replay container for a previously prepared GPU-pack atlas recorder.
+    /// Open the replay container for a previously prepared GPU-pack atlas recorder,
+    /// returning the recorder and a completion probe reporting clean finalization.
     pub fn open_prepared(
         prepared: PreparedStackedEncoder,
         atlas_width: u32,
         atlas_height: u32,
-    ) -> Result<Box<dyn CoreStackedGpuRecorder>, StackedEncodeError> {
+    ) -> Result<(Box<dyn CoreStackedGpuRecorder>, ReplayCompletion), StackedEncodeError> {
         let encoder = prepared.open()?;
-        Ok(Box::new(Self {
-            writer: ReplayWriter::new(encoder),
-            atlas_size: (atlas_width, atlas_height),
-        }))
+        let writer = ReplayWriter::new(encoder);
+        let completion = writer.completion();
+        Ok((
+            Box::new(Self {
+                writer,
+                atlas_size: (atlas_width, atlas_height),
+            }),
+            completion,
+        ))
     }
 }
 
@@ -595,12 +660,17 @@ impl CoreStackedGpuRecorder for GpuAtlasRecorder {
                 self.atlas_size.0,
                 self.atlas_size.1
             );
+            self.writer.mark_failed();
             self.writer.encoder = None;
             return;
         }
         self.writer.record_step("GpuAtlasRecorder", |enc| {
             enc.push_prepacked_yuv420p(atlas.y, atlas.u, atlas.v)
         });
+    }
+
+    fn mark_error(&mut self) {
+        self.writer.mark_failed();
     }
 
     fn flush(&mut self) {
@@ -689,6 +759,8 @@ mod tests {
                         encoder: None,
                         frames_recorded: 0,
                         flush_interval: 1,
+                        failed: false,
+                        completion: ReplayCompletion::new(),
                     },
                     rotations: [0, 0],
                     full_range,
