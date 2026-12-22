@@ -5741,3 +5741,143 @@ fn gpu_pipeline_delay_includes_delivery_latency_before_and_after_sink_attach() {
         .unwrap();
     assert_eq!(s.pipeline_delay_frames(), expected_delivery);
 }
+
+#[test]
+fn session_pose_caching_invalidates_across_calibration_resize_and_mode_edits() {
+    let dt = 1.0_f32 / 30.0;
+    let mut cal = stereo_cal();
+    cal.framing.tilt = 15.0_f64.to_radians();
+    let mut s = cpu_session(cal.clone());
+
+    // 1. Boundary-clamped default WorldPose settles and stays bit-identical across frames.
+    let mut settled = s.advance_pose(WorldPose::default(), 0, dt).unwrap();
+    for idx in 1..=20_u64 {
+        settled = s.advance_pose(WorldPose::default(), idx, dt).unwrap();
+    }
+    let after_settle = s.advance_pose(WorldPose::default(), 21, dt).unwrap();
+    assert_eq!(after_settle, settled);
+
+    // 2. constrain_render_pose cache hits identically, then invalidates on geometry edit.
+    let prev = RenderPose {
+        yaw: 0.0,
+        pitch: settled.pitch,
+        fov_degrees: 35.0,
+    };
+    let req = RenderPose {
+        yaw: 1.8,
+        pitch: 0.6,
+        fov_degrees: 35.0,
+    };
+    let c1 = s.constrain_render_pose(prev, req).unwrap();
+    let c2 = s.constrain_render_pose(prev, req).unwrap();
+    assert_eq!(c1, c2);
+
+    // Tilting framing further shifts coverage geometry and must invalidate cached pose.
+    let mut tilted = cal.clone();
+    tilted.framing.tilt = -15.0_f64.to_radians();
+    s.update_calibration(tilted.clone()).unwrap();
+    let c_tilted = s.constrain_render_pose(prev, req).unwrap();
+    assert_ne!(
+        c_tilted, c1,
+        "calibration geometry edit must invalidate constrained cache"
+    );
+    let p_tilted = s.advance_pose(WorldPose::default(), 0, dt).unwrap();
+    assert_ne!(
+        p_tilted.pitch, settled.pitch,
+        "calibration geometry edit must rebuild coverage and re-settle pose"
+    );
+
+    // 3. update_calibration_preview invalidates cached pose cleanly.
+    s.update_calibration_preview(cal.clone()).unwrap();
+    let c_restored = s.constrain_render_pose(prev, req).unwrap();
+    assert_eq!(c_restored, c1);
+
+    // 4. Aspect-changing resize and resize_preview invalidate cached coverage & pose.
+    let before_resize = s.constrain_render_pose(prev, req).unwrap();
+    s.resize(W, H * 2).unwrap();
+    let after_resize = s.constrain_render_pose(prev, req).unwrap();
+    assert_ne!(
+        after_resize, before_resize,
+        "aspect resize must invalidate coverage cache"
+    );
+    s.resize_preview(W, H).unwrap();
+    assert_eq!(s.constrain_render_pose(prev, req).unwrap(), before_resize);
+
+    // 5. set_fixed_pose / set_constrained_look / set_output_chart_override invalidate cleanly.
+    let fixed = RenderPose {
+        yaw: 0.42,
+        pitch: -0.1,
+        fov_degrees: 50.0,
+    };
+    s.set_fixed_pose(Some(fixed));
+    assert_eq!(s.advance_render_pose(dt).unwrap(), fixed);
+    s.set_fixed_pose(None);
+    s.set_constrained_look(true);
+    let after_reenable = s.advance_render_pose(dt).unwrap();
+    assert_ne!(after_reenable, fixed);
+
+    s.set_output_chart_override(Some(crate::projection::SphericalMap::Cylinder(
+        crate::projection::Cylinder::default(),
+    )))
+    .unwrap();
+    assert!(!s.constrained_look());
+    s.set_output_chart_override(None).unwrap();
+    s.set_constrained_look(true);
+    assert_eq!(s.constrain_render_pose(prev, req).unwrap(), before_resize);
+
+    // 6. Lazy LUT cell promotion must invalidate `constrain_render_pose` cache.
+    let narrow_lens = crate::calibration::Lens::fisheye(
+        3840,
+        2160,
+        1920.0 / (0.65 + 1e-6),
+        1650.0,
+        1920.0,
+        1080.0,
+        [0.0; 4],
+    );
+    let narrow_cal = Calibration::new(
+        vec![narrow_lens.clone(), narrow_lens],
+        crate::projection::CameraRig::dual_yaw(1.3, 0.0),
+        crate::calibration::Framing {
+            yaw: 1.0_f64.to_radians(),
+            ..Default::default()
+        },
+    );
+    let mut s_lut = Session::with_executor(Executor::Cpu(Box::new(
+        CpuExecutor::new(
+            narrow_cal.clone(),
+            vp(1920, 1080),
+            vec![(3840, 2160); 2],
+            false,
+        )
+        .unwrap(),
+    )));
+    let probe_w = WorldPose {
+        yaw: 0.003_124_139_5,
+        pitch: 7.0_f32.to_radians(),
+        fov_degrees: 46.0,
+    };
+    let probe_r = narrow_cal.world_to_render_pose(probe_w);
+    let before_promo = s_lut.constrain_render_pose(probe_r, probe_r).unwrap();
+    let promote_w = WorldPose {
+        yaw: 1.0_f32.to_radians(),
+        pitch: 7.0_f32.to_radians(),
+        fov_degrees: 46.0,
+    };
+    let _ = s_lut.advance_pose(promote_w, 0, dt).unwrap();
+    let after_promo = s_lut.constrain_render_pose(probe_r, probe_r).unwrap();
+    let direct = s_lut
+        .coverage_motion
+        .as_ref()
+        .unwrap()
+        .constrain(probe_r, probe_r)
+        .unwrap();
+    assert_eq!(
+        after_promo, direct,
+        "constrain_render_pose cache must invalidate after LUT promotion (before={before_promo:?})"
+    );
+    assert!(
+        (after_promo.pitch - 7.0_f32.to_radians()).abs() < 1e-3,
+        "post-promotion constrain should reach promoted pitch, got {after_promo:?}"
+    );
+}

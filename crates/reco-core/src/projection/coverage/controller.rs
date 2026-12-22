@@ -1,5 +1,6 @@
 //! Direct real-time coverage controller backed by exact 2D interval certification.
 
+use super::lut::InteriorCoverageLut;
 use super::{PoseCert, certify_pose_rect_status};
 use crate::{
     calibration::Calibration,
@@ -34,10 +35,34 @@ const CAP_MARGIN_DEG: f32 = 0.02;
 const MAX_FRAME_SECONDS: f32 = 1.0e6;
 const MAX_PITCH: f32 = std::f32::consts::FRAC_PI_2;
 
+/// Bit-exact `(target, dt, lut_generation)` key for a settled [`Controller::advance`] fixed point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FixedPointKey {
+    target_yaw_bits: u32,
+    target_pitch_bits: u32,
+    target_fov_bits: u32,
+    dt_bits: u32,
+    lut_generation: u64,
+}
+
+impl FixedPointKey {
+    #[inline]
+    fn new(target: RenderPose, dt: f32, lut_generation: u64) -> Self {
+        Self {
+            target_yaw_bits: target.yaw.to_bits(),
+            target_pitch_bits: target.pitch.to_bits(),
+            target_fov_bits: target.fov_degrees.to_bits(),
+            dt_bits: dt.to_bits(),
+            lut_generation,
+        }
+    }
+}
+
 /// Direct real-time coverage controller.
 ///
 /// Certifies perspective viewports on demand using exact 2D interval bounds over a
-/// precomputed [`PreparedInput`] rather than prebuilding a 2D coverage grid.
+/// precomputed [`PreparedInput`], accelerated by a conservative interior lookup table
+/// and exact settled fixed-point caching.
 #[derive(Clone)]
 pub(crate) struct Controller {
     input: PreparedInput,
@@ -45,10 +70,14 @@ pub(crate) struct Controller {
     aspect: f64,
     cap: f32,
     anchor: [f32; 2],
+    lut: InteriorCoverageLut,
     state: Option<(RenderPose, [f32; 2], u64)>,
     /// Committed long-way yaw detour direction (`-1` or `+1`) when the shortest
     /// wrapped arc crosses an uncovered gap; `0` when tracking directly.
     detour_yaw_sign: i8,
+    /// Latched `(target, dt)` fixed point when the previous full `advance` step produced
+    /// bit-identical `(pose, vel, detour_yaw_sign)` (including boundary-clamped steady states).
+    fixed_point: Option<FixedPointKey>,
 }
 
 impl Controller {
@@ -66,7 +95,11 @@ impl Controller {
         let aspect =
             f64::from(size.aspect_ratio()).max(f64::from(size.width) / f64::from(size.height));
         let input = PreparedInput::new(calibration);
-        let (cap, anchor) = compute_cap_and_anchor(calibration, &input, aspect)?;
+        let (cap, anchor, certified_seeds) = compute_cap_and_anchor(calibration, &input, aspect)?;
+        let lut = InteriorCoverageLut::new(aspect);
+        for seed in certified_seeds {
+            lut.stamp_certified_pose(seed);
+        }
         log::info!(
             "Coverage motion: connected FOV cap {cap:.3} degrees, initialized in {:?}",
             started.elapsed()
@@ -77,14 +110,17 @@ impl Controller {
             aspect,
             cap,
             anchor,
+            lut,
             state: None,
             detour_yaw_sign: 0,
+            fixed_point: None,
         })
     }
 
     pub(crate) fn reset(&mut self) {
         self.state = None;
         self.detour_yaw_sign = 0;
+        self.fixed_point = None;
     }
 
     pub(crate) fn matches_viewport(&self, size: &ViewportSize) -> bool {
@@ -98,16 +134,32 @@ impl Controller {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_covered_for_test(&self, pose: RenderPose) -> bool {
+        self.is_covered(pose)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lut_contains_for_test(&self, pose: RenderPose) -> bool {
+        self.lut.contains(pose)
+    }
+
+    #[cfg(test)]
     pub(crate) fn clone_reset(&self) -> Self {
         Self {
             state: None,
             detour_yaw_sign: 0,
+            fixed_point: None,
             ..self.clone()
         }
     }
 
     pub(crate) fn cap(&self) -> f32 {
         self.cap
+    }
+
+    #[inline]
+    pub(crate) fn lut_generation(&self) -> u64 {
+        self.lut.generation()
     }
 
     /// Signed unwrapped yaw delta from `from` to `to` along a coverage-passable arc,
@@ -135,7 +187,27 @@ impl Controller {
 
     #[inline]
     fn is_covered(&self, pose: RenderPose) -> bool {
-        is_covered_input(&self.input, self.aspect, pose)
+        if self.lut.contains(pose) {
+            return true;
+        }
+        if is_covered_input(&self.input, self.aspect, pose) {
+            self.lut.try_promote_cell(&self.input, self.cap, pose);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn pose_cert_budget(&self, pose: RenderPose, budget: usize) -> PoseCert {
+        if budget >= CERTIFY_BUDGET && self.lut.contains(pose) {
+            return PoseCert::Covered;
+        }
+        let cert = pose_cert_input_budget(&self.input, self.aspect, pose, budget);
+        if cert == PoseCert::Covered && budget == CERTIFY_BUDGET {
+            self.lut.try_promote_cell(&self.input, self.cap, pose);
+        }
+        cert
     }
 
     /// Constrain direct interactive manipulation with bounded tangent wall-slide
@@ -686,11 +758,24 @@ impl Controller {
                 } else {
                     self.find_nearest_covered(target)?
                 };
+                self.fixed_point = None;
                 self.state = Some((init, [0.0; 2], index));
                 return Ok(init);
             }
             Some((prev, vel, _)) => (prev, vel),
         };
+
+        let lut_gen_before = self.lut.generation();
+        let fp_key = FixedPointKey::new(target, frame_seconds, lut_gen_before);
+        // Exact fixed-point fast-path: if the prior full step for this identical
+        // `(target, dt, lut_generation)` left `(pose, vel, detour_yaw_sign)` bit-identical
+        // without mutating the LUT (e.g. settled against a boundary where `prev != target`),
+        // repeating the pure step function yields the exact same state without coverage sweeps.
+        if ALLOW_STATIONARY_FAST_PATH && self.fixed_point == Some(fp_key) {
+            self.state = Some((prev, vel, index));
+            return Ok(prev);
+        }
+        self.fixed_point = None;
 
         // Stationary fast-path: `prev` was already certified by this immutable `Controller`
         // (calibration/viewport rebuilds and `reset()` clear `self.state` to `None`). When
@@ -713,6 +798,7 @@ impl Controller {
             }
         }
 
+        let prev_detour_sign = self.detour_yaw_sign;
         let dt = frame_seconds;
         let max_dfov = ZOOM_RATE * dt;
         let next_fov =
@@ -832,6 +918,17 @@ impl Controller {
                 [0.0; 2]
             }
         };
+        if ALLOW_STATIONARY_FAST_PATH
+            && self.lut.generation() == lut_gen_before
+            && actual.yaw.to_bits() == prev.yaw.to_bits()
+            && actual.pitch.to_bits() == prev.pitch.to_bits()
+            && actual.fov_degrees.to_bits() == prev.fov_degrees.to_bits()
+            && actual_vel[0].to_bits() == vel[0].to_bits()
+            && actual_vel[1].to_bits() == vel[1].to_bits()
+            && self.detour_yaw_sign == prev_detour_sign
+        {
+            self.fixed_point = Some(fp_key);
+        }
         self.state = Some((actual, actual_vel, index));
         Ok(actual)
     }
@@ -1092,7 +1189,7 @@ impl Controller {
             }
             let mid = 0.5 * (lo + hi);
             let cand = pose_at(mid);
-            match pose_cert_input_budget(&self.input, self.aspect, cand, CERTIFY_BUDGET) {
+            match self.pose_cert_budget(cand, CERTIFY_BUDGET) {
                 PoseCert::Covered => {
                     lo = mid;
                     cert_lo = mid;
@@ -1110,12 +1207,7 @@ impl Controller {
                         && escalations < max_escalations
                     {
                         escalations += 1;
-                        match pose_cert_input_budget(
-                            &self.input,
-                            self.aspect,
-                            cand,
-                            CERTIFY_BUDGET * 4,
-                        ) {
+                        match self.pose_cert_budget(cand, CERTIFY_BUDGET * 4) {
                             PoseCert::Covered => lo = mid,
                             PoseCert::Uncovered | PoseCert::BudgetExhausted => hi = mid,
                         }
@@ -1162,12 +1254,11 @@ impl Controller {
                 fov_degrees: base.fov_degrees + (requested.fov_degrees - base.fov_degrees) * t_near,
             };
             let large_drag = contact_tol < 1.9e-5;
-            let near_cert = pose_cert_input_budget(&self.input, self.aspect, near, CERTIFY_BUDGET);
+            let near_cert = self.pose_cert_budget(near, CERTIFY_BUDGET);
             let near_passable = near_cert == PoseCert::Covered
                 || (large_drag
                     && near_cert == PoseCert::BudgetExhausted
-                    && pose_cert_input_budget(&self.input, self.aspect, near, CERTIFY_BUDGET * 4)
-                        == PoseCert::Covered);
+                    && self.pose_cert_budget(near, CERTIFY_BUDGET * 4) == PoseCert::Covered);
             if near_passable {
                 let seg_span = f64::from((step_span - near_tol).max(0.0));
                 let iters = contact_iters(seg_span, 12, 20);
@@ -1289,9 +1380,7 @@ impl Controller {
         let eps = (rem_norm * 0.5).clamp(0.002, 0.010);
         let probe_status_budget = |ang: f32, budget: usize| -> PoseCert {
             let (s, c) = ang.sin_cos();
-            pose_cert_input_budget(
-                &self.input,
-                self.aspect,
+            self.pose_cert_budget(
                 RenderPose {
                     yaw: contact.yaw + c * eps,
                     pitch: (contact.pitch + s * eps).clamp(-MAX_PITCH, MAX_PITCH),
@@ -1469,7 +1558,7 @@ impl Controller {
         };
         let cand0_forward =
             (cand0.yaw - contact.yaw) * rem_y + (cand0.pitch - contact.pitch) * rem_p;
-        let cand0_cert = pose_cert_input_budget(&self.input, self.aspect, cand0, CERTIFY_BUDGET);
+        let cand0_cert = self.pose_cert_budget(cand0, CERTIFY_BUDGET);
         if cand0_forward > 0.0 && cand0_cert == PoseCert::Covered {
             return cand0;
         }
@@ -1555,19 +1644,14 @@ impl Controller {
                             + (nudged.pitch - contact.pitch) * rem_p
                             > 0.0;
                         if nudged_forward
-                            && pose_cert_input_budget(
-                                &self.input,
-                                self.aspect,
-                                nudged,
-                                CERTIFY_BUDGET,
-                            ) == PoseCert::Covered
+                            && self.pose_cert_budget(nudged, CERTIFY_BUDGET) == PoseCert::Covered
                         {
                             return Some(nudged);
                         }
                     }
                     None
                 };
-                match pose_cert_input_budget(&self.input, self.aspect, cand, CERTIFY_BUDGET) {
+                match self.pose_cert_budget(cand, CERTIFY_BUDGET) {
                     PoseCert::Covered => {
                         lo = mid;
                         best = cand;
@@ -1587,12 +1671,7 @@ impl Controller {
                         } else {
                             let alt = mid + 0.25 * (hi - mid);
                             let alt_pose = pose_at(alt, 0.0);
-                            match pose_cert_input_budget(
-                                &self.input,
-                                self.aspect,
-                                alt_pose,
-                                CERTIFY_BUDGET,
-                            ) {
+                            match self.pose_cert_budget(alt_pose, CERTIFY_BUDGET) {
                                 PoseCert::Covered => {
                                     lo = alt;
                                     best = alt_pose;
@@ -1921,9 +2000,10 @@ fn compute_cap_and_anchor(
     calibration: &Calibration,
     input: &PreparedInput,
     aspect: f64,
-) -> Result<(f32, [f32; 2]), String> {
+) -> Result<(f32, [f32; 2], Vec<RenderPose>), String> {
     let vcam = calibration.virtual_camera();
     let count = calibration.projection.camera_count();
+    let mut certified_seeds: Vec<RenderPose> = Vec::with_capacity(32);
 
     // Multi-camera rigs: enforce connected coverage across the S² minimum spanning tree
     // connecting all camera optical centers.
@@ -1980,6 +2060,11 @@ fn compute_cap_and_anchor(
                 }
                 *slot = (yp.yaw, pitch);
                 prev_pitch = Some(pitch);
+                certified_seeds.push(RenderPose {
+                    yaw: yp.yaw,
+                    pitch,
+                    fov_degrees: (fov - CAP_MARGIN_DEG).max(MIN_FOV),
+                });
                 cap = cap.min(fov);
                 if fov > best_anchor.0 {
                     best_anchor = (fov, [yp.yaw, pitch]);
@@ -2031,7 +2116,12 @@ fn compute_cap_and_anchor(
         ) {
             return Err("no connected coverage at the supported angular precision".into());
         }
-        return Ok((final_cap, best_anchor.1));
+        certified_seeds.push(RenderPose {
+            yaw: best_anchor.1[0],
+            pitch: best_anchor.1[1],
+            fov_degrees: final_cap,
+        });
+        return Ok((final_cap, best_anchor.1, certified_seeds));
     }
 
     // Mono surface (or single-camera rig): locate peak interior FOV.
@@ -2068,6 +2158,13 @@ fn compute_cap_and_anchor(
     let mut best_pos = [0.0_f32; 2];
     for [y, p] in seeds {
         let f = bisect_max_fov(input, aspect, y, p, MIN_FOV, MAX_FOV, 10);
+        if f >= MIN_FOV {
+            certified_seeds.push(RenderPose {
+                yaw: y,
+                pitch: p,
+                fov_degrees: (f - CAP_MARGIN_DEG).max(MIN_FOV),
+            });
+        }
         if f > best_f {
             best_f = f;
             best_pos = [y, p];
@@ -2079,6 +2176,13 @@ fn compute_cap_and_anchor(
             for ip in -4..=4 {
                 let p = ip as f32 * 0.3;
                 let f = bisect_max_fov(input, aspect, y, p, MIN_FOV, MAX_FOV, 8);
+                if f >= MIN_FOV {
+                    certified_seeds.push(RenderPose {
+                        yaw: y,
+                        pitch: p,
+                        fov_degrees: (f - CAP_MARGIN_DEG).max(MIN_FOV),
+                    });
+                }
                 if f > best_f {
                     best_f = f;
                     best_pos = [y, p];
@@ -2123,7 +2227,12 @@ fn compute_cap_and_anchor(
     ) {
         return Err("no connected coverage at the supported angular precision".into());
     }
-    Ok((final_cap, best_pos))
+    certified_seeds.push(RenderPose {
+        yaw: best_pos[0],
+        pitch: best_pos[1],
+        fov_degrees: final_cap,
+    });
+    Ok((final_cap, best_pos, certified_seeds))
 }
 
 #[cfg(test)]
@@ -2721,16 +2830,76 @@ mod tests {
             frame += 1;
         }
 
-        // 3. Out-of-bounds stationary request (boundary-clamped: prev != target must NOT shortcut).
+        // 3. Out-of-bounds stationary request (boundary-clamped: settles to exact wall
+        //    fixed point bit-for-bit, then short-circuits with zero certify calls).
         let boundary_req = WorldPose {
             yaw: 1.5,
             pitch: 0.5,
             fov_degrees: 45.0,
         };
-        for _ in 0..40 {
+        for _ in 0..120 {
             assert_step(&mut fast, &mut full, &cal, boundary_req, frame);
             frame += 1;
         }
+        assert!(
+            fast.fixed_point.is_some(),
+            "boundary-clamped stationary target should latch exact fixed point"
+        );
+        for _ in 0..20 {
+            let _ = crate::projection::coverage::take_certify_stats();
+            let pf = fast.advance(&cal, boundary_req, frame, dt).unwrap();
+            let fp_stats = crate::projection::coverage::take_certify_stats();
+            assert_eq!(
+                fp_stats.calls, 0,
+                "latched fixed point must execute zero certify calls, got {fp_stats:?}"
+            );
+            let pr = full
+                .advance_inner::<false>(&cal, boundary_req, frame, dt)
+                .unwrap();
+            assert_pose_bits(pf, pr, &format!("at latched frame {frame}"));
+            frame += 1;
+        }
+
+        // Changing dt or requested pose exits the fixed point cleanly and stays bit-identical.
+        let alt_dt = 1.0_f32 / 60.0;
+        let pf = fast.advance(&cal, boundary_req, frame, alt_dt).unwrap();
+        let pr = full
+            .advance_inner::<false>(&cal, boundary_req, frame, alt_dt)
+            .unwrap();
+        assert_pose_bits(pf, pr, "after dt change from boundary fixed point");
+
+        // Default WorldPose (fov=75° > cap, slightly off-center cy) latches cleanly too.
+        let mut fast_def = Controller::new(&cal, &vp).unwrap();
+        let mut full_def = Controller::new(&cal, &vp).unwrap();
+        for idx in 0..10_u64 {
+            assert_step(
+                &mut fast_def,
+                &mut full_def,
+                &cal,
+                WorldPose::default(),
+                idx,
+            );
+        }
+        assert!(fast_def.fixed_point.is_some());
+        for idx in 10..25_u64 {
+            let _ = crate::projection::coverage::take_certify_stats();
+            let pf = fast_def
+                .advance(&cal, WorldPose::default(), idx, dt)
+                .unwrap();
+            let def_stats = crate::projection::coverage::take_certify_stats();
+            assert_eq!(
+                def_stats.calls, 0,
+                "default WorldPose fixed point must execute zero certify calls once settled, got {def_stats:?}"
+            );
+            let pr = full_def
+                .advance_inner::<false>(&cal, WorldPose::default(), idx, dt)
+                .unwrap();
+            assert_pose_bits(pf, pr, &format!("default WorldPose at frame {idx}"));
+        }
+        let cloned = fast_def.clone_reset();
+        assert!(cloned.fixed_point.is_none());
+        fast_def.reset();
+        assert!(fast_def.fixed_point.is_none());
 
         // 4. Deadband-edge yaw/pitch/FOV nudges exit stationary fast-path cleanly.
         let mut fast_edge = Controller::new(&cal, &vp).unwrap();
@@ -2796,6 +2965,51 @@ mod tests {
         for idx in 1..=260 {
             assert_step(&mut fast_p, &mut full_p, &partial, opp, idx);
         }
+
+        // 7. Lazy LUT promotion invalidates a latched fixed point so `advance` never freezes
+        // at a stale BudgetExhausted boundary.
+        let narrow_lens = Lens::fisheye(
+            3840,
+            2160,
+            1920.0 / (0.65 + 1e-6),
+            1650.0,
+            1920.0,
+            1080.0,
+            [0.0; 4],
+        );
+        let narrow_cal = Calibration::new(
+            vec![narrow_lens.clone(), narrow_lens],
+            CameraRig::dual_yaw(1.3, 0.0),
+            Framing {
+                yaw: 1.0_f64.to_radians(),
+                ..Framing::default()
+            },
+        );
+        narrow_cal.validate().unwrap();
+        let mut fast_lut = Controller::new(&narrow_cal, &vp).unwrap();
+        let mut full_lut = Controller::new(&narrow_cal, &vp).unwrap();
+        let target_w = WorldPose {
+            yaw: 0.003_124_139_5,
+            pitch: 7.0_f32.to_radians(),
+            fov_degrees: 46.0,
+        };
+        for idx in 0..4 {
+            assert_step(&mut fast_lut, &mut full_lut, &narrow_cal, target_w, idx);
+        }
+        let promote_pose = RenderPose {
+            yaw: 1.0_f32.to_radians(),
+            pitch: 7.0_f32.to_radians(),
+            fov_degrees: 46.0,
+        };
+        let _ = fast_lut.constrain(promote_pose, promote_pose).unwrap();
+        let _ = full_lut.constrain(promote_pose, promote_pose).unwrap();
+        for idx in 4..=32 {
+            assert_step(&mut fast_lut, &mut full_lut, &narrow_cal, target_w, idx);
+        }
+        assert!(
+            (fast_lut.current().unwrap().pitch - 7.0_f32.to_radians()).abs() < 1e-3,
+            "latched fixed point must invalidate on LUT promotion and reach target pitch"
+        );
     }
 
     #[test]

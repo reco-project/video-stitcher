@@ -302,6 +302,7 @@ pub struct NormalizedKb4 {
     #[cfg(feature = "gpu")]
     pub(crate) correction: f64,
     pub(crate) max_theta: f64,
+    pub(crate) cos_max_theta: f64,
     pub(crate) scaled_distortion: [f64; 4],
     inverse: Option<crate::lens::inverse::Inverse>,
 }
@@ -329,6 +330,7 @@ impl NormalizedKb4 {
             #[cfg(feature = "gpu")]
             correction,
             max_theta,
+            cos_max_theta: max_theta.cos(),
             scaled_distortion: lens.distortion.map(|k| k * correction),
             inverse,
         }
@@ -719,9 +721,17 @@ impl PreparedCamera {
     /// [`PreparedRig::eval_ray`] and [`CameraRigSurfaceMap::sample_uv`] identically.
     #[inline]
     pub(crate) fn covers_cam_ray(&self, ray_cam: Vector3<f64>) -> bool {
-        ray_cam
-            .try_normalize(1e-12)
-            .is_some_and(|unit| self.optics.project_ray(unit).is_some())
+        // Fast-reject back-hemisphere rays when the lens domain stays within `< π/2`.
+        if self.optics.cos_max_theta > 1e-9 && ray_cam.z >= 0.0 {
+            return false;
+        }
+        let Some(unit) = ray_cam.try_normalize(1e-12) else {
+            return false;
+        };
+        if -unit.z < self.optics.cos_max_theta - 1e-9 {
+            return false;
+        }
+        self.optics.project_ray(unit).is_some()
     }
 
     /// Certify that every ray on the 1D camera-frame segment `(1 - t) * a + t * b` (`t ∈ [0, 1]`)
