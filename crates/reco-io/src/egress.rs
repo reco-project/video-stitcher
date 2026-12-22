@@ -33,9 +33,15 @@ use reco_core::sink::PacingTracker;
 
 use crate::ffmpeg::encoder::EncodeError;
 use crate::ffmpeg::encoder::container::{ContainerPolicy, OutputColor, apply_video_codec_tag};
-use crate::output::Container;
+use crate::output::{AudioMuteControl, Container};
 
-pub(crate) use rtmp::{NetworkSink, validate_rtmp_tee};
+pub(crate) use rtmp::{LeadingSilence, NetworkSink, SilentAudioFrame, validate_rtmp_tee};
+
+/// True when `params` supports bitstream-exact silent packet substitution (AAC-LC or PCM)
+/// for lock-free runtime mute toggling and leading-delay silence synthesis.
+pub(crate) fn can_substitute_silence(params: &codec::Parameters) -> bool {
+    SilentAudioFrame::for_params(params).is_some()
+}
 
 /// Default bounded packet queue capacity for [`LiveEgress`].
 pub const DEFAULT_EGRESS_QUEUE_CAPACITY: usize = 60;
@@ -301,6 +307,10 @@ pub struct LocalMuxer {
     video_time_base: Rational,
     audio_index: Option<usize>,
     audio_time_base: Option<Rational>,
+    audio_mute: AudioMuteControl,
+    silent_audio: Option<SilentAudioFrame>,
+    needs_leading_silence: bool,
+    leading_silence: LeadingSilence,
     header_written: bool,
 }
 
@@ -317,6 +327,7 @@ impl LocalMuxer {
         fps: Rational,
         apply_hvc1_tag: bool,
         audio_stream: Option<(&codec::Parameters, Rational)>,
+        audio_mute: AudioMuteControl,
         color: OutputColor,
         metadata_comment: Option<&str>,
     ) -> Result<Self, EncodeError> {
@@ -341,7 +352,7 @@ impl LocalMuxer {
             apply_video_codec_tag(&mut octx, video_index, video_params.id());
         }
 
-        let audio_index = if let Some((params, tb)) = audio_stream {
+        let (audio_index, silent_audio) = if let Some((params, tb)) = audio_stream {
             let mut ost = octx.add_stream(ffmpeg::encoder::find(codec::Id::None))?;
             ost.set_parameters(params.clone());
             ost.set_time_base(tb);
@@ -349,9 +360,9 @@ impl LocalMuxer {
             unsafe {
                 (*ost.parameters().as_mut_ptr()).codec_tag = 0;
             }
-            Some(ost.index())
+            (Some(ost.index()), SilentAudioFrame::for_params(params))
         } else {
-            None
+            (None, None)
         };
 
         if let Some(comment) = metadata_comment
@@ -377,8 +388,18 @@ impl LocalMuxer {
             video_time_base,
             audio_index,
             audio_time_base,
+            audio_mute,
+            silent_audio,
+            needs_leading_silence: container.is_fragmented() || container == Container::Flv,
+            leading_silence: LeadingSilence::new(0),
             header_written: true,
         })
+    }
+
+    pub(crate) fn set_leading_silence_limit_us(&mut self, limit_us: i64) {
+        if self.needs_leading_silence {
+            self.leading_silence = LeadingSilence::new(limit_us);
+        }
     }
 
     pub(crate) fn audio_time_base(&self) -> Option<Rational> {
@@ -392,6 +413,30 @@ impl LocalMuxer {
         src_tb: Rational,
         fallback_duration_us: i64,
     ) -> Result<(), EncodeError> {
+        if self.needs_leading_silence
+            && self.leading_silence.is_pending()
+            && let (Some(audio_index), Some(audio_tb), Some(template)) = (
+                self.audio_index,
+                self.audio_time_base,
+                self.silent_audio.as_ref(),
+            )
+        {
+            let video_dts_us = packet
+                .dts()
+                .or_else(|| packet.pts())
+                .unwrap_or(0)
+                .rescale(src_tb, Rational(1, 1_000_000));
+            self.leading_silence.emit_up_to_video(
+                template,
+                audio_index,
+                audio_tb,
+                video_dts_us,
+                |silent| {
+                    silent.write_interleaved(&mut self.octx)?;
+                    Ok::<_, EncodeError>(())
+                },
+            )?;
+        }
         packet.set_stream(self.video_index);
         packet.rescale_ts(src_tb, self.video_time_base);
         if packet.duration() <= 0 {
@@ -413,6 +458,42 @@ impl LocalMuxer {
             return Ok(());
         };
         let dst_tb = self.audio_time_base.expect("audio stream has time base");
+        let dst_dts = packet
+            .dts()
+            .or_else(|| packet.pts())
+            .unwrap_or(0)
+            .rescale(src_tb, dst_tb);
+        if let Some(ref template) = self.silent_audio {
+            self.leading_silence.emit_before_first_audio(
+                template,
+                index,
+                dst_tb,
+                dst_dts,
+                self.needs_leading_silence,
+                |silent| {
+                    silent.write_interleaved(&mut self.octx)?;
+                    Ok::<_, EncodeError>(())
+                },
+            )?;
+        }
+        if self
+            .leading_silence
+            .last_dst_dts()
+            .is_some_and(|prev| dst_dts <= prev)
+        {
+            return Ok(());
+        }
+        if self.audio_mute.is_local_muted() {
+            let Some(ref template) = self.silent_audio else {
+                // Never inject mismatched codec packets into an already-opened stream.
+                return Ok(());
+            };
+            let mut silent = template.make_packet_like(packet);
+            silent.set_stream(index);
+            silent.rescale_ts(src_tb, dst_tb);
+            silent.write_interleaved(&mut self.octx)?;
+            return Ok(());
+        }
         packet.set_stream(index);
         packet.rescale_ts(src_tb, dst_tb);
         packet.write_interleaved(&mut self.octx)?;
@@ -1080,16 +1161,24 @@ fn recover_after_error<S: PacketSink>(
 pub struct PacketTee {
     local: LocalMuxer,
     live: Option<LiveEgress>,
+    tee_audio: bool,
     monitor: StreamMonitor,
 }
 
 impl PacketTee {
     /// Pair a local master muxer with a live egress worker.
     pub fn new(local: LocalMuxer, live: LiveEgress) -> Self {
+        Self::with_audio_tee(local, live, true)
+    }
+
+    /// Pair a local master muxer with a live egress worker, optionally skipping
+    /// live audio packet queueing (e.g. when live egress synthesizes its own silent track).
+    pub(crate) fn with_audio_tee(local: LocalMuxer, live: LiveEgress, tee_audio: bool) -> Self {
         let monitor = live.monitor();
         Self {
             local,
             live: Some(live),
+            tee_audio,
             monitor,
         }
     }
@@ -1099,6 +1188,7 @@ impl PacketTee {
         Self {
             local,
             live: None,
+            tee_audio: false,
             monitor,
         }
     }
@@ -1144,7 +1234,8 @@ impl PacketTee {
         packet: &mut ffmpeg::Packet,
         src_tb: Rational,
     ) -> Result<(), EncodeError> {
-        if let Some(ref live) = self.live
+        if self.tee_audio
+            && let Some(ref live) = self.live
             && !live.is_closed()
         {
             live.try_push_audio(OwnedPacket(packet.clone()), src_tb);

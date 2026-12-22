@@ -6,6 +6,8 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
     s.as_bytes()
@@ -301,6 +303,139 @@ pub enum AudioMode {
 impl Default for AudioMode {
     fn default() -> Self {
         Self::CopyFrom(0)
+    }
+}
+
+/// Lock-free independent mute controls for local recording and live egress audio.
+///
+/// Cloning shares the same underlying atomic flags so callers can toggle local
+/// and live audio mute states independently at runtime while encoding or streaming.
+#[derive(Debug, Clone)]
+pub struct AudioMuteControl {
+    local_muted: Arc<AtomicBool>,
+    live_muted: Arc<AtomicBool>,
+}
+
+impl AudioMuteControl {
+    /// Construct independent local and live mute flags.
+    pub fn new(local_muted: bool, live_muted: bool) -> Self {
+        Self {
+            local_muted: Arc::new(AtomicBool::new(local_muted)),
+            live_muted: Arc::new(AtomicBool::new(live_muted)),
+        }
+    }
+
+    /// Whether local recording audio is currently muted.
+    pub fn is_local_muted(&self) -> bool {
+        self.local_muted.load(Ordering::Acquire)
+    }
+
+    /// Whether live egress audio is currently muted.
+    pub fn is_live_muted(&self) -> bool {
+        self.live_muted.load(Ordering::Acquire)
+    }
+
+    /// Mute or unmute local recording audio without affecting live egress.
+    pub fn set_local_muted(&self, muted: bool) {
+        self.local_muted.store(muted, Ordering::Release);
+    }
+
+    /// Mute or unmute live egress audio without affecting local recording.
+    pub fn set_live_muted(&self, muted: bool) {
+        self.live_muted.store(muted, Ordering::Release);
+    }
+}
+
+impl Default for AudioMuteControl {
+    fn default() -> Self {
+        Self::new(false, false)
+    }
+}
+
+/// Maximum absolute manual audio delay offset in milliseconds (±60 seconds).
+pub const MAX_AUDIO_DELAY_MS: f64 = 60_000.0;
+
+/// Audio timestamp synchronization policy relative to output video presentation time.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum AudioDelaySync {
+    /// Align automatically to the pipeline's fixed latency (`Session::pipeline_delay_ms`).
+    ///
+    /// For co-clocked sources (file containers and in-band RTSP streams whose audio and
+    /// video share capture PTS), buffered video preserves capture timestamps so the extra
+    /// shift is `0.0 ms`. For independent wall-clock / external live audio sources, the
+    /// resolved offset equals `+pipeline_delay_ms`.
+    #[default]
+    Auto,
+    /// Shift audio timestamps by an explicit offset in milliseconds.
+    ///
+    /// Positive values delay audio (plays later relative to video); negative values
+    /// advance audio (clipping pre-zero packets cleanly).
+    ManualMs(f64),
+}
+
+impl AudioDelaySync {
+    /// Validate that a manual delay offset is finite and within `±MAX_AUDIO_DELAY_MS`.
+    pub fn validate(self) -> Result<(), String> {
+        match self {
+            Self::Auto => Ok(()),
+            Self::ManualMs(ms) => {
+                if !ms.is_finite() {
+                    return Err(format!("audio delay must be finite, got {ms}"));
+                }
+                if ms.abs() > MAX_AUDIO_DELAY_MS {
+                    return Err(format!(
+                        "audio delay {ms} ms exceeds allowed range [-{MAX_AUDIO_DELAY_MS}, {MAX_AUDIO_DELAY_MS}] ms"
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Resolve the effective audio timestamp offset in milliseconds given the session's
+    /// fixed `pipeline_delay_ms` and whether audio shares a capture clock with video.
+    pub fn resolved_offset_ms(
+        self,
+        pipeline_delay_ms: f64,
+        is_co_clocked: bool,
+    ) -> Result<f64, String> {
+        self.validate()?;
+        match self {
+            Self::Auto => {
+                if is_co_clocked || !pipeline_delay_ms.is_finite() || pipeline_delay_ms <= 0.0 {
+                    Ok(0.0)
+                } else {
+                    Ok(pipeline_delay_ms)
+                }
+            }
+            Self::ManualMs(ms) => Ok(ms),
+        }
+    }
+}
+
+impl FromStr for AudioDelaySync {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let ms: f64 = trimmed
+            .parse()
+            .map_err(|_| format!("invalid audio delay '{s}': expected 'auto' or milliseconds"))?;
+        let sync = Self::ManualMs(ms);
+        sync.validate()?;
+        Ok(sync)
+    }
+}
+
+impl fmt::Display for AudioDelaySync {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::ManualMs(ms) => write!(f, "{ms}ms"),
+        }
     }
 }
 
@@ -950,5 +1085,96 @@ mod tests {
         assert!(!paths_collide(&regular, &fifo));
         assert!(!paths_collide(&fifo, &regular));
         assert!(paths_collide(&fifo, &fifo));
+    }
+
+    #[test]
+    fn audio_mute_control_shares_independent_atomic_flags() {
+        let mute = AudioMuteControl::default();
+        assert!(!mute.is_local_muted());
+        assert!(!mute.is_live_muted());
+
+        let handle = mute.clone();
+        handle.set_live_muted(true);
+        assert!(!mute.is_local_muted());
+        assert!(mute.is_live_muted());
+
+        mute.set_local_muted(true);
+        assert!(handle.is_local_muted());
+        assert!(handle.is_live_muted());
+
+        handle.set_live_muted(false);
+        assert!(mute.is_local_muted());
+        assert!(!mute.is_live_muted());
+
+        let preset = AudioMuteControl::new(true, false);
+        assert!(preset.is_local_muted());
+        assert!(!preset.is_live_muted());
+    }
+
+    #[test]
+    fn audio_delay_sync_validates_parses_and_resolves() {
+        assert_eq!(
+            "auto".parse::<AudioDelaySync>().unwrap(),
+            AudioDelaySync::Auto
+        );
+        assert_eq!(
+            "AUTO".parse::<AudioDelaySync>().unwrap(),
+            AudioDelaySync::Auto
+        );
+        assert_eq!(
+            "250".parse::<AudioDelaySync>().unwrap(),
+            AudioDelaySync::ManualMs(250.0)
+        );
+        assert_eq!(
+            "-125.5".parse::<AudioDelaySync>().unwrap(),
+            AudioDelaySync::ManualMs(-125.5)
+        );
+        for bad in ["", "nan", "NaN", "inf", "-inf", "60001", "-60001", "fast"] {
+            assert!(
+                bad.parse::<AudioDelaySync>().is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+
+        // Auto: co-clocked preserves capture PTS (0 extra shift); wall-clock shifts by pipeline_delay_ms.
+        assert_eq!(
+            AudioDelaySync::Auto
+                .resolved_offset_ms(1500.0, true)
+                .unwrap(),
+            0.0
+        );
+        assert_eq!(
+            AudioDelaySync::Auto
+                .resolved_offset_ms(1500.0, false)
+                .unwrap(),
+            1500.0
+        );
+        assert_eq!(
+            AudioDelaySync::Auto
+                .resolved_offset_ms(-10.0, false)
+                .unwrap(),
+            0.0
+        );
+        assert_eq!(
+            AudioDelaySync::Auto
+                .resolved_offset_ms(f64::NAN, false)
+                .unwrap(),
+            0.0
+        );
+
+        // Manual overrides both co-clocked and wall-clock sources.
+        assert_eq!(
+            AudioDelaySync::ManualMs(-200.0)
+                .resolved_offset_ms(1500.0, true)
+                .unwrap(),
+            -200.0
+        );
+        assert_eq!(
+            AudioDelaySync::ManualMs(350.0)
+                .resolved_offset_ms(1500.0, false)
+                .unwrap(),
+            350.0
+        );
+        assert!(AudioDelaySync::ManualMs(f64::INFINITY).validate().is_err());
     }
 }

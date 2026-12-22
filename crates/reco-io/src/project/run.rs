@@ -722,6 +722,9 @@ pub fn run_project_job(
             cb(idx, planned.len(), &export_entry);
         }
         if combined_target.is_some() {
+            let audio_source = (!options.stitch_config.audio_mute.is_local_muted())
+                .then_some(staged_audio_source)
+                .flatten();
             staged_segments.push(StagedSegment {
                 path: target_path,
                 period_index: entry.period_index,
@@ -729,7 +732,7 @@ pub fn run_project_job(
                 frames_processed: stitch_res.frames_processed,
                 encoder_fps,
                 encoder_fps_rational,
-                audio_source: staged_audio_source,
+                audio_source,
             });
         }
         results.push(export_entry);
@@ -744,6 +747,7 @@ pub fn run_project_job(
                 &output,
                 container,
                 options.stitch_config.metadata_comment.as_deref(),
+                options.stitch_config.audio_mute.is_local_muted(),
                 interrupted,
             )?;
             (Some(output), chapters)
@@ -884,6 +888,7 @@ fn rescale_between(ts: i64, src_tb: Rational, dst_tb: Rational) -> Result<i64, P
 fn probe_staged_segment(
     period_id: &str,
     seg: &StagedSegment,
+    local_muted: bool,
     interrupted: &Arc<AtomicBool>,
 ) -> Result<ProbedSegment, ProjectRunError> {
     if seg.frames_processed == 0 {
@@ -1129,28 +1134,32 @@ fn probe_staged_segment(
         (0, None)
     };
 
-    let lead_audio_packet = match (
-        seg.audio_source.as_ref(),
-        audio_params.as_ref(),
-        audio_tb,
-        first_audio_norm_us,
-    ) {
-        (Some(audio_src), Some(aparams), Some(a_tb), Some(first_us))
-            if audio_src.window.start() > 0.0 && first_us > 0 =>
-        {
-            let (clock_tb, fixed_frame_samples) = audio_clock_spec(aparams, a_tb);
-            rescale_us(first_us, clock_tb).ok().and_then(|first_clock| {
-                probe_straddling_lead_audio_packet(
-                    audio_src,
-                    aparams,
-                    a_tb,
-                    clock_tb,
-                    fixed_frame_samples,
-                    first_clock,
-                )
-            })
+    let lead_audio_packet = if local_muted {
+        None
+    } else {
+        match (
+            seg.audio_source.as_ref(),
+            audio_params.as_ref(),
+            audio_tb,
+            first_audio_norm_us,
+        ) {
+            (Some(audio_src), Some(aparams), Some(a_tb), Some(first_us))
+                if (audio_src.window.start() - audio_src.delay_secs) > 0.0 && first_us > 0 =>
+            {
+                let (clock_tb, fixed_frame_samples) = audio_clock_spec(aparams, a_tb);
+                rescale_us(first_us, clock_tb).ok().and_then(|first_clock| {
+                    probe_straddling_lead_audio_packet(
+                        audio_src,
+                        aparams,
+                        a_tb,
+                        clock_tb,
+                        fixed_frame_samples,
+                        first_clock,
+                    )
+                })
+            }
+            _ => None,
         }
-        _ => None,
     };
 
     let duration_us = rational_dur_us
@@ -1274,7 +1283,7 @@ fn single_file_video_origin(ictx: &format::context::Input) -> f64 {
     if secs.is_finite() { secs } else { 0.0 }
 }
 
-/// Recover the single source audio packet straddling `audio_source.window.start()`
+/// Recover the single source audio packet straddling `audio_source.window.start() - delay_secs`
 /// (`pts < start < pts + dur`, or dropped at `start` by coarse container rounding) that
 /// file-audio passthrough omits when a clip begins mid-audio-frame.
 fn probe_straddling_lead_audio_packet(
@@ -1285,7 +1294,7 @@ fn probe_straddling_lead_audio_packet(
     fixed_frame_samples: Option<i64>,
     first_staged_norm_clock: i64,
 ) -> Option<LeadAudioPacket> {
-    let start_secs = audio_source.window.start();
+    let start_secs = audio_source.window.start() - audio_source.delay_secs;
     if !start_secs.is_finite() || start_secs <= 0.0 || first_staged_norm_clock <= 0 {
         return None;
     }
@@ -1491,6 +1500,7 @@ fn check_combined_compatibility(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn concat_segments_with_chapters(
     periods: &[ResolvedPeriod],
     segments: &[StagedSegment],
@@ -1498,6 +1508,7 @@ fn concat_segments_with_chapters(
     output: &Path,
     container: Container,
     metadata_comment: Option<&str>,
+    local_muted: bool,
     interrupted: &Arc<AtomicBool>,
 ) -> Result<usize, ProjectRunError> {
     if segments.is_empty() {
@@ -1515,6 +1526,7 @@ fn concat_segments_with_chapters(
         probed.push(probe_staged_segment(
             &periods[seg.period_index].id,
             seg,
+            local_muted,
             interrupted,
         )?);
     }
@@ -1525,6 +1537,23 @@ fn concat_segments_with_chapters(
             &periods[seg.period_index].id,
             seg.clip_index,
         )?;
+    }
+
+    let seg0_leading_silence_limit_us = if container == Container::Mp4Fragmented && !local_muted {
+        segments[0].audio_source.as_ref().map_or(0, |src| {
+            let gap_secs = (src.delay_secs - src.window.start()).max(0.0);
+            (gap_secs * 1_000_000.0).round() as i64
+        })
+    } else {
+        0
+    };
+    if seg0_leading_silence_limit_us > 0
+        && let Some(aparams) = &probed[0].audio_params
+        && !crate::egress::can_substitute_silence(aparams)
+    {
+        return Err(ProjectRunError::InvalidConfig(
+            "positive audio delay on fragmented MP4 requires AAC or PCM audio".into(),
+        ));
     }
 
     let policy = ContainerPolicy::for_container(container);
@@ -1583,7 +1612,7 @@ fn concat_segments_with_chapters(
             && !segments[0]
                 .audio_source
                 .as_ref()
-                .is_some_and(|src| src.window.start() > 0.0);
+                .is_some_and(|src| src.window.start() > 0.0 || src.delay_secs != 0.0);
         let out_aidx = if let (Some(aparams), Some(atb)) = (&base.audio_params, base.audio_tb) {
             let mut ost = octx
                 .add_stream(ffmpeg::encoder::find(codec::Id::None))
@@ -1694,10 +1723,33 @@ fn concat_segments_with_chapters(
             _ => (None, None),
         };
 
+        let silent_audio_template = if seg0_leading_silence_limit_us > 0 {
+            base.audio_params
+                .as_ref()
+                .and_then(crate::egress::SilentAudioFrame::for_params)
+        } else {
+            None
+        };
+
+        struct CombinedAudioState {
+            last_audio_dts: Option<i64>,
+            last_audio_end_clock: Option<i64>,
+            leading_silence: crate::egress::LeadingSilence,
+            seg_audio_last_dts: Option<i64>,
+            seg_audio_snapped_shift: Option<i64>,
+            seg_audio_written: bool,
+        }
+
         let mut offset_us = 0i64;
         let mut last_video_dts: Option<i64> = None;
-        let mut last_audio_dts: Option<i64> = None;
-        let mut last_audio_end_clock: Option<i64> = None;
+        let mut audio_state = CombinedAudioState {
+            last_audio_dts: None,
+            last_audio_end_clock: None,
+            leading_silence: crate::egress::LeadingSilence::new(seg0_leading_silence_limit_us),
+            seg_audio_last_dts: None,
+            seg_audio_snapped_shift: None,
+            seg_audio_written: false,
+        };
 
         for seg_idx in 0..segments.len() {
             if interrupted.load(Ordering::Relaxed) {
@@ -1750,19 +1802,20 @@ fn concat_segments_with_chapters(
                 })
                 .unwrap_or(0);
 
-            let boundary_audio_min_dts = last_audio_dts;
-            let mut seg_audio_last_dts: Option<i64> = None;
-            let mut seg_audio_snapped_shift: Option<i64> = None;
-            let mut seg_audio_written = false;
+            let boundary_audio_min_dts = audio_state.last_audio_dts;
+            audio_state.seg_audio_last_dts = None;
+            audio_state.seg_audio_snapped_shift = None;
+            audio_state.seg_audio_written = false;
             let mut seg_video_pkt_idx = 0usize;
             let mut packet_counter = 0u32;
 
-            let mut write_audio_packet = |octx: &mut format::context::Output,
-                                          mut packet: ffmpeg::Packet,
-                                          pkt_in_tb: Rational,
-                                          norm_pts_clock: i64,
-                                          pkt_dur_clock: i64,
-                                          is_lead_packet: bool|
+            let write_audio_packet = |octx: &mut format::context::Output,
+                                      audio_state: &mut CombinedAudioState,
+                                      mut packet: ffmpeg::Packet,
+                                      pkt_in_tb: Rational,
+                                      norm_pts_clock: i64,
+                                      pkt_dur_clock: i64,
+                                      is_lead_packet: bool|
              -> Result<(), ProjectRunError> {
                 let (Some(dst_aidx), Some(dst_atb), Some(clock_tb), Some(shift_clock)) =
                     (out_aidx, out_atb, audio_clock_tb, a_shift_clock)
@@ -1781,13 +1834,15 @@ fn concat_segments_with_chapters(
                         {
                             return Ok(());
                         }
-                        seg_audio_snapped_shift = Some(shift_clock.saturating_sub(norm_pts_clock));
-                    } else if seg_audio_snapped_shift.is_none()
+                        audio_state.seg_audio_snapped_shift =
+                            Some(shift_clock.saturating_sub(norm_pts_clock));
+                    } else if audio_state.seg_audio_snapped_shift.is_none()
                         && pkt_dur_clock > 0
                         && norm_pts_clock > 0
                         && norm_pts_clock <= pkt_dur_clock
                     {
-                        seg_audio_snapped_shift = Some(shift_clock.saturating_sub(norm_pts_clock));
+                        audio_state.seg_audio_snapped_shift =
+                            Some(shift_clock.saturating_sub(norm_pts_clock));
                     }
                 }
 
@@ -1801,8 +1856,8 @@ fn concat_segments_with_chapters(
                 // closest to `prev_end` (keeping cumulative drift bounded within ±half a
                 // frame with zero gaps).
                 if seg_idx > 0
-                    && seg_audio_snapped_shift.is_none()
-                    && let Some(prev_end) = last_audio_end_clock
+                    && audio_state.seg_audio_snapped_shift.is_none()
+                    && let Some(prev_end) = audio_state.last_audio_end_clock
                     && pkt_dur_clock > 0
                     && nominal_pts_clock.saturating_add(pkt_dur_clock / 2) <= prev_end
                 {
@@ -1810,8 +1865,8 @@ fn concat_segments_with_chapters(
                 }
 
                 let effective_shift_clock = if seg_idx > 0 {
-                    *seg_audio_snapped_shift.get_or_insert_with(|| {
-                        if let Some(prev_end) = last_audio_end_clock {
+                    *audio_state.seg_audio_snapped_shift.get_or_insert_with(|| {
+                        if let Some(prev_end) = audio_state.last_audio_end_clock {
                             let diff = prev_end.saturating_sub(nominal_pts_clock);
                             if prev_end >= nominal_pts_clock
                                 || (pkt_dur_clock > 0 && (-diff) <= pkt_dur_clock)
@@ -1825,13 +1880,13 @@ fn concat_segments_with_chapters(
                         }
                     })
                 } else {
-                    seg_audio_snapped_shift.unwrap_or(shift_clock)
+                    audio_state.seg_audio_snapped_shift.unwrap_or(shift_clock)
                 };
 
                 let mut out_pts_clock = norm_pts_clock
                     .checked_add(effective_shift_clock)
                     .ok_or_else(|| ProjectRunError::CombinedMux("audio PTS overflow".into()))?;
-                if let Some(prev_end) = last_audio_end_clock {
+                if let Some(prev_end) = audio_state.last_audio_end_clock {
                     let delta = out_pts_clock.saturating_sub(prev_end);
                     if delta.abs() <= a_jitter_tol_clock {
                         out_pts_clock = prev_end;
@@ -1850,8 +1905,9 @@ fn concat_segments_with_chapters(
                         .filter(|&v| v > 0 && pkt_dur_clock > 0)
                         .map_or(0, |v| v.min(pkt_dur_clock));
                     let cutoff_clock = upper_clock.saturating_add(lookahead_clock);
-                    let keep_minimum_first =
-                        seg_idx == 0 && !seg_audio_written && out_pts_clock < cutoff_clock;
+                    let keep_minimum_first = seg_idx == 0
+                        && !audio_state.seg_audio_written
+                        && out_pts_clock < cutoff_clock;
                     if !keep_minimum_first {
                         if pkt_dur_clock > 0 {
                             if out_pts_clock.saturating_add(pkt_dur_clock / 2) >= cutoff_clock {
@@ -1866,10 +1922,41 @@ fn concat_segments_with_chapters(
                 packet.rescale_ts(pkt_in_tb, dst_atb);
                 let mut out_pts = rescale_between(out_pts_clock, clock_tb, dst_atb)?;
                 let mut out_dts = out_pts;
+                if seg_idx == 0
+                    && let Some(template) = silent_audio_template.as_ref()
+                {
+                    audio_state.leading_silence.emit_before_first_audio(
+                        template,
+                        dst_aidx,
+                        dst_atb,
+                        out_dts,
+                        true,
+                        |silent| {
+                            let s_dts = silent.dts().or_else(|| silent.pts());
+                            silent.write_interleaved(octx).map_err(|e| {
+                                ProjectRunError::CombinedMux(format!(
+                                    "write leading silent audio: {e}"
+                                ))
+                            })?;
+                            if let Some(d) = s_dts {
+                                audio_state.seg_audio_last_dts = Some(d);
+                                audio_state.last_audio_dts = Some(d);
+                            }
+                            Ok::<_, ProjectRunError>(())
+                        },
+                    )?;
+                    if audio_state
+                        .leading_silence
+                        .last_dst_dts()
+                        .is_some_and(|prev| out_dts <= prev)
+                    {
+                        return Ok(());
+                    }
+                }
                 if boundary_audio_min_dts.is_some_and(|min| out_dts <= min) {
                     return Ok(());
                 }
-                if let Some(prev) = seg_audio_last_dts {
+                if let Some(prev) = audio_state.seg_audio_last_dts {
                     if out_dts < prev {
                         return Ok(());
                     }
@@ -1893,11 +1980,11 @@ fn concat_segments_with_chapters(
                     ProjectRunError::CombinedMux(format!("write audio packet: {e}"))
                 })?;
                 if out_pts_clock >= 0 {
-                    seg_audio_written = true;
+                    audio_state.seg_audio_written = true;
                 }
-                seg_audio_last_dts = Some(out_dts);
-                last_audio_dts = Some(out_dts);
-                last_audio_end_clock = if pkt_dur_clock > 0 {
+                audio_state.seg_audio_last_dts = Some(out_dts);
+                audio_state.last_audio_dts = Some(out_dts);
+                audio_state.last_audio_end_clock = if pkt_dur_clock > 0 {
                     Some(out_pts_clock.saturating_add(pkt_dur_clock))
                 } else {
                     None
@@ -1908,6 +1995,7 @@ fn concat_segments_with_chapters(
             if let Some(lead) = lead_audio_packet {
                 write_audio_packet(
                     &mut octx,
+                    &mut audio_state,
                     lead.packet,
                     lead.src_tb,
                     lead.norm_pts_clock,
@@ -1985,6 +2073,32 @@ fn concat_segments_with_chapters(
                             if out_pts < out_dts {
                                 out_pts = out_dts;
                             }
+                            if seg_idx == 0
+                                && audio_state.leading_silence.is_pending()
+                                && let (Some(dst_aidx), Some(dst_atb), Some(template)) =
+                                    (out_aidx, out_atb, silent_audio_template.as_ref())
+                            {
+                                let video_dts_us = rescale_to_us(out_dts, out_vtb)?;
+                                audio_state.leading_silence.emit_up_to_video(
+                                    template,
+                                    dst_aidx,
+                                    dst_atb,
+                                    video_dts_us,
+                                    |silent| {
+                                        let s_dts = silent.dts().or_else(|| silent.pts());
+                                        silent.write_interleaved(&mut octx).map_err(|e| {
+                                            ProjectRunError::CombinedMux(format!(
+                                                "write leading silent audio: {e}"
+                                            ))
+                                        })?;
+                                        if let Some(d) = s_dts {
+                                            audio_state.seg_audio_last_dts = Some(d);
+                                            audio_state.last_audio_dts = Some(d);
+                                        }
+                                        Ok::<_, ProjectRunError>(())
+                                    },
+                                )?;
+                            }
                             packet.set_pts(Some(out_pts));
                             packet.set_dts(Some(out_dts));
                             packet.set_stream(out_vidx);
@@ -2031,6 +2145,7 @@ fn concat_segments_with_chapters(
                             let norm_pts_clock = rescale_between(norm_pts_in, in_atb, clock_tb)?;
                             write_audio_packet(
                                 &mut octx,
+                                &mut audio_state,
                                 packet,
                                 in_atb,
                                 norm_pts_clock,
@@ -2047,6 +2162,38 @@ fn concat_segments_with_chapters(
                         )));
                     }
                 }
+            }
+            if seg_idx == 0
+                && audio_state.leading_silence.is_pending()
+                && let (Some(dst_aidx), Some(dst_atb), Some(template)) =
+                    (out_aidx, out_atb, silent_audio_template.as_ref())
+            {
+                audio_state.leading_silence.emit_up_to_video(
+                    template,
+                    dst_aidx,
+                    dst_atb,
+                    info.duration_us,
+                    |silent| {
+                        let s_dts = silent.dts().or_else(|| silent.pts());
+                        let s_dur = silent.duration();
+                        silent.write_interleaved(&mut octx).map_err(|e| {
+                            ProjectRunError::CombinedMux(format!("write leading silent audio: {e}"))
+                        })?;
+                        if let Some(d) = s_dts {
+                            audio_state.seg_audio_last_dts = Some(d);
+                            audio_state.last_audio_dts = Some(d);
+                            if !audio_state.seg_audio_written
+                                && let Some(clock_tb) = audio_clock_tb
+                                && let Ok(c_dts) = rescale_between(d, dst_atb, clock_tb)
+                                && let Ok(c_dur) = rescale_between(s_dur.max(0), dst_atb, clock_tb)
+                            {
+                                audio_state.last_audio_end_clock =
+                                    Some(c_dts.saturating_add(c_dur));
+                            }
+                        }
+                        Ok::<_, ProjectRunError>(())
+                    },
+                )?;
             }
             offset_us = next_offset_us;
         }

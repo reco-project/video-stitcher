@@ -135,6 +135,14 @@ impl Session {
         let delivery_matrix =
             effective_delivery_matrix(executor.source_color(), executor.output_color_mode());
         let delivery_color = YuvColor::delivery(delivery_matrix);
+        #[cfg(feature = "gpu")]
+        let delivery_delay_frames = if executor.gpu().is_some() {
+            crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES
+        } else {
+            0
+        };
+        #[cfg(not(feature = "gpu"))]
+        let delivery_delay_frames = 0;
         Self {
             id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             sinks: Vec::new(),
@@ -177,7 +185,7 @@ impl Session {
             synced_sink_epoch: 0,
             telemetry_sink: None,
             retired_sinks: Vec::new(),
-            delivery_delay_frames: 0,
+            delivery_delay_frames,
             delivery_color,
             #[cfg(feature = "gpu")]
             current_vram_slot: None,
@@ -503,6 +511,26 @@ impl Session {
         self.lookahead_mode
     }
 
+    /// Total fixed pipeline latency in frames (`delivery_delay_frames + active_lookahead_frames`).
+    ///
+    /// Single source of truth consumed by telemetry, export reports, and audio delay alignment.
+    pub fn pipeline_delay_frames(&self) -> u32 {
+        self.delivery_delay_frames
+            .saturating_add(u32::try_from(self.active_lookahead_frames).unwrap_or(u32::MAX))
+    }
+
+    /// Total fixed pipeline latency in milliseconds at the given frame rate (`fps`).
+    ///
+    /// Returns `0.0` when delay is zero or `fps` is non-positive or non-finite.
+    pub fn pipeline_delay_ms(&self, fps: f64) -> f64 {
+        let delay = self.pipeline_delay_frames();
+        if delay == 0 || !fps.is_finite() || fps <= 0.0 {
+            0.0
+        } else {
+            f64::from(delay) * 1000.0 / fps
+        }
+    }
+
     /// Attach a detector, clearing cached detections and capture-time history.
     pub fn set_detector(&mut self, detector: Box<dyn Detector>) {
         self.clear_detection_cache();
@@ -587,9 +615,7 @@ impl Session {
                 sink.backpressure_recent = false;
             }
         }
-        let delay = self
-            .delivery_delay_frames
-            .saturating_add(u32::try_from(self.active_lookahead_frames).unwrap_or(u32::MAX));
+        let delay = self.pipeline_delay_frames();
         self.telemetry.snapshot_for_session(sinks, delay)
     }
 
@@ -610,9 +636,7 @@ impl Session {
             .iter()
             .map(sinks::SinkRunner::export_report)
             .collect();
-        let delay = self
-            .delivery_delay_frames
-            .saturating_add(u32::try_from(self.active_lookahead_frames).unwrap_or(u32::MAX));
+        let delay = self.pipeline_delay_frames();
         #[cfg(all(feature = "gpu", feature = "profiling"))]
         let gpu_timestamps = self
             .executor

@@ -202,3 +202,78 @@ fn selected_live_audio_survives_startup_trim_offsets_lookahead_and_job_modes() {
         }
     }
 }
+
+#[test]
+fn live_rtsp_audio_applies_manual_delay_and_preserves_monotonic_timestamps() {
+    use crate::output::AudioDelaySync;
+
+    for delay_ms in [250.0, -250.0] {
+        let phase = 125_000;
+        let peers = [Peer::with_audio(30, 0, phase), Peer::video(30, None)];
+        let inputs: Vec<_> = peers.iter().map(input).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("live-delay-{delay_ms}.mp4"));
+        let res = crate::run_stitch_job(
+            crate::SourceSpec::rtsp(inputs, config()).unwrap().into(),
+            pipeline::calibration().into(),
+            &path,
+            crate::StitchConfig {
+                audio: Some(AudioMode::CopyFrom(0)),
+                audio_delay: AudioDelaySync::ManualMs(delay_ms),
+                cpu_stitch: true,
+                geometry: crate::OutputGeometry::Fixed {
+                    width: 64,
+                    height: 32,
+                    fixed_pose: None,
+                },
+                encoder_name: Some("libx264".into()),
+                preset: Some("ultrafast".into()),
+                lookahead_secs: 0.3,
+                lookahead_memory_bytes: Some(1024 * 1024),
+                max_frames: Some(15),
+                ..Default::default()
+            },
+            crate::StitchHooks {
+                on_session: Some(Box::new(|s, _| {
+                    s.set_constrained_look(false);
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+            &Arc::default(),
+        )
+        .unwrap();
+        assert_eq!(res.frames_processed, 15);
+
+        let mut out = ffmpeg::format::input(&path).unwrap();
+        let a = out.streams().best(ffmpeg::media::Type::Audio).unwrap();
+        let (idx, tb) = (a.index(), a.time_base());
+        let times: Vec<i64> = out
+            .packets()
+            .filter(|(_, p)| p.stream() == idx)
+            .map(|(_, p)| p.pts().unwrap().rescale(tb, (1, 1_000_000)))
+            .collect();
+        assert!(
+            times.len() >= 25,
+            "delay_ms={delay_ms}: got {} packets",
+            times.len()
+        );
+        assert!(
+            times.windows(2).all(|w| w[1] > w[0]),
+            "live audio PTS must stay strictly monotonic for delay_ms={delay_ms}"
+        );
+        if delay_ms > 0.0 {
+            assert!(
+                times[0] >= 250_000,
+                "positive delay must shift first audio packet >= 250ms, got {}us",
+                times[0]
+            );
+        } else {
+            assert!(
+                (0..=30_000).contains(&times[0]),
+                "negative delay must clip pre-zero packets and start near 0, got {}us",
+                times[0]
+            );
+        }
+    }
+}

@@ -772,6 +772,11 @@ impl Session {
         }
         let fps = self.validate_run_source(source)?;
         self.admit_lookahead_budget(source, fps, true)?;
+        self.active_lookahead_frames = self.lookahead_frames;
+        #[cfg(feature = "gpu")]
+        if self.executor.gpu().is_some() {
+            self.delivery_delay_frames = crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES;
+        }
         Ok(())
     }
 
