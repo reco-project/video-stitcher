@@ -2036,26 +2036,38 @@ impl VideoDecoder {
             cpu_frame
         };
 
-        if let Some(slot_idx) = self
-            .nv12_pool
-            .iter_mut()
-            .position(|slot| Arc::get_mut(slot).is_some_and(|d| d.size == size))
-        {
+        if let Some(slot_idx) = self.nv12_pool.iter_mut().position(|slot| {
+            Arc::get_mut(slot).is_some_and(|d| d.size() == size && d.packed_planes_mut().is_some())
+        }) {
             let data = Arc::get_mut(&mut self.nv12_pool[slot_idx])
                 .expect("exclusive pool slot verified above");
-            extract_nv12_into(source, w, h, full_range, &mut data.y, &mut data.uv)?;
+            let (y, uv) = data
+                .packed_planes_mut()
+                .expect("packed owned pool slot verified above");
+            extract_nv12_into(source, w, h, full_range, y, uv)?;
             if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
                 c.add_convert(t0.elapsed());
             }
             return Ok(Arc::clone(&self.nv12_pool[slot_idx]));
         }
 
-        let mut data = reco_core::source::Nv12Data {
-            size,
-            y: Vec::new(),
-            uv: Vec::new(),
-        };
-        extract_nv12_into(source, w, h, full_range, &mut data.y, &mut data.uv)?;
+        if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+            return Err(DecodeError::OddDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        let y_len = w
+            .checked_mul(h)
+            .ok_or_else(|| DecodeError::ConversionError("NV12 luma size overflow".into()))?;
+        let uv_len = w
+            .checked_mul(h / 2)
+            .ok_or_else(|| DecodeError::ConversionError("NV12 chroma size overflow".into()))?;
+        let mut y = vec![0u8; y_len];
+        let mut uv = vec![0u8; uv_len];
+        extract_nv12_into(source, w, h, full_range, &mut y, &mut uv)?;
+        let data = reco_core::source::Nv12Data::new(size, y, uv)
+            .map_err(|e| DecodeError::ConversionError(e.to_string()))?;
         if let Some((c, t0)) = self.counters.as_deref().zip(convert_t0) {
             c.add_convert(t0.elapsed());
         }
@@ -2725,8 +2737,8 @@ fn extract_nv12_into(
     w: usize,
     h: usize,
     full_range: bool,
-    y: &mut Vec<u8>,
-    uv: &mut Vec<u8>,
+    y: &mut [u8],
+    uv: &mut [u8],
 ) -> Result<(), DecodeError> {
     profile_scope!("extract_nv12");
     if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
@@ -2743,14 +2755,19 @@ fn extract_nv12_into(
     let uv_len = w
         .checked_mul(uh)
         .ok_or_else(|| DecodeError::ConversionError("NV12 chroma size overflow".into()))?;
+    if y.len() != y_len || uv.len() != uv_len {
+        return Err(DecodeError::ConversionError(format!(
+            "NV12 output buffer size mismatch: got ({}, {}), expected ({y_len}, {uv_len})",
+            y.len(),
+            uv.len()
+        )));
+    }
 
     // Validate every input plane before mutating destination buffers.
     match format {
         Pixel::NV12 => {
             let y_plane = CheckedPlane::new(frame, 0, w, h)?;
             let uv_plane = CheckedPlane::new(frame, 1, w, uh)?;
-            y.resize(y_len, 0);
-            uv.resize(uv_len, 0);
             for r in 0..h {
                 y[r * w..(r + 1) * w].copy_from_slice(y_plane.row(r));
             }
@@ -2762,8 +2779,6 @@ fn extract_nv12_into(
             let y_plane = CheckedPlane::new(frame, 0, w, h)?;
             let u_plane = CheckedPlane::new(frame, 1, uw, uh)?;
             let v_plane = CheckedPlane::new(frame, 2, uw, uh)?;
-            y.resize(y_len, 0);
-            uv.resize(uv_len, 0);
             for r in 0..h {
                 y[r * w..(r + 1) * w].copy_from_slice(y_plane.row(r));
             }
@@ -2786,8 +2801,6 @@ fn extract_nv12_into(
             })?;
             let y_plane = CheckedPlane::new(frame, 0, y_row_bytes, h)?;
             let uv_plane = CheckedPlane::new(frame, 1, y_row_bytes, uh)?;
-            y.resize(y_len, 0);
-            uv.resize(uv_len, 0);
             for r in 0..h {
                 downsample_p010_row(
                     &mut y[r * w..(r + 1) * w],
@@ -2818,8 +2831,6 @@ fn extract_nv12_into(
             let y_plane = CheckedPlane::new(frame, 0, y_row_bytes, h)?;
             let u_plane = CheckedPlane::new(frame, 1, c_row_bytes, uh)?;
             let v_plane = CheckedPlane::new(frame, 2, c_row_bytes, uh)?;
-            y.resize(y_len, 0);
-            uv.resize(uv_len, 0);
             for r in 0..h {
                 downsample_yuv420p10_row(
                     &mut y[r * w..(r + 1) * w],
@@ -3401,7 +3412,7 @@ pub(crate) mod tests {
         nv12.data_mut(1)[0..4].copy_from_slice(&[110, 120, 130, 140]);
         assert!(uv_stride >= 4);
 
-        let (mut y, mut uv) = (Vec::new(), Vec::new());
+        let (mut y, mut uv) = (vec![0u8; 8], vec![0u8; 4]);
         extract_nv12_into(&nv12, 4, 2, false, &mut y, &mut uv).unwrap();
         assert_eq!(y, vec![10, 20, 30, 40, 50, 60, 70, 80]);
         assert_eq!(uv, vec![110, 120, 130, 140]);
@@ -3463,8 +3474,8 @@ pub(crate) mod tests {
         drop(wa);
         let d = dec.extract_nv12().unwrap();
         assert_eq!(Arc::as_ptr(&d), ptr_a);
-        assert_eq!(d.y, vec![10, 20, 30, 40, 50, 60, 70, 80]);
-        assert_eq!(d.uv, vec![110, 120, 130, 140]);
+        assert_eq!(d.y_plane(), &[10, 20, 30, 40, 50, 60, 70, 80]);
+        assert_eq!(d.uv_plane(), &[110, 120, 130, 140]);
         drop((b, c, d));
 
         // 5. FrameSource host extraction (extract_nv12 / extract_yuv420p) preserves raw coded
@@ -3503,11 +3514,11 @@ pub(crate) mod tests {
             dec.rotation = rot;
             let nv = dec.extract_nv12().unwrap();
             let raw_yuv = dec.extract_yuv420p().unwrap();
-            assert_eq!(nv.size, (4, 2));
-            assert_eq!(nv.y, vec![10, 20, 30, 40, 50, 60, 70, 80]);
-            assert_eq!(nv.uv, vec![110, 120, 130, 140]);
+            assert_eq!(nv.size(), (4, 2));
+            assert_eq!(nv.y_plane(), &[10, 20, 30, 40, 50, 60, 70, 80]);
+            assert_eq!(nv.uv_plane(), &[110, 120, 130, 140]);
             assert_eq!(raw_yuv.size, (4, 2));
-            assert_eq!(raw_yuv.y, nv.y);
+            assert_eq!(raw_yuv.y.as_slice(), nv.y_plane());
             assert_eq!(raw_yuv.u, vec![110, 130]);
             assert_eq!(raw_yuv.v, vec![120, 140]);
 

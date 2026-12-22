@@ -77,11 +77,7 @@ fn gpu_session(
 
 fn nv12_img(size: (u32, u32), v: u8) -> Nv12Data {
     let n = (size.0 * size.1) as usize;
-    Nv12Data {
-        size,
-        y: vec![v; n],
-        uv: vec![128; n / 2],
-    }
+    Nv12Data::new(size, vec![v; n], vec![128; n / 2]).unwrap()
 }
 
 fn yuv_img(size: (u32, u32), v: u8) -> Yuv420pData {
@@ -1297,8 +1293,8 @@ fn expiry_preserves_identity_and_cannot_revive_an_old_measurement() {
 
 #[test]
 fn shared_host_images_survive_source_release_and_match_owned_delivery() {
-    fn verify<T: Send + Sync + Clone + 'static>(images: [T; 2], wrap: fn(Vec<Arc<T>>) -> FrameSet) {
-        let [left, right] = images.map(Arc::new);
+    fn verify<T: Send + Sync + 'static>(make: impl Fn(u8) -> T, wrap: fn(Vec<Arc<T>>) -> FrameSet) {
+        let [left, right] = [64, 192].map(|v| Arc::new(make(v)));
         let weak = [Arc::downgrade(&left), Arc::downgrade(&right)];
         let mut baseline = None;
         for shared in [false, true] {
@@ -1308,7 +1304,7 @@ fn shared_host_images_survive_source_release_and_match_owned_delivery() {
                         let cams = if shared {
                             vec![left.clone(), right.clone()]
                         } else {
-                            vec![Arc::new((*left).clone()), Arc::new((*right).clone())]
+                            vec![Arc::new(make(64)), Arc::new(make(192))]
                         };
                         SourceFrame::untimed(wrap(cams))
                     })
@@ -1342,8 +1338,8 @@ fn shared_host_images_survive_source_release_and_match_owned_delivery() {
         drop(f);
         assert!(weak.iter().all(|w| w.upgrade().is_none()));
     }
-    verify([64, 192].map(|v| nv12_img((W, H), v)), FrameSet::Nv12);
-    verify([64, 192].map(|v| yuv_img((W, H), v)), FrameSet::Yuv420p);
+    verify(|v| nv12_img((W, H), v), FrameSet::Nv12);
+    verify(|v| yuv_img((W, H), v), FrameSet::Yuv420p);
 }
 
 fn verify_source_times(mut s: Session, count: usize, depth: usize, threaded: bool) {
@@ -1525,11 +1521,7 @@ fn gpu_four_way_rotations_and_wgpu_nv12_quarter_turn_rejection() {
     let y: Vec<u8> = (0..H)
         .flat_map(|y| (0..W).map(move |x| (20 + x * 4 + y * 6) as u8))
         .collect();
-    let plane = Arc::new(Nv12Data {
-        size: (W, H),
-        y,
-        uv: vec![128; (W * H / 2) as usize],
-    });
+    let plane = Arc::new(Nv12Data::new((W, H), y, vec![128; (W * H / 2) as usize]).unwrap());
     let frame = FrameSet::Nv12(vec![plane.clone(), plane]);
     let mut outputs = Vec::new();
     for rot in [0i32, 90, 180, 270] {
@@ -1596,11 +1588,7 @@ fn host_session_run_preview_and_cpu_detection_apply_four_way_rotations() {
             uv[(cy * SW + cx * 2 + 1) as usize] = q[2];
         }
     }
-    let plane = Arc::new(Nv12Data {
-        size: (SW, SH),
-        y,
-        uv,
-    });
+    let plane = Arc::new(Nv12Data::new((SW, SH), y, uv).unwrap());
 
     struct RotatedHostSource {
         frame: Option<FrameSet>,
@@ -2102,11 +2090,9 @@ fn gpu_stacked_replay_applies_per_stream_orientations() {
             };
         }
     }
-    let plane = Arc::new(crate::source::Nv12Data {
-        size: (W, H),
-        y,
-        uv: vec![128u8; (W * H / 2) as usize],
-    });
+    let plane = Arc::new(
+        crate::source::Nv12Data::new((W, H), y, vec![128u8; (W * H / 2) as usize]).unwrap(),
+    );
 
     type CapturedAtlases = Arc<Mutex<Vec<(u32, u32, Vec<u8>)>>>;
     struct AtlasCapture(CapturedAtlases);
@@ -4438,8 +4424,8 @@ fn detector_error_throttles_track_cameras_independently_and_reset_on_recovery() 
     let img = nv12_img((W, H), 16);
     let make_view = || {
         DetectorFrame::Yuv(YuvView {
-            y: &img.y,
-            chroma: ChromaPlanes::Nv12 { uv: &img.uv },
+            y: img.y_plane(),
+            chroma: ChromaPlanes::Nv12 { uv: img.uv_plane() },
             width: W,
             height: H,
         })
@@ -5880,4 +5866,153 @@ fn session_pose_caching_invalidates_across_calibration_resize_and_mode_edits() {
         (after_promo.pitch - 7.0_f32.to_radians()).abs() < 1e-3,
         "post-promotion constrain should reach promoted pitch, got {after_promo:?}"
     );
+}
+
+#[test]
+fn session_external_strided_nv12_source_matches_packed_and_releases_buffers() {
+    use crate::detect::detector::{ChromaPlanes, DetectorFrame};
+    use crate::source::Nv12PlaneBuffer;
+
+    struct ExternalBuf {
+        size: (u32, u32),
+        y: Vec<u8>,
+        uv: Vec<u8>,
+        y_stride: usize,
+        uv_stride: usize,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for ExternalBuf {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    impl Nv12PlaneBuffer for ExternalBuf {
+        fn size(&self) -> (u32, u32) {
+            self.size
+        }
+        fn y_plane(&self) -> &[u8] {
+            &self.y
+        }
+        fn uv_plane(&self) -> &[u8] {
+            &self.uv
+        }
+        fn y_stride(&self) -> usize {
+            self.y_stride
+        }
+        fn uv_stride(&self) -> usize {
+            self.uv_stride
+        }
+    }
+
+    type CapturedDetectorFrames = Arc<Mutex<Vec<(usize, Vec<u8>, Vec<u8>)>>>;
+    struct DetectorCapture(CapturedDetectorFrames);
+    impl Detector for DetectorCapture {
+        fn name(&self) -> &'static str {
+            "capture"
+        }
+        fn detect(
+            &mut self,
+            camera: CameraIndex,
+            frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            let DetectorFrame::Yuv(view) = frame else {
+                panic!("expected Yuv detector frame");
+            };
+            let ChromaPlanes::Nv12 { uv } = view.chroma else {
+                panic!("expected Nv12 chroma");
+            };
+            self.0
+                .lock()
+                .unwrap()
+                .push((camera, view.y.to_vec(), uv.to_vec()));
+            Ok(Vec::new())
+        }
+    }
+
+    let pad = |src: &[u8], row_bytes: usize, rows: usize, stride: usize| {
+        let mut dst = vec![0xDE; (rows - 1) * stride + row_bytes];
+        for r in 0..rows {
+            dst[r * stride..r * stride + row_bytes]
+                .copy_from_slice(&src[r * row_bytes..(r + 1) * row_bytes]);
+        }
+        dst
+    };
+
+    let (w, h) = (W as usize, H as usize);
+    let make_packed_planes = |seed: u8| {
+        let y: Vec<u8> = (0..w * h)
+            .map(|i| 20 + ((i * 7 + usize::from(seed) * 19) % 200) as u8)
+            .collect();
+        let uv: Vec<u8> = (0..w * (h / 2))
+            .map(|i| 40 + ((i * 5 + usize::from(seed) * 23) % 170) as u8)
+            .collect();
+        (y, uv)
+    };
+
+    for rot in [0, 180] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut packed_frames = Vec::new();
+        let mut ext_frames = Vec::new();
+        for f in 0..3u8 {
+            let (y0, uv0) = make_packed_planes(f * 2);
+            let (y1, uv1) = make_packed_planes(f * 2 + 1);
+            packed_frames.push(SourceFrame::untimed(FrameSet::Nv12(vec![
+                Arc::new(Nv12Data::new((W, H), y0.clone(), uv0.clone()).unwrap()),
+                Arc::new(Nv12Data::new((W, H), y1.clone(), uv1.clone()).unwrap()),
+            ])));
+            ext_frames.push(SourceFrame::untimed(FrameSet::Nv12(vec![
+                Arc::new(
+                    Nv12Data::from_external(ExternalBuf {
+                        size: (W, H),
+                        y: pad(&y0, w, h, w + 32),
+                        uv: pad(&uv0, w, h / 2, w + 64),
+                        y_stride: w + 32,
+                        uv_stride: w + 64,
+                        drops: Arc::clone(&drops),
+                    })
+                    .unwrap(),
+                ),
+                Arc::new(
+                    Nv12Data::from_external(ExternalBuf {
+                        size: (W, H),
+                        y: pad(&y1, w, h, w + 32),
+                        uv: pad(&uv1, w, h / 2, w + 64),
+                        y_stride: w + 32,
+                        uv_stride: w + 64,
+                        drops: Arc::clone(&drops),
+                    })
+                    .unwrap(),
+                ),
+            ])));
+        }
+
+        let run_case = |frames: Vec<SourceFrame>| {
+            let mut s = stereo_session();
+            s.set_camera_rotations(&[rot, rot]).unwrap();
+            let det_cap = Arc::new(Mutex::new(Vec::new()));
+            s.set_detector(Box::new(DetectorCapture(det_cap.clone())));
+            let (out_cap, _) = attach_sink(&mut s, "nv12", SinkOptions::threaded(1));
+            let mut src = TestSource::from_frames(frames);
+            let r = s
+                .run(&mut src, u64::MAX, &AtomicBool::new(false), None)
+                .unwrap();
+            s.finish().unwrap();
+            assert_eq!(r.frames_processed, 3);
+            let out = out_cap.lock().unwrap().clone();
+            let det = det_cap.lock().unwrap().clone();
+            (out, det)
+        };
+
+        let (ref_out, ref_det) = run_case(packed_frames);
+        let (ext_out, ext_det) = run_case(ext_frames);
+        assert_eq!(ref_out, ext_out, "rot={rot} rendered output mismatch");
+        assert_eq!(ref_det, ext_det, "rot={rot} detector view mismatch");
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            6,
+            "rot={rot} every external Nv12PlaneBuffer must drop on frame release"
+        );
+    }
 }

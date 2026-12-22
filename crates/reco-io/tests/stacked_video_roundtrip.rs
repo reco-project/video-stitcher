@@ -69,14 +69,14 @@ fn next_unpacked(
         FrameSet::Nv12(streams) => {
             let data = &streams[0];
             let (u, v): (Vec<u8>, Vec<u8>) = data
-                .uv
+                .uv_plane()
                 .chunks_exact(2)
                 .map(|pair| (pair[0], pair[1]))
                 .unzip();
             Yuv420pFrame {
-                width: data.size.0,
-                height: data.size.1,
-                y: data.y.clone(),
+                width: data.size().0,
+                height: data.size().1,
+                y: data.y_plane().to_vec(),
                 u,
                 v,
                 timestamp_us: frame.pts_us.unwrap_or(0),
@@ -529,11 +529,7 @@ fn direct_two_camera_nv12_replay_preserves_camera_order_chroma_and_range() {
             uv.push(u_val);
             uv.push(v_val);
         }
-        Arc::new(Nv12Data {
-            size: (TILE_W, TILE_H),
-            y: vec![y_val; w * h],
-            uv,
-        })
+        Arc::new(Nv12Data::new((TILE_W, TILE_H), vec![y_val; w * h], uv).unwrap())
     };
 
     let dir = tempfile::tempdir().unwrap();

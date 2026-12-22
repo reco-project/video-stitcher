@@ -1027,7 +1027,7 @@ mod tests {
             let FrameSet::Nv12(frames) = frame.images else {
                 panic!()
             };
-            assert!(frames[0].y == b.y && frames[0].uv == b.uv);
+            assert!(frames[0].y_plane() == b.y_plane() && frames[0].uv_plane() == b.uv_plane());
         }
     }
 
@@ -1071,7 +1071,8 @@ mod tests {
                     panic!("expected NV12")
                 };
                 assert!(
-                    frames[0].y == expected.y && frames[0].uv == expected.uv,
+                    frames[0].y_plane() == expected.y_plane()
+                        && frames[0].uv_plane() == expected.uv_plane(),
                     "frame {i}"
                 );
             };

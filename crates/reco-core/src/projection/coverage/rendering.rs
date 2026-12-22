@@ -40,8 +40,8 @@ fn normalized_coordinates_preserve_the_recorded_pixel_output() {
         .map(|i| if i % 2 == 0 { 150 } else { 110 })
         .collect();
     let frames = [
-        Nv12Planes { y: &y, uv: &left },
-        Nv12Planes { y: &y, uv: &right },
+        Nv12Planes::packed(320, &y, &left),
+        Nv12Planes::packed(320, &y, &right),
     ];
     let csv = std::fs::read_to_string(dir.join("tilted-motion.csv")).unwrap();
     let baseline = std::fs::read(dir.join("tilted-gradient-sheet.ppm")).unwrap();
@@ -87,7 +87,7 @@ fn fitted_random_lenses_and_placements_render_without_gpu_holes() {
     };
     let y = vec![235; 320 * 180];
     let uv = vec![128; 320 * 90];
-    let frames = [Nv12Planes { y: &y, uv: &uv }; 2];
+    let frames = [Nv12Planes::packed(320, &y, &uv); 2];
     let mut seed = 1927_u64;
     let mut random = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -177,7 +177,7 @@ fn fitted_viewports_render_white_across_lens_correction_and_aspects() {
     );
     let y = vec![235; 320 * 180];
     let uv = vec![128; 320 * 90];
-    let planes = [Nv12Planes { y: &y, uv: &uv }; 2];
+    let planes = [Nv12Planes::packed(320, &y, &uv); 2];
     let mut checked = 0;
     for correction in [0.0, 0.4, 1.0] {
         for (tilt, roll) in [(0.0, 0.0), (0.23, 0.17)] {

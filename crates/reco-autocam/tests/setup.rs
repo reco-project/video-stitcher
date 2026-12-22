@@ -53,11 +53,9 @@ fn sweep_needs_no_model_or_detector_and_uses_source_fps() {
         assert!(!core.detection_due(0));
         let decisions = Arc::new(Mutex::new(Vec::new()));
         core.set_event_sink(Box::new(Decisions(decisions.clone())));
-        let frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (16, 8),
-            y: vec![100; 128],
-            uv: vec![128; 64],
-        })]);
+        let frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((16, 8), vec![100; 128], vec![128; 64]).unwrap(),
+        )]);
         let peak = (fps * 2.5) as usize;
         for _ in 0..=peak {
             core.submit_frame(&frame, 1.0 / fps).unwrap();

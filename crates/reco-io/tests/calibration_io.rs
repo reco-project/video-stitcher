@@ -1597,7 +1597,7 @@ fn chained_probe_and_extract_regressions_irap_corrupt_neg_ts_audio_and_avi() {
         while let Some(frame) = src.next_frame().unwrap() {
             match frame.images {
                 FrameSet::Yuv420p(cams) => out.push(cams[0].y.clone()),
-                FrameSet::Nv12(cams) => out.push(cams[0].y.clone()),
+                FrameSet::Nv12(cams) => out.push(cams[0].y_plane().to_vec()),
                 _ => panic!("unexpected host FrameSet variant"),
             }
         }

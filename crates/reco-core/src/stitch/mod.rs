@@ -535,8 +535,8 @@ mod tests {
     #[cfg(feature = "gpu")]
     use crate::render::renderer::InputFormat;
 
-    fn nv12<'a>(y: &'a [u8], uv: &'a [u8]) -> Nv12Planes<'a> {
-        Nv12Planes { y, uv }
+    fn nv12<'a>(w: u32, y: &'a [u8], uv: &'a [u8]) -> Nv12Planes<'a> {
+        Nv12Planes::packed(w, y, uv)
     }
 
     fn cpu_ex(
@@ -703,7 +703,7 @@ mod tests {
         let mut ex = cpu_ex(calib(w, h), vp(w, h), vec![(w, h); 2], false);
         assert_eq!((ex.output_dims(), ex.name()), ((w, h), "cpu"));
         let ((ly, luv), (ry, ruv)) = (textured_nv12(w, h, 0.0), textured_nv12(w, h, 1.0));
-        let frames = [nv12(&ly, &luv), nv12(&ry, &ruv)];
+        let frames = [nv12(w, &ly, &luv), nv12(w, &ry, &ruv)];
         let a = ex.stitch(&frames, RenderPose::default()).unwrap();
         assert!(
             a == ex.stitch(&frames, RenderPose::default()).unwrap()
@@ -711,13 +711,13 @@ mod tests {
                 && a.chunks_exact(4).any(|p| p[0] > 0)
         );
         assert!(matches!(
-            ex.stitch(&[nv12(&[0; 10], &[0; 10]); 2], RenderPose::default()),
+            ex.stitch(&[nv12(w, &[0; 10], &[0; 10]); 2], RenderPose::default()),
             Err(StitchError::FrameSizeMismatch { .. })
         ));
 
         let ((cw, ch), (ow, oh)) = ((256u32, 144u32), (192u32, 108u32));
         let (gy, guv) = solid_nv12(cw, ch, 128);
-        let pl = [nv12(&gy, &guv); 2];
+        let pl = [nv12(cw, &gy, &guv); 2];
         for (tilt, roll) in [(0.0, 0.0), (0.33, 0.12)] {
             let mut cal = calib(cw, ch);
             (cal.framing.tilt, cal.framing.roll) = (tilt, roll);
@@ -780,7 +780,7 @@ mod tests {
         rig.cameras[1].rotation = [-0.06, rig.cameras[1].rotation[1], 0.08];
 
         let ((ly, luv), (ry, ruv)) = (textured_nv12(cw, ch, 0.0), textured_nv12(cw, ch, 1.3));
-        let planes = [nv12(&ly, &luv), nv12(&ry, &ruv)];
+        let planes = [nv12(cw, &ly, &luv), nv12(cw, &ry, &ruv)];
         for (label, cal, v, p, fr) in [
             (
                 "tilt+roll+pan",
@@ -957,7 +957,7 @@ mod tests {
                 solid_nv12(sizes[0].0, sizes[0].1, luma.0),
                 solid_nv12(sizes[1].0, sizes[1].1, luma.1),
             );
-            let planes = [nv12(&ly, &luv), nv12(&ry, &ruv)];
+            let planes = [nv12(sizes[0].0, &ly, &luv), nv12(sizes[1].0, &ry, &ruv)];
             let cpu = cpu_ex(cal.clone(), v.clone(), sizes.to_vec(), true)
                 .stitch_nv12(&planes, p)
                 .unwrap();
@@ -1104,7 +1104,9 @@ mod tests {
             .collect();
         for (in_name, cal) in inputs {
             let n = cal.projection.camera_count();
-            let planes: Vec<_> = (0..n).map(|i| nv12(&sources[i].0, &sources[i].1)).collect();
+            let planes: Vec<_> = (0..n)
+                .map(|i| nv12(cw, &sources[i].0, &sources[i].1))
+                .collect();
             let cpu = cpu_ex(cal.clone(), vp(160, 90), vec![(cw, ch); n], false);
             let mut g_exec = gpu_ex(
                 &gpu,
@@ -1144,7 +1146,7 @@ mod tests {
     fn rgss_minification_shimmer_and_unminified_sharpness() {
         let ((cw, ch), v) = ((768u32, 432u32), vp(240, 135));
         let (gy, guv) = line_grid_nv12(cw, ch, 45);
-        let pl = nv12(&gy, &guv);
+        let pl = nv12(cw, &gy, &guv);
         let mono = Calibration::new(
             vec![Lens::flat(cw, ch)],
             Cylinder::symmetric_deg(180.0, 90.0),
@@ -1246,7 +1248,7 @@ mod tests {
             .collect();
         let (cuv, p) = (vec![128u8; 256 * 72], rp(0.05, -0.02, 25.0));
         let cpu = cpu_ex(cal.clone(), vp(256, 144), vec![(256, 144); 2], true)
-            .stitch_nv12(&[nv12(&cy, &cuv); 2], p)
+            .stitch_nv12(&[nv12(256, &cy, &cuv); 2], p)
             .unwrap();
         let maps = cal.surface_maps(&vp(256, 144), p);
         let mut exp = vec![0u8; cpu.len()];
@@ -1277,7 +1279,7 @@ mod tests {
                 InputFormat::Nv12,
                 true,
             )
-            .stitch(&[nv12(&cy, &cuv); 2], p)
+            .stitch(&[nv12(256, &cy, &cuv); 2], p)
             .unwrap();
             Agreement::compare(&g, &exp).assert_default("unminified");
         }
@@ -1302,7 +1304,7 @@ mod tests {
                 line_grid_nv12(sizes[0].0, sizes[0].1, 170),
                 line_grid_nv12(sizes[1].0, sizes[1].1, 195),
             );
-            let planes = [nv12(&ly, &luv), nv12(&ry, &ruv)];
+            let planes = [nv12(sizes[0].0, &ly, &luv), nv12(sizes[1].0, &ry, &ruv)];
             let cpu = cpu_ex(cal.clone(), v.clone(), sizes.to_vec(), true)
                 .stitch_nv12(&planes, p)
                 .unwrap();
@@ -1379,7 +1381,7 @@ mod tests {
             }
         }
         let (uvp, p360) = (vec![128u8; 256 * 64], rp(std::f32::consts::PI, 0.0, 45.0));
-        let pl = [nv12(&yp, &uvp)];
+        let pl = [nv12(256, &yp, &uvp)];
         let c = cpu_ex(cal.clone(), vp(64, 64), layout.clone(), true)
             .stitch_nv12(&pl, p360)
             .unwrap();
@@ -1428,26 +1430,23 @@ mod tests {
             );
             let p = rp(0.0, 0.0, 65.0);
             let cr = cpu_ex(cal.clone(), vp(160, 90), layout.clone(), false)
-                .stitch_nv12(&[nv12(&up_y, &up_uv)], p)
+                .stitch_nv12(&[nv12(sw, &up_y, &up_uv)], p)
                 .unwrap();
             let mut ce = cpu_ex(cal.clone(), vp(160, 90), layout.clone(), false);
             ce.set_camera_rotations(&[180]).unwrap();
-            assert_eq!(ce.stitch_nv12(&[nv12(&raw_y, &raw_uv)], p).unwrap(), cr);
+            assert_eq!(ce.stitch_nv12(&[nv12(sw, &raw_y, &raw_uv)], p).unwrap(), cr);
             assert!(ce.set_camera_rotations(&[90]).is_err());
             let mut ge = gpu_ex(&gpu, cal, vp(160, 90), layout, InputFormat::Nv12, false);
             ge.set_camera_rotations(&[180]).unwrap();
             let d = Agreement::compare(
-                &ge.stitch_chart_nv12(&[nv12(&raw_y, &raw_uv)], SphericalMap::Perspective(p))
+                &ge.stitch_chart_nv12(&[nv12(sw, &raw_y, &raw_uv)], SphericalMap::Perspective(p))
                     .unwrap(),
                 &cr,
             );
             assert!(d.mean < 3.0 && d.max <= 15 && ge.set_camera_rotations(&[90]).is_err());
-            let stacked_nv12 =
-                crate::source::FrameSet::Nv12(vec![std::sync::Arc::new(crate::source::Nv12Data {
-                    size: (sw, sh),
-                    y: raw_y.clone(),
-                    uv: raw_uv.clone(),
-                })]);
+            let stacked_nv12 = crate::source::FrameSet::Nv12(vec![std::sync::Arc::new(
+                crate::source::Nv12Data::new((sw, sh), raw_y.clone(), raw_uv.clone()).unwrap(),
+            )]);
             assert!(
                 ge.prepare_preview_frame(stacked_nv12, Default::default(), &[90])
                     .is_err(),
@@ -1483,7 +1482,10 @@ mod tests {
                 },
                 Framing::default(),
             );
-            let (tp, tpl) = (rp(std::f32::consts::PI - 0.1, 0.0, 70.0), [nv12(&yt, &uvt)]);
+            let (tp, tpl) = (
+                rp(std::f32::consts::PI - 0.1, 0.0, 70.0),
+                [nv12(256, &yt, &uvt)],
+            );
             let d = Agreement::compare(
                 &gpu_ex(
                     &gpu,
@@ -1585,7 +1587,9 @@ mod tests {
         for (rot, exp_order) in expected_quads {
             let mut ce = cpu_ex(cal.clone(), vp(ow, oh), layout.clone(), false);
             ce.set_camera_rotations(&[rot]).unwrap();
-            let cpu_nv12 = ce.stitch_nv12(&[nv12(&y_plane, &uv_plane)], pose).unwrap();
+            let cpu_nv12 = ce
+                .stitch_nv12(&[nv12(SW, &y_plane, &uv_plane)], pose)
+                .unwrap();
             let cpu_yuv = ce
                 .stitch_yuv(
                     &[crate::render::planes::Yuv420pPlanes {
@@ -1637,12 +1641,9 @@ mod tests {
 
         #[cfg(feature = "gpu")]
         if let Some(gpu) = gpu_or_skip() {
-            let nv12_frame =
-                crate::source::FrameSet::Nv12(vec![std::sync::Arc::new(crate::source::Nv12Data {
-                    size: (SW, SH),
-                    y: y_plane.clone(),
-                    uv: uv_plane.clone(),
-                })]);
+            let nv12_frame = crate::source::FrameSet::Nv12(vec![std::sync::Arc::new(
+                crate::source::Nv12Data::new((SW, SH), y_plane.clone(), uv_plane.clone()).unwrap(),
+            )]);
             let yuv_frame = crate::source::FrameSet::Yuv420p(vec![std::sync::Arc::new(
                 crate::source::Yuv420pData {
                     size: (SW, SH),
@@ -1714,11 +1715,12 @@ mod tests {
                 let preview = ge_nv12
                     .prepare_preview_frame(
                         crate::source::FrameSet::Nv12(vec![std::sync::Arc::new(
-                            crate::source::Nv12Data {
-                                size: (SW, SH),
-                                y: y_plane.clone(),
-                                uv: uv_plane.clone(),
-                            },
+                            crate::source::Nv12Data::new(
+                                (SW, SH),
+                                y_plane.clone(),
+                                uv_plane.clone(),
+                            )
+                            .unwrap(),
                         )]),
                         Default::default(),
                         &[*rot],

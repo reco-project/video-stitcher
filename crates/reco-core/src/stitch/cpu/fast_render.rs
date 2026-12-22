@@ -62,10 +62,10 @@ impl<'a> FastSourcePlanes<'a> {
     }
 
     #[inline]
-    fn y_slice_u8(&self, stream: usize) -> &'a [u8] {
+    fn y_slice_and_stride_u8(&self, stream: usize, sw: usize) -> (&'a [u8], usize) {
         match self {
-            Self::Nv12(p) => p[stream].y,
-            Self::Yuv420p(p) => p[stream].y,
+            Self::Nv12(p) => (p[stream].y, p[stream].y_stride),
+            Self::Yuv420p(p) => (p[stream].y, sw),
             Self::P010(_) => unreachable!("P010 uses 16-bit slices"),
         }
     }
@@ -77,21 +77,23 @@ impl<'a> FastSourcePlanes<'a> {
         let iy = (y_fp >> 16) as usize;
         let fx = (x_fp >> 8) & 255;
         let fy = (y_fp >> 8) & 255;
-        let base = iy * sw + ix;
         match self {
             Self::Nv12(p) => {
                 let y = p[stream].y;
+                let stride = p[stream].y_stride;
+                let base = iy * stride + ix;
                 bilerp_i32(
                     i32::from(y[base]),
                     i32::from(y[base + 1]),
-                    i32::from(y[base + sw]),
-                    i32::from(y[base + sw + 1]),
+                    i32::from(y[base + stride]),
+                    i32::from(y[base + stride + 1]),
                     fx,
                     fy,
                 )
             }
             Self::Yuv420p(p) => {
                 let y = p[stream].y;
+                let base = iy * sw + ix;
                 bilerp_i32(
                     i32::from(y[base]),
                     i32::from(y[base + 1]),
@@ -103,6 +105,7 @@ impl<'a> FastSourcePlanes<'a> {
             }
             Self::P010(p) => {
                 let y = p[stream].y;
+                let base = iy * sw + ix;
                 bilerp_i32(
                     i32::from(y[base] >> 6),
                     i32::from(y[base + 1] >> 6),
@@ -134,11 +137,12 @@ impl<'a> FastSourcePlanes<'a> {
         let jy = (iy + 1).min(sh - 1);
         let fx = (x >> 8) & 255;
         let fy = (y >> 8) & 255;
-        let r0 = iy * sw;
-        let r1 = jy * sw;
         match self {
             Self::Nv12(p) => {
                 let src = p[stream].y;
+                let stride = p[stream].y_stride;
+                let r0 = iy * stride;
+                let r1 = jy * stride;
                 bilerp_i32(
                     i32::from(src[r0 + ix]),
                     i32::from(src[r0 + jx]),
@@ -150,6 +154,8 @@ impl<'a> FastSourcePlanes<'a> {
             }
             Self::Yuv420p(p) => {
                 let src = p[stream].y;
+                let r0 = iy * sw;
+                let r1 = jy * sw;
                 bilerp_i32(
                     i32::from(src[r0 + ix]),
                     i32::from(src[r0 + jx]),
@@ -161,6 +167,8 @@ impl<'a> FastSourcePlanes<'a> {
             }
             Self::P010(p) => {
                 let src = p[stream].y;
+                let r0 = iy * sw;
+                let r1 = jy * sw;
                 bilerp_i32(
                     i32::from(src[r0 + ix] >> 6),
                     i32::from(src[r0 + jx] >> 6),
@@ -184,8 +192,9 @@ impl<'a> FastSourcePlanes<'a> {
         match self {
             Self::Nv12(p) => {
                 let uv = p[stream].uv;
-                let b0 = iy * sw + ix * 2;
-                let b1 = b0 + sw;
+                let stride = p[stream].uv_stride;
+                let b0 = iy * stride + ix * 2;
+                let b1 = b0 + stride;
                 let cb = bilerp_i32(
                     i32::from(uv[b0]),
                     i32::from(uv[b0 + 2]),
@@ -275,8 +284,9 @@ impl<'a> FastSourcePlanes<'a> {
         match self {
             Self::Nv12(p) => {
                 let uv = p[stream].uv;
-                let r0 = iy * sw;
-                let r1 = jy * sw;
+                let stride = p[stream].uv_stride;
+                let r0 = iy * stride;
+                let r1 = jy * stride;
                 let cb = bilerp_i32(
                     i32::from(uv[r0 + ix * 2]),
                     i32::from(uv[r0 + jx * 2]),
@@ -361,8 +371,9 @@ impl<'a> FastSourcePlanes<'a> {
         match self {
             Self::Nv12(p) => {
                 let uv = p[stream].uv;
-                let b0 = iy * sw + ix * 2;
-                let b1 = b0 + sw;
+                let stride = p[stream].uv_stride;
+                let b0 = iy * stride + ix * 2;
+                let b1 = b0 + stride;
                 let (ua, ub, uc, ud) = (
                     i32::from(uv[b0]),
                     i32::from(uv[b0 + 2]),
@@ -436,8 +447,9 @@ impl<'a> FastSourcePlanes<'a> {
         match self {
             Self::Nv12(p) => {
                 let uv = p[stream].uv;
-                let r0 = iy * sw;
-                let r1 = jy * sw;
+                let stride = p[stream].uv_stride;
+                let r0 = iy * stride;
+                let r1 = jy * stride;
                 let (ua, ub, uc, ud) = (
                     i32::from(uv[r0 + ix * 2]),
                     i32::from(uv[r0 + jx * 2]),
@@ -508,11 +520,12 @@ impl<'a> FastSourcePlanes<'a> {
         let jy = (iy + 1).min(sh - 1);
         let fx = (x & 0xFFFF) as f32 * (1.0 / 65536.0);
         let fy = (y & 0xFFFF) as f32 * (1.0 / 65536.0);
-        let r0 = iy * sw;
-        let r1 = jy * sw;
         match self {
             Self::Nv12(p) => {
                 let src = p[stream].y;
+                let stride = p[stream].y_stride;
+                let r0 = iy * stride;
+                let r1 = jy * stride;
                 bilerp_f32(
                     f32::from(src[r0 + ix]),
                     f32::from(src[r0 + jx]),
@@ -524,6 +537,8 @@ impl<'a> FastSourcePlanes<'a> {
             }
             Self::Yuv420p(p) => {
                 let src = p[stream].y;
+                let r0 = iy * sw;
+                let r1 = jy * sw;
                 bilerp_f32(
                     f32::from(src[r0 + ix]),
                     f32::from(src[r0 + jx]),
@@ -535,6 +550,8 @@ impl<'a> FastSourcePlanes<'a> {
             }
             Self::P010(p) => {
                 let src = p[stream].y;
+                let r0 = iy * sw;
+                let r1 = jy * sw;
                 bilerp_f32(
                     f32::from(src[r0 + ix] >> 6),
                     f32::from(src[r0 + jx] >> 6),
@@ -553,21 +570,23 @@ impl<'a> FastSourcePlanes<'a> {
         let iy = (y_fp >> 16) as usize;
         let fx = (x_fp & 0xFFFF) as f32 * (1.0 / 65536.0);
         let fy = (y_fp & 0xFFFF) as f32 * (1.0 / 65536.0);
-        let base = iy * sw + ix;
         match self {
             Self::Nv12(p) => {
                 let src = p[stream].y;
+                let stride = p[stream].y_stride;
+                let base = iy * stride + ix;
                 bilerp_f32(
                     f32::from(src[base]),
                     f32::from(src[base + 1]),
-                    f32::from(src[base + sw]),
-                    f32::from(src[base + sw + 1]),
+                    f32::from(src[base + stride]),
+                    f32::from(src[base + stride + 1]),
                     fx,
                     fy,
                 )
             }
             Self::Yuv420p(p) => {
                 let src = p[stream].y;
+                let base = iy * sw + ix;
                 bilerp_f32(
                     f32::from(src[base]),
                     f32::from(src[base + 1]),
@@ -579,6 +598,7 @@ impl<'a> FastSourcePlanes<'a> {
             }
             Self::P010(p) => {
                 let src = p[stream].y;
+                let base = iy * sw + ix;
                 bilerp_f32(
                     f32::from(src[base] >> 6),
                     f32::from(src[base + 1] >> 6),
@@ -613,8 +633,9 @@ impl<'a> FastSourcePlanes<'a> {
         match self {
             Self::Nv12(p) => {
                 let uv = p[stream].uv;
-                let r0 = iy * sw;
-                let r1 = jy * sw;
+                let stride = p[stream].uv_stride;
+                let r0 = iy * stride;
+                let r1 = jy * stride;
                 (
                     bilerp_f32(
                         f32::from(uv[r0 + ix * 2]),
@@ -700,8 +721,9 @@ impl<'a> FastSourcePlanes<'a> {
         match self {
             Self::Nv12(p) => {
                 let uv = p[stream].uv;
-                let b0 = iy * sw + ix * 2;
-                let b1 = b0 + sw;
+                let stride = p[stream].uv_stride;
+                let b0 = iy * stride + ix * 2;
+                let b1 = b0 + stride;
                 (
                     bilerp_f32(
                         f32::from(uv[b0]),
@@ -836,7 +858,7 @@ fn max_dev4_128(a: i32, b: i32, c: i32, d: i32) -> i32 {
 #[inline]
 fn sample_y_interior_batch_u8(
     src: &[u8],
-    sw: usize,
+    stride: usize,
     xs: &[i32; 16],
     ys: &[i32; 16],
     w: usize,
@@ -846,16 +868,18 @@ fn sample_y_interior_batch_u8(
     #[cfg(target_arch = "x86_64")]
     if use_avx2 && w >= 8 {
         // SAFETY: `use_avx2` is set via runtime `is_x86_feature_detected!("avx2")`, and
-        // caller proved every `(xs[k] >> 16, ys[k] >> 16)` has `(ix + 1 < sw, iy + 1 < sh)`.
-        return unsafe { sample_y_interior_avx2(src, sw, xs, ys, w, out) };
+        // caller proved every `(xs[k] >> 16, ys[k] >> 16)` has `(ix + 1 < sw, iy + 1 < sh)`
+        // with `src.len() >= (sh - 1) * stride + sw`.
+        return unsafe { sample_y_interior_avx2(src, stride, xs, ys, w, out) };
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = use_avx2;
 
     #[cfg(target_arch = "aarch64")]
     if w >= 4 {
-        // SAFETY: NEON is mandatory on aarch64 and caller proved interior bounds for `xs[..w], ys[..w]`.
-        return unsafe { sample_y_interior_neon(src, sw, xs, ys, w, out) };
+        // SAFETY: NEON is mandatory on aarch64 and caller proved interior bounds for `xs[..w], ys[..w]`
+        // with `src.len() >= (sh - 1) * stride + sw`.
+        return unsafe { sample_y_interior_neon(src, stride, xs, ys, w, out) };
     }
 
     let mut row_ymin = 255i32;
@@ -865,12 +889,12 @@ fn sample_y_interior_batch_u8(
         let iy = (ys[i] >> 16) as usize;
         let fx = (xs[i] >> 8) & 255;
         let fy = (ys[i] >> 8) & 255;
-        let base = iy * sw + ix;
+        let base = iy * stride + ix;
         let v = bilerp_i32(
             i32::from(src[base]),
             i32::from(src[base + 1]),
-            i32::from(src[base + sw]),
-            i32::from(src[base + sw + 1]),
+            i32::from(src[base + stride]),
+            i32::from(src[base + stride + 1]),
             fx,
             fy,
         );
@@ -911,7 +935,7 @@ unsafe fn hmax_i32_avx2(v: std::arch::x86_64::__m256i) -> i32 {
 #[target_feature(enable = "avx2")]
 unsafe fn sample_y_interior_avx2(
     src: &[u8],
-    sw: usize,
+    stride: usize,
     xs: &[i32; 16],
     ys: &[i32; 16],
     w: usize,
@@ -932,12 +956,12 @@ unsafe fn sample_y_interior_avx2(
         for k in 0..8 {
             let ix = (xs[offset + k] >> 16) as usize;
             let iy = (ys[offset + k] >> 16) as usize;
-            let base = iy * sw + ix;
-            // SAFETY: interior proof guarantees `base + 1 < src.len()` and `base + sw + 1 < src.len()`.
+            let base = iy * stride + ix;
+            // SAFETY: interior proof guarantees `base + 1 < src.len()` and `base + stride + 1 < src.len()`.
             unsafe {
                 top_pairs[k] = i32::from(std::ptr::read_unaligned(src_ptr.add(base) as *const u16));
                 bot_pairs[k] = i32::from(std::ptr::read_unaligned(
-                    src_ptr.add(base + sw) as *const u16
+                    src_ptr.add(base + stride) as *const u16
                 ));
             }
         }
@@ -989,12 +1013,12 @@ unsafe fn sample_y_interior_avx2(
         let iy = (ys[i] >> 16) as usize;
         let fx = (xs[i] >> 8) & 255;
         let fy = (ys[i] >> 8) & 255;
-        let base = iy * sw + ix;
+        let base = iy * stride + ix;
         let v = bilerp_i32(
             i32::from(src[base]),
             i32::from(src[base + 1]),
-            i32::from(src[base + sw]),
-            i32::from(src[base + sw + 1]),
+            i32::from(src[base + stride]),
+            i32::from(src[base + stride + 1]),
             fx,
             fy,
         );
@@ -1009,7 +1033,7 @@ unsafe fn sample_y_interior_avx2(
 #[target_feature(enable = "neon")]
 unsafe fn sample_y_interior_neon(
     src: &[u8],
-    sw: usize,
+    stride: usize,
     xs: &[i32; 16],
     ys: &[i32; 16],
     w: usize,
@@ -1027,12 +1051,12 @@ unsafe fn sample_y_interior_neon(
         let mut tp_arr = [0i32; 4];
         let mut bp_arr = [0i32; 4];
         for k in 0..4 {
-            let base = (ys[offset + k] >> 16) as usize * sw + (xs[offset + k] >> 16) as usize;
-            // SAFETY: interior proof guarantees `base + 1 < src.len()` and `base + sw + 1 < src.len()`.
+            let base = (ys[offset + k] >> 16) as usize * stride + (xs[offset + k] >> 16) as usize;
+            // SAFETY: interior proof guarantees `base + 1 < src.len()` and `base + stride + 1 < src.len()`.
             unsafe {
                 tp_arr[k] = i32::from(std::ptr::read_unaligned(src_ptr.add(base) as *const u16));
                 bp_arr[k] = i32::from(std::ptr::read_unaligned(
-                    src_ptr.add(base + sw) as *const u16
+                    src_ptr.add(base + stride) as *const u16
                 ));
             }
         }
@@ -1072,12 +1096,12 @@ unsafe fn sample_y_interior_neon(
         let iy = (ys[i] >> 16) as usize;
         let fx = (xs[i] >> 8) & 255;
         let fy = (ys[i] >> 8) & 255;
-        let base = iy * sw + ix;
+        let base = iy * stride + ix;
         let v = bilerp_i32(
             i32::from(src[base]),
             i32::from(src[base + 1]),
-            i32::from(src[base + sw]),
-            i32::from(src[base + sw + 1]),
+            i32::from(src[base + stride]),
+            i32::from(src[base + stride + 1]),
             fx,
             fy,
         );
@@ -1094,7 +1118,7 @@ unsafe fn sample_y_interior_neon(
 #[inline]
 fn sample_y_rgss4_interior_batch_u8(
     src: &[u8],
-    sw: usize,
+    stride: usize,
     xs: &[i32; 16],
     ys: &[i32; 16],
     w: usize,
@@ -1105,16 +1129,18 @@ fn sample_y_rgss4_interior_batch_u8(
     #[cfg(target_arch = "x86_64")]
     if use_avx2 && w >= 8 {
         // SAFETY: `use_avx2` verified via `is_x86_feature_detected!("avx2")` and caller
-        // proved every `(xs[i] + ox, ys[i] + oy)` is strictly interior (`ix + 1 < sw`, `iy + 1 < sh`).
-        return unsafe { sample_y_rgss4_interior_avx2(src, sw, xs, ys, w, taps, out) };
+        // proved every `(xs[i] + ox, ys[i] + oy)` is strictly interior (`ix + 1 < sw`, `iy + 1 < sh`)
+        // with `src.len() >= (sh - 1) * stride + sw`.
+        return unsafe { sample_y_rgss4_interior_avx2(src, stride, xs, ys, w, taps, out) };
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = use_avx2;
 
     #[cfg(target_arch = "aarch64")]
     if w >= 4 {
-        // SAFETY: NEON is mandatory on aarch64 and caller proved interior bounds for all 4 taps.
-        return unsafe { sample_y_rgss4_interior_neon(src, sw, xs, ys, w, taps, out) };
+        // SAFETY: NEON is mandatory on aarch64 and caller proved interior bounds for all 4 taps
+        // with `src.len() >= (sh - 1) * stride + sw`.
+        return unsafe { sample_y_rgss4_interior_neon(src, stride, xs, ys, w, taps, out) };
     }
 
     let mut row_ymin = 255i32;
@@ -1128,12 +1154,12 @@ fn sample_y_rgss4_interior_batch_u8(
             let iy = (ty >> 16) as usize;
             let fx = (tx >> 8) & 255;
             let fy = (ty >> 8) & 255;
-            let base = iy * sw + ix;
+            let base = iy * stride + ix;
             let v = bilerp_i32(
                 i32::from(src[base]),
                 i32::from(src[base + 1]),
-                i32::from(src[base + sw]),
-                i32::from(src[base + sw + 1]),
+                i32::from(src[base + stride]),
+                i32::from(src[base + stride + 1]),
                 fx,
                 fy,
             );
@@ -1151,7 +1177,7 @@ fn sample_y_rgss4_interior_batch_u8(
 #[allow(clippy::too_many_arguments)]
 unsafe fn sample_y_rgss4_interior_avx2(
     src: &[u8],
-    sw: usize,
+    stride: usize,
     xs: &[i32; 16],
     ys: &[i32; 16],
     w: usize,
@@ -1180,11 +1206,11 @@ unsafe fn sample_y_rgss4_interior_avx2(
                 for k in 0..8 {
                     let tx = xs[offset + k] + ox;
                     let ty = ys[offset + k] + oy;
-                    let base = (ty >> 16) as usize * sw + (tx >> 16) as usize;
+                    let base = (ty >> 16) as usize * stride + (tx >> 16) as usize;
                     top_pairs[k] =
                         i32::from(std::ptr::read_unaligned(src_ptr.add(base) as *const u16));
                     bot_pairs[k] = i32::from(std::ptr::read_unaligned(
-                        src_ptr.add(base + sw) as *const u16
+                        src_ptr.add(base + stride) as *const u16
                     ));
                 }
                 let xv = _mm256_add_epi32(xbase, _mm256_set1_epi32(ox));
@@ -1238,12 +1264,12 @@ unsafe fn sample_y_rgss4_interior_avx2(
         for (ox, oy) in taps {
             let tx = xs[i] + ox;
             let ty = ys[i] + oy;
-            let base = (ty >> 16) as usize * sw + (tx >> 16) as usize;
+            let base = (ty >> 16) as usize * stride + (tx >> 16) as usize;
             let v = bilerp_i32(
                 i32::from(src[base]),
                 i32::from(src[base + 1]),
-                i32::from(src[base + sw]),
-                i32::from(src[base + sw + 1]),
+                i32::from(src[base + stride]),
+                i32::from(src[base + stride + 1]),
                 (tx >> 8) & 255,
                 (ty >> 8) & 255,
             );
@@ -1261,7 +1287,7 @@ unsafe fn sample_y_rgss4_interior_avx2(
 #[allow(clippy::too_many_arguments)]
 unsafe fn sample_y_rgss4_interior_neon(
     src: &[u8],
-    sw: usize,
+    stride: usize,
     xs: &[i32; 16],
     ys: &[i32; 16],
     w: usize,
@@ -1288,11 +1314,11 @@ unsafe fn sample_y_rgss4_interior_neon(
                 for k in 0..4 {
                     let tx = xs[offset + k] + ox;
                     let ty = ys[offset + k] + oy;
-                    let base = (ty >> 16) as usize * sw + (tx >> 16) as usize;
+                    let base = (ty >> 16) as usize * stride + (tx >> 16) as usize;
                     tp_arr[k] =
                         i32::from(std::ptr::read_unaligned(src_ptr.add(base) as *const u16));
                     bp_arr[k] = i32::from(std::ptr::read_unaligned(
-                        src_ptr.add(base + sw) as *const u16
+                        src_ptr.add(base + stride) as *const u16
                     ));
                 }
                 let xv = vaddq_s32(xbase, vdupq_n_s32(ox));
@@ -1332,12 +1358,12 @@ unsafe fn sample_y_rgss4_interior_neon(
         for (ox, oy) in taps {
             let tx = xs[i] + ox;
             let ty = ys[i] + oy;
-            let base = (ty >> 16) as usize * sw + (tx >> 16) as usize;
+            let base = (ty >> 16) as usize * stride + (tx >> 16) as usize;
             let v = bilerp_i32(
                 i32::from(src[base]),
                 i32::from(src[base + 1]),
-                i32::from(src[base + sw]),
-                i32::from(src[base + sw + 1]),
+                i32::from(src[base + stride]),
+                i32::from(src[base + stride + 1]),
                 (tx >> 8) & 255,
                 (ty >> 8) & 255,
             );
@@ -1424,7 +1450,17 @@ fn sample_uv_row16_interior_u8(
             FastSourcePlanes::Nv12(p) => {
                 // SAFETY: `use_avx2` verified and caller proved interior chroma bounds for `0..w`.
                 return unsafe {
-                    sample_nv12_uv_row16_avx2(p[stream].uv, sw, xs, ys, ox, oy, w, cb_out, cr_out)
+                    sample_nv12_uv_row16_avx2(
+                        p[stream].uv,
+                        p[stream].uv_stride,
+                        xs,
+                        ys,
+                        ox,
+                        oy,
+                        w,
+                        cb_out,
+                        cr_out,
+                    )
                 };
             }
             FastSourcePlanes::P010(_) => {}
@@ -1449,7 +1485,17 @@ fn sample_uv_row16_interior_u8(
             FastSourcePlanes::Nv12(p) => {
                 // SAFETY: NEON is mandatory on aarch64 and caller proved interior chroma bounds.
                 return unsafe {
-                    sample_nv12_uv_row16_neon(p[stream].uv, sw, xs, ys, ox, oy, w, cb_out, cr_out)
+                    sample_nv12_uv_row16_neon(
+                        p[stream].uv,
+                        p[stream].uv_stride,
+                        xs,
+                        ys,
+                        ox,
+                        oy,
+                        w,
+                        cb_out,
+                        cr_out,
+                    )
                 };
             }
             FastSourcePlanes::P010(_) => {}
@@ -2699,7 +2745,7 @@ fn render_single_direct_1tap(
     let inv_hm1 = if h_u > 1 { 1.0 / (h_u - 1) as f64 } else { 0.0 };
     let luma_box = pm.interior_luma_fp;
     let chroma_box = pm.interior_chroma_fp;
-    let y_src = ctx.sources.y_slice_u8(pm.stream);
+    let (y_src, y_stride) = ctx.sources.y_slice_and_stride_u8(pm.stream, sw);
     let src_full = ctx.delivery_color.full_range;
     let cx0 = x0_u / 2;
     let cw = w_u / 2;
@@ -2737,7 +2783,7 @@ fn render_single_direct_1tap(
         let (y0_min, y0_max) = {
             let y_row0 = &mut stripe.y_plane[y_row0_off..y_row0_off + w_u];
             if interior0 {
-                sample_y_interior_batch_u8(y_src, sw, &xs0, &ys0, w_u, y_row0, ctx.use_avx2)
+                sample_y_interior_batch_u8(y_src, y_stride, &xs0, &ys0, w_u, y_row0, ctx.use_avx2)
             } else {
                 let (mut mn, mut mx) = (255i32, 0i32);
                 for i in 0..w_u {
@@ -2757,7 +2803,7 @@ fn render_single_direct_1tap(
         let (y1_min, y1_max) = {
             let y_row1 = &mut stripe.y_plane[y_row1_off..y_row1_off + w_u];
             if interior1 {
-                sample_y_interior_batch_u8(y_src, sw, &xs1, &ys1, w_u, y_row1, ctx.use_avx2)
+                sample_y_interior_batch_u8(y_src, y_stride, &xs1, &ys1, w_u, y_row1, ctx.use_avx2)
             } else {
                 let (mut mn, mut mx) = (255i32, 0i32);
                 for i in 0..w_u {
@@ -3279,7 +3325,7 @@ fn render_single_direct_rgss(
     let lb = pm.interior_luma_fp;
     let cb_box = pm.interior_chroma_fp;
     let inv_hm1 = if h_u > 1 { 1.0 / (h_u - 1) as f64 } else { 0.0 };
-    let y_src = ctx.sources.y_slice_u8(pm.stream);
+    let (y_src, y_stride) = ctx.sources.y_slice_and_stride_u8(pm.stream, sw);
     let src_full = ctx.delivery_color.full_range;
     let cx0 = x0_u / 2;
     let cw = w_u / 2;
@@ -3362,7 +3408,7 @@ fn render_single_direct_rgss(
                 {
                     sample_y_rgss4_interior_batch_u8(
                         y_src,
-                        sw,
+                        y_stride,
                         &xs0,
                         &ys0,
                         w_u,
@@ -3374,7 +3420,15 @@ fn render_single_direct_rgss(
                 RowRgssTaps::Uniform(None)
                     if min_x0 >= lb[0] && max_x0 < lb[2] && min_y0 >= lb[1] && max_y0 < lb[3] =>
                 {
-                    sample_y_interior_batch_u8(y_src, sw, &xs0, &ys0, w_u, y_row0, ctx.use_avx2)
+                    sample_y_interior_batch_u8(
+                        y_src,
+                        y_stride,
+                        &xs0,
+                        &ys0,
+                        w_u,
+                        y_row0,
+                        ctx.use_avx2,
+                    )
                 }
                 _ => {
                     let (mut mn, mut mx) = (255i32, 0i32);
@@ -3404,7 +3458,7 @@ fn render_single_direct_rgss(
                 {
                     sample_y_rgss4_interior_batch_u8(
                         y_src,
-                        sw,
+                        y_stride,
                         &xs1,
                         &ys1,
                         w_u,
@@ -3416,7 +3470,15 @@ fn render_single_direct_rgss(
                 RowRgssTaps::Uniform(None)
                     if min_x1 >= lb[0] && max_x1 < lb[2] && min_y1 >= lb[1] && max_y1 < lb[3] =>
                 {
-                    sample_y_interior_batch_u8(y_src, sw, &xs1, &ys1, w_u, y_row1, ctx.use_avx2)
+                    sample_y_interior_batch_u8(
+                        y_src,
+                        y_stride,
+                        &xs1,
+                        &ys1,
+                        w_u,
+                        y_row1,
+                        ctx.use_avx2,
+                    )
                 }
                 _ => {
                     let (mut mn, mut mx) = (255i32, 0i32);
@@ -4552,10 +4614,11 @@ fn render_tile_rgb(
                         )
                     {
                         let sw = pm.stored_w as usize;
+                        let (y_src, y_stride) = ctx.sources.y_slice_and_stride_u8(pm.stream, sw);
                         let mut y_buf = [0u8; 16];
                         sample_y_interior_batch_u8(
-                            ctx.sources.y_slice_u8(pm.stream),
-                            sw,
+                            y_src,
+                            y_stride,
                             &xs,
                             &ys,
                             w_u,
@@ -5043,7 +5106,7 @@ fn render_single_fast_realtime(
     let inv_hm1 = if h_u > 1 { 1.0 / (h_u - 1) as f64 } else { 0.0 };
     let luma_box = pm.interior_luma_fp;
     let chroma_box = pm.interior_chroma_fp;
-    let y_src = ctx.sources.y_slice_u8(pm.stream);
+    let (y_src, y_stride) = ctx.sources.y_slice_and_stride_u8(pm.stream, sw);
     let cx0 = x0_u / 2;
     let cw = w_u / 2;
 
@@ -5078,7 +5141,7 @@ fn render_single_fast_realtime(
         let y_row0_off = (local_y0 + r0) * out_w + x0_u;
         let y_row0 = &mut stripe.y_plane[y_row0_off..y_row0_off + w_u];
         if interior0 {
-            sample_y_interior_fast_batch_u8(y_src, sw, &xs0, &ys0, w_u, y_row0, ctx.use_avx2);
+            sample_y_interior_fast_batch_u8(y_src, y_stride, &xs0, &ys0, w_u, y_row0, ctx.use_avx2);
         } else {
             for i in 0..w_u {
                 y_row0[i] = ctx
@@ -5091,7 +5154,7 @@ fn render_single_fast_realtime(
         let y_row1_off = (local_y0 + r1) * out_w + x0_u;
         let y_row1 = &mut stripe.y_plane[y_row1_off..y_row1_off + w_u];
         if interior1 {
-            sample_y_interior_fast_batch_u8(y_src, sw, &xs1, &ys1, w_u, y_row1, ctx.use_avx2);
+            sample_y_interior_fast_batch_u8(y_src, y_stride, &xs1, &ys1, w_u, y_row1, ctx.use_avx2);
         } else {
             for i in 0..w_u {
                 y_row1[i] = ctx
@@ -5483,7 +5546,7 @@ fn avg_i32(a: i32, b: i32) -> i32 {
 #[inline]
 fn sample_y_interior_fast_batch_u8(
     src: &[u8],
-    sw: usize,
+    stride: usize,
     xs: &[i32; 16],
     ys: &[i32; 16],
     w: usize,
@@ -5494,9 +5557,9 @@ fn sample_y_interior_fast_batch_u8(
     if use_avx2 && w >= 8 {
         // SAFETY: `use_avx2` is verified via runtime `is_x86_feature_detected!("avx2")`, and
         // caller proved every `(xs[k] >> 16, ys[k] >> 16)` has `(ix + 1 < sw, iy + 1 < sh)`
-        // with `w <= 16` and `out.len() >= w`.
+        // with `src.len() >= (sh - 1) * stride + sw`, `w <= 16`, and `out.len() >= w`.
         unsafe {
-            sample_y_interior_fast_avx2(src, sw, xs, ys, w, out);
+            sample_y_interior_fast_avx2(src, stride, xs, ys, w, out);
         }
         return;
     }
@@ -5506,9 +5569,9 @@ fn sample_y_interior_fast_batch_u8(
     #[cfg(target_arch = "aarch64")]
     if w >= 4 {
         // SAFETY: NEON is mandatory on aarch64 and caller proved interior bounds for `xs[..w], ys[..w]`
-        // with `w <= 16` and `out.len() >= w`.
+        // with `src.len() >= (sh - 1) * stride + sw`, `w <= 16`, and `out.len() >= w`.
         unsafe {
-            sample_y_interior_fast_neon(src, sw, xs, ys, w, out);
+            sample_y_interior_fast_neon(src, stride, xs, ys, w, out);
         }
         return;
     }
@@ -5518,12 +5581,12 @@ fn sample_y_interior_fast_batch_u8(
         let iy = (ys[i] >> 16) as usize;
         let fx = (xs[i] >> 8) & 255;
         let fy = (ys[i] >> 8) & 255;
-        let base = iy * sw + ix;
+        let base = iy * stride + ix;
         out[i] = bilerp_i32(
             i32::from(src[base]),
             i32::from(src[base + 1]),
-            i32::from(src[base + sw]),
-            i32::from(src[base + sw + 1]),
+            i32::from(src[base + stride]),
+            i32::from(src[base + stride + 1]),
             fx,
             fy,
         ) as u8;
@@ -5534,7 +5597,7 @@ fn sample_y_interior_fast_batch_u8(
 #[target_feature(enable = "avx2")]
 unsafe fn sample_y_interior_fast_avx2(
     src: &[u8],
-    sw: usize,
+    stride: usize,
     xs: &[i32; 16],
     ys: &[i32; 16],
     w: usize,
@@ -5553,12 +5616,12 @@ unsafe fn sample_y_interior_fast_avx2(
         for k in 0..8 {
             let ix = (xs[offset + k] >> 16) as usize;
             let iy = (ys[offset + k] >> 16) as usize;
-            let base = iy * sw + ix;
-            // SAFETY: interior proof guarantees `base + 1 < src.len()` and `base + sw + 1 < src.len()`.
+            let base = iy * stride + ix;
+            // SAFETY: interior proof guarantees `base + 1 < src.len()` and `base + stride + 1 < src.len()`.
             unsafe {
                 top_pairs[k] = i32::from(std::ptr::read_unaligned(src_ptr.add(base) as *const u16));
                 bot_pairs[k] = i32::from(std::ptr::read_unaligned(
-                    src_ptr.add(base + sw) as *const u16
+                    src_ptr.add(base + stride) as *const u16
                 ));
             }
         }
@@ -5607,12 +5670,12 @@ unsafe fn sample_y_interior_fast_avx2(
         let iy = (ys[i] >> 16) as usize;
         let fx = (xs[i] >> 8) & 255;
         let fy = (ys[i] >> 8) & 255;
-        let base = iy * sw + ix;
+        let base = iy * stride + ix;
         out[i] = bilerp_i32(
             i32::from(src[base]),
             i32::from(src[base + 1]),
-            i32::from(src[base + sw]),
-            i32::from(src[base + sw + 1]),
+            i32::from(src[base + stride]),
+            i32::from(src[base + stride + 1]),
             fx,
             fy,
         ) as u8;
@@ -5623,7 +5686,7 @@ unsafe fn sample_y_interior_fast_avx2(
 #[target_feature(enable = "neon")]
 unsafe fn sample_y_interior_fast_neon(
     src: &[u8],
-    sw: usize,
+    stride: usize,
     xs: &[i32; 16],
     ys: &[i32; 16],
     w: usize,
@@ -5639,12 +5702,12 @@ unsafe fn sample_y_interior_fast_neon(
         let mut tp_arr = [0i32; 4];
         let mut bp_arr = [0i32; 4];
         for k in 0..4 {
-            let base = (ys[offset + k] >> 16) as usize * sw + (xs[offset + k] >> 16) as usize;
-            // SAFETY: interior proof guarantees `base + 1 < src.len()` and `base + sw + 1 < src.len()`.
+            let base = (ys[offset + k] >> 16) as usize * stride + (xs[offset + k] >> 16) as usize;
+            // SAFETY: interior proof guarantees `base + 1 < src.len()` and `base + stride + 1 < src.len()`.
             unsafe {
                 tp_arr[k] = i32::from(std::ptr::read_unaligned(src_ptr.add(base) as *const u16));
                 bp_arr[k] = i32::from(std::ptr::read_unaligned(
-                    src_ptr.add(base + sw) as *const u16
+                    src_ptr.add(base + stride) as *const u16
                 ));
             }
         }
@@ -5681,12 +5744,12 @@ unsafe fn sample_y_interior_fast_neon(
         let iy = (ys[i] >> 16) as usize;
         let fx = (xs[i] >> 8) & 255;
         let fy = (ys[i] >> 8) & 255;
-        let base = iy * sw + ix;
+        let base = iy * stride + ix;
         out[i] = bilerp_i32(
             i32::from(src[base]),
             i32::from(src[base + 1]),
-            i32::from(src[base + sw]),
-            i32::from(src[base + sw + 1]),
+            i32::from(src[base + stride]),
+            i32::from(src[base + stride + 1]),
             fx,
             fy,
         ) as u8;
@@ -5714,7 +5777,14 @@ fn sample_uv_halfres_interior_u8(
             FastSourcePlanes::Nv12(p) => {
                 // SAFETY: `use_avx2` verified, `cw == 8`, and caller proved interior chroma bounds.
                 unsafe {
-                    sample_nv12_uv_halfres_avx2(p[stream].uv, sw, mx, my, u_out, v_out);
+                    sample_nv12_uv_halfres_avx2(
+                        p[stream].uv,
+                        p[stream].uv_stride,
+                        mx,
+                        my,
+                        u_out,
+                        v_out,
+                    );
                 }
                 return;
             }
@@ -5739,7 +5809,15 @@ fn sample_uv_halfres_interior_u8(
                 // SAFETY: NEON is mandatory on aarch64 and caller proved interior chroma bounds
                 // for `0..cw` (`cw <= 8`).
                 unsafe {
-                    sample_nv12_uv_halfres_neon(p[stream].uv, sw, mx, my, cw, u_out, v_out);
+                    sample_nv12_uv_halfres_neon(
+                        p[stream].uv,
+                        p[stream].uv_stride,
+                        mx,
+                        my,
+                        cw,
+                        u_out,
+                        v_out,
+                    );
                 }
                 return;
             }

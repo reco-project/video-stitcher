@@ -632,9 +632,7 @@ impl CpuExecutor {
                     YuvSampleFormat::Unorm8,
                 )?;
                 for (p, &(cw, ch)) in planes.iter().zip(&self.stream_layout.stream_sizes) {
-                    let (w, h) = (cw as usize, ch as usize);
-                    check_plane(p.y.len(), w * h)?;
-                    check_plane(p.uv.len(), w * (h / 2))?;
+                    p.validate((cw, ch))?;
                 }
                 let source_color = YuvColor {
                     samples: YuvSampleFormat::Unorm8,
@@ -1082,7 +1080,7 @@ fn orient_uv(u: f64, v: f64, ori: u32) -> (f64, f64) {
     }
 }
 
-/// Render one tightly packed NV12 frame per physical stream through any [`SphericalMap`].
+/// Render one NV12 frame per physical stream through any [`SphericalMap`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stitch_chart_rgba(
     planes: &[Nv12Planes<'_>],
@@ -1106,9 +1104,7 @@ pub(crate) fn stitch_chart_rgba(
         YuvSampleFormat::Unorm8,
     )?;
     for (p, &(cw, ch)) in planes.iter().zip(&layout.stream_sizes) {
-        let (w, h) = (cw as usize, ch as usize);
-        check_plane(p.y.len(), w * h)?;
-        check_plane(p.uv.len(), w * (h / 2))?;
+        p.validate((cw, ch))?;
     }
     let samplers: Vec<_> = planes
         .iter()
@@ -1766,12 +1762,13 @@ fn bilerp(w: usize, h: usize, fx: f64, fy: f64, p: impl Fn(usize, usize) -> f64)
 fn sample_nv12(p: &Nv12Planes, cw: u32, ch: u32, u: f64, v: f64, conv: YuvToRgb) -> [f64; 3] {
     let (w, h) = (cw as usize, ch as usize);
     let (uw, uh) = (w / 2, h / 2);
+    let (ys, uvs) = (p.y_stride, p.uv_stride);
     let (ux, vy) = (u * uw as f64 - 0.5, v * uh as f64 - 0.5);
     let y = bilerp(w, h, u * w as f64 - 0.5, v * h as f64 - 0.5, |x, y| {
-        p.y[y * w + x] as f64
+        p.y[y * ys + x] as f64
     }) / 255.0;
-    let cb = bilerp(uw, uh, ux, vy, |x, y| p.uv[y * w + x * 2] as f64) / 255.0;
-    let cr = bilerp(uw, uh, ux, vy, |x, y| p.uv[y * w + x * 2 + 1] as f64) / 255.0;
+    let cb = bilerp(uw, uh, ux, vy, |x, y| p.uv[y * uvs + x * 2] as f64) / 255.0;
+    let cr = bilerp(uw, uh, ux, vy, |x, y| p.uv[y * uvs + x * 2 + 1] as f64) / 255.0;
     conv.convert(y, cb, cr)
 }
 
@@ -1821,7 +1818,7 @@ mod tests {
         let v: Vec<u8> = (0..16).map(|i| 230 - i * 9).collect();
         let uv: Vec<u8> = u.iter().zip(&v).flat_map(|(&a, &b)| [a, b]).collect();
         let (nv, yuv) = (
-            Nv12Planes { y: &y, uv: &uv },
+            Nv12Planes::packed(8, &y, &uv),
             Yuv420pPlanes {
                 y: &y,
                 u: &u,
@@ -1865,7 +1862,7 @@ mod tests {
             }
         }
         let rgba = stitch_chart_rgba(
-            &[Nv12Planes { y: &sy, uv: &suv }],
+            &[Nv12Planes::packed(64, &sy, &suv)],
             &layout,
             &[0],
             &cal,
@@ -1904,8 +1901,8 @@ mod tests {
         let uv0 = vec![96u8; 64 * 32];
         let uv1 = vec![160u8; 64 * 32];
         let planes = [
-            Nv12Planes { y: &y0, uv: &uv0 },
-            Nv12Planes { y: &y1, uv: &uv1 },
+            Nv12Planes::packed(64, &y0, &uv0),
+            Nv12Planes::packed(64, &y1, &uv1),
         ];
         let conv = YuvToRgb::new(YuvColor::default());
         let samplers: Vec<_> = planes
@@ -2167,11 +2164,7 @@ mod tests {
                         (128.0 + 40.0 * (j as f64 * 0.04 + phase).cos()).clamp(16.0, 240.0) as u8;
                 }
             }
-            Arc::new(Nv12Data {
-                size: (w, h),
-                y,
-                uv,
-            })
+            Arc::new(Nv12Data::new((w, h), y, uv).unwrap())
         };
 
         let check_case = |label: &str,
@@ -2277,32 +2270,40 @@ mod tests {
         let yuv_stereo = FrameSet::Yuv420p(vec![
             Arc::new(Yuv420pData {
                 size: (cw, ch),
-                y: f0.y.clone(),
-                u: f0.uv.iter().step_by(2).copied().collect(),
-                v: f0.uv.iter().skip(1).step_by(2).copied().collect(),
+                y: f0.y_plane().to_vec(),
+                u: f0.uv_plane().iter().step_by(2).copied().collect(),
+                v: f0.uv_plane().iter().skip(1).step_by(2).copied().collect(),
             }),
             Arc::new(Yuv420pData {
                 size: (cw, ch),
-                y: f1.y.clone(),
-                u: f1.uv.iter().step_by(2).copied().collect(),
-                v: f1.uv.iter().skip(1).step_by(2).copied().collect(),
+                y: f1.y_plane().to_vec(),
+                u: f1.uv_plane().iter().step_by(2).copied().collect(),
+                v: f1.uv_plane().iter().skip(1).step_by(2).copied().collect(),
             }),
         ]);
         let p010_stereo = FrameSet::P010(vec![
             Arc::new(P010Data {
                 size: (cw, ch),
-                y: f0.y.iter().map(|&b| (u16::from(b) << 8) & 0xFFC0).collect(),
+                y: f0
+                    .y_plane()
+                    .iter()
+                    .map(|&b| (u16::from(b) << 8) & 0xFFC0)
+                    .collect(),
                 uv: f0
-                    .uv
+                    .uv_plane()
                     .iter()
                     .map(|&b| (u16::from(b) << 8) & 0xFFC0)
                     .collect(),
             }),
             Arc::new(P010Data {
                 size: (cw, ch),
-                y: f1.y.iter().map(|&b| (u16::from(b) << 8) & 0xFFC0).collect(),
+                y: f1
+                    .y_plane()
+                    .iter()
+                    .map(|&b| (u16::from(b) << 8) & 0xFFC0)
+                    .collect(),
                 uv: f1
-                    .uv
+                    .uv_plane()
                     .iter()
                     .map(|&b| (u16::from(b) << 8) & 0xFFC0)
                     .collect(),
@@ -2655,16 +2656,14 @@ mod tests {
         // Stacked tiled stereo layout.
         let stacked_layout = StreamLayout::stacked_grid(cw, ch, 2, 1, 2).unwrap();
         let mut sy = Vec::with_capacity((cw * ch * 2) as usize);
-        sy.extend_from_slice(&f0.y);
-        sy.extend_from_slice(&f1.y);
+        sy.extend_from_slice(f0.y_plane());
+        sy.extend_from_slice(f1.y_plane());
         let mut suv = Vec::with_capacity((cw * ch) as usize);
-        suv.extend_from_slice(&f0.uv);
-        suv.extend_from_slice(&f1.uv);
-        let stacked_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (cw, ch * 2),
-            y: sy,
-            uv: suv,
-        })]);
+        suv.extend_from_slice(f0.uv_plane());
+        suv.extend_from_slice(f1.uv_plane());
+        let stacked_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((cw, ch * 2), sy, suv).unwrap(),
+        )]);
         let mut sexec = CpuExecutor::new(
             stereo_cal,
             ViewportSize {
@@ -2769,11 +2768,9 @@ mod tests {
             .map(|i| 32 + ((i * 7) % 180) as u8)
             .collect();
         let uv_mid = vec![128u8; (sw * (sh / 2)) as usize];
-        let stream_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (sw, sh),
-            y: y_grad,
-            uv: uv_mid,
-        })]);
+        let stream_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((sw, sh), y_grad, uv_mid).unwrap(),
+        )]);
         let mono_cyl_cal = Calibration::new(
             vec![Lens::flat(sw, sh)],
             Cylinder::symmetric_deg(120.0, 60.0),
@@ -2833,11 +2830,7 @@ mod tests {
                 px[0] = cb;
                 px[1] = cr;
             }
-            Arc::new(Nv12Data {
-                size: (w, h),
-                y: vec![yv; (w * h) as usize],
-                uv,
-            })
+            Arc::new(Nv12Data::new((w, h), vec![yv; (w * h) as usize], uv).unwrap())
         };
         let mut stereo_exec = CpuExecutor::new(
             stereo_cal,
@@ -2880,11 +2873,9 @@ mod tests {
             u: alt_uv.iter().step_by(2).copied().collect(),
             v: alt_uv.iter().skip(1).step_by(2).copied().collect(),
         })]);
-        let alt_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (cw, ch),
-            y: vec![40u8; (cw * ch) as usize],
-            uv: alt_uv,
-        })]);
+        let alt_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((cw, ch), vec![40u8; (cw * ch) as usize], alt_uv).unwrap(),
+        )]);
         let mut alt_exec = CpuExecutor::new(
             Calibration::new(
                 vec![Lens::flat(cw, ch)],
@@ -2952,11 +2943,9 @@ mod tests {
                 bw_y[r * cw as usize + c] = 235;
             }
         }
-        let bw_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (cw, ch),
-            y: bw_y,
-            uv: vec![128u8; (cw * (ch / 2)) as usize],
-        })]);
+        let bw_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((cw, ch), bw_y, vec![128u8; (cw * (ch / 2)) as usize]).unwrap(),
+        )]);
         let mut eq360_exec = CpuExecutor::new(
             Calibration::new(
                 vec![Lens::flat(cw, ch)],
@@ -2988,11 +2977,9 @@ mod tests {
         for r in 0..(ch / 2) as usize {
             h_edge_y[r * cw as usize..(r + 1) * cw as usize].fill(230);
         }
-        let h_edge_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (cw, ch),
-            y: h_edge_y,
-            uv: vec![128u8; (cw * (ch / 2)) as usize],
-        })]);
+        let h_edge_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((cw, ch), h_edge_y, vec![128u8; (cw * (ch / 2)) as usize]).unwrap(),
+        )]);
         let mut curv_exec = CpuExecutor::new(
             Calibration::new(
                 vec![Lens::flat(cw, ch)],
@@ -3072,11 +3059,9 @@ mod tests {
                 step_uv[idx + 1] = 128;
             }
         }
-        let step_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (tw, th),
-            y: vec![128u8; (tw * th) as usize],
-            uv: step_uv,
-        })]);
+        let step_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((tw, th), vec![128u8; (tw * th) as usize], step_uv).unwrap(),
+        )]);
         let eq_1to1 = Equirectangular {
             lon_min: -0.5,
             lon_max: 0.5,
@@ -3164,11 +3149,9 @@ mod tests {
                 bw_y[r * cw as usize + c] = 235;
             }
         }
-        let bw_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (cw, ch),
-            y: bw_y,
-            uv: vec![128u8; (cw * (ch / 2)) as usize],
-        })]);
+        let bw_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((cw, ch), bw_y, vec![128u8; (cw * (ch / 2)) as usize]).unwrap(),
+        )]);
         let tiled_360_layout = StreamLayout {
             stream_sizes: vec![(cw, ch)],
             cameras: vec![CameraBinding {
@@ -3216,11 +3199,9 @@ mod tests {
             px[0] = 128;
             px[1] = 170;
         }
-        let rgss_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (tw, th),
-            y: rgss_y,
-            uv: rgss_uv,
-        })]);
+        let rgss_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((tw, th), rgss_y, rgss_uv).unwrap(),
+        )]);
         let eq_box = Equirectangular {
             lon_min: -0.5,
             lon_max: 0.5,
@@ -3257,11 +3238,9 @@ mod tests {
                 v_oog_uv[r * tw as usize + c * 2 + 1] = cr;
             }
         }
-        let v_oog_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (tw, th),
-            y: vec![16u8; (tw * th) as usize],
-            uv: v_oog_uv,
-        })]);
+        let v_oog_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((tw, th), vec![16u8; (tw * th) as usize], v_oog_uv).unwrap(),
+        )]);
         let mut eq1to1_exec = CpuExecutor::new(
             Calibration::new(vec![Lens::flat(tw, th)], eq_box, Framing::default()),
             ViewportSize {
@@ -3292,11 +3271,9 @@ mod tests {
                 v_alt_uv[r * tw as usize + c * 2 + 1] = 128;
             }
         }
-        let v_alt_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (tw, th),
-            y: vec![128u8; (tw * th) as usize],
-            uv: v_alt_uv,
-        })]);
+        let v_alt_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((tw, th), vec![128u8; (tw * th) as usize], v_alt_uv).unwrap(),
+        )]);
         let (o_valt, f_valt) = check_nv12(
             "vertical-alternating-cb-rows",
             &mut eq1to1_exec,
@@ -3318,11 +3295,9 @@ mod tests {
                 cyl_y[r * cw as usize + c] = cy_pat[c % 4];
             }
         }
-        let cyl_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (cw, ch),
-            y: cyl_y,
-            uv: vec![128u8; (cw * (ch / 2)) as usize],
-        })]);
+        let cyl_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((cw, ch), cyl_y, vec![128u8; (cw * (ch / 2)) as usize]).unwrap(),
+        )]);
         let mut cyl_exec = CpuExecutor::new(
             Calibration::new(
                 vec![Lens::flat(cw, ch)],
@@ -3367,16 +3342,22 @@ mod tests {
         )
         .unwrap();
         let bw_stereo = FrameSet::Nv12(vec![
-            Arc::new(Nv12Data {
-                size: (cw, ch),
-                y: vec![16u8; (cw * ch) as usize],
-                uv: vec![128u8; (cw * (ch / 2)) as usize],
-            }),
-            Arc::new(Nv12Data {
-                size: (cw, ch),
-                y: vec![235u8; (cw * ch) as usize],
-                uv: vec![128u8; (cw * (ch / 2)) as usize],
-            }),
+            Arc::new(
+                Nv12Data::new(
+                    (cw, ch),
+                    vec![16u8; (cw * ch) as usize],
+                    vec![128u8; (cw * (ch / 2)) as usize],
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Nv12Data::new(
+                    (cw, ch),
+                    vec![235u8; (cw * ch) as usize],
+                    vec![128u8; (cw * (ch / 2)) as usize],
+                )
+                .unwrap(),
+            ),
         ]);
         check_nv12(
             "narrow-stereo-seam-near-axis",
@@ -3397,11 +3378,9 @@ mod tests {
                 alt_y1617[r * tw as usize + c] = if c % 2 == 0 { 16 } else { 17 };
             }
         }
-        let y1617_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (tw, th),
-            y: alt_y1617,
-            uv: vec![128u8; (tw * (th / 2)) as usize],
-        })]);
+        let y1617_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((tw, th), alt_y1617, vec![128u8; (tw * (th / 2)) as usize]).unwrap(),
+        )]);
         let half_px_lon = 0.5 * (eq_box.lon_max - eq_box.lon_min) / f64::from(tw);
         let mut grade_exec = CpuExecutor::new(
             Calibration::new(vec![Lens::flat(tw, th)], eq_box, Framing::default()),
@@ -3453,11 +3432,9 @@ mod tests {
                     pat_uv[r * tw as usize + c * 2 + 1] = 128;
                 }
             }
-            let pat_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-                size: (tw, th),
-                y: vec![128u8; (tw * th) as usize],
-                uv: pat_uv,
-            })]);
+            let pat_frame = FrameSet::Nv12(vec![Arc::new(
+                Nv12Data::new((tw, th), vec![128u8; (tw * th) as usize], pat_uv).unwrap(),
+            )]);
             let (o_pat, f_pat) = check_nv12(
                 &format!("tile-invariant-cb-start-{start_c}"),
                 &mut eq1to1_exec,
@@ -3488,11 +3465,9 @@ mod tests {
             fw_y[r * 128] = 235;
             fw_y[r * 128 + 127] = 235;
         }
-        let fw_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (128, 128),
-            y: fw_y,
-            uv: vec![128u8; 128 * 64],
-        })]);
+        let fw_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((128, 128), fw_y, vec![128u8; 128 * 64]).unwrap(),
+        )]);
         let fw_layout = StreamLayout {
             stream_sizes: vec![(128, 128)],
             cameras: vec![CameraBinding {
@@ -3531,11 +3506,9 @@ mod tests {
                 odd_uv[r * hw as usize + c * 2 + 1] = if c % 5 == 3 { 240 } else { 128 };
             }
         }
-        let odd_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (hw, hh),
-            y: vec![16u8; (hw * hh) as usize],
-            uv: odd_uv,
-        })]);
+        let odd_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((hw, hh), vec![16u8; (hw * hh) as usize], odd_uv).unwrap(),
+        )]);
         let mut odd_exec = CpuExecutor::new(
             Calibration::new(vec![Lens::flat(hw, hh)], eq_box, Framing::default()),
             ViewportSize {
@@ -3566,11 +3539,9 @@ mod tests {
                 alt2_uv[r * w2 as usize + c * 2 + 1] = 128;
             }
         }
-        let alt2_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (w2, h2),
-            y: vec![128u8; (w2 * h2) as usize],
-            uv: alt2_uv,
-        })]);
+        let alt2_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((w2, h2), vec![128u8; (w2 * h2) as usize], alt2_uv).unwrap(),
+        )]);
         let mut alt2_exec = CpuExecutor::new(
             Calibration::new(vec![Lens::flat(w2, h2)], eq_box, Framing::default()),
             ViewportSize {
@@ -3612,11 +3583,9 @@ mod tests {
                 y7[r * sw7 as usize + c] = pat7[c % 4];
             }
         }
-        let cam7 = Arc::new(Nv12Data {
-            size: (sw7, sh7),
-            y: y7,
-            uv: vec![128u8; (sw7 * (sh7 / 2)) as usize],
-        });
+        let cam7 = Arc::new(
+            Nv12Data::new((sw7, sh7), y7, vec![128u8; (sw7 * (sh7 / 2)) as usize]).unwrap(),
+        );
         let mut seam_rgss_exec = CpuExecutor::new(
             seam_rgss_cal,
             ViewportSize {
@@ -3765,11 +3734,9 @@ mod tests {
                     y4[r * w4 as usize + src_start + dx] = 16;
                 }
             }
-            let h_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-                size: (w4, h4),
-                y: y4,
-                uv: halo_uv_base.clone(),
-            })]);
+            let h_frame = FrameSet::Nv12(vec![Arc::new(
+                Nv12Data::new((w4, h4), y4, halo_uv_base.clone()).unwrap(),
+            )]);
             let (o_h, f_h) = check_nv12(
                 &format!("rgss-left-halo-col-{stripe_out_col}"),
                 &mut halo_exec,
@@ -3831,11 +3798,14 @@ mod tests {
                 seam_alt_cb_uv[r * sw7 as usize + c * 2 + 1] = 128;
             }
         }
-        let seam_alt_cb_cam = Arc::new(Nv12Data {
-            size: (sw7, sh7),
-            y: vec![128u8; (sw7 * sh7) as usize],
-            uv: seam_alt_cb_uv,
-        });
+        let seam_alt_cb_cam = Arc::new(
+            Nv12Data::new(
+                (sw7, sh7),
+                vec![128u8; (sw7 * sh7) as usize],
+                seam_alt_cb_uv,
+            )
+            .unwrap(),
+        );
         let (o_scb, f_scb) = check_nv12(
             "seam-direct-6tap-alternating-cb",
             &mut seam_rgss_exec,
@@ -3861,11 +3831,9 @@ mod tests {
                 seam_oog_cr_uv[r * sw7 as usize + c * 2 + 1] = if c % 2 == 0 { 16 } else { 240 };
             }
         }
-        let seam_oog_cr_cam = Arc::new(Nv12Data {
-            size: (sw7, sh7),
-            y: vec![16u8; (sw7 * sh7) as usize],
-            uv: seam_oog_cr_uv,
-        });
+        let seam_oog_cr_cam = Arc::new(
+            Nv12Data::new((sw7, sh7), vec![16u8; (sw7 * sh7) as usize], seam_oog_cr_uv).unwrap(),
+        );
         let (o_scr, f_scr) = check_nv12(
             "seam-clipped-tile-boundary-halo-cr",
             &mut seam_rgss_exec,
@@ -3892,11 +3860,9 @@ mod tests {
                 uv4[r * tw as usize + c * 2 + 1] = 128;
             }
         }
-        let cb4_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (tw, th),
-            y: vec![128u8; (tw * th) as usize],
-            uv: uv4,
-        })]);
+        let cb4_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((tw, th), vec![128u8; (tw * th) as usize], uv4).unwrap(),
+        )]);
         let mut eq100_exec = CpuExecutor::new(
             Calibration::new(vec![Lens::flat(tw, th)], eq_box, Framing::default()),
             ViewportSize {
@@ -3943,11 +3909,9 @@ mod tests {
             px[0] = 80;
             px[1] = 176;
         }
-        let cropped_color_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (cw, ch),
-            y: vec![128u8; (cw * ch) as usize],
-            uv: cropped_uv,
-        })]);
+        let cropped_color_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((cw, ch), vec![128u8; (cw * ch) as usize], cropped_uv).unwrap(),
+        )]);
         let mut cropped_edge_exec = CpuExecutor::new(
             Calibration::new(
                 vec![Lens::flat(cw, ch)],
@@ -4005,16 +3969,12 @@ mod tests {
                 };
             }
         }
-        let hstripe_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (cw, ch),
-            y: hstripe_y,
-            uv: vec![128u8; (cw * (ch / 2)) as usize],
-        })]);
-        let checker_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (cw, ch),
-            y: checker_y,
-            uv: vec![128u8; (cw * (ch / 2)) as usize],
-        })]);
+        let hstripe_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((cw, ch), hstripe_y, vec![128u8; (cw * (ch / 2)) as usize]).unwrap(),
+        )]);
+        let checker_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((cw, ch), checker_y, vec![128u8; (cw * (ch / 2)) as usize]).unwrap(),
+        )]);
         let mut mono_curv_exec = CpuExecutor::new(
             Calibration::new(
                 vec![Lens::flat(cw, ch)],
@@ -4087,11 +4047,9 @@ mod tests {
         for r in 0..th as usize {
             edge_col_y[r * tw as usize] = 16;
         }
-        let edge_col_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (tw, th),
-            y: edge_col_y,
-            uv: vec![128u8; (tw * (th / 2)) as usize],
-        })]);
+        let edge_col_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((tw, th), edge_col_y, vec![128u8; (tw * (th / 2)) as usize]).unwrap(),
+        )]);
         let lon_shift = 0.500001 / f64::from(tw);
         let mut rgss_edge_exec = CpuExecutor::new(
             Calibration::new(vec![Lens::flat(tw, th)], eq_box, Framing::default()),
@@ -4133,11 +4091,9 @@ mod tests {
                 rnd_uv[r * tw as usize + c * 2 + 1] = 128;
             }
         }
-        let rnd_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (tw, th),
-            y: vec![128u8; (tw * th) as usize],
-            uv: rnd_uv,
-        })]);
+        let rnd_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((tw, th), vec![128u8; (tw * th) as usize], rnd_uv).unwrap(),
+        )]);
         let mut rnd_exec = CpuExecutor::new(
             Calibration::new(vec![Lens::flat(tw, th)], eq_box, Framing::default()),
             ViewportSize {
@@ -4223,11 +4179,14 @@ mod tests {
                 kb_y[r * kb_w as usize + c] = 224;
             }
         }
-        let kb_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (kb_w, kb_h),
-            y: kb_y,
-            uv: vec![128u8; (kb_w * (kb_h / 2)) as usize],
-        })]);
+        let kb_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new(
+                (kb_w, kb_h),
+                kb_y,
+                vec![128u8; (kb_w * (kb_h / 2)) as usize],
+            )
+            .unwrap(),
+        )]);
         let kb_lens = Lens::fisheye(
             kb_w,
             kb_h,
@@ -4276,11 +4235,14 @@ mod tests {
                 kbv_y[r * kb_w as usize + c] = 224;
             }
         }
-        let kbv_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (kb_w, kb_h),
-            y: kbv_y,
-            uv: vec![128u8; (kb_w * (kb_h / 2)) as usize],
-        })]);
+        let kbv_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new(
+                (kb_w, kb_h),
+                kbv_y,
+                vec![128u8; (kb_w * (kb_h / 2)) as usize],
+            )
+            .unwrap(),
+        )]);
         let kbv_lens = Lens::fisheye(
             kb_w,
             kb_h,
@@ -4331,11 +4293,9 @@ mod tests {
                 mix_uv[r * kb_w as usize + c * 2 + 1] = if c >= 185 { 60 } else { 190 };
             }
         }
-        let mix_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (kb_w, kb_h),
-            y: vec![128u8; (kb_w * kb_h) as usize],
-            uv: mix_uv,
-        })]);
+        let mix_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((kb_w, kb_h), vec![128u8; (kb_w * kb_h) as usize], mix_uv).unwrap(),
+        )]);
         let mix_lens = Lens::fisheye(
             kb_w,
             kb_h,
@@ -4479,11 +4439,14 @@ mod tests {
                 cyl_z_y[r * cyl_w as usize..(r + 1) * cyl_w as usize].fill(224);
             }
         }
-        let cyl_z_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (cyl_w, cyl_h),
-            y: cyl_z_y,
-            uv: vec![128u8; (cyl_w * (cyl_h / 2)) as usize],
-        })]);
+        let cyl_z_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new(
+                (cyl_w, cyl_h),
+                cyl_z_y,
+                vec![128u8; (cyl_w * (cyl_h / 2)) as usize],
+            )
+            .unwrap(),
+        )]);
         for (label, denom) in [
             ("high-zoom-cylinder-cubic-probe-128", 960.0_f64),
             ("high-zoom-cylinder-cubic-probe-112", 840.0_f64),
@@ -4542,11 +4505,14 @@ mod tests {
                 }
             }
         }
-        let rot_frame = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (rot_sw, rot_sh),
-            y: rot_y,
-            uv: vec![128u8; (rot_sw * (rot_sh / 2)) as usize],
-        })]);
+        let rot_frame = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new(
+                (rot_sw, rot_sh),
+                rot_y,
+                vec![128u8; (rot_sw * (rot_sh / 2)) as usize],
+            )
+            .unwrap(),
+        )]);
         let rot_lens = Lens::fisheye(8, 1024, 0.02, 500.0, 4.0, 512.0, [-80.0, 0.0, 0.0, 0.0]);
         let mut rot_exec = CpuExecutor::new(
             Calibration::new(vec![rot_lens], CameraRig::single(), Framing::default()),
@@ -4591,11 +4557,9 @@ mod tests {
                 seam_c_uv[r * kb_w as usize + c * 2 + 1] = v;
             }
         }
-        let seam_c_cam = Arc::new(Nv12Data {
-            size: (kb_w, kb_h),
-            y: vec![128u8; (kb_w * kb_h) as usize],
-            uv: seam_c_uv,
-        });
+        let seam_c_cam = Arc::new(
+            Nv12Data::new((kb_w, kb_h), vec![128u8; (kb_w * kb_h) as usize], seam_c_uv).unwrap(),
+        );
         let seam_c_lens = Lens::fisheye(
             kb_w,
             kb_h,
@@ -4667,24 +4631,20 @@ mod tests {
                     uv[r * w as usize + c * 2 + 1] = cr.round().clamp(40.0, 216.0) as u8;
                 }
             }
-            Nv12Data {
-                size: (w, h),
-                y,
-                uv,
-            }
+            Nv12Data::new((w, h), y, uv).unwrap()
         }
 
         fn nv12_to_yuv420p(src: &Nv12Data) -> Yuv420pData {
-            let (w, h) = (src.size.0 as usize, src.size.1 as usize);
+            let (w, h) = (src.size().0 as usize, src.size().1 as usize);
             let mut u = vec![0u8; (w / 2) * (h / 2)];
             let mut v = vec![0u8; (w / 2) * (h / 2)];
-            for (i, px) in src.uv.chunks_exact(2).enumerate() {
+            for (i, px) in src.uv_plane().chunks_exact(2).enumerate() {
                 u[i] = px[0];
                 v[i] = px[1];
             }
             Yuv420pData {
-                size: src.size,
-                y: src.y.clone(),
+                size: src.size(),
+                y: src.y_plane().to_vec(),
                 u,
                 v,
             }
@@ -5051,15 +5011,18 @@ mod tests {
             CameraRig::dual_yaw(60.0_f64.to_radians(), 0.08),
             Framing::default(),
         );
-        let cam = Arc::new(Nv12Data {
-            size: (cw, ch),
-            y: (0..(cw * ch) as usize)
-                .map(|i| (32 + ((i * 7) % 180)) as u8)
-                .collect(),
-            uv: (0..(cw * (ch / 2)) as usize)
-                .map(|i| (80 + ((i * 5) % 96)) as u8)
-                .collect(),
-        });
+        let cam = Arc::new(
+            Nv12Data::new(
+                (cw, ch),
+                (0..(cw * ch) as usize)
+                    .map(|i| (32 + ((i * 7) % 180)) as u8)
+                    .collect(),
+                (0..(cw * (ch / 2)) as usize)
+                    .map(|i| (80 + ((i * 5) % 96)) as u8)
+                    .collect(),
+            )
+            .unwrap(),
+        );
         let frames = FrameSet::Nv12(vec![cam.clone(), cam]);
 
         let mut executor = Executor::Cpu(Box::new(
@@ -5181,15 +5144,18 @@ mod tests {
             CameraRig::dual_yaw(60.0_f64.to_radians(), 0.08),
             Framing::default(),
         );
-        let cam = Arc::new(Nv12Data {
-            size: (cw, ch),
-            y: (0..(cw * ch) as usize)
-                .map(|i| (24 + ((i * 13) % 200)) as u8)
-                .collect(),
-            uv: (0..(cw * (ch / 2)) as usize)
-                .map(|i| (64 + ((i * 11) % 128)) as u8)
-                .collect(),
-        });
+        let cam = Arc::new(
+            Nv12Data::new(
+                (cw, ch),
+                (0..(cw * ch) as usize)
+                    .map(|i| (24 + ((i * 13) % 200)) as u8)
+                    .collect(),
+                (0..(cw * (ch / 2)) as usize)
+                    .map(|i| (64 + ((i * 11) % 128)) as u8)
+                    .collect(),
+            )
+            .unwrap(),
+        );
         let frames = FrameSet::Nv12(vec![cam.clone(), cam]);
 
         let mut exec = CpuExecutor::new(
@@ -5271,6 +5237,220 @@ mod tests {
             .unwrap();
             assert!(exec.worker_pool.is_none());
             assert_eq!(out1, out1_again);
+        }
+    }
+
+    #[test]
+    fn strided_external_nv12_matches_packed_bit_for_bit_across_all_cpu_paths() {
+        use crate::render::color::YuvMatrix;
+        use crate::source::{Nv12Data, Nv12PlaneBuffer};
+        use std::sync::Arc;
+
+        struct ExternalStridedNv12 {
+            size: (u32, u32),
+            y: Vec<u8>,
+            uv: Vec<u8>,
+            y_stride: usize,
+            uv_stride: usize,
+        }
+
+        impl Nv12PlaneBuffer for ExternalStridedNv12 {
+            fn size(&self) -> (u32, u32) {
+                self.size
+            }
+            fn y_plane(&self) -> &[u8] {
+                &self.y
+            }
+            fn uv_plane(&self) -> &[u8] {
+                &self.uv
+            }
+            fn y_stride(&self) -> usize {
+                self.y_stride
+            }
+            fn uv_stride(&self) -> usize {
+                self.uv_stride
+            }
+        }
+
+        let pad_plane =
+            |src: &[u8], row_bytes: usize, rows: usize, stride: usize, exact_min: bool| {
+                let len = if exact_min {
+                    (rows - 1) * stride + row_bytes
+                } else {
+                    rows * stride
+                };
+                // Fill every padding byte with non-zero sentinel junk so any stride bug flips output.
+                let mut dst: Vec<u8> = (0..len)
+                    .map(|i| match i % 4 {
+                        0 => 0xAA,
+                        1 => 0x55,
+                        2 => 0xFE,
+                        _ => 0x01,
+                    })
+                    .collect();
+                for r in 0..rows {
+                    dst[r * stride..r * stride + row_bytes]
+                        .copy_from_slice(&src[r * row_bytes..(r + 1) * row_bytes]);
+                }
+                dst
+            };
+
+        let (cw, ch) = (192u32, 108u32);
+        let (ow, oh) = (160u32, 90u32);
+        let lens = Lens::fisheye(
+            cw,
+            ch,
+            f64::from(cw) * 0.55,
+            f64::from(cw) * 0.55,
+            f64::from(cw) * 0.5,
+            f64::from(ch) * 0.5,
+            [0.0; 4],
+        );
+        let cal = Calibration::new(
+            vec![lens.clone(), lens],
+            crate::projection::CameraRig::dual_yaw(70.0_f64.to_radians(), 0.12),
+            Framing::default(),
+        );
+
+        let make_packed = |phase: usize| {
+            let mut y = vec![0u8; (cw * ch) as usize];
+            let mut uv = vec![0u8; (cw * (ch / 2)) as usize];
+            for r in 0..ch as usize {
+                for c in 0..cw as usize {
+                    y[r * cw as usize + c] =
+                        (24 + ((c * 3 + r * 5 + phase * 37 + ((c ^ r) & 15)) % 200)) as u8;
+                }
+            }
+            for r in 0..(ch / 2) as usize {
+                for c in 0..(cw / 2) as usize {
+                    uv[r * cw as usize + c * 2] = (48 + ((c * 7 + r * 3 + phase * 29) % 160)) as u8;
+                    uv[r * cw as usize + c * 2 + 1] =
+                        (208 - ((c * 5 + r * 9 + phase * 19) % 160)) as u8;
+                }
+            }
+            Nv12Data::new((cw, ch), y, uv).unwrap()
+        };
+
+        let packed_cams = [Arc::new(make_packed(0)), Arc::new(make_packed(1))];
+        let packed_frames = FrameSet::Nv12(packed_cams.to_vec());
+
+        // Test both 64/256-byte aligned full-row padding and exact-minimum (zero trailing padding)
+        // non-power-of-two strides.
+        let stride_cases = [
+            ("aligned-64-256", 256usize, 256usize, false),
+            (
+                "exact-min-unaligned",
+                cw as usize + 19,
+                cw as usize + 37,
+                true,
+            ),
+        ];
+        let poses = [
+            RenderPose {
+                yaw: 0.0,
+                pitch: 0.0,
+                fov_degrees: 95.0,
+            },
+            RenderPose {
+                yaw: 0.35,
+                pitch: -0.1,
+                fov_degrees: 55.0,
+            },
+        ];
+        let delivery_color = YuvColor::delivery(YuvMatrix::Bt709);
+        let delivery_bytes = (ow * oh * 3 / 2) as usize;
+
+        for (label, y_stride, uv_stride, exact_min) in stride_cases {
+            let ext_cams: Vec<Arc<Nv12Data>> = packed_cams
+                .iter()
+                .map(|src| {
+                    Arc::new(
+                        Nv12Data::from_external(ExternalStridedNv12 {
+                            size: (cw, ch),
+                            y: pad_plane(
+                                src.y_plane(),
+                                cw as usize,
+                                ch as usize,
+                                y_stride,
+                                exact_min,
+                            ),
+                            uv: pad_plane(
+                                src.uv_plane(),
+                                cw as usize,
+                                (ch / 2) as usize,
+                                uv_stride,
+                                exact_min,
+                            ),
+                            y_stride,
+                            uv_stride,
+                        })
+                        .unwrap(),
+                    )
+                })
+                .collect();
+            let ext_frames = FrameSet::Nv12(ext_cams.clone());
+
+            for graded in [false, true] {
+                let mut exec = CpuExecutor::new(
+                    cal.clone(),
+                    ViewportSize {
+                        width: ow,
+                        height: oh,
+                    },
+                    vec![(cw, ch); 2],
+                    false,
+                )
+                .unwrap();
+                if graded {
+                    exec.set_color_grade(ColorGrade {
+                        exposure_ev: 0.25,
+                        contrast: 0.15,
+                        saturation: 0.15,
+                        ..ColorGrade::IDENTITY
+                    })
+                    .unwrap();
+                }
+
+                for pose in poses {
+                    // 1. CpuExecutor::stitch (RGBA)
+                    let packed_planes: Vec<_> = packed_cams.iter().map(|c| c.as_planes()).collect();
+                    let ext_planes: Vec<_> = ext_cams.iter().map(|c| c.as_planes()).collect();
+                    let rgba_ref = exec.stitch(&packed_planes, pose).unwrap();
+                    let rgba_ext = exec.stitch(&ext_planes, pose).unwrap();
+                    assert_eq!(rgba_ref, rgba_ext, "{label} graded={graded} RGBA mismatch");
+
+                    // 2. Direct NV12 & YUV420P delivery across Reference and FastRealtime
+                    for quality in [CpuRenderQuality::Reference, CpuRenderQuality::FastRealtime] {
+                        exec.set_render_quality(quality);
+                        for fmt in [PixelFormat::Nv12, PixelFormat::Yuv420p] {
+                            let mut ref_out = vec![0u8; delivery_bytes];
+                            let mut ext_out = vec![0u8; delivery_bytes];
+                            exec.render_delivery_into(
+                                &packed_frames,
+                                pose,
+                                (ow, oh),
+                                delivery_color,
+                                fmt,
+                                &mut ref_out,
+                            )
+                            .unwrap();
+                            exec.render_delivery_into(
+                                &ext_frames,
+                                pose,
+                                (ow, oh),
+                                delivery_color,
+                                fmt,
+                                &mut ext_out,
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                ref_out, ext_out,
+                                "{label} graded={graded} quality={quality:?} fmt={fmt:?} mismatch"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -261,7 +261,7 @@ fn file_source_packet_ring_matches_single_cursor_across_segments_sync_and_bframe
     let extract_luma = |frame: &SourceFrame| -> (u8, u8) {
         match &frame.images {
             FrameSet::Yuv420p(cams) => (cams[0].y[0], cams[1].y[0]),
-            FrameSet::Nv12(cams) => (cams[0].y[0], cams[1].y[0]),
+            FrameSet::Nv12(cams) => (cams[0].y_plane()[0], cams[1].y_plane()[0]),
             _ => panic!("unexpected frame set variant"),
         }
     };
