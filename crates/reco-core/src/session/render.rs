@@ -75,6 +75,11 @@ impl Session {
                 gpu.flush_stitch_timestamps();
                 rgba
             }
+            Executor::Custom(custom) => {
+                let rgba = custom.stitch_frame_set(frames, pose)?;
+                let _ = self.record_host_stacked_replay(frames);
+                rgba
+            }
         };
         self.frame_count += 1;
         self.expire_finished_sinks();
@@ -87,12 +92,7 @@ impl Session {
         frames: &FrameSet,
         pose: RenderPose,
     ) -> Result<Vec<u8>, SessionError> {
-        #[allow(clippy::infallible_destructuring_match)]
-        let cpu = match &self.executor {
-            Executor::Cpu(cpu) => cpu,
-            #[cfg(feature = "gpu")]
-            Executor::Gpu(_) => unreachable!("routed from CPU arm"),
-        };
+        let cpu = self.executor.cpu().expect("routed from CPU arm");
         match frames {
             FrameSet::Yuv420p(cams) => {
                 let planes: Vec<Yuv420pPlanes<'_>> = cams.iter().map(|c| c.as_planes()).collect();
@@ -173,12 +173,25 @@ impl Session {
             return Ok(timing);
         }
 
-        frame
-            .validate_host_images(self.source_sizes())
-            .map_err(SessionError::Config)?;
+        self.validate_source_frame(frame)?;
         self.anchor_session_start();
+        let delivery_format = self.delivery_format();
         let (width, height) = self.delivery_dims();
-        let pixel_format = if !self.sinks.is_empty()
+        if let Some(sink) = self
+            .sinks
+            .iter()
+            .find(|s| s.expected_dims().is_some_and(|exp| exp != (width, height)))
+        {
+            let exp = sink.expected_dims().expect("matched Some above");
+            return Err(SessionError::Config(format!(
+                "delivery dimensions {width}x{height} do not match sink '{}' expected {}x{}",
+                sink.name(),
+                exp.0,
+                exp.1
+            )));
+        }
+        let pixel_format = if delivery_format == crate::sink::DeliveryFormat::Nv12
+            && !self.sinks.is_empty()
             && self
                 .sinks
                 .iter()
@@ -186,32 +199,40 @@ impl Session {
         {
             crate::sink::PixelFormat::Yuv420p
         } else {
-            crate::sink::PixelFormat::Nv12
+            delivery_format.pixel_format()
         };
-        let frame_len = crate::sink::DeliveryFormat::Nv12
-            .frame_bytes(width, height)
-            .ok_or_else(|| {
-                SessionError::Config(format!(
-                    "output dimensions {width}x{height} are invalid for 4:2:0 delivery"
-                ))
-            })?;
+        let frame_len = delivery_format.frame_bytes(width, height).ok_or_else(|| {
+            SessionError::Config(format!(
+                "output dimensions {width}x{height} are invalid for {delivery_format:?} delivery"
+            ))
+        })?;
+        let mut delivery_color = self.delivery_color;
+        delivery_color.samples = if pixel_format == crate::sink::PixelFormat::P010 {
+            crate::render::color::YuvSampleFormat::P010
+        } else {
+            crate::render::color::YuvSampleFormat::Unorm8
+        };
         let mut out = self.delivery_pool.checkout(frame_len);
         let stitch_t0 = Instant::now();
-        {
-            #[allow(clippy::infallible_destructuring_match)]
-            let cpu = match &mut self.executor {
-                Executor::Cpu(cpu) => cpu,
-                #[cfg(feature = "gpu")]
-                Executor::Gpu(_) => unreachable!("routed from CPU arm"),
-            };
-            cpu.render_delivery_into(
+        match &mut self.executor {
+            Executor::Cpu(cpu) => cpu.render_delivery_into(
                 frame,
                 pose,
                 (width, height),
-                self.delivery_color,
+                delivery_color,
                 pixel_format,
                 &mut out,
-            )?;
+            )?,
+            Executor::Custom(custom) => custom.render_delivery_into(
+                frame,
+                pose,
+                (width, height),
+                delivery_color,
+                pixel_format,
+                &mut out,
+            )?,
+            #[cfg(feature = "gpu")]
+            Executor::Gpu(_) => unreachable!("routed from non-GPU arm"),
         }
         let stitch = stitch_t0.elapsed();
         let sub = if self.sinks.is_empty() {
@@ -227,7 +248,11 @@ impl Session {
             };
             super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &owned)?
         };
-        let replay = self.record_host_stacked_replay(frame);
+        let replay = if frame.is_host() {
+            self.record_host_stacked_replay(frame)
+        } else {
+            Duration::ZERO
+        };
         self.frame_count += 1;
         Ok(FrameTiming {
             stitch,
@@ -432,7 +457,9 @@ impl Session {
             target_os = "ios",
             target_os = "windows"
         ))]
-        if let FrameSet::Native(native) = frame {
+        if let FrameSet::Native(native) = frame
+            && self.executor.gpu().is_some()
+        {
             let (lookahead, formats) = (self.lookahead_frames, self.gpu_pixel_formats.clone());
             let exec = self.gpu_exec();
             return exec

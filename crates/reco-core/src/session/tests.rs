@@ -15,6 +15,7 @@ use crate::detect::panner::{PanContext, Panner};
 use crate::detect::tracker::{TrackState, TrackedEntity, Tracker, WorldState};
 use crate::geometry::{CameraIndex, RenderPose, WorldPose};
 use crate::projection::{CameraRig, Cylinder};
+use crate::render::viewport::ViewportSize;
 use crate::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
 use crate::source::{
     CaptureTiming, FrameSet, FrameSource, Nv12Data, SourceError, SourceFrame, SourceInfo,
@@ -6014,5 +6015,443 @@ fn session_external_strided_nv12_source_matches_packed_and_releases_buffers() {
             6,
             "rot={rot} every external Nv12PlaneBuffer must drop on frame release"
         );
+    }
+}
+
+type MockRenderRecord = (RenderPose, (u32, u32), YuvColor, PixelFormat, bool);
+
+#[derive(Default)]
+struct MockCustomLog {
+    rendered: Vec<MockRenderRecord>,
+    resizes: Vec<(u32, u32)>,
+    calibrations_applied: usize,
+    stitches: usize,
+}
+
+struct MockCustomExecutor {
+    calib: Calibration,
+    viewport: ViewportSize,
+    layout: StreamLayout,
+    accepts_native: bool,
+    delivery: DeliveryFormat,
+    support_rgba_stitch: bool,
+    log: Arc<Mutex<MockCustomLog>>,
+}
+
+impl MockCustomExecutor {
+    fn new(accepts_native: bool) -> (Self, Arc<Mutex<MockCustomLog>>) {
+        let log = Arc::new(Mutex::new(MockCustomLog::default()));
+        let exec = Self {
+            calib: stereo_cal(),
+            viewport: vp(W, H),
+            layout: StreamLayout::separate(vec![(W, H); 2]),
+            accepts_native,
+            delivery: DeliveryFormat::Nv12,
+            support_rgba_stitch: false,
+            log: Arc::clone(&log),
+        };
+        (exec, log)
+    }
+}
+
+impl crate::stitch::CustomExecutor for MockCustomExecutor {
+    fn name(&self) -> &'static str {
+        "mock-custom"
+    }
+
+    fn calibration(&self) -> &Calibration {
+        &self.calib
+    }
+
+    fn viewport_size(&self) -> &ViewportSize {
+        &self.viewport
+    }
+
+    fn stream_layout(&self) -> &StreamLayout {
+        &self.layout
+    }
+
+    fn resize(&mut self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        self.viewport = ViewportSize { width, height };
+        self.log.lock().unwrap().resizes.push((width, height));
+        true
+    }
+
+    fn apply_calibration(&mut self, calibration: Calibration) {
+        self.calib = calibration;
+        self.log.lock().unwrap().calibrations_applied += 1;
+    }
+
+    fn render_delivery_into(
+        &mut self,
+        frames: &FrameSet,
+        pose: RenderPose,
+        dims: (u32, u32),
+        color: YuvColor,
+        format: PixelFormat,
+        out: &mut [u8],
+    ) -> Result<(), StitchError> {
+        let is_native = !frames.is_host();
+        let mut log = self.log.lock().unwrap();
+        let idx = log.rendered.len() as u8;
+        log.rendered.push((pose, dims, color, format, is_native));
+        out.fill(0x40u8.wrapping_add(idx));
+        Ok(())
+    }
+
+    fn stitch(
+        &mut self,
+        planes: &[crate::render::planes::Nv12Planes<'_>],
+        _pose: RenderPose,
+    ) -> Result<Vec<u8>, StitchError> {
+        if !self.support_rgba_stitch {
+            return Err(StitchError::InvalidConfig(
+                "mock RGBA stitch disabled".into(),
+            ));
+        }
+        self.log.lock().unwrap().stitches += 1;
+        let fill = planes
+            .first()
+            .and_then(|p| p.y.first().copied())
+            .unwrap_or(0);
+        let len = (self.viewport.width * self.viewport.height * 4) as usize;
+        Ok(vec![fill; len])
+    }
+
+    fn accepts_native_frames(&self) -> bool {
+        self.accepts_native
+    }
+
+    fn delivery_format(&self) -> DeliveryFormat {
+        self.delivery
+    }
+}
+
+#[test]
+fn custom_executor_run_end_to_end_with_panner_sink_and_telemetry() {
+    let (mock, log) = MockCustomExecutor::new(false);
+    let mut exec = Executor::Custom(Box::new(mock));
+    assert_eq!(exec.name(), "mock-custom");
+    assert!(exec.cpu().is_none());
+    assert!(exec.custom().is_some());
+    assert!(
+        exec.custom()
+            .unwrap()
+            .downcast_ref::<MockCustomExecutor>()
+            .is_some()
+    );
+    assert!(
+        exec.custom_mut()
+            .unwrap()
+            .downcast_mut::<MockCustomExecutor>()
+            .is_some()
+    );
+
+    let mut session = Session::with_executor(exec);
+    session.set_constrained_look(false);
+    let target_pose = WorldPose {
+        yaw: 0.25,
+        pitch: -0.05,
+        fov_degrees: 65.0,
+    };
+    let (panner, pan_stats) = TestPanner::new(target_pose);
+    session.set_panner(Box::new(panner));
+    session.set_lookahead(2, usize::MAX);
+
+    let (cap, fin) = attach_sink(&mut session, "custom-sink", SinkOptions::inline_lossy());
+    let snapshots = Arc::new(Mutex::new(Vec::<TelemetrySnapshot>::new()));
+    struct CaptureTelemetry(Arc<Mutex<Vec<TelemetrySnapshot>>>);
+    impl TelemetrySink for CaptureTelemetry {
+        fn on_snapshot(&mut self, snapshot: &TelemetrySnapshot) {
+            self.0.lock().unwrap().push(snapshot.clone());
+        }
+    }
+    session.set_telemetry_sink(Box::new(CaptureTelemetry(Arc::clone(&snapshots))), 2);
+
+    let frames: Vec<SourceFrame> = (0..5)
+        .map(|i| {
+            sf(
+                yuv_frame(&[40 + i, 80 + i], false),
+                Some(i as i64 * 33_333),
+                None,
+            )
+        })
+        .collect();
+    let res = run_all(&mut session, frames).unwrap();
+    session.finish().unwrap();
+
+    assert_eq!(res.completion, RunCompletion::Completed);
+    assert_eq!(res.frames_processed, 5);
+    assert_eq!(fin.load(Ordering::Relaxed), 1);
+    assert_eq!(pan_stats.updates.load(Ordering::Relaxed), 5);
+    assert_eq!(pan_stats.futures.lock().unwrap()[0], 2);
+
+    let delivered = cap.lock().unwrap();
+    assert_eq!(delivered.len(), 5);
+    let expected_len = DeliveryFormat::Nv12.frame_bytes(W, H).unwrap();
+    for (i, (bytes, dims, pts)) in delivered.iter().enumerate() {
+        assert_eq!(*dims, (W, H));
+        assert_eq!(*pts, Some(i as i64 * 33_333));
+        assert_eq!(bytes.len(), expected_len);
+        assert!(bytes.iter().all(|&b| b == 0x40 + i as u8));
+    }
+
+    let rendered = &log.lock().unwrap().rendered;
+    assert_eq!(rendered.len(), 5);
+    let expected_render_pose = stereo_cal().world_to_render_pose(target_pose);
+    for &(pose, dims, color, fmt, is_native) in rendered {
+        assert!((pose.yaw - expected_render_pose.yaw).abs() < 1e-5);
+        assert!((pose.pitch - expected_render_pose.pitch).abs() < 1e-5);
+        assert!((pose.fov_degrees - expected_render_pose.fov_degrees).abs() < 1e-5);
+        assert_eq!(dims, (W, H));
+        assert_eq!(color.samples, crate::render::color::YuvSampleFormat::Unorm8);
+        assert_eq!(fmt, PixelFormat::Nv12);
+        assert!(!is_native);
+    }
+
+    let report = session.export_report();
+    assert_eq!(report.frames_rendered, 5);
+    assert!(!snapshots.lock().unwrap().is_empty());
+}
+
+#[test]
+fn custom_executor_render_frame_submit_frame_and_defaults() {
+    let (mut mock, log) = MockCustomExecutor::new(false);
+    mock.support_rgba_stitch = true;
+    let mut session = Session::with_executor(Executor::Custom(Box::new(mock)));
+    session.set_constrained_look(false);
+
+    // Default optional capability checks.
+    assert!(session.set_color_grade(ColorGrade::IDENTITY).is_ok());
+    assert!(
+        session
+            .set_color_grade(ColorGrade {
+                exposure_ev: 0.5,
+                ..ColorGrade::IDENTITY
+            })
+            .is_err()
+    );
+    assert!(
+        session
+            .set_color_grade_mode(ColorGradeMode::Static(ColorGrade::IDENTITY))
+            .is_ok()
+    );
+    assert!(session.set_color_grade_mode(ColorGradeMode::Auto).is_err());
+    assert!(session.set_camera_rotations(&[0, 0]).is_ok());
+    assert!(session.set_camera_rotations(&[90, 0]).is_err());
+    assert!(session.set_camera_rotations(&[0]).is_err());
+    assert!(session.set_output_chart_override(None).is_ok());
+    assert!(
+        session
+            .set_output_chart_override(Some(crate::projection::SphericalMap::Equirectangular(
+                crate::projection::Equirectangular::default(),
+            )))
+            .is_err()
+    );
+
+    // render_frame delivers through CustomExecutor::render_delivery_into.
+    let (cap, fin) = attach_sink(&mut session, "direct", SinkOptions::inline_lossy());
+    let pose = rp(0.15, -0.04, 72.0);
+    let frame_nv12 = yuv_frame(&[99, 120], true);
+    session.render_frame(&frame_nv12, pose, Some(1000)).unwrap();
+    assert_eq!(cap.lock().unwrap().len(), 1);
+    assert_eq!(cap.lock().unwrap()[0].2, Some(1000));
+
+    // submit_frame routes NV12 via default stitch_frame_set -> stitch, rejects Yuv420p by default.
+    let rgba = session.submit_frame(&frame_nv12, 1.0 / 30.0).unwrap();
+    assert_eq!(rgba.len(), (W * H * 4) as usize);
+    assert!(rgba.iter().all(|&b| b == 99));
+    assert_eq!(log.lock().unwrap().stitches, 1);
+
+    let frame_yuv = yuv_frame(&[50, 60], false);
+    assert!(matches!(
+        session.submit_frame(&frame_yuv, 1.0 / 30.0),
+        Err(SessionError::Executor(StitchError::InvalidConfig(_)))
+    ));
+
+    session.finish().unwrap();
+    assert_eq!(fin.load(Ordering::Relaxed), 1);
+
+    // P010 custom executor negotiates P010 delivery dimensions and pixel format.
+    let (mut p010_mock, p010_log) = MockCustomExecutor::new(false);
+    p010_mock.delivery = DeliveryFormat::P010;
+    let mut p010_session = Session::with_executor(Executor::Custom(Box::new(p010_mock)));
+    p010_session.set_constrained_look(false);
+    assert_eq!(p010_session.delivery_format(), DeliveryFormat::P010);
+    let (mut p010_sink, p010_cap, _) = TestSink::new("p010");
+    p010_sink.format = PixelFormat::P010;
+    p010_session
+        .add_sink(Box::new(p010_sink), SinkOptions::inline_lossy())
+        .unwrap();
+    p010_session
+        .render_frame(&frame_nv12, RenderPose::default(), Some(0))
+        .unwrap();
+    p010_session.finish().unwrap();
+    assert_eq!(
+        p010_cap.lock().unwrap()[0].0.len(),
+        DeliveryFormat::P010.frame_bytes(W, H).unwrap()
+    );
+    assert_eq!(
+        p010_log.lock().unwrap().rendered[0].2.samples,
+        crate::render::color::YuvSampleFormat::P010
+    );
+    assert_eq!(p010_log.lock().unwrap().rendered[0].3, PixelFormat::P010);
+}
+
+#[test]
+fn custom_executor_resize_and_update_calibration_propagate() {
+    let (mock, log) = MockCustomExecutor::new(false);
+    let mut session = Session::with_executor(Executor::Custom(Box::new(mock)));
+
+    // Zero dimensions rejected without mutating backend.
+    assert_eq!(session.resize(0, 32), None);
+    assert_eq!(session.resize(64, 0), None);
+    assert_eq!(session.output_dims(), (W, H));
+    assert!(log.lock().unwrap().resizes.is_empty());
+
+    // Valid resize propagates to backend and updates session output/delivery dims.
+    assert_eq!(session.resize(64, 32), Some((64, 32)));
+    assert_eq!(session.output_dims(), (64, 32));
+    assert_eq!(session.delivery_dims(), (64, 32));
+    assert_eq!(log.lock().unwrap().resizes, vec![(64, 32)]);
+
+    // Live calibration update propagates to backend.
+    let mut updated = stereo_cal();
+    updated.framing.yaw = 0.35;
+    session.update_calibration(updated.clone()).unwrap();
+    assert_eq!(session.calibration().framing.yaw, 0.35);
+    assert_eq!(log.lock().unwrap().calibrations_applied, 1);
+
+    // Incompatible calibration (changed lens dimensions) is rejected without calling apply_calibration.
+    let mut incompatible = updated;
+    incompatible.lenses[0] = Lens::flat(W * 2, H * 2);
+    assert!(matches!(
+        session.update_calibration(incompatible),
+        Err(SessionError::CalibrationRequiresRebuild(_))
+    ));
+    assert_eq!(log.lock().unwrap().calibrations_applied, 1);
+}
+
+#[test]
+fn custom_executor_native_frame_acceptance_and_rejection() {
+    // accepts_native_frames() == false rejects gpu_resident sources.
+    let (mock_host, _) = MockCustomExecutor::new(false);
+    let mut host_session = Session::with_executor(Executor::Custom(Box::new(mock_host)));
+    host_session.set_constrained_look(false);
+    let mut gpu_src = TestSource::stereo(1);
+    gpu_src.gpu_resident = true;
+    assert!(matches!(
+        host_session.run(&mut gpu_src, 1, &AtomicBool::new(false), None),
+        Err(SessionError::Config(_))
+    ));
+
+    // accepts_native_frames() == true accepts gpu_resident sources.
+    let (mock_native, native_log) = MockCustomExecutor::new(true);
+    let mut native_session = Session::with_executor(Executor::Custom(Box::new(mock_native)));
+    native_session.set_constrained_look(false);
+    let mut gpu_src_ok = TestSource::stereo(2);
+    gpu_src_ok.gpu_resident = true;
+    let res = native_session
+        .run(&mut gpu_src_ok, 2, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(res.frames_processed, 2);
+    assert_eq!(native_log.lock().unwrap().rendered.len(), 2);
+
+    // On Linux, FrameSet::Native(DmaBuf) is available even without the `gpu` feature;
+    // verify both rejection (accepts_native_frames == false) and end-to-end delivery
+    // through render_frame and run (accepts_native_frames == true).
+    #[cfg(target_os = "linux")]
+    {
+        use crate::source::{
+            DmaBufFrame, DmaBufFrameInfo, DmaBufOrigin, DmaBufPlane, DmaBufTiling, NativeFrameSet,
+        };
+
+        let make_dmabuf_set = || {
+            let make_cam = || {
+                let plane = |offset| DmaBufPlane {
+                    fd: -1,
+                    offset,
+                    pitch: u64::from(W),
+                    object_size: u64::from(W * H * 3 / 2),
+                    tiling: DmaBufTiling::Linear,
+                };
+                // SAFETY: synthetic mock descriptor never dereferenced or imported by MockCustomExecutor.
+                unsafe {
+                    DmaBufFrame::new(
+                        DmaBufFrameInfo {
+                            width: W,
+                            height: H,
+                            sample_format: crate::render::color::YuvSampleFormat::Unorm8,
+                            y: plane(0),
+                            uv: plane(u64::from(W * H)),
+                            origin: DmaBufOrigin::Vaapi,
+                        },
+                        (),
+                    )
+                }
+            };
+            FrameSet::Native(NativeFrameSet::DmaBuf(vec![make_cam(), make_cam()]))
+        };
+
+        // Non-native custom executor rejects FrameSet::Native in render_frame and run.
+        let native_frame = make_dmabuf_set();
+        assert!(matches!(
+            host_session.render_frame(&native_frame, RenderPose::default(), Some(0)),
+            Err(SessionError::Config(_))
+        ));
+        let mut native_src_rejected =
+            TestSource::from_frames(vec![sf(make_dmabuf_set(), Some(0), None)]);
+        assert!(matches!(
+            host_session.run(&mut native_src_rejected, 1, &AtomicBool::new(false), None),
+            Err(SessionError::Config(_))
+        ));
+
+        // Native-capable custom executor accepts FrameSet::Native in render_frame and run (including lookahead).
+        let (mock_dmabuf, dmabuf_log) = MockCustomExecutor::new(true);
+        let mut dmabuf_session = Session::with_executor(Executor::Custom(Box::new(mock_dmabuf)));
+        dmabuf_session.set_constrained_look(false);
+        let (cap, _) = attach_sink(
+            &mut dmabuf_session,
+            "native-out",
+            SinkOptions::inline_lossy(),
+        );
+
+        dmabuf_session
+            .render_frame(&make_dmabuf_set(), RenderPose::default(), Some(100))
+            .unwrap();
+
+        dmabuf_session.set_lookahead(1, usize::MAX);
+        let mut native_src = TestSource::from_frames(vec![
+            sf(make_dmabuf_set(), Some(200), None),
+            sf(make_dmabuf_set(), Some(300), None),
+        ]);
+        native_src.gpu_resident = true;
+        let run_res = dmabuf_session
+            .run(&mut native_src, 10, &AtomicBool::new(false), None)
+            .unwrap();
+        dmabuf_session.finish().unwrap();
+
+        assert_eq!(run_res.frames_processed, 3);
+        assert_eq!(cap.lock().unwrap().len(), 3);
+        let log = dmabuf_log.lock().unwrap();
+        assert_eq!(log.rendered.len(), 3);
+        assert!(log.rendered.iter().all(|r| r.4));
+
+        // Attaching a detector to a custom executor over non-NVMM DMA-BUF frames must
+        // fail explicitly rather than silently skipping detection.
+        let (mock_det, _) = MockCustomExecutor::new(true);
+        let mut det_session = Session::with_executor(Executor::Custom(Box::new(mock_det)));
+        det_session.set_constrained_look(false);
+        let det = TestDetector::new(Arc::new(Mutex::new(Vec::new())));
+        det_session.set_detector(Box::new(det));
+        let mut det_src = TestSource::from_frames(vec![sf(make_dmabuf_set(), Some(0), None)]);
+        det_src.gpu_resident = true;
+        assert!(matches!(
+            det_session.run(&mut det_src, 1, &AtomicBool::new(false), None),
+            Err(SessionError::Config(_))
+        ));
     }
 }

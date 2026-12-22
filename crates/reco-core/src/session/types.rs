@@ -161,8 +161,8 @@ pub enum SessionError {
     /// Zero-copy setup or runtime error.
     #[error("zero-copy: {0}")]
     ZeroCopy(String),
-    /// Operation requires the GPU executor, but this session runs the CPU executor.
-    #[error("operation requires the GPU executor; this session runs the CPU executor")]
+    /// Operation requires the GPU executor, but this session runs a non-GPU executor.
+    #[error("operation requires the GPU executor")]
     RequiresGpu,
     /// Missing or invalid configuration.
     #[error("config: {0}")]

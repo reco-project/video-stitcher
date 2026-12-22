@@ -399,7 +399,9 @@ impl NativeFrameSet {
     pub(crate) fn validate(
         &self,
         sizes: &[(u32, u32)],
-        #[cfg(feature = "gpu")] gpu_pixel_formats: &[crate::render::renderer::GpuPixelFormat],
+        #[cfg(feature = "gpu")] gpu_pixel_formats: Option<
+            &[crate::render::renderer::GpuPixelFormat],
+        >,
     ) -> Result<usize, String> {
         let _ = sizes;
         #[cfg(feature = "gpu")]
@@ -410,7 +412,8 @@ impl NativeFrameSet {
                 for (cam, img) in images.iter().enumerate() {
                     let (y, _) = img.textures();
                     if sizes.get(cam) != Some(&(y.width(), y.height()))
-                        || gpu_pixel_formats.get(cam) != Some(&img.pixel_format())
+                        || gpu_pixel_formats
+                            .is_some_and(|fmts| fmts.get(cam) != Some(&img.pixel_format()))
                     {
                         return Err("CUDA image layout does not match the configured source".into());
                     }
@@ -425,9 +428,9 @@ impl NativeFrameSet {
                         return Err("DMA-BUF image dimensions changed".into());
                     }
                     #[cfg(feature = "gpu")]
-                    if gpu_pixel_formats.get(cam).map(|f| f.sample_format())
-                        != Some(info.sample_format)
-                    {
+                    if gpu_pixel_formats.is_some_and(|fmts| {
+                        fmts.get(cam).map(|f| f.sample_format()) != Some(info.sample_format)
+                    }) {
                         return Err(
                             "DMA-BUF sample format does not match the configured source".into()
                         );
@@ -441,11 +444,13 @@ impl NativeFrameSet {
                     if sizes.get(cam) != Some(&(img.width(), img.height())) {
                         return Err("Metal image dimensions changed".into());
                     }
-                    let (pixel_format, _) = img.video_layout().map_err(|e| e.to_string())?;
-                    if gpu_pixel_formats.get(cam) != Some(&pixel_format) {
-                        return Err(
-                            "Metal pixel format does not match the configured source".into()
-                        );
+                    if let Some(fmts) = gpu_pixel_formats {
+                        let (pixel_format, _) = img.video_layout().map_err(|e| e.to_string())?;
+                        if fmts.get(cam) != Some(&pixel_format) {
+                            return Err(
+                                "Metal pixel format does not match the configured source".into()
+                            );
+                        }
                     }
                 }
                 Ok(images.len())
