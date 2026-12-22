@@ -306,28 +306,61 @@ impl FieldPannerConfig {
     #[must_use]
     fn sanitized(mut self) -> Self {
         let before = self.clone();
+        let defaults = Self::default();
+        let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+
         // FOV range: ordered and strictly positive.
-        let lo = self.fov_tight.min(self.fov_wide).max(1.0);
-        let hi = self.fov_tight.max(self.fov_wide).max(lo);
+        let raw_tight = finite_or(self.fov_tight, defaults.fov_tight);
+        let raw_wide = finite_or(self.fov_wide, defaults.fov_wide);
+        let lo = raw_tight.min(raw_wide).max(1.0);
+        let hi = raw_tight.max(raw_wide).max(lo);
         self.fov_tight = lo;
         self.fov_wide = hi;
-        self.fov_default = self.fov_default.clamp(lo, hi);
+        self.fov_default = finite_or(self.fov_default, defaults.fov_default).clamp(lo, hi);
         // Weights / fractions.
-        self.ball_weight = self.ball_weight.clamp(0.0, 1.0);
-        self.keep_fraction = self.keep_fraction.clamp(0.01, 1.0);
+        self.ball_weight = finite_or(self.ball_weight, defaults.ball_weight).clamp(0.0, 1.0);
+        self.keep_fraction = finite_or(self.keep_fraction, defaults.keep_fraction).clamp(0.01, 1.0);
         self.min_cluster = self.min_cluster.max(1);
-        // Non-negative radii; EMA factors in (0, 1]; reactivity is a >=1x.
-        self.cluster_bandwidth_rad = self.cluster_bandwidth_rad.max(1e-3);
-        self.dead_zone_rad = self.dead_zone_rad.max(0.0);
-        self.ball_max_dist_from_cluster = self.ball_max_dist_from_cluster.max(0.0);
-        self.lead_gain = self.lead_gain.max(0.0);
-        self.lead_alpha = self.lead_alpha.clamp(1e-3, 1.0);
-        self.cluster_alpha = self.cluster_alpha.clamp(1e-3, 1.0);
-        self.fov_alpha = self.fov_alpha.clamp(1e-3, 1.0);
-        self.velocity_alpha = self.velocity_alpha.clamp(1e-3, 1.0);
-        self.lookahead_reactivity = self.lookahead_reactivity.clamp(1.0, 10.0);
-        self.ball_presence_decay = self.ball_presence_decay.clamp(0.0, 1.0);
-        self.ball_presence_attack = self.ball_presence_attack.clamp(0.0, 1.0);
+        // Non-negative radii/speeds; EMA factors in (0, 1]; reactivity is >= 1x.
+        self.cluster_bandwidth_rad =
+            finite_or(self.cluster_bandwidth_rad, defaults.cluster_bandwidth_rad).max(1e-3);
+        self.dead_zone_rad = finite_or(self.dead_zone_rad, defaults.dead_zone_rad).max(0.0);
+        self.ball_max_dist_from_cluster = finite_or(
+            self.ball_max_dist_from_cluster,
+            defaults.ball_max_dist_from_cluster,
+        )
+        .max(0.0);
+        self.max_velocity_rad_per_sec = finite_or(
+            self.max_velocity_rad_per_sec,
+            defaults.max_velocity_rad_per_sec,
+        )
+        .max(0.0);
+        self.lead_gain = finite_or(self.lead_gain, defaults.lead_gain).max(0.0);
+        self.lead_alpha = finite_or(self.lead_alpha, defaults.lead_alpha).clamp(1e-3, 1.0);
+        self.cluster_alpha = finite_or(self.cluster_alpha, defaults.cluster_alpha).clamp(1e-3, 1.0);
+        self.fov_alpha = finite_or(self.fov_alpha, defaults.fov_alpha).clamp(1e-3, 1.0);
+        self.velocity_alpha =
+            finite_or(self.velocity_alpha, defaults.velocity_alpha).clamp(1e-3, 1.0);
+        self.lookahead_reactivity =
+            finite_or(self.lookahead_reactivity, defaults.lookahead_reactivity).clamp(1.0, 10.0);
+        self.ball_presence_decay =
+            finite_or(self.ball_presence_decay, defaults.ball_presence_decay).clamp(0.0, 1.0);
+        self.ball_presence_attack =
+            finite_or(self.ball_presence_attack, defaults.ball_presence_attack).clamp(0.0, 1.0);
+        // Remaining float biases/margins: reject NaN/Inf back to defaults.
+        self.edge_push = finite_or(self.edge_push, defaults.edge_push);
+        self.pitch_near = finite_or(self.pitch_near, defaults.pitch_near);
+        self.pitch_far = finite_or(self.pitch_far, defaults.pitch_far);
+        self.distance_bias_max = finite_or(self.distance_bias_max, defaults.distance_bias_max);
+        self.edge_bias_max = finite_or(self.edge_bias_max, defaults.edge_bias_max);
+        self.pitch_bias = finite_or(self.pitch_bias, defaults.pitch_bias);
+        self.velocity_fov_bias_max =
+            finite_or(self.velocity_fov_bias_max, defaults.velocity_fov_bias_max);
+        self.ball_frame_margin_deg =
+            finite_or(self.ball_frame_margin_deg, defaults.ball_frame_margin_deg);
+        self.frame_all_margin_deg =
+            finite_or(self.frame_all_margin_deg, defaults.frame_all_margin_deg);
+        self.locked_pitch_rad = finite_or(self.locked_pitch_rad, defaults.locked_pitch_rad);
         if self != before {
             log::warn!(
                 "FieldPannerConfig: clamped out-of-range values to valid ranges \
@@ -393,10 +426,14 @@ struct FieldPannerDebug {
 #[cfg(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn", test))]
 impl FieldPanner {
     pub(crate) fn with_config(fps: f32, config: FieldPannerConfig) -> Self {
-        let fps = fps.clamp(1.0, 1000.0);
+        let fps = if fps.is_finite() {
+            fps.clamp(1.0, 1000.0)
+        } else {
+            30.0
+        };
         let config = config.sanitized();
         let current_fov = config.fov_default;
-        let max_velocity = config.max_velocity_rad_per_sec / fps;
+        let max_velocity = (config.max_velocity_rad_per_sec / fps).max(0.0);
         Self {
             config,
             yaw: 0.0,
@@ -543,13 +580,25 @@ impl FieldPanner {
     /// further, naturally bounding acceleration - two cascaded EMAs give
     /// a second-order filter with smooth accel/decel.
     fn ema_step(&mut self, raw_yaw: f32, raw_pitch: f32) -> (f32, f32) {
+        if !raw_yaw.is_finite() || !raw_pitch.is_finite() {
+            return (self.ema_yaw, self.ema_pitch);
+        }
         if !self.ema_initialized {
             self.ema_yaw = raw_yaw;
             self.ema_pitch = raw_pitch;
             self.ema_initialized = true;
         } else {
-            self.ema_yaw += self.config.cluster_alpha * (raw_yaw - self.ema_yaw);
-            self.ema_pitch += self.config.cluster_alpha * (raw_pitch - self.ema_pitch);
+            let alpha = f64::from(self.config.cluster_alpha);
+            let next_yaw = (f64::from(self.ema_yaw)
+                + alpha * (f64::from(raw_yaw) - f64::from(self.ema_yaw)))
+                as f32;
+            let next_pitch = (f64::from(self.ema_pitch)
+                + alpha * (f64::from(raw_pitch) - f64::from(self.ema_pitch)))
+                as f32;
+            if next_yaw.is_finite() && next_pitch.is_finite() {
+                self.ema_yaw = next_yaw;
+                self.ema_pitch = next_pitch;
+            }
         }
         (self.ema_yaw, self.ema_pitch)
     }
@@ -573,11 +622,7 @@ impl FieldPanner {
         let (centroid_yaw, centroid_pitch) = self.smooth_centroid(&core);
         let spread = core
             .iter()
-            .map(|&(y, p, _)| {
-                let dy = y - centroid_yaw;
-                let dp = p - centroid_pitch;
-                (dy * dy + dp * dp).sqrt()
-            })
+            .map(|&(y, p, _)| (y - centroid_yaw).hypot(p - centroid_pitch))
             .fold(0.0_f32, f32::max);
         Some(Cluster {
             yaw: centroid_yaw,
@@ -691,23 +736,29 @@ impl FieldPanner {
         let spread_deg = spread.to_degrees();
         let fov_from_spread = (2.0 * spread_deg).max(self.config.fov_tight);
 
-        let t_dist = ((pitch - self.config.pitch_near)
-            / (self.config.pitch_far - self.config.pitch_near))
-            .clamp(0.0, 1.0);
+        let pitch_span = self.config.pitch_far - self.config.pitch_near;
+        let t_dist = if pitch_span.abs() > 1e-6 {
+            ((pitch - self.config.pitch_near) / pitch_span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let distance_bias = t_dist * self.config.distance_bias_max;
 
         let edge_bias = (self.yaw.abs() * 5.0).min(self.config.edge_bias_max);
 
-        let vel_ratio = (velocity_mag / self.max_velocity).clamp(0.0, 1.0);
+        let vel_ratio = if self.max_velocity > 0.0 {
+            (velocity_mag / self.max_velocity).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let velocity_bias = vel_ratio * self.config.velocity_fov_bias_max;
 
         let mut fov = fov_from_spread + distance_bias + edge_bias + velocity_bias;
 
         if self.ball_presence > 0.01 {
-            let ball_offset = ((self.last_ball_yaw - self.yaw).powi(2)
-                + (self.last_ball_pitch - self.pitch).powi(2))
-            .sqrt()
-            .to_degrees();
+            let ball_offset = (self.last_ball_yaw - self.yaw)
+                .hypot(self.last_ball_pitch - self.pitch)
+                .to_degrees();
             let needed = (ball_offset + self.config.ball_frame_margin_deg) * 2.0;
             fov = fov.max(needed);
         }
@@ -746,15 +797,14 @@ impl Panner for FieldPanner {
         let cluster = self.compute_cluster(&world.players);
 
         let ball_detected = self.config.ball_weight > 0.0
-            && world
-                .ball
-                .as_ref()
-                .is_some_and(|b| !matches!(b.state, TrackState::Lost));
+            && world.ball.as_ref().is_some_and(|b| {
+                !matches!(b.state, TrackState::Lost) && b.yaw.is_finite() && b.pitch.is_finite()
+            });
 
         let ball_near_cluster = ball_detected
             && cluster.as_ref().is_some_and(|c| {
                 let b = world.ball.as_ref().unwrap();
-                let dist = ((b.yaw - c.yaw).powi(2) + (b.pitch - c.pitch).powi(2)).sqrt();
+                let dist = (b.yaw - c.yaw).hypot(b.pitch - c.pitch);
                 dist < self.config.ball_max_dist_from_cluster
             });
 
@@ -815,25 +865,41 @@ impl Panner for FieldPanner {
         if !future.is_empty()
             && let Some((ty, tp)) = target
             && let Some((cur_y, cur_p)) = self.raw_target(world)
+            && cur_y.is_finite()
+            && cur_p.is_finite()
         {
-            let mut sum_y = 0.0_f32;
-            let mut sum_p = 0.0_f32;
+            let mut sum_y = 0.0_f64;
+            let mut sum_p = 0.0_f64;
             let mut n = 0u32;
             for w in future {
-                if let Some((y, p)) = self.raw_target(w) {
-                    sum_y += y;
-                    sum_p += p;
+                if let Some((y, p)) = self.raw_target(w)
+                    && y.is_finite()
+                    && p.is_finite()
+                {
+                    sum_y += f64::from(y);
+                    sum_p += f64::from(p);
                     n += 1;
                 }
             }
             if n > 0 {
-                let g = self.config.lead_gain;
-                let raw_lead_y = (sum_y / n as f32 - cur_y) * g;
-                let raw_lead_p = (sum_p / n as f32 - cur_p) * g;
-                let a = self.config.lead_alpha;
-                self.lead_yaw += a * (raw_lead_y - self.lead_yaw);
-                self.lead_pitch += a * (raw_lead_p - self.lead_pitch);
-                target = Some((ty + self.lead_yaw, tp + self.lead_pitch));
+                let g = f64::from(self.config.lead_gain);
+                let raw_lead_y = (sum_y / f64::from(n) - f64::from(cur_y)) * g;
+                let raw_lead_p = (sum_p / f64::from(n) - f64::from(cur_p)) * g;
+                let a = f64::from(self.config.lead_alpha);
+                let next_lead_y =
+                    (f64::from(self.lead_yaw) + a * (raw_lead_y - f64::from(self.lead_yaw))) as f32;
+                let next_lead_p = (f64::from(self.lead_pitch)
+                    + a * (raw_lead_p - f64::from(self.lead_pitch)))
+                    as f32;
+                if next_lead_y.is_finite() && next_lead_p.is_finite() {
+                    self.lead_yaw = next_lead_y;
+                    self.lead_pitch = next_lead_p;
+                    let led_y = ty + self.lead_yaw;
+                    let led_p = tp + self.lead_pitch;
+                    if led_y.is_finite() && led_p.is_finite() {
+                        target = Some((led_y, led_p));
+                    }
+                }
             }
         }
 
@@ -853,38 +919,53 @@ impl Panner for FieldPanner {
             && target_yaw.is_finite()
             && target_pitch.is_finite()
         {
-            let max_v = self.max_velocity * reactivity;
-            let v_alpha = (self.config.velocity_alpha * reactivity).min(1.0);
-            let mut err_yaw = target_yaw - self.yaw;
-            let mut err_pitch = target_pitch - self.pitch;
+            let max_v = (self.max_velocity * reactivity).max(0.0);
+            let v_alpha = (self.config.velocity_alpha * reactivity).clamp(0.0, 1.0);
+            let mut err_yaw = (f64::from(target_yaw) - f64::from(self.yaw))
+                .clamp(f64::from(f32::MIN), f64::from(f32::MAX))
+                as f32;
+            let mut err_pitch = (f64::from(target_pitch) - f64::from(self.pitch))
+                .clamp(f64::from(f32::MIN), f64::from(f32::MAX))
+                as f32;
 
             // Soft radial dead-zone: hold for sub-threshold moves, and
             // shrink larger errors by the threshold so the camera eases
             // in/out instead of a hard hold-then-jump.
             let dz = self.config.dead_zone_rad;
             if dz > 0.0 {
-                let mag = (err_yaw * err_yaw + err_pitch * err_pitch).sqrt();
-                if mag > 1e-6 {
+                let mag = err_yaw.hypot(err_pitch);
+                if mag.is_finite() && mag > 1e-6 {
                     let scale = (mag - dz).max(0.0) / mag;
                     err_yaw *= scale;
                     err_pitch *= scale;
                 }
             }
 
-            let desired_yaw = err_yaw.clamp(-max_v, max_v);
-            let desired_pitch = err_pitch.clamp(-max_v, max_v);
+            if max_v.is_finite() && err_yaw.is_finite() && err_pitch.is_finite() {
+                let desired_yaw = err_yaw.clamp(-max_v, max_v);
+                let desired_pitch = err_pitch.clamp(-max_v, max_v);
 
-            self.velocity_yaw += v_alpha * (desired_yaw - self.velocity_yaw);
-            self.velocity_pitch += v_alpha * (desired_pitch - self.velocity_pitch);
-
-            self.yaw += self.velocity_yaw;
-            self.pitch += self.velocity_pitch;
+                let next_vy = self.velocity_yaw + v_alpha * (desired_yaw - self.velocity_yaw);
+                let next_vp = self.velocity_pitch + v_alpha * (desired_pitch - self.velocity_pitch);
+                let next_yaw = self.yaw + next_vy;
+                let next_pitch = self.pitch + next_vp;
+                if next_vy.is_finite()
+                    && next_vp.is_finite()
+                    && next_yaw.is_finite()
+                    && next_pitch.is_finite()
+                {
+                    self.velocity_yaw = next_vy;
+                    self.velocity_pitch = next_vp;
+                    self.yaw = next_yaw;
+                    self.pitch = next_pitch;
+                }
+            }
         }
 
         // Dynamic FOV needs the cluster spread; a ball-only target has
         // none, so the FOV holds at its current value.
         if let Some(ref c) = cluster {
-            let vel_mag = (self.velocity_yaw.powi(2) + self.velocity_pitch.powi(2)).sqrt();
+            let vel_mag = self.velocity_yaw.hypot(self.velocity_pitch);
             let target_fov = self.target_fov(c.spread, c.pitch, vel_mag);
             if target_fov.is_finite() {
                 self.current_fov += self.config.fov_alpha * (target_fov - self.current_fov);
@@ -1914,6 +1995,89 @@ mod tests {
             pose_after.yaw.abs() > 0.0 && pose_after.yaw.signum() == cam1_yaw_after.signum(),
             "reset panner should chase cal2 target immediately (target={cam1_yaw_after}, got={})",
             pose_after.yaw
+        );
+    }
+
+    #[test]
+    fn field_panner_sanitizes_bad_config_and_survives_extreme_coordinates_without_nan() {
+        let cal = cal();
+
+        // Negative, NaN, and Inf config fields plus NaN fps must never panic or produce NaN.
+        for (fps, max_vel) in [
+            (30.0, -1.0),
+            (30.0, f32::NAN),
+            (30.0, f32::INFINITY),
+            (30.0, 0.0),
+            (f32::NAN, 0.18),
+            (f32::INFINITY, 0.18),
+        ] {
+            let cfg = FieldPannerConfig {
+                max_velocity_rad_per_sec: max_vel,
+                fov_tight: f32::NAN,
+                fov_wide: f32::INFINITY,
+                fov_default: f32::NAN,
+                ball_weight: f32::NAN,
+                dead_zone_rad: f32::NAN,
+                lead_gain: f32::NAN,
+                lead_alpha: f32::NAN,
+                cluster_alpha: f32::NAN,
+                fov_alpha: f32::NAN,
+                velocity_alpha: f32::NAN,
+                lookahead_reactivity: f32::NAN,
+                pitch_near: 0.1,
+                pitch_far: 0.1,
+                ..Default::default()
+            };
+            let mut p = FieldPanner::with_config(fps, cfg);
+            let world = WorldState {
+                ball: Some(ball(0.4, 0.1)),
+                players: vec![player(0.3, 0.05, 1), player(0.35, 0.05, 2)],
+            };
+            let pose = p.decide_with_lookahead(&world, std::slice::from_ref(&world), &ctx(0, &cal));
+            assert!(
+                pose.yaw.is_finite() && pose.pitch.is_finite() && pose.fov_degrees.is_finite(),
+                "fps={fps}, max_vel={max_vel}: non-finite pose {pose:?}"
+            );
+        }
+
+        // Extreme finite coordinates with dead-zone and lookahead must not poison pose with NaN.
+        let mut p = FieldPanner::with_config(
+            30.0,
+            FieldPannerConfig {
+                min_cluster: 1,
+                dead_zone_rad: 0.2,
+                ..Default::default()
+            },
+        );
+        let extreme = WorldState {
+            ball: Some(ball(f32::MAX, f32::MAX)),
+            players: vec![player(0.0, f32::MAX, 1)],
+        };
+        let pose_extreme =
+            p.decide_with_lookahead(&extreme, std::slice::from_ref(&extreme), &ctx(0, &cal));
+        assert!(
+            pose_extreme.yaw.is_finite()
+                && pose_extreme.pitch.is_finite()
+                && pose_extreme.fov_degrees.is_finite(),
+            "extreme coordinates poisoned pose: {pose_extreme:?}"
+        );
+
+        // Subsequent normal frames must stay finite and chase normally.
+        let normal = WorldState {
+            ball: None,
+            players: vec![player(0.5, 0.1, 1)],
+        };
+        let mut last = pose_extreme;
+        for f in 1..20 {
+            last = p.decide(&normal, &ctx(f, &cal));
+            assert!(
+                last.yaw.is_finite() && last.pitch.is_finite() && last.fov_degrees.is_finite(),
+                "frame {f} remained poisoned: {last:?}"
+            );
+        }
+        assert!(
+            last.yaw > 0.0,
+            "panner should chase normal target after extreme input"
         );
     }
 }

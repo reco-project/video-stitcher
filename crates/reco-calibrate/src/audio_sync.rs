@@ -311,6 +311,9 @@ pub(crate) fn estimate_audio_offset_i16(
 /// Discard a single outlier only if the remaining probes agree. PSR measures
 /// local correlation strength and cannot distinguish competing clock models.
 pub(crate) fn fit_clock_drift(probes: &[DriftProbe]) -> Result<ClockSyncEstimate, SyncError> {
+    if has_non_finite_probe(probes) {
+        return Err(SyncError::Ambiguous);
+    }
     // A repeated observation cannot corroborate a model, even after exclusion.
     if probes
         .iter()
@@ -450,6 +453,12 @@ fn fit_constant(probes: &[DriftProbe]) -> ClockSyncEstimate {
     }
 }
 
+fn has_non_finite_probe(probes: &[DriftProbe]) -> bool {
+    probes.iter().any(|p| {
+        !p.time_secs.is_finite() || !p.offset_secs.is_finite() || !p.confidence.is_finite()
+    })
+}
+
 fn fit_probes(
     probes: &[DriftProbe],
     require_slope: bool,
@@ -459,13 +468,16 @@ fn fit_probes(
     const UNCONFIRMED_BASELINE_SECS: f64 = 60.0;
     const FULL_BASELINE_SECS: f64 = 180.0;
 
-    if probes.is_empty() {
+    if probes.is_empty() || has_non_finite_probe(probes) {
         return Err(SyncError::Ambiguous);
     }
     let n = probes.len() as f64;
     let mean_t = probes.iter().map(|p| p.time_secs).sum::<f64>() / n;
     let constant = fit_constant(probes);
     let mean_o = constant.offset_0_secs;
+    if !mean_t.is_finite() || !mean_o.is_finite() || !constant.confidence.is_finite() {
+        return Err(SyncError::Ambiguous);
+    }
     let (mut earliest, mut latest) = (mean_t, mean_t);
     let mut num = 0.0;
     let mut den = 0.0;
@@ -477,13 +489,16 @@ fn fit_probes(
         den += dt * dt;
     }
     let baseline = latest - earliest;
+    if !baseline.is_finite() || !num.is_finite() || !den.is_finite() {
+        return Err(SyncError::Ambiguous);
+    }
     let fit_slope = baseline >= FULL_BASELINE_SECS
         || require_slope
         || (baseline >= UNCONFIRMED_BASELINE_SECS && num.abs() <= MAX_SHORT_DRIFT * den)
         || (den > 0.0 && corroborates_short_drift(probes, num / den));
     let slope = if fit_slope { num / den } else { 0.0 };
     // An exact boundary fit can round just beyond the limit when subtracting offsets.
-    if slope.abs() > MAX_DRIFT + f64::EPSILON {
+    if !slope.is_finite() || slope.abs() > MAX_DRIFT + f64::EPSILON {
         return Err(SyncError::Ambiguous);
     }
     let slope = slope.clamp(-MAX_DRIFT, MAX_DRIFT);
@@ -502,14 +517,22 @@ fn fit_probes(
             let dt = p.time_secs - mean_t;
             let leverage = 1.0 / n + if fit_slope { dt * dt / den } else { 0.0 };
             let residual = p.offset_secs - mean_o - slope * dt;
-            if residual.abs() > tolerance * (1.0 - leverage) {
+            if !leverage.is_finite()
+                || !residual.is_finite()
+                || residual.abs() > tolerance * (1.0 - leverage)
+            {
                 return Err(SyncError::Ambiguous);
             }
         }
     }
+    let offset_0_secs = mean_o - slope * mean_t;
+    let drift_ppm = slope * 1e6;
+    if !slope.is_finite() || !offset_0_secs.is_finite() || !drift_ppm.is_finite() {
+        return Err(SyncError::Ambiguous);
+    }
     Ok(ClockSyncEstimate {
-        offset_0_secs: mean_o - slope * mean_t,
-        drift_ppm: slope * 1e6,
+        offset_0_secs,
+        drift_ppm,
         ..constant
     })
 }
@@ -2056,5 +2079,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fit_clock_drift_and_fit_probes_reject_non_finite_probes_and_overflow() {
+        let valid = DriftProbe {
+            time_secs: 0.0,
+            offset_secs: 0.1,
+            confidence: 20.0,
+        };
+        let bad_probes = [
+            DriftProbe {
+                time_secs: f64::NAN,
+                offset_secs: 0.1,
+                confidence: 20.0,
+            },
+            DriftProbe {
+                time_secs: 200.0,
+                offset_secs: f64::NAN,
+                confidence: 20.0,
+            },
+            DriftProbe {
+                time_secs: 200.0,
+                offset_secs: 0.1,
+                confidence: f64::NAN,
+            },
+            DriftProbe {
+                time_secs: f64::INFINITY,
+                offset_secs: 0.1,
+                confidence: 20.0,
+            },
+            DriftProbe {
+                time_secs: 200.0,
+                offset_secs: f64::NEG_INFINITY,
+                confidence: 20.0,
+            },
+        ];
+
+        for bad in bad_probes {
+            assert!(matches!(
+                fit_probes(&[valid, bad], false, JITTER_SECS),
+                Err(SyncError::Ambiguous)
+            ));
+            assert!(matches!(
+                fit_clock_drift(&[valid, bad]),
+                Err(SyncError::Ambiguous)
+            ));
+        }
+
+        // Finite extreme timestamps where `dt * dt` overflows to `+Inf` (`slope = Inf/Inf = NaN`).
+        let huge = DriftProbe {
+            time_secs: 1e308,
+            offset_secs: 0.1,
+            confidence: 20.0,
+        };
+        assert!(matches!(
+            fit_probes(&[valid, huge], true, JITTER_SECS),
+            Err(SyncError::Ambiguous)
+        ));
+        assert!(matches!(
+            fit_clock_drift(&[valid, huge]),
+            Err(SyncError::Ambiguous)
+        ));
+
+        // Identical timestamps with `require_slope = true` (`0.0 / 0.0 = NaN`).
+        assert!(matches!(
+            fit_probes(&[valid, valid], true, JITTER_SECS),
+            Err(SyncError::Ambiguous)
+        ));
     }
 }

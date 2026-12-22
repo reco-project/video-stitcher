@@ -50,7 +50,10 @@ pub(crate) fn postprocess(
     frame_height: u32,
 ) -> Vec<Detection> {
     reco_core::profile_scope!("yolo_postprocess");
-    let expected_len = n * 6;
+    let Some(expected_len) = n.checked_mul(6) else {
+        log::error!("YOLO output detection count overflow: {n} detections x 6");
+        return Vec::new();
+    };
     if data.len() < expected_len {
         log::error!(
             "YOLO output buffer too small: got {} floats, expected {} ({} detections x 6)",
@@ -160,6 +163,7 @@ pub(super) fn log_detections(
 fn detection_count(shape: &[i64]) -> Result<usize, reco_core::detect::detector::DetectorError> {
     if let [1, rows, 6] = shape
         && let Ok(n) = usize::try_from(*rows)
+        && n.checked_mul(6).is_some()
     {
         return Ok(n);
     }
@@ -355,7 +359,14 @@ mod tests {
     fn output_requires_one_batch_of_six_value_rows() {
         assert_eq!(super::detection_count(&[1, 0, 6]).unwrap(), 0);
         assert_eq!(super::detection_count(&[1, 7, 6]).unwrap(), 7);
-        for shape in [&[][..], &[1, -1, 6], &[2, 5, 6], &[1, 6, 5], &[5, 6]] {
+        for shape in [
+            &[][..],
+            &[1, -1, 6],
+            &[2, 5, 6],
+            &[1, 6, 5],
+            &[5, 6],
+            &[1, i64::MAX, 6],
+        ] {
             assert!(super::detection_count(shape).is_err());
         }
     }
@@ -476,6 +487,24 @@ mod tests {
         for &(label, row) in cases {
             let dets = run_postprocess(&[row], 0);
             assert!(dets.is_empty(), "{label} must be filtered, got {dets:?}");
+        }
+
+        // Row counts whose `n * 6` overflows `usize` must return empty instead of panicking.
+        for huge_n in [usize::MAX, usize::MAX / 6 + 1] {
+            assert!(
+                postprocess(
+                    &[0.0; 6],
+                    huge_n,
+                    0,
+                    0.10,
+                    scale(),
+                    pad_x(),
+                    pad_y(),
+                    FRAME_W,
+                    FRAME_H,
+                )
+                .is_empty()
+            );
         }
     }
 

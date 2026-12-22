@@ -1,6 +1,7 @@
 //! Collision and containment checks keeping CLI side outputs (`--benchmark-json`,
 //! `RECO_TRACE_PATH`) from overwriting command inputs, model bundles, or primary outputs.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::bail;
@@ -11,6 +12,8 @@ use anyhow::bail;
 pub(crate) struct ProtectedPaths {
     /// Exact files (or symlink targets) the output path must not collide with.
     pub(crate) files: Vec<PathBuf>,
+    /// O(1) deduplication set mirroring `files`.
+    file_set: HashSet<PathBuf>,
     /// Directories the output path must not equal or reside within.
     pub(crate) directories: Vec<PathBuf>,
     /// Targets persisted via `reco_io::calibration_archive::save_with_archive`, whose sibling
@@ -21,7 +24,7 @@ pub(crate) struct ProtectedPaths {
 
 impl ProtectedPaths {
     fn push_unique_file(&mut self, path: PathBuf) {
-        if !path.as_os_str().is_empty() && !self.files.contains(&path) {
+        if !path.as_os_str().is_empty() && self.file_set.insert(path.clone()) {
             self.files.push(path);
         }
     }
@@ -60,15 +63,17 @@ impl ProtectedPaths {
         {
             self.push_ffmpeg_path_inner(inner, depth + 1);
         } else if let Some(rest) = strip_prefix_icase(raw, "file:") {
-            // Strip arbitrary-depth nested `file:` / `file:///` prefixes iteratively so the
-            // guard always matches `reco_io::output::local_ffmpeg_path` without a depth gap.
+            // Preserve FFmpeg's single-stripped `file:` target (e.g. `file:nested.mp4` for
+            // `file:file:nested.mp4`), then strip arbitrary-depth nested `file:` / `file:///`
+            // prefixes iteratively so the guard matches `reco_io::output::local_ffmpeg_path`
+            // without recording O(k) intermediate `file:file:...` suffixes.
+            self.push_unique_file(PathBuf::from(rest));
             let mut cur = rest;
             loop {
                 if let Some(local) = rfc8089_local_path(cur) {
                     self.push_unique_file(PathBuf::from(local));
                 }
                 if let Some(next) = strip_prefix_icase(cur, "file:") {
-                    self.push_unique_file(PathBuf::from(cur));
                     cur = next;
                 } else {
                     break;
@@ -408,4 +413,53 @@ pub(crate) fn validate_against_protected(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_ffmpeg_path_strips_deep_nested_file_prefixes_in_linear_time() {
+        let mut protected = ProtectedPaths::default();
+        let deep = format!("{}a.mp4", "file:".repeat(10_000));
+        protected.push_ffmpeg_path(&deep);
+        assert!(
+            protected.files.len() <= 4,
+            "nested file: prefixes must not store O(k) intermediate paths, got {}",
+            protected.files.len()
+        );
+        assert!(
+            validate_against_protected(Path::new("a.mp4"), &protected, "output").is_err(),
+            "deep nested file: target must remain protected"
+        );
+
+        let mut nested9 = ProtectedPaths::default();
+        let nine = format!("{}mic.wav", "file:".repeat(9));
+        nested9.push_ffmpeg_path(&nine);
+        assert!(
+            validate_against_protected(Path::new("mic.wav"), &nested9, "output").is_err(),
+            "9x nested file: target must remain protected"
+        );
+
+        let mut nested2 = ProtectedPaths::default();
+        nested2.push_ffmpeg_path("file:file:nested.mp4");
+        assert!(
+            validate_against_protected(Path::new("file:nested.mp4"), &nested2, "output").is_err(),
+            "single-stripped file: escape target must remain protected"
+        );
+        assert!(
+            validate_against_protected(Path::new("nested.mp4"), &nested2, "output").is_err(),
+            "fully stripped file: target must remain protected"
+        );
+
+        let mut rfc = ProtectedPaths::default();
+        let deep_rfc = format!("{}//localhost/tmp/clip.mp4", "file:".repeat(5_000));
+        rfc.push_ffmpeg_path(&deep_rfc);
+        assert!(rfc.files.len() <= 5, "got {} stored paths", rfc.files.len());
+        assert!(
+            validate_against_protected(Path::new("/tmp/clip.mp4"), &rfc, "output").is_err(),
+            "deep nested file://localhost target must remain protected"
+        );
+    }
 }

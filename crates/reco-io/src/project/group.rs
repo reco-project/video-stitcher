@@ -709,7 +709,10 @@ fn pair_camera_takes(
     }
 
     let max_skew = if options.max_take_start_skew_secs.is_finite() {
-        options.max_take_start_skew_secs.max(0.0).floor() as i128
+        options
+            .max_take_start_skew_secs
+            .clamp(0.0, i64::MAX as f64)
+            .floor() as i128
     } else {
         GroupingOptions::default().max_take_start_skew_secs.floor() as i128
     };
@@ -791,11 +794,11 @@ fn align_two_cameras_by_time(
     let mut offsets: Vec<i128> = Vec::with_capacity(n * m * 3);
     for &rt in &ref_ts {
         for &ct in &cam_ts {
-            let d = ct - rt;
+            let d = ct.saturating_sub(rt);
             offsets.push(d);
             if max_skew_secs > 0 {
-                offsets.push(d - max_skew_secs);
-                offsets.push(d + max_skew_secs);
+                offsets.push(d.saturating_sub(max_skew_secs));
+                offsets.push(d.saturating_add(max_skew_secs));
             }
         }
     }
@@ -850,7 +853,7 @@ fn align_two_cameras_by_time(
             count: pairs.len(),
             time_residual: opt_residual,
             duration_err,
-            abs_offset: opt_offset.abs(),
+            abs_offset: opt_offset.saturating_abs(),
         };
 
         match best_score {
@@ -909,12 +912,15 @@ fn optimal_feasible_offset(
     cam_ts: &[i128],
     max_skew_secs: i128,
 ) -> (i128, i128) {
-    let mut diffs: Vec<i128> = pairs.iter().map(|&(i, j)| cam_ts[j] - ref_ts[i]).collect();
+    let mut diffs: Vec<i128> = pairs
+        .iter()
+        .map(|&(i, j)| cam_ts[j].saturating_sub(ref_ts[i]))
+        .collect();
     diffs.sort_unstable();
     let min_d = diffs[0];
     let max_d = diffs[diffs.len() - 1];
-    let lo = max_d - max_skew_secs;
-    let hi = min_d + max_skew_secs;
+    let lo = max_d.saturating_sub(max_skew_secs);
+    let hi = min_d.saturating_add(max_skew_secs);
 
     // Median minimizes L1 residual; when even-length, pick the point in the median
     // interval closest to 0 (clamped to the feasible `[lo, hi]` interval).
@@ -926,10 +932,14 @@ fn optimal_feasible_offset(
         let b = diffs[mid];
         0i128.clamp(a, b)
     };
-    let opt = raw_opt.clamp(lo, hi);
-    let residual = diffs
-        .iter()
-        .fold(0i128, |acc, &d| acc.saturating_add((d - opt).abs()));
+    let opt = if lo <= hi {
+        raw_opt.clamp(lo, hi)
+    } else {
+        raw_opt
+    };
+    let residual = diffs.iter().fold(0i128, |acc, &d| {
+        acc.saturating_add(d.saturating_sub(opt).saturating_abs())
+    });
     (opt, residual)
 }
 
@@ -1014,12 +1024,20 @@ fn dp_match_monotonic(
                     relax(&mut dp[i][j + 1][0], score, ways, state, 1);
                 }
                 if i < n && j < m {
-                    let residual = ((cam_ts[j] - offset) - ref_ts[i]).abs();
+                    let residual = cam_ts[j]
+                        .saturating_sub(offset)
+                        .saturating_sub(ref_ts[i])
+                        .saturating_abs();
                     if residual <= max_skew_secs {
                         let dur_err = if compare_durations {
                             let a = ref_takes[i].total_duration_secs.expect("checked known");
                             let b = cam_takes[j].total_duration_secs.expect("checked known");
-                            (a - b).abs().round() as i128
+                            let diff = (a - b).abs();
+                            if diff.is_finite() {
+                                diff.clamp(0.0, i64::MAX as f64).round() as i128
+                            } else {
+                                i128::from(i64::MAX)
+                            }
                         } else {
                             0
                         };
@@ -1680,5 +1698,44 @@ fn days_in_month(year: i32, month: u32) -> u32 {
             }
         }
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_camera_takes_handles_extreme_skew_and_epoch_bounds_without_overflow() {
+        let take = |name: &str, ts: i64, dur: Option<f64>| CameraTake {
+            chapters: vec![PathBuf::from(name)],
+            start_epoch_secs: Some(ts),
+            total_duration_secs: dur,
+            is_continuation: false,
+            warnings: Vec::new(),
+        };
+
+        let per_cam = vec![
+            vec![
+                take("l0.mp4", i64::MIN, Some(100.0)),
+                take("l1.mp4", 0, Some(100.0)),
+            ],
+            vec![
+                take("r0.mp4", i64::MAX, Some(f64::MAX)),
+                take("r1.mp4", 10, Some(100.0)),
+            ],
+        ];
+
+        for skew in [f64::MAX, f64::INFINITY, f64::NAN, -10.0, 1e30] {
+            let opts = GroupingOptions {
+                max_take_start_skew_secs: skew,
+                ..Default::default()
+            };
+            let (matched, _ambiguous) = pair_camera_takes(&per_cam, &opts);
+            assert!(
+                !matched.is_empty(),
+                "skew={skew} should pair without panicking"
+            );
+        }
     }
 }
