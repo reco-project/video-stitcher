@@ -1,6 +1,7 @@
 //! Continuous source support and constrained presentation motion.
 
 pub(crate) mod controller;
+mod lut;
 pub(crate) mod native;
 #[cfg(test)]
 mod rendering;

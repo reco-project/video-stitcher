@@ -89,6 +89,7 @@ pub struct Session {
     pub(crate) coverage_revision: u64,
     pub(crate) coverage_step: u64,
     pub(crate) last_coverage_frame: Option<u64>,
+    pub(crate) last_constrained_pose: Option<calibration::ConstrainedPoseCache>,
     pub(crate) constrained_look: bool,
     pub(crate) fixed_render_pose: Option<RenderPose>,
 
@@ -159,6 +160,7 @@ impl Session {
             coverage_revision: 0,
             coverage_step: 0,
             last_coverage_frame: None,
+            last_constrained_pose: None,
             constrained_look: true,
             fixed_render_pose: None,
             detector: None,
