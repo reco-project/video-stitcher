@@ -417,7 +417,15 @@ impl Session {
                     any(target_os = "macos", target_os = "ios", target_os = "windows")
                 )
             ))]
-            FrameSet::Native(_) => return Ok(false),
+            FrameSet::Native(_) => {
+                if self.detector.is_some() {
+                    return Err(SessionError::Config(
+                        "object detection on native resident frames requires the `gpu` feature"
+                            .into(),
+                    ));
+                }
+                return Ok(false);
+            }
         };
         self.run_detection_frames_counted(&frames, capture_times_us)
     }
@@ -455,6 +463,12 @@ impl Session {
                     .detector
                     .as_ref()
                     .is_some_and(|d| d.prefers_cuda_nv12());
+                if !prefers_cuda && self.executor.gpu().is_none() {
+                    return Err(SessionError::Config(
+                        "non-CUDA object detection on CUDA native frames requires the built-in GPU executor for Vulkan ownership transfer"
+                            .into(),
+                    ));
+                }
                 let frames: Vec<_> = cams
                     .iter()
                     .enumerate()
@@ -487,14 +501,17 @@ impl Session {
                         .map(|(c, f)| (c, DetectorFrame::Nvmm(f)))
                         .collect();
                     self.run_detection_frames_counted(&frames, capture_times_us)
-                } else if let Some(views) = self
-                    .executor
-                    .gpu()
-                    .and_then(|e| e.importer.dmabuf_views_for_sequence(sequence))
-                {
-                    self.run_wgpu_nv12_detection(&views, capture_times_us)
+                } else if let Some(gpu) = self.executor.gpu() {
+                    if let Some(views) = gpu.importer.dmabuf_views_for_sequence(sequence) {
+                        self.run_wgpu_nv12_detection(&views, capture_times_us)
+                    } else {
+                        Ok(false)
+                    }
                 } else {
-                    Ok(false)
+                    Err(SessionError::Config(
+                        "object detection on non-NVMM DMA-BUF frames requires the built-in GPU executor"
+                            .into(),
+                    ))
                 }
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -517,11 +534,13 @@ impl Session {
             }
             #[cfg(target_os = "windows")]
             NativeFrameSet::D3d11(_) => {
-                let Some(views) = self
-                    .gpu_exec_ref()
-                    .importer
-                    .d3d11_views_for_sequence(sequence)
-                else {
+                let Some(gpu) = self.executor.gpu() else {
+                    return Err(SessionError::Config(
+                        "object detection on D3D11 native frames requires the built-in GPU executor"
+                            .into(),
+                    ));
+                };
+                let Some(views) = gpu.importer.d3d11_views_for_sequence(sequence) else {
                     return Ok(false);
                 };
                 let res = self.run_wgpu_nv12_detection(&views, capture_times_us);

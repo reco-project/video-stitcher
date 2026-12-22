@@ -129,13 +129,22 @@ pub struct Session {
     pub(crate) admitted_native_lookahead: Option<AdmittedNativeLookahead>,
 }
 
+fn delivery_color_for(matrix: crate::render::color::YuvMatrix, format: DeliveryFormat) -> YuvColor {
+    let mut color = YuvColor::delivery(matrix);
+    color.samples = match format {
+        DeliveryFormat::Nv12 => crate::render::color::YuvSampleFormat::Unorm8,
+        DeliveryFormat::P010 => crate::render::color::YuvSampleFormat::P010,
+    };
+    color
+}
+
 impl Session {
-    /// Create a session around a pre-configured CPU or GPU [`Executor`].
+    /// Create a session around a pre-configured CPU, GPU, or custom [`Executor`].
     pub fn with_executor(executor: Executor) -> Self {
         log::info!("Session constructed over '{}' executor", executor.name());
         let delivery_matrix =
             effective_delivery_matrix(executor.source_color(), executor.output_color_mode());
-        let delivery_color = YuvColor::delivery(delivery_matrix);
+        let delivery_color = delivery_color_for(delivery_matrix, executor.delivery_format());
         #[cfg(feature = "gpu")]
         let delivery_delay_frames = if executor.gpu().is_some() {
             crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES
@@ -245,13 +254,13 @@ impl Session {
         self.frame_count
     }
 
-    /// Shared reference to the GPU context, or `None` on a CPU executor.
+    /// Shared reference to the GPU context, or `None` on a CPU or custom executor.
     #[cfg(feature = "gpu")]
     pub fn gpu(&self) -> Option<&GpuContext> {
         self.executor.gpu().map(|g| &g.gpu)
     }
 
-    /// Name of the active GPU adapter (panics on a CPU executor).
+    /// Name of the active GPU adapter (panics on a non-GPU executor).
     #[cfg(feature = "gpu")]
     pub fn gpu_name(&self) -> &str {
         self.gpu_exec_ref().gpu.gpu_name()
@@ -260,15 +269,11 @@ impl Session {
     /// Baseline 4:2:0 delivery contract (8-bit `Nv12` or 10-bit `P010`) used for alignment
     /// and sink validation.
     ///
-    /// On CPU sessions, frames may be delivered in planar [`crate::sink::PixelFormat::Yuv420p`]
-    /// instead of interleaved `Nv12` when every attached sink opts in via
-    /// [`OutputSink::prefers_yuv420p`].
+    /// On non-GPU sessions using [`DeliveryFormat::Nv12`], frames may be delivered in planar
+    /// [`crate::sink::PixelFormat::Yuv420p`] instead of interleaved `Nv12` when every attached
+    /// sink opts in via [`OutputSink::prefers_yuv420p`].
     pub fn delivery_format(&self) -> DeliveryFormat {
-        match &self.executor {
-            Executor::Cpu(_) => DeliveryFormat::Nv12,
-            #[cfg(feature = "gpu")]
-            Executor::Gpu(gpu) => gpu.delivery_format(),
-        }
+        self.executor.delivery_format()
     }
 
     /// Packed frame dimensions delivered to sinks (NV12 rounds down to 4x2 alignment).
@@ -342,7 +347,7 @@ impl Session {
     pub fn set_source_color(&mut self, color: YuvColor) {
         self.executor.set_source_color(color);
         let matrix = effective_delivery_matrix(color, self.executor.output_color_mode());
-        self.delivery_color = YuvColor::delivery(matrix);
+        self.delivery_color = delivery_color_for(matrix, self.delivery_format());
     }
 
     /// Active output colour transfer mode (passthrough or single-pass HDR-to-SDR tone-mapping).
@@ -354,7 +359,7 @@ impl Session {
     pub fn set_output_color_mode(&mut self, mode: OutputColorMode) {
         self.executor.set_output_color_mode(mode);
         let matrix = effective_delivery_matrix(self.executor.source_color(), mode);
-        self.delivery_color = YuvColor::delivery(matrix);
+        self.delivery_color = delivery_color_for(matrix, self.delivery_format());
     }
 
     /// Active single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).

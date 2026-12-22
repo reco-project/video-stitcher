@@ -13,7 +13,6 @@ use crate::detect::mapped_detection::MappedDetection;
 use crate::detect::tracker::{TrackState, WorldState};
 use crate::lookahead::ImageBudget;
 use crate::source::{CaptureTiming, FrameSet, FrameSource, SourceError, SourceFrame};
-use crate::stitch::Executor;
 use crate::telemetry::FrameTiming;
 
 enum InMemoryAdmission {
@@ -111,7 +110,7 @@ pub(super) fn finish_native_reads<T>(
 }
 
 impl Session {
-    fn validate_source_frame(&self, frame: &FrameSet) -> Result<(), SessionError> {
+    pub(super) fn validate_source_frame(&self, frame: &FrameSet) -> Result<(), SessionError> {
         frame
             .validate_host_images(self.source_sizes())
             .map_err(SessionError::Config)?;
@@ -127,16 +126,19 @@ impl Session {
                 )
             ))]
             FrameSet::Native(native) => {
-                if matches!(self.executor, Executor::Cpu(_)) {
+                if !self.executor.accepts_native_frames() {
                     return Err(SessionError::Config(
-                        "native resident frames require a GPU executor".into(),
+                        "native resident frames require a GPU or native-capable custom executor"
+                            .into(),
                     ));
                 }
                 native
                     .validate(
                         self.source_sizes(),
                         #[cfg(feature = "gpu")]
-                        &self.gpu_pixel_formats,
+                        self.executor
+                            .gpu()
+                            .map(|_| self.gpu_pixel_formats.as_slice()),
                     )
                     .map_err(SessionError::Config)?
             }
@@ -364,9 +366,9 @@ impl Session {
                 "source stream layout does not match the executor".into(),
             ));
         }
-        if source.is_gpu_resident() && matches!(self.executor, Executor::Cpu(_)) {
+        if source.is_gpu_resident() && !self.executor.accepts_native_frames() {
             return Err(SessionError::Config(
-                "native resident sources require a GPU executor".into(),
+                "native resident sources require a GPU or native-capable custom executor".into(),
             ));
         }
         let fps = source.info().fps;
@@ -389,7 +391,7 @@ impl Session {
         #[cfg(not(feature = "gpu"))]
         let _ = from_prepare;
         #[cfg(feature = "gpu")]
-        if source.is_gpu_resident() {
+        if source.is_gpu_resident() && self.executor.gpu().is_some() {
             if crate::gpu::importer::NativeImporter::uses_lookahead_pool() {
                 let mut budget = None;
                 if let Some(reason) = self.prepare_native_lookahead_pool(
@@ -752,9 +754,6 @@ impl Session {
         }
         let color = source.yuv_color();
         self.set_source_color(color);
-        let delivery_matrix =
-            crate::render::color::effective_delivery_matrix(color, self.output_color_mode());
-        self.delivery_color = crate::render::color::YuvColor::delivery(delivery_matrix);
         self.set_camera_rotations(&source.camera_rotations())?;
         self.clear_detection_cache();
         Ok(fps)
@@ -1230,6 +1229,18 @@ impl Session {
                             native_sync,
                             frame_t0.elapsed(),
                         );
+                        #[cfg(all(feature = "gpu", target_os = "linux"))]
+                        if vram_slot.is_none()
+                            && matches!(
+                                images,
+                                FrameSet::Native(crate::source::NativeFrameSet::Cuda(_))
+                            )
+                        {
+                            return Err(SessionError::Config(
+                                "in-memory lookahead over CUDA native leases requires the built-in GPU executor"
+                                    .into(),
+                            ));
+                        }
                         #[cfg(feature = "gpu")]
                         {
                             item.frame = vram_slot.is_none().then_some(images);
@@ -1451,7 +1462,9 @@ impl Session {
                     target_os = "windows"
                 )
             ))]
-            Some(FrameSet::Native(native)) => self.render_native_frame_timed(native, pose, pts_us),
+            Some(FrameSet::Native(native)) if self.executor.gpu().is_some() => {
+                self.render_native_frame_timed(native, pose, pts_us)
+            }
             Some(frame) => self.render_frame_timed(frame, pose, pts_us),
             None => Err(SessionError::Config(
                 "missing staged input for rendering".into(),

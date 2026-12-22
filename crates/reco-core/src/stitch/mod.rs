@@ -1,4 +1,4 @@
-//! Stitch backends: CPU software gather and unified GPU wgpu pipeline.
+//! Stitch backends: CPU software gather, unified GPU wgpu pipeline, and custom executors.
 
 mod cpu;
 #[cfg(feature = "gpu")]
@@ -7,6 +7,8 @@ mod gpu;
 pub use cpu::{CpuExecutor, CpuRenderQuality};
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuExecutor, GpuExecutorConfig};
+
+use std::any::Any;
 
 use crate::calibration::{Calibration, Projection};
 use crate::geometry::RenderPose;
@@ -18,7 +20,8 @@ use crate::render::PipelineError;
 use crate::render::color::{ColorGrade, ColorGradeMode, ColorMatchMode, OutputColorMode, YuvColor};
 use crate::render::planes::Nv12Planes;
 use crate::render::viewport::ViewportSize;
-use crate::source::StreamLayout;
+use crate::sink::{DeliveryFormat, PixelFormat};
+use crate::source::{FrameSet, StreamLayout};
 
 /// Errors a stitch backend can return.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -51,13 +54,215 @@ pub enum StitchError {
     },
 }
 
-/// Closed stitch backend dispatch: CPU software gather or unified GPU pipeline.
+/// Pluggable stitch backend driving [`Executor::Custom`] inside [`crate::Session`].
+///
+/// Implement the seven required methods to provide a custom hardware, ISP, or
+/// vendor-specific warp backend while reusing [`crate::Session`] orchestration
+/// (pose resolution, coverage clamping, detection/tracking/panning, lookahead,
+/// sink fan-out, and telemetry). Optional capabilities default to minimal
+/// identity/unsupported implementations so small backends stay concise.
+pub trait CustomExecutor: Any + Send {
+    /// Short backend name for logs and diagnostics.
+    fn name(&self) -> &'static str;
+
+    /// Active calibration document.
+    fn calibration(&self) -> &Calibration;
+
+    /// Output viewport dimensions.
+    fn viewport_size(&self) -> &ViewportSize;
+
+    /// Physical-stream-to-logical-camera layout configured on this backend.
+    fn stream_layout(&self) -> &StreamLayout;
+
+    /// Resize the output viewport to the exact requested `(width, height)`, returning `true` if accepted.
+    ///
+    /// Returning `true` must update [`Self::viewport_size`] to `(width, height)`.
+    fn resize(&mut self, width: u32, height: u32) -> bool;
+
+    /// Apply a validated live calibration update.
+    fn apply_calibration(&mut self, calibration: Calibration);
+
+    /// Render one frame set at `pose` directly into a pre-sized delivery buffer `out`.
+    fn render_delivery_into(
+        &mut self,
+        frames: &FrameSet,
+        pose: RenderPose,
+        dims: (u32, u32),
+        color: YuvColor,
+        format: PixelFormat,
+        out: &mut [u8],
+    ) -> Result<(), StitchError>;
+
+    /// Output dimensions `(width, height)` in pixels.
+    fn output_dims(&self) -> (u32, u32) {
+        let vp = self.viewport_size();
+        (vp.width, vp.height)
+    }
+
+    /// Stitch one NV12 frame set to tightly packed RGBA at the configured output size.
+    fn stitch(
+        &mut self,
+        _planes: &[Nv12Planes<'_>],
+        _pose: RenderPose,
+    ) -> Result<Vec<u8>, StitchError> {
+        Err(StitchError::InvalidConfig(format!(
+            "custom executor '{}' does not support RGBA stitch()",
+            self.name()
+        )))
+    }
+
+    /// Stitch one [`FrameSet`] to tightly packed RGBA at the configured output size.
+    fn stitch_frame_set(
+        &mut self,
+        frames: &FrameSet,
+        pose: RenderPose,
+    ) -> Result<Vec<u8>, StitchError> {
+        match frames {
+            FrameSet::Nv12(cams) => {
+                let planes: Vec<Nv12Planes<'_>> = cams.iter().map(|c| c.as_planes()).collect();
+                self.stitch(&planes, pose)
+            }
+            _ => Err(StitchError::InvalidConfig(format!(
+                "custom executor '{}' does not support this FrameSet in stitch_frame_set()",
+                self.name()
+            ))),
+        }
+    }
+
+    /// Whether this backend accepts native resident frames (`FrameSet::Native` and
+    /// `FrameSource::is_gpu_resident()`) directly in [`Self::render_delivery_into`].
+    fn accepts_native_frames(&self) -> bool {
+        false
+    }
+
+    /// Baseline 4:2:0 delivery contract (`Nv12` or `P010`) used for alignment and sink validation.
+    fn delivery_format(&self) -> DeliveryFormat {
+        DeliveryFormat::Nv12
+    }
+
+    /// Active source YUV matrix, range, sample storage, and colourimetry.
+    fn source_color(&self) -> YuvColor {
+        YuvColor::default()
+    }
+
+    /// Update source YUV matrix, range, sample storage, and colourimetry.
+    fn set_source_color(&mut self, _color: YuvColor) {}
+
+    /// Active output colour transfer mode.
+    fn output_color_mode(&self) -> OutputColorMode {
+        OutputColorMode::Passthrough
+    }
+
+    /// Update output colour transfer mode.
+    fn set_output_color_mode(&mut self, _mode: OutputColorMode) {}
+
+    /// Active single-pass linear color grade (`ColorGrade::IDENTITY` = disabled).
+    fn color_grade(&self) -> ColorGrade {
+        ColorGrade::IDENTITY
+    }
+
+    /// Configure a fixed single-pass linear color grade.
+    fn set_color_grade(&mut self, grade: ColorGrade) -> Result<(), StitchError> {
+        if grade.is_identity() {
+            Ok(())
+        } else {
+            Err(StitchError::InvalidConfig(format!(
+                "custom executor '{}' does not support color grading",
+                self.name()
+            )))
+        }
+    }
+
+    /// Active single-pass linear color grading mode.
+    fn color_grade_mode(&self) -> ColorGradeMode {
+        ColorGradeMode::Static(ColorGrade::IDENTITY)
+    }
+
+    /// Configure single-pass linear color grading mode.
+    fn set_color_grade_mode(&mut self, mode: ColorGradeMode) -> Result<(), StitchError> {
+        match mode {
+            ColorGradeMode::Static(grade) if grade.is_identity() => Ok(()),
+            _ => Err(StitchError::InvalidConfig(format!(
+                "custom executor '{}' does not support color grading",
+                self.name()
+            ))),
+        }
+    }
+
+    /// Reset temporal state for adaptive color grading and dynamic color matching.
+    fn reset_temporal_color(&mut self) {}
+
+    /// Active dynamic inter-camera color matching mode.
+    fn color_match_mode(&self) -> ColorMatchMode {
+        ColorMatchMode::Off
+    }
+
+    /// Enable or disable dynamic inter-camera exposure and color matching.
+    fn set_color_match_mode(&mut self, _mode: ColorMatchMode) {}
+
+    /// Active clockwise camera rotations in degrees (`0`, `90`, `180`, `270`).
+    fn camera_rotations(&self) -> Vec<i32> {
+        vec![0; self.stream_layout().stream_count()]
+    }
+
+    /// Configure clockwise camera rotations (`0`, `90`, `180`, `270` degrees).
+    fn set_camera_rotations(&mut self, rotations: &[i32]) -> Result<(), StitchError> {
+        let expected = self.stream_layout().stream_count();
+        if rotations.len() == expected && rotations.iter().all(|&r| r == 0) {
+            Ok(())
+        } else {
+            Err(StitchError::InvalidConfig(format!(
+                "custom executor '{}' does not support non-zero camera rotations (expected {expected} zero entries, got {rotations:?})",
+                self.name()
+            )))
+        }
+    }
+
+    /// Toggle the seam debug overlay line.
+    fn set_show_seam_line(&mut self, _show: bool) {}
+
+    /// Override the output projection chart (`Panini` / `Equirectangular` / `Cylinder`).
+    fn set_output_chart_override(
+        &mut self,
+        chart: Option<SphericalMap>,
+    ) -> Result<(), StitchError> {
+        if chart.is_none() {
+            Ok(())
+        } else {
+            Err(StitchError::InvalidConfig(format!(
+                "custom executor '{}' does not support output chart overrides",
+                self.name()
+            )))
+        }
+    }
+
+    /// Whether a static non-perspective output chart override is active.
+    fn has_output_chart_override(&self) -> bool {
+        false
+    }
+}
+
+impl dyn CustomExecutor {
+    /// Downcast a shared custom executor trait object to concrete type `T`.
+    pub fn downcast_ref<T: CustomExecutor>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref::<T>()
+    }
+
+    /// Downcast a mutable custom executor trait object to concrete type `T`.
+    pub fn downcast_mut<T: CustomExecutor>(&mut self) -> Option<&mut T> {
+        (self as &mut dyn Any).downcast_mut::<T>()
+    }
+}
+
+/// Stitch backend dispatch: CPU software gather, unified GPU wgpu pipeline, or custom backend.
 pub enum Executor {
     /// Pure-Rust software stitch (always available, wgpu-free).
     Cpu(Box<CpuExecutor>),
     /// Unified wgpu backend (pipelines, uploads, native staging, delivery, preview).
     #[cfg(feature = "gpu")]
     Gpu(Box<GpuExecutor>),
+    /// Pluggable external stitch backend implementing [`CustomExecutor`].
+    Custom(Box<dyn CustomExecutor>),
 }
 
 impl Executor {
@@ -71,6 +276,7 @@ impl Executor {
             Self::Cpu(c) => c.stitch(planes, pose),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.stitch(planes, pose),
+            Self::Custom(c) => c.stitch(planes, pose),
         }
     }
 
@@ -80,6 +286,7 @@ impl Executor {
             Self::Cpu(c) => c.output_dims(),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.output_dims(),
+            Self::Custom(c) => c.output_dims(),
         }
     }
 
@@ -89,6 +296,7 @@ impl Executor {
             Self::Cpu(c) => c.name(),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.name(),
+            Self::Custom(c) => c.name(),
         }
     }
 
@@ -98,6 +306,7 @@ impl Executor {
             Self::Cpu(c) => Some(c),
             #[cfg(feature = "gpu")]
             Self::Gpu(_) => None,
+            Self::Custom(_) => None,
         }
     }
 
@@ -107,6 +316,7 @@ impl Executor {
             Self::Cpu(c) => Some(c),
             #[cfg(feature = "gpu")]
             Self::Gpu(_) => None,
+            Self::Custom(_) => None,
         }
     }
 
@@ -115,7 +325,7 @@ impl Executor {
     pub fn gpu(&self) -> Option<&GpuExecutor> {
         match self {
             Self::Gpu(g) => Some(g),
-            Self::Cpu(_) => None,
+            Self::Cpu(_) | Self::Custom(_) => None,
         }
     }
 
@@ -124,7 +334,45 @@ impl Executor {
     pub fn gpu_mut(&mut self) -> Option<&mut GpuExecutor> {
         match self {
             Self::Gpu(g) => Some(g),
+            Self::Cpu(_) | Self::Custom(_) => None,
+        }
+    }
+
+    /// The custom backend when active.
+    pub fn custom(&self) -> Option<&dyn CustomExecutor> {
+        match self {
+            Self::Custom(c) => Some(c.as_ref()),
             Self::Cpu(_) => None,
+            #[cfg(feature = "gpu")]
+            Self::Gpu(_) => None,
+        }
+    }
+
+    /// Mutable [`Self::custom`].
+    pub fn custom_mut(&mut self) -> Option<&mut dyn CustomExecutor> {
+        match self {
+            Self::Custom(c) => Some(c.as_mut()),
+            Self::Cpu(_) => None,
+            #[cfg(feature = "gpu")]
+            Self::Gpu(_) => None,
+        }
+    }
+
+    pub(crate) fn delivery_format(&self) -> DeliveryFormat {
+        match self {
+            Self::Cpu(_) => DeliveryFormat::Nv12,
+            #[cfg(feature = "gpu")]
+            Self::Gpu(g) => g.delivery_format(),
+            Self::Custom(c) => c.delivery_format(),
+        }
+    }
+
+    pub(crate) fn accepts_native_frames(&self) -> bool {
+        match self {
+            Self::Cpu(_) => false,
+            #[cfg(feature = "gpu")]
+            Self::Gpu(_) => true,
+            Self::Custom(c) => c.accepts_native_frames(),
         }
     }
 
@@ -134,6 +382,7 @@ impl Executor {
             Self::Cpu(c) => &c.calib,
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => &g.calibration,
+            Self::Custom(c) => c.calibration(),
         }
     }
 
@@ -143,6 +392,7 @@ impl Executor {
             Self::Cpu(c) => &c.viewport_size,
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => &g.viewport_size,
+            Self::Custom(c) => c.viewport_size(),
         }
     }
 
@@ -156,6 +406,7 @@ impl Executor {
             Self::Cpu(c) => &c.stream_layout,
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => &g.stream_layout,
+            Self::Custom(c) => c.stream_layout(),
         }
     }
 
@@ -177,6 +428,27 @@ impl Executor {
             }
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.resize(width, height),
+            Self::Custom(c) => {
+                let prev = c.viewport_size().clone();
+                let accepted = c.resize(width, height);
+                let current = c.viewport_size().clone();
+                if accepted && current.width == width && current.height == height {
+                    Some((width, height))
+                } else {
+                    if current != prev {
+                        log::warn!(
+                            "Custom executor '{}' mutated viewport_size() to {}x{} during resize({width}, {height}) (accepted={accepted}); restoring {}x{}",
+                            c.name(),
+                            current.width,
+                            current.height,
+                            prev.width,
+                            prev.height
+                        );
+                        let _ = c.resize(prev.width, prev.height);
+                    }
+                    None
+                }
+            }
         }
     }
 
@@ -192,6 +464,7 @@ impl Executor {
             Self::Cpu(c) => c.set_source_color(color),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.set_source_color(color),
+            Self::Custom(c) => c.set_source_color(color),
         }
     }
 
@@ -200,6 +473,7 @@ impl Executor {
             Self::Cpu(c) => c.color,
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.color,
+            Self::Custom(c) => c.source_color(),
         }
     }
 
@@ -208,6 +482,7 @@ impl Executor {
             Self::Cpu(c) => c.set_output_color_mode(mode),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.set_output_color_mode(mode),
+            Self::Custom(c) => c.set_output_color_mode(mode),
         }
     }
 
@@ -216,6 +491,7 @@ impl Executor {
             Self::Cpu(c) => c.output_color_mode,
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.output_color_mode,
+            Self::Custom(c) => c.output_color_mode(),
         }
     }
 
@@ -227,6 +503,7 @@ impl Executor {
             Self::Cpu(c) => c.color_grade(),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.color_grade(),
+            Self::Custom(c) => c.color_grade(),
         }
     }
 
@@ -236,6 +513,7 @@ impl Executor {
             Self::Cpu(c) => c.set_color_grade(grade),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.set_color_grade(grade).map_err(StitchError::from),
+            Self::Custom(c) => c.set_color_grade(grade),
         }
     }
 
@@ -245,6 +523,7 @@ impl Executor {
             Self::Cpu(c) => c.color_grade_mode(),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.color_grade_mode(),
+            Self::Custom(c) => c.color_grade_mode(),
         }
     }
 
@@ -254,6 +533,7 @@ impl Executor {
             Self::Cpu(c) => c.set_color_grade_mode(mode),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.set_color_grade_mode(mode).map_err(StitchError::from),
+            Self::Custom(c) => c.set_color_grade_mode(mode),
         }
     }
 
@@ -263,6 +543,7 @@ impl Executor {
             Self::Cpu(c) => c.reset_temporal_color(),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.reset_temporal_color(),
+            Self::Custom(c) => c.reset_temporal_color(),
         }
     }
 
@@ -272,6 +553,7 @@ impl Executor {
             Self::Cpu(c) => c.color_match_mode(),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.color_match_mode(),
+            Self::Custom(c) => c.color_match_mode(),
         }
     }
 
@@ -281,6 +563,7 @@ impl Executor {
             Self::Cpu(c) => c.set_color_match_mode(mode),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.set_color_match_mode(mode),
+            Self::Custom(c) => c.set_color_match_mode(mode),
         }
     }
 
@@ -290,6 +573,7 @@ impl Executor {
             Self::Cpu(c) => c.set_camera_rotations(rotations),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.set_camera_rotations(rotations).map_err(StitchError::from),
+            Self::Custom(c) => c.set_camera_rotations(rotations),
         }
     }
 
@@ -298,10 +582,11 @@ impl Executor {
             Self::Cpu(c) => c.camera_rotations(),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.camera_rotations(),
+            Self::Custom(c) => c.camera_rotations(),
         }
     }
 
-    /// Toggle the seam debug overlay line (GPU only).
+    /// Toggle the seam debug overlay line (GPU or custom backends; no-op on CPU).
     pub fn set_show_seam_line(&mut self, show: bool) {
         match self {
             Self::Cpu(_) => {
@@ -309,6 +594,7 @@ impl Executor {
             }
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.show_seam_line = show,
+            Self::Custom(c) => c.set_show_seam_line(show),
         }
     }
 
@@ -323,6 +609,7 @@ impl Executor {
             Self::Gpu(g) => g
                 .set_output_chart_override(chart)
                 .map_err(StitchError::from),
+            Self::Custom(c) => c.set_output_chart_override(chart),
         }
     }
 
@@ -331,6 +618,7 @@ impl Executor {
             Self::Cpu(c) => c.has_output_chart_override(),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.has_output_chart_override(),
+            Self::Custom(c) => c.has_output_chart_override(),
         }
     }
 
@@ -339,6 +627,7 @@ impl Executor {
             Self::Cpu(c) => c.apply_calibration(calibration),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.apply_calibration(calibration),
+            Self::Custom(c) => c.apply_calibration(calibration),
         }
     }
 }
