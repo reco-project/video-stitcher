@@ -1,5 +1,6 @@
 //! Live input policy at the command boundary; execution stays in reco-io.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use reco_io::{RtspConfig, SourceSpec};
@@ -103,20 +104,87 @@ pub(crate) fn build_file_or_stacked_spec(
     )?)
 }
 
-/// Parse one selected camera's encoded audio, or an explicit opt-out.
+/// Parse one selected camera's encoded audio, an external audio path/URL, or an explicit opt-out.
 pub(crate) fn parse_audio_source(value: &str) -> Result<reco_io::output::AudioMode, String> {
     if value == "none" {
         return Ok(reco_io::output::AudioMode::Disabled);
     }
+    if let Some(rest) = value.strip_prefix("external:") {
+        if rest.trim().is_empty() {
+            return Err(
+                "external audio source must specify a non-empty path or URL after 'external:'"
+                    .into(),
+            );
+        }
+        return Ok(reco_io::output::AudioMode::External(PathBuf::from(rest)));
+    }
     value
         .parse()
         .map(reco_io::output::AudioMode::CopyFrom)
-        .map_err(|_| "expected a zero-based input index or 'none'".into())
+        .map_err(|_| {
+            "expected a zero-based input index, 'external:<PATH_OR_URL>', or 'none'".into()
+        })
 }
 
-/// Parse `--audio-delay-ms`: `auto` or finite signed milliseconds within `±60000`.
+/// Parse `--audio-source` for `reco camera`: an external audio path/URL (optionally prefixed
+/// with `external:`) or `'none'`.
+#[cfg(feature = "gstreamer")]
+pub(crate) fn parse_camera_audio_source(value: &str) -> Result<reco_io::output::AudioMode, String> {
+    if value == "none" {
+        return Ok(reco_io::output::AudioMode::Disabled);
+    }
+    let path = value.strip_prefix("external:").unwrap_or(value);
+    if path.trim().is_empty() {
+        return Err("expected an external audio path/URL or 'none'".into());
+    }
+    Ok(reco_io::output::AudioMode::External(PathBuf::from(path)))
+}
+
+/// Parse `--audio-delay-ms` or `--commentary-delay-ms`: `auto` or finite signed milliseconds within `±60000`.
 pub(crate) fn parse_audio_delay_ms(value: &str) -> Result<reco_io::output::AudioDelaySync, String> {
     value.parse()
+}
+
+/// Parse `--commentary-gain-db`: finite gain in `-24.0..=24.0` dB.
+pub(crate) fn parse_commentary_gain_db(value: &str) -> Result<f32, String> {
+    let db: f32 = value.trim().parse().map_err(|_| {
+        format!("invalid --commentary-gain-db '{value}': expected dB in -24.0..=24.0")
+    })?;
+    let mut cfg = reco_io::output::CommentaryConfig::new("commentary");
+    cfg.gain_db = db;
+    cfg.validate()?;
+    Ok(db)
+}
+
+/// Parse `--commentary-ducking-db`: finite bed attenuation in `-24.0..=0.0` dB.
+pub(crate) fn parse_commentary_ducking_db(value: &str) -> Result<f32, String> {
+    let db: f32 = value.trim().parse().map_err(|_| {
+        format!("invalid --commentary-ducking-db '{value}': expected dB in -24.0..=0.0")
+    })?;
+    let mut cfg = reco_io::output::CommentaryConfig::new("commentary");
+    cfg.ducking_db = db;
+    cfg.validate()?;
+    Ok(db)
+}
+
+/// Resolve optional CLI commentary flags into a validated [`reco_io::output::CommentaryConfig`].
+pub(crate) fn resolve_commentary(
+    source: Option<PathBuf>,
+    gain_db: f32,
+    ducking_db: f32,
+    delay: reco_io::output::AudioDelaySync,
+) -> Result<Option<reco_io::output::CommentaryConfig>, String> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let cfg = reco_io::output::CommentaryConfig {
+        source,
+        gain_db,
+        ducking_db,
+        delay,
+    };
+    cfg.validate()?;
+    Ok(Some(cfg))
 }
 
 /// Parse `--audio-highpass`: finite cutoff frequency in `20.0..=500.0` Hz.
@@ -263,8 +331,218 @@ mod tests {
                 _ => panic!("audio selection changed"),
             }
         }
-        for value in ["-1", "all", "0,1", "1.5", ""] {
-            assert!(parse_audio_source(value).is_err());
+        for value in ["-1", "all", "0,1", "1.5", "", "external:", "external:   "] {
+            assert!(
+                parse_audio_source(value).is_err(),
+                "expected error for --audio-source {value:?}"
+            );
+        }
+
+        // External file and stream URL forms.
+        for (raw, expected) in [
+            ("external:mic.wav", "mic.wav"),
+            ("external:/tmp/crowd_mic.m4a", "/tmp/crowd_mic.m4a"),
+            (
+                "external:rtsp://127.0.0.1:8554/audio",
+                "rtsp://127.0.0.1:8554/audio",
+            ),
+        ] {
+            let parsed =
+                crate::Cli::try_parse_from(base.into_iter().chain(["--audio-source", raw]))
+                    .unwrap();
+            let crate::Commands::Stitch { audio_source, .. } = parsed.command else {
+                panic!("stitch");
+            };
+            assert_eq!(audio_source, AudioMode::External(PathBuf::from(expected)));
+        }
+    }
+
+    #[test]
+    fn commentary_flags_parse_and_validate_on_stitch_and_project() {
+        use reco_io::output::{AudioDelaySync, CommentaryConfig};
+        let base = ["reco", "stitch", "a.mp4", "b.mp4", "-c", "cal.json"];
+
+        let parsed = crate::Cli::try_parse_from(base.into_iter().chain([
+            "--commentary",
+            "booth.wav",
+            "--commentary-gain-db",
+            "-3.5",
+            "--commentary-ducking-db",
+            "-14",
+            "--commentary-delay-ms",
+            "-120",
+        ]))
+        .unwrap();
+        let crate::Commands::Stitch {
+            commentary,
+            commentary_gain_db,
+            commentary_ducking_db,
+            commentary_delay_ms,
+            ..
+        } = parsed.command
+        else {
+            panic!("stitch");
+        };
+        assert_eq!(
+            resolve_commentary(
+                commentary,
+                commentary_gain_db,
+                commentary_ducking_db,
+                commentary_delay_ms
+            )
+            .unwrap(),
+            Some(CommentaryConfig {
+                source: PathBuf::from("booth.wav"),
+                gain_db: -3.5,
+                ducking_db: -14.0,
+                delay: AudioDelaySync::ManualMs(-120.0),
+            })
+        );
+
+        let proj_base = [
+            "reco",
+            "project",
+            "stitch",
+            "reco-project.json",
+            "-o",
+            "out.mp4",
+        ];
+        let parsed = crate::Cli::try_parse_from(proj_base.into_iter().chain([
+            "--audio-source",
+            "external:mic.wav",
+            "--commentary",
+            "comm.wav",
+            "--commentary-gain-db",
+            "2.5",
+            "--commentary-ducking-db",
+            "-8",
+            "--commentary-delay-ms",
+            "250",
+        ]))
+        .unwrap();
+        let crate::Commands::Project(proj) = parsed.command else {
+            panic!("project");
+        };
+        let crate::project::ProjectCommand::Stitch(st) = proj.command else {
+            panic!("project stitch");
+        };
+        assert_eq!(
+            st.audio_source,
+            Some(reco_io::output::AudioMode::External(PathBuf::from(
+                "mic.wav"
+            )))
+        );
+        assert_eq!(
+            resolve_commentary(
+                st.commentary,
+                st.commentary_gain_db,
+                st.commentary_ducking_db,
+                st.commentary_delay_ms
+            )
+            .unwrap(),
+            Some(CommentaryConfig {
+                source: PathBuf::from("comm.wav"),
+                gain_db: 2.5,
+                ducking_db: -8.0,
+                delay: AudioDelaySync::ManualMs(250.0),
+            })
+        );
+
+        for bad_gain in ["-24.5", "25", "NaN", "inf", "abc"] {
+            assert!(
+                crate::Cli::try_parse_from(
+                    base.into_iter().chain(["--commentary-gain-db", bad_gain])
+                )
+                .is_err()
+            );
+        }
+        for bad_duck in ["-25", "0.5", "6", "NaN", "inf", "abc"] {
+            assert!(
+                crate::Cli::try_parse_from(
+                    base.into_iter()
+                        .chain(["--commentary-ducking-db", bad_duck])
+                )
+                .is_err()
+            );
+        }
+        for bad_delay in ["70000", "-70000", "NaN", "bad"] {
+            assert!(
+                crate::Cli::try_parse_from(
+                    base.into_iter().chain(["--commentary-delay-ms", bad_delay])
+                )
+                .is_err()
+            );
+        }
+
+        #[cfg(feature = "gstreamer")]
+        {
+            let cam_base = [
+                "reco",
+                "camera",
+                "--left-device",
+                "0",
+                "--right-device",
+                "1",
+                "-c",
+                "cal.json",
+                "-o",
+                "out.mkv",
+            ];
+            let parsed = crate::Cli::try_parse_from(cam_base.into_iter().chain([
+                "--audio-source",
+                "external:mic.wav",
+                "--audio-cleanup",
+                "--mute-live",
+                "--audio-delay-ms",
+                "auto",
+                "--commentary",
+                "comm.wav",
+                "--commentary-gain-db",
+                "3",
+                "--commentary-ducking-db",
+                "-12",
+                "--commentary-delay-ms",
+                "100",
+            ]))
+            .unwrap();
+            let crate::Commands::Camera {
+                audio_source,
+                audio_cleanup,
+                mute_local,
+                mute_live,
+                audio_delay_ms,
+                commentary,
+                commentary_gain_db,
+                commentary_ducking_db,
+                commentary_delay_ms,
+                ..
+            } = parsed.command
+            else {
+                panic!("camera");
+            };
+            assert_eq!(
+                audio_source,
+                reco_io::output::AudioMode::External(PathBuf::from("mic.wav"))
+            );
+            assert!(audio_cleanup);
+            assert!(!mute_local);
+            assert!(mute_live);
+            assert_eq!(audio_delay_ms, AudioDelaySync::Auto);
+            assert_eq!(
+                resolve_commentary(
+                    commentary,
+                    commentary_gain_db,
+                    commentary_ducking_db,
+                    commentary_delay_ms
+                )
+                .unwrap(),
+                Some(CommentaryConfig {
+                    source: PathBuf::from("comm.wav"),
+                    gain_db: 3.0,
+                    ducking_db: -12.0,
+                    delay: AudioDelaySync::ManualMs(100.0),
+                })
+            );
         }
     }
 

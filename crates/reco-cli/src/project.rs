@@ -68,6 +68,20 @@ impl Args {
             if let Some(cfg) = &args.panner_config {
                 protected.push_literal(cfg);
             }
+            if let Some(reco_io::output::AudioMode::External(path)) = &args.audio_source {
+                if let Some(raw) = path.to_str() {
+                    protected.push_ffmpeg_path(raw);
+                } else {
+                    protected.push_literal(path);
+                }
+            }
+            if let Some(comm) = &args.commentary {
+                if let Some(raw) = comm.to_str() {
+                    protected.push_ffmpeg_path(raw);
+                } else {
+                    protected.push_literal(comm);
+                }
+            }
             collect_manifest_protected_paths(&args.manifest, protected);
         }
     }
@@ -159,7 +173,7 @@ pub(crate) struct ProjectStitchArgs {
     #[arg(short, long)]
     pub(crate) calibration: Option<PathBuf>,
 
-    /// Override audio source for all selected periods (zero-based camera index or 'none').
+    /// Override audio source for all selected periods (zero-based camera index, 'external:<PATH_OR_URL>', or 'none').
     #[arg(long, value_parser = stitch::input::parse_audio_source)]
     pub(crate) audio_source: Option<reco_io::output::AudioMode>,
 
@@ -174,6 +188,40 @@ pub(crate) struct ProjectStitchArgs {
     /// Enable real-time loudness leveling with noise gate and soft-knee peak limiter.
     #[arg(long, default_value_t = false)]
     pub(crate) audio_level: bool,
+
+    /// External commentary audio file, pipe/FIFO, or stream URL mixed over primary audio with auto-ducking.
+    #[arg(long, value_name = "PATH_OR_URL")]
+    pub(crate) commentary: Option<PathBuf>,
+
+    /// Commentary track gain in dB (-24.0..=24.0, default 0.0).
+    #[arg(
+        long,
+        value_name = "DB",
+        default_value_t = 0.0,
+        allow_hyphen_values = true,
+        value_parser = stitch::input::parse_commentary_gain_db
+    )]
+    pub(crate) commentary_gain_db: f32,
+
+    /// Automatic primary-bed ducking attenuation in dB when commentary voice is active (-24.0..=0.0, default -10.0; 0 disables ducking).
+    #[arg(
+        long,
+        value_name = "DB",
+        default_value_t = reco_io::output::DEFAULT_COMMENTARY_DUCKING_DB,
+        allow_hyphen_values = true,
+        value_parser = stitch::input::parse_commentary_ducking_db
+    )]
+    pub(crate) commentary_ducking_db: f32,
+
+    /// Commentary timestamp delay offset in milliseconds (`auto` aligns to pipeline delay, or signed milliseconds).
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value = "auto",
+        allow_hyphen_values = true,
+        value_parser = stitch::input::parse_audio_delay_ms
+    )]
+    pub(crate) commentary_delay_ms: reco_io::output::AudioDelaySync,
 
     /// Output sizing mode (`native` derives dimensions and fixed pose from calibration).
     #[arg(
@@ -342,6 +390,9 @@ fn collect_manifest_protected_paths(
                 if let Some(cal) = period.calibration {
                     protected.push_literal(cal);
                 }
+                if let reco_io::output::AudioMode::External(audio_path) = period.audio {
+                    push_path(protected, &audio_path);
+                }
             }
             return;
         }
@@ -375,6 +426,11 @@ fn collect_manifest_protected_paths(
                 .and_then(serde_json::Value::as_str)
             {
                 protected.push_literal(base_dir.join(cal));
+            }
+            if let Some(audio) = period.get("audio")
+                && let Some(path) = audio.get("path").and_then(serde_json::Value::as_str)
+            {
+                push_path(protected, &base_dir.join(path));
             }
             if let Some(source) = period.get("source") {
                 if let Some(path) = source.get("path").and_then(serde_json::Value::as_str) {
@@ -798,6 +854,20 @@ fn run_stitch(args: ProjectStitchArgs, interrupted: &Arc<AtomicBool>) -> anyhow:
     if let Some(cfg) = &args.panner_config {
         cli_protected.push_literal(cfg);
     }
+    if let Some(reco_io::output::AudioMode::External(path)) = &args.audio_source {
+        if let Some(raw) = path.to_str() {
+            cli_protected.push_ffmpeg_path(raw);
+        } else {
+            cli_protected.push_literal(path);
+        }
+    }
+    if let Some(comm) = &args.commentary {
+        if let Some(raw) = comm.to_str() {
+            cli_protected.push_ffmpeg_path(raw);
+        } else {
+            cli_protected.push_literal(comm);
+        }
+    }
     match &export {
         ProjectExportMode::Combined { output } => {
             crate::path_guard::validate_against_protected(
@@ -858,6 +928,14 @@ fn run_stitch(args: ProjectStitchArgs, interrupted: &Arc<AtomicBool>) -> anyhow:
         0.0
     };
 
+    let commentary = stitch::input::resolve_commentary(
+        args.commentary,
+        args.commentary_gain_db,
+        args.commentary_ducking_db,
+        args.commentary_delay_ms,
+    )
+    .map_err(anyhow::Error::msg)?;
+
     let mut stitch_config = reco_io::StitchConfig {
         codec,
         bit_depth: args.bit_depth,
@@ -871,6 +949,7 @@ fn run_stitch(args: ProjectStitchArgs, interrupted: &Arc<AtomicBool>) -> anyhow:
             args.audio_highpass,
             args.audio_level,
         ),
+        commentary,
         geometry,
         encoder_name: args.encoder.clone(),
         encoder_device: args.encoder_device.clone(),

@@ -867,7 +867,17 @@ fn processed_output_exposes_publishing_without_replacing_the_recording() {
     let started = Rc::new(Cell::new(0));
     let counter = started.clone();
     app.on_start_export(move || counter.set(counter.get() + 1));
-    click(&app, 393.0, 233.0);
+    // Click the visible stream toggle in the top half of the Export dialog without
+    // depending on exact OS font-metric line heights.
+    let mut toggle_y = None;
+    for y in [210.0_f32, 220.0, 230.0, 240.0, 250.0] {
+        click(&app, 393.0, y);
+        if app.get_export_stream_enabled() {
+            toggle_y = Some(y);
+            break;
+        }
+    }
+    let toggle_y = toggle_y.expect("stream toggle must be clickable in upper Export dialog");
     assert!(app.get_export_stream_enabled());
     assert_eq!(app.get_export_codec(), "h264");
     draw(&window, 1280, 820);
@@ -877,7 +887,7 @@ fn processed_output_exposes_publishing_without_replacing_the_recording() {
         0,
         "an empty publishing URL cannot start output"
     );
-    click(&app, 550.0, 266.0);
+    click(&app, 550.0, toggle_y + 38.0);
     let url = "rtmps://127.0.0.1/live/test";
     key(&app, url);
     assert_eq!(app.get_export_stream_url(), url);
@@ -908,6 +918,26 @@ fn processed_output_exposes_publishing_without_replacing_the_recording() {
     state.finish(&app);
     assert_eq!(app.get_export_stream_status(), "Stream: not started");
     assert!(!app.get_export_stream_failed());
+
+    // Audio cleanup, live mute callbacks, and optional commentary path bind cleanly.
+    assert!(!app.get_export_audio_cleanup());
+    app.set_export_audio_cleanup(true);
+    assert!(app.get_export_audio_cleanup());
+    app.set_export_commentary_path("booth.wav".into());
+    assert_eq!(app.get_export_commentary_path(), "booth.wav");
+
+    let mute = reco_io::output::AudioMuteControl::default();
+    let local_handle = mute.clone();
+    app.on_export_mute_local_changed(move |m| local_handle.set_local_muted(m));
+    let live_handle = mute.clone();
+    app.on_export_mute_live_changed(move |m| live_handle.set_live_muted(m));
+    app.invoke_export_mute_local_changed(true);
+    app.invoke_export_mute_live_changed(true);
+    assert!(mute.is_local_muted());
+    assert!(mute.is_live_muted());
+    app.invoke_export_mute_live_changed(false);
+    assert!(mute.is_local_muted());
+    assert!(!mute.is_live_muted());
 }
 
 #[test]

@@ -2283,3 +2283,269 @@ fn combined_export_preserves_fmp4_leading_silence_rejects_non_aac_and_honors_man
         "combined MP4 missing delayed tone after 220ms (peak={tone_peak})"
     );
 }
+
+#[test]
+fn project_run_external_audio_routes_and_protects_from_output_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let cal_path = dir.path().join("cal.json");
+    stereo_calibration(64, 64).to_file(&cal_path).unwrap();
+
+    let cam = dir.path().join("cam.mp4");
+    make_av_clip(&cam, 1, 440, "gray");
+
+    let ext_audio = dir.path().join("ext_audio.m4a");
+    run_ffmpeg(&[
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=0.4*sin(2*PI*1200*t):s=48000:d=1",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        ext_audio.to_str().unwrap(),
+    ]);
+
+    let project = Project {
+        schema_version: reco_io::project::PROJECT_SCHEMA_VERSION,
+        title: None,
+        calibration: Some("cal.json".into()),
+        periods: vec![Period {
+            id: "half1".into(),
+            label: None,
+            group: None,
+            source: PeriodSource::Cameras {
+                cameras: vec![vec!["cam.mp4".into()], vec!["cam.mp4".into()]],
+            },
+            calibration: None,
+            sync: None,
+            audio: Some(PeriodAudio::External {
+                path: std::path::PathBuf::from("ext_audio.m4a"),
+            }),
+            clips: Vec::new(),
+        }],
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // Collision guard rejects combined output targeting the period's external audio file.
+    let before = std::fs::read(&ext_audio).unwrap();
+    let collision = run_project_job(
+        &project,
+        dir.path(),
+        ProjectRunOptions {
+            selection: ProjectSelection::All,
+            export: ProjectExportMode::Combined {
+                output: ext_audio.clone(),
+            },
+            default_calibration: None,
+            audio_override: None,
+            stitch_config: fast_cpu_stitch_config(),
+        },
+        ProjectRunHooks::default(),
+        &stop,
+    );
+    assert!(
+        matches!(collision, Err(ProjectRunError::OutputCollision { .. })),
+        "expected OutputCollision protecting PeriodAudio::External, got {collision:?}"
+    );
+    assert_eq!(std::fs::read(&ext_audio).unwrap(), before);
+
+    // Separate export succeeds and routes external 1200 Hz audio instead of camera 440 Hz audio.
+    let out_dir = dir.path().join("out");
+    let res = run_project_job(
+        &project,
+        dir.path(),
+        ProjectRunOptions {
+            selection: ProjectSelection::All,
+            export: ProjectExportMode::Separate {
+                output_dir: out_dir.clone(),
+                extension: None,
+            },
+            default_calibration: None,
+            audio_override: None,
+            stitch_config: fast_cpu_stitch_config(),
+        },
+        ProjectRunHooks::default(),
+        &stop,
+    )
+    .unwrap();
+    assert_eq!(res.entries.len(), 1);
+    let hz = tone_hz_in(&out_dir.join("half1.mp4"), "0.15", "0.5");
+    assert!(
+        (hz - 1_200.0).abs() < 80.0,
+        "expected PeriodAudio::External 1200 Hz audio, measured {hz:.1} Hz"
+    );
+}
+
+#[test]
+fn project_run_combined_export_protects_commentary_and_file_uri_from_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let cal_path = dir.path().join("cal.json");
+    stereo_calibration(64, 64).to_file(&cal_path).unwrap();
+
+    let cam = dir.path().join("cam.mp4");
+    make_av_clip(&cam, 1, 440, "gray");
+
+    let comm = dir.path().join("commentary.wav");
+    std::fs::write(&comm, b"precious-commentary-bytes").unwrap();
+    let comm_uri = format!("file://{}", comm.display());
+
+    let project = Project {
+        schema_version: reco_io::project::PROJECT_SCHEMA_VERSION,
+        title: None,
+        calibration: Some("cal.json".into()),
+        periods: vec![Period {
+            id: "half1".into(),
+            label: None,
+            group: None,
+            source: PeriodSource::Cameras {
+                cameras: vec![vec!["cam.mp4".into()], vec!["cam.mp4".into()]],
+            },
+            calibration: None,
+            sync: None,
+            audio: None,
+            clips: Vec::new(),
+        }],
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+
+    for source in [comm.clone(), std::path::PathBuf::from(&comm_uri)] {
+        let mut cfg = fast_cpu_stitch_config();
+        cfg.commentary = Some(reco_io::output::CommentaryConfig::new(&source));
+        let err = run_project_job(
+            &project,
+            dir.path(),
+            ProjectRunOptions {
+                selection: ProjectSelection::All,
+                export: ProjectExportMode::Combined {
+                    output: comm.clone(),
+                },
+                default_calibration: None,
+                audio_override: None,
+                stitch_config: cfg,
+            },
+            ProjectRunHooks::default(),
+            &stop,
+        );
+        assert!(
+            matches!(err, Err(ProjectRunError::OutputCollision { .. })),
+            "expected OutputCollision protecting commentary '{source:?}', got {err:?}"
+        );
+        assert_eq!(std::fs::read(&comm).unwrap(), b"precious-commentary-bytes");
+    }
+
+    let mut bad_cfg = fast_cpu_stitch_config();
+    bad_cfg.commentary = Some(reco_io::output::CommentaryConfig::new(format!(
+        "concat:{}",
+        comm.display()
+    )));
+    let err = run_project_job(
+        &project,
+        dir.path(),
+        ProjectRunOptions {
+            selection: ProjectSelection::All,
+            export: ProjectExportMode::Combined {
+                output: dir.path().join("combined.mp4"),
+            },
+            default_calibration: None,
+            audio_override: None,
+            stitch_config: bad_cfg,
+        },
+        ProjectRunHooks::default(),
+        &stop,
+    );
+    assert!(
+        matches!(err, Err(ProjectRunError::InvalidConfig(_))),
+        "expected InvalidConfig rejecting concat: commentary, got {err:?}"
+    );
+    assert_eq!(std::fs::read(&comm).unwrap(), b"precious-commentary-bytes");
+}
+
+#[cfg(unix)]
+#[test]
+fn combined_project_export_with_one_shot_external_fifo_completes_without_reopen_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    let cal_path = dir.path().join("cal.json");
+    stereo_calibration(64, 64).to_file(&cal_path).unwrap();
+
+    let cam = dir.path().join("cam_2s.mp4");
+    make_av_clip(&cam, 2, 440, "gray");
+
+    let ext_m4a = dir.path().join("ext_faststart.m4a");
+    run_ffmpeg(&[
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=0.4*sin(2*PI*1200*t):s=48000:d=2",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        "-movflags",
+        "+faststart",
+        ext_m4a.to_str().unwrap(),
+    ]);
+    let m4a_bytes = std::fs::read(&ext_m4a).unwrap();
+
+    let fifo = dir.path().join("mic.fifo");
+    let mkfifo = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(mkfifo.success());
+
+    // Single one-shot writer feeding the FIFO once and closing; if combined muxing tried to
+    // reopen the FIFO for lead-packet recovery it would block indefinitely.
+    let writer_fifo = fifo.clone();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&writer_fifo)
+            .expect("open fifo for one-shot write");
+        let _ = f.write_all(&m4a_bytes);
+    });
+
+    let project = Project {
+        schema_version: reco_io::project::PROJECT_SCHEMA_VERSION,
+        title: None,
+        calibration: Some("cal.json".into()),
+        periods: vec![Period {
+            id: "half1".into(),
+            label: None,
+            group: None,
+            source: PeriodSource::Cameras {
+                cameras: vec![vec!["cam_2s.mp4".into()], vec!["cam_2s.mp4".into()]],
+            },
+            calibration: None,
+            sync: None,
+            audio: Some(PeriodAudio::Camera { index: 0 }),
+            clips: vec![PeriodClip {
+                label: Some("clip".into()),
+                start_secs: 0.5,
+                end_secs: Some(2.0),
+            }],
+        }],
+    };
+    let out_file = dir.path().join("combined_fifo.mp4");
+    let stop = Arc::new(AtomicBool::new(false));
+    let res = run_project_job(
+        &project,
+        dir.path(),
+        ProjectRunOptions {
+            selection: ProjectSelection::All,
+            export: ProjectExportMode::Combined {
+                output: out_file.clone(),
+            },
+            default_calibration: None,
+            audio_override: Some(reco_io::output::AudioMode::External(fifo)),
+            stitch_config: fast_cpu_stitch_config(),
+        },
+        ProjectRunHooks::default(),
+        &stop,
+    )
+    .unwrap();
+    writer.join().unwrap();
+    assert_eq!(res.total_frames, 45);
+    assert_monotonic_stream_dts(&out_file, ffmpeg::media::Type::Video, "combined_fifo.mp4");
+    assert_monotonic_stream_dts(&out_file, ffmpeg::media::Type::Audio, "combined_fifo.mp4");
+}

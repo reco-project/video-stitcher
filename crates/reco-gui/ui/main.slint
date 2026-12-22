@@ -140,6 +140,10 @@ export component RecoApp inherits Window {
     in-out property <bool> export-stream-failed: false;
     in-out property <[string]> export-audio-options: ["No source audio", "Camera 1"];
     in-out property <int> export-audio-choice: 1;
+    in-out property <bool> export-audio-cleanup: false;
+    in-out property <bool> export-mute-local: false;
+    in-out property <bool> export-mute-live: false;
+    in-out property <string> export-commentary-path: "";
     in-out property <int> export-width: 1920;
     in-out property <int> export-height: 1080;
     in-out property <bool> export-native-panorama: false;
@@ -397,6 +401,8 @@ export component RecoApp inherits Window {
     // Populate the visible panner controls from a named preset.
     callback apply-panner-preset(string);
     callback cancel-export();
+    callback export-mute-local-changed(bool);
+    callback export-mute-live-changed(bool);
     callback submit-bug-report(string, string, bool);
     in-out property <bool> bug-dialog-open: false;
     property <string> bug-user-contact: "";
@@ -2114,6 +2120,22 @@ export component RecoApp inherits Window {
                         horizontal-stretch: 1;
                     }
 
+                    if root.export-in-progress: CheckBox {
+                        text: "Mute local";
+                        checked <=> root.export-mute-local;
+                        toggled => {
+                            root.export-mute-local-changed(self.checked);
+                        }
+                    }
+
+                    if root.export-in-progress && root.export-stream-enabled: CheckBox {
+                        text: "Mute stream";
+                        checked <=> root.export-mute-live;
+                        toggled => {
+                            root.export-mute-live-changed(self.checked);
+                        }
+                    }
+
                     if root.export-in-progress: Button {
                         text: root.network-active ? "Stop and save" : "Cancel";
                         clicked => {
@@ -2850,6 +2872,7 @@ export component RecoApp inherits Window {
                             horizontal-scrollbar-policy: always-off;
                             vertical-stretch: 1;
                             VerticalLayout {
+                                alignment: start;
                                 spacing: 14px;
 
                                 Text {
@@ -2909,13 +2932,47 @@ export component RecoApp inherits Window {
                                     }
                                 }
 
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text { text: "Source audio"; color: Theme.text-body; vertical-alignment: center; }
-                                    ComboBox {
-                                        model: root.export-audio-options;
-                                        current-index <=> root.export-audio-choice;
-                                        horizontal-stretch: 1;
+                                VerticalLayout {
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "Source audio"; color: Theme.text-body; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: root.export-audio-options;
+                                            current-index <=> root.export-audio-choice;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    CheckBox {
+                                        text: "Audio cleanup (wind filter + leveler)";
+                                        checked <=> root.export-audio-cleanup;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 14px;
+                                        CheckBox {
+                                            text: "Mute local audio";
+                                            checked <=> root.export-mute-local;
+                                            toggled => {
+                                                root.export-mute-local-changed(self.checked);
+                                            }
+                                        }
+                                        CheckBox {
+                                            text: "Mute stream audio";
+                                            enabled: root.export-stream-enabled;
+                                            checked <=> root.export-mute-live;
+                                            toggled => {
+                                                root.export-mute-live-changed(self.checked);
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: "Commentary"; color: Theme.text-body; vertical-alignment: center; }
+                                        LineEdit {
+                                            text <=> root.export-commentary-path;
+                                            placeholder-text: "Optional commentary audio file or URL";
+                                            horizontal-stretch: 1;
+                                        }
                                     }
                                 }
                                 if root.export-stream-enabled: Text {

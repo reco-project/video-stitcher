@@ -232,7 +232,7 @@ enum Commands {
         #[command(flatten)]
         live_input: stitch::input::LiveInputArgs,
 
-        /// Copy audio from this zero-based input index, or 'none' to disable source audio. Stream-copied by default; transcoded to AAC when audio cleanup is enabled.
+        /// Copy audio from this zero-based input index, route an external source ('external:<PATH_OR_URL>'), or 'none' to disable source audio. Stream-copied by default; transcoded to AAC when audio cleanup or commentary is enabled.
         #[arg(long, default_value = "0", value_parser = stitch::input::parse_audio_source)]
         audio_source: reco_io::output::AudioMode,
 
@@ -247,6 +247,40 @@ enum Commands {
         /// Enable real-time loudness leveling with noise gate and soft-knee peak limiter.
         #[arg(long, default_value_t = false)]
         audio_level: bool,
+
+        /// External commentary audio file, pipe/FIFO, or stream URL mixed over primary audio with auto-ducking.
+        #[arg(long, value_name = "PATH_OR_URL")]
+        commentary: Option<std::path::PathBuf>,
+
+        /// Commentary track gain in dB (-24.0..=24.0, default 0.0).
+        #[arg(
+            long,
+            value_name = "DB",
+            default_value_t = 0.0,
+            allow_hyphen_values = true,
+            value_parser = stitch::input::parse_commentary_gain_db
+        )]
+        commentary_gain_db: f32,
+
+        /// Automatic primary-bed ducking attenuation in dB when commentary voice is active (-24.0..=0.0, default -10.0; 0 disables ducking).
+        #[arg(
+            long,
+            value_name = "DB",
+            default_value_t = reco_io::output::DEFAULT_COMMENTARY_DUCKING_DB,
+            allow_hyphen_values = true,
+            value_parser = stitch::input::parse_commentary_ducking_db
+        )]
+        commentary_ducking_db: f32,
+
+        /// Commentary timestamp delay offset in milliseconds (`auto` aligns to pipeline delay, or signed milliseconds).
+        #[arg(
+            long,
+            value_name = "MS",
+            default_value = "auto",
+            allow_hyphen_values = true,
+            value_parser = stitch::input::parse_audio_delay_ms
+        )]
+        commentary_delay_ms: reco_io::output::AudioDelaySync,
 
         /// Mute local recording audio independently of live egress.
         #[arg(long, default_value_t = false)]
@@ -725,6 +759,74 @@ enum Commands {
         /// Fixed right camera lens profile JSON; omitted optics are estimated.
         #[arg(long)]
         right_lens_profile: Option<String>,
+
+        /// External audio source path/URL (optionally prefixed with `external:`), or 'none' to disable audio.
+        #[arg(long, default_value = "none", value_parser = stitch::input::parse_camera_audio_source)]
+        audio_source: reco_io::output::AudioMode,
+
+        /// Enable standard outdoor sports audio cleanup (100 Hz wind high-pass filter and loudness leveler).
+        #[arg(long, default_value_t = false)]
+        audio_cleanup: bool,
+
+        /// Enable 2nd-order Butterworth wind high-pass filter at cutoff HZ (20..=500; overrides --audio-cleanup default).
+        #[arg(long, value_name = "HZ", value_parser = stitch::input::parse_audio_highpass)]
+        audio_highpass: Option<f32>,
+
+        /// Enable real-time loudness leveling with noise gate and soft-knee peak limiter.
+        #[arg(long, default_value_t = false)]
+        audio_level: bool,
+
+        /// Mute local recording audio independently of live egress.
+        #[arg(long, default_value_t = false)]
+        mute_local: bool,
+
+        /// Mute live egress audio independently of local recording.
+        #[arg(long, default_value_t = false)]
+        mute_live: bool,
+
+        /// Primary audio delay offset in milliseconds (`auto` aligns external live audio to pipeline delay, or signed milliseconds).
+        #[arg(
+            long,
+            value_name = "MS",
+            default_value = "auto",
+            allow_hyphen_values = true,
+            value_parser = stitch::input::parse_audio_delay_ms
+        )]
+        audio_delay_ms: reco_io::output::AudioDelaySync,
+
+        /// External commentary audio file, pipe/FIFO, or stream URL mixed over primary audio with auto-ducking.
+        #[arg(long, value_name = "PATH_OR_URL")]
+        commentary: Option<std::path::PathBuf>,
+
+        /// Commentary track gain in dB (-24.0..=24.0, default 0.0).
+        #[arg(
+            long,
+            value_name = "DB",
+            default_value_t = 0.0,
+            allow_hyphen_values = true,
+            value_parser = stitch::input::parse_commentary_gain_db
+        )]
+        commentary_gain_db: f32,
+
+        /// Automatic primary-bed ducking attenuation in dB when commentary voice is active (-24.0..=0.0, default -10.0; 0 disables ducking).
+        #[arg(
+            long,
+            value_name = "DB",
+            default_value_t = reco_io::output::DEFAULT_COMMENTARY_DUCKING_DB,
+            allow_hyphen_values = true,
+            value_parser = stitch::input::parse_commentary_ducking_db
+        )]
+        commentary_ducking_db: f32,
+
+        /// Commentary timestamp delay offset in milliseconds (`auto` aligns to pipeline delay, or signed milliseconds).
+        #[arg(
+            long,
+            value_name = "MS",
+            default_value = "auto",
+            allow_hyphen_values = true,
+            value_parser = stitch::input::parse_audio_delay_ms
+        )]
+        commentary_delay_ms: reco_io::output::AudioDelaySync,
     },
 
     /// Align overlapping camera images and verify the fit on unused frames.
@@ -815,6 +917,8 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
     match command {
         Commands::Stitch {
             inputs,
+            audio_source,
+            commentary,
             calibration,
             output,
             model,
@@ -826,6 +930,20 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
             ..
         } => {
             protected.push_source_inputs(inputs);
+            if let reco_io::output::AudioMode::External(path) = audio_source {
+                if let Some(raw) = path.to_str() {
+                    protected.push_ffmpeg_path(raw);
+                } else {
+                    protected.push_literal(path);
+                }
+            }
+            if let Some(comm) = commentary {
+                if let Some(raw) = comm.to_str() {
+                    protected.push_ffmpeg_path(raw);
+                } else {
+                    protected.push_literal(comm);
+                }
+            }
             protected.push_literal(calibration);
             protected.push_ffmpeg_path(output);
             if let Some(replay) = replay {
@@ -857,6 +975,8 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
         Commands::Camera {
             left_device,
             right_device,
+            audio_source,
+            commentary,
             calibration,
             output,
             model,
@@ -869,6 +989,20 @@ fn command_protected_paths(command: &Commands) -> profiling::ProtectedPaths {
         } => {
             protected.push_literal(left_device);
             protected.push_literal(right_device);
+            if let reco_io::output::AudioMode::External(path) = audio_source {
+                if let Some(raw) = path.to_str() {
+                    protected.push_ffmpeg_path(raw);
+                } else {
+                    protected.push_literal(path);
+                }
+            }
+            if let Some(comm) = commentary {
+                if let Some(raw) = comm.to_str() {
+                    protected.push_ffmpeg_path(raw);
+                } else {
+                    protected.push_literal(comm);
+                }
+            }
             if *live_calibrate {
                 let cal = std::path::Path::new(calibration);
                 protected.push_atomic_save_target(cal);
@@ -974,6 +1108,10 @@ fn main() -> anyhow::Result<()> {
             audio_cleanup,
             audio_highpass,
             audio_level,
+            commentary,
+            commentary_gain_db,
+            commentary_ducking_db,
+            commentary_delay_ms,
             mute_local,
             mute_live,
             audio_delay_ms,
@@ -1023,6 +1161,13 @@ fn main() -> anyhow::Result<()> {
             benchmark_json,
         } => {
             let window = reco_io::ProcessingWindow::from_bounds(start_time, end_time)?;
+            let commentary = stitch::input::resolve_commentary(
+                commentary,
+                commentary_gain_db,
+                commentary_ducking_db,
+                commentary_delay_ms,
+            )
+            .map_err(anyhow::Error::msg)?;
             let _sleep_guard = reco_io::system::SleepInhibitor::acquire("Reco CLI export");
             stitch::run_stitch(
                 stitch::StitchArgs {
@@ -1037,6 +1182,7 @@ fn main() -> anyhow::Result<()> {
                         audio_highpass,
                         audio_level,
                     ),
+                    commentary,
                     calibration: &calibration,
                     output: &output,
                     stream_url,
@@ -1157,6 +1303,17 @@ fn main() -> anyhow::Result<()> {
             calibrate_frames,
             left_lens_profile,
             right_lens_profile,
+            audio_source,
+            audio_cleanup,
+            audio_highpass,
+            audio_level,
+            mute_local,
+            mute_live,
+            audio_delay_ms,
+            commentary,
+            commentary_gain_db,
+            commentary_ducking_db,
+            commentary_delay_ms,
         } => {
             use reco_io::{GstreamerConfig, GstreamerPixelFormat};
 
@@ -1191,6 +1348,14 @@ fn main() -> anyhow::Result<()> {
                 );
             }
 
+            let commentary = stitch::input::resolve_commentary(
+                commentary,
+                commentary_gain_db,
+                commentary_ducking_db,
+                commentary_delay_ms,
+            )
+            .map_err(anyhow::Error::msg)?;
+
             camera::run_camera(
                 camera::CameraRunConfig {
                     cam_config,
@@ -1219,6 +1384,15 @@ fn main() -> anyhow::Result<()> {
                     replay_path: replay.as_deref(),
                     replay_scale,
                     stream_url: stream_url.as_deref(),
+                    audio_source,
+                    audio_mute: reco_io::output::AudioMuteControl::new(mute_local, mute_live),
+                    audio_delay: audio_delay_ms,
+                    audio_cleanup: stitch::input::resolve_audio_cleanup(
+                        audio_cleanup,
+                        audio_highpass,
+                        audio_level,
+                    ),
+                    commentary,
                     use_nvmm: reco_io::source::is_tegra(),
                 },
                 &interrupted,

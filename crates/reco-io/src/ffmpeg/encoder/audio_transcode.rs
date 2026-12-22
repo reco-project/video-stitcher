@@ -1,27 +1,32 @@
-//! Decode -> resample (48 kHz F32 planar) -> pure-Rust DSP -> AAC-LC transcode path
-//! for [`super::audio::AudioPassthrough`] when [`AudioCleanupConfig`] is enabled.
+//! Decode -> resample (48 kHz F32 planar) -> pure-Rust DSP / dual-track commentary mixing
+//! -> AAC-LC transcode path for [`super::audio::AudioPassthrough`].
 
 use std::collections::VecDeque;
 use std::ffi::c_int;
 use std::mem::MaybeUninit;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ffmpeg_next::format::{Sample, sample::Type as SampleType};
 use ffmpeg_next::{self as ffmpeg, Rational, Rescale, codec, ffi};
 
-use crate::audio::AudioCleanupProcessor;
-use crate::output::AudioCleanupConfig;
+use crate::audio::{AudioCleanupProcessor, CommentaryMixer};
+use crate::output::{AudioCleanupConfig, CommentaryConfig};
 
 use super::super::live_audio::{LiveAudio, TIME_BASE as LIVE_AUDIO_TIME_BASE};
 use super::EncodeError;
 use super::audio::{FileAudio, is_valid_time_base};
 
-/// Fixed output sample rate for cleaned AAC-LC audio.
+/// Fixed output sample rate for cleaned / mixed AAC-LC audio.
 const OUT_SAMPLE_RATE: u32 = 48_000;
 /// Encoder sample-clock time base (`1 / 48000`).
 const ENC_TIME_BASE: Rational = Rational(1, OUT_SAMPLE_RATE as i32);
 /// Discontinuity threshold (20 ms at 48 kHz) for gap flushing and DSP state reset.
 const GAP_TOLERANCE_SAMPLES: i64 = (OUT_SAMPLE_RATE / 50) as i64;
+/// Decoder/resampler latency margin (100 ms at 48 kHz) before dual-track mixing treats a
+/// non-EOF lagging track as silent.
+const MIX_LATENCY_MARGIN_48K: i64 = (OUT_SAMPLE_RATE / 10) as i64;
 /// Target AAC-LC bitrate for stereo output.
 const STEREO_BITRATE: usize = 128_000;
 /// Target AAC-LC bitrate for mono output.
@@ -357,6 +362,13 @@ impl TranscodeSource {
         }
     }
 
+    fn is_exhausted(&self) -> bool {
+        match self {
+            Self::File(file) => file.is_exhausted(),
+            Self::Live(_) => false,
+        }
+    }
+
     fn discard(&self) {
         if let Self::Live(source) = self {
             source.discard();
@@ -373,57 +385,35 @@ impl TranscodeSource {
     }
 }
 
-/// Allocate an `F32` planar `AVFrame` whose `ch_layout` is copied verbatim from `encoder_ctx`
-/// so FFmpeg 6–9 agree on channel count and layout without deprecated bitmask helpers.
-fn alloc_f32_planar_frame(
-    nb_samples: usize,
-    encoder_ctx: &ffmpeg::encoder::Audio,
-) -> Result<ffmpeg::frame::Audio, EncodeError> {
-    let mut frame = ffmpeg::frame::Audio::empty();
-    frame.set_format(Sample::F32(SampleType::Planar));
-    frame.set_samples(nb_samples.max(1));
-    // SAFETY: `frame` and `encoder_ctx` own live FFmpeg structs; copying `ch_layout` before
-    // `av_frame_get_buffer` ensures FFmpeg 6–9 allocate the exact number of planar buffers.
-    unsafe {
-        let rc = ffi::av_channel_layout_copy(
-            &mut (*frame.as_mut_ptr()).ch_layout,
-            &(*encoder_ctx.as_ptr()).ch_layout,
-        );
-        if rc < 0 {
-            return Err(ffmpeg::Error::from(rc).into());
-        }
-        let rc = ffi::av_frame_get_buffer(frame.as_mut_ptr(), 0);
-        if rc < 0 {
-            return Err(ffmpeg::Error::from(rc).into());
-        }
-    }
-    frame.set_rate(OUT_SAMPLE_RATE);
-    Ok(frame)
+/// Contiguous decoded + resampled 48 kHz `F32` planar segment anchored at `start_pts` (`1/48000`).
+struct AudioSegment {
+    start_pts: i64,
+    planes: Vec<VecDeque<f32>>,
 }
 
-/// Real-time audio cleanup transcoder wrapping an existing file or live audio packet source.
-///
-/// Decodes incoming packets, resamples to 48 kHz `F32` planar, trims exact sample boundaries to
-/// the active clip/chapter window, processes in-place with [`AudioCleanupProcessor`], and encodes
-/// standard 48 kHz AAC-LC packets with monotonic DTS.
-pub(super) struct AudioTranscoder {
+impl AudioSegment {
+    fn len(&self) -> usize {
+        self.planes.first().map_or(0, VecDeque::len)
+    }
+
+    fn end_pts(&self) -> i64 {
+        self.start_pts.saturating_add(self.len() as i64)
+    }
+}
+
+/// Independent decode + resample (`OwnedResampler` -> 48 kHz `F32` planar) pipeline for one
+/// audio track (either primary bed or external commentary).
+struct TrackDecoder {
     source: TranscodeSource,
     source_time_base: Rational,
     decoder: ffmpeg::decoder::Audio,
     resampler: Option<OwnedResampler>,
-    dsp: AudioCleanupProcessor,
-    encoder: ffmpeg::encoder::Audio,
-    encoder_params: codec::Parameters,
-    encoder_initial_padding: i32,
     out_channels: usize,
     out_channels_i32: i32,
-    frame_size: usize,
-    enc_frame: ffmpeg::frame::Audio,
-    pending_samples: Vec<VecDeque<f32>>,
-    dsp_scratch: Vec<Vec<f32>>,
+    segments: VecDeque<AudioSegment>,
     /// Sample-clock PTS (`1/48000`) of the next sample emerging from the resampler.
     resampled_pts_48k: Option<i64>,
-    /// Inclusive lower sample-clock bound (`>= 0`, advancing past flushed gaps) for kept samples.
+    /// Inclusive lower sample-clock bound (`>= 0`, advancing past consumed/flushed audio).
     min_sample_pts: i64,
     /// Exclusive upper sample-clock bound derived from `window.end() - window.start()` and `cap_end_us`.
     window_end_samples: Option<i64>,
@@ -431,43 +421,30 @@ pub(super) struct AudioTranscoder {
     active_chapter_end_samples: Option<i64>,
     /// Chapter sequence counter from `source` for flushing decoder state across chapter switches.
     last_chapter_seq: u64,
-    /// Sample-clock PTS (`1/48000`) of the oldest sample in `pending_samples` (i.e. next AAC frame).
-    next_frame_pts: Option<i64>,
     /// Fallback PTS (`1/48000`) from the most recently submitted source packet.
     last_packet_pts_48k: Option<i64>,
     /// Expected end (`pts + duration` in `1/48000`) of the last submitted source packet.
     last_packet_end_48k: Option<i64>,
-    output_time_base: Rational,
-    allow_equal_dts: bool,
-    last_emitted_dts: Option<i64>,
-    ready_packets: VecDeque<ffmpeg::Packet>,
-    submitted_any_frame: bool,
-    flushed: bool,
+    /// True once decoder and resampler have both been drained at EOF.
+    eof: bool,
 }
 
-impl AudioTranscoder {
-    pub(super) fn open(
-        source: TranscodeSource,
-        cleanup: AudioCleanupConfig,
-        allow_equal_dts: bool,
-    ) -> Result<Self, EncodeError> {
-        cleanup.validate().map_err(EncodeError::InvalidConfig)?;
-
+impl TrackDecoder {
+    fn open(source: TranscodeSource, out_channels_i32: i32) -> Result<Self, EncodeError> {
         let src_params = source.parameters();
         let source_time_base = source.time_base();
         if !is_valid_time_base(source_time_base) {
             return Err(EncodeError::InvalidConfig(
-                "audio source has invalid time base for cleanup transcode".into(),
+                "audio source has invalid time base for transcode".into(),
             ));
         }
-
         if codec::decoder::find(src_params.id()).is_none() {
             return Err(EncodeError::InvalidConfig(format!(
                 "no audio decoder found for codec {:?}",
                 src_params.id()
             )));
         }
-        let mut dec_ctx = codec::context::Context::from_parameters(src_params.clone())?;
+        let mut dec_ctx = codec::context::Context::from_parameters(src_params)?;
         // SAFETY: `dec_ctx` owns a live, unopened `AVCodecContext`. Setting `pkt_timebase` lets
         // FFmpeg rescale `skip_samples` side-data and packet timestamps accurately.
         unsafe {
@@ -475,44 +452,6 @@ impl AudioTranscoder {
         }
         let decoder = dec_ctx.decoder().audio()?;
 
-        // SAFETY: `src_params` owns a live `AVCodecParameters`.
-        let src_channels = unsafe { (*src_params.as_ptr()).ch_layout.nb_channels };
-        let out_channels_i32 = if src_channels == 1 { 1 } else { 2 };
-        let out_channels = out_channels_i32 as usize;
-        let out_layout = ffmpeg::ChannelLayout::default(out_channels_i32);
-        let bitrate = if out_channels == 1 {
-            MONO_BITRATE
-        } else {
-            STEREO_BITRATE
-        };
-
-        let aac = ffmpeg::encoder::find(codec::Id::AAC)
-            .ok_or_else(|| EncodeError::CodecNotFound("aac".into()))?;
-        let mut enc_ctx = codec::context::Context::new_with_codec(aac)
-            .encoder()
-            .audio()?;
-        enc_ctx.set_rate(OUT_SAMPLE_RATE as i32);
-        enc_ctx.set_format(Sample::F32(SampleType::Planar));
-        enc_ctx.set_channel_layout(out_layout);
-        enc_ctx.set_bit_rate(bitrate);
-        enc_ctx.set_time_base(ENC_TIME_BASE);
-        enc_ctx.set_flags(codec::Flags::GLOBAL_HEADER);
-        let encoder = enc_ctx.open()?;
-
-        let encoder_params = codec::Parameters::from(&encoder);
-        // SAFETY: `encoder` is a live opened audio codec context.
-        let (frame_size, encoder_initial_padding) = unsafe {
-            let raw = &*encoder.as_ptr();
-            let fs = if raw.frame_size <= 0 {
-                1024
-            } else {
-                raw.frame_size as usize
-            };
-            (fs, raw.initial_padding.max(0))
-        };
-        let enc_frame = alloc_f32_planar_frame(frame_size, &encoder)?;
-        let dsp = AudioCleanupProcessor::new(cleanup, OUT_SAMPLE_RATE, out_channels)
-            .map_err(EncodeError::InvalidConfig)?;
         let min_sample_pts = source
             .leading_silence_limit_us()
             .rescale(Rational(1, 1_000_000), ENC_TIME_BASE)
@@ -525,162 +464,39 @@ impl AudioTranscoder {
             .map(|d| (d * f64::from(OUT_SAMPLE_RATE)).round() as i64);
         let last_chapter_seq = source.chapter_seq();
 
-        log::info!(
-            "Audio cleanup active: {:?} -> AAC-LC {} Hz {} ch (highpass={:?} Hz, leveler={})",
-            src_params.id(),
-            OUT_SAMPLE_RATE,
-            out_channels,
-            cleanup.highpass_hz,
-            cleanup.leveler,
-        );
-
         Ok(Self {
             source,
             source_time_base,
             decoder,
             resampler: None,
-            dsp,
-            encoder,
-            encoder_params,
-            encoder_initial_padding,
-            out_channels,
+            out_channels: out_channels_i32 as usize,
             out_channels_i32,
-            frame_size,
-            enc_frame,
-            pending_samples: (0..out_channels)
-                .map(|_| VecDeque::with_capacity(frame_size * 4))
-                .collect(),
-            dsp_scratch: vec![vec![0.0f32; frame_size]; out_channels],
+            segments: VecDeque::new(),
             resampled_pts_48k: None,
             min_sample_pts,
             window_end_samples,
             active_chapter_end_samples,
             last_chapter_seq,
-            next_frame_pts: None,
             last_packet_pts_48k: None,
             last_packet_end_48k: None,
-            output_time_base: ENC_TIME_BASE,
-            allow_equal_dts,
-            last_emitted_dts: None,
-            ready_packets: VecDeque::new(),
-            submitted_any_frame: false,
-            flushed: false,
+            eof: false,
         })
     }
 
-    pub(super) fn parameters(&self) -> codec::Parameters {
-        self.encoder_params.clone()
+    fn leading_silence_limit_us(&self) -> i64 {
+        self.source.leading_silence_limit_us()
     }
 
-    pub(super) fn set_time_base(&mut self, tb: Rational) {
-        if is_valid_time_base(tb) {
-            self.output_time_base = tb;
-        }
-    }
-
-    pub(super) fn time_base(&self) -> Rational {
-        self.output_time_base
-    }
-
-    pub(super) fn discard(&self) {
+    fn discard(&self) {
         self.source.discard();
     }
 
-    pub(super) fn leading_silence_limit_us(&self) -> i64 {
-        let base = self.source.leading_silence_limit_us();
-        if base <= 0 {
-            return 0;
-        }
-        // Native AAC emits its priming frame at `first_frame_pts - initial_padding`; reserve
-        // that exact window so `LeadingSilence` never overlaps the encoder's priming packet.
-        let priming_us = i64::from(self.encoder_initial_padding)
-            .rescale(ENC_TIME_BASE, Rational(1, 1_000_000))
-            .max(0);
-        base.saturating_sub(priming_us).max(0)
+    fn earliest_pts(&self) -> Option<i64> {
+        self.segments.front().map(|s| s.start_pts)
     }
 
-    /// Cap transcoded audio to the exact video timeline duration before final EOF drain so
-    /// unbounded exports never retain trailing samples beyond the video end.
-    pub(super) fn cap_end_us(&mut self, end_us: i64) {
-        if end_us < 0 {
-            return;
-        }
-        let end_samples = end_us.rescale(Rational(1, 1_000_000), ENC_TIME_BASE).max(0);
-        let effective_end = self
-            .window_end_samples
-            .map_or(end_samples, |w| w.min(end_samples));
-        self.window_end_samples = Some(effective_end);
-        if let Some(start) = self.next_frame_pts {
-            let keep = effective_end.saturating_sub(start).max(0) as usize;
-            for ch in &mut self.pending_samples {
-                ch.truncate(keep);
-            }
-        }
-    }
-
-    pub(super) fn next_until(
-        &mut self,
-        max_pts: i64,
-    ) -> Result<Option<ffmpeg::Packet>, EncodeError> {
-        let source_max_pts = if self.output_time_base == self.source_time_base {
-            max_pts
-        } else {
-            max_pts.rescale(self.output_time_base, self.source_time_base)
-        };
-        let encode_limit_48k = max_pts.rescale(self.output_time_base, ENC_TIME_BASE);
-
-        loop {
-            self.encode_full_chunks_until(Some(encode_limit_48k))?;
-            if let Some(front) = self.ready_packets.front() {
-                let dts = front.dts().or_else(|| front.pts()).unwrap_or(0);
-                if dts <= max_pts {
-                    return Ok(self.ready_packets.pop_front());
-                }
-                return Ok(None);
-            }
-
-            let Some(packet) = self.source.next_until(source_max_pts)? else {
-                return Ok(None);
-            };
-            self.decode_and_process_packet(&packet)?;
-        }
-    }
-
-    pub(super) fn flush(&mut self) -> Result<Vec<ffmpeg::Packet>, EncodeError> {
-        if self.flushed {
-            return Ok(Vec::new());
-        }
-        self.flushed = true;
-
-        if let Err(err) = self.decoder.send_eof()
-            && !matches!(err, ffmpeg::Error::Eof)
-        {
-            return Err(err.into());
-        }
-        self.drain_decoded_frames()?;
-
-        if self.resampler.is_some() {
-            self.flush_resampler()?;
-            self.resampler = None;
-        }
-
-        self.encode_full_chunks_until(None)?;
-        self.flush_partial_chunk()?;
-
-        if self.submitted_any_frame {
-            if let Err(err) = self.encoder.send_eof()
-                && !matches!(err, ffmpeg::Error::Eof)
-            {
-                return Err(err.into());
-            }
-            self.drain_encoder_packets()?;
-        }
-
-        Ok(self.ready_packets.drain(..).collect())
-    }
-
-    fn pending_len(&self) -> usize {
-        self.pending_samples.first().map_or(0, VecDeque::len)
+    fn latest_end_pts(&self) -> Option<i64> {
+        self.segments.back().map(AudioSegment::end_pts)
     }
 
     fn effective_upper_sample_bound(&self) -> Option<i64> {
@@ -692,10 +508,72 @@ impl AudioTranscoder {
         }
     }
 
-    /// Drain decoder, resampler, and buffered tail, flush codec buffers, and clear the AAC
-    /// encoder's MDCT overlap window before a gap or silent-chapter discontinuity so prior
-    /// audio never bleeds across the gap.
-    fn flush_discontinuity(&mut self, next_pkt_pts_48k: Option<i64>) -> Result<(), EncodeError> {
+    fn cap_end_samples(&mut self, end_samples: i64) {
+        let effective_end = self
+            .window_end_samples
+            .map_or(end_samples, |w| w.min(end_samples));
+        self.window_end_samples = Some(effective_end);
+        while let Some(back) = self.segments.back_mut() {
+            if back.start_pts >= effective_end {
+                self.segments.pop_back();
+            } else if back.end_pts() > effective_end {
+                let keep = (effective_end - back.start_pts) as usize;
+                for ch in &mut back.planes {
+                    ch.truncate(keep);
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn pull_one(&mut self, max_pts: i64, output_tb: Rational) -> Result<bool, EncodeError> {
+        if self.eof {
+            return Ok(false);
+        }
+        let src_max = if output_tb == self.source_time_base {
+            max_pts
+        } else {
+            max_pts.rescale(output_tb, self.source_time_base)
+        };
+        let Some(packet) = self.source.next_until(src_max)? else {
+            if self.source.is_exhausted() {
+                self.finish_eof()?;
+            }
+            return Ok(false);
+        };
+        self.decode_and_process_packet(&packet)?;
+        if self.source.is_exhausted() {
+            self.finish_eof()?;
+        }
+        Ok(true)
+    }
+
+    fn pull_until(&mut self, max_pts: i64, output_tb: Rational) -> Result<(), EncodeError> {
+        while self.pull_one(max_pts, output_tb)? {}
+        Ok(())
+    }
+
+    fn ready_until(&self, pulled_48k: i64) -> i64 {
+        if self.eof {
+            return i64::MAX;
+        }
+        let lag_floor = pulled_48k.saturating_sub(MIX_LATENCY_MARGIN_48K);
+        if let Some(end) = self.latest_end_pts() {
+            end.max(lag_floor)
+        } else if let Some(pkt_pts) = self.last_packet_pts_48k {
+            pkt_pts.max(0).min(pulled_48k).max(lag_floor)
+        } else {
+            self.min_sample_pts.max(lag_floor)
+        }
+    }
+
+    fn finish_eof(&mut self) -> Result<(), EncodeError> {
+        if self.eof {
+            return Ok(());
+        }
+        self.eof = true;
         if let Err(err) = self.decoder.send_eof()
             && !matches!(err, ffmpeg::Error::Eof)
         {
@@ -706,28 +584,6 @@ impl AudioTranscoder {
             self.flush_resampler()?;
             self.resampler = None;
         }
-        self.encode_full_chunks_until(None)?;
-        self.flush_partial_chunk()?;
-        // Push up to 2 zero frames into the gap (when space allows) to drain the AAC encoder's
-        // 1024-sample MDCT lookback buffer so the post-gap chapter starts from exact silence.
-        if self.submitted_any_frame
-            && let Some(next_pts) = next_pkt_pts_48k
-        {
-            for _ in 0..2 {
-                let frame_pts = self.next_frame_pts.unwrap_or(0);
-                if frame_pts.saturating_add(self.frame_size as i64) > next_pts {
-                    break;
-                }
-                self.encode_silent_frame()?;
-            }
-        }
-        self.dsp.reset();
-        self.decoder.flush();
-        if let Some(after) = self.next_frame_pts {
-            self.min_sample_pts = self.min_sample_pts.max(after);
-        }
-        self.next_frame_pts = None;
-        self.resampled_pts_48k = None;
         Ok(())
     }
 
@@ -751,18 +607,31 @@ impl AudioTranscoder {
             _ => false,
         };
         if packet_gap {
-            // Non-contiguous gap (e.g. silent chapter or live stall): flush decoder, resampler,
-            // buffered tail, and AAC MDCT lookback window so prior audio never bleeds across.
-            self.flush_discontinuity(pkt_pts_48k)?;
+            // Non-contiguous gap (e.g. silent chapter or live stall): flush decoder and
+            // resampler so pre-gap samples stay sealed in their segment before the post-gap PTS.
+            if let Err(err) = self.decoder.send_eof()
+                && !matches!(err, ffmpeg::Error::Eof)
+            {
+                return Err(err.into());
+            }
+            self.drain_decoded_frames()?;
+            if self.resampler.is_some() {
+                self.flush_resampler()?;
+                self.resampler = None;
+            }
+            self.decoder.flush();
+            if let Some(end) = self.latest_end_pts() {
+                self.min_sample_pts = self.min_sample_pts.max(end);
+            }
+            self.resampled_pts_48k = None;
             self.last_chapter_seq = cur_chapter_seq;
             self.active_chapter_end_samples = self
                 .source
                 .chapter_end_secs()
                 .map(|d| (d * f64::from(OUT_SAMPLE_RATE)).round() as i64);
         } else if chapter_switched {
-            // Contiguous chapter transition: drain and reset the decoder so prior codec state
-            // does not bleed, while keeping `pending_samples` and DSP continuous without
-            // zero-padding a partial AAC frame over the next chapter's opening samples.
+            // Contiguous chapter transition: drain and reset the decoder while keeping
+            // buffered samples continuous across the seam without zero-padding.
             if let Err(err) = self.decoder.send_eof()
                 && !matches!(err, ffmpeg::Error::Eof)
             {
@@ -848,19 +717,15 @@ impl AudioTranscoder {
                 let expected_in = cur.saturating_add(swr_delay);
                 let gap = pts.saturating_sub(expected_in);
                 if gap > GAP_TOLERANCE_SAMPLES {
-                    // Timing gap (e.g. silent chapter or live stall): flush buffered tail,
-                    // reset DSP state, and advance timeline monotonically to the new PTS.
+                    // Timing gap: flush resampler tail into the current segment and start a new
+                    // segment anchored at the post-gap PTS.
                     if self.resampler.is_some() {
                         self.flush_resampler()?;
                         self.resampler = None;
                     }
-                    self.encode_full_chunks_until(None)?;
-                    self.flush_partial_chunk()?;
-                    self.dsp.reset();
-                    if let Some(after) = self.next_frame_pts {
-                        self.min_sample_pts = self.min_sample_pts.max(after);
+                    if let Some(end) = self.latest_end_pts() {
+                        self.min_sample_pts = self.min_sample_pts.max(end);
                     }
-                    self.next_frame_pts = None;
                     self.resampled_pts_48k = Some(pts.max(self.min_sample_pts));
                 } else if gap < -GAP_TOLERANCE_SAMPLES {
                     // Overlapping backwards packet: re-anchor resampler timeline; `push_resampled`
@@ -940,9 +805,10 @@ impl AudioTranscoder {
         // Enforce sample-accurate clip/chapter bounds `[committed_end, upper_bound)` so preroll
         // samples before `t = 0`, trailing samples past `window.end()` / chapter end, and
         // backwards overlaps never leak across boundaries or duplicate audio.
-        let committed_end = self.next_frame_pts.map_or(self.min_sample_pts, |p| {
-            p.saturating_add(self.pending_len() as i64)
-        });
+        let committed_end = self
+            .latest_end_pts()
+            .unwrap_or(self.min_sample_pts)
+            .max(self.min_sample_pts);
         let keep_start_pts = cur.max(committed_end);
         let keep_end_pts = match self.effective_upper_sample_bound() {
             Some(end) => next_cur.min(end),
@@ -953,31 +819,571 @@ impl AudioTranscoder {
         }
         let skip = (keep_start_pts - cur) as usize;
         let end_idx = (keep_end_pts - cur) as usize;
-        if self.next_frame_pts.is_none() {
-            self.next_frame_pts = Some(keep_start_pts);
-        }
-        for ch in 0..self.out_channels {
-            let plane = &frame.plane::<f32>(ch)[skip..end_idx];
-            self.pending_samples[ch].extend(plane.iter().copied());
+
+        let append_to_back = self
+            .segments
+            .back()
+            .is_some_and(|seg| seg.end_pts() == keep_start_pts);
+        if append_to_back {
+            let back = self.segments.back_mut().expect("non-empty segments");
+            for ch in 0..self.out_channels {
+                let plane = &frame.plane::<f32>(ch)[skip..end_idx];
+                back.planes[ch].extend(plane.iter().copied());
+            }
+        } else {
+            let mut planes = Vec::with_capacity(self.out_channels);
+            for ch in 0..self.out_channels {
+                let plane = &frame.plane::<f32>(ch)[skip..end_idx];
+                let mut q = VecDeque::with_capacity(plane.len().max(1024));
+                q.extend(plane.iter().copied());
+                planes.push(q);
+            }
+            self.segments.push_back(AudioSegment {
+                start_pts: keep_start_pts,
+                planes,
+            });
         }
     }
 
-    fn encode_full_chunks_until(&mut self, max_end_pts: Option<i64>) -> Result<(), EncodeError> {
-        while self.pending_len() >= self.frame_size {
-            if let (Some(limit), Some(start)) = (max_end_pts, self.next_frame_pts)
-                && start.saturating_add(self.frame_size as i64) > limit
-            {
+    /// Pop samples overlapping `[start_pts, end_pts)` into `dst` (which must already be
+    /// zeroed for `0..(end_pts - start_pts)`). Advances `min_sample_pts` monotonically.
+    fn pop_range(&mut self, start_pts: i64, end_pts: i64, dst: &mut [Vec<f32>]) {
+        if end_pts <= start_pts {
+            return;
+        }
+        while let Some(front) = self.segments.front_mut() {
+            if front.start_pts >= end_pts {
                 break;
             }
-            self.encode_one_chunk(self.frame_size)?;
+            // Discard any stale samples strictly before `start_pts`.
+            if front.start_pts < start_pts {
+                let drop_count = ((start_pts - front.start_pts) as usize).min(front.len());
+                for ch in &mut front.planes {
+                    ch.drain(..drop_count);
+                }
+                front.start_pts = front.start_pts.saturating_add(drop_count as i64);
+                if front.len() == 0 {
+                    self.segments.pop_front();
+                    continue;
+                }
+            }
+            if front.start_pts >= end_pts {
+                break;
+            }
+            let dst_offset = (front.start_pts - start_pts) as usize;
+            let take = ((end_pts - front.start_pts) as usize).min(front.len());
+            for (ch, dst_plane) in dst.iter_mut().enumerate().take(self.out_channels) {
+                let q = &mut front.planes[ch];
+                for slot in &mut dst_plane[dst_offset..dst_offset + take] {
+                    *slot = q.pop_front().unwrap_or(0.0);
+                }
+            }
+            front.start_pts = front.start_pts.saturating_add(take as i64);
+            if front.len() == 0 {
+                self.segments.pop_front();
+            }
+        }
+        self.min_sample_pts = self.min_sample_pts.max(end_pts);
+    }
+}
+
+/// Allocate an `F32` planar `AVFrame` whose `ch_layout` is copied verbatim from `encoder_ctx`
+/// so FFmpeg 6–9 agree on channel count and layout without deprecated bitmask helpers.
+fn alloc_f32_planar_frame(
+    nb_samples: usize,
+    encoder_ctx: &ffmpeg::encoder::Audio,
+) -> Result<ffmpeg::frame::Audio, EncodeError> {
+    let mut frame = ffmpeg::frame::Audio::empty();
+    frame.set_format(Sample::F32(SampleType::Planar));
+    frame.set_samples(nb_samples.max(1));
+    // SAFETY: `frame` and `encoder_ctx` own live FFmpeg structs; copying `ch_layout` before
+    // `av_frame_get_buffer` ensures FFmpeg 6–9 allocate the exact number of planar buffers.
+    unsafe {
+        let rc = ffi::av_channel_layout_copy(
+            &mut (*frame.as_mut_ptr()).ch_layout,
+            &(*encoder_ctx.as_ptr()).ch_layout,
+        );
+        if rc < 0 {
+            return Err(ffmpeg::Error::from(rc).into());
+        }
+        let rc = ffi::av_frame_get_buffer(frame.as_mut_ptr(), 0);
+        if rc < 0 {
+            return Err(ffmpeg::Error::from(rc).into());
+        }
+    }
+    frame.set_rate(OUT_SAMPLE_RATE);
+    Ok(frame)
+}
+
+/// Real-time audio cleanup and/or dual-track commentary-mixing transcoder.
+///
+/// Decodes one or two incoming tracks (primary bed and/or external commentary), resamples each
+/// to 48 kHz `F32` planar via [`OwnedResampler`], applies optional [`AudioCleanupProcessor`]
+/// and [`CommentaryMixer`] auto-ducking, and encodes 48 kHz AAC-LC packets with monotonic DTS.
+pub(super) struct AudioTranscoder {
+    primary: Option<TrackDecoder>,
+    commentary: Option<TrackDecoder>,
+    dsp: Option<AudioCleanupProcessor>,
+    mixer: Option<CommentaryMixer>,
+    encoder: ffmpeg::encoder::Audio,
+    encoder_params: codec::Parameters,
+    encoder_initial_padding: i32,
+    out_channels: usize,
+    frame_size: usize,
+    enc_frame: ffmpeg::frame::Audio,
+    bed_scratch: Vec<Vec<f32>>,
+    comm_scratch: Vec<Vec<f32>>,
+    /// Sample-clock PTS (`1/48000`) of the next AAC frame to emit.
+    next_frame_pts: Option<i64>,
+    output_time_base: Rational,
+    allow_equal_dts: bool,
+    last_emitted_dts: Option<i64>,
+    ready_packets: VecDeque<ffmpeg::Packet>,
+    submitted_any_frame: bool,
+    flushed: bool,
+    interrupted: Option<Arc<AtomicBool>>,
+}
+
+impl AudioTranscoder {
+    pub(super) fn open(
+        primary_source: Option<TranscodeSource>,
+        commentary_source: Option<(TranscodeSource, CommentaryConfig)>,
+        cleanup: AudioCleanupConfig,
+        allow_equal_dts: bool,
+        interrupted: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, EncodeError> {
+        cleanup.validate().map_err(EncodeError::InvalidConfig)?;
+        if primary_source.is_none() && commentary_source.is_none() {
+            return Err(EncodeError::InvalidConfig(
+                "audio transcoder requires at least one audio track".into(),
+            ));
+        }
+
+        let source_channels = |src: &TranscodeSource| -> i32 {
+            let params = src.parameters();
+            // SAFETY: `params` owns a live `AVCodecParameters`.
+            unsafe { (*params.as_ptr()).ch_layout.nb_channels }
+        };
+        let primary_ch = primary_source.as_ref().map_or(0, source_channels);
+        let comm_ch = commentary_source
+            .as_ref()
+            .map_or(0, |(src, _)| source_channels(src));
+        let out_channels_i32 = if primary_ch >= 2 || comm_ch >= 2 {
+            2
+        } else {
+            1
+        };
+        let out_channels = out_channels_i32 as usize;
+
+        let primary = match primary_source {
+            Some(src) => Some(TrackDecoder::open(src, out_channels_i32)?),
+            None => None,
+        };
+        let (commentary, mixer) = match commentary_source {
+            Some((src, comm_cfg)) => {
+                comm_cfg.validate().map_err(EncodeError::InvalidConfig)?;
+                let track = TrackDecoder::open(src, out_channels_i32)?;
+                let mixer =
+                    CommentaryMixer::new(comm_cfg.gain_db, comm_cfg.ducking_db, OUT_SAMPLE_RATE)
+                        .map_err(EncodeError::InvalidConfig)?;
+                (Some(track), Some(mixer))
+            }
+            None => (None, None),
+        };
+
+        let out_layout = ffmpeg::ChannelLayout::default(out_channels_i32);
+        let bitrate = if out_channels == 1 {
+            MONO_BITRATE
+        } else {
+            STEREO_BITRATE
+        };
+
+        let aac = ffmpeg::encoder::find(codec::Id::AAC)
+            .ok_or_else(|| EncodeError::CodecNotFound("aac".into()))?;
+        let mut enc_ctx = codec::context::Context::new_with_codec(aac)
+            .encoder()
+            .audio()?;
+        enc_ctx.set_rate(OUT_SAMPLE_RATE as i32);
+        enc_ctx.set_format(Sample::F32(SampleType::Planar));
+        enc_ctx.set_channel_layout(out_layout);
+        enc_ctx.set_bit_rate(bitrate);
+        enc_ctx.set_time_base(ENC_TIME_BASE);
+        enc_ctx.set_flags(codec::Flags::GLOBAL_HEADER);
+        let encoder = enc_ctx.open()?;
+
+        let encoder_params = codec::Parameters::from(&encoder);
+        // SAFETY: `encoder` is a live opened audio codec context.
+        let (frame_size, encoder_initial_padding) = unsafe {
+            let raw = &*encoder.as_ptr();
+            let fs = if raw.frame_size <= 0 {
+                1024
+            } else {
+                raw.frame_size as usize
+            };
+            (fs, raw.initial_padding.max(0))
+        };
+        let enc_frame = alloc_f32_planar_frame(frame_size, &encoder)?;
+        let dsp = if cleanup.is_enabled() {
+            Some(
+                AudioCleanupProcessor::new(cleanup, OUT_SAMPLE_RATE, out_channels)
+                    .map_err(EncodeError::InvalidConfig)?,
+            )
+        } else {
+            None
+        };
+
+        log::info!(
+            "Audio transcoder active: primary={}, commentary={} -> AAC-LC {} Hz {} ch (highpass={:?} Hz, leveler={})",
+            primary.is_some(),
+            commentary.is_some(),
+            OUT_SAMPLE_RATE,
+            out_channels,
+            cleanup.highpass_hz,
+            cleanup.leveler,
+        );
+
+        Ok(Self {
+            primary,
+            commentary,
+            dsp,
+            mixer,
+            encoder,
+            encoder_params,
+            encoder_initial_padding,
+            out_channels,
+            frame_size,
+            enc_frame,
+            bed_scratch: vec![vec![0.0f32; frame_size]; out_channels],
+            comm_scratch: vec![vec![0.0f32; frame_size]; out_channels],
+            next_frame_pts: None,
+            output_time_base: ENC_TIME_BASE,
+            allow_equal_dts,
+            last_emitted_dts: None,
+            ready_packets: VecDeque::new(),
+            submitted_any_frame: false,
+            flushed: false,
+            interrupted,
+        })
+    }
+
+    fn is_interrupted(&self) -> bool {
+        self.interrupted
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn parameters(&self) -> codec::Parameters {
+        self.encoder_params.clone()
+    }
+
+    pub(super) fn set_time_base(&mut self, tb: Rational) {
+        if is_valid_time_base(tb) {
+            self.output_time_base = tb;
+        }
+    }
+
+    pub(super) fn time_base(&self) -> Rational {
+        self.output_time_base
+    }
+
+    pub(super) fn discard(&self) {
+        if let Some(primary) = &self.primary {
+            primary.discard();
+        }
+        if let Some(commentary) = &self.commentary {
+            commentary.discard();
+        }
+    }
+
+    pub(super) fn leading_silence_limit_us(&self) -> i64 {
+        let base = match (&self.primary, &self.commentary) {
+            (Some(p), Some(c)) => p
+                .leading_silence_limit_us()
+                .min(c.leading_silence_limit_us()),
+            (Some(p), None) => p.leading_silence_limit_us(),
+            (None, Some(c)) => c.leading_silence_limit_us(),
+            (None, None) => 0,
+        };
+        if base <= 0 {
+            return 0;
+        }
+        // Native AAC emits its priming frame at `first_frame_pts - initial_padding`; reserve
+        // that exact window so `LeadingSilence` never overlaps the encoder's priming packet.
+        let priming_us = i64::from(self.encoder_initial_padding)
+            .rescale(ENC_TIME_BASE, Rational(1, 1_000_000))
+            .max(0);
+        base.saturating_sub(priming_us).max(0)
+    }
+
+    /// Cap transcoded audio to the exact video timeline duration before final EOF drain so
+    /// unbounded exports never retain trailing samples beyond the video end.
+    pub(super) fn cap_end_us(&mut self, end_us: i64) {
+        if end_us < 0 {
+            return;
+        }
+        let end_samples = end_us.rescale(Rational(1, 1_000_000), ENC_TIME_BASE).max(0);
+        if let Some(primary) = &mut self.primary {
+            primary.cap_end_samples(end_samples);
+        }
+        if let Some(commentary) = &mut self.commentary {
+            commentary.cap_end_samples(end_samples);
+        }
+    }
+
+    pub(super) fn next_until(
+        &mut self,
+        max_pts: i64,
+    ) -> Result<Option<ffmpeg::Packet>, EncodeError> {
+        let encode_limit_48k = max_pts.rescale(self.output_time_base, ENC_TIME_BASE);
+
+        if self.commentary.is_none() {
+            // Single-track primary-only cleanup path: pull packet-by-packet so ready packets
+            // stream out with minimal buffering latency.
+            loop {
+                self.encode_single_track_until(Some(encode_limit_48k), false)?;
+                if let Some(front) = self.ready_packets.front() {
+                    let dts = front.dts().or_else(|| front.pts()).unwrap_or(0);
+                    if dts <= max_pts {
+                        return Ok(self.ready_packets.pop_front());
+                    }
+                    return Ok(None);
+                }
+                let output_tb = self.output_time_base;
+                let Some(primary) = self.primary.as_mut() else {
+                    return Ok(None);
+                };
+                if !primary.pull_one(max_pts, output_tb)? {
+                    return Ok(None);
+                }
+            }
+        }
+
+        // Commentary-only or dual-track mix path.
+        if let Some(front) = self.ready_packets.front() {
+            let dts = front.dts().or_else(|| front.pts()).unwrap_or(0);
+            if dts <= max_pts {
+                return Ok(self.ready_packets.pop_front());
+            }
+            return Ok(None);
+        }
+
+        let output_tb = self.output_time_base;
+        if let Some(primary) = &mut self.primary {
+            primary.pull_until(max_pts, output_tb)?;
+        }
+        if let Some(commentary) = &mut self.commentary {
+            commentary.pull_until(max_pts, output_tb)?;
+        }
+
+        let mut safe_limit = encode_limit_48k;
+        if let Some(primary) = &self.primary {
+            safe_limit = safe_limit.min(primary.ready_until(encode_limit_48k));
+        }
+        if let Some(commentary) = &self.commentary {
+            safe_limit = safe_limit.min(commentary.ready_until(encode_limit_48k));
+        }
+        self.encode_mixed_until(Some(safe_limit), false)?;
+
+        if let Some(front) = self.ready_packets.front() {
+            let dts = front.dts().or_else(|| front.pts()).unwrap_or(0);
+            if dts <= max_pts {
+                return Ok(self.ready_packets.pop_front());
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn flush(&mut self) -> Result<Vec<ffmpeg::Packet>, EncodeError> {
+        if self.flushed {
+            return Ok(Vec::new());
+        }
+        self.flushed = true;
+        if self.is_interrupted() {
+            return Ok(Vec::new());
+        }
+
+        if let Some(primary) = &mut self.primary {
+            primary.finish_eof()?;
+        }
+        if let Some(commentary) = &mut self.commentary {
+            commentary.finish_eof()?;
+        }
+
+        if self.commentary.is_none() {
+            self.encode_single_track_until(None, true)?;
+        } else {
+            self.encode_mixed_until(None, true)?;
+        }
+
+        if self.submitted_any_frame {
+            if let Err(err) = self.encoder.send_eof()
+                && !matches!(err, ffmpeg::Error::Eof)
+            {
+                return Err(err.into());
+            }
+            self.drain_encoder_packets()?;
+        }
+
+        Ok(self.ready_packets.drain(..).collect())
+    }
+
+    fn encode_single_track_until(
+        &mut self,
+        max_end_pts: Option<i64>,
+        flushing: bool,
+    ) -> Result<(), EncodeError> {
+        loop {
+            let Some(primary) = self.primary.as_ref() else {
+                break;
+            };
+            let Some(front) = primary.segments.front() else {
+                break;
+            };
+            let seg_start = front.start_pts;
+            let seg_len = front.len();
+            let seg_sealed = primary.segments.len() > 1 || primary.eof || flushing;
+
+            match self.next_frame_pts {
+                None => {
+                    self.next_frame_pts = Some(seg_start);
+                }
+                Some(cur_pts) if seg_start > cur_pts => {
+                    // Gap between sealed pre-gap audio and `seg_start`: push up to 2 zero frames
+                    // to clear the AAC MDCT lookback buffer, reset DSP, and advance monotonically.
+                    if self.submitted_any_frame {
+                        for _ in 0..2 {
+                            let fp = self.next_frame_pts.unwrap_or(0);
+                            if fp.saturating_add(self.frame_size as i64) > seg_start {
+                                break;
+                            }
+                            self.encode_silent_frame()?;
+                        }
+                    }
+                    if let Some(dsp) = &mut self.dsp {
+                        dsp.reset();
+                    }
+                    self.next_frame_pts = Some(seg_start);
+                }
+                Some(_) => {}
+            }
+
+            let cur_pts = self.next_frame_pts.unwrap_or(seg_start);
+            if seg_len >= self.frame_size {
+                if let Some(limit) = max_end_pts
+                    && cur_pts.saturating_add(self.frame_size as i64) > limit
+                {
+                    break;
+                }
+                self.encode_chunk_at(cur_pts, self.frame_size)?;
+            } else if seg_sealed && seg_len > 0 {
+                if let Some(limit) = max_end_pts
+                    && cur_pts.saturating_add(seg_len as i64) > limit
+                {
+                    break;
+                }
+                self.encode_chunk_at(cur_pts, seg_len)?;
+            } else {
+                break;
+            }
         }
         Ok(())
     }
 
-    fn flush_partial_chunk(&mut self) -> Result<(), EncodeError> {
-        let rem = self.pending_len();
-        if rem > 0 {
-            self.encode_one_chunk(rem)?;
+    fn encode_mixed_until(
+        &mut self,
+        safe_limit_48k: Option<i64>,
+        flushing: bool,
+    ) -> Result<(), EncodeError> {
+        let min_opt = |a: Option<i64>, b: Option<i64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+        let max_opt = |a: Option<i64>, b: Option<i64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+
+        loop {
+            let earliest = min_opt(
+                self.primary.as_ref().and_then(TrackDecoder::earliest_pts),
+                self.commentary
+                    .as_ref()
+                    .and_then(TrackDecoder::earliest_pts),
+            );
+            let latest = max_opt(
+                self.primary.as_ref().and_then(TrackDecoder::latest_end_pts),
+                self.commentary
+                    .as_ref()
+                    .and_then(TrackDecoder::latest_end_pts),
+            );
+            let (Some(earliest_pts), Some(latest_pts)) = (earliest, latest) else {
+                break;
+            };
+
+            if self.next_frame_pts.is_none() {
+                if !flushing
+                    && safe_limit_48k.is_some_and(|lim| {
+                        earliest_pts.saturating_add(self.frame_size as i64) > lim
+                    })
+                {
+                    break;
+                }
+                self.next_frame_pts = Some(earliest_pts);
+            }
+
+            let cur_pts = self.next_frame_pts.unwrap_or(earliest_pts);
+            if earliest_pts >= cur_pts.saturating_add(self.frame_size as i64) {
+                let gap_end = if flushing {
+                    earliest_pts
+                } else {
+                    match safe_limit_48k {
+                        Some(lim) => earliest_pts.min(lim),
+                        None => earliest_pts,
+                    }
+                };
+                if gap_end < cur_pts.saturating_add(self.frame_size as i64) {
+                    break;
+                }
+                if self.submitted_any_frame {
+                    for _ in 0..2 {
+                        let fp = self.next_frame_pts.unwrap_or(0);
+                        if fp.saturating_add(self.frame_size as i64) > gap_end {
+                            break;
+                        }
+                        self.encode_silent_frame()?;
+                    }
+                }
+                if gap_end == earliest_pts {
+                    if let Some(dsp) = &mut self.dsp {
+                        dsp.reset();
+                    }
+                    if let Some(mixer) = &mut self.mixer {
+                        mixer.reset();
+                    }
+                    self.next_frame_pts = Some(earliest_pts);
+                    continue;
+                }
+                break;
+            }
+
+            let chunk_end = cur_pts.saturating_add(self.frame_size as i64);
+            if !flushing {
+                if safe_limit_48k.is_some_and(|lim| chunk_end > lim) {
+                    break;
+                }
+                if latest_pts < chunk_end {
+                    break;
+                }
+                self.encode_chunk_at(cur_pts, self.frame_size)?;
+            } else {
+                if latest_pts <= cur_pts {
+                    break;
+                }
+                let valid = (latest_pts - cur_pts).min(self.frame_size as i64) as usize;
+                self.encode_chunk_at(cur_pts, valid)?;
+            }
         }
         Ok(())
     }
@@ -1000,27 +1406,60 @@ impl AudioTranscoder {
         self.drain_encoder_packets()
     }
 
-    fn encode_one_chunk(&mut self, valid_samples: usize) -> Result<(), EncodeError> {
+    fn encode_chunk_at(&mut self, frame_pts: i64, valid_samples: usize) -> Result<(), EncodeError> {
         debug_assert!(valid_samples <= self.frame_size);
-        let frame_pts = self.next_frame_pts.unwrap_or(0);
         for ch in 0..self.out_channels {
-            let scratch = &mut self.dsp_scratch[ch];
-            for slot in &mut scratch[..valid_samples] {
-                *slot = self.pending_samples[ch].pop_front().unwrap_or(0.0);
-            }
-            scratch[valid_samples..self.frame_size].fill(0.0);
+            self.bed_scratch[ch][..self.frame_size].fill(0.0);
+        }
+        let end_pts = frame_pts.saturating_add(valid_samples as i64);
+        if let Some(primary) = &mut self.primary {
+            primary.pop_range(frame_pts, end_pts, &mut self.bed_scratch);
         }
 
-        match self.dsp_scratch.as_mut_slice() {
-            [ch0] => {
-                let mut planes = [ch0.as_mut_slice()];
-                self.dsp.process_planar(&mut planes);
+        if let Some(commentary) = &mut self.commentary {
+            for ch in 0..self.out_channels {
+                self.comm_scratch[ch][..self.frame_size].fill(0.0);
             }
-            [ch0, ch1] => {
-                let mut planes = [ch0.as_mut_slice(), ch1.as_mut_slice()];
-                self.dsp.process_planar(&mut planes);
+            commentary.pop_range(frame_pts, end_pts, &mut self.comm_scratch);
+        }
+
+        if let Some(dsp) = &mut self.dsp {
+            // Apply cleanup to primary bed before mixing; in commentary-only mode, clean commentary.
+            let target = if self.primary.is_some() {
+                self.bed_scratch.as_mut_slice()
+            } else {
+                self.comm_scratch.as_mut_slice()
+            };
+            match target {
+                [ch0] => {
+                    let mut planes = [ch0.as_mut_slice()];
+                    dsp.process_planar(&mut planes);
+                }
+                [ch0, ch1] => {
+                    let mut planes = [ch0.as_mut_slice(), ch1.as_mut_slice()];
+                    dsp.process_planar(&mut planes);
+                }
+                _ => unreachable!("output channel count is always 1 or 2"),
             }
-            _ => unreachable!("output channel count is always 1 or 2"),
+        }
+
+        if let Some(mixer) = &mut self.mixer {
+            match (
+                self.bed_scratch.as_mut_slice(),
+                self.comm_scratch.as_slice(),
+            ) {
+                ([b0], [c0]) => {
+                    let mut bed_planes = [b0.as_mut_slice()];
+                    let comm_planes = [c0.as_slice()];
+                    mixer.mix_planar(&mut bed_planes, &comm_planes);
+                }
+                ([b0, b1], [c0, c1]) => {
+                    let mut bed_planes = [b0.as_mut_slice(), b1.as_mut_slice()];
+                    let comm_planes = [c0.as_slice(), c1.as_slice()];
+                    mixer.mix_planar(&mut bed_planes, &comm_planes);
+                }
+                _ => unreachable!("output channel count is always 1 or 2"),
+            }
         }
 
         // SAFETY: `self.enc_frame` is uniquely owned; make buffers writable before overwriting
@@ -1033,7 +1472,7 @@ impl AudioTranscoder {
         self.enc_frame.set_pts(Some(frame_pts));
         for ch in 0..self.out_channels {
             self.enc_frame.plane_mut::<f32>(ch)[..self.frame_size]
-                .copy_from_slice(&self.dsp_scratch[ch][..self.frame_size]);
+                .copy_from_slice(&self.bed_scratch[ch][..self.frame_size]);
         }
 
         self.next_frame_pts = Some(frame_pts.saturating_add(self.frame_size as i64));

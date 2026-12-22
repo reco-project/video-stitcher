@@ -5,7 +5,9 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
-use crate::output::AudioCleanupConfig;
+use crate::output::{
+    AudioCleanupConfig, MAX_COMMENTARY_GAIN_DB, MIN_COMMENTARY_DUCKING_DB, MIN_COMMENTARY_GAIN_DB,
+};
 
 /// Maximum normalized cutoff frequency (`cutoff / sample_rate`) permitted for stable
 /// bilinear-transformed biquad filtering.
@@ -47,6 +49,23 @@ const LIMITER_HEADROOM: f64 = LIMITER_CEILING - LIMITER_KNEE_START;
 /// Lower clamp for amplitude-to-dB conversion so exact silence stays finite (`-160` dBFS).
 const MIN_RMS_FLOOR: f64 = 1e-8;
 
+/// Commentary RMS symmetric averaging window (10 ms) to smooth 2x-carrier AC ripple.
+const COMMENTARY_RMS_AVG_SECS: f64 = 0.010;
+/// Commentary RMS envelope attack time constant (20 ms).
+const COMMENTARY_ATTACK_SECS: f64 = 0.020;
+/// Commentary RMS envelope release time constant (30 ms detector decay before hold + gain release).
+const COMMENTARY_RELEASE_SECS: f64 = 0.030;
+/// Commentary voice-activity center threshold in dBFS (`-38.0` dBFS).
+const COMMENTARY_VOICE_THRESHOLD_DB: f64 = -38.0;
+/// Half-width of the smooth voice-activity transition band in dB (`[-41, -35]` dBFS).
+const COMMENTARY_VOICE_HALF_WIDTH_DB: f64 = 3.0;
+/// Hold time in seconds after commentary drops below threshold so syllables do not chatter.
+const COMMENTARY_HOLD_SECS: f64 = 0.060;
+/// Ducking attenuation attack time constant in seconds (fast 20 ms dip on speech onset).
+const COMMENTARY_DUCK_ATTACK_SECS: f64 = 0.020;
+/// Ducking recovery release time constant in seconds (smooth recovery within ~0.5 s).
+const COMMENTARY_DUCK_RELEASE_SECS: f64 = 0.120;
+
 /// Sanitize a single input sample, replacing NaN or ±Inf with `0.0`.
 #[inline]
 fn sanitize(sample: f32) -> f64 {
@@ -54,6 +73,19 @@ fn sanitize(sample: f32) -> f64 {
         f64::from(sample)
     } else {
         0.0
+    }
+}
+
+/// Transparent `-1.0 dBFS` soft-knee peak limiter scale factor for a linked peak magnitude.
+#[inline]
+fn soft_knee_limiter_scale(peak: f64) -> f64 {
+    if peak > LIMITER_KNEE_START && peak.is_finite() {
+        let excess = peak - LIMITER_KNEE_START;
+        let limited_peak =
+            LIMITER_KNEE_START + LIMITER_HEADROOM * (excess / LIMITER_HEADROOM).tanh();
+        limited_peak / peak
+    } else {
+        1.0
     }
 }
 
@@ -289,14 +321,7 @@ impl LoudnessLeveler {
                     peak = scaled;
                 }
             }
-            let total_gain = if peak > LIMITER_KNEE_START && peak.is_finite() {
-                let excess = peak - LIMITER_KNEE_START;
-                let limited_peak =
-                    LIMITER_KNEE_START + LIMITER_HEADROOM * (excess / LIMITER_HEADROOM).tanh();
-                linear_gain * (limited_peak / peak)
-            } else {
-                linear_gain
-            };
+            let total_gain = linear_gain * soft_knee_limiter_scale(peak);
 
             for plane in planes.iter_mut().take(ch_count) {
                 let y = (sanitize(plane[i]) * total_gain).clamp(-LIMITER_CEILING, LIMITER_CEILING);
@@ -372,6 +397,177 @@ impl AudioCleanupProcessor {
         if let Some(leveler) = &mut self.leveler {
             leveler.reset();
         }
+    }
+}
+
+/// Real-time commentary mixer with linked RMS voice-activity auto-ducking and soft-knee limiting.
+///
+/// Tracks linked multi-channel commentary RMS power, smoothly attenuates the primary bed by
+/// `ducking_db` while commentary voice exceeds `-38.0 dBFS` (with smooth hold/release to avoid
+/// syllable chatter), sums the scaled commentary track, and applies a linked `-1.0 dBFS`
+/// soft-knee peak limiter so mixed output never hard-clips and preserves stereo L/R balance.
+#[derive(Debug, Clone)]
+pub struct CommentaryMixer {
+    commentary_gain: f64,
+    ducking_db: f64,
+    alpha_rms_avg: f64,
+    alpha_attack: f64,
+    alpha_release: f64,
+    alpha_duck_down: f64,
+    alpha_duck_up: f64,
+    hold_max_samples: usize,
+    /// Symmetric short-window linked commentary mean-square power.
+    comm_ms_avg: f64,
+    /// Smoothed linked commentary RMS amplitude.
+    comm_env_rms: f64,
+    /// Remaining voice-activity hold samples after commentary drops below threshold.
+    hold_remaining: usize,
+    /// Current slewed bed attenuation in dB (`<= 0.0`, where `0.0` is unity gain).
+    current_bed_db: f64,
+}
+
+impl CommentaryMixer {
+    /// Construct a commentary mixer with `gain_db` in `-24.0..=24.0`, `ducking_db` in
+    /// `-24.0..=0.0`, and `sample_rate > 0`.
+    pub fn new(gain_db: f32, ducking_db: f32, sample_rate: u32) -> Result<Self, String> {
+        if sample_rate == 0 {
+            return Err("audio sample rate must be greater than zero".into());
+        }
+        if !gain_db.is_finite()
+            || !(MIN_COMMENTARY_GAIN_DB..=MAX_COMMENTARY_GAIN_DB).contains(&gain_db)
+        {
+            return Err(format!(
+                "commentary gain must be finite and within {MIN_COMMENTARY_GAIN_DB}..={MAX_COMMENTARY_GAIN_DB} dB, got {gain_db}"
+            ));
+        }
+        if !ducking_db.is_finite() || !(MIN_COMMENTARY_DUCKING_DB..=0.0).contains(&ducking_db) {
+            return Err(format!(
+                "commentary ducking must be finite and within {MIN_COMMENTARY_DUCKING_DB}..=0.0 dB, got {ducking_db}"
+            ));
+        }
+        Ok(Self {
+            commentary_gain: 10.0_f64.powf(f64::from(gain_db) / 20.0),
+            ducking_db: f64::from(ducking_db),
+            alpha_rms_avg: scalar_smoothing_alpha(COMMENTARY_RMS_AVG_SECS, sample_rate),
+            alpha_attack: scalar_smoothing_alpha(COMMENTARY_ATTACK_SECS, sample_rate),
+            alpha_release: scalar_smoothing_alpha(COMMENTARY_RELEASE_SECS, sample_rate),
+            alpha_duck_down: scalar_smoothing_alpha(COMMENTARY_DUCK_ATTACK_SECS, sample_rate),
+            alpha_duck_up: scalar_smoothing_alpha(COMMENTARY_DUCK_RELEASE_SECS, sample_rate),
+            hold_max_samples: (COMMENTARY_HOLD_SECS * f64::from(sample_rate)).round() as usize,
+            comm_ms_avg: 0.0,
+            comm_env_rms: 0.0,
+            hold_remaining: 0,
+            current_bed_db: 0.0,
+        })
+    }
+
+    /// Mix `commentary` into `bed` in-place with zero heap allocations.
+    ///
+    /// Non-finite samples in either track are sanitized to `0.0`. If `commentary` has a
+    /// single channel while `bed` is multi-channel, mono commentary is mixed equally into
+    /// every output channel.
+    pub fn mix_planar(&mut self, bed: &mut [&mut [f32]], commentary: &[&[f32]]) {
+        let bed_ch = bed.len();
+        if bed_ch == 0 {
+            return;
+        }
+        let comm_ch = commentary.len();
+        let bed_len = bed.iter().map(|p| p.len()).min().unwrap_or(0);
+        let samples = if comm_ch == 0 {
+            bed_len
+        } else {
+            let comm_len = commentary.iter().map(|p| p.len()).min().unwrap_or(0);
+            bed_len.min(comm_len)
+        };
+        if samples == 0 {
+            return;
+        }
+
+        let inv_comm_ch = if comm_ch > 0 {
+            1.0 / comm_ch as f64
+        } else {
+            0.0
+        };
+        let thresh_low_db = COMMENTARY_VOICE_THRESHOLD_DB - COMMENTARY_VOICE_HALF_WIDTH_DB;
+        let thresh_span_db = 2.0 * COMMENTARY_VOICE_HALF_WIDTH_DB;
+
+        for i in 0..samples {
+            // 1. Linked multi-channel RMS envelope of commentary.
+            let mut comm_sum_sq = 0.0;
+            for plane in commentary {
+                let c = sanitize(plane[i]);
+                comm_sum_sq += c * c;
+            }
+            let power = comm_sum_sq * inv_comm_ch;
+            self.comm_ms_avg += self.alpha_rms_avg * (power - self.comm_ms_avg);
+            let inst_rms = self.comm_ms_avg.max(0.0).sqrt();
+
+            let env_alpha = if inst_rms > self.comm_env_rms {
+                self.alpha_attack
+            } else {
+                self.alpha_release
+            };
+            self.comm_env_rms += env_alpha * (inst_rms - self.comm_env_rms);
+            let comm_db = 20.0 * self.comm_env_rms.max(MIN_RMS_FLOOR).log10();
+
+            // 2. Smooth voice-activity ducking target with anti-chatter hold.
+            let target_bed_db = if self.ducking_db == 0.0 {
+                0.0
+            } else if comm_db >= COMMENTARY_VOICE_THRESHOLD_DB {
+                self.hold_remaining = self.hold_max_samples;
+                let blend = ((comm_db - thresh_low_db) / thresh_span_db).clamp(0.0, 1.0);
+                self.ducking_db * blend
+            } else if self.hold_remaining > 0 {
+                self.hold_remaining -= 1;
+                self.ducking_db
+            } else {
+                let blend = ((comm_db - thresh_low_db) / thresh_span_db).clamp(0.0, 1.0);
+                self.ducking_db * blend
+            };
+
+            let duck_alpha = if target_bed_db < self.current_bed_db {
+                self.alpha_duck_down
+            } else {
+                self.alpha_duck_up
+            };
+            self.current_bed_db += duck_alpha * (target_bed_db - self.current_bed_db);
+            let bed_gain = 10.0_f64.powf(self.current_bed_db / 20.0);
+
+            // 3. Linked peak check over summed channels before applying soft-knee limiter.
+            let comm_sample = |ch: usize| -> f64 {
+                if ch < comm_ch {
+                    sanitize(commentary[ch][i])
+                } else if comm_ch == 1 {
+                    sanitize(commentary[0][i])
+                } else {
+                    0.0
+                }
+            };
+
+            let mut peak = 0.0_f64;
+            for (ch, plane) in bed.iter().enumerate() {
+                let mixed = sanitize(plane[i]) * bed_gain + comm_sample(ch) * self.commentary_gain;
+                let mag = mixed.abs();
+                if mag > peak {
+                    peak = mag;
+                }
+            }
+            let limiter_scale = soft_knee_limiter_scale(peak);
+
+            for (ch, plane) in bed.iter_mut().enumerate() {
+                let mixed = sanitize(plane[i]) * bed_gain + comm_sample(ch) * self.commentary_gain;
+                let limited = (mixed * limiter_scale).clamp(-LIMITER_CEILING, LIMITER_CEILING);
+                plane[i] = limited as f32;
+            }
+        }
+    }
+
+    /// Reset commentary envelope, voice hold, and bed ducking state.
+    pub fn reset(&mut self) {
+        self.comm_ms_avg = 0.0;
+        self.comm_env_rms = 0.0;
+        self.hold_remaining = 0;
+        self.current_bed_db = 0.0;
     }
 }
 
@@ -683,5 +879,158 @@ mod tests {
             tone_amp > 0.10,
             "expected leveler to boost 1 kHz tone after HPF strips wind, got amp={tone_amp:.4}"
         );
+    }
+
+    #[test]
+    fn commentary_mixer_validates_parameters() {
+        assert!(CommentaryMixer::new(0.0, -10.0, 48_000).is_ok());
+        assert!(CommentaryMixer::new(-24.0, -24.0, 48_000).is_ok());
+        assert!(CommentaryMixer::new(24.0, 0.0, 48_000).is_ok());
+
+        for bad_gain in [-24.1, 24.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                CommentaryMixer::new(bad_gain, -10.0, 48_000).is_err(),
+                "gain {bad_gain} should be rejected"
+            );
+        }
+        for bad_duck in [-24.1, 0.1, 3.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                CommentaryMixer::new(0.0, bad_duck, 48_000).is_err(),
+                "ducking {bad_duck} should be rejected"
+            );
+        }
+        assert!(CommentaryMixer::new(0.0, -10.0, 0).is_err());
+    }
+
+    #[test]
+    fn commentary_mixer_passes_bed_at_unity_when_commentary_silent() {
+        let sr = 48_000;
+        let len = sr as usize;
+        let mut mixer = CommentaryMixer::new(0.0, -12.0, sr).unwrap();
+        let input = sine_wave(440.0, 0.25, sr, len);
+        let mut bed = input.clone();
+        let silence = vec![0.0f32; len];
+        {
+            let mut bed_planes = [bed.as_mut_slice()];
+            let comm_planes = [silence.as_slice()];
+            mixer.mix_planar(&mut bed_planes, &comm_planes);
+        }
+        let gain_db = db(rms(&bed[len / 4..]) / rms(&input[len / 4..]));
+        assert!(
+            gain_db.abs() <= 0.2,
+            "silent commentary must pass bed through at unity (±0.2 dB), got {gain_db:.3} dB"
+        );
+    }
+
+    #[test]
+    fn commentary_mixer_ducks_bed_under_active_commentary_and_recovers_on_pause() {
+        let sr = 48_000;
+        let active_len = sr as usize; // 1.0 s active commentary
+        let pause_len = sr as usize; // 1.0 s silence recovery
+        let total = active_len + pause_len;
+
+        let mut mixer = CommentaryMixer::new(0.0, -12.0, sr).unwrap();
+        let bed_orig = sine_wave(440.0, 0.20, sr, total);
+        let mut bed = bed_orig.clone();
+
+        // Commentary: -15 dBFS RMS 1 kHz tone for first 1.0 s, then silent for 1.0 s.
+        let comm_rms = 10.0_f64.powf(-15.0 / 20.0);
+        let comm_peak = (comm_rms * std::f64::consts::SQRT_2) as f32;
+        let mut comm = sine_wave(1_000.0, comm_peak, sr, active_len);
+        comm.resize(total, 0.0);
+
+        {
+            let mut bed_planes = [bed.as_mut_slice()];
+            let comm_planes = [comm.as_slice()];
+            mixer.mix_planar(&mut bed_planes, &comm_planes);
+        }
+
+        // Measure 440 Hz bed amplitude via DFT correlation during steady-state active commentary (0.4..0.9 s).
+        let measure_freq = |slice: &[f32], offset: usize, freq_hz: f64| -> f64 {
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            for (i, &s) in slice.iter().enumerate() {
+                let phase = TAU * freq_hz * (i + offset) as f64 / f64::from(sr);
+                re += f64::from(s) * phase.cos();
+                im += f64::from(s) * phase.sin();
+            }
+            2.0 * (re * re + im * im).sqrt() / slice.len() as f64
+        };
+
+        let active_start = (0.4 * f64::from(sr)) as usize;
+        let active_end = (0.9 * f64::from(sr)) as usize;
+        let ducked_bed_amp = measure_freq(&bed[active_start..active_end], active_start, 440.0);
+        let duck_db = db(ducked_bed_amp / 0.20);
+        assert!(
+            (-12.5..=-10.0).contains(&duck_db),
+            "expected bed attenuated by ~10-12 dB under active commentary, got {duck_db:.2} dB"
+        );
+
+        // Commentary stopped at t = 1.0 s; by t = 1.5 s (0.5 s later) bed should recover near 1.0x.
+        let rec_start = (1.5 * f64::from(sr)) as usize;
+        let rec_end = (1.75 * f64::from(sr)) as usize;
+        let recovered_amp = measure_freq(&bed[rec_start..rec_end], rec_start, 440.0);
+        let rec_db = db(recovered_amp / 0.20);
+        assert!(
+            rec_db > -1.0 && rec_db < 0.2,
+            "expected bed to recover near 0 dB within ~0.5 s, got {rec_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn commentary_mixer_limits_hot_sum_sanitizes_non_finite_and_preserves_stereo_balance() {
+        let sr = 48_000;
+        let len = 8192;
+        let mut mixer = CommentaryMixer::new(6.0, 0.0, sr).unwrap();
+
+        // Hot bed (0.7 / 0.35) + hot commentary (0.7 / 0.35 with +6 dB gain) -> linked limiter keeps <= 0.92
+        // and preserves exact 2:1 stereo L/R balance.
+        let mut bed_l = sine_wave(440.0, 0.7, sr, len);
+        let mut bed_r = sine_wave(440.0, 0.35, sr, len);
+        let comm_l = sine_wave(1_000.0, 0.7, sr, len);
+        let comm_r = sine_wave(1_000.0, 0.35, sr, len);
+
+        {
+            let mut bed_planes = [bed_l.as_mut_slice(), bed_r.as_mut_slice()];
+            let comm_planes = [comm_l.as_slice(), comm_r.as_slice()];
+            mixer.mix_planar(&mut bed_planes, &comm_planes);
+        }
+
+        let peak_l = bed_l.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        let peak_r = bed_r.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(
+            peak_l <= 0.92 && peak_r <= 0.92,
+            "soft limiter must keep |sample| <= 0.92, got L={peak_l:.4}, R={peak_r:.4}"
+        );
+        for i in 0..len {
+            if bed_r[i].abs() > 1e-4 {
+                let ratio = bed_l[i] / bed_r[i];
+                assert!(
+                    (ratio - 2.0).abs() < 1e-4,
+                    "stereo L/R balance shifted at sample {i}: ratio={ratio}"
+                );
+            }
+        }
+
+        // Non-finite samples in both bed and commentary are sanitized without poisoning subsequent frames.
+        let mut bad_bed = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.2];
+        let bad_comm = vec![f32::INFINITY, f32::NAN, 0.1, f32::NEG_INFINITY];
+        {
+            let mut bed_planes = [bad_bed.as_mut_slice()];
+            let comm_planes = [bad_comm.as_slice()];
+            mixer.mix_planar(&mut bed_planes, &comm_planes);
+        }
+        assert!(bad_bed.iter().all(|s| s.is_finite()));
+
+        mixer.reset();
+        let mut clean_bed = sine_wave(440.0, 0.2, sr, 2048);
+        let clean_comm = vec![0.0f32; 2048];
+        {
+            let mut bed_planes = [clean_bed.as_mut_slice()];
+            let comm_planes = [clean_comm.as_slice()];
+            mixer.mix_planar(&mut bed_planes, &comm_planes);
+        }
+        assert!(clean_bed.iter().all(|s| s.is_finite()));
+        assert!(rms(&clean_bed[512..]) > 0.1);
     }
 }

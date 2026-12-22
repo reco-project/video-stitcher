@@ -43,7 +43,8 @@ use crate::egress::{
     validate_rtmp_tee,
 };
 use crate::output::{
-    AudioCleanupConfig, AudioDelaySync, AudioMuteControl, BitDepth, Codec, Container, Quality,
+    AudioCleanupConfig, AudioDelaySync, AudioMuteControl, BitDepth, Codec, CommentaryConfig,
+    Container, Quality,
 };
 
 /// Errors from the video encoder.
@@ -166,7 +167,7 @@ impl EncodeError {
 }
 
 /// Configuration for [`VideoEncoder`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EncoderConfig {
     /// Force a specific encoder by name, or `None` for auto-detection.
     pub encoder_name: Option<String>,
@@ -186,12 +187,22 @@ pub struct EncoderConfig {
     pub audio_source: Option<Vec<PathBuf>>,
     /// Source time window `[start, end)` for copied file audio.
     pub audio_window: crate::ProcessingWindow,
+    /// Output time window `[start, end)` for external commentary audio (excludes camera sync offset).
+    pub commentary_window: crate::ProcessingWindow,
     /// Lock-free independent mute controls for local recording and live egress audio.
     pub audio_mute: AudioMuteControl,
     /// Audio timestamp synchronization policy (`Auto` or explicit `ManualMs`).
     pub audio_delay: AudioDelaySync,
     /// Optional real-time audio cleanup DSP (high-pass wind filter and/or loudness leveler).
     pub audio_cleanup: AudioCleanupConfig,
+    /// Optional external commentary track mixed over primary audio with auto-ducking.
+    pub commentary: Option<CommentaryConfig>,
+    /// Fixed session pipeline latency in milliseconds (from `Session::pipeline_delay_ms`).
+    pub pipeline_delay_ms: f64,
+    /// Whether primary audio shares a capture clock with video (`false` for live video + external audio).
+    pub audio_is_co_clocked: bool,
+    /// Whether commentary audio shares a capture clock with video (`false` for live video + commentary).
+    pub commentary_is_co_clocked: bool,
     /// Output container format (default: plain MP4).
     pub container: Container,
     /// Override GOP length in frames (`None` = `round(2 * fps)`).
@@ -208,6 +219,38 @@ pub struct EncoderConfig {
     pub color_metadata: super::ColorMetadata,
     /// Free-form text embedded in the container's `comment` metadata tag (skipped for network/FLV).
     pub metadata_comment: Option<String>,
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        Self {
+            encoder_name: None,
+            codec: None,
+            bit_depth: BitDepth::default(),
+            software_only: false,
+            device: None,
+            quality: Quality::default(),
+            preset: None,
+            audio_source: None,
+            audio_window: crate::ProcessingWindow::default(),
+            commentary_window: crate::ProcessingWindow::default(),
+            audio_mute: AudioMuteControl::default(),
+            audio_delay: AudioDelaySync::default(),
+            audio_cleanup: AudioCleanupConfig::default(),
+            commentary: None,
+            pipeline_delay_ms: 0.0,
+            audio_is_co_clocked: true,
+            commentary_is_co_clocked: true,
+            container: Container::default(),
+            gop_size: None,
+            low_latency: false,
+            stream_url: None,
+            interrupted: None,
+            network_timeout: None,
+            color_metadata: super::ColorMetadata::default(),
+            metadata_comment: None,
+        }
+    }
 }
 
 impl EncoderConfig {
@@ -279,6 +322,8 @@ pub struct PreparedVideoEncoder {
     color: OutputColor,
     video_params: codec::Parameters,
     audio: Option<AudioPassthrough>,
+    live_audio: Option<LiveAudio>,
+    audio_prepared: bool,
 }
 
 impl PreparedVideoEncoder {
@@ -297,8 +342,59 @@ impl PreparedVideoEncoder {
         self.opened.resolved_preset.as_deref()
     }
 
+    /// Open and validate audio routing, cleanup, commentary mixing, and container/RTMP
+    /// compatibility using the finalized [`EncoderConfig`] (including `pipeline_delay_ms`)
+    /// without touching the output path.
+    pub fn prepare_audio(
+        &mut self,
+        path: &Path,
+        config: &EncoderConfig,
+    ) -> Result<(), EncodeError> {
+        if self.audio_prepared {
+            return Ok(());
+        }
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| EncodeError::InvalidConfig("output path is not UTF-8".into()))?;
+        let path_is_network = crate::output::is_network_destination(path);
+        let audio = AudioPassthrough::open(config, self.live_audio.take())?;
+        let target_muted = if path_is_network {
+            config.audio_mute.is_live_muted()
+        } else {
+            config.audio_mute.is_local_muted()
+        };
+        if config.container.is_fragmented()
+            && !target_muted
+            && let Some(ref a) = audio
+            && a.leading_silence_limit_us() > 0
+            && !crate::egress::can_substitute_silence(&a.parameters())
+        {
+            return Err(EncodeError::InvalidConfig(
+                "positive audio delay on fragmented MP4 requires AAC or PCM audio".into(),
+            ));
+        }
+        if path_is_network && (path_str.starts_with("rtmp://") || path_str.starts_with("rtmps://"))
+        {
+            let live_muted = config.audio_mute.is_live_muted();
+            let audio_params = audio
+                .as_ref()
+                .map(|a| a.parameters())
+                .filter(|p| !live_muted || crate::egress::can_substitute_silence(p));
+            validate_rtmp_tee(path_str, &self.video_params, audio_params.as_ref())
+                .map_err(EncodeError::InvalidConfig)?;
+        }
+        self.audio = audio;
+        self.audio_prepared = true;
+        Ok(())
+    }
+
     /// Open the muxer or live egress destination for this prepared encoder.
-    pub fn open(self, path: &Path, config: &EncoderConfig) -> Result<VideoEncoder, EncodeError> {
+    pub fn open(
+        mut self,
+        path: &Path,
+        config: &EncoderConfig,
+    ) -> Result<VideoEncoder, EncodeError> {
+        self.prepare_audio(path, config)?;
         VideoEncoder::finish_setup(self, path, config)
     }
 }
@@ -364,6 +460,7 @@ pub struct VideoEncoder {
     hardware_upload: Option<HardwareUpload>,
     audio: Option<AudioPassthrough>,
     reorder_dts: Option<ReorderDts>,
+    interrupted: Option<Arc<AtomicBool>>,
 }
 
 // SAFETY: `VideoEncoder` is driven from a single thread at a time; FFmpeg pointers are never aliased.
@@ -642,33 +739,6 @@ impl VideoEncoder {
                         let header_check = (codec.id() == codec::Id::HEVC)
                             .then(|| HevcHeaderCheck::new(&opened.encoder))
                             .transpose()?;
-                        let audio = AudioPassthrough::open(config, live_audio)?;
-                        let target_muted = if path_is_network {
-                            config.audio_mute.is_live_muted()
-                        } else {
-                            config.audio_mute.is_local_muted()
-                        };
-                        if config.container.is_fragmented()
-                            && !target_muted
-                            && let Some(ref a) = audio
-                            && a.leading_silence_limit_us() > 0
-                            && !crate::egress::can_substitute_silence(&a.parameters())
-                        {
-                            return Err(EncodeError::InvalidConfig(
-                                "positive audio delay on fragmented MP4 requires AAC or PCM audio"
-                                    .into(),
-                            ));
-                        }
-                        if path_is_network
-                            && (path_str.starts_with("rtmp://") || path_str.starts_with("rtmps://"))
-                        {
-                            let live_muted = config.audio_mute.is_live_muted();
-                            let audio_params = audio.as_ref().map(|a| a.parameters()).filter(|p| {
-                                !live_muted || crate::egress::can_substitute_silence(p)
-                            });
-                            validate_rtmp_tee(path_str, &video_params, audio_params.as_ref())
-                                .map_err(EncodeError::InvalidConfig)?;
-                        }
                         let candidate_codec_label = match codec.id() {
                             codec::Id::H264 => Codec::H264.label().to_string(),
                             codec::Id::HEVC => Codec::HEVC.label().to_string(),
@@ -706,7 +776,9 @@ impl VideoEncoder {
                             fps,
                             color,
                             video_params,
-                            audio,
+                            audio: None,
+                            live_audio,
+                            audio_prepared: false,
                         });
                     }
                     Err(attempt_err) => {
@@ -822,6 +894,9 @@ impl VideoEncoder {
             .audio_cleanup
             .validate()
             .map_err(EncodeError::InvalidConfig)?;
+        if let Some(ref comm) = config.commentary {
+            comm.validate().map_err(EncodeError::InvalidConfig)?;
+        }
         crate::egress::validate_metadata_comment(config.metadata_comment.as_deref())?;
         Ok(())
     }
@@ -1143,6 +1218,8 @@ impl VideoEncoder {
             color,
             video_params,
             mut audio,
+            live_audio: _,
+            audio_prepared: _,
         } = prepared;
         let audio_info = audio.as_ref().map(|a| (a.parameters(), a.time_base()));
         let local_muted_at_open = config.audio_mute.is_local_muted();
@@ -1366,7 +1443,14 @@ impl VideoEncoder {
             hardware_upload: opened.hardware_upload,
             audio,
             reorder_dts,
+            interrupted: config.interrupted.clone(),
         })
+    }
+
+    fn is_interrupted(&self) -> bool {
+        self.interrupted
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Name of the active encoder (e.g. `"h264_nvenc"`, `"libx264"`).
@@ -1654,18 +1738,21 @@ impl VideoEncoder {
         self.receive_and_write_packets(true)?;
         if let Some(filter) = &mut self.hevc_color {
             filter.send(None)?;
-            self.write_filtered_packets()?;
+            self.write_filtered_packets(true)?;
         }
         if self.header_check.is_some() && self.timeline.frames > 0 {
             return Err(EncodeError::InvalidConfig(
                 "HEVC output has no readable picture header".into(),
             ));
         }
+        let interrupted = self.is_interrupted();
         if let Some(audio) = &mut self.audio {
             let end_us = self.timeline.end_us();
             audio.cap_end_us(end_us);
-            let limit = end_us.rescale(self.encoder_time_base, audio.time_base());
-            self.forward_audio_packets_until(limit)?;
+            if !interrupted {
+                let limit = end_us.rescale(self.encoder_time_base, audio.time_base());
+                self.forward_audio_packets_until(limit)?;
+            }
         }
         if let Some(audio) = &mut self.audio {
             let audio_tb = audio.time_base();
@@ -1701,15 +1788,15 @@ impl VideoEncoder {
             }
             if let Some(filter) = &mut self.hevc_color {
                 filter.send(Some(&mut packet))?;
-                self.write_filtered_packets()?;
+                self.write_filtered_packets(flushing)?;
             } else {
-                self.write_video_packet(&mut packet)?;
+                self.write_video_packet(&mut packet, flushing)?;
             }
         }
         Ok(())
     }
 
-    fn write_filtered_packets(&mut self) -> Result<(), EncodeError> {
+    fn write_filtered_packets(&mut self, flushing: bool) -> Result<(), EncodeError> {
         let mut packet = ffmpeg::Packet::empty();
         while self
             .hevc_color
@@ -1717,7 +1804,7 @@ impl VideoEncoder {
             .expect("active HEVC filter")
             .receive(&mut packet)?
         {
-            self.write_video_packet(&mut packet)?;
+            self.write_video_packet(&mut packet, flushing)?;
         }
         Ok(())
     }
@@ -1733,10 +1820,17 @@ impl VideoEncoder {
         Ok(())
     }
 
-    fn write_video_packet(&mut self, packet: &mut ffmpeg::Packet) -> Result<(), EncodeError> {
+    fn write_video_packet(
+        &mut self,
+        packet: &mut ffmpeg::Packet,
+        flushing: bool,
+    ) -> Result<(), EncodeError> {
         reco_core::profile_scope!("mux_write_packet");
-        // Interleave copied audio as encoded video advances in decode order.
-        if let Some(audio) = &self.audio
+        // Interleave copied audio as encoded video advances in decode order; skip pulling
+        // new audio packets during post-cancellation finalization so a stalled pipe/FIFO
+        // cannot block writing the local container trailer.
+        if !(flushing && self.is_interrupted())
+            && let Some(audio) = &self.audio
             && let Some(time) = packet.dts().or_else(|| packet.pts())
         {
             let limit = time.rescale(self.encoder_time_base, audio.time_base());

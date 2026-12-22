@@ -645,17 +645,18 @@ impl SourceSpec {
         }
     }
 
-    /// Ordered file paths for the selected audio camera on file-backed sources.
+    /// Ordered file paths for the selected audio source.
     pub fn audio_file_paths(&self, mode: &AudioMode) -> Option<Vec<PathBuf>> {
-        let AudioMode::CopyFrom(camera) = mode else {
-            return None;
-        };
-        match self {
-            Self::Files { inputs, .. } => {
-                inputs.get(*camera).map(|input| input.segments().to_vec())
-            }
-            Self::StackedFile { path, .. } if *camera == 0 => Some(vec![path.clone()]),
-            _ => None,
+        match mode {
+            AudioMode::CopyFrom(camera) => match self {
+                Self::Files { inputs, .. } => {
+                    inputs.get(*camera).map(|input| input.segments().to_vec())
+                }
+                Self::StackedFile { path, .. } if *camera == 0 => Some(vec![path.clone()]),
+                _ => None,
+            },
+            AudioMode::External(path) => Some(vec![path.clone()]),
+            AudioMode::Disabled => None,
         }
     }
 
