@@ -7,6 +7,7 @@
 extern crate ffmpeg_next as ffmpeg;
 
 mod audio;
+mod audio_transcode;
 pub(crate) mod catalog;
 pub(crate) mod container;
 mod options;
@@ -41,7 +42,9 @@ use crate::egress::{
     NetworkSink, OwnedParameters, PacketDestination, PacketSink, PacketTee, StreamMonitor,
     validate_rtmp_tee,
 };
-use crate::output::{AudioDelaySync, AudioMuteControl, BitDepth, Codec, Container, Quality};
+use crate::output::{
+    AudioCleanupConfig, AudioDelaySync, AudioMuteControl, BitDepth, Codec, Container, Quality,
+};
 
 /// Errors from the video encoder.
 #[derive(Debug, Error)]
@@ -187,6 +190,8 @@ pub struct EncoderConfig {
     pub audio_mute: AudioMuteControl,
     /// Audio timestamp synchronization policy (`Auto` or explicit `ManualMs`).
     pub audio_delay: AudioDelaySync,
+    /// Optional real-time audio cleanup DSP (high-pass wind filter and/or loudness leveler).
+    pub audio_cleanup: AudioCleanupConfig,
     /// Output container format (default: plain MP4).
     pub container: Container,
     /// Override GOP length in frames (`None` = `round(2 * fps)`).
@@ -811,6 +816,10 @@ impl VideoEncoder {
         }
         config
             .audio_delay
+            .validate()
+            .map_err(EncodeError::InvalidConfig)?;
+        config
+            .audio_cleanup
             .validate()
             .map_err(EncodeError::InvalidConfig)?;
         crate::egress::validate_metadata_comment(config.metadata_comment.as_deref())?;
@@ -1652,12 +1661,17 @@ impl VideoEncoder {
                 "HEVC output has no readable picture header".into(),
             ));
         }
-        if let Some(audio) = &self.audio {
-            let limit = self
-                .timeline
-                .end_us()
-                .rescale(self.encoder_time_base, audio.time_base());
+        if let Some(audio) = &mut self.audio {
+            let end_us = self.timeline.end_us();
+            audio.cap_end_us(end_us);
+            let limit = end_us.rescale(self.encoder_time_base, audio.time_base());
             self.forward_audio_packets_until(limit)?;
+        }
+        if let Some(audio) = &mut self.audio {
+            let audio_tb = audio.time_base();
+            for mut packet in audio.flush()? {
+                self.destination.write_audio(&mut packet, audio_tb)?;
+            }
         }
         self.destination.finish(self.timeline.end_us())
     }

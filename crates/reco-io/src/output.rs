@@ -306,6 +306,56 @@ impl Default for AudioMode {
     }
 }
 
+/// Default 2nd-order Butterworth wind high-pass filter cutoff frequency in Hz.
+pub const DEFAULT_WIND_HIGHPASS_HZ: f32 = 100.0;
+
+/// Optional real-time audio cleanup DSP applied before AAC encoding.
+///
+/// When all cleanup stages are disabled (`AudioCleanupConfig::default()`),
+/// audio uses the zero-reencode stream-copy path unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AudioCleanupConfig {
+    /// Optional 2nd-order Butterworth wind high-pass filter cutoff in Hz (`20.0..=500.0`).
+    pub highpass_hz: Option<f32>,
+    /// Enable causal broadcast loudness leveling with noise gate and soft-knee peak limiter.
+    pub leveler: bool,
+}
+
+impl AudioCleanupConfig {
+    /// Preset enabling the default wind high-pass filter (`100 Hz`) without loudness leveling.
+    pub fn wind_default() -> Self {
+        Self {
+            highpass_hz: Some(DEFAULT_WIND_HIGHPASS_HZ),
+            leveler: false,
+        }
+    }
+
+    /// Preset enabling standard outdoor sports cleanup (`100 Hz` wind high-pass + loudness leveler).
+    pub fn standard() -> Self {
+        Self {
+            highpass_hz: Some(DEFAULT_WIND_HIGHPASS_HZ),
+            leveler: true,
+        }
+    }
+
+    /// Whether any cleanup processing stage is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.highpass_hz.is_some() || self.leveler
+    }
+
+    /// Validate that any configured high-pass cutoff is finite and within `20.0..=500.0` Hz.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(hz) = self.highpass_hz
+            && (!hz.is_finite() || !(20.0..=500.0).contains(&hz))
+        {
+            return Err(format!(
+                "audio high-pass cutoff must be finite and within 20.0..=500.0 Hz, got {hz}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Lock-free independent mute controls for local recording and live egress audio.
 ///
 /// Cloning shares the same underlying atomic flags so callers can toggle local

@@ -163,6 +163,18 @@ pub(crate) struct ProjectStitchArgs {
     #[arg(long, value_parser = stitch::input::parse_audio_source)]
     pub(crate) audio_source: Option<reco_io::output::AudioMode>,
 
+    /// Enable standard outdoor sports audio cleanup (100 Hz wind high-pass filter and loudness leveler).
+    #[arg(long, default_value_t = false)]
+    pub(crate) audio_cleanup: bool,
+
+    /// Enable 2nd-order Butterworth wind high-pass filter at cutoff HZ (20..=500; overrides --audio-cleanup default).
+    #[arg(long, value_name = "HZ", value_parser = stitch::input::parse_audio_highpass)]
+    pub(crate) audio_highpass: Option<f32>,
+
+    /// Enable real-time loudness leveling with noise gate and soft-knee peak limiter.
+    #[arg(long, default_value_t = false)]
+    pub(crate) audio_level: bool,
+
     /// Output sizing mode (`native` derives dimensions and fixed pose from calibration).
     #[arg(
         long,
@@ -854,6 +866,11 @@ fn run_stitch(args: ProjectStitchArgs, interrupted: &Arc<AtomicBool>) -> anyhow:
         color_match: args.color_match,
         quality,
         container,
+        audio_cleanup: stitch::input::resolve_audio_cleanup(
+            args.audio_cleanup,
+            args.audio_highpass,
+            args.audio_level,
+        ),
         geometry,
         encoder_name: args.encoder.clone(),
         encoder_device: args.encoder_device.clone(),

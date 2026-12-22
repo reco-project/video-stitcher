@@ -51,8 +51,8 @@ use crate::egress::{StreamMonitor, StreamStatus};
 use crate::ffmpeg::ColorMetadata;
 use crate::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
 use crate::output::{
-    AudioDelaySync, AudioMode, AudioMuteControl, BitDepth, BitDepthPolicy, Codec, Container,
-    Quality, ToneMapPolicy,
+    AudioCleanupConfig, AudioDelaySync, AudioMode, AudioMuteControl, BitDepth, BitDepthPolicy,
+    Codec, Container, Quality, ToneMapPolicy,
 };
 use crate::source::{OpenedSource, SourceOpenOptions, SourceSpec};
 use crate::stacked_video::encoder::{PreparedStackedEncoder, StackedEncoderConfig};
@@ -337,6 +337,8 @@ pub struct StitchConfig {
     pub audio_mute: AudioMuteControl,
     /// Audio timestamp synchronization policy (`Auto` or explicit `ManualMs`).
     pub audio_delay: AudioDelaySync,
+    /// Optional real-time audio cleanup DSP (high-pass wind filter and/or loudness leveler).
+    pub audio_cleanup: AudioCleanupConfig,
     /// Output dimensions, pose, or spherical chart.
     pub geometry: OutputGeometry,
     /// Explicit FFmpeg encoder name (e.g. `"h264_nvenc"`, `"libx264"`).
@@ -509,12 +511,13 @@ pub enum StitchError {
     Other(String),
 }
 
-/// Resolved file-audio source, trim window, and manual delay captured from a staged stitch run.
+/// Resolved file-audio source, trim window, manual delay, and cleanup state captured from a staged stitch run.
 #[derive(Debug, Clone)]
 pub(crate) struct StagedAudioSource {
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) window: ProcessingWindow,
     pub(crate) delay_secs: f64,
+    pub(crate) cleaned: bool,
 }
 
 /// Execute a complete stitching job synchronously from declarative [`StitchConfig`].
@@ -568,6 +571,10 @@ pub(crate) fn run_stitch_job_with_low_latency(
         .validated()
         .map_err(|e| StitchError::Other(e.to_string()))?;
     config.audio_delay.validate().map_err(StitchError::Other)?;
+    config
+        .audio_cleanup
+        .validate()
+        .map_err(StitchError::Other)?;
 
     crate::init();
     let start = Instant::now();
@@ -797,6 +804,7 @@ pub(crate) fn run_stitch_job_with_low_latency(
                 paths: paths.clone(),
                 window: audio_window,
                 delay_secs: audio_delay_secs,
+                cleaned: config.audio_cleanup.is_enabled(),
             });
         }
 
@@ -819,6 +827,7 @@ pub(crate) fn run_stitch_job_with_low_latency(
             audio_window,
             audio_mute: config.audio_mute.clone(),
             audio_delay: config.audio_delay,
+            audio_cleanup: config.audio_cleanup,
             container,
             gop_size: config
                 .stream_url

@@ -119,6 +119,33 @@ pub(crate) fn parse_audio_delay_ms(value: &str) -> Result<reco_io::output::Audio
     value.parse()
 }
 
+/// Parse `--audio-highpass`: finite cutoff frequency in `20.0..=500.0` Hz.
+pub(crate) fn parse_audio_highpass(value: &str) -> Result<f32, String> {
+    let hz: f32 = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --audio-highpass '{value}': expected Hz in 20.0..=500.0"))?;
+    reco_io::output::AudioCleanupConfig {
+        highpass_hz: Some(hz),
+        leveler: false,
+    }
+    .validate()?;
+    Ok(hz)
+}
+
+/// Resolve CLI audio cleanup flags into an [`reco_io::output::AudioCleanupConfig`].
+pub(crate) fn resolve_audio_cleanup(
+    audio_cleanup: bool,
+    audio_highpass: Option<f32>,
+    audio_level: bool,
+) -> reco_io::output::AudioCleanupConfig {
+    reco_io::output::AudioCleanupConfig {
+        highpass_hz: audio_highpass
+            .or_else(|| audio_cleanup.then_some(reco_io::output::DEFAULT_WIND_HIGHPASS_HZ)),
+        leveler: audio_level || audio_cleanup,
+    }
+}
+
 /// RTSP controls for the existing stitch command.
 #[derive(clap::Args)]
 #[cfg_attr(test, derive(Default))]
@@ -295,6 +322,156 @@ mod tests {
                 "expected error for --audio-delay-ms {bad}"
             );
         }
+    }
+
+    #[test]
+    fn audio_cleanup_flags_parse_resolve_and_validate_on_stitch_and_project() {
+        use reco_io::output::{AudioCleanupConfig, DEFAULT_WIND_HIGHPASS_HZ};
+        let base = ["reco", "stitch", "a.mp4", "b.mp4", "-c", "cal.json"];
+
+        // Default: cleanup disabled.
+        let parsed = crate::Cli::try_parse_from(base).unwrap();
+        let crate::Commands::Stitch {
+            audio_cleanup,
+            audio_highpass,
+            audio_level,
+            ..
+        } = parsed.command
+        else {
+            panic!("stitch");
+        };
+        assert_eq!(
+            resolve_audio_cleanup(audio_cleanup, audio_highpass, audio_level),
+            AudioCleanupConfig::default()
+        );
+
+        // --audio-cleanup shorthand -> 100 Hz HPF + leveler.
+        let parsed =
+            crate::Cli::try_parse_from(base.into_iter().chain(["--audio-cleanup"])).unwrap();
+        let crate::Commands::Stitch {
+            audio_cleanup,
+            audio_highpass,
+            audio_level,
+            ..
+        } = parsed.command
+        else {
+            panic!("stitch");
+        };
+        assert_eq!(
+            resolve_audio_cleanup(audio_cleanup, audio_highpass, audio_level),
+            AudioCleanupConfig::standard()
+        );
+
+        // --audio-highpass 120 alone -> 120 Hz HPF, no leveler.
+        let parsed =
+            crate::Cli::try_parse_from(base.into_iter().chain(["--audio-highpass", "120"]))
+                .unwrap();
+        let crate::Commands::Stitch {
+            audio_cleanup,
+            audio_highpass,
+            audio_level,
+            ..
+        } = parsed.command
+        else {
+            panic!("stitch");
+        };
+        assert_eq!(
+            resolve_audio_cleanup(audio_cleanup, audio_highpass, audio_level),
+            AudioCleanupConfig {
+                highpass_hz: Some(120.0),
+                leveler: false,
+            }
+        );
+
+        // --audio-level alone -> no HPF, leveler enabled.
+        let parsed = crate::Cli::try_parse_from(base.into_iter().chain(["--audio-level"])).unwrap();
+        let crate::Commands::Stitch {
+            audio_cleanup,
+            audio_highpass,
+            audio_level,
+            ..
+        } = parsed.command
+        else {
+            panic!("stitch");
+        };
+        assert_eq!(
+            resolve_audio_cleanup(audio_cleanup, audio_highpass, audio_level),
+            AudioCleanupConfig {
+                highpass_hz: None,
+                leveler: true,
+            }
+        );
+
+        // --audio-cleanup + --audio-highpass 160 -> overrides 100 Hz default while keeping leveler.
+        let parsed = crate::Cli::try_parse_from(base.into_iter().chain([
+            "--audio-cleanup",
+            "--audio-highpass",
+            "160",
+        ]))
+        .unwrap();
+        let crate::Commands::Stitch {
+            audio_cleanup,
+            audio_highpass,
+            audio_level,
+            ..
+        } = parsed.command
+        else {
+            panic!("stitch");
+        };
+        assert_eq!(
+            resolve_audio_cleanup(audio_cleanup, audio_highpass, audio_level),
+            AudioCleanupConfig {
+                highpass_hz: Some(160.0),
+                leveler: true,
+            }
+        );
+        assert_eq!(DEFAULT_WIND_HIGHPASS_HZ, 100.0);
+
+        // Invalid highpass values rejected on both `reco stitch` and `reco project stitch`.
+        let proj_base = [
+            "reco",
+            "project",
+            "stitch",
+            "reco-project.json",
+            "-o",
+            "out.mp4",
+        ];
+        for bad in [
+            "0", "5", "19.9", "500.1", "999", "NaN", "inf", "-inf", "abc",
+        ] {
+            assert!(
+                crate::Cli::try_parse_from(base.into_iter().chain(["--audio-highpass", bad]))
+                    .is_err(),
+                "expected error for stitch --audio-highpass {bad}"
+            );
+            assert!(
+                crate::Cli::try_parse_from(proj_base.into_iter().chain(["--audio-highpass", bad]))
+                    .is_err(),
+                "expected error for project stitch --audio-highpass {bad}"
+            );
+        }
+
+        // Valid flags on `reco project stitch`.
+        let parsed = crate::Cli::try_parse_from(proj_base.into_iter().chain([
+            "--audio-cleanup",
+            "--audio-highpass",
+            "120",
+            "--audio-level",
+        ]))
+        .unwrap();
+        let crate::Commands::Project(proj) = parsed.command else {
+            panic!("project");
+        };
+        let crate::project::ProjectCommand::Stitch(st) = proj.command else {
+            panic!("project stitch");
+        };
+        assert_eq!(
+            resolve_audio_cleanup(st.audio_cleanup, st.audio_highpass, st.audio_level),
+            AudioCleanupConfig {
+                highpass_hz: Some(120.0),
+                leveler: true,
+            }
+        );
     }
 
     #[test]
