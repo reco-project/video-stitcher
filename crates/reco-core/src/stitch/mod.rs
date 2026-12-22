@@ -4,7 +4,7 @@ mod cpu;
 #[cfg(feature = "gpu")]
 mod gpu;
 
-pub use cpu::CpuExecutor;
+pub use cpu::{CpuExecutor, CpuRenderQuality};
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuExecutor, GpuExecutorConfig};
 
@@ -89,6 +89,24 @@ impl Executor {
             Self::Cpu(c) => c.name(),
             #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.name(),
+        }
+    }
+
+    /// The CPU backend when active.
+    pub fn cpu(&self) -> Option<&CpuExecutor> {
+        match self {
+            Self::Cpu(c) => Some(c),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(_) => None,
+        }
+    }
+
+    /// Mutable [`Self::cpu`].
+    pub fn cpu_mut(&mut self) -> Option<&mut CpuExecutor> {
+        match self {
+            Self::Cpu(c) => Some(c),
+            #[cfg(feature = "gpu")]
+            Self::Gpu(_) => None,
         }
     }
 

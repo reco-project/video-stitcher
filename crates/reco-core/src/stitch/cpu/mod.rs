@@ -231,6 +231,19 @@ impl CpuAdaptiveColorState {
     }
 }
 
+/// CPU delivery rendering quality preset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CpuRenderQuality {
+    /// Default reference-grade rendering: 4-tap RGSS under minification,
+    /// full-res cosited `[1,2,1]/4 × [1,1]/2` chroma, and per-quad gamut fallback.
+    #[default]
+    Reference,
+    /// Real-time low-power CPU rendering: 1-tap bilinear luma (SIMD NEON/AVX2)
+    /// and direct half-resolution bilinear chroma (1 UV sample per 2×2 block),
+    /// skipping 4-tap RGSS, cosited chroma halos, and per-quad RGB gamut fallbacks.
+    FastRealtime,
+}
+
 /// CPU software backend: pure Rust, wgpu-free.
 pub struct CpuExecutor {
     pub(crate) calib: Calibration,
@@ -247,6 +260,8 @@ pub struct CpuExecutor {
     calib_gen: u64,
     fast_rig: Option<FastRig>,
     prepared_output_color: Option<((YuvColor, OutputColorMode, ColorGrade), PreparedOutputColor)>,
+    render_quality: CpuRenderQuality,
+    worker_threads: Option<usize>,
     worker_pool: Option<CpuWorkerPool>,
     last_geom_key: Option<GeometryKey>,
     cached_plan: Option<CachedFramePlan>,
@@ -298,10 +313,53 @@ impl CpuExecutor {
             calib_gen: 1,
             fast_rig,
             prepared_output_color: None,
+            render_quality: CpuRenderQuality::Reference,
+            worker_threads: None,
             worker_pool: None,
             last_geom_key: None,
             cached_plan: None,
         })
+    }
+
+    /// Active CPU delivery rendering quality preset.
+    pub fn render_quality(&self) -> CpuRenderQuality {
+        self.render_quality
+    }
+
+    /// Configure the CPU delivery rendering quality preset.
+    ///
+    /// Invalidates any cached static-pose tile plan when the preset changes so RGSS and
+    /// tile-subdivision decisions are rebuilt for the new quality mode.
+    pub fn set_render_quality(&mut self, quality: CpuRenderQuality) {
+        if self.render_quality != quality {
+            self.render_quality = quality;
+            self.last_geom_key = None;
+            self.cached_plan = None;
+        }
+    }
+
+    /// Configured total worker count for CPU delivery (`None` = automatic parallelism).
+    pub fn worker_threads(&self) -> Option<usize> {
+        self.worker_threads
+    }
+
+    /// Configure the total worker count for CPU delivery (including the calling thread).
+    ///
+    /// - `None`: automatic (`std::thread::available_parallelism()`).
+    /// - `Some(1)`: inline single-threaded execution with zero spawned worker threads.
+    /// - `Some(n)` (`n >= 2`): `n` total workers (`n - 1` persistent background threads plus caller).
+    /// - `Some(0)`: rejected with [`StitchError::InvalidConfig`].
+    pub fn set_worker_threads(&mut self, threads: Option<usize>) -> Result<(), StitchError> {
+        if threads == Some(0) {
+            return Err(StitchError::InvalidConfig(
+                "worker_threads must be at least 1".into(),
+            ));
+        }
+        if self.worker_threads != threads {
+            self.worker_threads = threads;
+            self.worker_pool = None;
+        }
+        Ok(())
     }
 
     /// Output dimensions `(width, height)` in pixels.
@@ -807,16 +865,17 @@ impl CpuExecutor {
             self.prepared_output_color = Some((color_key, prep));
         }
 
-        let pixels = (delivery_dims.0 as usize).saturating_mul(delivery_dims.1 as usize);
-        if pixels >= PARALLEL_PIXEL_THRESHOLD && self.worker_pool.is_none() {
-            let workers = std::thread::available_parallelism()
+        let target_workers = self.worker_threads.unwrap_or_else(|| {
+            std::thread::available_parallelism()
                 .map(std::num::NonZeroUsize::get)
-                .unwrap_or(1);
-            if workers > 1 {
-                self.worker_pool = Some(CpuWorkerPool::new(workers));
-            }
+                .unwrap_or(1)
+        });
+        let pixels = (delivery_dims.0 as usize).saturating_mul(delivery_dims.1 as usize);
+        if pixels >= PARALLEL_PIXEL_THRESHOLD && target_workers > 1 && self.worker_pool.is_none() {
+            self.worker_pool = Some(CpuWorkerPool::new(target_workers));
         }
 
+        let fast_realtime = self.render_quality == CpuRenderQuality::FastRealtime;
         let Some(geom) = FrameGeometry::new(
             &self.calib,
             self.fast_rig.as_ref(),
@@ -825,6 +884,7 @@ impl CpuExecutor {
             chart,
             &self.stream_layout,
             &self.orientations,
+            fast_realtime,
         ) else {
             let y_len = (delivery_dims.0 as usize) * (delivery_dims.1 as usize);
             let black_y = if delivery_color.full_range { 0 } else { 16 };
@@ -842,6 +902,7 @@ impl CpuExecutor {
             delivery_dims,
             &self.orientations,
             &self.stream_layout,
+            fast_realtime,
         );
         let cache_hit = self.cached_plan.as_ref().is_some_and(|p| p.key == key);
         if !cache_hit {
@@ -898,6 +959,7 @@ impl CpuExecutor {
             output_color,
             color_matches,
             layout,
+            self.render_quality,
             cached_stripes,
             pool,
             out,
@@ -4577,5 +4639,638 @@ mod tests {
             sc_max_uv <= 1,
             "curved same-RGSS Seam2 boundary diverged from oracle (max_uv={sc_max_uv})"
         );
+    }
+
+    #[test]
+    fn fast_realtime_parity_formats_fovs_crops_orientations_and_dynamic_poses() {
+        use crate::projection::{CameraRig, Equirectangular};
+        use crate::render::color::{ColorGradePreset, YuvMatrix};
+        use crate::source::{CameraBinding, Nv12Data, P010Data, TileRect, Yuv420pData};
+        use std::sync::Arc;
+
+        fn smooth_nv12(w: u32, h: u32, phase: f64) -> Nv12Data {
+            let mut y = vec![0u8; (w * h) as usize];
+            for r in 0..h as usize {
+                for c in 0..w as usize {
+                    let v = 128.0
+                        + 55.0 * (c as f64 * 0.03 + phase).sin()
+                        + 35.0 * (r as f64 * 0.025 + phase * 0.5).cos();
+                    y[r * w as usize + c] = v.round().clamp(24.0, 228.0) as u8;
+                }
+            }
+            let mut uv = vec![128u8; (w * (h / 2)) as usize];
+            for r in 0..(h / 2) as usize {
+                for c in 0..(w / 2) as usize {
+                    let cb = 128.0 + 28.0 * (c as f64 * 0.04 + phase).sin();
+                    let cr = 128.0 + 28.0 * (r as f64 * 0.04 + phase).cos();
+                    uv[r * w as usize + c * 2] = cb.round().clamp(40.0, 216.0) as u8;
+                    uv[r * w as usize + c * 2 + 1] = cr.round().clamp(40.0, 216.0) as u8;
+                }
+            }
+            Nv12Data {
+                size: (w, h),
+                y,
+                uv,
+            }
+        }
+
+        fn nv12_to_yuv420p(src: &Nv12Data) -> Yuv420pData {
+            let (w, h) = (src.size.0 as usize, src.size.1 as usize);
+            let mut u = vec![0u8; (w / 2) * (h / 2)];
+            let mut v = vec![0u8; (w / 2) * (h / 2)];
+            for (i, px) in src.uv.chunks_exact(2).enumerate() {
+                u[i] = px[0];
+                v[i] = px[1];
+            }
+            Yuv420pData {
+                size: src.size,
+                y: src.y.clone(),
+                u,
+                v,
+            }
+        }
+
+        fn compare_420(
+            label: &str,
+            reference: &[u8],
+            candidate: &[u8],
+            w: usize,
+            h: usize,
+            min_y_psnr: f64,
+            min_uv_psnr: f64,
+            max_mean_abs: f64,
+        ) {
+            assert_eq!(
+                reference.len(),
+                candidate.len(),
+                "{label}: buffer size mismatch"
+            );
+            let y_len = w * h;
+            let (mut y_sum, mut y_sq) = (0u64, 0u64);
+            for (&a, &b) in reference[..y_len].iter().zip(&candidate[..y_len]) {
+                let d = u64::from(a.abs_diff(b));
+                y_sum += d;
+                y_sq += d * d;
+            }
+            let (mut uv_sum, mut uv_sq) = (0u64, 0u64);
+            for (&a, &b) in reference[y_len..].iter().zip(&candidate[y_len..]) {
+                let d = u64::from(a.abs_diff(b));
+                uv_sum += d;
+                uv_sq += d * d;
+            }
+            let y_mean = y_sum as f64 / y_len as f64;
+            let uv_mean = uv_sum as f64 / (y_len / 2) as f64;
+            let psnr = |sq: u64, n: usize| {
+                if sq == 0 {
+                    99.0
+                } else {
+                    10.0 * (255.0 * 255.0 / (sq as f64 / n as f64)).log10()
+                }
+            };
+            let y_psnr = psnr(y_sq, y_len);
+            let uv_psnr = psnr(uv_sq, y_len / 2);
+            assert!(
+                y_psnr >= min_y_psnr
+                    && uv_psnr >= min_uv_psnr
+                    && y_mean <= max_mean_abs
+                    && uv_mean <= max_mean_abs,
+                "{label}: Y-PSNR={y_psnr:.2} dB (mean={y_mean:.3}), UV-PSNR={uv_psnr:.2} dB (mean={uv_mean:.3})"
+            );
+        }
+
+        // 1. Stereo dual-camera rig across NV12->NV12, NV12->YUV420P, YUV420P->NV12,
+        //    FOVs 20°, 30°, 48° (minification + SingleCam + Seam2), and wide FOV 130° (Uncovered + ExactPixel).
+        let (cw, ch) = (512u32, 288u32);
+        let (ow, oh) = (256u32, 144u32);
+        let lens = Lens::fisheye(
+            cw,
+            ch,
+            cw as f64 * 0.5,
+            cw as f64 * 0.5,
+            cw as f64 * 0.5,
+            ch as f64 * 0.5,
+            [-0.02, 0.004, 0.0, 0.0],
+        );
+        let cal = Calibration::new(
+            vec![lens.clone(), lens],
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.08),
+            Framing {
+                yaw: 0.0,
+                tilt: 0.1,
+                roll: -0.05,
+            },
+        );
+        let left_nv12 = Arc::new(smooth_nv12(cw, ch, 0.0));
+        let right_nv12 = Arc::new(smooth_nv12(cw, ch, 0.9));
+        let nv12_frames = FrameSet::Nv12(vec![left_nv12.clone(), right_nv12.clone()]);
+        let yuv_frames = FrameSet::Yuv420p(vec![
+            Arc::new(nv12_to_yuv420p(&left_nv12)),
+            Arc::new(nv12_to_yuv420p(&right_nv12)),
+        ]);
+
+        let mut exec = CpuExecutor::new(
+            cal.clone(),
+            ViewportSize {
+                width: ow,
+                height: oh,
+            },
+            vec![(cw, ch); 2],
+            false,
+        )
+        .unwrap();
+        let color = YuvColor::default();
+        let bytes = (ow as usize) * (oh as usize) * 3 / 2;
+        let mut ref_buf = vec![0u8; bytes];
+        let mut fast_buf = vec![0u8; bytes];
+
+        for (label, frames, fmt) in [
+            ("nv12->nv12", &nv12_frames, PixelFormat::Nv12),
+            ("nv12->yuv420p", &nv12_frames, PixelFormat::Yuv420p),
+            ("yuv420p->nv12", &yuv_frames, PixelFormat::Nv12),
+        ] {
+            for (pose_name, pose) in [
+                (
+                    "fov20-pan",
+                    RenderPose {
+                        yaw: 0.15,
+                        pitch: -0.05,
+                        fov_degrees: 20.0,
+                    },
+                ),
+                (
+                    "fov30-seam",
+                    RenderPose {
+                        yaw: 0.0,
+                        pitch: 0.04,
+                        fov_degrees: 30.0,
+                    },
+                ),
+                (
+                    "fov48-minify",
+                    RenderPose {
+                        yaw: -0.1,
+                        pitch: 0.0,
+                        fov_degrees: 48.0,
+                    },
+                ),
+                (
+                    "fov130-uncovered-exact",
+                    RenderPose {
+                        yaw: 0.2,
+                        pitch: 0.35,
+                        fov_degrees: 130.0,
+                    },
+                ),
+            ] {
+                exec.set_render_quality(CpuRenderQuality::Reference);
+                exec.render_delivery_into(frames, pose, (ow, oh), color, fmt, &mut ref_buf)
+                    .unwrap();
+                exec.set_render_quality(CpuRenderQuality::FastRealtime);
+                exec.render_delivery_into(frames, pose, (ow, oh), color, fmt, &mut fast_buf)
+                    .unwrap();
+                compare_420(
+                    &format!("{label}/{pose_name}"),
+                    &ref_buf,
+                    &fast_buf,
+                    ow as usize,
+                    oh as usize,
+                    36.0,
+                    36.0,
+                    1.5,
+                );
+            }
+        }
+
+        // 2. Cropped StreamLayout + rotated camera orientations (90° and 180°).
+        let stacked_w = cw * 2;
+        let stacked_h = ch;
+        let stacked_src = Arc::new(smooth_nv12(stacked_w, stacked_h, 0.3));
+        let stacked_frames = FrameSet::Nv12(vec![stacked_src]);
+        let cropped_layout = StreamLayout {
+            stream_sizes: vec![(stacked_w, stacked_h)],
+            cameras: vec![
+                CameraBinding {
+                    stream: 0,
+                    rect: Some(TileRect::new(0, 0, cw, ch)),
+                },
+                CameraBinding {
+                    stream: 0,
+                    rect: Some(TileRect::new(cw, 0, cw, ch)),
+                },
+            ],
+        };
+        let mut crop_exec = CpuExecutor::new(
+            cal.clone(),
+            ViewportSize {
+                width: ow,
+                height: oh,
+            },
+            cropped_layout,
+            false,
+        )
+        .unwrap();
+        crop_exec.set_camera_rotations(&[180, 180]).unwrap();
+        let crop_pose = RenderPose {
+            yaw: 0.05,
+            pitch: -0.04,
+            fov_degrees: 48.0,
+        };
+        crop_exec.set_render_quality(CpuRenderQuality::Reference);
+        crop_exec
+            .render_delivery_into(
+                &stacked_frames,
+                crop_pose,
+                (ow, oh),
+                color,
+                PixelFormat::Nv12,
+                &mut ref_buf,
+            )
+            .unwrap();
+        crop_exec.set_render_quality(CpuRenderQuality::FastRealtime);
+        crop_exec
+            .render_delivery_into(
+                &stacked_frames,
+                crop_pose,
+                (ow, oh),
+                color,
+                PixelFormat::Nv12,
+                &mut fast_buf,
+            )
+            .unwrap();
+        compare_420(
+            "cropped-rot180",
+            &ref_buf,
+            &fast_buf,
+            ow as usize,
+            oh as usize,
+            36.0,
+            36.0,
+            1.5,
+        );
+
+        // 3. 360° mono Equirectangular across antimeridian + pole (exercises ExactPixel mono wrap).
+        let mono_src = Arc::new(smooth_nv12(cw, ch, 0.4));
+        let mono_frames = FrameSet::Nv12(vec![mono_src]);
+        let mut mono_exec = CpuExecutor::new(
+            Calibration::new(
+                vec![Lens::flat(cw, ch)],
+                Equirectangular::full_360(),
+                Framing::default(),
+            ),
+            ViewportSize {
+                width: ow,
+                height: oh,
+            },
+            vec![(cw, ch)],
+            false,
+        )
+        .unwrap();
+        let wrap_pose = RenderPose {
+            yaw: std::f32::consts::PI - 0.05,
+            pitch: 0.4,
+            fov_degrees: 65.0,
+        };
+        mono_exec.set_render_quality(CpuRenderQuality::Reference);
+        mono_exec
+            .render_delivery_into(
+                &mono_frames,
+                wrap_pose,
+                (ow, oh),
+                color,
+                PixelFormat::Nv12,
+                &mut ref_buf,
+            )
+            .unwrap();
+        mono_exec.set_render_quality(CpuRenderQuality::FastRealtime);
+        mono_exec
+            .render_delivery_into(
+                &mono_frames,
+                wrap_pose,
+                (ow, oh),
+                color,
+                PixelFormat::Nv12,
+                &mut fast_buf,
+            )
+            .unwrap();
+        compare_420(
+            "mono-360-antimeridian-pole",
+            &ref_buf,
+            &fast_buf,
+            ow as usize,
+            oh as usize,
+            35.0,
+            35.0,
+            1.5,
+        );
+
+        // 4. Non-direct fallback paths (graded, matrix-converting, and P010) stay valid in FastRealtime.
+        let mut fallback_exec = CpuExecutor::new(
+            cal,
+            ViewportSize {
+                width: ow,
+                height: oh,
+            },
+            vec![(cw, ch); 2],
+            false,
+        )
+        .unwrap();
+        fallback_exec.set_render_quality(CpuRenderQuality::FastRealtime);
+        fallback_exec
+            .set_color_grade(ColorGradePreset::Daylight.static_grade().unwrap())
+            .unwrap();
+        fallback_exec
+            .render_delivery_into(
+                &nv12_frames,
+                crop_pose,
+                (ow, oh),
+                color,
+                PixelFormat::Nv12,
+                &mut fast_buf,
+            )
+            .unwrap();
+        assert!(fast_buf.iter().any(|&b| b != 16 && b != 128));
+
+        fallback_exec.set_color_grade(ColorGrade::IDENTITY).unwrap();
+        fallback_exec.set_source_color(YuvColor {
+            matrix: YuvMatrix::Bt601,
+            ..Default::default()
+        });
+        fallback_exec
+            .render_delivery_into(
+                &nv12_frames,
+                crop_pose,
+                (ow, oh),
+                color,
+                PixelFormat::Nv12,
+                &mut fast_buf,
+            )
+            .unwrap();
+
+        let p010_cam = Arc::new(P010Data {
+            size: (cw, ch),
+            y: vec![512u16 << 6; (cw * ch) as usize],
+            uv: vec![512u16 << 6; (cw * (ch / 2)) as usize],
+        });
+        let p010_frames = FrameSet::P010(vec![p010_cam.clone(), p010_cam]);
+        fallback_exec.set_source_color(YuvColor {
+            samples: YuvSampleFormat::P010,
+            ..Default::default()
+        });
+        fallback_exec
+            .render_delivery_into(
+                &p010_frames,
+                crop_pose,
+                (ow, oh),
+                color,
+                PixelFormat::Nv12,
+                &mut fast_buf,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn render_quality_switching_invalidates_cached_plan_and_restores_reference_exactness() {
+        use crate::projection::CameraRig;
+        use crate::source::Nv12Data;
+        use crate::stitch::Executor;
+        use std::sync::Arc;
+
+        let (cw, ch) = (512u32, 288u32);
+        let (ow, oh) = (192u32, 108u32);
+        let lens = Lens::fisheye(
+            cw,
+            ch,
+            cw as f64 * 0.5,
+            cw as f64 * 0.5,
+            cw as f64 * 0.5,
+            ch as f64 * 0.5,
+            [-0.02, 0.004, 0.0, 0.0],
+        );
+        let cal = Calibration::new(
+            vec![lens.clone(), lens],
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.08),
+            Framing::default(),
+        );
+        let cam = Arc::new(Nv12Data {
+            size: (cw, ch),
+            y: (0..(cw * ch) as usize)
+                .map(|i| (32 + ((i * 7) % 180)) as u8)
+                .collect(),
+            uv: (0..(cw * (ch / 2)) as usize)
+                .map(|i| (80 + ((i * 5) % 96)) as u8)
+                .collect(),
+        });
+        let frames = FrameSet::Nv12(vec![cam.clone(), cam]);
+
+        let mut executor = Executor::Cpu(Box::new(
+            CpuExecutor::new(
+                cal,
+                ViewportSize {
+                    width: ow,
+                    height: oh,
+                },
+                vec![(cw, ch); 2],
+                false,
+            )
+            .unwrap(),
+        ));
+        assert!(executor.cpu().is_some());
+        let exec = executor.cpu_mut().unwrap();
+        assert_eq!(exec.render_quality(), CpuRenderQuality::Reference);
+
+        let pose = RenderPose {
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_degrees: 55.0,
+        };
+        let color = YuvColor::default();
+        let bytes = (ow as usize) * (oh as usize) * 3 / 2;
+        let mut ref1 = vec![0u8; bytes];
+        let mut ref2 = vec![0u8; bytes];
+        let mut fast1 = vec![0u8; bytes];
+        let mut fast2 = vec![0u8; bytes];
+        let mut ref_after = vec![0u8; bytes];
+
+        // Two static-pose frames populate `cached_plan` with `fast_realtime == false`.
+        exec.render_delivery_into(&frames, pose, (ow, oh), color, PixelFormat::Nv12, &mut ref1)
+            .unwrap();
+        exec.render_delivery_into(&frames, pose, (ow, oh), color, PixelFormat::Nv12, &mut ref2)
+            .unwrap();
+        assert_eq!(ref1, ref2);
+        assert!(
+            exec.cached_plan
+                .as_ref()
+                .is_some_and(|p| !p.key.fast_realtime)
+        );
+
+        // Switching to FastRealtime invalidates the cached plan immediately.
+        exec.set_render_quality(CpuRenderQuality::FastRealtime);
+        assert_eq!(exec.render_quality(), CpuRenderQuality::FastRealtime);
+        assert!(exec.cached_plan.is_none());
+        exec.render_delivery_into(
+            &frames,
+            pose,
+            (ow, oh),
+            color,
+            PixelFormat::Nv12,
+            &mut fast1,
+        )
+        .unwrap();
+        exec.render_delivery_into(
+            &frames,
+            pose,
+            (ow, oh),
+            color,
+            PixelFormat::Nv12,
+            &mut fast2,
+        )
+        .unwrap();
+        assert_eq!(fast1, fast2);
+        assert!(
+            exec.cached_plan
+                .as_ref()
+                .is_some_and(|p| p.key.fast_realtime)
+        );
+        assert_ne!(
+            ref1, fast1,
+            "FastRealtime should differ from RGSS/cosited Reference on high-frequency pattern"
+        );
+
+        // Switching back to Reference invalidates cache and restores bit-exact Reference output.
+        exec.set_render_quality(CpuRenderQuality::Reference);
+        assert!(exec.cached_plan.is_none());
+        exec.render_delivery_into(
+            &frames,
+            pose,
+            (ow, oh),
+            color,
+            PixelFormat::Nv12,
+            &mut ref_after,
+        )
+        .unwrap();
+        assert_eq!(ref1, ref_after);
+
+        // Exercise Session delegation methods too.
+        let mut session = crate::Session::with_executor(executor);
+        session.set_cpu_render_quality(CpuRenderQuality::FastRealtime);
+        assert!(session.set_cpu_worker_threads(Some(0)).is_err());
+        session.set_cpu_worker_threads(Some(1)).unwrap();
+        session.render_frame(&frames, pose, Some(0)).unwrap();
+    }
+
+    #[test]
+    fn worker_threads_validation_inline_mode_and_parallel_determinism() {
+        use crate::projection::CameraRig;
+        use crate::source::Nv12Data;
+        use std::sync::Arc;
+
+        // Viewport >= PARALLEL_PIXEL_THRESHOLD (384 * 216 = 82,944 >= 65,536).
+        let (cw, ch) = (512u32, 288u32);
+        let (ow, oh) = (384u32, 216u32);
+        let lens = Lens::fisheye(
+            cw,
+            ch,
+            cw as f64 * 0.5,
+            cw as f64 * 0.5,
+            cw as f64 * 0.5,
+            ch as f64 * 0.5,
+            [-0.02, 0.004, 0.0, 0.0],
+        );
+        let cal = Calibration::new(
+            vec![lens.clone(), lens],
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.08),
+            Framing::default(),
+        );
+        let cam = Arc::new(Nv12Data {
+            size: (cw, ch),
+            y: (0..(cw * ch) as usize)
+                .map(|i| (24 + ((i * 13) % 200)) as u8)
+                .collect(),
+            uv: (0..(cw * (ch / 2)) as usize)
+                .map(|i| (64 + ((i * 11) % 128)) as u8)
+                .collect(),
+        });
+        let frames = FrameSet::Nv12(vec![cam.clone(), cam]);
+
+        let mut exec = CpuExecutor::new(
+            cal,
+            ViewportSize {
+                width: ow,
+                height: oh,
+            },
+            vec![(cw, ch); 2],
+            false,
+        )
+        .unwrap();
+        assert_eq!(exec.worker_threads(), None);
+        assert!(matches!(
+            exec.set_worker_threads(Some(0)),
+            Err(StitchError::InvalidConfig(_))
+        ));
+        assert_eq!(exec.worker_threads(), None);
+
+        let pose = RenderPose {
+            yaw: 0.05,
+            pitch: -0.03,
+            fov_degrees: 48.0,
+        };
+        let color = YuvColor::default();
+        let bytes = (ow as usize) * (oh as usize) * 3 / 2;
+
+        for quality in [CpuRenderQuality::Reference, CpuRenderQuality::FastRealtime] {
+            exec.set_render_quality(quality);
+
+            exec.set_worker_threads(Some(1)).unwrap();
+            assert_eq!(exec.worker_threads(), Some(1));
+            let mut out1 = vec![0u8; bytes];
+            exec.render_delivery_into(&frames, pose, (ow, oh), color, PixelFormat::Nv12, &mut out1)
+                .unwrap();
+            assert!(
+                exec.worker_pool.is_none(),
+                "Some(1) must execute inline with zero spawned worker threads"
+            );
+
+            for cfg in [Some(2), Some(4), None] {
+                exec.set_worker_threads(cfg).unwrap();
+                assert_eq!(exec.worker_threads(), cfg);
+                assert!(
+                    exec.worker_pool.is_none(),
+                    "changing worker_threads must drop previous pool"
+                );
+                let mut out_n = vec![0u8; bytes];
+                exec.render_delivery_into(
+                    &frames,
+                    pose,
+                    (ow, oh),
+                    color,
+                    PixelFormat::Nv12,
+                    &mut out_n,
+                )
+                .unwrap();
+                if let Some(n) = cfg {
+                    assert_eq!(exec.worker_pool.as_ref().map(|p| p.worker_count()), Some(n));
+                }
+                assert_eq!(
+                    out1, out_n,
+                    "quality={quality:?}, threads={cfg:?} must be bit-identical to Some(1)"
+                );
+            }
+
+            // Switching back to Some(1) drops the pool and stays inline.
+            exec.set_worker_threads(Some(1)).unwrap();
+            assert!(exec.worker_pool.is_none());
+            let mut out1_again = vec![0u8; bytes];
+            exec.render_delivery_into(
+                &frames,
+                pose,
+                (ow, oh),
+                color,
+                PixelFormat::Nv12,
+                &mut out1_again,
+            )
+            .unwrap();
+            assert!(exec.worker_pool.is_none());
+            assert_eq!(out1, out1_again);
+        }
     }
 }
