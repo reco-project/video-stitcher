@@ -108,12 +108,12 @@ pub(crate) fn video_plane(
     })
 }
 
-/// Upload a tightly packed video plane.
+/// Upload a host video plane with the given row stride in bytes.
 pub(crate) fn write_video_plane(
     gpu: &GpuContext,
     texture: &wgpu::Texture,
     data: &[u8],
-    row_bytes: u32,
+    bytes_per_row: u32,
 ) {
     gpu.queue().write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -125,7 +125,7 @@ pub(crate) fn write_video_plane(
         data,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(row_bytes),
+            bytes_per_row: Some(bytes_per_row),
             rows_per_image: Some(texture.height()),
         },
         texture.size(),

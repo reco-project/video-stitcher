@@ -217,20 +217,37 @@ impl HostReplaySink {
             }
             FrameSet::Nv12(cams) if cams.len() == 2 => {
                 let to_frame = |c: &reco_core::source::Nv12Data, rot: i32| {
-                    let pairs = c.uv.len() / 2;
+                    let (cw, ch) = c.size();
+                    let (w, h) = (cw as usize, ch as usize);
+                    let y_src = c.y_plane();
+                    let y_stride = c.y_stride();
+                    let y = if y_stride == w {
+                        y_src[..w * h].to_vec()
+                    } else {
+                        let mut out = Vec::with_capacity(w * h);
+                        for r in 0..h {
+                            out.extend_from_slice(&y_src[r * y_stride..r * y_stride + w]);
+                        }
+                        out
+                    };
+                    let uv_src = c.uv_plane();
+                    let uv_stride = c.uv_stride();
+                    let pairs = (w / 2) * (h / 2);
                     let mut u = Vec::with_capacity(pairs);
                     let mut v = Vec::with_capacity(pairs);
-                    for pair in c.uv.chunks_exact(2) {
-                        u.push(pair[0]);
-                        v.push(pair[1]);
+                    for r in 0..(h / 2) {
+                        for pair in uv_src[r * uv_stride..r * uv_stride + w].chunks_exact(2) {
+                            u.push(pair[0]);
+                            v.push(pair[1]);
+                        }
                     }
                     rotate_yuv420p_frame(
                         Yuv420pFrame {
-                            y: c.y.clone(),
+                            y,
                             u,
                             v,
-                            width: c.size.0,
-                            height: c.size.1,
+                            width: cw,
+                            height: ch,
                             timestamp_us: 0,
                         },
                         rot,

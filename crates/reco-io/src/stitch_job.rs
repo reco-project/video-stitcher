@@ -2190,11 +2190,8 @@ mod tests {
             let (w, h) = self.size;
             let y = vec![160 + (idx % 4) as u8 * 15; (w * h) as usize];
             let images = if self.nv12 {
-                let img = Arc::new(Nv12Data {
-                    size: (w, h),
-                    y,
-                    uv: vec![128; (w * h / 2) as usize],
-                });
+                let img =
+                    Arc::new(Nv12Data::new((w, h), y, vec![128; (w * h / 2) as usize]).unwrap());
                 FrameSet::Nv12(vec![img.clone(), img])
             } else {
                 let img = Arc::new(Yuv420pData {

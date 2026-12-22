@@ -108,23 +108,178 @@ impl Yuv420pData {
     }
 }
 
-/// Owned tightly packed NV12 plane data (`Y: w*h`, `UV: w*(h/2)`).
-#[derive(Debug, Clone)]
+/// Caller-owned host NV12 frame backing (e.g., mapped V4L2/DMA/ISP camera buffer).
+///
+/// Implementations release the underlying capture buffer when dropped.
+pub trait Nv12PlaneBuffer: Send + Sync {
+    /// Frame dimensions `(width, height)` in pixels.
+    fn size(&self) -> (u32, u32);
+    /// Luma (Y) plane slice (at least `(height - 1) * y_stride + width` bytes).
+    fn y_plane(&self) -> &[u8];
+    /// Interleaved chroma (UV) plane slice (at least `(height / 2 - 1) * uv_stride + (width / 2) * 2` bytes).
+    fn uv_plane(&self) -> &[u8];
+    /// Row stride in bytes for `y_plane` (`>= width`).
+    fn y_stride(&self) -> usize {
+        self.size().0 as usize
+    }
+    /// Row stride in bytes for `uv_plane` (`>= (width / 2) * 2`).
+    fn uv_stride(&self) -> usize {
+        (self.size().0 as usize / 2) * 2
+    }
+}
+
+enum Nv12Backing {
+    Owned { y: Vec<u8>, uv: Vec<u8> },
+    External(Box<dyn Nv12PlaneBuffer>),
+}
+
+/// Host-resident NV12 plane data with optional row-stride padding.
+///
+/// Holds either owned plane vectors or a caller-owned [`Nv12PlaneBuffer`] whose
+/// `Drop` runs as soon as the last strong [`Arc`] reference is released.
 pub struct Nv12Data {
-    /// Decoded `(width, height)`, independent of calibration resolution.
-    pub size: (u32, u32),
-    /// Y (luma) plane, full resolution.
-    pub y: Vec<u8>,
-    /// Interleaved UV (CbCr) plane, half resolution.
-    pub uv: Vec<u8>,
+    size: (u32, u32),
+    y_stride: usize,
+    uv_stride: usize,
+    backing: Nv12Backing,
+}
+
+impl std::fmt::Debug for Nv12Data {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let backing = match &self.backing {
+            Nv12Backing::Owned { .. } => "owned",
+            Nv12Backing::External(_) => "external",
+        };
+        f.debug_struct("Nv12Data")
+            .field("size", &self.size)
+            .field("y_stride", &self.y_stride)
+            .field("uv_stride", &self.uv_stride)
+            .field("y_len", &self.y_plane().len())
+            .field("uv_len", &self.uv_plane().len())
+            .field("backing", &backing)
+            .finish()
+    }
 }
 
 impl Nv12Data {
-    /// Borrow as pipeline-ready plane references.
+    /// Construct tightly packed owned NV12 plane data (`y_stride == width`, `uv_stride == (width / 2) * 2`).
+    pub fn new(
+        size: (u32, u32),
+        y: Vec<u8>,
+        uv: Vec<u8>,
+    ) -> Result<Self, crate::stitch::StitchError> {
+        let y_stride = size.0 as usize;
+        let uv_stride = (y_stride / 2) * 2;
+        Self::with_strides(size, y, y_stride, uv, uv_stride)
+    }
+
+    /// Construct owned NV12 plane data with explicit row strides in bytes.
+    pub fn with_strides(
+        size: (u32, u32),
+        y: Vec<u8>,
+        y_stride: usize,
+        uv: Vec<u8>,
+        uv_stride: usize,
+    ) -> Result<Self, crate::stitch::StitchError> {
+        crate::render::planes::Nv12Planes {
+            y: &y,
+            uv: &uv,
+            y_stride,
+            uv_stride,
+        }
+        .validate(size)?;
+        Ok(Self {
+            size,
+            y_stride,
+            uv_stride,
+            backing: Nv12Backing::Owned { y, uv },
+        })
+    }
+
+    /// Wrap a caller-owned [`Nv12PlaneBuffer`] without copying pixels.
+    pub fn from_external<B: Nv12PlaneBuffer + 'static>(
+        buffer: B,
+    ) -> Result<Self, crate::stitch::StitchError> {
+        let size = buffer.size();
+        let y_stride = buffer.y_stride();
+        let uv_stride = buffer.uv_stride();
+        crate::render::planes::Nv12Planes {
+            y: buffer.y_plane(),
+            uv: buffer.uv_plane(),
+            y_stride,
+            uv_stride,
+        }
+        .validate(size)?;
+        Ok(Self {
+            size,
+            y_stride,
+            uv_stride,
+            backing: Nv12Backing::External(Box::new(buffer)),
+        })
+    }
+
+    /// Decoded `(width, height)` in pixels, independent of calibration resolution.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Luma (Y) plane slice.
+    pub fn y_plane(&self) -> &[u8] {
+        match &self.backing {
+            Nv12Backing::Owned { y, .. } => y,
+            Nv12Backing::External(b) => b.y_plane(),
+        }
+    }
+
+    /// Interleaved chroma (UV) plane slice.
+    pub fn uv_plane(&self) -> &[u8] {
+        match &self.backing {
+            Nv12Backing::Owned { uv, .. } => uv,
+            Nv12Backing::External(b) => b.uv_plane(),
+        }
+    }
+
+    /// Row stride in bytes for `y_plane`.
+    pub fn y_stride(&self) -> usize {
+        self.y_stride
+    }
+
+    /// Row stride in bytes for `uv_plane`.
+    pub fn uv_stride(&self) -> usize {
+        self.uv_stride
+    }
+
+    /// Whether both planes have tightly packed row strides (`y_stride == width`, `uv_stride == (width / 2) * 2`).
+    pub fn is_packed(&self) -> bool {
+        let w = self.size.0 as usize;
+        self.y_stride == w && self.uv_stride == (w / 2) * 2
+    }
+
+    /// Borrow mutable tightly packed owned `(y, uv)` slices for in-place pool reuse.
+    ///
+    /// Returns `None` for external buffers or non-packed row strides.
+    pub fn packed_planes_mut(&mut self) -> Option<(&mut [u8], &mut [u8])> {
+        if !self.is_packed() {
+            return None;
+        }
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        let y_len = w * h;
+        let uv_len = w * (h / 2);
+        match &mut self.backing {
+            Nv12Backing::Owned { y, uv } if y.len() == y_len && uv.len() == uv_len => {
+                Some((y.as_mut_slice(), uv.as_mut_slice()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Borrow as pipeline-ready stride-aware plane references.
     pub fn as_planes(&self) -> crate::render::planes::Nv12Planes<'_> {
         crate::render::planes::Nv12Planes {
-            y: &self.y,
-            uv: &self.uv,
+            y: self.y_plane(),
+            uv: self.uv_plane(),
+            y_stride: self.y_stride,
+            uv_stride: self.uv_stride,
         }
     }
 }
@@ -409,10 +564,14 @@ impl FrameSet {
             }
             Self::Nv12(images) => {
                 for (cam, img) in images.iter().enumerate() {
-                    let px = (img.size.0 as usize)
-                        .checked_mul(img.size.1 as usize)
-                        .ok_or("image size overflow")?;
-                    check(cam, img.size, &[img.y.len(), img.uv.len()], &[px, px / 2])?;
+                    if sizes.get(cam) != Some(&img.size()) {
+                        return Err(format!(
+                            "camera {cam} image layout does not match its configured dimensions"
+                        ));
+                    }
+                    img.as_planes()
+                        .validate(img.size())
+                        .map_err(|e| format!("camera {cam} invalid NV12 layout: {e}"))?;
                 }
                 images.len()
             }
@@ -453,7 +612,7 @@ impl FrameSet {
                 .ok_or_else(|| "retained image byte size overflow".into()),
             Self::Nv12(frames) => frames
                 .iter()
-                .flat_map(|f| [f.y.len(), f.uv.len()])
+                .flat_map(|f| [f.y_plane().len(), f.uv_plane().len()])
                 .try_fold(0, sum)
                 .ok_or_else(|| "retained image byte size overflow".into()),
             Self::P010(frames) => frames
@@ -1160,5 +1319,162 @@ mod tests {
             assert_eq!(metal_retained_image_bytes(&specs).unwrap(), preflight);
         }
         assert!(metal_retained_image_bytes(&[(1920, 1080, 1, 0)]).is_err());
+    }
+
+    struct TrackedExternalNv12 {
+        size: (u32, u32),
+        y: Vec<u8>,
+        uv: Vec<u8>,
+        y_stride: usize,
+        uv_stride: usize,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for TrackedExternalNv12 {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    impl Nv12PlaneBuffer for TrackedExternalNv12 {
+        fn size(&self) -> (u32, u32) {
+            self.size
+        }
+        fn y_plane(&self) -> &[u8] {
+            &self.y
+        }
+        fn uv_plane(&self) -> &[u8] {
+            &self.uv
+        }
+        fn y_stride(&self) -> usize {
+            self.y_stride
+        }
+        fn uv_stride(&self) -> usize {
+            self.uv_stride
+        }
+    }
+
+    #[test]
+    fn nv12_plane_buffer_drop_fires_immediately_even_with_live_weak_ref() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let buf = TrackedExternalNv12 {
+            size: (16, 8),
+            y: vec![0x42; 7 * 64 + 16],
+            uv: vec![0x80; 3 * 64 + 16],
+            y_stride: 64,
+            uv_stride: 64,
+            dropped: Arc::clone(&dropped),
+        };
+        let mut data = Nv12Data::from_external(buf).unwrap();
+        assert_eq!(data.size(), (16, 8));
+        assert_eq!((data.y_stride(), data.uv_stride()), (64, 64));
+        assert!(!data.is_packed());
+        assert!(data.packed_planes_mut().is_none());
+        let dbg = format!("{data:?}");
+        assert!(dbg.contains("external") && dbg.contains("y_stride: 64") && dbg.len() < 200);
+
+        let arc = Arc::new(data);
+        let weak = Arc::downgrade(&arc);
+        let frame = FrameSet::Nv12(vec![arc]);
+        assert!(!dropped.load(Ordering::Acquire));
+
+        drop(frame);
+        // Box<dyn Nv12PlaneBuffer> must drop as soon as the last strong Arc drops,
+        // even while a Weak<Nv12Data> upload-cache token remains alive.
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(weak.upgrade().is_none());
+        drop(weak);
+
+        // Packed owned Nv12Data supports in-place reuse; strided owned does not.
+        let mut packed = Nv12Data::new((8, 4), vec![1; 32], vec![2; 16]).unwrap();
+        assert!(packed.is_packed() && packed.packed_planes_mut().is_some());
+        let mut strided =
+            Nv12Data::with_strides((8, 4), vec![1; 3 * 16 + 8], 16, vec![2; 24], 16).unwrap();
+        assert!(!strided.is_packed() && strided.packed_planes_mut().is_none());
+    }
+
+    #[test]
+    fn nv12_data_validation_rejects_bad_dims_strides_truncation_and_overflow() {
+        use crate::stitch::StitchError;
+
+        // Zero or odd dimensions rejected.
+        for bad_size in [(0, 4), (4, 0), (3, 4), (4, 3)] {
+            assert!(matches!(
+                Nv12Data::new(bad_size, vec![0; 64], vec![0; 64]),
+                Err(StitchError::InvalidConfig(_))
+            ));
+        }
+
+        // Stride smaller than row bytes rejected.
+        assert!(matches!(
+            Nv12Data::with_strides((16, 8), vec![0; 256], 15, vec![0; 256], 16),
+            Err(StitchError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            Nv12Data::with_strides((16, 8), vec![0; 256], 16, vec![0; 256], 14),
+            Err(StitchError::InvalidConfig(_))
+        ));
+
+        // Exact minimum `(h - 1) * stride + row_bytes` (no trailing padding on last row) accepted.
+        let y_min = 7 * 64 + 16;
+        let uv_min = 3 * 128 + 16;
+        assert!(Nv12Data::with_strides((16, 8), vec![0; y_min], 64, vec![0; uv_min], 128).is_ok());
+
+        // Truncated by 1 byte on last row rejected with FrameSizeMismatch.
+        assert!(matches!(
+            Nv12Data::with_strides((16, 8), vec![0; y_min - 1], 64, vec![0; uv_min], 128),
+            Err(StitchError::FrameSizeMismatch {
+                expected,
+                actual,
+            }) if expected == y_min && actual == y_min - 1
+        ));
+        assert!(matches!(
+            Nv12Data::with_strides((16, 8), vec![0; y_min], 64, vec![0; uv_min - 1], 128),
+            Err(StitchError::FrameSizeMismatch {
+                expected,
+                actual,
+            }) if expected == uv_min && actual == uv_min - 1
+        ));
+
+        // Integer overflow and >u32::MAX stride guards (including height == 2 where uv_rows == 1).
+        assert!(matches!(
+            Nv12Data::with_strides((16, 8), vec![0; 64], usize::MAX, vec![0; 64], 16),
+            Err(StitchError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            Nv12Data::with_strides((16, 2), vec![0; 32], 16, vec![0; 16], usize::MAX),
+            Err(StitchError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            Nv12Data::with_strides((16, 8), vec![0; 64], 16, vec![0; 64], usize::MAX / 2),
+            Err(StitchError::InvalidConfig(_))
+        ));
+
+        // Plane byte extent exceeding u32::MAX rejected (prevents u32 row-offset wrap in wgpu).
+        assert!(matches!(
+            Nv12Data::with_strides((64, 4098), vec![], 1 << 20, vec![], 64),
+            Err(StitchError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            Nv12Data::with_strides((64, 8194), vec![0; 64 * 8194], 64, vec![], 1 << 20),
+            Err(StitchError::InvalidConfig(_))
+        ));
+
+        // External buffer constructor enforces identical validation.
+        let bad_ext = TrackedExternalNv12 {
+            size: (16, 8),
+            y: vec![0; y_min - 1],
+            uv: vec![0; uv_min],
+            y_stride: 64,
+            uv_stride: 128,
+            dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        assert!(matches!(
+            Nv12Data::from_external(bad_ext),
+            Err(StitchError::FrameSizeMismatch { .. })
+        ));
     }
 }

@@ -1359,7 +1359,7 @@ mod tests {
         let exec = CpuExecutor::new(cal, fit.viewport_size(), vec![(64, 36); 2], false).unwrap();
         let y = vec![200u8; 64 * 36];
         let uv = vec![128u8; 64 * 18];
-        let p = Nv12Planes { y: &y, uv: &uv };
+        let p = Nv12Planes::packed(64, &y, &uv);
         let rgba = exec.stitch_nv12(&[p, p], pose).unwrap();
         assert!(
             rgba.chunks_exact(4)

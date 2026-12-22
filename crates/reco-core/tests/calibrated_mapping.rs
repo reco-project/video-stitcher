@@ -72,7 +72,10 @@ fn calibrated_pose_conversion_external_compositor_and_peer_aspect_independence()
                     .map(|c| vec![if c == active { 235 } else { 16 }; 64 * 32])
                     .collect();
                 let uv = vec![128; 64 * 16];
-                let planes: Vec<_> = luma.iter().map(|y| Nv12Planes { y, uv: &uv }).collect();
+                let planes: Vec<_> = luma
+                    .iter()
+                    .map(|y| Nv12Planes::packed(64, y, &uv))
+                    .collect();
                 let rendered = exec.stitch_nv12(&planes, pose).unwrap();
                 for y in 0..size.height {
                     for x in 0..size.width {

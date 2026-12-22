@@ -116,7 +116,7 @@ impl FrameSource for ScriptedCapture {
             );
             let planes: Vec<&[u8]> = match &frame.images {
                 FrameSet::Yuv420p(c) => c.iter().map(|f| f.y.as_slice()).collect(),
-                FrameSet::Nv12(c) => c.iter().map(|f| f.y.as_slice()).collect(),
+                FrameSet::Nv12(c) => c.iter().map(|f| f.y_plane()).collect(),
                 _ => panic!("expected host capture"),
             };
             for (cam, plane) in planes.iter().enumerate() {

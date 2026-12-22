@@ -238,10 +238,13 @@ fn extract_nv12_sample(
 ) -> Result<Nv12Data, SourceError> {
     let (w, h) = validate_yuv420_dims(width, height)?;
     let frame = map_video_frame(sample, gst_video::VideoFormat::Nv12, width, height)?;
-    Ok(Nv12Data {
-        size: (width, height),
-        y: copy_video_plane(&frame, 0, w, h)?,
-        uv: copy_video_plane(&frame, 1, w, h / 2)?,
+    Nv12Data::new(
+        (width, height),
+        copy_video_plane(&frame, 0, w, h)?,
+        copy_video_plane(&frame, 1, w, h / 2)?,
+    )
+    .map_err(|e| SourceError::Read {
+        reason: e.to_string(),
     })
 }
 
@@ -484,7 +487,7 @@ mod tests {
                 assert_eq!(f.pts_us, Some(i * 100_000));
                 match f.images {
                     FrameSet::Yuv420p(v) => assert_eq!(v[0].y, vec![16; 64 * 32]),
-                    FrameSet::Nv12(v) => assert_eq!(v[0].y, vec![16; 64 * 32]),
+                    FrameSet::Nv12(v) => assert_eq!(v[0].y_plane(), vec![16; 64 * 32].as_slice()),
                     _ => panic!("expected host planes"),
                 }
             }
@@ -728,15 +731,15 @@ mod tests {
                     }
                     FrameSet::Nv12(v) => {
                         let p = &v[0];
-                        assert_eq!(p.y.len(), (width * height) as usize);
-                        assert_eq!(p.uv.len(), (width * (height / 2)) as usize);
+                        assert_eq!(p.y_plane().len(), (width * height) as usize);
+                        assert_eq!(p.uv_plane().len(), (width * (height / 2)) as usize);
                         assert!(
-                            p.y.iter().all(|&b| b == p.y[0]),
+                            p.y_plane().iter().all(|&b| b == p.y_plane()[0]),
                             "{width}x{height} NV12 Y drifted"
                         );
-                        let (u0, v0) = (p.uv[0], p.uv[1]);
+                        let (u0, v0) = (p.uv_plane()[0], p.uv_plane()[1]);
                         assert!(
-                            p.uv.chunks_exact(2).all(|uv| uv == [u0, v0]),
+                            p.uv_plane().chunks_exact(2).all(|uv| uv == [u0, v0]),
                             "{width}x{height} NV12 UV drifted"
                         );
                         assert!(v0 > 180 && u0 < 110, "unexpected red chroma ({u0}, {v0})");

@@ -36,11 +36,9 @@ impl FrameSource for Capture {
         self.reads += 1;
         let y = vec![80; 64 * 32];
         let images = if self.nv12 {
-            FrameSet::Nv12(vec![Arc::new(Nv12Data {
-                size: (64, 32),
-                y,
-                uv: vec![128; 64 * 16],
-            })])
+            FrameSet::Nv12(vec![Arc::new(
+                Nv12Data::new((64, 32), y, vec![128; 64 * 16]).unwrap(),
+            )])
         } else {
             FrameSet::Yuv420p(vec![Arc::new(Yuv420pData {
                 size: (64, 32),

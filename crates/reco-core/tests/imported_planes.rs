@@ -198,11 +198,14 @@ fn img((w, h): (u32, u32), cam: usize, f: u8) -> Arc<Nv12Data> {
             })
         })
         .collect();
-    Arc::new(Nv12Data {
-        size: (w, h),
-        y,
-        uv: [100 + cam as u8 * 40, 155 - f * 5].repeat((w * h / 4) as usize),
-    })
+    Arc::new(
+        Nv12Data::new(
+            (w, h),
+            y,
+            [100 + cam as u8 * 40, 155 - f * 5].repeat((w * h / 4) as usize),
+        )
+        .unwrap(),
+    )
 }
 
 fn upload(
@@ -245,9 +248,16 @@ fn views(
             b.to_vec()
         }
     };
-    let ((w, h), bps) = (d.size, fmt.bytes_per_sample() as u32);
-    let y = upload(g, w, h, fmt.y_format(), &conv(&d.y), w * bps);
-    let uv = upload(g, w / 2, h / 2, fmt.uv_format(), &conv(&d.uv), w * bps);
+    let ((w, h), bps) = (d.size(), fmt.bytes_per_sample() as u32);
+    let y = upload(g, w, h, fmt.y_format(), &conv(d.y_plane()), w * bps);
+    let uv = upload(
+        g,
+        w / 2,
+        h / 2,
+        fmt.uv_format(),
+        &conv(d.uv_plane()),
+        w * bps,
+    );
     (
         y.create_view(&Default::default()),
         uv.create_view(&Default::default()),
@@ -564,9 +574,17 @@ fn exact_p010_views(
         };
         (code << 6).to_le_bytes()
     };
-    let y_bytes: Vec<u8> = d.y.iter().flat_map(|&v| encode_sample(v, false)).collect();
-    let uv_bytes: Vec<u8> = d.uv.iter().flat_map(|&v| encode_sample(v, true)).collect();
-    let (w, h) = d.size;
+    let y_bytes: Vec<u8> = d
+        .y_plane()
+        .iter()
+        .flat_map(|&v| encode_sample(v, false))
+        .collect();
+    let uv_bytes: Vec<u8> = d
+        .uv_plane()
+        .iter()
+        .flat_map(|&v| encode_sample(v, true))
+        .collect();
+    let (w, h) = d.size();
     let y = upload(g, w, h, GpuPixelFormat::P010.y_format(), &y_bytes, w * 2);
     let uv = upload(
         g,
@@ -613,25 +631,33 @@ fn mixed_p010_and_nv12_imported_planes_match_homogeneous_controls_for_8bit_and_1
     let sizes = [(64u32, 32u32); 2];
     let cam_data = [
         // Camera 0: saturated warm chroma + ramp luma.
-        Arc::new(Nv12Data {
-            size: sizes[0],
-            y: (0..sizes[0].1)
-                .flat_map(|r| {
-                    (0..sizes[0].0).map(move |c| 24 + ((c * 180 / sizes[0].0 + r * 2) % 200) as u8)
-                })
-                .collect(),
-            uv: [92u8, 210].repeat((sizes[0].0 * sizes[0].1 / 4) as usize),
-        }),
+        Arc::new(
+            Nv12Data::new(
+                sizes[0],
+                (0..sizes[0].1)
+                    .flat_map(|r| {
+                        (0..sizes[0].0)
+                            .map(move |c| 24 + ((c * 180 / sizes[0].0 + r * 2) % 200) as u8)
+                    })
+                    .collect(),
+                [92u8, 210].repeat((sizes[0].0 * sizes[0].1 / 4) as usize),
+            )
+            .unwrap(),
+        ),
         // Camera 1: saturated cool chroma + distinct luma ramp.
-        Arc::new(Nv12Data {
-            size: sizes[1],
-            y: (0..sizes[1].1)
-                .flat_map(|r| {
-                    (0..sizes[1].0).map(move |c| 40 + ((r * 160 / sizes[1].1 + c * 2) % 190) as u8)
-                })
-                .collect(),
-            uv: [196u8, 84].repeat((sizes[1].0 * sizes[1].1 / 4) as usize),
-        }),
+        Arc::new(
+            Nv12Data::new(
+                sizes[1],
+                (0..sizes[1].1)
+                    .flat_map(|r| {
+                        (0..sizes[1].0)
+                            .map(move |c| 40 + ((r * 160 / sizes[1].1 + c * 2) % 190) as u8)
+                    })
+                    .collect(),
+                [196u8, 84].repeat((sizes[1].0 * sizes[1].1 / 4) as usize),
+            )
+            .unwrap(),
+        ),
     ];
 
     let poses = [
@@ -670,16 +696,22 @@ fn mixed_p010_and_nv12_imported_planes_match_homogeneous_controls_for_8bit_and_1
         // 1. Uniform color patches: zero bilinear-precision difference between R8Unorm and R16Unorm,
         // proving exact luma/chroma parity with zero brightness or chroma shift on both cameras & seam.
         let uniform_data = [
-            Arc::new(Nv12Data {
-                size: sizes[0],
-                y: vec![156u8; (sizes[0].0 * sizes[0].1) as usize],
-                uv: [92u8, 210].repeat((sizes[0].0 * sizes[0].1 / 4) as usize),
-            }),
-            Arc::new(Nv12Data {
-                size: sizes[1],
-                y: vec![118u8; (sizes[1].0 * sizes[1].1) as usize],
-                uv: [196u8, 84].repeat((sizes[1].0 * sizes[1].1 / 4) as usize),
-            }),
+            Arc::new(
+                Nv12Data::new(
+                    sizes[0],
+                    vec![156u8; (sizes[0].0 * sizes[0].1) as usize],
+                    [92u8, 210].repeat((sizes[0].0 * sizes[0].1 / 4) as usize),
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Nv12Data::new(
+                    sizes[1],
+                    vec![118u8; (sizes[1].0 * sizes[1].1) as usize],
+                    [196u8, 84].repeat((sizes[1].0 * sizes[1].1 / 4) as usize),
+                )
+                .unwrap(),
+            ),
         ];
 
         for (case_name, data_pair, is_uniform) in [

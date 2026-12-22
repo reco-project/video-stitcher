@@ -29,9 +29,9 @@ fn vp() -> ViewportSize {
 }
 
 fn image((w, h): (u32, u32)) -> Nv12Data {
-    Nv12Data {
-        size: (w, h),
-        y: (0..h)
+    Nv12Data::new(
+        (w, h),
+        (0..h)
             .flat_map(|y| {
                 (0..w).map(move |x| {
                     (30.0
@@ -40,8 +40,9 @@ fn image((w, h): (u32, u32)) -> Nv12Data {
                 })
             })
             .collect(),
-        uv: vec![128; (w * h / 2) as usize],
-    }
+        vec![128; (w * h / 2) as usize],
+    )
+    .unwrap()
 }
 
 fn frames(sizes: &[(u32, u32)], planar: bool) -> FrameSet {
@@ -52,7 +53,7 @@ fn frames(sizes: &[(u32, u32)], planar: bool) -> FrameSet {
                 .map(|&size| {
                     Arc::new(Yuv420pData {
                         size,
-                        y: image(size).y,
+                        y: image(size).y_plane().to_vec(),
                         u: vec![128; (size.0 * size.1 / 4) as usize],
                         v: vec![128; (size.0 * size.1 / 4) as usize],
                     })

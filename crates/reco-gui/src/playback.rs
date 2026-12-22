@@ -616,8 +616,8 @@ mod tests {
                 assert_eq!(actual[0].v, expected[0].v);
             }
             (FrameSet::Nv12(expected), FrameSet::Nv12(actual)) => {
-                assert_eq!(actual[0].y, expected[0].y);
-                assert_eq!(actual[0].uv, expected[0].uv);
+                assert_eq!(actual[0].y_plane(), expected[0].y_plane());
+                assert_eq!(actual[0].uv_plane(), expected[0].uv_plane());
             }
             _ => panic!("mismatched or unexpected host frame format"),
         }
@@ -681,9 +681,9 @@ mod tests {
                 }
                 FrameSet::Nv12(cameras) => {
                     for camera in cameras {
-                        camera.size.hash(&mut hash);
-                        camera.y.hash(&mut hash);
-                        camera.uv.hash(&mut hash);
+                        camera.size().hash(&mut hash);
+                        camera.y_plane().hash(&mut hash);
+                        camera.uv_plane().hash(&mut hash);
                     }
                 }
                 FrameSet::P010(cameras) => {
@@ -888,7 +888,7 @@ mod tests {
         fn first_y(playback: &Playback) -> &[u8] {
             match playback.decoded_selection().unwrap() {
                 FrameSet::Yuv420p(cameras) => &cameras[0].y,
-                FrameSet::Nv12(cameras) => &cameras[0].y,
+                FrameSet::Nv12(cameras) => cameras[0].y_plane(),
                 _ => panic!("expected 8-bit host FrameSet"),
             }
         }

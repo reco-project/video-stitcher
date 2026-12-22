@@ -326,7 +326,7 @@ impl Session {
                     .enumerate()
                     .map(|(c, d)| {
                         let rot = camera_rot(c);
-                        (rot != 0).then(|| rotate_nv12_data(d, rot))
+                        (rot != 0 || !d.is_packed()).then(|| rotate_nv12_data(d, rot))
                     })
                     .collect();
                 Vec::new()
@@ -335,22 +335,18 @@ impl Session {
                 .iter()
                 .enumerate()
                 .map(|(c, d)| {
-                    let nv = crate::source::Nv12Data {
-                        size: d.size,
-                        y: d.y
-                            .iter()
-                            .map(|&s| {
-                                crate::render::color::downsample_p010_to_u8(s, full_range, false)
-                            })
-                            .collect(),
-                        uv: d
-                            .uv
-                            .iter()
-                            .map(|&s| {
-                                crate::render::color::downsample_p010_to_u8(s, full_range, true)
-                            })
-                            .collect(),
-                    };
+                    let y = d
+                        .y
+                        .iter()
+                        .map(|&s| crate::render::color::downsample_p010_to_u8(s, full_range, false))
+                        .collect();
+                    let uv = d
+                        .uv
+                        .iter()
+                        .map(|&s| crate::render::color::downsample_p010_to_u8(s, full_range, true))
+                        .collect();
+                    let nv = crate::source::Nv12Data::new(d.size, y, uv)
+                        .expect("validated P010 dimensions match packed NV12 layout");
                     let rot = camera_rot(c);
                     if has_detector && rot != 0 {
                         rotate_nv12_data(&nv, rot)
@@ -383,13 +379,17 @@ impl Session {
                 .enumerate()
                 .map(|(c, d)| {
                     let d = rotated_nv12.get(c).and_then(|r| r.as_ref()).unwrap_or(d);
+                    let (w, h) = d.size();
+                    let px = w as usize * h as usize;
                     (
                         c,
                         DetectorFrame::Yuv(YuvView {
-                            y: &d.y,
-                            chroma: ChromaPlanes::Nv12 { uv: &d.uv },
-                            width: d.size.0,
-                            height: d.size.1,
+                            y: &d.y_plane()[..px],
+                            chroma: ChromaPlanes::Nv12 {
+                                uv: &d.uv_plane()[..px / 2],
+                            },
+                            width: w,
+                            height: h,
                         }),
                     )
                 })
@@ -398,13 +398,14 @@ impl Session {
                 .iter()
                 .enumerate()
                 .map(|(c, d)| {
+                    let (w, h) = d.size();
                     (
                         c,
                         DetectorFrame::Yuv(YuvView {
-                            y: &d.y,
-                            chroma: ChromaPlanes::Nv12 { uv: &d.uv },
-                            width: d.size.0,
-                            height: d.size.1,
+                            y: d.y_plane(),
+                            chroma: ChromaPlanes::Nv12 { uv: d.uv_plane() },
+                            width: w,
+                            height: h,
                         }),
                     )
                 })
@@ -640,56 +641,78 @@ impl Session {
     }
 }
 
-fn rotate_plane(src: &[u8], w: usize, h: usize, rotation: i32) -> Vec<u8> {
+fn rotate_plane_strided(src: &[u8], stride: usize, w: usize, h: usize, rotation: i32) -> Vec<u8> {
+    let mut dst = Vec::with_capacity(w * h);
     match rotation.rem_euclid(360) {
         90 => {
-            let mut dst = Vec::with_capacity(w * h);
             for dy in 0..w {
                 for dx in 0..h {
-                    dst.push(src[(h - 1 - dx) * w + dy]);
+                    dst.push(src[(h - 1 - dx) * stride + dy]);
                 }
             }
-            dst
         }
-        180 => src.iter().rev().copied().collect(),
+        180 => {
+            for r in (0..h).rev() {
+                dst.extend(src[r * stride..r * stride + w].iter().rev().copied());
+            }
+        }
         270 => {
-            let mut dst = Vec::with_capacity(w * h);
             for dy in 0..w {
                 for dx in 0..h {
-                    dst.push(src[dx * w + (w - 1 - dy)]);
+                    dst.push(src[dx * stride + (w - 1 - dy)]);
                 }
             }
-            dst
         }
-        _ => src.to_vec(),
+        _ => {
+            for r in 0..h {
+                dst.extend_from_slice(&src[r * stride..r * stride + w]);
+            }
+        }
     }
+    dst
 }
 
-fn rotate_nv12_uv(src: &[u8], uw: usize, uh: usize, rotation: i32) -> Vec<u8> {
-    let mut dst = Vec::with_capacity(src.len());
+fn rotate_nv12_uv_strided(
+    src: &[u8],
+    stride: usize,
+    uw: usize,
+    uh: usize,
+    rotation: i32,
+) -> Vec<u8> {
+    let row_bytes = uw * 2;
+    let mut dst = Vec::with_capacity(row_bytes * uh);
     match rotation.rem_euclid(360) {
         90 => {
             for dy in 0..uw {
                 for dx in 0..uh {
-                    let i = ((uh - 1 - dx) * uw + dy) * 2;
+                    let i = (uh - 1 - dx) * stride + dy * 2;
                     dst.extend_from_slice(&src[i..i + 2]);
                 }
             }
         }
         180 => {
-            for pair in src.chunks_exact(2).rev() {
-                dst.extend_from_slice(pair);
+            for r in (0..uh).rev() {
+                for pair in src[r * stride..r * stride + row_bytes]
+                    .chunks_exact(2)
+                    .rev()
+                {
+                    dst.extend_from_slice(pair);
+                }
             }
         }
         270 => {
             for dy in 0..uw {
                 for dx in 0..uh {
-                    let i = (dx * uw + (uw - 1 - dy)) * 2;
+                    let i = dx * stride + (uw - 1 - dy) * 2;
                     dst.extend_from_slice(&src[i..i + 2]);
                 }
             }
         }
-        _ => dst.extend_from_slice(src),
+        _ => {
+            for r in 0..uh {
+                dst.extend_from_slice(&src[r * stride..r * stride + row_bytes]);
+            }
+        }
     }
     dst
 }
@@ -706,22 +729,24 @@ fn rotate_yuv420p_data(
     };
     crate::source::Yuv420pData {
         size,
-        y: rotate_plane(&d.y, w, h, rotation),
-        u: rotate_plane(&d.u, w / 2, h / 2, rotation),
-        v: rotate_plane(&d.v, w / 2, h / 2, rotation),
+        y: rotate_plane_strided(&d.y, w, w, h, rotation),
+        u: rotate_plane_strided(&d.u, w / 2, w / 2, h / 2, rotation),
+        v: rotate_plane_strided(&d.v, w / 2, w / 2, h / 2, rotation),
     }
 }
 
 fn rotate_nv12_data(d: &crate::source::Nv12Data, rotation: i32) -> crate::source::Nv12Data {
-    let (w, h) = (d.size.0 as usize, d.size.1 as usize);
+    let (dw, dh) = d.size();
+    let (w, h) = (dw as usize, dh as usize);
     let size = if matches!(rotation.rem_euclid(360), 90 | 270) {
-        (d.size.1, d.size.0)
+        (dh, dw)
     } else {
-        d.size
+        (dw, dh)
     };
-    crate::source::Nv12Data {
+    crate::source::Nv12Data::new(
         size,
-        y: rotate_plane(&d.y, w, h, rotation),
-        uv: rotate_nv12_uv(&d.uv, w / 2, h / 2, rotation),
-    }
+        rotate_plane_strided(d.y_plane(), d.y_stride(), w, h, rotation),
+        rotate_nv12_uv_strided(d.uv_plane(), d.uv_stride(), w / 2, h / 2, rotation),
+    )
+    .expect("rotated NV12 dimensions match packed output")
 }

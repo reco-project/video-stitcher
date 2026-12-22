@@ -1117,8 +1117,9 @@ impl NativeImporter {
                     &depths,
                 );
                 for (planes, img) in slot.textures.iter().zip(images) {
-                    write_video_plane(gpu, &planes[0], &img.y, planes[0].width());
-                    write_video_plane(gpu, &planes[1], &img.uv, planes[1].width() * 2);
+                    let p = img.as_planes();
+                    write_video_plane(gpu, &planes[0], p.y, p.y_stride as u32);
+                    write_video_plane(gpu, &planes[1], p.uv, p.uv_stride as u32);
                     #[cfg(test)]
                     {
                         self.preview_plane_transfers += 2;
@@ -1795,11 +1796,7 @@ mod tests {
 
     fn nv12(yuv: [u8; 3]) -> Nv12Data {
         let n = (SIZE.0 * SIZE.1) as usize;
-        Nv12Data {
-            size: SIZE,
-            y: vec![yuv[0]; n],
-            uv: [yuv[1], yuv[2]].repeat(n / 4),
-        }
+        Nv12Data::new(SIZE, vec![yuv[0]; n], [yuv[1], yuv[2]].repeat(n / 4)).unwrap()
     }
 
     #[test]
@@ -1830,9 +1827,9 @@ mod tests {
             let exp = yuv_to_rgb(yf, uf, vf, color);
             let yuv420 = Yuv420pData {
                 size: SIZE,
-                y: img.y.clone(),
-                u: img.uv.iter().step_by(2).copied().collect(),
-                v: img.uv.iter().skip(1).step_by(2).copied().collect(),
+                y: img.y_plane().to_vec(),
+                u: img.uv_plane().iter().step_by(2).copied().collect(),
+                v: img.uv_plane().iter().skip(1).step_by(2).copied().collect(),
             };
             let planar = s
                 .prepare_preview_frame(FrameSet::Yuv420p(vec![yuv420.into()]), color, &[0; 2])
@@ -1872,17 +1869,12 @@ mod tests {
         for bad in [
             vec![],
             vec![
-                Nv12Data {
-                    size: (SIZE.0 * 2, SIZE.1 / 2),
-                    ..nv12([170, 128, 128])
-                }
-                .into(),
-            ],
-            vec![
-                Nv12Data {
-                    uv: vec![128],
-                    ..nv12([170, 128, 128])
-                }
+                Nv12Data::new(
+                    (SIZE.0 * 2, SIZE.1 / 2),
+                    vec![170; (SIZE.0 * SIZE.1) as usize],
+                    vec![128; (SIZE.0 * SIZE.1 / 2) as usize],
+                )
+                .unwrap()
                 .into(),
             ],
         ] {
@@ -1936,11 +1928,10 @@ mod tests {
             let frames = FrameSet::Nv12(
                 (0..n)
                     .map(|i| {
-                        Arc::new(Nv12Data {
-                            size: (16, 16),
-                            y: vec![(40 + i * 30) as u8; 256],
-                            uv: vec![128; 128],
-                        })
+                        Arc::new(
+                            Nv12Data::new((16, 16), vec![(40 + i * 30) as u8; 256], vec![128; 128])
+                                .unwrap(),
+                        )
                     })
                     .collect(),
             );
@@ -1986,10 +1977,10 @@ mod tests {
                 assert!(pool.try_acquire().is_none());
                 let frame = lease.cuda_frame();
                 let mut upright = nv12([180, 104, 155]);
-                upright.y[..(SIZE.0 * SIZE.1 / 4) as usize].fill(56);
-                let native_y: Vec<_> = upright.y.iter().rev().copied().collect();
+                upright.packed_planes_mut().unwrap().0[..(SIZE.0 * SIZE.1 / 4) as usize].fill(56);
+                let native_y: Vec<_> = upright.y_plane().iter().rev().copied().collect();
                 let native_uv: Vec<_> = upright
-                    .uv
+                    .uv_plane()
                     .chunks_exact(2)
                     .rev()
                     .flatten()

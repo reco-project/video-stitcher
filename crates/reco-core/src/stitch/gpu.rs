@@ -1139,7 +1139,7 @@ impl GpuExecutor {
         self.check_inputs(cameras.len(), InputFormat::Nv12)?;
         self.streams.iter_mut().for_each(|s| s.uploaded = None);
         for (cam, d) in cameras.iter().enumerate() {
-            upload_planes(&self.gpu, self.upload_textures(cam), d.y, d.uv, None)?;
+            upload_nv12_planes(&self.gpu, self.upload_textures(cam), d)?;
         }
         Ok(self.draw_chart(chart, None, self.color, None))
     }
@@ -1242,12 +1242,12 @@ impl GpuExecutor {
                     let id = UploadedImage::Yuv420p(Arc::downgrade(d));
                     if !self.streams[cam].is_same(&id) {
                         self.streams[cam].uploaded = None;
-                        upload_planes(
+                        upload_yuv420p_planes(
                             &self.gpu,
                             self.upload_textures(cam),
                             &d.y,
                             &d.u,
-                            Some(&d.v),
+                            &d.v,
                         )?;
                         self.streams[cam].uploaded = Some(id);
                         uploads += 1;
@@ -1260,7 +1260,7 @@ impl GpuExecutor {
                     let id = UploadedImage::Nv12(Arc::downgrade(d));
                     if !self.streams[cam].is_same(&id) {
                         self.streams[cam].uploaded = None;
-                        upload_planes(&self.gpu, self.upload_textures(cam), &d.y, &d.uv, None)?;
+                        upload_nv12_planes(&self.gpu, self.upload_textures(cam), &d.as_planes())?;
                         self.streams[cam].uploaded = Some(id);
                         uploads += 1;
                     }
@@ -2626,12 +2626,32 @@ fn create_texture_2d(
     })
 }
 
-fn upload_planes(
+fn upload_nv12_planes(
+    gpu: &GpuContext,
+    p: &PlaneTextures,
+    planes: &Nv12Planes<'_>,
+) -> Result<(), PipelineError> {
+    let (w, h) = (p.y.width(), p.y.height());
+    planes.validate((w, h)).map_err(|err| match err {
+        StitchError::FrameSizeMismatch { expected, actual } => {
+            PipelineError::Render(RenderError::FrameSizeMismatch { expected, actual })
+        }
+        StitchError::InvalidConfig(reason) => PipelineError::InvalidConfig { reason },
+        other => PipelineError::InvalidConfig {
+            reason: other.to_string(),
+        },
+    })?;
+    write_video_plane(gpu, &p.y, planes.y, planes.y_stride as u32);
+    write_video_plane(gpu, &p.u, planes.uv, planes.uv_stride as u32);
+    Ok(())
+}
+
+fn upload_yuv420p_planes(
     gpu: &GpuContext,
     p: &PlaneTextures,
     y: &[u8],
     u: &[u8],
-    v: Option<&[u8]>,
+    v: &[u8],
 ) -> Result<(), RenderError> {
     let ((w, h), (uw, uh)) = (
         (p.y.width(), p.y.height()),
@@ -2643,17 +2663,11 @@ fn upload_planes(
             .ok_or(RenderError::FrameSizeMismatch { expected, actual })
     };
     check(y.len(), (w * h) as usize)?;
-    if let Some(v) = v {
-        check(u.len(), (uw * uh) as usize)?;
-        check(v.len(), (uw * uh) as usize)?;
-        write_video_plane(gpu, &p.y, y, w);
-        write_video_plane(gpu, &p.u, u, uw);
-        write_video_plane(gpu, &p.v, v, uw);
-    } else {
-        check(u.len(), (uw * uh * 2) as usize)?;
-        write_video_plane(gpu, &p.y, y, w);
-        write_video_plane(gpu, &p.u, u, uw * 2);
-    }
+    check(u.len(), (uw * uh) as usize)?;
+    check(v.len(), (uw * uh) as usize)?;
+    write_video_plane(gpu, &p.y, y, w);
+    write_video_plane(gpu, &p.u, u, uw);
+    write_video_plane(gpu, &p.v, v, uw);
     Ok(())
 }
 
@@ -2761,13 +2775,7 @@ mod tests {
         if fmt == InputFormat::Yuv420p {
             FrameSet::Yuv420p((0..2).map(|_| yuv_plane((64, 32), vec![v; 2048])).collect())
         } else {
-            let mk = |_| {
-                Arc::new(Nv12Data {
-                    size: (64, 32),
-                    y: vec![v; 2048],
-                    uv: vec![128; 1024],
-                })
-            };
+            let mk = |_| Arc::new(Nv12Data::new((64, 32), vec![v; 2048], vec![128; 1024]).unwrap());
             FrameSet::Nv12((0..2).map(mk).collect())
         }
     }
@@ -2882,7 +2890,11 @@ mod tests {
             }
             match &mut input {
                 FrameSet::Yuv420p(c) => Arc::make_mut(&mut c[1]).y.fill(160),
-                FrameSet::Nv12(c) => Arc::make_mut(&mut c[1]).y.fill(160),
+                FrameSet::Nv12(c) => {
+                    c[1] = Arc::new(
+                        Nv12Data::new((64, 32), vec![160; 2048], vec![128; 1024]).unwrap(),
+                    );
+                }
                 FrameSet::P010(_) => unreachable!(),
                 #[cfg(any(
                     target_os = "linux",
@@ -2922,7 +2934,7 @@ mod tests {
                 let (yp, uvp) = ([y; 2048], [cb, cr].repeat(512));
                 let c = ex
                     .render_chart_nv12(
-                        &[Nv12Planes { y: &yp, uv: &uvp }; 2],
+                        &[Nv12Planes::packed(64, &yp, &uvp); 2],
                         SphericalMap::Perspective(p0),
                     )
                     .unwrap();
@@ -3365,11 +3377,14 @@ mod tests {
                 stream_sizes.clone(),
                 InputFormat::Nv12,
             );
-            let cam_img = Arc::new(Nv12Data {
-                size: (pw, ph),
-                y: vec![126u8; (pw * ph) as usize],
-                uv: [96u8, 168u8].repeat((pw * ph / 4) as usize),
-            });
+            let cam_img = Arc::new(
+                Nv12Data::new(
+                    (pw, ph),
+                    vec![126u8; (pw * ph) as usize],
+                    [96u8, 168u8].repeat((pw * ph / 4) as usize),
+                )
+                .unwrap(),
+            );
             let frames = FrameSet::Nv12(vec![cam_img; stream_sizes.len()]);
 
             let baseline = {
@@ -3435,11 +3450,14 @@ mod tests {
                 c.set_color_grade(grade).unwrap();
 
                 for patch in sdr_patches {
-                    let cam_img = Arc::new(Nv12Data {
-                        size: (pw, ph),
-                        y: vec![patch[0]; (pw * ph) as usize],
-                        uv: [patch[1], patch[2]].repeat((pw * ph / 4) as usize),
-                    });
+                    let cam_img = Arc::new(
+                        Nv12Data::new(
+                            (pw, ph),
+                            vec![patch[0]; (pw * ph) as usize],
+                            [patch[1], patch[2]].repeat((pw * ph / 4) as usize),
+                        )
+                        .unwrap(),
+                    );
                     let frames = FrameSet::Nv12(vec![cam_img.clone(); stream_sizes.len()]);
                     let cmd = g.render_frame_set(&frames, pose).unwrap();
                     let gpu_rgba = readback(&g, cmd);
@@ -3635,7 +3653,7 @@ mod tests {
         let mut exec = mk_exec(&gpu, cal, (64, 36), vec![(64, 36)], InputFormat::Nv12);
         let y = vec![128u8; 64 * 36];
         let uv = vec![128u8; 64 * 18];
-        let planes = [Nv12Planes { y: &y, uv: &uv }];
+        let planes = [Nv12Planes::packed(64, &y, &uv)];
         let _rgba = exec
             .stitch(&planes, RenderPose::default())
             .expect("sync stitch succeeds");
@@ -3658,11 +3676,7 @@ mod tests {
 
         // Preview-only submission without a delivery converter collects on converterless flush
         // even without a preliminary caller-side `device.poll(Wait)`.
-        let frames = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (64, 36),
-            y,
-            uv,
-        })]);
+        let frames = FrameSet::Nv12(vec![Arc::new(Nv12Data::new((64, 36), y, uv).unwrap())]);
         let preview = exec
             .prepare_preview_frame(frames, YuvColor::default(), &[0])
             .unwrap();
@@ -3727,11 +3741,9 @@ mod tests {
         {
             return;
         }
-        let frames = FrameSet::Nv12(vec![Arc::new(Nv12Data {
-            size: (64, 36),
-            y: vec![128; 64 * 36],
-            uv: vec![128; 64 * 18],
-        })]);
+        let frames = FrameSet::Nv12(vec![Arc::new(
+            Nv12Data::new((64, 36), vec![128; 64 * 36], vec![128; 64 * 18]).unwrap(),
+        )]);
         let run_one = |e: &mut GpuExecutor, pts: i64| {
             let cmd = e.render_frame_set(&frames, RenderPose::default()).unwrap();
             let _ = e
@@ -3780,11 +3792,14 @@ mod tests {
         };
 
         let make_nv12 = |y: u8, u: u8, v: u8| {
-            Arc::new(Nv12Data {
-                size: (pw, ph),
-                y: vec![y; (pw * ph) as usize],
-                uv: [u, v].repeat((pw * ph / 4) as usize),
-            })
+            Arc::new(
+                Nv12Data::new(
+                    (pw, ph),
+                    vec![y; (pw * ph) as usize],
+                    [u, v].repeat((pw * ph / 4) as usize),
+                )
+                .unwrap(),
+            )
         };
 
         // Camera 0 neutral midtone; camera 1 brighter (+40 luma) with warm tint mismatch.
@@ -3999,11 +4014,7 @@ mod tests {
                     px[1] = cv;
                 }
             }
-            Arc::new(Nv12Data {
-                size: (pw, ph),
-                y,
-                uv,
-            })
+            Arc::new(Nv12Data::new((pw, ph), y, uv).unwrap())
         };
 
         // Bright daylight sky (bright blue-white) + sunlit green pitch.
@@ -4249,11 +4260,14 @@ mod tests {
             [rgba[idx], rgba[idx + 1], rgba[idx + 2]]
         };
 
-        let cam_img = Arc::new(Nv12Data {
-            size: (pw, ph),
-            y: vec![patch_yuv[0]; (pw * ph) as usize],
-            uv: [patch_yuv[1], patch_yuv[2]].repeat((pw * ph / 4) as usize),
-        });
+        let cam_img = Arc::new(
+            Nv12Data::new(
+                (pw, ph),
+                vec![patch_yuv[0]; (pw * ph) as usize],
+                [patch_yuv[1], patch_yuv[2]].repeat((pw * ph / 4) as usize),
+            )
+            .unwrap(),
+        );
 
         for mode in [
             OutputColorMode::Passthrough,
@@ -4404,6 +4418,167 @@ mod tests {
                     "P010 render_lens_preview {mode:?} parity failed: got={got_lens:?}, expected={expected:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gpu_strided_external_nv12_matches_packed_and_releases_backing_with_live_weak() {
+        use crate::source::Nv12PlaneBuffer;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let Some(gpu) = gpu_or_skip() else { return };
+
+        struct ExternalGpuNv12 {
+            size: (u32, u32),
+            y: Vec<u8>,
+            uv: Vec<u8>,
+            y_stride: usize,
+            uv_stride: usize,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for ExternalGpuNv12 {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        impl Nv12PlaneBuffer for ExternalGpuNv12 {
+            fn size(&self) -> (u32, u32) {
+                self.size
+            }
+            fn y_plane(&self) -> &[u8] {
+                &self.y
+            }
+            fn uv_plane(&self) -> &[u8] {
+                &self.uv
+            }
+            fn y_stride(&self) -> usize {
+                self.y_stride
+            }
+            fn uv_stride(&self) -> usize {
+                self.uv_stride
+            }
+        }
+
+        let pad_plane =
+            |src: &[u8], row_bytes: usize, rows: usize, stride: usize, exact_min: bool| {
+                let len = if exact_min {
+                    (rows - 1) * stride + row_bytes
+                } else {
+                    rows * stride
+                };
+                let mut dst = vec![0xEE; len];
+                for r in 0..rows {
+                    dst[r * stride..r * stride + row_bytes]
+                        .copy_from_slice(&src[r * row_bytes..(r + 1) * row_bytes]);
+                }
+                dst
+            };
+
+        let (cw, ch) = (64u32, 32u32);
+        let y0: Vec<u8> = (0..(cw * ch) as usize)
+            .map(|i| 24 + ((i * 11) % 200) as u8)
+            .collect();
+        let uv0: Vec<u8> = (0..(cw * ch / 2) as usize)
+            .map(|i| 48 + ((i * 7) % 160) as u8)
+            .collect();
+        let y1: Vec<u8> = (0..(cw * ch) as usize)
+            .map(|i| 32 + ((i * 13) % 190) as u8)
+            .collect();
+        let uv1: Vec<u8> = (0..(cw * ch / 2) as usize)
+            .map(|i| 200 - ((i * 5) % 150) as u8)
+            .collect();
+
+        let packed_cams = [
+            Arc::new(Nv12Data::new((cw, ch), y0.clone(), uv0.clone()).unwrap()),
+            Arc::new(Nv12Data::new((cw, ch), y1.clone(), uv1.clone()).unwrap()),
+        ];
+        let packed_frames = FrameSet::Nv12(packed_cams.to_vec());
+        let mut ex = flat_stereo(&gpu, InputFormat::Nv12);
+        let pose = RenderPose::default();
+        let ref_rgba = {
+            let c = ex.render_frame_set(&packed_frames, pose).unwrap();
+            readback(&ex, c)
+        };
+        let ref_preview = {
+            let p = ex
+                .prepare_preview_frame(
+                    FrameSet::Nv12(packed_cams.to_vec()),
+                    YuvColor::default(),
+                    &[0, 0],
+                )
+                .unwrap();
+            let c = ex.draw_preview(&p, pose, None).unwrap();
+            readback(&ex, c)
+        };
+
+        for (y_stride, uv_stride, exact_min) in [
+            (256usize, 256usize, false),
+            (cw as usize + 19, cw as usize + 37, true),
+        ] {
+            let d0 = Arc::new(AtomicBool::new(false));
+            let d1 = Arc::new(AtomicBool::new(false));
+            let c0 = Arc::new(
+                Nv12Data::from_external(ExternalGpuNv12 {
+                    size: (cw, ch),
+                    y: pad_plane(&y0, cw as usize, ch as usize, y_stride, exact_min),
+                    uv: pad_plane(&uv0, cw as usize, (ch / 2) as usize, uv_stride, exact_min),
+                    y_stride,
+                    uv_stride,
+                    dropped: Arc::clone(&d0),
+                })
+                .unwrap(),
+            );
+            let c1 = Arc::new(
+                Nv12Data::from_external(ExternalGpuNv12 {
+                    size: (cw, ch),
+                    y: pad_plane(&y1, cw as usize, ch as usize, y_stride, exact_min),
+                    uv: pad_plane(&uv1, cw as usize, (ch / 2) as usize, uv_stride, exact_min),
+                    y_stride,
+                    uv_stride,
+                    dropped: Arc::clone(&d1),
+                })
+                .unwrap(),
+            );
+
+            // Direct stitch(&[Nv12Planes]) with strided planes.
+            let direct_rgba = ex.stitch(&[c0.as_planes(), c1.as_planes()], pose).unwrap();
+            assert_eq!(direct_rgba, ref_rgba);
+
+            // FrameSet::Nv12 upload + upload reuse + immediate external drop while Weak stays in StreamUpload.
+            let ext_frames = FrameSet::Nv12(vec![Arc::clone(&c0), Arc::clone(&c1)]);
+            let frame_rgba = {
+                let c = ex.render_frame_set(&ext_frames, pose).unwrap();
+                readback(&ex, c)
+            };
+            assert_eq!(frame_rgba, ref_rgba);
+            assert_eq!(ex.upload_frame_set(&ext_frames).unwrap(), 0);
+
+            // Preview upload path with strided NV12.
+            let prev_rgba = {
+                let p = ex
+                    .prepare_preview_frame(
+                        FrameSet::Nv12(vec![c0, c1]),
+                        YuvColor::default(),
+                        &[0, 0],
+                    )
+                    .unwrap();
+                let c = ex.draw_preview(&p, pose, None).unwrap();
+                readback(&ex, c)
+            };
+            assert_eq!(prev_rgba, ref_preview);
+
+            assert!(!d0.load(Ordering::Acquire) && !d1.load(Ordering::Acquire));
+            drop(ext_frames);
+            assert!(
+                d0.load(Ordering::Acquire) && d1.load(Ordering::Acquire),
+                "external Nv12PlaneBuffer must drop immediately even while StreamUpload retains Weak"
+            );
+            assert!(ex.streams.iter().all(|s| matches!(
+                &s.uploaded,
+                Some(UploadedImage::Nv12(w)) if w.upgrade().is_none()
+            )));
         }
     }
 }

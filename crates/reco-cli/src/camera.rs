@@ -617,15 +617,29 @@ fn capture_live_luma_pairs(
                 if frame_count < fps && frame_count > 1 {
                     continue;
                 }
+                let packed_luma = |img: &reco_core::source::Nv12Data| {
+                    let (w, h) = (img.size().0 as usize, img.size().1 as usize);
+                    let y = img.y_plane();
+                    let stride = img.y_stride();
+                    if stride == w {
+                        y[..w * h].to_vec()
+                    } else {
+                        let mut out = Vec::with_capacity(w * h);
+                        for r in 0..h {
+                            out.extend_from_slice(&y[r * stride..r * stride + w]);
+                        }
+                        out
+                    }
+                };
                 pairs.push((
                     reco_calibrate::LumaFrame {
-                        y: left.y.clone(),
+                        y: packed_luma(left),
                         width,
                         height,
                         timestamp_us: *left_time,
                     },
                     reco_calibrate::LumaFrame {
-                        y: right.y.clone(),
+                        y: packed_luma(right),
                         width,
                         height,
                         timestamp_us: *right_time,
