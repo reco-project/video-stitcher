@@ -936,6 +936,18 @@ impl Session {
         let lookahead = self.lookahead_frames;
         self.active_lookahead_frames = lookahead;
         let admitted = self.admit_lookahead_budget(source, fps, false)?;
+        // Pre-warm coverage before starting the run clock or pulling frame 0 so live streams
+        // never take a cold `Controller::new` stall on the first dynamic pose. Defer error
+        // propagation (cached in `self.coverage_error`) until a dynamic pose is actually needed
+        // so empty or already-cancelled runs preserve their existing behavior.
+        if self.constrained_look
+            && self.fixed_render_pose.is_none()
+            && !self.has_output_chart_override()
+            && self.frame_count < frame_limit
+            && !interrupted.load(Ordering::Relaxed)
+        {
+            let _ = self.prepare_coverage();
+        }
 
         self.with_run_telemetry(source, |this, source, start| match admitted {
             AdmittedLookahead::TwoPass { rewind_position } => this.run_two_pass(

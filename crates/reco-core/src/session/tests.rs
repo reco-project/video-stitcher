@@ -6455,3 +6455,61 @@ fn custom_executor_native_frame_acceptance_and_rejection() {
         ));
     }
 }
+
+#[test]
+fn session_run_prewarms_coverage_before_first_frame_is_pulled() {
+    // Dynamic constrained-look run warms coverage before pulling frame 0 (even if source is EOF).
+    let mut s = cpu_session(stereo_cal());
+    assert!(!s.is_coverage_ready());
+    let mut empty_src = TestSource::from_frames(Vec::new());
+    let res = s
+        .run(&mut empty_src, 10, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(res.frames_processed, 0);
+    assert!(s.is_coverage_ready());
+
+    // Zero frame_limit, fixed render pose, or unconstrained look skip eager coverage build.
+    let mut s_zero = cpu_session(stereo_cal());
+    let mut empty_src2 = TestSource::from_frames(Vec::new());
+    s_zero
+        .run(&mut empty_src2, 0, &AtomicBool::new(false), None)
+        .unwrap();
+    assert!(!s_zero.is_coverage_ready());
+
+    let mut s_fixed = cpu_session(stereo_cal());
+    s_fixed.set_fixed_pose(Some(RenderPose::default()));
+    let mut empty_src3 = TestSource::from_frames(Vec::new());
+    s_fixed
+        .run(&mut empty_src3, 10, &AtomicBool::new(false), None)
+        .unwrap();
+    assert!(!s_fixed.is_coverage_ready());
+
+    let mut s_unconstrained = cpu_session(stereo_cal());
+    s_unconstrained.set_constrained_look(false);
+    let mut empty_src4 = TestSource::from_frames(Vec::new());
+    s_unconstrained
+        .run(&mut empty_src4, 10, &AtomicBool::new(false), None)
+        .unwrap();
+    assert!(!s_unconstrained.is_coverage_ready());
+
+    // Unavailable coverage must not fail an empty or pre-cancelled run, while caching the
+    // error for the first frame that actually requests a dynamic pose.
+    let mut broken = stereo_cal();
+    broken.lenses[0] = Lens::fisheye(W, H, 200.0, 200.0, 16.0, 8.0, [0.0; 4]);
+    broken.lenses[1] = Lens::fisheye(W, H, 200.0, 200.0, 16.0, 8.0, [0.0; 4]);
+    let mut s_broken = cpu_session(broken.clone());
+    let mut empty_src5 = TestSource::from_frames(Vec::new());
+    let empty_res = s_broken
+        .run(&mut empty_src5, 10, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(empty_res.frames_processed, 0);
+    assert!(s_broken.has_coverage_error());
+
+    let mut s_cancelled = cpu_session(broken);
+    let mut one_frame_src = TestSource::stereo(1);
+    let cancel_res = s_cancelled
+        .run(&mut one_frame_src, 10, &AtomicBool::new(true), None)
+        .unwrap();
+    assert_eq!(cancel_res.completion, RunCompletion::Cancelled);
+    assert!(!s_cancelled.has_coverage_error());
+}

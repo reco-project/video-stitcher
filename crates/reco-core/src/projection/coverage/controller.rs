@@ -95,8 +95,9 @@ impl Controller {
         let aspect =
             f64::from(size.aspect_ratio()).max(f64::from(size.width) / f64::from(size.height));
         let input = PreparedInput::new(calibration);
-        let (cap, anchor, certified_seeds) = compute_cap_and_anchor(calibration, &input, aspect)?;
         let lut = InteriorCoverageLut::new(aspect);
+        let (cap, anchor, certified_seeds) =
+            compute_cap_and_anchor(calibration, &input, aspect, &lut)?;
         for seed in certified_seeds {
             lut.stamp_certified_pose(seed);
         }
@@ -838,11 +839,16 @@ impl Controller {
             [0.0; 2]
         };
 
-        let chosen_vel = if self.braking_safe(prev, next_vel, base_fov, dt) {
-            next_vel
+        let (chosen_vel, vel_certified) = if self.braking_safe(prev, next_vel, base_fov, dt) {
+            (next_vel, true)
         } else {
-            let mut best_steered: Option<(f32, [f32; 2])> = None;
-            for deg in [-75.0_f32, -55.0, -35.0, -18.0, 18.0, 35.0, 55.0, 75.0] {
+            // Evaluate steering candidates in descending progress order (preserving the
+            // original tie-break order on equal progress) so the first safe candidate is
+            // guaranteed to be the exact maximum-progress steered velocity.
+            const STEER_ANGLES_DEG: [f32; 8] = [-75.0, -55.0, -35.0, -18.0, 18.0, 35.0, 55.0, 75.0];
+            let mut steer_cands = [(0.0_f32, 0_usize, [0.0_f32; 2]); 8];
+            let mut steer_len = 0_usize;
+            for (ord, &deg) in STEER_ANGLES_DEG.iter().enumerate() {
                 let (s, c) = deg.to_radians().sin_cos();
                 let rotated = [
                     desired_vel[0] * c - desired_vel[1] * s,
@@ -850,15 +856,22 @@ impl Controller {
                 ];
                 let cand = clamp_accel_and_rate(vel, rotated, max_dv, RATE);
                 let progress = cand[0] * goal_dir[0] + cand[1] * goal_dir[1];
-                if progress > 0.0
-                    && best_steered.is_none_or(|(bp, _)| progress > bp)
-                    && self.braking_safe(prev, cand, base_fov, dt)
-                {
-                    best_steered = Some((progress, cand));
+                if progress > 0.0 {
+                    steer_cands[steer_len] = (progress, ord, cand);
+                    steer_len += 1;
                 }
             }
-            if let Some((_, v_steered)) = best_steered {
-                v_steered
+            steer_cands[..steer_len]
+                .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut best_steered: Option<[f32; 2]> = None;
+            for &(_, _, cand) in &steer_cands[..steer_len] {
+                if self.braking_safe(prev, cand, base_fov, dt) {
+                    best_steered = Some(cand);
+                    break;
+                }
+            }
+            if let Some(v_steered) = best_steered {
+                (v_steered, true)
             } else if self.braking_safe(prev, v_brake, base_fov, dt) {
                 let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
                 for _ in 0..8 {
@@ -873,19 +886,22 @@ impl Controller {
                         hi = mid;
                     }
                 }
-                [
-                    v_brake[0] + (next_vel[0] - v_brake[0]) * lo,
-                    v_brake[1] + (next_vel[1] - v_brake[1]) * lo,
-                ]
+                (
+                    [
+                        v_brake[0] + (next_vel[0] - v_brake[0]) * lo,
+                        v_brake[1] + (next_vel[1] - v_brake[1]) * lo,
+                    ],
+                    true,
+                )
             } else {
-                v_brake
+                (v_brake, false)
             }
         };
 
-        let chosen_fov = if next_fov <= base_fov {
-            base_fov
+        let (chosen_fov, proposed_certified) = if next_fov <= base_fov {
+            (base_fov, vel_certified)
         } else if self.braking_safe(prev, chosen_vel, next_fov, dt) {
-            next_fov
+            (next_fov, true)
         } else {
             let (mut lo, mut hi) = (base_fov, next_fov);
             for _ in 0..6 {
@@ -896,15 +912,21 @@ impl Controller {
                     hi = mid;
                 }
             }
-            lo
+            (lo, vel_certified)
         };
 
         let proposed = RenderPose {
-            yaw: prev.yaw + chosen_vel[0] * dt,
-            pitch: (prev.pitch + chosen_vel[1] * dt).clamp(-MAX_PITCH, MAX_PITCH),
+            yaw: (f64::from(prev.yaw) + f64::from(chosen_vel[0]) * f64::from(dt)) as f32,
+            pitch: ((f64::from(prev.pitch) + f64::from(chosen_vel[1]) * f64::from(dt)) as f32)
+                .clamp(-MAX_PITCH, MAX_PITCH),
             fov_degrees: chosen_fov,
         };
-        let actual = if self.is_covered(proposed) {
+        // `braking_safe` already certified `(prev.yaw + vx*dt, prev.pitch + vy*dt)` at `chosen_fov`
+        // unless pitch was clamped to `±MAX_PITCH` or `v_brake` itself failed certification.
+        let pitch_unclamped =
+            ((f64::from(prev.pitch) + f64::from(chosen_vel[1]) * f64::from(dt)) as f32).abs()
+                <= MAX_PITCH;
+        let actual = if (proposed_certified && pitch_unclamped) || self.is_covered(proposed) {
             proposed
         } else {
             self.bisect_segment(prev, proposed, 14)
@@ -996,19 +1018,28 @@ impl Controller {
         let longitude_covered = |t: f32| -> bool {
             let yaw = prev.yaw + dy * t;
             let pitch = (prev.pitch + (target_pitch - prev.pitch) * t).clamp(-MAX_PITCH, MAX_PITCH);
-            self.is_covered(RenderPose {
+            let p_req = RenderPose {
                 yaw,
                 pitch,
                 fov_degrees: fov,
-            }) || self.is_covered(RenderPose {
+            };
+            let p_anchor = RenderPose {
                 yaw,
                 pitch: self.anchor[1],
                 fov_degrees: fov,
-            }) || self.is_covered(RenderPose {
+            };
+            let p_zero = RenderPose {
                 yaw,
                 pitch: 0.0,
                 fov_degrees: fov,
-            })
+            };
+            // Check O(1) interior LUT across all 3 candidate latitudes before any exact query
+            // so boundary-riding targets whose requested pitch is uncovered still short-circuit.
+            if self.lut.contains(p_anchor) || self.lut.contains(p_req) || self.lut.contains(p_zero)
+            {
+                return true;
+            }
+            self.is_covered(p_anchor) || self.is_covered(p_req) || self.is_covered(p_zero)
         };
         let max_step = (hfov * 0.65).clamp(1e-3, 0.14);
         let steps = ((f64::from(dy.abs()) / max_step).ceil() as usize).max(4);
@@ -1041,6 +1072,43 @@ impl Controller {
             return false;
         }
         let max_step = (self.horizontal_fov_rad(fov) * 0.65).clamp(2e-3, 0.04);
+        let p = RenderPose {
+            yaw: (f64::from(prev.yaw) + vx * dt_f) as f32,
+            pitch: (f64::from(prev.pitch) + vy * dt_f) as f32,
+            fov_degrees: fov,
+        };
+        let spd = vx.hypot(vy);
+        let brake_ray = if spd >= 1e-6 {
+            let (ux, uy) = (vx / spd, vy / spd);
+            let a = f64::from(ACCEL);
+            // Exact discrete stopping distance: sum_{k=1}^{m} (spd - k*a*dt)*dt where m = floor(spd/(a*dt)).
+            // Factored form avoids overflow/cancellation even for tiny `dt`.
+            let m = (spd / (a * dt_f)).floor();
+            let total_d = (m * dt_f * (spd - 0.5 * a * dt_f * (m + 1.0))).max(0.0);
+            if !total_d.is_finite() {
+                return false;
+            }
+            (total_d > 1e-6).then_some((ux, uy, total_d))
+        } else {
+            None
+        };
+
+        // Fail fast on the braking endpoint before paying near-boundary DFS on `p`:
+        // invalid steering candidates pointing into a wall usually land deep outside at `total_d`
+        // and reject in <1 us with zero DFS boxes.
+        if let Some((ux, uy, total_d)) = brake_ray {
+            let q_end = RenderPose {
+                yaw: (f64::from(p.yaw) + ux * total_d) as f32,
+                pitch: (f64::from(p.pitch) + uy * total_d) as f32,
+                fov_degrees: fov,
+            };
+            if !self.is_covered(q_end) {
+                return false;
+            }
+        }
+        if !self.is_covered(p) {
+            return false;
+        }
         if step_len > max_step {
             let segs = ((step_len / max_step).ceil() as usize).clamp(2, 64);
             for k in 1..segs {
@@ -1055,41 +1123,35 @@ impl Controller {
                 }
             }
         }
-        let p = RenderPose {
-            yaw: (f64::from(prev.yaw) + vx * dt_f) as f32,
-            pitch: (f64::from(prev.pitch) + vy * dt_f) as f32,
-            fov_degrees: fov,
-        };
-        if !self.is_covered(p) {
-            return false;
-        }
-        let spd = vx.hypot(vy);
-        if spd < 1e-6 {
-            return true;
-        }
-        let (ux, uy) = (vx / spd, vy / spd);
-        let a = f64::from(ACCEL);
-        // Exact discrete stopping distance: sum_{k=1}^{m} (spd - k*a*dt)*dt where m = floor(spd/(a*dt)).
-        // Factored form avoids overflow/cancellation even for tiny `dt`.
-        let m = (spd / (a * dt_f)).floor();
-        let total_d = (m * dt_f * (spd - 0.5 * a * dt_f * (m + 1.0))).max(0.0);
-        if !total_d.is_finite() {
-            return false;
-        }
-        if total_d <= 1e-6 {
-            return true;
-        }
-        // Check endpoint first to fail fast, then cover the braking ray at sub-hfov spacing.
-        let samples = ((total_d / max_step).ceil() as usize).clamp(4, 128);
-        for k in (1..=samples).rev() {
-            let d = total_d * (k as f64 / samples as f64);
-            let q = RenderPose {
-                yaw: (f64::from(p.yaw) + ux * d) as f32,
-                pitch: (f64::from(p.pitch) + uy * d) as f32,
-                fov_degrees: fov,
-            };
-            if !self.is_covered(q) {
-                return false;
+        if let Some((ux, uy, total_d)) = brake_ray {
+            let samples = ((total_d / max_step).ceil() as usize).clamp(4, 128);
+            // `k == samples` was already certified above; check midpoint next to reject curved
+            // boundaries early, then cover the remaining braking ray at sub-hfov spacing.
+            let mid = samples / 2;
+            if mid >= 1 && mid < samples {
+                let d = total_d * (mid as f64 / samples as f64);
+                let q_mid = RenderPose {
+                    yaw: (f64::from(p.yaw) + ux * d) as f32,
+                    pitch: (f64::from(p.pitch) + uy * d) as f32,
+                    fov_degrees: fov,
+                };
+                if !self.is_covered(q_mid) {
+                    return false;
+                }
+            }
+            for k in (1..samples).rev() {
+                if k == mid {
+                    continue;
+                }
+                let d = total_d * (k as f64 / samples as f64);
+                let q = RenderPose {
+                    yaw: (f64::from(p.yaw) + ux * d) as f32,
+                    pitch: (f64::from(p.pitch) + uy * d) as f32,
+                    fov_degrees: fov,
+                };
+                if !self.is_covered(q) {
+                    return false;
+                }
             }
         }
         true
@@ -1893,10 +1955,32 @@ fn best_pitch_at_yaw(
                 return 0.0;
             }
             probe
-        } else {
+        } else if is_covered_input(
+            input,
+            aspect,
+            RenderPose {
+                yaw,
+                pitch: p,
+                fov_degrees: MIN_FOV,
+            },
+        ) {
             MIN_FOV
+        } else {
+            return 0.0;
         };
-        bisect_max_fov(input, aspect, yaw, p, lo, hi_fov, iters)
+        if is_covered_input(
+            input,
+            aspect,
+            RenderPose {
+                yaw,
+                pitch: p,
+                fov_degrees: hi_fov,
+            },
+        ) {
+            hi_fov
+        } else {
+            bisect_max_fov_bracketed(input, aspect, yaw, p, lo, hi_fov, iters)
+        }
     };
 
     let mut best_p = seed_pitch.clamp(-1.48, 1.48);
@@ -1938,7 +2022,25 @@ fn best_pitch_at_yaw(
         }
         step *= 0.5;
     }
-    let refined = bisect_max_fov(input, aspect, yaw, best_p, best_f.max(MIN_FOV), hi_fov, 12);
+    // `best_f` came from an 8-10 step bisection on `[MIN_FOV, hi_fov]` (within ~0.7 deg),
+    // so bracket tightly around `[best_f, best_f + 1.0]` before falling back to `hi_fov`.
+    let lo = best_f.max(MIN_FOV);
+    let tight_hi = (lo + 1.0).min(hi_fov);
+    let refined = if tight_hi <= lo {
+        lo
+    } else if !is_covered_input(
+        input,
+        aspect,
+        RenderPose {
+            yaw,
+            pitch: best_p,
+            fov_degrees: tight_hi,
+        },
+    ) {
+        bisect_max_fov_bracketed(input, aspect, yaw, best_p, lo, tight_hi, 6)
+    } else {
+        bisect_max_fov(input, aspect, yaw, best_p, tight_hi, hi_fov, 10)
+    };
     (best_p, refined)
 }
 
@@ -2000,6 +2102,7 @@ fn compute_cap_and_anchor(
     calibration: &Calibration,
     input: &PreparedInput,
     aspect: f64,
+    lut: &InteriorCoverageLut,
 ) -> Result<(f32, [f32; 2], Vec<RenderPose>), String> {
     let vcam = calibration.virtual_camera();
     let count = calibration.projection.camera_count();
@@ -2070,6 +2173,9 @@ fn compute_cap_and_anchor(
                     best_anchor = (fov, [yp.yaw, pitch]);
                 }
             }
+            for seed in &certified_seeds {
+                lut.stamp_certified_pose(*seed);
+            }
             let total_dense = ((arc / min_step_rad).ceil() as usize).clamp(KEYFRAMES - 1, 128);
             let substeps = total_dense.div_ceil(KEYFRAMES - 1).max(2);
             for pair in spine.windows(2) {
@@ -2079,15 +2185,12 @@ fn compute_cap_and_anchor(
                     let u = s as f32 / substeps as f32;
                     let y = pair[0].0 + dy * u;
                     let p = pair[0].1 + dp * u;
-                    if is_covered_input(
-                        input,
-                        aspect,
-                        RenderPose {
-                            yaw: y,
-                            pitch: p,
-                            fov_degrees: cap,
-                        },
-                    ) {
+                    let sub_pose = RenderPose {
+                        yaw: y,
+                        pitch: p,
+                        fov_degrees: cap,
+                    };
+                    if lut.contains(sub_pose) || is_covered_input(input, aspect, sub_pose) {
                         continue;
                     }
                     let mut sub_f = bisect_max_fov(input, aspect, y, p, MIN_FOV, cap, 10);
@@ -3965,5 +4068,95 @@ mod tests {
                 prev_yaw = Some(res.yaw);
             }
         }
+    }
+
+    #[test]
+    fn boundary_riding_sweep_stays_within_work_budget_and_zero_black() {
+        let mut cal = stereo();
+        cal.framing.tilt = 18.0_f64.to_radians();
+        cal.framing.roll = 2.0_f64.to_radians();
+        for l in &mut cal.lenses {
+            l.width = 3840;
+            l.height = 2160;
+            l.fx = 1800.0;
+            l.fy = 1800.0;
+            l.cx = 1920.0;
+            l.cy = 1080.0;
+            l.distortion = [-0.04, 0.008, -0.001, 0.0002];
+        }
+        let vp = ViewportSize {
+            width: 1920,
+            height: 1080,
+        };
+        let check_size = ViewportSize {
+            width: 96,
+            height: 54,
+        };
+
+        let _ = crate::projection::coverage::take_certify_stats();
+        let mut ctrl = Controller::new(&cal, &vp).unwrap();
+        let init_stats = crate::projection::coverage::take_certify_stats();
+        assert!(
+            init_stats.dfs_boxes < 40_000,
+            "Controller::new DFS budget regressed: {init_stats:?}"
+        );
+
+        let dt = 1.0_f32 / 30.0;
+        let frames = 180_u64;
+        let mut total_dfs = 0_usize;
+        let mut total_exhaust = 0_usize;
+        for f in 0..frames {
+            let t = f as f32 / 30.0;
+            let req = WorldPose {
+                yaw: (t * std::f32::consts::TAU / 6.0).sin() * 0.8,
+                pitch: 0.0,
+                fov_degrees: 48.0,
+            };
+            let _ = crate::projection::coverage::take_certify_stats();
+            let pose = ctrl.advance(&cal, req, f, dt).unwrap();
+            let st = crate::projection::coverage::take_certify_stats();
+            if f > 0 {
+                total_dfs += st.dfs_boxes;
+                total_exhaust += st.budget_exhausted;
+            }
+            assert!(
+                is_covered_input(&ctrl.input, ctrl.aspect, pose),
+                "frame {f} produced uncertified pose {pose:?}"
+            );
+            if f % 15 == 0 {
+                assert_zero_black(&cal, &check_size, pose);
+            }
+        }
+        let avg_dfs = total_dfs as f64 / (frames - 1) as f64;
+        assert!(
+            avg_dfs < 500.0,
+            "boundary-riding sweep avg DFS boxes/frame regressed: {avg_dfs:.1}"
+        );
+        assert_eq!(
+            total_exhaust, 0,
+            "boundary-riding sweep should avoid budget exhaustion"
+        );
+
+        // Curved-boundary braking regression: 360° × 90° cylinder at 20° tilt, 10° VFOV must
+        // reject a velocity whose intermediate braking step exceeds the upper latitude edge.
+        let cyl_cal = Calibration::new(
+            vec![Lens::flat(1920, 1080)],
+            crate::projection::Cylinder::symmetric_deg(360.0, 90.0),
+            Framing {
+                yaw: 0.0,
+                tilt: 20.0_f64.to_radians(),
+                roll: 0.0,
+            },
+        );
+        let cyl_ctrl = Controller::new(&cyl_cal, &vp).unwrap();
+        let prev = RenderPose {
+            yaw: -0.066_666_67,
+            pitch: 0.3492,
+            fov_degrees: 10.0,
+        };
+        assert!(
+            !cyl_ctrl.braking_safe(prev, [0.5, 0.0], 10.0, 1.0 / 30.0),
+            "braking_safe must catch curved-boundary violation between endpoint samples"
+        );
     }
 }
