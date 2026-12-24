@@ -128,10 +128,15 @@ fn calibrated_pose_conversion_external_compositor_and_peer_aspect_independence()
             );
             for k in -4..=4 {
                 let p = [k as f64 / 4.0, k as f64 / 8.0];
-                assert_eq!(
-                    ma.covers_ndc(p, [p[0] + 0.02, p[1] + 0.02], 0.002),
-                    mb.covers_ndc(p, [p[0] + 0.02, p[1] + 0.02], 0.002)
-                );
+                match (ma.sample_uv(p), mb.sample_uv(p)) {
+                    (Some(a), Some(b)) => {
+                        assert!((a.u - b.u).abs() < 1e-12 && (a.v - b.v).abs() < 1e-12);
+                    }
+                    (None, None) => {}
+                    other => {
+                        panic!("peer aspect edit altered camera {cam} sample at {p:?}: {other:?}")
+                    }
+                }
             }
         }
     }
@@ -164,20 +169,4 @@ fn calibrated_pose_conversion_external_compositor_and_peer_aspect_independence()
             .unwrap();
         assert!((s.u - f64::from(pt[0])).abs() < 1e-5 && (s.v - f64::from(pt[1])).abs() < 1e-5);
     }
-    let (mut cert, mut rej) = (0, 0);
-    for (map, _) in mixed.surface_maps(&size, rp(0.0, 0.1, 100.0)) {
-        for y in -6..6 {
-            for x in -6..6 {
-                let min = [x as f64 / 6.0, y as f64 / 6.0];
-                let max = [min[0] + 1.0 / 6.0, min[1] + 1.0 / 6.0];
-                if map.covers_ndc(min, max, 0.0) {
-                    cert += 1;
-                    assert!(map.sample_uv(min).is_some() && map.sample_uv(max).is_some());
-                } else {
-                    rej += 1;
-                }
-            }
-        }
-    }
-    assert!(cert > 0 && rej > 0);
 }

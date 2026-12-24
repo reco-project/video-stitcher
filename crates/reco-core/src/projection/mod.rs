@@ -8,7 +8,6 @@
 pub mod camera_rig;
 pub(crate) mod coverage;
 pub mod field;
-pub(crate) mod interval;
 pub mod spherical_map;
 
 pub(crate) use camera_rig::PreparedRig;

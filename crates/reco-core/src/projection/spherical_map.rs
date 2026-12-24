@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::calibration::{CalibrationError, Framing, expect_finite, expect_in_range};
 use crate::geometry::RenderPose;
-use crate::projection::interval::Interval;
 
 /// Upper bound on Generalized Panini compression `d`.
 pub const MAX_PANINI_D: f64 = 2.0;
@@ -482,7 +481,9 @@ impl PreparedMap {
         match *self {
             Self::Perspective { .. } => BallClass::Empty,
             Self::Cylinder(c) => {
-                let full_360 = c.lon_min <= -PI + 1e-12 && c.lon_max >= PI - 1e-12;
+                // Require exact ±π bounds matching `Cylinder::ray_to_uv` so near-360° inputs
+                // with a sub-picoradian seam gap never skip the meridian distance guard.
+                let full_360 = c.lon_min <= -PI && c.lon_max >= PI;
                 classify_lat_lon_ball(
                     ray,
                     delta,
@@ -496,17 +497,20 @@ impl PreparedMap {
                 )
             }
             Self::Equirectangular(e) => {
-                let full_360 = e.lon_min <= -PI + 1e-12 && e.lon_max >= PI - 1e-12;
+                // Account for WGSL `asin` polynomial accuracy allowance (~6.78e-5 rad) plus
+                // `rs.y` normalization drift so tilted Equirectangular fits stay white on Lavapipe.
+                const EQUIRECT_SAFETY_RAD: f64 = 3.0e-4;
+                let full_360 = e.lon_min <= -PI && e.lon_max >= PI;
                 classify_lat_lon_ball(
                     ray,
-                    delta,
+                    rho + EQUIRECT_SAFETY_RAD,
                     e.lon_min,
                     e.lon_max,
                     e.lat_min,
                     e.lat_max,
                     full_360,
-                    full_360 && e.lat_max >= FRAC_PI_2 - 1e-9,
-                    full_360 && e.lat_min <= -FRAC_PI_2 + 1e-9,
+                    full_360 && e.lat_max >= FRAC_PI_2,
+                    full_360 && e.lat_min <= -FRAC_PI_2,
                 )
             }
             Self::Panini {
@@ -668,150 +672,6 @@ impl SphericalMap {
         }
     }
 
-    /// Conservative interval box of unnormalized world rays covering NDC rectangle
-    /// `[min[0]..max[0]] × [min[1]..max[1]]`.
-    pub(crate) fn ndc_rect_ray_interval(
-        &self,
-        min: [f64; 2],
-        max: [f64; 2],
-        aspect: f64,
-    ) -> Option<[Interval; 3]> {
-        let ix = Interval::new(min[0], max[0]);
-        let iy = Interval::new(min[1], max[1]);
-        if !ix.finite() || !iy.finite() || self.validate().is_err() {
-            return None;
-        }
-        match *self {
-            Self::Perspective(pose) => {
-                if !aspect.is_finite()
-                    || aspect <= 0.0
-                    || !(1.0..=179.0).contains(&pose.fov_degrees)
-                {
-                    return None;
-                }
-                let tan_v = (f64::from(pose.fov_degrees) * 0.5).to_radians().tan();
-                let (right, up, forward) =
-                    Self::perspective_basis(f64::from(pose.yaw), f64::from(pose.pitch));
-                let sx = ix.scale(tan_v * aspect);
-                let sy = iy.scale(tan_v);
-                Some([
-                    sx.scale(right.x) + sy.scale(up.x) + Interval::point(forward.x),
-                    sx.scale(right.y) + sy.scale(up.y) + Interval::point(forward.y),
-                    sx.scale(right.z) + sy.scale(up.z) + Interval::point(forward.z),
-                ])
-            }
-            Self::Panini(p) => {
-                let u_lo = 0.5 * ((1.0 - min[0]) * p.u_min + (1.0 + min[0]) * p.u_max);
-                let u_hi = 0.5 * ((1.0 - max[0]) * p.u_min + (1.0 + max[0]) * p.u_max);
-                let v_lo = 0.5 * ((1.0 - min[1]) * p.v_min + (1.0 + min[1]) * p.v_max);
-                let v_hi = 0.5 * ((1.0 - max[1]) * p.v_min + (1.0 + max[1]) * p.v_max);
-                let r_lo = panini_unproject(u_lo, 0.0, p.d)?;
-                let r_hi = panini_unproject(u_hi, 0.0, p.d)?;
-                let eps = 8.0 * f64::EPSILON * std::f64::consts::PI;
-                let lon_lo = (r_lo.x.atan2(-r_lo.z) - eps).max(-std::f64::consts::PI);
-                let lon_hi = (r_hi.x.atan2(-r_hi.z) + eps).min(std::f64::consts::PI);
-                let (sin_lon, cos_lon) = trig_intervals(lon_lo, lon_hi);
-                let iv = Interval::new(v_lo, v_hi);
-                let tan_lat = iv * (cos_lon.shift(p.d)).scale(1.0 / (p.d + 1.0));
-                let rz = cos_lon.scale(-1.0);
-                let (s, c) = p.axis_pitch.sin_cos();
-                Some([
-                    sin_lon,
-                    tan_lat.scale(c) - rz.scale(s),
-                    tan_lat.scale(s) + rz.scale(c),
-                ])
-            }
-            Self::Equirectangular(e) => {
-                let lon_lo = 0.5 * ((1.0 - min[0]) * e.lon_min + (1.0 + min[0]) * e.lon_max);
-                let lon_hi = 0.5 * ((1.0 - max[0]) * e.lon_min + (1.0 + max[0]) * e.lon_max);
-                let lat_lo = 0.5 * ((1.0 - min[1]) * e.lat_min + (1.0 + min[1]) * e.lat_max);
-                let lat_hi = 0.5 * ((1.0 - max[1]) * e.lat_min + (1.0 + max[1]) * e.lat_max);
-                let (sin_lon, cos_lon) = trig_intervals(lon_lo, lon_hi);
-                let (sin_lat, cos_lat) = trig_intervals(lat_lo, lat_hi);
-                Some([cos_lat * sin_lon, sin_lat, (cos_lat * cos_lon).scale(-1.0)])
-            }
-            Self::Cylinder(c) => {
-                let lon_lo = 0.5 * ((1.0 - min[0]) * c.lon_min + (1.0 + min[0]) * c.lon_max);
-                let lon_hi = 0.5 * ((1.0 - max[0]) * c.lon_min + (1.0 + max[0]) * c.lon_max);
-                let v_lo = 0.5 * ((1.0 - min[1]) * c.v_min + (1.0 + min[1]) * c.v_max);
-                let v_hi = 0.5 * ((1.0 - max[1]) * c.v_min + (1.0 + max[1]) * c.v_max);
-                let (sin_lon, cos_lon) = trig_intervals(lon_lo, lon_hi);
-                Some([sin_lon, Interval::new(v_lo, v_hi), cos_lon.scale(-1.0)])
-            }
-        }
-    }
-
-    /// Certify that every world ray in `ray_box` projects strictly inside this mono surface.
-    pub(crate) fn covers_ray_interval(
-        &self,
-        r_world_to_surface: &Matrix3<f64>,
-        [rx, ry, rz]: [Interval; 3],
-    ) -> bool {
-        let r = r_world_to_surface;
-        let sx = rx.scale(r[(0, 0)]) + ry.scale(r[(0, 1)]) + rz.scale(r[(0, 2)]);
-        let sy = rx.scale(r[(1, 0)]) + ry.scale(r[(1, 1)]) + rz.scale(r[(1, 2)]);
-        let sz = rx.scale(r[(2, 0)]) + ry.scale(r[(2, 1)]) + rz.scale(r[(2, 2)]);
-        let neg_sz = sz.scale(-1.0);
-
-        match *self {
-            Self::Perspective(_) => false,
-            Self::Panini(p) => {
-                let (s, c) = (-p.axis_pitch).sin_cos();
-                let px = sx;
-                let py = sy.scale(c) - sz.scale(s);
-                let pz = sy.scale(s) + sz.scale(c);
-                let neg_pz = pz.scale(-1.0);
-                let r_h = (px.square() + neg_pz.square()).sqrt();
-                if !r_h.finite() || r_h.lo <= 1e-6 {
-                    return false;
-                }
-                let cos_lon = neg_pz / r_h;
-                let sin_lon = px / r_h;
-                if p.d > 1.0 {
-                    let front = cos_lon.scale(p.d).shift(1.0);
-                    if !front.finite() || front.lo < 0.0 {
-                        return false;
-                    }
-                }
-                let denom = cos_lon.shift(p.d);
-                if !denom.finite() || denom.lo <= 1e-5 {
-                    return false;
-                }
-                let sc = Interval::point(p.d + 1.0) / denom;
-                let up = sc * sin_lon;
-                let vp = sc * (py / r_h);
-                up.inside(p.u_min, p.u_max) && vp.inside(p.v_min, p.v_max)
-            }
-            Self::Equirectangular(e) => {
-                let full_360 =
-                    e.lon_min <= -std::f64::consts::PI && e.lon_max >= std::f64::consts::PI;
-                let lon_ok = full_360
-                    || Interval::atan2(sx, neg_sz)
-                        .is_some_and(|lon| lon.inside(e.lon_min, e.lon_max));
-                if !lon_ok {
-                    return false;
-                }
-                let r_norm = (sx.square() + sy.square() + sz.square()).sqrt();
-                if !r_norm.finite() || r_norm.lo <= 1e-6 {
-                    return false;
-                }
-                (sy / r_norm).asin().inside(e.lat_min, e.lat_max)
-            }
-            Self::Cylinder(c) => {
-                let r_h = (sx.square() + neg_sz.square()).sqrt();
-                if !r_h.finite() || r_h.lo <= 1e-6 {
-                    return false;
-                }
-                let full_360 =
-                    c.lon_min <= -std::f64::consts::PI && c.lon_max >= std::f64::consts::PI;
-                let lon_ok = full_360
-                    || Interval::atan2(sx, neg_sz)
-                        .is_some_and(|lon| lon.inside(c.lon_min, c.lon_max));
-                lon_ok && (sy / r_h).inside(c.v_min, c.v_max)
-            }
-        }
-    }
-
     /// Build a [`SurfaceMap`](crate::stitch::SurfaceMap) pairing this mono input surface
     /// with any output [`SphericalMap`].
     pub(crate) fn mono_surface_map(
@@ -821,12 +681,9 @@ impl SphericalMap {
         aspect: f64,
     ) -> Box<dyn crate::stitch::SurfaceMap> {
         Box::new(MonoSurfaceMap {
-            in_map: self,
             prepared_in: self.prepare(1.0),
             r_world_to_surface: super::camera_rig::framing_world_to_rig(framing),
-            out_map,
             prepared_out: out_map.prepare(aspect),
-            aspect,
         })
     }
 
@@ -977,12 +834,9 @@ pub(crate) fn mono_gpu_program() -> crate::render::GpuProgram {
 }
 
 struct MonoSurfaceMap {
-    in_map: SphericalMap,
     prepared_in: Option<PreparedMap>,
     r_world_to_surface: Matrix3<f64>,
-    out_map: SphericalMap,
     prepared_out: Option<PreparedMap>,
-    aspect: f64,
 }
 
 impl crate::stitch::SurfaceMap for MonoSurfaceMap {
@@ -995,14 +849,6 @@ impl crate::stitch::SurfaceMap for MonoSurfaceMap {
             v: uv[1],
             edge: 1.0,
         })
-    }
-
-    fn covers_ndc(&self, min: [f64; 2], max: [f64; 2], _rotation_bound: f64) -> bool {
-        let Some(ray_box) = self.out_map.ndc_rect_ray_interval(min, max, self.aspect) else {
-            return false;
-        };
-        self.in_map
-            .covers_ray_interval(&self.r_world_to_surface, ray_box)
     }
 }
 
@@ -1070,29 +916,6 @@ fn classify_lat_lon_ball(
     } else {
         BallClass::MixedSingle
     }
-}
-
-fn trig_intervals(lo: f64, hi: f64) -> (Interval, Interval) {
-    use std::f64::consts::{FRAC_PI_2, PI};
-    let (s0, s1) = (lo.sin(), hi.sin());
-    let mut s_lo = s0.min(s1);
-    let mut s_hi = s0.max(s1);
-    if lo <= FRAC_PI_2 && FRAC_PI_2 <= hi {
-        s_hi = 1.0;
-    }
-    if lo <= -FRAC_PI_2 && -FRAC_PI_2 <= hi {
-        s_lo = -1.0;
-    }
-    let (c0, c1) = (lo.cos(), hi.cos());
-    let mut c_lo = c0.min(c1);
-    let mut c_hi = c0.max(c1);
-    if lo <= 0.0 && 0.0 <= hi {
-        c_hi = 1.0;
-    }
-    if lo <= -PI || hi >= PI {
-        c_lo = -1.0;
-    }
-    (Interval::new(s_lo, s_hi), Interval::new(c_lo, c_hi))
 }
 
 /// Forward Generalized Panini horizontal coordinate `u_p(λ, d)`.

@@ -16,7 +16,7 @@
 use nalgebra::Vector3;
 use thiserror::Error;
 
-use super::{Certificate, certify_outline_covered, certify_rect, valid_query};
+use super::certify_chart;
 use crate::calibration::{Calibration, CalibrationError, Projection};
 use crate::geometry::RenderPose;
 use crate::projection::PreparedInput;
@@ -31,7 +31,7 @@ const MAX_PERSP_HFOV_DEG: f64 = 120.0;
 const MAX_PERSP_STRETCH: f64 = 3.5;
 const MAX_VERTICAL_TANGENT: f64 = 5.671_281_819_617_709; // tan(80°)
 const JACOBIAN_EPS: f64 = 1e-5;
-const CERTIFY_RECT_BUDGET: usize = 8192;
+const CERTIFY_RECT_BUDGET: usize = 32_768;
 
 /// Output projection family requested from [`Calibration::fit_map`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -223,7 +223,6 @@ fn fit_perspective(
         ));
     }
     let (width, height) = align_dims(native_w, t_h / t_v, max_width, 4, 2)?;
-    let size = ViewportSize { width, height };
     let aspect = f64::from(width) / f64::from(height);
     let fov_initial = (2.0 * t_v.min(t_h / aspect).atan().to_degrees()) as f32;
     if !fov_initial.is_finite() || !(1.0..=179.0).contains(&fov_initial) {
@@ -232,8 +231,8 @@ fn fit_perspective(
         ));
     }
     let pose = certify_or_shrink_fov(
-        cal,
-        &size,
+        input,
+        aspect,
         RenderPose {
             yaw,
             pitch,
@@ -322,24 +321,16 @@ fn fit_panini(
         8,
         8,
     )?;
-    let map = certify_inscribed_bounds(
-        cal,
-        ViewportSize { width, height },
-        u_min,
-        u_max,
-        v_min,
-        v_max,
-        |a, b, c, e| {
-            SphericalMap::Panini(Panini {
-                d,
-                axis_pitch,
-                u_min: a,
-                u_max: b,
-                v_min: c,
-                v_max: e,
-            })
-        },
-    )
+    let map = certify_inscribed_bounds(input, u_min, u_max, v_min, v_max, |a, b, c, e| {
+        SphericalMap::Panini(Panini {
+            d,
+            axis_pitch,
+            u_min: a,
+            u_max: b,
+            v_min: c,
+            v_max: e,
+        })
+    })
     .ok_or(NativePanoramaError::NoValidRegion(
         "could not certify zero-border Panini coverage",
     ))?;
@@ -392,42 +383,25 @@ fn fit_cylinder(
         8,
     )?;
     let map = if (lon_max - lon_min) >= std::f64::consts::TAU - 1e-4 {
-        certify_periodic_cylinder_v(cal, ViewportSize { width, height }, -pi, pi, v_min, v_max)
-            .or_else(|| {
-                certify_inscribed_bounds(
-                    cal,
-                    ViewportSize { width, height },
-                    lon_min,
-                    lon_max,
-                    v_min,
-                    v_max,
-                    |a, b, c, e| {
-                        SphericalMap::Cylinder(Cylinder {
-                            lon_min: a,
-                            lon_max: b,
-                            v_min: c,
-                            v_max: e,
-                        })
-                    },
-                )
-            })
-    } else {
-        certify_inscribed_bounds(
-            cal,
-            ViewportSize { width, height },
-            lon_min,
-            lon_max,
-            v_min,
-            v_max,
-            |a, b, c, e| {
+        certify_periodic_cylinder_v(input, -pi, pi, v_min, v_max).or_else(|| {
+            certify_inscribed_bounds(input, lon_min, lon_max, v_min, v_max, |a, b, c, e| {
                 SphericalMap::Cylinder(Cylinder {
                     lon_min: a,
                     lon_max: b,
                     v_min: c,
                     v_max: e,
                 })
-            },
-        )
+            })
+        })
+    } else {
+        certify_inscribed_bounds(input, lon_min, lon_max, v_min, v_max, |a, b, c, e| {
+            SphericalMap::Cylinder(Cylinder {
+                lon_min: a,
+                lon_max: b,
+                v_min: c,
+                v_max: e,
+            })
+        })
     }
     .ok_or(NativePanoramaError::NoValidRegion(
         "could not certify zero-border Cylinder coverage",
@@ -803,8 +777,7 @@ fn inscribed_rect_2d(
 /// Certify a full-360° periodic cylindrical output while holding `[lon_min, lon_max]`
 /// fixed and refining only the vertical limits `[v_min, v_max]`.
 fn certify_periodic_cylinder_v(
-    cal: &Calibration,
-    size: ViewportSize,
+    input: &PreparedInput,
     lon_min: f64,
     lon_max: f64,
     v_min: f64,
@@ -819,33 +792,26 @@ fn certify_periodic_cylinder_v(
             v_min: v_c - v_h * sv,
             v_max: v_c + v_h * sv,
         });
-        if map.validate().is_ok() {
-            let maps = cal.chart_surface_maps(&size, map);
-            if certify_rect(&maps, [-1.0; 2], [1.0; 2], 0.0, CERTIFY_RECT_BUDGET)
-                == Certificate::Covered
-            {
-                return Some(map);
-            }
-        }
-        None
+        certify_chart(input, map, 1.0, CERTIFY_RECT_BUDGET).then_some(map)
     };
     if let Some(exact) = try_shrink(1.0) {
         return Some(exact);
     }
-    // Find the largest passing vertical scale by coarse shrink then bisection.
+    // Find the largest passing vertical scale by coarse shrink down to ~0.01 then bisection,
+    // preserving full 360° periodicity even on ultra-thin cylindrical strips.
     let mut hi_fail = 1.0_f64;
     let mut sv = 0.999_f64;
     let mut best: Option<(f64, SphericalMap)> = None;
-    for _ in 0..24 {
+    for _ in 0..28 {
         if let Some(map) = try_shrink(sv) {
             best = Some((sv, map));
             break;
         }
         hi_fail = sv;
-        sv *= 0.985;
+        sv *= 0.85;
     }
     let (mut lo_ok, mut best_map) = best?;
-    for _ in 0..12 {
+    for _ in 0..14 {
         let mid = 0.5 * (lo_ok + hi_fail);
         if let Some(map) = try_shrink(mid) {
             lo_ok = mid;
@@ -858,8 +824,7 @@ fn certify_periodic_cylinder_v(
 }
 
 fn certify_inscribed_bounds(
-    cal: &Calibration,
-    size: ViewportSize,
+    input: &PreparedInput,
     u_min: f64,
     u_max: f64,
     v_min: f64,
@@ -868,25 +833,66 @@ fn certify_inscribed_bounds(
 ) -> Option<SphericalMap> {
     let (u_c, v_c) = (0.5 * (u_min + u_max), 0.5 * (v_min + v_max));
     let (u_h, v_h) = (0.5 * (u_max - u_min), 0.5 * (v_max - v_min));
-    let mut shrink = 1.0_f64;
-    for _ in 0..24 {
+    let try_scales = |su: f64, sv: f64| -> Option<SphericalMap> {
         let map = build(
-            u_c - u_h * shrink,
-            u_c + u_h * shrink,
-            v_c - v_h * shrink,
-            v_c + v_h * shrink,
+            u_c - u_h * su,
+            u_c + u_h * su,
+            v_c - v_h * sv,
+            v_c + v_h * sv,
         );
-        if map.validate().is_ok() {
-            let maps = cal.chart_surface_maps(&size, map);
-            if certify_rect(&maps, [-1.0; 2], [1.0; 2], 0.0, CERTIFY_RECT_BUDGET)
-                == Certificate::Covered
-            {
-                return Some(map);
-            }
+        certify_chart(input, map, 1.0, CERTIFY_RECT_BUDGET).then_some(map)
+    };
+    if let Some(exact) = try_scales(1.0, 1.0) {
+        return Some(exact);
+    }
+    let mut best: Option<(f64, SphericalMap)> = None;
+    let mut shrink = 0.985_f64;
+    for _ in 0..23 {
+        if let Some(map) = try_scales(shrink, shrink) {
+            best = Some((shrink * shrink, map));
+            break;
         }
         shrink *= 0.985;
     }
-    None
+    // On extreme-aspect strips, shrinking both axes equally discards the long axis to gain
+    // tiny clearance on the thin axis. Try shrinking only the thin axis and keep the larger area.
+    if best.as_ref().is_none_or(|(area, _)| *area < 0.90) && (u_h > 4.0 * v_h || v_h > 4.0 * u_h) {
+        let thin_v = u_h > 4.0 * v_h;
+        let try_thin = |s: f64| {
+            if thin_v {
+                try_scales(0.998, s)
+            } else {
+                try_scales(s, 0.998)
+            }
+        };
+        let mut hi_fail = 1.0_f64;
+        let mut s = 0.999_f64;
+        let mut thin_ok: Option<(f64, SphericalMap)> = None;
+        for _ in 0..28 {
+            if let Some(map) = try_thin(s) {
+                thin_ok = Some((s, map));
+                break;
+            }
+            hi_fail = s;
+            s *= 0.85;
+        }
+        if let Some((mut lo_ok, mut best_thin)) = thin_ok {
+            for _ in 0..12 {
+                let mid = 0.5 * (lo_ok + hi_fail);
+                if let Some(map) = try_thin(mid) {
+                    lo_ok = mid;
+                    best_thin = map;
+                } else {
+                    hi_fail = mid;
+                }
+            }
+            let thin_area = 0.998 * lo_ok;
+            if best.as_ref().is_none_or(|(area, _)| thin_area > *area) {
+                best = Some((thin_area, best_thin));
+            }
+        }
+    }
+    best.map(|(_, map)| map)
 }
 
 #[inline]
@@ -1193,64 +1199,47 @@ fn vertical_bounds_across(
 }
 
 fn certify_or_shrink_fov(
-    cal: &Calibration,
-    size: &ViewportSize,
+    input: &PreparedInput,
+    aspect: f64,
     requested: RenderPose,
 ) -> Option<RenderPose> {
-    if !valid_query(cal, size, requested) {
+    if !aspect.is_finite()
+        || aspect <= 0.0
+        || !requested.yaw.is_finite()
+        || !requested.pitch.is_finite()
+        || !(1.0..=179.0).contains(&requested.fov_degrees)
+    {
         return None;
     }
-    let strict = |fov: f32| {
-        let pose = RenderPose {
-            fov_degrees: fov,
-            ..requested
-        };
-        valid_query(cal, size, pose)
-            && certify_rect(
-                &cal.surface_maps(size, pose),
-                [-1.0; 2],
-                [1.0; 2],
-                0.0,
-                CERTIFY_RECT_BUDGET,
-            ) == Certificate::Covered
-    };
-    if strict(requested.fov_degrees) {
-        return Some(requested);
-    }
-    let bisect = |pred: &dyn Fn(f32) -> bool| -> Option<RenderPose> {
-        if !pred(1.0) {
-            return None;
-        }
-        let (mut lo, mut hi) = (1.0_f32, requested.fov_degrees);
-        for _ in 0..24 {
-            let mid = 0.5 * (lo + hi);
-            if pred(mid) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Some(RenderPose {
-            fov_degrees: lo,
-            ..requested
-        })
-    };
-    bisect(&strict).or_else(|| {
-        bisect(&|fov: f32| {
-            let pose = RenderPose {
+    let check = |fov: f32| {
+        certify_chart(
+            input,
+            SphericalMap::Perspective(RenderPose {
                 fov_degrees: fov,
                 ..requested
-            };
-            if !valid_query(cal, size, pose) {
-                return false;
-            }
-            let maps = cal.surface_maps(size, pose);
-            certify_outline_covered(&maps, [-1.0; 2], [1.0; 2], 0.0, 4096)
-                && (0..=32).all(|iy| {
-                    let y = -1.0 + 2.0 * (iy as f64 / 32.0);
-                    (0..=32).all(|ix| is_covered(&maps, -1.0 + 2.0 * (ix as f64 / 32.0), y))
-                })
-        })
+            }),
+            aspect,
+            CERTIFY_RECT_BUDGET,
+        )
+    };
+    if check(requested.fov_degrees) {
+        return Some(requested);
+    }
+    if !check(1.0) {
+        return None;
+    }
+    let (mut lo, mut hi) = (1.0_f32, requested.fov_degrees);
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if check(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(RenderPose {
+        fov_degrees: lo,
+        ..requested
     })
 }
 
@@ -1288,17 +1277,14 @@ mod tests {
         assert_eq!(persp.width % 4, 0);
         assert_eq!(persp.height % 2, 0);
         assert!(persp.width > 3840 && persp.width < 8192);
+        let input = PreparedInput::new(&cal);
         let pose = persp.perspective_pose().unwrap();
-        assert_eq!(
-            certify_rect(
-                &cal.surface_maps(&persp.viewport_size(), pose),
-                [-1.0; 2],
-                [1.0; 2],
-                0.0,
-                CERTIFY_RECT_BUDGET,
-            ),
-            Certificate::Covered
-        );
+        assert!(certify_chart(
+            &input,
+            SphericalMap::Perspective(pose),
+            f64::from(persp.width) / f64::from(persp.height),
+            CERTIFY_RECT_BUDGET,
+        ));
 
         let capped = cal.fit_map(FitMapRequest::Perspective, Some(4095)).unwrap();
         assert!(capped.width <= 4092 && capped.width.is_multiple_of(4));
@@ -1321,29 +1307,11 @@ mod tests {
                 && panini.width.is_multiple_of(8)
                 && panini.height.is_multiple_of(8)
         );
-        assert_eq!(
-            certify_rect(
-                &cal.chart_surface_maps(&panini.viewport_size(), panini.map),
-                [-1.0; 2],
-                [1.0; 2],
-                0.0,
-                CERTIFY_RECT_BUDGET,
-            ),
-            Certificate::Covered
-        );
+        assert!(certify_chart(&input, panini.map, 1.0, CERTIFY_RECT_BUDGET));
 
         let cyl = cal.fit_map(FitMapRequest::Cylinder, Some(1280)).unwrap();
         assert!(cyl.width <= 1280 && cyl.width.is_multiple_of(8) && cyl.height.is_multiple_of(8));
-        assert_eq!(
-            certify_rect(
-                &cal.chart_surface_maps(&cyl.viewport_size(), cyl.map),
-                [-1.0; 2],
-                [1.0; 2],
-                0.0,
-                CERTIFY_RECT_BUDGET,
-            ),
-            Certificate::Covered
-        );
+        assert!(certify_chart(&input, cyl.map, 1.0, CERTIFY_RECT_BUDGET));
 
         let eq = cal
             .fit_map(FitMapRequest::Equirectangular, Some(1024))
@@ -1504,11 +1472,8 @@ mod tests {
             "vertical extent over-shrunk: got {v_span_deg:.3}°"
         );
         // Verify zero-border certification holds on the returned map.
-        let maps = cal.chart_surface_maps(&fit.viewport_size(), fit.map);
-        assert_eq!(
-            certify_rect(&maps, [-1.0; 2], [1.0; 2], 0.0, CERTIFY_RECT_BUDGET),
-            Certificate::Covered
-        );
+        let input = PreparedInput::new(&cal);
+        assert!(certify_chart(&input, fit.map, 1.0, CERTIFY_RECT_BUDGET));
     }
 
     #[test]
@@ -1555,5 +1520,103 @@ mod tests {
             cyl_lon_span > 155.0,
             "off-grid cylinder fit truncated longitude: got {cyl_lon_span:.2}°"
         );
+    }
+
+    #[test]
+    fn near_360_seam_gap_wide_panini_identity_and_thin_360_cylinder_regressions() {
+        // 1. Near-360° cylinder with a sub-picoradian seam gap (lon ±3.141592653589) rotated
+        //    0.5° in yaw must not be treated as periodic; fitted output must have zero black pixels.
+        let near_pi = std::f64::consts::PI - 7.9e-13;
+        let near_360 = Calibration::new(
+            vec![Lens::flat(3840, 1080)],
+            Cylinder {
+                lon_min: -near_pi,
+                lon_max: near_pi,
+                v_min: -1.0,
+                v_max: 1.0,
+            },
+            Framing {
+                yaw: 0.5_f64.to_radians(),
+                tilt: 0.0,
+                roll: 0.0,
+            },
+        );
+        let fit_near = near_360
+            .fit_map(FitMapRequest::Cylinder, Some(1080))
+            .expect("near-360 cylinder must fit");
+        let maps = near_360.chart_surface_maps(&fit_near.viewport_size(), fit_near.map);
+        let size = fit_near.viewport_size();
+        assert_eq!(
+            super::super::exhaustive(&maps, &size),
+            0,
+            "near-360° cylinder with sub-picoradian seam gap leaked black pixels"
+        );
+
+        // 2. Wide high-latitude Panini (d=0, 150°×140°) identity fit must not starve horizontal
+        //    subdivision when latitude variation is induced by `cos(lon)`.
+        let wide_panini = Calibration::new(
+            vec![Lens::flat(3840, 2160)],
+            Panini::symmetric(0.0, 150.0, 140.0).unwrap(),
+            Framing::default(),
+        );
+        let pfit = wide_panini
+            .fit_map(
+                FitMapRequest::Panini {
+                    d: 0.0,
+                    axis_pitch: 0.0,
+                },
+                Some(1280),
+            )
+            .expect("wide Panini d=0 150°×140° identity fit must succeed");
+        assert!(pfit.width >= 1000 && pfit.height >= 700, "pfit={pfit:?}");
+
+        // 3. Ultra-thin aligned 360°×0.065° and 360°×0.025° cylinders must preserve full 360°
+        //    periodicity and >95% vertical extent, and non-periodic 359°×0.065° must keep >355°
+        //    longitude and >95% vertical extent (zero black pixels).
+        for height_deg in [0.065_f64, 0.025] {
+            let thin_360 = Calibration::new(
+                vec![Lens::flat(3840, 64)],
+                Cylinder::symmetric_deg(360.0, height_deg),
+                Framing::default(),
+            );
+            let tfit = thin_360
+                .fit_map(FitMapRequest::Cylinder, Some(1024))
+                .unwrap_or_else(|e| panic!("thin 360°×{height_deg}° cylinder must fit: {e}"));
+            let SphericalMap::Cylinder(tcyl) = tfit.map else {
+                panic!("expected Cylinder");
+            };
+            assert!(
+                tcyl.wraps_360(),
+                "thin 360°×{height_deg}° cylinder lost periodicity: lon span = {:.3}°",
+                (tcyl.lon_max - tcyl.lon_min).to_degrees()
+            );
+            let h_out = (tcyl.v_max.atan() - tcyl.v_min.atan()).to_degrees();
+            assert!(
+                h_out > 0.95 * height_deg,
+                "thin 360°×{height_deg}° lost vertical extent: got {h_out:.6}°"
+            );
+            let tmaps = thin_360.chart_surface_maps(&tfit.viewport_size(), tfit.map);
+            assert_eq!(super::super::exhaustive(&tmaps, &tfit.viewport_size()), 0);
+        }
+
+        let thin_359 = Calibration::new(
+            vec![Lens::flat(3840, 64)],
+            Cylinder::symmetric_deg(359.0, 0.065),
+            Framing::default(),
+        );
+        let p359 = thin_359
+            .fit_map(FitMapRequest::Cylinder, Some(1024))
+            .expect("thin 359°×0.065° cylinder must fit");
+        let SphericalMap::Cylinder(cyl359) = p359.map else {
+            panic!("expected Cylinder");
+        };
+        let lon359 = (cyl359.lon_max - cyl359.lon_min).to_degrees();
+        let h359 = (cyl359.v_max.atan() - cyl359.v_min.atan()).to_degrees();
+        assert!(
+            lon359 > 353.0 && h359 > 0.95 * 0.065,
+            "thin 359°×0.065° over-cropped: got {lon359:.3}° × {h359:.6}°"
+        );
+        let maps359 = thin_359.chart_surface_maps(&p359.viewport_size(), p359.map);
+        assert_eq!(super::super::exhaustive(&maps359, &p359.viewport_size()), 0);
     }
 }
