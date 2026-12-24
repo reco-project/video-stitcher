@@ -670,8 +670,6 @@ pub struct SurfaceUv {
 pub trait SurfaceMap: Send + Sync {
     /// Map a view-plane point in normalized device coordinates to source-camera UV.
     fn sample_uv(&self, ndc: [f64; 2]) -> Option<SurfaceUv>;
-    /// Conservatively certify source support throughout a continuous NDC rectangle.
-    fn covers_ndc(&self, min: [f64; 2], max: [f64; 2], rotation_bound: f64) -> bool;
 }
 
 #[cfg(test)]

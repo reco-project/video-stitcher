@@ -754,9 +754,7 @@ impl PreparedRig {
                 let map: Box<dyn crate::stitch::SurfaceMap> = Box::new(CameraRigSurfaceMap {
                     rig: std::sync::Arc::clone(&shared),
                     cam_idx,
-                    chart,
                     prepared_chart,
-                    aspect,
                 });
                 let rule = if single {
                     crate::stitch::BlendRule::Opaque
@@ -773,9 +771,7 @@ impl PreparedRig {
 struct CameraRigSurfaceMap {
     rig: std::sync::Arc<PreparedRig>,
     cam_idx: usize,
-    chart: super::spherical_map::SphericalMap,
     prepared_chart: Option<super::spherical_map::PreparedMap>,
-    aspect: f64,
 }
 
 impl crate::stitch::SurfaceMap for CameraRigSurfaceMap {
@@ -818,13 +814,6 @@ impl crate::stitch::SurfaceMap for CameraRigSurfaceMap {
             edge,
         })
     }
-
-    fn covers_ndc(&self, min: [f64; 2], max: [f64; 2], _rotation_bound: f64) -> bool {
-        let Some(ray_box) = self.chart.ndc_rect_ray_interval(min, max, self.aspect) else {
-            return false;
-        };
-        self.rig.cameras[self.cam_idx].covers_ray_interval(ray_box)
-    }
 }
 
 impl PreparedCamera {
@@ -846,135 +835,6 @@ impl PreparedCamera {
             return false;
         }
         self.optics.project_ray(unit).is_some()
-    }
-
-    /// Certify that every camera-frame ray in `[cx, cy, cz]` projects strictly inside
-    /// `[0, 1]²` and within `self.optics.max_theta`.
-    #[inline]
-    pub(crate) fn covers_cam_ray_interval(
-        &self,
-        [cx, cy, cz]: [crate::projection::interval::Interval; 3],
-    ) -> bool {
-        use crate::projection::interval::Interval;
-        let fwd = cz.scale(-1.0);
-        if !fwd.finite() {
-            return false;
-        }
-        let r_xy = (cx.square() + cy.square()).sqrt();
-        if !r_xy.finite() {
-            return false;
-        }
-        let (tan_fwd, theta) = if fwd.lo > 1e-6 {
-            let tan_t = r_xy / fwd;
-            let a_lo = tan_t.lo.max(0.0).atan();
-            let a_hi = tan_t.hi.atan();
-            (Some((tan_t, a_lo, a_hi)), Interval::new(a_lo, a_hi))
-        } else if r_xy.lo > 1e-6 {
-            let Some(t) = Interval::atan2(r_xy, fwd) else {
-                return false;
-            };
-            (None, t)
-        } else {
-            return false;
-        };
-        if !theta.finite() || theta.hi > self.optics.max_theta {
-            return false;
-        }
-        let theta_lo = theta.lo.max(0.0);
-        let theta_hi = theta.hi;
-        // Match both CPU (`1e-12`) and GPU (`camera_rig.wgsl`: `1e-7` in f32) axis cutoffs with
-        // rounding margin when the principal point lies outside `[0, 1]²`.
-        const AXIS_SINGULARITY_THETA_GUARD: f64 = 1e-5;
-        if theta_lo <= AXIS_SINGULARITY_THETA_GUARD
-            && (!(0.0..=1.0).contains(&self.optics.cx) || !(0.0..=1.0).contains(&self.optics.cy))
-        {
-            return false;
-        }
-        let (u, v) = if let Some((tan_t, a_lo, a_hi)) = tan_fwd
-            && theta_hi < std::f64::consts::FRAC_PI_2 - 1e-4
-        {
-            // Exact dependency-reduced form for forward-hemisphere boxes:
-            //   theta_d(theta) / r_xy = ((atan(r) / r) * poly(theta^2)) / fwd.
-            // Reusing `tan_t = r_xy / fwd` eliminates libm `tan()` calls.
-            let r_lo = tan_t.lo.max(0.0);
-            let r_hi = tan_t.hi;
-            let k_lo = if r_hi <= 1e-8 {
-                1.0
-            } else {
-                a_hi.next_down() / r_hi
-            };
-            let k_hi = if r_lo <= 1e-8 {
-                1.0
-            } else {
-                a_lo.next_up() / r_lo
-            };
-            let a = Interval::new(k_lo.next_down(), k_hi.next_up());
-            let d = &self.optics.scaled_distortion;
-            let poly = if d == &[0.0; 4] {
-                Interval::point(1.0)
-            } else {
-                let t2 = Interval::new(theta_lo * theta_lo, theta_hi * theta_hi);
-                let t4 = t2.square();
-                let t6 = t4 * t2;
-                let t8 = t4.square();
-                Interval::point(1.0)
-                    + t2.scale(d[0])
-                    + t4.scale(d[1])
-                    + t6.scale(d[2])
-                    + t8.scale(d[3])
-            };
-            let scale = (a * poly) / fwd;
-            let u = (cx * scale).scale(self.optics.fx).shift(self.optics.cx);
-            let v = (cy * scale).scale(-self.optics.fy).shift(self.optics.cy);
-            (u, v)
-        } else {
-            let d = &self.optics.scaled_distortion;
-            let t = Interval::new(theta_lo, theta_hi);
-            let td = if d == &[0.0; 4] {
-                t
-            } else {
-                let t2 = t.square();
-                let t4 = t2.square();
-                let t6 = t4 * t2;
-                let t8 = t4.square();
-                t * (Interval::point(1.0)
-                    + t2.scale(d[0])
-                    + t4.scale(d[1])
-                    + t6.scale(d[2])
-                    + t8.scale(d[3]))
-            };
-            if !td.finite() {
-                return false;
-            }
-            if r_xy.lo > 1e-5 {
-                let scale = td / r_xy;
-                let u = (cx * scale).scale(self.optics.fx).shift(self.optics.cx);
-                let v = (cy * scale).scale(-self.optics.fy).shift(self.optics.cy);
-                (u, v)
-            } else {
-                // Near optical center: |x / r_xy| <= 1 => |x * theta_d / r_xy| <= td.hi.
-                let du = td.scale(self.optics.fx).hi;
-                let dv = td.scale(self.optics.fy).hi;
-                (
-                    Interval::new(self.optics.cx - du, self.optics.cx + du),
-                    Interval::new(self.optics.cy - dv, self.optics.cy + dv),
-                )
-            }
-        };
-        u.inside(0.0, 1.0) && v.inside(0.0, 1.0)
-    }
-
-    /// Certify that every world ray in `ray_box` projects strictly inside `[0, 1]²`
-    /// and within `self.optics.max_theta`.
-    pub(crate) fn covers_ray_interval(
-        &self,
-        [rx, ry, rz]: [crate::projection::interval::Interval; 3],
-    ) -> bool {
-        let r = &self.r_world_to_cam;
-        let cx = rx.scale(r[(0, 0)]) + ry.scale(r[(0, 1)]) + rz.scale(r[(0, 2)]);
-        let cy = rx.scale(r[(1, 0)]) + ry.scale(r[(1, 1)]) + rz.scale(r[(1, 2)]);
-        let cz = rx.scale(r[(2, 0)]) + ry.scale(r[(2, 1)]) + rz.scale(r[(2, 2)]);
-        self.covers_cam_ray_interval([cx, cy, cz])
     }
 }
 
@@ -1528,11 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn covers_cam_ray_interval_near_pi_over_2_rejects_uncovered_edge_ray() {
-        use crate::projection::interval::Interval;
-
-        // Near-pi/2 fallback must evaluate the KB4 polynomial in interval arithmetic so
-        // 1-ULP rounding at the sensor edge cannot produce a false positive.
+    fn classify_ball_near_pi_over_2_rejects_uncovered_edge_ray() {
         let edge_lens = Lens::fisheye(
             1000,
             1000,
@@ -1552,13 +1408,10 @@ mod tests {
         let edge_cam = &edge_rig.cameras[0];
         let ray = Vector3::new(1.0, 0.0, 0.0);
         if !edge_cam.covers_cam_ray(ray) {
-            assert!(
-                !edge_cam.covers_cam_ray_interval([
-                    Interval::point(1.0),
-                    Interval::point(0.0),
-                    Interval::point(0.0),
-                ]),
-                "near-pi/2 fallback accepted a ray rejected by covers_cam_ray"
+            assert_ne!(
+                edge_cam.classify_ball(ray, 0.0),
+                crate::projection::BallClass::Full,
+                "classify_ball accepted a near-pi/2 ray rejected by covers_cam_ray"
             );
         }
     }

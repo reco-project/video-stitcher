@@ -246,3 +246,90 @@ fn fitted_viewports_render_white_across_lens_correction_and_aspects() {
     eprintln!("white GPU fitted viewports={checked}");
     assert!(checked >= 100);
 }
+
+#[test]
+#[cfg(feature = "gpu")]
+fn aligned_equirect_and_thin_cylinder_fits_render_without_gpu_border_holes() {
+    use crate::{
+        projection::{Cylinder, Equirectangular, FitMapRequest},
+        render::{planes::Nv12Planes, renderer::InputFormat},
+        stitch::{GpuExecutor, GpuExecutorConfig, test_support::gpu_or_skip},
+    };
+    let Some(gpu) = gpu_or_skip() else {
+        return;
+    };
+    let mut cases = Vec::new();
+    for lat_deg in [60.0_f64, 65.0, 75.0, 80.0, 85.0] {
+        cases.push((
+            format!("equirect_{lat_deg}_to_cyl"),
+            Calibration::new(
+                vec![Lens::flat(3840, 1280)],
+                Equirectangular {
+                    lon_min: -std::f64::consts::PI,
+                    lon_max: std::f64::consts::PI,
+                    lat_min: -lat_deg.to_radians(),
+                    lat_max: lat_deg.to_radians(),
+                },
+                Framing::default(),
+            ),
+            FitMapRequest::Cylinder,
+            Some(3840),
+            (640_u32, 216_u32),
+        ));
+    }
+    cases.push((
+        "thin_cyl_360_0025".to_string(),
+        Calibration::new(
+            vec![Lens::flat(3840, 64)],
+            Cylinder::symmetric_deg(360.0, 0.025),
+            Framing::default(),
+        ),
+        FitMapRequest::Cylinder,
+        Some(1024),
+        (640_u32, 64_u32),
+    ));
+    cases.push((
+        "thin_cyl_359_0065".to_string(),
+        Calibration::new(
+            vec![Lens::flat(3840, 64)],
+            Cylinder::symmetric_deg(359.0, 0.065),
+            Framing::default(),
+        ),
+        FitMapRequest::Cylinder,
+        Some(1024),
+        (640_u32, 64_u32),
+    ));
+    for (tag, cal, req, max_w, (sw, sh)) in cases {
+        let fit = cal
+            .fit_map(req, max_w)
+            .unwrap_or_else(|e| panic!("{tag}: fit_map failed: {e}"));
+        let size = ViewportSize {
+            width: fit.width,
+            height: fit.height,
+        };
+        let y = vec![235_u8; (sw * sh) as usize];
+        let uv = vec![128_u8; (sw * sh / 2) as usize];
+        let planes = [Nv12Planes::packed(sw, &y, &uv)];
+        let mut render = GpuExecutor::new(
+            gpu.clone(),
+            GpuExecutorConfig {
+                viewport_size: size.clone(),
+                ..GpuExecutorConfig::new(cal, vec![(sw, sh)], InputFormat::Nv12)
+            },
+        )
+        .unwrap();
+        render.set_output_chart_override(Some(fit.map)).unwrap();
+        let pixels = render.stitch(&planes, RenderPose::default()).unwrap();
+        let dark = pixels
+            .chunks_exact(4)
+            .filter(|p| p[..3].iter().any(|v| *v < 250))
+            .count();
+        assert_eq!(
+            dark,
+            0,
+            "{tag} rendered {dark} dark border pixels on {} / {} (fit={fit:?})",
+            gpu.gpu_name(),
+            gpu.backend_name()
+        );
+    }
+}
