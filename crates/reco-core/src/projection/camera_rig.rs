@@ -413,10 +413,102 @@ impl NormalizedKb4 {
 pub(crate) struct PreparedCamera {
     pub index: usize,
     pub r_world_to_cam: Matrix3<f64>,
-    #[allow(dead_code)]
     pub axis_world: Vector3<f64>,
     pub seam_bias_rad: f64,
     pub optics: NormalizedKb4,
+}
+
+/// Angular safety margin (radians) added to geodesic ball radii for conservative certification.
+const BALL_SAFETY_RAD: f64 = 2.0e-5;
+/// Normalized UV margin matching GPU/CPU boundary tolerance and optical-axis guard.
+const BALL_SAFETY_UV: f64 = 1.0e-5;
+
+impl PreparedCamera {
+    /// Exact analytic upper bound on `||D p_d(r)||_2` over `θ ∈ [a, b] ⊆ [0, max_theta]`.
+    ///
+    /// On `S²`, the radial and tangential singular values of `p_d(r)` are
+    /// `σ₁(θ) = θ_d'(θ)` and `σ₂(θ) = θ_d(θ) / sin(θ)`. Because `θ / sin(θ)` is
+    /// strictly increasing on `[0, π)` and every monomial `θ^(2m)` is monotone on `[a, b]`,
+    /// bounding positive/negative KB4 terms independently yields a closed-form upper bound.
+    #[inline]
+    fn lipschitz_band(&self, a: f64, b: f64) -> f64 {
+        let a2 = a * a;
+        let b2 = b * b;
+        let a4 = a2 * a2;
+        let b4 = b2 * b2;
+        let a6 = a4 * a2;
+        let b6 = b4 * b2;
+        let a8 = a4 * a4;
+        let b8 = b4 * b4;
+        let k = self.optics.scaled_distortion;
+        let poly_hi = |c: f64, lo: f64, hi: f64| if c >= 0.0 { c * hi } else { c * lo };
+        let deriv_hi = 1.0
+            + 3.0 * poly_hi(k[0], a2, b2)
+            + 5.0 * poly_hi(k[1], a4, b4)
+            + 7.0 * poly_hi(k[2], a6, b6)
+            + 9.0 * poly_hi(k[3], a8, b8);
+        let ratio_poly_hi = 1.0
+            + poly_hi(k[0], a2, b2)
+            + poly_hi(k[1], a4, b4)
+            + poly_hi(k[2], a6, b6)
+            + poly_hi(k[3], a8, b8);
+        let b_over_sin_b = if b < 1e-7 { 1.0 } else { b / b.sin() };
+        let tang_hi = b_over_sin_b * ratio_poly_hi;
+        deriv_hi.max(tang_hi).max(1.0)
+    }
+
+    /// Conservatively classify the closed geodesic ball `B(ray_world, rho)` against this camera.
+    #[inline]
+    pub(crate) fn classify_ball(&self, ray_world: Vector3<f64>, rho: f64) -> super::BallClass {
+        use super::BallClass;
+        let delta = rho + BALL_SAFETY_RAD;
+        // Fast back-hemisphere dot-product rejection (0 trig).
+        if self.optics.cos_max_theta > -0.99 {
+            let limit = self.optics.max_theta + delta;
+            if limit < std::f64::consts::PI && ray_world.dot(&self.axis_world) < limit.cos() {
+                return BallClass::Empty;
+            }
+        }
+        let rc = self.r_world_to_cam * ray_world;
+        let r_xy = rc.x.hypot(rc.y);
+        let theta = r_xy.atan2(-rc.z);
+        if !theta.is_finite()
+            || self.optics.max_theta <= 0.0
+            || theta - delta > self.optics.max_theta
+        {
+            return BallClass::Empty;
+        }
+        let b = theta + delta;
+        if b > self.optics.max_theta {
+            return BallClass::MixedSingle;
+        }
+        let a = (theta - delta).max(0.0);
+        let scale = if r_xy < 1e-12 {
+            0.0
+        } else {
+            kb4::theta_d(theta, &self.optics.scaled_distortion) / r_xy
+        };
+        let u = self.optics.cx + self.optics.fx * rc.x * scale;
+        let v = self.optics.cy - self.optics.fy * rc.y * scale;
+        let m = self.lipschitz_band(a, b);
+        let du = self.optics.fx * delta * m + BALL_SAFETY_UV;
+        let dv = self.optics.fy * delta * m + BALL_SAFETY_UV;
+        if u + du < 0.0 || u - du > 1.0 || v + dv < 0.0 || v - dv > 1.0 {
+            return BallClass::Empty;
+        }
+        // Guard against off-sensor principal points hitting CPU (`1e-12`) or GPU (`1e-7`)
+        // optical-axis scale-zero cutoffs inside the ball.
+        let pp_inside = (BALL_SAFETY_UV..=(1.0 - BALL_SAFETY_UV)).contains(&self.optics.cx)
+            && (BALL_SAFETY_UV..=(1.0 - BALL_SAFETY_UV)).contains(&self.optics.cy);
+        if !pp_inside && a <= 2.0e-7 {
+            return BallClass::MixedSingle;
+        }
+        if u - du >= 0.0 && u + du <= 1.0 && v - dv >= 0.0 && v + dv <= 1.0 {
+            BallClass::Full
+        } else {
+            BallClass::MixedSingle
+        }
+    }
 }
 
 /// One camera sample returned by weighted Voronoi evaluation on `S²`.
@@ -622,6 +714,27 @@ impl PreparedRig {
         })
     }
 
+    /// Conservatively classify the closed geodesic ball `B(ray_world, rho)` across the rig.
+    #[inline]
+    pub(crate) fn classify_ball(&self, ray_world: Vector3<f64>, rho: f64) -> super::BallClass {
+        use super::BallClass;
+        let mut mixed_count = 0_u8;
+        for cam in &self.cameras {
+            match cam.classify_ball(ray_world, rho) {
+                BallClass::Full => return BallClass::Full,
+                BallClass::MixedSingle | BallClass::MixedMulti => {
+                    mixed_count = mixed_count.saturating_add(1);
+                }
+                BallClass::Empty => {}
+            }
+        }
+        match mixed_count {
+            0 => BallClass::Empty,
+            1 => BallClass::MixedSingle,
+            _ => BallClass::MixedMulti,
+        }
+    }
+
     /// Build `Vec<(Box<dyn SurfaceMap>, BlendRule)>` for any [`SphericalMap`](super::spherical_map::SphericalMap).
     ///
     /// Each surface `i` returns `SurfaceUv { u, v, edge: seq_alpha_i }` where
@@ -719,6 +832,7 @@ impl PreparedCamera {
     ///
     /// Normalizes `ray_cam` first so `project_ray`'s `r_xy < 1e-12` branch matches
     /// [`PreparedRig::eval_ray`] and [`CameraRigSurfaceMap::sample_uv`] identically.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn covers_cam_ray(&self, ray_cam: Vector3<f64>) -> bool {
         // Fast-reject back-hemisphere rays when the lens domain stays within `< π/2`.
@@ -732,281 +846,6 @@ impl PreparedCamera {
             return false;
         }
         self.optics.project_ray(unit).is_some()
-    }
-
-    /// Certify that every ray on the 1D camera-frame segment `(1 - t) * a + t * b` (`t ∈ [0, 1]`)
-    /// projects strictly inside `[0, 1]²` and within `self.optics.max_theta`.
-    ///
-    /// When both endpoints lie in the forward hemisphere (`-a_z > 0` and `-b_z > 0`), pinhole
-    /// coordinates `(px(t), py(t)) = (x(t)/(-z(t)), y(t)/(-z(t)))` are a convex combination
-    /// `(1 - w(t)) * P_a + w(t) * P_b` with `w(t) ∈ [0, 1]`. Their exact extrema lie at the two
-    /// endpoints (eliminating `-z` dependency bloat) and `tan²(θ(t)) = ||P(t)||²` is bounded
-    /// above by `max(||P_a||², ||P_b||²)` by convexity.
-    #[inline]
-    pub(crate) fn covers_cam_segment(
-        &self,
-        a: [crate::projection::interval::Interval; 3],
-        b: [crate::projection::interval::Interval; 3],
-    ) -> bool {
-        use crate::projection::interval::Interval;
-        let hull = |u: Interval, v: Interval| Interval {
-            lo: u.lo.min(v.lo),
-            hi: u.hi.max(v.hi),
-        };
-        let fwd_a = a[2].scale(-1.0);
-        let fwd_b = b[2].scale(-1.0);
-        if !fwd_a.finite() || !fwd_b.finite() {
-            return false;
-        }
-        if fwd_a.lo <= 1e-6 || fwd_b.lo <= 1e-6 {
-            return self.covers_cam_ray_interval([
-                hull(a[0], b[0]),
-                hull(a[1], b[1]),
-                hull(a[2], b[2]),
-            ]);
-        }
-        let px_a = a[0] / fwd_a;
-        let py_a = a[1] / fwd_a;
-        let px_b = b[0] / fwd_b;
-        let py_b = b[1] / fwd_b;
-        if !px_a.finite() || !py_a.finite() || !px_b.finite() || !py_b.finite() {
-            return false;
-        }
-        let px = hull(px_a, px_b);
-        let py = hull(py_a, py_b);
-        let r2_a = px_a.square() + py_a.square();
-        let r2_b = px_b.square() + py_b.square();
-        let r2_lo = (px.square() + py.square()).lo;
-        let r2_hi = r2_a.hi.max(r2_b.hi);
-        if !r2_lo.is_finite() || !r2_hi.is_finite() || r2_lo > r2_hi {
-            return false;
-        }
-        let tan_theta = Interval::new(r2_lo.max(0.0).sqrt(), r2_hi.sqrt());
-        if !tan_theta.finite() {
-            return false;
-        }
-        let r_lo = tan_theta.lo.max(0.0);
-        let r_hi = tan_theta.hi;
-        let a_lo = r_lo.atan();
-        let a_hi = r_hi.atan();
-        let theta = Interval::new(a_lo, a_hi);
-        if !theta.finite() || theta.hi > self.optics.max_theta {
-            return false;
-        }
-        let theta_lo = theta.lo.max(0.0);
-        let theta_hi = theta.hi;
-        // Both CPU (`r_xy < 1e-12`) and GPU (`camera_rig.wgsl`: `r_xy <= 1e-7` in f32) zero the
-        // radial scale near the optical axis and evaluate `(cx, cy)` directly. Reject conservatively
-        // whenever any ray in the segment can enter that zone (with f32 rounding margin) and the
-        // principal point lies outside `[0, 1]²`.
-        const AXIS_SINGULARITY_THETA_GUARD: f64 = 1e-5;
-        if theta_lo <= AXIS_SINGULARITY_THETA_GUARD
-            && (!(0.0..=1.0).contains(&self.optics.cx) || !(0.0..=1.0).contains(&self.optics.cy))
-        {
-            return false;
-        }
-        if theta_hi >= std::f64::consts::FRAC_PI_2 - 1e-4 {
-            return self.covers_cam_ray_interval([
-                hull(a[0], b[0]),
-                hull(a[1], b[1]),
-                hull(a[2], b[2]),
-            ]);
-        }
-        let d = &self.optics.scaled_distortion;
-        let has_dist = d != &[0.0; 4];
-        let eval_q = |t_lo: f64,
-                      t_hi: f64,
-                      a_lo: f64,
-                      a_hi: f64,
-                      r_lo: f64,
-                      r_hi: f64|
-         -> (Interval, [Interval; 4]) {
-            // `theta / tan(theta) == atan(r) / r` is strictly decreasing on `[0, ∞)`:
-            // reuse `r = tan(theta)` and `atan(r)` directly without calling libm `tan()`.
-            let k_lo = if r_hi <= 1e-8 {
-                1.0
-            } else {
-                a_hi.next_down() / r_hi
-            };
-            let k_hi = if r_lo <= 1e-8 {
-                1.0
-            } else {
-                a_lo.next_up() / r_lo
-            };
-            let k = Interval::new(k_lo.next_down(), k_hi.next_up());
-            if !has_dist {
-                let z = Interval::point(0.0);
-                return (k, [z; 4]);
-            }
-            let t2 = Interval::new(t_lo * t_lo, t_hi * t_hi);
-            let t4 = t2.square();
-            let t6 = t4 * t2;
-            let t8 = t4.square();
-            let q = k
-                * (Interval::point(1.0)
-                    + t2.scale(d[0])
-                    + t4.scale(d[1])
-                    + t6.scale(d[2])
-                    + t8.scale(d[3]));
-            (q, [t2, t4, t6, t8])
-        };
-        let (q, [t2, t4, t6, t8]) = eval_q(theta_lo, theta_hi, a_lo, a_hi, r_lo, r_hi);
-        let ux_naive = px * q;
-        let vy_naive = py * q;
-        let u = ux_naive.scale(self.optics.fx).shift(self.optics.cx);
-        let v = vy_naive.scale(-self.optics.fy).shift(self.optics.cy);
-        let u_ok = u.inside(0.0, 1.0);
-        let v_ok = v.inside(0.0, 1.0);
-        if u_ok && v_ok {
-            return true;
-        }
-        // Centered-form + monotonicity refinement along the 1D pinhole segment
-        // `P(s) = P_m + s * ΔP` (`s ∈ [-0.5, 0.5]`): eliminates linear `px * q` / `py * q`
-        // dependency bloat near curved fisheye boundaries (exact endpoint hull whenever
-        // `du/ds` or `dv/ds` is sign-definite, quadratic `O(L²)` MVT convergence otherwise).
-        // Only refine axes that failed the naive interval check.
-        if r2_lo <= 1e-4 {
-            return false;
-        }
-        let dpx = px_b - px_a;
-        let dpy = py_b - py_a;
-        // `cos²(theta) == 1 / (1 + tan²(theta)) == 1 / (1 + r²)` (zero libm `cos()` calls).
-        let cos2_t = Interval::new(
-            1.0 / (1.0 + r2_hi).next_up(),
-            1.0 / (1.0 + r2_lo).next_down().max(1.0),
-        );
-        let f_prime = if !has_dist {
-            Interval::point(1.0)
-        } else {
-            Interval::point(1.0)
-                + t2.scale(3.0 * d[0])
-                + t4.scale(5.0 * d[1])
-                + t6.scale(7.0 * d[2])
-                + t8.scale(9.0 * d[3])
-        };
-        let two_dq_dr2 = (f_prime * cos2_t - q) / Interval::new(r2_lo, r2_hi);
-        let dot = px * dpx + py * dpy;
-        let dot_dq = dot * two_dq_dr2;
-
-        // Evaluate `q` over a tiny point-like `r2` interval using a single `atan()` call
-        // bounded conservatively by `d/dr atan(r) <= 1 / (1 + r_lo²)`.
-        let eval_point_q = |r2_e: Interval| -> Option<Interval> {
-            if !r2_e.finite() {
-                return None;
-            }
-            let r_e = r2_e.sqrt();
-            let re_lo = r_e.lo.max(0.0);
-            let re_hi = r_e.hi;
-            let (ae_lo, ae_hi) = if re_hi - re_lo <= 1e-6 {
-                let r_mid = 0.5 * (re_lo + re_hi);
-                let a_mid = r_mid.atan();
-                let half_dr = (re_hi - r_mid).max(r_mid - re_lo).next_up();
-                let denom_lo = (1.0 + (re_lo * re_lo).next_down().max(0.0))
-                    .next_down()
-                    .max(1.0);
-                let deriv_hi = (1.0 / denom_lo).next_up();
-                let delta = (half_dr * deriv_hi).next_up();
-                (
-                    (a_mid.next_down() - delta).max(0.0).next_down(),
-                    (a_mid.next_up() + delta).next_up(),
-                )
-            } else {
-                (re_lo.atan(), re_hi.atan())
-            };
-            let theta_e = Interval::new(ae_lo, ae_hi);
-            if !theta_e.finite() {
-                return None;
-            }
-            Some(eval_q(theta_e.lo.max(0.0), theta_e.hi, ae_lo, ae_hi, re_lo, re_hi).0)
-        };
-
-        let du_ds = if u_ok {
-            Interval::point(0.0)
-        } else {
-            dpx * q + px * dot_dq
-        };
-        let dv_ds = if v_ok {
-            Interval::point(0.0)
-        } else {
-            dpy * q + py * dot_dq
-        };
-        let u_mono = !u_ok && du_ds.finite() && (du_ds.lo >= 0.0 || du_ds.hi <= 0.0);
-        let v_mono = !v_ok && dv_ds.finite() && (dv_ds.lo >= 0.0 || dv_ds.hi <= 0.0);
-        let (q_a_opt, q_b_opt) = if u_mono || v_mono {
-            (eval_point_q(r2_a), eval_point_q(r2_b))
-        } else {
-            (None, None)
-        };
-        let need_mid_u = !u_ok && !u_mono;
-        let need_mid_v = !v_ok && !v_mono;
-        let (pmx, pmy, q_m_opt) = if need_mid_u || need_mid_v {
-            let pmx = (px_a + px_b).scale(0.5);
-            let pmy = (py_a + py_b).scale(0.5);
-            let Some(q_m) = eval_point_q(pmx.square() + pmy.square()) else {
-                return false;
-            };
-            (pmx, pmy, Some(q_m))
-        } else {
-            (Interval::point(0.0), Interval::point(0.0), None)
-        };
-        let half = Interval::new(-0.5, 0.5);
-        if !u_ok {
-            let ux_mv = if u_mono {
-                let (Some(qa), Some(qb)) = (q_a_opt, q_b_opt) else {
-                    return false;
-                };
-                hull(px_a * qa, px_b * qb)
-            } else {
-                let Some(q_m) = q_m_opt else {
-                    return false;
-                };
-                pmx * q_m + du_ds * half
-            };
-            if !ux_mv.finite() {
-                return false;
-            }
-            let ux = Interval {
-                lo: ux_naive.lo.max(ux_mv.lo),
-                hi: ux_naive.hi.min(ux_mv.hi),
-            };
-            if ux.lo > ux.hi
-                || !ux
-                    .scale(self.optics.fx)
-                    .shift(self.optics.cx)
-                    .inside(0.0, 1.0)
-            {
-                return false;
-            }
-        }
-        if !v_ok {
-            let vy_mv = if v_mono {
-                let (Some(qa), Some(qb)) = (q_a_opt, q_b_opt) else {
-                    return false;
-                };
-                hull(py_a * qa, py_b * qb)
-            } else {
-                let Some(q_m) = q_m_opt else {
-                    return false;
-                };
-                pmy * q_m + dv_ds * half
-            };
-            if !vy_mv.finite() {
-                return false;
-            }
-            let vy = Interval {
-                lo: vy_naive.lo.max(vy_mv.lo),
-                hi: vy_naive.hi.min(vy_mv.hi),
-            };
-            if vy.lo > vy.hi
-                || !vy
-                    .scale(-self.optics.fy)
-                    .shift(self.optics.cy)
-                    .inside(0.0, 1.0)
-            {
-                return false;
-            }
-        }
-        true
     }
 
     /// Certify that every camera-frame ray in `[cx, cy, cz]` projects strictly inside
@@ -1689,88 +1528,8 @@ mod tests {
     }
 
     #[test]
-    fn covers_cam_segment_centered_form_has_zero_false_positives() {
+    fn covers_cam_ray_interval_near_pi_over_2_rejects_uncovered_edge_ray() {
         use crate::projection::interval::Interval;
-
-        let lenses = [
-            Lens::fisheye(3840, 2160, 1800.0, 1800.0, 1920.0, 1080.0, [0.0; 4]),
-            Lens::fisheye(
-                3840,
-                2160,
-                1800.0,
-                1800.0,
-                1920.0,
-                1080.0,
-                [-0.04, 0.008, -0.001, 0.0002],
-            ),
-            Lens::fisheye(
-                1920,
-                1080,
-                900.0,
-                900.0,
-                980.0,
-                520.0,
-                [0.05, -0.02, 0.004, -0.0005],
-            ),
-            Lens::fisheye(
-                1920,
-                1080,
-                650.0,
-                650.0,
-                960.0,
-                540.0,
-                [-0.12, 0.03, -0.005, 0.0005],
-            ),
-        ];
-
-        let mut seed = 0xC0FE_BABE_u64;
-        let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            ((seed >> 32) as u32) as f64 / u32::MAX as f64
-        };
-
-        let mut accepted = 0_usize;
-        for lens in &lenses {
-            let rig = CameraRig::single().prepare(std::slice::from_ref(lens), &Framing::default());
-            let cam = &rig.cameras[0];
-            for _ in 0..4_000 {
-                let ax = (next() - 0.5) * 3.0;
-                let ay = (next() - 0.5) * 2.2;
-                let az = -0.2 - next() * 1.5;
-                let bx = (next() - 0.5) * 3.0;
-                let by = (next() - 0.5) * 2.2;
-                let bz = -0.2 - next() * 1.5;
-                let a = [
-                    Interval::point(ax),
-                    Interval::point(ay),
-                    Interval::point(az),
-                ];
-                let b = [
-                    Interval::point(bx),
-                    Interval::point(by),
-                    Interval::point(bz),
-                ];
-                if cam.covers_cam_segment(a, b) {
-                    accepted += 1;
-                    for k in 0..=64 {
-                        let t = k as f64 / 64.0;
-                        let ray = Vector3::new(
-                            ax + (bx - ax) * t,
-                            ay + (by - ay) * t,
-                            az + (bz - az) * t,
-                        );
-                        assert!(
-                            cam.covers_cam_ray(ray),
-                            "covers_cam_segment false positive at t={t} for ray={ray:?}"
-                        );
-                    }
-                }
-            }
-        }
-        assert!(
-            accepted > 1_000,
-            "expected substantial accepted segments, got {accepted}"
-        );
 
         // Near-pi/2 fallback must evaluate the KB4 polynomial in interval arithmetic so
         // 1-ULP rounding at the sensor edge cannot produce a false positive.

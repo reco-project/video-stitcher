@@ -1599,7 +1599,7 @@ mod tests {
         let start = RenderPose {
             yaw: 0.981_305_36,
             pitch: 0.030_894_96,
-            fov_degrees: 45.905_746,
+            fov_degrees: 45.0,
         };
         let mut probe = make_session();
         let mut init = PoseControl::default();

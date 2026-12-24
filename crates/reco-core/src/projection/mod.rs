@@ -80,13 +80,26 @@ impl SourceCorrespondence {
     }
 }
 
+/// Conservative classification of a geodesic ball `B(ray, rho)` on `S²` against
+/// an input surface or multi-camera rig.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BallClass {
+    /// Provably no unit ray in `B(ray, rho)` is covered.
+    Empty,
+    /// Exactly one camera/surface straddles `B(ray, rho)`.
+    MixedSingle,
+    /// Provably every unit ray in `B(ray, rho)` is covered by one camera/surface.
+    Full,
+    /// Two or more cameras straddle `B(ray, rho)` (seam cell eligible for sub-cell rescue).
+    MixedMulti,
+}
+
 /// Precomputed `S²` input evaluator collapsing `CameraRig` and mono [`SphericalMap`]
 /// surfaces behind one allocation-free interface.
 #[derive(Debug, Clone)]
 pub(crate) enum PreparedInput {
     CameraRig(PreparedRig),
     Mono {
-        raw: SphericalMap,
         map: spherical_map::PreparedMap,
         r_world_to_surface: Matrix3<f64>,
     },
@@ -103,7 +116,6 @@ impl PreparedInput {
                     .mono_map()
                     .expect("non-rig projection is mono");
                 Self::Mono {
-                    raw,
                     map: raw.prepare(1.0).expect("mono map prepares"),
                     r_world_to_surface: camera_rig::framing_world_to_rig(&cal.framing),
                 }
@@ -119,22 +131,36 @@ impl PreparedInput {
             Self::Mono {
                 map,
                 r_world_to_surface,
-                ..
             } => map.ray_to_uv(r_world_to_surface * ray_world).is_some(),
         }
     }
 
-    /// Whether a single camera/surface conservatively covers the entire world ray box.
+    /// Number of underlying source cameras (`1` for mono spherical inputs).
     #[inline]
-    pub(crate) fn covers_ray_interval(&self, ray_box: [interval::Interval; 3]) -> bool {
+    pub(crate) fn camera_count(&self) -> usize {
         match self {
-            Self::CameraRig(rig) => rig.cameras.iter().any(|c| c.covers_ray_interval(ray_box)),
+            Self::CameraRig(rig) => rig.cameras.len(),
+            Self::Mono { .. } => 1,
+        }
+    }
+
+    /// Conservatively classify the closed geodesic ball `B(ray_world, rho)` on `S²`.
+    #[inline]
+    pub(crate) fn classify_ball(&self, ray_world: Vector3<f64>, rho: f64) -> BallClass {
+        match self {
+            Self::CameraRig(rig) => rig.classify_ball(ray_world, rho),
             Self::Mono {
-                raw,
+                map,
                 r_world_to_surface,
                 ..
-            } => raw.covers_ray_interval(r_world_to_surface, ray_box),
+            } => map.classify_ball(r_world_to_surface * ray_world, rho),
         }
+    }
+
+    /// Whether a single camera/surface provably covers every unit ray in `B(ray_world, rho)`.
+    #[inline]
+    pub(crate) fn covers_ball(&self, ray_world: Vector3<f64>, rho: f64) -> bool {
+        self.classify_ball(ray_world, rho) == BallClass::Full
     }
 
     /// Unproject a normalized source UV `[u, v] ∈ [0, 1]²` from `camera` to a unit world ray.
