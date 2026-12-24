@@ -269,6 +269,17 @@ fn certify_pose_rect_status(
     pose: RenderPose,
     budget: usize,
 ) -> PoseCert {
+    certify_pose_rect_with_witness(input, aspect, pose, budget).0
+}
+
+/// Same as [`certify_pose_rect_status`], additionally returning a concrete unit world ray proven
+/// uncovered (`!input.covers_ray(ray)`) whenever the result is [`PoseCert::Uncovered`].
+fn certify_pose_rect_with_witness(
+    input: &PreparedInput,
+    aspect: f64,
+    pose: RenderPose,
+    budget: usize,
+) -> (PoseCert, Option<[f64; 3]>) {
     use super::interval::Interval;
     use super::spherical_map::PreparedMap;
 
@@ -281,11 +292,11 @@ fn certify_pose_rect_status(
         || !pose.fov_degrees.is_finite()
         || !(1.0..=178.0).contains(&pose.fov_degrees)
     {
-        return PoseCert::Uncovered;
+        return (PoseCert::Uncovered, None);
     }
     let chart = SphericalMap::Perspective(pose);
     let Some(prepared) = chart.prepare(aspect) else {
-        return PoseCert::Uncovered;
+        return (PoseCert::Uncovered, None);
     };
     let PreparedMap::Perspective {
         forward,
@@ -293,7 +304,19 @@ fn certify_pose_rect_status(
         up_scaled,
     } = prepared
     else {
-        return PoseCert::Uncovered;
+        return (PoseCert::Uncovered, None);
+    };
+
+    let verified_witness = |v: nalgebra::Vector3<f64>| -> Option<[f64; 3]> {
+        let n = v.norm();
+        if !n.is_finite() || n <= 1e-12 {
+            return None;
+        }
+        let unit = v / n;
+        (!input.covers_ray(unit)).then_some([unit.x, unit.y, unit.z])
+    };
+    let ndc_unit_ray = |pt: [f64; 2]| -> Option<[f64; 3]> {
+        verified_witness(forward + right_scaled * pt[0] + up_scaled * pt[1])
     };
 
     // Outward-rounded world ray interval over `[lo, hi]` using the precomputed basis.
@@ -318,7 +341,7 @@ fn certify_pose_rect_status(
         };
         // Fast O(1) full-rectangle certificate when the entire viewport fits in one box.
         if input.covers_ray_interval(world_ray_interval([-1.0, -1.0], [1.0, 1.0])) {
-            return PoseCert::Covered;
+            return (PoseCert::Covered, None);
         }
         // Reject enclosed interior polar/antipodal holes (e.g. 360° cylinder north pole).
         let (right, up, forward_unit) =
@@ -337,7 +360,7 @@ fn certify_pose_rect_status(
                 && ray_w.dot(&right).abs() <= z * tan_h
                 && ray_w.dot(&up).abs() <= z * tan_v;
             if inside && !input.covers_ray(ray_w) {
-                return PoseCert::Uncovered;
+                return (PoseCert::Uncovered, verified_witness(ray_w));
             }
         }
         for pt in [
@@ -352,7 +375,7 @@ fn certify_pose_rect_status(
             [1.0, 0.0],
         ] {
             if !sample_any(pt) {
-                return PoseCert::Uncovered;
+                return (PoseCert::Uncovered, ndc_unit_ray(pt));
             }
         }
         let mut stack = [([0.0; 2], [0.0; 2], 0_u32); 64];
@@ -366,7 +389,7 @@ fn certify_pose_rect_status(
             len -= 1;
             let (a, b, depth) = stack[len];
             if work == budget {
-                return PoseCert::BudgetExhausted;
+                return (PoseCert::BudgetExhausted, None);
             }
             work += 1;
             if input.covers_ray_interval(world_ray_interval(a, b)) {
@@ -374,10 +397,10 @@ fn certify_pose_rect_status(
             }
             let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
             if !sample_any(mid) {
-                return PoseCert::Uncovered;
+                return (PoseCert::Uncovered, ndc_unit_ray(mid));
             }
             if depth >= 40 {
-                return PoseCert::BudgetExhausted;
+                return (PoseCert::BudgetExhausted, None);
             }
             let axis = usize::from(b[1] - a[1] > b[0] - a[0]);
             let middle = (a[axis] + b[axis]) * 0.5;
@@ -389,15 +412,15 @@ fn certify_pose_rect_status(
             stack[len + 1] = (a, end, depth + 1);
             len += 2;
         }
-        return PoseCert::Covered;
+        return (PoseCert::Covered, None);
     }
 
     let PreparedInput::CameraRig(rig) = input else {
-        return PoseCert::Uncovered;
+        return (PoseCert::Uncovered, None);
     };
     let cam_count = rig.cameras.len();
     if cam_count == 0 {
-        return PoseCert::Uncovered;
+        return (PoseCert::Uncovered, None);
     }
 
     // Fast path for rigs up to 64 cameras (all practical rigs): pre-compose each camera's
@@ -526,7 +549,7 @@ fn certify_pose_rect_status(
             Covered,
             SeamCrosses,
             BudgetCap,
-            UncoveredPose,
+            UncoveredPose([f64; 2]),
         }
         let certify_single_cam_edges =
             |idx: usize, lo: [f64; 2], hi: [f64; 2], work: &mut usize| -> EdgeCert {
@@ -548,7 +571,7 @@ fn certify_pose_rect_status(
                     let ray_cam = b.fwd + b.right * pt[0] + b.up * pt[1];
                     if !cam.covers_cam_ray(ray_cam) {
                         return if cam_mask(pt) == 0 {
-                            EdgeCert::UncoveredPose
+                            EdgeCert::UncoveredPose(pt)
                         } else {
                             EdgeCert::SeamCrosses
                         };
@@ -580,7 +603,7 @@ fn certify_pose_rect_status(
                     let ray_cam = b.fwd + b.right * mid[0] + b.up * mid[1];
                     if !cam.covers_cam_ray(ray_cam) {
                         return if cam_mask(mid) == 0 {
-                            EdgeCert::UncoveredPose
+                            EdgeCert::UncoveredPose(mid)
                         } else {
                             EdgeCert::SeamCrosses
                         };
@@ -604,25 +627,25 @@ fn certify_pose_rect_status(
         if m00 == 0 {
             #[cfg(test)]
             record_certify_call(true, 0, false);
-            return PoseCert::Uncovered;
+            return (PoseCert::Uncovered, ndc_unit_ray([-1.0, -1.0]));
         }
         let m10 = cam_mask([1.0, -1.0]);
         if m10 == 0 {
             #[cfg(test)]
             record_certify_call(true, 0, false);
-            return PoseCert::Uncovered;
+            return (PoseCert::Uncovered, ndc_unit_ray([1.0, -1.0]));
         }
         let m01 = cam_mask([-1.0, 1.0]);
         if m01 == 0 {
             #[cfg(test)]
             record_certify_call(true, 0, false);
-            return PoseCert::Uncovered;
+            return (PoseCert::Uncovered, ndc_unit_ray([-1.0, 1.0]));
         }
         let m11 = cam_mask([1.0, 1.0]);
         if m11 == 0 {
             #[cfg(test)]
             record_certify_call(true, 0, false);
-            return PoseCert::Uncovered;
+            return (PoseCert::Uncovered, ndc_unit_ray([1.0, 1.0]));
         }
 
         // O(1) fast path when a single camera certifies the entire viewport.
@@ -630,7 +653,7 @@ fn certify_pose_rect_status(
         if root_common != 0 && covers_box_with_mask([-1.0, -1.0], [1.0, 1.0], root_common) {
             #[cfg(test)]
             record_certify_call(false, 1, false);
-            return PoseCert::Covered;
+            return (PoseCert::Covered, None);
         }
 
         // Probe center + perimeter points to fail fast on curved horizons and stereo V-notches.
@@ -660,7 +683,7 @@ fn certify_pose_rect_status(
             if cam_mask(pt) == 0 {
                 #[cfg(test)]
                 record_certify_call(true, 0, false);
-                return PoseCert::Uncovered;
+                return (PoseCert::Uncovered, ndc_unit_ray(pt));
             }
         }
 
@@ -674,7 +697,7 @@ fn certify_pose_rect_status(
             if work == budget {
                 #[cfg(test)]
                 record_certify_call(false, work, true);
-                return PoseCert::BudgetExhausted;
+                return (PoseCert::BudgetExhausted, None);
             }
             work += 1;
 
@@ -695,10 +718,10 @@ fn certify_pose_rect_status(
                             certified = true;
                             break;
                         }
-                        EdgeCert::UncoveredPose => {
+                        EdgeCert::UncoveredPose(pt) => {
                             #[cfg(test)]
                             record_certify_call(false, work, false);
-                            return PoseCert::Uncovered;
+                            return (PoseCert::Uncovered, ndc_unit_ray(pt));
                         }
                         EdgeCert::BudgetCap => {
                             skip_1d |= 1_u64 << idx;
@@ -713,7 +736,7 @@ fn certify_pose_rect_status(
             if depth >= 40 {
                 #[cfg(test)]
                 record_certify_call(false, work, true);
-                return PoseCert::BudgetExhausted;
+                return (PoseCert::BudgetExhausted, None);
             }
 
             // Prefer splitting across a multi-camera seam axis before subdividing along it.
@@ -743,13 +766,13 @@ fn certify_pose_rect_status(
                 if mb == 0 {
                     #[cfg(test)]
                     record_certify_call(false, work, false);
-                    return PoseCert::Uncovered;
+                    return (PoseCert::Uncovered, ndc_unit_ray([mx, lo[1]]));
                 }
                 let mt = cam_mask([mx, hi[1]]);
                 if mt == 0 {
                     #[cfg(test)]
                     record_certify_call(false, work, false);
-                    return PoseCert::Uncovered;
+                    return (PoseCert::Uncovered, ndc_unit_ray([mx, hi[1]]));
                 }
                 stack[len] = ([mx, lo[1]], hi, depth + 1, mb, c10, mt, c11, skip_1d);
                 stack[len + 1] = (lo, [mx, hi[1]], depth + 1, c00, mb, c01, mt, skip_1d);
@@ -759,13 +782,13 @@ fn certify_pose_rect_status(
                 if ml == 0 {
                     #[cfg(test)]
                     record_certify_call(false, work, false);
-                    return PoseCert::Uncovered;
+                    return (PoseCert::Uncovered, ndc_unit_ray([lo[0], my]));
                 }
                 let mr = cam_mask([hi[0], my]);
                 if mr == 0 {
                     #[cfg(test)]
                     record_certify_call(false, work, false);
-                    return PoseCert::Uncovered;
+                    return (PoseCert::Uncovered, ndc_unit_ray([hi[0], my]));
                 }
                 stack[len] = ([lo[0], my], hi, depth + 1, ml, mr, c01, c11, skip_1d);
                 stack[len + 1] = (lo, [hi[0], my], depth + 1, c00, c10, ml, mr, skip_1d);
@@ -774,7 +797,7 @@ fn certify_pose_rect_status(
         }
         #[cfg(test)]
         record_certify_call(false, work, false);
-        return PoseCert::Covered;
+        return (PoseCert::Covered, None);
     }
 
     // General fallback for synthetic rigs with >64 cameras.
@@ -791,7 +814,7 @@ fn certify_pose_rect_status(
         len -= 1;
         let (lo, hi, depth) = stack[len];
         if work == budget {
-            return PoseCert::BudgetExhausted;
+            return (PoseCert::BudgetExhausted, None);
         }
         work += 1;
         if input.covers_ray_interval(world_ray_interval(lo, hi)) {
@@ -800,11 +823,11 @@ fn certify_pose_rect_status(
         let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
         for p in [lo, hi, [lo[0], hi[1]], [hi[0], lo[1]], mid] {
             if !sample_any(p) {
-                return PoseCert::Uncovered;
+                return (PoseCert::Uncovered, ndc_unit_ray(p));
             }
         }
         if depth >= 40 {
-            return PoseCert::BudgetExhausted;
+            return (PoseCert::BudgetExhausted, None);
         }
         let axis = usize::from(hi[1] - lo[1] > hi[0] - lo[0]);
         let middle = (lo[axis] + hi[axis]) * 0.5;
@@ -816,7 +839,7 @@ fn certify_pose_rect_status(
         stack[len + 1] = (lo, end, depth + 1);
         len += 2;
     }
-    PoseCert::Covered
+    (PoseCert::Covered, None)
 }
 
 #[cfg(test)]
