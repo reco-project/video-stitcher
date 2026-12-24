@@ -385,6 +385,10 @@ pub(crate) enum PreparedMap {
         u_max: f64,
         v_min: f64,
         v_max: f64,
+        lon_min: f64,
+        lon_max: f64,
+        lip_min: f64,
+        lip_max: f64,
     },
     Equirectangular(Equirectangular),
     Cylinder(Cylinder),
@@ -411,6 +415,7 @@ impl PreparedMap {
                 u_max,
                 v_min,
                 v_max,
+                ..
             } => {
                 let u = 0.5 * ((1.0 - ndc[0]) * u_min + (1.0 + ndc[0]) * u_max);
                 let v = 0.5 * ((1.0 - ndc[1]) * v_min + (1.0 + ndc[1]) * v_max);
@@ -448,6 +453,7 @@ impl PreparedMap {
                 u_max,
                 v_min,
                 v_max,
+                ..
             } => {
                 let ray_p = Vector3::new(
                     ray.x,
@@ -461,6 +467,100 @@ impl PreparedMap {
             }
             Self::Equirectangular(e) => e.ray_to_uv(ray),
             Self::Cylinder(c) => c.ray_to_uv(ray),
+        }
+    }
+
+    /// Conservatively classify the closed geodesic ball `B(ray, rho)` on `S²` against
+    /// this mono surface (`Perspective` output charts always return `Empty`).
+    #[inline]
+    pub(crate) fn classify_ball(&self, ray: Vector3<f64>, rho: f64) -> super::BallClass {
+        use super::BallClass;
+        use std::f64::consts::{FRAC_PI_2, PI};
+        const SAFETY_RAD: f64 = 2.0e-5;
+
+        let delta = rho + SAFETY_RAD;
+        match *self {
+            Self::Perspective { .. } => BallClass::Empty,
+            Self::Cylinder(c) => {
+                let full_360 = c.lon_min <= -PI + 1e-12 && c.lon_max >= PI - 1e-12;
+                classify_lat_lon_ball(
+                    ray,
+                    delta,
+                    c.lon_min,
+                    c.lon_max,
+                    c.v_min.atan(),
+                    c.v_max.atan(),
+                    full_360,
+                    false,
+                    false,
+                )
+            }
+            Self::Equirectangular(e) => {
+                let full_360 = e.lon_min <= -PI + 1e-12 && e.lon_max >= PI - 1e-12;
+                classify_lat_lon_ball(
+                    ray,
+                    delta,
+                    e.lon_min,
+                    e.lon_max,
+                    e.lat_min,
+                    e.lat_max,
+                    full_360,
+                    full_360 && e.lat_max >= FRAC_PI_2 - 1e-9,
+                    full_360 && e.lat_min <= -FRAC_PI_2 + 1e-9,
+                )
+            }
+            Self::Panini {
+                d,
+                sin_pitch,
+                cos_pitch,
+                v_min,
+                v_max,
+                lon_min,
+                lon_max,
+                lip_min,
+                lip_max,
+                ..
+            } => {
+                // Reuse the exact `Rx(-axis_pitch)` transform from `ray_to_uv`.
+                let r = Vector3::new(
+                    ray.x,
+                    cos_pitch * ray.y + sin_pitch * ray.z,
+                    -sin_pitch * ray.y + cos_pitch * ray.z,
+                );
+                let lat = r.y.clamp(-1.0, 1.0).asin();
+                let pole_dist = FRAC_PI_2 - lat.abs();
+                let lon = r.x.atan2(-r.z);
+                let d_lon_min = dist_to_meridian(r, lon_min);
+                let d_lon_max = dist_to_meridian(r, lon_max);
+                if pole_dist > delta
+                    && (lon < lon_min || lon > lon_max)
+                    && d_lon_min > delta
+                    && d_lon_max > delta
+                {
+                    return BallClass::Empty;
+                }
+                let r_h = r.x.hypot(-r.z);
+                let denom = d * r_h - r.z;
+                let chord = 2.0 * (0.5 * delta).sin();
+                let g_hi = v_max * denom - (d + 1.0) * r.y;
+                let g_lo = (d + 1.0) * r.y - v_min * denom;
+                if denom > 0.0 && (g_hi < -lip_max * chord || g_lo < -lip_min * chord) {
+                    return BallClass::Empty;
+                }
+                if pole_dist > delta
+                    && lon >= lon_min
+                    && lon <= lon_max
+                    && d_lon_min >= delta
+                    && d_lon_max >= delta
+                    && denom > 1e-6
+                    && g_hi >= lip_max * chord
+                    && g_lo >= lip_min * chord
+                {
+                    BallClass::Full
+                } else {
+                    BallClass::MixedSingle
+                }
+            }
         }
     }
 
@@ -497,6 +597,8 @@ impl SphericalMap {
             }
             Self::Panini(p) => {
                 let (sin_pitch, cos_pitch) = p.axis_pitch.sin_cos();
+                let r_lo = panini_unproject(p.u_min, 0.0, p.d)?;
+                let r_hi = panini_unproject(p.u_max, 0.0, p.d)?;
                 Some(PreparedMap::Panini {
                     d: p.d,
                     sin_pitch,
@@ -505,6 +607,10 @@ impl SphericalMap {
                     u_max: p.u_max,
                     v_min: p.v_min,
                     v_max: p.v_max,
+                    lon_min: r_lo.x.atan2(-r_lo.z),
+                    lon_max: r_hi.x.atan2(-r_hi.z),
+                    lip_min: (p.d + 1.0) * (p.v_min * p.v_min + 1.0).sqrt(),
+                    lip_max: (p.d + 1.0) * (p.v_max * p.v_max + 1.0).sqrt(),
                 })
             }
             Self::Equirectangular(e) => Some(PreparedMap::Equirectangular(e)),
@@ -901,6 +1007,70 @@ impl crate::stitch::SurfaceMap for MonoSurfaceMap {
 }
 
 // ---- Math Primitives ----
+
+/// Exact geodesic distance on `S²` from unit ray `r` to the closed meridian half-circle
+/// `{lon = lon0, lat ∈ [-π/2, π/2]}`.
+#[inline]
+fn dist_to_meridian(r: Vector3<f64>, lon0: f64) -> f64 {
+    let (s0, c0) = lon0.sin_cos();
+    let a = r.x * s0 - r.z * c0;
+    if a >= 0.0 {
+        (r.x * c0 + r.z * s0).abs().min(1.0).asin()
+    } else {
+        std::f64::consts::FRAC_PI_2 - r.y.abs().min(1.0).asin()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn classify_lat_lon_ball(
+    r: Vector3<f64>,
+    delta: f64,
+    lon_min: f64,
+    lon_max: f64,
+    lat_min: f64,
+    lat_max: f64,
+    full_360: bool,
+    covers_north_pole: bool,
+    covers_south_pole: bool,
+) -> super::BallClass {
+    use super::BallClass;
+    let lat = r.y.clamp(-1.0, 1.0).asin();
+    if lat + delta < lat_min || lat - delta > lat_max {
+        return BallClass::Empty;
+    }
+    let pole_dist = std::f64::consts::FRAC_PI_2 - lat.abs();
+    if !full_360 && pole_dist > delta {
+        let lon = r.x.atan2(-r.z);
+        if (lon < lon_min || lon > lon_max)
+            && dist_to_meridian(r, lon_min) > delta
+            && dist_to_meridian(r, lon_max) > delta
+        {
+            return BallClass::Empty;
+        }
+    }
+    if (!covers_south_pole && lat - delta < lat_min)
+        || (!covers_north_pole && lat + delta > lat_max)
+    {
+        return BallClass::MixedSingle;
+    }
+    if full_360 {
+        return BallClass::Full;
+    }
+    if pole_dist <= delta {
+        return BallClass::MixedSingle;
+    }
+    let lon = r.x.atan2(-r.z);
+    if lon >= lon_min
+        && lon <= lon_max
+        && dist_to_meridian(r, lon_min) >= delta
+        && dist_to_meridian(r, lon_max) >= delta
+    {
+        BallClass::Full
+    } else {
+        BallClass::MixedSingle
+    }
+}
 
 fn trig_intervals(lo: f64, hi: f64) -> (Interval, Interval) {
     use std::f64::consts::{FRAC_PI_2, PI};

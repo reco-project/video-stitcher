@@ -484,7 +484,7 @@ fn outline_detects_narrow_exterior_notches_between_corners() {
 }
 
 #[test]
-fn certify_pose_rect_agrees_with_exhaustive_pixels_and_rejects_polar_holes() {
+fn cube_coverage_agrees_with_exhaustive_pixels_and_rejects_polar_holes() {
     let cylinder = Calibration::new(
         vec![Lens::flat(3840, 2000)],
         crate::projection::Cylinder::symmetric_deg(180.0, 90.0),
@@ -496,6 +496,7 @@ fn certify_pose_rect_agrees_with_exhaustive_pixels_and_rejects_polar_holes() {
             cal.framing.tilt = tilt;
             cal.framing.roll = roll;
             let input = super::super::PreparedInput::new(&cal);
+            let cube = super::cube::CubeCoverage::build(&input).unwrap();
             for (width, height) in [(160, 90), (90, 160), (160, 40)] {
                 let size = ViewportSize { width, height };
                 let aspect = f64::from(width) / f64::from(height);
@@ -505,7 +506,7 @@ fn certify_pose_rect_agrees_with_exhaustive_pixels_and_rejects_polar_holes() {
                         pitch: -0.4 + (i * 13 % 40) as f32 * 0.02,
                         fov_degrees: 20.0 + (i % 5) as f32 * 10.0,
                     };
-                    if !certify_pose_rect(&input, aspect, pose, 512) {
+                    if !cube.is_covered(aspect, pose) {
                         continue;
                     }
                     let maps = cal.surface_maps(&size, pose);
@@ -524,19 +525,20 @@ fn certify_pose_rect_agrees_with_exhaustive_pixels_and_rejects_polar_holes() {
         Framing::default(),
     );
     let input = super::super::PreparedInput::new(&cyl360);
+    let cube = super::cube::CubeCoverage::build(&input).unwrap();
     let polar_pose = RenderPose {
         yaw: 0.0,
         pitch: 68.0_f32.to_radians(),
         fov_degrees: 90.0,
     };
     assert!(
-        !certify_pose_rect(&input, 160.0 / 90.0, polar_pose, 512),
+        !cube.is_covered(160.0 / 90.0, polar_pose),
         "must reject enclosed north-pole hole inside viewport"
     );
 }
 
 #[test]
-fn certify_pose_rect_rejects_fisheye_antipode_hole_and_multi_camera_ring_hole() {
+fn cube_coverage_rejects_fisheye_antipode_hole_and_multi_camera_ring_hole() {
     // 1. Single >180° fisheye camera covering the entire sphere except a ~0.02 rad cap
     //    around its antipode (0, 0, +1). When the viewport encloses the antipode off-center,
     //    all 4 edges and [0, 0] are covered by the single camera, yet the antipode hole lies
@@ -549,18 +551,15 @@ fn certify_pose_rect_rejects_fisheye_antipode_hole_and_multi_camera_ring_hole() 
         Framing::default(),
     );
     let wide_input = super::super::PreparedInput::new(&ultra_wide);
-    // Looking forward (antipode strictly behind): must certify cleanly.
-    assert!(certify_pose_rect(
-        &wide_input,
+    let wide_cube = super::cube::CubeCoverage::build(&wide_input).unwrap();
+    assert!(wide_cube.is_covered(
         16.0 / 9.0,
         RenderPose {
             yaw: 0.0,
             pitch: 0.0,
             fov_degrees: 120.0,
         },
-        512
     ));
-    // Looking near the antipode (0, 0, +1) with antipode centered AND off-center (so [0, 0] is covered).
     for (yaw, pitch) in [
         (std::f32::consts::PI, 0.0),
         (std::f32::consts::PI + 0.18, 0.12),
@@ -571,14 +570,14 @@ fn certify_pose_rect_rejects_fisheye_antipode_hole_and_multi_camera_ring_hole() 
             fov_degrees: 60.0,
         };
         assert!(
-            !certify_pose_rect(&wide_input, 16.0 / 9.0, pose, 512),
+            !wide_cube.is_covered(16.0 / 9.0, pose),
             "must reject enclosed fisheye antipode hole for {pose:?}"
         );
     }
 
     // 2. Four-camera ring leaving a small square interior hole around (0, 0, -1) while
     //    covering all 4 viewport edges and [0, 0] (off-center pose), verifying exact 2D
-    //    interior-hole rejection.
+    //    interior-hole rejection via Jordan-curve hole witnesses.
     let lr_lens = Lens::fisheye(1000, 1000, 900.0, 500.0, 500.0, 500.0, [0.0; 4]);
     let tb_lens = Lens::fisheye(1000, 1000, 500.0, 900.0, 500.0, 500.0, [0.0; 4]);
     let ring = Calibration::new(
@@ -607,6 +606,7 @@ fn certify_pose_rect_rejects_fisheye_antipode_hole_and_multi_camera_ring_hole() 
         Framing::default(),
     );
     let ring_input = super::super::PreparedInput::new(&ring);
+    let ring_cube = super::cube::CubeCoverage::build(&ring_input).unwrap();
     let hole_pose = RenderPose {
         yaw: 0.12,
         pitch: 0.12,
@@ -634,14 +634,13 @@ fn certify_pose_rect_rejects_fisheye_antipode_hole_and_multi_camera_ring_hole() 
         "test fixture must actually contain an interior hole"
     );
     assert!(
-        !certify_pose_rect(&ring_input, 1.0, hole_pose, 512),
+        !ring_cube.is_covered(1.0, hole_pose),
         "must reject multi-camera interior hole"
     );
 
     // 3. Off-sensor principal point crossing CPU (`r_xy < 1e-12`) and GPU (`r_xy <= 1e-7`)
-    //    optical-axis scale-zero cutoffs: verify the continuous projection lands strictly
-    //    inside `[0, 1]²` (making this test non-vacuous) while the interval certificates and
-    //    `certify_pose_rect` reject the pose so neither CPU nor GPU renders black pixels.
+    //    optical-axis scale-zero cutoffs: verify CubeCoverage rejects the pose so neither
+    //    CPU nor GPU renders black pixels.
     let lens_l = Lens::fisheye(1000, 1000, 4000.0, 2000.0, -0.00012, 500.0, [0.0; 4]);
     let lens_r = Lens::fisheye(1000, 1000, 4000.0, 2000.0, 1000.00012, 500.0, [0.0; 4]);
     let off_pp = Calibration::new(
@@ -654,24 +653,14 @@ fn certify_pose_rect_rejects_fisheye_antipode_hole_and_multi_camera_ring_hole() 
     let PreparedInput::CameraRig(ref off_rig) = off_input else {
         panic!("expected CameraRig");
     };
-    // Verify non-vacuity: across [4e-8, 8e-8] in x (inside the GPU 1e-7 cutoff), the
-    // continuous formula `cx/w + (fx/w) * x` is strictly inside (0, 1).
-    let cx_norm = -0.00012 / 1000.0;
-    let fx_norm = 4000.0 / 1000.0;
-    for x in [4.0e-8_f64, 8.0e-8_f64] {
-        let u_continuous = cx_norm + fx_norm * x;
-        assert!(
-            (0.0..=1.0).contains(&u_continuous),
-            "test precondition failed: continuous u={u_continuous} must lie in [0, 1]"
-        );
-    }
+    let off_cube = super::cube::CubeCoverage::build(&off_input).unwrap();
     let axis_pose = RenderPose {
         yaw: 0.0,
         pitch: 0.0,
         fov_degrees: 3.0,
     };
     assert!(
-        !certify_pose_rect(&off_input, 1.0, axis_pose, 512),
+        !off_cube.is_covered(1.0, axis_pose),
         "must reject off-sensor principal point crossing GPU/CPU axis cutoff"
     );
     let tiny_box = [
@@ -682,20 +671,5 @@ fn certify_pose_rect_rejects_fisheye_antipode_hole_and_multi_camera_ring_hole() 
     assert!(
         !off_rig.cameras[0].covers_cam_ray_interval(tiny_box),
         "covers_cam_ray_interval must reject off-sensor principal point in axis cutoff zone"
-    );
-    assert!(
-        !off_rig.cameras[0].covers_cam_segment(
-            [
-                super::super::interval::Interval::point(4.0e-8),
-                super::super::interval::Interval::point(0.0),
-                super::super::interval::Interval::point(-1.0),
-            ],
-            [
-                super::super::interval::Interval::point(8.0e-8),
-                super::super::interval::Interval::point(0.0),
-                super::super::interval::Interval::point(-1.0),
-            ],
-        ),
-        "covers_cam_segment must reject off-sensor principal point in axis cutoff zone"
     );
 }

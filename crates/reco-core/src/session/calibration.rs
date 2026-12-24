@@ -21,13 +21,11 @@ fn render_pose_bits(p: RenderPose) -> [u32; 3] {
 
 /// Bit-exact cache of the most recent constrained-look pose resolution on a `Session`.
 ///
-/// Keyed by `(coverage_revision, lut_generation)` so any calibration geometry edit,
-/// viewport aspect change, coverage install/rebuild, output chart override, or lazy
-/// LUT cell promotion invalidates it automatically.
+/// Keyed by `coverage_revision` so any calibration geometry edit, viewport aspect change,
+/// coverage install/rebuild, or output chart override invalidates it automatically.
 #[derive(Clone, Copy)]
 pub(crate) struct ConstrainedPoseCache {
     coverage_revision: u64,
-    lut_generation: u64,
     previous_bits: [u32; 3],
     requested_bits: [u32; 3],
     accepted: RenderPose,
@@ -219,12 +217,10 @@ impl Session {
         }
         self.prepare_coverage()?;
         let ctrl = self.coverage_motion.as_ref().expect("prepared coverage");
-        let lut_gen_before = ctrl.lut_generation();
         let previous_bits = render_pose_bits(previous);
         let requested_bits = render_pose_bits(requested);
         if let Some(cached) = self.last_constrained_pose
             && cached.coverage_revision == self.coverage_revision
-            && cached.lut_generation == lut_gen_before
             && cached.previous_bits == previous_bits
             && cached.requested_bits == requested_bits
         {
@@ -233,15 +229,12 @@ impl Session {
         let accepted = ctrl
             .constrain(previous, requested)
             .map_err(SessionError::Config)?;
-        let lut_gen_after = ctrl.lut_generation();
-        self.last_constrained_pose =
-            (lut_gen_after == lut_gen_before).then_some(ConstrainedPoseCache {
-                coverage_revision: self.coverage_revision,
-                lut_generation: lut_gen_after,
-                previous_bits,
-                requested_bits,
-                accepted,
-            });
+        self.last_constrained_pose = Some(ConstrainedPoseCache {
+            coverage_revision: self.coverage_revision,
+            previous_bits,
+            requested_bits,
+            accepted,
+        });
         Ok(accepted)
     }
 
