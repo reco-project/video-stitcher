@@ -774,10 +774,10 @@ impl PreparedCamera {
         }
         let px = hull(px_a, px_b);
         let py = hull(py_a, py_b);
+        let r2_a = px_a.square() + py_a.square();
+        let r2_b = px_b.square() + py_b.square();
         let r2_lo = (px.square() + py.square()).lo;
-        let r2_hi = (px_a.square() + py_a.square())
-            .hi
-            .max((px_b.square() + py_b.square()).hi);
+        let r2_hi = r2_a.hi.max(r2_b.hi);
         if !r2_lo.is_finite() || !r2_hi.is_finite() || r2_lo > r2_hi {
             return false;
         }
@@ -785,7 +785,11 @@ impl PreparedCamera {
         if !tan_theta.finite() {
             return false;
         }
-        let theta = tan_theta.atan();
+        let r_lo = tan_theta.lo.max(0.0);
+        let r_hi = tan_theta.hi;
+        let a_lo = r_lo.atan();
+        let a_hi = r_hi.atan();
+        let theta = Interval::new(a_lo, a_hi);
         if !theta.finite() || theta.hi > self.optics.max_theta {
             return false;
         }
@@ -808,28 +812,201 @@ impl PreparedCamera {
                 hull(a[2], b[2]),
             ]);
         }
-        let theta_over_tan = |t: f64| -> f64 { if t <= 1e-8 { 1.0 } else { t / t.tan() } };
-        let k = Interval::new(
-            theta_over_tan(theta_hi).next_down(),
-            theta_over_tan(theta_lo).next_up(),
-        );
         let d = &self.optics.scaled_distortion;
-        let q = if d == &[0.0; 4] {
-            k
-        } else {
-            let t2 = Interval::new(theta_lo * theta_lo, theta_hi * theta_hi);
+        let has_dist = d != &[0.0; 4];
+        let eval_q = |t_lo: f64,
+                      t_hi: f64,
+                      a_lo: f64,
+                      a_hi: f64,
+                      r_lo: f64,
+                      r_hi: f64|
+         -> (Interval, [Interval; 4]) {
+            // `theta / tan(theta) == atan(r) / r` is strictly decreasing on `[0, ∞)`:
+            // reuse `r = tan(theta)` and `atan(r)` directly without calling libm `tan()`.
+            let k_lo = if r_hi <= 1e-8 {
+                1.0
+            } else {
+                a_hi.next_down() / r_hi
+            };
+            let k_hi = if r_lo <= 1e-8 {
+                1.0
+            } else {
+                a_lo.next_up() / r_lo
+            };
+            let k = Interval::new(k_lo.next_down(), k_hi.next_up());
+            if !has_dist {
+                let z = Interval::point(0.0);
+                return (k, [z; 4]);
+            }
+            let t2 = Interval::new(t_lo * t_lo, t_hi * t_hi);
             let t4 = t2.square();
             let t6 = t4 * t2;
             let t8 = t4.square();
-            k * (Interval::point(1.0)
-                + t2.scale(d[0])
-                + t4.scale(d[1])
-                + t6.scale(d[2])
-                + t8.scale(d[3]))
+            let q = k
+                * (Interval::point(1.0)
+                    + t2.scale(d[0])
+                    + t4.scale(d[1])
+                    + t6.scale(d[2])
+                    + t8.scale(d[3]));
+            (q, [t2, t4, t6, t8])
         };
-        let u = (px * q).scale(self.optics.fx).shift(self.optics.cx);
-        let v = (py * q).scale(-self.optics.fy).shift(self.optics.cy);
-        u.inside(0.0, 1.0) && v.inside(0.0, 1.0)
+        let (q, [t2, t4, t6, t8]) = eval_q(theta_lo, theta_hi, a_lo, a_hi, r_lo, r_hi);
+        let ux_naive = px * q;
+        let vy_naive = py * q;
+        let u = ux_naive.scale(self.optics.fx).shift(self.optics.cx);
+        let v = vy_naive.scale(-self.optics.fy).shift(self.optics.cy);
+        let u_ok = u.inside(0.0, 1.0);
+        let v_ok = v.inside(0.0, 1.0);
+        if u_ok && v_ok {
+            return true;
+        }
+        // Centered-form + monotonicity refinement along the 1D pinhole segment
+        // `P(s) = P_m + s * ΔP` (`s ∈ [-0.5, 0.5]`): eliminates linear `px * q` / `py * q`
+        // dependency bloat near curved fisheye boundaries (exact endpoint hull whenever
+        // `du/ds` or `dv/ds` is sign-definite, quadratic `O(L²)` MVT convergence otherwise).
+        // Only refine axes that failed the naive interval check.
+        if r2_lo <= 1e-4 {
+            return false;
+        }
+        let dpx = px_b - px_a;
+        let dpy = py_b - py_a;
+        // `cos²(theta) == 1 / (1 + tan²(theta)) == 1 / (1 + r²)` (zero libm `cos()` calls).
+        let cos2_t = Interval::new(
+            1.0 / (1.0 + r2_hi).next_up(),
+            1.0 / (1.0 + r2_lo).next_down().max(1.0),
+        );
+        let f_prime = if !has_dist {
+            Interval::point(1.0)
+        } else {
+            Interval::point(1.0)
+                + t2.scale(3.0 * d[0])
+                + t4.scale(5.0 * d[1])
+                + t6.scale(7.0 * d[2])
+                + t8.scale(9.0 * d[3])
+        };
+        let two_dq_dr2 = (f_prime * cos2_t - q) / Interval::new(r2_lo, r2_hi);
+        let dot = px * dpx + py * dpy;
+        let dot_dq = dot * two_dq_dr2;
+
+        // Evaluate `q` over a tiny point-like `r2` interval using a single `atan()` call
+        // bounded conservatively by `d/dr atan(r) <= 1 / (1 + r_lo²)`.
+        let eval_point_q = |r2_e: Interval| -> Option<Interval> {
+            if !r2_e.finite() {
+                return None;
+            }
+            let r_e = r2_e.sqrt();
+            let re_lo = r_e.lo.max(0.0);
+            let re_hi = r_e.hi;
+            let (ae_lo, ae_hi) = if re_hi - re_lo <= 1e-6 {
+                let r_mid = 0.5 * (re_lo + re_hi);
+                let a_mid = r_mid.atan();
+                let half_dr = (re_hi - r_mid).max(r_mid - re_lo).next_up();
+                let denom_lo = (1.0 + (re_lo * re_lo).next_down().max(0.0))
+                    .next_down()
+                    .max(1.0);
+                let deriv_hi = (1.0 / denom_lo).next_up();
+                let delta = (half_dr * deriv_hi).next_up();
+                (
+                    (a_mid.next_down() - delta).max(0.0).next_down(),
+                    (a_mid.next_up() + delta).next_up(),
+                )
+            } else {
+                (re_lo.atan(), re_hi.atan())
+            };
+            let theta_e = Interval::new(ae_lo, ae_hi);
+            if !theta_e.finite() {
+                return None;
+            }
+            Some(eval_q(theta_e.lo.max(0.0), theta_e.hi, ae_lo, ae_hi, re_lo, re_hi).0)
+        };
+
+        let du_ds = if u_ok {
+            Interval::point(0.0)
+        } else {
+            dpx * q + px * dot_dq
+        };
+        let dv_ds = if v_ok {
+            Interval::point(0.0)
+        } else {
+            dpy * q + py * dot_dq
+        };
+        let u_mono = !u_ok && du_ds.finite() && (du_ds.lo >= 0.0 || du_ds.hi <= 0.0);
+        let v_mono = !v_ok && dv_ds.finite() && (dv_ds.lo >= 0.0 || dv_ds.hi <= 0.0);
+        let (q_a_opt, q_b_opt) = if u_mono || v_mono {
+            (eval_point_q(r2_a), eval_point_q(r2_b))
+        } else {
+            (None, None)
+        };
+        let need_mid_u = !u_ok && !u_mono;
+        let need_mid_v = !v_ok && !v_mono;
+        let (pmx, pmy, q_m_opt) = if need_mid_u || need_mid_v {
+            let pmx = (px_a + px_b).scale(0.5);
+            let pmy = (py_a + py_b).scale(0.5);
+            let Some(q_m) = eval_point_q(pmx.square() + pmy.square()) else {
+                return false;
+            };
+            (pmx, pmy, Some(q_m))
+        } else {
+            (Interval::point(0.0), Interval::point(0.0), None)
+        };
+        let half = Interval::new(-0.5, 0.5);
+        if !u_ok {
+            let ux_mv = if u_mono {
+                let (Some(qa), Some(qb)) = (q_a_opt, q_b_opt) else {
+                    return false;
+                };
+                hull(px_a * qa, px_b * qb)
+            } else {
+                let Some(q_m) = q_m_opt else {
+                    return false;
+                };
+                pmx * q_m + du_ds * half
+            };
+            if !ux_mv.finite() {
+                return false;
+            }
+            let ux = Interval {
+                lo: ux_naive.lo.max(ux_mv.lo),
+                hi: ux_naive.hi.min(ux_mv.hi),
+            };
+            if ux.lo > ux.hi
+                || !ux
+                    .scale(self.optics.fx)
+                    .shift(self.optics.cx)
+                    .inside(0.0, 1.0)
+            {
+                return false;
+            }
+        }
+        if !v_ok {
+            let vy_mv = if v_mono {
+                let (Some(qa), Some(qb)) = (q_a_opt, q_b_opt) else {
+                    return false;
+                };
+                hull(py_a * qa, py_b * qb)
+            } else {
+                let Some(q_m) = q_m_opt else {
+                    return false;
+                };
+                pmy * q_m + dv_ds * half
+            };
+            if !vy_mv.finite() {
+                return false;
+            }
+            let vy = Interval {
+                lo: vy_naive.lo.max(vy_mv.lo),
+                hi: vy_naive.hi.min(vy_mv.hi),
+            };
+            if vy.lo > vy.hi
+                || !vy
+                    .scale(-self.optics.fy)
+                    .shift(self.optics.cy)
+                    .inside(0.0, 1.0)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Certify that every camera-frame ray in `[cx, cy, cz]` projects strictly inside
@@ -848,13 +1025,16 @@ impl PreparedCamera {
         if !r_xy.finite() {
             return false;
         }
-        let theta = if fwd.lo > 1e-6 {
-            (r_xy / fwd).atan()
+        let (tan_fwd, theta) = if fwd.lo > 1e-6 {
+            let tan_t = r_xy / fwd;
+            let a_lo = tan_t.lo.max(0.0).atan();
+            let a_hi = tan_t.hi.atan();
+            (Some((tan_t, a_lo, a_hi)), Interval::new(a_lo, a_hi))
         } else if r_xy.lo > 1e-6 {
             let Some(t) = Interval::atan2(r_xy, fwd) else {
                 return false;
             };
-            t
+            (None, t)
         } else {
             return false;
         };
@@ -871,17 +1051,25 @@ impl PreparedCamera {
         {
             return false;
         }
-        let (u, v) = if fwd.lo > 1e-6 && theta_hi < std::f64::consts::FRAC_PI_2 - 1e-4 {
+        let (u, v) = if let Some((tan_t, a_lo, a_hi)) = tan_fwd
+            && theta_hi < std::f64::consts::FRAC_PI_2 - 1e-4
+        {
             // Exact dependency-reduced form for forward-hemisphere boxes:
-            //   theta_d(theta) / r_xy = ((theta / tan(theta)) * poly(theta^2)) / fwd.
-            // Because theta / tan(theta) is strictly decreasing on [0, pi/2), this eliminates
-            // the strong positive correlation between theta_d(theta) and r_xy and stays exact
-            // across the optical center (r_xy.lo == 0). Extra 1-ULP widening covers libm tan + div.
-            let theta_over_tan = |t: f64| -> f64 { if t <= 1e-8 { 1.0 } else { t / t.tan() } };
-            let a = Interval::new(
-                theta_over_tan(theta_hi).next_down(),
-                theta_over_tan(theta_lo).next_up(),
-            );
+            //   theta_d(theta) / r_xy = ((atan(r) / r) * poly(theta^2)) / fwd.
+            // Reusing `tan_t = r_xy / fwd` eliminates libm `tan()` calls.
+            let r_lo = tan_t.lo.max(0.0);
+            let r_hi = tan_t.hi;
+            let k_lo = if r_hi <= 1e-8 {
+                1.0
+            } else {
+                a_hi.next_down() / r_hi
+            };
+            let k_hi = if r_lo <= 1e-8 {
+                1.0
+            } else {
+                a_lo.next_up() / r_lo
+            };
+            let a = Interval::new(k_lo.next_down(), k_hi.next_up());
             let d = &self.optics.scaled_distortion;
             let poly = if d == &[0.0; 4] {
                 Interval::point(1.0)
@@ -901,20 +1089,33 @@ impl PreparedCamera {
             let v = (cy * scale).scale(-self.optics.fy).shift(self.optics.cy);
             (u, v)
         } else {
-            let td_lo = kb4::theta_d(theta_lo, &self.optics.scaled_distortion);
-            let td_hi = kb4::theta_d(theta_hi, &self.optics.scaled_distortion);
-            if !td_lo.is_finite() || !td_hi.is_finite() {
+            let d = &self.optics.scaled_distortion;
+            let t = Interval::new(theta_lo, theta_hi);
+            let td = if d == &[0.0; 4] {
+                t
+            } else {
+                let t2 = t.square();
+                let t4 = t2.square();
+                let t6 = t4 * t2;
+                let t8 = t4.square();
+                t * (Interval::point(1.0)
+                    + t2.scale(d[0])
+                    + t4.scale(d[1])
+                    + t6.scale(d[2])
+                    + t8.scale(d[3]))
+            };
+            if !td.finite() {
                 return false;
             }
             if r_xy.lo > 1e-5 {
-                let scale = Interval::new(td_lo, td_hi) / r_xy;
+                let scale = td / r_xy;
                 let u = (cx * scale).scale(self.optics.fx).shift(self.optics.cx);
                 let v = (cy * scale).scale(-self.optics.fy).shift(self.optics.cy);
                 (u, v)
             } else {
-                // Near optical center: |x / r_xy| <= 1 => |x * theta_d / r_xy| <= td_hi.
-                let du = self.optics.fx * td_hi;
-                let dv = self.optics.fy * td_hi;
+                // Near optical center: |x / r_xy| <= 1 => |x * theta_d / r_xy| <= td.hi.
+                let du = td.scale(self.optics.fx).hi;
+                let dv = td.scale(self.optics.fy).hi;
                 (
                     Interval::new(self.optics.cx - du, self.optics.cx + du),
                     Interval::new(self.optics.cy - dv, self.optics.cy + dv),
@@ -1484,6 +1685,122 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn covers_cam_segment_centered_form_has_zero_false_positives() {
+        use crate::projection::interval::Interval;
+
+        let lenses = [
+            Lens::fisheye(3840, 2160, 1800.0, 1800.0, 1920.0, 1080.0, [0.0; 4]),
+            Lens::fisheye(
+                3840,
+                2160,
+                1800.0,
+                1800.0,
+                1920.0,
+                1080.0,
+                [-0.04, 0.008, -0.001, 0.0002],
+            ),
+            Lens::fisheye(
+                1920,
+                1080,
+                900.0,
+                900.0,
+                980.0,
+                520.0,
+                [0.05, -0.02, 0.004, -0.0005],
+            ),
+            Lens::fisheye(
+                1920,
+                1080,
+                650.0,
+                650.0,
+                960.0,
+                540.0,
+                [-0.12, 0.03, -0.005, 0.0005],
+            ),
+        ];
+
+        let mut seed = 0xC0FE_BABE_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 32) as u32) as f64 / u32::MAX as f64
+        };
+
+        let mut accepted = 0_usize;
+        for lens in &lenses {
+            let rig = CameraRig::single().prepare(std::slice::from_ref(lens), &Framing::default());
+            let cam = &rig.cameras[0];
+            for _ in 0..4_000 {
+                let ax = (next() - 0.5) * 3.0;
+                let ay = (next() - 0.5) * 2.2;
+                let az = -0.2 - next() * 1.5;
+                let bx = (next() - 0.5) * 3.0;
+                let by = (next() - 0.5) * 2.2;
+                let bz = -0.2 - next() * 1.5;
+                let a = [
+                    Interval::point(ax),
+                    Interval::point(ay),
+                    Interval::point(az),
+                ];
+                let b = [
+                    Interval::point(bx),
+                    Interval::point(by),
+                    Interval::point(bz),
+                ];
+                if cam.covers_cam_segment(a, b) {
+                    accepted += 1;
+                    for k in 0..=64 {
+                        let t = k as f64 / 64.0;
+                        let ray = Vector3::new(
+                            ax + (bx - ax) * t,
+                            ay + (by - ay) * t,
+                            az + (bz - az) * t,
+                        );
+                        assert!(
+                            cam.covers_cam_ray(ray),
+                            "covers_cam_segment false positive at t={t} for ray={ray:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            accepted > 1_000,
+            "expected substantial accepted segments, got {accepted}"
+        );
+
+        // Near-pi/2 fallback must evaluate the KB4 polynomial in interval arithmetic so
+        // 1-ULP rounding at the sensor edge cannot produce a false positive.
+        let edge_lens = Lens::fisheye(
+            1000,
+            1000,
+            111.195_066_392_617_4,
+            111.195_066_392_617_4,
+            500.0,
+            500.0,
+            [
+                0.0,
+                3.745_914_056_761_719,
+                -2.807_361_691_708_411,
+                0.572_746_580_056_902_9,
+            ],
+        );
+        let edge_rig =
+            CameraRig::single().prepare(std::slice::from_ref(&edge_lens), &Framing::default());
+        let edge_cam = &edge_rig.cameras[0];
+        let ray = Vector3::new(1.0, 0.0, 0.0);
+        if !edge_cam.covers_cam_ray(ray) {
+            assert!(
+                !edge_cam.covers_cam_ray_interval([
+                    Interval::point(1.0),
+                    Interval::point(0.0),
+                    Interval::point(0.0),
+                ]),
+                "near-pi/2 fallback accepted a ray rejected by covers_cam_ray"
+            );
         }
     }
 }
