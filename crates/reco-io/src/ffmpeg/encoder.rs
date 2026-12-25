@@ -2,7 +2,7 @@
 //!
 //! Wraps FFmpeg's video encoder, swscale, VAAPI upload, HEVC VUI colour filter,
 //! and audio stream copy, handing encoded packets to [`crate::egress`] for local
-//! muxing, non-blocking live teeing ([`crate::egress::PacketTee`]), or live-only output.
+//! muxing, non-blocking live teeing, or live-only output.
 
 extern crate ffmpeg_next as ffmpeg;
 
@@ -42,9 +42,8 @@ use super::hevc_color::HevcColor;
 use super::hw_upload::HardwareUpload;
 use super::live_audio::LiveAudio;
 use crate::egress::{
-    DEFAULT_NETWORK_TIMEOUT, EgressError, EgressOptions, FinishDeadline, LiveEgress, LocalMuxer,
-    NetworkSink, OwnedParameters, PacketDestination, PacketSink, PacketTee, StreamMonitor,
-    validate_rtmp_tee,
+    DEFAULT_NETWORK_TIMEOUT, EgressError, EgressOptions, LiveEgress, LocalMuxer, NetworkSink,
+    OwnedParameters, PacketDestination, PacketTee, StreamMonitor, validate_rtmp_tee,
 };
 use crate::output::{
     AudioCleanupConfig, AudioDelaySync, AudioMuteControl, BitDepth, Codec, CommentaryConfig,
@@ -213,7 +212,7 @@ pub struct EncoderConfig {
     pub gop_size: Option<u32>,
     /// Enforce zero B-frames (`bf=0`) and `bufsize = maxrate`. Auto-enabled for network/FLV/fMP4/stream_url.
     pub low_latency: bool,
-    /// Optional RTMP/RTMPS URL for simultaneous local recording + non-blocking live tee via [`PacketTee`].
+    /// Optional RTMP/RTMPS URL for simultaneous local recording + non-blocking live tee.
     pub stream_url: Option<String>,
     /// Cancellation flag for live egress I/O (does not interrupt local file finalization).
     pub interrupted: Option<Arc<AtomicBool>>,
@@ -1572,9 +1571,7 @@ impl VideoEncoder {
                     .map_err(EncodeError::InvalidConfig)?;
             }
             let policy = ContainerPolicy::for_container(config.container);
-            let stop = Arc::new(AtomicBool::new(false));
-            let finish_deadline = FinishDeadline::new();
-            let mut sink = NetworkSink::new(
+            let sink = NetworkSink::new(
                 url,
                 policy,
                 color,
@@ -1584,35 +1581,31 @@ impl VideoEncoder {
                 live_audio_info.map(|(p, tb)| (OwnedParameters::copy_from(p), *tb)),
                 config.container == Container::Flv,
                 config.audio_mute.clone(),
-                timeout,
-                config.interrupted.clone(),
-                stop.clone(),
-                finish_deadline.clone(),
             )
             .with_leading_silence_limit_us(leading_silence_limit_us);
-            sink.connect().map_err(|err| match err {
-                EgressError::Cancelled => EncodeError::Cancelled,
-                EgressError::InvalidConfig(msg) => EncodeError::InvalidConfig(msg),
-                EgressError::Transport(msg) => EncodeError::Egress(msg),
-            })?;
-            let live = LiveEgress::spawn_with_control(
+            let live = LiveEgress::connect_and_spawn(
                 sink,
                 EgressOptions {
+                    require_initial_keyframe: false,
                     network_timeout: timeout,
-                    pace_media: true,
+                    finish_timeout: timeout,
                     interrupted: config.interrupted.clone(),
                     ..Default::default()
                 },
-                true,
-                stop,
-                finish_deadline,
-            );
+            )
+            .map_err(|err| match err {
+                EgressError::Cancelled => EncodeError::Cancelled,
+                EgressError::InvalidConfig(msg) => EncodeError::InvalidConfig(msg),
+                EgressError::Fatal(msg) | EgressError::Transport(msg) | EgressError::Spawn(msg) => {
+                    EncodeError::Egress(msg)
+                }
+            })?;
             if live_audio_info.is_none()
                 && let Some(a) = audio.take()
             {
                 a.discard();
             }
-            PacketDestination::LiveOnly(live)
+            PacketDestination::live_only(live, true, config.audio_mute.clone())
         } else {
             let mut local = LocalMuxer::open(
                 path,
@@ -1632,49 +1625,62 @@ impl VideoEncoder {
                 a.set_time_base(tb);
             }
             if let Some(ref url) = config.stream_url {
-                let tee =
-                    match validate_rtmp_tee(url, &video_params, live_audio_info.map(|(p, _)| p)) {
-                        Ok(()) => {
-                            let stop = Arc::new(AtomicBool::new(false));
-                            let finish_deadline = FinishDeadline::new();
-                            let sink = NetworkSink::new(
-                                url.clone(),
-                                ContainerPolicy::for_container(Container::Flv),
-                                OutputColor::default(),
-                                fps,
-                                false,
-                                OwnedParameters::copy_from(&video_params),
-                                live_audio_info.map(|(p, tb)| (OwnedParameters::copy_from(p), *tb)),
-                                true,
-                                config.audio_mute.clone(),
-                                timeout,
-                                config.interrupted.clone(),
-                                stop.clone(),
-                                finish_deadline.clone(),
-                            )
-                            .with_leading_silence_limit_us(leading_silence_limit_us);
-                            let live = LiveEgress::spawn_with_control(
-                                sink,
-                                EgressOptions {
-                                    network_timeout: timeout,
-                                    pace_media: true,
-                                    interrupted: config.interrupted.clone(),
-                                    ..Default::default()
-                                },
-                                false,
-                                stop,
-                                finish_deadline,
-                            );
-                            log::info!("Live RTMP egress tee active");
-                            PacketTee::with_audio_tee(local, live, live_audio_info.is_some())
+                let tee = match validate_rtmp_tee(
+                    url,
+                    &video_params,
+                    live_audio_info.map(|(p, _)| p),
+                ) {
+                    Ok(()) => {
+                        let sink = NetworkSink::new(
+                            url.clone(),
+                            ContainerPolicy::for_container(Container::Flv),
+                            OutputColor::default(),
+                            fps,
+                            false,
+                            OwnedParameters::copy_from(&video_params),
+                            live_audio_info.map(|(p, tb)| (OwnedParameters::copy_from(p), *tb)),
+                            true,
+                            config.audio_mute.clone(),
+                        )
+                        .with_leading_silence_limit_us(leading_silence_limit_us);
+                        match LiveEgress::spawn(
+                            sink,
+                            EgressOptions {
+                                require_initial_keyframe: false,
+                                network_timeout: timeout,
+                                finish_timeout: timeout,
+                                interrupted: config.interrupted.clone(),
+                                ..Default::default()
+                            },
+                        ) {
+                            Ok(live) => {
+                                log::info!("Live RTMP egress tee active");
+                                PacketTee::new(
+                                    local,
+                                    live,
+                                    live_audio_info.is_some(),
+                                    true,
+                                    config.audio_mute.clone(),
+                                )
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "Live RTMP egress failed to start ({err}); local recording continues"
+                                );
+                                PacketTee::with_failed_egress(
+                                    local,
+                                    StreamMonitor::failed(err.to_string()),
+                                )
+                            }
                         }
-                        Err(reason) => {
-                            log::warn!(
-                                "Live RTMP egress disabled ({reason}); local recording continues"
-                            );
-                            PacketTee::with_failed_egress(local, StreamMonitor::failed(reason))
-                        }
-                    };
+                    }
+                    Err(reason) => {
+                        log::warn!(
+                            "Live RTMP egress disabled ({reason}); local recording continues"
+                        );
+                        PacketTee::with_failed_egress(local, StreamMonitor::failed(reason))
+                    }
+                };
                 if local_audio_info.is_none()
                     && live_audio_info.is_none()
                     && let Some(a) = audio.take()
@@ -2092,7 +2098,7 @@ impl VideoEncoder {
                 self.destination.write_audio(&mut packet, audio_tb)?;
             }
         }
-        self.destination.finish(self.timeline.end_us())
+        self.destination.finish()
     }
 
     fn receive_and_write_packets(&mut self, flushing: bool) -> Result<(), EncodeError> {
