@@ -591,15 +591,19 @@ mod tests {
                 .unwrap();
             let sample = gst::Sample::builder().buffer(&buf).caps(&caps).build();
             let out = extract_nv12_sample(&sample, w, h).unwrap();
+            assert!(out.is_packed());
             for row in 0..h as usize {
                 for col in 0..w as usize {
-                    assert_eq!(out.y[row * w as usize + col], ((row + col) % 251) as u8);
+                    assert_eq!(
+                        out.y_plane()[row * w as usize + col],
+                        ((row + col) % 251) as u8
+                    );
                 }
             }
             for row in 0..(h as usize / 2) {
                 for col in 0..w as usize {
                     assert_eq!(
-                        out.uv[row * w as usize + col],
+                        out.uv_plane()[row * w as usize + col],
                         ((row * 3 + col + 17) % 251) as u8
                     );
                 }
