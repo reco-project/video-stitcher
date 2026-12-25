@@ -467,8 +467,13 @@ impl Session {
         options: SinkOptions,
     ) -> Result<(), SessionError> {
         let (width, height) = self.delivery_dims();
-        sinks::validate_sink(self.delivery_format(), (width, height), sink.as_ref())
-            .map_err(SessionError::Config)?;
+        let descriptor = sinks::validate_sink(
+            self.delivery_format(),
+            (width, height),
+            self.executor.accepts_dmabuf_output(),
+            sink.as_ref(),
+        )
+        .map_err(SessionError::Config)?;
         if self.sinks.is_empty() && !self.retired_sinks.is_empty() {
             let had_unexpired = self.retired_sinks.iter().any(|r| !r.rolling_expired);
             let wave = self
@@ -489,8 +494,9 @@ impl Session {
                 .ensure_capacity(queue_depth.saturating_add(4));
         }
         self.sync_sink_windows();
-        self.sinks.push(sinks::SinkRunner::new(
+        self.sinks.push(sinks::SinkRunner::from_validated(
             sink,
+            descriptor,
             options,
             self.synced_sink_epoch,
         ));

@@ -47,7 +47,7 @@ pub struct DmaBufPlane {
     pub tiling: DmaBufTiling,
 }
 
-/// Producer origin of a [`DmaBufFrame`].
+/// Producer or allocator origin of a [`DmaBufFrame`] or DMA-BUF output surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmaBufOrigin {
     /// Jetson NVMM capture buffer carrying a mapped `NvBufSurface*` for TRT detection.
@@ -57,6 +57,8 @@ pub enum DmaBufOrigin {
     },
     /// Linux VAAPI decoded surface exported via `DRM_PRIME_2`.
     Vaapi,
+    /// Generic external Linux DMA-BUF allocation (e.g., DRM/GBM, V4L2, or hardware encoder pool).
+    External,
 }
 
 /// Complete plane layout and metadata for a semi-planar DMA-BUF frame (NV12 or P010).

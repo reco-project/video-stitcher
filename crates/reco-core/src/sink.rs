@@ -1,5 +1,6 @@
 //! Output sink trait and packed delivery formats for consuming stitched frames.
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -92,8 +93,495 @@ pub enum PixelFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SinkInput {
-    /// Borrowed CPU bytes in the declared pixel format.
+    /// Borrowed tightly packed CPU bytes in the declared pixel format.
+    ///
+    /// Sinks requesting `CpuBytes` may also expose an [`OutputBufferPool`] via
+    /// [`OutputSink::buffer_pool`] so compatible single-sink sessions can render
+    /// directly into sink-owned (optionally row-strided) host planes without an
+    /// intermediate copy, while falling back to [`OutputSink::consume`] under
+    /// multi-sink fan-out or GPU readback.
     CpuBytes(PixelFormat),
+    /// Sink-owned writable Linux DMA-BUF surface in the declared 4:2:0 delivery format.
+    ///
+    /// Requires an executor supporting direct DMA-BUF output
+    /// (`CustomExecutor::accepts_dmabuf_output`) and a sink returning an
+    /// [`OutputBufferPool`] from [`OutputSink::buffer_pool`].
+    #[cfg(target_os = "linux")]
+    DmaBuf(DeliveryFormat),
+}
+
+/// Borrowed mutable 4:2:0 destination planes for direct host-memory rendering.
+///
+/// Row-strided layout (no trailing padding required after the final row).
+pub enum HostOutputPlanesMut<'a> {
+    /// Semi-planar 8-bit 4:2:0 (`Y`, interleaved `UV`).
+    Nv12 {
+        /// Luma plane (`>= (height - 1) * y_stride + width` bytes).
+        y: &'a mut [u8],
+        /// Luma row stride in bytes (`>= width`).
+        y_stride: usize,
+        /// Interleaved chroma plane (`>= (height / 2 - 1) * uv_stride + width` bytes).
+        uv: &'a mut [u8],
+        /// Chroma row stride in bytes (`>= width`).
+        uv_stride: usize,
+    },
+    /// Planar 8-bit 4:2:0 (`Y`, `U`, `V`).
+    Yuv420p {
+        /// Luma plane (`>= (height - 1) * y_stride + width` bytes).
+        y: &'a mut [u8],
+        /// Luma row stride in bytes (`>= width`).
+        y_stride: usize,
+        /// U (Cb) plane (`>= (height / 2 - 1) * u_stride + width / 2` bytes).
+        u: &'a mut [u8],
+        /// U row stride in bytes (`>= width / 2`).
+        u_stride: usize,
+        /// V (Cr) plane (`>= (height / 2 - 1) * v_stride + width / 2` bytes).
+        v: &'a mut [u8],
+        /// V row stride in bytes (`>= width / 2`).
+        v_stride: usize,
+    },
+    /// Semi-planar 10-bit little-endian P010 (`Y`, interleaved `UV`, 2 bytes/sample).
+    P010 {
+        /// Luma plane (`>= (height - 1) * y_stride + width * 2` bytes).
+        y: &'a mut [u8],
+        /// Luma row stride in bytes (`>= width * 2`).
+        y_stride: usize,
+        /// Interleaved chroma plane (`>= (height / 2 - 1) * uv_stride + width * 2` bytes).
+        uv: &'a mut [u8],
+        /// Chroma row stride in bytes (`>= width * 2`).
+        uv_stride: usize,
+    },
+}
+
+fn check_host_output_plane(
+    plane: &str,
+    actual_len: usize,
+    row_bytes: usize,
+    rows: usize,
+    stride: usize,
+) -> Result<(), String> {
+    if stride < row_bytes || u32::try_from(stride).is_err() {
+        return Err(format!(
+            "invalid output {plane} stride {stride} for row width {row_bytes}"
+        ));
+    }
+    let min_len = (rows - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(row_bytes))
+        .filter(|&n| u32::try_from(n).is_ok())
+        .ok_or_else(|| format!("output {plane} plane size overflow"))?;
+    if actual_len < min_len {
+        return Err(format!(
+            "output {plane} plane has {actual_len} bytes, need at least {min_len}"
+        ));
+    }
+    Ok(())
+}
+
+impl<'a> HostOutputPlanesMut<'a> {
+    /// Pixel format represented by this plane bundle.
+    pub fn pixel_format(&self) -> PixelFormat {
+        match self {
+            Self::Nv12 { .. } => PixelFormat::Nv12,
+            Self::Yuv420p { .. } => PixelFormat::Yuv420p,
+            Self::P010 { .. } => PixelFormat::P010,
+        }
+    }
+
+    /// Borrow a tightly packed 4:2:0 destination slice as mutable planes for `(width, height)`.
+    pub fn from_packed(
+        format: PixelFormat,
+        (width, height): (u32, u32),
+        buf: &'a mut [u8],
+    ) -> Result<Self, String> {
+        let delivery = match format {
+            PixelFormat::Nv12 | PixelFormat::Yuv420p => DeliveryFormat::Nv12,
+            PixelFormat::P010 => DeliveryFormat::P010,
+            PixelFormat::Rgba8 => {
+                return Err("packed delivery planes only support 4:2:0 formats".into());
+            }
+        };
+        let expected = delivery
+            .frame_bytes(width, height)
+            .ok_or_else(|| format!("invalid {format:?} output dimensions {width}x{height}"))?;
+        if buf.len() != expected {
+            return Err(format!(
+                "packed {format:?} output buffer has {} bytes, expected {expected}",
+                buf.len()
+            ));
+        }
+        let (w, h) = (width as usize, height as usize);
+        Ok(match format {
+            PixelFormat::Nv12 => {
+                let (y, uv) = buf.split_at_mut(w * h);
+                Self::Nv12 {
+                    y,
+                    y_stride: w,
+                    uv,
+                    uv_stride: w,
+                }
+            }
+            PixelFormat::Yuv420p => {
+                let (y, rest) = buf.split_at_mut(w * h);
+                let (u, v) = rest.split_at_mut((w * h) / 4);
+                Self::Yuv420p {
+                    y,
+                    y_stride: w,
+                    u,
+                    u_stride: w / 2,
+                    v,
+                    v_stride: w / 2,
+                }
+            }
+            PixelFormat::P010 => {
+                let row = w * 2;
+                let (y, uv) = buf.split_at_mut(row * h);
+                Self::P010 {
+                    y,
+                    y_stride: row,
+                    uv,
+                    uv_stride: row,
+                }
+            }
+            PixelFormat::Rgba8 => unreachable!(),
+        })
+    }
+
+    /// Validate format match, dimensions, strides, and minimum required plane byte lengths.
+    pub fn validate(
+        &self,
+        (width, height): (u32, u32),
+        expected_format: PixelFormat,
+    ) -> Result<(), String> {
+        let actual_format = self.pixel_format();
+        if actual_format != expected_format {
+            return Err(format!(
+                "output planes format {actual_format:?} does not match expected {expected_format:?}"
+            ));
+        }
+        if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(format!(
+                "4:2:0 output dimensions must be positive and even, got {width}x{height}"
+            ));
+        }
+        let (w, h) = (width as usize, height as usize);
+        match self {
+            Self::Nv12 {
+                y,
+                y_stride,
+                uv,
+                uv_stride,
+            } => {
+                check_host_output_plane("NV12 Y", y.len(), w, h, *y_stride)?;
+                check_host_output_plane("NV12 UV", uv.len(), w, h / 2, *uv_stride)?;
+            }
+            Self::Yuv420p {
+                y,
+                y_stride,
+                u,
+                u_stride,
+                v,
+                v_stride,
+            } => {
+                check_host_output_plane("YUV420P Y", y.len(), w, h, *y_stride)?;
+                check_host_output_plane("YUV420P U", u.len(), w / 2, h / 2, *u_stride)?;
+                check_host_output_plane("YUV420P V", v.len(), w / 2, h / 2, *v_stride)?;
+            }
+            Self::P010 {
+                y,
+                y_stride,
+                uv,
+                uv_stride,
+            } => {
+                let row = w
+                    .checked_mul(2)
+                    .ok_or_else(|| "P010 row width overflow".to_string())?;
+                check_host_output_plane("P010 Y", y.len(), row, h, *y_stride)?;
+                check_host_output_plane("P010 UV", uv.len(), row, h / 2, *uv_stride)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sink-owned writable host-memory frame buffer (e.g., mapped encoder/V4L2/FFmpeg frame).
+///
+/// Dropping a buffer without passing it to [`OutputSink::consume_buffer`] must safely
+/// release or recycle the underlying allocation.
+pub trait HostOutputBuffer: Any + Send {
+    /// Output frame dimensions `(width, height)` in pixels.
+    fn dims(&self) -> (u32, u32);
+    /// Pixel format of the writable planes returned by [`Self::planes_mut`].
+    fn format(&self) -> PixelFormat;
+    /// Borrow mutable strided planes for direct backend rendering.
+    fn planes_mut(&mut self) -> HostOutputPlanesMut<'_>;
+}
+
+/// Sink-owned writable Linux DMA-BUF output surface (e.g., hardware encoder input slot).
+///
+/// The sink keeps the underlying DMA-BUF file descriptors open and exclusively writable by the
+/// renderer until this object is returned via [`OutputSink::consume_buffer`] or dropped on render
+/// error/cancellation. Implementors must return a stable descriptor from [`Self::info`] for the
+/// lifetime of the buffer; [`Session`](crate::session::Session) snapshots and validates it once
+/// before rendering and passes that snapshot in [`DeliveryTarget::DmaBuf`].
+#[cfg(target_os = "linux")]
+pub trait DmaBufOutputBuffer: Any + Send {
+    /// Stable DMA-BUF plane descriptors and dimensions for direct backend rendering.
+    fn info(&self) -> crate::source::DmaBufFrameInfo;
+}
+
+#[cfg(target_os = "linux")]
+impl dyn DmaBufOutputBuffer {
+    /// Downcast a shared DMA-BUF output buffer trait object to concrete type `T`.
+    pub fn downcast_ref<T: DmaBufOutputBuffer>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref::<T>()
+    }
+
+    /// Downcast a mutable DMA-BUF output buffer trait object to concrete type `T`.
+    pub fn downcast_mut<T: DmaBufOutputBuffer>(&mut self) -> Option<&mut T> {
+        (self as &mut dyn Any).downcast_mut::<T>()
+    }
+}
+
+/// Validate that a Linux DMA-BUF output descriptor matches the requested `(width, height)`
+/// and `expected_format`, checking linear plane pitches and bounds when applicable.
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_dmabuf_output(
+    info: &crate::source::DmaBufFrameInfo,
+    (width, height): (u32, u32),
+    expected_format: PixelFormat,
+) -> Result<(), String> {
+    use crate::render::color::YuvSampleFormat;
+    use crate::source::DmaBufTiling;
+
+    if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(format!(
+            "DMA-BUF output dimensions must be positive and even, got {width}x{height}"
+        ));
+    }
+    if (info.width, info.height) != (width, height) {
+        return Err(format!(
+            "DMA-BUF output dimensions {}x{} do not match requested {width}x{height}",
+            info.width, info.height
+        ));
+    }
+    let expected_sample = match expected_format {
+        PixelFormat::Nv12 => YuvSampleFormat::Unorm8,
+        PixelFormat::P010 => YuvSampleFormat::P010,
+        other => {
+            return Err(format!(
+                "DMA-BUF output only supports Nv12 or P010, got {other:?}"
+            ));
+        }
+    };
+    if info.sample_format != expected_sample {
+        return Err(format!(
+            "DMA-BUF output sample format {:?} does not match expected {expected_sample:?}",
+            info.sample_format
+        ));
+    }
+    let row_bytes = u64::from(width)
+        * match expected_sample {
+            YuvSampleFormat::Unorm8 => 1,
+            YuvSampleFormat::P010 => 2,
+        };
+    let shared_fd = info.y.fd == info.uv.fd;
+    if shared_fd
+        && info.y.object_size > 0
+        && info.uv.object_size > 0
+        && info.y.object_size != info.uv.object_size
+    {
+        return Err(format!(
+            "DMA-BUF Y and UV planes share fd {} with conflicting object_size ({} vs {})",
+            info.y.fd, info.y.object_size, info.uv.object_size
+        ));
+    }
+    let shared_object_size = if shared_fd {
+        info.y.object_size.max(info.uv.object_size)
+    } else {
+        0
+    };
+    let mut linear_spans: [Option<(i32, u64, u64)>; 2] = [None, None];
+    for (idx, (name, plane, rows)) in [
+        ("Y", info.y, u64::from(height)),
+        ("UV", info.uv, u64::from(height / 2)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if plane.fd < 0 {
+            return Err(format!(
+                "DMA-BUF {name} plane has invalid file descriptor {}",
+                plane.fd
+            ));
+        }
+        let bound = if shared_fd {
+            shared_object_size
+        } else {
+            plane.object_size
+        };
+        if bound > 0 && plane.offset >= bound {
+            return Err(format!(
+                "DMA-BUF {name} plane offset {} is at or beyond object_size {bound}",
+                plane.offset
+            ));
+        }
+        // `DRM_FORMAT_MOD_LINEAR == 0` uses the same row-major linear layout as `DmaBufTiling::Linear`.
+        if matches!(
+            plane.tiling,
+            DmaBufTiling::Linear | DmaBufTiling::DrmModifier(0)
+        ) {
+            if plane.pitch < row_bytes {
+                return Err(format!(
+                    "linear DMA-BUF {name} pitch {} is smaller than row width {row_bytes}",
+                    plane.pitch
+                ));
+            }
+            let min_end = (rows - 1)
+                .checked_mul(plane.pitch)
+                .and_then(|n| n.checked_add(row_bytes))
+                .and_then(|n| n.checked_add(plane.offset))
+                .ok_or_else(|| format!("DMA-BUF {name} plane size overflow"))?;
+            if bound > 0 && min_end > bound {
+                return Err(format!(
+                    "linear DMA-BUF {name} plane end {min_end} exceeds object_size {bound}"
+                ));
+            }
+            linear_spans[idx] = Some((plane.fd, plane.offset, min_end));
+        }
+    }
+    if let [
+        Some((y_fd, y_start, y_end)),
+        Some((uv_fd, uv_start, uv_end)),
+    ] = linear_spans
+        && y_fd == uv_fd
+        && y_start < uv_end
+        && uv_start < y_end
+    {
+        return Err(format!(
+            "linear DMA-BUF Y [{y_start}..{y_end}) and UV [{uv_start}..{uv_end}) planes overlap on fd {y_fd}"
+        ));
+    }
+    Ok(())
+}
+
+/// Sink-owned writable destination buffer acquired before rendering and returned to
+/// [`OutputSink::consume_buffer`] on success (or dropped on render error/cancellation).
+#[non_exhaustive]
+pub enum SinkBuffer {
+    /// Writable CPU/mmap destination buffer (optionally row-strided).
+    Host(Box<dyn HostOutputBuffer>),
+    /// Writable Linux DMA-BUF destination surface.
+    #[cfg(target_os = "linux")]
+    DmaBuf(Box<dyn DmaBufOutputBuffer>),
+}
+
+impl SinkBuffer {
+    /// Downcast a host buffer into concrete type `T`, returning `Err(self)` on mismatch.
+    pub fn into_host<T: HostOutputBuffer>(self) -> Result<Box<T>, Self> {
+        match self {
+            Self::Host(buf) if (&*buf as &dyn Any).is::<T>() => Ok((buf as Box<dyn Any>)
+                .downcast::<T>()
+                .expect("type verified via Any::is")),
+            other => Err(other),
+        }
+    }
+
+    /// Downcast a DMA-BUF buffer into concrete type `T`, returning `Err(self)` on mismatch.
+    #[cfg(target_os = "linux")]
+    pub fn into_dmabuf<T: DmaBufOutputBuffer>(self) -> Result<Box<T>, Self> {
+        match self {
+            Self::DmaBuf(buf) if (&*buf as &dyn Any).is::<T>() => Ok((buf as Box<dyn Any>)
+                .downcast::<T>()
+                .expect("type verified via Any::is")),
+            other => Err(other),
+        }
+    }
+}
+
+/// Writable destination surface supplied to a stitch backend for one delivered frame.
+#[non_exhaustive]
+pub enum DeliveryTarget<'a> {
+    /// Writable CPU/mmap planes (tightly packed or row-strided).
+    Host(HostOutputPlanesMut<'a>),
+    /// Writable Linux DMA-BUF surface paired with its validated descriptor snapshot.
+    ///
+    /// Backends should read plane descriptors from `info` rather than calling `buffer.info()`
+    /// again. `buffer` stays mutably borrowed for exclusive ownership and optional downcasting.
+    #[cfg(target_os = "linux")]
+    DmaBuf {
+        /// Validated DMA-BUF surface descriptor snapshot.
+        info: crate::source::DmaBufFrameInfo,
+        /// Mutably borrowed sink buffer owning the backing DMA-BUF file descriptors.
+        buffer: &'a mut dyn DmaBufOutputBuffer,
+    },
+}
+
+impl DeliveryTarget<'_> {
+    /// Pixel format expected by this delivery target.
+    pub fn pixel_format(&self) -> PixelFormat {
+        match self {
+            Self::Host(planes) => planes.pixel_format(),
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf { info, .. } => match info.sample_format {
+                crate::render::color::YuvSampleFormat::Unorm8 => PixelFormat::Nv12,
+                crate::render::color::YuvSampleFormat::P010 => PixelFormat::P010,
+            },
+        }
+    }
+}
+
+/// Sink-owned rendered frame delivered to [`OutputSink::consume_buffer`].
+pub struct OutputBufferFrame {
+    /// Filled sink-owned destination buffer previously acquired from [`OutputBufferPool::acquire`].
+    pub buffer: SinkBuffer,
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Pixel format rendered into `buffer`.
+    pub format: PixelFormat,
+    /// Presentation timestamp in microseconds, or `None` for fixed-rate cadence.
+    pub pts_us: Option<i64>,
+}
+
+/// Thread-safe provider of sink-owned writable output buffers.
+///
+/// Returned by [`OutputSink::buffer_pool`] so [`crate::Session`] can acquire
+/// writable destination buffers on the render thread even when the sink itself
+/// runs on a dedicated [`crate::session::SinkDelivery::Threaded`] worker thread.
+pub trait OutputBufferPool: Send + Sync {
+    /// Acquire a writable destination buffer for one `(width, height)` frame in `format`.
+    ///
+    /// - Return `Ok(Some(buffer))` to render directly into sink-owned memory.
+    /// - Return `Ok(None)` to decline direct delivery for this frame (for
+    ///   [`SinkInput::CpuBytes`] sinks, the session falls back to its pooled packed
+    ///   buffer and [`OutputSink::consume`]; for Linux `SinkInput::DmaBuf` sinks,
+    ///   declining is treated as an error).
+    /// - Return `Err(SinkError)` on fatal acquisition failure or cancellation.
+    ///
+    /// If rendering fails or is cancelled after acquisition, the session drops the
+    /// returned [`SinkBuffer`] without calling [`OutputSink::consume_buffer`].
+    ///
+    /// For threaded sinks, size bounded pools to at least `queue_depth + 2` slots so
+    /// backpressure and pacing waits occur on the sink queue rather than inside `acquire()`.
+    fn acquire(
+        &self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+    ) -> Result<Option<SinkBuffer>, SinkError>;
+
+    /// Signal that the owning sink is shutting down and will no longer consume frames.
+    ///
+    /// Called on threaded sink shutdown, failure, or unwind before waiting for any in-flight
+    /// [`Self::acquire`] call or producer-held [`SinkBuffer`] to release. Pools whose `acquire()`
+    /// can block waiting for recycled slots **must** latch a persistent closed state checked
+    /// atomically with waiter registration (e.g., under the same mutex as the condition variable)
+    /// and wake all waiting callers so both already-blocked and late-arriving `acquire()` calls
+    /// return immediately (`Ok(None)` or `Err(...)`) without deadlocking shutdown. Non-blocking
+    /// pools may inherit the default no-op.
+    fn close(&self) {}
 }
 
 /// Borrowed stitched frame delivered to [`OutputSink::consume`].
@@ -324,8 +812,37 @@ pub trait OutputSink: Send {
     fn pacing_tracker(&self) -> Option<PacingTracker> {
         None
     }
+    /// Optional thread-safe pool providing sink-owned destination buffers for zero-copy delivery.
+    ///
+    /// Required for Linux `SinkInput::DmaBuf` sinks; optional for [`SinkInput::CpuBytes`] sinks
+    /// (used on the single-sink direct path when supported by the active stitch backend).
+    fn buffer_pool(&self) -> Option<Arc<dyn OutputBufferPool>> {
+        None
+    }
     /// Consume one rendered frame in presentation order.
-    fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError>;
+    ///
+    /// Sinks that only accept Linux `SinkInput::DmaBuf` do not need to override this method.
+    fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+        Err(SinkError::Consume {
+            frame_index: None,
+            reason: format!(
+                "sink '{}' does not accept borrowed packed CPU frames",
+                self.name()
+            ),
+        })
+    }
+    /// Consume one sink-owned buffer previously acquired from [`Self::buffer_pool`].
+    ///
+    /// Must be implemented by any sink returning `Some(_)` from [`Self::buffer_pool`].
+    fn consume_buffer(&mut self, _frame: OutputBufferFrame) -> Result<(), SinkError> {
+        Err(SinkError::Consume {
+            frame_index: None,
+            reason: format!(
+                "sink '{}' provides a buffer pool but does not implement consume_buffer()",
+                self.name()
+            ),
+        })
+    }
     /// Flush buffered frames and finalize the output.
     fn finish(&mut self) -> Result<(), SinkError>;
 }
@@ -445,5 +962,178 @@ mod tests {
         );
         drop(live_obs);
         assert_eq!(live.completed_len(), MAX_PACING_INTERVALS);
+    }
+
+    #[test]
+    fn host_output_planes_and_sink_buffer_validation() {
+        for (fmt, delivery) in [
+            (PixelFormat::Nv12, DeliveryFormat::Nv12),
+            (PixelFormat::Yuv420p, DeliveryFormat::Nv12),
+            (PixelFormat::P010, DeliveryFormat::P010),
+        ] {
+            let mut packed = vec![0u8; delivery.frame_bytes(16, 8).unwrap()];
+            HostOutputPlanesMut::from_packed(fmt, (16, 8), &mut packed)
+                .unwrap()
+                .validate((16, 8), fmt)
+                .unwrap();
+        }
+        assert!(
+            HostOutputPlanesMut::from_packed(PixelFormat::Nv12, (16, 8), &mut [0; 10]).is_err()
+        );
+        assert!(
+            HostOutputPlanesMut::from_packed(PixelFormat::Rgba8, (16, 8), &mut [0; 16 * 8 * 4])
+                .is_err()
+        );
+
+        let (w, h, ys, uvs) = (16usize, 8usize, 24usize, 20usize);
+        let y_min = (h - 1) * ys + w;
+        let uv_min = (h / 2 - 1) * uvs + w;
+        let (mut y, mut uv) = (vec![0u8; y_min], vec![0u8; uv_min]);
+        HostOutputPlanesMut::Nv12 {
+            y: &mut y,
+            y_stride: ys,
+            uv: &mut uv,
+            uv_stride: uvs,
+        }
+        .validate((16, 8), PixelFormat::Nv12)
+        .unwrap();
+        assert!(
+            HostOutputPlanesMut::Nv12 {
+                y: &mut y[..y_min - 1],
+                y_stride: ys,
+                uv: &mut uv,
+                uv_stride: uvs,
+            }
+            .validate((16, 8), PixelFormat::Nv12)
+            .is_err()
+        );
+        assert!(
+            HostOutputPlanesMut::Nv12 {
+                y: &mut y,
+                y_stride: w - 1,
+                uv: &mut uv,
+                uv_stride: uvs,
+            }
+            .validate((16, 8), PixelFormat::Nv12)
+            .is_err()
+        );
+
+        struct BufA(u32, Vec<u8>, Vec<u8>);
+        impl HostOutputBuffer for BufA {
+            fn dims(&self) -> (u32, u32) {
+                (4, 2)
+            }
+            fn format(&self) -> PixelFormat {
+                PixelFormat::Nv12
+            }
+            fn planes_mut(&mut self) -> HostOutputPlanesMut<'_> {
+                HostOutputPlanesMut::Nv12 {
+                    y: &mut self.1,
+                    y_stride: 4,
+                    uv: &mut self.2,
+                    uv_stride: 4,
+                }
+            }
+        }
+        struct BufB;
+        impl HostOutputBuffer for BufB {
+            fn dims(&self) -> (u32, u32) {
+                (4, 2)
+            }
+            fn format(&self) -> PixelFormat {
+                PixelFormat::Nv12
+            }
+            fn planes_mut(&mut self) -> HostOutputPlanesMut<'_> {
+                HostOutputPlanesMut::Nv12 {
+                    y: &mut [],
+                    y_stride: 4,
+                    uv: &mut [],
+                    uv_stride: 4,
+                }
+            }
+        }
+        let buf = SinkBuffer::Host(Box::new(BufA(7, vec![0; 8], vec![0; 4])))
+            .into_host::<BufB>()
+            .err()
+            .expect("mismatch returns Err(self)");
+        assert_eq!(buf.into_host::<BufA>().ok().unwrap().0, 7);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_output_validation_checks_dims_format_and_linear_bounds() {
+        use crate::render::color::YuvSampleFormat;
+        use crate::source::{DmaBufFrameInfo, DmaBufOrigin, DmaBufPlane, DmaBufTiling};
+
+        let valid = DmaBufFrameInfo {
+            width: 16,
+            height: 8,
+            sample_format: YuvSampleFormat::Unorm8,
+            y: DmaBufPlane {
+                fd: 10,
+                offset: 0,
+                pitch: 32,
+                object_size: 7 * 32 + 16,
+                tiling: DmaBufTiling::Linear,
+            },
+            uv: DmaBufPlane {
+                fd: 11,
+                offset: 0,
+                pitch: 32,
+                object_size: 3 * 32 + 16,
+                tiling: DmaBufTiling::Linear,
+            },
+            origin: DmaBufOrigin::External,
+        };
+        validate_dmabuf_output(&valid, (16, 8), PixelFormat::Nv12).unwrap();
+        assert!(validate_dmabuf_output(&valid, (16, 8), PixelFormat::P010).is_err());
+        assert!(validate_dmabuf_output(&valid, (32, 8), PixelFormat::Nv12).is_err());
+
+        let mut bad = valid;
+        bad.y.fd = -1;
+        assert!(validate_dmabuf_output(&bad, (16, 8), PixelFormat::Nv12).is_err());
+        bad = valid;
+        bad.y.object_size -= 1;
+        assert!(validate_dmabuf_output(&bad, (16, 8), PixelFormat::Nv12).is_err());
+        bad = valid;
+        bad.uv.pitch = 15;
+        assert!(validate_dmabuf_output(&bad, (16, 8), PixelFormat::Nv12).is_err());
+        // `DrmModifier(0)` (`DRM_FORMAT_MOD_LINEAR`) enforces the same pitch/extent rules.
+        bad = valid;
+        bad.y.tiling = DmaBufTiling::DrmModifier(0);
+        bad.y.pitch = 8;
+        assert!(validate_dmabuf_output(&bad, (16, 8), PixelFormat::Nv12).is_err());
+        // Extent arithmetic overflow is rejected even when object_size == 0.
+        bad = valid;
+        bad.y.object_size = 0;
+        bad.y.offset = u64::MAX;
+        assert!(validate_dmabuf_output(&bad, (16, 8), PixelFormat::Nv12).is_err());
+        // Overlapping linear Y and UV planes on a shared fd are rejected; disjoint offsets pass.
+        bad = valid;
+        bad.uv.fd = bad.y.fd;
+        bad.y.object_size = 512;
+        bad.uv.object_size = 512;
+        assert!(validate_dmabuf_output(&bad, (16, 8), PixelFormat::Nv12).is_err());
+        bad.uv.offset = 7 * 32 + 16;
+        validate_dmabuf_output(&bad, (16, 8), PixelFormat::Nv12).unwrap();
+        // Shared fd applies known nonzero object_size to both planes and rejects conflicting sizes.
+        bad = valid;
+        bad.uv.fd = bad.y.fd;
+        bad.y.object_size = 7 * 32 + 16;
+        bad.uv.offset = 7 * 32 + 16;
+        bad.uv.object_size = 0;
+        assert!(validate_dmabuf_output(&bad, (16, 8), PixelFormat::Nv12).is_err());
+        bad.uv.object_size = 512;
+        assert!(validate_dmabuf_output(&bad, (16, 8), PixelFormat::Nv12).is_err());
+
+        let mut optimal = valid;
+        optimal.y.tiling = DmaBufTiling::Optimal;
+        optimal.uv.tiling = DmaBufTiling::Optimal;
+        optimal.y.pitch = 0;
+        optimal.uv.pitch = 0;
+        validate_dmabuf_output(&optimal, (16, 8), PixelFormat::Nv12).unwrap();
+        // Nonlinear tilings still reject offsets at or beyond a known object_size.
+        optimal.y.offset = optimal.y.object_size;
+        assert!(validate_dmabuf_output(&optimal, (16, 8), PixelFormat::Nv12).is_err());
     }
 }

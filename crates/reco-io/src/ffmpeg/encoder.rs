@@ -13,16 +13,20 @@ pub(crate) mod container;
 mod options;
 mod p010;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{context::Context as ScalingContext, flag::Flags as ScalingFlags};
 use ffmpeg::util::frame::video::Video as VideoFrame;
 use ffmpeg::{Rational, Rescale, codec, encoder};
-use reco_core::sink::{OutputFrame, OutputSink, PacingTracker, PixelFormat, SinkError, SinkInput};
+use reco_core::sink::{
+    HostOutputBuffer, HostOutputPlanesMut, OutputBufferFrame, OutputBufferPool, OutputFrame,
+    OutputSink, PacingTracker, PixelFormat, SinkBuffer, SinkError, SinkInput,
+};
 use thiserror::Error;
 
 use audio::AudioPassthrough;
@@ -431,6 +435,301 @@ pub(super) fn copy_plane_strided(
     }
 }
 
+const MAX_POOLED_AVFRAMES: usize = 6;
+
+struct SendVideoFrame(VideoFrame);
+
+// SAFETY: `SendVideoFrame` uniquely owns its `AVFrame` wrapper; FFmpeg's underlying
+// `AVBufferRef`s use atomic refcounting so transferring ownership across threads is safe.
+unsafe impl Send for SendVideoFrame {}
+
+fn zero_avframe_buffers(frame: &mut VideoFrame) {
+    // SAFETY: `frame` is newly allocated and uniquely owned. Zero-initialize every
+    // backing `AVBufferRef` (including inter-row padding) before any Rust slice borrows
+    // the planes, since `av_frame_get_buffer` allocates uninitialized memory.
+    unsafe {
+        let raw = frame.as_mut_ptr();
+        for buf in (*raw).buf {
+            if !buf.is_null() && !(*buf).data.is_null() && (*buf).size > 0 {
+                std::ptr::write_bytes((*buf).data, 0, (*buf).size);
+            }
+        }
+    }
+}
+
+fn alloc_avframe(pixel: Pixel, width: u32, height: u32) -> Result<VideoFrame, EncodeError> {
+    let mut frame = VideoFrame::empty();
+    // `VideoFrame::empty()` wraps `av_frame_alloc()` without checking for NULL on OOM.
+    if unsafe { frame.as_ptr() }.is_null() {
+        return Err(ffmpeg::Error::from(ffmpeg::sys::AVERROR(ffmpeg::sys::ENOMEM)).into());
+    }
+    frame.set_format(pixel);
+    frame.set_width(width);
+    frame.set_height(height);
+    // SAFETY: `frame` is a non-null empty `AVFrame` with format and dimensions set.
+    let status = unsafe { ffmpeg::sys::av_frame_get_buffer(frame.as_mut_ptr(), 32) };
+    if status < 0 {
+        return Err(ffmpeg::Error::from(status).into());
+    }
+    zero_avframe_buffers(&mut frame);
+    Ok(frame)
+}
+
+fn alloc_staging_yuv_frame(
+    pixel: Pixel,
+    width: u32,
+    height: u32,
+    hdr_static: &super::color::HdrStaticMetadata,
+) -> Result<VideoFrame, EncodeError> {
+    let mut frame = alloc_avframe(pixel, width, height)?;
+    // SAFETY: `frame` is newly allocated and uniquely owned.
+    unsafe {
+        (*frame.as_mut_ptr()).chroma_location = ffmpeg::sys::AVChromaLocation::AVCHROMA_LOC_LEFT;
+    }
+    hdr_static.apply_to_frame(&mut frame);
+    Ok(frame)
+}
+
+#[derive(Clone, Copy)]
+struct VerifiedPlane {
+    stride: usize,
+    len: usize,
+}
+
+fn spans_disjoint(a: (usize, usize), b: (usize, usize)) -> bool {
+    let a_end = a.0.saturating_add(a.1);
+    let b_end = b.0.saturating_add(b.1);
+    a_end <= b.0 || b_end <= a.0
+}
+
+fn verify_avframe_planes(
+    frame: &mut VideoFrame,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> Option<[VerifiedPlane; 3]> {
+    let (w, h) = (width as usize, height as usize);
+    let specs: [(usize, usize, usize); 3] = match format {
+        PixelFormat::Nv12 => [(0, w, h), (1, w, h / 2), (usize::MAX, 0, 0)],
+        PixelFormat::P010 => [
+            (0, w.checked_mul(2)?, h),
+            (1, w.checked_mul(2)?, h / 2),
+            (usize::MAX, 0, 0),
+        ],
+        PixelFormat::Yuv420p => [(0, w, h), (1, w / 2, h / 2), (2, w / 2, h / 2)],
+        PixelFormat::Rgba8 => return None,
+    };
+    let mut verified = [VerifiedPlane { stride: 0, len: 0 }; 3];
+    let mut ranges = [(0usize, 0usize); 3];
+    let mut count = 0usize;
+
+    // SAFETY: `frame` is a live allocated `AVFrame`. Use `as_mut_ptr()` because FFmpeg 5.1/6.0
+    // declare `av_frame_get_plane_buffer(*mut AVFrame, c_int)` while newer FFmpeg accepts `*const`.
+    // Validate plane spans strictly against raw `AVBufferRef` bounds without constructing slices.
+    let raw_ptr = unsafe { frame.as_mut_ptr() };
+    for (slot, (plane_idx, row_bytes, rows)) in specs.into_iter().enumerate() {
+        if plane_idx == usize::MAX {
+            continue;
+        }
+        if rows == 0 || row_bytes == 0 {
+            return None;
+        }
+        let (ptr, linesize) =
+            unsafe { ((*raw_ptr).data[plane_idx], (*raw_ptr).linesize[plane_idx]) };
+        if ptr.is_null() || linesize <= 0 {
+            return None;
+        }
+        let stride = usize::try_from(linesize).ok()?;
+        if stride < row_bytes {
+            return None;
+        }
+        let min_len = (rows - 1).checked_mul(stride)?.checked_add(row_bytes)?;
+        let buf_ref = unsafe {
+            ffmpeg::sys::av_frame_get_plane_buffer(raw_ptr, plane_idx as std::ffi::c_int)
+        };
+        let in_frame_bufs = unsafe { (*raw_ptr).buf.contains(&buf_ref) };
+        if buf_ref.is_null() || !in_frame_bufs {
+            return None;
+        }
+        let (buf_start, buf_size) = unsafe { ((*buf_ref).data as usize, (*buf_ref).size) };
+        let ptr_addr = ptr as usize;
+        if buf_start == 0 || ptr_addr < buf_start {
+            return None;
+        }
+        if (ptr_addr - buf_start).checked_add(min_len)? > buf_size {
+            return None;
+        }
+        verified[slot] = VerifiedPlane {
+            stride,
+            len: min_len,
+        };
+        ranges[count] = (ptr_addr, min_len);
+        count += 1;
+    }
+    for i in 0..count {
+        for j in (i + 1)..count {
+            if !spans_disjoint(ranges[i], ranges[j]) {
+                return None;
+            }
+        }
+    }
+    Some(verified)
+}
+
+struct AvFramePool {
+    pixel: Pixel,
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    hdr_static: super::color::HdrStaticMetadata,
+    free: Arc<Mutex<VecDeque<SendVideoFrame>>>,
+}
+
+impl AvFramePool {
+    fn new(
+        pixel: Pixel,
+        width: u32,
+        height: u32,
+        hdr_static: super::color::HdrStaticMetadata,
+    ) -> Option<Arc<Self>> {
+        if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return None;
+        }
+        let format = match pixel {
+            Pixel::NV12 => PixelFormat::Nv12,
+            Pixel::YUV420P => PixelFormat::Yuv420p,
+            Pixel::P010LE => PixelFormat::P010,
+            _ => return None,
+        };
+        Some(Arc::new(Self {
+            pixel,
+            format,
+            width,
+            height,
+            hdr_static,
+            free: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_POOLED_AVFRAMES))),
+        }))
+    }
+}
+
+struct PooledAvFrame {
+    frame: Option<SendVideoFrame>,
+    free: Weak<Mutex<VecDeque<SendVideoFrame>>>,
+    dims: (u32, u32),
+    format: PixelFormat,
+    planes: [VerifiedPlane; 3],
+}
+
+impl Drop for PooledAvFrame {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame.take()
+            && let Some(free) = self.free.upgrade()
+        {
+            let mut g = free.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() < MAX_POOLED_AVFRAMES {
+                g.push_back(frame);
+            }
+        }
+    }
+}
+
+impl HostOutputBuffer for PooledAvFrame {
+    fn dims(&self) -> (u32, u32) {
+        self.dims
+    }
+
+    fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    fn planes_mut(&mut self) -> HostOutputPlanesMut<'_> {
+        let frame = &mut self
+            .frame
+            .as_mut()
+            .expect("PooledAvFrame live until Drop")
+            .0;
+        // SAFETY: `frame` is uniquely owned and writable (`av_frame_is_writable != 0` or freshly
+        // allocated), and `verify_avframe_planes` verified non-null pointers, minimum byte lengths
+        // within FFmpeg's backing allocations, and strict pairwise disjointness across planes.
+        let raw = unsafe { &mut *frame.as_mut_ptr() };
+        let p = &self.planes;
+        unsafe {
+            let y = std::slice::from_raw_parts_mut(raw.data[0], p[0].len);
+            let p1 = std::slice::from_raw_parts_mut(raw.data[1], p[1].len);
+            match self.format {
+                PixelFormat::Nv12 => HostOutputPlanesMut::Nv12 {
+                    y,
+                    y_stride: p[0].stride,
+                    uv: p1,
+                    uv_stride: p[1].stride,
+                },
+                PixelFormat::Yuv420p => HostOutputPlanesMut::Yuv420p {
+                    y,
+                    y_stride: p[0].stride,
+                    u: p1,
+                    u_stride: p[1].stride,
+                    v: std::slice::from_raw_parts_mut(raw.data[2], p[2].len),
+                    v_stride: p[2].stride,
+                },
+                PixelFormat::P010 => HostOutputPlanesMut::P010 {
+                    y,
+                    y_stride: p[0].stride,
+                    uv: p1,
+                    uv_stride: p[1].stride,
+                },
+                PixelFormat::Rgba8 => unreachable!("AvFramePool never serves RGBA8"),
+            }
+        }
+    }
+}
+
+impl OutputBufferPool for AvFramePool {
+    fn acquire(
+        &self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+    ) -> Result<Option<SinkBuffer>, SinkError> {
+        if (width, height) != (self.width, self.height) || format != self.format {
+            return Ok(None);
+        }
+        let popped = self
+            .free
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        // Reuse the oldest recycled AVFrame when the encoder has already released its ref
+        // (zero alloc, zero copy); otherwise allocate fresh to avoid av_frame_make_writable's
+        // full-frame copy of stale pixels.
+        let mut frame = if let Some(mut f) = popped
+            // SAFETY: `f.0` is a live `AVFrame` owned exclusively by this wrapper.
+            && unsafe { ffmpeg::sys::av_frame_is_writable(f.0.as_mut_ptr()) } != 0
+        {
+            f
+        } else {
+            SendVideoFrame(
+                alloc_staging_yuv_frame(self.pixel, self.width, self.height, &self.hdr_static)
+                    .map_err(|e| SinkError::Consume {
+                        frame_index: None,
+                        reason: format!("failed to allocate staging AVFrame: {e}"),
+                    })?,
+            )
+        };
+        let Some(planes) =
+            verify_avframe_planes(&mut frame.0, self.width, self.height, self.format)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SinkBuffer::Host(Box::new(PooledAvFrame {
+            frame: Some(frame),
+            free: Arc::downgrade(&self.free),
+            dims: (self.width, self.height),
+            format: self.format,
+            planes,
+        }))))
+    }
+}
+
 /// FFmpeg video encoder implementing [`OutputSink`] directly for 8-bit or 10-bit P010LE frames.
 ///
 /// # Example
@@ -457,6 +756,8 @@ pub struct VideoEncoder {
     header_check: Option<HevcHeaderCheck>,
     hevc_color: Option<HevcColor>,
     yuv_frame: VideoFrame,
+    hdr_static: super::color::HdrStaticMetadata,
+    frame_pool: Option<Arc<AvFramePool>>,
     hardware_upload: Option<HardwareUpload>,
     audio: Option<AudioPassthrough>,
     reorder_dts: Option<ReorderDts>,
@@ -1410,14 +1711,14 @@ impl VideoEncoder {
             },
         );
 
-        let mut yuv_frame =
-            VideoFrame::new(candidate_staging.staging_pixel_format(), width, height);
-        // SAFETY: `yuv_frame` is newly allocated and uniquely owned.
-        unsafe {
-            (*yuv_frame.as_mut_ptr()).chroma_location =
-                ffmpeg::sys::AVChromaLocation::AVCHROMA_LOC_LEFT;
-        }
-        color.metadata.hdr_static.apply_to_frame(&mut yuv_frame);
+        let staging_pixel = candidate_staging.staging_pixel_format();
+        let yuv_frame =
+            alloc_staging_yuv_frame(staging_pixel, width, height, &color.metadata.hdr_static)?;
+        let rgba_input = match opened.scaler {
+            Some(scaler) => Some((scaler, alloc_avframe(Pixel::RGBA, width, height)?)),
+            None => None,
+        };
+        let frame_pool = AvFramePool::new(staging_pixel, width, height, color.metadata.hdr_static);
 
         let timeline = Timeline::new(fps);
         let reorder_dts = if matches!(candidate_family, EncoderFamily::Nvenc | EncoderFamily::Qsv) {
@@ -1434,9 +1735,7 @@ impl VideoEncoder {
         Ok(Self {
             destination,
             encoder: opened.encoder,
-            rgba_input: opened
-                .scaler
-                .map(|scaler| (scaler, VideoFrame::new(Pixel::RGBA, width, height))),
+            rgba_input,
             encoder_time_base: encoder_timing::TIME_BASE,
             timeline,
             width,
@@ -1446,6 +1745,8 @@ impl VideoEncoder {
             header_check,
             hevc_color,
             yuv_frame,
+            hdr_static: color.metadata.hdr_static,
+            frame_pool,
             hardware_upload: opened.hardware_upload,
             audio,
             reorder_dts,
@@ -1542,9 +1843,15 @@ impl VideoEncoder {
 
     fn ensure_yuv_frame_writable(&mut self) -> Result<(), EncodeError> {
         // SAFETY: `self.yuv_frame` is uniquely owned; libavcodec may retain refs for B-frames/lookahead.
-        let status = unsafe { ffmpeg::sys::av_frame_make_writable(self.yuv_frame.as_mut_ptr()) };
-        if status < 0 {
-            return Err(ffmpeg::Error::from(status).into());
+        if unsafe { ffmpeg::sys::av_frame_is_writable(self.yuv_frame.as_mut_ptr()) } == 0 {
+            // Allocate a fresh zero-initialized frame rather than calling `av_frame_make_writable`,
+            // which leaves inter-row padding uninitialized and copies stale pixels.
+            self.yuv_frame = alloc_staging_yuv_frame(
+                self.yuv_frame.format(),
+                self.width,
+                self.height,
+                &self.hdr_static,
+            )?;
         }
         Ok(())
     }
@@ -1702,22 +2009,41 @@ impl VideoEncoder {
             }
         }
 
-        let pts = self.timeline.next(pts_us)?;
-        self.yuv_frame.set_pts(Some(pts));
+        Self::submit_prepared_yuv_frame(
+            &mut self.encoder,
+            self.hardware_upload.as_mut(),
+            &mut self.timeline,
+            self.reorder_dts.as_mut(),
+            &mut self.yuv_frame,
+            pts_us,
+        )?;
+        self.receive_and_write_packets(false)
+    }
+
+    fn submit_prepared_yuv_frame(
+        encoder: &mut ffmpeg::encoder::video::Encoder,
+        hardware_upload: Option<&mut HardwareUpload>,
+        timeline: &mut Timeline,
+        reorder_dts: Option<&mut ReorderDts>,
+        yuv_frame: &mut VideoFrame,
+        pts_us: Option<i64>,
+    ) -> Result<(), EncodeError> {
+        let pts = timeline.next(pts_us)?;
+        yuv_frame.set_pts(Some(pts));
         {
             reco_core::profile_scope!("encoder_submit");
-            if let Some(ref mut upload) = self.hardware_upload {
-                let frame = upload.upload(&self.yuv_frame)?;
-                self.encoder.send_frame(frame)?;
+            if let Some(upload) = hardware_upload {
+                let frame = upload.upload(yuv_frame)?;
+                encoder.send_frame(frame)?;
             } else {
-                self.encoder.send_frame(&self.yuv_frame)?;
+                encoder.send_frame(yuv_frame)?;
             }
         }
-        self.timeline.accept(pts, pts_us.is_some());
-        if let Some(ref mut reorder_dts) = self.reorder_dts {
+        timeline.accept(pts, pts_us.is_some());
+        if let Some(reorder_dts) = reorder_dts {
             reorder_dts.push_frame_pts(pts);
         }
-        self.receive_and_write_packets(false)
+        Ok(())
     }
 
     /// Flush buffered muxer packets and bytes without finalizing the container trailer.
@@ -1872,6 +2198,66 @@ impl OutputSink for VideoEncoder {
 
     fn pacing_tracker(&self) -> Option<PacingTracker> {
         self.destination.pacing_tracker()
+    }
+
+    fn buffer_pool(&self) -> Option<Arc<dyn OutputBufferPool>> {
+        self.frame_pool
+            .as_ref()
+            .map(|p| Arc::clone(p) as Arc<dyn OutputBufferPool>)
+    }
+
+    fn consume_buffer(&mut self, output: OutputBufferFrame) -> Result<(), SinkError> {
+        if self.finished {
+            return Err(SinkError::Consume {
+                frame_index: None,
+                reason: "output is already finalized".into(),
+            });
+        }
+        let Some(expected_pool) = self.frame_pool.as_ref() else {
+            return Err(SinkError::Consume {
+                frame_index: None,
+                reason: "encoder does not support direct buffer delivery".into(),
+            });
+        };
+        let mut pooled =
+            output
+                .buffer
+                .into_host::<PooledAvFrame>()
+                .map_err(|_| SinkError::Consume {
+                    frame_index: None,
+                    reason: "unexpected sink buffer type for VideoEncoder".into(),
+                })?;
+        if !pooled.free.ptr_eq(&Arc::downgrade(&expected_pool.free))
+            || output.width != self.width
+            || output.height != self.height
+            || output.format != expected_pool.format
+        {
+            return Err(SinkError::Consume {
+                frame_index: None,
+                reason: "sink buffer does not match VideoEncoder pool or layout".into(),
+            });
+        }
+        let frame = &mut pooled
+            .frame
+            .as_mut()
+            .expect("PooledAvFrame live until Drop")
+            .0;
+        let res = Self::submit_prepared_yuv_frame(
+            &mut self.encoder,
+            self.hardware_upload.as_mut(),
+            &mut self.timeline,
+            self.reorder_dts.as_mut(),
+            frame,
+            output.pts_us,
+        )
+        .and_then(|()| self.receive_and_write_packets(false));
+        res.map_err(|e| match e {
+            EncodeError::Cancelled => SinkError::Cancelled,
+            _ => SinkError::Consume {
+                frame_index: None,
+                reason: e.to_string(),
+            },
+        })
     }
 
     fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
@@ -2293,5 +2679,112 @@ mod tests {
             result.is_err(),
             "panic should unwind cleanly without SIGABRT"
         );
+    }
+
+    #[test]
+    fn video_encoder_zero_copy_avframe_pool_encodes_and_recycles_via_session() {
+        use reco_core::calibration::{Calibration, Framing, Lens};
+        use reco_core::geometry::RenderPose;
+        use reco_core::projection::CameraRig;
+        use reco_core::render::viewport::ViewportSize;
+        use reco_core::session::{Session, SinkOptions};
+        use reco_core::source::{FrameSet, Nv12Data};
+        use reco_core::stitch::{CpuExecutor, Executor};
+
+        crate::init();
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h) = (64u32, 32u32);
+        let lens = Lens::flat(w, h);
+        let cal = Calibration::new(
+            vec![lens.clone(), lens],
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+            Framing::default(),
+        );
+        let cfg = EncoderConfig {
+            software_only: true,
+            preset: Some("ultrafast".into()),
+            ..Default::default()
+        };
+
+        for (tag, opts) in [
+            ("inline", SinkOptions::inline_lossy()),
+            ("threaded", SinkOptions::threaded(2)),
+        ] {
+            let out_path = dir.path().join(format!("zero_copy_{tag}.mp4"));
+            let enc = VideoEncoder::new(&out_path, w, h, Rational(30, 1), &cfg).unwrap();
+            assert!(
+                enc.buffer_pool().is_some(),
+                "8-bit software VideoEncoder must expose an AVFrame buffer pool"
+            );
+
+            let exec = CpuExecutor::new(
+                cal.clone(),
+                ViewportSize {
+                    width: w,
+                    height: h,
+                },
+                vec![(w, h); 2],
+                false,
+            )
+            .unwrap();
+            let mut session = Session::with_executor(Executor::Cpu(Box::new(exec)));
+            session.set_constrained_look(false);
+            session.add_sink(Box::new(enc), opts).unwrap();
+
+            for i in 0..8i64 {
+                let y = vec![(40 + i * 10) as u8; (w * h) as usize];
+                let uv = vec![128u8; (w * h / 2) as usize];
+                let cam = Arc::new(Nv12Data::new((w, h), y, uv).unwrap());
+                let frame = FrameSet::Nv12(vec![Arc::clone(&cam), cam]);
+                session
+                    .render_frame(&frame, RenderPose::default(), Some(i * 33_333))
+                    .unwrap();
+            }
+            session.finish().unwrap();
+
+            // Decode the encoded output to verify valid bitstream and exact frame count.
+            let mut ictx = ffmpeg::format::input(&out_path).unwrap();
+            let stream = ictx.streams().best(ffmpeg::media::Type::Video).unwrap();
+            let stream_idx = stream.index();
+            let ctx =
+                ffmpeg::codec::context::Context::from_parameters(stream.parameters()).unwrap();
+            let mut dec = ctx.decoder().video().unwrap();
+            let mut decoded = 0usize;
+            let mut frame = VideoFrame::empty();
+            for (s, packet) in ictx.packets() {
+                if s.index() == stream_idx {
+                    dec.send_packet(&packet).unwrap();
+                    while dec.receive_frame(&mut frame).is_ok() {
+                        assert_eq!((frame.width(), frame.height()), (w, h));
+                        decoded += 1;
+                    }
+                }
+            }
+            dec.send_eof().unwrap();
+            while dec.receive_frame(&mut frame).is_ok() {
+                decoded += 1;
+            }
+            assert_eq!(decoded, 8, "{tag}: expected 8 decoded frames");
+        }
+
+        // Cross-encoder buffer rejection: a buffer acquired from encoder A must be rejected by encoder B.
+        let enc_a =
+            VideoEncoder::new(&dir.path().join("a.mp4"), w, h, Rational(30, 1), &cfg).unwrap();
+        let mut enc_b =
+            VideoEncoder::new(&dir.path().join("b.mp4"), w, h, Rational(30, 1), &cfg).unwrap();
+        let pool_a = enc_a.buffer_pool().unwrap();
+        let buf_a = pool_a.acquire(w, h, PixelFormat::Yuv420p).unwrap().unwrap();
+        let err = enc_b
+            .consume_buffer(OutputBufferFrame {
+                buffer: buf_a,
+                width: w,
+                height: h,
+                format: PixelFormat::Yuv420p,
+                pts_us: Some(0),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("pool or layout"));
+        drop(enc_a);
+        drop(enc_b);
     }
 }
